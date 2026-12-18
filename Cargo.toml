@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/toki-formats",
+    "crates/toki-sim",
+    "crates/toki-render",
+    "crates/toki-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+toki-formats = { path = "crates/toki-formats" }
+toki-sim = { path = "crates/toki-sim" }
+toki-render = { path = "crates/toki-render" }
+
+# Graphics & windowing
+wgpu = "31"
+winit = "0.30"
+bytemuck = { version = "1.25", features = ["derive"] }
+
+# Math & data
+glam = "0.34"
+thiserror = "2"
+byteorder = "1.5"
+
+# Async & time
+pollster = "1.0"
+web-time = "1.1"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# WASM bindings
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+console_log = "1.1"
+console_error_panic_hook = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"

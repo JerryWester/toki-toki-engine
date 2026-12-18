@@ -1,0 +1,32 @@
+[package]
+name = "toki-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform native and WASM/WebGPU application runner for toki-toki-engine"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "toki-desktop"
+path = "src/main.rs"
+
+[dependencies]
+log.workspace = true
+toki-formats.workspace = true
+toki-render.workspace = true
+toki-sim.workspace = true
+web-time.workspace = true
+winit.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger.workspace = true
+pollster.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook.workspace = true
+console_log.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["Document", "Element", "HtmlCanvasElement", "Window"] }

@@ -1,0 +1,24 @@
+//! Pure-Rust parsers for Dragon Ball Xenoverse 2 asset formats.
+//!
+//! This crate intentionally has no GPU or windowing dependencies so it can be
+//! reused across native CLI tools, automated tests, and the WASM browser runtime.
+
+pub mod cpk;
+pub mod types;
+
+use thiserror::Error;
+
+/// Unified error type for binary format parsing.
+#[derive(Debug, Error)]
+pub enum FormatError {
+    #[error("unexpected end of data: expected at least {expected} bytes, got {actual}")]
+    UnexpectedEof { expected: usize, actual: usize },
+
+    #[error("invalid magic bytes: expected {expected:?}, got {actual:?}")]
+    InvalidMagic { expected: [u8; 4], actual: [u8; 4] },
+
+    #[error("unsupported format feature: {0}")]
+    Unsupported(&'static str),
+}
+
+pub type Result<T> = std::result::Result<T, FormatError>;

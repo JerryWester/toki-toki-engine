@@ -1,0 +1,13 @@
+[package]
+name = "toki-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebGPU (wgpu) cel-shaded renderer for toki-toki-engine"
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+log.workspace = true
+toki-sim.workspace = true
+wgpu.workspace = true

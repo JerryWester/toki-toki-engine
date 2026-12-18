@@ -1,0 +1,9 @@
+[package]
+name = "toki-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic 60Hz battle simulation for Dragon Ball Xenoverse 2"
+
+[dependencies]
+glam.workspace = true

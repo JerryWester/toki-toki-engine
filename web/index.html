@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Toki-Toki Engine — DBXV2 Battle Prototype</title>
+  </head>
+  <body>
+    <canvas id="toki-canvas"></canvas>
+
+    <aside id="hud" aria-label="Engine HUD">
+      <header class="hud-header">
+        <h1>TOKI-TOKI ENGINE</h1>
+        <span id="gpu-status" class="badge">Initializing WebGPU…</span>
+      </header>
+
+      <div class="hud-section">
+        <div class="controls-grid">
+          <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
+          <span><kbd>Space</kbd> / <kbd>C</kbd> Fly Up / Down</span>
+          <span><kbd>Shift</kbd> Boost Dash</span>
+          <span><kbd>F</kbd> Guard</span>
+          <span><kbd>←</kbd><kbd>→</kbd> Orbit Camera</span>
+        </div>
+      </div>
+
+      <div class="hud-section cpk-section">
+        <label class="file-btn" for="cpk-input">Inspect local data.cpk</label>
+        <input id="cpk-input" type="file" accept=".cpk" hidden />
+        <p id="cpk-status" class="muted">No CPK loaded (reads only 64 KiB header locally).</p>
+      </div>
+    </aside>
+
+    <div id="error-banner" hidden></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -25,3 +25,9 @@ rustc-ice-*.txt
 
 # orig folder contains game assets and should be excluded
 orig/
+
+# Web / WASM build artifacts
+web/node_modules/
+web/dist/
+web/src/pkg/
+
