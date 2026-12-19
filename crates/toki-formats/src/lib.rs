@@ -3,6 +3,8 @@
 //! This crate intentionally has no GPU or windowing dependencies so it can be
 //! reused across native CLI tools, automated tests, and the WASM browser runtime.
 
+pub mod bac;
+pub mod bcm;
 pub mod bin_util;
 pub mod chara;
 pub mod cpk;

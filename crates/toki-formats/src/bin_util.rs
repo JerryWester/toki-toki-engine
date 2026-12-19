@@ -40,6 +40,24 @@ pub fn u32_at(data: &[u8], offset: usize) -> Result<u32> {
 }
 
 #[inline]
+pub fn i32_at(data: &[u8], offset: usize) -> Result<i32> {
+    check(data, offset, 4)?;
+    Ok(LittleEndian::read_i32(&data[offset..]))
+}
+
+#[inline]
+pub fn u64_at(data: &[u8], offset: usize) -> Result<u64> {
+    check(data, offset, 8)?;
+    Ok(LittleEndian::read_u64(&data[offset..]))
+}
+
+#[inline]
+pub fn slice_at(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
+    check(data, offset, len)?;
+    Ok(&data[offset..offset + len])
+}
+
+#[inline]
 pub fn f32_at(data: &[u8], offset: usize) -> Result<f32> {
     check(data, offset, 4)?;
     Ok(LittleEndian::read_f32(&data[offset..]))

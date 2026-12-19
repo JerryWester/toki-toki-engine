@@ -1,0 +1,1025 @@
+//! `#BAC` (Battle Action) binary timeline parser.
+//!
+//! Layout, type IDs, and item field semantics match `DBXV2/Game/Battle/MobAction.h`.
+
+use crate::bin_util::*;
+use crate::Result;
+
+/// Entry condition flags (`BacItemHeader::cond_flags`, `MobAction.h::BacConditionFlag`).
+pub mod cond_flags {
+    pub const SELF_FLAG_B0_SET: u16 = 0x0001;
+    pub const SELF_FLAG_B0_CLEAR: u16 = 0x0002;
+    pub const LOCAL_OR_CAM_FOCUS: u16 = 0x0004;
+    pub const TARGET_FLAG_B0_SET: u16 = 0x0008;
+    pub const TARGET_FLAG_B0_CLEAR: u16 = 0x0010;
+}
+
+/// BAC type IDs dispatched by `MobAction` vtable slots (`MobAction.h::BacTypeId`).
+pub mod bac_type {
+    pub const ANIMATION: u16 = 0x00;
+    pub const HITBOX: u16 = 0x01;
+    pub const MOVEMENT: u16 = 0x02;
+    pub const INVULNERABILITY: u16 = 0x03;
+    pub const TIMESCALE: u16 = 0x04;
+    pub const TRACKING: u16 = 0x05;
+    pub const CHARGE_A: u16 = 0x06;
+    pub const BCM_CALLBACK: u16 = 0x07;
+    pub const EFFECT: u16 = 0x08;
+    pub const PROJECTILE: u16 = 0x09;
+    pub const CAMERA: u16 = 0x0A;
+    pub const SOUND: u16 = 0x0B;
+    pub const TARGET_COL_FLAGS: u16 = 0x0C;
+    pub const PART_INVISIBILITY: u16 = 0x0D;
+    pub const MOB_STATUS_FLAGS: u16 = 0x0E;
+    pub const FUNCTION: u16 = 0x0F;
+    pub const POST_EFFECT: u16 = 0x10;
+    pub const THROW_HANDLER: u16 = 0x11;
+    pub const PHYSICS: u16 = 0x12;
+    pub const AURA_EFFECT: u16 = 0x13;
+    pub const HOMING_MOVEMENT: u16 = 0x14;
+    pub const EYE_MOVEMENT: u16 = 0x15;
+    pub const SPECIAL_16: u16 = 0x16;
+    pub const TRANSPARENCY_2: u16 = 0x17;
+    pub const DUAL_SKILL: u16 = 0x18;
+    pub const CHARGE_B: u16 = 0x19;
+    pub const EXT_1B: u16 = 0x1B;
+    pub const EXT_1C: u16 = 0x1C;
+    pub const EXT_1D: u16 = 0x1D;
+    pub const MOB_PARAM_1E: u16 = 0x1E;
+    pub const EXT_1F: u16 = 0x1F;
+}
+
+/// Shared 8-byte header at the start of every BAC timeline item (`BacItemHeader`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacItemHeader {
+    /// Start frame in 60fps frames.
+    pub start_time: i16,
+    /// Active duration in 60fps frames.
+    pub duration: i16,
+    pub unk04: u16,
+    /// `cond_flags::*` bitmask evaluated by `MobAction::CheckBacEntryCondition`.
+    pub cond_flags: u16,
+}
+
+impl BacItemHeader {
+    fn parse(d: &[u8], off: usize) -> Result<Self> {
+        Ok(Self {
+            start_time: i16_at(d, off)?,
+            duration: i16_at(d, off + 2)?,
+            unk04: u16_at(d, off + 4)?,
+            cond_flags: u16_at(d, off + 6)?,
+        })
+    }
+
+    pub fn end_time(&self) -> i32 {
+        self.start_time as i32 + self.duration as i32
+    }
+}
+
+/// Type `0x00`: Animation (`0x24` bytes, `BacType00Animation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacAnimation {
+    pub hdr: BacItemHeader,
+    /// EAN bank selector (e.g. `0` = CMN, `5` = character, `-2` = active skill/transform).
+    pub ean_type: i16,
+    pub ean_index: i16,
+    pub flags: u32,
+    pub frame_start: i16,
+    /// `-1` means auto (`AnimationSequencer::GetAnimationFrameNum - 1`).
+    pub frame_end: i16,
+    pub frame_loop: i16,
+    pub unk16: u16,
+    pub speed: f32,
+    pub blend_weight: f32,
+    pub blend_time: f32,
+}
+
+/// Type `0x01`: Hitbox (`0x40` bytes, `BacType01Hitbox`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacHitbox {
+    pub hdr: BacItemHeader,
+    pub bdm_entry_id: u16,
+    pub hitbox_flags: u16,
+    pub damage_max: u16,
+    pub unk0e: u16,
+    pub unk10: u16,
+    pub shape_flags: u8,
+    /// `0` = CMN BDM, `1` = char BDM, `2` = skill BDM.
+    pub bdm_bank: u8,
+    pub unk14: u16,
+    pub bone_index: u16,
+    pub params: [f32; 10],
+}
+
+/// Type `0x02`: Movement (`0x24` bytes, `BacType02Movement`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacMovement {
+    pub hdr: BacItemHeader,
+    pub flags: u32,
+    pub vel: [f32; 3],
+    pub accel: [f32; 3],
+}
+
+/// Type `0x03`: Invulnerability (`0x0C` bytes, `BacType03Invulnerability`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacInvulnerability {
+    pub hdr: BacItemHeader,
+    pub invuln_type: i16,
+    pub invuln_flags: u16,
+}
+
+/// Type `0x04`: TimeScale (`0x0C` bytes, `BacType04TimeScale`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacTimeScale {
+    pub hdr: BacItemHeader,
+    pub time_scale: f32,
+}
+
+/// Type `0x05`: Tracking (`0x10` bytes, `BacType05Tracking`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacTracking {
+    pub hdr: BacItemHeader,
+    pub rate: f32,
+    pub mode: u8,
+    pub flags: u8,
+    pub pad0e: u16,
+}
+
+/// Type `0x06` / `0x19`: ChargeControl A/B (`0x10` bytes, `BacType06Charge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacCharge {
+    pub hdr: BacItemHeader,
+    pub mode: u16,
+    pub param: u16,
+    pub loop_frame: i16,
+    pub unk0e: u16,
+}
+
+/// Type `0x07`: BcmCallback / Cancel Flags (`0x0C` bytes, `BacType07BcmCallback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacBcmCallback {
+    pub hdr: BacItemHeader,
+    /// `BacCancelFlag` bitmask opening cancel windows queried by `Command`.
+    pub cancel_flags: u32,
+}
+
+/// Type `0x08`: VFX Effect (`0x30` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacEffect {
+    pub hdr: BacItemHeader,
+    pub eepk_type: u16,
+    pub skill_id: u16,
+    pub effect_id: u32,
+    pub bone_link: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub flags: u32,
+}
+
+/// Type `0x09`: Projectile / BSA Shot (`0x40` bytes, `BacType09Projectile`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacProjectile {
+    pub hdr: BacItemHeader,
+    pub bsa_entry_id: i32,
+    pub raw_0c_2b: [u8; 0x20],
+    pub shot_bank: i8,
+    pub unk2d: u8,
+    pub spawn_flags: u8,
+    pub unk2f: u8,
+    pub raw_30_33: [u8; 4],
+    pub max_active: u8,
+    pub raw_35_3f: [u8; 0x0B],
+}
+
+/// Type `0x0A`: Camera (`0x4C` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacCamera {
+    pub hdr: BacItemHeader,
+    pub ean_type: i16,
+    pub bone_link: u16,
+    pub ean_index: u16,
+    pub start_frame: i16,
+    pub raw_10_4b: [u8; 0x3C],
+}
+
+/// Type `0x0B`: Sound (`0x10` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacSound {
+    pub hdr: BacItemHeader,
+    pub acb_type: u16,
+    pub flags: u16,
+    pub cue_id: u16,
+    pub unk0e: u16,
+}
+
+/// Type `0x0C`: Targeting / Collision Flags (`0x0C` bytes, `BacType0CTargetColFlags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacTargetColFlags {
+    pub hdr: BacItemHeader,
+    pub flags: u32,
+}
+
+/// Type `0x0D`: PartInvisibility (`0x0C` bytes, `BacType0DPartInvisibility`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacPartInvisibility {
+    pub hdr: BacItemHeader,
+    pub part_id: i16,
+    pub vis_mode: u16,
+}
+
+/// Type `0x0E`: MobStatusFlags (`0x0C` bytes, `BacType0EMobStatusFlags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacMobStatusFlags {
+    pub hdr: BacItemHeader,
+    pub flags: u32,
+}
+
+/// Type `0x0F`: Functions (`0x20` bytes, `BacType0FFunction`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacFunction {
+    pub hdr: BacItemHeader,
+    pub func_type: u16,
+    pub unk0a: u16,
+    pub params: [f32; 5],
+}
+
+/// Type `0x10`: PostEffect (`0x20` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacPostEffect {
+    pub hdr: BacItemHeader,
+    pub effect_id: u16,
+    pub flags: u16,
+    pub params: [f32; 5],
+}
+
+/// Type `0x11`: ThrowHandler (`0x20` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacThrowHandler {
+    pub hdr: BacItemHeader,
+    pub flags: u16,
+    pub unk0a: u16,
+    pub bac_entry_id: i32,
+    pub bone_user: u16,
+    pub bone_victim: u16,
+    pub pos: [f32; 3],
+}
+
+/// Type `0x12`: Physics (`0x20` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacPhysics {
+    pub hdr: BacItemHeader,
+    pub raw_08_1f: [u8; 0x18],
+}
+
+/// Type `0x13`: AuraEffect (`0x10` bytes, `BacType13AuraEffect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacAuraEffect {
+    pub hdr: BacItemHeader,
+    pub aura_type: u16,
+    pub flags: u16,
+    pub unk0c: u32,
+}
+
+/// Type `0x14`: HomingMovement (`0x30` bytes, `BacType14HomingMovement`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacHomingMovement {
+    pub hdr: BacItemHeader,
+    pub homing_type: u16,
+    pub flags: u16,
+    pub speed: f32,
+    pub unk10: i32,
+    pub offset: [f32; 3],
+    pub unk20: i32,
+    pub unk24: i32,
+    pub pad28: [u8; 8],
+}
+
+/// Type `0x15`: EyeMovement / FaceAnim (`0x20` bytes, `BacType15EyeMovement`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacEyeMovement {
+    pub hdr: BacItemHeader,
+    pub face_type: u16,
+    pub flags: u16,
+    pub arg0c: u16,
+    pub arg0e: u16,
+    pub arg10: i32,
+    pub arg14: i32,
+    pub arg18: f32,
+    pub arg1c: f32,
+}
+
+/// Type `0x1E`: MobParam (`0x30` bytes, `BacType1EMobParam`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacMobParam {
+    pub hdr: BacItemHeader,
+    pub value: f32,
+    pub pad0c: [u8; 0x24],
+}
+
+/// Unparsed/extended BAC type list preserved with raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacRawList {
+    pub type_id: u16,
+    pub count: u16,
+    pub data_offset: u64,
+    pub raw: Vec<u8>,
+}
+
+/// One typed event track inside a [`BacEntry`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BacTypeItems {
+    Animation(Vec<BacAnimation>),
+    Hitbox(Vec<BacHitbox>),
+    Movement(Vec<BacMovement>),
+    Invulnerability(Vec<BacInvulnerability>),
+    TimeScale(Vec<BacTimeScale>),
+    Tracking(Vec<BacTracking>),
+    ChargeA(Vec<BacCharge>),
+    BcmCallback(Vec<BacBcmCallback>),
+    Effect(Vec<BacEffect>),
+    Projectile(Vec<BacProjectile>),
+    Camera(Vec<BacCamera>),
+    Sound(Vec<BacSound>),
+    TargetColFlags(Vec<BacTargetColFlags>),
+    PartInvisibility(Vec<BacPartInvisibility>),
+    MobStatusFlags(Vec<BacMobStatusFlags>),
+    Function(Vec<BacFunction>),
+    PostEffect(Vec<BacPostEffect>),
+    ThrowHandler(Vec<BacThrowHandler>),
+    Physics(Vec<BacPhysics>),
+    AuraEffect(Vec<BacAuraEffect>),
+    HomingMovement(Vec<BacHomingMovement>),
+    EyeMovement(Vec<BacEyeMovement>),
+    ChargeB(Vec<BacCharge>),
+    MobParam(Vec<BacMobParam>),
+    Other(BacRawList),
+}
+
+impl BacTypeItems {
+    pub fn type_id(&self) -> u16 {
+        match self {
+            Self::Animation(_) => bac_type::ANIMATION,
+            Self::Hitbox(_) => bac_type::HITBOX,
+            Self::Movement(_) => bac_type::MOVEMENT,
+            Self::Invulnerability(_) => bac_type::INVULNERABILITY,
+            Self::TimeScale(_) => bac_type::TIMESCALE,
+            Self::Tracking(_) => bac_type::TRACKING,
+            Self::ChargeA(_) => bac_type::CHARGE_A,
+            Self::BcmCallback(_) => bac_type::BCM_CALLBACK,
+            Self::Effect(_) => bac_type::EFFECT,
+            Self::Projectile(_) => bac_type::PROJECTILE,
+            Self::Camera(_) => bac_type::CAMERA,
+            Self::Sound(_) => bac_type::SOUND,
+            Self::TargetColFlags(_) => bac_type::TARGET_COL_FLAGS,
+            Self::PartInvisibility(_) => bac_type::PART_INVISIBILITY,
+            Self::MobStatusFlags(_) => bac_type::MOB_STATUS_FLAGS,
+            Self::Function(_) => bac_type::FUNCTION,
+            Self::PostEffect(_) => bac_type::POST_EFFECT,
+            Self::ThrowHandler(_) => bac_type::THROW_HANDLER,
+            Self::Physics(_) => bac_type::PHYSICS,
+            Self::AuraEffect(_) => bac_type::AURA_EFFECT,
+            Self::HomingMovement(_) => bac_type::HOMING_MOVEMENT,
+            Self::EyeMovement(_) => bac_type::EYE_MOVEMENT,
+            Self::ChargeB(_) => bac_type::CHARGE_B,
+            Self::MobParam(_) => bac_type::MOB_PARAM_1E,
+            Self::Other(r) => r.type_id,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Animation(v) => v.len(),
+            Self::Hitbox(v) => v.len(),
+            Self::Movement(v) => v.len(),
+            Self::Invulnerability(v) => v.len(),
+            Self::TimeScale(v) => v.len(),
+            Self::Tracking(v) => v.len(),
+            Self::ChargeA(v) => v.len(),
+            Self::BcmCallback(v) => v.len(),
+            Self::Effect(v) => v.len(),
+            Self::Projectile(v) => v.len(),
+            Self::Camera(v) => v.len(),
+            Self::Sound(v) => v.len(),
+            Self::TargetColFlags(v) => v.len(),
+            Self::PartInvisibility(v) => v.len(),
+            Self::MobStatusFlags(v) => v.len(),
+            Self::Function(v) => v.len(),
+            Self::PostEffect(v) => v.len(),
+            Self::ThrowHandler(v) => v.len(),
+            Self::Physics(v) => v.len(),
+            Self::AuraEffect(v) => v.len(),
+            Self::HomingMovement(v) => v.len(),
+            Self::EyeMovement(v) => v.len(),
+            Self::ChargeB(v) => v.len(),
+            Self::MobParam(v) => v.len(),
+            Self::Other(r) => r.count as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// One action entry in a `#BAC` file (`BacEntry`, index = local action ID).
+#[derive(Debug, Clone)]
+pub struct BacEntry {
+    pub index: usize,
+    /// Bit 31 (`0x8000_0000`) indicates an empty/unused action slot.
+    pub flags: u32,
+    pub unk06: u16,
+    pub types: Vec<BacTypeItems>,
+}
+
+impl BacEntry {
+    pub fn is_empty(&self) -> bool {
+        (self.flags & 0x8000_0000) != 0
+    }
+
+    pub fn animations(&self) -> &[BacAnimation] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Animation(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn hitboxes(&self) -> &[BacHitbox] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Hitbox(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn movements(&self) -> &[BacMovement] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Movement(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn bcm_callbacks(&self) -> &[BacBcmCallback] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::BcmCallback(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn functions(&self) -> &[BacFunction] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Function(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+}
+
+/// Known per-item byte strides for `#BAC` item types.
+pub fn known_item_stride(type_id: u16) -> Option<usize> {
+    match type_id {
+        bac_type::ANIMATION => Some(0x24),
+        bac_type::HITBOX => Some(0x40),
+        bac_type::MOVEMENT => Some(0x24),
+        bac_type::INVULNERABILITY => Some(0x0C),
+        bac_type::TIMESCALE => Some(0x0C),
+        bac_type::TRACKING => Some(0x10),
+        bac_type::CHARGE_A => Some(0x10),
+        bac_type::BCM_CALLBACK => Some(0x0C),
+        bac_type::EFFECT => Some(0x30),
+        bac_type::PROJECTILE => Some(0x40),
+        bac_type::CAMERA => Some(0x4C),
+        bac_type::SOUND => Some(0x10),
+        bac_type::TARGET_COL_FLAGS => Some(0x0C),
+        bac_type::PART_INVISIBILITY => Some(0x0C),
+        bac_type::MOB_STATUS_FLAGS => Some(0x0C),
+        bac_type::FUNCTION => Some(0x20),
+        bac_type::POST_EFFECT => Some(0x20),
+        bac_type::THROW_HANDLER => Some(0x20),
+        bac_type::PHYSICS => Some(0x20),
+        bac_type::AURA_EFFECT => Some(0x10),
+        bac_type::HOMING_MOVEMENT => Some(0x30),
+        bac_type::EYE_MOVEMENT => Some(0x20),
+        bac_type::CHARGE_B => Some(0x10),
+        bac_type::MOB_PARAM_1E => Some(0x30),
+        _ => None,
+    }
+}
+
+/// Parsed `#BAC` battle action archive.
+#[derive(Debug, Clone)]
+pub struct BacFile {
+    /// Header float parameters (`0x20..0x4F`; index 9 = `+0x44` `default_blend_time`).
+    pub header_floats: [f32; 12],
+    pub entries: Vec<BacEntry>,
+}
+
+impl BacFile {
+    /// Default animation blend time (`BacFile + 0x44`, typically `0.3`s).
+    pub fn default_blend_time(&self) -> f32 {
+        self.header_floats[9]
+    }
+
+    pub fn entry(&self, local_id: usize) -> Option<&BacEntry> {
+        self.entries.get(local_id).filter(|e| !e.is_empty())
+    }
+
+    pub fn active_entry_count(&self) -> usize {
+        self.entries.iter().filter(|e| !e.is_empty()).count()
+    }
+
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        expect_magic(d, b"#BAC")?;
+        check(d, 0, 0x60)?;
+        let entry_count = u32_at(d, 0x08)? as usize;
+        let entries_off = u64_at(d, 0x10)? as usize;
+        let header_floats = f32s_at::<12>(d, 0x20)?;
+
+        let mut entries = Vec::with_capacity(entry_count);
+        for idx in 0..entry_count {
+            let eoff = entries_off + idx * 0x10;
+            let flags = u32_at(d, eoff)?;
+            let type_list_count = u16_at(d, eoff + 4)? as usize;
+            let unk06 = u16_at(d, eoff + 6)?;
+            let type_list_off = u64_at(d, eoff + 8)? as usize;
+
+            let mut types = Vec::with_capacity(type_list_count);
+            if (flags & 0x8000_0000) == 0 && type_list_off != 0 {
+                for t in 0..type_list_count {
+                    let toff = type_list_off + t * 0x10;
+                    let type_id = u16_at(d, toff)?;
+                    let count = u16_at(d, toff + 2)?;
+                    let data_off = u64_at(d, toff + 8)?;
+                    types.push(parse_type_items(d, type_id, count, data_off)?);
+                }
+            }
+
+            entries.push(BacEntry {
+                index: idx,
+                flags,
+                unk06,
+                types,
+            });
+        }
+
+        Ok(Self {
+            header_floats,
+            entries,
+        })
+    }
+}
+
+fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result<BacTypeItems> {
+    let n = count as usize;
+    let base = data_off as usize;
+    if n == 0 || base == 0 {
+        return Ok(empty_type_items(type_id, count, data_off));
+    }
+
+    match type_id {
+        bac_type::ANIMATION => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x24;
+                out.push(BacAnimation {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    ean_type: i16_at(d, o + 0x08)?,
+                    ean_index: i16_at(d, o + 0x0A)?,
+                    flags: u32_at(d, o + 0x0C)?,
+                    frame_start: i16_at(d, o + 0x10)?,
+                    frame_end: i16_at(d, o + 0x12)?,
+                    frame_loop: i16_at(d, o + 0x14)?,
+                    unk16: u16_at(d, o + 0x16)?,
+                    speed: f32_at(d, o + 0x18)?,
+                    blend_weight: f32_at(d, o + 0x1C)?,
+                    blend_time: f32_at(d, o + 0x20)?,
+                });
+            }
+            Ok(BacTypeItems::Animation(out))
+        }
+        bac_type::HITBOX => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x40;
+                out.push(BacHitbox {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    bdm_entry_id: u16_at(d, o + 0x08)?,
+                    hitbox_flags: u16_at(d, o + 0x0A)?,
+                    damage_max: u16_at(d, o + 0x0C)?,
+                    unk0e: u16_at(d, o + 0x0E)?,
+                    unk10: u16_at(d, o + 0x10)?,
+                    shape_flags: u8_at(d, o + 0x12)?,
+                    bdm_bank: u8_at(d, o + 0x13)?,
+                    unk14: u16_at(d, o + 0x14)?,
+                    bone_index: u16_at(d, o + 0x16)?,
+                    params: f32s_at::<10>(d, o + 0x18)?,
+                });
+            }
+            Ok(BacTypeItems::Hitbox(out))
+        }
+        bac_type::MOVEMENT => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x24;
+                out.push(BacMovement {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    flags: u32_at(d, o + 0x08)?,
+                    vel: f32s_at::<3>(d, o + 0x0C)?,
+                    accel: f32s_at::<3>(d, o + 0x18)?,
+                });
+            }
+            Ok(BacTypeItems::Movement(out))
+        }
+        bac_type::INVULNERABILITY => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x0C;
+                out.push(BacInvulnerability {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    invuln_type: i16_at(d, o + 0x08)?,
+                    invuln_flags: u16_at(d, o + 0x0A)?,
+                });
+            }
+            Ok(BacTypeItems::Invulnerability(out))
+        }
+        bac_type::TIMESCALE => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x0C;
+                out.push(BacTimeScale {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    time_scale: f32_at(d, o + 0x08)?,
+                });
+            }
+            Ok(BacTypeItems::TimeScale(out))
+        }
+        bac_type::TRACKING => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x10;
+                out.push(BacTracking {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    rate: f32_at(d, o + 0x08)?,
+                    mode: u8_at(d, o + 0x0C)?,
+                    flags: u8_at(d, o + 0x0D)?,
+                    pad0e: u16_at(d, o + 0x0E)?,
+                });
+            }
+            Ok(BacTypeItems::Tracking(out))
+        }
+        bac_type::CHARGE_A | bac_type::CHARGE_B => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x10;
+                out.push(BacCharge {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    mode: u16_at(d, o + 0x08)?,
+                    param: u16_at(d, o + 0x0A)?,
+                    loop_frame: i16_at(d, o + 0x0C)?,
+                    unk0e: u16_at(d, o + 0x0E)?,
+                });
+            }
+            if type_id == bac_type::CHARGE_A {
+                Ok(BacTypeItems::ChargeA(out))
+            } else {
+                Ok(BacTypeItems::ChargeB(out))
+            }
+        }
+        bac_type::BCM_CALLBACK => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x0C;
+                out.push(BacBcmCallback {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    cancel_flags: u32_at(d, o + 0x08)?,
+                });
+            }
+            Ok(BacTypeItems::BcmCallback(out))
+        }
+        bac_type::EFFECT => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x30;
+                out.push(BacEffect {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    eepk_type: u16_at(d, o + 0x08)?,
+                    skill_id: u16_at(d, o + 0x0A)?,
+                    effect_id: u32_at(d, o + 0x0C)?,
+                    bone_link: u32_at(d, o + 0x10)?,
+                    pos: f32s_at::<3>(d, o + 0x14)?,
+                    rot: f32s_at::<3>(d, o + 0x20)?,
+                    flags: u32_at(d, o + 0x2C)?,
+                });
+            }
+            Ok(BacTypeItems::Effect(out))
+        }
+        bac_type::PROJECTILE => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x40;
+                let mut raw_0c_2b = [0u8; 0x20];
+                raw_0c_2b.copy_from_slice(slice_at(d, o + 0x0C, 0x20)?);
+                let mut raw_30_33 = [0u8; 4];
+                raw_30_33.copy_from_slice(slice_at(d, o + 0x30, 4)?);
+                let mut raw_35_3f = [0u8; 0x0B];
+                raw_35_3f.copy_from_slice(slice_at(d, o + 0x35, 0x0B)?);
+                out.push(BacProjectile {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    bsa_entry_id: i32_at(d, o + 0x08)?,
+                    raw_0c_2b,
+                    shot_bank: u8_at(d, o + 0x2C)? as i8,
+                    unk2d: u8_at(d, o + 0x2D)?,
+                    spawn_flags: u8_at(d, o + 0x2E)?,
+                    unk2f: u8_at(d, o + 0x2F)?,
+                    raw_30_33,
+                    max_active: u8_at(d, o + 0x34)?,
+                    raw_35_3f,
+                });
+            }
+            Ok(BacTypeItems::Projectile(out))
+        }
+        bac_type::CAMERA => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x4C;
+                let mut raw_10_4b = [0u8; 0x3C];
+                raw_10_4b.copy_from_slice(slice_at(d, o + 0x10, 0x3C)?);
+                out.push(BacCamera {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    ean_type: i16_at(d, o + 0x08)?,
+                    bone_link: u16_at(d, o + 0x0A)?,
+                    ean_index: u16_at(d, o + 0x0C)?,
+                    start_frame: i16_at(d, o + 0x0E)?,
+                    raw_10_4b,
+                });
+            }
+            Ok(BacTypeItems::Camera(out))
+        }
+        bac_type::SOUND => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x10;
+                out.push(BacSound {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    acb_type: u16_at(d, o + 0x08)?,
+                    flags: u16_at(d, o + 0x0A)?,
+                    cue_id: u16_at(d, o + 0x0C)?,
+                    unk0e: u16_at(d, o + 0x0E)?,
+                });
+            }
+            Ok(BacTypeItems::Sound(out))
+        }
+        bac_type::TARGET_COL_FLAGS => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x0C;
+                out.push(BacTargetColFlags {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    flags: u32_at(d, o + 0x08)?,
+                });
+            }
+            Ok(BacTypeItems::TargetColFlags(out))
+        }
+        bac_type::PART_INVISIBILITY => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x0C;
+                out.push(BacPartInvisibility {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    part_id: i16_at(d, o + 0x08)?,
+                    vis_mode: u16_at(d, o + 0x0A)?,
+                });
+            }
+            Ok(BacTypeItems::PartInvisibility(out))
+        }
+        bac_type::MOB_STATUS_FLAGS => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x0C;
+                out.push(BacMobStatusFlags {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    flags: u32_at(d, o + 0x08)?,
+                });
+            }
+            Ok(BacTypeItems::MobStatusFlags(out))
+        }
+        bac_type::FUNCTION => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x20;
+                out.push(BacFunction {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    func_type: u16_at(d, o + 0x08)?,
+                    unk0a: u16_at(d, o + 0x0A)?,
+                    params: f32s_at::<5>(d, o + 0x0C)?,
+                });
+            }
+            Ok(BacTypeItems::Function(out))
+        }
+        bac_type::POST_EFFECT => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x20;
+                out.push(BacPostEffect {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    effect_id: u16_at(d, o + 0x08)?,
+                    flags: u16_at(d, o + 0x0A)?,
+                    params: f32s_at::<5>(d, o + 0x0C)?,
+                });
+            }
+            Ok(BacTypeItems::PostEffect(out))
+        }
+        bac_type::THROW_HANDLER => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x20;
+                out.push(BacThrowHandler {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    flags: u16_at(d, o + 0x08)?,
+                    unk0a: u16_at(d, o + 0x0A)?,
+                    bac_entry_id: i32_at(d, o + 0x0C)?,
+                    bone_user: u16_at(d, o + 0x10)?,
+                    bone_victim: u16_at(d, o + 0x12)?,
+                    pos: f32s_at::<3>(d, o + 0x14)?,
+                });
+            }
+            Ok(BacTypeItems::ThrowHandler(out))
+        }
+        bac_type::PHYSICS => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x20;
+                let mut raw_08_1f = [0u8; 0x18];
+                raw_08_1f.copy_from_slice(slice_at(d, o + 0x08, 0x18)?);
+                out.push(BacPhysics {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    raw_08_1f,
+                });
+            }
+            Ok(BacTypeItems::Physics(out))
+        }
+        bac_type::AURA_EFFECT => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x10;
+                out.push(BacAuraEffect {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    aura_type: u16_at(d, o + 0x08)?,
+                    flags: u16_at(d, o + 0x0A)?,
+                    unk0c: u32_at(d, o + 0x0C)?,
+                });
+            }
+            Ok(BacTypeItems::AuraEffect(out))
+        }
+        bac_type::HOMING_MOVEMENT => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x30;
+                let mut pad28 = [0u8; 8];
+                pad28.copy_from_slice(slice_at(d, o + 0x28, 8)?);
+                out.push(BacHomingMovement {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    homing_type: u16_at(d, o + 0x08)?,
+                    flags: u16_at(d, o + 0x0A)?,
+                    speed: f32_at(d, o + 0x0C)?,
+                    unk10: i32_at(d, o + 0x10)?,
+                    offset: f32s_at::<3>(d, o + 0x14)?,
+                    unk20: i32_at(d, o + 0x20)?,
+                    unk24: i32_at(d, o + 0x24)?,
+                    pad28,
+                });
+            }
+            Ok(BacTypeItems::HomingMovement(out))
+        }
+        bac_type::EYE_MOVEMENT => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x20;
+                out.push(BacEyeMovement {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    face_type: u16_at(d, o + 0x08)?,
+                    flags: u16_at(d, o + 0x0A)?,
+                    arg0c: u16_at(d, o + 0x0C)?,
+                    arg0e: u16_at(d, o + 0x0E)?,
+                    arg10: i32_at(d, o + 0x10)?,
+                    arg14: i32_at(d, o + 0x14)?,
+                    arg18: f32_at(d, o + 0x18)?,
+                    arg1c: f32_at(d, o + 0x1C)?,
+                });
+            }
+            Ok(BacTypeItems::EyeMovement(out))
+        }
+        bac_type::MOB_PARAM_1E => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x30;
+                let mut pad0c = [0u8; 0x24];
+                pad0c.copy_from_slice(slice_at(d, o + 0x0C, 0x24)?);
+                out.push(BacMobParam {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    value: f32_at(d, o + 0x08)?,
+                    pad0c,
+                });
+            }
+            Ok(BacTypeItems::MobParam(out))
+        }
+        _ => {
+            // Preserve extended/unknown BAC types without failing the whole file.
+            Ok(BacTypeItems::Other(BacRawList {
+                type_id,
+                count,
+                data_offset: data_off,
+                raw: Vec::new(),
+            }))
+        }
+    }
+}
+
+fn empty_type_items(type_id: u16, count: u16, data_off: u64) -> BacTypeItems {
+    match type_id {
+        bac_type::ANIMATION => BacTypeItems::Animation(Vec::new()),
+        bac_type::HITBOX => BacTypeItems::Hitbox(Vec::new()),
+        bac_type::MOVEMENT => BacTypeItems::Movement(Vec::new()),
+        bac_type::INVULNERABILITY => BacTypeItems::Invulnerability(Vec::new()),
+        bac_type::TIMESCALE => BacTypeItems::TimeScale(Vec::new()),
+        bac_type::TRACKING => BacTypeItems::Tracking(Vec::new()),
+        bac_type::CHARGE_A => BacTypeItems::ChargeA(Vec::new()),
+        bac_type::BCM_CALLBACK => BacTypeItems::BcmCallback(Vec::new()),
+        bac_type::EFFECT => BacTypeItems::Effect(Vec::new()),
+        bac_type::PROJECTILE => BacTypeItems::Projectile(Vec::new()),
+        bac_type::CAMERA => BacTypeItems::Camera(Vec::new()),
+        bac_type::SOUND => BacTypeItems::Sound(Vec::new()),
+        bac_type::TARGET_COL_FLAGS => BacTypeItems::TargetColFlags(Vec::new()),
+        bac_type::PART_INVISIBILITY => BacTypeItems::PartInvisibility(Vec::new()),
+        bac_type::MOB_STATUS_FLAGS => BacTypeItems::MobStatusFlags(Vec::new()),
+        bac_type::FUNCTION => BacTypeItems::Function(Vec::new()),
+        bac_type::POST_EFFECT => BacTypeItems::PostEffect(Vec::new()),
+        bac_type::THROW_HANDLER => BacTypeItems::ThrowHandler(Vec::new()),
+        bac_type::PHYSICS => BacTypeItems::Physics(Vec::new()),
+        bac_type::AURA_EFFECT => BacTypeItems::AuraEffect(Vec::new()),
+        bac_type::HOMING_MOVEMENT => BacTypeItems::HomingMovement(Vec::new()),
+        bac_type::EYE_MOVEMENT => BacTypeItems::EyeMovement(Vec::new()),
+        bac_type::CHARGE_B => BacTypeItems::ChargeB(Vec::new()),
+        bac_type::MOB_PARAM_1E => BacTypeItems::MobParam(Vec::new()),
+        _ => BacTypeItems::Other(BacRawList {
+            type_id,
+            count,
+            data_offset: data_off,
+            raw: Vec::new(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_synthetic_bac_entry() {
+        let mut buf = vec![0u8; 0xA4];
+        buf[0..4].copy_from_slice(b"#BAC");
+        buf[4..6].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        buf[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes()); // 1 entry
+        buf[0x10..0x18].copy_from_slice(&0x60u64.to_le_bytes()); // entries_off
+        buf[0x44..0x48].copy_from_slice(&0.3f32.to_le_bytes()); // default_blend_time
+
+        // Entry 0 at 0x60 (16 bytes)
+        buf[0x64..0x66].copy_from_slice(&1u16.to_le_bytes()); // 1 type list
+        buf[0x68..0x70].copy_from_slice(&0x70u64.to_le_bytes()); // type_list_off
+
+        // TypeList 0 at 0x70 (16 bytes): Animation, count=1, data_off=0x80
+        buf[0x70..0x72].copy_from_slice(&bac_type::ANIMATION.to_le_bytes());
+        buf[0x72..0x74].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x78..0x80].copy_from_slice(&0x80u64.to_le_bytes());
+
+        // Animation item at 0x80 (0x24 bytes)
+        buf[0x80..0x82].copy_from_slice(&0i16.to_le_bytes());
+        buf[0x82..0x84].copy_from_slice(&12i16.to_le_bytes());
+        buf[0x88..0x8A].copy_from_slice(&5i16.to_le_bytes()); // ean_type
+        buf[0x8A..0x8C].copy_from_slice(&42i16.to_le_bytes()); // ean_index
+        buf[0x92..0x94].copy_from_slice(&(-1i16).to_le_bytes()); // frame_end
+        buf[0x98..0x9C].copy_from_slice(&1.5f32.to_le_bytes()); // speed
+
+        let bac = BacFile::parse(&buf).unwrap();
+        assert!((bac.default_blend_time() - 0.3).abs() < 1e-6);
+        let e = bac.entry(0).unwrap();
+        let anims = e.animations();
+        assert_eq!(anims.len(), 1);
+        assert_eq!(anims[0].ean_type, 5);
+        assert_eq!(anims[0].ean_index, 42);
+        assert_eq!(anims[0].hdr.duration, 12);
+        assert!((anims[0].speed - 1.5).abs() < 1e-6);
+    }
+}

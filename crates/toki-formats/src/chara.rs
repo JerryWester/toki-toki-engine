@@ -13,7 +13,7 @@ use glam::Mat4;
 
 use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
-use crate::ean::EanClip;
+use crate::ean::{Ean, EanClip};
 use crate::emb::{Emb, Emm};
 use crate::emd::Emd;
 use crate::esk::Esk;
@@ -166,7 +166,8 @@ pub struct CharaAsset {
     pub costume: u32,
     pub skeleton: Esk,
     pub inv_bind: Vec<Mat4>,
-    pub idle_clip: Option<EanClip>,
+    /// Full character `#EAN` animation bank (all clips indexed by BAC `ean_index`).
+    pub ean: Option<Ean>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -175,6 +176,11 @@ pub struct CharaAsset {
 impl CharaAsset {
     pub fn triangle_count(&self) -> usize {
         self.draws.iter().map(|d| d.indices.len() / 3).sum()
+    }
+
+    /// Convenience accessor for clip `[0]` (`*_BAS_STAND` idle).
+    pub fn idle_clip(&self) -> Option<&EanClip> {
+        self.ean.as_ref().and_then(|e| e.clip(0))
     }
 }
 
@@ -225,11 +231,11 @@ pub fn build_character<'a>(
         .map(|(i, b)| (b.name.clone(), i as u32))
         .collect();
 
-    // Load animation [0] (`*_BAS_STAND` idle) from `{code}.ean` if present.
-    let idle_clip = def.ean.as_deref().and_then(|ean_path| {
+    // Parse full `{code}.ean` animation bank (all clips + mirror table + embedded skeleton).
+    let ean = def.ean.as_deref().and_then(|ean_path| {
         let bytes = files(ean_path)?;
-        match EanClip::parse_index(bytes, 0) {
-            Ok(clip) => Some(clip),
+        match Ean::parse(bytes) {
+            Ok(bank) => Some(bank),
             Err(err) => {
                 warnings.push(format!("{ean_path}: {err}"));
                 None
@@ -408,7 +414,7 @@ pub fn build_character<'a>(
         costume: def.costume,
         skeleton,
         inv_bind,
-        idle_clip,
+        ean,
         draws,
         textures,
         warnings,

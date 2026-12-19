@@ -4,7 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use toki_formats::chara::{CharaAsset, CharaTexture};
 use toki_formats::dds::RgbaImage;
-use toki_formats::ean::{EanClip, evaluate_skin_matrices};
+use toki_formats::ean::{
+    AnimLayerBlender, AnimationSequencer, Ean, EanComposition, apply_pose_to_skeleton,
+};
 use toki_formats::esk::Esk;
 use wgpu::util::DeviceExt;
 
@@ -192,11 +194,14 @@ impl CharaPipeline {
     }
 }
 
-/// One uploaded skinned character with its own skeleton, idle animation, and GPU pose buffer.
+/// One uploaded skinned character with its own skeleton, full `#EAN` animation bank,
+/// `AnimationSequencer`, cross-fade blender, and GPU pose buffer.
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
-    idle_clip: Option<EanClip>,
+    ean: Option<Ean>,
+    sequencer: Option<AnimationSequencer>,
+    blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
     pose_bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
@@ -359,20 +364,32 @@ impl CharaGpu {
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        let ean = asset.ean.clone();
+        let sequencer = ean.as_ref().map(|bank| {
+            let mut seq = AnimationSequencer::new(bank);
+            seq.looped = true;
+            seq.set_id(bank, 0);
+            seq
+        });
+        let blender = AnimLayerBlender::new(&asset.skeleton);
+
         log::info!(
-            "Uploaded character {}_{:03}: {} bones, {} draws, {} tris, idle={:?}",
+            "Uploaded character {}_{:03}: {} bones, {} draws, {} tris, ean_clips={}, idle={:?}",
             asset.code,
             asset.costume,
             asset.skeleton.bones.len(),
             draws.len(),
             indices.len() / 3,
-            asset.idle_clip.as_ref().map(|c| c.name.as_str())
+            ean.as_ref().map(|e| e.non_empty_count()).unwrap_or(0),
+            asset.idle_clip().map(|c| c.name.as_str())
         );
 
         Self {
             skeleton: asset.skeleton.clone(),
             inv_bind: asset.inv_bind.clone(),
-            idle_clip: asset.idle_clip.clone(),
+            ean,
+            sequencer,
+            blender,
             pose_buffer,
             pose_bind_group,
             vertex_buffer,
@@ -383,14 +400,35 @@ impl CharaGpu {
         }
     }
 
-    /// Evaluates the character's idle pose at `frame` and uploads its world & bone matrices.
-    pub fn update_pose(&self, queue: &wgpu::Queue, model: Mat4, frame: f32) {
-        let skin = evaluate_skin_matrices(
-            &self.skeleton,
-            &self.inv_bind,
-            self.idle_clip.as_ref(),
-            frame,
-        );
+    /// Switches the active `#EAN` clip with an optional cross-fade duration in seconds.
+    pub fn play_clip(&mut self, clip_id: usize, looped: bool, mirrored: bool, blend_sec: f32) {
+        if let (Some(ean), Some(seq)) = (&self.ean, &mut self.sequencer) {
+            self.blender.start_transition(blend_sec);
+            seq.looped = looped;
+            seq.mirrored = mirrored;
+            seq.set_id(ean, clip_id);
+        }
+    }
+
+    /// Evaluates the active animation pose at `frame` via `AnimationSequencer` +
+    /// `SkeletonAnimator::Visit` and uploads its world & bone skinning matrices.
+    pub fn update_pose(&mut self, queue: &wgpu::Queue, model: Mat4, frame: f32) {
+        let skin = if let (Some(ean), Some(seq)) = (&self.ean, &mut self.sequencer) {
+            seq.set_frame(frame);
+            if seq.calculate(ean) {
+                let blended = self.blender.evaluate(&seq.pose, 1.0 / 60.0);
+                apply_pose_to_skeleton(
+                    &self.skeleton,
+                    &self.inv_bind,
+                    blended,
+                    EanComposition::Direct,
+                )
+            } else {
+                vec![Mat4::IDENTITY; self.skeleton.bones.len()]
+            }
+        } else {
+            vec![Mat4::IDENTITY; self.skeleton.bones.len()]
+        };
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let mut pose = PoseUniform {
             model: model.to_cols_array_2d(),

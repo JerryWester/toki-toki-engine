@@ -166,6 +166,120 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Some("ean") => {
+            use toki_formats::ean::Ean;
+            let path = args.get(1).ok_or("usage: ean <path.ean> [clip_index]")?;
+            let clip_filter: Option<usize> = args.get(2).and_then(|s| s.parse().ok());
+            let ean = Ean::parse(&cpk.read(path)?)?;
+            println!(
+                "{path}: type={} comps={} bones={} base_node={:?} ik={} merge={} mirrors={} clips={}/{}",
+                ean.anim_type,
+                ean.component_count,
+                ean.skeleton.bones.len(),
+                ean.skeleton.base_node_index,
+                ean.skeleton.ik_solvers.len(),
+                ean.skeleton.merge_solvers.len(),
+                ean.skeleton.mirrors.len(),
+                ean.non_empty_count(),
+                ean.clips.len(),
+            );
+            if let Some(idx) = clip_filter {
+                if let Some(clip) = ean.clip(idx) {
+                    println!(
+                        "  clip[{idx}] {} frames={} param={:#x} nodes={}",
+                        clip.name, clip.frame_count, clip.param, clip.nodes.len()
+                    );
+                    for n in clip.nodes.iter().take(20) {
+                        let bind = ean.skeleton.bones.get(n.bone_index).map(|b| b.relative);
+                        let pos0 = n.position.as_ref().and_then(|t| t.first_value());
+                        let rot0 = n.rotation.as_ref().and_then(|t| t.first_value());
+                        println!(
+                            "    [{:3}] {:<18} bind_p={:?} anim_p={:?} bind_r={:?} anim_r={:?}",
+                            n.bone_index,
+                            n.bone_name,
+                            bind.map(|b| [b.position[0], b.position[1], b.position[2]]),
+                            pos0.map(|p| [p[0], p[1], p[2]]),
+                            bind.map(|b| b.rotation),
+                            rot0
+                        );
+                    }
+                } else {
+                    println!("  clip[{idx}] <empty>");
+                }
+            } else {
+                for (i, c) in ean.clips.iter().enumerate().take(40) {
+                    if let Some(c) = c {
+                        println!(
+                            "  [{i:3}] {:<28} frames={:<4} nodes={:<3} param={:#x}",
+                            c.name, c.frame_count, c.nodes.len(), c.param
+                        );
+                    }
+                }
+            }
+        }
+        Some("bac") => {
+            use toki_formats::bac::BacFile;
+            let path = args.get(1).ok_or("usage: bac <path.bac> [entry_id]")?;
+            let entry_filter: Option<usize> = args.get(2).and_then(|s| s.parse().ok());
+            let bac = BacFile::parse(&cpk.read(path)?)?;
+            println!(
+                "{path}: {} entries ({} active), default_blend={:.3}s",
+                bac.entries.len(),
+                bac.active_entry_count(),
+                bac.default_blend_time()
+            );
+            if let Some(id) = entry_filter {
+                if let Some(e) = bac.entry(id) {
+                    println!("  entry[{id}] flags={:#x} types={}", e.flags, e.types.len());
+                    for t in &e.types {
+                        println!("    type={:#04x} count={}: {:?}", t.type_id(), t.len(), t);
+                    }
+                } else {
+                    println!("  entry[{id}] <empty>");
+                }
+            } else {
+                let mut shown = 0usize;
+                for e in &bac.entries {
+                    if e.is_empty() {
+                        continue;
+                    }
+                    let summary: Vec<String> = e
+                        .types
+                        .iter()
+                        .map(|t| format!("{:#04x}({})", t.type_id(), t.len()))
+                        .collect();
+                    println!("  [{:4}] {}", e.index, summary.join(" "));
+                    shown += 1;
+                    if shown >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+        Some("bcm") => {
+            use toki_formats::bcm::BcmFile;
+            let path = args.get(1).ok_or("usage: bcm <path.bcm> [parent_idx]")?;
+            let parent_idx: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let bcm = BcmFile::parse(&cpk.read(path)?)?;
+            println!(
+                "{path}: {} entries (offset={:#x})",
+                bcm.entries.len(),
+                bcm.entries_offset
+            );
+            for (k, e) in bcm.children_of(parent_idx).take(25).enumerate() {
+                println!(
+                    "  child[{k:2}] idx={:<5} btn={:#010x} dir={:#05x} hold={:?}({}) bac_id={:<4} recv={} child={:?}",
+                    e.index,
+                    e.button_mask,
+                    e.dir_condition,
+                    e.hold_type,
+                    e.hold_frames,
+                    e.bac_id,
+                    e.receiver_type,
+                    e.child
+                );
+            }
+        }
         Some("chara") => {
             use toki_formats::chara::{CharaDef, build_character};
             use toki_formats::ean::evaluate_skin_matrices;
@@ -209,15 +323,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let lookup = |p: &str| files.get(p).map(Vec::as_slice);
             let chara = build_character(&def, &lookup)?;
             println!(
-                "{code}_{costume:03}: {} bones, {} draws, {} tris, {} textures, idle={:?} ({} ms)",
+                "{code}_{costume:03}: {} bones, {} draws, {} tris, {} textures, ean_clips={}, idle={:?} ({} ms)",
                 chara.skeleton.bones.len(),
                 chara.draws.len(),
                 chara.triangle_count(),
                 chara.textures.len(),
-                chara.idle_clip.as_ref().map(|c| (&c.name, c.frame_count, c.nodes.len())),
+                chara.ean.as_ref().map(|e| e.non_empty_count()).unwrap_or(0),
+                chara.idle_clip().map(|c| (&c.name, c.frame_count, c.nodes.len())),
                 start.elapsed().as_millis(),
             );
-            let mats = evaluate_skin_matrices(&chara.skeleton, &chara.inv_bind, chara.idle_clip.as_ref(), 0.0);
+            let mats = evaluate_skin_matrices(&chara.skeleton, &chara.inv_bind, chara.idle_clip(), 0.0);
             for d in &chara.draws {
                 let (mut mn, mut mx) = (f32::MAX, f32::MIN);
                 let mut max_w_err = 0.0f32;

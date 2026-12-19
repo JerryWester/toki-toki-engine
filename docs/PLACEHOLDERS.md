@@ -10,10 +10,10 @@
 | Stage Layout (`#FMP`) | Partial (objects + spawn markers) | `crates/toki-formats/src/fmp.rs` | `XG::MapFile`, `SceneCtrlStage` |
 | Meshes / Skeletons / Textures | Partial (`#EMD`, `#ESK`, `#EMB`, `#EMM`, DDS) | `crates/toki-formats/src/{emd,esk,emb,dds}.rs` | `xgcore/Eva/*` |
 | Character Assembly | Placeholder (filename globbing; no `.bcs`) | `crates/toki-formats/src/chara.rs` | `CharacterFileTable`, `.bcs` |
-| Animation (`#EAN` / `#EMA`) | Placeholder (single idle loop, basic interp) | `crates/toki-formats/src/ean.rs` | `xgcore/Eva/EmMotion` |
+| Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Placeholder** (`Fighter` struct) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
-| **Combat: Mob Actions** | **Placeholder** (enum stub; no `#BAC`) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::MobAction` |
-| **Combat: Command** | **Not implemented** (no `#BCM` / input buffer) | `crates/toki-sim/src/lib.rs` | `XG::Game::Battle::Command` |
+| **Combat: Mob Actions** | **Parser ready** (`#BAC` binary parser done; runtime `MobAction` executor pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::MobAction` |
+| **Combat: Command** | **Parser ready** (`#BCM` command-tree parser done; runtime `Command` ring buffer/evaluator pending) | `crates/toki-formats/src/bcm.rs`, `crates/toki-sim/src/lib.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Placeholder** (fixed-offset behind-player lerp) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
@@ -40,23 +40,21 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
   - Transformations / Awoken skills (part-set swaps, stat multipliers, aura/hair changes, drain rules).
 
 ### 1.2 Mob Actions (`XG::Game::Battle::MobAction`, `#BAC`)
-- **Current placeholder:** None — actions do not drive animations, movement, hitboxes, or cancels.
+- **Current state:** `#BAC` binary parser (`crates/toki-formats/src/bac.rs`) decodes `CMN.bac`, `<CODE>_PLAYER.bac`, and skill `.bac` files (`BacType00Animation` through `BacType1EMobParam`). Runtime `MobAction` timeline execution is not implemented yet.
 - **Needs reimplementation & accuracy check:**
-  - `#BAC` (Battle Action) binary parser (`data/chara/<CODE>/<CODE>.bac`, `CMN.bac`, skill `.bac` files).
-  - Frame-accurate 60Hz action timeline execution (`MobAction`):
-    - Animation triggers (`.ean` clip + start/end frames, playback speed, blend duration, `CMN.ean` vs. character `.ean`).
+  - Frame-accurate 60Hz action timeline execution (`MobAction` 16.16 fixed-point frame advancement, `CheckBacEntryCondition`, slot resolution `CMN` / char / skill):
+    - Animation triggers (`.ean` clip + start/end/loop frames, playback speed, blend duration, `CMN.ean` vs. character `.ean`).
     - Hitbox activation windows (referencing `#BDM` entries and bone attachments).
     - Action-driven movement / velocity / homing / teleport steps.
     - Invincibility, super-armor, guard, and counter frames.
-    - Cancel / chain windows (`BCM` flag gating).
+    - Cancel / chain windows (`BCM` flag gating across `m_cancelWindows180[20]`).
     - Shot spawns (`#BSA`), VFX spawns (`.eepk`), SFX triggers, camera animations (`.cam.ean`), screen vibration (`MobActionVibration`), and time-scale / hitstop events.
     - Throw / grab victim bone-locking and state handoff.
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
-- **Current placeholder:** Direct key-down polling (`WASD`, `Shift`, `Space`/`C`, `F`) in `crates/toki-app/src/lib.rs` with no buffering, edge detection, or combo state.
+- **Current state:** `#BCM` binary command-tree parser (`crates/toki-formats/src/bcm.rs`) decodes `<CODE>_PLAYER.bcm` and skill `*_PLAYER.bcm` files with `BcmButtonBit`, `BcmDirBit`, `BcmHoldType`, and tree navigation. Runtime input routing is still direct key-down polling (`WASD`, `Shift`, `Space`/`C`, `F`) in `crates/toki-app/src/lib.rs`.
 - **Needs reimplementation & accuracy check:**
-  - `#BCM` (Battle Command) binary parser (`data/chara/<CODE>/<CODE>.bcm`, `CMN.bcm`).
-  - Frame-accurate input history / buffer (press, hold, release, double-tap, directional relative to target/camera, simultaneous button chords).
+  - 64-frame circular input ring buffer (`CommandInputFrame`), edge/hold/release/flick tracking, and directional transformation relative to character/camera.
   - Command tree evaluation (`Command`): light/heavy combo strings, stamina-break inputs, back-hits, charged heavies, step-cancels, Z-vanish / snap-vanish, evasive skills, super/ultimate skill triggers, guard & just-guard timing windows, Ki charge, and target switching.
   - Gamepad support alongside keyboard bindings.
 
@@ -124,11 +122,11 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
 
 ## 4. Character Assets, Animation & Physics (`crates/toki-formats`)
 
-### 4.1 Animation (`crates/toki-formats/src/ean.rs`) — Placeholder
-- **Current placeholder:** Parses only clip `[0]` (`*_BAS_STAND`) from `<CODE>.ean`, loops linearly/slerp at 60fps, and composes keyframes additively/multiplicatively onto bind-pose bone transforms.
-- **Needs accuracy check (`xgcore/Eva/EmMotion`):**
-  - Verify exact keyframe composition rules for position/rotation/scale (relative vs. absolute channels, `flags` bits on `#EAN` keyframe sets — e.g. `0x700` / `0x701` / `0x702`, root motion on `b_C_Base` / `b_C_Pelvis`).
-  - Support `#EMA` Hermite/constant/linear curves (`EmMotion::efcCalcCurve`), animation cross-fade/layer merging (`EmMotion::Merge`), mirroring (`EmMotion::Mirroring`), `CMN.ean` shared clips, and facial/lip-sync animations (`.fce.ean`, `.fce.lip.ean`).
+### 4.1 Animation (`crates/toki-formats/src/{ean,esk}.rs`) — Partial
+- **Current state:** Full `#EAN` bank parser (`Ean::parse`, all clips & frame/value formats `u8`/`u16`/`u32` and `u8`/`f16`/`f32`, `Translate`/`Rotate`/`Scale`/`Euler`), `AnimationSequencer` (looping/clamping, `EskMirror` mirroring, root-motion queries), `AnimationPose` blending (`Lerp`/`Overwrite`/`Add`), `AnimLayerBlender` cross-fading, `SkeletonAnimator::Visit` direct channel replacement, `ESK_SOLVER_MERGE` twist solvers, and `EmMotion` curve evaluators (`Constant`/`Linear`/`Hermite`) are implemented and verified against `xgcore/Eva` and `GOK.ean`/`CMN.ean`.
+- **Still needed:**
+  - Wire `CMN.ean` shared clips and character/skill `.ean` banks into `MobBody` / `MobAction` playback (currently `CharaGpu` loops clip `[0]`).
+  - `#EMA` binary container parser for camera/light/object animations (`EmMotion::Create`), IK solvers (`ESK_SOLVER_IK`), and facial/lip-sync animations (`.fce.ean`, `.fce.lip.ean`).
 
 ### 4.2 Character Costume Assembly (`crates/toki-formats/src/chara.rs`) — Placeholder
 - **Current placeholder:** Discovers costume parts by matching `data/chara/<CODE>/<CODE>_<COSTUME>_*.emd` in the CPK TOC and defaults `dyt.emb` to entry `[0]`.

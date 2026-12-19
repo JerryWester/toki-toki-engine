@@ -224,7 +224,7 @@ impl Renderer {
             // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
             let anim_frame = world.elapsed_seconds() * 60.0;
             for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id) {
+                if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
                     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), feet);
