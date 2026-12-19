@@ -11,8 +11,8 @@ use toki_render::Renderer;
 use toki_sim::{BattleWorld, FIXED_DT, InputState, SpawnTransform};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -44,6 +44,11 @@ struct App {
     battle_ready: bool,
     world: BattleWorld,
     pressed_keys: HashSet<KeyCode>,
+    mouse_dragging: bool,
+    last_cursor_pos: Option<PhysicalPosition<f64>>,
+    pending_mouse_delta: (f32, f32),
+    pending_scroll_delta: f32,
+    pending_camera_reset: bool,
     started_at: Instant,
     last_frame: Instant,
     accumulator: f32,
@@ -66,6 +71,11 @@ impl App {
             battle_ready: false,
             world: BattleWorld::new_training_arena(),
             pressed_keys: HashSet::new(),
+            mouse_dragging: false,
+            last_cursor_pos: None,
+            pending_mouse_delta: (0.0, 0.0),
+            pending_scroll_delta: 0.0,
+            pending_camera_reset: false,
             started_at: now,
             last_frame: now,
             accumulator: 0.0,
@@ -120,7 +130,7 @@ impl App {
         }
     }
 
-    fn current_input(&self) -> InputState {
+    fn take_tick_input(&mut self) -> InputState {
         let mut input = InputState::default();
         if self.pressed_keys.contains(&KeyCode::KeyW) {
             input.move_z += 1.0;
@@ -134,26 +144,48 @@ impl App {
         if self.pressed_keys.contains(&KeyCode::KeyA) {
             input.move_x -= 1.0;
         }
-        if self.pressed_keys.contains(&KeyCode::Space) {
+        if self.pressed_keys.contains(&KeyCode::Space)
+            || self.pressed_keys.contains(&KeyCode::KeyE)
+        {
             input.vertical += 1.0;
         }
         if self.pressed_keys.contains(&KeyCode::ControlLeft)
             || self.pressed_keys.contains(&KeyCode::KeyC)
+            || self.pressed_keys.contains(&KeyCode::KeyQ)
         {
             input.vertical -= 1.0;
         }
-        if self.pressed_keys.contains(&KeyCode::ShiftLeft) {
+        if self.pressed_keys.contains(&KeyCode::ShiftLeft)
+            || self.pressed_keys.contains(&KeyCode::ShiftRight)
+        {
             input.boost = true;
         }
-        if self.pressed_keys.contains(&KeyCode::KeyF) || self.pressed_keys.contains(&KeyCode::KeyE) {
-            input.guard = true;
+        if self.pressed_keys.contains(&KeyCode::AltLeft)
+            || self.pressed_keys.contains(&KeyCode::AltRight)
+        {
+            input.camera_slow = true;
+        }
+
+        const KEY_LOOK_SPEED: f32 = 1.8;
+        if self.pressed_keys.contains(&KeyCode::ArrowRight) {
+            input.camera_yaw_delta += KEY_LOOK_SPEED * FIXED_DT;
         }
         if self.pressed_keys.contains(&KeyCode::ArrowLeft) {
-            input.camera_yaw_delta += 1.8 * FIXED_DT;
+            input.camera_yaw_delta -= KEY_LOOK_SPEED * FIXED_DT;
         }
-        if self.pressed_keys.contains(&KeyCode::ArrowRight) {
-            input.camera_yaw_delta -= 1.8 * FIXED_DT;
+        if self.pressed_keys.contains(&KeyCode::ArrowUp) {
+            input.camera_pitch_delta += KEY_LOOK_SPEED * FIXED_DT;
         }
+        if self.pressed_keys.contains(&KeyCode::ArrowDown) {
+            input.camera_pitch_delta -= KEY_LOOK_SPEED * FIXED_DT;
+        }
+
+        const MOUSE_SENSITIVITY: f32 = 0.0045;
+        let (dx, dy) = std::mem::take(&mut self.pending_mouse_delta);
+        input.camera_yaw_delta += dx * MOUSE_SENSITIVITY;
+        input.camera_pitch_delta -= dy * MOUSE_SENSITIVITY;
+        input.camera_zoom_delta = std::mem::take(&mut self.pending_scroll_delta);
+        input.camera_reset = std::mem::take(&mut self.pending_camera_reset);
         input
     }
 
@@ -164,7 +196,7 @@ impl App {
         self.accumulator += frame_dt;
 
         while self.accumulator >= FIXED_DT {
-            let input = self.current_input();
+            let input = self.take_tick_input();
             self.world.step(&input);
             self.accumulator -= FIXED_DT;
         }
@@ -301,6 +333,37 @@ impl ApplicationHandler<AppEvent> for App {
                     renderer.resize(new_size.width, new_size.height);
                 }
             }
+            WindowEvent::MouseInput { state, button, .. }
+                if matches!(button, MouseButton::Left | MouseButton::Right) =>
+            {
+                self.mouse_dragging = state == ElementState::Pressed;
+                if !self.mouse_dragging {
+                    self.last_cursor_pos = None;
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.mouse_dragging {
+                    if let Some(prev) = self.last_cursor_pos {
+                        self.pending_mouse_delta.0 += (position.x - prev.x) as f32;
+                        self.pending_mouse_delta.1 += (position.y - prev.y) as f32;
+                    }
+                    self.last_cursor_pos = Some(position);
+                } else {
+                    self.last_cursor_pos = Some(position);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 60.0,
+                };
+                self.pending_scroll_delta += y;
+            }
+            WindowEvent::Focused(false) => {
+                self.pressed_keys.clear();
+                self.mouse_dragging = false;
+                self.last_cursor_pos = None;
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -312,6 +375,9 @@ impl ApplicationHandler<AppEvent> for App {
             } => match state {
                 ElementState::Pressed => {
                     self.pressed_keys.insert(code);
+                    if code == KeyCode::KeyR {
+                        self.pending_camera_reset = true;
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if code == KeyCode::Escape {
                         event_loop.exit();

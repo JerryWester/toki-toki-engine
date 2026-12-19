@@ -16,7 +16,7 @@
 | **Combat: Command** | **Parser ready** (`#BCM` command-tree parser done; runtime `Command` ring buffer/evaluator pending) | `crates/toki-formats/src/bcm.rs`, `crates/toki-sim/src/lib.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
-| **Camera System** | **Placeholder** (fixed-offset behind-player lerp) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
+| **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Placeholder** (simplified DYT + DATA lookup) | `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*` |
 | Stage Shader & Reflections | Placeholder (mirrored pass + mist veil, no `.spm`) | `crates/toki-render/src/{stage.rs,shaders/stage.wgsl}` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
@@ -83,7 +83,7 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
 
 ## 2. Camera System (`crates/toki-sim/src/camera.rs`) — Placeholder
 
-- **Current placeholder:** `BattleCamera` computes a simple fixed-offset point behind P1 (`-dir * 7.5 + right * 1.1 + Y * 2.8`), lerps `eye` and `target` with hardcoded weights (`0.16` / `0.20`), and supports manual `ArrowLeft`/`ArrowRight` yaw orbiting.
+- **Current placeholder:** `BattleCamera` is a free-moving 3D flycam (`WASD`, `Space`/`E`/`C`/`Q`, mouse drag / arrow keys, `Shift`/`Alt` speed, scroll dolly, `R` reset) initialized behind P1 on stage load for inspecting stages and characters.
 - **Needs reimplementation & accuracy check (`CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent`, `EmCamera`):**
   - Dynamic lock-on framing (distance, pitch, lateral shoulder offset, and FOV scaling based on separation, elevation delta, and combat state such as Boost Dash, knockback, or close-quarters combos).
   - Free-camera vs. lock-on transitions, target-switch smoothing, and camera roll (`EmCamera::m_roll`).

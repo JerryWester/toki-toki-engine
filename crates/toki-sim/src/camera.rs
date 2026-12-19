@@ -1,8 +1,15 @@
 use glam::{Mat4, Vec3};
 
-use crate::Fighter;
+use crate::{Fighter, InputState};
 
-/// Third-person lock-on battle camera.
+const MAX_PITCH_RAD: f32 = 1.553_343; // ~89 degrees
+const BASE_MOVE_SPEED: f32 = 18.0;
+const FAST_MOVE_SPEED: f32 = 55.0;
+const SLOW_MOVE_SPEED: f32 = 4.0;
+
+/// Free-moving placeholder camera for inspecting stages and characters.
+///
+/// Uses XV2's left-handed coordinate convention (`+X` right, `+Y` up, `+Z` forward).
 #[derive(Debug, Clone)]
 pub struct BattleCamera {
     pub eye: Vec3,
@@ -11,31 +18,92 @@ pub struct BattleCamera {
     pub fov_y_radians: f32,
     pub near: f32,
     pub far: f32,
-    pub yaw_offset: f32,
+    /// Horizontal yaw in radians (`0` = `+Z`, `+π/2` = `+X` right).
+    pub yaw: f32,
+    /// Vertical pitch in radians (`0` = level, positive = looking up).
+    pub pitch: f32,
+    /// Saved initial pose for quick reset (`R`).
+    home_eye: Vec3,
+    home_yaw: f32,
+    home_pitch: f32,
 }
 
 impl Default for BattleCamera {
     fn default() -> Self {
-        Self {
+        let mut cam = Self {
             eye: Vec3::new(0.0, 4.5, 13.5),
             target: Vec3::new(0.0, 1.5, 0.0),
             up: Vec3::Y,
             fov_y_radians: 50.0_f32.to_radians(),
             near: 0.25,
             far: 6000.0,
-            yaw_offset: 0.0,
-        }
+            yaw: 0.0,
+            pitch: 0.0,
+            home_eye: Vec3::new(0.0, 4.5, 13.5),
+            home_yaw: 0.0,
+            home_pitch: 0.0,
+        };
+        cam.look_at(cam.eye, cam.target);
+        cam.save_home();
+        cam
     }
 }
 
 impl BattleCamera {
-    fn desired_pose(
-        &self,
+    /// Unit 3D look direction derived from `(yaw, pitch)`.
+    pub fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        Vec3::new(sy * cp, sp, cy * cp).normalize_or(Vec3::Z)
+    }
+
+    pub fn horizontal_forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(sy, 0.0, cy).normalize_or(Vec3::Z)
+    }
+
+    /// Left-handed right vector (`Y × forward` = `+X` when facing `+Z`).
+    pub fn horizontal_right(&self) -> Vec3 {
+        Vec3::Y.cross(self.horizontal_forward()).normalize_or(Vec3::X)
+    }
+
+    /// Positions the camera at `eye` looking directly at `target`.
+    pub fn look_at(&mut self, eye: Vec3, target: Vec3) {
+        self.eye = eye;
+        let dir = (target - eye).normalize_or(Vec3::Z);
+        self.yaw = dir.x.atan2(dir.z);
+        self.pitch = dir.y.clamp(-1.0, 1.0).asin().clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        self.sync_target();
+    }
+
+    fn sync_target(&mut self) {
+        self.target = self.eye + self.forward();
+    }
+
+    fn save_home(&mut self) {
+        self.home_eye = self.eye;
+        self.home_yaw = self.yaw;
+        self.home_pitch = self.pitch;
+    }
+
+    /// Resets the free camera back to the stage's initial framing pose.
+    pub fn reset_to_home(&mut self) {
+        self.eye = self.home_eye;
+        self.yaw = self.home_yaw;
+        self.pitch = self.home_pitch;
+        self.sync_target();
+    }
+
+    /// Sets the initial framing behind P1 looking toward P2 / the arena, and stores it as home.
+    pub fn snap_to_world(
+        &mut self,
         fighters: &[Fighter],
         player_index: usize,
         lock_on_target: Option<usize>,
-    ) -> Option<(Vec3, Vec3)> {
-        let player = fighters.get(player_index)?;
+    ) {
+        let Some(player) = fighters.get(player_index) else {
+            return;
+        };
 
         let focus = lock_on_target
             .and_then(|idx| fighters.get(idx))
@@ -45,57 +113,47 @@ impl BattleCamera {
         let mut to_focus = focus - player.position;
         to_focus.y = 0.0;
         let forward = to_focus.normalize_or(Vec3::NEG_Z);
+        let right = Vec3::Y.cross(forward).normalize_or(Vec3::X);
 
-        // Apply optional manual yaw orbit offset around Y (left-handed: Y × forward = +right).
-        let rot = glam::Quat::from_rotation_y(self.yaw_offset);
-        let dir = rot * forward;
-        let right = Vec3::Y.cross(dir).normalize_or(Vec3::X);
-
-        let desired_eye = player.position - dir * 7.5 + right * 1.1 + Vec3::Y * 2.8;
-        let desired_target = focus + Vec3::Y * 0.6;
-        Some((desired_eye, desired_target))
+        let eye = player.position - forward * 7.5 + right * 1.1 + Vec3::Y * 2.8;
+        let target = focus + Vec3::Y * 0.6;
+        self.look_at(eye, target);
+        self.save_home();
     }
 
-    /// Smoothly tracks behind the player fighter looking toward the locked target.
-    pub fn sync_to_world(
-        &mut self,
-        fighters: &[Fighter],
-        player_index: usize,
-        lock_on_target: Option<usize>,
-    ) {
-        let Some((desired_eye, desired_target)) =
-            self.desired_pose(fighters, player_index, lock_on_target)
-        else {
+    /// Advances the free-moving camera by one fixed tick from user input.
+    pub fn apply_free_input(&mut self, input: &InputState, dt: f32) {
+        if input.camera_reset {
+            self.reset_to_home();
             return;
+        }
+
+        self.yaw = (self.yaw + input.camera_yaw_delta).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + input.camera_pitch_delta).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+
+        let fwd = self.forward();
+        let right = self.horizontal_right();
+
+        let speed = if input.boost {
+            FAST_MOVE_SPEED
+        } else if input.camera_slow {
+            SLOW_MOVE_SPEED
+        } else {
+            BASE_MOVE_SPEED
         };
 
-        self.eye = self.eye.lerp(desired_eye, 0.16);
-        self.target = self.target.lerp(desired_target, 0.2);
-    }
-
-    /// Immediately snaps the camera to the ideal pose behind the player.
-    pub fn snap_to_world(
-        &mut self,
-        fighters: &[Fighter],
-        player_index: usize,
-        lock_on_target: Option<usize>,
-    ) {
-        if let Some((desired_eye, desired_target)) =
-            self.desired_pose(fighters, player_index, lock_on_target)
-        {
-            self.eye = desired_eye;
-            self.target = desired_target;
+        let mut move_dir = fwd * input.move_z + right * input.move_x + Vec3::Y * input.vertical;
+        if move_dir.length_squared() > 1.0 {
+            move_dir = move_dir.normalize();
         }
-    }
+        self.eye += move_dir * (speed * dt);
 
-    pub fn horizontal_forward(&self) -> Vec3 {
-        let mut f = self.target - self.eye;
-        f.y = 0.0;
-        f.normalize_or(Vec3::NEG_Z)
-    }
+        if input.camera_zoom_delta.abs() > 0.0 {
+            let dolly = if input.boost { 6.0 } else { 2.5 };
+            self.eye += fwd * (input.camera_zoom_delta * dolly);
+        }
 
-    pub fn horizontal_right(&self) -> Vec3 {
-        Vec3::Y.cross(self.horizontal_forward()).normalize_or(Vec3::X)
+        self.sync_target();
     }
 
     /// Computes a WebGPU-compatible left-handed perspective view-projection matrix
@@ -119,11 +177,8 @@ mod tests {
 
     #[test]
     fn left_handed_projection_maps_negative_x_left_when_facing_pos_z() {
-        let cam = BattleCamera {
-            eye: Vec3::new(0.0, 4.0, 0.0),
-            target: Vec3::new(0.0, 4.0, 30.0),
-            ..Default::default()
-        };
+        let mut cam = BattleCamera::default();
+        cam.look_at(Vec3::new(0.0, 4.0, 0.0), Vec3::new(0.0, 4.0, 30.0));
         let vp = cam.view_projection(16.0 / 9.0);
 
         let left_clip = vp * Vec4::new(-3.6, 4.0, 30.0, 1.0);
@@ -131,5 +186,32 @@ mod tests {
         assert!(left_clip.x / left_clip.w < 0.0, "x=-3.6 (beds) should project left");
         assert!(right_clip.x / right_clip.w > 0.0, "x=+3.7 (table) should project right");
         assert!(cam.horizontal_right().x > 0.99);
+    }
+
+    #[test]
+    fn free_camera_moves_and_resets_cleanly() {
+        let mut cam = BattleCamera::default();
+        cam.look_at(Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 5.0, 10.0));
+        cam.save_home();
+
+        let input = InputState {
+            move_z: 1.0,
+            move_x: 1.0,
+            vertical: 1.0,
+            camera_yaw_delta: 0.25,
+            camera_pitch_delta: -0.1,
+            ..Default::default()
+        };
+        cam.apply_free_input(&input, 1.0);
+        assert!(cam.eye.z > 0.0 && cam.eye.x > 0.0 && cam.eye.y > 5.0);
+
+        cam.apply_free_input(
+            &InputState {
+                camera_reset: true,
+                ..Default::default()
+            },
+            1.0 / 60.0,
+        );
+        assert!((cam.eye - Vec3::new(0.0, 5.0, 0.0)).length() < 1e-5);
     }
 }

@@ -23,20 +23,28 @@ pub const ARENA_RADIUS: f32 = 40.0;
 /// Half the placeholder fighter height: distance from body center to feet.
 pub const FIGHTER_HALF_HEIGHT: f32 = 0.85;
 
-/// Per-tick player input snapshot.
+/// Per-tick player / free-camera input snapshot.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InputState {
-    /// Horizontal movement on the camera-relative XZ plane (`x`: right, `y`: forward).
+    /// Horizontal movement (`move_x`: right, `move_z`: forward).
     pub move_x: f32,
     pub move_z: f32,
-    /// Vertical flight input (`+1.0` ascend, `-1.0` descend).
+    /// Vertical movement (`+1.0` ascend, `-1.0` descend).
     pub vertical: f32,
-    /// Boost dash / sprint held.
+    /// Speed boost held (`Shift`).
     pub boost: bool,
+    /// Precision slow-move held (`Alt`).
+    pub camera_slow: bool,
     /// Guard held.
     pub guard: bool,
-    /// Orbit camera yaw delta in radians (mouse / right stick).
+    /// Free-camera yaw delta in radians (positive turns right).
     pub camera_yaw_delta: f32,
+    /// Free-camera pitch delta in radians (positive looks up).
+    pub camera_pitch_delta: f32,
+    /// Mouse-wheel dolly delta (positive moves forward).
+    pub camera_zoom_delta: f32,
+    /// Reset free camera back to the stage's initial viewpoint.
+    pub camera_reset: bool,
 }
 
 /// World-space spawn marker position (feet) and facing direction.
@@ -78,7 +86,7 @@ impl BattleWorld {
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
         };
-        world.camera.sync_to_world(&world.fighters, world.player_index, world.lock_on_target);
+        world.camera.snap_to_world(&world.fighters, world.player_index, world.lock_on_target);
         world
     }
 
@@ -174,34 +182,11 @@ impl BattleWorld {
     /// Advances the battle simulation by exactly one fixed 60Hz tick.
     pub fn step(&mut self, input: &InputState) {
         self.tick += 1;
-        self.camera.yaw_offset += input.camera_yaw_delta;
 
-        let cam_forward = self.camera.horizontal_forward();
-        let cam_right = self.camera.horizontal_right();
+        // Placeholder free-moving camera for inspecting the stage and models.
+        self.camera.apply_free_input(input, FIXED_DT);
 
-        if let Some(player) = self.fighters.get_mut(self.player_index) {
-            player.apply_input(input, cam_forward, cam_right, FIXED_DT);
-        }
-
-        // Keep the idle rival anchored at its spawn point so initial map placement is clear.
-        if let Some(rival) = self.fighters.get_mut(1) {
-            rival.position = rival.home;
-        }
-
-        // Clamp all fighters within the arena cylinder and above the stage ground.
-        for fighter in &mut self.fighters {
-            let horiz = glam::Vec2::new(fighter.position.x, fighter.position.z);
-            let dist = horiz.length();
-            if dist > self.arena_radius {
-                let clamped = horiz / dist * self.arena_radius;
-                fighter.position.x = clamped.x;
-                fighter.position.z = clamped.y;
-            }
-            let floor = self.terrain.height_at_point(fighter.position) + FIGHTER_HALF_HEIGHT;
-            fighter.position.y = fighter.position.y.clamp(floor, self.ceiling.max(floor));
-        }
-
-        // Keep player facing the locked target when idle/guarding.
+        // Keep fighters facing each other at their spawn positions while combat is unimplemented.
         if let Some(target_idx) = self.lock_on_target {
             if let (Some(player_pos), Some(target_pos)) = (
                 self.fighters.get(self.player_index).map(|f| f.position),
@@ -218,8 +203,6 @@ impl BattleWorld {
                 }
             }
         }
-
-        self.camera.sync_to_world(&self.fighters, self.player_index, self.lock_on_target);
     }
 
     pub fn elapsed_seconds(&self) -> f32 {
@@ -240,15 +223,14 @@ mod tests {
             ..Default::default()
         };
 
-        let start_pos = world.fighters[0].position;
+        let start_eye = world.camera.eye;
         for _ in 0..60 {
             world.step(&input);
         }
 
         assert_eq!(world.tick, 60);
         assert!((world.elapsed_seconds() - 1.0).abs() < 1e-5);
-        assert_ne!(world.fighters[0].position, start_pos);
-        assert!(world.fighters[0].stamina < world.fighters[0].max_stamina);
+        assert_ne!(world.camera.eye, start_eye);
     }
 
     #[test]
