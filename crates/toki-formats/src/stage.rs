@@ -1,0 +1,782 @@
+//! Assembles a renderable battle stage directly from files inside a CPK archive.
+//!
+//! Loading happens in two phases so it works with both synchronous native file
+//! access and asynchronous browser `File.slice()` reads:
+//!
+//! 1. Read `data/stage/<code>.map` (`#FMP`) and build a [`StageDef`] containing
+//!    every placed object instance and its exact world transform (falling back to
+//!    TOC discovery if a stage has no `.map`).
+//! 2. Read the unique paths from [`StageDef::required_paths`] in memory and pass
+//!    them to [`build_stage`] to produce a [`StageAsset`].
+//!
+//! Nothing is ever written to disk.
+
+use std::collections::HashMap;
+
+use glam::{Mat4, Quat, Vec3};
+
+use crate::cpk::CpkToc;
+use crate::dds::{self, RgbaImage};
+use crate::emb::{Emb, Emm, EmmMaterial};
+use crate::emd::{EmdSubmesh, EmdTextureDef, vertex_flags};
+use crate::esk::{Esk, Nsk};
+use crate::fmp::Fmp;
+use crate::Result;
+
+/// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
+pub const HYPERBOLIC_TIME_CHAMBER: &str = "BFsei";
+
+const STAGE_ROOT: &str = "data/stage";
+
+/// Archive path to a stage's `#FMP` layout map.
+pub fn map_path(code: &str) -> String {
+    format!("{STAGE_ROOT}/{code}.map")
+}
+
+/// Archive path to a stage's event/spawn `#FMP` map (`VS_INIT_POS_*`, etc.).
+pub fn eve_map_path(code: &str) -> String {
+    format!("{STAGE_ROOT}/{code}_EVE.map")
+}
+
+/// Named world-space spawn/event marker extracted from stage `#FMP` files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnMarker {
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+}
+
+/// Model groups that make up a stage's default appearance when no `#FMP` map is available.
+fn is_default_model(stem: &str, code: &str, has_ema: bool) -> bool {
+    let Some(rest) = stem.strip_prefix(code) else {
+        return false;
+    };
+    if has_ema || rest.ends_with('s') || rest.ends_with("PLN") || rest.starts_with("Ref") {
+        return false;
+    }
+    let digits = rest.strip_prefix('h').unwrap_or(rest);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// One placed model instance inside a stage.
+#[derive(Debug, Clone)]
+pub struct StageInstanceDef {
+    pub name: String,
+    pub nsk: String,
+    pub emm: Option<String>,
+    pub emb: Option<String>,
+    pub transform: Mat4,
+    pub is_reflection: bool,
+}
+
+/// Resolved list of placed instances and archive paths required to build a stage.
+#[derive(Debug, Clone)]
+pub struct StageDef {
+    pub code: String,
+    pub instances: Vec<StageInstanceDef>,
+    /// Named spawn/event markers collected from `.map` and `_EVE.map`.
+    pub markers: HashMap<String, SpawnMarker>,
+    /// True if the stage has a planar reflection floor (`WATER` + `REF00`).
+    pub has_mirror_floor: bool,
+}
+
+impl StageDef {
+    /// Builds a stage definition from its parsed `#FMP` map file, preserving exact
+    /// object positions, rotations, scales, and multiple instances (e.g. left/right props).
+    pub fn from_fmp(code: &str, fmp: &Fmp) -> Self {
+        let has_ref00 = fmp
+            .objects
+            .iter()
+            .any(|o| o.name.eq_ignore_ascii_case("REF00"));
+        let has_water = fmp
+            .objects
+            .iter()
+            .any(|o| o.name.eq_ignore_ascii_case("WATER"));
+        let has_mirror_floor = has_ref00 && has_water;
+
+        let mirror_y = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
+        let mut instances = Vec::new();
+        let mut mirror_props = Vec::new();
+
+        for obj in &fmp.objects {
+            // Skip quest/story portal rings and planar-reflection overlay planes.
+            if obj.name.starts_with("GATE_") || obj.name.eq_ignore_ascii_case("WATER") {
+                continue;
+            }
+            // Destructible FMP objects store two entities: entity 0 is the pre-fractured
+            // shatter mesh (`*hNN.nsk`) and entity 1 is the intact static mesh (`*hNNs.nsk`,
+            // which also includes full intact details like the hourglass falling sand).
+            let Some(entity) = obj
+                .entities
+                .get(1)
+                .filter(|e| e.visual.nsk.is_some())
+                .or_else(|| obj.entities.first())
+            else {
+                continue;
+            };
+            let Some(nsk) = entity.visual.nsk.clone() else {
+                continue;
+            };
+            let world_xform = obj.transform * entity.transform;
+
+            if obj.name.eq_ignore_ascii_case("REF00") {
+                if has_mirror_floor {
+                    instances.push(StageInstanceDef {
+                        name: obj.name.clone(),
+                        nsk,
+                        emm: entity.visual.emm.clone(),
+                        emb: entity.visual.emb.clone(),
+                        transform: mirror_y * world_xform,
+                        is_reflection: true,
+                    });
+                }
+                continue;
+            }
+
+            // Mirror major above-ground architecture/props into the floor reflection when present.
+            if has_mirror_floor && obj.name.starts_with("hn") {
+                mirror_props.push(StageInstanceDef {
+                    name: format!("{}_ref", obj.name),
+                    nsk: nsk.clone(),
+                    emm: entity.visual.emm.clone(),
+                    emb: entity.visual.emb.clone(),
+                    transform: mirror_y * world_xform,
+                    is_reflection: true,
+                });
+            }
+
+            instances.push(StageInstanceDef {
+                name: obj.name.clone(),
+                nsk,
+                emm: entity.visual.emm.clone(),
+                emb: entity.visual.emb.clone(),
+                transform: world_xform,
+                is_reflection: false,
+            });
+        }
+
+        instances.extend(mirror_props);
+
+        let mut def = Self {
+            code: code.to_owned(),
+            instances,
+            markers: HashMap::new(),
+            has_mirror_floor,
+        };
+        def.add_markers_from_fmp(fmp);
+        def
+    }
+
+    /// Merges all named object transforms from an `#FMP` file (such as `*_EVE.map`)
+    /// into [`Self::markers`] for spawn and event positioning.
+    pub fn add_markers_from_fmp(&mut self, fmp: &Fmp) {
+        for obj in &fmp.objects {
+            self.markers.insert(
+                obj.name.clone(),
+                SpawnMarker {
+                    position: obj.position().into(),
+                    forward: obj.forward().into(),
+                },
+            );
+        }
+    }
+
+    /// Fallback discovery from the CPK table of contents when no `.map` file is present.
+    pub fn resolve(toc: &CpkToc, code: &str) -> Option<Self> {
+        let dir = format!("{STAGE_ROOT}/{code}/");
+        let exists = |p: &str| toc.find(p).is_some();
+
+        let mut stems: Vec<String> = toc
+            .with_prefix(&dir)
+            .filter_map(|e| e.path.strip_prefix(&dir)?.strip_suffix(".nsk").map(str::to_owned))
+            .filter(|stem| !stem.contains('/'))
+            .filter(|stem| is_default_model(stem, code, exists(&format!("{dir}{stem}.ema"))))
+            .collect();
+        stems.sort();
+
+        let mut instances = Vec::with_capacity(stems.len());
+        let mut last_emb: Option<String> = None;
+        for stem in stems {
+            let emm = format!("{dir}{stem}.emm");
+            let emb = format!("{dir}{stem}.emb");
+            let emb = if exists(&emb) {
+                last_emb = Some(emb.clone());
+                Some(emb)
+            } else {
+                last_emb.clone()
+            };
+            instances.push(StageInstanceDef {
+                name: stem.clone(),
+                nsk: format!("{dir}{stem}.nsk"),
+                emm: exists(&emm).then_some(emm),
+                emb,
+                transform: Mat4::IDENTITY,
+                is_reflection: false,
+            });
+        }
+
+        (!instances.is_empty()).then(|| Self {
+            code: code.to_owned(),
+            instances,
+            markers: HashMap::new(),
+            has_mirror_floor: false,
+        })
+    }
+
+    /// Unique archive paths to read, in a stable order.
+    pub fn required_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for inst in &self.instances {
+            for p in [Some(&inst.nsk), inst.emm.as_ref(), inst.emb.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    Opaque,
+    AlphaTest,
+    AlphaBlend,
+    Additive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageMaterial {
+    /// Index into [`StageAsset::textures`].
+    pub albedo: Option<usize>,
+    pub lightmap: Option<usize>,
+    /// Multiplier applied to lightmap RGB (`2.0` for XV2 `U2_MUV` double-bright lightmaps).
+    pub lightmap_scale: f32,
+    pub blend: BlendMode,
+    pub unlit: bool,
+    pub opacity: f32,
+    pub uv_tile: [f32; 2],
+    pub uv2_tile: [f32; 2],
+    /// UV scroll speed (units per second).
+    pub uv_scroll: [f32; 2],
+    pub use_vertex_color: bool,
+    /// True for mirrored reflection geometry (clipped above `y = 0`).
+    pub is_reflection: bool,
+    /// True for the translucent mirror-floor mist veil drawn between reflection and main scene.
+    pub is_floor_veil: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub uv2: [f32; 2],
+    pub color: [u8; 4],
+}
+
+/// Decoded texture together with its intended GPU color space.
+#[derive(Debug, Clone)]
+pub struct StageTexture {
+    pub image: RgbaImage,
+    pub srgb: bool,
+}
+
+/// A single draw: world-space geometry with one material.
+#[derive(Debug, Clone)]
+pub struct StageDraw {
+    pub name: String,
+    pub vertices: Vec<StageVertex>,
+    pub indices: Vec<u32>,
+    pub material: StageMaterial,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+/// A fully assembled, renderer-agnostic stage.
+#[derive(Debug, Clone)]
+pub struct StageAsset {
+    pub code: String,
+    pub draws: Vec<StageDraw>,
+    pub textures: Vec<StageTexture>,
+    pub markers: HashMap<String, SpawnMarker>,
+    pub warnings: Vec<String>,
+}
+
+impl StageAsset {
+    /// Height of the highest solid above-ground surface directly below `(x, y_max, z)`.
+    pub fn ground_height_at(&self, x: f32, z: f32, y_max: f32) -> Option<f32> {
+        let origin = Vec3::new(x, y_max, z);
+        let mut best: Option<f32> = None;
+        for draw in self.draws.iter().filter(|d| {
+            !d.material.is_reflection
+                && !d.material.is_floor_veil
+                && matches!(d.material.blend, BlendMode::Opaque | BlendMode::AlphaTest)
+                && x >= d.bounds_min[0]
+                && x <= d.bounds_max[0]
+                && z >= d.bounds_min[2]
+                && z <= d.bounds_max[2]
+        }) {
+            for tri in draw.indices.chunks_exact(3) {
+                let p = |i: u32| Vec3::from(draw.vertices[i as usize].position);
+                if let Some(t) = ray_down_triangle(origin, p(tri[0]), p(tri[1]), p(tri[2])) {
+                    let y = y_max - t;
+                    if best.is_none_or(|b| y > b) {
+                        best = Some(y);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.draws.iter().map(|d| d.indices.len() / 3).sum()
+    }
+
+    /// Samples the highest walkable (solid above-ground) surface on a regular XZ grid.
+    pub fn sample_heights(
+        &self,
+        min_x: f32,
+        min_z: f32,
+        cell: f32,
+        cols: usize,
+        rows: usize,
+        y_max: f32,
+    ) -> Vec<Option<f32>> {
+        let mut bins: Vec<Vec<[Vec3; 3]>> = vec![Vec::new(); cols * rows];
+        let to_cell = |v: f32, min: f32, n: usize| -> Option<usize> {
+            let c = ((v - min) / cell).floor();
+            (c >= 0.0 && (c as usize) < n).then_some(c as usize)
+        };
+        for draw in self.draws.iter().filter(|d| {
+            !d.material.is_reflection
+                && !d.material.is_floor_veil
+                && matches!(d.material.blend, BlendMode::Opaque | BlendMode::AlphaTest)
+        }) {
+            for tri in draw.indices.chunks_exact(3) {
+                let t = [0, 1, 2].map(|k| Vec3::from(draw.vertices[tri[k] as usize].position));
+                if t.iter().all(|p| p.y > y_max) {
+                    continue;
+                }
+                let (lo_x, hi_x) = (
+                    t[0].x.min(t[1].x).min(t[2].x),
+                    t[0].x.max(t[1].x).max(t[2].x),
+                );
+                let (lo_z, hi_z) = (
+                    t[0].z.min(t[1].z).min(t[2].z),
+                    t[0].z.max(t[1].z).max(t[2].z),
+                );
+                let cx0 = to_cell(lo_x.max(min_x), min_x, cols);
+                let cx1 = to_cell(hi_x.min(min_x + cell * cols as f32 - 1e-3), min_x, cols);
+                let cz0 = to_cell(lo_z.max(min_z), min_z, rows);
+                let cz1 = to_cell(hi_z.min(min_z + cell * rows as f32 - 1e-3), min_z, rows);
+                let (Some(cx0), Some(cx1), Some(cz0), Some(cz1)) = (cx0, cx1, cz0, cz1) else {
+                    continue;
+                };
+                for cz in cz0..=cz1 {
+                    for cx in cx0..=cx1 {
+                        bins[cz * cols + cx].push(t);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            for c in 0..cols {
+                let x = min_x + (c as f32 + 0.5) * cell;
+                let z = min_z + (r as f32 + 0.5) * cell;
+                let origin = Vec3::new(x, y_max, z);
+                let best = bins[r * cols + c]
+                    .iter()
+                    .filter_map(|t| ray_down_triangle(origin, t[0], t[1], t[2]))
+                    .map(|t| y_max - t)
+                    .fold(None, |acc: Option<f32>, y| Some(acc.map_or(y, |a| a.max(y))));
+                out.push(best);
+            }
+        }
+        out
+    }
+}
+
+/// Distance along `-Y` from `origin` to the triangle, if hit.
+fn ray_down_triangle(origin: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let dir = Vec3::NEG_Y;
+    let (e1, e2) = (b - a, c - a);
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = origin - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = dir.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    (t >= 0.0).then_some(t)
+}
+
+fn bone_world_matrices(esk: &Esk) -> Vec<Mat4> {
+    let mut world: Vec<Option<Mat4>> = vec![None; esk.bones.len()];
+    fn resolve(i: usize, esk: &Esk, world: &mut [Option<Mat4>], depth: usize) -> Mat4 {
+        if let Some(m) = world[i] {
+            return m;
+        }
+        let b = &esk.bones[i];
+        let r = &b.relative;
+        let local = Mat4::from_scale_rotation_translation(
+            Vec3::new(r.scale[0], r.scale[1], r.scale[2]),
+            Quat::from_xyzw(r.rotation[0], r.rotation[1], r.rotation[2], r.rotation[3]).normalize(),
+            Vec3::new(r.position[0], r.position[1], r.position[2]),
+        );
+        let m = match b.parent {
+            Some(p) if depth < 256 => resolve(p, esk, world, depth + 1) * local,
+            _ => local,
+        };
+        world[i] = Some(m);
+        m
+    }
+    (0..esk.bones.len())
+        .map(|i| resolve(i, esk, &mut world, 0))
+        .collect()
+}
+
+fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, bool, f32) {
+    let Some(mat) = mat else {
+        return (BlendMode::Opaque, false, 1.0);
+    };
+    let shader = mat.shader.as_str();
+    let p = |n: &str| mat.param(n).map(|p| p.as_f32());
+    let alpha_blend = p("AlphaBlend").unwrap_or(0.0) >= 0.5;
+    let unlit = shader.starts_with("T1") || shader.starts_with("T2") || shader.contains("Emission");
+
+    if shader.to_ascii_lowercase().contains("glass") {
+        // Glass_TransTex is translucent only when AlphaBlend=1 (e.g. hourglass glass);
+        // opaque glowing orbs (blueball) omit AlphaBlend.
+        return if alpha_blend {
+            (BlendMode::AlphaBlend, false, 0.38)
+        } else {
+            (BlendMode::Opaque, true, 1.0)
+        };
+    }
+    if shader.contains("Reflect") {
+        return (BlendMode::AlphaBlend, false, 0.45);
+    }
+    if alpha_blend {
+        let mode = match p("AlphaBlendType").unwrap_or(0.0) as i32 {
+            1 => BlendMode::Additive,
+            _ => BlendMode::AlphaBlend,
+        };
+        let scale_a = if shader.contains("Emission") {
+            p("MatScale0W").unwrap_or(1.0).clamp(0.0, 1.0)
+        } else {
+            p("MatCol0A").unwrap_or(1.0).clamp(0.0, 1.0)
+        };
+        return (mode, unlit, scale_a);
+    }
+    if shader.contains("_PT") || p("AlphaTest").unwrap_or(0.0) > 0.0 {
+        return (BlendMode::AlphaTest, unlit, 1.0);
+    }
+    (BlendMode::Opaque, unlit, 1.0)
+}
+
+struct TextureCache<'a> {
+    files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+    banks: HashMap<String, Option<Emb>>,
+    decoded: HashMap<(String, u8, bool), Option<usize>>,
+    textures: Vec<StageTexture>,
+    warnings: Vec<String>,
+}
+
+impl TextureCache<'_> {
+    fn get(&mut self, emb_path: &str, def: &EmdTextureDef, srgb: bool) -> Option<usize> {
+        let key = (emb_path.to_owned(), def.texture_index, srgb);
+        if let Some(hit) = self.decoded.get(&key) {
+            return *hit;
+        }
+        let files = self.files;
+        let bank = self
+            .banks
+            .entry(emb_path.to_owned())
+            .or_insert_with(|| files(emb_path).and_then(|b| Emb::parse(b).ok()));
+        let result = bank
+            .as_ref()
+            .and_then(|b| b.entries.get(def.texture_index as usize))
+            .and_then(|entry| match dds::decode_dds(&entry.data) {
+                Ok(image) => {
+                    self.textures.push(StageTexture { image, srgb });
+                    Some(self.textures.len() - 1)
+                }
+                Err(err) => {
+                    self.warnings
+                        .push(format!("{emb_path}[{}]: {err}", def.texture_index));
+                    None
+                }
+            });
+        self.decoded.insert(key, result);
+        result
+    }
+}
+
+/// Builds a [`StageAsset`] from the files listed by [`StageDef::required_paths`].
+pub fn build_stage<'a>(
+    def: &StageDef,
+    files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+) -> Result<StageAsset> {
+    let mut cache = TextureCache {
+        files,
+        banks: HashMap::new(),
+        decoded: HashMap::new(),
+        textures: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let mut parsed_nsks: HashMap<String, Option<Nsk>> = HashMap::new();
+    let mut parsed_emms: HashMap<String, Option<Emm>> = HashMap::new();
+    let mut draws = Vec::new();
+
+    for inst in &def.instances {
+        let nsk = parsed_nsks.entry(inst.nsk.clone()).or_insert_with(|| {
+            let Some(bytes) = files(&inst.nsk) else {
+                cache.warnings.push(format!("missing {}", inst.nsk));
+                return None;
+            };
+            match Nsk::parse(bytes) {
+                Ok(n) => Some(n),
+                Err(err) => {
+                    cache.warnings.push(format!("{}: {err}", inst.nsk));
+                    None
+                }
+            }
+        });
+        let Some(nsk) = nsk.as_ref() else {
+            continue;
+        };
+
+        let emm = inst.emm.as_ref().and_then(|emm_path| {
+            parsed_emms
+                .entry(emm_path.clone())
+                .or_insert_with(|| files(emm_path).and_then(|b| Emm::parse(b).ok()))
+                .as_ref()
+        });
+
+        let bones = bone_world_matrices(&nsk.skeleton);
+        let bone_by_name: HashMap<&str, usize> = nsk
+            .skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.as_str(), i))
+            .collect();
+
+        for emd_model in &nsk.emd.models {
+            for mesh in &emd_model.meshes {
+                let bone_xform = bone_by_name
+                    .get(mesh.name.as_str())
+                    .or_else(|| bone_by_name.get(emd_model.name.as_str()))
+                    .map(|&i| bones[i])
+                    .unwrap_or(Mat4::IDENTITY);
+                let mut world_xform = inst.transform * bone_xform;
+
+                // When the stage has a mirror floor, turn the white cloud floor plane into a
+                // translucent mist veil right at y = -0.02 so the mirrored sky/aurora/building
+                // show softly beneath it, matching Xenoverse 2's planar reflection.
+                let is_floor_veil =
+                    def.has_mirror_floor && !inst.is_reflection && mesh.name.starts_with("floorCloud");
+                if is_floor_veil {
+                    // Lift floorCloud from y = -1.0 to y = -0.02 (just under the courtyard base).
+                    world_xform.w_axis.y = -0.02;
+                }
+
+                for sub in &mesh.submeshes {
+                    let material = emm.and_then(|e| e.find(&sub.name));
+                    if let Some(d) = build_draw(
+                        sub,
+                        material,
+                        world_xform,
+                        inst.emb.as_deref(),
+                        inst.is_reflection,
+                        is_floor_veil,
+                        &mut cache,
+                    ) {
+                        draws.push(d);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(StageAsset {
+        code: def.code.clone(),
+        draws,
+        textures: cache.textures,
+        markers: def.markers.clone(),
+        warnings: cache.warnings,
+    })
+}
+
+fn build_draw(
+    sub: &EmdSubmesh,
+    material: Option<&EmmMaterial>,
+    transform: Mat4,
+    emb_path: Option<&str>,
+    is_reflection: bool,
+    is_floor_veil: bool,
+    cache: &mut TextureCache<'_>,
+) -> Option<StageDraw> {
+    let indices: Vec<u32> = sub
+        .triangle_lists
+        .iter()
+        .flat_map(|t| t.indices.iter().copied())
+        .filter(|&i| (i as usize) < sub.vertices.len())
+        .collect();
+    if indices.len() < 3 || sub.vertices.is_empty() {
+        return None;
+    }
+    let indices: Vec<u32> = indices[..indices.len() / 3 * 3].to_vec();
+
+    let normal_m = glam::Mat3::from_mat4(transform).inverse().transpose();
+    let mut bmin = [f32::MAX; 3];
+    let mut bmax = [f32::MIN; 3];
+    let vertices: Vec<StageVertex> = sub
+        .vertices
+        .iter()
+        .map(|v| {
+            let p = transform.transform_point3(Vec3::from(v.position));
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+            let n = (normal_m * Vec3::from(v.normal)).normalize_or(Vec3::Y);
+            StageVertex {
+                position: p.into(),
+                normal: n.into(),
+                uv: v.uv,
+                uv2: v.uv2,
+                color: v.color,
+            }
+        })
+        .collect();
+
+    let (mut blend, mut unlit, mut opacity) = classify_material(material);
+    if is_floor_veil {
+        blend = BlendMode::AlphaBlend;
+        unlit = true;
+        opacity = 0.68;
+    }
+
+    let shader = material.map(|m| m.shader.as_str()).unwrap_or("");
+    let defs = &sub.texture_defs;
+    let is_glass = shader.to_ascii_lowercase().contains("glass");
+    let has_uv2 = sub.vertex_flags & vertex_flags::TEX2_UV != 0;
+
+    // Glass_TransTex stores the reflection cubemap in slot 0 and the 2D color/translucency
+    // map in slot 1.
+    let albedo_def = if is_glass {
+        defs.get(1).or_else(|| defs.first())
+    } else {
+        defs.first()
+    };
+
+    let is_u2_lightmap = shader.starts_with("U2_MUV") && has_uv2;
+    let lightmap_def = if shader.contains("MUV") && has_uv2 {
+        defs.get(1)
+    } else {
+        None
+    };
+
+    let albedo = emb_path
+        .zip(albedo_def)
+        .and_then(|(p, d)| cache.get(p, d, true))
+        .or_else(|| {
+            // If slot 0 was an unsupported cubemap, fall back to slot 1.
+            emb_path
+                .zip(defs.get(1))
+                .and_then(|(p, d)| cache.get(p, d, true))
+        });
+
+    // U2_MUV baked lightmaps are linear 2x-range maps (0.5 = neutral 1.0 brightness).
+    let lightmap = emb_path
+        .zip(lightmap_def)
+        .and_then(|(p, d)| cache.get(p, d, !is_u2_lightmap));
+    let lightmap_scale = if is_u2_lightmap { 2.0 } else { 1.0 };
+
+    let scroll = material
+        .map(|m| {
+            [
+                m.param("TexScrl0U").map(|p| p.as_f32()).unwrap_or(0.0),
+                m.param("TexScrl0V").map(|p| p.as_f32()).unwrap_or(0.0),
+            ]
+        })
+        .unwrap_or([0.0; 2]);
+
+    let tile = |d: Option<&EmdTextureDef>| {
+        d.map(|d| {
+            [
+                if d.tile_u == 0.0 { 1.0 } else { d.tile_u },
+                if d.tile_v == 0.0 { 1.0 } else { d.tile_v },
+            ]
+        })
+        .unwrap_or([1.0; 2])
+    };
+
+    Some(StageDraw {
+        name: sub.name.clone(),
+        vertices,
+        indices,
+        material: StageMaterial {
+            albedo,
+            lightmap,
+            lightmap_scale,
+            blend,
+            unlit,
+            opacity,
+            uv_tile: tile(albedo_def),
+            uv2_tile: tile(lightmap_def),
+            // Scroll params are tuned for the game's 60 Hz frame step.
+            uv_scroll: [scroll[0] * 60.0, scroll[1] * 60.0],
+            use_vertex_color: sub.vertex_flags & vertex_flags::COLOR != 0,
+            is_reflection,
+            is_floor_veil,
+        },
+        bounds_min: bmin,
+        bounds_max: bmax,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_default_models() {
+        let code = HYPERBOLIC_TIME_CHAMBER;
+        assert!(is_default_model("BFsei01", code, false));
+        assert!(is_default_model("BFseih87", code, false));
+        assert!(!is_default_model("BFseih87s", code, false));
+        assert!(!is_default_model("BFsei01PLN", code, false));
+        assert!(!is_default_model("BFseiRef00", code, false));
+        assert!(!is_default_model("BFseih88", code, true));
+        assert!(!is_default_model("AFnmc01", code, false));
+    }
+
+    #[test]
+    fn ray_hits_flat_triangle() {
+        let t = ray_down_triangle(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::new(-1.0, 2.0, -1.0),
+            Vec3::new(1.0, 2.0, -1.0),
+            Vec3::new(0.0, 2.0, 1.0),
+        );
+        assert!((t.unwrap() - 8.0).abs() < 1e-5);
+    }
+}

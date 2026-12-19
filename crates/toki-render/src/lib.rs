@@ -1,33 +1,40 @@
-//! WebGPU (`wgpu`) cel-shaded renderer targeting both native GPUs and browser WebGPU.
+//! WebGPU (`wgpu`) renderer targeting both native GPUs and browser WebGPU.
 
 pub mod camera;
-pub mod mesh;
+pub mod chara;
+pub mod loading;
+pub mod stage;
+
+use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
-use toki_sim::{BattleWorld, FighterAction, Team};
+use toki_formats::chara::CharaAsset;
+use toki_formats::stage::StageAsset;
+use toki_sim::{BattleWorld, FIGHTER_HALF_HEIGHT};
 use wgpu::util::DeviceExt;
 
 use crate::camera::CameraUniform;
-use crate::mesh::{InstanceRaw, Vertex, unit_cube};
+use crate::chara::{CharaGpu, CharaPipeline};
+use crate::loading::LoadingScreen;
+use crate::stage::StageGpu;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const MAX_INSTANCES: usize = 256;
 
-/// Main WebGPU renderer owning the swapchain surface, device, and cel pipeline.
+/// Main WebGPU renderer owning the swapchain surface, device, loading screen,
+/// stage geometry, and skinned character pipelines.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
-    pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
+    camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
-    instance_buffer: wgpu::Buffer,
-    instances: Vec<InstanceRaw>,
+    loading_screen: LoadingScreen,
+    stage: Option<StageGpu>,
+    chara_pipeline: CharaPipeline,
+    characters: HashMap<u32, CharaGpu>,
 }
 
 impl Renderer {
@@ -93,7 +100,7 @@ impl Renderer {
 
         let depth_view = create_depth_view(&device, width, height);
 
-        let camera_uniform = CameraUniform::from_view_proj(Mat4::IDENTITY, Vec3::ZERO);
+        let camera_uniform = CameraUniform::from_view_proj(Mat4::IDENTITY, Vec3::ZERO, 0.0);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera-uniform-buffer"),
             contents: bytemuck::bytes_of(&camera_uniform),
@@ -123,74 +130,8 @@ impl Renderer {
             }],
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cel-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/cel.wgsl").into()),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cel-pipeline-layout"),
-            bind_group_layouts: &[Some(&camera_bgl)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cel-render-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(Vertex::layout()), Some(InstanceRaw::layout())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let (vertices, indices) = unit_cube();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("cube-vertex-buffer"),
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("cube-index-buffer"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instance-buffer"),
-            size: (MAX_INSTANCES * std::mem::size_of::<InstanceRaw>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let loading_screen = LoadingScreen::new(&device, config.format);
+        let chara_pipeline = CharaPipeline::new(&device, &camera_bgl, config.format, DEPTH_FORMAT);
 
         Ok(Self {
             surface,
@@ -198,15 +139,36 @@ impl Renderer {
             queue,
             config,
             depth_view,
-            pipeline,
             camera_buffer,
+            camera_bgl,
             camera_bind_group,
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
-            instance_buffer,
-            instances: Vec::with_capacity(MAX_INSTANCES),
+            loading_screen,
+            stage: None,
+            chara_pipeline,
+            characters: HashMap::new(),
         })
+    }
+
+    /// Uploads a stage assembled from game data.
+    pub fn set_stage(&mut self, stage: &StageAsset) {
+        self.stage = Some(StageGpu::new(
+            &self.device,
+            &self.queue,
+            &self.camera_bgl,
+            self.config.format,
+            DEPTH_FORMAT,
+            stage,
+        ));
+    }
+
+    /// Uploads a skinned character model for the fighter with `fighter_id`.
+    pub fn set_character(&mut self, fighter_id: u32, asset: &CharaAsset) {
+        let gpu = CharaGpu::new(&self.device, &self.queue, &self.chara_pipeline, asset);
+        self.characters.insert(fighter_id, gpu);
+    }
+
+    pub fn is_battle_ready(&self) -> bool {
+        self.stage.is_some()
     }
 
     /// Resizes the swapchain surface and depth buffer.
@@ -224,21 +186,9 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
-    /// Renders a single frame of the current [`BattleWorld`].
-    pub fn render(&mut self, world: &BattleWorld) {
-        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        let view_proj = world.camera.view_projection(aspect);
-        let cam_uniform = CameraUniform::from_view_proj(view_proj, world.camera.eye);
-        self.queue
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
-
-        self.build_scene_instances(world);
-        self.queue.write_buffer(
-            &self.instance_buffer,
-            0,
-            bytemuck::cast_slice(&self.instances),
-        );
-
+    /// Renders either the placeholder loading screen (while awaiting CPK assets)
+    /// or the active battle scene.
+    pub fn render(&mut self, world: &BattleWorld, wall_elapsed_seconds: f32) {
         let (frame, needs_reconfigure) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -252,9 +202,11 @@ impl Renderer {
                 return;
             }
         };
+
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
         let mut encoder = self
             .device
@@ -262,18 +214,34 @@ impl Renderer {
                 label: Some("toki-render-encoder"),
             });
 
-        {
+        if let Some(stage) = &self.stage {
+            let view_proj = world.camera.view_projection(aspect);
+            let cam_uniform =
+                CameraUniform::from_view_proj(view_proj, world.camera.eye, world.elapsed_seconds());
+            self.queue
+                .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
+
+            // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
+            let anim_frame = world.elapsed_seconds() * 60.0;
+            for fighter in &world.fighters {
+                if let Some(chara) = self.characters.get(&fighter.id) {
+                    let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
+                    let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
+                    let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), feet);
+                    chara.update_pose(&self.queue, model, anim_frame);
+                }
+            }
+
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cel-main-pass"),
+                label: Some("battle-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // Bright Conton City sky blue.
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.14,
-                            g: 0.34,
-                            b: 0.62,
+                            r: 0.92,
+                            g: 0.94,
+                            b: 0.96,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -293,12 +261,42 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.index_count, 0, 0..self.instances.len() as u32);
+            stage.draw_opaque(&mut pass, &self.camera_bind_group, world.camera.eye);
+
+            for fighter in &world.fighters {
+                if let Some(chara) = self.characters.get(&fighter.id) {
+                    chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
+                }
+            }
+
+            stage.draw_transparent(&mut pass, &self.camera_bind_group, world.camera.eye);
+        } else {
+            self.loading_screen
+                .update(&self.queue, wall_elapsed_seconds, aspect);
+
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("loading-screen-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.02,
+                            g: 0.03,
+                            b: 0.06,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            self.loading_screen.draw(&mut pass);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -306,91 +304,6 @@ impl Renderer {
 
         if needs_reconfigure {
             self.surface.configure(&self.device, &self.config);
-        }
-    }
-
-    fn build_scene_instances(&mut self, world: &BattleWorld) {
-        self.instances.clear();
-
-        // Stylized World Tournament / Conton training platform base.
-        self.instances.push(InstanceRaw::new(
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(36.0, 0.6, 36.0),
-                Quat::IDENTITY,
-                Vec3::new(0.0, -0.3, 0.0),
-            ),
-            [0.82, 0.80, 0.74, 1.0],
-        ));
-
-        // Checkerboard arena tiles for spatial speed reference during flight.
-        for gx in -3..=3 {
-            for gz in -3..=3 {
-                if (gx + gz) % 2 == 0 {
-                    self.instances.push(InstanceRaw::new(
-                        Mat4::from_scale_rotation_translation(
-                            Vec3::new(4.2, 0.08, 4.2),
-                            Quat::IDENTITY,
-                            Vec3::new(gx as f32 * 4.5, 0.02, gz as f32 * 4.5),
-                        ),
-                        [0.70, 0.68, 0.62, 1.0],
-                    ));
-                }
-            }
-        }
-
-        // Corner arena pillars.
-        for &(px, pz) in &[(-16.0, -16.0), (16.0, -16.0), (-16.0, 16.0), (16.0, 16.0)] {
-            self.instances.push(InstanceRaw::new(
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.8, 7.0, 1.8),
-                    Quat::IDENTITY,
-                    Vec3::new(px, 3.5, pz),
-                ),
-                [0.88, 0.84, 0.72, 1.0],
-            ));
-        }
-
-        // Render placeholder fighters (torso + head + shadow/aura cue) until EMD/ESK loader lands.
-        for fighter in &world.fighters {
-            let yaw = fighter.facing.x.atan2(fighter.facing.z);
-            let rot = Quat::from_rotation_y(yaw);
-
-            let body_color = match (fighter.team, fighter.action) {
-                (_, FighterAction::Guard) => [0.30, 0.85, 0.95, 1.0],
-                (Team::Alpha, FighterAction::BoostDash) => [1.0, 0.82, 0.18, 1.0],
-                (Team::Alpha, _) => [0.96, 0.42, 0.10, 1.0],
-                (Team::Beta, _) => [0.18, 0.36, 0.88, 1.0],
-            };
-
-            // Torso
-            self.instances.push(InstanceRaw::new(
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(0.85, 1.25, 0.55),
-                    rot,
-                    fighter.position,
-                ),
-                body_color,
-            ));
-
-            // Head
-            self.instances.push(InstanceRaw::new(
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(0.48, 0.48, 0.48),
-                    rot,
-                    fighter.position + Vec3::Y * 0.92,
-                ),
-                [0.95, 0.78, 0.64, 1.0],
-            ));
-
-            // Ground projection marker directly beneath airborne fighters.
-            self.instances.push(InstanceRaw::new(
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(0.9, 0.04, 0.9),
-                    Quat::IDENTITY,
-                    Vec3::new(fighter.position.x, 0.07, fighter.position.z),
-                ),
-                [0.12, 0.14, 0.18, 1.0],
-            ));
         }
     }
 }

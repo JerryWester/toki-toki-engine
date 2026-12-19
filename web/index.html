@@ -3,12 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Toki-Toki Engine — DBXV2 Battle Prototype</title>
+    <title>Toki-Toki Engine — Loading</title>
   </head>
   <body>
     <canvas id="toki-canvas"></canvas>
 
-    <aside id="hud" aria-label="Engine HUD">
+    <!-- Placeholder loading screen overlay (hidden once CPK assets finish loading) -->
+    <div id="loading-overlay" role="status" aria-live="polite">
+      <div class="loading-card">
+        <p class="loading-eyebrow">TOKI-TOKI ENGINE</p>
+        <h2 id="loading-title">LOADING…</h2>
+        <p id="loading-subtitle" class="muted">
+          Select <code>orig/data.cpk</code> to stream stage &amp; fighter data in place.
+        </p>
+        <label class="file-btn loading-btn" for="cpk-input">Select orig/data.cpk</label>
+      </div>
+    </div>
+
+    <aside id="hud" aria-label="Engine HUD" hidden>
       <header class="hud-header">
         <h1>TOKI-TOKI ENGINE</h1>
         <span id="gpu-status" class="badge">Initializing WebGPU…</span>
@@ -25,12 +37,12 @@
       </div>
 
       <div class="hud-section cpk-section">
-        <label class="file-btn" for="cpk-input">Inspect local data.cpk</label>
-        <input id="cpk-input" type="file" accept=".cpk" hidden />
-        <p id="cpk-status" class="muted">No CPK loaded (reads only 64 KiB header locally).</p>
+        <label class="file-btn" for="cpk-input">Switch data.cpk</label>
+        <p id="cpk-status" class="muted"></p>
       </div>
     </aside>
 
+    <input id="cpk-input" type="file" accept=".cpk" hidden />
     <div id="error-banner" hidden></div>
 
     <script type="module" src="/src/main.ts"></script>

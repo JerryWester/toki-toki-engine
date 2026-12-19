@@ -1879,6 +1879,8 @@ dependencies = [
  "console_error_panic_hook",
  "console_log",
  "env_logger",
+ "glam",
+ "js-sys",
  "log",
  "pollster",
  "toki-formats",
@@ -1896,6 +1898,7 @@ name = "toki-formats"
 version = "0.1.0"
 dependencies = [
  "byteorder",
+ "glam",
  "thiserror 2.0.21",
 ]
 
@@ -1906,6 +1909,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "log",
+ "toki-formats",
  "toki-sim",
  "wgpu",
 ]
@@ -1915,6 +1919,14 @@ name = "toki-sim"
 version = "0.1.0"
 dependencies = [
  "glam",
+]
+
+[[package]]
+name = "toki-tools"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "toki-formats",
 ]
 
 [[package]]

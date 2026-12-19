@@ -1,0 +1,499 @@
+//! GPU resources and pose evaluation for skinned Xenoverse 2 character models.
+
+use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
+use toki_formats::chara::{CharaAsset, CharaTexture};
+use toki_formats::dds::RgbaImage;
+use toki_formats::ean::{EanClip, evaluate_skin_matrices};
+use toki_formats::esk::Esk;
+use wgpu::util::DeviceExt;
+
+pub const MAX_BONES: usize = 192;
+
+const FLAG_EYE: u32 = 1;
+const FLAG_HAS_DYT: u32 = 2;
+const FLAG_HAS_DATA: u32 = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuSkinnedVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    bone_indices: [u32; 4],
+    bone_weights: [f32; 4],
+}
+
+impl GpuSkinnedVertex {
+    const ATTRIBS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Uint32x4,
+        4 => Float32x4,
+    ];
+
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRIBS,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct PoseUniform {
+    model: [[f32; 4]; 4],
+    bones: [[[f32; 4]; 4]; MAX_BONES],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct GpuCharaMaterial {
+    params: [f32; 4],
+    flags: [u32; 4],
+}
+
+struct CharaDrawCall {
+    bind_group: wgpu::BindGroup,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+}
+
+/// Shared WebGPU pipelines and bind group layouts for all skinned characters.
+pub struct CharaPipeline {
+    pipeline: wgpu::RenderPipeline,
+    pose_bgl: wgpu::BindGroupLayout,
+    material_bgl: wgpu::BindGroupLayout,
+    data_sampler: wgpu::Sampler,
+    dyt_sampler: wgpu::Sampler,
+}
+
+impl CharaPipeline {
+    pub fn new(
+        device: &wgpu::Device,
+        camera_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let pose_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("chara-pose-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("chara-material-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                samp_entry(3),
+                samp_entry(4),
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("chara-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/chara.wgsl").into()),
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("chara-pipeline-layout"),
+            bind_group_layouts: &[Some(camera_bgl), Some(&pose_bgl), Some(&material_bgl)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("chara-skinned-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(GpuSkinnedVertex::layout())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let data_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("chara-data-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let dyt_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("chara-dyt-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        Self {
+            pipeline,
+            pose_bgl,
+            material_bgl,
+            data_sampler,
+            dyt_sampler,
+        }
+    }
+}
+
+/// One uploaded skinned character with its own skeleton, idle animation, and GPU pose buffer.
+pub struct CharaGpu {
+    skeleton: Esk,
+    inv_bind: Vec<Mat4>,
+    idle_clip: Option<EanClip>,
+    pose_buffer: wgpu::Buffer,
+    pose_bind_group: wgpu::BindGroup,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    draws: Vec<CharaDrawCall>,
+    _textures: Vec<wgpu::Texture>,
+    _buffers: Vec<wgpu::Buffer>,
+}
+
+impl CharaGpu {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &CharaPipeline,
+        asset: &CharaAsset,
+    ) -> Self {
+        let identity = Mat4::IDENTITY.to_cols_array_2d();
+        let initial_pose = PoseUniform {
+            model: identity,
+            bones: [identity; MAX_BONES],
+        };
+        let pose_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("chara-pose-buffer"),
+            contents: bytemuck::bytes_of(&initial_pose),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let pose_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("chara-pose-bg"),
+            layout: &shared.pose_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pose_buffer.as_entire_binding(),
+            }],
+        });
+
+        let mut textures: Vec<wgpu::Texture> = asset
+            .textures
+            .iter()
+            .map(|t| upload_chara_texture(device, queue, t))
+            .collect();
+        // Fallback neutral linear DATA texture (zero ink/shadow) + white sRGB DYT fallback.
+        let neutral_data = upload_chara_texture(
+            device,
+            queue,
+            &CharaTexture {
+                image: RgbaImage {
+                    width: 1,
+                    height: 1,
+                    mips: vec![vec![0, 0, 0, 128]],
+                },
+                srgb: false,
+            },
+        );
+        textures.push(neutral_data);
+        let neutral_data_idx = textures.len() - 1;
+
+        let white_dyt = upload_chara_texture(
+            device,
+            queue,
+            &CharaTexture {
+                image: RgbaImage {
+                    width: 1,
+                    height: 1,
+                    mips: vec![vec![255, 255, 255, 255]],
+                },
+                srgb: true,
+            },
+        );
+        textures.push(white_dyt);
+        let white_dyt_idx = textures.len() - 1;
+
+        let views: Vec<wgpu::TextureView> = textures
+            .iter()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut draws = Vec::with_capacity(asset.draws.len());
+        let mut buffers = Vec::with_capacity(asset.draws.len());
+
+        for d in &asset.draws {
+            let base_vertex = vertices.len() as i32;
+            let first_index = indices.len() as u32;
+            vertices.extend(d.vertices.iter().map(|v| GpuSkinnedVertex {
+                position: v.position,
+                normal: v.normal,
+                uv: v.uv,
+                bone_indices: v.bone_indices.map(|i| i.min((MAX_BONES - 1) as u32)),
+                bone_weights: v.bone_weights,
+            }));
+            indices.extend_from_slice(&d.indices);
+
+            let m = &d.material;
+            let mut flags = 0u32;
+            if m.is_eye {
+                flags |= FLAG_EYE;
+            }
+            if m.dyt_tex.is_some() {
+                flags |= FLAG_HAS_DYT;
+            }
+            if m.data_tex.is_some() {
+                flags |= FLAG_HAS_DATA;
+            }
+
+            let mat_uniform = GpuCharaMaterial {
+                params: [m.dyt_band, 0.0, 0.0, 0.0],
+                flags: [flags, 0, 0, 0],
+            };
+            let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("chara-mat-uniform"),
+                contents: bytemuck::bytes_of(&mat_uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let data_view = &views[m.data_tex.unwrap_or(neutral_data_idx)];
+            let dyt_view = &views[m.dyt_tex.unwrap_or(white_dyt_idx)];
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("chara-mat-bg"),
+                layout: &shared.material_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: mat_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(data_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(dyt_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&shared.data_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&shared.dyt_sampler),
+                    },
+                ],
+            });
+            buffers.push(mat_buf);
+            draws.push(CharaDrawCall {
+                bind_group,
+                first_index,
+                index_count: d.indices.len() as u32,
+                base_vertex,
+            });
+        }
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("chara-vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("chara-indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        log::info!(
+            "Uploaded character {}_{:03}: {} bones, {} draws, {} tris, idle={:?}",
+            asset.code,
+            asset.costume,
+            asset.skeleton.bones.len(),
+            draws.len(),
+            indices.len() / 3,
+            asset.idle_clip.as_ref().map(|c| c.name.as_str())
+        );
+
+        Self {
+            skeleton: asset.skeleton.clone(),
+            inv_bind: asset.inv_bind.clone(),
+            idle_clip: asset.idle_clip.clone(),
+            pose_buffer,
+            pose_bind_group,
+            vertex_buffer,
+            index_buffer,
+            draws,
+            _textures: textures,
+            _buffers: buffers,
+        }
+    }
+
+    /// Evaluates the character's idle pose at `frame` and uploads its world & bone matrices.
+    pub fn update_pose(&self, queue: &wgpu::Queue, model: Mat4, frame: f32) {
+        let skin = evaluate_skin_matrices(
+            &self.skeleton,
+            &self.inv_bind,
+            self.idle_clip.as_ref(),
+            frame,
+        );
+        let identity = Mat4::IDENTITY.to_cols_array_2d();
+        let mut pose = PoseUniform {
+            model: model.to_cols_array_2d(),
+            bones: [identity; MAX_BONES],
+        };
+        for (dst, src) in pose.bones.iter_mut().zip(skin.iter()) {
+            *dst = src.to_cols_array_2d();
+        }
+        queue.write_buffer(&self.pose_buffer, 0, bytemuck::bytes_of(&pose));
+    }
+
+    pub fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shared: &'a CharaPipeline,
+        camera_bg: &'a wgpu::BindGroup,
+    ) {
+        pass.set_pipeline(&shared.pipeline);
+        pass.set_bind_group(0, camera_bg, &[]);
+        pass.set_bind_group(1, &self.pose_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for d in &self.draws {
+            pass.set_bind_group(2, &d.bind_group, &[]);
+            pass.draw_indexed(
+                d.first_index..d.first_index + d.index_count,
+                d.base_vertex,
+                0..1,
+            );
+        }
+    }
+}
+
+fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn samp_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn upload_chara_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &CharaTexture,
+) -> wgpu::Texture {
+    let img = &tex.image;
+    let format = if tex.srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chara-texture"),
+        size: wgpu::Extent3d {
+            width: img.width.max(1),
+            height: img.height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: img.mips.len().max(1) as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for (level, data) in img.mips.iter().enumerate() {
+        let w = (img.width >> level).max(1);
+        let h = (img.height >> level).max(1);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    texture
+}

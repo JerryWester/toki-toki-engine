@@ -1,27 +1,38 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
+mod stage_loader;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use glam::Vec3;
+use stage_loader::BattleBundle;
 use toki_render::Renderer;
-use toki_sim::{BattleWorld, FIXED_DT, InputState};
+use toki_sim::{BattleWorld, FIXED_DT, InputState, SpawnTransform};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
-#[cfg(target_arch = "wasm32")]
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 #[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static APP_PROXY: RefCell<Option<EventLoopProxy<AppEvent>>> = const { RefCell::new(None) };
+}
 
 #[allow(dead_code)]
 enum AppEvent {
     RendererReady(Box<Renderer>),
     RendererError(String),
+    BattleLoaded(Box<BattleBundle>),
+    BattleError(String),
 }
 
 struct App {
@@ -29,8 +40,11 @@ struct App {
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    pending_bundle: Option<BattleBundle>,
+    battle_ready: bool,
     world: BattleWorld,
     pressed_keys: HashSet<KeyCode>,
+    started_at: Instant,
     last_frame: Instant,
     accumulator: f32,
     #[cfg(target_arch = "wasm32")]
@@ -42,17 +56,67 @@ impl App {
         #[cfg(target_arch = "wasm32")] proxy: EventLoopProxy<AppEvent>,
         #[cfg(target_arch = "wasm32")] canvas_id: String,
     ) -> Self {
+        let now = Instant::now();
         Self {
             #[cfg(target_arch = "wasm32")]
             proxy,
             window: None,
             renderer: None,
+            pending_bundle: None,
+            battle_ready: false,
             world: BattleWorld::new_training_arena(),
             pressed_keys: HashSet::new(),
-            last_frame: Instant::now(),
+            started_at: now,
+            last_frame: now,
             accumulator: 0.0,
             #[cfg(target_arch = "wasm32")]
             canvas_id,
+        }
+    }
+
+    fn install_bundle(&mut self, bundle: BattleBundle) {
+        for w in &bundle.stage.warnings {
+            log::warn!("stage {}: {w}", bundle.stage.code);
+        }
+        for (_, chara) in &bundle.characters {
+            for w in &chara.warnings {
+                log::warn!("chara {}_{:03}: {w}", chara.code, chara.costume);
+            }
+        }
+
+        let setup = stage_loader::prepare(&bundle.stage);
+        self.world
+            .apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
+                bundle.stage.markers.get(name).map(|m| SpawnTransform {
+                    position: Vec3::from(m.position),
+                    forward: Vec3::from(m.forward),
+                })
+            });
+        for fighter in &self.world.fighters {
+            log::info!(
+                "Spawned {} ({:?}) at ({:.2}, {:.2}, {:.2}) facing ({:.2}, {:.2}, {:.2})",
+                fighter.name,
+                fighter.team,
+                fighter.position.x,
+                fighter.position.y,
+                fighter.position.z,
+                fighter.facing.x,
+                fighter.facing.y,
+                fighter.facing.z
+            );
+        }
+
+        if let Some(renderer) = &mut self.renderer {
+            upload_bundle(renderer, &bundle);
+            self.battle_ready = true;
+            self.last_frame = Instant::now();
+            self.accumulator = 0.0;
+            if let Some(window) = &self.window {
+                window.set_title(&format!("Toki-Toki Engine — Stage {}", bundle.stage.code));
+                window.request_redraw();
+            }
+        } else {
+            self.pending_bundle = Some(bundle);
         }
     }
 
@@ -107,6 +171,13 @@ impl App {
     }
 }
 
+fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
+    renderer.set_stage(&bundle.stage);
+    for (fighter_id, chara) in &bundle.characters {
+        renderer.set_character(*fighter_id, chara);
+    }
+}
+
 impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -115,7 +186,7 @@ impl ApplicationHandler<AppEvent> for App {
 
         #[allow(unused_mut)]
         let mut attrs = WindowAttributes::default()
-            .with_title("Toki-Toki Engine — DBXV2 Battle Prototype")
+            .with_title("Toki-Toki Engine — Loading...")
             .with_inner_size(LogicalSize::new(1280, 720));
 
         #[cfg(target_arch = "wasm32")]
@@ -147,7 +218,14 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(not(target_arch = "wasm32"))]
         {
             match pollster::block_on(Renderer::new(Arc::clone(&window), width, height)) {
-                Ok(renderer) => {
+                Ok(mut renderer) => {
+                    if let Some(bundle) = self.pending_bundle.take() {
+                        upload_bundle(&mut renderer, &bundle);
+                        self.battle_ready = true;
+                        self.last_frame = Instant::now();
+                        self.accumulator = 0.0;
+                        window.set_title(&format!("Toki-Toki Engine — Stage {}", bundle.stage.code));
+                    }
                     self.renderer = Some(renderer);
                     window.request_redraw();
                 }
@@ -177,6 +255,12 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::RendererReady(mut renderer) => {
+                if let Some(bundle) = self.pending_bundle.take() {
+                    upload_bundle(&mut renderer, &bundle);
+                    self.battle_ready = true;
+                    self.last_frame = Instant::now();
+                    self.accumulator = 0.0;
+                }
                 if let Some(window) = &self.window {
                     let size = window.inner_size();
                     if size.width > 0 && size.height > 0 {
@@ -189,6 +273,22 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::RendererError(err) => {
                 log::error!("WebGPU initialization failed: {err}");
                 event_loop.exit();
+            }
+            AppEvent::BattleLoaded(bundle) => {
+                log::info!(
+                    "Loaded stage {} ({} draws, {} triangles) + {} characters",
+                    bundle.stage.code,
+                    bundle.stage.draws.len(),
+                    bundle.stage.triangle_count(),
+                    bundle.characters.len()
+                );
+                self.install_bundle(*bundle);
+            }
+            AppEvent::BattleError(err) => {
+                log::error!("Failed to load battle assets from CPK: {err}");
+                if let Some(window) = &self.window {
+                    window.set_title("Toki-Toki Engine — Asset Load Error");
+                }
             }
         }
     }
@@ -209,25 +309,26 @@ impl ApplicationHandler<AppEvent> for App {
                         ..
                     },
                 ..
-            } => {
-                match state {
-                    ElementState::Pressed => {
-                        self.pressed_keys.insert(code);
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if code == KeyCode::Escape {
-                            event_loop.exit();
-                        }
-                    }
-                    ElementState::Released => {
-                        self.pressed_keys.remove(&code);
+            } => match state {
+                ElementState::Pressed => {
+                    self.pressed_keys.insert(code);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if code == KeyCode::Escape {
+                        event_loop.exit();
                     }
                 }
-            }
+                ElementState::Released => {
+                    self.pressed_keys.remove(&code);
+                }
+            },
             WindowEvent::RedrawRequested => {
-                self.step_simulation();
+                if self.battle_ready {
+                    self.step_simulation();
+                }
 
+                let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.render(&self.world);
+                    renderer.render(&self.world, wall_elapsed);
                 }
 
                 if let Some(window) = &self.window {
@@ -239,30 +340,45 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
-/// Launches the native desktop window.
+/// Launches the native desktop window and loads the Hyperbolic Time Chamber plus
+/// Goku (P1) and Vegeta (P2) in-place from `orig/data.cpk` (or `TOKI_CPK`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    // Probe local orig/data.cpk header if present so asset pipeline readiness is visible on boot.
-    if let Ok(mut file) = std::fs::File::open("orig/data.cpk") {
-        use std::io::Read;
-        let mut header_buf = [0u8; 64];
-        if let Ok(n) = file.read(&mut header_buf) {
-            match toki_formats::cpk::CpkHeader::parse(&header_buf[..n]) {
-                Ok(hdr) => log::info!(
-                    "Detected orig/data.cpk (header packet: {} bytes, @UTF {})",
-                    hdr.header_packet_size,
-                    if hdr.utf_encrypted { "encrypted" } else { "plaintext" }
-                ),
-                Err(err) => log::warn!("Found orig/data.cpk, but header parse failed: {err}"),
-            }
-        }
-    }
-
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("failed to build event loop");
+    let proxy: EventLoopProxy<AppEvent> = event_loop.create_proxy();
+
+    let cpk_path = std::path::PathBuf::from(
+        std::env::var("TOKI_CPK").unwrap_or_else(|_| "orig/data.cpk".to_owned()),
+    );
+    let stage_code = std::env::var("TOKI_STAGE")
+        .unwrap_or_else(|_| toki_formats::stage::HYPERBOLIC_TIME_CHAMBER.to_owned());
+
+    if cpk_path.exists() {
+        std::thread::spawn(move || {
+            log::info!(
+                "Loading stage {stage_code} + Goku/Vegeta in-place from {}...",
+                cpk_path.display()
+            );
+            match stage_loader::load_battle_from_cpk(&cpk_path, &stage_code) {
+                Ok(bundle) => {
+                    let _ = proxy.send_event(AppEvent::BattleLoaded(Box::new(bundle)));
+                }
+                Err(err) => {
+                    let _ = proxy.send_event(AppEvent::BattleError(err));
+                }
+            }
+        });
+    } else {
+        log::warn!(
+            "{} not found — waiting on loading screen (place data.cpk in orig/ or set TOKI_CPK)",
+            cpk_path.display()
+        );
+    }
+
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("event loop error");
 }
@@ -278,11 +394,53 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
         .build()
         .map_err(|e| JsValue::from_str(&format!("failed to create event loop: {e}")))?;
     let proxy = event_loop.create_proxy();
+    APP_PROXY.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
     let app = App::new(proxy, canvas_id.to_owned());
 
     use winit::platform::web::EventLoopExtWebSys;
     event_loop.spawn_app(app);
     Ok(())
+}
+
+/// Reads the stage + Goku/Vegeta directly from a user-selected `data.cpk` via `File.slice()`
+/// (no unpacking) and swaps them into the live WebGPU viewport.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub async fn load_stage_from_cpk(
+    file: web_sys::File,
+    stage_code: Option<String>,
+) -> Result<String, JsValue> {
+    let code = stage_code
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| toki_formats::stage::HYPERBOLIC_TIME_CHAMBER.to_owned());
+
+    let bundle = stage_loader::load_battle_from_web_file(&file, &code)
+        .await
+        .map_err(|e| JsValue::from_str(&e))?;
+
+    let charas: Vec<String> = bundle
+        .characters
+        .iter()
+        .map(|(_, c)| format!("{}_{:03}", c.code, c.costume))
+        .collect();
+    let summary = format!(
+        "{} ({} draws) + [{}]",
+        bundle.stage.code,
+        bundle.stage.draws.len(),
+        charas.join(", ")
+    );
+
+    let sent = APP_PROXY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|p| p.send_event(AppEvent::BattleLoaded(Box::new(bundle))).is_ok())
+            .unwrap_or(false)
+    });
+    if !sent {
+        return Err(JsValue::from_str("engine event loop is not running"));
+    }
+
+    Ok(summary)
 }
 
 /// Validates the leading bytes of a Xenoverse 2 `.cpk` archive from the browser

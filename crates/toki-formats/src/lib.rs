@@ -3,8 +3,19 @@
 //! This crate intentionally has no GPU or windowing dependencies so it can be
 //! reused across native CLI tools, automated tests, and the WASM browser runtime.
 
+pub mod bin_util;
+pub mod chara;
 pub mod cpk;
+pub mod crilayla;
+pub mod dds;
+pub mod ean;
+pub mod emb;
+pub mod emd;
+pub mod esk;
+pub mod fmp;
+pub mod stage;
 pub mod types;
+pub mod utf;
 
 use thiserror::Error;
 

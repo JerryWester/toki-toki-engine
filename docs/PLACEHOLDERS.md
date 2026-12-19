@@ -1,0 +1,159 @@
+# Placeholders & Accuracy Audit
+
+> **Current state:** `toki-toki-engine` is presently a cross-platform (Native + WebGPU/WASM) stage and character model viewer reading assets in place from `orig/data.cpk`. Nearly all gameplay, rendering, physics, and audio subsystems are placeholders that need full reimplementation and accuracy verification against Dragon Ball Xenoverse 2 (referencing [`dbxv2_slop_decomp`](https://github.com/JerryWester/dbxv2_slop_decomp)).
+
+## Subsystem Overview
+
+| Subsystem | Current State | Engine Location | XV2 Decomp Reference |
+| --- | --- | --- | --- |
+| CPK / `@UTF` / CRILAYLA | Working (in-place random access) | `crates/toki-formats/src/{cpk,utf,crilayla}.rs` | CRIWARE filesystem |
+| Stage Layout (`#FMP`) | Partial (objects + spawn markers) | `crates/toki-formats/src/fmp.rs` | `XG::MapFile`, `SceneCtrlStage` |
+| Meshes / Skeletons / Textures | Partial (`#EMD`, `#ESK`, `#EMB`, `#EMM`, DDS) | `crates/toki-formats/src/{emd,esk,emb,dds}.rs` | `xgcore/Eva/*` |
+| Character Assembly | Placeholder (filename globbing; no `.bcs`) | `crates/toki-formats/src/chara.rs` | `CharacterFileTable`, `.bcs` |
+| Animation (`#EAN` / `#EMA`) | Placeholder (single idle loop, basic interp) | `crates/toki-formats/src/ean.rs` | `xgcore/Eva/EmMotion` |
+| **Combat: Mobs** | **Placeholder** (`Fighter` struct) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
+| **Combat: Mob Actions** | **Placeholder** (enum stub; no `#BAC`) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::MobAction` |
+| **Combat: Command** | **Not implemented** (no `#BCM` / input buffer) | `crates/toki-sim/src/lib.rs` | `XG::Game::Battle::Command` |
+| **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
+| **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
+| **Camera System** | **Placeholder** (fixed-offset behind-player lerp) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
+| **Toon Shader** | **Placeholder** (simplified DYT + DATA lookup) | `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*` |
+| Stage Shader & Reflections | Placeholder (mirrored pass + mist veil, no `.spm`) | `crates/toki-render/src/{stage.rs,shaders/stage.wgsl}` | `render_pass_x64/Game/Common/*` |
+| **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
+| Stage Collision & Destruction | Placeholder (1m heightfield, static cylinder) | `crates/toki-sim/src/terrain.rs` | `#FMP` collision section, `NeStageBreak` |
+| Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
+| VFX / Particles / Audio / HUD | Not implemented | — | `MassPtcl`, `HudCockpit`, CRIWARE ADX2 |
+
+---
+
+## 1. Combat System (`crates/toki-sim`) — Entirely Placeholder
+
+The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal movement sandbox with arbitrary speeds and stamina drain rates. None of Xenoverse 2's actual battle mechanics are implemented yet. Every subsystem below should be reimplemented as close to the original engine as possible:
+
+### 1.1 Mobs (`XG::Game::Battle::Mob`)
+- **Current placeholder:** `Fighter` in `crates/toki-sim/src/fighter.rs` holds flat `health`, `ki`, `stamina`, `position`, `velocity`, `facing`, and a 4-variant `FighterAction` enum (`Idle`, `Moving`, `BoostDash`, `Guard`).
+- **Needs reimplementation & accuracy check:**
+  - Slot & team architecture (`Core::MainSystem` up to 14 battle slots, teams, lock-on target resolution, ally/enemy queries).
+  - Stat calculations and resource rules (`MobStatsB0`: HP, Ki, Stamina, stamina-break state & recovery rates, passive/active Ki gain, Super Soul / buff modifiers).
+  - Shared state machine (`MobStateShareBase` and `MobShareState*`: `BoostDash`, `Step`, `Guard`, `JustGuard`, `GuardBreak`, `Damage`, `DamageAir`, `DamageGuard`, `BlowDown`, `Down`, `Fall`, `Rise`, `Wakeup`, `Skill`, `Fw`).
+  - Grounded vs. airborne movement physics (flight acceleration, inertia, step-dash, burst dash, ascend/descend curves, vertical/horizontal lock-on tracking).
+  - Transformations / Awoken skills (part-set swaps, stat multipliers, aura/hair changes, drain rules).
+
+### 1.2 Mob Actions (`XG::Game::Battle::MobAction`, `#BAC`)
+- **Current placeholder:** None — actions do not drive animations, movement, hitboxes, or cancels.
+- **Needs reimplementation & accuracy check:**
+  - `#BAC` (Battle Action) binary parser (`data/chara/<CODE>/<CODE>.bac`, `CMN.bac`, skill `.bac` files).
+  - Frame-accurate 60Hz action timeline execution (`MobAction`):
+    - Animation triggers (`.ean` clip + start/end frames, playback speed, blend duration, `CMN.ean` vs. character `.ean`).
+    - Hitbox activation windows (referencing `#BDM` entries and bone attachments).
+    - Action-driven movement / velocity / homing / teleport steps.
+    - Invincibility, super-armor, guard, and counter frames.
+    - Cancel / chain windows (`BCM` flag gating).
+    - Shot spawns (`#BSA`), VFX spawns (`.eepk`), SFX triggers, camera animations (`.cam.ean`), screen vibration (`MobActionVibration`), and time-scale / hitstop events.
+    - Throw / grab victim bone-locking and state handoff.
+
+### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
+- **Current placeholder:** Direct key-down polling (`WASD`, `Shift`, `Space`/`C`, `F`) in `crates/toki-app/src/lib.rs` with no buffering, edge detection, or combo state.
+- **Needs reimplementation & accuracy check:**
+  - `#BCM` (Battle Command) binary parser (`data/chara/<CODE>/<CODE>.bcm`, `CMN.bcm`).
+  - Frame-accurate input history / buffer (press, hold, release, double-tap, directional relative to target/camera, simultaneous button chords).
+  - Command tree evaluation (`Command`): light/heavy combo strings, stamina-break inputs, back-hits, charged heavies, step-cancels, Z-vanish / snap-vanish, evasive skills, super/ultimate skill triggers, guard & just-guard timing windows, Ki charge, and target switching.
+  - Gamepad support alongside keyboard bindings.
+
+### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)
+- **Current placeholder:** None.
+- **Needs reimplementation & accuracy check:**
+  - `#BDM` (Battle Damage) binary parser (`CMN.bdm`, character/skill `.bdm`).
+  - Bone-attached hitbox and hurtbox capsule/sphere queries per tick (`Hit`).
+  - Hit confirmation, multi-hit intervals, priority/clashes, and Dokabaki / throw-tech resolution.
+  - Guard, Just Guard, Guard Break, and Super Armor checks.
+  - Damage formulas, combo scaling, knockback vectors, hitstun / blockstun / blowdown durations, hitstop freeze frames, and Ki/Stamina awards on hit or guard.
+
+### 1.5 Shot / Projectiles & Skills (`XG::Game::Battle::Shot::*`, `#BSA`)
+- **Current placeholder:** None.
+- **Needs reimplementation & accuracy check:**
+  - `#BSA` (Battle Skill Action) binary parser for basic ki blasts, charged ki blasts, supers, and ultimates.
+  - `Shot::Manager`, `Shot::Runtime`, and `Shot::Actor` lifecycle: spawning from bone sockets, homing/steering curves, beam growth & persistence, multi-hit volumes, AoE detonations, stage-collision termination, and projectile-vs-projectile clashes/deflection.
+
+### 1.6 Battle Flow & AI
+- **Current placeholder:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), but skips the rest of the intro sequence (`DemoBegining::UpdateMain`, intro motions, Ready/Go) and leaves P2 completely idle.
+- **Needs reimplementation & accuracy check:**
+  - `DemoBegining` / `DemoLoading` / `DemoResult` battle state flow.
+  - AI controller parsing `.bai` / `.amk` / skill selection for CPU opponents.
+
+---
+
+## 2. Camera System (`crates/toki-sim/src/camera.rs`) — Placeholder
+
+- **Current placeholder:** `BattleCamera` computes a simple fixed-offset point behind P1 (`-dir * 7.5 + right * 1.1 + Y * 2.8`), lerps `eye` and `target` with hardcoded weights (`0.16` / `0.20`), and supports manual `ArrowLeft`/`ArrowRight` yaw orbiting.
+- **Needs reimplementation & accuracy check (`CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent`, `EmCamera`):**
+  - Dynamic lock-on framing (distance, pitch, lateral shoulder offset, and FOV scaling based on separation, elevation delta, and combat state such as Boost Dash, knockback, or close-quarters combos).
+  - Free-camera vs. lock-on transitions, target-switch smoothing, and camera roll (`EmCamera::m_roll`).
+  - Stage collision clamping so the camera never clips behind walls or beneath the ground.
+  - `.cam.ean` animation playback (`EmCamera::AssignMotion`) for intros, throws, ultimates, and finishers.
+  - Local VS shared camera (`CameraLocal`) and scouter camera (`CameraScouter`).
+
+---
+
+## 3. Rendering & Shaders (`crates/toki-render`)
+
+### 3.1 Character Toon Shader (`crates/toki-render/src/shaders/chara.wgsl`) — Placeholder
+- **Current placeholder:** Half-Lambert `ndotl` sampling DYT row 0 (`(band * 16 + 1.5) / 128`) and row 1 (`+5.5`), multiplying by `mix(1.0, 0.14, data.r)` for ink lines, plus a simple rim highlight and a special-case branch for `EYE` shaders.
+- **Needs reimplementation & accuracy check (`render_pass_x64/DynToon/*`):**
+  - Exact `DynToon` lighting equation (key light, ambient/hemisphere tint from stage `.spm`, shadow map receiver term, per-material `MatCol0..3` / `MatScale0..1` / `MatOffset` uniforms).
+  - Full `.dyt.emb` layout: all 4 sub-rows per band, DYT blending/switching (transformations, shadows, glare), and custom color palette remapping (`DynToonCustomColor` + `.bcs`).
+  - Exact `DATA000` (`emb`) channel semantics (`R`/`G`/`B`/`A`: cel shade offset, ink lines, specular mask, battle-damage scratches/stains via `STAIN1/2/3`).
+  - Distinct material shader families (`TOON_UNIF_*`, `AGE_TOON_UNIF_HAIR_*`, `TOON_UNIF_EYE_MUT2_DFD`, metallic/aura/transparent parts).
+  - Anime contour outlines (`DynToonLine`, respecting `NoEdge` material flags).
+  - Vertex bone palette limits: currently fixed at `MAX_BONES = 192` in a uniform buffer; verify whether any giant boss / merged costume exceeds 192 bones and move to storage buffers or per-submesh palettes if needed.
+
+### 3.2 Stage Renderer & Shaders (`crates/toki-render/src/stage.rs`, `stage.wgsl`) — Placeholder / Simplified
+- **Current placeholder:** Three passes (opaque, alpha-blend, additive) with albedo, linear 2× `U2_MUV` lightmap, vertex color, UV scroll, and an approximated planar reflection (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil).
+- **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
+  - `.spm` (`#SPX`) stage lighting, fog, sun direction, shadow color, glare thresholds, and character light tinting.
+  - Tangent-space normal/bump mapping for `U2_MUV_BUMP_*` (preserve `TANGENT` from `#EMD` instead of skipping it in `emd.rs`).
+  - Real planar reflection render-to-texture for `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) with ripple distortion maps (`BFsei02.emb`) and proper Fresnel blending, plus stage reflections of live fighters.
+  - Environment cubemap support in `dds.rs` and `stage.wgsl` (`BFseiENV.emb`, `Glass_TransTex`, `T2_ENVMAP`).
+  - Per-texture sampler address modes from `EmdTextureDef` (`address_mode_u` / `address_mode_v`: wrap vs. mirror vs. clamp — currently hardcoded to `Repeat`).
+  - Real-time shadow mapping (`CommonSceneShadow` / `PB_LISPSM`) and post-processing (`PostFx`: glare/bloom, tone mapping, depth-of-field, radial blur).
+
+### 3.3 VFX & Particles — Not Implemented
+- No parser or renderer yet for `.eepk`, `.emp`, `.etr`, `.ecf` (auras, ki blasts, hit sparks, speed lines, dust, destruction debris; `MassPtcl`).
+
+---
+
+## 4. Character Assets, Animation & Physics (`crates/toki-formats`)
+
+### 4.1 Animation (`crates/toki-formats/src/ean.rs`) — Placeholder
+- **Current placeholder:** Parses only clip `[0]` (`*_BAS_STAND`) from `<CODE>.ean`, loops linearly/slerp at 60fps, and composes keyframes additively/multiplicatively onto bind-pose bone transforms.
+- **Needs accuracy check (`xgcore/Eva/EmMotion`):**
+  - Verify exact keyframe composition rules for position/rotation/scale (relative vs. absolute channels, `flags` bits on `#EAN` keyframe sets — e.g. `0x700` / `0x701` / `0x702`, root motion on `b_C_Base` / `b_C_Pelvis`).
+  - Support `#EMA` Hermite/constant/linear curves (`EmMotion::efcCalcCurve`), animation cross-fade/layer merging (`EmMotion::Merge`), mirroring (`EmMotion::Mirroring`), `CMN.ean` shared clips, and facial/lip-sync animations (`.fce.ean`, `.fce.lip.ean`).
+
+### 4.2 Character Costume Assembly (`crates/toki-formats/src/chara.rs`) — Placeholder
+- **Current placeholder:** Discovers costume parts by matching `data/chara/<CODE>/<CODE>_<COSTUME>_*.emd` in the CPK TOC and defaults `dyt.emb` to entry `[0]`.
+- **Needs reimplementation:**
+  - Parse `<CODE>.bcs` (`#BCS` PartSets, ColorSelectors, Bodies/bone scaling, PhysicsParts) so costumes that reuse parts from other costume indices, hide body regions, apply body-scale overrides, or select alternate DYT entries assemble identically to the game.
+
+### 4.3 Secondary Physics (`.scd`, `.fpf`) — Not Implemented
+- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet.
+- `.fpf` (`FpfFile`, `FpfOperator`) facial/part data is not parsed yet.
+
+---
+
+## 5. Stage Collision & Destruction (`crates/toki-sim/src/terrain.rs`, `crates/toki-formats/src/fmp.rs`) — Placeholder
+
+- **Current placeholder:** Samples a 128×128 (1m cell) `Heightfield` from opaque visual triangles and clamps fighters to a hardcoded `arena_radius = 250m`, `ceiling = 200m` cylinder. Only entity `1` (`*s.nsk`, intact mesh) of `#FMP` destructibles is loaded.
+- **Needs reimplementation:**
+  - Parse the `#FMP` collision section (`+0x38` in `BFsei.map`: `Ground`, `Wall`, `InvisibleWall`, `BgObject`, `WaterSurface`, `COL_*` collision meshes/BVH) instead of raycasting visual meshes.
+  - Enforce stage walls, ceilings, and interior building collision (currently fighters can walk straight through building walls and climb onto rooftops via heightfield snapping).
+  - Stage destruction (`NeStageBreak`): health/impact triggers on destructible `#FMP` objects, swapping intact entity `1` (`*s.nsk`) → fractured entity `0` (`*hNN.nsk`), piece physics, and `.ema` break animations.
+
+---
+
+## 6. Audio, HUD & App Shell (`crates/toki-app`, `web/`)
+
+- **Loading Screen:** Procedural fullscreen WebGPU spinner (`crates/toki-render/src/loading.rs`, `shaders/loading.wgsl`) plus a browser file-picker card (`web/index.html`) shown while awaiting CPK assets. Needs replacement with real loading UI / `DemoLoading` flow once UI asset parsing (`.iggy` / `.emb` portraits & tips) is implemented.
+- **Audio:** Not started (CRIWARE `.acb` / `.awb` / HCA decoding for SFX, voices, and BGM).
+- **Battle HUD (`HudCockpit`):** Not started (HP/Ki/Stamina gauges, character portraits, lock-on target indicator, skill palette, combo/damage counter, timer, Ready/Go).
+- **Web & Native UX:** Currently loads a hardcoded matchup (`BFsei`, `GOK_000`, `VGT_000`) with a minimal dev HUD; stage/character/costume selection and input remapping are not implemented yet.

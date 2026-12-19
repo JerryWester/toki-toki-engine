@@ -9,5 +9,6 @@ description = "WebGPU (wgpu) cel-shaded renderer for toki-toki-engine"
 bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
+toki-formats.workspace = true
 toki-sim.workspace = true
 wgpu.workspace = true

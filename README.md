@@ -6,19 +6,22 @@ A Rust + WebGPU + WebAssembly reimplementation of **Dragon Ball Xenoverse 2**'s 
 
 This project is primarily being developed by various AI agents. The decompilation this project references as a base is primarily done through prompting AI agents. If these facts bother you, you're free to not engage with this project.
 
-Additionally, this project (will eventually) require that you supply data files from Xenoverse 2's PC release. As always, [please support the official release](https://store.steampowered.com/app/454650/).
+Additionally, this project requires that you supply data files from Xenoverse 2's PC release. As always, [please support the official release](https://store.steampowered.com/app/454650/).
+
+See [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md) for a living audit of placeholder subsystems and accuracy gaps relative to Xenoverse 2.
 
 ## Workspace Layout
 
 ```text
 toki-toki-engine/
 ├── crates/
-│   ├── toki-formats/   # Pure-Rust XV2 binary parsers (CPK, EMD, EMB, ESK, EAN, BAC, BCM, BSA)
-│   ├── toki-sim/       # Deterministic 60Hz battle simulation (fighters, movement, camera)
-│   ├── toki-render/    # Cross-platform WebGPU (wgpu) cel-shaded renderer
-│   └── toki-app/       # Native desktop binary + wasm-bindgen browser library
-├── web/                # Vite + TypeScript web shell & local CPK file-picker
-└── orig/               # Local game assets (e.g., data.cpk — gitignored)
+│   ├── toki-formats/   # Pure-Rust XV2 binary parsers (CPK/@UTF/CRILAYLA, NSK/ESK/EMD, EMB/EMM, DDS)
+│   ├── toki-sim/       # Deterministic 60Hz battle simulation (fighters, movement, camera, heightfield)
+│   ├── toki-render/    # Cross-platform WebGPU (wgpu) cel-shaded & stage renderer
+│   ├── toki-app/       # Native desktop binary + wasm-bindgen browser library
+│   └── toki-tools/     # Read-only CPK inspector (`toki-cpk`, never extracts files)
+├── web/                # Vite + TypeScript web shell & in-place `data.cpk` loader
+└── orig/               # Local game assets (e.g., data.cpk — gitignored, read in place)
 ```
 
 ## Prerequisites
@@ -30,16 +33,13 @@ toki-toki-engine/
 ## Development Commands
 
 ### Run native desktop build
+Automatically loads the **Hyperbolic Time Chamber (`BFsei`)** directly from `orig/data.cpk` in place (without unpacking).
 ```bash
 cargo run -p toki-app --bin toki-desktop
 ```
 
-### Run tests
-```bash
-cargo test --workspace
-```
-
 ### Build WASM and start the Vite web dev server
+In the browser HUD, click **Load Hyperbolic Time Chamber (data.cpk)** and select `orig/data.cpk` — only the required byte slices are read in memory via `File.slice()`.
 ```bash
 cd web
 npm install
@@ -48,6 +48,11 @@ npm run dev
 ```
 
 Open the local URL shown by Vite in a WebGPU-capable browser.
+
+### Run tests
+```bash
+cargo test --workspace
+```
 
 ### Production web bundle
 ```bash

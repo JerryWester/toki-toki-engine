@@ -13,6 +13,7 @@ name = "toki-desktop"
 path = "src/main.rs"
 
 [dependencies]
+glam.workspace = true
 log.workspace = true
 toki-formats.workspace = true
 toki-render.workspace = true
@@ -27,6 +28,7 @@ pollster.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook.workspace = true
 console_log.workspace = true
+js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["Document", "Element", "HtmlCanvasElement", "Window"] }
+web-sys = { workspace = true, features = ["Blob", "Document", "Element", "File", "HtmlCanvasElement", "Window"] }

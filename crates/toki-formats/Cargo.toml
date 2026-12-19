@@ -7,4 +7,5 @@ description = "Parsers for Dragon Ball Xenoverse 2 asset formats (CPK, EMD, EMB,
 
 [dependencies]
 byteorder.workspace = true
+glam.workspace = true
 thiserror.workspace = true

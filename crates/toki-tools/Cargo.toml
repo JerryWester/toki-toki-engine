@@ -1,0 +1,15 @@
+[package]
+name = "toki-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only developer CLI for inspecting XV2 archives in place (never extracts files)"
+publish = false
+
+[[bin]]
+name = "toki-cpk"
+path = "src/main.rs"
+
+[dependencies]
+glam.workspace = true
+toki-formats.workspace = true

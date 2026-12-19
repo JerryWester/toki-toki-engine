@@ -1,0 +1,170 @@
+//! `#FMP` stage layout parser (`data/stage/<STAGE>.map`).
+//!
+//! An `#FMP` file defines every placed object in a stage (environment meshes,
+//! destructible props, spawn markers, and gates) along with its exact 3×4 world
+//! transform and indexed references into the `.nsk`, `.emb`, `.emm`, and `.ema`
+//! file tables.
+
+use glam::{Mat4, Vec4};
+
+use crate::bin_util::*;
+use crate::Result;
+
+const OBJECT_STRIDE: usize = 0x54;
+const ENTITY_STRIDE: usize = 0x38;
+
+/// Resolved visual asset bindings for one entity state (intact, low-LOD, etc.).
+#[derive(Debug, Clone)]
+pub struct FmpVisual {
+    pub name: String,
+    pub flags: u32,
+    pub nsk: Option<String>,
+    pub emb: Option<String>,
+    pub emm: Option<String>,
+    pub ema: Option<String>,
+}
+
+/// One entity attached to an [`FmpObject`]. Entity `0` is the default/intact state.
+#[derive(Debug, Clone)]
+pub struct FmpEntity {
+    pub visual: FmpVisual,
+    pub transform: Mat4,
+}
+
+/// A placed object instance inside a stage map.
+#[derive(Debug, Clone)]
+pub struct FmpObject {
+    pub name: String,
+    pub flags: u32,
+    pub transform: Mat4,
+    pub entities: Vec<FmpEntity>,
+}
+
+impl FmpObject {
+    pub fn position(&self) -> glam::Vec3 {
+        self.transform.w_axis.truncate()
+    }
+
+    pub fn forward(&self) -> glam::Vec3 {
+        self.transform.z_axis.truncate().normalize_or(glam::Vec3::Z)
+    }
+}
+
+/// Decoded `#FMP` map file.
+#[derive(Debug, Clone)]
+pub struct Fmp {
+    pub objects: Vec<FmpObject>,
+    pub nsk_paths: Vec<String>,
+    pub emb_paths: Vec<String>,
+    pub emm_paths: Vec<String>,
+    pub ema_paths: Vec<String>,
+}
+
+fn read_mat3x4(d: &[u8], off: usize) -> Result<Mat4> {
+    let m = f32s_at::<12>(d, off)?;
+    // XV2 EmMatrix uses row-vector convention: p' = x*r0 + y*r1 + z*r2 + r3.
+    // In glam column-vector Mat4, each EmMatrix row becomes a column.
+    Ok(Mat4::from_cols(
+        Vec4::new(m[0], m[1], m[2], 0.0),
+        Vec4::new(m[3], m[4], m[5], 0.0),
+        Vec4::new(m[6], m[7], m[8], 0.0),
+        Vec4::new(m[9], m[10], m[11], 1.0),
+    ))
+}
+
+fn read_string_table(d: &[u8], count_off: usize, table_off: usize) -> Result<Vec<String>> {
+    let count = u32_at(d, count_off)? as usize;
+    let offset = u32_at(d, table_off)? as usize;
+    if count == 0 || offset == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let s_off = u32_at(d, offset + i * 4)? as usize;
+        let raw = cstr_at(d, s_off)?;
+        out.push(format!("data/stage/{}", raw.replace('\\', "/")));
+    }
+    Ok(out)
+}
+
+fn resolve_opt(table: &[String], idx: i32) -> Option<String> {
+    usize::try_from(idx).ok().and_then(|i| table.get(i).cloned())
+}
+
+impl Fmp {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        expect_magic(d, b"#FMP")?;
+
+        let obj_count = u32_at(d, 0x30)? as usize;
+        let obj_offset = u32_at(d, 0x34)? as usize;
+
+        let nsk_paths = read_string_table(d, 0x40, 0x44)?;
+        let emb_paths = read_string_table(d, 0x48, 0x4C)?;
+        let emm_paths = read_string_table(d, 0x50, 0x54)?;
+        let ema_paths = read_string_table(d, 0x58, 0x5C)?;
+
+        let mut objects = Vec::with_capacity(obj_count);
+        for i in 0..obj_count {
+            let base = obj_offset + i * OBJECT_STRIDE;
+            let name = cstr_at(d, u32_at(d, base)? as usize)?;
+            let flags = u32_at(d, base + 0x04)?;
+            let entity_count = u32_at(d, base + 0x14)? as usize;
+            let entity_offset = u32_at(d, base + 0x18)? as usize;
+            let transform = read_mat3x4(d, base + 0x24)?;
+
+            let mut entities = Vec::with_capacity(entity_count);
+            if entity_offset != 0 {
+                for e in 0..entity_count {
+                    let eb = entity_offset + e * ENTITY_STRIDE;
+                    let vis_off = u32_at(d, eb)? as usize;
+                    let local_transform = read_mat3x4(d, eb + 0x08)?;
+                    if vis_off == 0 || vis_off + 0x28 > d.len() {
+                        continue;
+                    }
+                    let vname_off = u32_at(d, vis_off)? as usize;
+                    let vname = if vname_off != 0 && vname_off < d.len() {
+                        cstr_at(d, vname_off)?
+                    } else {
+                        String::new()
+                    };
+                    let vflags = u32_at(d, vis_off + 0x04)?;
+                    let nsk_idx = u32_at(d, vis_off + 0x0C)? as i32;
+                    let emb_idx = u32_at(d, vis_off + 0x10)? as i32;
+                    let emm_idx = u32_at(d, vis_off + 0x14)? as i32;
+                    let ema_idx = u32_at(d, vis_off + 0x18)? as i32;
+
+                    entities.push(FmpEntity {
+                        visual: FmpVisual {
+                            name: vname,
+                            flags: vflags,
+                            nsk: resolve_opt(&nsk_paths, nsk_idx),
+                            emb: resolve_opt(&emb_paths, emb_idx),
+                            emm: resolve_opt(&emm_paths, emm_idx),
+                            ema: resolve_opt(&ema_paths, ema_idx),
+                        },
+                        transform: local_transform,
+                    });
+                }
+            }
+
+            objects.push(FmpObject {
+                name,
+                flags,
+                transform,
+                entities,
+            });
+        }
+
+        Ok(Self {
+            objects,
+            nsk_paths,
+            emb_paths,
+            emm_paths,
+            ema_paths,
+        })
+    }
+
+    pub fn find_object(&self, name: &str) -> Option<&FmpObject> {
+        self.objects.iter().find(|o| o.name == name)
+    }
+}

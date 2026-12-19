@@ -5,18 +5,23 @@
 
 pub mod camera;
 pub mod fighter;
+pub mod terrain;
 
 use glam::Vec3;
 
 pub use camera::BattleCamera;
 pub use fighter::{Fighter, FighterAction, Team};
+pub use terrain::Heightfield;
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.
 pub const TICK_RATE_HZ: f32 = 60.0;
 pub const FIXED_DT: f32 = 1.0 / TICK_RATE_HZ;
 
-/// Arena boundary radius in meters for the starter training stage.
+/// Default arena boundary radius in meters (procedural training arena).
 pub const ARENA_RADIUS: f32 = 40.0;
+
+/// Half the placeholder fighter height: distance from body center to feet.
+pub const FIGHTER_HALF_HEIGHT: f32 = 0.85;
 
 /// Per-tick player input snapshot.
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,6 +39,13 @@ pub struct InputState {
     pub camera_yaw_delta: f32,
 }
 
+/// World-space spawn marker position (feet) and facing direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnTransform {
+    pub position: Vec3,
+    pub forward: Vec3,
+}
+
 /// Top-level state for an active battle instance.
 #[derive(Debug, Clone)]
 pub struct BattleWorld {
@@ -42,13 +54,19 @@ pub struct BattleWorld {
     pub player_index: usize,
     pub lock_on_target: Option<usize>,
     pub camera: BattleCamera,
+    /// Walkable ground beneath fighters.
+    pub terrain: Heightfield,
+    /// Horizontal battle boundary radius around the origin.
+    pub arena_radius: f32,
+    /// Maximum flight altitude.
+    pub ceiling: f32,
 }
 
 impl BattleWorld {
-    /// Creates a starter 1v1 training arena scenario.
+    /// Creates a starter 1v1 training arena scenario (P1 Goku vs P2 Vegeta).
     pub fn new_training_arena() -> Self {
-        let player = Fighter::new(0, "Player", Team::Alpha, Vec3::new(0.0, 1.5, 6.0));
-        let rival = Fighter::new(1, "CPU Rival", Team::Beta, Vec3::new(0.0, 1.5, -6.0));
+        let player = Fighter::new(0, "Goku", Team::Alpha, Vec3::new(0.0, 1.5, 6.0));
+        let rival = Fighter::new(1, "Vegeta", Team::Beta, Vec3::new(0.0, 1.5, -6.0));
 
         let mut world = Self {
             tick: 0,
@@ -56,9 +74,101 @@ impl BattleWorld {
             player_index: 0,
             lock_on_target: Some(1),
             camera: BattleCamera::default(),
+            terrain: Heightfield::flat(0.0),
+            arena_radius: ARENA_RADIUS,
+            ceiling: 30.0,
         };
         world.camera.sync_to_world(&world.fighters, world.player_index, world.lock_on_target);
         world
+    }
+
+    /// Places every fighter using the stage's `#FMP` markers, matching
+    /// `XG::Game::Battle::DemoBegining::InitPositions`:
+    ///
+    /// - Team Alpha (team 1): `VS_INIT_POS_A_<n>` (or `LOCAL_VS_INIT_POS_1P`),
+    ///   falling back to `(order * 2 - count, 0, +20)` facing `-Z`.
+    /// - Team Beta (team 2): `VS_INIT_POS_B_<n>` (or `LOCAL_VS_INIT_POS_2P`),
+    ///   falling back to `(order * 2 - count, 0, -20)` facing `+Z`.
+    pub fn init_positions<F>(&mut self, local_vs: bool, find_marker: F)
+    where
+        F: Fn(&str) -> Option<SpawnTransform>,
+    {
+        let mut count_alpha = 0usize;
+        let mut count_beta = 0usize;
+        let mut orders = Vec::with_capacity(self.fighters.len());
+        for fighter in &self.fighters {
+            let order = match fighter.team {
+                Team::Alpha => {
+                    let o = count_alpha;
+                    count_alpha += 1;
+                    o
+                }
+                Team::Beta => {
+                    let o = count_beta;
+                    count_beta += 1;
+                    o
+                }
+            };
+            orders.push(order);
+        }
+
+        for (fighter, order) in self.fighters.iter_mut().zip(orders) {
+            let (marker_name, fallback) = match fighter.team {
+                Team::Alpha => {
+                    let name = if local_vs {
+                        "LOCAL_VS_INIT_POS_1P".to_owned()
+                    } else {
+                        format!("VS_INIT_POS_A_{order}")
+                    };
+                    let fb = SpawnTransform {
+                        position: Vec3::new(order as f32 * 2.0 - count_alpha as f32, 0.0, 20.0),
+                        forward: Vec3::NEG_Z,
+                    };
+                    (name, fb)
+                }
+                Team::Beta => {
+                    let name = if local_vs {
+                        "LOCAL_VS_INIT_POS_2P".to_owned()
+                    } else {
+                        format!("VS_INIT_POS_B_{order}")
+                    };
+                    let fb = SpawnTransform {
+                        position: Vec3::new(order as f32 * 2.0 - count_beta as f32, 0.0, -20.0),
+                        forward: Vec3::Z,
+                    };
+                    (name, fb)
+                }
+            };
+
+            let spawn = find_marker(&marker_name).unwrap_or(fallback);
+            let ground = self.terrain.height_at_point(spawn.position);
+            // XV2 character origins are at the feet; our placeholder body is centered at +FIGHTER_HALF_HEIGHT.
+            let body_y = (spawn.position.y + FIGHTER_HALF_HEIGHT).max(ground + FIGHTER_HALF_HEIGHT);
+            fighter.position = Vec3::new(spawn.position.x, body_y, spawn.position.z);
+            fighter.facing = spawn.forward.normalize_or(Vec3::Z);
+            fighter.velocity = Vec3::ZERO;
+            fighter.home = fighter.position;
+        }
+
+        self.camera = BattleCamera::default();
+        self.camera
+            .snap_to_world(&self.fighters, self.player_index, self.lock_on_target);
+    }
+
+    /// Swaps in a loaded stage's ground and boundary, then spawns fighters via [`Self::init_positions`].
+    pub fn apply_stage<F>(
+        &mut self,
+        terrain: Heightfield,
+        arena_radius: f32,
+        ceiling: f32,
+        find_marker: F,
+    ) where
+        F: Fn(&str) -> Option<SpawnTransform>,
+    {
+        self.terrain = terrain;
+        self.arena_radius = arena_radius;
+        self.ceiling = ceiling;
+        self.init_positions(false, find_marker);
     }
 
     /// Advances the battle simulation by exactly one fixed 60Hz tick.
@@ -73,23 +183,22 @@ impl BattleWorld {
             player.apply_input(input, cam_forward, cam_right, FIXED_DT);
         }
 
-        // Gentle idle hover for the rival fighter so the scene feels alive.
+        // Keep the idle rival anchored at its spawn point so initial map placement is clear.
         if let Some(rival) = self.fighters.get_mut(1) {
-            let phase = self.tick as f32 * FIXED_DT * 1.8;
-            rival.position.y = 1.5 + phase.sin() * 0.25;
-            rival.position.x = (phase * 0.5).sin() * 2.5;
+            rival.position = rival.home;
         }
 
-        // Clamp all fighters within the arena cylinder and above the stage floor.
+        // Clamp all fighters within the arena cylinder and above the stage ground.
         for fighter in &mut self.fighters {
-            fighter.position.y = fighter.position.y.clamp(0.8, 30.0);
             let horiz = glam::Vec2::new(fighter.position.x, fighter.position.z);
             let dist = horiz.length();
-            if dist > ARENA_RADIUS {
-                let clamped = horiz / dist * ARENA_RADIUS;
+            if dist > self.arena_radius {
+                let clamped = horiz / dist * self.arena_radius;
                 fighter.position.x = clamped.x;
                 fighter.position.z = clamped.y;
             }
+            let floor = self.terrain.height_at_point(fighter.position) + FIGHTER_HALF_HEIGHT;
+            fighter.position.y = fighter.position.y.clamp(floor, self.ceiling.max(floor));
         }
 
         // Keep player facing the locked target when idle/guarding.
@@ -140,5 +249,30 @@ mod tests {
         assert!((world.elapsed_seconds() - 1.0).abs() < 1e-5);
         assert_ne!(world.fighters[0].position, start_pos);
         assert!(world.fighters[0].stamina < world.fighters[0].max_stamina);
+    }
+
+    #[test]
+    fn init_positions_uses_vs_markers_and_falls_back_to_20u_rows() {
+        let mut world = BattleWorld::new_training_arena();
+
+        // Marker lookup path (matches BFsei_EVE.map coordinates).
+        world.init_positions(false, |name| match name {
+            "VS_INIT_POS_A_0" => Some(SpawnTransform {
+                position: Vec3::new(0.0, 0.0, -16.0),
+                forward: Vec3::NEG_Z,
+            }),
+            "VS_INIT_POS_B_0" => Some(SpawnTransform {
+                position: Vec3::new(0.51, 0.0, -38.0),
+                forward: Vec3::Z,
+            }),
+            _ => None,
+        });
+        assert_eq!(world.fighters[0].position, Vec3::new(0.0, FIGHTER_HALF_HEIGHT, -16.0));
+        assert_eq!(world.fighters[1].position, Vec3::new(0.51, FIGHTER_HALF_HEIGHT, -38.0));
+
+        // Fallback path when no markers exist in the stage.
+        world.init_positions(false, |_| None);
+        assert_eq!(world.fighters[0].position, Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, 20.0));
+        assert_eq!(world.fighters[1].position, Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, -20.0));
     }
 }

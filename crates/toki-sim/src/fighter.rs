@@ -35,6 +35,8 @@ pub struct Fighter {
     pub stamina: f32,
     pub max_stamina: f32,
     pub action: FighterAction,
+    /// Spawn / anchor point (used by idle AI behaviors).
+    pub home: Vec3,
 }
 
 impl Fighter {
@@ -53,6 +55,7 @@ impl Fighter {
             stamina: 500.0,
             max_stamina: 500.0,
             action: FighterAction::Idle,
+            home: position,
         }
     }
 

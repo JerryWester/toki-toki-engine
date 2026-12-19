@@ -1,11 +1,15 @@
 import "./style.css";
-import init, { inspect_cpk_header, start } from "./pkg/toki_app";
+import init, { load_stage_from_cpk, start } from "./pkg/toki_app";
 
 const CANVAS_ID = "toki-canvas";
 
 async function boot(): Promise<void> {
   const gpuStatus = document.getElementById("gpu-status");
   const errorBanner = document.getElementById("error-banner");
+  const loadingOverlay = document.getElementById("loading-overlay");
+  const loadingTitle = document.getElementById("loading-title");
+  const loadingSubtitle = document.getElementById("loading-subtitle");
+  const hud = document.getElementById("hud");
   const cpkInput = document.getElementById("cpk-input") as HTMLInputElement | null;
   const cpkStatus = document.getElementById("cpk-status");
 
@@ -13,6 +17,12 @@ async function boot(): Promise<void> {
     if (gpuStatus) {
       gpuStatus.textContent = "WebGPU Error";
       gpuStatus.classList.add("badge-error");
+    }
+    if (loadingTitle) {
+      loadingTitle.textContent = "WEBGPU UNAVAILABLE";
+    }
+    if (loadingSubtitle) {
+      loadingSubtitle.textContent = msg;
     }
     if (errorBanner) {
       errorBanner.textContent = msg;
@@ -43,18 +53,30 @@ async function boot(): Promise<void> {
     return;
   }
 
-  if (cpkInput && cpkStatus) {
+  if (cpkInput) {
     cpkInput.addEventListener("change", async () => {
       const file = cpkInput.files?.[0];
       if (!file) return;
 
+      if (loadingTitle) loadingTitle.textContent = "LOADING BATTLE…";
+      if (loadingSubtitle) {
+        loadingSubtitle.textContent = `Reading BFsei, Goku & Vegeta slices from ${file.name}…`;
+      }
+      if (cpkStatus) {
+        cpkStatus.textContent = `Loading from ${file.name}…`;
+      }
+
       try {
-        // Slice only the first 64 KiB so even a 9 GB data.cpk inspects instantly.
-        const headerSlice = await file.slice(0, 65536).arrayBuffer();
-        const summary = inspect_cpk_header(new Uint8Array(headerSlice));
-        cpkStatus.textContent = `${file.name}: ${summary}`;
+        const summary = await load_stage_from_cpk(file);
+        document.title = `Toki-Toki Engine — ${summary}`;
+        if (loadingOverlay) loadingOverlay.hidden = true;
+        if (hud) hud.hidden = false;
+        if (cpkStatus) cpkStatus.textContent = `Loaded ${summary}`;
       } catch (err) {
-        cpkStatus.textContent = `${file.name}: ${String(err)}`;
+        console.error("Battle asset load failed:", err);
+        if (loadingTitle) loadingTitle.textContent = "LOAD FAILED";
+        if (loadingSubtitle) loadingSubtitle.textContent = String(err);
+        if (cpkStatus) cpkStatus.textContent = `Load failed: ${String(err)}`;
       }
     });
   }

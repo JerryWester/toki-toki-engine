@@ -1,0 +1,260 @@
+//! Minimal DDS reader with CPU block decompression (BC1–BC5) to RGBA8.
+//!
+//! Decoding to RGBA8 keeps the renderer portable across every WebGPU
+//! implementation, including browsers/adapters without `texture-compression-bc`.
+
+use crate::bin_util::*;
+use crate::{FormatError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DdsFormat {
+    Bc1,
+    Bc2,
+    Bc3,
+    Bc4,
+    Bc5,
+    Bgra8,
+    Rgba8,
+}
+
+#[derive(Debug, Clone)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    /// Mip chain, level 0 first. Each level is tightly packed RGBA8.
+    pub mips: Vec<Vec<u8>>,
+}
+
+const DDSD_MIPMAPCOUNT: u32 = 0x20000;
+const DDSCAPS2_CUBEMAP: u32 = 0x200;
+
+fn fourcc(s: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*s)
+}
+
+/// Decodes a DDS file to RGBA8. Cubemaps and volume textures are rejected.
+pub fn decode_dds(d: &[u8]) -> Result<RgbaImage> {
+    expect_magic(d, b"DDS ")?;
+    let flags = u32_at(d, 8)?;
+    let height = u32_at(d, 12)?;
+    let width = u32_at(d, 16)?;
+    let mip_count = if flags & DDSD_MIPMAPCOUNT != 0 {
+        u32_at(d, 28)?.max(1)
+    } else {
+        1
+    };
+    let pf_flags = u32_at(d, 80)?;
+    let pf_fourcc = u32_at(d, 84)?;
+    let rgb_bits = u32_at(d, 88)?;
+    let r_mask = u32_at(d, 92)?;
+    let caps2 = u32_at(d, 112)?;
+    if caps2 & DDSCAPS2_CUBEMAP != 0 {
+        return Err(FormatError::Unsupported("DDS cubemaps are not supported"));
+    }
+
+    let mut data_offset = 128;
+    let format = if pf_flags & 0x4 != 0 {
+        match pf_fourcc {
+            x if x == fourcc(b"DXT1") => DdsFormat::Bc1,
+            x if x == fourcc(b"DXT2") || x == fourcc(b"DXT3") => DdsFormat::Bc2,
+            x if x == fourcc(b"DXT4") || x == fourcc(b"DXT5") => DdsFormat::Bc3,
+            x if x == fourcc(b"ATI1") || x == fourcc(b"BC4U") => DdsFormat::Bc4,
+            x if x == fourcc(b"ATI2") || x == fourcc(b"BC5U") => DdsFormat::Bc5,
+            x if x == fourcc(b"DX10") => {
+                data_offset += 20;
+                match u32_at(d, 128)? {
+                    70..=72 => DdsFormat::Bc1,
+                    73..=75 => DdsFormat::Bc2,
+                    76..=78 => DdsFormat::Bc3,
+                    79..=81 => DdsFormat::Bc4,
+                    82..=84 => DdsFormat::Bc5,
+                    27..=29 => DdsFormat::Rgba8,
+                    87 | 88 | 90 | 91 => DdsFormat::Bgra8,
+                    _ => return Err(FormatError::Unsupported("unsupported DXGI format")),
+                }
+            }
+            _ => return Err(FormatError::Unsupported("unsupported DDS FourCC")),
+        }
+    } else if rgb_bits == 32 {
+        if r_mask == 0x00FF_0000 {
+            DdsFormat::Bgra8
+        } else {
+            DdsFormat::Rgba8
+        }
+    } else {
+        return Err(FormatError::Unsupported("unsupported uncompressed DDS layout"));
+    };
+
+    let mut mips = Vec::with_capacity(mip_count as usize);
+    let mut offset = data_offset;
+    let (mut w, mut h) = (width.max(1), height.max(1));
+    for _ in 0..mip_count {
+        let size = level_size(format, w, h);
+        if offset + size > d.len() {
+            break; // Tolerate truncated mip chains.
+        }
+        mips.push(decode_level(format, &d[offset..offset + size], w, h));
+        offset += size;
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    if mips.is_empty() {
+        return Err(FormatError::UnexpectedEof {
+            expected: data_offset + level_size(format, width, height),
+            actual: d.len(),
+        });
+    }
+
+    Ok(RgbaImage {
+        width,
+        height,
+        mips,
+    })
+}
+
+fn block_bytes(format: DdsFormat) -> usize {
+    match format {
+        DdsFormat::Bc1 | DdsFormat::Bc4 => 8,
+        DdsFormat::Bc2 | DdsFormat::Bc3 | DdsFormat::Bc5 => 16,
+        _ => 0,
+    }
+}
+
+fn level_size(format: DdsFormat, w: u32, h: u32) -> usize {
+    match format {
+        DdsFormat::Bgra8 | DdsFormat::Rgba8 => (w * h * 4) as usize,
+        _ => (w.div_ceil(4) * h.div_ceil(4)) as usize * block_bytes(format),
+    }
+}
+
+fn decode_level(format: DdsFormat, src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let mut out = vec![0u8; w * h * 4];
+    match format {
+        DdsFormat::Rgba8 => out.copy_from_slice(&src[..w * h * 4]),
+        DdsFormat::Bgra8 => {
+            for (o, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                o.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            }
+        }
+        _ => {
+            let bw = w.div_ceil(4);
+            let bb = block_bytes(format);
+            for by in 0..h.div_ceil(4) {
+                for bx in 0..bw {
+                    let block = &src[(by * bw + bx) * bb..][..bb];
+                    let mut px = [[0u8; 4]; 16];
+                    match format {
+                        DdsFormat::Bc1 => decode_bc1(block, &mut px, true),
+                        DdsFormat::Bc2 => {
+                            decode_bc1(&block[8..], &mut px, false);
+                            for i in 0..16 {
+                                let a = (block[i / 2] >> ((i % 2) * 4)) & 0xF;
+                                px[i][3] = a * 17;
+                            }
+                        }
+                        DdsFormat::Bc3 => {
+                            decode_bc1(&block[8..], &mut px, false);
+                            let a = decode_bc4_channel(&block[..8]);
+                            for i in 0..16 {
+                                px[i][3] = a[i];
+                            }
+                        }
+                        DdsFormat::Bc4 => {
+                            let r = decode_bc4_channel(block);
+                            for i in 0..16 {
+                                px[i] = [r[i], r[i], r[i], 255];
+                            }
+                        }
+                        DdsFormat::Bc5 => {
+                            let r = decode_bc4_channel(&block[..8]);
+                            let g = decode_bc4_channel(&block[8..]);
+                            for i in 0..16 {
+                                px[i] = [r[i], g[i], 0, 255];
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    for py in 0..4 {
+                        for pxi in 0..4 {
+                            let (x, y) = (bx * 4 + pxi, by * 4 + py);
+                            if x < w && y < h {
+                                out[(y * w + x) * 4..][..4].copy_from_slice(&px[py * 4 + pxi]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn rgb565(c: u16) -> [u8; 3] {
+    let r = ((c >> 11) & 0x1F) as u32;
+    let g = ((c >> 5) & 0x3F) as u32;
+    let b = (c & 0x1F) as u32;
+    [
+        ((r * 527 + 23) >> 6) as u8,
+        ((g * 259 + 33) >> 6) as u8,
+        ((b * 527 + 23) >> 6) as u8,
+    ]
+}
+
+fn decode_bc1(b: &[u8], px: &mut [[u8; 4]; 16], allow_punchthrough: bool) {
+    let c0 = u16::from_le_bytes([b[0], b[1]]);
+    let c1 = u16::from_le_bytes([b[2], b[3]]);
+    let (p0, p1) = (rgb565(c0), rgb565(c1));
+    let mix = |a: u8, b: u8, wa: u32, wb: u32, div: u32| ((a as u32 * wa + b as u32 * wb) / div) as u8;
+    let mut palette = [[0u8; 4]; 4];
+    palette[0] = [p0[0], p0[1], p0[2], 255];
+    palette[1] = [p1[0], p1[1], p1[2], 255];
+    if c0 > c1 || !allow_punchthrough {
+        for k in 0..3 {
+            palette[2][k] = mix(p0[k], p1[k], 2, 1, 3);
+            palette[3][k] = mix(p0[k], p1[k], 1, 2, 3);
+        }
+        palette[2][3] = 255;
+        palette[3][3] = 255;
+    } else {
+        for k in 0..3 {
+            palette[2][k] = mix(p0[k], p1[k], 1, 1, 2);
+        }
+        palette[2][3] = 255;
+        palette[3] = [0, 0, 0, 0];
+    }
+    let bits = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    for (i, p) in px.iter_mut().enumerate() {
+        *p = palette[((bits >> (i * 2)) & 3) as usize];
+    }
+}
+
+fn decode_bc4_channel(b: &[u8]) -> [u8; 16] {
+    let (a0, a1) = (b[0] as u32, b[1] as u32);
+    let mut pal = [0u8; 8];
+    pal[0] = a0 as u8;
+    pal[1] = a1 as u8;
+    if a0 > a1 {
+        for i in 1..7 {
+            pal[i + 1] = (((7 - i) as u32 * a0 + i as u32 * a1) / 7) as u8;
+        }
+    } else {
+        for i in 1..5 {
+            pal[i + 1] = (((5 - i) as u32 * a0 + i as u32 * a1) / 5) as u8;
+        }
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    let mut bits = 0u64;
+    for i in 0..6 {
+        bits |= (b[2 + i] as u64) << (8 * i);
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = pal[((bits >> (3 * i)) & 7) as usize];
+    }
+    out
+}
