@@ -15,9 +15,11 @@
 
 pub mod camera;
 pub mod checksum;
+pub mod command;
 pub mod fighter;
 pub mod input;
 pub mod math;
+pub mod pad;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
@@ -29,8 +31,10 @@ use glam::Vec3;
 
 pub use camera::{BattleCamera, FreeCamInput};
 pub use checksum::{Checksum, StateHasher};
+pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
 pub use fighter::{Fighter, FighterAction, Team};
-pub use input::{PlayerInput, buttons};
+pub use input::{PlayerInput, buttons, pad as pad_buttons};
+pub use pad::{ButtonMap, PadLayout};
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
 pub use terrain::Heightfield;
@@ -193,8 +197,10 @@ impl BattleWorld {
         self.tick += 1;
 
         let ground_terrain = Arc::clone(&self.terrain);
+        let has_target = self.lock_on_target.is_some();
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
+            fighter.update_command(&input, has_target);
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(&ground_terrain, self.arena_radius, self.ceiling);
         }
@@ -267,7 +273,7 @@ mod tests {
         let mut world = BattleWorld::new_training_arena();
         let input = PlayerInput {
             stick_y: 127,
-            buttons: buttons::BOOST_DASH,
+            buttons: pad_buttons::LT,
             ..Default::default()
         };
 

@@ -70,7 +70,7 @@ wall-clock time or frame-rate-dependent values into `BattleWorld::step`.
 Run everything locally:
 
 ```sh
-cargo clippy -p toki-sim --all-targets -- -D warnings
+cargo clippy -p toki-sim --no-deps --all-targets -- -D warnings
 cargo test -p toki-sim
 CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test -p toki-sim --target wasm32-wasip1
 cargo run -q -p toki-sim --example sim_trace > native.txt

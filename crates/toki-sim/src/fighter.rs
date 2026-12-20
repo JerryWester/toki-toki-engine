@@ -1,8 +1,12 @@
+use std::sync::Arc;
+
 use glam::Vec3;
 
 use crate::FIGHTER_HALF_HEIGHT;
 use crate::checksum::{Checksum, StateHasher};
+use crate::command::{BcmSet, Command, CommandMob, FlickAssist, NodeRef};
 use crate::input::{PlayerInput, buttons};
+use crate::pad::PadLayout;
 use crate::terrain::Heightfield;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +44,65 @@ pub struct Fighter {
     pub action: FighterAction,
     /// Spawn / anchor point (used by idle AI behaviors).
     pub home: Vec3,
+    /// Input ring and BCM evaluator (`Mob +0x4e8`).
+    pub command: Command,
+    /// Stand-in for `MobAction` until it is ported: the BAC action the last
+    /// command started.
+    pub bac_action: Option<PlaceholderAction>,
+}
+
+/// A committed command's action, timed by fixed placeholder numbers instead
+/// of the BAC entry (which `MobAction` will read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaceholderAction {
+    pub node: NodeRef,
+    pub bac_id: i16,
+    /// 16.16 fixed-point frame, like `MobAction::GetCurrentFrame`.
+    pub frame: u32,
+}
+
+impl PlaceholderAction {
+    /// Frames until the action ends and the command tree returns to its root.
+    pub const LENGTH: u32 = 40;
+    /// First frame of the combo cancel window.
+    pub const CANCEL_FROM: u32 = 12;
+    /// Categories the window opens: combo (0x100), skills (0x200/0x400),
+    /// and 0x800/0x1000 (`receiver_type` 7/8).
+    pub const CANCEL_CATEGORIES: u32 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
+
+    pub fn whole_frame(&self) -> u32 {
+        self.frame >> 16
+    }
+}
+
+/// What the placeholder fighter tells its [`Command`].
+struct FighterMobView {
+    facing: Vec3,
+    has_target: bool,
+    action: Option<PlaceholderAction>,
+}
+
+impl CommandMob for FighterMobView {
+    fn action_id(&self) -> i32 {
+        self.action.map_or(-1, |a| a.bac_id as i32)
+    }
+    fn action_frame(&self) -> u32 {
+        self.action.map_or(0, |a| a.frame)
+    }
+    fn has_cancel_mask(&self, mask: u32) -> i32 {
+        (self.action.is_some() && mask & PlaceholderAction::CANCEL_CATEGORIES != 0) as i32
+    }
+    fn check_cancel_flag(&self, mask: u32, frame: i32) -> bool {
+        self.action.is_some()
+            && mask & PlaceholderAction::CANCEL_CATEGORIES != 0
+            && frame >= PlaceholderAction::CANCEL_FROM as i32
+    }
+    fn has_lock_target(&self) -> bool {
+        self.has_target
+    }
+    fn facing(&self) -> Vec3 {
+        self.facing
+    }
 }
 
 impl Fighter {
@@ -59,13 +122,68 @@ impl Fighter {
             max_stamina: 500.0,
             action: FighterAction::Idle,
             home: position,
+            command: Self::default_command(),
+            bac_action: None,
+        }
+    }
+
+    fn default_command() -> Command {
+        let mut command = Command::new(Arc::new(BcmSet::default()));
+        command.set_pad_layout(Arc::new(PadLayout::xv2_default()));
+        command
+    }
+
+    /// Sets this player's button layout and flick assist. Part of match
+    /// setup: online, both peers must apply the same settings.
+    pub fn set_controls(&mut self, layout: Arc<PadLayout>, flick_assist: FlickAssist) {
+        self.command.set_pad_layout(layout);
+        self.command.set_flick_assist(flick_assist);
+    }
+
+    /// Installs the character's command trees and returns to the root.
+    pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
+        self.command.set_bcm(bcm);
+        self.bac_action = None;
+    }
+
+    fn mob_view(&self, has_target: bool) -> FighterMobView {
+        FighterMobView {
+            facing: self.facing,
+            has_target,
+            action: self.bac_action,
+        }
+    }
+
+    /// Advances the placeholder action, samples input into the command ring
+    /// and evaluates the BCM tree. A match starts a new placeholder action.
+    pub fn update_command(&mut self, input: &PlayerInput, has_target: bool) {
+        if let Some(action) = &mut self.bac_action {
+            action.frame += 1 << 16;
+            if action.whole_frame() >= PlaceholderAction::LENGTH {
+                self.bac_action = None;
+                self.command.reset_bcm_state();
+            }
+        }
+        let view = self.mob_view(has_target);
+        self.command.update_input(input, &view);
+        let result = self.command.update_command(&view);
+        if let (true, Some(node), Some(bac_id)) = (result.is_valid(), result.node, result.bac_id())
+        {
+            self.bac_action = Some(PlaceholderAction {
+                node,
+                bac_id,
+                frame: 0,
+            });
         }
     }
 
     /// Placeholder movement until `Mob` and `MobAction` are ported. Not
-    /// XV2's numbers; only here so the sync test has motion to check.
+    /// XV2's numbers; only here so the sync test has motion to check. Reads
+    /// the BCM bits the pad layout produced in [`Self::update_command`].
     pub fn apply_input(&mut self, input: &PlayerInput, dt: f32) {
-        if input.held(buttons::GUARD) {
+        let bits = self.command.pad_output().buttons;
+        let held = |b: u32| bits & b != 0;
+        if held(buttons::GUARD) {
             self.action = FighterAction::Guard;
             self.velocity *= 0.8;
             self.stamina = (self.stamina + 45.0 * dt).min(self.max_stamina);
@@ -73,11 +191,11 @@ impl Fighter {
             return;
         }
 
-        let vertical = input.held(buttons::ASCEND) as i32 - input.held(buttons::DESCEND) as i32;
+        let vertical = held(buttons::ASCEND) as i32 - held(buttons::DASH) as i32;
         let wish = (input.world_stick() + Vec3::Y * vertical as f32).clamp_length_max(1.0);
 
         let is_moving = wish.length_squared() > 0.01;
-        let can_boost = input.held(buttons::BOOST_DASH) && is_moving && self.stamina > 5.0;
+        let can_boost = held(buttons::BOOST_DASH) && is_moving && self.stamina > 5.0;
 
         let speed = if can_boost {
             self.action = FighterAction::BoostDash;
@@ -148,6 +266,8 @@ impl Checksum for Fighter {
             max_stamina,
             action,
             home,
+            command,
+            bac_action,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -164,5 +284,19 @@ impl Checksum for Fighter {
         max_stamina.checksum(h);
         action.checksum(h);
         home.checksum(h);
+        command.checksum(h);
+        match bac_action {
+            None => 0u8.checksum(h),
+            Some(PlaceholderAction {
+                node,
+                bac_id,
+                frame,
+            }) => {
+                1u8.checksum(h);
+                node.checksum(h);
+                bac_id.checksum(h);
+                frame.checksum(h);
+            }
+        }
     }
 }

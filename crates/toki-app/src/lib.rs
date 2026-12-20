@@ -1,5 +1,6 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
+mod controls;
 mod stage_loader;
 
 use std::collections::HashSet;
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use glam::Vec3;
 use stage_loader::BattleBundle;
 use toki_render::Renderer;
-use toki_sim::{BattleCamera, BattleWorld, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
+use controls::{ControlMode, ControlSettings, Gamepads};
+use toki_sim::{BattleCamera, BattleWorld, BcmSet, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -45,6 +47,12 @@ struct App {
     world: BattleWorld,
     /// Local free camera; presentation only, outside the rolled-back state.
     camera: BattleCamera,
+    control_mode: ControlMode,
+    gamepads: Gamepads,
+    /// Player 1's keys, button layout and flick assist.
+    controls: ControlSettings,
+    /// Last text shown in the command debug overlay.
+    command_debug: String,
     pressed_keys: HashSet<KeyCode>,
     mouse_dragging: bool,
     last_cursor_pos: Option<PhysicalPosition<f64>>,
@@ -58,12 +66,36 @@ struct App {
     canvas_id: String,
 }
 
+/// Default controls plus `controls.cfg` (native: the working directory;
+/// web: the `toki-controls` localStorage entry), if there is one.
+fn load_control_settings() -> ControlSettings {
+    let mut settings = ControlSettings::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let text = std::fs::read_to_string("controls.cfg").ok();
+    #[cfg(target_arch = "wasm32")]
+    let text = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item("toki-controls").ok().flatten());
+    if let Some(text) = text {
+        for e in settings.apply_config(&text) {
+            log::warn!("controls.cfg: {e}");
+        }
+        log::info!("loaded control settings");
+    }
+    settings
+}
+
 impl App {
     fn new(
         #[cfg(target_arch = "wasm32")] proxy: EventLoopProxy<AppEvent>,
         #[cfg(target_arch = "wasm32")] canvas_id: String,
     ) -> Self {
         let now = Instant::now();
+        let controls = load_control_settings();
+        let mut world = BattleWorld::new_training_arena();
+        if let Some(p1) = world.fighters.get_mut(world.player_index) {
+            p1.set_controls(controls.layout(), controls.flick_assist);
+        }
         Self {
             #[cfg(target_arch = "wasm32")]
             proxy,
@@ -71,8 +103,12 @@ impl App {
             renderer: None,
             pending_bundle: None,
             battle_ready: false,
-            world: BattleWorld::new_training_arena(),
+            world,
             camera: BattleCamera::default(),
+            control_mode: ControlMode::FreeCamera,
+            gamepads: Gamepads::new(),
+            controls,
+            command_debug: String::new(),
             pressed_keys: HashSet::new(),
             mouse_dragging: false,
             last_cursor_pos: None,
@@ -105,6 +141,24 @@ impl App {
                     forward: Vec3::from(m.forward),
                 })
             });
+        for (fighter_id, chara) in &bundle.characters {
+            let Some(fighter) = self.world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
+                continue;
+            };
+            match &chara.bcm {
+                Some(bcm) => {
+                    log::info!(
+                        "{}: {}_PLAYER.bcm with {} command entries",
+                        fighter.name,
+                        chara.code,
+                        bcm.entries.len()
+                    );
+                    fighter.set_bcm(Arc::new(BcmSet::with_base(bcm.clone())));
+                }
+                None => log::warn!("{}: no {}_PLAYER.bcm; commands disabled", fighter.name, chara.code),
+            }
+        }
+
         self.camera = BattleCamera::default();
         self.camera.snap_to_world(
             &self.world.fighters,
@@ -205,14 +259,80 @@ impl App {
         self.accumulator += frame_dt;
 
         while self.accumulator >= FIXED_DT {
-            // WASD drives the free camera for now, so fighters get neutral
-            // input until the Command port maps keys and pads to PlayerInput.
-            let cam_input = self.take_camera_input();
+            let mut cam_input = self.take_camera_input();
+            let pad = self.gamepads.poll();
+            let mut inputs = [PlayerInput::default(); 2];
+            if self.control_mode == ControlMode::Fighter {
+                // The keyboard drives player 1; keep only look and dolly for
+                // the camera.
+                cam_input.move_x = 0.0;
+                cam_input.move_z = 0.0;
+                cam_input.vertical = 0.0;
+                cam_input.fast = false;
+                cam_input.slow = false;
+                let state = controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
+                inputs[0] = state.to_player_input(self.camera.yaw);
+            } else {
+                // A gamepad always drives player 1.
+                inputs[0] = pad.to_player_input(self.camera.yaw);
+            }
             self.camera.apply_free_input(&cam_input, FIXED_DT);
-            let neutral = [PlayerInput::default(); 2];
-            self.world.step(&neutral);
+            self.world.step(&inputs);
             self.accumulator -= FIXED_DT;
         }
+        self.update_command_debug();
+    }
+
+    /// Text for the command debug overlay: player 1's position in the BCM
+    /// tree and the last command it committed.
+    fn command_debug_text(&self) -> String {
+        let Some(f) = self.world.fighters.get(self.world.player_index) else {
+            return String::new();
+        };
+        let cmd = &f.command;
+        let node = cmd
+            .current_node()
+            .map_or_else(|| "none".to_owned(), |n| format!("{:?} #{}", n.slot, n.index));
+        let last = cmd.buffered_result();
+        let last = match (last.node, last.bac_id()) {
+            (Some(n), Some(bac)) => format!("#{} -> BAC {bac}", n.index),
+            _ => "none".to_owned(),
+        };
+        let action = f
+            .bac_action
+            .map_or_else(|| "idle".to_owned(), |a| format!("BAC {} frame {}", a.bac_id, a.whole_frame()));
+        let head = cmd.head_frame();
+        format!(
+            "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}\nflick assist: {:?}",
+            self.control_mode.label(),
+            cmd.bcm().base.as_ref().map_or(0, |b| b.entries.len()),
+            cmd.active_cancel_mask(),
+            head.buttons,
+            head.dir,
+            cmd.flick_assist(),
+        )
+    }
+
+    fn update_command_debug(&mut self) {
+        let text = self.command_debug_text();
+        if text == self.command_debug {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("command-debug"))
+        {
+            el.set_text_content(Some(&text));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(window) = &self.window {
+            // No text renderer yet: the title bar carries the summary.
+            let mut lines = text.lines();
+            let summary: Vec<_> = (&mut lines).skip(2).take(3).collect();
+            window.set_title(&format!("Toki-Toki Engine | {}", summary.join(" | ")));
+        }
+        self.command_debug = text;
     }
 }
 
@@ -382,6 +502,7 @@ impl ApplicationHandler<AppEvent> for App {
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
                         state,
+                        repeat,
                         ..
                     },
                 ..
@@ -390,6 +511,10 @@ impl ApplicationHandler<AppEvent> for App {
                     self.pressed_keys.insert(code);
                     if code == KeyCode::KeyR {
                         self.pending_camera_reset = true;
+                    }
+                    if code == KeyCode::Tab && !repeat {
+                        self.control_mode = self.control_mode.toggled();
+                        log::info!("control mode: {}", self.control_mode.label());
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if code == KeyCode::Escape {

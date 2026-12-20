@@ -7,8 +7,10 @@
 //! CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test -p toki-sim --target wasm32-wasip1
 //! ```
 
-use toki_sim::scenario::ScriptedInputs;
-use toki_sim::{BattleWorld, Simulation, SpawnTransform, SyncTest};
+use std::sync::Arc;
+
+use toki_sim::scenario::{ScriptedInputs, demo_bcm};
+use toki_sim::{BattleWorld, BcmSet, Simulation, SpawnTransform, SyncTest};
 
 const FRAMES: usize = 1200; // 20 seconds at 60 Hz.
 const ROLLBACK_FRAMES: usize = 8;
@@ -16,6 +18,10 @@ const ROLLBACK_FRAMES: usize = 8;
 fn world() -> BattleWorld {
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None::<SpawnTransform>);
+    let bcm = Arc::new(BcmSet::with_base(demo_bcm()));
+    for f in &mut world.fighters {
+        f.set_bcm(Arc::clone(&bcm));
+    }
     world
 }
 
@@ -77,4 +83,33 @@ fn different_inputs_diverge() {
         w.checksum()
     };
     assert_ne!(final_checksum(1), final_checksum(2));
+}
+
+/// The scripted mashing must actually commit commands, including combo
+/// continuations, or the sync test above does not cover `Command`.
+#[test]
+fn scenario_commits_commands() {
+    let mut w = world();
+    let mut inputs = ScriptedInputs::new(1, 2);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..FRAMES {
+        w.advance(&inputs.next_tick());
+        for f in &w.fighters {
+            if let Some(bac) = f
+                .command
+                .result()
+                .is_valid()
+                .then(|| f.command.result().bac_id())
+                .flatten()
+            {
+                seen.insert(bac);
+            }
+        }
+    }
+    for bac in [10, 11, 20, 50] {
+        assert!(
+            seen.contains(&bac),
+            "BAC {bac} never committed; saw {seen:?}"
+        );
+    }
 }

@@ -12,3 +12,4 @@ description = "Deterministic 60Hz battle simulation for Dragon Ball Xenoverse 2"
 # toki-sim sees these too. See docs/DETERMINISM.md.
 glam = { workspace = true, features = ["libm", "scalar-math"] }
 libm.workspace = true
+toki-formats.workspace = true

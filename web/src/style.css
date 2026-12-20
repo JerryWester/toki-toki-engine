@@ -191,3 +191,10 @@ kbd {
   font-size: 0.85rem;
   line-height: 1.4;
 }
+
+.command-debug {
+  margin: 0.5rem 0 0;
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+  opacity: 0.85;
+}

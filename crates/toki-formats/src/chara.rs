@@ -39,6 +39,8 @@ pub struct CharaDef {
     pub costume: u32,
     pub esk: String,
     pub ean: Option<String>,
+    /// `{code}_PLAYER.bcm`: the character's battle command tree.
+    pub bcm: Option<String>,
     pub parts: Vec<CharaPartDef>,
 }
 
@@ -53,6 +55,7 @@ impl CharaDef {
             return None;
         }
         let ean = format!("{dir}{code}.ean");
+        let bcm = format!("{dir}{code}_PLAYER.bcm");
 
         let part_prefix = format!("{dir}{code}_{costume:03}_");
         let mut part_stems: Vec<String> = toc
@@ -92,6 +95,7 @@ impl CharaDef {
             costume,
             esk,
             ean: exists(&ean).then_some(ean),
+            bcm: exists(&bcm).then_some(bcm),
             parts,
         })
     }
@@ -101,6 +105,9 @@ impl CharaDef {
         let mut out = vec![self.esk.clone()];
         if let Some(ean) = &self.ean {
             out.push(ean.clone());
+        }
+        if let Some(bcm) = &self.bcm {
+            out.push(bcm.clone());
         }
         for p in &self.parts {
             for path in [
@@ -168,6 +175,8 @@ pub struct CharaAsset {
     pub inv_bind: Vec<Mat4>,
     /// Full character `#EAN` animation bank (all clips indexed by BAC `ean_index`).
     pub ean: Option<Ean>,
+    /// Parsed `{code}_PLAYER.bcm` command tree.
+    pub bcm: Option<crate::bcm::BcmFile>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -409,12 +418,24 @@ pub fn build_character<'a>(
         }
     }
 
+    let bcm = def.bcm.as_deref().and_then(|path| {
+        let bytes = files(path)?;
+        match crate::bcm::BcmFile::parse(bytes) {
+            Ok(bcm) => Some(bcm),
+            Err(err) => {
+                warnings.push(format!("{path}: {err}"));
+                None
+            }
+        }
+    });
+
     Ok(CharaAsset {
         code: def.code.clone(),
         costume: def.costume,
         skeleton,
         inv_bind,
         ean,
+        bcm,
         draws,
         textures,
         warnings,

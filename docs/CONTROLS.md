@@ -1,0 +1,92 @@
+# Controls and rebinding
+
+Input goes through two layers:
+
+1. **Device to pad** (`crates/toki-app/src/controls.rs`). Keyboard keys and
+   gamepad buttons set *pad* bits (`toki_sim::input::pad`: south/east/west/north,
+   LB/RB/LT/RT, stick clicks, D-pad, start/select, and four extra buttons for
+   keys or back paddles). Only these bits go into `PlayerInput`, which is what
+   rollback netcode sends. This layer is local to your machine.
+2. **Pad to game** (`crates/toki-sim/src/pad.rs`). The player's `PadLayout`
+   turns pad bits into the BCM buttons `Command` reads, the way the game's
+   `CommandPadButton` objects (`Command::m_padD48`) do. This is where the left
+   trigger's context rules live, so tap and hold timing is resolved inside the
+   deterministic sim. A layout is part of match setup: online, both peers must
+   use the same layouts.
+
+## Left trigger
+
+With the default `ButtonMap`:
+
+| Press | Result |
+| --- | --- |
+| LT held while RT (super menu) is held | Ultimate menu (`ULT_MOD`, with RT's `SKILL_MOD`) |
+| LT held without RT, for `boost_hold_frames` (12) frames or more | Boost dash, until released |
+| LT released before that, with RT never held during the press | Step, on the release frame |
+
+Rebinding `boost_step` moves all three rules to the new button, and the
+ultimate menu follows `skill_menu`. The 12-frame threshold is a guess until the
+game's `CommandPadButton` classes are decompiled (`Command.cpp` pad slots 6, 7
+and 22).
+
+## Stamina break
+
+A stamina break is a BCM entry that needs `CHARA_FWD | FLICK` plus light or
+heavy. The game marks a frame as a flick only if the stick left neutral (after
+6 neutral frames) at most 3 frames earlier, so the flick and the press must
+land within about 4 frames. Two assists, both off by default:
+
+- `flick_assist = lenient`: the flick counts for 10 frames after the stick
+  leaves neutral, and needs only 3 neutral frames before it.
+- `stamina_break_light` / `stamina_break_heavy` buttons (keyboard `Y` / `H`,
+  pad `extra1` / `extra2`): one press is a forward flick plus the attack. The
+  flick points at the character's facing, so it needs a lock-on target like
+  the stick version. `flick_forward` binds a flick on its own, to combine
+  with any attack button.
+
+Online, the assists are part of each player's settings that both peers
+agree on; a lobby can later decide whether to allow them.
+
+## `controls.cfg`
+
+Native builds read `controls.cfg` from the working directory; the web build
+reads the same text from the `toki-controls` localStorage entry. `#` starts a
+comment. Unknown lines are logged and skipped.
+
+```
+# Game functions to pad buttons
+# (none, a/south, b/east, x/west, y/north, lb, rb, lt, rt, ls, rs,
+#  dpad_up/down/left/right, start, select, extra1..extra4)
+light = x
+heavy = y
+ki_blast = b
+jump = a
+guard = rb
+skill_menu = rt
+boost_step = lt
+descend = lb
+lock_on = rs
+switch_target = dpad_up
+stamina_break_light = extra1
+stamina_break_heavy = extra2
+flick_forward = none
+boost_hold_frames = 12
+
+# original | lenient
+flick_assist = original
+
+# Keyboard keys to pad buttons (winit KeyCode names). The first `key` line
+# replaces the whole default keyboard map.
+key KeyJ = x
+key KeyK = y
+key KeyL = b
+key Space = a
+key KeyQ = rb
+key KeyU = rt
+key ShiftLeft = lt
+key KeyC = lb
+key KeyF = rs
+key KeyG = dpad_up
+key KeyH = extra2
+key KeyY = extra1
+```
