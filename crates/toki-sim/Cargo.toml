@@ -6,4 +6,9 @@ license.workspace = true
 description = "Deterministic 60Hz battle simulation for Dragon Ball Xenoverse 2"
 
 [dependencies]
-glam.workspace = true
+# `scalar-math` keeps glam off SSE2/simd128 so vector math rounds the same way
+# on every target, and `libm` routes glam's own trig through the portable libm
+# implementation. Cargo unifies features, so every crate in a build that links
+# toki-sim sees these too. See docs/DETERMINISM.md.
+glam = { workspace = true, features = ["libm", "scalar-math"] }
+libm.workspace = true

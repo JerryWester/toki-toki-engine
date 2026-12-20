@@ -1,0 +1,39 @@
+# The battle sim must produce bit-identical results on every platform (rollback
+# netcode re-simulates frames and compares checksums between peers). These
+# methods and types go through the platform's libm, SIMD, hashing seeds or
+# clocks, so they are banned inside toki-sim. Use `crate::math` instead.
+# See docs/DETERMINISM.md.
+disallowed-methods = [
+    { path = "f32::sin", reason = "platform libm; use crate::math::sin" },
+    { path = "f32::cos", reason = "platform libm; use crate::math::cos" },
+    { path = "f32::tan", reason = "platform libm; use crate::math::tan" },
+    { path = "f32::sin_cos", reason = "platform libm; use crate::math::sin_cos" },
+    { path = "f32::asin", reason = "platform libm; use crate::math::asin" },
+    { path = "f32::acos", reason = "platform libm; use crate::math::acos" },
+    { path = "f32::atan", reason = "platform libm; use crate::math::atan" },
+    { path = "f32::atan2", reason = "platform libm; use crate::math::atan2" },
+    { path = "f32::exp", reason = "platform libm; use crate::math::exp" },
+    { path = "f32::exp2", reason = "platform libm; use crate::math::exp2" },
+    { path = "f32::ln", reason = "platform libm; use crate::math::ln" },
+    { path = "f32::log2", reason = "platform libm; use crate::math::log2" },
+    { path = "f32::log10", reason = "platform libm; use crate::math::log10" },
+    { path = "f32::powf", reason = "platform libm; use crate::math::powf" },
+    { path = "f32::powi", reason = "lowering differs by target; use crate::math::powi" },
+    { path = "f32::hypot", reason = "platform libm; use crate::math::hypot" },
+    { path = "f32::cbrt", reason = "platform libm; use crate::math::cbrt" },
+    { path = "f32::sinh", reason = "platform libm" },
+    { path = "f32::cosh", reason = "platform libm" },
+    { path = "f32::tanh", reason = "platform libm" },
+    { path = "f64::sin", reason = "platform libm; the sim is f32-only" },
+    { path = "f64::cos", reason = "platform libm; the sim is f32-only" },
+    { path = "f64::sin_cos", reason = "platform libm; the sim is f32-only" },
+    { path = "f64::atan2", reason = "platform libm; the sim is f32-only" },
+    { path = "f64::powf", reason = "platform libm; the sim is f32-only" },
+    { path = "std::time::Instant::now", reason = "wall clock; the sim only advances by ticks" },
+    { path = "std::time::SystemTime::now", reason = "wall clock; the sim only advances by ticks" },
+]
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is randomly seeded; use BTreeMap or Vec" },
+    { path = "std::collections::HashSet", reason = "iteration order is randomly seeded; use BTreeSet or Vec" },
+    { path = "glam::Vec3A", reason = "use Vec3; keep sim state plain scalars" },
+]

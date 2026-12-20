@@ -16,7 +16,7 @@ See [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md) for a living audit of placehold
 toki-toki-engine/
 ├── crates/
 │   ├── toki-formats/   # Pure-Rust XV2 binary parsers (CPK/@UTF/CRILAYLA, NSK/ESK/EMD, EMB/EMM, DDS)
-│   ├── toki-sim/       # Deterministic 60Hz battle simulation (fighters, movement, camera, heightfield)
+│   ├── toki-sim/       # Deterministic 60Hz battle simulation (rollback-ready; see docs/DETERMINISM.md)
 │   ├── toki-render/    # Cross-platform WebGPU (wgpu) cel-shaded & stage renderer
 │   ├── toki-app/       # Native desktop binary + wasm-bindgen browser library
 │   └── toki-tools/     # Read-only CPK inspector (`toki-cpk`, never extracts files)

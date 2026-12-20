@@ -1,0 +1,51 @@
+name: Sim determinism
+
+# Rollback netcode needs toki-sim to produce bit-identical results on every
+# platform. This job runs the sync test natively and on wasm, then diffs a
+# per-frame checksum trace between the two. See docs/DETERMINISM.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  determinism:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (bans non-deterministic APIs in toki-sim)
+        run: cargo clippy -p toki-sim --all-targets -- -D warnings
+
+      - name: Sync test (native)
+        run: cargo test -p toki-sim
+
+      - name: Sync test (wasm32-wasip1)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: cargo test -p toki-sim --target wasm32-wasip1
+
+      - name: Native vs wasm checksum trace
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: |
+          cargo run -q -p toki-sim --example sim_trace > native.txt
+          cargo run -q -p toki-sim --release --example sim_trace > native-release.txt
+          cargo run -q -p toki-sim --example sim_trace --target wasm32-wasip1 > wasm.txt
+          cargo run -q -p toki-sim --release --example sim_trace --target wasm32-wasip1 > wasm-release.txt
+          for f in native-release.txt wasm.txt wasm-release.txt; do
+            if ! cmp -s native.txt "$f"; then
+              echo "::error::$f differs from native.txt; first differing frame:"
+              diff native.txt "$f" | head -4
+              exit 1
+            fi
+          done
+          echo "All $(wc -l < native.txt) frames match: $(tail -1 native.txt)"
