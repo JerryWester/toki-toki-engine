@@ -9,9 +9,41 @@ use glam::Vec3;
 
 use crate::math;
 
-/// Button bits. These are `BcmButtonBit` from `XG::Game::Battle::Command`
-/// (mirrored in `toki_formats::bcm::button_bits`), so the Command port can
-/// test BCM entries against `PlayerInput::buttons` directly.
+/// Pad button bits: what a device reports, before any game meaning. This
+/// is what [`PlayerInput::buttons`] carries; [`crate::pad::PadLayout`] turns
+/// them into [`buttons`] inside the sim. Names follow a standard gamepad
+/// (south = A on Xbox, Cross on PlayStation).
+pub mod pad {
+    pub const SOUTH: u32 = 1 << 0;
+    pub const EAST: u32 = 1 << 1;
+    pub const WEST: u32 = 1 << 2;
+    pub const NORTH: u32 = 1 << 3;
+    pub const LB: u32 = 1 << 4;
+    pub const RB: u32 = 1 << 5;
+    pub const LT: u32 = 1 << 6;
+    pub const RT: u32 = 1 << 7;
+    /// Left stick click.
+    pub const LS: u32 = 1 << 8;
+    /// Right stick click.
+    pub const RS: u32 = 1 << 9;
+    pub const DPAD_UP: u32 = 1 << 10;
+    pub const DPAD_DOWN: u32 = 1 << 11;
+    pub const DPAD_LEFT: u32 = 1 << 12;
+    pub const DPAD_RIGHT: u32 = 1 << 13;
+    pub const START: u32 = 1 << 14;
+    pub const SELECT: u32 = 1 << 15;
+    /// Buttons a standard pad does not have: keyboard keys, back paddles.
+    pub const EXTRA1: u32 = 1 << 16;
+    pub const EXTRA2: u32 = 1 << 17;
+    pub const EXTRA3: u32 = 1 << 18;
+    pub const EXTRA4: u32 = 1 << 19;
+
+    pub const ALL: u32 = (1 << 20) - 1;
+}
+
+/// BCM button bits: `BcmButtonBit` from `XG::Game::Battle::Command`
+/// (mirrored in `toki_formats::bcm::button_bits`). `Command`'s input ring
+/// stores these after the pad layout has resolved them.
 pub mod buttons {
     pub const LIGHT: u32 = 0x0000_0001;
     pub const HEAVY: u32 = 0x0000_0002;
@@ -41,10 +73,9 @@ pub mod buttons {
     pub const ACTIVE_SUPER: u32 = 0x0002_0000;
     pub const ACTIVE_ULT: u32 = 0x0004_0000;
 
-    /// Bits a physical pad or keyboard can set (`Command::vf03`'s pad slots).
-    /// The rest of the mask is virtual (`SUPER*`, `ULT*`, `ACTIVE_*`) or the
-    /// ring's internal consumed flag, and [`super::PlayerInput::raw_buttons`]
-    /// strips it.
+    /// Bits `Command::vf03`'s pad slots can set. The rest of the mask is
+    /// virtual (`SUPER*`, `ULT*`, `ACTIVE_*`) or the ring's internal
+    /// consumed flag.
     pub const PAD_MASK: u32 = LIGHT
         | HEAVY
         | KIBLAST
@@ -63,7 +94,8 @@ pub mod buttons {
 /// One player's input for one 60 Hz tick. Eight bytes on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PlayerInput {
-    /// [`buttons`] bits held this tick.
+    /// [`pad`] bits held this tick (not BCM bits: the player's
+    /// [`crate::pad::PadLayout`] maps them).
     pub buttons: u32,
     /// Left stick, `-127..=127`: `+x` right, `+y` forward (camera-relative).
     pub stick_x: i8,
@@ -79,11 +111,6 @@ impl PlayerInput {
 
     pub fn held(&self, bits: u32) -> bool {
         self.buttons & bits != 0
-    }
-
-    /// Buttons with everything a pad cannot set masked off.
-    pub fn raw_buttons(&self) -> u32 {
-        self.buttons & buttons::PAD_MASK
     }
 
     /// Stick in pad space as `(x, z)` in `[-1, 1]` (`CommandPad::m_stick100`).
@@ -133,7 +160,7 @@ mod tests {
     #[test]
     fn wire_round_trip() {
         let i = PlayerInput {
-            buttons: buttons::LIGHT | buttons::BOOST_DASH | buttons::DASH,
+            buttons: pad::WEST | pad::LT | pad::EXTRA4,
             stick_x: -127,
             stick_y: 64,
             camera_yaw: 0xbeef,

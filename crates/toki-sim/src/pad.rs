@@ -1,0 +1,500 @@
+//! The pad layer between a player's buttons and `Command`'s BCM bits.
+//!
+//! In the game, `Command::vf03` reads 25 `CommandPadButton` objects
+//! (`Command::m_padD48->m_buttons00[]`) and ORs one BCM bit per slot that
+//! reports `IsPressed()`: slot 6 sets `BOOST_DASH`, slot 7 `STEP`, slot 22
+//! `ULT_MOD`, and so on. Those objects are where one physical trigger becomes
+//! several game buttons depending on context, which is how XV2's left trigger
+//! works:
+//!
+//! - LT held while RT (the super menu) is held: ultimate menu (`ULT_MOD`);
+//! - LT held without RT: boost dash (`BOOST_DASH`);
+//! - LT tapped: step dash (`STEP`).
+//!
+//! The `CommandPadButton` subclasses are not decompiled yet, so this module
+//! models them as data: a [`PadLayout`] is a list of [`Binding`]s, each
+//! turning a pad button (plus optional modifier conditions and a press kind:
+//! held, held for N frames, or tapped) into one [`Action`]. [`CommandPad`]
+//! evaluates the layout once per tick and keeps the per-binding timers.
+//!
+//! Rollback: the layout is part of each player's match setup, so both peers
+//! must use the same layouts. [`PlayerInput`] carries only the [`pad`] bits a
+//! device reports, and the tap/hold timing is resolved here, inside the sim,
+//! from those bits. Rebinding keys or pad buttons on one machine (the app's
+//! job) needs no agreement; changing the layout itself does.
+//!
+//! [`PlayerInput`]: crate::input::PlayerInput
+//! [`pad`]: crate::input::pad
+
+use crate::checksum::{Checksum, StateHasher};
+use crate::input::{buttons as btn, pad};
+
+/// What a binding produces: one of `Command::vf03`'s pad slots, or an input
+/// assist that the game does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Slot 0.
+    Light,
+    /// Slot 1.
+    Heavy,
+    /// Slot 2.
+    KiBlast,
+    /// Slot 3: super attack menu.
+    SkillMod,
+    /// Slot 4.
+    Guard,
+    /// Slot 5.
+    Jump,
+    /// Slot 6.
+    BoostDash,
+    /// Slot 7.
+    Step,
+    /// Slot 8 (`BCM_BTN_DASH`): descend.
+    Descend,
+    /// Slot 9.
+    LockOn,
+    /// Slot 10.
+    SwitchTarget,
+    /// Slot 21.
+    Ascend,
+    /// Slot 22: ultimate attack menu (together with [`Action::SkillMod`]).
+    UltMod,
+    /// Not in the game: counts as a flick of the stick toward the character's
+    /// facing (the stamina-break input) for a few frames. See
+    /// [`crate::command::FlickAssist`].
+    FlickForward,
+}
+
+impl Action {
+    pub const ALL: [Action; 14] = [
+        Action::Light,
+        Action::Heavy,
+        Action::KiBlast,
+        Action::SkillMod,
+        Action::Guard,
+        Action::Jump,
+        Action::BoostDash,
+        Action::Step,
+        Action::Descend,
+        Action::LockOn,
+        Action::SwitchTarget,
+        Action::Ascend,
+        Action::UltMod,
+        Action::FlickForward,
+    ];
+
+    /// The BCM button bit this action sets, or 0 for an assist.
+    pub fn bcm_bit(self) -> u32 {
+        match self {
+            Action::Light => btn::LIGHT,
+            Action::Heavy => btn::HEAVY,
+            Action::KiBlast => btn::KIBLAST,
+            Action::SkillMod => btn::SKILL_MOD,
+            Action::Guard => btn::GUARD,
+            Action::Jump => btn::JUMP,
+            Action::BoostDash => btn::BOOST_DASH,
+            Action::Step => btn::STEP,
+            Action::Descend => btn::DASH,
+            Action::LockOn => btn::LOCK_ON,
+            Action::SwitchTarget => btn::SWITCH_TARGET,
+            Action::Ascend => btn::ASCEND,
+            Action::UltMod => btn::ULT_MOD,
+            Action::FlickForward => 0,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Light => "light attack",
+            Action::Heavy => "heavy attack",
+            Action::KiBlast => "ki blast",
+            Action::SkillMod => "super menu",
+            Action::Guard => "guard",
+            Action::Jump => "jump",
+            Action::BoostDash => "boost dash",
+            Action::Step => "step",
+            Action::Descend => "descend",
+            Action::LockOn => "lock on",
+            Action::SwitchTarget => "switch target",
+            Action::Ascend => "ascend",
+            Action::UltMod => "ultimate menu",
+            Action::FlickForward => "flick forward",
+        }
+    }
+}
+
+/// How a binding's pad button has to be pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Press {
+    /// Active every frame the button is held.
+    Held,
+    /// Active once the button has been held for this many frames, until it
+    /// is released.
+    HeldFor(u16),
+    /// Active for the one frame the button is released on, if it was held
+    /// for at most this many frames and the binding's conditions held for
+    /// the whole press.
+    Tap(u16),
+}
+
+/// One pad button (or chord) to one action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Binding {
+    pub action: Action,
+    /// [`pad`] bits that must all be held. Never 0.
+    ///
+    /// [`pad`]: crate::input::pad
+    pub pad: u32,
+    /// Bits that must also all be held (0 = no condition).
+    pub with: u32,
+    /// Bits none of which may be held.
+    pub without: u32,
+    pub press: Press,
+}
+
+impl Binding {
+    pub const fn held(action: Action, pad: u32) -> Self {
+        Self {
+            action,
+            pad,
+            with: 0,
+            without: 0,
+            press: Press::Held,
+        }
+    }
+}
+
+/// At most this many bindings per layout (fixed per-binding state keeps
+/// [`CommandPad`] a plain value for rollback snapshots).
+pub const MAX_BINDINGS: usize = 32;
+
+/// A player's button layout: which pad buttons produce which actions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PadLayout {
+    bindings: Vec<Binding>,
+}
+
+impl PadLayout {
+    /// Builds a layout, dropping bindings past [`MAX_BINDINGS`] and any with
+    /// no pad bits.
+    pub fn new(bindings: impl IntoIterator<Item = Binding>) -> Self {
+        Self {
+            bindings: bindings
+                .into_iter()
+                .filter(|b| b.pad != 0)
+                .take(MAX_BINDINGS)
+                .collect(),
+        }
+    }
+
+    pub fn bindings(&self) -> &[Binding] {
+        &self.bindings
+    }
+
+    /// XV2's default controller layout. See [`ButtonMap::default`].
+    pub fn xv2_default() -> Self {
+        ButtonMap::default().layout()
+    }
+
+    /// Each BCM pad bit maps to itself. For scripted input, AI and tests
+    /// that write BCM bits straight into [`crate::PlayerInput::buttons`].
+    pub fn passthrough() -> Self {
+        Self::new(
+            Action::ALL
+                .into_iter()
+                .filter(|a| a.bcm_bit() != 0)
+                .map(|a| Binding::held(a, a.bcm_bit())),
+        )
+    }
+}
+
+impl Default for PadLayout {
+    fn default() -> Self {
+        Self::xv2_default()
+    }
+}
+
+/// The rebindable view of a layout: one pad button per game function, in
+/// the shape XV2's own button config uses. [`ButtonMap::layout`] expands it
+/// into bindings, including the left trigger's context rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ButtonMap {
+    pub light: u32,
+    pub heavy: u32,
+    pub ki_blast: u32,
+    pub jump: u32,
+    pub guard: u32,
+    /// Super attack menu (RT). Held together with `boost_step`, it becomes
+    /// the ultimate menu instead.
+    pub skill_menu: u32,
+    /// Boost dash when held, step when tapped, ultimate menu with
+    /// `skill_menu` (LT).
+    pub boost_step: u32,
+    pub descend: u32,
+    pub lock_on: u32,
+    pub switch_target: u32,
+    /// Frames `boost_step` must be held before it counts as a boost dash;
+    /// a release before that is a step.
+    pub boost_hold_frames: u16,
+    /// Optional assist buttons (0 = unbound): each one counts as a forward
+    /// flick plus the attack, so a stamina break is one press.
+    pub stamina_break_light: u32,
+    pub stamina_break_heavy: u32,
+    /// Optional: counts as a forward flick on its own.
+    pub flick_forward: u32,
+}
+
+impl Default for ButtonMap {
+    /// XV2's default controller layout, as far as it is known: X light, Y
+    /// heavy, B ki blast, A jump/ascend, RB guard, RT super menu, LT boost
+    /// dash / step / (with RT) ultimate menu, LB descend, right stick click
+    /// lock on. Switch target on D-pad up is a placeholder. The 12-frame
+    /// boost hold threshold is a guess until the pad button classes are
+    /// decompiled. The extra buttons carry the stamina-break assists.
+    fn default() -> Self {
+        Self {
+            light: pad::WEST,
+            heavy: pad::NORTH,
+            ki_blast: pad::EAST,
+            jump: pad::SOUTH,
+            guard: pad::RB,
+            skill_menu: pad::RT,
+            boost_step: pad::LT,
+            descend: pad::LB,
+            lock_on: pad::RS,
+            switch_target: pad::DPAD_UP,
+            boost_hold_frames: 12,
+            stamina_break_light: pad::EXTRA1,
+            stamina_break_heavy: pad::EXTRA2,
+            flick_forward: 0,
+        }
+    }
+}
+
+impl ButtonMap {
+    pub fn layout(&self) -> PadLayout {
+        let held = Binding::held;
+        let mut b = vec![
+            held(Action::Light, self.light),
+            held(Action::Heavy, self.heavy),
+            held(Action::KiBlast, self.ki_blast),
+            // The game sets both the jump and the ascend slot from one button.
+            held(Action::Jump, self.jump),
+            held(Action::Ascend, self.jump),
+            held(Action::Guard, self.guard),
+            held(Action::SkillMod, self.skill_menu),
+            held(Action::Descend, self.descend),
+            held(Action::LockOn, self.lock_on),
+            held(Action::SwitchTarget, self.switch_target),
+            Binding {
+                with: self.skill_menu,
+                ..held(Action::UltMod, self.boost_step)
+            },
+            Binding {
+                without: self.skill_menu,
+                press: Press::HeldFor(self.boost_hold_frames),
+                ..held(Action::BoostDash, self.boost_step)
+            },
+            Binding {
+                without: self.skill_menu,
+                press: Press::Tap(self.boost_hold_frames.saturating_sub(1)),
+                ..held(Action::Step, self.boost_step)
+            },
+            held(Action::FlickForward, self.flick_forward),
+            held(Action::FlickForward, self.stamina_break_light),
+            held(Action::Light, self.stamina_break_light),
+            held(Action::FlickForward, self.stamina_break_heavy),
+            held(Action::Heavy, self.stamina_break_heavy),
+        ];
+        b.retain(|b| b.pad != 0);
+        PadLayout::new(b)
+    }
+}
+
+/// What [`CommandPad::update`] produces for one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PadOutput {
+    /// BCM button bits.
+    pub buttons: u32,
+    /// [`Action::FlickForward`] is active.
+    pub flick_forward: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct BindingState {
+    /// Frames the binding's pad bits have been held (saturating).
+    held_frames: u16,
+    /// A tap's conditions failed during this press.
+    spoiled: bool,
+}
+
+/// Per-player pad state (`Command::m_padD48`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandPad {
+    layout: std::sync::Arc<PadLayout>,
+    state: [BindingState; MAX_BINDINGS],
+}
+
+impl CommandPad {
+    pub fn new(layout: std::sync::Arc<PadLayout>) -> Self {
+        Self {
+            layout,
+            state: [BindingState::default(); MAX_BINDINGS],
+        }
+    }
+
+    pub fn layout(&self) -> &std::sync::Arc<PadLayout> {
+        &self.layout
+    }
+
+    /// Swaps the layout and clears every press timer.
+    pub fn set_layout(&mut self, layout: std::sync::Arc<PadLayout>) {
+        *self = Self::new(layout);
+    }
+
+    /// Evaluates every binding against this tick's pad bits.
+    pub fn update(&mut self, pad_bits: u32) -> PadOutput {
+        let mut out = PadOutput::default();
+        for (b, st) in self.layout.bindings.iter().zip(self.state.iter_mut()) {
+            let down = pad_bits & b.pad == b.pad;
+            let cond = pad_bits & b.with == b.with && pad_bits & b.without == 0;
+            let active = match b.press {
+                Press::Held => down && cond,
+                Press::HeldFor(n) => {
+                    st.held_frames = if down {
+                        st.held_frames.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    down && cond && st.held_frames >= n
+                }
+                Press::Tap(max) => {
+                    if down {
+                        st.held_frames = st.held_frames.saturating_add(1);
+                        if !cond || st.held_frames > max {
+                            st.spoiled = true;
+                        }
+                        false
+                    } else {
+                        let fired = st.held_frames > 0 && !st.spoiled && cond;
+                        *st = BindingState::default();
+                        fired
+                    }
+                }
+            };
+            if active {
+                out.buttons |= b.action.bcm_bit();
+                out.flick_forward |= b.action == Action::FlickForward;
+            }
+        }
+        out
+    }
+}
+
+impl Checksum for PadLayout {
+    fn checksum(&self, h: &mut StateHasher) {
+        self.bindings.len().checksum(h);
+        for b in &self.bindings {
+            let (kind, n) = match b.press {
+                Press::Held => (0u8, 0u16),
+                Press::HeldFor(n) => (1, n),
+                Press::Tap(n) => (2, n),
+            };
+            (b.action as u8).checksum(h);
+            b.pad.checksum(h);
+            b.with.checksum(h);
+            b.without.checksum(h);
+            kind.checksum(h);
+            n.checksum(h);
+        }
+    }
+}
+
+impl Checksum for CommandPad {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self { layout, state } = self;
+        layout.checksum(h);
+        for s in state {
+            s.held_frames.checksum(h);
+            s.spoiled.checksum(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn run(pad: &mut CommandPad, bits: u32, frames: usize) -> Vec<PadOutput> {
+        (0..frames).map(|_| pad.update(bits)).collect()
+    }
+
+    #[test]
+    fn lt_tap_is_a_step() {
+        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
+        let held = run(&mut p, pad::LT, 5);
+        assert!(held.iter().all(|o| o.buttons == 0));
+        let release = p.update(0);
+        assert_eq!(release.buttons, btn::STEP);
+        assert_eq!(p.update(0).buttons, 0);
+    }
+
+    #[test]
+    fn lt_hold_is_a_boost_dash_without_a_step() {
+        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
+        let held = run(&mut p, pad::LT, 30);
+        assert!(held[..11].iter().all(|o| o.buttons == 0));
+        assert!(held[11..].iter().all(|o| o.buttons == btn::BOOST_DASH));
+        assert_eq!(p.update(0).buttons, 0, "a long press releases with no step");
+    }
+
+    #[test]
+    fn lt_with_rt_is_the_ultimate_menu() {
+        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
+        let out = run(&mut p, pad::LT | pad::RT, 30);
+        assert!(
+            out.iter()
+                .all(|o| o.buttons == btn::SKILL_MOD | btn::ULT_MOD)
+        );
+        // Letting go of both quickly is not a step: RT was held.
+        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
+        p.update(pad::RT);
+        p.update(pad::LT | pad::RT);
+        assert_eq!(p.update(0).buttons, 0);
+    }
+
+    #[test]
+    fn rebinding_moves_the_context_rules() {
+        let map = ButtonMap {
+            boost_step: pad::LB,
+            descend: pad::LT,
+            ..Default::default()
+        };
+        let mut p = CommandPad::new(Arc::new(map.layout()));
+        assert_eq!(p.update(pad::LT).buttons, btn::DASH);
+        p.update(0);
+        p.update(pad::LB);
+        assert_eq!(p.update(0).buttons, btn::STEP);
+        assert_eq!(
+            p.update(pad::LB | pad::RT).buttons,
+            btn::SKILL_MOD | btn::ULT_MOD
+        );
+    }
+
+    #[test]
+    fn stamina_break_button_flicks_and_attacks() {
+        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
+        let o = p.update(pad::EXTRA2);
+        assert_eq!(o.buttons, btn::HEAVY);
+        assert!(o.flick_forward);
+    }
+
+    #[test]
+    fn passthrough_keeps_bcm_bits() {
+        let mut p = CommandPad::new(Arc::new(PadLayout::passthrough()));
+        let bits = btn::LIGHT | btn::STEP | btn::ULT_MOD | btn::ASCEND;
+        assert_eq!(p.update(bits).buttons, bits);
+    }
+}

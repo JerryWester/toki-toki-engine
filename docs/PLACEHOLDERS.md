@@ -13,7 +13,7 @@
 | Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Placeholder** (`Fighter` struct) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
 | **Combat: Mob Actions** | **Parser ready** (`#BAC` binary parser done; runtime `MobAction` executor pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::MobAction` |
-| **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
+| **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-sim/src/pad.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
@@ -57,7 +57,9 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
 - **Remaining gaps:**
   - Everything `Command` asks its `Mob` (`CommandMob` trait: flags, `MobAction` cancel windows, `CheckBcmMobCond`/`CheckBcmResources`/`CheckBcmBacEntry`, skill locks) is stubbed. A `PlaceholderAction` (40 frames, combo window from frame 12) stands in for `MobAction` until step 2.
   - Timing globals `g_141581800..g_141581814` (6, 6, 24, 6, 12, 3 frames) and the skill BAC bases `g_14157f99c` (1500 + 100 per slot) were read from DBXV2.exe 1.27.00 (static initializers and battle setup). `PatchBcmSkillOffsets` (0x140195db0) is not decompiled.
-  - No skill BCMs are loaded yet (only the base `_PLAYER.bcm`); pad remapping (`kPadBlockTable`), D-pad mash inputs and the system-UI blanking are not ported. Key and pad bindings are placeholders, not XV2's defaults; Linux desktop builds have no gamepad support.
+  - No skill BCMs are loaded yet (only the base `_PLAYER.bcm`); pad remapping (`kPadBlockTable`), D-pad mash inputs and the system-UI blanking are not ported. Linux desktop builds have no gamepad support.
+  - The pad layer (`crates/toki-sim/src/pad.rs`) models the game's `CommandPadButton` slots as data: LT tap = step, LT hold = boost dash, LT with RT = ultimate menu. The `CommandPadButton` subclasses are not decompiled, so the 12-frame boost threshold and whether a held LT also steps first are unconfirmed. Keyboard keys are placeholders, not XV2's PC defaults. See `docs/CONTROLS.md`.
+  - Not in the game: the optional stamina-break assists (`FlickAssist::Lenient`, one-button stamina break).
 
 ### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)
 - **Current placeholder:** None.

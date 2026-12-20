@@ -6,22 +6,24 @@
 use toki_formats::bcm::BcmFile;
 
 use crate::command::dir;
-use crate::input::{PlayerInput, buttons};
+use crate::input::{PlayerInput, buttons, pad};
 use crate::rng::EmRandom;
 
-/// Buttons the scenario presses at random. Covers every bit the placeholder
-/// sim reads, plus a few it ignores (which must not change its state).
+/// Pad buttons the scenario presses at random, through the default layout
+/// ([`crate::pad::PadLayout::xv2_default`]): LT is tapped and held (step,
+/// boost dash, and with RT the ultimate menu), plus every button the
+/// placeholder sim or the demo BCM reads.
 const SCENARIO_BUTTONS: [u32; 10] = [
-    buttons::BOOST_DASH,
-    buttons::GUARD,
-    buttons::ASCEND,
-    buttons::DASH,
-    buttons::LIGHT,
-    buttons::HEAVY,
-    buttons::STEP,
-    buttons::LOCK_ON,
-    buttons::KIBLAST,
-    buttons::SKILL_MOD,
+    pad::LT,
+    pad::RB,
+    pad::SOUTH,
+    pad::LB,
+    pad::WEST,
+    pad::NORTH,
+    pad::EAST,
+    pad::RT,
+    pad::RS,
+    pad::EXTRA2,
 ];
 
 /// Generates "mashing" input for `players` slots that holds each choice for a

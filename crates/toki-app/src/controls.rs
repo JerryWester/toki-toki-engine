@@ -1,14 +1,23 @@
-//! Keyboard and gamepad mapping to the sim's [`PlayerInput`].
+//! Keyboard and gamepad mapping to the sim's [`PlayerInput`], and the
+//! player's control settings.
 //!
-//! Only this module knows about physical devices. The sim sees quantized
-//! [`PlayerInput`] values, so a remote player's input (later, over the
-//! network) is indistinguishable from a local one.
+//! Two layers, both rebindable from a `controls.cfg` text file (see
+//! `docs/CONTROLS.md`):
+//!
+//! - **Device to pad** (this module): keyboard keys and gamepad buttons set
+//!   [`pad`] bits in [`PlayerInput`]. Local to this machine; a remote peer
+//!   never needs to know about it.
+//! - **Pad to game** ([`ButtonMap`] / [`toki_sim::PadLayout`], in the sim):
+//!   which pad button is light attack, boost/step, the super menu and so on,
+//!   including the left trigger's context rules. Part of match setup, so
+//!   online both peers must use the same settings.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use toki_sim::PlayerInput;
-use toki_sim::input::buttons as btn;
+use toki_sim::input::pad;
 use toki_sim::math::radians_to_bam16;
+use toki_sim::{ButtonMap, FlickAssist, PadLayout, PlayerInput};
 use winit::keyboard::KeyCode;
 
 /// What the keyboard drives.
@@ -36,27 +45,214 @@ impl ControlMode {
     }
 }
 
-/// Keyboard bindings in fighter mode. Placeholders, not XV2's PC defaults.
-pub const KEY_BINDINGS: &[(KeyCode, u32)] = &[
-    (KeyCode::KeyJ, btn::LIGHT),
-    (KeyCode::KeyK, btn::HEAVY),
-    (KeyCode::KeyL, btn::KIBLAST),
-    // XV2's pad sets both the jump and ascend slots for one button.
-    (KeyCode::Space, btn::JUMP | btn::ASCEND),
-    (KeyCode::KeyC, btn::DASH),
-    (KeyCode::ControlLeft, btn::DASH),
-    (KeyCode::ShiftLeft, btn::BOOST_DASH),
-    (KeyCode::KeyQ, btn::GUARD),
-    (KeyCode::KeyE, btn::STEP),
-    (KeyCode::KeyU, btn::SKILL_MOD),
-    (KeyCode::KeyI, btn::ULT_MOD),
-    (KeyCode::KeyF, btn::LOCK_ON),
-    (KeyCode::KeyG, btn::SWITCH_TARGET),
+/// Default keyboard keys, each standing in for one pad button. Placeholders,
+/// not XV2's PC defaults.
+pub const DEFAULT_KEYS: &[(KeyCode, u32)] = &[
+    (KeyCode::KeyJ, pad::WEST),      // light
+    (KeyCode::KeyK, pad::NORTH),     // heavy
+    (KeyCode::KeyL, pad::EAST),      // ki blast
+    (KeyCode::Space, pad::SOUTH),    // jump / ascend
+    (KeyCode::KeyQ, pad::RB),        // guard
+    (KeyCode::KeyU, pad::RT),        // super menu
+    (KeyCode::ShiftLeft, pad::LT),   // boost (hold) / step (tap) / ult menu (with RT)
+    (KeyCode::KeyC, pad::LB),        // descend
+    (KeyCode::ControlLeft, pad::LB), // descend
+    (KeyCode::KeyF, pad::RS),        // lock on
+    (KeyCode::KeyG, pad::DPAD_UP),   // switch target
+    (KeyCode::KeyH, pad::EXTRA2),    // stamina break (heavy)
+    (KeyCode::KeyY, pad::EXTRA1),    // stamina break (light)
 ];
+
+/// Everything a player can change about their controls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlSettings {
+    pub keys: Vec<(KeyCode, u32)>,
+    pub buttons: ButtonMap,
+    pub flick_assist: FlickAssist,
+}
+
+impl Default for ControlSettings {
+    fn default() -> Self {
+        Self {
+            keys: DEFAULT_KEYS.to_vec(),
+            buttons: ButtonMap::default(),
+            flick_assist: FlickAssist::Original,
+        }
+    }
+}
+
+impl ControlSettings {
+    pub fn layout(&self) -> Arc<PadLayout> {
+        Arc::new(self.buttons.layout())
+    }
+
+    /// Applies a `controls.cfg` on top of these settings. Each line is
+    /// `key <KeyName> = <pad>`, `<function> = <pad>`, `boost_hold_frames = N`
+    /// or `flick_assist = original|lenient`; `#` starts a comment. Returns
+    /// one message per line it could not use.
+    pub fn apply_config(&mut self, text: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut keys_reset = false;
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = line.split_once('=') else {
+                errors.push(format!("line {}: expected `name = value`", n + 1));
+                continue;
+            };
+            let (lhs, rhs) = (lhs.trim(), rhs.trim().to_ascii_lowercase());
+            let result = if let Some(key) = lhs.strip_prefix("key ") {
+                // The first `key` line replaces the default keyboard map.
+                if !keys_reset {
+                    self.keys.clear();
+                    keys_reset = true;
+                }
+                match (key_from_name(key.trim()), pad_from_name(&rhs)) {
+                    (Some(k), Some(p)) => {
+                        self.keys.push((k, p));
+                        Ok(())
+                    }
+                    (None, _) => Err(format!("unknown key `{}`", key.trim())),
+                    (_, None) => Err(format!("unknown pad button `{rhs}`")),
+                }
+            } else {
+                self.apply_setting(&lhs.to_ascii_lowercase(), &rhs)
+            };
+            if let Err(e) = result {
+                errors.push(format!("line {}: {e}", n + 1));
+            }
+        }
+        errors
+    }
+
+    fn apply_setting(&mut self, name: &str, value: &str) -> Result<(), String> {
+        match name {
+            "boost_hold_frames" => {
+                self.buttons.boost_hold_frames = value
+                    .parse()
+                    .map_err(|_| format!("`{value}` is not a frame count"))?;
+                return Ok(());
+            }
+            "flick_assist" => {
+                self.flick_assist = match value {
+                    "original" => FlickAssist::Original,
+                    "lenient" => FlickAssist::Lenient,
+                    _ => {
+                        return Err(format!(
+                            "flick_assist is `original` or `lenient`, not `{value}`"
+                        ));
+                    }
+                };
+                return Ok(());
+            }
+            _ => {}
+        }
+        let b = &mut self.buttons;
+        let slot = match name {
+            "light" => &mut b.light,
+            "heavy" => &mut b.heavy,
+            "ki_blast" => &mut b.ki_blast,
+            "jump" => &mut b.jump,
+            "guard" => &mut b.guard,
+            "skill_menu" => &mut b.skill_menu,
+            "boost_step" => &mut b.boost_step,
+            "descend" => &mut b.descend,
+            "lock_on" => &mut b.lock_on,
+            "switch_target" => &mut b.switch_target,
+            "stamina_break_light" => &mut b.stamina_break_light,
+            "stamina_break_heavy" => &mut b.stamina_break_heavy,
+            "flick_forward" => &mut b.flick_forward,
+            _ => return Err(format!("unknown setting `{name}`")),
+        };
+        *slot = pad_from_name(value).ok_or_else(|| format!("unknown pad button `{value}`"))?;
+        Ok(())
+    }
+}
+
+/// Pad button names for `controls.cfg`. `none` unbinds.
+pub const PAD_NAMES: &[(&str, u32)] = &[
+    ("none", 0),
+    ("south", pad::SOUTH),
+    ("a", pad::SOUTH),
+    ("east", pad::EAST),
+    ("b", pad::EAST),
+    ("west", pad::WEST),
+    ("x", pad::WEST),
+    ("north", pad::NORTH),
+    ("y", pad::NORTH),
+    ("lb", pad::LB),
+    ("rb", pad::RB),
+    ("lt", pad::LT),
+    ("rt", pad::RT),
+    ("ls", pad::LS),
+    ("rs", pad::RS),
+    ("dpad_up", pad::DPAD_UP),
+    ("dpad_down", pad::DPAD_DOWN),
+    ("dpad_left", pad::DPAD_LEFT),
+    ("dpad_right", pad::DPAD_RIGHT),
+    ("start", pad::START),
+    ("select", pad::SELECT),
+    ("extra1", pad::EXTRA1),
+    ("extra2", pad::EXTRA2),
+    ("extra3", pad::EXTRA3),
+    ("extra4", pad::EXTRA4),
+];
+
+fn pad_from_name(name: &str) -> Option<u32> {
+    PAD_NAMES.iter().find(|(n, _)| *n == name).map(|&(_, b)| b)
+}
+
+/// Key names as winit's `KeyCode` spells them, for the keys a fighter is
+/// likely to use: `KeyA`..`KeyZ`, `Digit0`..`Digit9`, and a few others.
+fn key_from_name(name: &str) -> Option<KeyCode> {
+    use KeyCode::*;
+    const LETTERS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    if let Some(c) = name.strip_prefix("Key").filter(|c| c.len() == 1) {
+        let c = c.as_bytes()[0];
+        return c.is_ascii_uppercase().then(|| LETTERS[(c - b'A') as usize]);
+    }
+    if let Some(c) = name.strip_prefix("Digit").filter(|c| c.len() == 1) {
+        let c = c.as_bytes()[0];
+        return c.is_ascii_digit().then(|| DIGITS[(c - b'0') as usize]);
+    }
+    Some(match name {
+        "Space" => Space,
+        "ShiftLeft" => ShiftLeft,
+        "ShiftRight" => ShiftRight,
+        "ControlLeft" => ControlLeft,
+        "ControlRight" => ControlRight,
+        "AltLeft" => AltLeft,
+        "AltRight" => AltRight,
+        "Enter" => Enter,
+        "Backspace" => Backspace,
+        "CapsLock" => CapsLock,
+        "ArrowUp" => ArrowUp,
+        "ArrowDown" => ArrowDown,
+        "ArrowLeft" => ArrowLeft,
+        "ArrowRight" => ArrowRight,
+        "Semicolon" => Semicolon,
+        "Quote" => Quote,
+        "Comma" => Comma,
+        "Period" => Period,
+        "Slash" => Slash,
+        "BracketLeft" => BracketLeft,
+        "BracketRight" => BracketRight,
+        _ => return None,
+    })
+}
 
 /// Raw device state before quantization.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeviceState {
+    /// [`pad`] bits.
     pub buttons: u32,
     /// Stick `(x, y)`: `+x` right, `+y` forward, each in `[-1, 1]`.
     pub stick: (f32, f32),
@@ -79,7 +275,7 @@ impl DeviceState {
     /// Quantizes into the per-tick input, relative to the local camera yaw.
     pub fn to_player_input(self, camera_yaw_radians: f32) -> PlayerInput {
         PlayerInput {
-            buttons: self.buttons & btn::PAD_MASK,
+            buttons: self.buttons & pad::ALL,
             stick_x: PlayerInput::quantize_axis(self.stick.0),
             stick_y: PlayerInput::quantize_axis(self.stick.1),
             camera_yaw: radians_to_bam16(camera_yaw_radians),
@@ -87,9 +283,9 @@ impl DeviceState {
     }
 }
 
-pub fn keyboard_state(keys: &HashSet<KeyCode>) -> DeviceState {
+pub fn keyboard_state(keys: &HashSet<KeyCode>, bindings: &[(KeyCode, u32)]) -> DeviceState {
     let mut s = DeviceState::default();
-    for &(key, bits) in KEY_BINDINGS {
+    for &(key, bits) in bindings {
         if keys.contains(&key) {
             s.buttons |= bits;
         }
@@ -135,41 +331,41 @@ impl Gamepads {
         Self {}
     }
 
-    /// Drains events and reads the first connected pad.
-    ///
-    /// Mapping (placeholder): X light, Y heavy, B ki blast, A jump/ascend,
-    /// RT super modifier, LT ultimate modifier, LB guard, RB lock-on, right
-    /// stick click switch target, left stick click boost dash, D-pad down
-    /// descend, Select step.
+    /// Drains events and reads the first connected pad. Buttons map one to
+    /// one onto [`pad`] bits; what they do is the [`ButtonMap`]'s business.
     pub fn poll(&mut self) -> DeviceState {
         #[cfg(not(target_os = "linux"))]
         if let Some(gilrs) = &mut self.gilrs {
             use gilrs::{Axis, Button};
             while gilrs.next_event().is_some() {}
-            let Some((_, pad)) = gilrs.gamepads().next() else {
+            let Some((_, gp)) = gilrs.gamepads().next() else {
                 return DeviceState::default();
             };
             const MAP: &[(Button, u32)] = &[
-                (Button::West, btn::LIGHT),
-                (Button::North, btn::HEAVY),
-                (Button::East, btn::KIBLAST),
-                (Button::South, btn::JUMP | btn::ASCEND),
-                (Button::RightTrigger2, btn::SKILL_MOD),
-                (Button::LeftTrigger2, btn::ULT_MOD),
-                (Button::LeftTrigger, btn::GUARD),
-                (Button::RightTrigger, btn::LOCK_ON),
-                (Button::RightThumb, btn::SWITCH_TARGET),
-                (Button::LeftThumb, btn::BOOST_DASH),
-                (Button::DPadDown, btn::DASH),
-                (Button::Select, btn::STEP),
+                (Button::South, pad::SOUTH),
+                (Button::East, pad::EAST),
+                (Button::West, pad::WEST),
+                (Button::North, pad::NORTH),
+                (Button::LeftTrigger, pad::LB),
+                (Button::RightTrigger, pad::RB),
+                (Button::LeftTrigger2, pad::LT),
+                (Button::RightTrigger2, pad::RT),
+                (Button::LeftThumb, pad::LS),
+                (Button::RightThumb, pad::RS),
+                (Button::DPadUp, pad::DPAD_UP),
+                (Button::DPadDown, pad::DPAD_DOWN),
+                (Button::DPadLeft, pad::DPAD_LEFT),
+                (Button::DPadRight, pad::DPAD_RIGHT),
+                (Button::Start, pad::START),
+                (Button::Select, pad::SELECT),
             ];
             let mut s = DeviceState::default();
             for &(b, bits) in MAP {
-                if pad.is_pressed(b) {
+                if gp.is_pressed(b) {
                     s.buttons |= bits;
                 }
             }
-            let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
+            let (x, y) = (gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY));
             const DEADZONE: f32 = 0.15;
             s.stick = if x * x + y * y < DEADZONE * DEADZONE {
                 (0.0, 0.0)
@@ -179,5 +375,34 @@ impl Gamepads {
             return s;
         }
         DeviceState::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rebinds_keys_and_buttons() {
+        let mut s = ControlSettings::default();
+        let errors = s.apply_config(
+            "# swap boost/step and descend\n\
+             boost_step = lb\n\
+             descend = lt\n\
+             boost_hold_frames = 8\n\
+             flick_assist = lenient\n\
+             key KeyJ = x\n\
+             key ShiftLeft = lb  # now boost/step\n\
+             bogus = a\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(s.buttons.boost_step, pad::LB);
+        assert_eq!(s.buttons.descend, pad::LT);
+        assert_eq!(s.buttons.boost_hold_frames, 8);
+        assert_eq!(s.flick_assist, FlickAssist::Lenient);
+        assert_eq!(
+            s.keys,
+            vec![(KeyCode::KeyJ, pad::WEST), (KeyCode::ShiftLeft, pad::LB)]
+        );
     }
 }

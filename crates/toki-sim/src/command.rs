@@ -36,6 +36,7 @@ use toki_formats::bcm::{BcmEntry, BcmFile, BcmHoldType};
 use crate::checksum::{Checksum, StateHasher};
 use crate::input::{PlayerInput, buttons as btn};
 use crate::math;
+use crate::pad::{CommandPad, PadLayout, PadOutput};
 
 /// Ring length (`Command::m_ring20[64]`).
 pub const RING_LEN: usize = 64;
@@ -453,6 +454,30 @@ fn prev_idx(idx: usize) -> usize {
     idx.wrapping_sub(1) & RING_MASK
 }
 
+/// How a flick of the stick (the stamina-break input) is detected. Not in
+/// the game; a per-player option that both peers must agree on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlickAssist {
+    /// The game's rule: the stick must leave neutral (after
+    /// [`CommandTiming::flick_neutral`] neutral frames) at most
+    /// [`CommandTiming::flick_scan`] frames before the attack press, so the
+    /// flick and the press have to land within about 4 frames.
+    #[default]
+    Original,
+    /// The flick counts for [`LENIENT_FLICK_SCAN`] frames after the stick
+    /// leaves neutral and needs only [`LENIENT_FLICK_NEUTRAL`] neutral frames
+    /// before it.
+    Lenient,
+}
+
+/// [`FlickAssist::Lenient`]'s frames a flick stays live (game: 3).
+pub const LENIENT_FLICK_SCAN: i32 = 10;
+/// [`FlickAssist::Lenient`]'s neutral frames before a flick (game: 6).
+pub const LENIENT_FLICK_NEUTRAL: i32 = 3;
+/// Frames a [`crate::pad::Action::FlickForward`] press counts as a forward
+/// flick, from the frame it is pressed.
+pub const FLICK_BUTTON_FRAMES: u16 = 6;
+
 /// Port of `XG::Game::Battle::Command` (0x1050 bytes, owned at `Mob +0x4e8`).
 #[derive(Debug, Clone)]
 pub struct Command {
@@ -506,6 +531,12 @@ pub struct Command {
     hold_allowed: bool,             // m_holdAllowedF48
     forced_cmd: i32,                // m_forcedCmdFC0
     last_press_ticks: [i64; 32],    // m_lastPressTimeFC4
+    pad: CommandPad,                // m_padD48
+    pad_out: PadOutput,
+    /// Not in the game: see [`FlickAssist`].
+    flick_assist: FlickAssist,
+    /// Frames [`crate::pad::Action::FlickForward`] has been held.
+    flick_button_frames: u16,
 }
 
 impl Command {
@@ -556,6 +587,10 @@ impl Command {
             hold_allowed: false,
             forced_cmd: -1,
             last_press_ticks: [NEVER; 32],
+            pad: CommandPad::new(Arc::new(PadLayout::passthrough())),
+            pad_out: PadOutput::default(),
+            flick_assist: FlickAssist::Original,
+            flick_button_frames: 0,
         };
         cmd.initialize();
         cmd.set_control_enabled(true);
@@ -568,6 +603,31 @@ impl Command {
 
     /// Replaces the command trees (character load or skill change) and
     /// returns to the root.
+    pub fn pad_layout(&self) -> &Arc<PadLayout> {
+        self.pad.layout()
+    }
+
+    /// Sets the button layout that turns [`PlayerInput::buttons`] into BCM
+    /// bits. [`Command::new`] starts with [`PadLayout::passthrough`].
+    pub fn set_pad_layout(&mut self, layout: Arc<PadLayout>) {
+        self.pad.set_layout(layout);
+        self.pad_out = PadOutput::default();
+        self.flick_button_frames = 0;
+    }
+
+    pub fn flick_assist(&self) -> FlickAssist {
+        self.flick_assist
+    }
+
+    pub fn set_flick_assist(&mut self, assist: FlickAssist) {
+        self.flick_assist = assist;
+    }
+
+    /// This tick's BCM bits from the pad layout, before the ring.
+    pub fn pad_output(&self) -> PadOutput {
+        self.pad_out
+    }
+
     pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
         self.bcm = bcm;
         self.reset_bcm_state();
@@ -581,6 +641,14 @@ impl Command {
     /// which advances the ring). Call [`Self::update_command`] afterwards.
     pub fn update_input(&mut self, input: &PlayerInput, mob: &dyn CommandMob) {
         self.clock += 1;
+        // The game's pad objects update on their own, before Command reads
+        // them; the timers run whether or not Command samples this tick.
+        self.pad_out = self.pad.update(input.buttons);
+        self.flick_button_frames = if self.pad_out.flick_forward {
+            self.flick_button_frames.saturating_add(1)
+        } else {
+            0
+        };
         let (x, z) = input.pad_stick();
         self.pad_stick = Vec3::new(x, 0.0, z);
         self.pre_update_input(mob);
@@ -884,7 +952,7 @@ impl Command {
         }
         self.ring[next].stick = st;
 
-        let mut buttons = input.raw_buttons();
+        let mut buttons = self.pad_out.buttons & btn::PAD_MASK;
         let mut dir_flags = 0u32;
 
         if self.stick_tilt > 0.6 {
@@ -959,16 +1027,20 @@ impl Command {
                 dir_flags |= dir::CHARA_RIGHT;
             }
 
+            let (flick_scan, flick_neutral) = match self.flick_assist {
+                FlickAssist::Original => (self.timing.flick_scan, self.timing.flick_neutral),
+                FlickAssist::Lenient => (LENIENT_FLICK_SCAN, LENIENT_FLICK_NEUTRAL),
+            };
             if dir_flags & 0x0f != 0 {
                 let mut scan = prev_idx(next);
-                for _ in 0..self.timing.flick_scan {
+                for _ in 0..flick_scan {
                     if self.ring[scan].dir & 0x0f == 0 {
                         break;
                     }
                     scan = prev_idx(scan);
                 }
                 let mut had_neutral = true;
-                for _ in 0..self.timing.flick_neutral {
+                for _ in 0..flick_neutral {
                     if self.ring[scan].dir & 0x0f != 0 {
                         had_neutral = false;
                         break;
@@ -979,6 +1051,11 @@ impl Command {
                     dir_flags |= dir::FLICK;
                 }
             }
+        }
+        // Not in the game: the flick-forward button replaces the stick's
+        // character-relative direction with a forward flick.
+        if (1..=FLICK_BUTTON_FRAMES).contains(&self.flick_button_frames) {
+            dir_flags = (dir_flags & !0x0f) | dir::CHARA_FWD | dir::FLICK;
         }
 
         let hitstop = (mob.flags_54() >> 13) & 1 != 0 || mob.action_id() == 0xcc;
@@ -2426,6 +2503,10 @@ impl Checksum for Command {
             hold_allowed,
             forced_cmd,
             last_press_ticks,
+            pad,
+            pad_out,
+            flick_assist,
+            flick_button_frames,
         } = self;
         timing.checksum(h);
         control_type.checksum(h);
@@ -2471,6 +2552,11 @@ impl Checksum for Command {
         hold_allowed.checksum(h);
         forced_cmd.checksum(h);
         last_press_ticks.as_slice().checksum(h);
+        pad.checksum(h);
+        pad_out.buttons.checksum(h);
+        pad_out.flick_forward.checksum(h);
+        (*flick_assist as u8).checksum(h);
+        flick_button_frames.checksum(h);
     }
 }
 
@@ -2523,6 +2609,8 @@ mod tests {
         let mut f = Fighter::new(0, "test", Team::Alpha, Vec3::ZERO);
         f.facing = Vec3::Z;
         f.set_bcm(Arc::new(BcmSet::with_base(tree)));
+        // These tests write BCM bits straight into the input.
+        f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         f
     }
 
@@ -2634,6 +2722,44 @@ mod tests {
         tick(&mut f, input);
         let d = f.command.head_frame().dir;
         assert_eq!(d & 0x0f, dir::CHARA_RIGHT, "dir flags {d:#x}");
+    }
+
+    /// Heavy pressed after the stick has been forward for 7 frames: too late
+    /// for the game's flick, inside the lenient window.
+    fn late_flick_heavy(assist: FlickAssist) -> Option<i16> {
+        let mut f = fighter(crate::scenario::demo_bcm());
+        f.command.set_flick_assist(assist);
+        let fwd = PlayerInput {
+            stick_y: 127,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            tick(&mut f, press(0));
+        }
+        for _ in 0..7 {
+            tick(&mut f, fwd);
+        }
+        tick(
+            &mut f,
+            PlayerInput {
+                buttons: btn::HEAVY,
+                ..fwd
+            },
+        )
+    }
+
+    #[test]
+    fn lenient_flick_assist_widens_the_window() {
+        assert_ne!(late_flick_heavy(FlickAssist::Original), Some(30));
+        assert_eq!(late_flick_heavy(FlickAssist::Lenient), Some(30));
+    }
+
+    #[test]
+    fn stamina_break_button_needs_no_stick() {
+        let mut f = fighter(crate::scenario::demo_bcm());
+        f.set_controls(Arc::new(PadLayout::xv2_default()), FlickAssist::Original);
+        tick(&mut f, press(0));
+        assert_eq!(tick(&mut f, press(crate::input::pad::EXTRA2)), Some(30));
     }
 
     #[test]

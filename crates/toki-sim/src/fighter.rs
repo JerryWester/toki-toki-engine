@@ -4,8 +4,9 @@ use glam::Vec3;
 
 use crate::FIGHTER_HALF_HEIGHT;
 use crate::checksum::{Checksum, StateHasher};
-use crate::command::{BcmSet, Command, CommandMob, NodeRef};
+use crate::command::{BcmSet, Command, CommandMob, FlickAssist, NodeRef};
 use crate::input::{PlayerInput, buttons};
+use crate::pad::PadLayout;
 use crate::terrain::Heightfield;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,9 +122,22 @@ impl Fighter {
             max_stamina: 500.0,
             action: FighterAction::Idle,
             home: position,
-            command: Command::new(Arc::new(BcmSet::default())),
+            command: Self::default_command(),
             bac_action: None,
         }
+    }
+
+    fn default_command() -> Command {
+        let mut command = Command::new(Arc::new(BcmSet::default()));
+        command.set_pad_layout(Arc::new(PadLayout::xv2_default()));
+        command
+    }
+
+    /// Sets this player's button layout and flick assist. Part of match
+    /// setup: online, both peers must apply the same settings.
+    pub fn set_controls(&mut self, layout: Arc<PadLayout>, flick_assist: FlickAssist) {
+        self.command.set_pad_layout(layout);
+        self.command.set_flick_assist(flick_assist);
     }
 
     /// Installs the character's command trees and returns to the root.
@@ -164,9 +178,12 @@ impl Fighter {
     }
 
     /// Placeholder movement until `Mob` and `MobAction` are ported. Not
-    /// XV2's numbers; only here so the sync test has motion to check.
+    /// XV2's numbers; only here so the sync test has motion to check. Reads
+    /// the BCM bits the pad layout produced in [`Self::update_command`].
     pub fn apply_input(&mut self, input: &PlayerInput, dt: f32) {
-        if input.held(buttons::GUARD) {
+        let bits = self.command.pad_output().buttons;
+        let held = |b: u32| bits & b != 0;
+        if held(buttons::GUARD) {
             self.action = FighterAction::Guard;
             self.velocity *= 0.8;
             self.stamina = (self.stamina + 45.0 * dt).min(self.max_stamina);
@@ -174,11 +191,11 @@ impl Fighter {
             return;
         }
 
-        let vertical = input.held(buttons::ASCEND) as i32 - input.held(buttons::DASH) as i32;
+        let vertical = held(buttons::ASCEND) as i32 - held(buttons::DASH) as i32;
         let wish = (input.world_stick() + Vec3::Y * vertical as f32).clamp_length_max(1.0);
 
         let is_moving = wish.length_squared() > 0.01;
-        let can_boost = input.held(buttons::BOOST_DASH) && is_moving && self.stamina > 5.0;
+        let can_boost = held(buttons::BOOST_DASH) && is_moving && self.stamina > 5.0;
 
         let speed = if can_boost {
             self.action = FighterAction::BoostDash;

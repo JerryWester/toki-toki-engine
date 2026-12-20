@@ -9,7 +9,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use stage_loader::BattleBundle;
 use toki_render::Renderer;
-use controls::{ControlMode, Gamepads};
+use controls::{ControlMode, ControlSettings, Gamepads};
 use toki_sim::{BattleCamera, BattleWorld, BcmSet, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -49,6 +49,8 @@ struct App {
     camera: BattleCamera,
     control_mode: ControlMode,
     gamepads: Gamepads,
+    /// Player 1's keys, button layout and flick assist.
+    controls: ControlSettings,
     /// Last text shown in the command debug overlay.
     command_debug: String,
     pressed_keys: HashSet<KeyCode>,
@@ -64,12 +66,36 @@ struct App {
     canvas_id: String,
 }
 
+/// Default controls plus `controls.cfg` (native: the working directory;
+/// web: the `toki-controls` localStorage entry), if there is one.
+fn load_control_settings() -> ControlSettings {
+    let mut settings = ControlSettings::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let text = std::fs::read_to_string("controls.cfg").ok();
+    #[cfg(target_arch = "wasm32")]
+    let text = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item("toki-controls").ok().flatten());
+    if let Some(text) = text {
+        for e in settings.apply_config(&text) {
+            log::warn!("controls.cfg: {e}");
+        }
+        log::info!("loaded control settings");
+    }
+    settings
+}
+
 impl App {
     fn new(
         #[cfg(target_arch = "wasm32")] proxy: EventLoopProxy<AppEvent>,
         #[cfg(target_arch = "wasm32")] canvas_id: String,
     ) -> Self {
         let now = Instant::now();
+        let controls = load_control_settings();
+        let mut world = BattleWorld::new_training_arena();
+        if let Some(p1) = world.fighters.get_mut(world.player_index) {
+            p1.set_controls(controls.layout(), controls.flick_assist);
+        }
         Self {
             #[cfg(target_arch = "wasm32")]
             proxy,
@@ -77,10 +103,11 @@ impl App {
             renderer: None,
             pending_bundle: None,
             battle_ready: false,
-            world: BattleWorld::new_training_arena(),
+            world,
             camera: BattleCamera::default(),
             control_mode: ControlMode::FreeCamera,
             gamepads: Gamepads::new(),
+            controls,
             command_debug: String::new(),
             pressed_keys: HashSet::new(),
             mouse_dragging: false,
@@ -243,7 +270,7 @@ impl App {
                 cam_input.vertical = 0.0;
                 cam_input.fast = false;
                 cam_input.slow = false;
-                let state = controls::keyboard_state(&self.pressed_keys).merge(pad);
+                let state = controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
                 inputs[0] = state.to_player_input(self.camera.yaw);
             } else {
                 // A gamepad always drives player 1.
@@ -276,12 +303,13 @@ impl App {
             .map_or_else(|| "idle".to_owned(), |a| format!("BAC {} frame {}", a.bac_id, a.whole_frame()));
         let head = cmd.head_frame();
         format!(
-            "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}",
+            "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}\nflick assist: {:?}",
             self.control_mode.label(),
             cmd.bcm().base.as_ref().map_or(0, |b| b.entries.len()),
             cmd.active_cancel_mask(),
             head.buttons,
             head.dir,
+            cmd.flick_assist(),
         )
     }
 
