@@ -13,8 +13,8 @@
 
 use std::sync::Arc;
 
-use toki_sim::scenario::{ScriptedInputs, demo_bcm};
-use toki_sim::{BattleWorld, BcmSet, Simulation, SpawnTransform};
+use toki_sim::scenario::{ScriptedInputs, demo_bac, demo_bcm};
+use toki_sim::{BacSet, BattleWorld, BcmSet, Simulation, SpawnTransform};
 
 fn main() {
     let frames: usize = std::env::args()
@@ -25,8 +25,10 @@ fn main() {
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None::<SpawnTransform>);
     let bcm = Arc::new(BcmSet::with_base(demo_bcm()));
+    let bac = Arc::new(BacSet::with_chara(demo_bac()));
     for f in &mut world.fighters {
         f.set_bcm(Arc::clone(&bcm));
+        f.set_bac(Arc::clone(&bac));
     }
     let mut inputs = ScriptedInputs::new(1, 2);
     for frame in 1..=frames {

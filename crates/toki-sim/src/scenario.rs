@@ -3,6 +3,9 @@
 //! The inputs come from a fixed-seed [`EmRandom`], so every platform feeds the
 //! sim exactly the same sequence without storing a recording.
 
+use toki_formats::bac::{
+    BacAnimation, BacBcmCallback, BacEntry, BacFile, BacItemHeader, BacMovement, BacTypeItems,
+};
 use toki_formats::bcm::BcmFile;
 
 use crate::command::dir;
@@ -188,4 +191,65 @@ pub fn demo_bcm() -> BcmFile {
             ..Default::default()
         },
     ])
+}
+
+/// Length of every [`demo_bac`] action, in frames.
+pub const DEMO_ACTION_LENGTH: i16 = 40;
+/// First frame of every [`demo_bac`] action's combo cancel window.
+pub const DEMO_CANCEL_FROM: i16 = 12;
+/// Cancel categories the demo actions open: combo (0x100), skills
+/// (0x200/0x400) and 0x800/0x1000 (`receiver_type` 7/8).
+pub const DEMO_CANCEL_FLAGS: u32 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
+
+/// A `_PLAYER.bac` stand-in for [`demo_bcm`] (and the unit tests' trees):
+/// entries 0..64 are all 40-frame actions with a cancel window from frame
+/// 12, and the forward-flick heavy (30) lunges forward for 10 frames.
+pub fn demo_bac() -> BacFile {
+    let hdr = |start: i16, duration: i16| BacItemHeader {
+        start_time: start,
+        duration,
+        unk04: 0,
+        cond_flags: 0,
+    };
+    let entries = (0..64)
+        .map(|i| {
+            let mut types = vec![
+                BacTypeItems::Animation(vec![BacAnimation {
+                    hdr: hdr(0, DEMO_ACTION_LENGTH),
+                    ean_type: 5,
+                    ean_index: i as i16,
+                    flags: 0,
+                    frame_start: 0,
+                    frame_end: DEMO_ACTION_LENGTH,
+                    frame_loop: -1,
+                    unk16: 0,
+                    speed: 1.0,
+                    blend_weight: 1.0,
+                    blend_time: 0.0,
+                }]),
+                BacTypeItems::BcmCallback(vec![BacBcmCallback {
+                    hdr: hdr(DEMO_CANCEL_FROM, DEMO_ACTION_LENGTH - DEMO_CANCEL_FROM),
+                    cancel_flags: DEMO_CANCEL_FLAGS,
+                }]),
+            ];
+            if i == 30 {
+                types.push(BacTypeItems::Movement(vec![BacMovement {
+                    hdr: hdr(0, 10),
+                    flags: 0,
+                    vel: [0.0, 0.0, 20.0],
+                    accel: [0.0, 0.0, -30.0],
+                }]));
+            }
+            BacEntry {
+                index: i,
+                flags: 0,
+                unk06: 0,
+                types,
+            }
+        })
+        .collect();
+    BacFile {
+        header_floats: [0.0; 12],
+        entries,
+    }
 }

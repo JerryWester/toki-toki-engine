@@ -4,8 +4,9 @@ use glam::Vec3;
 
 use crate::FIGHTER_HALF_HEIGHT;
 use crate::checksum::{Checksum, StateHasher};
-use crate::command::{BcmSet, Command, CommandMob, FlickAssist, NodeRef};
+use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
 use crate::input::{PlayerInput, buttons};
+use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
 use crate::pad::PadLayout;
 use crate::terrain::Heightfield;
 
@@ -46,56 +47,34 @@ pub struct Fighter {
     pub home: Vec3,
     /// Input ring and BCM evaluator (`Mob +0x4e8`).
     pub command: Command,
-    /// Stand-in for `MobAction` until it is ported: the BAC action the last
-    /// command started.
-    pub bac_action: Option<PlaceholderAction>,
+    /// BAC timeline runner (`Mob +0x11d0`): the action the last command
+    /// started.
+    pub mob_action: MobAction,
 }
 
-/// A committed command's action, timed by fixed placeholder numbers instead
-/// of the BAC entry (which `MobAction` will read).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlaceholderAction {
-    pub node: NodeRef,
-    pub bac_id: i16,
-    /// 16.16 fixed-point frame, like `MobAction::GetCurrentFrame`.
-    pub frame: u32,
-}
-
-impl PlaceholderAction {
-    /// Frames until the action ends and the command tree returns to its root.
-    pub const LENGTH: u32 = 40;
-    /// First frame of the combo cancel window.
-    pub const CANCEL_FROM: u32 = 12;
-    /// Categories the window opens: combo (0x100), skills (0x200/0x400),
-    /// and 0x800/0x1000 (`receiver_type` 7/8).
-    pub const CANCEL_CATEGORIES: u32 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
-
-    pub fn whole_frame(&self) -> u32 {
-        self.frame >> 16
-    }
-}
-
-/// What the placeholder fighter tells its [`Command`].
-struct FighterMobView {
+/// What the fighter tells its [`Command`].
+struct FighterMobView<'a> {
     facing: Vec3,
     has_target: bool,
-    action: Option<PlaceholderAction>,
+    action: &'a MobAction,
 }
 
-impl CommandMob for FighterMobView {
+impl CommandMob for FighterMobView<'_> {
     fn action_id(&self) -> i32 {
-        self.action.map_or(-1, |a| a.bac_id as i32)
+        self.action.action_id()
     }
     fn action_frame(&self) -> u32 {
-        self.action.map_or(0, |a| a.frame)
+        if self.action.is_active() {
+            self.action.frame() as u32
+        } else {
+            0
+        }
     }
     fn has_cancel_mask(&self, mask: u32) -> i32 {
-        (self.action.is_some() && mask & PlaceholderAction::CANCEL_CATEGORIES != 0) as i32
+        self.action.cancel_window_count(mask)
     }
     fn check_cancel_flag(&self, mask: u32, frame: i32) -> bool {
-        self.action.is_some()
-            && mask & PlaceholderAction::CANCEL_CATEGORIES != 0
-            && frame >= PlaceholderAction::CANCEL_FROM as i32
+        self.action.is_active() && self.action.is_in_cancel_window(mask, frame)
     }
     fn has_lock_target(&self) -> bool {
         self.has_target
@@ -103,6 +82,19 @@ impl CommandMob for FighterMobView {
     fn facing(&self) -> Vec3 {
         self.facing
     }
+}
+
+/// The action id a committed command starts. Skill BCMs already carry
+/// absolute ids (`PatchBcmSkillOffsets`); the character BCM's ids are local
+/// to `_PLAYER.bac`, so they get its slot base. The `Mob` code that does
+/// this is not decompiled, so the base-BCM offset is inferred from the BAC
+/// slot table.
+pub fn command_action_id(result: &CommandResult) -> Option<i32> {
+    let bac = result.bac_id()? as i32;
+    Some(match result.node?.slot {
+        BcmSlot::Base => bac + SLOT_BASE_IDS[slot::CHARA],
+        BcmSlot::Skill(_) => bac,
+    })
 }
 
 impl Fighter {
@@ -123,7 +115,7 @@ impl Fighter {
             action: FighterAction::Idle,
             home: position,
             command: Self::default_command(),
-            bac_action: None,
+            mob_action: MobAction::new(Arc::new(BacSet::default())),
         }
     }
 
@@ -143,44 +135,53 @@ impl Fighter {
     /// Installs the character's command trees and returns to the root.
     pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
         self.command.set_bcm(bcm);
-        self.bac_action = None;
+        self.mob_action.stop();
     }
 
-    fn mob_view(&self, has_target: bool) -> FighterMobView {
-        FighterMobView {
-            facing: self.facing,
-            has_target,
-            action: self.bac_action,
-        }
+    /// Installs the character's BAC files and stops the current action.
+    pub fn set_bac(&mut self, bac: Arc<BacSet>) {
+        self.mob_action.set_bac(bac);
     }
 
-    /// Advances the placeholder action, samples input into the command ring
-    /// and evaluates the BCM tree. A match starts a new placeholder action.
+    /// Advances the current action, samples input into the command ring and
+    /// evaluates the BCM tree. A match starts its BAC action.
     pub fn update_command(&mut self, input: &PlayerInput, has_target: bool) {
-        if let Some(action) = &mut self.bac_action {
-            action.frame += 1 << 16;
-            if action.whole_frame() >= PlaceholderAction::LENGTH {
-                self.bac_action = None;
+        if self.mob_action.is_active() {
+            self.mob_action.advance();
+            if self.mob_action.is_finished() {
+                // Stand-in for the `Mob` state machine, which returns to
+                // neutral when an attack ends.
+                self.mob_action.stop();
                 self.command.reset_bcm_state();
             }
         }
-        let view = self.mob_view(has_target);
+        let view = FighterMobView {
+            facing: self.facing,
+            has_target,
+            action: &self.mob_action,
+        };
         self.command.update_input(input, &view);
         let result = self.command.update_command(&view);
-        if let (true, Some(node), Some(bac_id)) = (result.is_valid(), result.node, result.bac_id())
+        if result.is_valid()
+            && let Some(id) = command_action_id(&result)
         {
-            self.bac_action = Some(PlaceholderAction {
-                node,
-                bac_id,
-                frame: 0,
-            });
+            self.mob_action.start_action(id);
         }
     }
 
-    /// Placeholder movement until `Mob` and `MobAction` are ported. Not
+    /// Placeholder movement until `Mob` is ported (BAC movement items, when
+    /// active, take over). Not
     /// XV2's numbers; only here so the sync test has motion to check. Reads
     /// the BCM bits the pad layout produced in [`Self::update_command`].
     pub fn apply_input(&mut self, input: &PlayerInput, dt: f32) {
+        if let Some(local) = self.mob_action.movement() {
+            // BAC movement drives the body while it is active.
+            let fwd = Vec3::new(self.facing.x, 0.0, self.facing.z).normalize_or(Vec3::Z);
+            let right = Vec3::Y.cross(fwd);
+            self.velocity = right * local.x + Vec3::Y * local.y + fwd * local.z;
+            self.position += self.velocity * dt;
+            return;
+        }
         let bits = self.command.pad_output().buttons;
         let held = |b: u32| bits & b != 0;
         if held(buttons::GUARD) {
@@ -267,7 +268,7 @@ impl Checksum for Fighter {
             action,
             home,
             command,
-            bac_action,
+            mob_action,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -285,18 +286,6 @@ impl Checksum for Fighter {
         action.checksum(h);
         home.checksum(h);
         command.checksum(h);
-        match bac_action {
-            None => 0u8.checksum(h),
-            Some(PlaceholderAction {
-                node,
-                bac_id,
-                frame,
-            }) => {
-                1u8.checksum(h);
-                node.checksum(h);
-                bac_id.checksum(h);
-                frame.checksum(h);
-            }
-        }
+        mob_action.checksum(h);
     }
 }

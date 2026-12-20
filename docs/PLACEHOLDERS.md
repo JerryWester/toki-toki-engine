@@ -12,7 +12,7 @@
 | Character Assembly | Placeholder (filename globbing; no `.bcs`) | `crates/toki-formats/src/chara.rs` | `CharacterFileTable`, `.bcs` |
 | Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Placeholder** (`Fighter` struct) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
-| **Combat: Mob Actions** | **Parser ready** (`#BAC` binary parser done; runtime `MobAction` executor pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::MobAction` |
+| **Combat: Mob Actions** | **Partly ported** (timeline, slot resolution, trigger windows, cancel windows, time scale, movement; hitboxes/effects/camera/sound pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/mob_action.rs` | `XG::Game::Battle::MobAction` |
 | **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-sim/src/pad.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
@@ -41,21 +41,18 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
   - Transformations / Awoken skills (part-set swaps, stat multipliers, aura/hair changes, drain rules).
 
 ### 1.2 Mob Actions (`XG::Game::Battle::MobAction`, `#BAC`)
-- **Current state:** `#BAC` binary parser (`crates/toki-formats/src/bac.rs`) decodes `CMN.bac`, `<CODE>_PLAYER.bac`, and skill `.bac` files (`BacType00Animation` through `BacType1EMobParam`). Runtime `MobAction` timeline execution is not implemented yet.
-- **Needs reimplementation & accuracy check:**
-  - Frame-accurate 60Hz action timeline execution (`MobAction` 16.16 fixed-point frame advancement, `CheckBacEntryCondition`, slot resolution `CMN` / char / skill):
-    - Animation triggers (`.ean` clip + start/end/loop frames, playback speed, blend duration, `CMN.ean` vs. character `.ean`).
-    - Hitbox activation windows (referencing `#BDM` entries and bone attachments).
-    - Action-driven movement / velocity / homing / teleport steps.
-    - Invincibility, super-armor, guard, and counter frames.
-    - Cancel / chain windows (`BCM` flag gating across `m_cancelWindows180[20]`).
-    - Shot spawns (`#BSA`), VFX spawns (`.eepk`), SFX triggers, camera animations (`.cam.ean`), screen vibration (`MobActionVibration`), and time-scale / hitstop events.
-    - Throw / grab victim bone-locking and state handoff.
+- **Current state:** `#BAC` binary parser (`crates/toki-formats/src/bac.rs`) decodes `CMN.bac`, `<CODE>_PLAYER.bac`, and skill `.bac` files (`BacType00Animation` through `BacType1EMobParam`). `crates/toki-sim/src/mob_action.rs` ports `MobAction`'s timeline: `StartAction` / `ResolveBacFile` over the 15 BAC slots (`InitBacSlotTable` bases 0/1000/1100/1500..2400), the 16.16 frame cursor, `CheckBacEntryCondition`'s window test (`sub_1400bdc10`, read from the exe), `vf12` cancel windows feeding `Command`, type 0x04 time scale and type 0x02 movement. Each fighter loads `<CODE>_PLAYER.bac` and `CMN.bac`; a committed command starts its BAC entry and the fighter returns to neutral when it ends.
+- **Stand-ins and gaps:**
+  - The frame advances by the tick (the game reads it back from the animation sequencer); animations with `frame_end = -1` use their item duration instead of the EAN clip length; every animation item counts as the main layer (`MobBody::IsMainAnimLayer` is not decompiled).
+  - Movement applies `vel + accel * t` in character space; the real `sub_1400d2470` is not decompiled.
+  - Base-BCM BAC ids are offset by the character slot base (1000); the `Mob` code that does this is not decompiled.
+  - Item condition flags (`m_flagsB0`, throw partner, camera focus) pass unconditionally.
+  - Not run yet: hitboxes (needs `Hit` / `#BDM`), invulnerability, tracking, charge, effects, projectiles, camera, sound, part invisibility, status flags, type 0x0f functions, throws, physics, homing, eye movement, and the `Mob` state machine that decides what happens when an action ends.
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
 - **Current state:** `crates/toki-sim/src/command.rs` ports `Command` from the decomp function by function: the 64-frame `CommandInputFrame` ring, `vf02`/`vf03`/`vf04` sampling (camera- and character-relative directions, flicks, hitstop-extended buffering), the `vf05`..`vf30` button queries, hold loops (`vf32`..`vf34`), `vf37` cancel categories, and `EvaluateBcm` / `SearchBcmBranch` / `CanExecuteBcmEntry` / `CommitRingResult`. Each fighter loads `<CODE>_PLAYER.bcm` from `data.cpk`. Keyboard and gamepad map to `PlayerInput` in `crates/toki-app/src/controls.rs` (`Tab` switches the keyboard between the free camera and player 1).
 - **Remaining gaps:**
-  - Everything `Command` asks its `Mob` (`CommandMob` trait: flags, `MobAction` cancel windows, `CheckBcmMobCond`/`CheckBcmResources`/`CheckBcmBacEntry`, skill locks) is stubbed. A `PlaceholderAction` (40 frames, combo window from frame 12) stands in for `MobAction` until step 2.
+  - Everything `Command` asks its `Mob` (`CommandMob` trait: flags, `MobAction` cancel windows, `CheckBcmMobCond`/`CheckBcmResources`/`CheckBcmBacEntry`, skill locks) is stubbed. Cancel windows come from the ported `MobAction`.
   - Timing globals `g_141581800..g_141581814` (6, 6, 24, 6, 12, 3 frames) and the skill BAC bases `g_14157f99c` (1500 + 100 per slot) were read from DBXV2.exe 1.27.00 (static initializers and battle setup). `PatchBcmSkillOffsets` (0x140195db0) is not decompiled.
   - No skill BCMs are loaded yet (only the base `_PLAYER.bcm`); pad remapping (`kPadBlockTable`), D-pad mash inputs and the system-UI blanking are not ported. Linux desktop builds have no gamepad support.
   - The pad layer (`crates/toki-sim/src/pad.rs`) models the game's `CommandPadButton` slots as data: LT tap = step, LT hold = boost dash, LT with RT = ultimate menu. The `CommandPadButton` subclasses are not decompiled, so the 12-frame boost threshold and whether a held LT also steps first are unconfirmed. Keyboard keys are placeholders, not XV2's PC defaults. See `docs/CONTROLS.md`.
