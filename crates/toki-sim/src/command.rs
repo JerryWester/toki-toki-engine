@@ -23,9 +23,10 @@
 //! - **Not ported:** the system-UI blanking in `vf03`, pad-slot remapping
 //!   under `Mob +0x78 & 0x80` (`kPadBlockTable`), and the D-pad mash inputs in
 //!   `vf04` (there is no D-pad in [`PlayerInput`] yet).
-//! - **Timing globals** `g_141581800..g_141581814` live in the game's data
-//!   section and have not been read yet; [`CommandTiming::DEFAULT`] holds
-//!   guesses that need checking against the executable.
+//! - **Timing globals** `g_141581800..g_141581814` are zero-initialized
+//!   data that six static initializers (0x140002cf0..0x140002dd2) fill with
+//!   `frames / g_1415817fc`, where `g_1415817fc = (int)(60.0 / target_fps)`
+//!   is 1 at the game's 60 fps. [`CommandTiming::DEFAULT`] holds the results.
 
 use std::sync::Arc;
 
@@ -138,15 +139,15 @@ pub struct CommandTiming {
 }
 
 impl CommandTiming {
-    /// GUESSES, not read from the game yet. Replace with the values at
-    /// 0x141581800..0x141581817 in DBXV2.exe 1.27.00.
+    /// Values from DBXV2.exe 1.27.00's static initializers at 60 fps
+    /// (each is `N / g_1415817fc`, and `g_1415817fc` is 1 at 60 fps).
     pub const DEFAULT: Self = Self {
-        input_buffer: 8,
-        multi_button: 3,
-        tap_window: 15,
-        flick_neutral: 3,
-        double_tap_ascend: 15,
-        flick_scan: 6,
+        input_buffer: 6,
+        multi_button: 6,
+        tap_window: 24,
+        flick_neutral: 6,
+        double_tap_ascend: 12,
+        flick_scan: 3,
     };
 }
 
@@ -156,19 +157,34 @@ impl Default for CommandTiming {
     }
 }
 
+/// `g_14157f99c` as battle setup writes it: skill slot `i`'s BAC entries are
+/// merged into the character's BAC at `1500 + 100 * i`.
+pub const SKILL_BAC_BASE: [i32; 9] = [1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300];
+
 /// A fighter's command trees: the character `_PLAYER.bcm` plus equipped
 /// skill BCMs. Static data loaded from `data.cpk`, shared between snapshots.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BcmSet {
     /// `m_baseBcmD50`.
     pub base: Option<BcmFile>,
     /// `m_skillBcmD58[9]`, indexed like [`SKILL_INPUT_MASKS`].
     pub skills: [Option<BcmFile>; 9],
     /// `g_14157f99c[9]`: BAC id offset per skill slot, applied by
-    /// [`patch_bcm_skill_offsets`]. The decomp's `Mob` TU names the same
-    /// address `g_mob_level_thresholds`, so its meaning is unsettled; zero
-    /// until it is read from the game.
+    /// [`patch_bcm_skill_offsets`]. Filled at battle setup (0x1400ed820,
+    /// again near 0x1400f56e0) with [`SKILL_BAC_BASE`]. The decomp's `Mob` TU
+    /// names the same address `g_mob_level_thresholds`, which these values
+    /// do not support.
     pub skill_bac_base: [i32; 9],
+}
+
+impl Default for BcmSet {
+    fn default() -> Self {
+        Self {
+            base: None,
+            skills: Default::default(),
+            skill_bac_base: SKILL_BAC_BASE,
+        }
+    }
 }
 
 impl BcmSet {
