@@ -60,6 +60,8 @@ cd web
 npm run build:all
 ```
 
+Every push to `main` builds this bundle and deploys it to GitHub Pages via `.github/workflows/pages.yml` (it can also be run by hand from the Actions tab). The hosted page still asks you to pick your own `data.cpk`; nothing from the game is uploaded.
+
 ## Controls (Starter Arena)
 
 | Input | Action |
