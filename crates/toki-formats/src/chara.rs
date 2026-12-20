@@ -41,6 +41,10 @@ pub struct CharaDef {
     pub ean: Option<String>,
     /// `{code}_PLAYER.bcm`: the character's battle command tree.
     pub bcm: Option<String>,
+    /// `{code}_PLAYER.bac`: the character's actions.
+    pub bac: Option<String>,
+    /// `CMN/CMN.bac`: actions shared by every character.
+    pub cmn_bac: Option<String>,
     pub parts: Vec<CharaPartDef>,
 }
 
@@ -56,6 +60,8 @@ impl CharaDef {
         }
         let ean = format!("{dir}{code}.ean");
         let bcm = format!("{dir}{code}_PLAYER.bcm");
+        let bac = format!("{dir}{code}_PLAYER.bac");
+        let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
 
         let part_prefix = format!("{dir}{code}_{costume:03}_");
         let mut part_stems: Vec<String> = toc
@@ -96,6 +102,8 @@ impl CharaDef {
             esk,
             ean: exists(&ean).then_some(ean),
             bcm: exists(&bcm).then_some(bcm),
+            bac: exists(&bac).then_some(bac),
+            cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
             parts,
         })
     }
@@ -106,8 +114,8 @@ impl CharaDef {
         if let Some(ean) = &self.ean {
             out.push(ean.clone());
         }
-        if let Some(bcm) = &self.bcm {
-            out.push(bcm.clone());
+        for p in [&self.bcm, &self.bac, &self.cmn_bac].into_iter().flatten() {
+            out.push(p.clone());
         }
         for p in &self.parts {
             for path in [
@@ -177,6 +185,10 @@ pub struct CharaAsset {
     pub ean: Option<Ean>,
     /// Parsed `{code}_PLAYER.bcm` command tree.
     pub bcm: Option<crate::bcm::BcmFile>,
+    /// Parsed `{code}_PLAYER.bac`.
+    pub bac: Option<crate::bac::BacFile>,
+    /// Parsed `CMN.bac`.
+    pub cmn_bac: Option<crate::bac::BacFile>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -429,6 +441,20 @@ pub fn build_character<'a>(
         }
     });
 
+    let mut parse_bac = |path: Option<&str>| {
+        let path = path?;
+        let bytes = files(path)?;
+        match crate::bac::BacFile::parse(bytes) {
+            Ok(bac) => Some(bac),
+            Err(err) => {
+                warnings.push(format!("{path}: {err}"));
+                None
+            }
+        }
+    };
+    let bac = parse_bac(def.bac.as_deref());
+    let cmn_bac = parse_bac(def.cmn_bac.as_deref());
+
     Ok(CharaAsset {
         code: def.code.clone(),
         costume: def.costume,
@@ -436,6 +462,8 @@ pub fn build_character<'a>(
         inv_bind,
         ean,
         bcm,
+        bac,
+        cmn_bac,
         draws,
         textures,
         warnings,

@@ -10,7 +10,7 @@ use glam::Vec3;
 use stage_loader::BattleBundle;
 use toki_render::Renderer;
 use controls::{ControlMode, ControlSettings, Gamepads};
-use toki_sim::{BattleCamera, BattleWorld, BcmSet, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
+use toki_sim::{BacSet, BattleCamera, BattleWorld, BcmSet, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -157,6 +157,13 @@ impl App {
                 }
                 None => log::warn!("{}: no {}_PLAYER.bcm; commands disabled", fighter.name, chara.code),
             }
+            let mut bac = BacSet::default();
+            bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
+            bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
+            if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
+                log::warn!("{}: no {}_PLAYER.bac; commands start no actions", fighter.name, chara.code);
+            }
+            fighter.set_bac(Arc::new(bac));
         }
 
         self.camera = BattleCamera::default();
@@ -298,9 +305,17 @@ impl App {
             (Some(n), Some(bac)) => format!("#{} -> BAC {bac}", n.index),
             _ => "none".to_owned(),
         };
-        let action = f
-            .bac_action
-            .map_or_else(|| "idle".to_owned(), |a| format!("BAC {} frame {}", a.bac_id, a.whole_frame()));
+        let act = &f.mob_action;
+        let action = if act.is_active() {
+            format!(
+                "action {} frame {}/{}",
+                act.action_id(),
+                act.frame() >> 16,
+                act.end_frame() >> 16
+            )
+        } else {
+            "idle".to_owned()
+        };
         let head = cmd.head_frame();
         format!(
             "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}\nflick assist: {:?}",

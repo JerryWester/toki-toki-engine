@@ -15,9 +15,9 @@
 //!   add exactly `1.0` per tick.
 //! - **The owning `Mob` is a trait.** Everything `Command` reads from its
 //!   `Mob` (`CommandMobView` in the decomp: flags, `MobAction` cancel windows,
-//!   resource checks) goes through [`CommandMob`]. Until `Mob` and
-//!   `MobAction` are ported, the defaults and `crate::fighter`'s placeholder
-//!   view stand in.
+//!   resource checks) goes through [`CommandMob`]. Cancel windows come from
+//!   the ported `crate::mob_action::MobAction`; until `Mob` is ported, the
+//!   trait's defaults stand in for the rest.
 //! - **BCM files are indices, not pointers.** `BcmFile*`/`BcmEntry*` become
 //!   [`BcmSlot`] plus an entry index into `toki_formats::bcm::BcmFile`.
 //! - **Not ported:** the system-UI blanking in `vf03`, pad-slot remapping
@@ -2563,7 +2563,9 @@ impl Checksum for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fighter::{Fighter, PlaceholderAction, Team};
+    use crate::fighter::{Fighter, Team};
+    use crate::mob_action::BacSet;
+    use crate::scenario::{DEMO_ACTION_LENGTH, DEMO_CANCEL_FROM, demo_bac};
 
     use crate::scenario::{BcmSpec as Spec, build_bcm as bcm};
 
@@ -2609,6 +2611,7 @@ mod tests {
         let mut f = Fighter::new(0, "test", Team::Alpha, Vec3::ZERO);
         f.facing = Vec3::Z;
         f.set_bcm(Arc::new(BcmSet::with_base(tree)));
+        f.set_bac(Arc::new(BacSet::with_chara(demo_bac())));
         // These tests write BCM bits straight into the input.
         f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         f
@@ -2649,7 +2652,7 @@ mod tests {
         tick(&mut f, press(0));
         assert_eq!(tick(&mut f, press(btn::LIGHT)), None);
         let mut got = None;
-        for _ in 0..PlaceholderAction::CANCEL_FROM + 2 {
+        for _ in 0..DEMO_CANCEL_FROM + 2 {
             got = got.or(tick(&mut f, press(0)));
         }
         assert_eq!(got, None, "an early press must not leak into the window");
@@ -2663,7 +2666,7 @@ mod tests {
         tick(&mut f, press(0));
         assert_eq!(tick(&mut f, press(btn::LIGHT)), Some(10));
         // Idle until 4 frames before the window, then tap.
-        while f.bac_action.unwrap().whole_frame() + 4 < PlaceholderAction::CANCEL_FROM {
+        while (f.mob_action.frame() >> 16) + 4 < DEMO_CANCEL_FROM as i32 {
             tick(&mut f, press(0));
         }
         assert_eq!(tick(&mut f, press(btn::LIGHT)), None);
@@ -2679,10 +2682,10 @@ mod tests {
         let mut f = fighter(combo_tree());
         tick(&mut f, press(0));
         tick(&mut f, press(btn::LIGHT));
-        for _ in 0..PlaceholderAction::LENGTH + 1 {
+        for _ in 0..DEMO_ACTION_LENGTH + 1 {
             tick(&mut f, press(0));
         }
-        assert!(f.bac_action.is_none());
+        assert!(!f.mob_action.is_active());
         assert_eq!(f.command.current_node().map(|n| n.index), Some(0));
         assert_eq!(tick(&mut f, press(btn::HEAVY)), Some(20));
     }

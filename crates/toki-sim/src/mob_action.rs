@@ -1,0 +1,593 @@
+//! Port of `XG::Game::Battle::MobAction`: the BAC timeline runner.
+//!
+//! A `MobAction` plays one BAC entry (an "action") at a time: it resolves
+//! the action id against the fighter's BAC files, keeps a 16.16 fixed-point
+//! frame cursor, and tells the rest of the fighter which timeline items are
+//! active this tick (`CheckBacEntryCondition`). `Command` asks it for cancel
+//! windows (BAC type 0x07).
+//!
+//! Differences from the game, all deliberate for now:
+//!
+//! - **The frame advances by the tick, not the animation.** In the game
+//!   `AdvanceFrame` reads the frame back from the body's animation sequencer;
+//!   the sim has no animation, so it takes the sequencer-less path
+//!   (`frame += dt * 60 * 65536`) as an exact `0x10000` per tick, scaled by
+//!   the active BAC time scale (type 0x04).
+//! - **Animation length.** An animation item with `frame_end == -1` ends at
+//!   the EAN's frame count, which the sim does not load; the item's own
+//!   duration stands in. With no animation item at all, the action ends at
+//!   the last item's end.
+//! - **"Main animation layer".** `MobBody::IsMainAnimLayer` is not
+//!   decompiled; every animation item counts.
+//! - **Only timeline, cancel windows, time scale and movement** are run.
+//!   Hitboxes, effects, camera, sound and the type 0x0f functions wait for
+//!   `Hit`, rendering and the rest of `Mob`.
+//! - **The `Mob` driver is not decompiled.** When an action ends, the
+//!   fighter returns to neutral (see `crate::fighter`).
+
+use std::sync::Arc;
+
+use glam::Vec3;
+use toki_formats::bac::{BacEntry, BacFile, BacItemHeader, BacTypeItems};
+
+use crate::checksum::{Checksum, StateHasher};
+
+/// `m_bacSlots28` indices.
+pub mod slot {
+    /// `CMN.bac`.
+    pub const CMN: usize = 0;
+    /// The character's `_PLAYER.bac`.
+    pub const CHARA: usize = 1;
+    pub const CHARA2: usize = 2;
+    /// First of the nine equipped skill BACs (5..=13).
+    pub const SKILL0: usize = 5;
+}
+
+/// Number of BAC slots (`m_bacSlots28[15]`).
+pub const SLOT_COUNT: usize = 15;
+
+/// `g_14157f988[15]` as `InitBacSlotTable` (0x1400ed6a0) fills it outside
+/// the alternate battle mode: action id base per BAC slot.
+pub const SLOT_BASE_IDS: [i32; SLOT_COUNT] = [
+    0, 1000, 1100, 0, 0, 1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2400,
+];
+
+/// A fighter's BAC files. Static data, shared between snapshots.
+#[derive(Debug)]
+pub struct BacSet {
+    pub slots: [Option<BacFile>; SLOT_COUNT],
+    pub base_ids: [i32; SLOT_COUNT],
+}
+
+impl Default for BacSet {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            base_ids: SLOT_BASE_IDS,
+        }
+    }
+}
+
+impl BacSet {
+    pub fn with_chara(bac: BacFile) -> Self {
+        let mut set = Self::default();
+        set.slots[slot::CHARA] = Some(bac);
+        set
+    }
+
+    /// `ResolveBacFile` (0x1400ee540) without its fallback: the slot and
+    /// local index that hold `action_id`, searching the highest slot first.
+    pub fn resolve(&self, action_id: i32) -> Option<(usize, usize)> {
+        (0..SLOT_COUNT).rev().find_map(|i| {
+            let bac = self.slots[i].as_ref()?;
+            let local = action_id - self.base_ids[i];
+            let entry = usize::try_from(local)
+                .ok()
+                .and_then(|l| bac.entries.get(l))?;
+            (!entry.is_empty()).then_some((i, local as usize))
+        })
+    }
+
+    fn entry(&self, at: (usize, usize)) -> Option<&BacEntry> {
+        self.slots[at.0].as_ref()?.entries.get(at.1)
+    }
+}
+
+/// `BacTriggerState`: what `CheckBacEntryCondition` reports for one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Outside the item's window (`-1`).
+    Inactive,
+    /// The window started this tick (`0`).
+    Enter,
+    /// Inside the window (`1`).
+    Stay,
+    /// The window ended this tick (`2`).
+    Exit,
+    /// Started and ended within one tick (`3`).
+    EnterAndExit,
+}
+
+impl Trigger {
+    pub fn is_active(self) -> bool {
+        self != Trigger::Inactive
+    }
+}
+
+/// `sub_1400bdc10`: where `[prev, cur]` (16.16 frames, `prev == -1` on an
+/// action's first tick) falls against the item's `[start, start + duration)`
+/// window. A window that reaches the action's end (`end`) never reports an
+/// exit. All comparisons are unsigned, as in the game.
+pub fn item_trigger(prev: i32, cur: i32, hdr: &BacItemHeader, end: i32) -> Trigger {
+    let dur = hdr.duration as u16 as u32;
+    if dur == 0 {
+        return Trigger::Inactive;
+    }
+    let (prev, cur, end) = (prev as u32, cur as u32, end as u32);
+    let start = (hdr.start_time as u16 as u32) << 16;
+    if start > cur {
+        return Trigger::Inactive;
+    }
+    let stop = start.wrapping_add(dur << 16);
+    let first = prev == u32::MAX;
+    if !first && prev >= stop {
+        return Trigger::Inactive;
+    }
+    let entered = first || prev < start;
+    if cur < stop || end <= stop {
+        if entered {
+            Trigger::Enter
+        } else {
+            Trigger::Stay
+        }
+    } else if entered {
+        Trigger::EnterAndExit
+    } else {
+        Trigger::Exit
+    }
+}
+
+/// `CancelRange` lists (`m_cancelWindows180[20]`), indexed like
+/// `GetCancelWindowList` (bits 5 and 6 have no list).
+const CANCEL_BITS: [u32; 20] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 7,
+    1 << 8,
+    1 << 9,
+    1 << 10,
+    1 << 11,
+    1 << 12,
+    1 << 13,
+    1 << 14,
+    1 << 15,
+    1 << 16,
+    1 << 17,
+    1 << 18,
+    1 << 19,
+    1 << 20,
+    1 << 21,
+];
+
+/// `GetCancelWindowList` (0x1400f4c90): the lowest listed bit picks the
+/// list; a mask with none of them falls back to list 0.
+fn cancel_list_index(mask: u32) -> usize {
+    CANCEL_BITS.iter().position(|b| mask & b != 0).unwrap_or(0)
+}
+
+/// Port of `MobAction` (0x3f0 bytes, `Mob +0x11d0`).
+#[derive(Debug, Clone)]
+pub struct MobAction {
+    bac: Arc<BacSet>,
+    action_id: i32,                        // m_actionIdB8
+    prev_action_id: i32,                   // m_prevActionIdBC
+    entry: Option<(u8, u16)>,              // m_curBacFileB0 / m_curBacEntryC0
+    action_change_count: i32,              // m_actionChangeCountC8
+    prev_frame: i32,                       // m_prevFrameCC
+    frame: i32,                            // m_frameD0
+    first_anim: Option<u16>,               // m_firstAnimE0
+    last_anim: Option<u16>,                // m_lastAnimE8
+    fallback_frame: i32,                   // m_fallbackFrameF0
+    end_frame: i32,                        // m_endFrameF4
+    cancel_windows: [Vec<(i32, i32)>; 20], // m_cancelWindows180
+    active_skill_slot: i32,                // m_activeSkillSlot364
+}
+
+impl MobAction {
+    pub fn new(bac: Arc<BacSet>) -> Self {
+        Self {
+            bac,
+            action_id: -1,
+            prev_action_id: -1,
+            entry: None,
+            action_change_count: 0,
+            prev_frame: -1,
+            frame: -1,
+            first_anim: None,
+            last_anim: None,
+            fallback_frame: 0,
+            end_frame: 0,
+            cancel_windows: Default::default(),
+            active_skill_slot: -1,
+        }
+    }
+
+    pub fn bac(&self) -> &Arc<BacSet> {
+        &self.bac
+    }
+
+    /// Replaces the BAC files and stops the current action.
+    pub fn set_bac(&mut self, bac: Arc<BacSet>) {
+        *self = Self {
+            action_change_count: self.action_change_count,
+            ..Self::new(bac)
+        };
+    }
+
+    /// The action being played, if any.
+    pub fn is_active(&self) -> bool {
+        self.entry.is_some()
+    }
+
+    pub fn action_id(&self) -> i32 {
+        if self.is_active() { self.action_id } else { -1 }
+    }
+
+    pub fn prev_action_id(&self) -> i32 {
+        self.prev_action_id
+    }
+
+    /// `m_frameD0`, or the fallback before the first advance (16.16).
+    pub fn frame(&self) -> i32 {
+        if self.frame == -1 {
+            self.fallback_frame
+        } else {
+            self.frame
+        }
+    }
+
+    /// `m_frameD0` as stored: `-1` until the first advance.
+    pub fn raw_frame(&self) -> i32 {
+        self.frame
+    }
+
+    pub fn prev_frame(&self) -> i32 {
+        self.prev_frame
+    }
+
+    /// `vf02` (0x1400f4ad0): the action's end frame (16.16).
+    pub fn end_frame(&self) -> i32 {
+        self.end_frame
+    }
+
+    pub fn active_skill_slot(&self) -> i32 {
+        self.active_skill_slot
+    }
+
+    /// The BAC entry being played.
+    pub fn entry(&self) -> Option<&BacEntry> {
+        let (s, i) = self.entry?;
+        self.bac.entry((s as usize, i as usize))
+    }
+
+    /// Stops the action (`Reset` without a new one).
+    pub fn stop(&mut self) {
+        self.prev_action_id = self.action_id;
+        self.reset();
+    }
+
+    /// `Reset` (0x1400f5c00), the parts the sim keeps.
+    fn reset(&mut self) {
+        self.action_id = -1;
+        self.entry = None;
+        self.prev_frame = -1;
+        self.frame = -1;
+        self.first_anim = None;
+        self.last_anim = None;
+        self.fallback_frame = 0;
+        self.end_frame = 0;
+        for w in &mut self.cancel_windows {
+            w.clear();
+        }
+        self.active_skill_slot = -1;
+    }
+
+    /// `StartAction` (0x1400f3da0). Returns `false` if no BAC holds the id
+    /// (the game falls back to `CMN.bac` entry 0; with no `CMN.bac` loaded
+    /// the sim stops instead).
+    pub fn start_action(&mut self, action_id: i32) -> bool {
+        let prev = self.action_id;
+        self.reset();
+        self.prev_action_id = prev;
+        self.action_id = action_id;
+        // The game bumps `m_actionChangeCountC8` only for some skill changes
+        // (`sub_1400f5790`, not decompiled); the count is kept but unused.
+
+        let found = self.bac.resolve(action_id).or_else(|| {
+            let cmn = self.bac.slots[slot::CMN].as_ref()?;
+            (!cmn.entries.is_empty()).then_some((slot::CMN, 0))
+        });
+        let Some((s, i)) = found else {
+            self.action_id = -1;
+            return false;
+        };
+        self.entry = Some((s as u8, i as u16));
+        if (slot::SKILL0..slot::SKILL0 + 9).contains(&s) {
+            self.active_skill_slot = (s - slot::SKILL0) as i32;
+        }
+
+        let anims = self.entry().map_or(&[][..], |e| e.animations());
+        let n = anims.len();
+        self.first_anim = (n > 0).then_some(0);
+        self.last_anim = (n > 0).then(|| (n - 1) as u16);
+
+        let start = self.start_frame();
+        self.frame = start;
+        self.fallback_frame = start;
+        self.end_frame = self.compute_end_frame();
+        self.build_cancel_windows();
+        true
+    }
+
+    /// `vf01` (0x1400f4ba0): the first animation's start frame.
+    fn start_frame(&self) -> i32 {
+        let Some(e) = self.entry() else { return 0 };
+        self.first_anim
+            .and_then(|i| e.animations().get(i as usize))
+            .map_or(0, |a| (a.frame_start as i32) << 16)
+    }
+
+    /// `vf02` (0x1400f4ad0). See the module docs for the stand-ins.
+    fn compute_end_frame(&self) -> i32 {
+        let Some(e) = self.entry() else { return 0 };
+        let anims = e.animations();
+        let (Some(first), Some(last)) = (self.first_anim, self.last_anim) else {
+            let end = e.types.iter().map(max_item_end).max().unwrap_or(0);
+            return end << 16;
+        };
+        let last_anim = &anims[last as usize];
+        let end = if last_anim.frame_end < 0 {
+            // Stand-in for `GetAnimationFrameNum - 1`.
+            last_anim.frame_start as i32 + (last_anim.hdr.duration as u16 as i32).max(1) - 1
+        } else {
+            last_anim.frame_end as i32
+        };
+        let mut total = last_anim.hdr.start_time as u16 as i32 + end;
+        if last != first {
+            total -= last_anim.frame_start as u16 as i32;
+        }
+        (total as i16 as i32) << 16
+    }
+
+    /// `vf12` (0x1400f8130): cancel windows from the type 0x07 items.
+    fn build_cancel_windows(&mut self) {
+        for w in &mut self.cancel_windows {
+            w.clear();
+        }
+        let Some((s, i)) = self.entry else { return };
+        let bac = Arc::clone(&self.bac);
+        let Some(e) = bac.entry((s as usize, i as usize)) else {
+            return;
+        };
+        for item in e.bcm_callbacks() {
+            if item.hdr.duration == 0 {
+                continue;
+            }
+            let start = item.hdr.start_time as u16 as i32;
+            let end = start + item.hdr.duration as u16 as i32;
+            for (k, bit) in CANCEL_BITS.iter().enumerate() {
+                if item.cancel_flags & bit != 0 {
+                    self.cancel_windows[k].push((start, end));
+                }
+            }
+        }
+    }
+
+    /// `GetCancelWindowCount` (0x1400f4db0), `CommandMobView::HasCancelMask`.
+    pub fn cancel_window_count(&self, mask: u32) -> i32 {
+        self.cancel_windows[cancel_list_index(mask)].len() as i32
+    }
+
+    /// `IsInCancelWindow` (0x1400f5730): `frame` in whole frames.
+    pub fn is_in_cancel_window(&self, mask: u32, frame: i32) -> bool {
+        self.cancel_windows[cancel_list_index(mask)]
+            .iter()
+            .any(|&(s, e)| s < e && frame >= s && frame < e)
+    }
+
+    /// `CheckBacEntryCondition` (0x1400ee660) for this tick. The mob
+    /// condition flags (`m_flagsB0`, throw partner, camera focus) are not
+    /// modeled yet and pass.
+    pub fn trigger(&self, hdr: &BacItemHeader) -> Trigger {
+        item_trigger(self.prev_frame, self.frame(), hdr, self.end_frame)
+    }
+
+    /// The active type 0x04 time scale, or 1.
+    fn time_scale(&self) -> f32 {
+        let Some(e) = self.entry() else { return 1.0 };
+        let mut scale = 1.0;
+        for t in &e.types {
+            if let BacTypeItems::TimeScale(items) = t {
+                for item in items {
+                    if self.trigger(&item.hdr).is_active() {
+                        scale = item.time_scale;
+                    }
+                }
+            }
+        }
+        scale
+    }
+
+    /// `AdvanceFrame` (0x1400f6b10) on its sequencer-less path. Returns
+    /// whether this was the action's first tick.
+    pub fn advance(&mut self) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let scale = self.time_scale();
+        let first = self.frame == -1;
+        self.prev_frame = self.frame;
+        let base = if first {
+            self.fallback_frame
+        } else {
+            self.frame
+        };
+        // Exact 0x10000 per tick at scale 1, so 60 Hz is bit-exact.
+        let step = if scale == 1.0 {
+            0x1_0000
+        } else {
+            (scale * 65536.0) as i32
+        };
+        self.frame = base + step.max(0);
+        first
+    }
+
+    /// Whether the cursor has passed the end of the action.
+    pub fn is_finished(&self) -> bool {
+        self.is_active() && self.frame() >= self.end_frame
+    }
+
+    /// Movement (type 0x02) active this tick, in character space (`+Z`
+    /// forward, `+Y` up, `+X` right): `vel + accel * t`, `t` in seconds
+    /// since the item started. A stand-in for `sub_1400d2470`, which is not
+    /// decompiled; the units are XV2's (meters per second).
+    pub fn movement(&self) -> Option<Vec3> {
+        let e = self.entry()?;
+        let mut out = None;
+        for m in e.movements() {
+            if self.trigger(&m.hdr).is_active() {
+                let t = ((self.frame() >> 16) - m.hdr.start_time as i32).max(0) as f32 / 60.0;
+                let v = Vec3::from(m.vel) + Vec3::from(m.accel) * t;
+                out = Some(v);
+            }
+        }
+        out
+    }
+}
+
+fn max_item_end(t: &BacTypeItems) -> i32 {
+    fn end(h: &BacItemHeader) -> i32 {
+        h.start_time as u16 as i32 + h.duration as u16 as i32
+    }
+    macro_rules! max_of {
+        ($v:expr) => {
+            $v.iter().map(|i| end(&i.hdr)).max().unwrap_or(0)
+        };
+    }
+    match t {
+        BacTypeItems::Animation(v) => max_of!(v),
+        BacTypeItems::Hitbox(v) => max_of!(v),
+        BacTypeItems::Movement(v) => max_of!(v),
+        BacTypeItems::TimeScale(v) => max_of!(v),
+        BacTypeItems::BcmCallback(v) => max_of!(v),
+        _ => 0,
+    }
+}
+
+impl Checksum for MobAction {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            bac: _, // static data
+            action_id,
+            prev_action_id,
+            entry,
+            action_change_count,
+            prev_frame,
+            frame,
+            first_anim,
+            last_anim,
+            fallback_frame,
+            end_frame,
+            cancel_windows,
+            active_skill_slot,
+        } = self;
+        action_id.checksum(h);
+        prev_action_id.checksum(h);
+        entry.map(|(s, i)| (s as u32) << 16 | i as u32).checksum(h);
+        action_change_count.checksum(h);
+        prev_frame.checksum(h);
+        frame.checksum(h);
+        first_anim.checksum(h);
+        last_anim.checksum(h);
+        fallback_frame.checksum(h);
+        end_frame.checksum(h);
+        for w in cancel_windows {
+            w.len().checksum(h);
+            for &(s, e) in w {
+                s.checksum(h);
+                e.checksum(h);
+            }
+        }
+        active_skill_slot.checksum(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr(start: i16, duration: i16) -> BacItemHeader {
+        BacItemHeader {
+            start_time: start,
+            duration,
+            unk04: 0,
+            cond_flags: 0,
+        }
+    }
+
+    const F: i32 = 0x1_0000;
+
+    #[test]
+    fn trigger_matches_the_game() {
+        let h = hdr(5, 3); // frames [5, 8)
+        let end = 40 * F;
+        assert_eq!(item_trigger(3 * F, 4 * F, &h, end), Trigger::Inactive);
+        assert_eq!(item_trigger(4 * F, 5 * F, &h, end), Trigger::Enter);
+        assert_eq!(item_trigger(5 * F, 6 * F, &h, end), Trigger::Stay);
+        assert_eq!(item_trigger(7 * F, 8 * F, &h, end), Trigger::Exit);
+        assert_eq!(item_trigger(8 * F, 9 * F, &h, end), Trigger::Inactive);
+        assert_eq!(item_trigger(4 * F, 9 * F, &h, end), Trigger::EnterAndExit);
+        assert_eq!(item_trigger(-1, 5 * F, &h, end), Trigger::Enter);
+        // A window that reaches the action's end stays open.
+        assert_eq!(item_trigger(7 * F, 8 * F, &h, 8 * F), Trigger::Stay);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &hdr(5, 0), end),
+            Trigger::Inactive
+        );
+    }
+
+    #[test]
+    fn cancel_lists_follow_the_lowest_bit() {
+        assert_eq!(cancel_list_index(1 << 7), 5);
+        assert_eq!(cancel_list_index(1 << 21 | 1 << 2), 2);
+        assert_eq!(cancel_list_index(1 << 5), 0);
+    }
+
+    #[test]
+    fn plays_a_demo_action_to_its_end() {
+        use crate::scenario::{DEMO_ACTION_LENGTH, DEMO_CANCEL_FROM, demo_bac};
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(demo_bac())));
+        assert!(
+            !a.start_action(5000),
+            "no BAC holds 5000 and there is no CMN"
+        );
+        assert!(a.start_action(1030));
+        assert_eq!(a.end_frame(), (DEMO_ACTION_LENGTH as i32) << 16);
+        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, 20.0)));
+        assert_eq!(a.cancel_window_count(0x100), 1);
+        assert_eq!(a.cancel_window_count(0x8), 0);
+        let mut ticks = 0;
+        while !a.is_finished() {
+            a.advance();
+            ticks += 1;
+            let f = a.frame() >> 16;
+            let open = (DEMO_CANCEL_FROM as i32..DEMO_ACTION_LENGTH as i32).contains(&f);
+            assert_eq!(a.is_in_cancel_window(0x100, f), open);
+        }
+        assert_eq!(ticks, DEMO_ACTION_LENGTH as i32);
+        assert_eq!(a.movement(), None);
+    }
+}
