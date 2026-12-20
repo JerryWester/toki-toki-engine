@@ -13,7 +13,7 @@
 | Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Placeholder** (`Fighter` struct) | `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
 | **Combat: Mob Actions** | **Parser ready** (`#BAC` binary parser done; runtime `MobAction` executor pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/fighter.rs` | `XG::Game::Battle::MobAction` |
-| **Combat: Command** | **Parser ready** (`#BCM` command-tree parser done; runtime `Command` ring buffer/evaluator pending) | `crates/toki-formats/src/bcm.rs`, `crates/toki-sim/src/lib.rs` | `XG::Game::Battle::Command` |
+| **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed, timing windows guessed) | `crates/toki-sim/src/command.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
@@ -53,11 +53,11 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
     - Throw / grab victim bone-locking and state handoff.
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
-- **Current state:** `#BCM` binary command-tree parser (`crates/toki-formats/src/bcm.rs`) decodes `<CODE>_PLAYER.bcm` and skill `*_PLAYER.bcm` files with `BcmButtonBit`, `BcmDirBit`, `BcmHoldType`, and tree navigation. Runtime input routing is still direct key-down polling (`WASD`, `Shift`, `Space`/`C`, `F`) in `crates/toki-app/src/lib.rs`.
-- **Needs reimplementation & accuracy check:**
-  - 64-frame circular input ring buffer (`CommandInputFrame`), edge/hold/release/flick tracking, and directional transformation relative to character/camera.
-  - Command tree evaluation (`Command`): light/heavy combo strings, stamina-break inputs, back-hits, charged heavies, step-cancels, Z-vanish / snap-vanish, evasive skills, super/ultimate skill triggers, guard & just-guard timing windows, Ki charge, and target switching.
-  - Gamepad support alongside keyboard bindings.
+- **Current state:** `crates/toki-sim/src/command.rs` ports `Command` from the decomp function by function: the 64-frame `CommandInputFrame` ring, `vf02`/`vf03`/`vf04` sampling (camera- and character-relative directions, flicks, hitstop-extended buffering), the `vf05`..`vf30` button queries, hold loops (`vf32`..`vf34`), `vf37` cancel categories, and `EvaluateBcm` / `SearchBcmBranch` / `CanExecuteBcmEntry` / `CommitRingResult`. Each fighter loads `<CODE>_PLAYER.bcm` from `data.cpk`. Keyboard and gamepad map to `PlayerInput` in `crates/toki-app/src/controls.rs` (`Tab` switches the keyboard between the free camera and player 1).
+- **Remaining gaps:**
+  - Everything `Command` asks its `Mob` (`CommandMob` trait: flags, `MobAction` cancel windows, `CheckBcmMobCond`/`CheckBcmResources`/`CheckBcmBacEntry`, skill locks) is stubbed. A `PlaceholderAction` (40 frames, combo window from frame 12) stands in for `MobAction` until step 2.
+  - Timing globals `g_141581800..g_141581814` and the skill BAC bases `g_14157f99c` are guesses until read from `DBXV2.exe`. `PatchBcmSkillOffsets` (0x140195db0) is not decompiled.
+  - No skill BCMs are loaded yet (only the base `_PLAYER.bcm`); pad remapping (`kPadBlockTable`), D-pad mash inputs and the system-UI blanking are not ported. Key and pad bindings are placeholders, not XV2's defaults; Linux desktop builds have no gamepad support.
 
 ### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)
 - **Current placeholder:** None.

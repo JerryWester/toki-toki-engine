@@ -15,6 +15,7 @@
 
 pub mod camera;
 pub mod checksum;
+pub mod command;
 pub mod fighter;
 pub mod input;
 pub mod math;
@@ -29,6 +30,7 @@ use glam::Vec3;
 
 pub use camera::{BattleCamera, FreeCamInput};
 pub use checksum::{Checksum, StateHasher};
+pub use command::{BcmSet, BcmSlot, Command, CommandResult, NodeRef};
 pub use fighter::{Fighter, FighterAction, Team};
 pub use input::{PlayerInput, buttons};
 pub use rng::EmRandom;
@@ -193,8 +195,10 @@ impl BattleWorld {
         self.tick += 1;
 
         let ground_terrain = Arc::clone(&self.terrain);
+        let has_target = self.lock_on_target.is_some();
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
+            fighter.update_command(&input, has_target);
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(&ground_terrain, self.arena_radius, self.ceiling);
         }

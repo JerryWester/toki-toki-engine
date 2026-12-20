@@ -23,7 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy (bans non-deterministic APIs in toki-sim)
-        run: cargo clippy -p toki-sim --all-targets -- -D warnings
+        run: cargo clippy -p toki-sim --no-deps --all-targets -- -D warnings
 
       - name: Sync test (native)
         run: cargo test -p toki-sim

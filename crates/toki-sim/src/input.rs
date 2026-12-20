@@ -34,9 +34,30 @@ pub mod buttons {
     pub const DASH: u32 = 0x0040_0000;
     pub const ASCEND: u32 = 0x0080_0000;
     pub const ULT_MOD: u32 = 0x0100_0000;
-    /// Not a BCM bit: placeholder descend until the Command port settles the
-    /// real descend input. Kept in the high byte, which BCM leaves unused.
-    pub const DESCEND: u32 = 0x8000_0000;
+
+    /// Virtual: face button of the active skill slot (`BCM_BTN_ACTIVE_FACE`).
+    /// Never set in raw input; only appears in BCM entry masks.
+    pub const ACTIVE_FACE: u32 = 0x0001_0000;
+    pub const ACTIVE_SUPER: u32 = 0x0002_0000;
+    pub const ACTIVE_ULT: u32 = 0x0004_0000;
+
+    /// Bits a physical pad or keyboard can set (`Command::vf03`'s pad slots).
+    /// The rest of the mask is virtual (`SUPER*`, `ULT*`, `ACTIVE_*`) or the
+    /// ring's internal consumed flag, and [`super::PlayerInput::raw_buttons`]
+    /// strips it.
+    pub const PAD_MASK: u32 = LIGHT
+        | HEAVY
+        | KIBLAST
+        | JUMP
+        | SKILL_MOD
+        | GUARD
+        | STEP
+        | LOCK_ON
+        | SWITCH_TARGET
+        | BOOST_DASH
+        | DASH
+        | ASCEND
+        | ULT_MOD;
 }
 
 /// One player's input for one 60 Hz tick. Eight bytes on the wire.
@@ -58,6 +79,16 @@ impl PlayerInput {
 
     pub fn held(&self, bits: u32) -> bool {
         self.buttons & bits != 0
+    }
+
+    /// Buttons with everything a pad cannot set masked off.
+    pub fn raw_buttons(&self) -> u32 {
+        self.buttons & buttons::PAD_MASK
+    }
+
+    /// Stick in pad space as `(x, z)` in `[-1, 1]` (`CommandPad::m_stick100`).
+    pub fn pad_stick(&self) -> (f32, f32) {
+        (self.stick_x as f32 / 127.0, self.stick_y as f32 / 127.0)
     }
 
     /// Quantizes an analog stick value in `[-1, 1]` to the wire format.
@@ -102,7 +133,7 @@ mod tests {
     #[test]
     fn wire_round_trip() {
         let i = PlayerInput {
-            buttons: buttons::LIGHT | buttons::BOOST_DASH | buttons::DESCEND,
+            buttons: buttons::LIGHT | buttons::BOOST_DASH | buttons::DASH,
             stick_x: -127,
             stick_y: 64,
             camera_yaw: 0xbeef,
