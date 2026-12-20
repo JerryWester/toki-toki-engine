@@ -158,6 +158,66 @@ pub struct CharaMaterial {
     /// True for eye shaders (`TOON_UNIF_EYE_*`), which use `DATA000` directly as sclera/iris color.
     pub is_eye: bool,
     pub alpha_blend: bool,
+    /// Lighting parameters the `.emm` sets, defaulted like the game's shader drivers.
+    pub lighting: CharaLightingParams,
+}
+
+/// Per-material lighting parameters, named and defaulted as the game's
+/// `Eva::EmShaderDriverParam*` drivers initialize them
+/// (`dbxv2_slop_decomp` `src/xgcore/Eva/EmShaderDriverParam.cpp`).
+///
+/// An `.emm` parameter only overrides the default when the material lists it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharaLightingParams {
+    /// `MatDifR/G/B`: multiplies the key light's diffuse colour (default 1).
+    pub mat_dif: [f32; 3],
+    /// `MatSpcR/G/B`: multiplies the key light's specular colour (default 1).
+    pub mat_spc: [f32; 3],
+    /// `SpcCoeff` (default 1).
+    pub spc_coeff: f32,
+    /// `SpcPower` (default 8).
+    pub spc_power: f32,
+    /// `RimCoeff` (default 0: no material rim unless the `.emm` asks for one).
+    pub rim_coeff: f32,
+    /// `RimPower` (default 8).
+    pub rim_power: f32,
+}
+
+impl Default for CharaLightingParams {
+    fn default() -> Self {
+        Self {
+            mat_dif: [1.0; 3],
+            mat_spc: [1.0; 3],
+            spc_coeff: 1.0,
+            spc_power: 8.0,
+            rim_coeff: 0.0,
+            rim_power: 8.0,
+        }
+    }
+}
+
+impl CharaLightingParams {
+    /// Reads the parameters a material sets over the driver defaults.
+    pub fn from_material(mat: Option<&crate::emb::EmmMaterial>) -> Self {
+        let mut out = Self::default();
+        let Some(mat) = mat else {
+            return out;
+        };
+        let read = |name: &str, dst: &mut f32| {
+            if let Some(p) = mat.param(name) {
+                *dst = p.as_f32();
+            }
+        };
+        for (i, c) in ["R", "G", "B"].iter().enumerate() {
+            read(&format!("MatDif{c}"), &mut out.mat_dif[i]);
+            read(&format!("MatSpc{c}"), &mut out.mat_spc[i]);
+        }
+        read("SpcCoeff", &mut out.spc_coeff);
+        read("SpcPower", &mut out.spc_power);
+        read("RimCoeff", &mut out.rim_coeff);
+        read("RimPower", &mut out.rim_power);
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +381,7 @@ pub fn build_character<'a>(
                 .and_then(|m| m.param("MatScale1X"))
                 .map(|p| p.as_f32())
                 .unwrap_or(0.0);
+            let lighting = CharaLightingParams::from_material(mat);
             let alpha_blend = mat
                 .and_then(|m| m.param("AlphaBlend"))
                 .map(|p| p.as_f32() >= 0.5)
@@ -423,6 +484,7 @@ pub fn build_character<'a>(
                             dyt_band,
                             is_eye,
                             alpha_blend,
+                            lighting,
                         },
                     });
                 }
@@ -502,4 +564,46 @@ fn compute_scd_bind_offset(
     }
 
     Mat4::IDENTITY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emb::{EmmMaterial, EmmParam};
+
+    #[test]
+    fn lighting_params_default_like_eva_drivers() {
+        let d = CharaLightingParams::from_material(None);
+        assert_eq!(d.spc_coeff, 1.0);
+        assert_eq!(d.spc_power, 8.0);
+        assert_eq!(d.rim_coeff, 0.0);
+        assert_eq!(d.rim_power, 8.0);
+        assert_eq!(d.mat_dif, [1.0; 3]);
+        assert_eq!(d.mat_spc, [1.0; 3]);
+    }
+
+    #[test]
+    fn lighting_params_read_emm_overrides() {
+        let f = |name: &str, v: f32| EmmParam {
+            name: name.into(),
+            ty: 0,
+            raw: v.to_bits(),
+        };
+        let m = EmmMaterial {
+            name: "skin".into(),
+            shader: "TOON_UNIF_STAIN3_DFD".into(),
+            params: vec![
+                f("SpcPower", 20.0),
+                f("RimCoeff", 0.5),
+                f("MatDifG", 0.25),
+                f("matspcb", 0.75),
+            ],
+        };
+        let p = CharaLightingParams::from_material(Some(&m));
+        assert_eq!(p.spc_power, 20.0);
+        assert_eq!(p.spc_coeff, 1.0);
+        assert_eq!(p.rim_coeff, 0.5);
+        assert_eq!(p.mat_dif, [1.0, 0.25, 1.0]);
+        assert_eq!(p.mat_spc, [1.0, 1.0, 0.75]);
+    }
 }

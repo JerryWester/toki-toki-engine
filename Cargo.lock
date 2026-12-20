@@ -2006,6 +2006,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "log",
+ "naga",
  "toki-formats",
  "toki-sim",
  "wgpu",

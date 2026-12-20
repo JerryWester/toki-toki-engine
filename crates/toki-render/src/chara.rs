@@ -54,9 +54,19 @@ struct PoseUniform {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuCharaMaterial {
+    /// x: DYT band (`MatScale1X`), y: `SpcCoeff`, z: `SpcPower`.
     params: [f32; 4],
+    /// x: `RimCoeff`, y: `RimPower`.
+    rim: [f32; 4],
+    /// `MatDifR/G/B`.
+    mat_dif: [f32; 4],
+    /// `MatSpcR/G/B`.
+    mat_spc: [f32; 4],
     flags: [u32; 4],
 }
+
+#[cfg(test)]
+pub(crate) const GPU_CHARA_MATERIAL_SIZE: usize = std::mem::size_of::<GpuCharaMaterial>();
 
 struct CharaDrawCall {
     bind_group: wgpu::BindGroup,
@@ -296,6 +306,7 @@ impl CharaGpu {
             indices.extend_from_slice(&d.indices);
 
             let m = &d.material;
+            let lit = &m.lighting;
             let mut flags = 0u32;
             if m.is_eye {
                 flags |= FLAG_EYE;
@@ -308,7 +319,10 @@ impl CharaGpu {
             }
 
             let mat_uniform = GpuCharaMaterial {
-                params: [m.dyt_band, 0.0, 0.0, 0.0],
+                params: [m.dyt_band, lit.spc_coeff, lit.spc_power, 0.0],
+                rim: [lit.rim_coeff, lit.rim_power, 0.0, 0.0],
+                mat_dif: [lit.mat_dif[0], lit.mat_dif[1], lit.mat_dif[2], 1.0],
+                mat_spc: [lit.mat_spc[0], lit.mat_spc[1], lit.mat_spc[2], 1.0],
                 flags: [flags, 0, 0, 0],
             };
             let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

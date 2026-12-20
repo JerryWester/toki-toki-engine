@@ -2,8 +2,12 @@
 
 pub mod camera;
 pub mod chara;
+pub mod lighting;
 pub mod loading;
 pub mod stage;
+
+#[cfg(test)]
+mod shader_tests;
 
 use std::collections::HashMap;
 
@@ -15,6 +19,7 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::CameraUniform;
 use crate::chara::{CharaGpu, CharaPipeline};
+use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
 use crate::stage::StageGpu;
 
@@ -35,6 +40,7 @@ pub struct Renderer {
     stage: Option<StageGpu>,
     chara_pipeline: CharaPipeline,
     characters: HashMap<u32, CharaGpu>,
+    lighting: SceneLighting,
 }
 
 impl Renderer {
@@ -100,7 +106,9 @@ impl Renderer {
 
         let depth_view = create_depth_view(&device, width, height);
 
-        let camera_uniform = CameraUniform::from_view_proj(Mat4::IDENTITY, Vec3::ZERO, 0.0);
+        let lighting = SceneLighting::default();
+        let camera_uniform =
+            CameraUniform::new(Mat4::IDENTITY, Vec3::ZERO, Vec3::Z, 0.0, &lighting);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera-uniform-buffer"),
             contents: bytemuck::bytes_of(&camera_uniform),
@@ -146,6 +154,7 @@ impl Renderer {
             stage: None,
             chara_pipeline,
             characters: HashMap::new(),
+            lighting,
         })
     }
 
@@ -216,8 +225,14 @@ impl Renderer {
 
         if let Some(stage) = &self.stage {
             let view_proj = camera.view_projection(aspect);
-            let cam_uniform =
-                CameraUniform::from_view_proj(view_proj, camera.eye, world.elapsed_seconds());
+            let view_forward = (camera.target - camera.eye).normalize_or(camera.forward());
+            let cam_uniform = CameraUniform::new(
+                view_proj,
+                camera.eye,
+                view_forward,
+                world.elapsed_seconds(),
+                &self.lighting,
+            );
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
 
