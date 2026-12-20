@@ -66,8 +66,8 @@ const HOLD_TRACK_BUTTONS: [u32; 8] = [
     btn::KIBLAST,
     btn::JUMP,
     btn::SKILL_MOD,
-    btn::GUARD,
-    btn::DASH,
+    btn::BOOST,
+    btn::RADAR,
 ];
 
 /// `kSkillSlotPriority` (0x140f89c30): skill BCM search order.
@@ -1000,9 +1000,10 @@ impl Command {
             let cam_right = Vec3::new(c, 0.0, -s);
             let world = cam_right * dir_x + cam_fwd * dir_z;
             let facing = Vec3::new(mob.facing().x, 0.0, mob.facing().z).normalize_or(Vec3::Z);
-            let facing_right = Vec3::Y.cross(facing);
             // Character-local Z points away from the facing in XV2, so
-            // "forward" is local Z < -0.5.
+            // "forward" is local Z < -0.5. The body transform is a rotation,
+            // so local +X is `facing x Y` (local -Z x Y).
+            let facing_right = facing.cross(Vec3::Y);
             let mut local_x = world.dot(facing_right);
             let mut local_z = -world.dot(facing);
             let llen = (local_x * local_x + local_z * local_z).sqrt();
@@ -1168,14 +1169,15 @@ impl Command {
         self.release_edge(self.ring_head, mask, false)
     }
 
-    /// `vf08` (0x1401f6c80) IsStepPressed.
-    pub fn is_step_pressed(&self) -> bool {
-        self.stand_edge(self.ring_head, btn::STEP, false)
+    /// `vf08` (0x1401f6c80), decomp `IsStepPressed`: guard (`0x40`) pressed.
+    pub fn is_guard_pressed(&self) -> bool {
+        self.stand_edge(self.ring_head, btn::GUARD, false)
     }
 
-    /// `vf09` (0x1401f6c50) IsStepHeld.
-    pub fn is_step_held(&self) -> bool {
-        self.held(self.ring_head, btn::STEP, false)
+    /// `vf09` (0x1401f6c50), decomp `IsStepHeld`: guard held
+    /// (`CanEnterGuard` and `MobShareStateGuard` read it).
+    pub fn is_guard_held(&self) -> bool {
+        self.held(self.ring_head, btn::GUARD, false)
     }
 
     /// `vf10` (0x1401f6850) IsKiBlastPressed.
@@ -1193,13 +1195,14 @@ impl Command {
         self.held(self.ring_head, btn::KIBLAST, false)
     }
 
-    /// `vf13` (0x1401f7050) IsStepPressedBuffered.
-    pub fn is_step_pressed_buffered(&self, mob: &dyn CommandMob) -> bool {
+    /// `vf13` (0x1401f7050), decomp `IsStepPressedBuffered`: guard pressed
+    /// within the input buffer.
+    pub fn is_guard_pressed_buffered(&self, mob: &dyn CommandMob) -> bool {
         let mode = mob.mode_40();
         if mode != 0 && mode != 3 {
-            return self.stand_edge(self.ring_head, btn::STEP, false);
+            return self.stand_edge(self.ring_head, btn::GUARD, false);
         }
-        self.pressed_buffered(btn::STEP)
+        self.pressed_buffered(btn::GUARD)
     }
 
     /// `vf14` (0x1401f6d00) IsAscendPressed.
@@ -1228,12 +1231,14 @@ impl Command {
         false
     }
 
-    /// `vf16` (0x1401f6a90) IsBoostDashTriggered.
-    pub fn is_boost_dash_triggered(&self) -> bool {
-        if self.stand_edge(self.ring_head, btn::BOOST_DASH, false) {
+    /// `vf16` (0x1401f6a90), decomp `IsBoostDashTriggered`: descend pressed,
+    /// or guard + ascend held (the pad's descend chord), or a double tap of
+    /// ascend. `CanEnterFall` reads it.
+    pub fn is_descend_triggered(&self) -> bool {
+        if self.stand_edge(self.ring_head, btn::DESCEND, false) {
             return true;
         }
-        if self.held(self.ring_head, btn::STEP, true)
+        if self.held(self.ring_head, btn::GUARD, true)
             && self.held(self.ring_head, btn::ASCEND, true)
         {
             return true;
@@ -1241,10 +1246,10 @@ impl Command {
         self.double_tap_ascend()
     }
 
-    /// `vf17` (0x1401f6a00) IsBoostDashHeld.
-    pub fn is_boost_dash_held(&self) -> bool {
-        self.held(self.ring_head, btn::BOOST_DASH, true)
-            || (self.held(self.ring_head, btn::STEP, true)
+    /// `vf17` (0x1401f6a00), decomp `IsBoostDashHeld`: descend held.
+    pub fn is_descend_held(&self) -> bool {
+        self.held(self.ring_head, btn::DESCEND, true)
+            || (self.held(self.ring_head, btn::GUARD, true)
                 && self.held(self.ring_head, btn::ASCEND, true))
     }
 
@@ -1253,14 +1258,16 @@ impl Command {
         self.double_tap_ascend()
     }
 
-    /// `vf19` (0x1401f6740) IsGuardPressedBuffered.
-    pub fn is_guard_pressed_buffered(&self) -> bool {
-        self.pressed_buffered(btn::GUARD)
+    /// `vf19` (0x1401f6740), decomp `IsGuardPressedBuffered`: boost (`0x20`)
+    /// pressed within the input buffer.
+    pub fn is_boost_pressed_buffered(&self) -> bool {
+        self.pressed_buffered(btn::BOOST)
     }
 
-    /// `vf20` (0x1401f6710) IsGuardHeld.
-    pub fn is_guard_held(&self) -> bool {
-        self.held(self.ring_head, btn::GUARD, false)
+    /// `vf20` (0x1401f6710), decomp `IsGuardHeld`: boost held
+    /// (`CanEnterBoostDash` reads it).
+    pub fn is_boost_held(&self) -> bool {
+        self.held(self.ring_head, btn::BOOST, false)
     }
 
     /// `vf21` (0x1401f68a0) IsAnyActionPressedBuffered.
@@ -1277,20 +1284,21 @@ impl Command {
         false
     }
 
-    /// `vf22` (0x1401f69b0) IsDashReleased.
-    pub fn is_dash_released(&self) -> bool {
-        self.release_edge(self.ring_head, btn::DASH, false)
+    /// `vf22` (0x1401f69b0), decomp `IsDashReleased`: bit `0x400000` released.
+    pub fn is_radar_released(&self) -> bool {
+        self.release_edge(self.ring_head, btn::RADAR, false)
     }
 
-    /// `vf23` (0x1401f6bd0) IsStepLightTriggered.
-    pub fn is_step_light_triggered(&self) -> bool {
-        self.held(self.ring_head, btn::STEP, true)
+    /// `vf23` (0x1401f6bd0), decomp `IsStepLightTriggered`: guard held and
+    /// light pressed.
+    pub fn is_guard_light_triggered(&self) -> bool {
+        self.held(self.ring_head, btn::GUARD, true)
             && self.stand_edge(self.ring_head, btn::LIGHT, true)
     }
 
-    /// `vf24` (0x1401f7350) IsStepAndSwitchTargetHeld.
-    pub fn is_step_and_switch_target_held(&self) -> bool {
-        self.held(self.ring_head, btn::STEP, false)
+    /// `vf24` (0x1401f7350), decomp `IsStepAndSwitchTargetHeld`.
+    pub fn is_guard_and_switch_target_held(&self) -> bool {
+        self.held(self.ring_head, btn::GUARD, false)
             && self.held(self.ring_head, btn::SWITCH_TARGET, false)
     }
 
@@ -2625,7 +2633,7 @@ mod tests {
     }
 
     fn tick(f: &mut Fighter, input: PlayerInput) -> Option<i16> {
-        f.update_command(&input, true);
+        f.update_command(&input, Some(Vec3::new(0.0, 0.0, 10.0)));
         f.command
             .result()
             .is_valid()
@@ -2715,8 +2723,8 @@ mod tests {
     #[test]
     fn camera_yaw_rotates_character_directions() {
         let mut f = fighter(combo_tree());
-        // Camera turned to face +X; the fighter faces +Z. Stick "up" is the
-        // fighter's left side (left-handed: +X is the fighter's right).
+        // Camera turned to face +X; the fighter faces +Z. Stick "up" points
+        // along +X, which is `-(facing x Y)`: the fighter's local -X.
         let input = PlayerInput {
             stick_y: 127,
             camera_yaw: 0x4000,
@@ -2724,7 +2732,7 @@ mod tests {
         };
         tick(&mut f, input);
         let d = f.command.head_frame().dir;
-        assert_eq!(d & 0x0f, dir::CHARA_RIGHT, "dir flags {d:#x}");
+        assert_eq!(d & 0x0f, dir::CHARA_LEFT, "dir flags {d:#x}");
     }
 
     /// Heavy pressed after the stick has been forward for 7 frames: too late
@@ -2838,11 +2846,11 @@ mod tests {
         cmd.update_input(&press(0), &mob);
         cmd.update_input(&press(btn::ASCEND), &mob);
         assert!(cmd.is_held(btn::JUMP));
-        assert!(!cmd.is_boost_dash_triggered());
+        assert!(!cmd.is_descend_triggered());
         cmd.update_input(&press(0), &mob);
         cmd.update_input(&press(btn::ASCEND), &mob);
         assert!(cmd.is_double_tap_ascend());
-        assert!(cmd.is_boost_dash_triggered());
+        assert!(cmd.is_descend_triggered());
     }
 
     #[test]

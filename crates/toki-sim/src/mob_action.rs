@@ -539,6 +539,34 @@ impl MobAction {
         self.is_active() && self.frame() >= self.end_frame
     }
 
+    /// `HasActionEntry` (0x1400ef470): some loaded BAC holds `action_id`.
+    pub fn has_action(&self, action_id: i32) -> bool {
+        self.bac.resolve(action_id).is_some()
+    }
+
+    /// `IsCurrentAnimFinished` (0x1400ef230): the last animation item is
+    /// playing and its clip has run out. The game asks the animation
+    /// sequencer, which never finishes a looping clip; here a last item
+    /// with a loop frame and a loaded clip never finishes, and otherwise the
+    /// action's end frame stands in for the clip's end.
+    pub fn is_current_anim_finished(&self) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        match self.anim_at(self.frame()) {
+            Some((i, a)) => {
+                if Some(i as u16) != self.last_anim {
+                    return false;
+                }
+                if a.frame_loop >= 0 && self.bac.clip_of(a).is_some() {
+                    return false;
+                }
+                self.is_finished()
+            }
+            None => self.is_finished(),
+        }
+    }
+
     /// The animation item playing at 16.16 `frame` (`m_curAnimD8`): the
     /// last one that has started.
     fn anim_at(&self, frame: i32) -> Option<(usize, &BacAnimation)> {
@@ -585,15 +613,28 @@ impl MobAction {
         } else {
             clip.frame_count.saturating_sub(1) as f32
         };
-        let now = self.local_anim_frame(index, anim, cur).min(end);
-        // On the item's first tick, measure from the clip's start frame.
-        let prev = match self.anim_at(self.prev_frame) {
-            Some((i, a)) if self.prev_frame != -1 && i == index => {
-                self.local_anim_frame(i, a, self.prev_frame).min(end)
+        // Past its end, a clip with a loop frame wraps back to it (counting
+        // the laps); any other clip holds its last frame.
+        let start_loop = anim.frame_loop as f32;
+        let wrap = |f: f32| -> (f32, f32) {
+            if anim.frame_loop >= 0 && end > start_loop && f > end {
+                let span = end - start_loop;
+                let laps = ((f - start_loop) / span).floor();
+                (f - laps * span, laps)
+            } else {
+                (f.min(end), 0.0)
             }
-            _ => anim.frame_start as f32,
         };
-        let d = clip.base_at(now) - clip.base_at(prev);
+        let (now, now_laps) = wrap(self.local_anim_frame(index, anim, cur));
+        // On the item's first tick, measure from the clip's start frame.
+        let (prev, prev_laps) = match self.anim_at(self.prev_frame) {
+            Some((i, a)) if self.prev_frame != -1 && i == index => {
+                wrap(self.local_anim_frame(i, a, self.prev_frame))
+            }
+            _ => (anim.frame_start as f32, 0.0),
+        };
+        let lap = clip.base_at(end) - clip.base_at(start_loop);
+        let d = clip.base_at(now) - clip.base_at(prev) + lap * (now_laps - prev_laps);
         let keep = |bit: u32, v: f32| if mask & bit != 0 { v } else { 0.0 };
         Vec3::new(
             keep(anim_flags::MOVE_X, d.x),

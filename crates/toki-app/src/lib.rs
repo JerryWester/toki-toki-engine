@@ -310,7 +310,9 @@ impl App {
         let act = &f.mob_action;
         let action = if act.is_active() {
             format!(
-                "action {} frame {}/{}",
+                "{} ({}) action {} frame {}/{}",
+                f.state.id.name(),
+                if f.airborne { "air" } else { "ground" },
                 act.action_id(),
                 act.frame() >> 16,
                 act.end_frame() >> 16

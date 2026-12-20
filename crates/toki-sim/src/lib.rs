@@ -20,6 +20,7 @@ pub mod fighter;
 pub mod input;
 pub mod math;
 pub mod mob_action;
+pub mod mob_state;
 pub mod pad;
 pub mod rng;
 pub mod rollback;
@@ -33,9 +34,10 @@ use glam::Vec3;
 pub use camera::{BattleCamera, FreeCamInput};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
-pub use fighter::{Fighter, FighterAction, Team};
-pub use mob_action::{BacSet, MobAction};
+pub use fighter::{Fighter, Team};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
+pub use mob_action::{BacSet, MobAction};
+pub use mob_state::{MobShareState, MobStateId};
 pub use pad::{ButtonMap, PadLayout};
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
@@ -87,8 +89,12 @@ pub struct BattleWorld {
 impl BattleWorld {
     /// Creates a starter 1v1 training arena scenario (P1 Goku vs P2 Vegeta).
     pub fn new_training_arena() -> Self {
-        let player = Fighter::new(0, "Goku", Team::Alpha, Vec3::new(0.0, 1.5, 6.0));
-        let rival = Fighter::new(1, "Vegeta", Team::Beta, Vec3::new(0.0, 1.5, -6.0));
+        let mut player = Fighter::new(0, "Goku", Team::Alpha, Vec3::new(0.0, 1.5, 6.0));
+        let mut rival = Fighter::new(1, "Vegeta", Team::Beta, Vec3::new(0.0, 1.5, -6.0));
+        // Stand-in actions until a character's files are installed.
+        let bac = Arc::new(scenario::demo_bac_set());
+        player.set_bac(Arc::clone(&bac));
+        rival.set_bac(bac);
 
         Self {
             tick: 0,
@@ -199,30 +205,26 @@ impl BattleWorld {
         self.tick += 1;
 
         let ground_terrain = Arc::clone(&self.terrain);
-        let has_target = self.lock_on_target.is_some();
+        // The player locks on to `lock_on_target`, which locks back on to
+        // the player.
+        let targets: Vec<Option<Vec3>> = (0..self.fighters.len())
+            .map(|i| {
+                let target = self.lock_on_target?;
+                let other = if i == self.player_index {
+                    target
+                } else if i == target {
+                    self.player_index
+                } else {
+                    return None;
+                };
+                self.fighters.get(other).map(|f| f.position)
+            })
+            .collect();
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
-            fighter.update_command(&input, has_target);
+            fighter.update_command(&input, targets[i]);
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(&ground_terrain, self.arena_radius, self.ceiling);
-        }
-
-        // Keep fighters facing each other while combat is unimplemented.
-        if let Some(target_idx) = self.lock_on_target
-            && let (Some(player_pos), Some(target_pos)) = (
-                self.fighters.get(self.player_index).map(|f| f.position),
-                self.fighters.get(target_idx).map(|f| f.position),
-            )
-        {
-            let to_target = (target_pos - player_pos).normalize_or_zero();
-            if to_target.length_squared() > 0.001 {
-                if let Some(player) = self.fighters.get_mut(self.player_index) {
-                    player.facing = to_target;
-                }
-                if let Some(target) = self.fighters.get_mut(target_idx) {
-                    target.facing = -to_target;
-                }
-            }
         }
     }
 

@@ -7,15 +7,18 @@ use toki_formats::bac::{
     BacAnimation, BacBcmCallback, BacEntry, BacFile, BacItemHeader, BacMovement, BacTypeItems,
 };
 use toki_formats::bcm::BcmFile;
+use toki_formats::ean::KeyframeTrack;
 
 use crate::command::dir;
 use crate::input::{PlayerInput, buttons, pad};
+use crate::mob_action::{AnimBank, BacSet, ClipMotion, anim_flags, slot};
+use crate::mob_state::cmn;
 use crate::rng::EmRandom;
 
 /// Pad buttons the scenario presses at random, through the default layout
 /// ([`crate::pad::PadLayout::xv2_default`]): LT is tapped and held (step,
 /// boost dash, and with RT the ultimate menu), plus every button the
-/// placeholder sim or the demo BCM reads.
+/// share states or the demo BCM read.
 const SCENARIO_BUTTONS: [u32; 10] = [
     pad::LT,
     pad::RB,
@@ -112,7 +115,7 @@ pub fn build_bcm(specs: &[BcmSpec]) -> BcmFile {
 
 /// A small command tree that exercises every trigger kind: a light string
 /// (L, L, L), a directional heavy, a charged heavy with a loop node, a
-/// released ki blast and a step-modified light.
+/// released ki blast and a boost-modified light.
 pub fn demo_bcm() -> BcmFile {
     build_bcm(&[
         // 0: root
@@ -174,9 +177,9 @@ pub fn demo_bcm() -> BcmFile {
             sibling: Some(7),
             ..Default::default()
         },
-        // 7: step + light (multi-button)
+        // 7: boost + light (multi-button)
         BcmSpec {
-            buttons: buttons::STEP | buttons::LIGHT,
+            buttons: buttons::BOOST | buttons::LIGHT,
             receiver: 1,
             bac: 60,
             ..Default::default()
@@ -252,4 +255,96 @@ pub fn demo_bac() -> BacFile {
         header_floats: [0.0; 12],
         entries,
     }
+}
+
+/// One [`demo_cmn_bac`] action: its clip length, whether it loops, and how
+/// far `b_C_Base` travels per frame (character space, `-Z` forward).
+fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
+    let side = |x: f32| [x, 0.0, 0.0];
+    let fwd = |z: f32| [0.0, 0.0, -z];
+    match id {
+        cmn::MOVE_GROUND => (30, true, fwd(0.15)),
+        cmn::MOVE_AIR => (30, true, fwd(0.25)),
+        0x04 => (30, true, fwd(-0.2)),
+        0x05 => (30, true, side(0.2)),
+        0x06 => (30, true, side(-0.2)),
+        cmn::BOOST_START => (10, false, fwd(0.3)),
+        cmn::BOOST_LOOP => (30, true, fwd(0.5)),
+        cmn::BOOST_STOP => (12, false, fwd(0.1)),
+        0x0d | 0x0e => (15, false, fwd(0.4)),
+        0x0f | 0x10 => (15, false, fwd(-0.4)),
+        0x11 | 0x12 => (15, false, side(0.4)),
+        0x13 | 0x14 => (15, false, side(-0.4)),
+        cmn::RISE => (30, true, [0.0, 0.1, 0.0]),
+        cmn::FALL => (30, true, [0.0, -0.1, 0.0]),
+        0x00 | 0x01 | 0x37 | 0x3a => (60, true, [0.0; 3]),
+        _ => (20, false, [0.0; 3]),
+    }
+}
+
+/// A `CMN.bac` stand-in for worlds without game data: entries 0..0x40,
+/// each one animation from [`demo_cmn_anims`] with root motion on all axes.
+/// The speeds are made up; they only give the share states something to
+/// move.
+pub fn demo_cmn_bac() -> BacFile {
+    let entries = (0..0x40)
+        .map(|i| {
+            let (frames, looping, _) = demo_cmn_motion(i as i32);
+            BacEntry {
+                index: i,
+                flags: 0,
+                unk06: 0,
+                types: vec![BacTypeItems::Animation(vec![BacAnimation {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: if looping { i16::MAX } else { frames as i16 },
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    ean_type: 0,
+                    ean_index: i as i16,
+                    flags: anim_flags::MOVE_MASK,
+                    frame_start: 0,
+                    frame_end: -1,
+                    frame_loop: if looping { 0 } else { -1 },
+                    unk16: 0,
+                    speed: 1.0,
+                    blend_weight: 1.0,
+                    blend_time: 0.0,
+                }])],
+            }
+        })
+        .collect();
+    BacFile {
+        header_floats: [0.0; 12],
+        entries,
+    }
+}
+
+/// The clips [`demo_cmn_bac`] plays: `b_C_Base` moving at a constant speed.
+pub fn demo_cmn_anims() -> AnimBank {
+    AnimBank {
+        clips: (0..0x40)
+            .map(|i| {
+                let (frames, _, per_frame) = demo_cmn_motion(i);
+                let last = frames - 1;
+                let end = per_frame.map(|v| v * last as f32);
+                Some(ClipMotion {
+                    frame_count: frames,
+                    base: Some(KeyframeTrack {
+                        frames: vec![0, last],
+                        values: vec![[0.0, 0.0, 0.0, 1.0], [end[0], end[1], end[2], 1.0]],
+                    }),
+                })
+            })
+            .collect(),
+    }
+}
+
+/// [`demo_bac`] as the character BAC plus [`demo_cmn_bac`] and its clips.
+pub fn demo_bac_set() -> BacSet {
+    let mut set = BacSet::with_chara(demo_bac());
+    set.slots[slot::CMN] = Some(demo_cmn_bac());
+    set.cmn_anims = Some(demo_cmn_anims());
+    set
 }
