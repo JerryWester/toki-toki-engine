@@ -13,10 +13,12 @@
 //!   the sim has no animation, so it takes the sequencer-less path
 //!   (`frame += dt * 60 * 65536`) as an exact `0x10000` per tick, scaled by
 //!   the active BAC time scale (type 0x04).
-//! - **Animation length.** An animation item with `frame_end == -1` ends at
-//!   the EAN's frame count, which the sim does not load; the item's own
-//!   duration stands in. With no animation item at all, the action ends at
-//!   the last item's end.
+//! - **Animation length and root motion** come from the EAN banks in
+//!   [`BacSet`] (`CMN.ean`, the character's `.ean`), reduced to each clip's
+//!   frame count and `b_C_Base` track. Without a bank, an item's own
+//!   duration stands in for its length. With no animation item at all, the
+//!   action ends at the last item's end. Looping animations are not looped
+//!   yet.
 //! - **"Main animation layer".** `MobBody::IsMainAnimLayer` is not
 //!   decompiled; every animation item counts.
 //! - **Only timeline, cancel windows, time scale and movement** are run.
@@ -28,7 +30,8 @@
 use std::sync::Arc;
 
 use glam::Vec3;
-use toki_formats::bac::{BacEntry, BacFile, BacItemHeader, BacTypeItems};
+use toki_formats::bac::{BacAnimation, BacEntry, BacFile, BacItemHeader, BacTypeItems};
+use toki_formats::ean::{Ean, KeyframeTrack};
 
 use crate::checksum::{Checksum, StateHasher};
 
@@ -52,11 +55,76 @@ pub const SLOT_BASE_IDS: [i32; SLOT_COUNT] = [
     0, 1000, 1100, 0, 0, 1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2400,
 ];
 
-/// A fighter's BAC files. Static data, shared between snapshots.
+/// What the sim keeps of one EAN clip: its length and the `b_C_Base`
+/// translation track, which carries the root motion.
+#[derive(Debug, Clone, Default)]
+pub struct ClipMotion {
+    /// `AnimationSequencer::GetAnimationFrameNum`.
+    pub frame_count: u32,
+    pub base: Option<KeyframeTrack>,
+}
+
+impl ClipMotion {
+    /// `b_C_Base`'s translation at `frame`, scaled by the track's `w`.
+    fn base_at(&self, frame: f32) -> Vec3 {
+        self.base
+            .as_ref()
+            .and_then(|t| t.sample_vec4(frame))
+            .map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]) * v[3])
+    }
+}
+
+/// One EAN bank reduced to [`ClipMotion`]s, indexed by BAC `ean_index`.
+/// Static data: sampling it is plain linear interpolation, so it is
+/// deterministic across platforms.
+#[derive(Debug, Clone, Default)]
+pub struct AnimBank {
+    pub clips: Vec<Option<ClipMotion>>,
+}
+
+impl AnimBank {
+    pub fn from_ean(ean: &Ean) -> Self {
+        Self {
+            clips: ean
+                .clips
+                .iter()
+                .map(|c| {
+                    c.as_ref().map(|c| ClipMotion {
+                        frame_count: c.frame_count,
+                        base: c.node("b_C_Base").and_then(|n| n.position.clone()),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    pub fn clip(&self, index: i16) -> Option<&ClipMotion> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.clips.get(i))
+            .and_then(Option::as_ref)
+    }
+}
+
+/// BAC animation flags (`BacType00Animation::m_flags`), as XV2-Tools names
+/// them: which axes of `b_C_Base` move the character.
+pub mod anim_flags {
+    pub const MOVE_X: u32 = 0x1;
+    pub const MOVE_Y: u32 = 0x2;
+    pub const MOVE_Z: u32 = 0x4;
+    pub const MOVE_MASK: u32 = MOVE_X | MOVE_Y | MOVE_Z;
+}
+
+/// A fighter's BAC files and the animation banks they play. Static data,
+/// shared between snapshots.
 #[derive(Debug)]
 pub struct BacSet {
     pub slots: [Option<BacFile>; SLOT_COUNT],
     pub base_ids: [i32; SLOT_COUNT],
+    /// `CMN.ean` (BAC EAN type 0).
+    pub cmn_anims: Option<AnimBank>,
+    /// The character's `.ean` (BAC EAN type 5).
+    pub chara_anims: Option<AnimBank>,
 }
 
 impl Default for BacSet {
@@ -64,6 +132,8 @@ impl Default for BacSet {
         Self {
             slots: Default::default(),
             base_ids: SLOT_BASE_IDS,
+            cmn_anims: None,
+            chara_anims: None,
         }
     }
 }
@@ -90,6 +160,20 @@ impl BacSet {
 
     fn entry(&self, at: (usize, usize)) -> Option<&BacEntry> {
         self.slots[at.0].as_ref()?.entries.get(at.1)
+    }
+
+    /// `ResolveEanBank` for the banks the sim loads: type 0 is `CMN.ean`,
+    /// type 5 the character's. Face, tail and skill banks are not loaded.
+    pub fn anim_bank(&self, ean_type: i16) -> Option<&AnimBank> {
+        match ean_type {
+            0 => self.cmn_anims.as_ref(),
+            5 => self.chara_anims.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn clip_of(&self, anim: &BacAnimation) -> Option<&ClipMotion> {
+        self.anim_bank(anim.ean_type)?.clip(anim.ean_index)
     }
 }
 
@@ -350,8 +434,13 @@ impl MobAction {
         };
         let last_anim = &anims[last as usize];
         let end = if last_anim.frame_end < 0 {
-            // Stand-in for `GetAnimationFrameNum - 1`.
-            last_anim.frame_start as i32 + (last_anim.hdr.duration as u16 as i32).max(1) - 1
+            match self.bac.clip_of(last_anim) {
+                Some(clip) => clip.frame_count as i32 - 1,
+                // No EAN loaded: the item's duration stands in.
+                None => {
+                    last_anim.frame_start as i32 + (last_anim.hdr.duration as u16 as i32).max(1) - 1
+                }
+            }
         } else {
             last_anim.frame_end as i32
         };
@@ -450,10 +539,74 @@ impl MobAction {
         self.is_active() && self.frame() >= self.end_frame
     }
 
-    /// Movement (type 0x02) active this tick, in character space (`+Z`
-    /// forward, `+Y` up, `+X` right): `vel + accel * t`, `t` in seconds
-    /// since the item started. A stand-in for `sub_1400d2470`, which is not
-    /// decompiled; the units are XV2's (meters per second).
+    /// The animation item playing at 16.16 `frame` (`m_curAnimD8`): the
+    /// last one that has started.
+    fn anim_at(&self, frame: i32) -> Option<(usize, &BacAnimation)> {
+        let e = self.entry()?;
+        e.animations()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, a)| (a.hdr.start_time as u16 as i32) << 16 <= frame)
+    }
+
+    /// `ComputeLocalAnimFrame` (0x1400ee4c0): the clip frame of `anim` at
+    /// timeline `frame`, as a float.
+    fn local_anim_frame(&self, index: usize, anim: &BacAnimation, frame: i32) -> f32 {
+        let mut f = frame - ((anim.hdr.start_time as u16 as i32) << 16);
+        if Some(index as u16) != self.first_anim {
+            f += (anim.frame_start as i32) << 16;
+        }
+        f as f32 / 65536.0
+    }
+
+    /// This tick's root motion in character space (XV2 axes: `-Z` is the
+    /// character's forward): how far `b_C_Base` moved between the previous
+    /// and the current frame, on the axes the animation's `MOVE_*` flags
+    /// allow. The `Mob` / `MobBody` code that applies root motion is not
+    /// decompiled; the flag rules follow XV2-Tools' XenoKit.
+    pub fn root_motion(&self) -> Vec3 {
+        if !self.is_active() {
+            return Vec3::ZERO;
+        }
+        let cur = self.frame();
+        let Some((index, anim)) = self.anim_at(cur) else {
+            return Vec3::ZERO;
+        };
+        let mask = anim.flags & anim_flags::MOVE_MASK;
+        if mask == 0 {
+            return Vec3::ZERO;
+        }
+        let Some(clip) = self.bac.clip_of(anim) else {
+            return Vec3::ZERO;
+        };
+        let end = if anim.frame_end >= 0 {
+            anim.frame_end as f32
+        } else {
+            clip.frame_count.saturating_sub(1) as f32
+        };
+        let now = self.local_anim_frame(index, anim, cur).min(end);
+        // On the item's first tick, measure from the clip's start frame.
+        let prev = match self.anim_at(self.prev_frame) {
+            Some((i, a)) if self.prev_frame != -1 && i == index => {
+                self.local_anim_frame(i, a, self.prev_frame).min(end)
+            }
+            _ => anim.frame_start as f32,
+        };
+        let d = clip.base_at(now) - clip.base_at(prev);
+        let keep = |bit: u32, v: f32| if mask & bit != 0 { v } else { 0.0 };
+        Vec3::new(
+            keep(anim_flags::MOVE_X, d.x),
+            keep(anim_flags::MOVE_Y, d.y),
+            keep(anim_flags::MOVE_Z, d.z),
+        )
+    }
+
+    /// Movement (type 0x02) active this tick, in character space (the same
+    /// axes as [`Self::root_motion`], so `-Z` is forward; the sign is
+    /// assumed): `vel + accel * t`, `t` in seconds since the item started.
+    /// A stand-in for `sub_1400d2470`, which is not decompiled; units are
+    /// taken to be meters per second.
     pub fn movement(&self) -> Option<Vec3> {
         let e = self.entry()?;
         let mut out = None;
@@ -576,7 +729,7 @@ mod tests {
         );
         assert!(a.start_action(1030));
         assert_eq!(a.end_frame(), (DEMO_ACTION_LENGTH as i32) << 16);
-        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, 20.0)));
+        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, -20.0)));
         assert_eq!(a.cancel_window_count(0x100), 1);
         assert_eq!(a.cancel_window_count(0x8), 0);
         let mut ticks = 0;
@@ -589,5 +742,44 @@ mod tests {
         }
         assert_eq!(ticks, DEMO_ACTION_LENGTH as i32);
         assert_eq!(a.movement(), None);
+    }
+    #[test]
+    fn root_motion_follows_the_base_bone_on_flagged_axes() {
+        use crate::scenario::{DEMO_ACTION_LENGTH, demo_bac};
+        use toki_formats::bac::BacTypeItems;
+        let mut bac = demo_bac();
+        for t in &mut bac.entries[30].types {
+            if let BacTypeItems::Animation(anims) = t {
+                anims[0].flags = anim_flags::MOVE_Z;
+            }
+        }
+        // b_C_Base walks 0.1 forward (-Z) and 0.05 up per frame; only Z is
+        // flagged, so Y must not move the character.
+        let len = DEMO_ACTION_LENGTH as u32;
+        let clip = ClipMotion {
+            frame_count: len + 1,
+            base: Some(KeyframeTrack {
+                frames: vec![0, len],
+                values: vec![
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.05 * len as f32, -0.1 * len as f32, 1.0],
+                ],
+            }),
+        };
+        let mut set = BacSet::with_chara(bac);
+        let mut clips = vec![None; 31];
+        clips[30] = Some(clip);
+        set.chara_anims = Some(AnimBank { clips });
+        let mut a = MobAction::new(Arc::new(set));
+        assert!(a.start_action(1030));
+        let mut total = Vec3::ZERO;
+        while !a.is_finished() {
+            a.advance();
+            let d = a.root_motion();
+            assert_eq!(d.x, 0.0);
+            assert_eq!(d.y, 0.0);
+            total += d;
+        }
+        assert!((total.z + 0.1 * len as f32).abs() < 1e-3, "total {total}");
     }
 }

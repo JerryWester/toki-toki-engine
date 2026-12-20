@@ -174,12 +174,14 @@ impl Fighter {
     /// XV2's numbers; only here so the sync test has motion to check. Reads
     /// the BCM bits the pad layout produced in [`Self::update_command`].
     pub fn apply_input(&mut self, input: &PlayerInput, dt: f32) {
-        if let Some(local) = self.mob_action.movement() {
-            // BAC movement drives the body while it is active.
-            let fwd = Vec3::new(self.facing.x, 0.0, self.facing.z).normalize_or(Vec3::Z);
-            let right = Vec3::Y.cross(fwd);
-            self.velocity = right * local.x + Vec3::Y * local.y + fwd * local.z;
-            self.position += self.velocity * dt;
+        if self.mob_action.is_active() {
+            // While an action plays, its BAC movement items and its
+            // animation's root motion move the body.
+            let local = self.mob_action.movement().map_or(Vec3::ZERO, |v| v * dt)
+                + self.mob_action.root_motion();
+            let delta = self.local_to_world(local);
+            self.velocity = delta / dt;
+            self.position += delta;
             return;
         }
         let bits = self.command.pad_output().buttons;
@@ -215,6 +217,14 @@ impl Fighter {
         let target_vel = wish * speed;
         self.velocity = self.velocity.lerp(target_vel, (12.0 * dt).min(1.0));
         self.position += self.velocity * dt;
+    }
+
+    /// Character space to world, with XV2's character axes: `-Z` forward,
+    /// `+Y` up, and `+X` along `Y x facing` (the basis `Command` uses).
+    pub fn local_to_world(&self, local: Vec3) -> Vec3 {
+        let fwd = Vec3::new(self.facing.x, 0.0, self.facing.z).normalize_or(Vec3::Z);
+        let right = Vec3::Y.cross(fwd);
+        right * local.x + Vec3::Y * local.y - fwd * local.z
     }
 
     /// Keeps the body above the ground, below the ceiling and inside the arena.

@@ -236,8 +236,8 @@ pub fn demo_bac() -> BacFile {
                 types.push(BacTypeItems::Movement(vec![BacMovement {
                     hdr: hdr(0, 10),
                     flags: 0,
-                    vel: [0.0, 0.0, 20.0],
-                    accel: [0.0, 0.0, -30.0],
+                    vel: [0.0, 0.0, -20.0],
+                    accel: [0.0, 0.0, 30.0],
                 }]));
             }
             BacEntry {
