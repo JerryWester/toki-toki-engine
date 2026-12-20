@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::stage::StageAsset;
-use toki_sim::{BattleWorld, FIGHTER_HALF_HEIGHT};
+use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 use wgpu::util::DeviceExt;
 
 use crate::camera::CameraUniform;
@@ -188,7 +188,7 @@ impl Renderer {
 
     /// Renders either the placeholder loading screen (while awaiting CPK assets)
     /// or the active battle scene.
-    pub fn render(&mut self, world: &BattleWorld, wall_elapsed_seconds: f32) {
+    pub fn render(&mut self, world: &BattleWorld, camera: &BattleCamera, wall_elapsed_seconds: f32) {
         let (frame, needs_reconfigure) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -215,9 +215,9 @@ impl Renderer {
             });
 
         if let Some(stage) = &self.stage {
-            let view_proj = world.camera.view_projection(aspect);
+            let view_proj = camera.view_projection(aspect);
             let cam_uniform =
-                CameraUniform::from_view_proj(view_proj, world.camera.eye, world.elapsed_seconds());
+                CameraUniform::from_view_proj(view_proj, camera.eye, world.elapsed_seconds());
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
 
@@ -261,7 +261,7 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            stage.draw_opaque(&mut pass, &self.camera_bind_group, world.camera.eye);
+            stage.draw_opaque(&mut pass, &self.camera_bind_group, camera.eye);
 
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get(&fighter.id) {
@@ -269,7 +269,7 @@ impl Renderer {
                 }
             }
 
-            stage.draw_transparent(&mut pass, &self.camera_bind_group, world.camera.eye);
+            stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
         } else {
             self.loading_screen
                 .update(&self.queue, wall_elapsed_seconds, aspect);

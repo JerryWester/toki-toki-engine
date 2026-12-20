@@ -3,14 +3,36 @@
 //! Kept completely decoupled from rendering and platform windowing so the same
 //! simulation runs identically on native desktop, headless tests, and WASM.
 
+//! Deterministic 60Hz battle simulation.
+//!
+//! Kept completely decoupled from rendering and platform windowing so the same
+//! simulation runs identically on native desktop, headless tests, and WASM.
+//!
+//! Everything in [`BattleWorld`] is rolled-back state: rollback netcode clones
+//! it every tick and re-simulates from old copies, so it must stay plain data
+//! and every function that advances it must be bit-for-bit deterministic. The
+//! rules are in `docs/DETERMINISM.md`; [`rollback::SyncTest`] enforces them.
+
 pub mod camera;
+pub mod checksum;
 pub mod fighter;
+pub mod input;
+pub mod math;
+pub mod rng;
+pub mod rollback;
+pub mod scenario;
 pub mod terrain;
+
+use std::sync::Arc;
 
 use glam::Vec3;
 
-pub use camera::BattleCamera;
+pub use camera::{BattleCamera, FreeCamInput};
+pub use checksum::{Checksum, StateHasher};
 pub use fighter::{Fighter, FighterAction, Team};
+pub use input::{PlayerInput, buttons};
+pub use rng::EmRandom;
+pub use rollback::{Desync, Simulation, SyncTest};
 pub use terrain::Heightfield;
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.
@@ -23,29 +45,9 @@ pub const ARENA_RADIUS: f32 = 40.0;
 /// Half the placeholder fighter height: distance from body center to feet.
 pub const FIGHTER_HALF_HEIGHT: f32 = 0.85;
 
-/// Per-tick player / free-camera input snapshot.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct InputState {
-    /// Horizontal movement (`move_x`: right, `move_z`: forward).
-    pub move_x: f32,
-    pub move_z: f32,
-    /// Vertical movement (`+1.0` ascend, `-1.0` descend).
-    pub vertical: f32,
-    /// Speed boost held (`Shift`).
-    pub boost: bool,
-    /// Precision slow-move held (`Alt`).
-    pub camera_slow: bool,
-    /// Guard held.
-    pub guard: bool,
-    /// Free-camera yaw delta in radians (positive turns right).
-    pub camera_yaw_delta: f32,
-    /// Free-camera pitch delta in radians (positive looks up).
-    pub camera_pitch_delta: f32,
-    /// Mouse-wheel dolly delta (positive moves forward).
-    pub camera_zoom_delta: f32,
-    /// Reset free camera back to the stage's initial viewpoint.
-    pub camera_reset: bool,
-}
+/// Default battle RNG seed. Online, both peers agree on a seed before the
+/// match starts and pass it to [`BattleWorld::reseed`].
+pub const DEFAULT_SEED: u32 = 0x746f_6b69; // "toki"
 
 /// World-space spawn marker position (feet) and facing direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,15 +57,21 @@ pub struct SpawnTransform {
 }
 
 /// Top-level state for an active battle instance.
+///
+/// The free camera is *not* part of this state: each machine owns its own
+/// [`BattleCamera`], and only the camera yaw that the stick is relative to
+/// reaches the sim, inside [`PlayerInput`].
 #[derive(Debug, Clone)]
 pub struct BattleWorld {
     pub tick: u64,
     pub fighters: Vec<Fighter>,
     pub player_index: usize,
     pub lock_on_target: Option<usize>,
-    pub camera: BattleCamera,
-    /// Walkable ground beneath fighters.
-    pub terrain: Heightfield,
+    /// Battle-wide random source (`XG::Eva::EmRandom`).
+    pub rng: EmRandom,
+    /// Walkable ground beneath fighters. Static stage data, shared between
+    /// snapshots; never mutate it during a battle.
+    pub terrain: Arc<Heightfield>,
     /// Horizontal battle boundary radius around the origin.
     pub arena_radius: f32,
     /// Maximum flight altitude.
@@ -76,18 +84,21 @@ impl BattleWorld {
         let player = Fighter::new(0, "Goku", Team::Alpha, Vec3::new(0.0, 1.5, 6.0));
         let rival = Fighter::new(1, "Vegeta", Team::Beta, Vec3::new(0.0, 1.5, -6.0));
 
-        let mut world = Self {
+        Self {
             tick: 0,
             fighters: vec![player, rival],
             player_index: 0,
             lock_on_target: Some(1),
-            camera: BattleCamera::default(),
-            terrain: Heightfield::flat(0.0),
+            rng: EmRandom::new(DEFAULT_SEED),
+            terrain: Arc::new(Heightfield::flat(0.0)),
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
-        };
-        world.camera.snap_to_world(&world.fighters, world.player_index, world.lock_on_target);
-        world
+        }
+    }
+
+    /// Sets the battle RNG seed agreed on by all peers.
+    pub fn reseed(&mut self, seed: u32) {
+        self.rng.set_seed(seed);
     }
 
     /// Places every fighter using the stage's `#FMP` markers, matching
@@ -157,10 +168,6 @@ impl BattleWorld {
             fighter.velocity = Vec3::ZERO;
             fighter.home = fighter.position;
         }
-
-        self.camera = BattleCamera::default();
-        self.camera
-            .snap_to_world(&self.fighters, self.player_index, self.lock_on_target);
     }
 
     /// Swaps in a loaded stage's ground and boundary, then spawns fighters via [`Self::init_positions`].
@@ -173,33 +180,39 @@ impl BattleWorld {
     ) where
         F: Fn(&str) -> Option<SpawnTransform>,
     {
-        self.terrain = terrain;
+        self.terrain = Arc::new(terrain);
         self.arena_radius = arena_radius;
         self.ceiling = ceiling;
         self.init_positions(false, find_marker);
     }
 
     /// Advances the battle simulation by exactly one fixed 60Hz tick.
-    pub fn step(&mut self, input: &InputState) {
+    ///
+    /// `inputs[i]` drives `fighters[i]`; missing slots get neutral input.
+    pub fn step(&mut self, inputs: &[PlayerInput]) {
         self.tick += 1;
 
-        // Placeholder free-moving camera for inspecting the stage and models.
-        self.camera.apply_free_input(input, FIXED_DT);
+        let ground_terrain = Arc::clone(&self.terrain);
+        for (i, fighter) in self.fighters.iter_mut().enumerate() {
+            let input = inputs.get(i).copied().unwrap_or_default();
+            fighter.apply_input(&input, FIXED_DT);
+            fighter.constrain(&ground_terrain, self.arena_radius, self.ceiling);
+        }
 
-        // Keep fighters facing each other at their spawn positions while combat is unimplemented.
-        if let Some(target_idx) = self.lock_on_target {
-            if let (Some(player_pos), Some(target_pos)) = (
+        // Keep fighters facing each other while combat is unimplemented.
+        if let Some(target_idx) = self.lock_on_target
+            && let (Some(player_pos), Some(target_pos)) = (
                 self.fighters.get(self.player_index).map(|f| f.position),
                 self.fighters.get(target_idx).map(|f| f.position),
-            ) {
-                let to_target = (target_pos - player_pos).normalize_or_zero();
-                if to_target.length_squared() > 0.001 {
-                    if let Some(player) = self.fighters.get_mut(self.player_index) {
-                        player.facing = to_target;
-                    }
-                    if let Some(target) = self.fighters.get_mut(target_idx) {
-                        target.facing = -to_target;
-                    }
+            )
+        {
+            let to_target = (target_pos - player_pos).normalize_or_zero();
+            if to_target.length_squared() > 0.001 {
+                if let Some(player) = self.fighters.get_mut(self.player_index) {
+                    player.facing = to_target;
+                }
+                if let Some(target) = self.fighters.get_mut(target_idx) {
+                    target.facing = -to_target;
                 }
             }
         }
@@ -210,6 +223,41 @@ impl BattleWorld {
     }
 }
 
+impl Checksum for BattleWorld {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            tick,
+            fighters,
+            player_index,
+            lock_on_target,
+            rng,
+            // Static stage data that both peers load from the same files.
+            terrain: _,
+            arena_radius,
+            ceiling,
+        } = self;
+        tick.checksum(h);
+        fighters.checksum(h);
+        player_index.checksum(h);
+        lock_on_target.checksum(h);
+        rng.checksum(h);
+        arena_radius.checksum(h);
+        ceiling.checksum(h);
+    }
+}
+
+impl Simulation for BattleWorld {
+    type Input = PlayerInput;
+
+    fn advance(&mut self, inputs: &[PlayerInput]) {
+        self.step(inputs);
+    }
+
+    fn checksum(&self) -> u64 {
+        checksum::checksum_of(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,20 +265,21 @@ mod tests {
     #[test]
     fn steps_deterministically_at_60hz() {
         let mut world = BattleWorld::new_training_arena();
-        let input = InputState {
-            move_z: 1.0,
-            boost: true,
+        let input = PlayerInput {
+            stick_y: 127,
+            buttons: buttons::BOOST_DASH,
             ..Default::default()
         };
 
-        let start_eye = world.camera.eye;
+        let start = world.fighters[0].position;
         for _ in 0..60 {
-            world.step(&input);
+            world.step(&[input]);
         }
 
         assert_eq!(world.tick, 60);
         assert!((world.elapsed_seconds() - 1.0).abs() < 1e-5);
-        assert_ne!(world.camera.eye, start_eye);
+        assert!(world.fighters[0].position.z > start.z);
+        assert_eq!(world.fighters[1].velocity, Vec3::ZERO);
     }
 
     #[test]
@@ -249,12 +298,24 @@ mod tests {
             }),
             _ => None,
         });
-        assert_eq!(world.fighters[0].position, Vec3::new(0.0, FIGHTER_HALF_HEIGHT, -16.0));
-        assert_eq!(world.fighters[1].position, Vec3::new(0.51, FIGHTER_HALF_HEIGHT, -38.0));
+        assert_eq!(
+            world.fighters[0].position,
+            Vec3::new(0.0, FIGHTER_HALF_HEIGHT, -16.0)
+        );
+        assert_eq!(
+            world.fighters[1].position,
+            Vec3::new(0.51, FIGHTER_HALF_HEIGHT, -38.0)
+        );
 
         // Fallback path when no markers exist in the stage.
         world.init_positions(false, |_| None);
-        assert_eq!(world.fighters[0].position, Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, 20.0));
-        assert_eq!(world.fighters[1].position, Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, -20.0));
+        assert_eq!(
+            world.fighters[0].position,
+            Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, 20.0)
+        );
+        assert_eq!(
+            world.fighters[1].position,
+            Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, -20.0)
+        );
     }
 }

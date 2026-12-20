@@ -23,6 +23,7 @@
 | Stage Collision & Destruction | Placeholder (1m heightfield, static cylinder) | `crates/toki-sim/src/terrain.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
 | VFX / Particles / Audio / HUD | Not implemented | — | `MassPtcl`, `HudCockpit`, CRIWARE ADX2 |
+| Online Netcode (rollback) | Groundwork only (deterministic sim rules, snapshot/checksum, `SyncTest`, native-vs-wasm CI trace; no networking) | `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
 

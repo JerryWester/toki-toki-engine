@@ -1,0 +1,30 @@
+//! Prints one checksum per frame for the scripted scenario.
+//!
+//! CI runs this natively and on `wasm32-wasip1`, then diffs the two outputs:
+//! any difference means the sim rounds differently on the web build, which
+//! would desync a browser player from a desktop player.
+//!
+//! ```sh
+//! cargo run -p toki-sim --example sim_trace > native.txt
+//! CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+//!   cargo run -p toki-sim --example sim_trace --target wasm32-wasip1 > wasm.txt
+//! diff native.txt wasm.txt
+//! ```
+
+use toki_sim::scenario::ScriptedInputs;
+use toki_sim::{BattleWorld, Simulation, SpawnTransform};
+
+fn main() {
+    let frames: usize = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(3600);
+
+    let mut world = BattleWorld::new_training_arena();
+    world.init_positions(false, |_| None::<SpawnTransform>);
+    let mut inputs = ScriptedInputs::new(1, 2);
+    for frame in 1..=frames {
+        world.advance(&inputs.next_tick());
+        println!("{frame} {:016x}", world.checksum());
+    }
+}

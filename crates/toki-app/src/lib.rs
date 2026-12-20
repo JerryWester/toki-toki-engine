@@ -8,7 +8,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use stage_loader::BattleBundle;
 use toki_render::Renderer;
-use toki_sim::{BattleWorld, FIXED_DT, InputState, SpawnTransform};
+use toki_sim::{BattleCamera, BattleWorld, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -43,6 +43,8 @@ struct App {
     pending_bundle: Option<BattleBundle>,
     battle_ready: bool,
     world: BattleWorld,
+    /// Local free camera; presentation only, outside the rolled-back state.
+    camera: BattleCamera,
     pressed_keys: HashSet<KeyCode>,
     mouse_dragging: bool,
     last_cursor_pos: Option<PhysicalPosition<f64>>,
@@ -70,6 +72,7 @@ impl App {
             pending_bundle: None,
             battle_ready: false,
             world: BattleWorld::new_training_arena(),
+            camera: BattleCamera::default(),
             pressed_keys: HashSet::new(),
             mouse_dragging: false,
             last_cursor_pos: None,
@@ -102,6 +105,12 @@ impl App {
                     forward: Vec3::from(m.forward),
                 })
             });
+        self.camera = BattleCamera::default();
+        self.camera.snap_to_world(
+            &self.world.fighters,
+            self.world.player_index,
+            self.world.lock_on_target,
+        );
         for fighter in &self.world.fighters {
             log::info!(
                 "Spawned {} ({:?}) at ({:.2}, {:.2}, {:.2}) facing ({:.2}, {:.2}, {:.2})",
@@ -130,8 +139,8 @@ impl App {
         }
     }
 
-    fn take_tick_input(&mut self) -> InputState {
-        let mut input = InputState::default();
+    fn take_camera_input(&mut self) -> FreeCamInput {
+        let mut input = FreeCamInput::default();
         if self.pressed_keys.contains(&KeyCode::KeyW) {
             input.move_z += 1.0;
         }
@@ -158,34 +167,34 @@ impl App {
         if self.pressed_keys.contains(&KeyCode::ShiftLeft)
             || self.pressed_keys.contains(&KeyCode::ShiftRight)
         {
-            input.boost = true;
+            input.fast = true;
         }
         if self.pressed_keys.contains(&KeyCode::AltLeft)
             || self.pressed_keys.contains(&KeyCode::AltRight)
         {
-            input.camera_slow = true;
+            input.slow = true;
         }
 
         const KEY_LOOK_SPEED: f32 = 1.8;
         if self.pressed_keys.contains(&KeyCode::ArrowRight) {
-            input.camera_yaw_delta += KEY_LOOK_SPEED * FIXED_DT;
+            input.yaw_delta += KEY_LOOK_SPEED * FIXED_DT;
         }
         if self.pressed_keys.contains(&KeyCode::ArrowLeft) {
-            input.camera_yaw_delta -= KEY_LOOK_SPEED * FIXED_DT;
+            input.yaw_delta -= KEY_LOOK_SPEED * FIXED_DT;
         }
         if self.pressed_keys.contains(&KeyCode::ArrowUp) {
-            input.camera_pitch_delta += KEY_LOOK_SPEED * FIXED_DT;
+            input.pitch_delta += KEY_LOOK_SPEED * FIXED_DT;
         }
         if self.pressed_keys.contains(&KeyCode::ArrowDown) {
-            input.camera_pitch_delta -= KEY_LOOK_SPEED * FIXED_DT;
+            input.pitch_delta -= KEY_LOOK_SPEED * FIXED_DT;
         }
 
         const MOUSE_SENSITIVITY: f32 = 0.0045;
         let (dx, dy) = std::mem::take(&mut self.pending_mouse_delta);
-        input.camera_yaw_delta += dx * MOUSE_SENSITIVITY;
-        input.camera_pitch_delta -= dy * MOUSE_SENSITIVITY;
-        input.camera_zoom_delta = std::mem::take(&mut self.pending_scroll_delta);
-        input.camera_reset = std::mem::take(&mut self.pending_camera_reset);
+        input.yaw_delta += dx * MOUSE_SENSITIVITY;
+        input.pitch_delta -= dy * MOUSE_SENSITIVITY;
+        input.zoom_delta = std::mem::take(&mut self.pending_scroll_delta);
+        input.reset = std::mem::take(&mut self.pending_camera_reset);
         input
     }
 
@@ -196,8 +205,12 @@ impl App {
         self.accumulator += frame_dt;
 
         while self.accumulator >= FIXED_DT {
-            let input = self.take_tick_input();
-            self.world.step(&input);
+            // WASD drives the free camera for now, so fighters get neutral
+            // input until the Command port maps keys and pads to PlayerInput.
+            let cam_input = self.take_camera_input();
+            self.camera.apply_free_input(&cam_input, FIXED_DT);
+            let neutral = [PlayerInput::default(); 2];
+            self.world.step(&neutral);
             self.accumulator -= FIXED_DT;
         }
     }
@@ -394,7 +407,7 @@ impl ApplicationHandler<AppEvent> for App {
 
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.render(&self.world, wall_elapsed);
+                    renderer.render(&self.world, &self.camera, wall_elapsed);
                 }
 
                 if let Some(window) = &self.window {

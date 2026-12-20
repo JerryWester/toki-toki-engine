@@ -26,6 +26,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 
 # Math & data
 glam = "0.34"
+libm = "0.2"
 thiserror = "2"
 byteorder = "1.5"
 
