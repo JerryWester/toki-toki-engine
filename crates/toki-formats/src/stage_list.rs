@@ -1,0 +1,192 @@
+//! Which stages an archive holds, and what to call them.
+//!
+//! The game's own names are in `data/msg/proper_noun_stage_name_*.msg`, which
+//! is not in `data.cpk`. The names here come from XV2-Tools
+//! (`Xv2CoreLib/Resources/xv2_stage_def.xml`). The codes, their order and
+//! their directories match the stage table in `DBXV2.exe` (0x140fa7698 is the
+//! `BFcel` row).
+
+use std::collections::HashSet;
+
+use crate::cpk::CpkToc;
+use crate::stage::map_path;
+
+/// Stage loaded when none is chosen: the Cell Games Arena.
+pub const DEFAULT_STAGE: &str = "BFcel";
+
+/// Stage code and display name, in the order of the game's stage table.
+/// Stages without a known name are left out and go by their code.
+const STAGE_NAMES: &[(&str, &str)] = &[
+    ("BFlbb", "Toki Toki City Ruins"),
+    ("BFlby", "Toki Toki City"),
+    ("BFpln", "Pod Landing"),
+    ("BFrck", "Mountains"),
+    ("BFrcn", "Mountains (Night)"),
+    ("BFnmc", "Planet Namek"),
+    ("BFnms", "Frieza's Spaceship"),
+    ("BFnmb", "Destroyed Planet Namek"),
+    ("BFtwc", "Capsule Corporation"),
+    ("BFtwn", "West City (Industrial Sector)"),
+    ("BFtwh", "West City (Suburbs)"),
+    ("BFcel", "Cell Games Arena"),
+    ("BFceb", "Destroyed Cell Games Arena"),
+    ("BFkoh", "Wasteland"),
+    ("BFsin", "Kami's Lookout"),
+    ("BFsky", "Sky"),
+    ("BFsei", "Hyperbolic Time Chamber"),
+    ("BFkai", "Supreme Kai's World"),
+    ("BFspe", "Space (Earth)"),
+    ("BFspv", "Space (Planet Vegeta)"),
+    ("BFice", "Glacier"),
+    ("BFtfl", "Planet Tuffle"),
+    ("BFgen", "Open Field"),
+    ("BFten", "World Tournament Stage"),
+    ("BFund", "Underground Lake"),
+    ("BFtok", "Time Rift"),
+    ("DMkok", "Time Vault"),
+    ("DMtwh", "West City Ruins"),
+    ("LBY01", "Toki Toki City - Time Machine Port"),
+    ("LBY02", "Toki Toki City - Industrial Sector"),
+    ("LBY03", "Toki Toki City - Plaza of Time"),
+    ("LBY04", "Time Nest"),
+    ("DMtwh3", "Earth from an Unknown Time"),
+    ("BFlnd", "Archipelago"),
+    ("BFlnc", "Beach"),
+    ("BFhel", "Hell"),
+    ("DMtwh2", "West City (Suburbs)"),
+    ("BFtre", "Tree of Might"),
+    ("BFbrw", "World of Mind Control"),
+    ("BFsmt", "The Nameless Planet"),
+    ("BFtwf", "Future In Ruins"),
+    ("BFwis", "Inside Whis's Staff"),
+    ("BFpot", "Tournament of Power Arena"),
+    ("BFvol", "Volcanic Wasteland"),
+    ("BFrrg", "Red Ribbon Army (Yard)"),
+    ("BFlbn", "Conton City"),
+    ("BFlbh", "Conton City Ruins"),
+    ("BFtol", "Twisted Timespace"),
+];
+
+/// Endings of the maps that add spawns, collision or quest objects to a
+/// stage's main `<code>.map`.
+const COMPANION_SUFFIXES: &[&str] = &["_CMB", "_EVE", "_QST", "_GBB", "_BTL"];
+
+/// Maps that are not stages: an empty template and maps without any model.
+const NOT_STAGES: &[&str] = &["template", "CHR", "LBY", "NLBY_Cls"];
+
+/// A stage that can be picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageChoice {
+    pub code: String,
+    /// Display name; the code itself when the stage has no known name.
+    pub label: String,
+}
+
+/// Display name of a stage, if it has a known one.
+pub fn stage_name(code: &str) -> Option<&'static str> {
+    STAGE_NAMES
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
+        .map(|&(_, name)| name)
+}
+
+/// Where a stage keeps its lighting files, as (directory, file stem). Most
+/// use their code for both.
+pub(crate) fn asset_location(code: &str) -> (&str, &str) {
+    match code {
+        "BFnmc" | "DMnmc" => ("AFnmc", "AFnmc"),
+        "DMnms" => ("BFnms", "BFnms"),
+        "DMtwh2" => ("BFtwh", "BFtwh"),
+        "NLBY02" | "NLBY03" => ("LBY", "NLBY"),
+        _ if code.starts_with("LBY") || code.starts_with("FLBY") || code == "NLBY" => ("LBY", code),
+        _ => (code, code),
+    }
+}
+
+/// Every stage in the archive that has a layout map: named stages in the
+/// game's order, then the rest by code.
+pub fn available_stages(toc: &CpkToc) -> Vec<StageChoice> {
+    let paths = toc.entries.iter().map(|e| e.path.as_str());
+    stages_in(paths, |path| toc.find(path).is_some())
+}
+
+fn stages_in<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    exists: impl Fn(&str) -> bool,
+) -> Vec<StageChoice> {
+    let mut seen_names = HashSet::new();
+    let mut out: Vec<StageChoice> = STAGE_NAMES
+        .iter()
+        .filter(|(code, _)| exists(&map_path(code)))
+        .map(|&(code, name)| StageChoice {
+            code: code.to_owned(),
+            label: if seen_names.insert(name) {
+                name.to_owned()
+            } else {
+                format!("{name} [{code}]")
+            },
+        })
+        .collect();
+
+    let mut unnamed: Vec<&str> = paths
+        .filter_map(|p| p.strip_prefix("data/stage/")?.strip_suffix(".map"))
+        .filter(|code| !code.contains('/') && !NOT_STAGES.contains(code))
+        .filter(|code| !COMPANION_SUFFIXES.iter().any(|s| code.ends_with(s)))
+        .filter(|code| stage_name(code).is_none())
+        .collect();
+    unnamed.sort_unstable();
+    unnamed.dedup();
+    out.extend(unnamed.into_iter().map(|code| StageChoice {
+        code: code.to_owned(),
+        label: code.to_owned(),
+    }));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(codes: &[&str]) -> Vec<(String, String)> {
+        let paths: Vec<String> = codes.iter().map(|c| map_path(c)).collect();
+        stages_in(paths.iter().map(String::as_str), |p| {
+            paths.iter().any(|q| q == p)
+        })
+        .into_iter()
+        .map(|s| (s.code, s.label))
+        .collect()
+    }
+
+    #[test]
+    fn named_stages_come_first_and_companion_maps_are_hidden() {
+        let got = list(&[
+            "template", "NLBY", "CHR", "FLBY01", "BFsei", "BFsei_EVE", "BFcel", "BFcel_CMB", "BFcel_GBB",
+            "BFlnc_BTL", "BFcel_QST",
+        ]);
+        let want = [
+            ("BFcel", "Cell Games Arena"),
+            ("BFsei", "Hyperbolic Time Chamber"),
+            ("FLBY01", "FLBY01"),
+            ("NLBY", "NLBY"),
+        ];
+        assert_eq!(got, want.map(|(c, l)| (c.to_owned(), l.to_owned())));
+    }
+
+    #[test]
+    fn repeated_names_get_their_code() {
+        let labels: Vec<String> = list(&["BFtwh", "DMtwh2"]).into_iter().map(|s| s.1).collect();
+        assert_eq!(labels, ["West City (Suburbs)", "West City (Suburbs) [DMtwh2]"]);
+    }
+
+    #[test]
+    fn default_stage_is_the_cell_games_arena() {
+        assert_eq!(stage_name(DEFAULT_STAGE), Some("Cell Games Arena"));
+    }
+
+    #[test]
+    fn namek_lighting_is_in_its_own_directory() {
+        assert_eq!(crate::spm::stage_spm_path("BFnmc"), "data/stage/AFnmc/AFnmc.spm");
+        assert_eq!(crate::spm::stage_spm_path("LBY04"), "data/stage/LBY/LBY04.spm");
+        assert_eq!(crate::spm::stage_spm_path("BFcel"), "data/stage/BFcel/BFcel.spm");
+    }
+}

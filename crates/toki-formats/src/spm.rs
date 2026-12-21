@@ -19,7 +19,8 @@ use crate::{FormatError, Result};
 
 /// Archive path to a stage's scene parameters.
 pub fn stage_spm_path(code: &str) -> String {
-    format!("data/stage/{code}/{code}.spm")
+    let (dir, stem) = crate::stage_list::asset_location(code);
+    format!("data/stage/{dir}/{stem}.spm")
 }
 
 /// A two-colour-plus-middle ambient light (`EmShaderContext` hemisphere).
