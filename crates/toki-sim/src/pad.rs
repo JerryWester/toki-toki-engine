@@ -2,14 +2,17 @@
 //!
 //! In the game, `Command::vf03` reads 25 `CommandPadButton` objects
 //! (`Command::m_padD48->m_buttons00[]`) and ORs one BCM bit per slot that
-//! reports `IsPressed()`: slot 6 sets `BOOST_DASH`, slot 7 `STEP`, slot 22
-//! `ULT_MOD`, and so on. Those objects are where one physical trigger becomes
-//! several game buttons depending on context, which is how XV2's left trigger
-//! works:
+//! reports `IsPressed()`: slot 4 sets boost (`0x20`), slot 7 guard (`0x40`),
+//! slot 22 `ULT_MOD`, and so on. Those objects are where one physical
+//! trigger can become different game buttons depending on context. XV2's
+//! left trigger:
 //!
 //! - LT held while RT (the super menu) is held: ultimate menu (`ULT_MOD`);
-//! - LT held without RT: boost dash (`BOOST_DASH`);
-//! - LT tapped: step dash (`STEP`).
+//! - LT held without RT: boost (`BOOST`).
+//!
+//! Boost dash versus step is not a pad rule: `MobShareStateBoostDash`
+//! starts the dash on boost + stick and turns it into a step if boost is
+//! let go during the start animation (see [`crate::mob_state`]).
 //!
 //! The `CommandPadButton` subclasses are not decompiled yet, so this module
 //! models them as data: a [`PadLayout`] is a list of [`Binding`]s, each
@@ -41,16 +44,15 @@ pub enum Action {
     KiBlast,
     /// Slot 3: super attack menu.
     SkillMod,
-    /// Slot 4.
-    Guard,
+    /// Slot 4 (bit `0x20`): boost. Held with the stick it starts a boost
+    /// dash; let go during the dash's start animation, it becomes a step.
+    Boost,
     /// Slot 5.
     Jump,
-    /// Slot 6.
-    BoostDash,
-    /// Slot 7.
-    Step,
-    /// Slot 8 (`BCM_BTN_DASH`): descend.
+    /// Slot 6 (bit `0x200000`): descend.
     Descend,
+    /// Slot 7 (bit `0x40`).
+    Guard,
     /// Slot 9.
     LockOn,
     /// Slot 10.
@@ -66,16 +68,15 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 13] = [
         Action::Light,
         Action::Heavy,
         Action::KiBlast,
         Action::SkillMod,
-        Action::Guard,
+        Action::Boost,
         Action::Jump,
-        Action::BoostDash,
-        Action::Step,
         Action::Descend,
+        Action::Guard,
         Action::LockOn,
         Action::SwitchTarget,
         Action::Ascend,
@@ -90,11 +91,10 @@ impl Action {
             Action::Heavy => btn::HEAVY,
             Action::KiBlast => btn::KIBLAST,
             Action::SkillMod => btn::SKILL_MOD,
-            Action::Guard => btn::GUARD,
+            Action::Boost => btn::BOOST,
             Action::Jump => btn::JUMP,
-            Action::BoostDash => btn::BOOST_DASH,
-            Action::Step => btn::STEP,
-            Action::Descend => btn::DASH,
+            Action::Descend => btn::DESCEND,
+            Action::Guard => btn::GUARD,
             Action::LockOn => btn::LOCK_ON,
             Action::SwitchTarget => btn::SWITCH_TARGET,
             Action::Ascend => btn::ASCEND,
@@ -109,11 +109,10 @@ impl Action {
             Action::Heavy => "heavy attack",
             Action::KiBlast => "ki blast",
             Action::SkillMod => "super menu",
-            Action::Guard => "guard",
+            Action::Boost => "boost dash / step",
             Action::Jump => "jump",
-            Action::BoostDash => "boost dash",
-            Action::Step => "step",
             Action::Descend => "descend",
+            Action::Guard => "guard",
             Action::LockOn => "lock on",
             Action::SwitchTarget => "switch target",
             Action::Ascend => "ascend",
@@ -227,15 +226,12 @@ pub struct ButtonMap {
     /// Super attack menu (RT). Held together with `boost_step`, it becomes
     /// the ultimate menu instead.
     pub skill_menu: u32,
-    /// Boost dash when held, step when tapped, ultimate menu with
-    /// `skill_menu` (LT).
+    /// Boost (LT): boost dash when held with the stick, step when tapped,
+    /// ultimate menu with `skill_menu`.
     pub boost_step: u32,
     pub descend: u32,
     pub lock_on: u32,
     pub switch_target: u32,
-    /// Frames `boost_step` must be held before it counts as a boost dash;
-    /// a release before that is a step.
-    pub boost_hold_frames: u16,
     /// Optional assist buttons (0 = unbound): each one counts as a forward
     /// flick plus the attack, so a stamina break is one press.
     pub stamina_break_light: u32,
@@ -248,9 +244,10 @@ impl Default for ButtonMap {
     /// XV2's default controller layout, as far as it is known: X light, Y
     /// heavy, B ki blast, A jump/ascend, RB guard, RT super menu, LT boost
     /// dash / step / (with RT) ultimate menu, LB descend, right stick click
-    /// lock on. Switch target on D-pad up is a placeholder. The 12-frame
-    /// boost hold threshold is a guess until the pad button classes are
-    /// decompiled. The extra buttons carry the stamina-break assists.
+    /// lock on. Switch target on D-pad up is a placeholder. Tap versus hold
+    /// on LT is not decided here: the boost dash state turns into a step if
+    /// boost is let go during its start animation. The extra buttons carry
+    /// the stamina-break assists.
     fn default() -> Self {
         Self {
             light: pad::WEST,
@@ -263,7 +260,6 @@ impl Default for ButtonMap {
             descend: pad::LB,
             lock_on: pad::RS,
             switch_target: pad::DPAD_UP,
-            boost_hold_frames: 12,
             stamina_break_light: pad::EXTRA1,
             stamina_break_heavy: pad::EXTRA2,
             flick_forward: 0,
@@ -292,13 +288,7 @@ impl ButtonMap {
             },
             Binding {
                 without: self.skill_menu,
-                press: Press::HeldFor(self.boost_hold_frames),
-                ..held(Action::BoostDash, self.boost_step)
-            },
-            Binding {
-                without: self.skill_menu,
-                press: Press::Tap(self.boost_hold_frames.saturating_sub(1)),
-                ..held(Action::Step, self.boost_step)
+                ..held(Action::Boost, self.boost_step)
             },
             held(Action::FlickForward, self.flick_forward),
             held(Action::FlickForward, self.stamina_break_light),
@@ -432,22 +422,15 @@ mod tests {
     }
 
     #[test]
-    fn lt_tap_is_a_step() {
+    fn lt_is_boost_and_lb_is_descend() {
         let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
-        let held = run(&mut p, pad::LT, 5);
-        assert!(held.iter().all(|o| o.buttons == 0));
-        let release = p.update(0);
-        assert_eq!(release.buttons, btn::STEP);
-        assert_eq!(p.update(0).buttons, 0);
-    }
-
-    #[test]
-    fn lt_hold_is_a_boost_dash_without_a_step() {
-        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
-        let held = run(&mut p, pad::LT, 30);
-        assert!(held[..11].iter().all(|o| o.buttons == 0));
-        assert!(held[11..].iter().all(|o| o.buttons == btn::BOOST_DASH));
-        assert_eq!(p.update(0).buttons, 0, "a long press releases with no step");
+        assert!(
+            run(&mut p, pad::LT, 30)
+                .iter()
+                .all(|o| o.buttons == btn::BOOST)
+        );
+        assert_eq!(p.update(pad::LB).buttons, btn::DESCEND);
+        assert_eq!(p.update(pad::RB).buttons, btn::GUARD);
     }
 
     #[test]
@@ -473,10 +456,8 @@ mod tests {
             ..Default::default()
         };
         let mut p = CommandPad::new(Arc::new(map.layout()));
-        assert_eq!(p.update(pad::LT).buttons, btn::DASH);
-        p.update(0);
-        p.update(pad::LB);
-        assert_eq!(p.update(0).buttons, btn::STEP);
+        assert_eq!(p.update(pad::LT).buttons, btn::DESCEND);
+        assert_eq!(p.update(pad::LB).buttons, btn::BOOST);
         assert_eq!(
             p.update(pad::LB | pad::RT).buttons,
             btn::SKILL_MOD | btn::ULT_MOD
@@ -494,7 +475,7 @@ mod tests {
     #[test]
     fn passthrough_keeps_bcm_bits() {
         let mut p = CommandPad::new(Arc::new(PadLayout::passthrough()));
-        let bits = btn::LIGHT | btn::STEP | btn::ULT_MOD | btn::ASCEND;
+        let bits = btn::LIGHT | btn::GUARD | btn::ULT_MOD | btn::ASCEND;
         assert_eq!(p.update(bits).buttons, bits);
     }
 }

@@ -16,8 +16,8 @@ pub mod button_bits {
     pub const KIBLAST: u32 = 0x0000_0004;
     pub const JUMP: u32 = 0x0000_0008;
     pub const SKILL_MOD: u32 = 0x0000_0010;
-    pub const GUARD: u32 = 0x0000_0020;
-    pub const STEP: u32 = 0x0000_0040;
+    pub const BOOST: u32 = 0x0000_0020;
+    pub const GUARD: u32 = 0x0000_0040;
     pub const SUPER1: u32 = 0x0000_0100;
     pub const SUPER2: u32 = 0x0000_0200;
     pub const SUPER3: u32 = 0x0000_0400;
@@ -31,8 +31,8 @@ pub mod button_bits {
     pub const ACTIVE_ULT: u32 = 0x0004_0000;
     pub const LOCK_ON: u32 = 0x0008_0000;
     pub const SWITCH_TARGET: u32 = 0x0010_0000;
-    pub const BOOST_DASH: u32 = 0x0020_0000;
-    pub const DASH: u32 = 0x0040_0000;
+    pub const DESCEND: u32 = 0x0020_0000;
+    pub const RADAR: u32 = 0x0040_0000;
     pub const ASCEND: u32 = 0x0080_0000;
     pub const ULT_MOD: u32 = 0x0100_0000;
     pub const CONSUMED_FRAME: u32 = 0x8000_0000;

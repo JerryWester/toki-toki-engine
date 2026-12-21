@@ -10,7 +10,7 @@ Input goes through two layers:
 2. **Pad to game** (`crates/toki-sim/src/pad.rs`). The player's `PadLayout`
    turns pad bits into the BCM buttons `Command` reads, the way the game's
    `CommandPadButton` objects (`Command::m_padD48`) do. This is where the left
-   trigger's context rules live, so tap and hold timing is resolved inside the
+   trigger's context rule (with RT it is the ultimate menu) lives, inside the
    deterministic sim. A layout is part of match setup: online, both peers must
    use the same layouts.
 
@@ -21,13 +21,18 @@ With the default `ButtonMap`:
 | Press | Result |
 | --- | --- |
 | LT held while RT (super menu) is held | Ultimate menu (`ULT_MOD`, with RT's `SKILL_MOD`) |
-| LT held without RT, for `boost_hold_frames` (12) frames or more | Boost dash, until released |
-| LT released before that, with RT never held during the press | Step, on the release frame |
+| LT held without RT | Boost (`BOOST`, bit `0x20`) |
 
-Rebinding `boost_step` moves all three rules to the new button, and the
-ultimate menu follows `skill_menu`. The 12-frame threshold is a guess until the
-game's `CommandPadButton` classes are decompiled (`Command.cpp` pad slots 6, 7
-and 22).
+What boost does is up to the fighter's state, as in the game
+(`MobShareStateBoostDash`): boost plus a tilted stick starts a boost dash
+with its start action (`CMN.bac` 0x07). If boost is let go before that action
+ends, the dash becomes a step (forward, back or to a side, relative to the
+lock-on target). Held through it, the dash continues until the stick returns
+to neutral. So the tap/hold threshold is the length of the start animation,
+not a setting.
+
+Rebinding `boost_step` moves both rules to the new button, and the ultimate
+menu follows `skill_menu`.
 
 ## Stamina break
 
@@ -70,7 +75,6 @@ switch_target = dpad_up
 stamina_break_light = extra1
 stamina_break_heavy = extra2
 flick_forward = none
-boost_hold_frames = 12
 
 # original | lenient
 flick_assist = original

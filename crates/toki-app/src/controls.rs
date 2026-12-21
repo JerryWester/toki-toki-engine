@@ -87,8 +87,7 @@ impl ControlSettings {
     }
 
     /// Applies a `controls.cfg` on top of these settings. Each line is
-    /// `key <KeyName> = <pad>`, `<function> = <pad>`, `boost_hold_frames = N`
-    /// or `flick_assist = original|lenient`; `#` starts a comment. Returns
+    /// `key <KeyName> = <pad>`, `<function> = <pad>` or `flick_assist = original|lenient`; `#` starts a comment. Returns
     /// one message per line it could not use.
     pub fn apply_config(&mut self, text: &str) -> Vec<String> {
         let mut errors = Vec::new();
@@ -130,10 +129,11 @@ impl ControlSettings {
     fn apply_setting(&mut self, name: &str, value: &str) -> Result<(), String> {
         match name {
             "boost_hold_frames" => {
-                self.buttons.boost_hold_frames = value
-                    .parse()
-                    .map_err(|_| format!("`{value}` is not a frame count"))?;
-                return Ok(());
+                return Err(
+                    "boost_hold_frames is no longer used: the boost dash's start \
+                     animation decides tap (step) versus hold"
+                        .to_string(),
+                );
             }
             "flick_assist" => {
                 self.flick_assist = match value {
@@ -395,10 +395,9 @@ mod tests {
              key ShiftLeft = lb  # now boost/step\n\
              bogus = a\n",
         );
-        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(s.buttons.boost_step, pad::LB);
         assert_eq!(s.buttons.descend, pad::LT);
-        assert_eq!(s.buttons.boost_hold_frames, 8);
         assert_eq!(s.flick_assist, FlickAssist::Lenient);
         assert_eq!(
             s.keys,

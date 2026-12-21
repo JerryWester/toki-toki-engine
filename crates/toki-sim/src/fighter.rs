@@ -2,26 +2,22 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
-use crate::FIGHTER_HALF_HEIGHT;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
-use crate::input::{PlayerInput, buttons};
+use crate::input::PlayerInput;
 use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
+use crate::mob_state::{
+    ActivatorContext, MobShareState, activator_conditions_allow, activator_state_allows,
+};
 use crate::pad::PadLayout;
 use crate::terrain::Heightfield;
+use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
+use toki_formats::bcm::BcmEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Team {
     Alpha,
     Beta,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FighterAction {
-    Idle,
-    Moving,
-    BoostDash,
-    Guard,
 }
 
 /// Core combatant state modeled after Xenoverse 2's battle parameters.
@@ -42,7 +38,23 @@ pub struct Fighter {
     /// Stamina meter in hundredths of a bar (e.g., 500 = 5 bars).
     pub stamina: f32,
     pub max_stamina: f32,
-    pub action: FighterAction,
+    /// `Mob` state machine (`Mob +0x15c0` and the share states).
+    pub state: MobShareState,
+    /// `Mob +0x54 & 0x30`: in the air (flying) rather than on the ground.
+    pub airborne: bool,
+    /// `Mob +0x1a90`: velocity the states set in code, world units per frame.
+    pub move_velocity: Vec3,
+    /// This tick's stick in world space (camera yaw applied), for the
+    /// share states' move direction.
+    pub stick_world: Vec3,
+    /// Direction the action's BAC movement pushes along, when it is not
+    /// the facing: locked-on flight faces the target but moves along the
+    /// stick (its back / side clips all move along local `-Z`).
+    pub move_heading: Option<Vec3>,
+    /// Position of the lock-on target this tick (`Mob +0x2020`), if any.
+    pub target: Option<Vec3>,
+    /// Floor height under the fighter, from the last [`Self::constrain`].
+    pub floor: f32,
     /// Spawn / anchor point (used by idle AI behaviors).
     pub home: Vec3,
     /// Input ring and BCM evaluator (`Mob +0x4e8`).
@@ -53,9 +65,13 @@ pub struct Fighter {
 }
 
 /// What the fighter tells its [`Command`].
-struct FighterMobView<'a> {
+pub(crate) struct FighterMobView<'a> {
     facing: Vec3,
-    has_target: bool,
+    to_target: Option<Vec3>,
+    airborne: bool,
+    state: i32,
+    /// The playing action as a share-state id (see `BacSet::share_base`).
+    share_action: i32,
     action: &'a MobAction,
 }
 
@@ -77,7 +93,23 @@ impl CommandMob for FighterMobView<'_> {
         self.action.is_active() && self.action.is_in_cancel_window(mask, frame)
     }
     fn has_lock_target(&self) -> bool {
-        self.has_target
+        self.to_target.is_some()
+    }
+    fn check_bcm_resources(&self, _slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
+        let ctx = ActivatorContext {
+            airborne: self.airborne,
+            to_target: self.to_target,
+        };
+        activator_conditions_allow(resolved.cancel_flags, &ctx)
+    }
+    fn check_bcm_bac_entry(&self, states: u32, _entry: &BcmEntry) -> bool {
+        activator_state_allows(states, self.state, self.share_action)
+    }
+    fn action_state(&self) -> i32 {
+        self.state
+    }
+    fn flags_54(&self) -> u32 {
+        if self.airborne { 0x10 } else { 0 }
     }
     fn facing(&self) -> Vec3 {
         self.facing
@@ -112,7 +144,13 @@ impl Fighter {
             max_ki: 500.0,
             stamina: 500.0,
             max_stamina: 500.0,
-            action: FighterAction::Idle,
+            state: MobShareState::default(),
+            airborne: false,
+            move_velocity: Vec3::ZERO,
+            stick_world: Vec3::ZERO,
+            move_heading: None,
+            target: None,
+            floor: 0.0,
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
@@ -143,21 +181,33 @@ impl Fighter {
         self.mob_action.set_bac(bac);
     }
 
-    /// Advances the current action, samples input into the command ring and
-    /// evaluates the BCM tree. A match starts its BAC action.
-    pub fn update_command(&mut self, input: &PlayerInput, has_target: bool) {
+    pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
+        FighterMobView {
+            facing: self.facing,
+            to_target: self.target.map(|t| t - self.position),
+            airborne: self.airborne,
+            state: self.state.id as i32,
+            share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
+            action: &self.mob_action,
+        }
+    }
+
+    /// One tick of `Mob`'s update: advances the current action, samples
+    /// input into the command ring and evaluates the BCM tree. A matched
+    /// command starts its action (the skill state); otherwise the current
+    /// state runs. `target` is the lock-on target's position.
+    pub fn update_command(&mut self, input: &PlayerInput, target: Option<Vec3>) {
+        self.target = target;
+        self.stick_world = input.world_stick();
         if self.mob_action.is_active() {
             self.mob_action.advance();
-            if self.mob_action.is_finished() {
-                // Stand-in for the `Mob` state machine, which returns to
-                // neutral when an attack ends.
-                self.mob_action.stop();
-                self.command.reset_bcm_state();
-            }
         }
         let view = FighterMobView {
             facing: self.facing,
-            has_target,
+            to_target: target.map(|t| t - self.position),
+            airborne: self.airborne,
+            state: self.state.id as i32,
+            share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
         };
         self.command.update_input(input, &view);
@@ -165,62 +215,47 @@ impl Fighter {
         if result.is_valid()
             && let Some(id) = command_action_id(&result)
         {
-            self.mob_action.start_action(id);
-        }
-    }
-
-    /// Placeholder movement until `Mob` is ported (BAC movement items, when
-    /// active, take over). Not
-    /// XV2's numbers; only here so the sync test has motion to check. Reads
-    /// the BCM bits the pad layout produced in [`Self::update_command`].
-    pub fn apply_input(&mut self, input: &PlayerInput, dt: f32) {
-        if let Some(local) = self.mob_action.movement() {
-            // BAC movement drives the body while it is active.
-            let fwd = Vec3::new(self.facing.x, 0.0, self.facing.z).normalize_or(Vec3::Z);
-            let right = Vec3::Y.cross(fwd);
-            self.velocity = right * local.x + Vec3::Y * local.y + fwd * local.z;
-            self.position += self.velocity * dt;
-            return;
-        }
-        let bits = self.command.pad_output().buttons;
-        let held = |b: u32| bits & b != 0;
-        if held(buttons::GUARD) {
-            self.action = FighterAction::Guard;
-            self.velocity *= 0.8;
-            self.stamina = (self.stamina + 45.0 * dt).min(self.max_stamina);
-            self.position += self.velocity * dt;
-            return;
-        }
-
-        let vertical = held(buttons::ASCEND) as i32 - held(buttons::DASH) as i32;
-        let wish = (input.world_stick() + Vec3::Y * vertical as f32).clamp_length_max(1.0);
-
-        let is_moving = wish.length_squared() > 0.01;
-        let can_boost = held(buttons::BOOST_DASH) && is_moving && self.stamina > 5.0;
-
-        let speed = if can_boost {
-            self.action = FighterAction::BoostDash;
-            self.stamina = (self.stamina - 85.0 * dt).max(0.0);
-            18.0
-        } else if is_moving {
-            self.action = FighterAction::Moving;
-            self.stamina = (self.stamina + 35.0 * dt).min(self.max_stamina);
-            9.0
+            self.enter_skill(id);
         } else {
-            self.action = FighterAction::Idle;
-            self.stamina = (self.stamina + 60.0 * dt).min(self.max_stamina);
-            0.0
-        };
-
-        let target_vel = wish * speed;
-        self.velocity = self.velocity.lerp(target_vel, (12.0 * dt).min(1.0));
-        self.position += self.velocity * dt;
+            self.update_state(FIXED_DT);
+        }
     }
 
-    /// Keeps the body above the ground, below the ceiling and inside the arena.
+    /// Moves the body by this tick's action (BAC movement items and
+    /// animation root motion, in character space) plus the velocity the
+    /// state set.
+    pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
+        let movement = self.mob_action.movement().unwrap_or(Vec3::ZERO);
+        let movement = match self.move_heading {
+            Some(heading) => Self::local_to_world_along(heading, movement),
+            None => self.local_to_world(movement),
+        };
+        let delta =
+            movement + self.local_to_world(self.mob_action.root_motion()) + self.move_velocity;
+        self.velocity = delta / dt;
+        self.position += delta;
+    }
+
+    /// Character space to world, with XV2's character axes: `-Z` forward,
+    /// `+Y` up, and `+X` along `facing x Y` (the rotation that takes `-Z`
+    /// to the facing; `Command` uses the same basis).
+    pub fn local_to_world(&self, local: Vec3) -> Vec3 {
+        Self::local_to_world_along(self.facing, local)
+    }
+
+    /// [`Self::local_to_world`] with `forward` in place of the facing.
+    pub fn local_to_world_along(forward: Vec3, local: Vec3) -> Vec3 {
+        let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or(Vec3::Z);
+        let right = fwd.cross(Vec3::Y);
+        right * local.x + Vec3::Y * local.y - fwd * local.z
+    }
+
+    /// Keeps the body on the ground (or above it, when airborne), below
+    /// the ceiling and inside the arena.
     pub fn constrain(&mut self, terrain: &Heightfield, arena_radius: f32, ceiling: f32) {
-        let floor = terrain.height_at_point(self.position) + FIGHTER_HALF_HEIGHT;
-        if self.position.y < floor {
+        self.floor = terrain.height_at_point(self.position);
+        let floor = self.floor + FIGHTER_HALF_HEIGHT;
+        if self.position.y < floor || !self.airborne {
             self.position.y = floor;
             self.velocity.y = self.velocity.y.max(0.0);
         }
@@ -244,12 +279,6 @@ impl Checksum for Team {
     }
 }
 
-impl Checksum for FighterAction {
-    fn checksum(&self, h: &mut StateHasher) {
-        (*self as u8).checksum(h);
-    }
-}
-
 impl Checksum for Fighter {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
@@ -265,7 +294,13 @@ impl Checksum for Fighter {
             max_ki,
             stamina,
             max_stamina,
-            action,
+            state,
+            airborne,
+            move_velocity,
+            stick_world,
+            move_heading,
+            target,
+            floor,
             home,
             command,
             mob_action,
@@ -283,7 +318,13 @@ impl Checksum for Fighter {
         max_ki.checksum(h);
         stamina.checksum(h);
         max_stamina.checksum(h);
-        action.checksum(h);
+        state.checksum(h);
+        airborne.checksum(h);
+        move_velocity.checksum(h);
+        stick_world.checksum(h);
+        move_heading.checksum(h);
+        target.checksum(h);
+        floor.checksum(h);
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);

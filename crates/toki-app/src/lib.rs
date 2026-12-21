@@ -160,6 +160,8 @@ impl App {
             let mut bac = BacSet::default();
             bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
             bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
+            bac.cmn_anims = chara.cmn_ean.as_ref().map(toki_sim::mob_action::AnimBank::from_ean);
+            bac.chara_anims = chara.ean.as_ref().map(toki_sim::mob_action::AnimBank::from_ean);
             if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
                 log::warn!("{}: no {}_PLAYER.bac; commands start no actions", fighter.name, chara.code);
             }
@@ -308,7 +310,9 @@ impl App {
         let act = &f.mob_action;
         let action = if act.is_active() {
             format!(
-                "action {} frame {}/{}",
+                "{} ({}) action {} frame {}/{}",
+                f.state.id.name(),
+                if f.airborne { "air" } else { "ground" },
                 act.action_id(),
                 act.frame() >> 16,
                 act.end_frame() >> 16

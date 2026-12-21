@@ -244,6 +244,15 @@ pub struct CharaGpu {
     inv_bind: Vec<Mat4>,
     ean: Option<Ean>,
     sequencer: Option<AnimationSequencer>,
+    /// `CMN.ean` (BAC EAN type 0) and its own player.
+    cmn_ean: Option<Ean>,
+    cmn_sequencer: Option<AnimationSequencer>,
+    /// The bank the last [`Self::play_action_clip`] picked: 0 = `CMN.ean`,
+    /// 5 = the character's `.ean`.
+    active_bank: i16,
+    /// The clip the sim's action asked for, and its BAC `MOVE_*` flags.
+    action_clip: Option<(i16, usize)>,
+    pin_axes: u32,
     blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
     pose_bind_group: wgpu::BindGroup,
@@ -473,6 +482,8 @@ impl CharaGpu {
             seq.set_id(bank, 0);
             seq
         });
+        let cmn_ean = asset.cmn_ean.clone();
+        let cmn_sequencer = cmn_ean.as_ref().map(AnimationSequencer::new);
         let blender = AnimLayerBlender::new(&asset.skeleton);
 
         log::info!(
@@ -491,6 +502,11 @@ impl CharaGpu {
             inv_bind: asset.inv_bind.clone(),
             ean,
             sequencer,
+            cmn_ean,
+            cmn_sequencer,
+            active_bank: 5,
+            action_clip: None,
+            pin_axes: 0,
             blender,
             pose_buffer,
             pose_bind_group,
@@ -560,12 +576,74 @@ impl CharaGpu {
         }
     }
 
+    /// Plays the clip a BAC animation item names: `ean_type` 0 is
+    /// `CMN.ean`, 5 the character's own. The sim drives the frame (see
+    /// [`Self::update_pose`]), so the clip never loops on its own. Changing
+    /// clips cross-fades over `blend_sec`. `move_flags` are the item's BAC
+    /// `MOVE_*` bits (0x1/0x2/0x4): the sim already moves the body along
+    /// them, so the pose keeps `b_C_Base` at its bind position on those
+    /// axes. Returns false when that bank or clip is not loaded.
+    pub fn play_action_clip(
+        &mut self,
+        ean_type: i16,
+        clip_id: usize,
+        move_flags: u32,
+        blend_sec: f32,
+    ) -> bool {
+        let (ean, seq) = match ean_type {
+            0 => (&self.cmn_ean, &mut self.cmn_sequencer),
+            5 => (&self.ean, &mut self.sequencer),
+            _ => return false,
+        };
+        let (Some(ean), Some(seq)) = (ean, seq) else {
+            return false;
+        };
+        if ean.clip(clip_id).is_none() {
+            return false;
+        }
+        self.pin_axes = move_flags & 0x7;
+        if self.action_clip == Some((ean_type, clip_id)) {
+            return true;
+        }
+        if self.action_clip.is_some() {
+            self.blender.start_transition(blend_sec);
+        }
+        self.action_clip = Some((ean_type, clip_id));
+        self.active_bank = ean_type;
+        seq.looped = false;
+        seq.mirrored = false;
+        seq.set_id(ean, clip_id);
+        true
+    }
+
     /// Evaluates the active animation pose at `frame` via `AnimationSequencer` +
     /// `SkeletonAnimator::Visit` and uploads its world & bone skinning matrices.
     pub fn update_pose(&mut self, queue: &wgpu::Queue, model: Mat4, frame: f32) {
-        let skin = if let (Some(ean), Some(seq)) = (&self.ean, &mut self.sequencer) {
+        let (ean, seq) = if self.active_bank == 0 {
+            (&self.cmn_ean, &mut self.cmn_sequencer)
+        } else {
+            (&self.ean, &mut self.sequencer)
+        };
+        let skin = if let (Some(ean), Some(seq)) = (ean, seq) {
             seq.set_frame(frame);
             if seq.calculate(ean) {
+                if self.pin_axes != 0
+                    && let (Some(ni), Some(bone)) = (
+                        seq.pose.find_node("b_C_Base"),
+                        self.skeleton
+                            .bones
+                            .iter()
+                            .find(|b| b.name.eq_ignore_ascii_case("b_C_Base")),
+                    )
+                {
+                    let p = &mut seq.pose.transforms[ni].position;
+                    let bind = bone.relative.position;
+                    for (axis, (v, b)) in p.iter_mut().zip(bind).take(3).enumerate() {
+                        if self.pin_axes & (1 << axis) != 0 {
+                            *v = b;
+                        }
+                    }
+                }
                 let blended = self.blender.evaluate(&seq.pose, 1.0 / 60.0);
                 apply_pose_to_skeleton(
                     &self.skeleton,
