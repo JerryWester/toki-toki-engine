@@ -21,6 +21,11 @@ struct CameraUniform {
     light_specular: vec4<f32>,
     // GlobalRimLight: xyz premultiplied rim colour x view-dependent strength, w strength.
     rim_light: vec4<f32>,
+    // w: 1 when fog is on
+    fog_multiply: vec4<f32>,
+    fog_add: vec4<f32>,
+    // z + w * depth is 1 before the fog starts and 0 where it ends
+    fog_range: vec4<f32>,
 };
 
 struct PoseUniform {

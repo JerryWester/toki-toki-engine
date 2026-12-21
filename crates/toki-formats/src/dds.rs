@@ -34,6 +34,22 @@ fn fourcc(s: &[u8; 4]) -> u32 {
 
 /// Decodes a DDS file to RGBA8. Cubemaps and volume textures are rejected.
 pub fn decode_dds(d: &[u8]) -> Result<RgbaImage> {
+    let mut faces = decode_faces(d, false)?;
+    Ok(faces.remove(0))
+}
+
+/// Decodes a DDS cubemap to its six faces (+X, -X, +Y, -Y, +Z, -Z).
+pub fn decode_dds_cube(d: &[u8]) -> Result<Vec<RgbaImage>> {
+    let faces = decode_faces(d, true)?;
+    let complete = |f: &RgbaImage| f.mips.len() == faces[0].mips.len();
+    if faces.len() == 6 && faces.iter().all(complete) {
+        Ok(faces)
+    } else {
+        Err(FormatError::Unsupported("DDS cubemap is missing faces"))
+    }
+}
+
+fn decode_faces(d: &[u8], cube: bool) -> Result<Vec<RgbaImage>> {
     expect_magic(d, b"DDS ")?;
     let flags = u32_at(d, 8)?;
     let height = u32_at(d, 12)?;
@@ -48,8 +64,14 @@ pub fn decode_dds(d: &[u8]) -> Result<RgbaImage> {
     let rgb_bits = u32_at(d, 88)?;
     let r_mask = u32_at(d, 92)?;
     let caps2 = u32_at(d, 112)?;
-    if caps2 & DDSCAPS2_CUBEMAP != 0 {
-        return Err(FormatError::Unsupported("DDS cubemaps are not supported"));
+    match (cube, caps2 & DDSCAPS2_CUBEMAP != 0) {
+        (false, true) => {
+            return Err(FormatError::Unsupported(
+                "DDS is a cubemap, not a 2D texture",
+            ));
+        }
+        (true, false) => return Err(FormatError::Unsupported("DDS is not a cubemap")),
+        _ => {}
     }
 
     let mut data_offset = 128;
@@ -82,37 +104,42 @@ pub fn decode_dds(d: &[u8]) -> Result<RgbaImage> {
             DdsFormat::Rgba8
         }
     } else {
-        return Err(FormatError::Unsupported("unsupported uncompressed DDS layout"));
+        return Err(FormatError::Unsupported(
+            "unsupported uncompressed DDS layout",
+        ));
     };
 
-    let mut mips = Vec::with_capacity(mip_count as usize);
+    let mut faces = Vec::new();
     let mut offset = data_offset;
-    let (mut w, mut h) = (width.max(1), height.max(1));
-    for _ in 0..mip_count {
-        let size = level_size(format, w, h);
-        if offset + size > d.len() {
-            break; // Tolerate truncated mip chains.
+    for _ in 0..if cube { 6 } else { 1 } {
+        let mut mips = Vec::with_capacity(mip_count.min(16) as usize);
+        let (mut w, mut h) = (width.max(1), height.max(1));
+        for _ in 0..mip_count {
+            let size = level_size(format, w, h);
+            if offset + size > d.len() {
+                break; // Tolerate truncated mip chains.
+            }
+            mips.push(decode_level(format, &d[offset..offset + size], w, h));
+            offset += size;
+            if w == 1 && h == 1 {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
         }
-        mips.push(decode_level(format, &d[offset..offset + size], w, h));
-        offset += size;
-        if w == 1 && h == 1 {
-            break;
+        if mips.is_empty() {
+            return Err(FormatError::UnexpectedEof {
+                expected: offset + level_size(format, width, height),
+                actual: d.len(),
+            });
         }
-        w = (w / 2).max(1);
-        h = (h / 2).max(1);
-    }
-    if mips.is_empty() {
-        return Err(FormatError::UnexpectedEof {
-            expected: data_offset + level_size(format, width, height),
-            actual: d.len(),
+        faces.push(RgbaImage {
+            width,
+            height,
+            mips,
         });
     }
-
-    Ok(RgbaImage {
-        width,
-        height,
-        mips,
-    })
+    Ok(faces)
 }
 
 fn block_bytes(format: DdsFormat) -> usize {
@@ -208,7 +235,8 @@ fn decode_bc1(b: &[u8], px: &mut [[u8; 4]; 16], allow_punchthrough: bool) {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
     let (p0, p1) = (rgb565(c0), rgb565(c1));
-    let mix = |a: u8, b: u8, wa: u32, wb: u32, div: u32| ((a as u32 * wa + b as u32 * wb) / div) as u8;
+    let mix =
+        |a: u8, b: u8, wa: u32, wb: u32, div: u32| ((a as u32 * wa + b as u32 * wb) / div) as u8;
     let mut palette = [[0u8; 4]; 4];
     palette[0] = [p0[0], p0[1], p0[2], 255];
     palette[1] = [p1[0], p1[1], p1[2], 255];
@@ -257,4 +285,45 @@ fn decode_bc4_channel(b: &[u8]) -> [u8; 16] {
         *o = pal[((bits >> (3 * i)) & 7) as usize];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An uncompressed 2x2 RGBA file with two mips per face.
+    fn dds(faces: u8, cube: bool) -> Vec<u8> {
+        let mut d = vec![0u8; 128];
+        d[..4].copy_from_slice(b"DDS ");
+        d[8..12].copy_from_slice(&DDSD_MIPMAPCOUNT.to_le_bytes());
+        d[12] = 2;
+        d[16] = 2;
+        d[28] = 2;
+        d[88] = 32;
+        d[92] = 0xFF;
+        if cube {
+            d[112..116].copy_from_slice(&DDSCAPS2_CUBEMAP.to_le_bytes());
+        }
+        for f in 0..faces {
+            d.extend([f; 20]);
+        }
+        d
+    }
+
+    #[test]
+    fn cubemap_faces_follow_each_other_with_their_mips() {
+        let faces = decode_dds_cube(&dds(6, true)).unwrap();
+        for (i, f) in faces.iter().enumerate() {
+            assert_eq!(f.mips.len(), 2);
+            assert_eq!(f.mips[1], vec![i as u8; 4]);
+        }
+    }
+
+    #[test]
+    fn cubemaps_and_flat_textures_are_not_mixed_up() {
+        assert!(decode_dds(&dds(6, true)).is_err());
+        assert!(decode_dds_cube(&dds(1, false)).is_err());
+        assert!(decode_dds_cube(&dds(5, true)).is_err());
+        assert_eq!(decode_dds(&dds(1, false)).unwrap().mips.len(), 2);
+    }
 }

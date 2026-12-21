@@ -4,6 +4,7 @@
 use toki_formats::chara::CharaAsset;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
+use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::Heightfield;
 
 /// Default 1v1 roster loaded from `data.cpk`: P1 Goku (costume 0) vs P2 Vegeta (costume 0).
@@ -19,8 +20,10 @@ pub struct BattleBundle {
     pub stage: StageAsset,
     pub characters: Vec<(u32, CharaAsset)>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
-    /// when characters are uploaded. `None` keeps the engine's own shaders.
+    /// when the stage and characters are uploaded. `None` keeps the engine's own shaders.
     pub shaders: Option<ShaderArchive>,
+    /// Shader translations saved by an earlier run.
+    pub saved_shaders: WgslCache,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -81,7 +84,10 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_battle_from_cpk(cpk_path: &std::path::Path, code: &str) -> Result<BattleBundle, String> {
+pub fn load_battle_from_cpk(
+    cpk_path: &std::path::Path,
+    code: &str,
+) -> Result<BattleBundle, String> {
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
@@ -117,6 +123,15 @@ pub fn load_battle_from_cpk(cpk_path: &std::path::Path, code: &str) -> Result<Ba
     for path in def.required_paths() {
         let bytes = cpk.read(&path).map_err(|e| format!("{path}: {e}"))?;
         stage_files.insert(path, bytes);
+    }
+    for path in def.optional_paths() {
+        if cpk.toc.find(&path).is_none() {
+            continue;
+        }
+        match cpk.read(&path) {
+            Ok(bytes) => _ = stage_files.insert(path, bytes),
+            Err(e) => log::warn!("{path}: {e}"),
+        }
     }
     let stage_lookup = |p: &str| stage_files.get(p).map(Vec::as_slice);
     let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
@@ -166,6 +181,7 @@ pub fn load_battle_from_cpk(cpk_path: &std::path::Path, code: &str) -> Result<Ba
         stage,
         characters,
         shaders,
+        saved_shaders: crate::shader_store::load(),
     })
 }
 
@@ -227,6 +243,19 @@ pub async fn load_battle_from_web_file(
         let decoded = entry.decode(raw).map_err(|e| format!("{path}: {e}"))?;
         stage_files.insert(path, decoded);
     }
+    for path in def.optional_paths() {
+        let Some(entry) = toc.find(&path) else {
+            continue;
+        };
+        let bytes = match read_blob_range(file, entry.offset, entry.stored_size).await {
+            Ok(raw) => entry.decode(raw).map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match bytes {
+            Ok(bytes) => _ = stage_files.insert(path, bytes),
+            Err(e) => log::warn!("{path}: {e}"),
+        }
+    }
     let stage_lookup = |p: &str| stage_files.get(p).map(Vec::as_slice);
     let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
 
@@ -282,6 +311,7 @@ pub async fn load_battle_from_web_file(
         stage,
         characters,
         shaders,
+        saved_shaders: crate::shader_store::load().await,
     })
 }
 

@@ -1,6 +1,7 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
 mod controls;
+mod shader_store;
 mod stage_loader;
 
 use std::collections::HashSet;
@@ -357,11 +358,14 @@ impl App {
 
 fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     if let Some(shaders) = &bundle.shaders {
-        renderer.set_game_shaders(shaders.clone());
+        renderer.set_game_shaders(shaders.clone(), bundle.saved_shaders.clone());
     }
     renderer.set_stage(&bundle.stage);
     for (fighter_id, chara) in &bundle.characters {
         renderer.set_character(*fighter_id, chara);
+    }
+    if let Some(blob) = renderer.take_unsaved_shaders() {
+        shader_store::save(blob);
     }
 }
 

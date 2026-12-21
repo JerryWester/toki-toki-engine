@@ -1,0 +1,217 @@
+//! `#SPX` scene parameters (`.spm`): the lighting, fog and shadow settings of
+//! a stage.
+//!
+//! The layout was read from the game's own loader (`SceneShaderParam`'s apply
+//! function in `DBXV2.exe`, 0x1402d2fa0), which copies each field into
+//! `Game::Common::Scene`. A battle stage applies the first entry of
+//! `data/stage/<CODE>/<CODE>.spm`.
+//!
+//! Entries have grown over the game's life (0x390, 0x440, 0x450 and 0x460
+//! bytes all ship), so a field past the end of an entry keeps its default.
+//!
+//! Only what the renderer can use is read. Not covered: post effects and tone
+//! (0x118), depth of field (0x160), glare (0x17c), the shadow projection
+//! (0x16c), HUD edges (0x320), grass (0x390) and the height fog parameters
+//! (0x22c, 0x2c0, 0x420), whose consumer is not known yet.
+
+use crate::bin_util::*;
+use crate::{FormatError, Result};
+
+/// Archive path to a stage's scene parameters.
+pub fn stage_spm_path(code: &str) -> String {
+    format!("data/stage/{code}/{code}.spm")
+}
+
+/// A two-colour-plus-middle ambient light (`EmShaderContext` hemisphere).
+/// Each colour is RGB plus intensity in the fourth component.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hemisphere {
+    pub upper: [f32; 4],
+    pub middle: [f32; 4],
+    pub lower: [f32; 4],
+}
+
+/// A directional light: where it travels, and its colours (RGB, intensity).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmLight {
+    pub direction: [f32; 3],
+    pub diffuse: [f32; 4],
+    pub specular: [f32; 4],
+}
+
+/// Distance fog: `colour * multiply + add` at `end`, nothing before `start`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmFog {
+    pub enabled: bool,
+    pub multiply: [f32; 4],
+    pub add: [f32; 4],
+    pub start: f32,
+    pub end: f32,
+}
+
+/// One entry of a `.spm` file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpmEntry {
+    pub name: String,
+    /// The fighters' key light, in *view space*: `Scene::UpdateLightMatrix`
+    /// turns it by the camera, so it follows the view.
+    pub chara_light: SpmLight,
+    pub chara_hemisphere: Hemisphere,
+    /// Rim colour, and its strength when the view is front lit and back lit.
+    pub rim_color: [f32; 4],
+    pub rim_front: f32,
+    pub rim_back: f32,
+    /// The stage's light, in world space.
+    pub stage_light: SpmLight,
+    pub stage_hemisphere: Hemisphere,
+    pub fog: SpmFog,
+    /// Colour the shadow map multiplies shadowed pixels by.
+    pub shadow_color: [f32; 4],
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spm {
+    pub entries: Vec<SpmEntry>,
+}
+
+/// Reads fields of one entry, falling back when the entry is too short.
+struct EntryReader<'a> {
+    data: &'a [u8],
+}
+
+impl EntryReader<'_> {
+    fn floats<const N: usize>(&self, offset: usize, default: [f32; N]) -> [f32; N] {
+        f32s_at::<N>(self.data, offset).unwrap_or(default)
+    }
+
+    fn flag(&self, offset: usize) -> bool {
+        i16_at(self.data, offset).is_ok_and(|v| v != 0)
+    }
+
+    fn light(&self, direction: usize, diffuse: usize, specular: usize) -> SpmLight {
+        SpmLight {
+            direction: self.floats(direction, [0.0, -1.0, 0.0]),
+            diffuse: self.floats(diffuse, [1.0; 4]),
+            specular: self.floats(specular, [1.0; 4]),
+        }
+    }
+
+    fn hemisphere(&self, offset: usize) -> Hemisphere {
+        Hemisphere {
+            upper: self.floats(offset, [1.0; 4]),
+            middle: self.floats(offset + 0x10, [1.0; 4]),
+            lower: self.floats(offset + 0x20, [1.0; 4]),
+        }
+    }
+}
+
+impl Spm {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        expect_magic(d, b"#SPX")?;
+        let count = u32_at(d, 0x08)? as usize;
+        let size = u32_at(d, 0x0C)? as usize;
+        let table = u32_at(d, 0x10)? as usize;
+        // `LBY.spm` (the old lobby) has another header; its fields don't fit.
+        if size < 0x100 {
+            return Err(FormatError::Unsupported("#SPX: unknown header layout"));
+        }
+        let mut entries = Vec::new();
+        for i in 0..count {
+            let offset = i
+                .checked_mul(size)
+                .and_then(|o| o.checked_add(table))
+                .ok_or(FormatError::Unsupported("#SPX: entry table out of range"))?;
+            entries.push(Self::parse_entry(slice_at(d, offset, size)?)?);
+        }
+        Ok(Self { entries })
+    }
+
+    fn parse_entry(data: &[u8]) -> Result<SpmEntry> {
+        let r = EntryReader { data };
+        let [rim_front, rim_back] = r.floats(0xE0, [0.0, 1.0]);
+        let [start, end] = r.floats(0x110, [10.0, 20.0]);
+        Ok(SpmEntry {
+            name: fixed_str_at(data, 0, 16)?,
+            chara_light: r.light(0x30, 0x50, 0x70),
+            chara_hemisphere: r.hemisphere(0x90),
+            rim_color: r.floats(0xC0, [1.0; 4]),
+            rim_front,
+            rim_back,
+            stage_light: r.light(0x260, 0x270, 0x280),
+            stage_hemisphere: r.hemisphere(0x230),
+            fog: SpmFog {
+                enabled: r.flag(0x228),
+                multiply: r.floats(0xF0, [1.0; 4]),
+                add: r.floats(0x100, [0.0; 4]),
+                start,
+                end,
+            },
+            shadow_color: r.floats(0x290, [0.25, 0.25, 0.25, 0.0]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(entry_size: usize, fill: impl Fn(&mut [u8])) -> Vec<u8> {
+        let mut d = vec![0u8; 0x20 + entry_size];
+        d[..4].copy_from_slice(b"#SPX");
+        d[0x08] = 1;
+        d[0x0C..0x10].copy_from_slice(&(entry_size as u32).to_le_bytes());
+        d[0x10] = 0x20;
+        fill(&mut d[0x20..]);
+        d
+    }
+
+    fn put(e: &mut [u8], offset: usize, values: &[f32]) {
+        for (i, v) in values.iter().enumerate() {
+            e[offset + i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn reads_lights_fog_and_rim() {
+        let d = file(0x460, |e| {
+            e[..4].copy_from_slice(b"TEST");
+            put(e, 0x30, &[-0.7, 0.3, 0.65]);
+            put(e, 0xE0, &[0.25, 0.75]);
+            put(e, 0xF0, &[0.5, 0.6, 0.7, 1.0]);
+            put(e, 0x110, &[30.0, 500.0]);
+            e[0x228] = 1;
+            put(e, 0x240, &[0.1, 0.2, 0.3, 2.0]);
+            put(e, 0x260, &[0.0, -1.0, 0.5]);
+        });
+        let spm = Spm::parse(&d).unwrap();
+        let e = &spm.entries[0];
+        assert_eq!(e.name, "TEST");
+        assert_eq!(e.chara_light.direction, [-0.7, 0.3, 0.65]);
+        assert_eq!((e.rim_front, e.rim_back), (0.25, 0.75));
+        assert!(e.fog.enabled);
+        assert_eq!((e.fog.start, e.fog.end), (30.0, 500.0));
+        assert_eq!(e.fog.multiply, [0.5, 0.6, 0.7, 1.0]);
+        assert_eq!(e.stage_hemisphere.middle, [0.1, 0.2, 0.3, 2.0]);
+        assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.5]);
+    }
+
+    #[test]
+    fn short_entries_keep_defaults() {
+        let spm = Spm::parse(&file(0x200, |_| {})).unwrap();
+        let e = &spm.entries[0];
+        assert!(!e.fog.enabled);
+        assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.0]);
+        assert_eq!(e.stage_hemisphere.upper, [1.0; 4]);
+        assert_eq!(e.shadow_color, [0.25, 0.25, 0.25, 0.0]);
+    }
+
+    #[test]
+    fn rejects_foreign_and_truncated_files() {
+        assert!(Spm::parse(b"#EMB").is_err());
+        let mut lobby = file(0x460, |_| {});
+        lobby[0x0C..0x10].copy_from_slice(&0x10u32.to_le_bytes());
+        assert!(Spm::parse(&lobby).is_err());
+        let d = file(0x460, |_| {});
+        assert!(Spm::parse(&d[..0x300]).is_err());
+    }
+}

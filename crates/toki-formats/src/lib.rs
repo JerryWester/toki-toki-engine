@@ -20,9 +20,11 @@ pub mod esk;
 pub mod fmp;
 pub mod sds;
 pub mod shader_archive;
+pub mod spm;
 pub mod stage;
 pub mod types;
 pub mod utf;
+pub mod wgsl_cache;
 
 use thiserror::Error;
 

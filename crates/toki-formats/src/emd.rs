@@ -32,6 +32,7 @@ pub struct EmdVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub uv2: [f32; 2],
+    pub tangent: [f32; 3],
     pub color: [u8; 4],
     pub blend_indices: [u8; 4],
     pub blend_weights: [f32; 4],
@@ -44,6 +45,7 @@ impl Default for EmdVertex {
             normal: [0.0, 1.0, 0.0],
             uv: [0.0; 2],
             uv2: [0.0; 2],
+            tangent: [1.0, 0.0, 0.0],
             color: [255; 4],
             blend_indices: [0; 4],
             blend_weights: [0.0; 4],
@@ -56,10 +58,42 @@ impl Default for EmdVertex {
 pub struct EmdTextureDef {
     pub flags: u8,
     pub texture_index: u8,
-    pub address_mode_u: u8,
-    pub address_mode_v: u8,
+    /// Address modes, U in the high nibble and V in the low one
+    /// (`EMG_SAMPLER`): 0 wrap, 1 mirror, 2 clamp.
+    pub address: u8,
+    /// Filters: magnification in the high nibble, minification in the low one.
+    pub filter: u8,
     pub tile_u: f32,
     pub tile_v: f32,
+}
+
+/// How a texture repeats outside 0..1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureAddress {
+    Wrap,
+    Mirror,
+    Clamp,
+}
+
+impl TextureAddress {
+    /// `EmMeshGroup::updateSamplers`' address table.
+    fn from_nibble(mode: u8) -> Self {
+        match mode {
+            1 => Self::Mirror,
+            2 => Self::Clamp,
+            _ => Self::Wrap,
+        }
+    }
+}
+
+impl EmdTextureDef {
+    pub fn address_u(&self) -> TextureAddress {
+        TextureAddress::from_nibble(self.address >> 4)
+    }
+
+    pub fn address_v(&self) -> TextureAddress {
+        TextureAddress::from_nibble(self.address & 0xF)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +208,13 @@ fn read_vertex(d: &[u8], mut o: usize, flags: u32) -> Result<EmdVertex> {
         }
     }
     if flags & TANGENT != 0 {
-        o += if c { 8 } else { 12 };
+        if c {
+            v.tangent = [half_at(d, o)?, half_at(d, o + 2)?, half_at(d, o + 4)?];
+            o += 8;
+        } else {
+            v.tangent = f32s_at::<3>(d, o)?;
+            o += 12;
+        }
     }
     if flags & COLOR != 0 {
         check(d, o, 4)?;
@@ -209,7 +249,9 @@ fn read_submesh(d: &[u8], base: usize) -> Result<EmdSubmesh> {
     let tri_table = u32_at(d, base + 0x4C)? as usize;
 
     if vertex_size < vertex_stride(vertex_flags) {
-        return Err(FormatError::Unsupported("EMD vertex stride smaller than flags imply"));
+        return Err(FormatError::Unsupported(
+            "EMD vertex stride smaller than flags imply",
+        ));
     }
 
     let vbase = base + vertex_offset;
@@ -225,8 +267,8 @@ fn read_submesh(d: &[u8], base: usize) -> Result<EmdSubmesh> {
         texture_defs.push(EmdTextureDef {
             flags: u8_at(d, t)?,
             texture_index: u8_at(d, t + 1)?,
-            address_mode_u: u8_at(d, t + 2)?,
-            address_mode_v: u8_at(d, t + 3)?,
+            address: u8_at(d, t + 2)?,
+            filter: u8_at(d, t + 3)?,
             tile_u: f32_at(d, t + 4)?,
             tile_v: f32_at(d, t + 8)?,
         });
@@ -257,7 +299,10 @@ fn read_submesh(d: &[u8], base: usize) -> Result<EmdSubmesh> {
                 bone_names.push(cstr_at(d, t + name_off)?);
             }
         }
-        triangle_lists.push(EmdTriangleList { indices, bone_names });
+        triangle_lists.push(EmdTriangleList {
+            indices,
+            bone_names,
+        });
     }
 
     Ok(EmdSubmesh {
@@ -324,5 +369,40 @@ impl Emd {
                 .iter()
                 .flat_map(move |mesh| mesh.submeshes.iter().map(move |s| (model, mesh, s)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_modes_are_packed_in_one_byte() {
+        let def = |address| EmdTextureDef {
+            flags: 0,
+            texture_index: 0,
+            address,
+            filter: 0x22,
+            tile_u: 1.0,
+            tile_v: 1.0,
+        };
+        assert_eq!(def(0x00).address_u(), TextureAddress::Wrap);
+        assert_eq!(def(0x12).address_u(), TextureAddress::Mirror);
+        assert_eq!(def(0x12).address_v(), TextureAddress::Clamp);
+    }
+
+    #[test]
+    fn tangents_are_read_between_uvs_and_colour() {
+        use vertex_flags::*;
+        let flags = POSITION | NORMAL | TEX_UV | TANGENT | COLOR;
+        let mut d = Vec::new();
+        for f in [1.0f32, 2.0, 3.0, 0.0, 1.0, 0.0, 0.5, 0.25, 0.0, 0.0, 1.0] {
+            d.extend(f.to_le_bytes());
+        }
+        d.extend([1, 2, 3, 4]);
+        assert_eq!(d.len(), vertex_stride(flags));
+        let v = read_vertex(&d, 0, flags).unwrap();
+        assert_eq!(v.tangent, [0.0, 0.0, 1.0]);
+        assert_eq!(v.color, [1, 2, 3, 4]);
     }
 }

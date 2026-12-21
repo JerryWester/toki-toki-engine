@@ -1,5 +1,8 @@
-// Stage material shader: albedo × optional lightmap × optional vertex color,
-// with UV scrolling, alpha test, reflection clipping, and soft directional shading.
+// Engine stand-in for the game's stage shaders, used for the mirror image, the
+// floor veil and techniques that cannot run: albedo × optional lightmap ×
+// optional vertex color, with UV scrolling, alpha test, reflection clipping
+// and distance fog. Like the game's U2_* and T1_* techniques it applies no
+// directional light: that is baked into the lightmaps and vertex colors.
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
@@ -10,12 +13,17 @@ struct CameraUniform {
     light_diffuse: vec4<f32>,
     light_specular: vec4<f32>,
     rim_light: vec4<f32>,
+    // w: 1 when fog is on
+    fog_multiply: vec4<f32>,
+    fog_add: vec4<f32>,
+    // z + w * depth is 1 before the fog starts and 0 where it ends
+    fog_range: vec4<f32>,
 };
 
 struct Material {
     // xy: uv tile, zw: uv2 tile
     tile: vec4<f32>,
-    // xy: uv scroll per second, z: opacity, w: lightmap_scale (2.0 for U2_MUV)
+    // xy: uv scroll per second, z: opacity
     scroll: vec4<f32>,
     // x: flags (see FLAG_*)
     flags: vec4<u32>,
@@ -24,7 +32,6 @@ struct Material {
     alpha: vec4<f32>,
 };
 
-const FLAG_UNLIT: u32 = 1u;
 const FLAG_ALPHA_TEST: u32 = 2u;
 const FLAG_VERTEX_COLOR: u32 = 4u;
 const FLAG_LIGHTMAP: u32 = 8u;
@@ -54,12 +61,25 @@ struct VertexOutput {
     @location(2) uv: vec2<f32>,
     @location(3) uv2: vec2<f32>,
     @location(4) color: vec4<f32>,
+    @location(5) depth: f32,
 };
+
+// The game's fog works on gamma-space colours: blend towards c * multiply + add.
+fn apply_fog(linear: vec3<f32>, depth: f32) -> vec3<f32> {
+    if (camera.fog_multiply.w == 0.0) {
+        return linear;
+    }
+    let c = pow(max(linear, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let clear = clamp(camera.fog_range.z + camera.fog_range.w * depth, 0.0, 1.0);
+    let fogged = mix(c * camera.fog_multiply.rgb + camera.fog_add.rgb, c, clear);
+    return pow(max(fogged, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
 
 @vertex
 fn vs_main(v: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip = camera.view_proj * vec4<f32>(v.position, 1.0);
+    out.depth = out.clip.w;
     out.world_pos = v.position;
     out.normal = v.normal;
     out.uv = v.uv * material.tile.xy + material.scroll.xy * camera.params.x;
@@ -84,18 +104,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color *= in.color;
     }
     if ((flags & FLAG_LIGHTMAP) != 0u) {
-        color = vec4<f32>(color.rgb * lm.rgb * material.scroll.w, color.a);
-    }
-    if ((flags & FLAG_UNLIT) == 0u) {
-        let n = normalize(in.normal);
-        let ndotl = max(dot(n, normalize(camera.light_dir.xyz)), 0.0);
-        // Lightmapped U2_MUV materials already have ambient/shadow baked in.
-        let shade = select(0.76 + 0.24 * ndotl, 0.90 + 0.14 * ndotl, (flags & FLAG_LIGHTMAP) != 0u);
-        color = vec4<f32>(color.rgb * shade, color.a);
+        color = vec4<f32>(color.rgb * lm.rgb, color.a);
     }
     if ((flags & FLAG_ALPHA_TEST) != 0u && color.a < material.alpha.x) {
         discard;
     }
+
+    color = vec4<f32>(apply_fog(color.rgb, in.depth), color.a);
 
     let alpha = color.a * material.scroll.z;
     if ((flags & FLAG_OPAQUE) != 0u) {

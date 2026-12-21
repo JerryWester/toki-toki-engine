@@ -1,10 +1,10 @@
-//! Characters drawn with the game's own shaders.
+//! Draws with the game's own shaders, for characters and stages.
 //!
 //! The game's compiled Direct3D 11 shaders are read from the user's
 //! `data.cpk` at load time (`adam_shader/*.emz`), translated to WGSL by
 //! [`toki_formats::dxbc::wgsl`], and run with the constants the engine fills
 //! the way the game's CPU side does (`dbxv2_slop_decomp`). Nothing from the
-//! game ships with the engine.
+//! game ships with the engine. Translations are kept in a [`WgslCache`].
 //!
 //! Constant buffers are filled by the variable names in each shader's
 //! reflection data:
@@ -13,28 +13,33 @@
 //!   three rows per bone at VS `c99` (`g_mMatrixPalette_VS`) and transposed
 //!   world/view/projection matrices. The palette is resized here to hold
 //!   every bone of the skeleton, so vertices keep skeleton-wide indices.
-//! - Material colours and scales (`g_MaterialCol*`, `g_MaterialScale*`):
-//!   the `.emm` `MatCol*` / `MatScale*` parameters over the driver defaults
-//!   (`EmShaderDriverParam.cpp`: colour 1, scale 1, offset 0).
+//! - Light vector and eye position in *object space*, rim, ambient, fog:
+//!   [`crate::lighting`].
+//! - Material colours, scales, scrolls, specular and reflection: the `.emm`
+//!   parameters over the driver defaults (`EmShaderDriverParam.cpp`).
 //! - DynToon light (`g_vColor0-2_PS` = PS `c94-96`, `g_vParam3-5_PS` =
-//!   `c113-115`): `DynToonLightInterface::ApplyShaderConstants`, with the
-//!   `DynToonLightSourceBasic` defaults (base alpha 1, no attenuation, rim 0).
+//!   `c113-115`): `LightingInterface` only gives this source a colour for
+//!   added point lights (effects), so diffuse, rim and specular are black.
 //! - Colour customisation (`g_vColor7-11_PS` = `c101-105`): the
 //!   "no customisation" values of `DynToonRenderingUnitEmtc::SetShaderParameter`.
 //! - Fade (`g_vFadeMulti/Rim/Add_PS`): `EmShaderContext` defaults.
 //!
 //! Anything else keeps the default stored in the shader, or zero.
+//!
+//! There is no shadow map yet: shadow lookups are given a map that is lit
+//! everywhere.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use glam::{Mat4, Vec3, Vec4};
 use toki_formats::dxbc::wgsl::{self, ResourceKind, TextureDim, TextureSample, Translated};
-use toki_formats::dxbc::{ConstantBuffer, Shader, Stage};
+use toki_formats::dxbc::{CbVariable, ConstantBuffer, Shader, Stage};
 use toki_formats::emb::EmmMaterial;
 use toki_formats::shader_archive::ShaderArchive;
+use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
-use crate::lighting::SceneLighting;
+use crate::lighting::{HemisphereLight, KeyLight, SceneLighting};
 
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
 pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
@@ -42,50 +47,199 @@ pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
 /// The cbuffer holding the bone palette, resized to [`PALETTE_BONES`].
 const PALETTE_CBUFFER: &str = "vs_mtxplt_cb";
 
-/// What one vertex input of a translated shader reads from `GpuSkinnedVertex`.
-fn vertex_attribute(semantic: &str, index: u32, components: u32, component_type: u32) -> Option<(u64, wgpu::VertexFormat)> {
-    use wgpu::VertexFormat as F;
-    let float = |n| match n {
-        1 => Some(F::Float32),
-        2 => Some(F::Float32x2),
-        3 => Some(F::Float32x3),
-        _ => Some(F::Float32x4),
-    };
-    match (semantic, index) {
-        ("POSITION", 0) if component_type == 3 && components <= 3 => Some((0, float(components)?)),
-        ("NORMAL", 0) if component_type == 3 && components <= 3 => Some((12, float(components)?)),
-        ("TEXCOORD", 0) if component_type == 3 && components <= 2 => Some((24, float(components)?)),
-        ("BLENDINDICES", 0) => Some((
-            32,
-            match (component_type, components) {
-                (2, 4) => F::Sint32x4,
-                (1, 4) => F::Uint32x4,
-                _ => return None,
+/// Which vertex buffer a technique reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VertexSource {
+    /// `chara::GpuSkinnedVertex`, skinned by the palette.
+    Skinned,
+    /// `stage::GpuVertex`, already in world space.
+    Stage,
+}
+
+impl VertexSource {
+    fn stride(self) -> u64 {
+        match self {
+            Self::Skinned => crate::chara::SKINNED_VERTEX_SIZE as u64,
+            Self::Stage => crate::stage::STAGE_VERTEX_SIZE as u64,
+        }
+    }
+
+    /// Where a vertex input of a translated shader sits in this buffer.
+    fn attribute(
+        self,
+        semantic: &str,
+        index: u32,
+        components: u32,
+        component_type: u32,
+    ) -> Option<(u64, wgpu::VertexFormat)> {
+        use wgpu::VertexFormat as F;
+        const FLOAT: u32 = 3;
+        let float = |n| match n {
+            1 => F::Float32,
+            2 => F::Float32x2,
+            3 => F::Float32x3,
+            _ => F::Float32x4,
+        };
+        // Only inputs no wider than what the buffer holds.
+        let floats = |offset, width| {
+            (component_type == FLOAT && components <= width).then(|| (offset, float(components)))
+        };
+        match (self, semantic, index) {
+            (_, "POSITION", 0) => floats(0, 3),
+            (_, "NORMAL", 0) => floats(12, 3),
+            (_, "TEXCOORD", 0) => floats(24, 2),
+            (Self::Skinned, "BLENDINDICES", 0) => match (component_type, components) {
+                (2, 4) => Some((32, F::Sint32x4)),
+                (1, 4) => Some((32, F::Uint32x4)),
+                _ => None,
             },
-        )),
-        ("BLENDWEIGHT", 0) if component_type == 3 => Some((48, float(components)?)),
-        _ => None,
+            (Self::Skinned, "BLENDWEIGHT", 0) => floats(48, 4),
+            (Self::Stage, "TEXCOORD", 1) => floats(32, 2),
+            (Self::Stage, "COLOR", 0) if component_type == FLOAT => Some((40, F::Unorm8x4)),
+            (Self::Stage, "TANGENT", 0) => floats(44, 3),
+            _ => None,
+        }
+    }
+}
+
+/// How a material blends (`AlphaBlend` and `AlphaBlendType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Blend {
+    Opaque,
+    Alpha,
+    Additive,
+    Subtract,
+}
+
+/// The pipeline state an `.emm` material asks for
+/// (`Eva::EmMaterial::BeginContext`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MaterialState {
+    pub blend: Blend,
+    /// Back faces are culled unless `BackFace` or `TwoSidedRender` is set.
+    pub cull_back: bool,
+    pub depth_test: bool,
+    pub depth_write: bool,
+}
+
+impl MaterialState {
+    pub fn from_emm(emm: Option<&EmmMaterial>) -> Self {
+        let value = |name| emm_param(emm, name).unwrap_or(0.0);
+        let on = |name| value(name) != 0.0;
+        Self {
+            blend: match (on("AlphaBlend"), value("AlphaBlendType") as i32) {
+                (false, _) => Blend::Opaque,
+                (true, 1) => Blend::Additive,
+                (true, 2) => Blend::Subtract,
+                (true, _) => Blend::Alpha,
+            },
+            cull_back: !(on("BackFace") || on("TwoSidedRender")),
+            depth_test: !on("ZTestMask"),
+            depth_write: !on("ZWriteMask"),
+        }
+    }
+
+    fn blend_state(self) -> wgpu::BlendState {
+        let color = |dst_factor, operation| wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor,
+                operation,
+            },
+            // Leave the target's alpha alone.
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        match self.blend {
+            Blend::Opaque => wgpu::BlendState::REPLACE,
+            Blend::Alpha => color(
+                wgpu::BlendFactor::OneMinusSrcAlpha,
+                wgpu::BlendOperation::Add,
+            ),
+            Blend::Additive => color(wgpu::BlendFactor::One, wgpu::BlendOperation::Add),
+            Blend::Subtract => color(
+                wgpu::BlendFactor::One,
+                wgpu::BlendOperation::ReverseSubtract,
+            ),
+        }
     }
 }
 
 /// A translated technique with its pipelines.
 pub struct GameTechnique {
     pub name: String,
+    source: VertexSource,
     vs: Shader,
     ps: Shader,
     translated: Translated,
+    module: wgpu::ShaderModule,
+    attributes: Vec<wgpu::VertexAttribute>,
     layout: wgpu::BindGroupLayout,
-    opaque: wgpu::RenderPipeline,
-    blended: wgpu::RenderPipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    pipelines: Mutex<HashMap<MaterialState, wgpu::RenderPipeline>>,
 }
 
 impl GameTechnique {
-    pub fn pipeline(&self, alpha_blend: bool) -> &wgpu::RenderPipeline {
-        if alpha_blend { &self.blended } else { &self.opaque }
+    /// The pipeline for a material's state, built on first use.
+    fn pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        pipelines
+            .entry(state)
+            .or_insert_with(|| self.build_pipeline(device, state))
+            .clone()
     }
 
-    pub fn bind_group_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.layout
+    fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&self.name),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some(self.translated.vertex_entry),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: self.source.stride(),
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &self.attributes,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some(self.translated.fragment_entry),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.color_format,
+                    blend: Some(state.blend_state()),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // Direct3D's default winding.
+                front_face: wgpu::FrontFace::Cw,
+                cull_mode: state.cull_back.then_some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: self.depth_format,
+                depth_write_enabled: Some(state.depth_write),
+                depth_compare: Some(if state.depth_test {
+                    wgpu::CompareFunction::LessEqual
+                } else {
+                    wgpu::CompareFunction::Always
+                }),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
     }
 
     pub fn bindings(&self) -> &[wgsl::ResourceBinding] {
@@ -93,8 +247,12 @@ impl GameTechnique {
     }
 
     /// The reflected constant buffer behind a uniform binding.
-    pub fn cbuffer(&self, b: &wgsl::ResourceBinding) -> Option<&ConstantBuffer> {
-        let shader = if b.stage == Stage::Vertex { &self.vs } else { &self.ps };
+    fn cbuffer(&self, b: &wgsl::ResourceBinding) -> Option<&ConstantBuffer> {
+        let shader = if b.stage == Stage::Vertex {
+            &self.vs
+        } else {
+            &self.ps
+        };
         shader.cbuffer_at_slot(b.register)
     }
 }
@@ -102,32 +260,50 @@ impl GameTechnique {
 /// The game's shader library plus every technique translated so far.
 pub struct GameShaderCache {
     archive: ShaderArchive,
+    wgsl: WgslCache,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
-    techniques: HashMap<String, Option<Arc<GameTechnique>>>,
+    techniques: HashMap<(String, VertexSource), Option<Arc<GameTechnique>>>,
 }
 
 impl GameShaderCache {
-    pub fn new(archive: ShaderArchive, color_format: wgpu::TextureFormat, depth_format: wgpu::TextureFormat) -> Self {
+    /// `wgsl` holds translations saved by an earlier run (or nothing).
+    pub fn new(
+        archive: ShaderArchive,
+        wgsl: WgslCache,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
         Self {
             archive,
+            wgsl,
             color_format,
             depth_format,
             techniques: HashMap::new(),
         }
     }
 
+    /// The translations, to save for the next run.
+    pub fn wgsl_cache(&mut self) -> &mut WgslCache {
+        &mut self.wgsl
+    }
+
     /// The technique a material names, translated and compiled on first use.
     /// `None` when the game has no such technique or it cannot run here; the
     /// caller then draws with the engine's own shader.
-    pub fn technique(&mut self, device: &wgpu::Device, name: &str) -> Option<Arc<GameTechnique>> {
-        let key = name.to_ascii_uppercase();
+    pub fn technique(
+        &mut self,
+        device: &wgpu::Device,
+        name: &str,
+        source: VertexSource,
+    ) -> Option<Arc<GameTechnique>> {
+        let key = (name.to_ascii_uppercase(), source);
         if let Some(t) = self.techniques.get(&key) {
             return t.clone();
         }
-        let built = match self.build(device, name) {
+        let built = match self.build(device, name, source) {
             Ok(t) => {
-                log::info!("Game shader {name}: translated");
+                log::debug!("Game shader {name}: ready");
                 Some(Arc::new(t))
             }
             Err(e) => {
@@ -139,89 +315,77 @@ impl GameShaderCache {
         built
     }
 
-    fn build(&self, device: &wgpu::Device, name: &str) -> Result<GameTechnique, String> {
+    fn build(
+        &mut self,
+        device: &wgpu::Device,
+        name: &str,
+        source: VertexSource,
+    ) -> Result<GameTechnique, String> {
         let t = self.archive.technique(name).ok_or("no such technique")?;
-        let (vs, ps) = self.archive.technique_shaders(t).map_err(|e| e.to_string())?;
+        let (vs, ps) = self
+            .archive
+            .technique_shaders(t)
+            .map_err(|e| e.to_string())?;
         let opts = wgsl::Options {
             color_targets: 1,
             min_cbuffer_rows: vec![(PALETTE_CBUFFER.to_owned(), PALETTE_BONES * 3)],
             linearize_target0: self.color_format.remove_srgb_suffix() != self.color_format,
         };
-        let translated = wgsl::translate_pair(&vs, &ps, &opts).map_err(|e| e.to_string())?;
-        validate(&translated.source)?;
+        let bytecode = |name, ext| self.archive.bytecode(name, ext).unwrap_or_default();
+        let key = WgslKey::new(
+            bytecode(&t.vertex_shader, "xvu"),
+            bytecode(&t.pixel_shader, "xpu"),
+            &opts,
+        );
+        let name = t.name.clone();
+        let translated = self.wgsl.get_or_translate(key, || {
+            let translated = wgsl::translate_pair(&vs, &ps, &opts).map_err(|e| e.to_string())?;
+            validate(&translated.source)?;
+            Ok(translated)
+        })?;
 
         // Vertex layout: every input must come from the engine's vertex.
         let mut attributes = Vec::new();
         for input in &translated.vertex_inputs {
-            let (offset, format) =
-                vertex_attribute(&input.semantic, input.semantic_index, input.components, input.component_type)
-                    .ok_or_else(|| format!("vertex input {}{} not available", input.semantic, input.semantic_index))?;
+            let (offset, format) = source
+                .attribute(
+                    &input.semantic,
+                    input.semantic_index,
+                    input.components,
+                    input.component_type,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "vertex input {}{} not available",
+                        input.semantic, input.semantic_index
+                    )
+                })?;
             attributes.push(wgpu::VertexAttribute {
                 format,
                 offset,
                 shader_location: input.location,
             });
         }
-
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = translated
-            .bindings
-            .iter()
-            .map(|b| wgpu::BindGroupLayoutEntry {
-                binding: b.binding,
-                visibility: if b.stage == Stage::Vertex {
-                    wgpu::ShaderStages::VERTEX
-                } else {
-                    wgpu::ShaderStages::FRAGMENT
-                },
-                ty: match &b.kind {
-                    ResourceKind::Uniform { .. } => wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    ResourceKind::Texture { dim, sample } => wgpu::BindingType::Texture {
-                        sample_type: match sample {
-                            TextureSample::Float => wgpu::TextureSampleType::Float { filterable: true },
-                            TextureSample::Depth => wgpu::TextureSampleType::Depth,
-                            TextureSample::Sint => wgpu::TextureSampleType::Sint,
-                            TextureSample::Uint => wgpu::TextureSampleType::Uint,
-                        },
-                        view_dimension: match dim {
-                            TextureDim::D1 => wgpu::TextureViewDimension::D1,
-                            TextureDim::D2 => wgpu::TextureViewDimension::D2,
-                            TextureDim::D2Array => wgpu::TextureViewDimension::D2Array,
-                            TextureDim::D3 => wgpu::TextureViewDimension::D3,
-                            TextureDim::Cube => wgpu::TextureViewDimension::Cube,
-                            TextureDim::CubeArray => wgpu::TextureViewDimension::CubeArray,
-                        },
-                        multisampled: false,
-                    },
-                    ResourceKind::Sampler { comparison } => wgpu::BindingType::Sampler(if *comparison {
-                        wgpu::SamplerBindingType::Comparison
-                    } else {
-                        wgpu::SamplerBindingType::Filtering
-                    }),
-                },
-                count: None,
-            })
-            .collect();
         for b in &translated.bindings {
             if let ResourceKind::Texture { dim, sample } = &b.kind
-                && (*dim != TextureDim::D2 || *sample != TextureSample::Float)
+                && !matches!(
+                    (dim, sample),
+                    (TextureDim::D2 | TextureDim::Cube, TextureSample::Float)
+                        | (TextureDim::D2, TextureSample::Depth)
+                )
             {
-                return Err(format!("texture t{} is not a plain 2D texture", b.register));
-            }
-            if let ResourceKind::Sampler { comparison: true } = b.kind {
-                return Err(format!("sampler s{} is a comparison sampler", b.register));
+                return Err(format!("texture t{} has an unsupported type", b.register));
             }
         }
 
+        let entries: Vec<wgpu::BindGroupLayoutEntry> =
+            translated.bindings.iter().map(layout_entry).collect();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("game-shader-bgl"),
             entries: &entries,
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(name),
+            label: Some(&name),
             source: wgpu::ShaderSource::Wgsl(translated.source.as_str().into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -229,58 +393,61 @@ impl GameShaderCache {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |blend: wgpu::BlendState, depth_write: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(translated.vertex_entry),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: crate::chara::SKINNED_VERTEX_SIZE as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(translated.fragment_entry),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.color_format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: self.depth_format,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let opaque = make(wgpu::BlendState::REPLACE, true);
-        let blended = make(wgpu::BlendState::ALPHA_BLENDING, false);
         Ok(GameTechnique {
-            name: t.name.clone(),
+            name,
+            source,
             vs,
             ps,
             translated,
+            module,
+            attributes,
             layout,
-            opaque,
-            blended,
+            pipeline_layout,
+            color_format: self.color_format,
+            depth_format: self.depth_format,
+            pipelines: Mutex::new(HashMap::new()),
         })
+    }
+}
+
+fn layout_entry(b: &wgsl::ResourceBinding) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: b.binding,
+        visibility: if b.stage == Stage::Vertex {
+            wgpu::ShaderStages::VERTEX
+        } else {
+            wgpu::ShaderStages::FRAGMENT
+        },
+        ty: match &b.kind {
+            ResourceKind::Uniform { .. } => wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            ResourceKind::Texture { dim, sample } => wgpu::BindingType::Texture {
+                sample_type: match sample {
+                    TextureSample::Float => wgpu::TextureSampleType::Float { filterable: true },
+                    TextureSample::Depth => wgpu::TextureSampleType::Depth,
+                    TextureSample::Sint => wgpu::TextureSampleType::Sint,
+                    TextureSample::Uint => wgpu::TextureSampleType::Uint,
+                },
+                view_dimension: match dim {
+                    TextureDim::D1 => wgpu::TextureViewDimension::D1,
+                    TextureDim::D2 => wgpu::TextureViewDimension::D2,
+                    TextureDim::D2Array => wgpu::TextureViewDimension::D2Array,
+                    TextureDim::D3 => wgpu::TextureViewDimension::D3,
+                    TextureDim::Cube => wgpu::TextureViewDimension::Cube,
+                    TextureDim::CubeArray => wgpu::TextureViewDimension::CubeArray,
+                },
+                multisampled: false,
+            },
+            ResourceKind::Sampler { comparison } => wgpu::BindingType::Sampler(if *comparison {
+                wgpu::SamplerBindingType::Comparison
+            } else {
+                wgpu::SamplerBindingType::Filtering
+            }),
+        },
+        count: None,
     }
 }
 
@@ -288,24 +455,378 @@ impl GameShaderCache {
 /// translation falls back instead of failing pipeline creation.
 fn validate(source: &str) -> Result<(), String> {
     let module = naga::front::wgsl::parse_str(source).map_err(|e| e.message().to_owned())?;
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
-        .validate(&module)
-        .map_err(|e| e.as_inner().to_string())?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .map_err(|e| e.as_inner().to_string())?;
     Ok(())
 }
 
-/// Per-frame inputs shared by every game-shader draw of one character.
+/// Stand-ins for textures the engine does not produce yet.
+pub struct FallbackTextures {
+    /// A shadow map at the far plane, and its comparison sampler: lit everywhere.
+    shadow: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    /// A 1x1 mid-grey environment cubemap.
+    cube: wgpu::TextureView,
+    linear_sampler: wgpu::Sampler,
+}
+
+impl FallbackTextures {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let one = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let shadow = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("lit-shadow-map"),
+                size: one,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        // Depth textures are filled by a clear.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear-lit-shadow-map"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &shadow,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        queue.submit([encoder.finish()]);
+
+        let grey = toki_formats::dds::RgbaImage {
+            width: 1,
+            height: 1,
+            mips: vec![vec![128, 128, 128, 255]],
+        };
+        Self {
+            shadow,
+            shadow_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("shadow-sampler"),
+                compare: Some(wgpu::CompareFunction::LessEqual),
+                ..Default::default()
+            }),
+            cube: upload_cube(device, queue, &vec![grey; 6]),
+            linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("game-linear-sampler"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+/// Uploads six cubemap faces as raw (not sRGB-decoded) values.
+pub fn upload_cube(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    faces: &[toki_formats::dds::RgbaImage],
+) -> wgpu::TextureView {
+    let first = &faces[0];
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("environment-cube"),
+        size: wgpu::Extent3d {
+            width: first.width.max(1),
+            height: first.height.max(1),
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: first.mips.len().max(1) as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for (layer, face) in faces.iter().take(6).enumerate() {
+        write_mips(queue, &texture, layer as u32, face);
+    }
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        ..Default::default()
+    })
+}
+
+/// Uploads an RGBA8 mip chain into one layer of a texture.
+pub(crate) fn write_mips(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    layer: u32,
+    image: &toki_formats::dds::RgbaImage,
+) {
+    for (level, data) in image.mips.iter().enumerate() {
+        let width = (image.width >> level).max(1);
+        let height = (image.height >> level).max(1);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+/// The material inputs of one draw.
+#[derive(Debug, Clone, Default)]
+pub struct DrawMaterial {
+    pub emm: Option<EmmMaterial>,
+    /// UV repeat of texture slots 0-3 (`EmdTextureDef`); empty means 1.
+    pub tiles: Vec<[f32; 2]>,
+}
+
+/// A draw that uses a translated game technique.
+pub struct GameDraw {
+    pub pipeline: wgpu::RenderPipeline,
+    pub bind_group: wgpu::BindGroup,
+    technique: Arc<GameTechnique>,
+    material: DrawMaterial,
+    /// Constant buffers with material values.
+    own: Vec<CbufferSlot>,
+}
+
+/// A constant buffer: which binding of its technique it backs, and what it holds.
+struct CbufferSlot {
+    binding: usize,
+    buffer: wgpu::Buffer,
+    /// Last bytes uploaded, to skip writes when nothing changed.
+    contents: Vec<u8>,
+    /// The buffer with only its material values filled in, and the lighting
+    /// they were worked out with. Those rarely change; the rest does.
+    material: Option<(SceneLighting, Vec<u8>)>,
+}
+
+impl CbufferSlot {
+    fn new(device: &wgpu::Device, binding: usize, size: u32) -> Self {
+        Self {
+            binding,
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("game-shader-cbuffer"),
+                size: u64::from(size),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            contents: Vec::new(),
+            material: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        queue: &wgpu::Queue,
+        technique: &GameTechnique,
+        frame: &FrameConstants,
+        material: Option<&DrawMaterial>,
+    ) {
+        let b = &technique.bindings()[self.binding];
+        let (Some(cb), ResourceKind::Uniform { size }) = (technique.cbuffer(b), &b.kind) else {
+            return;
+        };
+        let size = *size as usize;
+        let mut bytes = match (material, &self.material) {
+            (None, _) => default_bytes(cb, size),
+            (Some(_), Some((lighting, bytes))) if lighting == frame.lighting => bytes.clone(),
+            (Some(m), _) => {
+                let mut bytes = default_bytes(cb, size);
+                fill_material_values(cb, &mut bytes, frame, m);
+                self.material = Some((*frame.lighting, bytes.clone()));
+                bytes
+            }
+        };
+        fill_frame_values(cb, &mut bytes, frame, material.is_some());
+        if bytes != self.contents {
+            queue.write_buffer(&self.buffer, 0, &bytes);
+            self.contents = bytes;
+        }
+    }
+}
+
+/// Constant buffers without material values, shared by every game-shader
+/// draw of one model. The same reflected name and size has the same layout.
+#[derive(Default)]
+pub struct SharedCbuffers {
+    slots: Vec<(Arc<GameTechnique>, CbufferSlot)>,
+    by_key: HashMap<(String, u32), usize>,
+}
+
+impl SharedCbuffers {
+    /// Refills the shared buffers for this frame.
+    pub fn update(&mut self, queue: &wgpu::Queue, frame: &FrameConstants) {
+        for (technique, slot) in &mut self.slots {
+            slot.update(queue, technique, frame, None);
+        }
+    }
+}
+
+impl GameDraw {
+    /// Binds a technique for one material. `texture` and `sampler` pick the
+    /// caller's resources by the shader's name for them; the shadow map and a
+    /// missing cubemap come from `fallback`. `None` when the caller has no
+    /// texture for one of the slots.
+    pub fn new<'a>(
+        device: &wgpu::Device,
+        technique: Arc<GameTechnique>,
+        material: DrawMaterial,
+        shared: &mut SharedCbuffers,
+        fallback: &'a FallbackTextures,
+        texture: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::TextureView>,
+        sampler: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::Sampler>,
+    ) -> Option<Self> {
+        // Textures first: a missing one gives up before any buffer is made.
+        let mut views: Vec<Option<wgpu::BindingResource>> = Vec::new();
+        for b in technique.bindings() {
+            views.push(match &b.kind {
+                ResourceKind::Uniform { .. } => None,
+                ResourceKind::Texture {
+                    sample: TextureSample::Depth,
+                    ..
+                } => Some(wgpu::BindingResource::TextureView(&fallback.shadow)),
+                ResourceKind::Texture {
+                    dim: TextureDim::Cube,
+                    ..
+                } => Some(wgpu::BindingResource::TextureView(
+                    texture(b).unwrap_or(&fallback.cube),
+                )),
+                ResourceKind::Texture { .. } => {
+                    Some(wgpu::BindingResource::TextureView(texture(b)?))
+                }
+                ResourceKind::Sampler { comparison: true } => {
+                    Some(wgpu::BindingResource::Sampler(&fallback.shadow_sampler))
+                }
+                ResourceKind::Sampler { .. } => Some(wgpu::BindingResource::Sampler(
+                    sampler(b).unwrap_or(&fallback.linear_sampler),
+                )),
+            });
+        }
+
+        enum Slot {
+            Shared(usize),
+            Own(usize),
+        }
+        let mut own: Vec<CbufferSlot> = Vec::new();
+        let mut slots: Vec<Option<Slot>> = Vec::new();
+        for (i, b) in technique.bindings().iter().enumerate() {
+            let ResourceKind::Uniform { size } = b.kind else {
+                slots.push(None);
+                continue;
+            };
+            slots.push(Some(match technique.cbuffer(b) {
+                Some(cb) if !is_material_cbuffer(cb) => {
+                    let index =
+                        *shared
+                            .by_key
+                            .entry((cb.name.clone(), size))
+                            .or_insert_with(|| {
+                                shared
+                                    .slots
+                                    .push((technique.clone(), CbufferSlot::new(device, i, size)));
+                                shared.slots.len() - 1
+                            });
+                    Slot::Shared(index)
+                }
+                _ => {
+                    own.push(CbufferSlot::new(device, i, size));
+                    Slot::Own(own.len() - 1)
+                }
+            }));
+        }
+
+        let entries: Vec<wgpu::BindGroupEntry> = technique
+            .bindings()
+            .iter()
+            .zip(views)
+            .zip(&slots)
+            .filter_map(|((b, view), slot)| {
+                let resource = match slot {
+                    Some(Slot::Shared(i)) => shared.slots[*i].1.buffer.as_entire_binding(),
+                    Some(Slot::Own(i)) => own[*i].buffer.as_entire_binding(),
+                    None => view?,
+                };
+                Some(wgpu::BindGroupEntry {
+                    binding: b.binding,
+                    resource,
+                })
+            })
+            .collect();
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("game-shader-bg"),
+            layout: &technique.layout,
+            entries: &entries,
+        });
+        let state = MaterialState::from_emm(material.emm.as_ref());
+        Some(Self {
+            pipeline: technique.pipeline(device, state),
+            bind_group,
+            technique,
+            material,
+            own,
+        })
+    }
+
+    /// Refills the buffers with material values for this frame.
+    pub fn update(&mut self, queue: &wgpu::Queue, frame: &FrameConstants) {
+        for slot in &mut self.own {
+            slot.update(queue, &self.technique, frame, Some(&self.material));
+        }
+    }
+}
+
+/// Per-frame inputs shared by every game-shader draw of one model.
 pub struct FrameConstants<'a> {
     pub view: Mat4,
     pub projection: Mat4,
     pub model: Mat4,
+    /// Camera position in world space.
     pub eye: Vec3,
     pub lighting: &'a SceneLighting,
-    /// Where the DynToon light sits (`g_vParam5_PS`).
-    pub light_position: Vec3,
+    /// The light and ambient of this model's group (fighters or stage), with
+    /// the light's direction in world space.
+    pub light: KeyLight,
+    pub hemisphere: HemisphereLight,
+    /// Seconds of stage time; drives texture scrolling.
+    pub time: f32,
     pub screen: (u32, u32),
+    /// Bone palette; empty for unskinned models.
     pub skin: &'a [Mat4],
-    /// Values that replace what [`variable_value`] would give, by variable
+    /// Values that replace what the engine would fill in, by variable
     /// name; for experiments (`toki-snap --set`), empty in the game.
     pub overrides: &'a [(String, Vec<f32>)],
 }
@@ -320,58 +841,136 @@ fn emm_param(emm: Option<&EmmMaterial>, name: &str) -> Option<f32> {
     emm.and_then(|m| m.param(name)).map(|p| p.as_f32())
 }
 
-fn emm_vec4(emm: Option<&EmmMaterial>, prefix: &str, index: &str, suffixes: [&str; 4], default: [f32; 4]) -> [f32; 4] {
-    let mut out = default;
-    for (i, s) in suffixes.iter().enumerate() {
-        if let Some(v) = emm_param(emm, &format!("{prefix}{index}{s}")) {
-            out[i] = v;
-        }
-    }
-    out
+/// Material parameters by name, over their defaults.
+fn emm_values<const N: usize>(
+    emm: Option<&EmmMaterial>,
+    names: [&str; N],
+    default: [f32; N],
+) -> [f32; N] {
+    std::array::from_fn(|i| emm_param(emm, names[i]).unwrap_or(default[i]))
 }
 
-/// The value the game would put in a constant-buffer variable, as floats,
-/// or `None` to keep the shader's default.
-fn variable_value(name: &str, frame: &FrameConstants, emm: Option<&EmmMaterial>) -> Option<Vec<f32>> {
-    let lit = frame.lighting;
-    let v4 = |v: Vec4| Some(v.to_array().to_vec());
-    // Strip the stage suffix: the same drivers feed `_VS` and `_PS` copies.
-    let base = name.strip_suffix("_VS").or_else(|| name.strip_suffix("_PS")).unwrap_or(name);
+/// The same for numbered parameters such as `MatCol0R`.
+fn emm_indexed<const N: usize>(
+    emm: Option<&EmmMaterial>,
+    prefix: &str,
+    index: &str,
+    suffixes: [&str; N],
+    default: [f32; N],
+) -> [f32; N] {
+    std::array::from_fn(|i| {
+        emm_param(emm, &format!("{prefix}{index}{}", suffixes[i])).unwrap_or(default[i])
+    })
+}
+
+/// A light or ambient colour times a material colour, `w = 1`
+/// (`LightMaterialColor` and the `MatAmb` drivers).
+fn tinted(color: Vec4, emm: Option<&EmmMaterial>, names: [&str; 3]) -> Option<Vec<f32>> {
+    let material = Vec3::from(emm_values(emm, names, [1.0; 3]));
+    Some(
+        (color.truncate() * material)
+            .extend(1.0)
+            .to_array()
+            .to_vec(),
+    )
+}
+
+const MAT_DIF: [&str; 3] = ["MatDifR", "MatDifG", "MatDifB"];
+const MAT_SPC: [&str; 3] = ["MatSpcR", "MatSpcG", "MatSpcB"];
+const MAT_AMB: [&str; 3] = ["MatAmbR", "MatAmbG", "MatAmbB"];
+
+/// The name without its stage suffix: the same drivers feed `_VS` and `_PS` copies.
+fn base_name(name: &str) -> &str {
+    name.strip_suffix("_VS")
+        .or_else(|| name.strip_suffix("_PS"))
+        .unwrap_or(name)
+}
+
+/// Whether [`material_value`] fills this variable.
+fn is_material_variable(name: &str) -> bool {
+    let base = base_name(name);
+    base.starts_with("g_Material")
+        || base.starts_with("g_TexScroll")
+        || base.starts_with("g_vTexTile")
+        || matches!(
+            base,
+            "g_vLightDif0"
+                | "g_vLightSpc0"
+                | "g_vAmbUni"
+                | "g_vHemiA"
+                | "g_vHemiB"
+                | "g_vHemiC"
+                | "g_vSpecular"
+                | "g_vRim"
+                | "g_Reflection"
+                | "g_vAlphaTest"
+        )
+}
+
+/// Variables that depend on the draw's material (`EmShaderDriverParam.cpp`).
+fn material_value(name: &str, frame: &FrameConstants, material: &DrawMaterial) -> Option<Vec<f32>> {
+    let emm = material.emm.as_ref();
+    let base = base_name(name);
+    let hemisphere = |i: usize| tinted(frame.hemisphere.coefficients()[i], emm, MAT_AMB);
+    let tile = |i: usize| material.tiles.get(i).copied().unwrap_or([1.0; 2]);
     match base {
-        "g_mWVP" => Some(rows(frame.projection * frame.view * frame.model, 4)),
-        "g_mWV" => Some(rows(frame.view * frame.model, 4)),
-        "g_mW" => Some(rows(frame.model, 4)),
-        "g_mVP" => Some(rows(frame.projection * frame.view, 4)),
-        "g_mV" => Some(rows(frame.view, 4)),
-        "g_mP" => Some(rows(frame.projection, 4)),
-        "g_mMatrixPalette" => Some(frame.skin.iter().flat_map(|m| rows(*m, 3)).collect()),
-        "g_vLightVec0" => v4(lit.light_vector().extend(0.0)),
-        "g_vEyePos" => v4(frame.eye.extend(1.0)),
-        "g_vScreen" => {
-            let (w, h) = (frame.screen.0.max(1) as f32, frame.screen.1.max(1) as f32);
-            Some(vec![w, h, 1.0 / w, 1.0 / h])
+        "g_vLightDif0" => tinted(
+            SceneLighting::light_color(frame.light.diffuse),
+            emm,
+            MAT_DIF,
+        ),
+        "g_vLightSpc0" => tinted(
+            SceneLighting::light_color(frame.light.specular),
+            emm,
+            MAT_SPC,
+        ),
+        "g_vAmbUni" => tinted(
+            SceneLighting::light_color(frame.hemisphere.middle),
+            emm,
+            MAT_AMB,
+        ),
+        "g_vHemiA" => hemisphere(0),
+        "g_vHemiB" => hemisphere(1),
+        "g_vHemiC" => hemisphere(2),
+        "g_vSpecular" => Some(emm_values(emm, ["SpcCoeff", "SpcPower"], [1.0, 8.0]).to_vec()),
+        "g_vRim" => Some(emm_values(emm, ["RimCoeff", "RimPower"], [0.0, 8.0]).to_vec()),
+        "g_Reflection" => Some(
+            emm_values(
+                emm,
+                ["ReflectCoeff", "ReflectFresnelBias", "ReflectFresnelCoeff"],
+                [1.0, 0.0, 1.0],
+            )
+            .to_vec(),
+        ),
+        // The game sets the alpha test on the device; its Direct3D 11 shaders
+        // discard below `x`. Zero passes everything.
+        "g_vAlphaTest" => {
+            let reference = emm_param(emm, "AlphaTest").unwrap_or(0.0).clamp(0.0, 255.0);
+            Some(vec![reference.trunc() / 255.0, 0.0, 0.0, 0.0])
         }
-        "g_vFadeMulti" => Some(vec![1.0, 1.0, 1.0, 0.0]),
-        // DynToon light (DynToonLightSourceBasic defaults, diffuse/specular from the scene).
-        "g_vColor0" => v4(SceneLighting::light_color(lit.diffuse)),
-        "g_vColor1" => Some(vec![0.0, 0.0, 0.0, 1.0]),
-        "g_vColor2" => v4(SceneLighting::light_color(lit.specular)),
-        "g_vParam3" => Some(vec![1.0, 0.0, 0.0, 0.0]),
-        "g_vParam4" => Some(vec![0.0; 4]),
-        "g_vParam5" => v4(frame.light_position.extend(1.0)),
-        // Colour customisation off.
-        "g_vColor7" => Some(vec![0.0; 4]),
-        "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
-        // Avoid dividing by zero where the shader quantises toon coordinates.
-        "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        "g_vTexTile01" => Some([tile(0), tile(1)].concat()),
+        "g_vTexTile23" => Some([tile(2), tile(3)].concat()),
         _ => {
+            if let Some(index) = base.strip_prefix("g_TexScroll") {
+                return Some(emm_indexed(emm, "TexScrl", index, ["U", "V"], [0.0; 2]).to_vec());
+            }
             for (prefix, emm_prefix, suffixes, default) in [
                 ("g_MaterialCol", "MatCol", ["R", "G", "B", "A"], [1.0; 4]),
-                ("g_MaterialScale", "MatScale", ["X", "Y", "Z", "W"], [1.0; 4]),
-                ("g_MaterialOffset", "MatOffset", ["X", "Y", "Z", "W"], [0.0; 4]),
+                (
+                    "g_MaterialScale",
+                    "MatScale",
+                    ["X", "Y", "Z", "W"],
+                    [1.0; 4],
+                ),
+                (
+                    "g_MaterialOffset",
+                    "MatOffset",
+                    ["X", "Y", "Z", "W"],
+                    [0.0, 0.0, 0.0, 1.0],
+                ),
             ] {
                 if let Some(index) = base.strip_prefix(prefix) {
-                    return Some(emm_vec4(emm, emm_prefix, index, suffixes, default).to_vec());
+                    return Some(emm_indexed(emm, emm_prefix, index, suffixes, default).to_vec());
                 }
             }
             None
@@ -379,46 +978,145 @@ fn variable_value(name: &str, frame: &FrameConstants, emm: Option<&EmmMaterial>)
     }
 }
 
-/// Booleans the game sets in `cb_*_bool` buffers.
-fn bool_value(name: &str) -> Option<bool> {
-    match name {
-        "g_bSkinning_VS" => Some(true),
-        "g_bOutputGlareMRT_PS" => Some(false),
+/// The value the game would put in a constant-buffer variable that does not
+/// depend on the material, as floats, or `None` to keep the shader's default.
+fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
+    let lit = frame.lighting;
+    let v4 = |v: Vec4| Some(v.to_array().to_vec());
+    match base_name(name) {
+        "g_mWVP" => Some(rows(frame.projection * frame.view * frame.model, 4)),
+        "g_mWV" => Some(rows(frame.view * frame.model, 4)),
+        "g_mW" => Some(rows(frame.model, 4)),
+        "g_mVP" => Some(rows(frame.projection * frame.view, 4)),
+        "g_mV" => Some(rows(frame.view, 4)),
+        "g_mP" => Some(rows(frame.projection, 4)),
+        "g_mMatrixPalette" => Some(frame.skin.iter().flat_map(|m| rows(*m, 3)).collect()),
+        // Both in object space: the shaders apply the world matrix themselves.
+        "g_vLightVec0" => v4(frame.light.object_vector(frame.model).extend(0.0)),
+        "g_vEyePos" => v4(frame
+            .model
+            .inverse()
+            .transform_point3(frame.eye)
+            .extend(1.0)),
+        // The toon shaders subtract the world position from this to get the
+        // view vector, so it has to be the camera (producer not found).
+        "g_vUserFlag0" => v4(frame.eye.extend(1.0)),
+        "g_vRimColor" => {
+            let forward = frame.view.row(2).truncate();
+            v4(lit.rim_light_parameter(frame.light.direction, forward))
+        }
+        "g_vScreen" => {
+            let (w, h) = (frame.screen.0.max(1) as f32, frame.screen.1.max(1) as f32);
+            Some(vec![w, h, 1.0 / w, 1.0 / h])
+        }
+        "g_SystemTime" => Some(vec![frame.time, 0.0, 0.0, 0.0]),
+        "g_vFog" => v4(lit.fog.parameter()),
+        // Height fog off (`EmShaderContext`'s initial range); 1 everywhere.
+        "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
+        "g_vFogMultiColor" => v4(lit.fog.multiply),
+        "g_vFogAddColor" => v4(lit.fog.add),
+        // Shadow lookups always hit the centre of the lit map.
+        "g_mWLPB_SM" => Some([[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0]].concat()),
+        "g_vShadowMap" => Some(vec![1.0, 1.0, 0.0, 0.0]),
+        "g_vShadowColor" => v4(lit.shadow_color),
+        "g_vShadowParam" => Some(vec![0.0, 1.0, 0.0, 0.0]),
+        "g_vFadeMulti" => Some(vec![1.0, 1.0, 1.0, 0.0]),
+        "g_vAltFadeMulti" => Some(vec![1.0; 4]),
+        // DynToon light: no colour without an added point light, base alpha 1.
+        "g_vColor0" | "g_vColor1" | "g_vColor2" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        "g_vParam3" => Some(vec![1.0, 0.0, 0.0, 0.0]),
+        "g_vParam4" | "g_vParam5" => Some(vec![0.0; 4]),
+        // Automatic edge softness by distance (`DfdAaParam`, constant in the exe).
+        "g_vParam7" => Some(vec![0.0, 20.0, 0.04, -0.1]),
+        // Colour customisation off.
+        "g_vColor7" => Some(vec![0.0; 4]),
+        "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        // Avoid dividing by zero where the shader quantises toon coordinates.
+        "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         _ => None,
     }
 }
 
-/// Fills one constant buffer's bytes.
-pub fn fill_cbuffer(cb: &ConstantBuffer, size: usize, frame: &FrameConstants, emm: Option<&EmmMaterial>) -> Vec<u8> {
+/// Booleans the game sets in `cb_*_bool` buffers.
+fn bool_value(name: &str, frame: &FrameConstants) -> Option<bool> {
+    match name {
+        "g_bSkinning_VS" => Some(!frame.skin.is_empty()),
+        "g_bOutputGlareMRT_PS" => Some(false),
+        "g_bFog_PS" => Some(frame.lighting.fog.enabled),
+        _ => None,
+    }
+}
+
+/// A constant buffer with the defaults stored in the shader.
+fn default_bytes(cb: &ConstantBuffer, size: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; size];
     for v in &cb.variables {
-        let start = v.offset as usize;
-        if start >= size {
-            continue;
-        }
-        if let Some(d) = &v.default {
-            let n = d.len().min(size - start);
-            bytes[start..start + n].copy_from_slice(&d[..n]);
-        }
-        if let Some(b) = bool_value(&v.name) {
-            bytes[start..start + 4].copy_from_slice(&u32::from(b).to_le_bytes());
-            continue;
-        }
-        let overridden = frame.overrides.iter().find(|(n, _)| *n == v.name).map(|(_, x)| x.clone());
-        if let Some(values) = overridden.or_else(|| variable_value(&v.name, frame, emm)) {
-            // The palette may run past its reflected size (it was resized).
-            let limit = if v.name.starts_with("g_mMatrixPalette") { size - start } else { (v.size as usize).min(size - start) };
-            let n = (values.len() * 4).min(limit);
-            let raw: Vec<u8> = values.iter().flat_map(|f| f.to_le_bytes()).collect();
-            bytes[start..start + n].copy_from_slice(&raw[..n]);
+        if let (Some(d), Some(dst)) = (&v.default, bytes.get_mut(v.offset as usize..)) {
+            let n = d.len().min(dst.len());
+            dst[..n].copy_from_slice(&d[..n]);
         }
     }
     bytes
 }
 
-/// Whether a constant buffer depends on the material (so each draw needs its own).
-pub fn is_material_cbuffer(cb: &ConstantBuffer) -> bool {
-    cb.variables.iter().any(|v| v.name.starts_with("g_Material"))
+/// Writes a variable's value, as much of it as the variable and buffer hold.
+fn put(bytes: &mut [u8], v: &CbVariable, values: &[f32]) {
+    let Some(dst) = bytes.get_mut(v.offset as usize..) else {
+        return;
+    };
+    // The palette may run past its reflected size (it was resized).
+    let limit = if v.name.starts_with("g_mMatrixPalette") {
+        dst.len()
+    } else {
+        dst.len().min(v.size as usize)
+    };
+    for (dst, x) in dst[..limit].as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = x.to_le_bytes();
+    }
+}
+
+fn fill_material_values(
+    cb: &ConstantBuffer,
+    bytes: &mut [u8],
+    frame: &FrameConstants,
+    material: &DrawMaterial,
+) {
+    for v in cb.variables.iter().filter(|v| v.used) {
+        if let Some(values) = material_value(&v.name, frame, material) {
+            put(bytes, v, &values);
+        }
+    }
+}
+
+/// Fills everything but the material values. With `only_used`, variables the
+/// shader never reads keep their default, so they cause no uploads; a shared
+/// buffer needs them all, because another shader may read them.
+fn fill_frame_values(
+    cb: &ConstantBuffer,
+    bytes: &mut [u8],
+    frame: &FrameConstants,
+    only_used: bool,
+) {
+    for v in cb.variables.iter().filter(|v| v.used || !only_used) {
+        let overridden = frame.overrides.iter().find(|(n, _)| *n == v.name);
+        if let Some((_, values)) = overridden {
+            put(bytes, v, values);
+        } else if let Some(b) = bool_value(&v.name, frame) {
+            if let Some(dst) = bytes.get_mut(v.offset as usize..v.offset as usize + 4) {
+                dst.copy_from_slice(&u32::from(b).to_le_bytes());
+            }
+        } else if let Some(values) = variable_value(&v.name, frame) {
+            put(bytes, v, &values);
+        }
+    }
+}
+
+/// Whether the shader reads material values from a constant buffer (so each
+/// draw needs its own).
+fn is_material_cbuffer(cb: &ConstantBuffer) -> bool {
+    cb.variables
+        .iter()
+        .any(|v| v.used && is_material_variable(&v.name))
 }
 
 /// Which character texture a translated shader's texture slot reads.
@@ -429,10 +1127,9 @@ pub enum TextureRole {
     /// The `.dyt.emb` toon ramp (`Texture_SamplerToon`, and the temp slot 14
     /// that the toon shaders sample with the same layout).
     Toon,
-    /// `ImageSamplerTemp15`: a two-row lookup the toon shaders index with the
-    /// view-space normal and *add* to the toon colour (a scene light/glow
-    /// texture the scene fills; not recovered yet). Black adds nothing.
-    Black,
+    /// Slot 15: the stage's environment toon texture (`SceneEnvToonManager`),
+    /// looked up by world normal and added to the toon colour.
+    EnvironmentToon,
     /// Anything else: a neutral white texture.
     White,
 }
@@ -442,7 +1139,7 @@ pub fn texture_role(name: Option<&str>, register: u32) -> TextureRole {
     if name.contains("SamplerToon") || register == 4 || register == 14 {
         TextureRole::Toon
     } else if name.ends_with("Temp15") || register == 15 {
-        TextureRole::Black
+        TextureRole::EnvironmentToon
     } else if name.ends_with("ImageSampler1") || register == 1 {
         TextureRole::Data
     } else {
@@ -450,10 +1147,30 @@ pub fn texture_role(name: Option<&str>, register: u32) -> TextureRole {
     }
 }
 
+/// Which stage texture a slot reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageTextureRole {
+    /// `Texture_ImageSampler<n>`: the submesh's nth texture.
+    Slot(usize),
+    /// `Texture_SamplerCubeMap`: the stage's environment cubemap.
+    EnvironmentCube,
+}
+
+/// `None` for textures the engine cannot provide (such as the planar
+/// reflection), which leaves the draw to the engine's shader.
+pub fn stage_texture_role(name: Option<&str>) -> Option<StageTextureRole> {
+    let name = name?;
+    if name.ends_with("SamplerCubeMap") {
+        return Some(StageTextureRole::EnvironmentCube);
+    }
+    let (_, index) = name.split_once("ImageSampler")?;
+    index.parse().ok().map(StageTextureRole::Slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toki_formats::dxbc::CbVariable;
+    use toki_formats::emb::EmmParam;
 
     fn var(name: &str, offset: u32, size: u32) -> CbVariable {
         CbVariable {
@@ -465,32 +1182,78 @@ mod tests {
         }
     }
 
+    fn cbuffer(variables: Vec<CbVariable>) -> ConstantBuffer {
+        let size = variables
+            .iter()
+            .map(|v| v.offset + v.size)
+            .max()
+            .unwrap_or(0);
+        ConstantBuffer {
+            name: "cb".into(),
+            size,
+            variables,
+        }
+    }
+
+    fn material(params: &[(&str, f32)]) -> DrawMaterial {
+        DrawMaterial {
+            emm: Some(EmmMaterial {
+                name: "m".into(),
+                shader: "TOON_UNIF_STAIN3_DFD".into(),
+                params: params
+                    .iter()
+                    .map(|(name, value)| EmmParam {
+                        name: (*name).into(),
+                        ty: 0,
+                        raw: value.to_bits(),
+                    })
+                    .collect(),
+            }),
+            tiles: Vec::new(),
+        }
+    }
+
     fn frame<'a>(lighting: &'a SceneLighting, skin: &'a [Mat4]) -> FrameConstants<'a> {
         FrameConstants {
             view: Mat4::IDENTITY,
             projection: Mat4::IDENTITY,
             model: Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
-            eye: Vec3::ZERO,
+            eye: Vec3::new(1.0, 2.0, -3.0),
             lighting,
-            light_position: Vec3::Y,
+            light: lighting.stage_light,
+            hemisphere: lighting.stage_hemisphere,
+            time: 2.0,
             screen: (1280, 720),
             skin,
             overrides: &[],
         }
     }
 
+    fn fill_cbuffer(
+        cb: &ConstantBuffer,
+        size: usize,
+        frame: &FrameConstants,
+        material: Option<&DrawMaterial>,
+    ) -> Vec<u8> {
+        let mut bytes = default_bytes(cb, size);
+        if let Some(m) = material {
+            fill_material_values(cb, &mut bytes, frame, m);
+        }
+        fill_frame_values(cb, &mut bytes, frame, material.is_some());
+        bytes
+    }
+
     fn floats(bytes: &[u8]) -> Vec<f32> {
-        bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes
+            .chunks(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     }
 
     #[test]
     fn matrices_are_stored_as_rows() {
         let lighting = SceneLighting::default();
-        let cb = ConstantBuffer {
-            name: "vs_matrix_cb".into(),
-            size: 64,
-            variables: vec![var("g_mWVP_VS", 0, 64)],
-        };
+        let cb = cbuffer(vec![var("g_mWVP_VS", 0, 64)]);
         let f = floats(&fill_cbuffer(&cb, 64, &frame(&lighting, &[]), None));
         // Row 0 of a translation matrix: (1, 0, 0, tx).
         assert_eq!(&f[0..4], &[1.0, 0.0, 0.0, 1.0]);
@@ -498,14 +1261,33 @@ mod tests {
     }
 
     #[test]
+    fn eye_and_light_are_in_object_space() {
+        let lighting = SceneLighting::default();
+        let cb = cbuffer(vec![
+            var("g_vEyePos_VS", 0, 16),
+            var("g_vLightVec0_VS", 16, 16),
+            var("g_vUserFlag0_VS", 32, 16),
+        ]);
+        let turned = FrameConstants {
+            model: Mat4::from_rotation_translation(
+                glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                Vec3::new(1.0, 2.0, 3.0),
+            ),
+            ..frame(&lighting, &[])
+        };
+        let f = floats(&fill_cbuffer(&cb, 48, &turned, None));
+        let near = |a: &[f32], b: [f32; 3]| (Vec3::from_slice(a) - Vec3::from(b)).length() < 1e-5;
+        assert!(near(&f[0..3], [0.0, 0.0, -6.0]));
+        // The stage light travels -Y; the model's X axis points up.
+        assert!(near(&f[4..7], [1.0, 0.0, 0.0]));
+        assert!(near(&f[8..11], [1.0, 2.0, -3.0]));
+    }
+
+    #[test]
     fn palette_fills_past_its_reflected_size() {
         let lighting = SceneLighting::default();
         let skin = vec![Mat4::from_translation(Vec3::X * 5.0); 30];
-        let cb = ConstantBuffer {
-            name: PALETTE_CBUFFER.into(),
-            size: 1152,
-            variables: vec![var("g_mMatrixPalette_VS", 0, 1152)],
-        };
+        let cb = cbuffer(vec![var("g_mMatrixPalette_VS", 0, 1152)]);
         let size = (PALETTE_BONES * 48) as usize;
         let f = floats(&fill_cbuffer(&cb, size, &frame(&lighting, &skin), None));
         // Bone 29 (past the game's 24): row 0 ends with its x translation.
@@ -515,32 +1297,119 @@ mod tests {
     #[test]
     fn material_values_come_from_the_emm() {
         let lighting = SceneLighting::default();
-        let emm = EmmMaterial {
-            name: "m".into(),
-            shader: "TOON_UNIF_STAIN3_DFD".into(),
-            params: vec![toki_formats::emb::EmmParam {
-                name: "MatScale1X".into(),
-                ty: 0,
-                raw: 3.0f32.to_bits(),
-            }],
-        };
-        let cb = ConstantBuffer {
-            name: "ps_common_cb".into(),
-            size: 48,
-            variables: vec![var("g_MaterialScale1_PS", 0, 16), var("g_MaterialCol0_PS", 16, 16), var("g_bOutputGlareMRT_PS", 32, 4)],
-        };
+        let cb = cbuffer(vec![
+            var("g_MaterialScale1_PS", 0, 16),
+            var("g_MaterialCol0_PS", 16, 16),
+            var("g_bOutputGlareMRT_PS", 32, 4),
+        ]);
         assert!(is_material_cbuffer(&cb));
-        let f = floats(&fill_cbuffer(&cb, 48, &frame(&lighting, &[]), Some(&emm)));
+        let f = floats(&fill_cbuffer(
+            &cb,
+            48,
+            &frame(&lighting, &[]),
+            Some(&material(&[("MatScale1X", 3.0)])),
+        ));
         assert_eq!(&f[0..4], &[3.0, 1.0, 1.0, 1.0]);
         assert_eq!(&f[4..8], &[1.0; 4]);
         assert_eq!(f[8], 0.0);
     }
 
     #[test]
-    fn toon_shader_inputs_are_available() {
-        for (sem, comps, ty) in [("POSITION", 3, 3), ("NORMAL", 3, 3), ("TEXCOORD", 2, 3), ("BLENDINDICES", 4, 2), ("BLENDWEIGHT", 3, 3)] {
-            assert!(vertex_attribute(sem, 0, comps, ty).is_some(), "{sem}");
+    fn light_colours_are_tinted_by_the_material() {
+        let mut lighting = SceneLighting::default();
+        lighting.stage_light.specular = Vec4::new(1.0, 0.5, 0.25, 2.0);
+        let cb = cbuffer(vec![
+            var("g_vLightSpc0_PS", 0, 16),
+            var("g_vSpecular_PS", 16, 16),
+        ]);
+        let m = material(&[("MatSpcG", 0.5), ("SpcPower", 15.0)]);
+        let f = floats(&fill_cbuffer(&cb, 32, &frame(&lighting, &[]), Some(&m)));
+        assert_eq!(&f[..], &[2.0, 0.5, 0.5, 1.0, 1.0, 15.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn buffers_are_shared_unless_the_shader_reads_material_values() {
+        let mut unused = var("g_vTexTile01_VS", 16, 16);
+        unused.used = false;
+        assert!(!is_material_cbuffer(&cbuffer(vec![
+            var("g_vFog_VS", 0, 16),
+            unused
+        ])));
+        // An unread, changing variable does not dirty a draw's own buffer.
+        let lighting = SceneLighting::default();
+        let mut time = var("g_SystemTime_VS", 0, 16);
+        time.used = false;
+        let cb = cbuffer(vec![time, var("g_vTexTile01_VS", 16, 16)]);
+        let f = floats(&fill_cbuffer(
+            &cb,
+            32,
+            &frame(&lighting, &[]),
+            Some(&material(&[])),
+        ));
+        assert_eq!(f, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn material_state_follows_begin_context() {
+        let state = |params: &[(&str, f32)]| MaterialState::from_emm(material(params).emm.as_ref());
+        let plain = state(&[]);
+        assert_eq!(plain.blend, Blend::Opaque);
+        assert!(plain.cull_back && plain.depth_test && plain.depth_write);
+        assert!(!state(&[("BackFace", 1.0)]).cull_back);
+        assert!(!state(&[("TwoSidedRender", 1.0)]).cull_back);
+        let glow = state(&[
+            ("AlphaBlend", 1.0),
+            ("AlphaBlendType", 1.0),
+            ("ZWriteMask", 1.0),
+        ]);
+        assert_eq!(glow.blend, Blend::Additive);
+        assert!(!glow.depth_write);
+        // The blend type alone does not turn blending on.
+        assert_eq!(state(&[("AlphaBlendType", 2.0)]).blend, Blend::Opaque);
+    }
+
+    #[test]
+    fn vertex_inputs_map_to_their_buffer() {
+        for (sem, comps, ty) in [
+            ("POSITION", 3, 3),
+            ("NORMAL", 3, 3),
+            ("TEXCOORD", 2, 3),
+            ("BLENDINDICES", 4, 2),
+            ("BLENDWEIGHT", 3, 3),
+        ] {
+            assert!(
+                VertexSource::Skinned.attribute(sem, 0, comps, ty).is_some(),
+                "{sem}"
+            );
         }
-        assert!(vertex_attribute("TANGENT", 0, 3, 3).is_none());
+        assert!(
+            VertexSource::Skinned
+                .attribute("TANGENT", 0, 3, 3)
+                .is_none()
+        );
+        assert!(VertexSource::Stage.attribute("TANGENT", 0, 3, 3).is_some());
+        assert!(
+            VertexSource::Stage
+                .attribute("BLENDWEIGHT", 0, 3, 3)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stage_textures_are_found_by_name() {
+        assert_eq!(
+            stage_texture_role(Some("Texture_ImageSampler2")),
+            Some(StageTextureRole::Slot(2))
+        );
+        assert_eq!(
+            stage_texture_role(Some("State_ImageSampler0")),
+            Some(StageTextureRole::Slot(0))
+        );
+        assert_eq!(
+            stage_texture_role(Some("Texture_SamplerCubeMap")),
+            Some(StageTextureRole::EnvironmentCube)
+        );
+        assert_eq!(stage_texture_role(Some("Texture_SamplerReflect")), None);
+        assert_eq!(stage_texture_role(None), None);
     }
 }

@@ -14,11 +14,12 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
+use toki_formats::dds::RgbaImage;
 use toki_formats::stage::StageAsset;
+use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
-use wgpu::util::DeviceExt;
 
-use crate::camera::CameraUniform;
+use crate::camera::{CameraUniform, SceneView};
 use crate::chara::{CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
@@ -47,6 +48,8 @@ pub struct Renderer {
     chara_pipeline: CharaPipeline,
     characters: HashMap<u32, CharaGpu>,
     lighting: SceneLighting,
+    /// The stage's texture that the toon shaders add to fighters.
+    environment_toon: Option<RgbaImage>,
     /// The game's own shaders, when the loader found them in `data.cpk`.
     game_shaders: Option<GameShaderCache>,
 }
@@ -82,7 +85,8 @@ impl Renderer {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("toki-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -115,12 +119,11 @@ impl Renderer {
         let depth_view = create_depth_view(&device, width, height);
 
         let lighting = SceneLighting::default();
-        let camera_uniform =
-            CameraUniform::new(Mat4::IDENTITY, Vec3::ZERO, Vec3::Z, 0.0, &lighting);
-        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera-uniform-buffer"),
-            contents: bytemuck::bytes_of(&camera_uniform),
+            size: std::mem::size_of::<CameraUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -163,12 +166,20 @@ impl Renderer {
             chara_pipeline,
             characters: HashMap::new(),
             lighting,
+            environment_toon: None,
             game_shaders: None,
         })
     }
 
-    /// Uploads a stage assembled from game data.
+    /// Uploads a stage assembled from game data and takes over its lighting.
+    /// Call it before [`Self::set_character`]: fighters use the stage's
+    /// environment texture.
     pub fn set_stage(&mut self, stage: &StageAsset) {
+        self.lighting = match &stage.lighting.scene {
+            Some(scene) => SceneLighting::from_spm(scene),
+            None => SceneLighting::fallback(),
+        };
+        self.environment_toon = stage.lighting.environment_toon.clone();
         self.stage = Some(StageGpu::new(
             &self.device,
             &self.queue,
@@ -176,14 +187,30 @@ impl Renderer {
             self.config.format,
             DEPTH_FORMAT,
             stage,
+            self.game_shaders.as_mut(),
         ));
     }
 
     /// Makes the game's own shaders (read from the user's `data.cpk`) available
-    /// to characters uploaded after this call. Materials whose technique cannot
-    /// be translated keep the engine's shader.
-    pub fn set_game_shaders(&mut self, archive: toki_formats::shader_archive::ShaderArchive) {
-        self.game_shaders = Some(GameShaderCache::new(archive, self.config.format, DEPTH_FORMAT));
+    /// to stages and characters uploaded after this call. Materials whose
+    /// technique cannot be translated keep the engine's shader. `saved` holds
+    /// the translations of earlier runs, or nothing.
+    pub fn set_game_shaders(
+        &mut self,
+        archive: toki_formats::shader_archive::ShaderArchive,
+        saved: WgslCache,
+    ) {
+        self.game_shaders = Some(GameShaderCache::new(
+            archive,
+            saved,
+            self.config.format,
+            DEPTH_FORMAT,
+        ));
+    }
+
+    /// Translations to save for the next run, if there are new ones.
+    pub fn take_unsaved_shaders(&mut self) -> Option<Vec<u8>> {
+        self.game_shaders.as_mut()?.wgsl_cache().take_unsaved()
     }
 
     /// Uploads a skinned character model for the fighter with `fighter_id`.
@@ -194,6 +221,7 @@ impl Renderer {
             &self.chara_pipeline,
             asset,
             self.game_shaders.as_mut(),
+            self.environment_toon.as_ref(),
         );
         log::info!(
             "Fighter {fighter_id}: {} of {} draws use the game's shaders",
@@ -224,7 +252,12 @@ impl Renderer {
 
     /// Renders either the placeholder loading screen (while awaiting CPK assets)
     /// or the active battle scene.
-    pub fn render(&mut self, world: &BattleWorld, camera: &BattleCamera, wall_elapsed_seconds: f32) {
+    pub fn render(
+        &mut self,
+        world: &BattleWorld,
+        camera: &BattleCamera,
+        wall_elapsed_seconds: f32,
+    ) {
         let (frame, needs_reconfigure) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -250,26 +283,28 @@ impl Renderer {
                 label: Some("toki-render-encoder"),
             });
 
-        if let Some(stage) = &self.stage {
-            let view_proj = camera.view_projection(aspect);
-            // The same view and projection, separately, for the game's shaders.
-            let view_matrix = glam::camera::lh::view::look_at_mat4(camera.eye, camera.target, camera.up);
+        if let Some(stage) = &mut self.stage {
+            let view_matrix =
+                glam::camera::lh::view::look_at_mat4(camera.eye, camera.target, camera.up);
             let projection = glam::camera::lh::proj::directx::perspective(
                 camera.fov_y_radians,
                 aspect.max(0.1),
                 camera.near,
                 camera.far,
             );
-            let view_forward = (camera.target - camera.eye).normalize_or(camera.forward());
-            let cam_uniform = CameraUniform::new(
-                view_proj,
-                camera.eye,
-                view_forward,
-                world.elapsed_seconds(),
-                &self.lighting,
-            );
+            let scene = SceneView {
+                view: view_matrix,
+                projection,
+                eye: camera.eye,
+                lighting: &self.lighting,
+                time: world.elapsed_seconds(),
+                screen: (self.config.width, self.config.height),
+                overrides: &[],
+            };
+            let cam_uniform = CameraUniform::new(&scene);
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
+            stage.update_game_constants(&self.queue, &scene);
 
             // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
             let anim_frame = world.elapsed_seconds() * 60.0;
@@ -295,15 +330,7 @@ impl Renderer {
                         _ => anim_frame,
                     };
                     chara.update_pose(&self.queue, model, frame);
-                    chara.update_game_constants(
-                        &self.queue,
-                        view_matrix,
-                        projection,
-                        camera.eye,
-                        &self.lighting,
-                        (self.config.width, self.config.height),
-                        &[],
-                    );
+                    chara.update_game_constants(&self.queue, &scene);
                 }
             }
 

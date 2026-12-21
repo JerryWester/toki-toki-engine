@@ -42,7 +42,8 @@ when an item lands.
   (PR 4), the movement share states with EAN root motion and model
   animation playback (PR 5, merged as "good enough for now"). The
   renderer runs the game's own shaders, translated to WGSL at load
-  (PR 6).
+  (PR 6). Stage lighting, stage materials on the game's shaders and the
+  shader cache are in (1D).
 - The known gaps in the share states are listed under "Unfinished" in
   `PLACEHOLDERS.md` section 1.1. Jerry recorded reference videos of each
   case in `orig/`.
@@ -93,16 +94,14 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   The camera lives in render/app state, not in the rollback sim, except
   for the yaw that goes into `PlayerInput`.
 
-### 1D. Stage lighting and look
-- `.spm` (`#SPX`) stage lighting and `LightingInterface`: key light
-  direction (fighters are currently dark from the front), fog, shadow
-  colour, character light tint, and the `t15` scene light texture.
-- Stage shader lighting from the decomp's `MatAmb` producer, culling and
-  Z-mask states, sampler address modes from `EmdTextureDef`.
-- Cache translated WGSL (key: hash of the shader bytecode plus the
-  translator version), on disk for native and in IndexedDB for web.
-  Translating every technique at load is slow.
-- See the rendering notes in project memory and `PLACEHOLDERS.md` 3.x.
+### 1D. Stage lighting and look (done, with follow-ups)
+- Done: `.spm` light, ambient, rim, fog and the environment toon texture;
+  stage materials on the game's own shaders with their culling, depth and
+  address modes; translated WGSL cached on disk and in IndexedDB.
+- `toki-snap --stage CODE` renders a stage offscreen for comparisons.
+- Follow-ups, largest visible gain first (`PLACEHOLDERS.md` 3.2): YEBIS
+  tone mapping and glare, shadow maps, planar reflections, instanced
+  grass, skinned stage parts.
 
 ### 1E. Character assembly (`.bcs`) (mostly done)
 - Costumes are assembled from `<CODE>.bcs` part sets. This fixed Goku's
