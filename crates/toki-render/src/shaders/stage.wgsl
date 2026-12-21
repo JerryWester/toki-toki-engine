@@ -75,6 +75,16 @@ fn apply_fog(linear: vec3<f32>, depth: f32) -> vec3<f32> {
     return pow(max(fogged, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
+// The scene image holds gamma-space colour, as in the game.
+fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
+    let c = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(
+        1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055,
+        c * 12.92,
+        c <= vec3<f32>(0.0031308),
+    );
+}
+
 @vertex
 fn vs_main(v: VertexInput) -> VertexOutput {
     var out: VertexOutput;
@@ -110,7 +120,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    color = vec4<f32>(apply_fog(color.rgb, in.depth), color.a);
+    color = vec4<f32>(linear_to_srgb(apply_fog(color.rgb, in.depth)), color.a);
 
     let alpha = color.a * material.scroll.z;
     if ((flags & FLAG_OPAQUE) != 0u) {

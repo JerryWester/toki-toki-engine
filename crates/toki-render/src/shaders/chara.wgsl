@@ -97,6 +97,16 @@ struct VertexOutput {
     @location(2) uv: vec2<f32>,
 };
 
+// The scene image holds gamma-space colour, as in the game.
+fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
+    let c = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(
+        1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055,
+        c * 12.92,
+        c <= vec3<f32>(0.0031308),
+    );
+}
+
 @vertex
 fn vs_main(v: VertexInput) -> VertexOutput {
     let skin = pose.bones[v.bone_indices.x] * v.bone_weights.x
@@ -129,7 +139,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     if ((flags & FLAG_EYE) != 0u) {
         let shade = 0.85 + 0.15 * half_lambert;
-        return vec4<f32>(data.rgb * shade, 1.0);
+        return vec4<f32>(linear_to_srgb(data.rgb * shade), 1.0);
     }
 
     var color = vec3<f32>(0.85, 0.85, 0.85);
@@ -162,5 +172,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color *= mix(1.0, INK_DARKNESS, clamp(data.r, 0.0, 1.0));
     }
 
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(linear_to_srgb(color), 1.0);
 }

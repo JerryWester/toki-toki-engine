@@ -9,9 +9,9 @@
 //! Entries have grown over the game's life (0x390, 0x440, 0x450 and 0x460
 //! bytes all ship), so a field past the end of an entry keeps its default.
 //!
-//! Only what the renderer can use is read. Not covered: post effects and tone
-//! (0x118), depth of field (0x160), glare (0x17c), the shadow projection
-//! (0x16c), HUD edges (0x320), grass (0x390) and the height fog parameters
+//! Only what the renderer can use is read. Not covered: the hue shift (0x118,
+//! 0 in every stage), a gamma the game leaves switched off (0x14c), depth of
+//! field (0x160), glare (0x17c), the shadow projection (0x16c), HUD edges (0x320), grass (0x390) and the height fog parameters
 //! (0x22c, 0x2c0, 0x420), whose consumer is not known yet.
 
 use crate::bin_util::*;
@@ -49,6 +49,39 @@ pub struct SpmFog {
     pub end: f32,
 }
 
+/// Colour correction of the finished picture, applied by the game's
+/// post-processing in the order of the fields.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmColorCorrection {
+    /// 0 is grey, 1 leaves colours alone.
+    pub saturation: f32,
+    pub scale: [f32; 3],
+    /// Contrast around mid grey (0.5).
+    pub contrast: [f32; 3],
+    pub offset: [f32; 3],
+    /// Colour temperature in kelvin; 6500 is neutral.
+    pub temperature: f32,
+    /// Brightness factor that goes with the temperature.
+    pub intensity: f32,
+    /// RGB, and how far to blend towards it.
+    pub tint: [f32; 4],
+}
+
+impl Default for SpmColorCorrection {
+    /// Changes nothing.
+    fn default() -> Self {
+        Self {
+            saturation: 1.0,
+            scale: [1.0; 3],
+            contrast: [1.0; 3],
+            offset: [0.0; 3],
+            temperature: 6500.0,
+            intensity: 1.0,
+            tint: [1.0, 1.0, 1.0, 0.0],
+        }
+    }
+}
+
 /// One entry of a `.spm` file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpmEntry {
@@ -67,6 +100,7 @@ pub struct SpmEntry {
     pub fog: SpmFog,
     /// Colour the shadow map multiplies shadowed pixels by.
     pub shadow_color: [f32; 4],
+    pub color_correction: SpmColorCorrection,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -93,6 +127,21 @@ impl EntryReader<'_> {
             direction: self.floats(direction, [0.0, -1.0, 0.0]),
             diffuse: self.floats(diffuse, [1.0; 4]),
             specular: self.floats(specular, [1.0; 4]),
+        }
+    }
+
+    fn color_correction(&self) -> SpmColorCorrection {
+        let d = SpmColorCorrection::default();
+        let [saturation] = self.floats(0x11C, [d.saturation]);
+        let [temperature, intensity] = self.floats(0x144, [d.temperature, d.intensity]);
+        SpmColorCorrection {
+            saturation,
+            scale: self.floats(0x120, d.scale),
+            contrast: self.floats(0x12C, d.contrast),
+            offset: self.floats(0x138, d.offset),
+            temperature,
+            intensity,
+            tint: self.floats(0x150, d.tint),
         }
     }
 
@@ -147,6 +196,7 @@ impl Spm {
                 end,
             },
             shadow_color: r.floats(0x290, [0.25, 0.25, 0.25, 0.0]),
+            color_correction: r.color_correction(),
         })
     }
 }
@@ -179,6 +229,12 @@ mod tests {
             put(e, 0xE0, &[0.25, 0.75]);
             put(e, 0xF0, &[0.5, 0.6, 0.7, 1.0]);
             put(e, 0x110, &[30.0, 500.0]);
+            put(
+                e,
+                0x11C,
+                &[0.9, 1.1, 1.2, 1.3, 0.8, 0.7, 0.6, 0.1, 0.2, 0.3],
+            );
+            put(e, 0x144, &[6300.0, 0.95, 1.0, 0.2, 0.4, 0.6, 0.5]);
             e[0x228] = 1;
             put(e, 0x240, &[0.1, 0.2, 0.3, 2.0]);
             put(e, 0x260, &[0.0, -1.0, 0.5]);
@@ -193,6 +249,18 @@ mod tests {
         assert_eq!(e.fog.multiply, [0.5, 0.6, 0.7, 1.0]);
         assert_eq!(e.stage_hemisphere.middle, [0.1, 0.2, 0.3, 2.0]);
         assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.5]);
+        assert_eq!(
+            e.color_correction,
+            SpmColorCorrection {
+                saturation: 0.9,
+                scale: [1.1, 1.2, 1.3],
+                contrast: [0.8, 0.7, 0.6],
+                offset: [0.1, 0.2, 0.3],
+                temperature: 6300.0,
+                intensity: 0.95,
+                tint: [0.2, 0.4, 0.6, 0.5],
+            }
+        );
     }
 
     #[test]

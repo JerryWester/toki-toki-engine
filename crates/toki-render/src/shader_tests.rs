@@ -51,6 +51,15 @@ fn stage_shader_matches_uniforms() {
 }
 
 #[test]
+fn post_shader_matches_uniform() {
+    let m = parse("post.wgsl", include_str!("shaders/post.wgsl"));
+    assert_eq!(
+        struct_size(&m, "PostUniform") as usize,
+        std::mem::size_of::<crate::post::PostUniform>()
+    );
+}
+
+#[test]
 fn loading_shader_validates() {
     parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
 }
