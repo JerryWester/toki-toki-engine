@@ -18,6 +18,10 @@ use crate::chara::{CharaGpu, CharaPipeline};
 use crate::loading::LoadingScreen;
 use crate::stage::StageGpu;
 
+/// Cross-fade between two action clips. BAC animation items carry their own
+/// blend time, which is not read yet.
+const ACTION_BLEND_SECONDS: f32 = 0.1;
+
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Main WebGPU renderer owning the swapchain surface, device, loading screen,
@@ -228,7 +232,23 @@ impl Renderer {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
                     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), feet);
-                    chara.update_pose(&self.queue, model, anim_frame);
+                    // Pose the clip the fighter's BAC action is playing, at
+                    // the sim's frame; without one, keep the idle loop.
+                    let frame = match fighter.mob_action.current_clip() {
+                        Some((ean_type, index, frame, flags))
+                            if index >= 0
+                                && chara.play_action_clip(
+                                    ean_type,
+                                    index as usize,
+                                    flags,
+                                    ACTION_BLEND_SECONDS,
+                                ) =>
+                        {
+                            frame
+                        }
+                        _ => anim_frame,
+                    };
+                    chara.update_pose(&self.queue, model, frame);
                 }
             }
 

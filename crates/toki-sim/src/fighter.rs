@@ -41,6 +41,9 @@ pub struct Fighter {
     pub airborne: bool,
     /// `Mob +0x1a90`: velocity the states set in code, world units per frame.
     pub move_velocity: Vec3,
+    /// This tick's stick in world space (camera yaw applied), for the
+    /// share states' move direction.
+    pub stick_world: Vec3,
     /// Position of the lock-on target this tick (`Mob +0x2020`), if any.
     pub target: Option<Vec3>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
@@ -125,6 +128,7 @@ impl Fighter {
             state: MobShareState::default(),
             airborne: false,
             move_velocity: Vec3::ZERO,
+            stick_world: Vec3::ZERO,
             target: None,
             floor: 0.0,
             home: position,
@@ -173,6 +177,7 @@ impl Fighter {
     /// state runs. `target` is the lock-on target's position.
     pub fn update_command(&mut self, input: &PlayerInput, target: Option<Vec3>) {
         self.target = target;
+        self.stick_world = input.world_stick();
         if self.mob_action.is_active() {
             self.mob_action.advance();
         }
@@ -198,8 +203,8 @@ impl Fighter {
     /// animation root motion, in character space) plus the velocity the
     /// state set.
     pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
-        let local = self.mob_action.movement().map_or(Vec3::ZERO, |v| v * dt)
-            + self.mob_action.root_motion();
+        let local =
+            self.mob_action.movement().unwrap_or(Vec3::ZERO) + self.mob_action.root_motion();
         let delta = self.local_to_world(local) + self.move_velocity;
         self.velocity = delta / dt;
         self.position += delta;
@@ -261,6 +266,7 @@ impl Checksum for Fighter {
             state,
             airborne,
             move_velocity,
+            stick_world,
             target,
             floor,
             home,
@@ -283,6 +289,7 @@ impl Checksum for Fighter {
         state.checksum(h);
         airborne.checksum(h);
         move_velocity.checksum(h);
+        stick_world.checksum(h);
         target.checksum(h);
         floor.checksum(h);
         home.checksum(h);

@@ -210,8 +210,17 @@ impl Fighter {
     // ------------------------------------------------------------------
 
     /// `MobPlayAction` (0x1400c3be0).
+    /// Share-state ids are relative to the character's `_PLAYER.bac`
+    /// (`BacSet::share_base`), where the game keeps its movement actions.
     pub(crate) fn play(&mut self, action_id: i32) {
-        self.mob_action.start_action(action_id);
+        let base = self.mob_action.bac().share_base;
+        self.mob_action.start_action(action_id + base);
+    }
+
+    /// Whether a share-state action id exists (see [`Fighter::play`]).
+    fn has_share_action(&self, action_id: i32) -> bool {
+        let base = self.mob_action.bac().share_base;
+        self.mob_action.has_action(action_id + base)
     }
 
     fn set_airborne(&mut self) {
@@ -223,7 +232,7 @@ impl Fighter {
     }
 
     fn cur_action(&self) -> i32 {
-        self.mob_action.action_id()
+        self.mob_action.action_id() - self.mob_action.bac().share_base
     }
 
     fn held(&self, bits: u32) -> bool {
@@ -242,7 +251,7 @@ impl Fighter {
 
     /// `MobGetMoveInputDir` (0x14011f340): the stick on the ground plane.
     fn move_input_dir(&self) -> Vec3 {
-        let s = self.command.move_stick();
+        let s = self.stick_world;
         Vec3::new(s.x, 0.0, s.z).normalize_or_zero()
     }
 
@@ -311,9 +320,7 @@ impl Fighter {
 
     /// `CanEnterGuard` (0x140118940).
     fn can_enter_guard(&self) -> bool {
-        self.mob_action
-            .has_action(pick(cmn::GUARD_START, self.airborne))
-            && self.command.is_guard_held()
+        self.has_share_action(pick(cmn::GUARD_START, self.airborne)) && self.command.is_guard_held()
     }
 
     /// `CanEnterJumpHeld` (0x1401189f0).
@@ -448,7 +455,8 @@ impl Fighter {
     /// `MobShareStateSkill`.
     pub(crate) fn enter_skill(&mut self, action_id: i32) {
         self.change_state(MobStateId::Skill);
-        self.play(action_id);
+        // BCM results are absolute ids (see `command_action_id`).
+        self.mob_action.start_action(action_id);
     }
 
     /// `Mob::ChangeState`: the old state's exit, then the new one's entry.
@@ -498,7 +506,7 @@ impl Fighter {
         let mut bac = self.idle_id();
         if self.state.prev_id == MobStateId::Guard {
             let (_, _, end) = self.guard_ids();
-            if end != self.cur_action() && self.mob_action.has_action(end) {
+            if end != self.cur_action() && self.has_share_action(end) {
                 bac = end;
                 self.state.pending_end_bac = end;
             }
@@ -842,7 +850,7 @@ impl Fighter {
     fn guard_enter(&mut self) {
         let (start, loop_id, _) = self.guard_ids();
         if loop_id != self.cur_action() {
-            if self.mob_action.has_action(start) && self.state.prev_id != MobStateId::Guard {
+            if self.has_share_action(start) && self.state.prev_id != MobStateId::Guard {
                 self.play(start);
             } else {
                 self.play(loop_id);
@@ -946,6 +954,20 @@ mod tests {
         assert!(f.position.z - start.z > 2.0, "moved {}", f.position - start);
         ticks(&mut f, 2, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
+    }
+
+    #[test]
+    fn share_states_play_from_the_character_bac() {
+        // The game keeps the movement actions in `_PLAYER.bac` (ids from
+        // 1000), which is where a default `BacSet` looks for them.
+        let mut f = Fighter::new(0, "test", Team::Alpha, Vec3::Y * FIGHTER_HALF_HEIGHT);
+        f.set_bac(Arc::new(crate::mob_action::BacSet::with_chara(
+            crate::scenario::demo_bac(),
+        )));
+        f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+        ticks(&mut f, 2, 0, 0);
+        assert_eq!(f.state.id, MobStateId::Fw);
+        assert_eq!(f.mob_action.action_id(), 1000 + cmn::IDLE_GROUND);
     }
 
     #[test]

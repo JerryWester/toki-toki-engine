@@ -2693,7 +2693,8 @@ mod tests {
         for _ in 0..DEMO_ACTION_LENGTH + 1 {
             tick(&mut f, press(0));
         }
-        assert!(!f.mob_action.is_active());
+        // The attack ended and the fighter went back to a share state.
+        assert_ne!(f.state.id, crate::mob_state::MobStateId::Skill);
         assert_eq!(f.command.current_node().map(|n| n.index), Some(0));
         assert_eq!(tick(&mut f, press(btn::HEAVY)), Some(20));
     }

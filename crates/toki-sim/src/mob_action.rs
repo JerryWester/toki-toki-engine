@@ -125,6 +125,10 @@ pub struct BacSet {
     pub cmn_anims: Option<AnimBank>,
     /// The character's `.ean` (BAC EAN type 5).
     pub chara_anims: Option<AnimBank>,
+    /// Where the share states' action ids (`MobPlayAction`) resolve. In the
+    /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
+    /// run, 7 boost start, ...), so this is that slot's base, 1000.
+    pub share_base: i32,
 }
 
 impl Default for BacSet {
@@ -134,6 +138,7 @@ impl Default for BacSet {
             base_ids: SLOT_BASE_IDS,
             cmn_anims: None,
             chara_anims: None,
+            share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
 }
@@ -404,9 +409,10 @@ impl MobAction {
         }
 
         let anims = self.entry().map_or(&[][..], |e| e.animations());
-        let n = anims.len();
-        self.first_anim = (n > 0).then_some(0);
-        self.last_anim = (n > 0).then(|| (n - 1) as u16);
+        let first = anims.iter().position(is_main_layer).map(|i| i as u16);
+        let last = anims.iter().rposition(is_main_layer).map(|i| i as u16);
+        self.first_anim = first;
+        self.last_anim = last;
 
         let start = self.start_frame();
         self.frame = start;
@@ -531,7 +537,50 @@ impl MobAction {
             (scale * 65536.0) as i32
         };
         self.frame = base + step.max(0);
+        self.wrap_loop();
         first
+    }
+
+    /// Past the end, an action whose last animation loops goes back to the
+    /// loop frame. The game reads the action frame back from the animation
+    /// sequencer, so a looping clip loops the whole timeline; items that
+    /// span the loop point stay active.
+    fn wrap_loop(&mut self) {
+        let Some(e) = self.entry() else { return };
+        let (Some(first), Some(last)) = (self.first_anim, self.last_anim) else {
+            return;
+        };
+        let a = &e.animations()[last as usize];
+        if a.frame_loop < 0 {
+            return;
+        }
+        let mut loop_at = a.hdr.start_time as u16 as i32 + a.frame_loop as i32;
+        if last != first {
+            loop_at -= a.frame_start as i32;
+        }
+        let span = self.end_frame - (loop_at << 16);
+        if span <= 0 {
+            return;
+        }
+        while self.frame > self.end_frame {
+            self.frame -= span;
+            self.prev_frame -= span;
+        }
+    }
+
+    /// The main animation playing now, for the renderer: its EAN type and
+    /// index, its local clip frame, and its BAC flags.
+    pub fn current_clip(&self) -> Option<(i16, i16, f32, u32)> {
+        if !self.is_active() {
+            return None;
+        }
+        let (i, a) = self.anim_at(self.frame())?;
+        Some((
+            a.ean_type,
+            a.ean_index,
+            self.local_anim_frame(i, a, self.frame()),
+            a.flags,
+        ))
     }
 
     /// Whether the cursor has passed the end of the action.
@@ -558,7 +607,7 @@ impl MobAction {
                 if Some(i as u16) != self.last_anim {
                     return false;
                 }
-                if a.frame_loop >= 0 && self.bac.clip_of(a).is_some() {
+                if a.frame_loop >= 0 {
                     return false;
                 }
                 self.is_finished()
@@ -575,7 +624,7 @@ impl MobAction {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, a)| (a.hdr.start_time as u16 as i32) << 16 <= frame)
+            .find(|(_, a)| is_main_layer(a) && (a.hdr.start_time as u16 as i32) << 16 <= frame)
     }
 
     /// `ComputeLocalAnimFrame` (0x1400ee4c0): the clip frame of `anim` at
@@ -645,21 +694,29 @@ impl MobAction {
 
     /// Movement (type 0x02) active this tick, in character space (the same
     /// axes as [`Self::root_motion`], so `-Z` is forward; the sign is
-    /// assumed): `vel + accel * t`, `t` in seconds since the item started.
-    /// A stand-in for `sub_1400d2470`, which is not decompiled; units are
-    /// taken to be meters per second.
+    /// assumed): `vel + accel * t`, `t` in frames since the item started.
+    /// A stand-in for `sub_1400d2470`, which is not decompiled. Units are
+    /// per frame (`t` in frames): the game's run is 0.185 and its boost dash
+    /// 0.4 a frame, which only make sense per frame.
     pub fn movement(&self) -> Option<Vec3> {
         let e = self.entry()?;
         let mut out = None;
         for m in e.movements() {
             if self.trigger(&m.hdr).is_active() {
-                let t = ((self.frame() >> 16) - m.hdr.start_time as i32).max(0) as f32 / 60.0;
+                let t = ((self.frame() >> 16) - m.hdr.start_time as i32).max(0) as f32;
                 let v = Vec3::from(m.vel) + Vec3::from(m.accel) * t;
                 out = Some(v);
             }
         }
         out
     }
+}
+
+/// `MobBody::IsMainAnimLayer` is not decompiled: face animations (EAN types
+/// 9 and 10, XV2-Tools' `FaceBase` / `FaceForehead`) play on their own
+/// layer and never drive the body or the timeline.
+fn is_main_layer(a: &BacAnimation) -> bool {
+    !matches!(a.ean_type, 9 | 10)
 }
 
 fn max_item_end(t: &BacTypeItems) -> i32 {
@@ -770,7 +827,7 @@ mod tests {
         );
         assert!(a.start_action(1030));
         assert_eq!(a.end_frame(), (DEMO_ACTION_LENGTH as i32) << 16);
-        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, -20.0)));
+        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, -0.3)));
         assert_eq!(a.cancel_window_count(0x100), 1);
         assert_eq!(a.cancel_window_count(0x8), 0);
         let mut ticks = 0;

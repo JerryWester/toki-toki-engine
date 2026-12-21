@@ -239,8 +239,8 @@ pub fn demo_bac() -> BacFile {
                 types.push(BacTypeItems::Movement(vec![BacMovement {
                     hdr: hdr(0, 10),
                     flags: 0,
-                    vel: [0.0, 0.0, -20.0],
-                    accel: [0.0, 0.0, 30.0],
+                    vel: [0.0, 0.0, -0.3],
+                    accel: [0.0, 0.0, 0.03],
                 }]));
             }
             BacEntry {
@@ -346,5 +346,7 @@ pub fn demo_bac_set() -> BacSet {
     let mut set = BacSet::with_chara(demo_bac());
     set.slots[slot::CMN] = Some(demo_cmn_bac());
     set.cmn_anims = Some(demo_cmn_anims());
+    // The demo keeps its movement actions in the CMN slot.
+    set.share_base = 0;
     set
 }
