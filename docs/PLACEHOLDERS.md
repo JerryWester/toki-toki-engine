@@ -124,7 +124,7 @@
 - **Engine shader (`stage.wgsl`)** draws the planar-reflection stand-in (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil) and techniques that cannot run:
   - Instanced grass and props (`GI_*`, input `INSTDATA`) need instance data the loader does not build.
   - Skinned stage parts (`T1_C_W4_S_MTN`, `T1_C_L_SM_W`) need bone weights in the stage vertex and stage animation.
-  - `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) needs a real reflection render-to-texture, plus reflections of live fighters.
+  - `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) needs a real reflection render-to-texture. The game does this with a mirrored camera: `render_pass_x64` `0x180033850` flips the view across the ground plane, turns fog off and draws scene pass 10 into the texture that the floor shader samples at slot 8. In battle that pass (`DBXV2.exe` `0x140164550` -> `0x1402680c0`) draws only the stage's object list, not the fighters. Not traced: which stage objects are in that list.
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
   - Shadow mapping (`CommonSceneShadow` / `PB_LISPSM`): shadow lookups read a map that is lit everywhere, so neither fighters nor props cast shadows.
   - Post-processing beyond colour correction (3.4): glare/bloom, depth of field, radial blur.
