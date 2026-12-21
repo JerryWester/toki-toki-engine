@@ -5,6 +5,7 @@
 
 pub mod bac;
 pub mod bcm;
+pub mod bcs;
 pub mod bin_util;
 pub mod chara;
 pub mod cpk;

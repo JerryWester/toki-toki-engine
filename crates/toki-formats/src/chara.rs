@@ -1,9 +1,10 @@
 //! Assembles a skinned character costume + idle animation directly from a CPK archive.
 //!
 //! Uses the same two-phase pattern as [`crate::stage`]:
-//! 1. [`CharaDef::resolve`] inspects the CPK TOC and lists the archive paths for
-//!    the character skeleton (`.esk`), animations (`.ean`), and costume parts
-//!    (`.emd`, `.emm`, `.emb`, `.dyt.emb`, optional `*_scd.esk`).
+//! 1. The caller reads the character's `.bcs` ([`CharaDef::bcs_path`]), and
+//!    [`CharaDef::resolve`] lists the archive paths one of its part sets needs:
+//!    skeleton (`.esk`), animations (`.ean`), and costume parts (`.emd`,
+//!    `.emm`, `.emb`, `.dyt.emb`, optional `*_scd.esk`).
 //! 2. The caller reads those entries in memory (native `CpkReader` or browser
 //!    `File.slice()`) and passes them to [`build_character`].
 
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 
 use glam::Mat4;
 
+use crate::bcs::{Bcs, BcsPart, PartSet, PartType, PhysicsPart, part_flags, physics_flags};
 use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
 use crate::ean::{Ean, EanClip};
@@ -20,16 +22,52 @@ use crate::esk::Esk;
 use crate::{FormatError, Result};
 
 const CHARA_ROOT: &str = "data/chara";
+/// The root every character and part skeleton has.
+const ROOT_BONE: &str = "b_C_Base";
 
-/// One body/clothing/hair part of a character costume.
-#[derive(Debug, Clone)]
+/// One body/clothing/hair mesh of a character costume.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CharaPartDef {
+    /// File stem of the mesh.
     pub name: String,
+    /// The costume slot the mesh belongs to.
+    pub slot: PartType,
     pub emd: String,
     pub emm: Option<String>,
     pub emb: Option<String>,
     pub dyt_emb: Option<String>,
+    /// Entry of `dyt_emb` to use as the toon ramp.
+    pub dyt_index: usize,
+    /// Own skeleton of a physics part.
     pub scd_esk: Option<String>,
+    /// Body bone a physics part hangs from.
+    pub bone: Option<String>,
+    /// Slots ([`PartType::mask`]) that hide this slot's `hide_` meshes.
+    pub hidden_by: u32,
+}
+
+impl CharaPartDef {
+    /// Whether another worn part hides the mesh `name`: names with `hide_` go
+    /// when any part hides this slot's materials, and those with
+    /// `hide_`...`from_<Slot>` only when the part in that slot does
+    /// (`DBXV2.exe` 0x140289ae0).
+    fn hides_mesh(&self, name: &str) -> bool {
+        const FROM: [(&str, PartType); 5] = [
+            ("from_Hair", PartType::Hair),
+            ("from_Bust", PartType::Bust),
+            ("from_Pants", PartType::Pants),
+            ("from_Rist", PartType::Rist),
+            ("from_Boots", PartType::Boots),
+        ];
+        if self.hidden_by == 0 || !name.contains("hide_") {
+            return false;
+        }
+        if !name.contains("from_") {
+            return true;
+        }
+        FROM.iter()
+            .any(|(tag, slot)| name.contains(tag) && self.hidden_by & slot.mask() != 0)
+    }
 }
 
 /// Resolved list of archive files needed to load a character costume.
@@ -51,12 +89,20 @@ pub struct CharaDef {
 }
 
 impl CharaDef {
-    /// Discovers a character costume's skeleton, animation bank, and non-LOD parts from the TOC.
-    pub fn resolve(toc: &CpkToc, code: &str, costume: u32) -> Option<Self> {
+    /// Archive path of a character's costume description.
+    pub fn bcs_path(code: &str) -> String {
+        format!("{CHARA_ROOT}/{code}/{code}.bcs")
+    }
+
+    /// Lists the files of part set `costume` of the character's `.bcs`.
+    ///
+    /// Returns `None` when the character or the part set does not exist.
+    pub fn resolve(toc: &CpkToc, code: &str, costume: u32, bcs: &Bcs) -> Option<Self> {
         let dir = format!("{CHARA_ROOT}/{code}/");
         let exists = |p: &str| toc.find(p).is_some();
 
-        let esk = format!("{dir}{code}_{costume:03}.esk");
+        // Every costume shares the skeleton numbered 000.
+        let esk = format!("{dir}{code}_000.esk");
         if !exists(&esk) {
             return None;
         }
@@ -66,38 +112,7 @@ impl CharaDef {
         let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
         let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
 
-        let part_prefix = format!("{dir}{code}_{costume:03}_");
-        let mut part_stems: Vec<String> = toc
-            .with_prefix(&part_prefix)
-            .filter_map(|e| {
-                let tail = e.path.strip_prefix(&dir)?;
-                let stem = tail.strip_suffix(".emd")?;
-                if stem.contains('/') || stem.contains("_LOD") {
-                    return None;
-                }
-                Some(stem.to_owned())
-            })
-            .collect();
-        part_stems.sort();
-        part_stems.dedup();
-
-        let mut parts = Vec::with_capacity(part_stems.len());
-        for stem in part_stems {
-            let emd = format!("{dir}{stem}.emd");
-            let emm = format!("{dir}{stem}.emm");
-            let emb = format!("{dir}{stem}.emb");
-            let dyt = format!("{dir}{stem}.dyt.emb");
-            let scd_esk = format!("{dir}{stem}.esk");
-
-            parts.push(CharaPartDef {
-                name: stem,
-                emd,
-                emm: exists(&emm).then_some(emm),
-                emb: exists(&emb).then_some(emb),
-                dyt_emb: exists(&dyt).then_some(dyt),
-                scd_esk: exists(&scd_esk).then_some(scd_esk),
-            });
-        }
+        let parts = resolve_part_set(bcs.part_set(costume)?, &exists);
 
         (!parts.is_empty()).then(|| Self {
             code: code.to_owned(),
@@ -144,6 +159,140 @@ impl CharaDef {
     }
 }
 
+/// Lists the meshes of a part set and the files each one uses.
+///
+/// Follows the part loaders in `DBXV2.exe` (body parts 0x14029c130, physics
+/// parts 0x14029aef0) and its rules for hidden parts (0x140288930).
+fn resolve_part_set(set: &PartSet, exists: &dyn Fn(&str) -> bool) -> Vec<CharaPartDef> {
+    // Parts for the accessory slot wait for an accessory; a costume skips them.
+    let worn = |p: &&PhysicsPart| p.flags & physics_flags::ACCESSORY == 0;
+
+    let mut out = Vec::new();
+    for (slot, part) in set.iter() {
+        let hidden_by = set
+            .iter()
+            .filter(|(other, p)| {
+                (*other != slot && p.hide_mats & slot.mask() != 0)
+                    || p.physics.iter().filter(worn).any(|x| x.hide_mats & slot.mask() != 0)
+            })
+            .fold(0, |mask, (other, _)| mask | other.mask());
+        let hidden = set.iter().any(|(other, p)| {
+            (other != slot && p.hide_parts & slot.mask() != 0)
+                || p.physics.iter().filter(worn).any(|x| x.hide_parts & slot.mask() != 0)
+        });
+
+        let stems = PartStems::of_part(slot, part);
+        if !hidden && let Some(def) = stems.mesh_def(slot, part.texture, hidden_by, exists) {
+            out.push(def);
+        }
+        for x in part.physics.iter().filter(worn) {
+            let mut own = PartStems::of_physics(x);
+            if x.flags & physics_flags::DYT_FROM_PARENT != 0 && stems.emd.is_some() {
+                own.dyt = stems.dyt.clone();
+            }
+            if let Some(mut def) = own.mesh_def(slot, x.texture, hidden_by, exists) {
+                def.scd_esk = Some(format!("{}.esk", own.emd.as_deref().unwrap_or_default()))
+                    .filter(|p| exists(p));
+                def.bone = x.bone.clone();
+                out.push(def);
+            }
+        }
+    }
+    out
+}
+
+/// Archive paths, without extension, of the files one mesh uses.
+struct PartStems {
+    emd: Option<String>,
+    emm: Option<String>,
+    emb: Option<String>,
+    dyt: Option<String>,
+}
+
+impl PartStems {
+    /// An explicit file name wins over the model number.
+    fn of_part(slot: PartType, part: &BcsPart) -> Self {
+        let code = &part.code;
+        let numbered = |n: i16| {
+            (n >= 0)
+                .then(|| format!("{CHARA_ROOT}/{code}/{code}_{n:03}_{}", slot.file_suffix()))
+        };
+        let named = |f: &Option<String>| f.as_deref().map(|f| chara_file(code, f));
+        let emd = named(&part.files.emd).or_else(|| numbered(part.model));
+        let emb = named(&part.files.emb).or_else(|| numbered(part.model2));
+        Self {
+            emm: named(&part.files.emm).or_else(|| emd.clone()),
+            dyt: if part.flags & part_flags::DYT_FROM_TEXTURE != 0 {
+                emb.clone()
+            } else {
+                emd.clone()
+            },
+            emd,
+            emb,
+        }
+    }
+
+    /// Physics parts are always named; unnamed files share the mesh's name.
+    fn of_physics(part: &PhysicsPart) -> Self {
+        let named = |f: &Option<String>| f.as_deref().map(|f| chara_file(&part.code, f));
+        let emd = named(&part.files.emd);
+        let emb = named(&part.files.emb).or_else(|| emd.clone());
+        Self {
+            emm: named(&part.files.emm).or_else(|| emd.clone()),
+            dyt: if part.flags & part_flags::DYT_FROM_TEXTURE != 0 {
+                emb.clone()
+            } else {
+                emd.clone()
+            },
+            emd,
+            emb,
+        }
+    }
+
+    /// The mesh with whichever of its files exist, or `None` without a mesh.
+    fn mesh_def(
+        &self,
+        slot: PartType,
+        texture: i16,
+        hidden_by: u32,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Option<CharaPartDef> {
+        let file = |stem: &Option<String>, ext: &str| {
+            stem.as_ref().map(|s| format!("{s}.{ext}")).filter(|p| exists(p))
+        };
+        let emd = file(&self.emd, "emd")?;
+        let name = emd.rsplit('/').next()?.trim_end_matches(".emd").to_owned();
+        Some(CharaPartDef {
+            name,
+            slot,
+            emd,
+            emm: file(&self.emm, "emm"),
+            emb: file(&self.emb, "emb"),
+            dyt_emb: file(&self.dyt, "dyt.emb"),
+            dyt_index: usize::try_from(texture).unwrap_or(0),
+            scd_esk: None,
+            bone: None,
+            hidden_by,
+        })
+    }
+}
+
+/// Resolves a `.bcs` file name against the character's folder. Names may step
+/// into another character's folder (`../HUM/HUM_000_Bust`).
+fn chara_file(code: &str, name: &str) -> String {
+    let mut path = vec!["data", "chara", code];
+    for piece in name.split(['/', '\\']) {
+        match piece {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            _ => path.push(piece),
+        }
+    }
+    path.join("/")
+}
+
 /// Skinned vertex ready for GPU upload (bone indices reference the unified [`CharaAsset::skeleton`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SkinnedVertex {
@@ -158,7 +307,7 @@ pub struct SkinnedVertex {
 pub struct CharaMaterial {
     /// Index into [`CharaAsset::textures`] for the `DATA000` paint/line/eye map.
     pub data_tex: Option<usize>,
-    /// Index into [`CharaAsset::textures`] for the 128×128 `.dyt.emb[0]` toon ramp.
+    /// Index into [`CharaAsset::textures`] for the 128×128 `.dyt.emb` toon ramp.
     pub dyt_tex: Option<usize>,
     /// Palette band (`MatScale1X`, 0..7) selecting the 16px band inside the DYT ramp.
     pub dyt_band: f32,
@@ -297,15 +446,31 @@ pub fn build_character<'a>(
     // skeleton, and record each SCD part's bind-space offset from its local attachment
     // root (e.g. `b_C_Head` at origin in `hair_scd.esk`) into character bind space.
     let mut part_offsets: HashMap<String, Mat4> = HashMap::new();
+    // Parts without physics (scouters, caps) that follow one body bone whole.
+    let mut rigid_parts: HashMap<String, u32> = HashMap::new();
     for part in &def.parts {
         if let Some(scd_path) = &part.scd_esk {
             if let Some(bytes) = files(scd_path) {
                 match Esk::parse(bytes) {
                     Ok(scd_esk) => {
+                        if let Some(i) =
+                            rigid_attach_bone(&scd_esk, &main_bone_by_name, part.bone.as_deref())
+                        {
+                            let root = scd_esk
+                                .bones
+                                .iter()
+                                .position(|b| b.name == ROOT_BONE)
+                                .map_or(Mat4::IDENTITY, |r| scd_esk.bind_world_matrices()[r]);
+                            part_offsets
+                                .insert(part.name.clone(), main_bind_world[i] * root.inverse());
+                            rigid_parts.insert(part.name.clone(), i as u32);
+                            continue;
+                        }
                         let offset = compute_scd_bind_offset(
                             &scd_esk,
                             &main_bone_by_name,
                             &main_bind_world,
+                            part.bone.as_deref(),
                         );
                         part_offsets.insert(part.name.clone(), offset);
                         skeleton.merge(&scd_esk);
@@ -338,6 +503,9 @@ pub fn build_character<'a>(
 
     let mut textures: Vec<CharaTexture> = Vec::new();
     let mut draws: Vec<CharaDraw> = Vec::new();
+    // Physics parts often share their parent's texture files: decode each once.
+    let mut dyt_cache: HashMap<(&str, usize), Option<usize>> = HashMap::new();
+    let mut emb_cache: HashMap<(&str, u8, bool), Option<usize>> = HashMap::new();
 
     for part in &def.parts {
         let Some(emd_bytes) = files(&part.emd) else {
@@ -367,18 +535,23 @@ pub fn build_character<'a>(
             .and_then(files)
             .and_then(|b| Emb::parse(b).ok());
 
-        // Decode DYT[0] (the costume's base toon color ramp, sRGB).
-        let dyt_tex = dyt_emb
-            .as_ref()
-            .and_then(|b| b.entries.first())
-            .and_then(|e| dds::decode_dds(&e.data).ok())
-            .map(|image| {
+        // Decode the DYT entry the costume picks (toon color ramp, sRGB).
+        let dyt_tex = part.dyt_emb.as_deref().and_then(|path| {
+            *dyt_cache.entry((path, part.dyt_index)).or_insert_with(|| {
+                let entries = &dyt_emb.as_ref()?.entries;
+                let entry = entries.get(part.dyt_index).or_else(|| {
+                    warnings.push(format!("{path}: no entry {}", part.dyt_index));
+                    entries.first()
+                })?;
+                let image = dds::decode_dds(&entry.data).ok()?;
                 textures.push(CharaTexture { image, srgb: true });
-                textures.len() - 1
-            });
+                Some(textures.len() - 1)
+            })
+        });
+        if dyt_tex.is_none() {
+            warnings.push(format!("{}: no toon ramp", part.name));
+        }
 
-        // Cache decoded DATA textures per index within this part's `.emb`.
-        let mut emb_cache: HashMap<(u8, bool), Option<usize>> = HashMap::new();
         let part_offset = part_offsets
             .get(&part.name)
             .copied()
@@ -386,6 +559,9 @@ pub fn build_character<'a>(
         let part_normal_mat = glam::Mat3::from_mat4(part_offset).inverse().transpose();
 
         for (model, mesh, sub) in emd.submeshes() {
+            if [&model.name, &mesh.name, &sub.name].into_iter().any(|n| part.hides_mesh(n)) {
+                continue;
+            }
             let mat = emm.as_ref().and_then(|e| e.find(&sub.name));
             let shader = mat.map(|m| m.shader.as_str()).unwrap_or("");
             let is_eye = shader.to_ascii_uppercase().contains("EYE");
@@ -405,7 +581,8 @@ pub fn build_character<'a>(
                 .map(|t| t.texture_index)
                 .unwrap_or(0);
             // Eye textures hold direct sRGB sclera/iris colors; body DATA maps hold linear masks.
-            let data_tex = *emb_cache.entry((data_slot, is_eye)).or_insert_with(|| {
+            let emb_path = part.emb.as_deref().unwrap_or_default();
+            let data_tex = *emb_cache.entry((emb_path, data_slot, is_eye)).or_insert_with(|| {
                 emb.as_ref()
                     .and_then(|b| b.entries.get(data_slot as usize))
                     .and_then(|e| dds::decode_dds(&e.data).ok())
@@ -418,10 +595,10 @@ pub fn build_character<'a>(
                     })
             });
 
-            let fallback_bone = bone_by_name
-                .get(&mesh.name)
-                .or_else(|| bone_by_name.get(&model.name))
-                .copied()
+            let rigid_bone = rigid_parts.get(&part.name).copied();
+            let fallback_bone = rigid_bone
+                .or_else(|| bone_by_name.get(&mesh.name).copied())
+                .or_else(|| bone_by_name.get(&model.name).copied())
                 .unwrap_or(0);
 
             // Each triangle list carries its own local bone palette; duplicate vertices per
@@ -430,7 +607,11 @@ pub fn build_character<'a>(
                 let bone_map: Vec<u32> = tl
                     .bone_names
                     .iter()
-                    .map(|name| bone_by_name.get(name).copied().unwrap_or(fallback_bone))
+                    .map(|name| {
+                        rigid_bone
+                            .or_else(|| bone_by_name.get(name).copied())
+                            .unwrap_or(fallback_bone)
+                    })
                     .collect();
 
                 let mut verts = Vec::new();
@@ -556,14 +737,39 @@ pub fn build_character<'a>(
     })
 }
 
+/// The body bone a part follows as a whole: the one its `.bcs` entry names,
+/// when the part's own skeleton shares nothing with the body but the root.
+fn rigid_attach_bone(
+    part_esk: &Esk,
+    main_by_name: &HashMap<String, usize>,
+    bone: Option<&str>,
+) -> Option<usize> {
+    let shares_body_bone = part_esk.bones.iter().any(|b| {
+        b.name.starts_with("b_") && b.name != ROOT_BONE && main_by_name.contains_key(&b.name)
+    });
+    if shares_body_bone {
+        return None;
+    }
+    main_by_name.get(bone?).copied()
+}
+
 /// Computes the rigid transform mapping an SCD part's local bind space (where e.g.
 /// `b_C_Head` sits at the origin in `hair_scd.esk`) into the main skeleton's bind space.
 fn compute_scd_bind_offset(
     scd_esk: &Esk,
     main_by_name: &HashMap<String, usize>,
     main_bind_world: &[Mat4],
+    bone: Option<&str>,
 ) -> Mat4 {
     let scd_bind_world = scd_esk.bind_world_matrices();
+
+    // The bone the `.bcs` attaches the part to, when both skeletons have it.
+    if let Some(name) = bone
+        && let Some(&main_idx) = main_by_name.get(name)
+        && let Some(i) = scd_esk.bones.iter().position(|b| b.name == name)
+    {
+        return main_bind_world[main_idx] * scd_bind_world[i].inverse();
+    }
 
     // Prefer the shared parent bone directly hosting the new `SCD_*` physics bones.
     for bone in &scd_esk.bones {
@@ -580,7 +786,7 @@ fn compute_scd_bind_offset(
 
     // Fallback: last shared non-root bone in the SCD skeleton.
     for (i, bone) in scd_esk.bones.iter().enumerate().rev() {
-        if bone.name != "b_C_Base" {
+        if bone.name != ROOT_BONE {
             if let Some(&main_idx) = main_by_name.get(&bone.name) {
                 return main_bind_world[main_idx] * scd_bind_world[i].inverse();
             }
@@ -629,5 +835,132 @@ mod tests {
         assert_eq!(p.rim_coeff, 0.5);
         assert_eq!(p.mat_dif, [1.0, 0.25, 1.0]);
         assert_eq!(p.mat_spc, [1.0, 1.0, 0.75]);
+    }
+
+    fn part(model: i16) -> BcsPart {
+        BcsPart {
+            model,
+            model2: model,
+            texture: 0,
+            shader: 0,
+            flags: 0,
+            hide_parts: 0,
+            hide_mats: 0,
+            code: "ABC".into(),
+            files: Default::default(),
+            colors: Vec::new(),
+            physics: Vec::new(),
+        }
+    }
+
+    fn physics(emd: &str, flags: u32) -> PhysicsPart {
+        PhysicsPart {
+            model: -1,
+            model2: -1,
+            texture: 0,
+            flags,
+            hide_parts: 0,
+            hide_mats: 0,
+            code: "ABC".into(),
+            files: crate::bcs::PartFiles { emd: Some(emd.into()), ..Default::default() },
+            bone: Some("b_C_Pelvis".into()),
+            scd: None,
+        }
+    }
+
+    fn set(parts: Vec<(PartType, BcsPart)>) -> PartSet {
+        let mut out = PartSet::default();
+        for (ty, p) in parts {
+            out.parts[ty as usize] = Some(p);
+        }
+        out
+    }
+
+    #[test]
+    fn belt_borrows_the_pants_textures_and_ramp() {
+        let mut pants = part(1);
+        let mut belt = physics("ABC_001_obi_scd", physics_flags::DYT_FROM_PARENT);
+        belt.files.emb = Some("ABC_001_Pants".into());
+        pants.physics.push(belt);
+        let defs = resolve_part_set(&set(vec![(PartType::Pants, pants)]), &|_| true);
+        assert_eq!(defs.len(), 2);
+        let belt = &defs[1];
+        assert_eq!(belt.name, "ABC_001_obi_scd");
+        assert_eq!(belt.emm.as_deref(), Some("data/chara/ABC/ABC_001_obi_scd.emm"));
+        assert_eq!(belt.emb.as_deref(), Some("data/chara/ABC/ABC_001_Pants.emb"));
+        assert_eq!(belt.dyt_emb.as_deref(), Some("data/chara/ABC/ABC_001_Pants.dyt.emb"));
+        assert_eq!(belt.scd_esk.as_deref(), Some("data/chara/ABC/ABC_001_obi_scd.esk"));
+    }
+
+    #[test]
+    fn dyt_can_follow_the_texture_bank() {
+        let mut bust = part(2);
+        bust.model2 = 5;
+        let dyt = |bust: &BcsPart| {
+            let defs = resolve_part_set(&set(vec![(PartType::Bust, bust.clone())]), &|_| true);
+            defs[0].dyt_emb.clone().unwrap()
+        };
+        assert_eq!(dyt(&bust), "data/chara/ABC/ABC_002_Bust.dyt.emb");
+        bust.flags = part_flags::DYT_FROM_TEXTURE;
+        assert_eq!(dyt(&bust), "data/chara/ABC/ABC_005_Bust.dyt.emb");
+    }
+
+    #[test]
+    fn hidden_slots_and_accessories_are_left_out() {
+        let mut bust = part(0);
+        bust.hide_parts = PartType::FaceEar.mask();
+        bust.hide_mats = PartType::Pants.mask();
+        bust.physics.push(physics("ABC_900", physics_flags::ACCESSORY));
+        let defs = resolve_part_set(
+            &set(vec![
+                (PartType::FaceEar, part(0)),
+                (PartType::Bust, bust),
+                (PartType::Pants, part(0)),
+            ]),
+            &|_| true,
+        );
+        let slots: Vec<_> = defs.iter().map(|d| d.slot).collect();
+        assert_eq!(slots, [PartType::Bust, PartType::Pants]);
+        let pants = &defs[1];
+        assert!(pants.hides_mesh("hide_skirt"));
+        assert!(pants.hides_mesh("hide_from_Bust_tail"));
+        assert!(!pants.hides_mesh("hide_from_Rist_tail"));
+        assert!(!pants.hides_mesh("ABC_pants"));
+        assert!(!defs[0].hides_mesh("hide_from_Pants_belt"));
+    }
+
+    #[test]
+    fn only_parts_without_shared_bones_attach_whole() {
+        let esk = |names: &[&str]| Esk {
+            bones: names
+                .iter()
+                .map(|n| crate::esk::Bone {
+                    name: (*n).into(),
+                    parent: None,
+                    child: None,
+                    sibling: None,
+                    relative: Default::default(),
+                    inv_bind: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let body: HashMap<String, usize> = ["EXP", "b_C_Base", "b_C_Chest", "b_C_Head"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), i))
+            .collect();
+        let head = Some("b_C_Head");
+        let scouter = esk(&["EXP", "b_C_Base", "scouter"]);
+        assert_eq!(rigid_attach_bone(&scouter, &body, head), Some(3));
+        assert_eq!(rigid_attach_bone(&scouter, &body, None), None);
+        let cape = esk(&["EXP", "b_C_Base", "b_C_Chest", "SCD_mant_0_0"]);
+        assert_eq!(rigid_attach_bone(&cape, &body, head), None);
+    }
+
+    #[test]
+    fn file_names_may_leave_the_folder() {
+        assert_eq!(chara_file("NP1", "../HUM/HUM_000_Bust"), "data/chara/HUM/HUM_000_Bust");
+        assert_eq!(chara_file("NP1", "NP1_000_Bust"), "data/chara/NP1/NP1_000_Bust");
     }
 }

@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::BufReader;
 
 use glam::{Mat4, Quat, Vec3};
+use toki_formats::bcs::Bcs;
 use toki_formats::chara::{CharaDef, build_character};
 use toki_formats::cpk::CpkReader;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
@@ -63,12 +64,16 @@ fn main() -> Result<(), Error> {
     };
 
     let mut cpk = CpkReader::open(BufReader::new(File::open(cpk_path)?))?;
-    let def = CharaDef::resolve(&cpk.toc, &chara, costume).ok_or("character not found")?;
+    let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(&chara))?)?;
+    let def = CharaDef::resolve(&cpk.toc, &chara, costume, &bcs).ok_or("character or part set not found")?;
     let mut files = HashMap::new();
     for path in def.required_paths() {
         files.insert(path.clone(), cpk.read(&path)?);
     }
     let asset = build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice))?;
+    for w in &asset.warnings {
+        log::warn!("{w}");
+    }
     let mut archive = ShaderArchive::new();
     if !engine {
         let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
