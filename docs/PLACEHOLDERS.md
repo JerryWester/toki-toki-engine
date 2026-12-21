@@ -17,7 +17,7 @@
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
-| **Toon Shader** | **Partial** (decomp-backed inputs: DYT layout, key light, rim light, material params; combine equation still approximated) | `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*` |
+| **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
 | Stage Shader & Reflections | Placeholder (mirrored pass + mist veil, no `.spm`) | `crates/toki-render/src/{stage.rs,shaders/stage.wgsl}` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
 | Stage Collision & Destruction | Placeholder (1m heightfield, static cylinder) | `crates/toki-sim/src/terrain.rs` | `#FMP` collision section, `NeStageBreak` |
@@ -95,19 +95,16 @@ The current simulation (`BattleWorld`, `Fighter`, `InputState`) is a minimal mov
 
 ## 3. Rendering & Shaders (`crates/toki-render`)
 
-### 3.1 Character Toon Shader (`crates/toki-render/src/shaders/chara.wgsl`) — Partial
-- **Ported from the decomp (CPU side of the game's shaders):**
-  - DYT addressing follows `DynToonCluster` / `DynToonBlock` / `DynToonLine`: 8 blocks of 4 lines stacked down the texture, tones across `u` (`dyt_v` in `chara.wgsl`). The game's own DynToon canvases are 128×32 (`MakeDynToonCanvasDesc`); `.dyt.emb` ramps are 128×128.
-  - Key light vector, light colours and the view-dependent rim light (`EmShaderDriverChain` `getLightVector`, `GetRimLightParameter`; `EmShaderDriverParam` `LightColor`) in `crates/toki-render/src/lighting.rs`, uploaded through `CameraUniform`. Defaults are `EmShaderContext`'s (rim colour white, front 0, back 1), with the engine's oblique key light kept until the stage `.spm` is parsed.
-  - Per-material `MatDifR/G/B`, `MatSpcR/G/B`, `SpcCoeff`, `SpcPower`, `RimCoeff`, `RimPower` with the shader-driver defaults (1, 1, 1, 8, 0, 8) in `toki_formats::chara::CharaLightingParams`.
-- **Still approximated (needs the game's pixel shader bytecode, which the decomp does not cover):**
-  - How the inputs combine: half-Lambert into DYT line 0, `SpcCoeff·(N·H)^SpcPower` into DYT line 1, a `(1−N·V)^RimPower` rim, and the `SHADE_OFFSET_GAIN` / `SPEC_GAIN` / `RIM_GAIN` / `INK_DARKNESS` constants.
-  - DYT line roles (only lines 0 and 1 are used; lines 2 and 3 are unidentified) and `DATA000` channel roles (`R` ink, `G` shade offset, `A` specular mask; battle damage via `STAIN1/2/3`).
-  - The DynToon light source constants (`DynToonLightInterface::ApplyShaderConstants`: PS `c94..c96` diffuse/rim/specular colour, `c113..c115` base/blend alpha, attenuation start/end, position) and the colour-customize block (`c101..c105`) are known but not yet used.
-  - Stage `.spm` lighting (`LightingInterface`: hemisphere upper/middle/lower, rim colour front/back, main chara light), DYT blending/switching and `DynToonCustomColor` palettes.
-  - Distinct material shader families (`TOON_UNIF_*`, `AGE_TOON_UNIF_HAIR_*`, `TOON_UNIF_EYE_MUT2_DFD`, metallic/aura/transparent parts), alpha test/blend for character materials.
-  - Anime contour outlines (`Edge*` params, `NoEdge` material flag).
-  - Vertex bone palette limits: currently fixed at `MAX_BONES = 192` in a uniform buffer; verify whether any giant boss / merged costume exceeds 192 bones and move to storage buffers or per-submesh palettes if needed.
+### 3.1 Character Toon Shader — Game shaders at runtime, engine shader as fallback
+- **The game's own shaders.** When the user's `data.cpk` holds `adam_shader/*.emz`, the loader reads them in place and each character material runs its `.emm` technique (`TOON_UNIF_STAIN3_DFD`, `AGE_TOON_UNIF_HAIR_DFD`, `TOON_UNIF_EYE_MUT2_DFD`, ...): the Direct3D 11 bytecode is translated to WGSL on first use (`toki_formats::dxbc::wgsl`) and validated with naga. Nothing from the game ships with the engine. Set `TOKI_GAME_SHADERS=0` to use the engine shader instead. On the reference install 2302/2313 shaders and 3012/3024 technique pairs translate and validate (`toki-shaders`); the failures are GPU-particle shaders (structured buffers), compute shaders and one shader with an immediate constant buffer.
+- **Constants** are filled by reflected variable name in `crates/toki-render/src/game_shader.rs`, from the decomp: matrices and a bone palette resized to the whole skeleton (`EmModel`), `.emm` `MatCol*` / `MatScale*` / `MatOffset*` over the driver defaults, the DynToon light (`DynToonLightInterface::ApplyShaderConstants`, `DynToonLightSourceBasic` defaults), colour customisation off (`DynToonRenderingUnitEmtc::SetShaderParameter`), fade defaults (`EmShaderContext`).
+- **Still defaults / unknown:**
+  - Texture slots: `t1` DATA, `t4` DYT and `t14` (sampled with the same layout; bound to the DYT) are known. `t15` is a two-row lookup indexed by the view-space normal and added to the toon colour, probably a scene light texture; it is bound to black until its producer is found.
+  - Constants with no producer found yet keep their stored default or zero: `g_vColor4_PS` and `g_vParam8-10_PS` (chara sub-buffer draws), `g_vParam7_PS` (`DfdAaParam`, off), `g_vParam11-13_PS` (figure draws; `Param11.w` is set to 1 to avoid a divide by zero), `g_vColor12_PS` (glare colour; the glare MRT output is dropped).
+  - Stage `.spm` lighting (`LightingInterface`), the DynToon light position (placed along the key light, 1000 units away) and DYT blending / `DynToonCustomColor` palettes.
+  - The game renders in gamma space: textures are read without sRGB decoding and the output is decoded before the sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
+- **Engine shader (`shaders/chara.wgsl`)**, used when a technique is missing or cannot be translated: decomp-backed inputs (DYT 8×4 layout, key light, rim light, `MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower`) with an approximated combine.
+- Bone palette: `MAX_BONES = 192` in a uniform buffer for both paths; verify whether any giant boss / merged costume exceeds 192 bones.
 
 ### 3.2 Stage Renderer & Shaders (`crates/toki-render/src/stage.rs`, `stage.wgsl`) — Placeholder / Simplified
 - **Current placeholder:** Three passes (opaque, alpha-blend, additive) with albedo, linear 2× `U2_MUV` lightmap, vertex color, UV scroll, and an approximated planar reflection (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil).

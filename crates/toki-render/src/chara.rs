@@ -512,6 +512,7 @@ impl CharaGpu {
 
     /// Refills the game shaders' constant buffers for this frame (after
     /// [`Self::update_pose`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_game_constants(
         &self,
         queue: &wgpu::Queue,
