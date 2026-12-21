@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use toki_sim::scenario::{ScriptedInputs, demo_bac, demo_bcm};
-use toki_sim::{BacSet, BattleWorld, BcmSet, Simulation, SpawnTransform, SyncTest};
+use toki_sim::scenario::{ScriptedInputs, demo_bac_set, demo_bcm};
+use toki_sim::{BattleWorld, BcmSet, Simulation, SpawnTransform, SyncTest};
 
 const FRAMES: usize = 1200; // 20 seconds at 60 Hz.
 const ROLLBACK_FRAMES: usize = 8;
@@ -19,7 +19,7 @@ fn world() -> BattleWorld {
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None::<SpawnTransform>);
     let bcm = Arc::new(BcmSet::with_base(demo_bcm()));
-    let bac = Arc::new(BacSet::with_chara(demo_bac()));
+    let bac = Arc::new(demo_bac_set());
     for f in &mut world.fighters {
         f.set_bcm(Arc::clone(&bcm));
         f.set_bac(Arc::clone(&bac));

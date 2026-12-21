@@ -45,6 +45,8 @@ pub struct CharaDef {
     pub bac: Option<String>,
     /// `CMN/CMN.bac`: actions shared by every character.
     pub cmn_bac: Option<String>,
+    /// `CMN/CMN.ean`: the animations `CMN.bac` plays (EAN type 0).
+    pub cmn_ean: Option<String>,
     pub parts: Vec<CharaPartDef>,
 }
 
@@ -62,6 +64,7 @@ impl CharaDef {
         let bcm = format!("{dir}{code}_PLAYER.bcm");
         let bac = format!("{dir}{code}_PLAYER.bac");
         let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
+        let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
 
         let part_prefix = format!("{dir}{code}_{costume:03}_");
         let mut part_stems: Vec<String> = toc
@@ -104,6 +107,7 @@ impl CharaDef {
             bcm: exists(&bcm).then_some(bcm),
             bac: exists(&bac).then_some(bac),
             cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
+            cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
             parts,
         })
     }
@@ -114,7 +118,10 @@ impl CharaDef {
         if let Some(ean) = &self.ean {
             out.push(ean.clone());
         }
-        for p in [&self.bcm, &self.bac, &self.cmn_bac].into_iter().flatten() {
+        for p in [&self.bcm, &self.bac, &self.cmn_bac, &self.cmn_ean]
+            .into_iter()
+            .flatten()
+        {
             out.push(p.clone());
         }
         for p in &self.parts {
@@ -189,6 +196,8 @@ pub struct CharaAsset {
     pub bac: Option<crate::bac::BacFile>,
     /// Parsed `CMN.bac`.
     pub cmn_bac: Option<crate::bac::BacFile>,
+    /// Parsed `CMN.ean`.
+    pub cmn_ean: Option<Ean>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -454,6 +463,16 @@ pub fn build_character<'a>(
     };
     let bac = parse_bac(def.bac.as_deref());
     let cmn_bac = parse_bac(def.cmn_bac.as_deref());
+    let cmn_ean = def.cmn_ean.as_deref().and_then(|path| {
+        let bytes = files(path)?;
+        match Ean::parse(bytes) {
+            Ok(bank) => Some(bank),
+            Err(err) => {
+                warnings.push(format!("{path}: {err}"));
+                None
+            }
+        }
+    });
 
     Ok(CharaAsset {
         code: def.code.clone(),
@@ -464,6 +483,7 @@ pub fn build_character<'a>(
         bcm,
         bac,
         cmn_bac,
+        cmn_ean,
         draws,
         textures,
         warnings,

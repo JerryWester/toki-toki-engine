@@ -44,14 +44,23 @@ pub mod pad {
 /// BCM button bits: `BcmButtonBit` from `XG::Game::Battle::Command`
 /// (mirrored in `toki_formats::bcm::button_bits`). `Command`'s input ring
 /// stores these after the pad layout has resolved them.
+///
+/// The decomp's `Command.h` calls `0x20` guard, `0x40` step, `0x200000`
+/// boost dash and `0x400000` dash. How `MobStateShareBase` uses the queries
+/// says otherwise (`CanEnterGuard` reads `0x40`, `CanEnterBoostDash` reads
+/// `0x20`, `CanEnterFall` reads `0x200000`), and XV2-Tools' `ButtonInput`
+/// agrees, so the names here follow the states. There is no step bit: a
+/// short tap of boost turns the boost dash start into a step
+/// (`MobShareStateBoostDash::OnUpdate`).
 pub mod buttons {
     pub const LIGHT: u32 = 0x0000_0001;
     pub const HEAVY: u32 = 0x0000_0002;
     pub const KIBLAST: u32 = 0x0000_0004;
     pub const JUMP: u32 = 0x0000_0008;
     pub const SKILL_MOD: u32 = 0x0000_0010;
-    pub const GUARD: u32 = 0x0000_0020;
-    pub const STEP: u32 = 0x0000_0040;
+    /// Boost (LT): boost dash when held with the stick, step when tapped.
+    pub const BOOST: u32 = 0x0000_0020;
+    pub const GUARD: u32 = 0x0000_0040;
     pub const SUPER1: u32 = 0x0000_0100;
     pub const SUPER2: u32 = 0x0000_0200;
     pub const SUPER3: u32 = 0x0000_0400;
@@ -62,8 +71,9 @@ pub mod buttons {
     pub const AWOKEN: u32 = 0x0000_8000;
     pub const LOCK_ON: u32 = 0x0008_0000;
     pub const SWITCH_TARGET: u32 = 0x0010_0000;
-    pub const BOOST_DASH: u32 = 0x0020_0000;
-    pub const DASH: u32 = 0x0040_0000;
+    pub const DESCEND: u32 = 0x0020_0000;
+    /// XV2-Tools: `DragonRadar`.
+    pub const RADAR: u32 = 0x0040_0000;
     pub const ASCEND: u32 = 0x0080_0000;
     pub const ULT_MOD: u32 = 0x0100_0000;
 
@@ -81,12 +91,12 @@ pub mod buttons {
         | KIBLAST
         | JUMP
         | SKILL_MOD
+        | BOOST
         | GUARD
-        | STEP
         | LOCK_ON
         | SWITCH_TARGET
-        | BOOST_DASH
-        | DASH
+        | DESCEND
+        | RADAR
         | ASCEND
         | ULT_MOD;
 }
