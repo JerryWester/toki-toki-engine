@@ -18,6 +18,7 @@ pub mod emz;
 pub mod esk;
 pub mod fmp;
 pub mod sds;
+pub mod shader_archive;
 pub mod stage;
 pub mod types;
 pub mod utf;

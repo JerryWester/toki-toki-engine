@@ -47,11 +47,22 @@ pub struct Options {
     /// How many `SV_Target` outputs the render pass has; writes to later
     /// targets (such as XV2's glare MRT) are dropped.
     pub color_targets: u32,
+    /// Minimum sizes, in 16-byte rows, for constant buffers by reflected name.
+    /// Lets a caller index past the game's limits, such as a bone palette
+    /// sized for a whole skeleton instead of 24 bones.
+    pub min_cbuffer_rows: Vec<(String, u32)>,
+    /// The shaders work on gamma-encoded colour; decode `SV_Target0`'s RGB
+    /// from sRGB so the result is right on an sRGB render target.
+    pub linearize_target0: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { color_targets: 1 }
+        Self {
+            color_targets: 1,
+            min_cbuffer_rows: Vec::new(),
+            linearize_target0: false,
+        }
     }
 }
 
@@ -472,6 +483,11 @@ fn write_pixel_entry(
     }
     out.push_str("};\n\n");
 
+    if opts.linearize_target0 {
+        out.push_str(
+            "fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {\n    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));\n    return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));\n}\n\n",
+        );
+    }
     out.push_str("@fragment\nfn ps_main(i: PsIn) -> PsOut {\n");
     for e in &ps.inputs {
         let reg = format!("ps_v{}", e.register);
@@ -497,13 +513,12 @@ fn write_pixel_entry(
     }
     out.push_str("    ps_body();\n    var o: PsOut;\n");
     for e in &targets {
-        let _ = writeln!(
-            out,
-            "    o.c{} = bitcast<vec4<{}>>(ps_o{});",
-            e.semantic_index,
-            scalar_type(e.component_type),
-            e.register
-        );
+        let value = format!("bitcast<vec4<{}>>(ps_o{})", scalar_type(e.component_type), e.register);
+        if opts.linearize_target0 && e.semantic_index == 0 && e.component_type == 3 {
+            let _ = writeln!(out, "    let c{0} = {value};\n    o.c{0} = vec4<f32>(srgb_to_linear(c{0}.rgb), c{0}.a);", e.semantic_index);
+        } else {
+            let _ = writeln!(out, "    o.c{} = {value};", e.semantic_index);
+        }
     }
     if depth {
         out.push_str("    o.depth = bitcast<f32>(ps_odepth);\n");
@@ -611,12 +626,15 @@ impl<'a> StageWriter<'a> {
                     if let [Index::Imm(slot), Index::Imm(size), ..] = o.indices[..] {
                         // Dynamically indexed buffers may be read past the declared
                         // size; use the reflected size when it is larger.
-                        let reflected = self
-                            .shader
-                            .cbuffer_at_slot(slot)
-                            .map(|c| c.size.div_ceil(16))
+                        let cb = self.shader.cbuffer_at_slot(slot);
+                        let reflected = cb.map(|c| c.size.div_ceil(16)).unwrap_or(0);
+                        let wanted = cb
+                            .and_then(|c| {
+                                self.opts.min_cbuffer_rows.iter().find(|(n, _)| *n == c.name)
+                            })
+                            .map(|&(_, rows)| rows)
                             .unwrap_or(0);
-                        self.cbuffers.insert(slot, size.max(reflected).max(1));
+                        self.cbuffers.insert(slot, size.max(reflected).max(wanted).max(1));
                     } else {
                         return err("constant buffer declaration without immediate slot");
                     }

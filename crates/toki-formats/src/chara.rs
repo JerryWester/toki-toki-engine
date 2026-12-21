@@ -226,6 +226,9 @@ pub struct CharaDraw {
     pub vertices: Vec<SkinnedVertex>,
     pub indices: Vec<u32>,
     pub material: CharaMaterial,
+    /// The `.emm` material as stored: its shader (technique) name and every
+    /// parameter, for renderers that run the game's own shaders.
+    pub emm: Option<crate::emb::EmmMaterial>,
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +489,7 @@ pub fn build_character<'a>(
                             alpha_blend,
                             lighting,
                         },
+                        emm: mat.cloned(),
                     });
                 }
             }

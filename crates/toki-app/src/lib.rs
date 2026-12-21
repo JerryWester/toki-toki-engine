@@ -352,6 +352,9 @@ impl App {
 }
 
 fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
+    if let Some(shaders) = &bundle.shaders {
+        renderer.set_game_shaders(shaders.clone());
+    }
     renderer.set_stage(&bundle.stage);
     for (fighter_id, chara) in &bundle.characters {
         renderer.set_character(*fighter_id, chara);

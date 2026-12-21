@@ -20,19 +20,11 @@ use std::path::{Path, PathBuf};
 use toki_formats::cpk::CpkReader;
 use toki_formats::dxbc::wgsl::{self, Options, Translated};
 use toki_formats::dxbc::{Shader, Stage};
-use toki_formats::emb::Emb;
-use toki_formats::{emz, sds::Sds};
+use toki_formats::shader_archive::ShaderArchive;
 
 type Error = Box<dyn std::error::Error>;
 
-struct Archives {
-    /// Shader name (lower case, as stored) → bytecode.
-    shaders: BTreeMap<String, Vec<u8>>,
-    /// `(archive, table)` for every technique table.
-    tables: Vec<(String, Sds)>,
-}
-
-fn load(source: &Path) -> Result<Archives, Error> {
+fn load(source: &Path) -> Result<ShaderArchive, Error> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     if source.is_dir() {
         let dir = source.join("adam_shader");
@@ -47,7 +39,7 @@ fn load(source: &Path) -> Result<Archives, Error> {
         }
     } else {
         let mut cpk = CpkReader::open(BufReader::new(File::open(source)?))?;
-        let entries: Vec<_> = cpk
+        let mut entries: Vec<_> = cpk
             .toc
             .entries
             .iter()
@@ -57,6 +49,7 @@ fn load(source: &Path) -> Result<Archives, Error> {
             })
             .cloned()
             .collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
         for e in entries {
             let data = cpk.read_entry(&e)?;
             files.push((e.path.clone(), data));
@@ -65,33 +58,13 @@ fn load(source: &Path) -> Result<Archives, Error> {
     if files.is_empty() {
         return Err("no adam_shader/*.emz found".into());
     }
-
-    let mut out = Archives {
-        shaders: BTreeMap::new(),
-        tables: Vec::new(),
-    };
+    let mut archive = ShaderArchive::new();
     for (name, raw) in files {
-        let data = emz::maybe_decompress(&raw).map_err(|e| format!("{name}: {e}"))?;
-        match data.get(..4) {
-            Some(b"#EMB") => {
-                let emb = Emb::parse(&data).map_err(|e| format!("{name}: {e}"))?;
-                for (i, entry) in emb.entries.iter().enumerate() {
-                    let key = entry
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("{name}#{i}"))
-                        .to_ascii_lowercase();
-                    out.shaders.entry(key).or_insert_with(|| entry.data.clone());
-                }
-            }
-            Some(b"#SDS") => {
-                let table = Sds::parse(&data).map_err(|e| format!("{name}: {e}"))?;
-                out.tables.push((name, table));
-            }
-            other => eprintln!("{name}: skipped (magic {other:?})"),
+        if let Err(e) = archive.add_file(&raw) {
+            eprintln!("{name}: skipped ({e})");
         }
     }
-    Ok(out)
+    Ok(archive)
 }
 
 fn validate(t: &Translated) -> Result<(), String> {
@@ -147,11 +120,41 @@ impl Tally {
     }
 }
 
-fn find<'a>(a: &'a Archives, name: &str, ext: &str) -> Option<&'a Vec<u8>> {
-    let lower = name.to_ascii_lowercase();
-    a.shaders
-        .get(&format!("{lower}.{ext}"))
-        .or_else(|| a.shaders.get(&lower))
+
+/// Prints one technique's reflection data and translated WGSL.
+fn show_technique(a: &ShaderArchive, name: &str) -> Result<(), Error> {
+    let t = a.technique(name).ok_or_else(|| format!("no technique {name}"))?;
+    println!("technique {} vs={} ps={}", t.name, t.vertex_shader, t.pixel_shader);
+    for (group, drivers) in &t.drivers {
+        println!("  /{group} {}", drivers.join(" "));
+    }
+    let (vs, ps) = a.technique_shaders(t)?;
+    for (label, s) in [("VS", &vs), ("PS", &ps)] {
+        println!("== {label} inputs");
+        for e in &s.inputs {
+            println!("  {}{} reg{} sv{} type{} mask{:#x}", e.semantic, e.semantic_index, e.register, e.system_value, e.component_type, e.mask);
+        }
+        println!("== {label} outputs");
+        for e in &s.outputs {
+            println!("  {}{} reg{} sv{} type{} mask{:#x}", e.semantic, e.semantic_index, e.register, e.system_value, e.component_type, e.mask);
+        }
+        println!("== {label} bindings");
+        for b in &s.bindings {
+            println!("  {:?} {} slot{} count{}", b.kind, b.name, b.slot, b.count);
+        }
+        for c in &s.cbuffers {
+            println!("== {label} cbuffer {} ({} bytes, slot {:?})", c.name, c.size, s.cbuffer_slot(&c.name));
+            for v in &c.variables {
+                let def = v.default.as_ref().map(|d| {
+                    d.chunks(4).take(4).map(|w| f32::from_le_bytes(w.try_into().unwrap_or([0; 4])).to_string()).collect::<Vec<_>>().join(",")
+                });
+                println!("  {:>5} {:>4} {}{} {}", v.offset, v.size, if v.used { "*" } else { " " }, v.name, def.unwrap_or_default());
+            }
+        }
+    }
+    let tr = wgsl::translate_pair(&vs, &ps, &Options::default())?;
+    println!("== WGSL\n{}", tr.source);
+    Ok(())
 }
 
 fn main() -> Result<(), Error> {
@@ -161,6 +164,7 @@ fn main() -> Result<(), Error> {
     let mut dump = None;
     let mut only = None;
     let mut shard = (0usize, 1usize);
+    let mut show = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--report" => report_path = args.next().map(PathBuf::from),
@@ -170,6 +174,7 @@ fn main() -> Result<(), Error> {
                 let (i, n) = v.split_once('/').ok_or("--shard wants I/N")?;
                 shard = (i.parse()?, n.parse()?);
             }
+            "--show" => show = args.next(),
             "--only" => only = args.next().map(|s| s.to_ascii_lowercase()),
             _ => source = Some(PathBuf::from(a)),
         }
@@ -183,6 +188,9 @@ fn main() -> Result<(), Error> {
     }
 
     let archives = load(&source)?;
+    if let Some(name) = show {
+        return show_technique(&archives, &name);
+    }
     let opts = Options::default();
     let in_shard = |name: &str| {
         let h = name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
@@ -200,7 +208,7 @@ fn main() -> Result<(), Error> {
 
     let mut parse = Tally::default();
     let mut single = Tally::default();
-    for (name, bytes) in &archives.shaders {
+    for (name, bytes) in archives.shaders() {
         if !wanted(name) {
             continue;
         }
@@ -220,19 +228,18 @@ fn main() -> Result<(), Error> {
     }
 
     let mut pairs = Tally::default();
-    for (archive, table) in &archives.tables {
-        for t in &table.techniques {
-            let label = format!("{archive}:{}", t.name);
+    {
+        for t in archives.techniques() {
+            let label = t.name.clone();
             if !wanted(&t.name) {
                 continue;
             }
-            let (Some(vs), Some(ps)) = (find(&archives, &t.vertex_shader, "xvu"), find(&archives, &t.pixel_shader, "xpu")) else {
-                pairs.record(&label, Err("missing vertex or pixel shader".into()));
-                continue;
-            };
-            let (Ok(vs), Ok(ps)) = (Shader::parse(vs), Shader::parse(ps)) else {
-                pairs.record(&label, Err("parse failed".into()));
-                continue;
+            let (vs, ps) = match archives.technique_shaders(t) {
+                Ok(p) => p,
+                Err(e) => {
+                    pairs.record(&label, Err(format!("parse: {e}")));
+                    continue;
+                }
             };
             if vs.stage != Stage::Vertex || ps.stage != Stage::Pixel {
                 pairs.record(&label, Err("stage mismatch".into()));

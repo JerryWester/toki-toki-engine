@@ -273,7 +273,7 @@ fn pixel_shader_translates_and_validates() {
 
 #[test]
 fn pair_links_varyings_and_bindings() {
-    let opts = Options { color_targets: 2 };
+    let opts = Options { color_targets: 2, ..Options::default() };
     let t = translate_pair(&vertex_shader(), &pixel_shader(), &opts).unwrap();
     validate(&t);
     let mut slots: Vec<_> = t.bindings.iter().map(|b| b.binding).collect();
@@ -303,4 +303,18 @@ fn float_literals_are_exact() {
         let s = float_literal(bits);
         naga::front::wgsl::parse_str(&format!("fn f() -> f32 {{ return {s}; }}")).unwrap();
     }
+}
+
+#[test]
+fn options_resize_cbuffers_and_linearize_output() {
+    // Name cb0 through a reflection-free override: without RDEF the buffer has
+    // no name, so check the linearize path and the declared size instead.
+    let opts = Options {
+        linearize_target0: true,
+        ..Options::default()
+    };
+    let t = translate_pair(&vertex_shader(), &pixel_shader(), &opts).unwrap();
+    validate(&t);
+    assert!(t.source.contains("srgb_to_linear(c0.rgb)"));
+    assert!(t.source.contains("var<uniform> vs_cb0: array<vec4<u32>, 8>"));
 }

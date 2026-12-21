@@ -2042,9 +2042,16 @@ dependencies = [
 name = "toki-tools"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "env_logger",
  "glam",
+ "log",
+ "miniz_oxide",
  "naga",
+ "pollster",
  "toki-formats",
+ "toki-render",
+ "wgpu",
 ]
 
 [[package]]
