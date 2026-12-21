@@ -13,3 +13,8 @@ path = "src/main.rs"
 [dependencies]
 glam.workspace = true
 toki-formats.workspace = true
+naga = { version = "31", features = ["wgsl-in"] }
+
+[[bin]]
+name = "toki-shaders"
+path = "src/shaders.rs"
