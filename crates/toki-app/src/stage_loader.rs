@@ -91,6 +91,7 @@ pub fn load_battle_from_cpk(
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
+    use toki_formats::bcs::Bcs;
     use toki_formats::chara::{CharaDef, build_character};
     use toki_formats::cpk::CpkReader;
     use toki_formats::fmp::Fmp;
@@ -137,7 +138,15 @@ pub fn load_battle_from_cpk(
 
     let mut characters = Vec::new();
     for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
-        let Some(cdef) = CharaDef::resolve(&cpk.toc, chara_code, costume) else {
+        let bcs_path = CharaDef::bcs_path(chara_code);
+        let bcs = match cpk.read(&bcs_path).and_then(|b| Ok(Bcs::parse(&b)?)) {
+            Ok(bcs) => bcs,
+            Err(err) => {
+                log::warn!("{bcs_path}: {err}");
+                continue;
+            }
+        };
+        let Some(cdef) = CharaDef::resolve(&cpk.toc, chara_code, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };
@@ -184,6 +193,7 @@ pub async fn load_battle_from_web_file(
     code: &str,
 ) -> Result<BattleBundle, String> {
     use std::collections::HashMap;
+    use toki_formats::bcs::Bcs;
     use toki_formats::chara::{CharaDef, build_character};
     use toki_formats::cpk::{CPK_PROBE_LEN, CpkHeader, CpkToc};
     use toki_formats::fmp::Fmp;
@@ -251,7 +261,20 @@ pub async fn load_battle_from_web_file(
 
     let mut characters = Vec::new();
     for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
-        let Some(cdef) = CharaDef::resolve(&toc, chara_code, costume) else {
+        let bcs_path = CharaDef::bcs_path(chara_code);
+        let Some(entry) = toc.find(&bcs_path) else {
+            log::warn!("{bcs_path} not found in CPK");
+            continue;
+        };
+        let raw = read_blob_range(file, entry.offset, entry.stored_size).await?;
+        let bcs = match entry.decode(raw).and_then(|b| Bcs::parse(&b)) {
+            Ok(bcs) => bcs,
+            Err(err) => {
+                log::warn!("{bcs_path}: {err}");
+                continue;
+            }
+        };
+        let Some(cdef) = CharaDef::resolve(&toc, chara_code, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };

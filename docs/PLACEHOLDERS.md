@@ -9,7 +9,7 @@
 | CPK / `@UTF` / CRILAYLA | Working (in-place random access) | `crates/toki-formats/src/{cpk,utf,crilayla}.rs` | CRIWARE filesystem |
 | Stage Layout (`#FMP`) | Partial (objects + spawn markers) | `crates/toki-formats/src/fmp.rs` | `XG::MapFile`, `SceneCtrlStage` |
 | Meshes / Skeletons / Textures | Partial (`#EMD`, `#ESK`, `#EMB`, `#EMM`, DDS) | `crates/toki-formats/src/{emd,esk,emb,dds}.rs` | `xgcore/Eva/*` |
-| Character Assembly | Placeholder (filename globbing; no `.bcs`) | `crates/toki-formats/src/chara.rs` | `CharacterFileTable`, `.bcs` |
+| Character Assembly | Partial (`.bcs` part sets; no colour selectors, body scales or accessories) | `crates/toki-formats/src/{bcs,chara}.rs` | `CharacterFileTable`, `.bcs` |
 | Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Partly ported** (movement share states: idle, run, rise, fall, boost dash/step, guard, skill; stats and damage pending) | `crates/toki-sim/src/fighter.rs`, `crates/toki-sim/src/mob_state.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
 | **Combat: Mob Actions** | **Partly ported** (timeline, slot resolution, trigger windows, cancel windows, time scale, movement, EAN root motion; hitboxes/effects/camera/sound pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/mob_action.rs` | `XG::Game::Battle::MobAction` |
@@ -145,10 +145,15 @@
   - Wire `CMN.ean` shared clips and character/skill `.ean` banks into `MobBody` / `MobAction` playback (currently `CharaGpu` loops clip `[0]`).
   - `#EMA` binary container parser for camera/light/object animations (`EmMotion::Create`), IK solvers (`ESK_SOLVER_IK`), and facial/lip-sync animations (`.fce.ean`, `.fce.lip.ean`).
 
-### 4.2 Character Costume Assembly (`crates/toki-formats/src/chara.rs`) — Placeholder
-- **Current placeholder:** Discovers costume parts by matching `data/chara/<CODE>/<CODE>_<COSTUME>_*.emd` in the CPK TOC and defaults `dyt.emb` to entry `[0]`.
-- **Needs reimplementation:**
-  - Parse `<CODE>.bcs` (`#BCS` PartSets, ColorSelectors, Bodies/bone scaling, PhysicsParts) so costumes that reuse parts from other costume indices, hide body regions, apply body-scale overrides, or select alternate DYT entries assemble identically to the game.
+### 4.2 Character Costume Assembly (`crates/toki-formats/src/{bcs,chara}.rs`) — Partial
+- **Ported:** `<CODE>.bcs` part sets decide each costume's meshes, materials, texture banks and toon ramps, including parts reused from other costumes or characters, the DYT entry, slots and `hide_*` meshes that other parts hide, and physics parts (belts, skirts, capes, hair) that share their parent's ramp. The rules come from the loaders in `DBXV2.exe` (`0x14029c130`, `0x14029aef0`, `0x140288930`, `0x140289ae0`).
+- **Parsed but not applied:**
+  - Colour selectors (`PartColors`): needs the shader's colour-customize constants. Avatar (`HUM`, `FRI`, ...) and some NPC parts render grey or white without them.
+  - Bodies (bone scales), which avatars pick by body type.
+- **Not implemented:**
+  - Accessory part sets (physics parts with flag `0x4`), and the per-part exceptions to material hiding (part `+0x52`), which only avatars use.
+  - Scouter overlays (part flags `0x8`-`0x40`, `0x200`): the scouters ship without a toon ramp and render with the white fallback.
+  - Whether hiding a slot also hides its physics parts is unverified; they stay visible.
 
 ### 4.3 Secondary Physics (`.scd`, `.fpf`) — Not Implemented
 - `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet.
