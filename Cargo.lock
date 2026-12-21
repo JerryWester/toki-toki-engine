@@ -2051,6 +2051,7 @@ dependencies = [
  "pollster",
  "toki-formats",
  "toki-render",
+ "toki-sim",
  "wgpu",
 ]
 

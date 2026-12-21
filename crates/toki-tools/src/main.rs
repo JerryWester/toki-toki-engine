@@ -13,11 +13,13 @@
 //! toki-cpk magic <prefix>
 //! toki-cpk nsk <path.nsk>
 //! toki-cpk stage [code]
+//! toki-cpk collision [CODE]...
 //! toki-cpk bcs <CODE|path.bcs> [part_set]
 //! toki-cpk costumes <CODE>...
 //! ```
 
 use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 
@@ -487,9 +489,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stage.ground_height_at(-17.5, 30.0, 50.0),
             );
         }
+        Some("collision") => {
+            let mut codes = args[1..].to_vec();
+            if codes.is_empty() {
+                // Every battle stage: `data/stage/BFxxx.map`.
+                codes = cpk
+                    .toc
+                    .with_prefix("data/stage/BF")
+                    .filter_map(|e| e.path.strip_prefix("data/stage/")?.strip_suffix(".map"))
+                    .filter(|c| c.len() == 5)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            for code in codes {
+                report_collision(&mut cpk, &code)?;
+            }
+        }
         Some(other) => return Err(format!("unknown command: {other}").into()),
     }
     Ok(())
+}
+
+/// Lists a stage's solid triangles by layer, sends a body off in every
+/// direction to see that the walls hold it, then lets two scripted fighters
+/// loose in the stage for a minute.
+fn report_collision(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::fmp::Fmp;
+    use toki_formats::stage::{StageDef, eve_map_path, map_path};
+    use toki_sim::scenario::{ScriptedInputs, demo_world};
+    use toki_sim::{FIGHTER_HALF_HEIGHT, SpawnTransform, StageMesh, Terrain};
+
+    const TICKS: u32 = 3600;
+
+    let map = cpk.read(&map_path(code))?;
+    let start = std::time::Instant::now();
+    let fmp = Fmp::parse(&map)?;
+    let mut def = StageDef::from_fmp(code, &fmp);
+    let mut layers = BTreeMap::new();
+    for t in &def.collision.triangles {
+        *layers.entry(t.layer).or_insert(0) += 1;
+    }
+    let mesh = StageMesh::new(def.collision.triangles.iter().map(|t| t.vertices));
+    println!("{code}: triangles by layer {layers:?}, loaded in {:?}", start.elapsed());
+    for w in &def.collision.warnings {
+        println!("  warning: {w}");
+    }
+    let Some(mesh) = mesh else { return Ok(()) };
+    let (min, max) = mesh.bounds();
+    println!("  bounds {min:.1} to {max:.1}");
+    if let Ok(eve) = cpk.read(&eve_map_path(code)) {
+        def.add_markers_from_fmp(&Fmp::parse(&eve)?);
+    }
+
+    let mut world = demo_world(false);
+    world.apply_stage(Terrain::Mesh(mesh), 1000.0, 1000.0, |name| {
+        def.markers.get(name).map(|m| SpawnTransform {
+            position: m.position.into(),
+            forward: m.forward.into(),
+        })
+    });
+    probe_walls(&world);
+    let feet = |f: &toki_sim::Fighter| f.position - glam::Vec3::Y * FIGHTER_HALF_HEIGHT;
+    for f in &world.fighters {
+        println!("  {} spawns at {:.2}", f.name, feet(f));
+    }
+    let mut inputs = ScriptedInputs::new(1, 2);
+    let (mut low, mut high) = (glam::Vec3::INFINITY, glam::Vec3::NEG_INFINITY);
+    let (mut grounded, mut no_floor) = (0, 0);
+    let mut slowest = std::time::Duration::ZERO;
+    let start = std::time::Instant::now();
+    for _ in 0..TICKS {
+        let tick = std::time::Instant::now();
+        world.step(&inputs.next_tick());
+        slowest = slowest.max(tick.elapsed());
+        for f in &world.fighters {
+            low = low.min(feet(f));
+            high = high.max(feet(f));
+            grounded += u32::from(!f.airborne);
+            no_floor += u32::from(f.altitude() > 199.0);
+        }
+    }
+    println!(
+        "  {TICKS} ticks: feet within {low:.1} to {high:.1}, {}% on foot, {no_floor} without a \
+         floor, {:?} per tick (slowest {slowest:?})",
+        grounded * 50 / TICKS,
+        start.elapsed() / TICKS
+    );
+    Ok(())
+}
+
+/// Pushes a body from the first spawn along 32 headings, on foot and flying
+/// level, up and down, and reports how far it got.
+fn probe_walls(world: &toki_sim::BattleWorld) {
+    use glam::Vec3;
+
+    let toki_sim::Terrain::Mesh(mesh) = &*world.terrain else {
+        return;
+    };
+    let f = &world.fighters[0];
+    let start = f.position - Vec3::Y * toki_sim::FIGHTER_HALF_HEIGHT;
+    let (min, max) = mesh.bounds();
+    for (name, climb, airborne) in [
+        ("on foot", 0.0, false),
+        ("level", 0.0, true),
+        ("up", 0.2, true),
+        ("down", -0.2, true),
+    ] {
+        let (mut low, mut high, mut escaped) = (Vec3::INFINITY, Vec3::NEG_INFINITY, 0);
+        for i in 0..32 {
+            let angle = i as f32 * std::f32::consts::TAU / 32.0;
+            let step = Vec3::new(angle.cos(), climb, angle.sin()) * 0.5;
+            let mut feet = start;
+            for _ in 0..1500 {
+                let next = mesh.move_body(feet, feet + step, f.body, airborne).feet;
+                if next.distance(feet) < 0.01 {
+                    break;
+                }
+                feet = next;
+            }
+            low = low.min(feet);
+            high = high.max(feet);
+            let outside = feet.cmplt(min - 0.1).any() || feet.cmpgt(max + 0.1).any();
+            escaped += u32::from(outside);
+        }
+        println!("  {name}: stops within {low:.1} to {high:.1}, {escaped}/32 escape");
+    }
 }
 
 fn parse_num(s: &str) -> Option<usize> {

@@ -5,7 +5,7 @@ use toki_formats::chara::CharaAsset;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
 use toki_formats::wgsl_cache::WgslCache;
-use toki_sim::Heightfield;
+use toki_sim::{Heightfield, StageMesh, Terrain};
 
 /// Default 1v1 roster loaded from `data.cpk`: P1 Goku (costume 0) vs P2 Vegeta (costume 0).
 pub const DEFAULT_FIGHTERS: &[(u32, &str, u32)] = &[(0, "GOK", 0), (1, "VGT", 0)];
@@ -53,12 +53,26 @@ fn shader_archive(files: Vec<(&str, Result<Vec<u8>, String>)>) -> Option<ShaderA
 
 /// Simulation parameters derived from a loaded stage.
 pub struct StageSetup {
-    pub terrain: Heightfield,
+    pub terrain: Terrain,
     pub arena_radius: f32,
     pub ceiling: f32,
 }
 
 pub fn prepare(asset: &StageAsset) -> StageSetup {
+    let solid = asset.collision.triangles.iter().map(|t| t.vertices);
+    if let Some(mesh) = StageMesh::new(solid) {
+        log::info!("Stage collision: {} triangles", mesh.triangle_count());
+        // The map's own walls bound the arena; these only catch escapes.
+        let (min, max) = mesh.bounds();
+        let corner = min.abs().max(max.abs());
+        return StageSetup {
+            arena_radius: glam::Vec2::new(corner.x, corner.z).length(),
+            ceiling: max.y,
+            terrain: Terrain::Mesh(mesh),
+        };
+    }
+    log::warn!("stage {} has no collision data; using its visible floor", asset.code);
+
     let n = (GRID_HALF_EXTENT * 2.0 / GRID_CELL) as usize;
     let min = -GRID_HALF_EXTENT;
     let heights = asset
@@ -68,7 +82,7 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
         .collect();
 
     StageSetup {
-        terrain: Heightfield {
+        terrain: Terrain::Heights(Heightfield {
             min_x: min,
             min_z: min,
             cell: GRID_CELL,
@@ -76,7 +90,7 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
             rows: n,
             heights,
             fallback: VOID_FLOOR,
-        },
+        }),
         arena_radius: 250.0,
         ceiling: 200.0,
     }

@@ -75,6 +75,10 @@ impl CharaPartDef {
 pub struct CharaDef {
     pub code: String,
     pub costume: u32,
+    /// Height and radius of the collision capsule from the `.bcs`, in metres;
+    /// 0 when unset.
+    pub body_height: f32,
+    pub body_radius: f32,
     pub esk: String,
     pub ean: Option<String>,
     /// `{code}_PLAYER.bcm`: the character's battle command tree.
@@ -117,6 +121,8 @@ impl CharaDef {
         (!parts.is_empty()).then(|| Self {
             code: code.to_owned(),
             costume,
+            body_height: bcs.body_height,
+            body_radius: bcs.body_radius,
             esk,
             ean: exists(&ean).then_some(ean),
             bcm: exists(&bcm).then_some(bcm),
@@ -398,6 +404,10 @@ pub struct CharaTexture {
 pub struct CharaAsset {
     pub code: String,
     pub costume: u32,
+    /// Height and radius of the collision capsule from the `.bcs`, in metres;
+    /// 0 when unset.
+    pub body_height: f32,
+    pub body_radius: f32,
     pub skeleton: Esk,
     pub inv_bind: Vec<Mat4>,
     /// Full character `#EAN` animation bank (all clips indexed by BAC `ean_index`).
@@ -724,6 +734,8 @@ pub fn build_character<'a>(
     Ok(CharaAsset {
         code: def.code.clone(),
         costume: def.costume,
+        body_height: def.body_height,
+        body_radius: def.body_radius,
         skeleton,
         inv_bind,
         ean,

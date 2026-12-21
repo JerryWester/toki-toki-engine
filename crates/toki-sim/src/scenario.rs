@@ -3,6 +3,9 @@
 //! The inputs come from a fixed-seed [`EmRandom`], so every platform feeds the
 //! sim exactly the same sequence without storing a recording.
 
+use std::sync::Arc;
+
+use glam::Vec3;
 use toki_formats::bac::{
     BacAnimation, BacBcmCallback, BacEntry, BacFile, BacItemHeader, BacMovement, BacTypeItems,
 };
@@ -14,6 +17,9 @@ use crate::input::{PlayerInput, buttons, pad};
 use crate::mob_action::{AnimBank, BacSet, ClipMotion, anim_flags, slot};
 use crate::mob_state::cmn;
 use crate::rng::EmRandom;
+use crate::stage_mesh::StageMesh;
+use crate::terrain::Terrain;
+use crate::{BattleWorld, BcmSet, SpawnTransform};
 
 /// Pad buttons the scenario presses at random, through the default layout
 /// ([`crate::pad::PadLayout::xv2_default`]): LT is tapped and held (step,
@@ -349,4 +355,64 @@ pub fn demo_bac_set() -> BacSet {
     // The demo keeps its movement actions in the CMN slot.
     set.share_base = crate::mob_action::SLOT_BASE_IDS[slot::CMN];
     set
+}
+
+/// A small walled stage with something of each kind a real one has: a ground
+/// plane, four walls and a lid, a ramp onto a platform with a room below it,
+/// a leaning rock and a pillar. Made up; no game data.
+pub fn demo_stage() -> StageMesh {
+    let v = Vec3::new;
+    // Corner and two edges of a parallelogram.
+    let quads = [
+        (v(-20.0, 0.0, -20.0), v(0.0, 0.0, 40.0), v(40.0, 0.0, 0.0)),
+        (v(-20.0, 15.0, -20.0), v(0.0, 0.0, 40.0), v(40.0, 0.0, 0.0)),
+        (v(-20.0, 0.0, -20.0), v(0.0, 15.0, 0.0), v(40.0, 0.0, 0.0)),
+        (v(-20.0, 0.0, 20.0), v(0.0, 15.0, 0.0), v(40.0, 0.0, 0.0)),
+        (v(-20.0, 0.0, -20.0), v(0.0, 15.0, 0.0), v(0.0, 0.0, 40.0)),
+        (v(20.0, 0.0, -20.0), v(0.0, 15.0, 0.0), v(0.0, 0.0, 40.0)),
+        // Ramp, platform, and the platform's front wall beside the ramp.
+        (v(4.0, 0.0, -6.0), v(0.0, 0.0, 6.0), v(6.0, 3.5, 0.0)),
+        (v(10.0, 3.5, -10.0), v(0.0, 0.0, 14.0), v(8.0, 0.0, 0.0)),
+        (v(10.0, 0.0, -10.0), v(0.0, 3.5, 0.0), v(0.0, 0.0, 4.0)),
+        // Rock leaning past the slope limit.
+        (v(-12.0, 0.0, -8.0), v(1.5, 6.0, 1.0), v(-2.0, 0.0, 9.0)),
+        // Pillar.
+        (v(-1.0, 0.0, -1.0), v(0.0, 9.0, 0.0), v(2.0, 0.0, 0.5)),
+        (v(1.0, 0.0, -0.5), v(0.0, 9.0, 0.0), v(-0.5, 0.0, 2.0)),
+        (v(0.5, 0.0, 1.5), v(0.0, 9.0, 0.0), v(-2.0, 0.0, -0.5)),
+        (v(-1.5, 0.0, 1.0), v(0.0, 9.0, 0.0), v(0.5, 0.0, -2.0)),
+    ];
+    let triangles = quads
+        .into_iter()
+        .flat_map(|(a, p, q)| [[a, a + p, a + p + q], [a, a + p + q, a + q]]);
+    StageMesh::new(triangles).expect("the demo stage has triangles")
+}
+
+/// The scripted fight's world: demo commands and actions, in the training
+/// arena or in [`demo_stage`].
+pub fn demo_world(walled: bool) -> BattleWorld {
+    let mut world = BattleWorld::new_training_arena();
+    if walled {
+        let spawn = |name: &str| {
+            let z = if name.starts_with("VS_INIT_POS_A") {
+                12.0
+            } else {
+                -12.0
+            };
+            Some(SpawnTransform {
+                position: Vec3::new(0.0, 0.0, z),
+                forward: Vec3::new(0.0, 0.0, -z),
+            })
+        };
+        world.apply_stage(Terrain::Mesh(demo_stage()), 40.0, 30.0, spawn);
+    } else {
+        world.init_positions(false, |_| None);
+    }
+    let bcm = Arc::new(BcmSet::with_base(demo_bcm()));
+    let bac = Arc::new(demo_bac_set());
+    for f in &mut world.fighters {
+        f.set_bcm(Arc::clone(&bcm));
+        f.set_bac(Arc::clone(&bac));
+    }
+    world
 }

@@ -13,8 +13,8 @@ rules below are enforced by tests and lints rather than by review.
 - Everything in `toki_sim::BattleWorld`. It is cloned each tick (`Clone` is the
   snapshot), so it must be plain data: no `Rc`/`RefCell`, no handles into the
   renderer, no pointers to things outside it.
-- Static data loaded from the game files (stage heightfield, later parsed
-  BAC/BCM/EAN/ESK) sits behind an `Arc` and is never mutated mid-battle, so
+- Static data loaded from the game files (stage collision, parsed
+  BAC/BCM/EAN) sits behind an `Arc` and is never mutated mid-battle, so
   snapshots stay cheap.
 - Rendering, VFX, audio and the camera are **not** sim state. They read the
   world after each tick and must cope with the sim jumping back a few frames.
@@ -61,9 +61,10 @@ wall-clock time or frame-rate-dependent values into `BattleWorld::step`.
 - `SyncTest` (`toki_sim::rollback`) rolls back 8 frames after every tick and
   re-simulates them, comparing checksums; it catches state missing from
   snapshots and order-dependent bugs. `tests/determinism.rs` runs it over
-  20 seconds of scripted mashing for both fighters.
+  20 seconds of scripted mashing for both fighters, in the open arena and
+  in a walled stage with triangle collision.
 - `examples/sim_trace.rs` prints one checksum per frame for a scripted
-  60-second fight. CI (`.github/workflows/determinism.yml`) runs it native and
+  60-second fight in each of the two. CI (`.github/workflows/determinism.yml`) runs it native and
   on `wasm32-wasip1` under wasmtime, in debug and release, and fails on any
   difference.
 

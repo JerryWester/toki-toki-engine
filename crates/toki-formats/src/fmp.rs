@@ -5,10 +5,13 @@
 //! transform and indexed references into the `.nsk`, `.emb`, `.emm`, and `.ema`
 //! file tables.
 
+use std::sync::Arc;
+
 use glam::{Mat4, Vec4};
 
-use crate::bin_util::*;
 use crate::Result;
+use crate::bin_util::*;
+use crate::collision::CollisionMesh;
 
 const OBJECT_STRIDE: usize = 0x54;
 const ENTITY_STRIDE: usize = 0x38;
@@ -58,9 +61,12 @@ pub struct Fmp {
     pub emb_paths: Vec<String>,
     pub emm_paths: Vec<String>,
     pub ema_paths: Vec<String>,
+    /// Solid surfaces. A collision section that cannot be read leaves this
+    /// empty, with a warning.
+    pub collision: Arc<CollisionMesh>,
 }
 
-fn read_mat3x4(d: &[u8], off: usize) -> Result<Mat4> {
+pub(crate) fn read_mat3x4(d: &[u8], off: usize) -> Result<Mat4> {
     let m = f32s_at::<12>(d, off)?;
     // XV2 EmMatrix uses row-vector convention: p' = x*r0 + y*r1 + z*r2 + r3.
     // In glam column-vector Mat4, each EmMatrix row becomes a column.
@@ -155,12 +161,25 @@ impl Fmp {
             });
         }
 
+        let placed = objects.iter().enumerate();
+        let collision = CollisionMesh::from_fmp(
+            d,
+            placed.map(|(i, o): (usize, &FmpObject)| {
+                (o.name.as_str(), obj_offset + i * OBJECT_STRIDE, o.transform)
+            }),
+        )
+        .unwrap_or_else(|e| CollisionMesh {
+            triangles: Vec::new(),
+            warnings: vec![format!("collision: {e}")],
+        });
+
         Ok(Self {
             objects,
             nsk_paths,
             emb_paths,
             emm_paths,
             ema_paths,
+            collision: Arc::new(collision),
         })
     }
 

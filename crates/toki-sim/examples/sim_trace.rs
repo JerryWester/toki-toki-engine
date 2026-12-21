@@ -1,4 +1,5 @@
-//! Prints one checksum per frame for the scripted scenario.
+//! Prints one checksum per frame for the scripted scenario: first in the open
+//! training arena, then in a walled stage with triangle collision.
 //!
 //! CI runs this natively and on `wasm32-wasip1`, then diffs the two outputs:
 //! any difference means the sim rounds differently on the web build, which
@@ -13,7 +14,7 @@
 
 use std::sync::Arc;
 
-use toki_sim::scenario::{ScriptedInputs, demo_bac, demo_bcm};
+use toki_sim::scenario::{ScriptedInputs, demo_bac, demo_bcm, demo_world};
 use toki_sim::{BacSet, BattleWorld, BcmSet, Simulation, SpawnTransform};
 
 fn main() {
@@ -30,9 +31,14 @@ fn main() {
         f.set_bcm(Arc::clone(&bcm));
         f.set_bac(Arc::clone(&bac));
     }
+    trace("open", world, frames);
+    trace("walled", demo_world(true), frames);
+}
+
+fn trace(name: &str, mut world: BattleWorld, frames: usize) {
     let mut inputs = ScriptedInputs::new(1, 2);
     for frame in 1..=frames {
         world.advance(&inputs.next_tick());
-        println!("{frame} {:016x}", world.checksum());
+        println!("{name} {frame} {:016x}", world.checksum());
     }
 }

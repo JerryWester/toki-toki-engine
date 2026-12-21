@@ -10,7 +10,8 @@ use crate::mob_state::{
     ActivatorContext, MobShareState, activator_conditions_allow, activator_state_allows,
 };
 use crate::pad::PadLayout;
-use crate::terrain::Heightfield;
+use crate::stage_mesh::Body;
+use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 use toki_formats::bcm::BcmEntry;
 
@@ -27,6 +28,8 @@ pub struct Fighter {
     pub name: &'static str,
     pub team: Team,
     pub position: Vec3,
+    /// Size of the collision capsule (`Mob +0x300` / `+0x304`).
+    pub body: Body,
     pub velocity: Vec3,
     pub facing: Vec3,
     /// Current and maximum HP.
@@ -136,6 +139,7 @@ impl Fighter {
             name,
             team,
             position,
+            body: Body::default(),
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             health: 20_000.0,
@@ -250,13 +254,20 @@ impl Fighter {
         right * local.x + Vec3::Y * local.y - fwd * local.z
     }
 
-    /// Keeps the body on the ground (or above it, when airborne), below
-    /// the ceiling and inside the arena.
-    pub fn constrain(&mut self, terrain: &Heightfield, arena_radius: f32, ceiling: f32) {
-        self.floor = terrain.height_at_point(self.position);
-        let floor = self.floor + FIGHTER_HALF_HEIGHT;
-        if self.position.y < floor || !self.airborne {
-            self.position.y = floor;
+    /// Moves the body from `from` to its current position as far as the
+    /// stage allows, and keeps it below the ceiling and inside the arena.
+    pub fn constrain(&mut self, from: Vec3, terrain: &Terrain, arena_radius: f32, ceiling: f32) {
+        let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
+        let mut to = self.position;
+        if !self.airborne {
+            // On foot the floor sets the height; an action's own vertical
+            // motion does not lift the body off it.
+            to.y = from.y;
+        }
+        let moved = terrain.move_body(from - to_feet, to - to_feet, self.body, self.airborne);
+        self.floor = moved.floor;
+        self.position = moved.feet + to_feet;
+        if moved.feet.y <= moved.floor {
             self.velocity.y = self.velocity.y.max(0.0);
         }
         if self.position.y > ceiling {
@@ -279,6 +290,14 @@ impl Checksum for Team {
     }
 }
 
+impl Checksum for Body {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self { height, radius } = self;
+        height.checksum(h);
+        radius.checksum(h);
+    }
+}
+
 impl Checksum for Fighter {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
@@ -286,6 +305,7 @@ impl Checksum for Fighter {
             name,
             team,
             position,
+            body,
             velocity,
             facing,
             health,
@@ -310,6 +330,7 @@ impl Checksum for Fighter {
         name.checksum(h);
         team.checksum(h);
         position.checksum(h);
+        body.checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
         health.checksum(h);
