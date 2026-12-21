@@ -38,6 +38,10 @@ impl std::error::Error for TranslateError {}
 
 type Result<T> = std::result::Result<T, TranslateError>;
 
+/// Raise this whenever the generated WGSL or its bindings change, so saved
+/// translations ([`crate::wgsl_cache`]) are redone.
+pub const TRANSLATOR_VERSION: u32 = 1;
+
 fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(TranslateError(msg.into()))
 }

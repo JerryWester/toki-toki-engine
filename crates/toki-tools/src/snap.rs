@@ -1,9 +1,11 @@
-//! `toki-snap`: renders one character offscreen to a PNG, to compare the
-//! game's translated shaders with the engine's own.
+//! `toki-snap`: renders one character offscreen to a PNG, alone or on a
+//! stage, to compare the game's translated shaders with the engine's own.
 //!
 //! ```text
 //! toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine]
-//!           [--size 512x768] [--yaw DEG] [--frame N]
+//!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
+//!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
+//!           [--shader-cache FILE]
 //! ```
 //!
 //! Reads the character and `adam_shader/*.emz` in place from the CPK. Works
@@ -16,11 +18,15 @@ use std::io::BufReader;
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::{CharaDef, build_character};
 use toki_formats::cpk::CpkReader;
+use toki_formats::fmp::Fmp;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
-use toki_render::camera::CameraUniform;
+use toki_formats::stage::{StageAsset, StageDef, build_stage, map_path};
+use toki_formats::wgsl_cache::WgslCache;
+use toki_render::camera::{CameraUniform, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::lighting::SceneLighting;
+use toki_render::stage::StageGpu;
 use wgpu::util::DeviceExt;
 
 type Error = Box<dyn std::error::Error>;
@@ -28,23 +34,78 @@ type Error = Box<dyn std::error::Error>;
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+fn vec3(s: &str) -> Result<Vec3, Error> {
+    let v = s
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<f32>, _>>()?;
+    let v: [f32; 3] = v.try_into().map_err(|_| "expected X,Y,Z")?;
+    Ok(v.into())
+}
+
+fn load_stage(cpk: &mut CpkReader<BufReader<File>>, code: &str) -> Result<StageAsset, Error> {
+    let map = map_path(code);
+    let def = if cpk.toc.find(&map).is_some() {
+        StageDef::from_fmp(code, &Fmp::parse(&cpk.read(&map)?)?)
+    } else {
+        StageDef::resolve(&cpk.toc, code).ok_or("stage not found")?
+    };
+    let mut files = HashMap::new();
+    for path in def.required_paths().into_iter().chain(def.optional_paths()) {
+        if cpk.toc.find(&path).is_some() {
+            let bytes = cpk.read(&path)?;
+            files.insert(path, bytes);
+        }
+    }
+    let stage = build_stage(&def, &|p: &str| files.get(p).map(Vec::as_slice))?;
+    for w in &stage.warnings {
+        log::warn!("stage {code}: {w}");
+    }
+    Ok(stage)
+}
+
 fn main() -> Result<(), Error> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+    )
+    .init();
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
     let mut overrides: Vec<(String, Vec<f32>)> = Vec::new();
-    let (mut chara, mut costume, mut engine, mut size, mut yaw, mut frame) =
-        ("GOK".to_owned(), 0u32, false, (512u32, 768u32), 180.0f32, 0.0f32);
+    let (mut chara, mut costume, mut engine, mut size, mut yaw, mut frame) = (
+        "GOK".to_owned(),
+        0u32,
+        false,
+        (512u32, 768u32),
+        180.0f32,
+        0.0f32,
+    );
+    let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
+    let (mut eye, mut look, mut at, mut time) = (
+        Vec3::new(0.0, 1.0, -3.2),
+        Vec3::new(0.0, 0.95, 0.0),
+        Vec3::ZERO,
+        0.0f32,
+    );
     while let Some(a) = args.next() {
         match a.as_str() {
             "--chara" => chara = args.next().ok_or("--chara")?,
             "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
             "--engine" => engine = true,
+            "--stage" => stage_code = Some(args.next().ok_or("--stage")?),
+            "--shader-cache" => shader_cache = Some(args.next().ok_or("--shader-cache")?),
+            "--eye" => eye = vec3(&args.next().ok_or("--eye")?)?,
+            "--look" => look = vec3(&args.next().ok_or("--look")?)?,
+            "--at" => at = vec3(&args.next().ok_or("--at")?)?,
+            "--time" => time = args.next().ok_or("--time")?.parse()?,
             // --set g_vColor2_PS=0,0,0,1
             "--set" => {
                 let v = args.next().ok_or("--set")?;
                 let (name, values) = v.split_once('=').ok_or("--set NAME=a,b,c,d")?;
-                let values = values.split(',').map(str::parse).collect::<Result<Vec<f32>, _>>()?;
+                let values = values
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<f32>, _>>()?;
                 overrides.push((name.to_owned(), values));
             }
             "--yaw" => yaw = args.next().ok_or("--yaw")?.parse()?,
@@ -58,7 +119,9 @@ fn main() -> Result<(), Error> {
         }
     }
     let [cpk_path, out_path] = &positional[..] else {
-        eprintln!("usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N]");
+        eprintln!(
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE]"
+        );
         std::process::exit(2);
     };
 
@@ -69,6 +132,9 @@ fn main() -> Result<(), Error> {
         files.insert(path.clone(), cpk.read(&path)?);
     }
     let asset = build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice))?;
+    let stage = stage_code
+        .map(|code| load_stage(&mut cpk, &code))
+        .transpose()?;
     let mut archive = ShaderArchive::new();
     if !engine {
         let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
@@ -82,15 +148,21 @@ fn main() -> Result<(), Error> {
     }
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
     log::info!("adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
 
     let (w, h) = size;
     let target = |format, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -100,16 +172,28 @@ fn main() -> Result<(), Error> {
             texture_binding_view_dimension: None,
         })
     };
-    let color = target(COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    let color = target(
+        COLOR,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
     let depth = target(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT);
 
-    let lighting = SceneLighting::default();
-    let eye = Vec3::new(0.0, 1.0, -3.2);
-    let look = Vec3::new(0.0, 0.95, 0.0);
+    let scene_entry = stage.as_ref().and_then(|s| s.lighting.scene.as_ref());
+    let lighting = scene_entry.map_or_else(SceneLighting::fallback, SceneLighting::from_spm);
     let aspect = w as f32 / h as f32;
     let view = glam::camera::lh::view::look_at_mat4(eye, look, Vec3::Y);
-    let projection = glam::camera::lh::proj::directx::perspective(40f32.to_radians(), aspect, 0.1, 100.0);
-    let camera = CameraUniform::new(projection * view, eye, (look - eye).normalize(), 0.0, &lighting);
+    let projection =
+        glam::camera::lh::proj::directx::perspective(40f32.to_radians(), aspect, 0.1, 5000.0);
+    let scene = SceneView {
+        view,
+        projection,
+        eye,
+        lighting: &lighting,
+        time,
+        screen: size,
+        overrides: &overrides,
+    };
+    let camera = CameraUniform::new(&scene);
     let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(&camera),
@@ -131,16 +215,68 @@ fn main() -> Result<(), Error> {
     let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &camera_bgl,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: camera_buffer.as_entire_binding(),
+        }],
     });
 
     let pipeline = CharaPipeline::new(&device, &camera_bgl, COLOR, DEPTH);
-    let mut cache = (!engine).then(|| GameShaderCache::new(archive, COLOR, DEPTH));
-    let mut gpu = CharaGpu::new(&device, &queue, &pipeline, &asset, cache.as_mut());
-    log::info!("{} of {} draws use the game's shaders", gpu.game_shader_draws(), asset.draws.len());
-    let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), Vec3::ZERO);
+    let saved = match &shader_cache {
+        Some(path) => WgslCache::from_bytes(&std::fs::read(path).unwrap_or_default()),
+        None => WgslCache::default(),
+    };
+    log::info!("{} saved shaders", saved.len());
+    let started = std::time::Instant::now();
+    let mut cache = (!engine).then(|| GameShaderCache::new(archive, saved, COLOR, DEPTH));
+    let mut stage_gpu = stage.as_ref().map(|s| {
+        StageGpu::new(
+            &device,
+            &queue,
+            &camera_bgl,
+            COLOR,
+            DEPTH,
+            s,
+            cache.as_mut(),
+        )
+    });
+    let environment_toon = stage
+        .as_ref()
+        .and_then(|s| s.lighting.environment_toon.as_ref());
+    let mut gpu = CharaGpu::new(
+        &device,
+        &queue,
+        &pipeline,
+        &asset,
+        cache.as_mut(),
+        environment_toon,
+    );
+    log::info!("uploaded in {:.2?}", started.elapsed());
+    if let (Some(path), Some(blob)) = (
+        &shader_cache,
+        cache.as_mut().and_then(|c| c.wgsl_cache().take_unsaved()),
+    ) {
+        std::fs::write(path, blob)?;
+    }
+    log::info!(
+        "{} of {} draws use the game's shaders",
+        gpu.game_shader_draws(),
+        asset.draws.len()
+    );
+    let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), at);
     gpu.update_pose(&queue, model, frame);
-    gpu.update_game_constants(&queue, view, projection, eye, &lighting, size, &overrides);
+    // Twice, because the first frame also works out the material values.
+    for frame in ["first", "next"] {
+        let started = std::time::Instant::now();
+        gpu.update_game_constants(&queue, &scene);
+        if let Some(s) = &mut stage_gpu {
+            s.update_game_constants(&queue, &scene);
+        }
+        log::info!(
+            "{frame} frame: filled shader constants in {:.2?}",
+            started.elapsed()
+        );
+    }
 
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
@@ -152,21 +288,35 @@ fn main() -> Result<(), Error> {
                 view: &color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.55, b: 0.6, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.5,
+                        g: 0.55,
+                        b: 0.6,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(s) = &stage_gpu {
+            s.draw_opaque(&mut pass, &camera_bg, eye);
+        }
         gpu.draw(&mut pass, &pipeline, &camera_bg);
+        if let Some(s) = &stage_gpu {
+            s.draw_transparent(&mut pass, &camera_bg, eye);
+        }
     }
     let row = (w * 4).div_ceil(256) * 256;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -179,9 +329,17 @@ fn main() -> Result<(), Error> {
         color.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(h),
+            },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([encoder.finish()]);
     readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -217,7 +375,10 @@ fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     ihdr.extend(h.to_be_bytes());
     ihdr.extend([8, 6, 0, 0, 0]);
     chunk(b"IHDR", &ihdr);
-    chunk(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    chunk(
+        b"IDAT",
+        &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
+    );
     chunk(b"IEND", &[]);
     out
 }

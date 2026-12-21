@@ -15,13 +15,14 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
 
+use crate::Result;
 use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
-use crate::emd::{EmdSubmesh, EmdTextureDef, vertex_flags};
+use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
 use crate::fmp::Fmp;
-use crate::Result;
+use crate::spm::{Spm, SpmEntry, stage_spm_path};
 
 /// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
 pub const HYPERBOLIC_TIME_CHAMBER: &str = "BFsei";
@@ -36,6 +37,18 @@ pub fn map_path(code: &str) -> String {
 /// Archive path to a stage's event/spawn `#FMP` map (`VS_INIT_POS_*`, etc.).
 pub fn eve_map_path(code: &str) -> String {
     format!("{STAGE_ROOT}/{code}_EVE.map")
+}
+
+/// Archive path to a stage's environment cubemap bank (glass and `ENVMAP` materials).
+pub fn environment_cube_path(code: &str) -> String {
+    format!("{STAGE_ROOT}/{code}/{code}ENV.emb")
+}
+
+/// Archive paths to a stage's environment toon texture, best match first. The
+/// toon shaders add it to fighters by world normal (`SceneEnvToonManager`).
+pub fn environment_toon_paths(code: &str) -> [String; 2] {
+    const DIR: &str = "data/lighting/environment";
+    [format!("{DIR}/{code}.emb"), format!("{DIR}/cmn.emb")]
 }
 
 /// Named world-space spawn/event marker extracted from stage `#FMP` files.
@@ -187,7 +200,12 @@ impl StageDef {
 
         let mut stems: Vec<String> = toc
             .with_prefix(&dir)
-            .filter_map(|e| e.path.strip_prefix(&dir)?.strip_suffix(".nsk").map(str::to_owned))
+            .filter_map(|e| {
+                e.path
+                    .strip_prefix(&dir)?
+                    .strip_suffix(".nsk")
+                    .map(str::to_owned)
+            })
             .filter(|stem| !stem.contains('/'))
             .filter(|stem| is_default_model(stem, code, exists(&format!("{dir}{stem}.ema"))))
             .collect();
@@ -237,6 +255,18 @@ impl StageDef {
         }
         out
     }
+
+    /// Lighting files to read when the archive has them; a stage without
+    /// them still loads.
+    pub fn optional_paths(&self) -> Vec<String> {
+        let [toon, common_toon] = environment_toon_paths(&self.code);
+        vec![
+            stage_spm_path(&self.code),
+            environment_cube_path(&self.code),
+            toon,
+            common_toon,
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,13 +285,10 @@ pub struct StageMaterial {
     /// Index into [`StageAsset::textures`].
     pub albedo: Option<usize>,
     pub lightmap: Option<usize>,
-    /// Multiplier applied to lightmap RGB (`2.0` for XV2 `U2_MUV` double-bright lightmaps).
-    pub lightmap_scale: f32,
     pub blend: BlendMode,
     /// Alpha test reference for [`BlendMode::AlphaTest`]: pixels pass when
     /// `alpha >= alpha_test_ref` (see [`alpha_test_reference`]).
     pub alpha_test_ref: f32,
-    pub unlit: bool,
     pub opacity: f32,
     pub uv_tile: [f32; 2],
     pub uv2_tile: [f32; 2],
@@ -280,6 +307,7 @@ pub struct StageVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub uv2: [f32; 2],
+    pub tangent: [f32; 3],
     pub color: [u8; 4],
 }
 
@@ -290,6 +318,35 @@ pub struct StageTexture {
     pub srgb: bool,
 }
 
+/// One texture slot of a stage draw, as the game's shaders sample it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageTextureSlot {
+    /// Index into [`StageAsset::textures`]; `None` when it could not be decoded.
+    pub texture: Option<usize>,
+    pub address_u: TextureAddress,
+    pub address_v: TextureAddress,
+    pub tile: [f32; 2],
+}
+
+/// What the renderer needs to draw with the game's own shader.
+#[derive(Debug, Clone)]
+pub struct StageGameMaterial {
+    pub emm: EmmMaterial,
+    /// The submesh's textures, in slot order (`Texture_ImageSampler0`, ...).
+    pub slots: Vec<StageTextureSlot>,
+}
+
+/// A stage's lighting files, decoded.
+#[derive(Debug, Clone, Default)]
+pub struct StageLighting {
+    /// The first entry of the stage's `.spm`.
+    pub scene: Option<SpmEntry>,
+    /// Texture the toon shaders add to fighters (two rows, by world normal).
+    pub environment_toon: Option<RgbaImage>,
+    /// Faces of the environment cubemap.
+    pub environment_cube: Option<Vec<RgbaImage>>,
+}
+
 /// A single draw: world-space geometry with one material.
 #[derive(Debug, Clone)]
 pub struct StageDraw {
@@ -297,6 +354,8 @@ pub struct StageDraw {
     pub vertices: Vec<StageVertex>,
     pub indices: Vec<u32>,
     pub material: StageMaterial,
+    /// The `.emm` material and textures behind `material`, when there is one.
+    pub game: Option<StageGameMaterial>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
 }
@@ -308,6 +367,7 @@ pub struct StageAsset {
     pub draws: Vec<StageDraw>,
     pub textures: Vec<StageTexture>,
     pub markers: HashMap<String, SpawnMarker>,
+    pub lighting: StageLighting,
     pub warnings: Vec<String>,
 }
 
@@ -400,7 +460,9 @@ impl StageAsset {
                     .iter()
                     .filter_map(|t| ray_down_triangle(origin, t[0], t[1], t[2]))
                     .map(|t| y_max - t)
-                    .fold(None, |acc: Option<f32>, y| Some(acc.map_or(y, |a| a.max(y))));
+                    .fold(None, |acc: Option<f32>, y| {
+                        Some(acc.map_or(y, |a| a.max(y)))
+                    });
                 out.push(best);
             }
         }
@@ -457,26 +519,25 @@ fn bone_world_matrices(esk: &Esk) -> Vec<Mat4> {
         .collect()
 }
 
-fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, bool, f32) {
+fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, f32) {
     let Some(mat) = mat else {
-        return (BlendMode::Opaque, false, 1.0);
+        return (BlendMode::Opaque, 1.0);
     };
     let shader = mat.shader.as_str();
     let p = |n: &str| mat.param(n).map(|p| p.as_f32());
     let alpha_blend = p("AlphaBlend").unwrap_or(0.0) >= 0.5;
-    let unlit = shader.starts_with("T1") || shader.starts_with("T2") || shader.contains("Emission");
 
     if shader.to_ascii_lowercase().contains("glass") {
         // Glass_TransTex is translucent only when AlphaBlend=1 (e.g. hourglass glass);
         // opaque glowing orbs (blueball) omit AlphaBlend.
         return if alpha_blend {
-            (BlendMode::AlphaBlend, false, 0.38)
+            (BlendMode::AlphaBlend, 0.38)
         } else {
-            (BlendMode::Opaque, true, 1.0)
+            (BlendMode::Opaque, 1.0)
         };
     }
     if shader.contains("Reflect") {
-        return (BlendMode::AlphaBlend, false, 0.45);
+        return (BlendMode::AlphaBlend, 0.45);
     }
     if alpha_blend {
         // Eva::EmMaterial::BeginContext: type 0 alpha, 1 additive, 2 subtractive.
@@ -490,12 +551,12 @@ fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, bool, f32) {
         } else {
             p("MatCol0A").unwrap_or(1.0).clamp(0.0, 1.0)
         };
-        return (mode, unlit, scale_a);
+        return (mode, scale_a);
     }
     if shader.contains("_PT") || p("AlphaTest").unwrap_or(0.0) > 0.0 {
-        return (BlendMode::AlphaTest, unlit, 1.0);
+        return (BlendMode::AlphaTest, 1.0);
     }
-    (BlendMode::Opaque, unlit, 1.0)
+    (BlendMode::Opaque, 1.0)
 }
 
 /// The alpha test reference of a material, in `0..=1`.
@@ -546,6 +607,62 @@ impl TextureCache<'_> {
         self.decoded.insert(key, result);
         result
     }
+
+    /// The texture in whichever colour space it was already decoded for; the
+    /// game's shaders read the raw values either way.
+    fn get_raw(&mut self, emb_path: &str, def: &EmdTextureDef) -> Option<usize> {
+        let linear = (emb_path.to_owned(), def.texture_index, false);
+        let srgb = !matches!(self.decoded.get(&linear), Some(Some(_)));
+        self.get(emb_path, def, srgb)
+    }
+}
+
+/// Decodes the lighting files listed by [`StageDef::optional_paths`].
+fn build_lighting<'a>(
+    code: &str,
+    files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+    warnings: &mut Vec<String>,
+) -> StageLighting {
+    let mut read = |path: &str| -> Option<&'a [u8]> {
+        let bytes = files(path);
+        if bytes.is_none() {
+            warnings.push(format!("no {path}"));
+        }
+        bytes
+    };
+    let spm_path = stage_spm_path(code);
+    let spm = read(&spm_path).map(Spm::parse);
+    let toon = environment_toon_paths(code)
+        .iter()
+        .find_map(|p| files(p))
+        .map(first_image);
+    let cube = files(&environment_cube_path(code)).map(|b| {
+        let bank = Emb::parse(b)?;
+        let entry = bank
+            .entries
+            .first()
+            .ok_or(crate::FormatError::Unsupported("empty #EMB"))?;
+        dds::decode_dds_cube(&entry.data)
+    });
+
+    let mut keep = |what: &str, err: crate::FormatError| warnings.push(format!("{what}: {err}"));
+    let scene = spm.and_then(|r| r.map_err(|e| keep(&spm_path, e)).ok());
+    StageLighting {
+        scene: scene.and_then(|s| s.entries.into_iter().next()),
+        environment_toon: toon
+            .and_then(|r| r.map_err(|e| keep("environment toon texture", e)).ok()),
+        environment_cube: cube.and_then(|r| r.map_err(|e| keep("environment cubemap", e)).ok()),
+    }
+}
+
+/// The first texture of an `#EMB` bank.
+fn first_image(bytes: &[u8]) -> Result<RgbaImage> {
+    let bank = Emb::parse(bytes)?;
+    let entry = bank
+        .entries
+        .first()
+        .ok_or(crate::FormatError::Unsupported("empty #EMB"))?;
+    dds::decode_dds(&entry.data)
 }
 
 /// Builds a [`StageAsset`] from the files listed by [`StageDef::required_paths`].
@@ -610,8 +727,9 @@ pub fn build_stage<'a>(
                 // When the stage has a mirror floor, turn the white cloud floor plane into a
                 // translucent mist veil right at y = -0.02 so the mirrored sky/aurora/building
                 // show softly beneath it, matching Xenoverse 2's planar reflection.
-                let is_floor_veil =
-                    def.has_mirror_floor && !inst.is_reflection && mesh.name.starts_with("floorCloud");
+                let is_floor_veil = def.has_mirror_floor
+                    && !inst.is_reflection
+                    && mesh.name.starts_with("floorCloud");
                 if is_floor_veil {
                     // Lift floorCloud from y = -1.0 to y = -0.02 (just under the courtyard base).
                     world_xform.w_axis.y = -0.02;
@@ -635,13 +753,21 @@ pub fn build_stage<'a>(
         }
     }
 
+    let mut warnings = cache.warnings;
+    let lighting = build_lighting(&def.code, files, &mut warnings);
     Ok(StageAsset {
         code: def.code.clone(),
         draws,
         textures: cache.textures,
         markers: def.markers.clone(),
-        warnings: cache.warnings,
+        lighting,
+        warnings,
     })
+}
+
+/// UV repeat of a texture slot; zero means "not set".
+fn tile_of(d: &EmdTextureDef) -> [f32; 2] {
+    [d.tile_u, d.tile_v].map(|t| if t == 0.0 { 1.0 } else { t })
 }
 
 fn build_draw(
@@ -682,15 +808,18 @@ fn build_draw(
                 normal: n.into(),
                 uv: v.uv,
                 uv2: v.uv2,
+                tangent: transform
+                    .transform_vector3(Vec3::from(v.tangent))
+                    .normalize_or(Vec3::X)
+                    .into(),
                 color: v.color,
             }
         })
         .collect();
 
-    let (mut blend, mut unlit, mut opacity) = classify_material(material);
+    let (mut blend, mut opacity) = classify_material(material);
     if is_floor_veil {
         blend = BlendMode::AlphaBlend;
-        unlit = true;
         opacity = 0.68;
     }
 
@@ -707,7 +836,6 @@ fn build_draw(
         defs.first()
     };
 
-    let is_u2_lightmap = shader.starts_with("U2_MUV") && has_uv2;
     let lightmap_def = if shader.contains("MUV") && has_uv2 {
         defs.get(1)
     } else {
@@ -724,11 +852,24 @@ fn build_draw(
                 .and_then(|(p, d)| cache.get(p, d, true))
         });
 
-    // U2_MUV baked lightmaps are linear 2x-range maps (0.5 = neutral 1.0 brightness).
+    // The game multiplies the raw texture values, so decoding both as sRGB
+    // gives the same product in linear space.
     let lightmap = emb_path
         .zip(lightmap_def)
-        .and_then(|(p, d)| cache.get(p, d, !is_u2_lightmap));
-    let lightmap_scale = if is_u2_lightmap { 2.0 } else { 1.0 };
+        .and_then(|(p, d)| cache.get(p, d, true));
+
+    let game = material.map(|m| StageGameMaterial {
+        emm: m.clone(),
+        slots: defs
+            .iter()
+            .map(|d| StageTextureSlot {
+                texture: emb_path.and_then(|p| cache.get_raw(p, d)),
+                address_u: d.address_u(),
+                address_v: d.address_v(),
+                tile: tile_of(d),
+            })
+            .collect(),
+    });
 
     let scroll = material
         .map(|m| {
@@ -739,15 +880,7 @@ fn build_draw(
         })
         .unwrap_or([0.0; 2]);
 
-    let tile = |d: Option<&EmdTextureDef>| {
-        d.map(|d| {
-            [
-                if d.tile_u == 0.0 { 1.0 } else { d.tile_u },
-                if d.tile_v == 0.0 { 1.0 } else { d.tile_v },
-            ]
-        })
-        .unwrap_or([1.0; 2])
-    };
+    let tile = |d: Option<&EmdTextureDef>| d.map(tile_of).unwrap_or([1.0; 2]);
 
     Some(StageDraw {
         name: sub.name.clone(),
@@ -756,19 +889,18 @@ fn build_draw(
         material: StageMaterial {
             albedo,
             lightmap,
-            lightmap_scale,
             blend,
             alpha_test_ref: alpha_test_reference(material),
-            unlit,
             opacity,
             uv_tile: tile(albedo_def),
             uv2_tile: tile(lightmap_def),
-            // Scroll params are tuned for the game's 60 Hz frame step.
-            uv_scroll: [scroll[0] * 60.0, scroll[1] * 60.0],
+            // The shaders add `seconds * U` and subtract `seconds * V`.
+            uv_scroll: [scroll[0], -scroll[1]],
             use_vertex_color: sub.vertex_flags & vertex_flags::COLOR != 0,
             is_reflection,
             is_floor_veil,
         },
+        game,
         bounds_min: bmin,
         bounds_max: bmax,
     })

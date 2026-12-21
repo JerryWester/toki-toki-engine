@@ -1,84 +1,206 @@
 //! Scene lighting inputs for the character and stage shaders, ported from the
-//! CPU side of XV2's `xgcore.dll` (`dbxv2_slop_decomp`).
+//! CPU side of XV2's `xgcore.dll` and `render_pass_x64.dll`
+//! (`dbxv2_slop_decomp`). The values come from the stage's `.spm`
+//! ([`toki_formats::spm`]):
 //!
-//! The game's HLSL lives in its shader archives, which the decomp does not
-//! cover yet. What the decomp *does* recover is how the engine fills the
-//! shader constants each shader reads. This module ports those producers so
-//! the WGSL shaders receive the same inputs the original shaders do:
-//!
-//! - Default light, hemisphere and rim values: `Eva::EmShaderContext`
-//!   initializer (`src/xgcore/Eva/EmShaderContext.cpp`).
-//! - Light vector (`GlobalLightVec*`): `getLightVector` in
-//!   `src/xgcore/Eva/EmShaderDriverChain.cpp`.
-//! - Rim light (`GlobalRimLight`, PS `c17` / VS `c54`): `GetRimLightParameter`
-//!   in the same file.
-//! - Light colours (`MatDif*`, `MatSpc*`): `LightMaterialColor` / `LightColor`
-//!   in `src/xgcore/Eva/EmShaderDriverParam.cpp`.
-//!
-//! Battle stages override these through `Game::Common::LightingInterface`
-//! (`SetRimColor(color, front, back)`, `SetHemiSphere`, the main chara light)
-//! from the stage's `.spm`, which the engine does not parse yet; until then the
-//! renderer uses [`SceneLighting::battle_placeholder`].
+//! - The fighters' key light is stored in *view space*:
+//!   `Game::Common::Scene::UpdateLightMatrix` turns it by the inverse of the
+//!   main camera's view matrix each frame, so fighters are lit from the
+//!   camera's side whichever way they face. The stage's light is in world space.
+//! - Light vector (`g_vLightVec0`): `getLightVector` in
+//!   `src/xgcore/Eva/EmShaderDriverChain.cpp`, in object space.
+//! - Rim light (`g_vRimColor`): `GetRimLightParameter` in the same file.
+//! - Light and ambient colours (`MatDif*`, `MatSpc*`, `MatAmb*`):
+//!   `src/xgcore/Eva/EmShaderDriverParam.cpp`.
+//! - Fog: `EmShaderContext::ApplyFogParameter`.
 //!
 //! Everything here is render-only and never feeds `toki-sim`.
 
-use glam::{Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
+use toki_formats::spm::{Hemisphere, SpmEntry, SpmFog, SpmLight};
 
-/// One scene's lighting state, in the units of `Eva::EmShaderContext`.
+/// A directional light in the units of `Eva::EmShaderContext`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyLight {
+    /// The direction the light *travels*.
+    pub direction: Vec3,
+    /// RGB plus intensity in `w`.
+    pub diffuse: Vec4,
+    /// RGB plus intensity in `w`.
+    pub specular: Vec4,
+}
+
+impl KeyLight {
+    /// `EmShaderContext`'s initial light: white, straight down.
+    pub const EVA_DEFAULT: Self = Self {
+        direction: Vec3::NEG_Y,
+        diffuse: Vec4::ONE,
+        specular: Vec4::ONE,
+    };
+
+    /// The unit vector from a surface towards the light, in the space of a
+    /// model placed by `model` (`getLightVector`: turned by the inverse world
+    /// rotation, normalized and negated). A zero direction stays zero.
+    pub fn object_vector(&self, model: Mat4) -> Vec3 {
+        -model
+            .inverse()
+            .transform_vector3(self.direction)
+            .normalize_or_zero()
+    }
+}
+
+impl From<SpmLight> for KeyLight {
+    fn from(l: SpmLight) -> Self {
+        Self {
+            direction: l.direction.into(),
+            diffuse: l.diffuse.into(),
+            specular: l.specular.into(),
+        }
+    }
+}
+
+/// Upper, middle and lower ambient colours: RGB plus intensity in `w`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HemisphereLight {
+    pub upper: Vec4,
+    pub middle: Vec4,
+    pub lower: Vec4,
+}
+
+impl HemisphereLight {
+    pub const WHITE: Self = Self {
+        upper: Vec4::ONE,
+        middle: Vec4::ONE,
+        lower: Vec4::ONE,
+    };
+
+    /// `getHemiSphereCoeffA/B/C`: ambient as a quadratic in the normal's
+    /// height; the shader combines them. `w = 1`.
+    pub fn coefficients(&self) -> [Vec4; 3] {
+        let [u, m, l] = [self.upper, self.middle, self.lower].map(|c| c.truncate() * c.w);
+        [
+            ((l + u - m * 2.0) * 0.25).extend(1.0),
+            ((u - l) * 0.5).extend(1.0),
+            ((m * 2.0 + l + u) * 0.25).extend(1.0),
+        ]
+    }
+}
+
+impl From<Hemisphere> for HemisphereLight {
+    fn from(h: Hemisphere) -> Self {
+        Self {
+            upper: h.upper.into(),
+            middle: h.middle.into(),
+            lower: h.lower.into(),
+        }
+    }
+}
+
+/// Distance fog. Shaders blend towards `colour * multiply + add`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fog {
+    pub enabled: bool,
+    pub multiply: Vec4,
+    pub add: Vec4,
+    pub start: f32,
+    pub end: f32,
+}
+
+impl Fog {
+    pub const OFF: Self = Self {
+        enabled: false,
+        multiply: Vec4::ONE,
+        add: Vec4::ZERO,
+        start: 1000.0,
+        end: 2000.0,
+    };
+
+    /// `g_vFog`: `z + w * depth` is 1 at `start` and 0 at `end`.
+    pub fn parameter(&self) -> Vec4 {
+        let span = self.end - self.start;
+        let scale = if span != 0.0 { 1.0 / span } else { 0.0 };
+        Vec4::new(self.start, self.end, scale * self.end, -scale)
+    }
+}
+
+impl From<SpmFog> for Fog {
+    fn from(f: SpmFog) -> Self {
+        Self {
+            enabled: f.enabled,
+            multiply: f.multiply.into(),
+            add: f.add.into(),
+            start: f.start,
+            end: f.end,
+        }
+    }
+}
+
+/// One scene's lighting state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLighting {
-    /// `m_light_direction[0]`: the direction the key light *travels*
-    /// (EmShaderContext default `(0, -1, 0)`, straight down).
-    pub direction: Vec3,
-    /// `m_light_diffuse[0]`: RGB plus intensity in `w`.
-    pub diffuse: Vec4,
-    /// `m_light_specular[0]`: RGB plus intensity in `w`.
-    pub specular: Vec4,
+    /// The fighters' light; its direction is in view space
+    /// (see [`Self::chara_light_world`]).
+    pub chara_light: KeyLight,
+    pub chara_hemisphere: HemisphereLight,
     /// `m_rim_color`: RGB plus intensity in `w` (default white).
     pub rim_color: Vec4,
     /// `m_rim_param[0]`: rim strength when the camera looks along the light (front lit).
     pub rim_front: f32,
     /// `m_rim_param[1]`: rim strength when the camera looks into the light (back lit).
     pub rim_back: f32,
+    /// The stage's light, in world space.
+    pub stage_light: KeyLight,
+    pub stage_hemisphere: HemisphereLight,
+    pub fog: Fog,
+    pub shadow_color: Vec4,
 }
 
 impl SceneLighting {
-    /// The exact values `Eva::EmShaderContext` initializes itself with.
-    pub fn eva_default() -> Self {
+    /// For stages without a readable `.spm`: the fighter light direction
+    /// nearly every stage uses, and white light on the stage.
+    pub fn fallback() -> Self {
         Self {
-            direction: Vec3::new(0.0, -1.0, 0.0),
-            diffuse: Vec4::ONE,
-            specular: Vec4::ONE,
+            chara_light: KeyLight {
+                direction: Vec3::new(-0.70, 0.30, 0.65),
+                ..KeyLight::EVA_DEFAULT
+            },
+            chara_hemisphere: HemisphereLight::WHITE,
             rim_color: Vec4::ONE,
             rim_front: 0.0,
             rim_back: 1.0,
+            stage_light: KeyLight::EVA_DEFAULT,
+            stage_hemisphere: HemisphereLight::WHITE,
+            fog: Fog::OFF,
+            shadow_color: Vec4::new(0.25, 0.25, 0.25, 0.0),
         }
     }
 
-    /// Eva defaults with the engine's existing oblique key light, which reads better
-    /// than the straight-down default until the stage `.spm` light is parsed.
-    pub fn battle_placeholder() -> Self {
+    pub fn from_spm(e: &SpmEntry) -> Self {
         Self {
-            direction: -Vec3::new(0.45, 0.85, 0.35).normalize(),
-            ..Self::eva_default()
+            chara_light: e.chara_light.into(),
+            chara_hemisphere: e.chara_hemisphere.into(),
+            rim_color: e.rim_color.into(),
+            rim_front: e.rim_front,
+            rim_back: e.rim_back,
+            stage_light: e.stage_light.into(),
+            stage_hemisphere: e.stage_hemisphere.into(),
+            fog: e.fog.into(),
+            shadow_color: e.shadow_color.into(),
         }
     }
 
-    /// `getLightVector`: the unit vector from the surface towards the light
-    /// (the light direction normalized and negated). A zero direction stays zero.
-    pub fn light_vector(&self) -> Vec3 {
-        let length = self.direction.length();
-        let v = if length != 0.0 {
-            self.direction / length
-        } else {
-            self.direction
-        };
-        -v
+    /// The fighters' light turned into world space for this frame's view
+    /// matrix (`Scene::UpdateLightMatrix`).
+    pub fn chara_light_world(&self, view: Mat4) -> KeyLight {
+        KeyLight {
+            direction: view.inverse().transform_vector3(self.chara_light.direction),
+            ..self.chara_light
+        }
     }
 
     /// `LightColor`: a light's RGB scaled by its intensity (`w`), `w = 1`.
     pub fn light_color(color: Vec4) -> Vec4 {
-        Vec4::new(color.x * color.w, color.y * color.w, color.z * color.w, 1.0)
+        (color.truncate() * color.w).extend(1.0)
     }
 
     /// `GetRimLightParameter`: the rim colour for the current view.
@@ -90,10 +212,11 @@ impl SceneLighting {
     /// by the blended strength; `w` is the blended strength with both ends clamped
     /// at zero.
     ///
-    /// `view_forward` is the third column of the game's view matrix, i.e. the
-    /// direction the camera looks; like the game, neither vector is normalized here.
-    pub fn rim_light_parameter(&self, view_forward: Vec3) -> Vec4 {
-        let t = (1.0 - view_forward.dot(self.direction)) * 0.5;
+    /// `light_direction` is in world space; `view_forward` is the third column of
+    /// the game's view matrix, i.e. the direction the camera looks. Like the game,
+    /// neither vector is normalized here.
+    pub fn rim_light_parameter(&self, light_direction: Vec3, view_forward: Vec3) -> Vec4 {
+        let t = (1.0 - view_forward.dot(light_direction)) * 0.5;
         let premultiplied = self.rim_color.truncate() * self.rim_color.w;
         let a = premultiplied * self.rim_front;
         let b = premultiplied * self.rim_back;
@@ -106,13 +229,14 @@ impl SceneLighting {
 
 impl Default for SceneLighting {
     fn default() -> Self {
-        Self::battle_placeholder()
+        Self::fallback()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Quat;
 
     fn close(a: Vec4, b: Vec4) -> bool {
         (a - b).abs().max_element() < 1e-6
@@ -120,22 +244,70 @@ mod tests {
 
     #[test]
     fn light_vector_negates_and_normalizes() {
-        let l = SceneLighting {
-            direction: Vec3::new(0.0, -2.0, 0.0),
-            ..SceneLighting::eva_default()
+        let light = |direction| KeyLight {
+            direction,
+            ..KeyLight::EVA_DEFAULT
         };
-        assert_eq!(l.light_vector(), Vec3::Y);
-        let zero = SceneLighting {
-            direction: Vec3::ZERO,
-            ..SceneLighting::eva_default()
-        };
-        assert_eq!(zero.light_vector(), Vec3::ZERO);
+        assert_eq!(
+            light(Vec3::new(0.0, -2.0, 0.0)).object_vector(Mat4::IDENTITY),
+            Vec3::Y
+        );
+        assert_eq!(light(Vec3::ZERO).object_vector(Mat4::IDENTITY), Vec3::ZERO);
     }
 
     #[test]
-    fn placeholder_keeps_engine_light() {
-        let v = SceneLighting::battle_placeholder().light_vector();
-        assert!((v - Vec3::new(0.45, 0.85, 0.35).normalize()).length() < 1e-6);
+    fn light_vector_is_in_object_space() {
+        // A model turned to face the light sees it straight ahead, wherever it stands.
+        let model =
+            Mat4::from_rotation_translation(Quat::from_rotation_y(0.7), Vec3::new(5.0, 1.0, 2.0));
+        let towards = model.transform_vector3(Vec3::Z);
+        let light = KeyLight {
+            direction: -towards,
+            ..KeyLight::EVA_DEFAULT
+        };
+        assert!((light.object_vector(model) - Vec3::Z).length() < 1e-6);
+    }
+
+    #[test]
+    fn chara_light_follows_the_camera() {
+        // Whichever way the camera looks, the light reaches the side facing it.
+        let lighting = SceneLighting::fallback();
+        for eye in [
+            Vec3::new(0.0, 1.0, -5.0),
+            Vec3::new(4.0, 2.0, 3.0),
+            Vec3::new(-6.0, 0.0, 1.0),
+        ] {
+            let view = glam::camera::lh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+            let towards_light = lighting
+                .chara_light_world(view)
+                .object_vector(Mat4::IDENTITY);
+            assert!(towards_light.dot(eye.normalize()) > 0.5);
+        }
+    }
+
+    #[test]
+    fn hemisphere_coefficients_match_the_three_colours() {
+        let h = HemisphereLight {
+            upper: Vec4::new(1.0, 0.5, 0.0, 2.0),
+            middle: Vec4::new(0.5, 0.5, 0.5, 1.0),
+            lower: Vec4::new(0.25, 0.0, 1.0, 1.0),
+        };
+        let [a, b, c] = h.coefficients();
+        assert!(close(a, Vec4::new((0.25 + 2.0 - 1.0) / 4.0, 0.0, 0.0, 1.0)));
+        assert!(close(b, Vec4::new(0.875, 0.5, -0.5, 1.0)));
+        assert!(close(c, Vec4::new((1.0 + 0.25 + 2.0) / 4.0, 0.5, 0.5, 1.0)));
+    }
+
+    #[test]
+    fn fog_factor_runs_from_start_to_end() {
+        let p = Fog {
+            start: 30.0,
+            end: 500.0,
+            ..Fog::OFF
+        }
+        .parameter();
+        assert!((p.z + p.w * 30.0 - 1.0).abs() < 1e-6);
+        assert!((p.z + p.w * 500.0).abs() < 1e-6);
     }
 
     #[test]
@@ -144,16 +316,16 @@ mod tests {
             rim_color: Vec4::new(1.0, 0.5, 0.25, 0.5),
             rim_front: 0.2,
             rim_back: 0.8,
-            ..SceneLighting::eva_default()
+            ..SceneLighting::fallback()
         };
         // Light travels -Y. Camera looking down (+light): front lit, t = 0.
-        let front = l.rim_light_parameter(Vec3::NEG_Y);
+        let front = l.rim_light_parameter(Vec3::NEG_Y, Vec3::NEG_Y);
         assert!(close(front, Vec4::new(0.1, 0.05, 0.025, 0.2)));
         // Camera looking up into the light: back lit, t = 1.
-        let back = l.rim_light_parameter(Vec3::Y);
+        let back = l.rim_light_parameter(Vec3::NEG_Y, Vec3::Y);
         assert!(close(back, Vec4::new(0.4, 0.2, 0.1, 0.8)));
         // Perpendicular: halfway.
-        let side = l.rim_light_parameter(Vec3::X);
+        let side = l.rim_light_parameter(Vec3::NEG_Y, Vec3::X);
         assert!(close(side, Vec4::new(0.25, 0.125, 0.0625, 0.5)));
     }
 
@@ -162,18 +334,24 @@ mod tests {
         let l = SceneLighting {
             rim_front: -1.0,
             rim_back: 1.0,
-            ..SceneLighting::eva_default()
+            ..SceneLighting::fallback()
         };
         // w uses max(front, 0); the colour keeps the signed blend.
-        let front = l.rim_light_parameter(Vec3::NEG_Y);
+        let front = l.rim_light_parameter(Vec3::NEG_Y, Vec3::NEG_Y);
         assert!(close(front, Vec4::new(-1.0, -1.0, -1.0, 0.0)));
     }
 
     #[test]
-    fn eva_default_rim_is_off_when_front_lit() {
-        let l = SceneLighting::eva_default();
-        assert!(close(l.rim_light_parameter(Vec3::NEG_Y), Vec4::ZERO));
-        assert!(close(l.rim_light_parameter(Vec3::Y), Vec4::ONE));
+    fn default_rim_is_off_when_front_lit() {
+        let l = SceneLighting::fallback();
+        assert!(close(
+            l.rim_light_parameter(Vec3::NEG_Y, Vec3::NEG_Y),
+            Vec4::ZERO
+        ));
+        assert!(close(
+            l.rim_light_parameter(Vec3::NEG_Y, Vec3::Y),
+            Vec4::ONE
+        ));
     }
 
     #[test]

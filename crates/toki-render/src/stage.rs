@@ -1,12 +1,22 @@
 //! GPU resources and draw submission for stages assembled from game archives.
 
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use toki_formats::dds::RgbaImage;
-use toki_formats::stage::{BlendMode, StageAsset, StageTexture};
+use toki_formats::dxbc::wgsl::ResourceKind;
+use toki_formats::emd::TextureAddress;
+use toki_formats::stage::{BlendMode, StageAsset, StageDraw, StageGameMaterial, StageTexture};
 use wgpu::util::DeviceExt;
 
-const FLAG_UNLIT: u32 = 1;
+use crate::camera::SceneView;
+use crate::game_shader::{
+    Blend, DrawMaterial, FallbackTextures, FrameConstants, GameDraw, GameShaderCache,
+    MaterialState, SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube,
+    write_mips,
+};
+
 const FLAG_ALPHA_TEST: u32 = 2;
 const FLAG_VERTEX_COLOR: u32 = 4;
 const FLAG_LIGHTMAP: u32 = 8;
@@ -22,7 +32,11 @@ struct GpuVertex {
     uv: [f32; 2],
     uv2: [f32; 2],
     color: [u8; 4],
+    /// Only read by the game's shaders.
+    tangent: [f32; 3],
 }
+
+pub(crate) const STAGE_VERTEX_SIZE: usize = std::mem::size_of::<GpuVertex>();
 
 impl GpuVertex {
     const ATTRIBS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
@@ -68,8 +82,44 @@ enum Layer {
     MainSubtract,
 }
 
+impl Layer {
+    fn new(d: &StageDraw, game: Option<&StageGameMaterial>) -> Self {
+        let m = &d.material;
+        if m.is_floor_veil {
+            return Self::FloorVeil;
+        }
+        if m.is_reflection {
+            return match m.blend {
+                BlendMode::Opaque | BlendMode::AlphaTest => Self::ReflectionOpaque,
+                BlendMode::AlphaBlend => Self::ReflectionBlend,
+                BlendMode::Additive => Self::ReflectionAdditive,
+                BlendMode::Subtract => Self::ReflectionSubtract,
+            };
+        }
+        // The game's shaders go by the material alone; the engine's shader
+        // stands in for some of them with a blend of its own.
+        if let Some(g) = game {
+            return match MaterialState::from_emm(Some(&g.emm)).blend {
+                Blend::Opaque => Self::MainOpaque,
+                Blend::Alpha => Self::MainBlend,
+                Blend::Additive => Self::MainAdditive,
+                Blend::Subtract => Self::MainSubtract,
+            };
+        }
+        match m.blend {
+            BlendMode::Opaque | BlendMode::AlphaTest => Self::MainOpaque,
+            BlendMode::AlphaBlend => Self::MainBlend,
+            BlendMode::Additive => Self::MainAdditive,
+            BlendMode::Subtract => Self::MainSubtract,
+        }
+    }
+}
+
 struct DrawCall {
     layer: Layer,
+    /// Set when the material's own technique draws this; otherwise the
+    /// engine's shader does, with `bind_group`.
+    game: Option<GameDraw>,
     bind_group: wgpu::BindGroup,
     first_index: u32,
     index_count: u32,
@@ -86,6 +136,7 @@ pub struct StageGpu {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     draws: Vec<DrawCall>,
+    shared_cbuffers: SharedCbuffers,
     _textures: Vec<wgpu::Texture>,
     _buffers: Vec<wgpu::Buffer>,
 }
@@ -98,6 +149,7 @@ impl StageGpu {
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         stage: &StageAsset,
+        mut game_shaders: Option<&mut GameShaderCache>,
     ) -> Self {
         let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("stage-material-bgl"),
@@ -229,18 +281,36 @@ impl StageGpu {
             .iter()
             .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
+        // The game's shaders work on the stored values.
+        let raw_views: Vec<wgpu::TextureView> = textures
+            .iter()
+            .map(|t| {
+                t.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let environment = stage
+            .lighting
+            .environment_cube
+            .as_ref()
+            .map(|faces| upload_cube(device, queue, faces));
+        let fallback = FallbackTextures::new(device, queue);
+        let mut shared_cbuffers = SharedCbuffers::default();
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("stage-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
-            ..Default::default()
-        });
+        let sampler = stage_sampler(device, TextureAddress::Wrap, TextureAddress::Wrap);
+        let mut samplers: HashMap<(TextureAddress, TextureAddress), wgpu::Sampler> = HashMap::new();
+        for slot in stage
+            .draws
+            .iter()
+            .filter_map(|d| d.game.as_ref())
+            .flat_map(|g| &g.slots)
+        {
+            samplers
+                .entry((slot.address_u, slot.address_v))
+                .or_insert_with(|| stage_sampler(device, slot.address_u, slot.address_v));
+        }
 
         let mut vertices: Vec<GpuVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
@@ -256,32 +326,57 @@ impl StageGpu {
                 uv: v.uv,
                 uv2: v.uv2,
                 color: v.color,
+                tangent: v.tangent,
             }));
             indices.extend_from_slice(&d.indices);
 
             let m = &d.material;
-            let layer = if m.is_floor_veil {
-                Layer::FloorVeil
-            } else if m.is_reflection {
-                match m.blend {
-                    BlendMode::Opaque | BlendMode::AlphaTest => Layer::ReflectionOpaque,
-                    BlendMode::AlphaBlend => Layer::ReflectionBlend,
-                    BlendMode::Additive => Layer::ReflectionAdditive,
-                    BlendMode::Subtract => Layer::ReflectionSubtract,
-                }
-            } else {
-                match m.blend {
-                    BlendMode::Opaque | BlendMode::AlphaTest => Layer::MainOpaque,
-                    BlendMode::AlphaBlend => Layer::MainBlend,
-                    BlendMode::Additive => Layer::MainAdditive,
-                    BlendMode::Subtract => Layer::MainSubtract,
-                }
-            };
+            // The mirror image and the floor veil stand in for the game's
+            // reflection texture, which only the engine's shader knows about.
+            let game = d
+                .game
+                .as_ref()
+                .filter(|_| !m.is_reflection && !m.is_floor_veil)
+                .and_then(|g| {
+                    let technique = game_shaders.as_deref_mut()?.technique(
+                        device,
+                        &g.emm.shader,
+                        VertexSource::Stage,
+                    )?;
+                    let material = DrawMaterial {
+                        emm: Some(g.emm.clone()),
+                        tiles: g.slots.iter().map(|s| s.tile).collect(),
+                    };
+                    GameDraw::new(
+                        device,
+                        technique,
+                        material,
+                        &mut shared_cbuffers,
+                        &fallback,
+                        |b| match (stage_texture_role(b.name.as_deref())?, &b.kind) {
+                            (StageTextureRole::EnvironmentCube, _) => environment.as_ref(),
+                            // Slot 0 of glass materials holds the cubemap itself.
+                            (StageTextureRole::Slot(_), ResourceKind::Texture { dim, .. })
+                                if *dim == toki_formats::dxbc::wgsl::TextureDim::Cube =>
+                            {
+                                environment.as_ref()
+                            }
+                            (StageTextureRole::Slot(i), _) => {
+                                Some(&raw_views[g.slots.get(i)?.texture?])
+                            }
+                        },
+                        |b| match stage_texture_role(b.name.as_deref())? {
+                            StageTextureRole::Slot(i) => {
+                                let slot = g.slots.get(i)?;
+                                samplers.get(&(slot.address_u, slot.address_v))
+                            }
+                            StageTextureRole::EnvironmentCube => None,
+                        },
+                    )
+                });
+            let layer = Layer::new(d, d.game.as_ref().filter(|_| game.is_some()));
 
             let mut flags = 0;
-            if m.unlit {
-                flags |= FLAG_UNLIT;
-            }
             if m.blend == BlendMode::AlphaTest {
                 flags |= FLAG_ALPHA_TEST;
             }
@@ -303,7 +398,7 @@ impl StageGpu {
 
             let uniform = GpuMaterial {
                 tile: [m.uv_tile[0], m.uv_tile[1], m.uv2_tile[0], m.uv2_tile[1]],
-                scroll: [m.uv_scroll[0], m.uv_scroll[1], m.opacity, m.lightmap_scale],
+                scroll: [m.uv_scroll[0], m.uv_scroll[1], m.opacity, 0.0],
                 flags: [flags, 0, 0, 0],
                 alpha: [m.alpha_test_ref, 0.0, 0.0, 0.0],
             };
@@ -340,6 +435,7 @@ impl StageGpu {
 
             draws.push(DrawCall {
                 layer,
+                game,
                 bind_group,
                 first_index,
                 index_count: d.indices.len() as u32,
@@ -360,9 +456,10 @@ impl StageGpu {
         });
 
         log::info!(
-            "Uploaded stage {}: {} draws, {} vertices, {} triangles, {} textures",
+            "Uploaded stage {}: {} draws ({} with the game's shaders), {} vertices, {} triangles, {} textures",
             stage.code,
             draws.len(),
+            draws.iter().filter(|d| d.game.is_some()).count(),
             vertices.len(),
             indices.len() / 3,
             stage.textures.len()
@@ -376,97 +473,142 @@ impl StageGpu {
             vertex_buffer,
             index_buffer,
             draws,
+            shared_cbuffers,
             _textures: textures,
             _buffers: buffers,
         }
     }
 
-    fn bind_geometry<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+    /// How many draws use the game's own shaders.
+    pub fn game_shader_draws(&self) -> usize {
+        self.draws.iter().filter(|d| d.game.is_some()).count()
+    }
+
+    /// Fills the constant buffers of the draws that use the game's shaders.
+    pub fn update_game_constants(&mut self, queue: &wgpu::Queue, view: &SceneView) {
+        let frame = FrameConstants {
+            view: view.view,
+            projection: view.projection,
+            model: Mat4::IDENTITY,
+            eye: view.eye,
+            lighting: view.lighting,
+            light: view.lighting.stage_light,
+            hemisphere: view.lighting.stage_hemisphere,
+            time: view.time,
+            screen: view.screen,
+            skin: &[],
+            overrides: view.overrides,
+        };
+        self.shared_cbuffers.update(queue, &frame);
+        for g in self.draws.iter_mut().filter_map(|d| d.game.as_mut()) {
+            g.update(queue, &frame);
+        }
+    }
+
+    fn bind_geometry(&self, pass: &mut wgpu::RenderPass) {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     }
 
-    fn draw_layer<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, layer: Layer) {
-        for d in self.draws.iter().filter(|d| d.layer == layer) {
+    /// The engine's pipeline for a layer.
+    fn engine_pipeline(&self, layer: Layer) -> &wgpu::RenderPipeline {
+        match layer {
+            Layer::ReflectionOpaque | Layer::MainOpaque => &self.opaque_pipeline,
+            Layer::ReflectionBlend | Layer::FloorVeil | Layer::MainBlend => &self.blend_pipeline,
+            Layer::ReflectionAdditive | Layer::MainAdditive => &self.additive_pipeline,
+            Layer::ReflectionSubtract | Layer::MainSubtract => &self.subtract_pipeline,
+        }
+    }
+
+    fn draw_one(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup, d: &DrawCall) {
+        if let Some(g) = &d.game {
+            pass.set_pipeline(&g.pipeline);
+            pass.set_bind_group(0, &g.bind_group, &[]);
+        } else {
+            pass.set_pipeline(self.engine_pipeline(d.layer));
+            pass.set_bind_group(0, camera_bg, &[]);
             pass.set_bind_group(1, &d.bind_group, &[]);
-            pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, 0..1);
+        }
+        pass.draw_indexed(
+            d.first_index..d.first_index + d.index_count,
+            d.base_vertex,
+            0..1,
+        );
+    }
+
+    fn draw_layer(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup, layer: Layer) {
+        for d in self.draws.iter().filter(|d| d.layer == layer) {
+            self.draw_one(pass, camera_bg, d);
+        }
+    }
+
+    /// Draws a layer from the farthest draw to the nearest.
+    fn draw_sorted(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        camera_bg: &wgpu::BindGroup,
+        layer: Layer,
+        eye: Vec3,
+    ) {
+        let mut draws: Vec<&DrawCall> = self.draws.iter().filter(|d| d.layer == layer).collect();
+        draws.sort_by(|a, b| {
+            b.center
+                .distance_squared(eye)
+                .total_cmp(&a.center.distance_squared(eye))
+        });
+        for d in draws {
+            self.draw_one(pass, camera_bg, d);
         }
     }
 
     /// Draws the mirrored reflection layer, misty floor veil, and main opaque geometry.
-    pub fn draw_opaque<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        camera_bg: &'a wgpu::BindGroup,
-        eye: Vec3,
-    ) {
+    pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup, eye: Vec3) {
         self.bind_geometry(pass);
-        pass.set_bind_group(0, camera_bg, &[]);
 
         // 1. Planar reflection below y = -0.02.
-        pass.set_pipeline(&self.opaque_pipeline);
-        self.draw_layer(pass, Layer::ReflectionOpaque);
-
-        let mut ref_blended: Vec<&DrawCall> = self
-            .draws
-            .iter()
-            .filter(|d| d.layer == Layer::ReflectionBlend)
-            .collect();
-        ref_blended.sort_by(|a, b| {
-            b.center
-                .distance_squared(eye)
-                .total_cmp(&a.center.distance_squared(eye))
-        });
-        pass.set_pipeline(&self.blend_pipeline);
-        for d in ref_blended {
-            pass.set_bind_group(1, &d.bind_group, &[]);
-            pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, 0..1);
-        }
-
-        pass.set_pipeline(&self.additive_pipeline);
-        self.draw_layer(pass, Layer::ReflectionAdditive);
-        pass.set_pipeline(&self.subtract_pipeline);
-        self.draw_layer(pass, Layer::ReflectionSubtract);
+        self.draw_layer(pass, camera_bg, Layer::ReflectionOpaque);
+        self.draw_sorted(pass, camera_bg, Layer::ReflectionBlend, eye);
+        self.draw_layer(pass, camera_bg, Layer::ReflectionAdditive);
+        self.draw_layer(pass, camera_bg, Layer::ReflectionSubtract);
 
         // 2. Translucent mist veil at y = -0.02 softening the mirror reflection.
-        pass.set_pipeline(&self.blend_pipeline);
-        self.draw_layer(pass, Layer::FloorVeil);
+        self.draw_layer(pass, camera_bg, Layer::FloorVeil);
 
         // 3. Above-ground solid stage geometry.
-        pass.set_pipeline(&self.opaque_pipeline);
-        self.draw_layer(pass, Layer::MainOpaque);
+        self.draw_layer(pass, camera_bg, Layer::MainOpaque);
     }
 
     /// Draws above-ground blended geometry back-to-front, then additive geometry.
-    pub fn draw_transparent<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        camera_bg: &'a wgpu::BindGroup,
+    pub fn draw_transparent(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        camera_bg: &wgpu::BindGroup,
         eye: Vec3,
     ) {
-        let mut blended: Vec<&DrawCall> = self
-            .draws
-            .iter()
-            .filter(|d| d.layer == Layer::MainBlend)
-            .collect();
-        blended.sort_by(|a, b| {
-            b.center
-                .distance_squared(eye)
-                .total_cmp(&a.center.distance_squared(eye))
-        });
-
         self.bind_geometry(pass);
-        pass.set_bind_group(0, camera_bg, &[]);
-        pass.set_pipeline(&self.blend_pipeline);
-        for d in blended {
-            pass.set_bind_group(1, &d.bind_group, &[]);
-            pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, 0..1);
-        }
-        pass.set_pipeline(&self.additive_pipeline);
-        self.draw_layer(pass, Layer::MainAdditive);
-        pass.set_pipeline(&self.subtract_pipeline);
-        self.draw_layer(pass, Layer::MainSubtract);
+        self.draw_sorted(pass, camera_bg, Layer::MainBlend, eye);
+        self.draw_layer(pass, camera_bg, Layer::MainAdditive);
+        self.draw_layer(pass, camera_bg, Layer::MainSubtract);
     }
+}
+
+fn stage_sampler(device: &wgpu::Device, u: TextureAddress, v: TextureAddress) -> wgpu::Sampler {
+    let mode = |a| match a {
+        TextureAddress::Wrap => wgpu::AddressMode::Repeat,
+        TextureAddress::Mirror => wgpu::AddressMode::MirrorRepeat,
+        TextureAddress::Clamp => wgpu::AddressMode::ClampToEdge,
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("stage-sampler"),
+        address_mode_u: mode(u),
+        address_mode_v: mode(v),
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..Default::default()
+    })
 }
 
 fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -502,31 +644,13 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &StageTexture
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+        view_formats: if tex.srgb {
+            &[wgpu::TextureFormat::Rgba8Unorm]
+        } else {
+            &[]
+        },
         texture_binding_view_dimension: None,
     });
-    for (level, data) in img.mips.iter().enumerate() {
-        let w = (img.width >> level).max(1);
-        let h = (img.height >> level).max(1);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
+    write_mips(queue, &texture, 0, img);
     texture
 }

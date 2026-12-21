@@ -105,29 +105,32 @@
 
 ## 3. Rendering & Shaders (`crates/toki-render`)
 
-### 3.1 Character Toon Shader — Game shaders at runtime, engine shader as fallback
-- **The game's own shaders.** When the user's `data.cpk` holds `adam_shader/*.emz`, the loader reads them in place and each character material runs its `.emm` technique (`TOON_UNIF_STAIN3_DFD`, `AGE_TOON_UNIF_HAIR_DFD`, `TOON_UNIF_EYE_MUT2_DFD`, ...): the Direct3D 11 bytecode is translated to WGSL on first use (`toki_formats::dxbc::wgsl`) and validated with naga. Nothing from the game ships with the engine. Set `TOKI_GAME_SHADERS=0` to use the engine shader instead. On the reference install 2302/2313 shaders and 3012/3024 technique pairs translate and validate (`toki-shaders`); the failures are GPU-particle shaders (structured buffers), compute shaders and one shader with an immediate constant buffer.
+### 3.1 Character & Stage Shaders — Game shaders at runtime, engine shader as fallback
+- **The game's own shaders.** When the user's `data.cpk` holds `adam_shader/*.emz`, the loader reads them in place and each character and stage material runs its `.emm` technique (`TOON_UNIF_STAIN3_DFD`, `AGE_TOON_UNIF_HAIR_DFD`, `TOON_UNIF_EYE_MUT2_DFD`, ...): the Direct3D 11 bytecode is translated to WGSL on first use (`toki_formats::dxbc::wgsl`) and validated with naga. Nothing from the game ships with the engine. Set `TOKI_GAME_SHADERS=0` to use the engine shader instead. On the reference install 2302/2313 shaders and 3012/3024 technique pairs translate and validate (`toki-shaders`); the failures are GPU-particle shaders (structured buffers), compute shaders and one shader with an immediate constant buffer.
+- **Translations are cached** (`toki_formats::wgsl_cache`), keyed by a hash of the bytecode and translation options, and dropped when `TRANSLATOR_VERSION` changes (raise it with any change to the generated WGSL). Native: `toki-toki-engine/shaders.wgslcache` in the user's cache folder (`TOKI_SHADER_CACHE` names another file; empty turns it off). Web: one IndexedDB record. First-use translation still runs on the main thread.
+- **Lighting** comes from the stage's `.spm` (`toki_formats::spm`, `toki-render/src/lighting.rs`): fighter light, ambient and rim, stage light and ambient, fog, shadow colour. The fighters' light direction is stored in view space and turned by the inverse of the camera's view matrix every frame (`Scene::UpdateLightMatrix`), so fighters are lit from the camera's side whichever way they face. The light vector and eye position are given to the shaders in object space.
 - **Constants** are filled by reflected variable name in `crates/toki-render/src/game_shader.rs`, from the decomp: matrices and a bone palette resized to the whole skeleton (`EmModel`), `.emm` `MatCol*` / `MatScale*` / `MatOffset*` over the driver defaults, the DynToon light (`DynToonLightInterface::ApplyShaderConstants`, `DynToonLightSourceBasic` defaults), colour customisation off (`DynToonRenderingUnitEmtc::SetShaderParameter`), fade defaults (`EmShaderContext`).
 - **Still defaults / unknown:**
-  - Texture slots: `t1` DATA, `t4` DYT and `t14` (sampled with the same layout; bound to the DYT) are known. `t15` is a two-row lookup indexed by the view-space normal and added to the toon colour, probably a scene light texture; it is bound to black until its producer is found.
-  - Constants with no producer found yet keep their stored default or zero: `g_vColor4_PS` and `g_vParam8-10_PS` (chara sub-buffer draws), `g_vParam7_PS` (`DfdAaParam`, off), `g_vParam11-13_PS` (figure draws; `Param11.w` is set to 1 to avoid a divide by zero), `g_vColor12_PS` (glare colour; the glare MRT output is dropped).
-  - Stage `.spm` lighting (`LightingInterface`), the DynToon light position (placed along the key light, 1000 units away) and DYT blending / `DynToonCustomColor` palettes.
+  - Texture slots: `t1` DATA, `t4` DYT and `t14` (sampled with the same layout; bound to the DYT) are known. `t15` is the stage's environment toon texture (`SceneEnvToonManager`: `data/lighting/environment/<CODE>.emb`, else `cmn.emb`).
+  - Constants with no producer found yet keep their stored default or zero: `g_vColor4_PS` and `g_vParam8-10_PS` (chara sub-buffer draws), `g_vParam11-13_PS` (figure draws; `Param11.w` is set to 1 to avoid a divide by zero), `g_vColor12_PS` (glare colour; the glare MRT output is dropped).
+  - `g_vUserFlag0_VS` is given the camera position, inferred from how the toon shaders use it; its producer is not found.
+  - `.spm` fields with no known consumer: height fog, glare thresholds and the other post-effect values. Only the first `.spm` entry is used. DynToon point lights (effects) and DYT blending / `DynToonCustomColor` palettes.
   - The game renders in gamma space: textures are read without sRGB decoding and the output is decoded before the sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
 - **Engine shader (`shaders/chara.wgsl`)**, used when a technique is missing or cannot be translated: decomp-backed inputs (DYT 8×4 layout, key light, rim light, `MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower`) with an approximated combine.
 - Bone palette: `MAX_BONES = 192` in a uniform buffer for both paths; verify whether any giant boss / merged costume exceeds 192 bones.
 
-### 3.2 Stage Renderer & Shaders (`crates/toki-render/src/stage.rs`, `stage.wgsl`) — Placeholder / Simplified
-- **Current placeholder:** Three passes (opaque, alpha-blend, additive) with albedo, linear 2× `U2_MUV` lightmap, vertex color, UV scroll, and an approximated planar reflection (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil).
-- **Ported from the decomp (`Eva::EmMaterial::BeginContext`):** the `AlphaTest` reference (`alpha >= AlphaTest/255`; `_PT` shaders without it keep 0.5) and `AlphaBlendType` 2 as subtractive blending (`dst − src·src_alpha`).
+### 3.2 Stage Renderer (`crates/toki-render/src/stage.rs`, `stage.wgsl`) — Partial
+- **Current state:** Above-ground stage materials run the game's own techniques with `.spm` light, ambient and fog, normal maps, the stage's environment cubemap, per-slot address modes and tiling, and the material state from `Eva::EmMaterial::BeginContext` (`AlphaBlend*`, `BackFace` / `TwoSidedRender`, `ZTestMask`, `ZWriteMask`, `AlphaTest`). The `U2_*` and `T1_*` techniques have no N·L term: light is baked into lightmaps and vertex colours.
+- **Engine shader (`stage.wgsl`)** draws the planar-reflection stand-in (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil) and techniques that cannot run:
+  - Instanced grass and props (`GI_*`, input `INSTDATA`) need instance data the loader does not build.
+  - Skinned stage parts (`T1_C_W4_S_MTN`, `T1_C_L_SM_W`) need bone weights in the stage vertex and stage animation.
+  - `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) needs a real reflection render-to-texture, plus reflections of live fighters.
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
-  - Stage lighting equation (still `0.76 + 0.24·N·L`, or `0.90 + 0.14·N·L` with a lightmap). The decomp has the hemisphere ambient producer (`MatAmb`: coefficients `(L+U−2M)/4`, `(U−L)/2`, `(2M+L+U)/4`) but not the shader that consumes it.
-  - `ZTestMask` / `ZWriteMask`, `BackFace` / `TwoSidedRender` culling, per-texture filter and mip LOD context parameters.
-  - `.spm` (`#SPX`) stage lighting, fog, sun direction, shadow color, glare thresholds, and character light tinting.
-  - Tangent-space normal/bump mapping for `U2_MUV_BUMP_*` (preserve `TANGENT` from `#EMD` instead of skipping it in `emd.rs`).
-  - Real planar reflection render-to-texture for `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) with ripple distortion maps (`BFsei02.emb`) and proper Fresnel blending, plus stage reflections of live fighters.
-  - Environment cubemap support in `dds.rs` and `stage.wgsl` (`BFseiENV.emb`, `Glass_TransTex`, `T2_ENVMAP`).
-  - Per-texture sampler address modes from `EmdTextureDef` (`address_mode_u` / `address_mode_v`: wrap vs. mirror vs. clamp — currently hardcoded to `Repeat`).
-  - Real-time shadow mapping (`CommonSceneShadow` / `PB_LISPSM`) and post-processing (`PostFx`: glare/bloom, tone mapping, depth-of-field, radial blur).
+  - Shadow mapping (`CommonSceneShadow` / `PB_LISPSM`): shadow lookups read a map that is lit everywhere, so neither fighters nor props cast shadows.
+  - Post-processing (`PostFx` / YEBIS: glare/bloom, tone mapping, depth of field, radial blur). Without it the picture is brighter and higher in contrast than the game: in the Hyperbolic Time Chamber a frame averages about 195 (of 255) here against about 155 in the reference videos (similar views, not the same camera).
+  - Blending happens in linear space (sRGB target); the game blends in gamma space.
+  - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
+  - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
 ### 3.3 VFX & Particles — Not Implemented
 - No parser or renderer yet for `.eepk`, `.emp`, `.etr`, `.ecf` (auras, ki blasts, hit sparks, speed lines, dust, destruction debris; `MassPtcl`).
