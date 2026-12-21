@@ -294,7 +294,7 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
-                    chara.update_pose(&self.queue, model, anim_frame);
+                    chara.update_pose(&self.queue, model, frame);
                     chara.update_game_constants(
                         &self.queue,
                         view_matrix,
