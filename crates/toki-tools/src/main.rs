@@ -13,6 +13,8 @@
 //! toki-cpk magic <prefix>
 //! toki-cpk nsk <path.nsk>
 //! toki-cpk stage [code]
+//! toki-cpk bcs <CODE|path.bcs> [part_set]
+//! toki-cpk costumes <CODE>...
 //! ```
 
 use std::collections::HashMap;
@@ -280,6 +282,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Some("bcs") => {
+            use toki_formats::bcs::Bcs;
+            let code = args.get(1).ok_or("usage: bcs <CODE|path.bcs> [part_set]")?;
+            let path = if code.contains('/') {
+                code.clone()
+            } else {
+                format!("data/chara/{code}/{code}.bcs")
+            };
+            let set_filter: Option<usize> = args.get(2).and_then(|s| s.parse().ok());
+            let bcs = Bcs::parse(&cpk.read(&path)?)?;
+            println!(
+                "{path}: race={} gender={} part_sets={}/{} part_colors={} bodies={}",
+                bcs.race,
+                bcs.gender,
+                bcs.part_sets.iter().flatten().count(),
+                bcs.part_sets.len(),
+                bcs.part_colors.len(),
+                bcs.bodies.len(),
+            );
+            for (id, set) in bcs.part_sets.iter().enumerate() {
+                let Some(set) = set else { continue };
+                if set_filter.is_some_and(|f| f != id) {
+                    continue;
+                }
+                println!("  part set {id}");
+                for (ty, p) in set.iter() {
+                    println!(
+                        "    {ty:?}: {} model={} model2={} texture={} shader={} flags={:#x} hide={:#x} hide_mats={:#x} files={:?} colors={:?}",
+                        p.code, p.model, p.model2, p.texture, p.shader, p.flags, p.hide_parts, p.hide_mats, p.files,
+                        p.colors.iter().map(|c| (c.group, c.color)).collect::<Vec<_>>(),
+                    );
+                    for x in &p.physics {
+                        println!("      physics: {x:?}");
+                    }
+                }
+            }
+            for (id, g) in bcs.part_colors.iter().enumerate() {
+                if let Some(g) = g {
+                    println!("  colors {id} {:?}: {} choices, first {:?}", g.name, g.colors.len(), g.colors.first());
+                }
+            }
+            for (id, b) in bcs.bodies.iter().enumerate() {
+                println!("  body {id}: {:?}", b.iter().map(|s| (s.bone.as_str(), s.scale)).collect::<Vec<_>>());
+            }
+        }
         Some("chara") => {
             use toki_formats::chara::{CharaDef, build_character};
             use toki_formats::ean::evaluate_skin_matrices;
@@ -288,7 +335,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let code = args.get(1).map(String::as_str).unwrap_or("GOK");
             let costume: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
             let start = std::time::Instant::now();
-            let def = CharaDef::resolve(&cpk.toc, code, costume).ok_or("character not found")?;
+            let bcs = toki_formats::bcs::Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
+            let def = CharaDef::resolve(&cpk.toc, code, costume, &bcs).ok_or("character or part set not found")?;
             let mut files = HashMap::new();
             for p in def.required_paths() {
                 files.insert(p.clone(), cpk.read(&p)?);
@@ -349,6 +397,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_w_err = max_w_err.max((wsum - 1.0).abs());
                 }
                 println!("  draw {:<38} skinned_y=[{mn:.3}..{mx:.3}] dyt_band={} eye={}", d.name, d.material.dyt_band, d.material.is_eye);
+            }
+        }
+        Some("costumes") => {
+            use toki_formats::bcs::Bcs;
+            use toki_formats::chara::{CharaDef, build_character};
+            // Assembles every part set of the given characters and reports problems.
+            for code in &args[1..] {
+                let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
+                let (mut built, mut max_bones) = (0, 0);
+                for id in 0..bcs.part_sets.len() as u32 {
+                    if bcs.part_set(id).is_none() {
+                        continue;
+                    }
+                    let Some(mut def) = CharaDef::resolve(&cpk.toc, code, id, &bcs) else {
+                        println!("{code} {id}: no meshes or no skeleton");
+                        continue;
+                    };
+                    // The motion files are the same for every costume.
+                    (def.ean, def.bcm, def.bac, def.cmn_bac, def.cmn_ean) = Default::default();
+                    let mut files = HashMap::new();
+                    for p in def.required_paths() {
+                        files.insert(p.clone(), cpk.read(&p)?);
+                    }
+                    let asset = build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice))?;
+                    for w in &asset.warnings {
+                        println!("{code} {id}: {w}");
+                    }
+                    max_bones = max_bones.max(asset.skeleton.bones.len());
+                    built += 1;
+                }
+                println!("{code}: {built} costumes assembled, up to {max_bones} bones");
             }
         }
         Some("stage") => {

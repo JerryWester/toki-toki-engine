@@ -104,12 +104,11 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   Translating every technique at load is slow.
 - See the rendering notes in project memory and `PLACEHOLDERS.md` 3.x.
 
-### 1E. Character assembly (`.bcs`)
-- Parse `<CODE>.bcs` (PartSets, ColorSelectors, Bodies, PhysicsParts)
-  and assemble costumes from it instead of filename globbing.
-- Likely fixes Goku's belt and Vegeta's skirt rendering flat white,
-  which comes from the asset side (wrong DATA/DYT/EMB pick for the
-  cloth part), not from the shader translator.
+### 1E. Character assembly (`.bcs`) (mostly done)
+- Costumes are assembled from `<CODE>.bcs` part sets. This fixed Goku's
+  belt and Vegeta's skirt, which borrow the pants' toon ramp.
+- Left: colour selectors, body scales, accessories and scouter overlays
+  (PLACEHOLDERS.md 4.2). Only avatars and a few other characters need them.
 
 ### 1F. Stage collision (`#FMP` collision section)
 - Parse the `#FMP` collision data (ground, walls, invisible walls,
