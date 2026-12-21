@@ -9,6 +9,8 @@ description = "WebGPU (wgpu) cel-shaded renderer for toki-toki-engine"
 bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
+# Validates WGSL translated from the game's shaders before wgpu sees it.
+naga = { version = "31", features = ["wgsl-in"] }
 toki-formats.workspace = true
 toki-sim.workspace = true
 wgpu.workspace = true

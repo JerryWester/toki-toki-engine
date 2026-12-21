@@ -2,6 +2,7 @@
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
 use toki_formats::chara::CharaAsset;
+use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
 use toki_sim::Heightfield;
 
@@ -17,6 +18,34 @@ const GRID_CELL: f32 = 1.0;
 pub struct BattleBundle {
     pub stage: StageAsset,
     pub characters: Vec<(u32, CharaAsset)>,
+    /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
+    /// when characters are uploaded. `None` keeps the engine's own shaders.
+    pub shaders: Option<ShaderArchive>,
+}
+
+/// Whether to run the game's own shaders. On by default; set
+/// `TOKI_GAME_SHADERS=0` to compare with the engine's shaders.
+#[cfg(not(target_arch = "wasm32"))]
+fn game_shaders_enabled() -> bool {
+    std::env::var("TOKI_GAME_SHADERS").map_or(true, |v| v != "0")
+}
+
+/// Builds the shader library from the archive files read so far; a broken or
+/// missing file only means the engine's shaders are used.
+fn shader_archive(files: Vec<(&str, Result<Vec<u8>, String>)>) -> Option<ShaderArchive> {
+    let mut archive = ShaderArchive::new();
+    for (path, bytes) in files {
+        match bytes.map(|b| archive.add_file(&b).map_err(|e| e.to_string())) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => log::warn!("{path}: {e}"),
+        }
+    }
+    if archive.is_empty() {
+        None
+    } else {
+        log::info!("Loaded {} game shaders", archive.shader_count());
+        Some(archive)
+    }
 }
 
 /// Simulation parameters derived from a loaded stage.
@@ -109,7 +138,26 @@ pub fn load_battle_from_cpk(cpk_path: &std::path::Path, code: &str) -> Result<Ba
         }
     }
 
-    Ok(BattleBundle { stage, characters })
+    let shaders = if game_shaders_enabled() {
+        let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        shader_archive(
+            paths
+                .iter()
+                .map(|p| (p.as_str(), cpk.read(p).map_err(|e| e.to_string())))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    Ok(BattleBundle {
+        stage,
+        characters,
+        shaders,
+    })
 }
 
 /// Reads and assembles a stage plus default fighters directly from a browser `File`
@@ -194,7 +242,24 @@ pub async fn load_battle_from_web_file(
         }
     }
 
-    Ok(BattleBundle { stage, characters })
+    let mut shader_files = Vec::new();
+    for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
+        let bytes = match toc.find(path) {
+            Some(entry) => match read_blob_range(file, entry.offset, entry.stored_size).await {
+                Ok(raw) => entry.decode(raw).map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
+            None => Err("not in the CPK".to_owned()),
+        };
+        shader_files.push((path, bytes));
+    }
+    let shaders = shader_archive(shader_files);
+
+    Ok(BattleBundle {
+        stage,
+        characters,
+        shaders,
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

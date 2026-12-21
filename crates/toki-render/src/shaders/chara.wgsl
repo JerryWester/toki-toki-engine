@@ -1,10 +1,26 @@
-// Skinned character shader implementing XV2's DynToon DYT ramp + DATA000 ink/shading map.
+// Skinned character toon shader: XV2's DynToon (DYT) ramp + DATA000 ink/shading map.
+//
+// The game's own HLSL is not recovered yet. What follows the decomp
+// (dbxv2_slop_decomp) is every *input*: the DYT texture layout
+// (render_pass_x64 DynToonCluster/DynToonBlock/DynToonLine), the key light
+// vector and colours, the view-dependent rim light (xgcore
+// EmShaderDriverChain GetRimLightParameter), and the per-material
+// MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower parameters with their
+// driver defaults (xgcore EmShaderDriverParam). How they are combined below,
+// the DYT line roles, the DATA channel roles and the *_GAIN constants are
+// engine approximations, marked as such.
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
+    // Unit vector towards the key light (GlobalLightVec0).
     light_dir: vec4<f32>,
     params: vec4<f32>,
+    // Key light colours with intensity applied (LightColor).
+    light_diffuse: vec4<f32>,
+    light_specular: vec4<f32>,
+    // GlobalRimLight: xyz premultiplied rim colour x view-dependent strength, w strength.
+    rim_light: vec4<f32>,
 };
 
 struct PoseUniform {
@@ -13,8 +29,14 @@ struct PoseUniform {
 };
 
 struct CharaMaterial {
-    // x: dyt_band (MatScale1X, 0..7)
+    // x: DYT band (MatScale1X, 0..7), y: SpcCoeff, z: SpcPower
     params: vec4<f32>,
+    // x: RimCoeff, y: RimPower
+    rim: vec4<f32>,
+    // MatDifR/G/B
+    mat_dif: vec4<f32>,
+    // MatSpcR/G/B
+    mat_spc: vec4<f32>,
     // x: flags
     flags: vec4<u32>,
 };
@@ -22,6 +44,29 @@ struct CharaMaterial {
 const FLAG_EYE: u32 = 1u;
 const FLAG_HAS_DYT: u32 = 2u;
 const FLAG_HAS_DATA: u32 = 4u;
+
+// DynToon texture layout (DynToonCluster / DynToonBlock): a cluster is 8 blocks,
+// a block is 4 toon lines, stacked down the texture; each line runs its tones
+// across u in [0, 1] (DynToonLine::CreateVertexData). The game's own DynToon
+// canvases are 128x32 (one texel row per line); .dyt.emb ramps are 128x128 (four).
+const DYT_BLOCKS: f32 = 8.0;
+const DYT_LINES: f32 = 4.0;
+// Engine assumption, not yet confirmed by the decomp: line 0 is the diffuse
+// tone ramp, line 1 the specular ramp.
+const DYT_LINE_DIFFUSE: f32 = 0.0;
+const DYT_LINE_SPECULAR: f32 = 1.0;
+
+// Engine tuning (not from the decomp) until the game's pixel shader is recovered.
+const SHADE_OFFSET_GAIN: f32 = 0.35;
+const SPEC_GAIN: f32 = 0.11;
+const RIM_GAIN: f32 = 0.08;
+const INK_DARKNESS: f32 = 0.14;
+
+// v coordinate of the centre of `line` in `block`.
+fn dyt_v(block: f32, line: f32) -> f32 {
+    return (clamp(floor(block + 0.5), 0.0, DYT_BLOCKS - 1.0) * DYT_LINES + line + 0.5)
+        / (DYT_BLOCKS * DYT_LINES);
+}
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(1) @binding(0) var<uniform> pose: PoseUniform;
@@ -71,7 +116,7 @@ fn vs_main(v: VertexInput) -> VertexOutput {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let flags = material.flags.x;
     let n = normalize(in.world_normal);
-    let l = normalize(camera.light_dir.xyz);
+    let l = camera.light_dir.xyz;
     let v = normalize(camera.camera_pos.xyz - in.world_pos);
     let half_lambert = dot(n, l) * 0.5 + 0.5;
 
@@ -85,22 +130,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = vec3<f32>(0.85, 0.85, 0.85);
     if ((flags & FLAG_HAS_DYT) != 0u) {
         let band = material.params.x;
-        let lit = clamp(half_lambert - data.g * 0.35, 0.01, 0.99);
-        let dyt_v = (band * 16.0 + 1.5) / 128.0;
-        color = textureSample(dyt_tex, dyt_samp, vec2<f32>(lit, dyt_v)).rgb;
 
-        // Subtle anime specular + rim highlight modulated by DYT row 1 & DATA alpha.
+        // Diffuse: tone ramp lookup, tinted by MatDif0 (key light diffuse x MatDif).
+        // DATA.g pushes the lookup towards shadow (engine approximation).
+        let lit = clamp(half_lambert - data.g * SHADE_OFFSET_GAIN, 0.0, 1.0);
+        let diffuse = material.mat_dif.rgb * camera.light_diffuse.rgb;
+        color = textureSample(dyt_tex, dyt_samp, vec2<f32>(lit, dyt_v(band, DYT_LINE_DIFFUSE))).rgb * diffuse;
+
+        // Specular: SpcCoeff * pow(N.H, SpcPower) through the specular ramp, masked by DATA.a,
+        // coloured by MatSpc0 (key light specular x MatSpc).
         let h = normalize(l + v);
-        let spec_u = clamp(pow(max(dot(n, h), 0.0), 12.0), 0.01, 0.99);
-        let spec_v = (band * 16.0 + 5.5) / 128.0;
-        let spec_sample = textureSample(dyt_tex, dyt_samp, vec2<f32>(spec_u, spec_v)).r;
-        let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0) * max(half_lambert, 0.25);
-        color += vec3<f32>(0.22, 0.21, 0.20) * (spec_sample * data.a * 0.5 + rim * 0.35);
+        let spc = material.params.y * pow(max(dot(n, h), 0.0), max(material.params.z, 1e-3));
+        let spec_tone = textureSample(dyt_tex, dyt_samp, vec2<f32>(clamp(spc, 0.0, 1.0), dyt_v(band, DYT_LINE_SPECULAR))).r;
+        let specular = material.mat_spc.rgb * camera.light_specular.rgb;
+        color += specular * spec_tone * data.a * SPEC_GAIN;
+
+        // Rim: the scene's view-dependent rim light plus the material's RimCoeff,
+        // both shaped by RimPower.
+        let fresnel = pow(clamp(1.0 - dot(n, v), 0.0, 1.0), max(material.rim.y, 1e-3));
+        let rim = camera.rim_light.rgb + diffuse * material.rim.x;
+        color += rim * fresnel * RIM_GAIN;
     }
 
     if ((flags & FLAG_HAS_DATA) != 0u) {
         // DATA.r encodes manga ink / crease lines (0 = clean, 1 = ink).
-        color *= mix(1.0, 0.14, clamp(data.r, 0.0, 1.0));
+        color *= mix(1.0, INK_DARKNESS, clamp(data.r, 0.0, 1.0));
     }
 
     return vec4<f32>(color, 1.0);

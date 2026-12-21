@@ -7,6 +7,9 @@ struct CameraUniform {
     light_dir: vec4<f32>,
     // x: seconds elapsed
     params: vec4<f32>,
+    light_diffuse: vec4<f32>,
+    light_specular: vec4<f32>,
+    rim_light: vec4<f32>,
 };
 
 struct Material {
@@ -16,6 +19,9 @@ struct Material {
     scroll: vec4<f32>,
     // x: flags (see FLAG_*)
     flags: vec4<u32>,
+    // x: alpha test reference. Eva::EmMaterial::BeginContext tests
+    // alpha >= AlphaTest / 255 (D3D CMP_GREATEREQUAL).
+    alpha: vec4<f32>,
 };
 
 const FLAG_UNLIT: u32 = 1u;
@@ -87,7 +93,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let shade = select(0.76 + 0.24 * ndotl, 0.90 + 0.14 * ndotl, (flags & FLAG_LIGHTMAP) != 0u);
         color = vec4<f32>(color.rgb * shade, color.a);
     }
-    if ((flags & FLAG_ALPHA_TEST) != 0u && color.a < 0.5) {
+    if ((flags & FLAG_ALPHA_TEST) != 0u && color.a < material.alpha.x) {
         discard;
     }
 
@@ -95,6 +101,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if ((flags & FLAG_OPAQUE) != 0u) {
         return vec4<f32>(color.rgb, 1.0);
     }
+    // Additive (AlphaBlendType 1) and subtractive (2) both weight the source by
+    // its alpha (Eva BLEND_ADD / BLEND_SUB use SRC_ALPHA, ONE); the pipeline adds
+    // or subtracts it.
     if ((flags & FLAG_ADDITIVE) != 0u) {
         return vec4<f32>(color.rgb * alpha, 1.0);
     }

@@ -31,3 +31,6 @@ web/node_modules/
 web/dist/
 web/src/pkg/
 
+
+# Scratch output of toki-shaders runs (derived from game data; never commit)
+/.claude/shaders/

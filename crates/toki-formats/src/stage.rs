@@ -244,7 +244,10 @@ pub enum BlendMode {
     Opaque,
     AlphaTest,
     AlphaBlend,
+    /// `AlphaBlendType` 1: `src * src_alpha + dst`.
     Additive,
+    /// `AlphaBlendType` 2: `dst - src * src_alpha` (Eva `BLEND_SUB`).
+    Subtract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,6 +258,9 @@ pub struct StageMaterial {
     /// Multiplier applied to lightmap RGB (`2.0` for XV2 `U2_MUV` double-bright lightmaps).
     pub lightmap_scale: f32,
     pub blend: BlendMode,
+    /// Alpha test reference for [`BlendMode::AlphaTest`]: pixels pass when
+    /// `alpha >= alpha_test_ref` (see [`alpha_test_reference`]).
+    pub alpha_test_ref: f32,
     pub unlit: bool,
     pub opacity: f32,
     pub uv_tile: [f32; 2],
@@ -473,8 +479,10 @@ fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, bool, f32) {
         return (BlendMode::AlphaBlend, false, 0.45);
     }
     if alpha_blend {
+        // Eva::EmMaterial::BeginContext: type 0 alpha, 1 additive, 2 subtractive.
         let mode = match p("AlphaBlendType").unwrap_or(0.0) as i32 {
             1 => BlendMode::Additive,
+            2 => BlendMode::Subtract,
             _ => BlendMode::AlphaBlend,
         };
         let scale_a = if shader.contains("Emission") {
@@ -488,6 +496,18 @@ fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, bool, f32) {
         return (BlendMode::AlphaTest, unlit, 1.0);
     }
     (BlendMode::Opaque, unlit, 1.0)
+}
+
+/// The alpha test reference of a material, in `0..=1`.
+///
+/// `Eva::EmMaterial::copyMaterialParam` turns an `AlphaTest` context parameter into
+/// "alpha test on, reference = value" (a byte), and `BeginContext` passes pixels
+/// whose alpha is `>=` that reference out of 255. Punch-through (`_PT`) shaders
+/// without the parameter keep the engine's previous 0.5 cut-off.
+pub fn alpha_test_reference(mat: Option<&EmmMaterial>) -> f32 {
+    mat.and_then(|m| m.param("AlphaTest"))
+        .map(|p| (p.as_f32().clamp(0.0, 255.0) as u8) as f32 / 255.0)
+        .unwrap_or(0.5)
 }
 
 struct TextureCache<'a> {
@@ -738,6 +758,7 @@ fn build_draw(
             lightmap,
             lightmap_scale,
             blend,
+            alpha_test_ref: alpha_test_reference(material),
             unlit,
             opacity,
             uv_tile: tile(albedo_def),
@@ -756,6 +777,39 @@ fn build_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn emm_material(shader: &str, params: &[(&str, u32, u32)]) -> EmmMaterial {
+        EmmMaterial {
+            name: "m".into(),
+            shader: shader.into(),
+            params: params
+                .iter()
+                .map(|&(name, ty, raw)| crate::emb::EmmParam {
+                    name: name.into(),
+                    ty,
+                    raw,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn alpha_test_reference_follows_eva_byte_compare() {
+        let m = emm_material("U2_MUV_PT", &[("AlphaTest", 1, 128)]);
+        assert_eq!(alpha_test_reference(Some(&m)), 128.0 / 255.0);
+        let zero = emm_material("U2_MUV_PT", &[("AlphaTest", 1, 0)]);
+        assert_eq!(alpha_test_reference(Some(&zero)), 0.0);
+        let none = emm_material("U2_MUV_PT", &[]);
+        assert_eq!(alpha_test_reference(Some(&none)), 0.5);
+    }
+
+    #[test]
+    fn alpha_blend_type_two_is_subtractive() {
+        let m = emm_material("T1_SUB", &[("AlphaBlend", 1, 1), ("AlphaBlendType", 1, 2)]);
+        assert_eq!(classify_material(Some(&m)).0, BlendMode::Subtract);
+        let add = emm_material("T1_ADD", &[("AlphaBlend", 1, 1), ("AlphaBlendType", 1, 1)]);
+        assert_eq!(classify_material(Some(&add)).0, BlendMode::Additive);
+    }
 
     #[test]
     fn filters_default_models() {

@@ -48,17 +48,24 @@ struct GpuMaterial {
     tile: [f32; 4],
     scroll: [f32; 4],
     flags: [u32; 4],
+    /// x: alpha test reference.
+    alpha: [f32; 4],
 }
+
+#[cfg(test)]
+pub(crate) const GPU_MATERIAL_SIZE: usize = std::mem::size_of::<GpuMaterial>();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
     ReflectionOpaque,
     ReflectionBlend,
     ReflectionAdditive,
+    ReflectionSubtract,
     FloorVeil,
     MainOpaque,
     MainBlend,
     MainAdditive,
+    MainSubtract,
 }
 
 struct DrawCall {
@@ -75,6 +82,7 @@ pub struct StageGpu {
     opaque_pipeline: wgpu::RenderPipeline,
     blend_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
+    subtract_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     draws: Vec<DrawCall>,
@@ -179,6 +187,23 @@ impl StageGpu {
             }),
             false,
         );
+        // Eva BLEND_SUB: dst - src * src_alpha (the shader premultiplies by alpha).
+        let subtract_pipeline = make_pipeline(
+            "stage-subtract",
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::ReverseSubtract,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            false,
+        );
 
         // Textures (plus a 1×1 white fallback at the end).
         let mut textures: Vec<wgpu::Texture> = stage
@@ -242,12 +267,14 @@ impl StageGpu {
                     BlendMode::Opaque | BlendMode::AlphaTest => Layer::ReflectionOpaque,
                     BlendMode::AlphaBlend => Layer::ReflectionBlend,
                     BlendMode::Additive => Layer::ReflectionAdditive,
+                    BlendMode::Subtract => Layer::ReflectionSubtract,
                 }
             } else {
                 match m.blend {
                     BlendMode::Opaque | BlendMode::AlphaTest => Layer::MainOpaque,
                     BlendMode::AlphaBlend => Layer::MainBlend,
                     BlendMode::Additive => Layer::MainAdditive,
+                    BlendMode::Subtract => Layer::MainSubtract,
                 }
             };
 
@@ -261,7 +288,7 @@ impl StageGpu {
             if m.blend == BlendMode::Opaque {
                 flags |= FLAG_OPAQUE;
             }
-            if m.blend == BlendMode::Additive {
+            if matches!(m.blend, BlendMode::Additive | BlendMode::Subtract) {
                 flags |= FLAG_ADDITIVE;
             }
             if m.use_vertex_color {
@@ -278,6 +305,7 @@ impl StageGpu {
                 tile: [m.uv_tile[0], m.uv_tile[1], m.uv2_tile[0], m.uv2_tile[1]],
                 scroll: [m.uv_scroll[0], m.uv_scroll[1], m.opacity, m.lightmap_scale],
                 flags: [flags, 0, 0, 0],
+                alpha: [m.alpha_test_ref, 0.0, 0.0, 0.0],
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("stage-material"),
@@ -344,6 +372,7 @@ impl StageGpu {
             opaque_pipeline,
             blend_pipeline,
             additive_pipeline,
+            subtract_pipeline,
             vertex_buffer,
             index_buffer,
             draws,
@@ -396,6 +425,8 @@ impl StageGpu {
 
         pass.set_pipeline(&self.additive_pipeline);
         self.draw_layer(pass, Layer::ReflectionAdditive);
+        pass.set_pipeline(&self.subtract_pipeline);
+        self.draw_layer(pass, Layer::ReflectionSubtract);
 
         // 2. Translucent mist veil at y = -0.02 softening the mirror reflection.
         pass.set_pipeline(&self.blend_pipeline);
@@ -433,6 +464,8 @@ impl StageGpu {
         }
         pass.set_pipeline(&self.additive_pipeline);
         self.draw_layer(pass, Layer::MainAdditive);
+        pass.set_pipeline(&self.subtract_pipeline);
+        self.draw_layer(pass, Layer::MainSubtract);
     }
 }
 

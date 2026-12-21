@@ -1,0 +1,56 @@
+//! Validates the WGSL shaders with naga and checks that the uniform structs they
+//! declare have the same size as the Rust structs uploaded into them.
+
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+fn parse(name: &str, src: &str) -> naga::Module {
+    let module = naga::front::wgsl::parse_str(src)
+        .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+    Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    module
+}
+
+fn struct_size(module: &naga::Module, name: &str) -> u32 {
+    let (_, ty) = module
+        .types
+        .iter()
+        .find(|(_, t)| t.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("struct {name} not found"));
+    match ty.inner {
+        naga::TypeInner::Struct { span, .. } => span,
+        _ => panic!("{name} is not a struct"),
+    }
+}
+
+#[test]
+fn chara_shader_matches_uniforms() {
+    let m = parse("chara.wgsl", include_str!("shaders/chara.wgsl"));
+    assert_eq!(
+        struct_size(&m, "CameraUniform") as usize,
+        std::mem::size_of::<crate::camera::CameraUniform>()
+    );
+    assert_eq!(
+        struct_size(&m, "CharaMaterial") as usize,
+        crate::chara::GPU_CHARA_MATERIAL_SIZE
+    );
+}
+
+#[test]
+fn stage_shader_matches_uniforms() {
+    let m = parse("stage.wgsl", include_str!("shaders/stage.wgsl"));
+    assert_eq!(
+        struct_size(&m, "CameraUniform") as usize,
+        std::mem::size_of::<crate::camera::CameraUniform>()
+    );
+    assert_eq!(
+        struct_size(&m, "Material") as usize,
+        crate::stage::GPU_MATERIAL_SIZE
+    );
+}
+
+#[test]
+fn loading_shader_validates() {
+    parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
+}

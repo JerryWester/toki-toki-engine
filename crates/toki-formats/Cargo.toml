@@ -8,4 +8,9 @@ description = "Parsers for Dragon Ball Xenoverse 2 asset formats (CPK, EMD, EMB,
 [dependencies]
 byteorder.workspace = true
 glam.workspace = true
+miniz_oxide.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# Validates translated shaders in unit tests (same naga as wgpu 31).
+naga = { version = "31", features = ["wgsl-in"] }

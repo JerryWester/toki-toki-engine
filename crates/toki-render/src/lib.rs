@@ -2,8 +2,13 @@
 
 pub mod camera;
 pub mod chara;
+pub mod game_shader;
+pub mod lighting;
 pub mod loading;
 pub mod stage;
+
+#[cfg(test)]
+mod shader_tests;
 
 use std::collections::HashMap;
 
@@ -15,6 +20,8 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::CameraUniform;
 use crate::chara::{CharaGpu, CharaPipeline};
+use crate::game_shader::GameShaderCache;
+use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
 use crate::stage::StageGpu;
 
@@ -39,6 +46,9 @@ pub struct Renderer {
     stage: Option<StageGpu>,
     chara_pipeline: CharaPipeline,
     characters: HashMap<u32, CharaGpu>,
+    lighting: SceneLighting,
+    /// The game's own shaders, when the loader found them in `data.cpk`.
+    game_shaders: Option<GameShaderCache>,
 }
 
 impl Renderer {
@@ -104,7 +114,9 @@ impl Renderer {
 
         let depth_view = create_depth_view(&device, width, height);
 
-        let camera_uniform = CameraUniform::from_view_proj(Mat4::IDENTITY, Vec3::ZERO, 0.0);
+        let lighting = SceneLighting::default();
+        let camera_uniform =
+            CameraUniform::new(Mat4::IDENTITY, Vec3::ZERO, Vec3::Z, 0.0, &lighting);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera-uniform-buffer"),
             contents: bytemuck::bytes_of(&camera_uniform),
@@ -150,6 +162,8 @@ impl Renderer {
             stage: None,
             chara_pipeline,
             characters: HashMap::new(),
+            lighting,
+            game_shaders: None,
         })
     }
 
@@ -165,9 +179,27 @@ impl Renderer {
         ));
     }
 
+    /// Makes the game's own shaders (read from the user's `data.cpk`) available
+    /// to characters uploaded after this call. Materials whose technique cannot
+    /// be translated keep the engine's shader.
+    pub fn set_game_shaders(&mut self, archive: toki_formats::shader_archive::ShaderArchive) {
+        self.game_shaders = Some(GameShaderCache::new(archive, self.config.format, DEPTH_FORMAT));
+    }
+
     /// Uploads a skinned character model for the fighter with `fighter_id`.
     pub fn set_character(&mut self, fighter_id: u32, asset: &CharaAsset) {
-        let gpu = CharaGpu::new(&self.device, &self.queue, &self.chara_pipeline, asset);
+        let gpu = CharaGpu::new(
+            &self.device,
+            &self.queue,
+            &self.chara_pipeline,
+            asset,
+            self.game_shaders.as_mut(),
+        );
+        log::info!(
+            "Fighter {fighter_id}: {} of {} draws use the game's shaders",
+            gpu.game_shader_draws(),
+            asset.draws.len()
+        );
         self.characters.insert(fighter_id, gpu);
     }
 
@@ -220,8 +252,22 @@ impl Renderer {
 
         if let Some(stage) = &self.stage {
             let view_proj = camera.view_projection(aspect);
-            let cam_uniform =
-                CameraUniform::from_view_proj(view_proj, camera.eye, world.elapsed_seconds());
+            // The same view and projection, separately, for the game's shaders.
+            let view_matrix = glam::camera::lh::view::look_at_mat4(camera.eye, camera.target, camera.up);
+            let projection = glam::camera::lh::proj::directx::perspective(
+                camera.fov_y_radians,
+                aspect.max(0.1),
+                camera.near,
+                camera.far,
+            );
+            let view_forward = (camera.target - camera.eye).normalize_or(camera.forward());
+            let cam_uniform = CameraUniform::new(
+                view_proj,
+                camera.eye,
+                view_forward,
+                world.elapsed_seconds(),
+                &self.lighting,
+            );
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
 
@@ -248,7 +294,16 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
-                    chara.update_pose(&self.queue, model, frame);
+                    chara.update_pose(&self.queue, model, anim_frame);
+                    chara.update_game_constants(
+                        &self.queue,
+                        view_matrix,
+                        projection,
+                        camera.eye,
+                        &self.lighting,
+                        (self.config.width, self.config.height),
+                        &[],
+                    );
                 }
             }
 

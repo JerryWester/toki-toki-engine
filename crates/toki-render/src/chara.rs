@@ -8,7 +8,17 @@ use toki_formats::ean::{
     AnimLayerBlender, AnimationSequencer, Ean, EanComposition, apply_pose_to_skeleton,
 };
 use toki_formats::esk::Esk;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use wgpu::util::DeviceExt;
+
+use crate::game_shader::{
+    FrameConstants, GameShaderCache, GameTechnique, TextureRole, fill_cbuffer, is_material_cbuffer,
+    texture_role,
+};
+use toki_formats::dxbc::wgsl::ResourceKind;
+use toki_formats::emb::EmmMaterial;
 
 pub const MAX_BONES: usize = 192;
 
@@ -54,15 +64,48 @@ struct PoseUniform {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuCharaMaterial {
+    /// x: DYT band (`MatScale1X`), y: `SpcCoeff`, z: `SpcPower`.
     params: [f32; 4],
+    /// x: `RimCoeff`, y: `RimPower`.
+    rim: [f32; 4],
+    /// `MatDifR/G/B`.
+    mat_dif: [f32; 4],
+    /// `MatSpcR/G/B`.
+    mat_spc: [f32; 4],
     flags: [u32; 4],
 }
+
+/// Bytes per vertex in the character vertex buffer (game shaders read it too).
+pub const SKINNED_VERTEX_SIZE: usize = std::mem::size_of::<GpuSkinnedVertex>();
+
+#[cfg(test)]
+pub(crate) const GPU_CHARA_MATERIAL_SIZE: usize = std::mem::size_of::<GpuCharaMaterial>();
 
 struct CharaDrawCall {
     bind_group: wgpu::BindGroup,
     first_index: u32,
     index_count: u32,
     base_vertex: i32,
+    alpha_blend: bool,
+    /// Set when the material's technique runs with the game's own shader.
+    game: Option<GameDraw>,
+}
+
+/// A draw that uses a translated game technique.
+struct GameDraw {
+    technique: Arc<GameTechnique>,
+    bind_group: wgpu::BindGroup,
+    emm: Option<EmmMaterial>,
+    /// Material-dependent constant buffers: `(binding index, buffer)`.
+    own_buffers: Vec<(usize, wgpu::Buffer)>,
+}
+
+/// Constant buffers shared by all game-shader draws of one character, keyed
+/// by reflected name and size (the same name has the same layout).
+struct SharedCbuffer {
+    technique: Arc<GameTechnique>,
+    binding: usize,
+    buffer: wgpu::Buffer,
 }
 
 /// Shared WebGPU pipelines and bind group layouts for all skinned characters.
@@ -216,6 +259,9 @@ pub struct CharaGpu {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     draws: Vec<CharaDrawCall>,
+    shared_cbuffers: Vec<SharedCbuffer>,
+    model: Mat4,
+    skin: Vec<Mat4>,
     _textures: Vec<wgpu::Texture>,
     _buffers: Vec<wgpu::Buffer>,
 }
@@ -226,6 +272,7 @@ impl CharaGpu {
         queue: &wgpu::Queue,
         shared: &CharaPipeline,
         asset: &CharaAsset,
+        mut game_shaders: Option<&mut GameShaderCache>,
     ) -> Self {
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
@@ -282,10 +329,37 @@ impl CharaGpu {
         textures.push(white_dyt);
         let white_dyt_idx = textures.len() - 1;
 
+        let black = upload_chara_texture(
+            device,
+            queue,
+            &CharaTexture {
+                image: RgbaImage {
+                    width: 1,
+                    height: 1,
+                    mips: vec![vec![0, 0, 0, 255]],
+                },
+                srgb: false,
+            },
+        );
+        textures.push(black);
+        let black_idx = textures.len() - 1;
+
         let views: Vec<wgpu::TextureView> = textures
             .iter()
             .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
+        // The game's shaders read colour textures without sRGB decoding.
+        let raw_views: Vec<wgpu::TextureView> = textures
+            .iter()
+            .map(|t| {
+                t.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(t.format().remove_srgb_suffix()),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let mut shared_cbuffers: Vec<SharedCbuffer> = Vec::new();
+        let mut shared_by_name: HashMap<(String, u32), usize> = HashMap::new();
 
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
@@ -305,6 +379,7 @@ impl CharaGpu {
             indices.extend_from_slice(&d.indices);
 
             let m = &d.material;
+            let lit = &m.lighting;
             let mut flags = 0u32;
             if m.is_eye {
                 flags |= FLAG_EYE;
@@ -317,7 +392,10 @@ impl CharaGpu {
             }
 
             let mat_uniform = GpuCharaMaterial {
-                params: [m.dyt_band, 0.0, 0.0, 0.0],
+                params: [m.dyt_band, lit.spc_coeff, lit.spc_power, 0.0],
+                rim: [lit.rim_coeff, lit.rim_power, 0.0, 0.0],
+                mat_dif: [lit.mat_dif[0], lit.mat_dif[1], lit.mat_dif[2], 1.0],
+                mat_spc: [lit.mat_spc[0], lit.mat_spc[1], lit.mat_spc[2], 1.0],
                 flags: [flags, 0, 0, 0],
             };
             let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -354,11 +432,35 @@ impl CharaGpu {
                 ],
             });
             buffers.push(mat_buf);
+
+            let game = d
+                .emm
+                .as_ref()
+                .filter(|e| !e.shader.is_empty())
+                .and_then(|e| game_shaders.as_deref_mut()?.technique(device, &e.shader))
+                .map(|technique| {
+                    let data_view = &raw_views[m.data_tex.unwrap_or(neutral_data_idx)];
+                    let dyt_view = &raw_views[m.dyt_tex.unwrap_or(white_dyt_idx)];
+                    let white_view = &raw_views[white_dyt_idx];
+                    let black_view = &raw_views[black_idx];
+                    build_game_draw(
+                        device,
+                        shared,
+                        technique,
+                        d.emm.clone(),
+                        [data_view, dyt_view, white_view, black_view],
+                        &mut shared_cbuffers,
+                        &mut shared_by_name,
+                    )
+                });
+
             draws.push(CharaDrawCall {
                 bind_group,
                 first_index,
                 index_count: d.indices.len() as u32,
                 base_vertex,
+                alpha_blend: m.alpha_blend,
+                game,
             });
         }
 
@@ -411,8 +513,56 @@ impl CharaGpu {
             vertex_buffer,
             index_buffer,
             draws,
+            shared_cbuffers,
+            model: Mat4::IDENTITY,
+            skin: Vec::new(),
             _textures: textures,
             _buffers: buffers,
+        }
+    }
+
+    /// How many draws run with the game's own shaders.
+    pub fn game_shader_draws(&self) -> usize {
+        self.draws.iter().filter(|d| d.game.is_some()).count()
+    }
+
+    /// Refills the game shaders' constant buffers for this frame (after
+    /// [`Self::update_pose`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_game_constants(
+        &self,
+        queue: &wgpu::Queue,
+        view: Mat4,
+        projection: Mat4,
+        eye: glam::Vec3,
+        lighting: &crate::lighting::SceneLighting,
+        screen: (u32, u32),
+        overrides: &[(String, Vec<f32>)],
+    ) {
+        if self.shared_cbuffers.is_empty() && self.draws.iter().all(|d| d.game.is_none()) {
+            return;
+        }
+        let center = self.model.transform_point3(glam::Vec3::Y);
+        let frame = FrameConstants {
+            view,
+            projection,
+            model: self.model,
+            eye,
+            lighting,
+            light_position: center + lighting.light_vector() * 1000.0,
+            screen,
+            skin: &self.skin,
+            overrides,
+        };
+        for s in &self.shared_cbuffers {
+            write_cbuffer(queue, &s.technique, s.binding, &s.buffer, &frame, None);
+        }
+        for d in &self.draws {
+            if let Some(g) = &d.game {
+                for (binding, buffer) in &g.own_buffers {
+                    write_cbuffer(queue, &g.technique, *binding, buffer, &frame, g.emm.as_ref());
+                }
+            }
         }
     }
 
@@ -516,6 +666,8 @@ impl CharaGpu {
             *dst = src.to_cols_array_2d();
         }
         queue.write_buffer(&self.pose_buffer, 0, bytemuck::bytes_of(&pose));
+        self.model = model;
+        self.skin = skin;
     }
 
     pub fn draw<'a>(
@@ -529,14 +681,128 @@ impl CharaGpu {
         pass.set_bind_group(1, &self.pose_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        let mut engine_pipeline_set = true;
         for d in &self.draws {
+            let range = d.first_index..d.first_index + d.index_count;
+            if let Some(g) = &d.game {
+                pass.set_pipeline(g.technique.pipeline(d.alpha_blend));
+                pass.set_bind_group(0, &g.bind_group, &[]);
+                pass.draw_indexed(range, d.base_vertex, 0..1);
+                engine_pipeline_set = false;
+                continue;
+            }
+            if !engine_pipeline_set {
+                pass.set_pipeline(&shared.pipeline);
+                pass.set_bind_group(0, camera_bg, &[]);
+                pass.set_bind_group(1, &self.pose_bind_group, &[]);
+                engine_pipeline_set = true;
+            }
             pass.set_bind_group(2, &d.bind_group, &[]);
-            pass.draw_indexed(
-                d.first_index..d.first_index + d.index_count,
-                d.base_vertex,
-                0..1,
-            );
+            pass.draw_indexed(range, d.base_vertex, 0..1);
         }
+    }
+}
+
+fn write_cbuffer(
+    queue: &wgpu::Queue,
+    technique: &GameTechnique,
+    binding: usize,
+    buffer: &wgpu::Buffer,
+    frame: &FrameConstants,
+    emm: Option<&EmmMaterial>,
+) {
+    let b = &technique.bindings()[binding];
+    let (Some(cb), ResourceKind::Uniform { size }) = (technique.cbuffer(b), &b.kind) else {
+        return;
+    };
+    queue.write_buffer(buffer, 0, &fill_cbuffer(cb, *size as usize, frame, emm));
+}
+
+/// Creates the bind group (and material constant buffers) of one game-shader draw.
+fn build_game_draw(
+    device: &wgpu::Device,
+    shared: &CharaPipeline,
+    technique: Arc<GameTechnique>,
+    emm: Option<EmmMaterial>,
+    [data_view, toon_view, white_view, black_view]: [&wgpu::TextureView; 4],
+    shared_cbuffers: &mut Vec<SharedCbuffer>,
+    shared_by_name: &mut HashMap<(String, u32), usize>,
+) -> GameDraw {
+    let mut own_buffers: Vec<(usize, wgpu::Buffer)> = Vec::new();
+    // Buffers first, so the entries below can borrow them.
+    let mut buffer_for: Vec<Option<(bool, usize)>> = Vec::new();
+    for (i, b) in technique.bindings().iter().enumerate() {
+        let ResourceKind::Uniform { size } = b.kind else {
+            buffer_for.push(None);
+            continue;
+        };
+        let new_buffer = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("game-shader-cbuffer"),
+                size: u64::from(size),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        match technique.cbuffer(b) {
+            Some(cb) if !is_material_cbuffer(cb) => {
+                let key = (cb.name.clone(), size);
+                let idx = *shared_by_name.entry(key).or_insert_with(|| {
+                    shared_cbuffers.push(SharedCbuffer {
+                        technique: technique.clone(),
+                        binding: i,
+                        buffer: new_buffer(),
+                    });
+                    shared_cbuffers.len() - 1
+                });
+                buffer_for.push(Some((true, idx)));
+            }
+            _ => {
+                own_buffers.push((i, new_buffer()));
+                buffer_for.push(Some((false, own_buffers.len() - 1)));
+            }
+        }
+    }
+
+    let entries: Vec<wgpu::BindGroupEntry> = technique
+        .bindings()
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry {
+            binding: b.binding,
+            resource: match &b.kind {
+                ResourceKind::Uniform { .. } => match buffer_for[i] {
+                    Some((true, idx)) => shared_cbuffers[idx].buffer.as_entire_binding(),
+                    Some((false, idx)) => own_buffers[idx].1.as_entire_binding(),
+                    None => unreachable!(),
+                },
+                ResourceKind::Texture { .. } => wgpu::BindingResource::TextureView(
+                    match texture_role(b.name.as_deref(), b.register) {
+                        TextureRole::Data => data_view,
+                        TextureRole::Toon => toon_view,
+                        TextureRole::White => white_view,
+                        TextureRole::Black => black_view,
+                    },
+                ),
+                ResourceKind::Sampler { .. } => wgpu::BindingResource::Sampler(
+                    match texture_role(b.name.as_deref(), b.register) {
+                        TextureRole::Toon => &shared.dyt_sampler,
+                        _ => &shared.data_sampler,
+                    },
+                ),
+            },
+        })
+        .collect();
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("game-shader-bg"),
+        layout: technique.bind_group_layout(),
+        entries: &entries,
+    });
+    GameDraw {
+        technique,
+        bind_group,
+        emm,
+        own_buffers,
     }
 }
 
@@ -585,7 +851,8 @@ fn upload_chara_texture(
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+        // Game shaders view colour textures without sRGB decoding.
+        view_formats: if tex.srgb { &[wgpu::TextureFormat::Rgba8Unorm] } else { &[] },
         texture_binding_view_dimension: None,
     });
     for (level, data) in img.mips.iter().enumerate() {

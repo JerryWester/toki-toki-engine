@@ -1,0 +1,223 @@
+//! `toki-snap`: renders one character offscreen to a PNG, to compare the
+//! game's translated shaders with the engine's own.
+//!
+//! ```text
+//! toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine]
+//!           [--size 512x768] [--yaw DEG] [--frame N]
+//! ```
+//!
+//! Reads the character and `adam_shader/*.emz` in place from the CPK. Works
+//! on any wgpu adapter, including software Vulkan (lavapipe).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+
+use glam::{Mat4, Quat, Vec3};
+use toki_formats::chara::{CharaDef, build_character};
+use toki_formats::cpk::CpkReader;
+use toki_formats::shader_archive::{ShaderArchive, archive_paths};
+use toki_render::camera::CameraUniform;
+use toki_render::chara::{CharaGpu, CharaPipeline};
+use toki_render::game_shader::GameShaderCache;
+use toki_render::lighting::SceneLighting;
+use wgpu::util::DeviceExt;
+
+type Error = Box<dyn std::error::Error>;
+
+const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+fn main() -> Result<(), Error> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")).init();
+    let mut args = std::env::args().skip(1);
+    let mut positional = Vec::new();
+    let mut overrides: Vec<(String, Vec<f32>)> = Vec::new();
+    let (mut chara, mut costume, mut engine, mut size, mut yaw, mut frame) =
+        ("GOK".to_owned(), 0u32, false, (512u32, 768u32), 180.0f32, 0.0f32);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--chara" => chara = args.next().ok_or("--chara")?,
+            "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
+            "--engine" => engine = true,
+            // --set g_vColor2_PS=0,0,0,1
+            "--set" => {
+                let v = args.next().ok_or("--set")?;
+                let (name, values) = v.split_once('=').ok_or("--set NAME=a,b,c,d")?;
+                let values = values.split(',').map(str::parse).collect::<Result<Vec<f32>, _>>()?;
+                overrides.push((name.to_owned(), values));
+            }
+            "--yaw" => yaw = args.next().ok_or("--yaw")?.parse()?,
+            "--frame" => frame = args.next().ok_or("--frame")?.parse()?,
+            "--size" => {
+                let v = args.next().ok_or("--size")?;
+                let (w, h) = v.split_once('x').ok_or("--size WxH")?;
+                size = (w.parse()?, h.parse()?);
+            }
+            _ => positional.push(a),
+        }
+    }
+    let [cpk_path, out_path] = &positional[..] else {
+        eprintln!("usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N]");
+        std::process::exit(2);
+    };
+
+    let mut cpk = CpkReader::open(BufReader::new(File::open(cpk_path)?))?;
+    let def = CharaDef::resolve(&cpk.toc, &chara, costume).ok_or("character not found")?;
+    let mut files = HashMap::new();
+    for path in def.required_paths() {
+        files.insert(path.clone(), cpk.read(&path)?);
+    }
+    let asset = build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice))?;
+    let mut archive = ShaderArchive::new();
+    if !engine {
+        let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        log::info!("shader archives: {paths:?}");
+        for p in &paths {
+            archive.add_file(&cpk.read(p)?)?;
+        }
+    }
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
+    log::info!("adapter: {:?}", adapter.get_info());
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+
+    let (w, h) = size;
+    let target = |format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let color = target(COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    let depth = target(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT);
+
+    let lighting = SceneLighting::default();
+    let eye = Vec3::new(0.0, 1.0, -3.2);
+    let look = Vec3::new(0.0, 0.95, 0.0);
+    let aspect = w as f32 / h as f32;
+    let view = glam::camera::lh::view::look_at_mat4(eye, look, Vec3::Y);
+    let projection = glam::camera::lh::proj::directx::perspective(40f32.to_radians(), aspect, 0.1, 100.0);
+    let camera = CameraUniform::new(projection * view, eye, (look - eye).normalize(), 0.0, &lighting);
+    let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&camera),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &camera_bgl,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() }],
+    });
+
+    let pipeline = CharaPipeline::new(&device, &camera_bgl, COLOR, DEPTH);
+    let mut cache = (!engine).then(|| GameShaderCache::new(archive, COLOR, DEPTH));
+    let mut gpu = CharaGpu::new(&device, &queue, &pipeline, &asset, cache.as_mut());
+    log::info!("{} of {} draws use the game's shaders", gpu.game_shader_draws(), asset.draws.len());
+    let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), Vec3::ZERO);
+    gpu.update_pose(&queue, model, frame);
+    gpu.update_game_constants(&queue, view, projection, eye, &lighting, size, &overrides);
+
+    let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.55, b: 0.6, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        gpu.draw(&mut pass, &pipeline, &camera_bg);
+    }
+    let row = (w * 4).div_ceil(256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        color.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let data = readback.slice(..).get_mapped_range()?.to_vec();
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let start = (y * row) as usize;
+        rgba.extend_from_slice(&data[start..start + (w * 4) as usize]);
+    }
+    std::fs::write(out_path, png(w, h, &rgba))?;
+    log::info!("wrote {out_path}");
+    Ok(())
+}
+
+/// A minimal RGBA8 PNG encoder.
+fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(rgba.len() + h as usize);
+    for line in rgba.chunks((w * 4) as usize) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |tag: &[u8; 4], body: &[u8]| {
+        out.extend((body.len() as u32).to_be_bytes());
+        let mut c = tag.to_vec();
+        c.extend_from_slice(body);
+        out.extend_from_slice(&c);
+        out.extend(toki_formats::emz::crc32(&c).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend(w.to_be_bytes());
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    chunk(b"IEND", &[]);
+    out
+}
