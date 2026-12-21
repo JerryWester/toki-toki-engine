@@ -112,6 +112,125 @@ const RISE_HOVER_ALT: f32 = 1.0;
 /// is a physics query, not decompiled).
 const GROUND_EPSILON: f32 = 0.05;
 
+/// `Mob` vf58 (0x1400c6120, read from the exe): whether a BCM entry's
+/// `+0x1c` mask lets it start from mob state `state` playing share action
+/// `action`. Any matching bit is enough; 0 allows every state. Damage
+/// (0x10) and the bits from 0x1000 up are not modeled and never match; the
+/// Idle bit's extra pad checks for state 0 and the jump-phase tests behind
+/// 0x20 / 0x40 (`sub_1400ef1f0`) are simplified to "in the jump state".
+pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool {
+    if bits == 0 {
+        return true;
+    }
+    let boost = state == MobStateId::BoostDash as i32;
+    let stepping = boost && (0x0d..=0x14).contains(&action);
+    if bits & 0x1 != 0
+        && (matches!(state, 1 | 2 | 0x0d) || (0x1a..=0x1e).contains(&state) || stepping)
+    {
+        return true;
+    }
+    if bits & 0x2 != 0 && (state == 0x12 || (0x19..=0x1e).contains(&state)) {
+        return true;
+    }
+    if bits & 0x4 != 0 && boost && !matches!(action, 0x08 | 0x0b | 0x1c7) {
+        return true;
+    }
+    if bits & 0x8 != 0 && ((9..=0x0c).contains(&state) || state == 0x15) {
+        return true;
+    }
+    if bits & 0x80 != 0 && state == 0x15 {
+        return true;
+    }
+    if bits & 0x60 != 0 && state == MobStateId::Jump as i32 {
+        return true;
+    }
+    if boost {
+        let step_bit = match action {
+            0x0e | 0x2c4 => 0x100,
+            0x10 | 0x2c7 => 0x200,
+            0x12 | 0x2ca => 0x400,
+            0x14 | 0x2cd => 0x800,
+            _ => 0,
+        };
+        if bits & step_bit != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The `Mob` facts [`activator_conditions_allow`] reads.
+pub(crate) struct ActivatorContext {
+    pub airborne: bool,
+    /// From this fighter to its lock-on target.
+    pub to_target: Option<Vec3>,
+}
+
+/// `CLOSE_TO_TARGET` / `FAR_FROM_TARGET` distance: the exe's default
+/// (`0x140f69108`); the character's own value (`Mob +0x1218` params) is
+/// not loaded.
+const CLOSE_RANGE: f32 = 4.0;
+
+/// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
+/// entry's `+0x18` mask (XV2-Tools' `PrimaryActivatorConditions`) must
+/// hold. Read from the exe for 0x1/0x2 (ground/air), 0x20/0x40/0x80000
+/// (target distance), 0x80/0x100 (`Mob +0xb0 & 0x10`, set by the awoken /
+/// transformation code: a fighter here is always in base form), 0x400 /
+/// 0x800 (`Mob +0x58` flags, always clear here) and 0x400000 (a lock
+/// target). Conditions the sim cannot evaluate yet (hits, blocks, damage
+/// states, projectiles, health) fail, so their entries never fire; ki and
+/// stamina bits pass. Costs are not charged.
+pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
+    const UNMODELED: u32 = 0x8
+        | 0x10
+        | 0x200
+        | 0x1000
+        | 0x10000
+        | 0x20000
+        | 0x100000
+        | 0x200000
+        | 0x1000000
+        | 0x1000_0000
+        | 0x2000_0000
+        | 0x4000_0000
+        | 0x8000_0000;
+    if bits & UNMODELED != 0 {
+        return false;
+    }
+    if bits & 0x1 != 0 && ctx.airborne {
+        return false;
+    }
+    if bits & 0x2 != 0 && !ctx.airborne {
+        return false;
+    }
+    // Base form: 0x80 holds, 0x100 does not; both together are ignored.
+    if bits & 0x180 == 0x100 {
+        return false;
+    }
+    if bits & 0x400000 != 0 && ctx.to_target.is_none() {
+        return false;
+    }
+    if bits & (0x20 | 0x40 | 0x80000) != 0 {
+        match ctx.to_target {
+            None => {
+                if bits & (0x20 | 0x80000) != 0 {
+                    return false;
+                }
+            }
+            Some(d) => {
+                let close = d.length_squared() <= CLOSE_RANGE * CLOSE_RANGE;
+                if bits & 0x40 != 0 && close {
+                    return false;
+                }
+                if bits & (0x20 | 0x80000) != 0 && !close {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// `ClassifyRelativeDir4` (0x140278bd0, read from the exe): `dir` compared
 /// with `reference` on the ground plane. 0: within 45° of it; 1: more than
 /// 105° away; otherwise 3 if `(reference × dir).y >= 0`, else 2.
@@ -469,6 +588,7 @@ impl Fighter {
         self.state.id = next;
         self.state.timer = 0.0;
         self.move_velocity = Vec3::ZERO;
+        self.move_heading = None;
         match next {
             MobStateId::Fw => self.fw_enter(),
             MobStateId::Run => self.run_enter(),
@@ -640,6 +760,12 @@ impl Fighter {
     fn run_update_facing(&mut self) {
         if self.target.is_some() {
             self.face_target();
+            // Locked on, the body faces the target and the move clip
+            // (forward, back or side) carries it along the stick.
+            let dir = self.move_input_dir();
+            if dir != Vec3::ZERO {
+                self.move_heading = Some(dir);
+            }
         } else {
             // `GetElapsedTime` (0x1401320a0): the turn blend per frame.
             let blend = if self.airborne { 0.125 } else { 0.25 };
@@ -943,11 +1069,11 @@ mod tests {
         let mut f = fighter();
         ticks(&mut f, 2, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
-        assert_eq!(f.mob_action.action_id(), cmn::IDLE_GROUND);
+        assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
         let start = f.position;
         ticks(&mut f, 30, 0, 127);
         assert_eq!(f.state.id, MobStateId::Run);
-        assert_eq!(f.mob_action.action_id(), cmn::MOVE_GROUND);
+        assert_eq!(f.cur_action(), cmn::MOVE_GROUND);
         // Stick up is world +Z at camera yaw 0; the run turns to it and its
         // root motion carries the body that way.
         assert!(f.facing.z > 0.9, "facing {}", f.facing);
@@ -957,9 +1083,63 @@ mod tests {
     }
 
     #[test]
+    fn locked_on_flight_moves_along_the_stick() {
+        let mut f = fighter();
+        let target = Some(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 20.0));
+        let input = PlayerInput {
+            stick_x: 127,
+            ..Default::default()
+        };
+        let start = f.position;
+        for _ in 0..30 {
+            f.update_command(&input, target);
+            f.apply_input(&input, FIXED_DT);
+            f.constrain(&Heightfield::flat(0.0), 1000.0, 100.0);
+        }
+        assert_eq!(f.state.id, MobStateId::Run);
+        assert!(f.facing.z > 0.9, "faces the target: {}", f.facing);
+        let moved = f.position - start;
+        assert!(moved.x > 2.0 && moved.z.abs() < 1.0, "moved {moved}");
+    }
+
+    #[test]
+    fn bcm_activator_states_follow_the_exe() {
+        let fw = MobStateId::Fw as i32;
+        let boost = MobStateId::BoostDash as i32;
+        assert!(activator_state_allows(0, fw, 0));
+        assert!(activator_state_allows(0x1, fw, 0));
+        // Guarding while the target attacks (Goku's guard counters).
+        assert!(!activator_state_allows(0x88, fw, 0));
+        assert!(activator_state_allows(0x88, MobStateId::Guard as i32, 0x37));
+        assert!(activator_state_allows(0x100, boost, cmn::STEP_FWD[1]));
+        assert!(!activator_state_allows(0x100, boost, cmn::BOOST_LOOP));
+    }
+
+    #[test]
+    fn bcm_activator_conditions_follow_the_exe() {
+        let near = ActivatorContext {
+            airborne: false,
+            to_target: Some(Vec3::new(0.0, 0.0, 3.0)),
+        };
+        let far = ActivatorContext {
+            airborne: false,
+            to_target: Some(Vec3::new(0.0, 0.0, 30.0)),
+        };
+        assert!(activator_conditions_allow(0, &far));
+        assert!(activator_conditions_allow(0x20, &near));
+        assert!(!activator_conditions_allow(0x20, &far));
+        assert!(activator_conditions_allow(0x40, &far));
+        assert!(!activator_conditions_allow(0x40, &near));
+        // Transformed-only entries never fire for a base-form fighter.
+        assert!(!activator_conditions_allow(0x100, &near));
+        assert!(activator_conditions_allow(0xc00, &near));
+        assert!(!activator_conditions_allow(0x2, &near));
+    }
+
+    #[test]
     fn share_states_play_from_the_character_bac() {
         // The game keeps the movement actions in `_PLAYER.bac` (ids from
-        // 1000), which is where a default `BacSet` looks for them.
+        // 0), which is where a default `BacSet` looks for them.
         let mut f = Fighter::new(0, "test", Team::Alpha, Vec3::Y * FIGHTER_HALF_HEIGHT);
         f.set_bac(Arc::new(crate::mob_action::BacSet::with_chara(
             crate::scenario::demo_bac(),
@@ -967,7 +1147,7 @@ mod tests {
         f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         ticks(&mut f, 2, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
-        assert_eq!(f.mob_action.action_id(), 1000 + cmn::IDLE_GROUND);
+        assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
     }
 
     #[test]
@@ -976,18 +1156,18 @@ mod tests {
         ticks(&mut f, 2, 0, 0);
         ticks(&mut f, 3, btn::BOOST, 127);
         assert_eq!(f.state.id, MobStateId::BoostDash);
-        assert_eq!(f.mob_action.action_id(), cmn::BOOST_START);
+        assert_eq!(f.cur_action(), cmn::BOOST_START);
         ticks(&mut f, 1, 0, 127);
-        assert_eq!(f.mob_action.action_id(), cmn::STEP_FWD[1]);
+        assert_eq!(f.cur_action(), cmn::STEP_FWD[1]);
         ticks(&mut f, 20, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
 
         let mut f = fighter();
         ticks(&mut f, 2, 0, 0);
         ticks(&mut f, 20, btn::BOOST, 127);
-        assert_eq!(f.mob_action.action_id(), cmn::BOOST_LOOP);
+        assert_eq!(f.cur_action(), cmn::BOOST_LOOP);
         ticks(&mut f, 1, btn::BOOST, 0);
-        assert_eq!(f.mob_action.action_id(), cmn::BOOST_STOP);
+        assert_eq!(f.cur_action(), cmn::BOOST_STOP);
     }
 
     #[test]
@@ -1006,7 +1186,7 @@ mod tests {
         }
         // Facing the target (+Z), the character's right is -X, so a dash to
         // +X is a step to its left (local -X).
-        assert_eq!(f.mob_action.action_id(), cmn::STEP_SIDE2[1]);
+        assert_eq!(f.cur_action(), cmn::STEP_SIDE2[1]);
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
         let along = f.local_to_world(-Vec3::X);
         assert!(along.x > 0.99, "side step goes {along}");
@@ -1024,7 +1204,7 @@ mod tests {
         ticks(&mut f, 2, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
         assert!(f.airborne);
-        assert_eq!(f.mob_action.action_id(), cmn::IDLE_AIR);
+        assert_eq!(f.cur_action(), cmn::IDLE_AIR);
         let hover = f.position.y;
         ticks(&mut f, 20, 0, 0);
         assert_eq!(f.position.y, hover, "idle in the air hovers");
@@ -1034,7 +1214,7 @@ mod tests {
         assert!(!f.airborne);
         ticks(&mut f, 1, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
-        assert_eq!(f.mob_action.action_id(), cmn::IDLE_GROUND);
+        assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
     }
 
     #[test]
@@ -1043,11 +1223,11 @@ mod tests {
         ticks(&mut f, 2, 0, 0);
         ticks(&mut f, 1, btn::GUARD, 0);
         assert_eq!(f.state.id, MobStateId::Guard);
-        assert_eq!(f.mob_action.action_id(), cmn::GUARD_START[0]);
+        assert_eq!(f.cur_action(), cmn::GUARD_START[0]);
         ticks(&mut f, 40, btn::GUARD, 0);
-        assert_eq!(f.mob_action.action_id(), cmn::GUARD_LOOP[0]);
+        assert_eq!(f.cur_action(), cmn::GUARD_LOOP[0]);
         ticks(&mut f, 1, 0, 0);
-        assert_eq!(f.mob_action.action_id(), cmn::GUARD_END[0]);
+        assert_eq!(f.cur_action(), cmn::GUARD_END[0]);
         ticks(&mut f, 30, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
     }

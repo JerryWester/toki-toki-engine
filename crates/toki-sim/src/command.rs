@@ -368,11 +368,13 @@ pub trait CommandMob {
     fn check_bcm_mob_cond(&self, _cond: u8) -> bool {
         true
     }
-    /// `Mob` vf57: Ki/stamina/resource cost of a resolved entry.
+    /// `Mob` vf57 (0x1400c4bf0): the resolved entry's activator conditions
+    /// (`+0x18`, XV2-Tools' `PrimaryActivatorConditions`) and its costs.
     fn check_bcm_resources(&self, _slot: BcmSlot, _resolved: &BcmEntry, _hold: bool) -> bool {
         true
     }
-    /// `Mob` vf58: entry's `bac_entry_id_1c` check.
+    /// `Mob` vf58 (0x1400c6120): the entry's `+0x1c` mask of mob states
+    /// it may start from (XV2-Tools' `ActivatorState`).
     fn check_bcm_bac_entry(&self, _bac_entry_id: u32, _entry: &BcmEntry) -> bool {
         true
     }

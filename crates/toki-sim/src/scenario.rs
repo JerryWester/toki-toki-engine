@@ -347,6 +347,6 @@ pub fn demo_bac_set() -> BacSet {
     set.slots[slot::CMN] = Some(demo_cmn_bac());
     set.cmn_anims = Some(demo_cmn_anims());
     // The demo keeps its movement actions in the CMN slot.
-    set.share_base = 0;
+    set.share_base = crate::mob_action::SLOT_BASE_IDS[slot::CMN];
     set
 }

@@ -6,10 +6,13 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
 use crate::input::PlayerInput;
 use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
-use crate::mob_state::MobShareState;
+use crate::mob_state::{
+    ActivatorContext, MobShareState, activator_conditions_allow, activator_state_allows,
+};
 use crate::pad::PadLayout;
 use crate::terrain::Heightfield;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
+use toki_formats::bcm::BcmEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Team {
@@ -44,6 +47,10 @@ pub struct Fighter {
     /// This tick's stick in world space (camera yaw applied), for the
     /// share states' move direction.
     pub stick_world: Vec3,
+    /// Direction the action's BAC movement pushes along, when it is not
+    /// the facing: locked-on flight faces the target but moves along the
+    /// stick (its back / side clips all move along local `-Z`).
+    pub move_heading: Option<Vec3>,
     /// Position of the lock-on target this tick (`Mob +0x2020`), if any.
     pub target: Option<Vec3>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
@@ -60,9 +67,11 @@ pub struct Fighter {
 /// What the fighter tells its [`Command`].
 pub(crate) struct FighterMobView<'a> {
     facing: Vec3,
-    has_target: bool,
+    to_target: Option<Vec3>,
     airborne: bool,
     state: i32,
+    /// The playing action as a share-state id (see `BacSet::share_base`).
+    share_action: i32,
     action: &'a MobAction,
 }
 
@@ -84,7 +93,17 @@ impl CommandMob for FighterMobView<'_> {
         self.action.is_active() && self.action.is_in_cancel_window(mask, frame)
     }
     fn has_lock_target(&self) -> bool {
-        self.has_target
+        self.to_target.is_some()
+    }
+    fn check_bcm_resources(&self, _slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
+        let ctx = ActivatorContext {
+            airborne: self.airborne,
+            to_target: self.to_target,
+        };
+        activator_conditions_allow(resolved.cancel_flags, &ctx)
+    }
+    fn check_bcm_bac_entry(&self, states: u32, _entry: &BcmEntry) -> bool {
+        activator_state_allows(states, self.state, self.share_action)
     }
     fn action_state(&self) -> i32 {
         self.state
@@ -129,6 +148,7 @@ impl Fighter {
             airborne: false,
             move_velocity: Vec3::ZERO,
             stick_world: Vec3::ZERO,
+            move_heading: None,
             target: None,
             floor: 0.0,
             home: position,
@@ -164,9 +184,10 @@ impl Fighter {
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
         FighterMobView {
             facing: self.facing,
-            has_target: self.target.is_some(),
+            to_target: self.target.map(|t| t - self.position),
             airborne: self.airborne,
             state: self.state.id as i32,
+            share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
         }
     }
@@ -183,9 +204,10 @@ impl Fighter {
         }
         let view = FighterMobView {
             facing: self.facing,
-            has_target: target.is_some(),
+            to_target: target.map(|t| t - self.position),
             airborne: self.airborne,
             state: self.state.id as i32,
+            share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
         };
         self.command.update_input(input, &view);
@@ -203,9 +225,13 @@ impl Fighter {
     /// animation root motion, in character space) plus the velocity the
     /// state set.
     pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
-        let local =
-            self.mob_action.movement().unwrap_or(Vec3::ZERO) + self.mob_action.root_motion();
-        let delta = self.local_to_world(local) + self.move_velocity;
+        let movement = self.mob_action.movement().unwrap_or(Vec3::ZERO);
+        let movement = match self.move_heading {
+            Some(heading) => Self::local_to_world_along(heading, movement),
+            None => self.local_to_world(movement),
+        };
+        let delta =
+            movement + self.local_to_world(self.mob_action.root_motion()) + self.move_velocity;
         self.velocity = delta / dt;
         self.position += delta;
     }
@@ -214,7 +240,12 @@ impl Fighter {
     /// `+Y` up, and `+X` along `facing x Y` (the rotation that takes `-Z`
     /// to the facing; `Command` uses the same basis).
     pub fn local_to_world(&self, local: Vec3) -> Vec3 {
-        let fwd = Vec3::new(self.facing.x, 0.0, self.facing.z).normalize_or(Vec3::Z);
+        Self::local_to_world_along(self.facing, local)
+    }
+
+    /// [`Self::local_to_world`] with `forward` in place of the facing.
+    pub fn local_to_world_along(forward: Vec3, local: Vec3) -> Vec3 {
+        let fwd = Vec3::new(forward.x, 0.0, forward.z).normalize_or(Vec3::Z);
         let right = fwd.cross(Vec3::Y);
         right * local.x + Vec3::Y * local.y - fwd * local.z
     }
@@ -267,6 +298,7 @@ impl Checksum for Fighter {
             airborne,
             move_velocity,
             stick_world,
+            move_heading,
             target,
             floor,
             home,
@@ -290,6 +322,7 @@ impl Checksum for Fighter {
         airborne.checksum(h);
         move_velocity.checksum(h);
         stick_world.checksum(h);
+        move_heading.checksum(h);
         target.checksum(h);
         floor.checksum(h);
         home.checksum(h);

@@ -36,11 +36,17 @@ use toki_formats::ean::{Ean, KeyframeTrack};
 use crate::checksum::{Checksum, StateHasher};
 
 /// `m_bacSlots28` indices.
+///
+/// Slot 0 (ids from 0, and `ResolveBacFile`'s fallback) is the character's
+/// `_PLAYER.bac`: the BCM's action ids and the share states' ids (the game
+/// compares `m_actionIdB8` with 0x0e for a forward step) are its entries.
+/// `CMN.bac` is taken to be slot 1 (ids from 1000); its entry 0 is a
+/// knocked-down pose, which an unresolved action would otherwise play.
 pub mod slot {
-    /// `CMN.bac`.
-    pub const CMN: usize = 0;
     /// The character's `_PLAYER.bac`.
-    pub const CHARA: usize = 1;
+    pub const CHARA: usize = 0;
+    /// `CMN.bac`.
+    pub const CMN: usize = 1;
     pub const CHARA2: usize = 2;
     /// First of the nine equipped skill BACs (5..=13).
     pub const SKILL0: usize = 5;
@@ -127,7 +133,8 @@ pub struct BacSet {
     pub chara_anims: Option<AnimBank>,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
-    /// run, 7 boost start, ...), so this is that slot's base, 1000.
+    /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
+    /// set keeps its movement actions in the CMN slot instead.
     pub share_base: i32,
 }
 
@@ -396,8 +403,8 @@ impl MobAction {
         // (`sub_1400f5790`, not decompiled); the count is kept but unused.
 
         let found = self.bac.resolve(action_id).or_else(|| {
-            let cmn = self.bac.slots[slot::CMN].as_ref()?;
-            (!cmn.entries.is_empty()).then_some((slot::CMN, 0))
+            let first = self.bac.slots[0].as_ref()?;
+            (!first.entries.is_empty()).then_some((0, 0))
         });
         let Some((s, i)) = found else {
             self.action_id = -1;
@@ -822,10 +829,12 @@ mod tests {
         use crate::scenario::{DEMO_ACTION_LENGTH, DEMO_CANCEL_FROM, demo_bac};
         let mut a = MobAction::new(Arc::new(BacSet::with_chara(demo_bac())));
         assert!(
-            !a.start_action(5000),
-            "no BAC holds 5000 and there is no CMN"
+            !MobAction::new(Arc::new(BacSet::default())).start_action(30),
+            "no BAC is loaded"
         );
-        assert!(a.start_action(1030));
+        // No BAC holds 5000: `ResolveBacFile` falls back to slot 0, entry 0.
+        assert!(a.start_action(5000));
+        assert!(a.start_action(30));
         assert_eq!(a.end_frame(), (DEMO_ACTION_LENGTH as i32) << 16);
         assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, -0.3)));
         assert_eq!(a.cancel_window_count(0x100), 1);
@@ -869,7 +878,7 @@ mod tests {
         clips[30] = Some(clip);
         set.chara_anims = Some(AnimBank { clips });
         let mut a = MobAction::new(Arc::new(set));
-        assert!(a.start_action(1030));
+        assert!(a.start_action(30));
         let mut total = Vec3::ZERO;
         while !a.is_finished() {
             a.advance();
