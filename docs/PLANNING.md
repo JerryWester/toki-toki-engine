@@ -1,0 +1,191 @@
+# Planning: next steps
+
+This is a handoff plan for whoever picks up toki-toki-engine next. It
+groups the next pieces of work into **tiers**:
+
+- Work items in the same tier don't depend on each other, so several
+  agents (or one agent, in any order) can take them at the same time.
+- A tier depends only on earlier tiers, and only where an item says so.
+  Items with no listed dependency can start right away.
+
+`docs/PLACEHOLDERS.md` is the detailed "what exists and what is fake"
+audit. This file says what to do next and in which order. Update both
+when an item lands.
+
+## Ground rules (read first)
+
+- **Goal and accuracy bar.** Reimplement Xenoverse 2's battle system as
+  close to the decomp (`JerryWester/dbxv2_slop_decomp`) as possible. For
+  now "feels right" is good enough; frame-exact is not required yet.
+  eternity_common and XV2-Tools are useful references but not gospel:
+  on conflict, the decomp and the exe win.
+- **End goal: rollback netcode for online 1v1.** `toki-sim` must stay
+  deterministic. See `docs/DETERMINISM.md`: no platform trig, no
+  `HashMap` iteration, RNG in state, new state fields go in `Checksum`,
+  sim/render split. CI compares native, release and wasm traces.
+- **No game data in the repo.** Each contributor supplies their own
+  copy. Jerry's copy (exe, `data.cpk`, reference videos) is in his local
+  `orig/` folder. Read it only on his machine (the device VM). Never
+  copy game bytes, decrypted code, extracted assets or videos into the
+  cloud container or a commit. Report derived values only (ids, speeds,
+  flags, offsets). Follow the decomp repo's `AGENTS.md` for decomp work
+  (claims, toolchain, no pasted disassembly).
+- **Formatting.** `cargo fmt` reformats unrelated files in this repo.
+  Run `rustfmt --edition 2024` on the files you changed only.
+- **Each PR:** `cargo test --workspace`, clippy on the crates you
+  touched, and `cargo check -p toki-app` for wasm32 and windows-msvc.
+  Compare debug and release `sim_trace` output if the sim changed.
+
+## Where things stand (Dec 21, 2026)
+
+- Done: determinism foundation (PR 1), `Command` (PR 3), `MobAction`
+  (PR 4), the movement share states with EAN root motion and model
+  animation playback (PR 5, merged as "good enough for now"). The
+  renderer runs the game's own shaders, translated to WGSL at load
+  (PR 6).
+- The known gaps in the share states are listed under "Unfinished" in
+  `PLACEHOLDERS.md` section 1.1. Jerry recorded reference videos of each
+  case in `orig/`.
+
+---
+
+## Tier 1: start now, all in parallel
+
+### 1A. Finish the movement share states
+Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
+1.1). Watch Jerry's videos in the device VM first.
+- **Ground vs. air.** Port `MobShareStateRun::SelectMoveBac`'s
+  lock-on distance rules (0x1401325f0) so a locked-on fighter on the
+  ground runs instead of always flying.
+- **Jump.** Decompile `MobStateSelectLandingBac` (0x14011c230) and the
+  jump parameters, then replace the jump stand-in.
+- **Step vanish, burst dash, reverse burst dash.** Find their share
+  states in the decomp. Burst dashes must home in on the lock-on target.
+  Decompile `BoostDashApplyMove` / `UpdateSteering` and the
+  `MobShareStateStep` entry.
+- **Rush-in distance.** Find where `Mob +0x1218` (character params:
+  close range at `+0x38`, `+0x48`, `+0x4c`) is loaded from, and load it
+  instead of the exe's default 4.0.
+- **Guard + Heavy and the heavy stamina-break leap.** Trace which BCM
+  entry fires and why (BCM fields the port doesn't check yet, such as
+  `+0x0e`, `+0x50` and `+0x68`, or the `CheckBcmMobCond` flags).
+- Decomp side: claim the `MobShareState*` units and fix the `Command.h`
+  names (`vf08`..`vf24`, `m_cancelFlags18` is the activator-condition
+  mask and `m_bacEntryId1c` the activator-state mask).
+- **Done when** Jerry's videos and the engine look alike for each case.
+
+### 1B. `#BDM` parser and hitbox queries (start of `Hit`)
+- Parse `#BDM` (`CMN.bdm`, `<CODE>_PLAYER.bdm`, skill `.bdm`) in
+  `toki-formats`.
+- Run BAC type 0x01 hitbox items in `MobAction` and do bone-attached
+  hitbox versus hurtbox tests per tick. Detection only, no reactions
+  yet.
+- Decomp side: claim and decompile `XG::Game::Battle::Hit`.
+- Independent of 1A: it needs `MobAction` (done), not the share states.
+
+### 1C. Battle camera
+- Replace the flycam with `CameraDefault` lock-on framing: distance,
+  pitch, shoulder offset and FOV from separation and height difference,
+  plus target-switch smoothing. Keep the flycam behind a debug toggle.
+- Make the stick camera-relative for real, since `PlayerInput` already
+  carries the camera yaw.
+- Decomp: `CameraBase` / `CameraDefault` / `CameraLocal` headers exist.
+  The camera lives in render/app state, not in the rollback sim, except
+  for the yaw that goes into `PlayerInput`.
+
+### 1D. Stage lighting and look
+- `.spm` (`#SPX`) stage lighting and `LightingInterface`: key light
+  direction (fighters are currently dark from the front), fog, shadow
+  colour, character light tint, and the `t15` scene light texture.
+- Stage shader lighting from the decomp's `MatAmb` producer, culling and
+  Z-mask states, sampler address modes from `EmdTextureDef`.
+- Cache translated WGSL (key: hash of the shader bytecode plus the
+  translator version), on disk for native and in IndexedDB for web.
+  Translating every technique at load is slow.
+- See the rendering notes in project memory and `PLACEHOLDERS.md` 3.x.
+
+### 1E. Character assembly (`.bcs`)
+- Parse `<CODE>.bcs` (PartSets, ColorSelectors, Bodies, PhysicsParts)
+  and assemble costumes from it instead of filename globbing.
+- Likely fixes Goku's belt and Vegeta's skirt rendering flat white,
+  which comes from the asset side (wrong DATA/DYT/EMB pick for the
+  cloth part), not from the shader translator.
+
+### 1F. Stage collision (`#FMP` collision section)
+- Parse the `#FMP` collision data (ground, walls, invisible walls,
+  objects) and replace the 1 m heightfield and hard-coded arena
+  cylinder in `terrain.rs`.
+- Sim-side and deterministic: no float trig from the platform, fixed
+  iteration order.
+
+### 1G. Rollback session layer (no game logic needed)
+- Build the session on top of the existing `SyncTest`: input delay,
+  prediction, rollback-and-resimulate, desync detection by checksum.
+- Then a transport: WebRTC data channels for web, UDP for native. Start
+  with two local instances.
+- Independent of every other item. Every later sim feature has to keep
+  passing `SyncTest`.
+
+---
+
+## Tier 2: after the Tier 1 item each one names
+
+### 2A. Damage and reactions (needs 1A, 1B)
+- Hit confirmation, damage formulas, knockback vectors, hitstun,
+  blockstun, hitstop freeze frames, Ki and stamina awards.
+- Damage share states (stagger, knockdown, wall bounce, recovery),
+  guard, Just Guard, guard break, super armor.
+- `MobStatsB0`: HP, Ki, stamina as real state instead of flat values.
+- Re-enable the BCM conditions that `activator_conditions_allow`
+  currently fails on purpose ("attack hit", "attack blocked", damage
+  states, health thresholds).
+
+### 2B. Skills and projectiles (needs 1B; skills alone need only 1A)
+- Load skill BCM / BAC / EAN banks per equipped slot (CUS skill table
+  and skill folders). Skill BAC ids are `1500 + 100 * slot` (read from
+  the exe). This also brings basic ki blasts, which are a skill BCM.
+- `#BSA` parser and `Shot::Manager` / `Runtime` / `Actor`: spawning
+  from bones, homing, beams, multi-hit, clashes.
+
+### 2C. Camera events (needs 1C)
+- `#EMA` parser and `.cam.ean` playback (`EmCamera::AssignMotion`) for
+  throws, supers, ultimates and finishers.
+
+### 2D. Minimal VFX (needs 1D; looks best with 2A)
+- `.eepk` / `.emp` / `.etr` for hit sparks, ki blasts, auras, speed
+  lines and dust. Render-side only.
+
+### 2E. Secondary physics (needs 1E)
+- `.scd` cloth and hair simulation for `SCD_*` bones. Render-side only,
+  so it doesn't need to be deterministic.
+
+---
+
+## Tier 3: needs most of Tier 2
+
+- **3A. Battle flow:** `DemoBegining` (intro, Ready/Go),
+  `DemoLoading`, `DemoResult`, round end.
+- **3B. CPU opponent:** `.bai` / `.amk` AI and skill selection (needs
+  2A, 2B).
+- **3C. Battle HUD:** HP/Ki/stamina gauges, lock-on indicator, skill
+  palette, combo counter (needs 2A).
+- **3D. Audio:** CRIWARE `.acb` / `.awb` / HCA for sound effects, voices
+  and music.
+- **3E. Online 1v1:** run real battles over the 1G session layer (needs
+  1G and the 2A/2B gameplay).
+- **3F. Stage destruction:** `NeStageBreak` (needs 1F, 2A).
+
+---
+
+## Tools left on Jerry's machine (device VM)
+
+Working scripts from earlier sessions are in `$HOME/work` on the device
+VM. They may not survive, so recreate them if they are gone:
+
+- `cpkx.py`: CPK/UTF/CRILAYLA extractor.
+- `rm.py`: BAC/EAN analyser.
+- `dis.sh` / `xref.py`: objdump over the decrypted `.text` section.
+
+The game data is at `$HOME/mnt/toki-toki-engine/orig/` (read-only).
+The VM has no Rust and no GPU. Build in the cloud container and run only
+static binaries there.
