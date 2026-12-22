@@ -76,7 +76,7 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `F` | Lock on / release |
 | Mouse drag, arrows, right stick | Turn the camera (without a lock-on) |
 | `R` | Put the camera back behind player 1 |
-| `Tab` | Switch between the battle camera and the debug free camera |
+| `Tab` | Switch between the battle camera, the camera for two players on one screen, and the debug free camera |
 
 Keys, gamepad buttons and the stamina-break assist can be changed in
 `controls.cfg`; see [docs/CONTROLS.md](docs/CONTROLS.md).

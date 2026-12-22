@@ -28,13 +28,16 @@ pub enum ControlMode {
     /// The battle camera follows player 1, whom WASD and the action keys
     /// drive. Mouse, arrows and right stick turn it without a lock-on.
     Fighter,
+    /// The same with the camera of two players on one screen.
+    SharedScreen,
 }
 
 impl ControlMode {
     pub fn toggled(self) -> Self {
         match self {
             Self::FreeCamera => Self::Fighter,
-            Self::Fighter => Self::FreeCamera,
+            Self::Fighter => Self::SharedScreen,
+            Self::SharedScreen => Self::FreeCamera,
         }
     }
 
@@ -42,6 +45,7 @@ impl ControlMode {
         match self {
             Self::FreeCamera => "free camera",
             Self::Fighter => "fighter",
+            Self::SharedScreen => "fighter, shared screen camera",
         }
     }
 }

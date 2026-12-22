@@ -88,9 +88,11 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 - Done: `CameraDefault` drives the view (`toki-sim/src/default_camera.rs`),
   the stick is relative to it, and the flycam is a debug toggle (`Tab`).
 - Framing values come from the game's `camera.cam`, per character.
+- `CameraLocal`, the camera of two players on one screen, is ported and can
+  be tried with `Tab`. A local two-player mode has to select it.
 - Next: a move's camera (`CameraMotion`, with 2C), shakes and the other
-  timed effects of `CameraBase`. Other cameras (`CameraLocal`,
-  `CameraEvent`, `CameraScouter`, `CameraSsp`) and the switching between
+  timed effects of `CameraBase`. Other cameras (`CameraEvent`,
+  `CameraScouter`, `CameraSsp`) and the switching between
   them (`CameraManager`) come later.
 - Lock-on needs the game's target search (`MobTarget`).
 - The camera lives in app state, not in the rollback sim, except for the

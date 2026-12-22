@@ -14,12 +14,16 @@
 //! The framing values come from the game's `camera.cam`
 //! ([`toki_formats::camera`]).
 
+mod local;
+
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use toki_formats::camera::{
     COMMON_RECORD, CameraIds, CameraTable, SIZE_COUNT, ViewData, ViewKind, ViewSet,
 };
+
+pub use local::LocalCamera;
 
 use crate::math;
 use crate::mob_state::MobStateId;
@@ -148,6 +152,14 @@ impl CameraStage {
             wall_distance: if code == "BFsei" { 0.4 } else { 0.2 },
         }
     }
+
+    /// `StopAtWall` and `StopAtHit`: where the camera is stopped on its way.
+    fn cast(&self, terrain: &Terrain, from: Vec3, to: Vec3) -> Option<SphereHit> {
+        match &self.mesh {
+            Some(mesh) => mesh.cast_sphere(from, to, self.wall_distance),
+            None => terrain.cast_sphere(from, to, self.wall_distance),
+        }
+    }
 }
 
 /// The player's camera input for one tick. Only turns the camera while there
@@ -183,6 +195,8 @@ struct Subject {
     jumping: bool,
     /// `IsBacFrom300`: attacking.
     attacking: bool,
+    /// `IsThrowAction`.
+    throwing: bool,
     floor: f32,
 }
 
@@ -197,6 +211,8 @@ impl Subject {
             airborne: f.airborne,
             jumping: f.state.id == MobStateId::Jump,
             attacking: f.mob_action.is_active() && f.mob_action.action_id() >= 300,
+            throwing: f.mob_action.is_active()
+                && matches!(f.mob_action.action_id(), 410 | 415 | 421 | 426),
             floor: f.floor,
         }
     }
@@ -327,7 +343,7 @@ impl DefaultCamera {
             self.update_position(&subject, Some(target));
         }
         self.keep_out_of_walls(target.as_ref(), &subject, &world.terrain);
-        self.keep_above_ground(&subject);
+        self.keep_above_ground(&subject, 0.1, 0.3);
         self.shown = self.camera;
         self.camera.fov_y = self.fov_y();
         self.previous = self.camera;
@@ -346,10 +362,11 @@ impl DefaultCamera {
         self.update_position(&subject, target.as_ref());
         self.update_input(stick);
         self.shown = self.camera;
-        self.update_hover(&subject);
+        // Not while the camera is near height 0.
+        self.update_hover(subject.airborne && self.shown.position.y >= 0.1, 0.03);
         self.follow();
         self.keep_out_of_walls(target.as_ref(), &subject, &world.terrain);
-        self.keep_above_ground(&subject);
+        self.keep_above_ground(&subject, 0.1, 0.3);
         // The camera must not be at the point it looks at.
         if (self.camera.position - self.camera.interest)
             .abs()
@@ -461,15 +478,22 @@ impl DefaultCamera {
             self.update_angle(subject, t);
         }
         self.update_direction();
+        self.place_camera(target.is_some(), |c| c.limit_pitch(c.direction.y, 0.000_01));
+    }
 
+    /// The second half of `UpdatePosition`: the view for the followed points
+    /// and the direction. `limit_pitch` changes the direction and returns
+    /// how much farther away the camera has to be.
+    fn place_camera(&mut self, has_target: bool, limit_pitch: impl Fn(&mut Self) -> f32) {
+        let common = self.common_kind();
         let way = self.target - self.position;
         let mut half = way * 0.5;
         let mut distance = half.length();
-        if target.is_none() {
+        if !has_target {
             distance += common.distance_rate;
         }
         half.y *= self.direction.y.abs();
-        distance = distance * 1.2 + 3.0 + self.limit_pitch();
+        distance = distance * 1.2 + 3.0 + limit_pitch(self);
         let height = self.blend(|s| s.kinds[self.size].height, self.height_blend);
         let behind = self.position + half - self.direction * distance + Vec3::Y * (height - 0.25);
         // The rate shortens the way from the fighter, not from the middle.
@@ -478,7 +502,7 @@ impl DefaultCamera {
 
         let share = self.blend(|s| s.interest_rate, self.distance_blend);
         let mut interest = self.position + way * share;
-        if target.is_some() {
+        if has_target {
             interest += (position - interest).normalize_or_zero() * 1.7;
             let above = self.position.y - self.target.y;
             let data = self.data();
@@ -544,7 +568,8 @@ impl DefaultCamera {
         }
         // How far the line turned, so that the view does not turn with it.
         // The sign of `GetAxisAngle` (0x140279130) is not decompiled; this
-        // one keeps the camera where it is.
+        // one keeps the camera where it is, as `CameraLocal`'s
+        // `GetEulerAngles` does.
         let now = flat(self.target - self.position).normalize_or_zero();
         let last = flat(self.last_target - self.last_position).normalize_or_zero();
         let change = math::atan2(now.cross(last).y, now.dot(last));
@@ -586,8 +611,10 @@ impl DefaultCamera {
     }
 
     /// Keeps the direction from being too steep. Returns how much farther
-    /// away the camera has to be.
-    fn limit_pitch(&mut self) -> f32 {
+    /// away the camera has to be. Above 0, `rise` selects the limit for
+    /// looking up, below 0 the one for looking down. Directions flatter than
+    /// `flat_angle` stay as they are.
+    fn limit_pitch(&mut self, rise: f32, flat_angle: f32) -> f32 {
         let ViewData { near, far } = *self.data();
         let distance = self.target.distance(self.position);
         if distance < near.height {
@@ -596,18 +623,20 @@ impl DefaultCamera {
         let dir = self.direction;
         let level = flat(dir).normalize_or_zero();
         let angle = math::acos(level.dot(dir).clamp(-1.0, 1.0));
-        if angle <= 0.000_01 {
+        if angle <= flat_angle {
             return 0.0;
         }
-        let pitch_limit = if dir.y > 0.0 {
+        let pitch_limit = if rise > 0.0 {
             self.blend(|s| s.pitch_up, self.height_blend)
-        } else {
+        } else if rise < 0.0 {
             self.blend(|s| s.pitch_down, self.height_blend)
+        } else {
+            45.0
         };
         let limit = pitch_limit.to_radians().min(angle);
         if limit < 85f32.to_radians() && level != Vec3::ZERO {
             let (s, c) = math::sin_cos(limit);
-            self.direction = (level * c + Vec3::Y * s * dir.y.signum()).normalize_or(dir);
+            self.direction = (level * c + Vec3::Y * s * rise.signum()).normalize_or(dir);
         }
         let over = angle - limit;
         if over.abs() <= 0.000_01 {
@@ -676,13 +705,14 @@ impl DefaultCamera {
         self.camera.interest = center + turn * (view.interest - center);
     }
 
-    /// Slow swaying while the fighter is in the air.
-    fn update_hover(&mut self, subject: &Subject) {
-        if !subject.airborne || self.shown.position.y < 0.1 {
+    /// Slow swaying while the fighter is in the air. `step` is the speed in
+    /// radians per frame.
+    fn update_hover(&mut self, floating: bool, step: f32) {
+        if !floating {
             self.hover_time = 0.0;
             return;
         }
-        self.hover_time = (self.hover_time + 0.03) % std::f32::consts::TAU;
+        self.hover_time = (self.hover_time + step) % std::f32::consts::TAU;
         // sin(t + 90 degrees) is cos(t).
         let wave = math::cos(self.hover_time);
         let ahead = flat(self.camera.interest - self.camera.position).normalize_or_zero();
@@ -701,61 +731,64 @@ impl DefaultCamera {
         // `StopAtWall`, and `StopAtHit` below.
         let stage = Arc::clone(&self.stage);
         let radius = stage.wall_distance;
-        let stop_at_wall = |from: Vec3, to: Vec3| match &stage.mesh {
-            Some(mesh) => mesh.cast_sphere(from, to, radius),
-            None => terrain.cast_sphere(from, to, radius),
-        };
+        let stop_at_wall = |from: Vec3, to: Vec3| stage.cast(terrain, from, to);
         let position = self.camera.position;
         let mut interest = self.camera.interest;
-        // The body never touches a wall, but the raised point the free
-        // camera turns around may be inside a low ceiling.
-        let center = if target.is_some() || stop_at_wall(subject.center, self.position).is_none() {
-            self.position
-        } else {
-            subject.center
-        };
-        let mut stop = position;
-        let distance;
-        let dir;
-        if target.is_none() {
-            match stop_at_wall(center, position) {
-                Some(hit) => {
-                    stop = hit.center;
-                    if self.slide_along_wall(position.distance(stop), hit.normal) {
-                        // Do the input turn again with the new angles.
-                        self.turn_by_input();
-                        stop = self.camera.position;
-                        if let Some(hit) = stop_at_wall(center, stop) {
-                            stop = hit.center;
-                        }
-                    }
-                }
-                None => {
-                    self.sliding = false;
-                    self.slide_side = 1.0;
-                }
-            }
-            dir = (self.position - position).normalize_or_zero();
-            distance = position.distance(stop) + radius;
-        } else {
+        if target.is_some() {
             if !self.is_target_near()
                 && let Some(hit) = stop_at_wall(interest, position)
                 && hit.normal.y.abs() < 0.8
             {
                 self.turn_to_open_side(interest, position, hit.center, &stop_at_wall);
             }
-            dir = self.direction;
-            if let Some(hit) = stop_at_wall(center, position) {
+            self.stop_in_front_of_wall(terrain);
+            return;
+        }
+        // The body never touches a wall, but the raised point the free
+        // camera turns around may be inside a low ceiling.
+        let center = if stop_at_wall(subject.center, self.position).is_none() {
+            self.position
+        } else {
+            subject.center
+        };
+        let mut stop = position;
+        match stop_at_wall(center, position) {
+            Some(hit) => {
                 stop = hit.center;
+                if self.slide_along_wall(position.distance(stop), hit.normal) {
+                    // Do the input turn again with the new angles.
+                    self.turn_by_input();
+                    stop = self.camera.position;
+                    if let Some(hit) = stop_at_wall(center, stop) {
+                        stop = hit.center;
+                    }
+                }
             }
-            distance = position.distance(stop);
-            if distance > SAME_POINT {
-                stop += (self.position - stop) * 0.5;
+            None => {
+                self.sliding = false;
+                self.slide_side = 1.0;
             }
         }
+        interest +=
+            (self.position - position).normalize_or_zero() * (position.distance(stop) + radius);
         self.camera.position = stop;
-        interest += dir * distance;
         self.camera.interest = interest;
+    }
+
+    /// With a target: brings the camera in front of the wall it is behind,
+    /// and looks as much farther ahead.
+    fn stop_in_front_of_wall(&mut self, terrain: &Terrain) {
+        let position = self.camera.position;
+        let Some(hit) = self.stage.cast(terrain, self.position, position) else {
+            return;
+        };
+        let distance = position.distance(hit.center);
+        let mut stop = hit.center;
+        if distance > SAME_POINT {
+            stop += (self.position - stop) * 0.5;
+        }
+        self.camera.position = stop;
+        self.camera.interest += self.direction * distance;
     }
 
     /// Turns the angle to the side of the fighter with more room.
@@ -817,14 +850,15 @@ impl DefaultCamera {
         true
     }
 
-    /// Moves a camera close to the height of the fighter's floor off it.
-    fn keep_above_ground(&mut self, subject: &Subject) {
+    /// Moves a camera close to the height of the fighter's floor off it, to
+    /// `above` over it or `below` under it.
+    fn keep_above_ground(&mut self, subject: &Subject, above: f32, below: f32) {
         let y = &mut self.camera.position.y;
         let ground = subject.floor;
-        if *y > ground && *y < ground + 0.1 {
-            *y = ground + 0.1;
-        } else if *y < ground && *y > ground - 0.3 {
-            *y = ground - 0.3;
+        if *y > ground && *y < ground + above {
+            *y = ground + above;
+        } else if *y < ground && *y > ground - below {
+            *y = ground - below;
         } else {
             return;
         }
@@ -883,14 +917,14 @@ mod tests {
     use crate::{PlayerInput, pad_buttons};
     use glam::Vec4;
 
-    fn world() -> BattleWorld {
+    pub(super) fn world() -> BattleWorld {
         let mut w = BattleWorld::new_training_arena();
         place(&mut w, Vec3::ZERO, Vec3::Z * 12.0);
         w
     }
 
     /// Puts the feet of player and target somewhere.
-    fn place(w: &mut BattleWorld, player: Vec3, target: Vec3) {
+    pub(super) fn place(w: &mut BattleWorld, player: Vec3, target: Vec3) {
         for (f, feet) in w.fighters.iter_mut().zip([player, target]) {
             f.position = feet + Vec3::Y * FIGHTER_HALF_HEIGHT;
             f.floor = 0.0;
@@ -916,8 +950,7 @@ mod tests {
     }
 
     /// Normalized device coordinates of a point, 16:9; `None` behind the camera.
-    fn on_screen(c: &DefaultCamera, point: Vec3) -> Option<(f32, f32)> {
-        let p = c.pose();
+    fn on_screen(p: &CameraPose, point: Vec3) -> Option<(f32, f32)> {
         let view = glam::camera::lh::view::look_at_mat4(p.position, p.interest, Vec3::Y);
         let proj = glam::camera::lh::proj::directx::perspective(p.fov_y, 16.0 / 9.0, 0.1, 1000.0);
         let v: Vec4 = proj * view * point.extend(1.0);
@@ -925,9 +958,13 @@ mod tests {
     }
 
     fn assert_framed(c: &DefaultCamera, w: &BattleWorld, what: &str) {
+        assert_pose_framed(&c.pose(), w, what);
+    }
+
+    pub(super) fn assert_pose_framed(pose: &CameraPose, w: &BattleWorld, what: &str) {
         for f in &w.fighters {
             let (x, y) =
-                on_screen(c, f.position).unwrap_or_else(|| panic!("{what}: {} behind", f.name));
+                on_screen(pose, f.position).unwrap_or_else(|| panic!("{what}: {} behind", f.name));
             assert!(
                 x.abs() < 0.95 && y.abs() < 0.95,
                 "{what}: {} at {x}, {y}",
