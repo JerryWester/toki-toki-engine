@@ -2635,7 +2635,7 @@ mod tests {
     }
 
     fn tick(f: &mut Fighter, input: PlayerInput) -> Option<i16> {
-        f.update_command(&input, Some(Vec3::new(0.0, 0.0, 10.0)));
+        f.update_command(&input, Some(Vec3::new(0.0, 0.0, 10.0).into()));
         f.command
             .result()
             .is_valid()

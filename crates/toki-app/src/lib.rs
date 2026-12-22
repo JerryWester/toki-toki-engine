@@ -404,7 +404,7 @@ impl App {
             format!(
                 "{} ({}) action {} frame {}/{}",
                 f.state.id.name(),
-                if f.airborne { "air" } else { "ground" },
+                if f.in_air() { "air" } else { "ground" },
                 act.action_id(),
                 act.frame() >> 16,
                 act.end_frame() >> 16

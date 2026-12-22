@@ -366,7 +366,11 @@ impl Renderer {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
-                    let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), feet);
+                    // The body tilts about its middle, not its feet.
+                    let turn = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(fighter.pitch);
+                    let middle = Vec3::Y * FIGHTER_HALF_HEIGHT;
+                    let model =
+                        Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
                     // Pose the clip the fighter's BAC action is playing, at
                     // the sim's frame; without one, keep the idle loop.
                     let frame = match fighter.mob_action.current_clip() {

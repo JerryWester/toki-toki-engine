@@ -12,6 +12,9 @@
 //! toki-cpk scan <path> <ascii>
 //! toki-cpk magic <prefix>
 //! toki-cpk nsk <path.nsk>
+//! toki-cpk bac <path.bac> [entry_id]...
+//! toki-cpk bcm <path.bcm> [parent_idx | plays <bac_id>...]
+//! toki-cpk moves <CODE> <distance> <script>...
 //! toki-cpk stage [code]
 //! toki-cpk collision [CODE]...
 //! toki-cpk stages
@@ -224,65 +227,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("bac") => {
             use toki_formats::bac::BacFile;
-            let path = args.get(1).ok_or("usage: bac <path.bac> [entry_id]")?;
-            let entry_filter: Option<usize> = args.get(2).and_then(|s| s.parse().ok());
+            let path = args.get(1).ok_or("usage: bac <path.bac> [entry_id]...")?;
+            let ids: Vec<usize> = args[2..].iter().filter_map(|s| s.parse().ok()).collect();
             let bac = BacFile::parse(&cpk.read(path)?)?;
             println!(
-                "{path}: {} entries ({} active), default_blend={:.3}s",
+                "{path}: {} entries ({} active), header floats {:?}",
                 bac.entries.len(),
                 bac.active_entry_count(),
-                bac.default_blend_time()
+                bac.header_floats
             );
-            if let Some(id) = entry_filter {
-                if let Some(e) = bac.entry(id) {
-                    println!("  entry[{id}] flags={:#x} types={}", e.flags, e.types.len());
-                    for t in &e.types {
-                        println!("    type={:#04x} count={}: {:?}", t.type_id(), t.len(), t);
+            for id in &ids {
+                match bac.entry(*id) {
+                    Some(e) => {
+                        println!("  entry[{id}] flags={:#x}", e.flags);
+                        for t in &e.types {
+                            print_bac_items(t);
+                        }
                     }
-                } else {
-                    println!("  entry[{id}] <empty>");
+                    None => println!("  entry[{id}] <empty>"),
                 }
-            } else {
-                let mut shown = 0usize;
-                for e in &bac.entries {
-                    if e.is_empty() {
-                        continue;
-                    }
+            }
+            if ids.is_empty() {
+                for e in bac.entries.iter().filter(|e| !e.is_empty()) {
                     let summary: Vec<String> = e
                         .types
                         .iter()
                         .map(|t| format!("{:#04x}({})", t.type_id(), t.len()))
                         .collect();
                     println!("  [{:4}] {}", e.index, summary.join(" "));
-                    shown += 1;
-                    if shown >= 25 {
-                        break;
-                    }
                 }
             }
         }
         Some("bcm") => {
             use toki_formats::bcm::BcmFile;
-            let path = args.get(1).ok_or("usage: bcm <path.bcm> [parent_idx]")?;
-            let parent_idx: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let path = args.get(1).ok_or("usage: bcm <path.bcm> [parent_idx | plays <bac_id>...]")?;
             let bcm = BcmFile::parse(&cpk.read(path)?)?;
             println!(
                 "{path}: {} entries (offset={:#x})",
                 bcm.entries.len(),
                 bcm.entries_offset
             );
-            for (k, e) in bcm.children_of(parent_idx).take(25).enumerate() {
-                println!(
-                    "  child[{k:2}] idx={:<5} btn={:#010x} dir={:#05x} hold={:?}({}) bac_id={:<4} recv={} child={:?}",
-                    e.index,
-                    e.button_mask,
-                    e.dir_condition,
-                    e.hold_type,
-                    e.hold_frames,
-                    e.bac_id,
-                    e.receiver_type,
-                    e.child
-                );
+            if args.get(2).map(String::as_str) == Some("plays") {
+                let ids: Vec<i16> = args[3..].iter().filter_map(|s| s.parse().ok()).collect();
+                let mut last = String::new();
+                for e in &bcm.entries {
+                    let hit = ids.contains(&e.bac_id)
+                        || e.air_bac_id().is_some_and(|id| ids.contains(&id))
+                        || e.target_bac_id().is_some_and(|id| ids.contains(&id));
+                    // The tree repeats the same move under every parent.
+                    let line = describe_bcm(e);
+                    if hit && line != last {
+                        println!("  idx={:<6}{line}", e.index);
+                        last = line;
+                    }
+                }
+            } else {
+                let parent_idx: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                for e in bcm.children_of(parent_idx) {
+                    println!("  idx={:<6}{} child={:?}", e.index, describe_bcm(e), e.child);
+                }
             }
         }
         Some("bcs") => {
@@ -512,6 +515,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_collision(&mut cpk, &code)?;
             }
         }
+        Some("moves") => {
+            let [code, distance, script @ ..] = &args[1..] else {
+                return Err(MOVES_USAGE.into());
+            };
+            for script in script {
+                report_moves(&mut cpk, code, distance.parse()?, script)?;
+            }
+        }
         Some(other) => return Err(format!("unknown command: {other}").into()),
     }
     Ok(())
@@ -626,10 +637,180 @@ fn probe_walls(world: &toki_sim::BattleWorld) {
     }
 }
 
+const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
+A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
+Held: up, down, left, right (up is toward the target), light, heavy, ki, jump, descend,
+boost, guard. A negative distance puts the target in the air, 0 leaves it out.";
+
+/// Plays a button script with a character's own files on flat ground, and
+/// prints every action the fighter goes through: when, where and how fast.
+fn report_moves(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    distance: f32,
+    script: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use glam::Vec3;
+    use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
+    use toki_sim::mob_action::{AnimBank, slot};
+    use toki_sim::{BacSet, BattleWorld, BcmSet, FlickAssist, PadLayout, PlayerInput, buttons};
+
+    let dir = format!("data/chara/{code}/{code}");
+    let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
+    let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&format!("{dir}_PLAYER.bac"))?)?);
+    bac.slots[slot::CMN] = Some(BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?);
+    bac.cmn_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?));
+    bac.chara_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?));
+
+    let mut world = BattleWorld::new_training_arena();
+    world.init_positions(false, |_| None);
+    world.arena_radius = 1000.0;
+    if distance == 0.0 {
+        world.lock_on_target = None;
+    }
+    let (bcm, bac) = (Arc::new(BcmSet::with_base(bcm)), Arc::new(bac));
+    for f in &mut world.fighters {
+        f.set_bcm(Arc::clone(&bcm));
+        f.set_bac(Arc::clone(&bac));
+        f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+        f.position = Vec3::Y * f.position.y;
+        f.facing = Vec3::Z;
+    }
+    world.fighters[1].facing = Vec3::NEG_Z;
+    world.fighters[1].position.z = distance.abs();
+    if distance < 0.0 {
+        world.fighters[1].airborne = true;
+        world.fighters[1].position.y += 4.0;
+    }
+
+    println!("{code}, target {distance} m ahead: {script}");
+    let start = world.fighters[0].position;
+    let mut last = None;
+    for step in script.split_whitespace() {
+        let (frames, held) = step.split_once(':').unwrap_or((step, ""));
+        let mut input = PlayerInput::default();
+        for name in held.split('+').filter(|n| !n.is_empty()) {
+            match name {
+                "up" => input.stick_y = 127,
+                "down" => input.stick_y = -127,
+                "left" => input.stick_x = -127,
+                "right" => input.stick_x = 127,
+                "light" => input.buttons |= buttons::LIGHT,
+                "heavy" => input.buttons |= buttons::HEAVY,
+                "ki" => input.buttons |= buttons::KIBLAST,
+                "jump" => input.buttons |= buttons::JUMP | buttons::ASCEND,
+                "descend" => input.buttons |= buttons::DESCEND,
+                "boost" => input.buttons |= buttons::BOOST,
+                "guard" => input.buttons |= buttons::GUARD,
+                _ => return Err(format!("{name}?\n{MOVES_USAGE}").into()),
+            }
+        }
+        for _ in 0..frames.parse::<u32>()? {
+            if world.lock_on_target.is_some() {
+                let d = world.fighters[1].position - world.fighters[0].position;
+                if d.x != 0.0 || d.z != 0.0 {
+                    let turns = d.x.atan2(d.z) / std::f32::consts::TAU;
+                    input.camera_yaw = (turns * 65536.0) as i32 as u16;
+                }
+            }
+            world.step(&[input]);
+            let f = &world.fighters[0];
+            let now = (f.state.id, f.mob_action.action_id(), f.in_air());
+            if last != Some(now) {
+                last = Some(now);
+                let to = world.fighters[1].position - f.position;
+                println!(
+                    "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
+                     target {:.2}",
+                    world.tick,
+                    now.0.name(),
+                    now.1,
+                    if now.2 { "air" } else { "ground" },
+                    f.position - start,
+                    f.velocity.length() / 60.0,
+                    f.facing.x,
+                    f.facing.z,
+                    f.pitch,
+                    to.length(),
+                );
+            }
+        }
+    }
+    let f = &world.fighters[0];
+    println!(
+        "  {:4} ends at {:.2}, {:.2} off the ground",
+        world.tick,
+        f.position - start,
+        f.altitude()
+    );
+    Ok(())
+}
+
 fn parse_num(s: &str) -> Option<usize> {
     if let Some(hex) = s.strip_prefix("0x") {
         usize::from_str_radix(hex, 16).ok()
     } else {
         s.parse().ok()
+    }
+}
+
+/// Everything that decides if a command entry starts, and what it plays.
+fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
+    format!(
+        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} v2e={} recv={} ki={} stamina={} model={}",
+        e.button_mask,
+        e.dir_condition,
+        e.hold_type,
+        e.hold_frames,
+        e.loop_mode,
+        e.activator_state,
+        e.cancel_flags,
+        e.bac_entry_id_1c,
+        e.bac_id,
+        e.air_bac_id(),
+        e.target_bac_id(),
+        e.aux_22[6],
+        e.receiver_type,
+        e.ki_cost(),
+        e.stamina_cost,
+        e.model,
+    )
+}
+
+/// One line per item that moves, turns or animates the fighter; a count for the rest.
+fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
+    use toki_formats::bac::BacTypeItems::*;
+    let span = |h: &toki_formats::bac::BacItemHeader| format!("{}+{}", h.start_time, h.duration);
+    match t {
+        Animation(v) => v.iter().for_each(|i| {
+            println!(
+                "    anim     {} ean={}:{} flags={:#x} frames={}..{} loop={} speed={} blend={}/{}",
+                span(&i.hdr), i.ean_type, i.ean_index, i.flags, i.frame_start, i.frame_end,
+                i.frame_loop, i.speed, i.blend_weight, i.blend_time
+            )
+        }),
+        Movement(v) => v.iter().for_each(|i| {
+            println!("    move     {} flags={:#x} vel={:?} accel={:?}", span(&i.hdr), i.flags, i.vel, i.accel)
+        }),
+        Tracking(v) => v.iter().for_each(|i| {
+            println!("    track    {} rate={} mode={} flags={:#x}", span(&i.hdr), i.rate, i.mode, i.flags)
+        }),
+        HomingMovement(v) => v.iter().for_each(|i| {
+            println!(
+                "    homing   {} kind={} flags={:#x} speed={} ({}) lead={} offset={:?} bones={}/{}",
+                span(&i.hdr), i.homing_type, i.flags, i.speed, i.speed.to_bits() as i32, i.unk10,
+                i.offset, i.unk20, i.unk24
+            )
+        }),
+        TargetColFlags(v) => v.iter().for_each(|i| println!("    colflags {} {:#x}", span(&i.hdr), i.flags)),
+        MobStatusFlags(v) => v.iter().for_each(|i| println!("    status   {} {:#x}", span(&i.hdr), i.flags)),
+        BcmCallback(v) => v.iter().for_each(|i| println!("    cancel   {} {:#x}", span(&i.hdr), i.cancel_flags)),
+        TimeScale(v) => v.iter().for_each(|i| println!("    time     {} {}", span(&i.hdr), i.time_scale)),
+        Function(v) => v.iter().for_each(|i| {
+            println!("    func     {} {:#x}/{:#x} {:?}", span(&i.hdr), i.func_type, i.unk0a, i.params)
+        }),
+        other => println!("    type {:#04x} x{}", other.type_id(), other.len()),
     }
 }

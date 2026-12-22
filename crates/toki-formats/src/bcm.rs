@@ -118,7 +118,28 @@ pub struct BcmEntry {
     pub unk50: u16,
     /// Mob state condition flag byte (`+0x52`).
     pub mob_cond: u8,
+    /// Stamina the entry costs (`+0x54`).
+    pub stamina_cost: u32,
     pub extra_flags: u8,
+    /// `+0x6C`: `1` = created characters only, `2..=9` = models `0x64..=0x6B`.
+    pub model: u8,
+}
+
+impl BcmEntry {
+    /// `+0x2A`: `#BAC` id used instead of [`BcmEntry::bac_id`] in the air.
+    pub fn air_bac_id(&self) -> Option<i16> {
+        Some(self.aux_22[4] as i16).filter(|&id| id >= 0)
+    }
+
+    /// `+0x2C`: `#BAC` id used instead of the others while a target is locked.
+    pub fn target_bac_id(&self) -> Option<i16> {
+        Some(self.aux_22[5] as i16).filter(|&id| id >= 0)
+    }
+
+    /// `+0x40`: ki the entry costs.
+    pub fn ki_cost(&self) -> u16 {
+        self.aux_3c[1] as u16
+    }
 }
 
 /// Parsed `#BCM` command tree (`Command.h::BcmFile`).
@@ -186,7 +207,9 @@ impl BcmFile {
                 receiver_type: i32_at(d, o + 0x4C)?,
                 unk50: u16_at(d, o + 0x50)?,
                 mob_cond: u8_at(d, o + 0x52)?,
+                stamina_cost: u32_at(d, o + 0x54)?,
                 extra_flags: u8_at(d, o + 0x68)?,
+                model: u8_at(d, o + 0x6C)?,
             });
         }
 

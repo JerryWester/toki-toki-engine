@@ -21,11 +21,11 @@
 //!   yet.
 //! - **"Main animation layer".** `MobBody::IsMainAnimLayer` is not
 //!   decompiled; every animation item counts.
-//! - **Only timeline, cancel windows, time scale and movement** are run.
-//!   Hitboxes, effects, camera, sound and the type 0x0f functions wait for
-//!   `Hit`, rendering and the rest of `Mob`.
-//! - **The `Mob` driver is not decompiled.** When an action ends, the
-//!   fighter returns to neutral (see `crate::fighter`).
+//! - **Only timeline, cancel windows, time scale and the items that move the
+//!   body** are run (movement here and in `crate::mob_move`; homing,
+//!   tracking and ground/air flags in `crate::mob_move`). Effects, camera,
+//!   sound and the type 0x0f functions wait for rendering and the rest of
+//!   `Mob`.
 
 use std::sync::Arc;
 
@@ -51,6 +51,48 @@ pub mod slot {
     /// First of the nine equipped skill BACs (5..=13).
     pub const SKILL0: usize = 5;
 }
+
+/// `header_floats` indices of the character's `_PLAYER.bac` (file `+0x20`,
+/// reached through `Mob +0x1218`).
+mod header {
+    pub const GRAVITY: usize = 0;
+    pub const NEUTRAL_UP: usize = 1;
+    pub const NEUTRAL_GRAVITY: usize = 2;
+    pub const MOVE_UP: usize = 3;
+    pub const MOVE_SPEED: usize = 4;
+    pub const MOVE_GRAVITY: usize = 5;
+    pub const NEAR: usize = 6;
+    pub const BLEND_TIME: usize = 9;
+    pub const CONTACT: usize = 10;
+}
+
+/// The movement parameters a character's BAC header carries. Speeds are per
+/// frame, distances in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoveParams {
+    /// Fallback jump gravity, for jumps without their own.
+    pub gravity: f32,
+    /// Jump on the spot: lift-off speed and gravity.
+    pub neutral_up: f32,
+    pub neutral_gravity: f32,
+    /// Jump with the stick tilted: lift-off speed, speed along the ground
+    /// (stored negative, `-Z` forward) and gravity.
+    pub move_up: f32,
+    pub move_speed: f32,
+    pub move_gravity: f32,
+    /// Close range to the lock-on target (`+0x38`).
+    pub near: f32,
+    /// Default blend time (`Mob +0x12cc`), which is also how long a jump is
+    /// held before it turns into a rise.
+    pub blend_time: f32,
+    /// Range of the BCM's "touching the target" condition (`+0x48`).
+    pub contact: f32,
+}
+
+/// The exe's close range when a header has none (`0x140f69108`).
+const DEFAULT_NEAR: f32 = 4.0;
+/// `MobShareStateJump::OnUpdate`'s hold time when the blend time is 0.
+const DEFAULT_BLEND_TIME: f32 = 0.2;
 
 /// Number of BAC slots (`m_bacSlots28[15]`).
 pub const SLOT_COUNT: usize = 15;
@@ -160,14 +202,39 @@ impl BacSet {
     /// `ResolveBacFile` (0x1400ee540) without its fallback: the slot and
     /// local index that hold `action_id`, searching the highest slot first.
     pub fn resolve(&self, action_id: i32) -> Option<(usize, usize)> {
-        (0..SLOT_COUNT).rev().find_map(|i| {
+        let lookup = |i: usize, base: i32| {
             let bac = self.slots[i].as_ref()?;
-            let local = action_id - self.base_ids[i];
-            let entry = usize::try_from(local)
-                .ok()
-                .and_then(|l| bac.entries.get(l))?;
-            (!entry.is_empty()).then_some((i, local as usize))
-        })
+            let local = usize::try_from(action_id - base).ok()?;
+            (!bac.entries.get(local)?.is_empty()).then_some((i, local))
+        };
+        (0..SLOT_COUNT)
+            .rev()
+            .find_map(|i| lookup(i, self.base_ids[i]))
+            // Ids the character's file leaves empty come from `CMN.bac` under
+            // the same number: the step-vanish follow-ups (700..717) that
+            // every BCM names exist only there. Slots 3 and 4 both have base
+            // 0 in the game, which would do exactly this; which file goes
+            // into which of them is inferred, not read from the exe.
+            .or_else(|| lookup(slot::CMN, 0))
+    }
+
+    /// The character's movement parameters, from its BAC header.
+    pub fn params(&self) -> MoveParams {
+        let h = self.slots[slot::CHARA]
+            .as_ref()
+            .map_or([0.0; 12], |b| b.header_floats);
+        let or = |v: f32, default: f32| if v > 0.0 { v } else { default };
+        MoveParams {
+            gravity: h[header::GRAVITY],
+            neutral_up: h[header::NEUTRAL_UP],
+            neutral_gravity: h[header::NEUTRAL_GRAVITY],
+            move_up: h[header::MOVE_UP],
+            move_speed: h[header::MOVE_SPEED],
+            move_gravity: h[header::MOVE_GRAVITY],
+            near: or(h[header::NEAR], DEFAULT_NEAR),
+            blend_time: or(h[header::BLEND_TIME], DEFAULT_BLEND_TIME),
+            contact: h[header::CONTACT],
+        }
     }
 
     fn entry(&self, at: (usize, usize)) -> Option<&BacEntry> {
@@ -290,6 +357,28 @@ pub struct MobAction {
     end_frame: i32,                        // m_endFrameF4
     cancel_windows: [Vec<(i32, i32)>; 20], // m_cancelWindows180
     active_skill_slot: i32,                // m_activeSkillSlot364
+    /// `MobSetAnimSpeed`: the animation sequencer's speed, which the frame
+    /// follows. The boost dash raises it toward its target.
+    anim_speed: f32,
+}
+
+/// One movement item's share of this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MovementStep {
+    pub flags: u32,
+    /// The item's velocity now, per frame.
+    pub vel: Vec3,
+    pub accel: Vec3,
+    /// How many action frames of the item this tick covers.
+    pub frames: f32,
+    pub trigger: Trigger,
+}
+
+impl MovementStep {
+    /// The distance covered, in the item's own space.
+    pub fn offset(&self) -> Vec3 {
+        self.vel * self.frames + self.accel * (0.5 * self.frames * self.frames)
+    }
 }
 
 impl MobAction {
@@ -308,7 +397,13 @@ impl MobAction {
             end_frame: 0,
             cancel_windows: Default::default(),
             active_skill_slot: -1,
+            anim_speed: 1.0,
         }
+    }
+
+    /// `MobSetAnimSpeed`; an action starts at 1.
+    pub fn set_anim_speed(&mut self, speed: f32) {
+        self.anim_speed = speed;
     }
 
     pub fn bac(&self) -> &Arc<BacSet> {
@@ -369,6 +464,13 @@ impl MobAction {
         self.bac.entry((s as usize, i as usize))
     }
 
+    /// [`Self::entry`] in a set the caller holds, so that the fighter can
+    /// change while its items run.
+    pub(crate) fn entry_in<'a>(&self, bac: &'a BacSet) -> Option<&'a BacEntry> {
+        let (s, i) = self.entry?;
+        bac.entry((s as usize, i as usize))
+    }
+
     /// Stops the action (`Reset` without a new one).
     pub fn stop(&mut self) {
         self.prev_action_id = self.action_id;
@@ -389,6 +491,7 @@ impl MobAction {
             w.clear();
         }
         self.active_skill_slot = -1;
+        self.anim_speed = 1.0;
     }
 
     /// `StartAction` (0x1400f3da0). Returns `false` if no BAC holds the id
@@ -529,7 +632,7 @@ impl MobAction {
         if !self.is_active() {
             return false;
         }
-        let scale = self.time_scale();
+        let scale = self.time_scale() * self.anim_speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
         let base = if first {
@@ -699,23 +802,49 @@ impl MobAction {
         )
     }
 
-    /// Movement (type 0x02) active this tick, in character space (the same
-    /// axes as [`Self::root_motion`], so `-Z` is forward; the sign is
-    /// assumed): `vel + accel * t`, `t` in frames since the item started.
-    /// A stand-in for `sub_1400d2470`, which is not decompiled. Units are
-    /// per frame (`t` in frames): the game's run is 0.185 and its boost dash
-    /// 0.4 a frame, which only make sense per frame.
-    pub fn movement(&self) -> Option<Vec3> {
-        let e = self.entry()?;
-        let mut out = None;
-        for m in e.movements() {
-            if self.trigger(&m.hdr).is_active() {
-                let t = ((self.frame() >> 16) - m.hdr.start_time as i32).max(0) as f32;
-                let v = Vec3::from(m.vel) + Vec3::from(m.accel) * t;
-                out = Some(v);
-            }
-        }
-        out
+    /// How many action frames of an item's window this tick covers. An
+    /// action's first tick covers none, or one if `preview` is set
+    /// (`PreviewMovementAtOffset`, which the movement states call so that a
+    /// new action moves the body at once).
+    pub fn frames_in(&self, hdr: &BacItemHeader, preview: bool) -> f32 {
+        let cur = self.frame();
+        let start = ((hdr.start_time as u16 as i32) << 16).max(self.fallback_frame);
+        let stop = ((hdr.start_time as u16 as i32) << 16) + ((hdr.duration as u16 as i32) << 16);
+        let covered = match self.trigger(hdr) {
+            Trigger::Inactive => 0,
+            Trigger::Enter if self.prev_frame == -1 && preview => 0x1_0000,
+            Trigger::Enter => cur - start,
+            Trigger::Stay => cur - self.prev_frame,
+            Trigger::Exit => stop - self.prev_frame,
+            Trigger::EnterAndExit => stop - start,
+        };
+        covered.max(0) as f32 / 65536.0
+    }
+
+    /// The movement items (type 0x02) active this tick, in the order the
+    /// game applies them (`Mob::ApplyMovement`, 0x1400d2470). The distance
+    /// follows the action's own frames, so a slowed-down action covers the
+    /// same ground.
+    pub fn movement_steps(&self, preview: bool) -> Vec<MovementStep> {
+        let items = self.entry().map_or(&[][..], |e| e.movements());
+        items
+            .iter()
+            .filter_map(|m| {
+                let trigger = self.trigger(&m.hdr);
+                if !trigger.is_active() {
+                    return None;
+                }
+                let since = self.frame() - ((m.hdr.start_time as u16 as i32) << 16);
+                let accel = Vec3::from(m.accel);
+                Some(MovementStep {
+                    flags: m.flags,
+                    vel: Vec3::from(m.vel) + accel * (since.max(0) as f32 / 65536.0),
+                    accel,
+                    frames: self.frames_in(&m.hdr, preview),
+                    trigger,
+                })
+            })
+            .collect()
     }
 }
 
@@ -761,6 +890,7 @@ impl Checksum for MobAction {
             end_frame,
             cancel_windows,
             active_skill_slot,
+            anim_speed,
         } = self;
         action_id.checksum(h);
         prev_action_id.checksum(h);
@@ -780,6 +910,7 @@ impl Checksum for MobAction {
             }
         }
         active_skill_slot.checksum(h);
+        anim_speed.checksum(h);
     }
 }
 
@@ -836,7 +967,10 @@ mod tests {
         assert!(a.start_action(5000));
         assert!(a.start_action(30));
         assert_eq!(a.end_frame(), (DEMO_ACTION_LENGTH as i32) << 16);
-        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, -0.3)));
+        assert_eq!(a.movement_steps(false)[0].vel, Vec3::new(0.0, 0.0, -0.3));
+        // The first tick covers no time yet, unless the state asks for it.
+        assert_eq!(a.movement_steps(false)[0].offset(), Vec3::ZERO);
+        assert_eq!(a.movement_steps(true)[0].frames, 1.0);
         assert_eq!(a.cancel_window_count(0x100), 1);
         assert_eq!(a.cancel_window_count(0x8), 0);
         let mut ticks = 0;
@@ -848,7 +982,7 @@ mod tests {
             assert_eq!(a.is_in_cancel_window(0x100, f), open);
         }
         assert_eq!(ticks, DEMO_ACTION_LENGTH as i32);
-        assert_eq!(a.movement(), None);
+        assert!(a.movement_steps(false).is_empty());
     }
     #[test]
     fn root_motion_follows_the_base_bone_on_flagged_axes() {

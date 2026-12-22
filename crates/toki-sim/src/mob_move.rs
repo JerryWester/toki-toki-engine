@@ -1,0 +1,810 @@
+//! How a fighter's body moves and turns: `Mob::ApplyMovement` (0x1400d2470),
+//! the homing path (`Mob::StartPath` 0x1400d72e0, 0x1400e8ec0), warps
+//! (0x1400e2f80), target tracking and the eased yaw and pitch (`Mob +0x1cb0`).
+//!
+//! The share states ([`crate::mob_state`]) and the BAC timeline
+//! ([`crate::mob_action`]) decide what to do; this module carries it out.
+//!
+//! Differences from the game:
+//! - Bone-to-bone paths (flag 0x8), quest goals (0x40) and warps to
+//!   partners or fixed places are not ported.
+//! - A path's bend is not pulled in front of walls; the body itself still
+//!   stops at them.
+//! - A target's velocity is how far it really moved last tick. The game
+//!   prefers the velocity its state set in code.
+
+use glam::Vec3;
+use toki_formats::bac::{
+    BacHomingMovement, BacItemHeader, BacTargetColFlags, BacTracking, BacTypeItems,
+};
+
+use crate::checksum::{Checksum, StateHasher};
+use crate::fighter::Fighter;
+use crate::math;
+use crate::mob_action::{MovementStep, Trigger};
+use crate::mob_state::MobStateId;
+use crate::stage_mesh::GROUND_CONTACT;
+use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
+
+/// `BacType02Movement` flags.
+mod move_flags {
+    /// The low nibble picks the space the item moves in.
+    pub const MODE_MASK: u32 = 0xf;
+    pub const MODE_LOCAL: u32 = 1;
+    pub const MODE_WORLD: u32 = 2;
+    pub const MODE_STICK: u32 = 4;
+    pub const MODE_WARP: u32 = 8;
+    /// Mode 4 reads the stick.
+    pub const USE_STICK: u32 = 0x10;
+    /// Turn to the movement.
+    pub const TURN: u32 = 0x20;
+    /// Level the body out.
+    pub const LEVEL: u32 = 0x80;
+    /// Warps: offset along the line from the target to here.
+    pub const WARP_LINE: u32 = 0x100;
+    /// Warps: offset along the way the target moves.
+    pub const WARP_MOTION: u32 = 0x200;
+    /// Only while ascending / descending.
+    pub const ASCENDING: u32 = 0x400;
+    pub const DESCENDING: u32 = 0x800;
+}
+
+/// `BacType14HomingMovement` flags.
+mod path_flags {
+    pub const FACE: u16 = 0x1;
+    pub const CONSTANT_SPEED: u16 = 0x2;
+    pub const PITCH: u16 = 0x4;
+    pub const FROM_FEET: u16 = 0x20;
+}
+
+/// `BacType05Tracking` flags.
+mod track_flags {
+    pub const NO_YAW: u8 = 0x1;
+    pub const REVERSE_YAW: u8 = 0x10;
+    pub const REVERSE_PITCH: u8 = 0x20;
+}
+
+/// `BacType0CTargetColFlags` flags.
+mod air_flags {
+    /// In the air for as long as the item lasts (`Mob +0x54 & 0x20`).
+    pub const HOLD: u32 = 0x1;
+    /// In the air (`Mob +0x54 & 0x10`).
+    pub const AIRBORNE: u32 = 0x2;
+}
+
+/// `MobGetJumpDir`'s cosine for movement: about 16.5 degrees.
+const MOVE_SNAP_COS: f32 = 0.958_82;
+/// Two stick directions closer than this are the same (`g_mob_same_dir`).
+const SAME_DIR_COS: f32 = 0.999_998;
+/// Squared stick tilt below which the held direction is forgotten.
+const LATCH_TILT_SQ: f32 = 0.1;
+/// `g_mob_path_steps`.
+const PATH_STEPS: u32 = 100;
+/// How far a path's control point lies past its end.
+const CONTROL_REACH: f32 = 1.1;
+/// Default turn blend per frame (`GetElapsedTime` of most states).
+pub(crate) const TURN_RATE: f32 = 0.5;
+
+/// What a fighter knows about its lock-on target this tick (`Mob +0x2020`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LockTarget {
+    pub position: Vec3,
+    /// Movement over the last tick.
+    pub velocity: Vec3,
+    pub facing: Vec3,
+    pub airborne: bool,
+    /// Height of its feet above the floor.
+    pub altitude: f32,
+}
+
+impl From<Vec3> for LockTarget {
+    /// A target standing still on the ground.
+    fn from(position: Vec3) -> Self {
+        Self {
+            position,
+            velocity: Vec3::ZERO,
+            facing: Vec3::NEG_Z,
+            airborne: false,
+            altitude: 0.0,
+        }
+    }
+}
+
+impl From<&Fighter> for LockTarget {
+    fn from(f: &Fighter) -> Self {
+        Self {
+            position: f.position,
+            velocity: f.velocity * FIXED_DT,
+            facing: f.facing,
+            airborne: f.in_air(),
+            altitude: f.altitude(),
+        }
+    }
+}
+
+impl Checksum for LockTarget {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            position,
+            velocity,
+            facing,
+            airborne,
+            altitude,
+        } = self;
+        position.checksum(h);
+        velocity.checksum(h);
+        facing.checksum(h);
+        airborne.checksum(h);
+        altitude.checksum(h);
+    }
+}
+
+/// Where a homing path aims (`BacType14HomingMovement +0x08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum PathKind {
+    /// Where the target will be when the path ends, in a bow to the side.
+    Intercept,
+    /// The target as it moves, in a straight line.
+    Follow,
+    /// The target, in a bow that starts out along the body.
+    Curve,
+}
+
+/// `Mob +0x1bf0`: a path to the lock-on target that a homing item started.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomingPath {
+    kind: PathKind,
+    flags: u16,
+    /// Per frame, with [`path_flags::CONSTANT_SPEED`].
+    speed: f32,
+    /// How many frames the path takes otherwise.
+    frames: f32,
+    /// Frames to stay on the path at least; how far ahead kind 0 aims.
+    lead: f32,
+    offset: Vec3,
+    start: Vec3,
+    control: Vec3,
+    /// Direction from the start to where the target was.
+    way: Vec3,
+    /// The target's velocity when the path started.
+    velocity: Vec3,
+    time: f32,
+    /// How many of the path's hundredths are behind.
+    step: u32,
+}
+
+impl Checksum for HomingPath {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            kind,
+            flags,
+            speed,
+            frames,
+            lead,
+            offset,
+            start,
+            control,
+            way,
+            velocity,
+            time,
+            step,
+        } = self;
+        (*kind as u8).checksum(h);
+        flags.checksum(h);
+        speed.checksum(h);
+        frames.checksum(h);
+        lead.checksum(h);
+        offset.checksum(h);
+        start.checksum(h);
+        control.checksum(h);
+        way.checksum(h);
+        velocity.checksum(h);
+        time.checksum(h);
+        step.checksum(h);
+    }
+}
+
+fn flat(v: Vec3) -> Vec3 {
+    Vec3::new(v.x, 0.0, v.z)
+}
+
+/// `v` turned about the up axis so that `+Z` moves toward `+X`.
+fn rotate_y(v: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = math::sin_cos(angle);
+    Vec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
+}
+
+/// The angle [`rotate_y`] needs to take flat direction `from` to `to`.
+fn yaw_between(from: Vec3, to: Vec3) -> f32 {
+    math::atan2(from.z * to.x - from.x * to.z, from.x * to.x + from.z * to.z)
+}
+
+/// How far up `dir` points, in radians.
+pub(crate) fn pitch_of(dir: Vec3) -> f32 {
+    math::atan2(dir.y, flat(dir).length())
+}
+
+/// `MobPathOffset`: `offset` to the side (x), up (y) and along (z) a way.
+fn along_way(offset: Vec3, way: Vec3) -> Vec3 {
+    way * offset.z + Vec3::Y.cross(way) * offset.x + Vec3::Y * offset.y
+}
+
+/// `MobBezier`, a quadratic one.
+fn bezier(start: Vec3, control: Vec3, end: Vec3, t: f32) -> Vec3 {
+    let u = 1.0 - t;
+    start * (u * u) + control * (2.0 * u * t) + end * (t * t)
+}
+
+impl Fighter {
+    // ------------------------------------------------------------------
+    // Facing
+    // ------------------------------------------------------------------
+
+    /// `MobSetFaceDir` (0x1400d8e90): the body turns toward `dir` at the
+    /// state's turn rate, or at once if `now`.
+    pub(crate) fn face_dir(&mut self, dir: Vec3, now: bool) {
+        let flat = flat(dir);
+        if flat.length_squared() <= 1e-6 {
+            return;
+        }
+        if now {
+            self.facing = flat.normalize();
+            self.turn = 0.0;
+        } else {
+            self.turn = yaw_between(self.facing, flat);
+        }
+    }
+
+    /// `FaceTarget` (0x14011ad60): turns to the lock-on target, in pitch
+    /// only when asked to.
+    pub(crate) fn face_target(&mut self, pitch: bool, yaw: bool) {
+        let Some(d) = self.to_target() else {
+            self.pitch_to = 0.0;
+            return;
+        };
+        self.pitch_to = if pitch { pitch_of(d) } else { 0.0 };
+        if yaw {
+            self.face_dir(d, false);
+        }
+    }
+
+    /// One tick of the eased turn (`Mob +0x1cb0`).
+    pub(crate) fn ease_facing(&mut self) {
+        if self.turn != 0.0 {
+            let turned = self.turn * self.turn_rate.min(1.0);
+            self.facing = rotate_y(self.facing, turned).normalize_or(self.facing);
+            self.turn -= turned;
+            if self.turn.abs() < 1e-5 {
+                self.turn = 0.0;
+            }
+        }
+        self.pitch += (self.pitch_to - self.pitch) * TURN_RATE;
+        if self.pitch_to == 0.0 && self.pitch.abs() < 1e-4 {
+            self.pitch = 0.0;
+        }
+    }
+
+    /// Finishes the turn, as starting an action does.
+    pub(crate) fn snap_turn(&mut self) {
+        if self.turn != 0.0 {
+            self.facing = rotate_y(self.facing, self.turn).normalize_or(self.facing);
+            self.turn = 0.0;
+        }
+    }
+
+    /// The facing tilted by the body's pitch.
+    pub fn forward(&self) -> Vec3 {
+        if self.pitch == 0.0 {
+            return self.facing;
+        }
+        let (s, c) = math::sin_cos(self.pitch);
+        self.facing * c + Vec3::Y * s
+    }
+
+    /// Character space to world along the whole body, pitch included.
+    fn body_to_world(&self, local: Vec3) -> Vec3 {
+        let forward = self.forward();
+        let right = self.facing.cross(Vec3::Y);
+        right * local.x + right.cross(forward) * local.y - forward * local.z
+    }
+
+    /// `MobGetJumpDir`: the stick's direction, or the target's if the stick
+    /// points within `max_turn_cos` of it.
+    pub(crate) fn jump_dir(&self, max_turn_cos: f32) -> Vec3 {
+        let input = self.move_input_dir();
+        if let Some(d) = self.to_target() {
+            let to = flat(d).normalize_or_zero();
+            if input.dot(to) > max_turn_cos {
+                return to;
+            }
+        }
+        input
+    }
+
+    // ------------------------------------------------------------------
+    // BAC items that turn or lift the body, or start a path
+    // ------------------------------------------------------------------
+
+    /// Runs this tick's ground/air, tracking, warp and homing items.
+    pub(crate) fn run_body_items(&mut self) {
+        let bac = std::sync::Arc::clone(self.mob_action.bac());
+        let Some(entry) = self.mob_action.entry_in(&bac) else {
+            return;
+        };
+        let active = |f: &Self, hdr: &BacItemHeader| {
+            let t = f.mob_action.trigger(hdr);
+            t.is_active().then_some(t)
+        };
+        for list in &entry.types {
+            match list {
+                BacTypeItems::TargetColFlags(v) => {
+                    for item in v {
+                        if let Some(t) = active(self, &item.hdr) {
+                            self.run_air_flags(item, t);
+                        }
+                    }
+                }
+                BacTypeItems::Tracking(v) => {
+                    for item in v {
+                        if active(self, &item.hdr).is_some() {
+                            self.run_tracking(item);
+                        }
+                    }
+                }
+                BacTypeItems::Movement(v) => {
+                    for item in v {
+                        if item.flags & move_flags::MODE_MASK == move_flags::MODE_WARP
+                            && matches!(
+                                active(self, &item.hdr),
+                                Some(Trigger::Enter | Trigger::EnterAndExit)
+                            )
+                        {
+                            self.warp(item.flags, Vec3::from(item.vel));
+                        }
+                    }
+                }
+                BacTypeItems::HomingMovement(v) => {
+                    for item in v {
+                        match active(self, &item.hdr) {
+                            Some(Trigger::Enter | Trigger::EnterAndExit) => self.start_path(item),
+                            Some(Trigger::Exit) if item.flags & path_flags::CONSTANT_SPEED != 0 => {
+                                self.path = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Type 0x0c.
+    fn run_air_flags(&mut self, item: &BacTargetColFlags, trigger: Trigger) {
+        let on = matches!(trigger, Trigger::Enter | Trigger::Stay);
+        if item.flags & air_flags::HOLD != 0 {
+            self.air_lock = on;
+        }
+        if item.flags & air_flags::AIRBORNE != 0 {
+            // The game clears the flag wherever the body is; here a body on
+            // foot follows the floor, so it stays up until it is down.
+            self.airborne = on || self.altitude() > GROUND_CONTACT;
+        }
+    }
+
+    /// Type 0x05: turns an attack toward the lock-on target.
+    fn run_tracking(&mut self, item: &BacTracking) {
+        if self.state.id != MobStateId::Skill {
+            return;
+        }
+        let Some(d) = self.to_target() else { return };
+        if item.flags & track_flags::NO_YAW == 0 {
+            let to = if item.flags & track_flags::REVERSE_YAW != 0 {
+                -d
+            } else {
+                d
+            };
+            if flat(to).length_squared() > 1e-6 {
+                let turn = yaw_between(self.facing, to) * item.rate.clamp(0.0, 1.0);
+                self.facing = rotate_y(self.facing, turn).normalize_or(self.facing);
+                self.turn = 0.0;
+            }
+        }
+        if self.in_air() {
+            let mut to = pitch_of(d);
+            if item.flags & track_flags::REVERSE_PITCH != 0 {
+                to = -to;
+            }
+            self.pitch_to = self.pitch + (to - self.pitch) * item.rate;
+        }
+    }
+
+    /// Movement mode 8 (0x1400e2f80): puts the body at `offset` from the
+    /// target. The offset itself is left for this tick's move, so that the
+    /// stage stops it on the way out from the target, as the game's ray
+    /// does.
+    fn warp(&mut self, flags: u32, offset: Vec3) {
+        let Some(t) = self.target else { return };
+        let ahead = if flags & move_flags::WARP_LINE != 0 {
+            flat(self.position - t.position).normalize_or(t.facing)
+        } else if flags & move_flags::WARP_MOTION != 0 {
+            (-t.velocity).normalize_or(t.facing)
+        } else {
+            t.facing
+        };
+        self.airborne = t.airborne;
+        self.floor = t.position.y - FIGHTER_HALF_HEIGHT - t.altitude;
+        self.position = t.position;
+        self.warp_offset = Some(Self::local_to_world_along(ahead, offset));
+    }
+
+    // ------------------------------------------------------------------
+    // Homing
+    // ------------------------------------------------------------------
+
+    /// `Mob::StartPath`. Path points are where the game puts the feet, but
+    /// it measures from body centre to body centre.
+    fn start_path(&mut self, item: &BacHomingMovement) {
+        self.path = None;
+        let Some(t) = self.target else { return };
+        let kind = match item.homing_type {
+            0 => PathKind::Intercept,
+            1 => PathKind::Follow,
+            2 => PathKind::Curve,
+            _ => return,
+        };
+        let start = if item.flags & path_flags::FROM_FEET != 0 {
+            self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
+        } else {
+            self.position
+        } + self.warp_offset.unwrap_or_default();
+        // One field: a speed, or a frame count kept as an integer.
+        let (speed, frames) = if item.flags & path_flags::CONSTANT_SPEED != 0 {
+            (item.speed, 0.0)
+        } else {
+            (0.0, item.speed.to_bits() as i32 as f32)
+        };
+        if speed <= 0.0 && frames <= 0.0 {
+            return;
+        }
+        let mut path = HomingPath {
+            kind,
+            flags: item.flags,
+            speed,
+            frames,
+            lead: item.unk10 as f32,
+            offset: Vec3::from(item.offset),
+            start,
+            control: Vec3::ZERO,
+            way: (t.position - start).normalize_or(self.facing),
+            velocity: t.velocity,
+            time: 0.0,
+            step: 0,
+        };
+        let end = path.end(&t);
+        let way = end - start;
+        path.control = match kind {
+            PathKind::Intercept => start + rotate_y(way, math::asin(0.342_020_15)) * CONTROL_REACH,
+            PathKind::Follow => start + way * 0.5,
+            PathKind::Curve => {
+                // 15 degrees up and to the side of where the body points.
+                let (s, c) = math::sin_cos(0.261_799_4);
+                let local = Vec3::new(-c * s, s, -c * c) * way.length();
+                start + self.body_to_world(local) * CONTROL_REACH
+            }
+        };
+        self.path = Some(path);
+    }
+
+    /// 0x1400e8ec0: this tick's step along the path, or `None` once there
+    /// is no path (any more).
+    fn follow_path(&mut self) -> Option<Vec3> {
+        let mut path = self.path.take()?;
+        let t = self.target?;
+        let constant = path.flags & path_flags::CONSTANT_SPEED != 0;
+        let over = match path.kind {
+            PathKind::Follow => path.time >= path.lead + path.frames,
+            _ => path.time >= path.frames && path.time >= path.lead,
+        };
+        if over && !constant {
+            return None;
+        }
+        let end = path.end(&t);
+        if path.kind == PathKind::Follow {
+            path.control = (path.start + end) * 0.5;
+        }
+        let at = |t: f32| bezier(path.start, path.control, end, t);
+        path.time += 1.0;
+        let point = if constant {
+            let share = |step: u32| step as f32 / PATH_STEPS as f32;
+            let mut step = path.step;
+            let mut point = at(share(step));
+            let mut length = 0.0;
+            while step < PATH_STEPS && length < path.speed {
+                step += 1;
+                let next = at(share(step));
+                length += (next - point).length();
+                point = next;
+            }
+            path.step = step;
+            point
+        } else {
+            at((path.time / path.frames).min(1.0))
+        };
+        let delta = point + Vec3::Y * FIGHTER_HALF_HEIGHT - self.position;
+        let to_goal = t.position - (self.position + delta);
+        if path.flags & path_flags::FACE != 0 {
+            self.face_dir(to_goal, false);
+        }
+        if path.flags & path_flags::PITCH != 0 {
+            self.pitch_to = pitch_of(to_goal);
+        }
+        self.path = Some(path);
+        Some(delta)
+    }
+
+    // ------------------------------------------------------------------
+    // Movement
+    // ------------------------------------------------------------------
+
+    /// This tick's movement from the action, in world space.
+    pub(crate) fn action_move(&mut self) -> Vec3 {
+        if let Some(offset) = self.warp_offset.take() {
+            return offset;
+        }
+        if let Some(step) = self.follow_path() {
+            return step;
+        }
+        let preview = std::mem::take(&mut self.preview_move);
+        let steps = self.mob_action.movement_steps(preview);
+        let on_stick = |s: &MovementStep| s.flags & move_flags::MODE_MASK == move_flags::MODE_STICK;
+        if !steps.iter().any(on_stick) {
+            self.held_dir = None;
+        }
+        let mut delta = self.local_to_world(self.mob_action.root_motion());
+        for step in steps {
+            delta += self.movement_item(&step);
+        }
+        delta
+    }
+
+    /// `Mob::ApplyMovement` for one item.
+    fn movement_item(&mut self, step: &MovementStep) -> Vec3 {
+        let flags = step.flags;
+        if (flags & move_flags::ASCENDING != 0 && !self.state.is_ascending())
+            || (flags & move_flags::DESCENDING != 0 && !self.state.is_descending())
+        {
+            return Vec3::ZERO;
+        }
+        if flags & move_flags::LEVEL != 0 {
+            self.pitch_to = 0.0;
+        }
+        match flags & move_flags::MODE_MASK {
+            move_flags::MODE_LOCAL => self.body_to_world(step.offset()),
+            move_flags::MODE_WORLD => step.offset(),
+            move_flags::MODE_STICK => self.stick_move(step),
+            // Warps run with the other items.
+            _ => Vec3::ZERO,
+        }
+    }
+
+    /// Movement mode 4: along the stick, or along the body once it turns
+    /// to the stick by itself.
+    fn stick_move(&mut self, step: &MovementStep) -> Vec3 {
+        let dir = self.held_stick_dir(step.flags);
+        let turn = step.flags & move_flags::TURN != 0 && !self.strafing;
+        let offset = step.offset();
+        let own_way = matches!(self.state.id, MobStateId::Run | MobStateId::BoostDash);
+        if turn && own_way {
+            self.face_dir(dir, false);
+            return self.forward() * -offset.z + Vec3::Y * offset.y;
+        }
+        let mut way = dir;
+        if self.pitch != 0.0 && self.target.is_some() && self.stick_raw.1 > 0 {
+            // Forward on the stick follows the pitch, at the same speed.
+            way.y = math::sin(self.pitch);
+            way = way.normalize_or_zero() * dir.length();
+        }
+        if turn {
+            self.face_dir(way, false);
+        }
+        way * -offset.z + Vec3::Y * offset.y
+    }
+
+    /// The stick's direction in the world. With a target it is kept for as
+    /// long as the stick stays put, so the camera following the target does
+    /// not bend the way.
+    fn held_stick_dir(&mut self, flags: u32) -> Vec3 {
+        if flags & move_flags::USE_STICK == 0 {
+            return self.jump_dir(MOVE_SNAP_COS);
+        }
+        let raw = Vec3::new(self.stick_raw.0 as f32, self.stick_raw.1 as f32, 0.0) / 127.0;
+        if raw.length_squared() < LATCH_TILT_SQ || self.target.is_none() {
+            self.held_dir = None;
+            return self.jump_dir(MOVE_SNAP_COS);
+        }
+        let raw = raw.normalize();
+        match self.held_dir {
+            Some((held, dir)) if held.dot(raw) >= SAME_DIR_COS => dir,
+            _ => {
+                let dir = self.jump_dir(MOVE_SNAP_COS);
+                self.held_dir = Some((raw, dir));
+                dir
+            }
+        }
+    }
+}
+
+impl HomingPath {
+    /// Where the path ends, with the target where it is now.
+    fn end(&self, t: &LockTarget) -> Vec3 {
+        let mut end = t.position;
+        let way = match self.kind {
+            PathKind::Curve => self.way,
+            _ => self.velocity.normalize_or_zero(),
+        };
+        if self.kind == PathKind::Intercept {
+            end += self.velocity * (self.lead - self.time).max(0.0);
+        }
+        if self.offset != Vec3::ZERO {
+            end += if self.kind == PathKind::Follow && way == Vec3::ZERO {
+                Fighter::local_to_world_along(t.facing, self.offset)
+            } else if way == Vec3::ZERO || way.y.abs() > 0.95 {
+                along_way(self.offset, t.facing)
+            } else {
+                along_way(self.offset, way)
+            };
+        }
+        if self.kind == PathKind::Follow {
+            end.y -= FIGHTER_HALF_HEIGHT;
+        }
+        end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fighter::Team;
+    use crate::input::PlayerInput;
+    use crate::mob_action::{BacSet, slot};
+    use crate::scenario::{demo_bac, demo_cmn_bac};
+    use crate::terrain::Terrain;
+    use toki_formats::bac::{BacFile, BacMovement, BacTimeScale};
+
+    /// Demo action the tests put their items on.
+    const ACTION: usize = 20;
+
+    fn hdr(start_time: i16, duration: i16) -> BacItemHeader {
+        BacItemHeader {
+            start_time,
+            duration,
+            unk04: 0,
+            cond_flags: 0,
+        }
+    }
+
+    fn with_items(items: Vec<BacTypeItems>) -> BacFile {
+        let mut bac = demo_bac();
+        bac.entries[ACTION].types.extend(items);
+        bac
+    }
+
+    /// A fighter at the origin that has just started [`ACTION`].
+    fn attacker(items: Vec<BacTypeItems>) -> Fighter {
+        let mut f = Fighter::new(0, "test", Team::Alpha, Vec3::Y * FIGHTER_HALF_HEIGHT);
+        f.facing = Vec3::Z;
+        f.set_bac(Arc::new(BacSet::with_chara(with_items(items))));
+        f.state.id = MobStateId::Skill;
+        f.play(ACTION as i32);
+        f
+    }
+
+    fn step(f: &mut Fighter, target: LockTarget) {
+        let input = PlayerInput::default();
+        f.update_command(&input, Some(target));
+        let from = f.position;
+        f.apply_input(&input, FIXED_DT);
+        f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
+    }
+
+    fn homing(speed: f32) -> BacTypeItems {
+        BacTypeItems::HomingMovement(vec![BacHomingMovement {
+            hdr: hdr(2, 100),
+            homing_type: 1,
+            flags: path_flags::FACE | path_flags::CONSTANT_SPEED,
+            speed,
+            unk10: 0,
+            offset: [0.0, 0.0, -1.0],
+            unk20: 0,
+            unk24: 0,
+            pad28: [0; 8],
+        }])
+    }
+
+    #[test]
+    fn homing_follows_a_target_that_moves() {
+        let mut f = attacker(vec![homing(1.0)]);
+        let mut target = LockTarget::from(Vec3::new(3.0, FIGHTER_HALF_HEIGHT, 15.0));
+        for _ in 0..30 {
+            target.position.x += 0.1;
+            step(&mut f, target);
+        }
+        // In front of the target, which faces -Z.
+        let end = target.position + Vec3::NEG_Z;
+        assert!(f.position.distance(end) < 0.2, "{} {end}", f.position);
+        assert!(f.facing.x > 0.0);
+    }
+
+    #[test]
+    fn homing_covers_its_speed_each_frame() {
+        let mut f = attacker(vec![homing(0.5)]);
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 30.0));
+        for _ in 0..6 {
+            step(&mut f, target);
+        }
+        let before = f.position;
+        step(&mut f, target);
+        let moved = f.position.distance(before);
+        assert!((0.5..0.9).contains(&moved), "{moved}");
+    }
+
+    #[test]
+    fn a_warp_along_the_line_ends_behind_the_target() {
+        let mut f = attacker(vec![BacTypeItems::Movement(vec![BacMovement {
+            hdr: hdr(3, 1),
+            flags: move_flags::MODE_WARP | move_flags::WARP_LINE,
+            vel: [0.0, 0.0, 2.0],
+            accel: [0.0; 3],
+        }])]);
+        let mut target = LockTarget::from(Vec3::new(0.0, 5.0 + FIGHTER_HALF_HEIGHT, 10.0));
+        target.airborne = true;
+        target.altitude = 5.0;
+        for _ in 0..5 {
+            step(&mut f, target);
+        }
+        let end = target.position + Vec3::Z * 2.0;
+        assert!(f.position.distance(end) < 1e-3, "{}", f.position);
+        assert!(f.in_air());
+        assert_eq!(f.velocity, Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_slowed_action_covers_the_same_ground() {
+        let rush = |scale: Option<f32>| {
+            let mut items = vec![BacTypeItems::Movement(vec![BacMovement {
+                hdr: hdr(2, 8),
+                flags: move_flags::MODE_LOCAL,
+                vel: [0.0, 0.0, -0.5],
+                accel: [0.0; 3],
+            }])];
+            items.extend(scale.map(|time_scale| {
+                BacTypeItems::TimeScale(vec![BacTimeScale {
+                    hdr: hdr(2, 8),
+                    time_scale,
+                }])
+            }));
+            let mut f = attacker(items);
+            for _ in 0..24 {
+                step(&mut f, Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 50.0).into());
+            }
+            f.position.z
+        };
+        assert!((rush(None) - 4.0).abs() < 1e-3);
+        assert!((rush(Some(0.5)) - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ids_the_character_lacks_come_from_the_common_file() {
+        let mut bac = demo_bac();
+        bac.entries[7].flags = 0x8000_0000;
+        let mut set = BacSet::with_chara(bac);
+        assert_eq!(set.resolve(7), None);
+        set.slots[slot::CMN] = Some(demo_cmn_bac());
+        assert_eq!(set.resolve(7), Some((slot::CMN, 7)));
+        assert_eq!(set.resolve(8), Some((slot::CHARA, 8)));
+    }
+}

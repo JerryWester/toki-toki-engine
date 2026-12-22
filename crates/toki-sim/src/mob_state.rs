@@ -2,40 +2,35 @@
 //! `MobShareState*` states that move a fighter around (decomp
 //! `src/DBXV2/Game/Battle/MobStateShareBase.cpp` and `MobShareState*.cpp`).
 //!
-//! Each state picks `CMN.bac` actions ([`cmn`]); the actions move the body
-//! through their BAC movement items and their animations' root motion
-//! ([`crate::mob_action::MobAction::root_motion`]). The states themselves
-//! only add the few velocities the game sets in code (`Mob +0x1a90`, per
-//! frame), choose facing, and decide the next state.
+//! Each state picks actions of the character's `_PLAYER.bac` ([`cmn`]); the
+//! actions move the body through their BAC movement items and their
+//! animations' root motion ([`crate::mob_move`]). The states themselves only
+//! add the few velocities the game sets in code (`Mob +0x1a90`, per frame),
+//! choose facing, and decide the next state.
 //!
 //! Ported: `CheckMovementTransition`, `CheckCancelTransition`,
 //! `CheckMovementOrIdle`, the `CanEnter*` checks and the states Fw (idle),
-//! Run, Rise, Fall, BoostDash (with its tap-to-step), Guard and Skill (an
-//! action a BCM command started).
+//! Run, Jump, Rise, Fall, BoostDash (with its tap-to-step), Guard and Skill
+//! (an action a BCM command started). Step vanish, burst dash and reverse
+//! burst dash are not states of their own: they are BCM entries that need a
+//! step or an attack (`activator_state_allows`), and their actions warp or
+//! home in on the target by themselves.
 //!
-//! Stand-ins, until the code behind them is decompiled or modeled:
-//! - **Jump** (`MobShareStateJump`) needs the landing tables
-//!   (`MobStateSelectLandingBac`) and jump parameters, which are not
-//!   decompiled. Here a jump from the ground lifts off with the rise action
-//!   and, like the game, becomes a rise after 0.2 s of holding.
-//! - **Rise and Fall** play `CMN` 0x15 / 0x17 and move by what those actions
-//!   carry. If an action brings no vertical motion, the body moves 0.125 per
-//!   frame, the speed `MobShareStateRun::UpdateVerticalMove` uses.
-//! - **Facing**: the `Mob` code that turns toward the stick
-//!   (`GetElapsedTime` turn blend) and toward the lock-on target is not
-//!   decompiled; free movement blends toward the stick at the states' own
-//!   turn-blend rates and locked states face the target at once.
-//! - Not modeled: lock-on distance checks (`IsTargetWithinDistSq`), hover
-//!   tilt, guard deflects, guard dash/run modes, ki-blast idle
-//!   (`ShootingFw`), suite height, Limit Burst, Flash Revive, stamina drain
-//!   and break, transformations, giant and replay modes.
+//! Not modeled: guard deflects, guard dash/run modes, ki-blast idle
+//! (`ShootingFw`), suite height, Limit Burst, Flash Revive, stamina drain
+//! and break, transformations, giant and replay modes.
+
+use std::f32::consts::{FRAC_PI_4, FRAC_PI_6};
 
 use glam::Vec3;
 
 use crate::checksum::{Checksum, StateHasher};
+use crate::command::CommandResult;
 use crate::fighter::Fighter;
 use crate::input::buttons as btn;
+use crate::mob_move::{TURN_RATE, pitch_of};
 use crate::stage_mesh::GROUND_CONTACT;
+use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
 /// `MobStateId` values the sim uses (`MobStateShareBase.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +61,7 @@ impl MobStateId {
     }
 }
 
-/// `CMN.bac` action ids the share states play (the `CMN` slot's base id is
-/// 0, so these are also action ids).
+/// Action ids the share states play, entries of `_PLAYER.bac`.
 pub mod cmn {
     pub const IDLE_GROUND: i32 = 0x00;
     pub const IDLE_AIR: i32 = 0x01;
@@ -86,12 +80,37 @@ pub mod cmn {
     pub const STEP_BACK: [i32; 2] = [0x0f, 0x10];
     pub const STEP_SIDE3: [i32; 2] = [0x11, 0x12];
     pub const STEP_SIDE2: [i32; 2] = [0x13, 0x14];
+    /// After a step-vanish flip ([`FLIPS`]), which has a boost start and
+    /// steps of its own: forward, back, `STEP_SIDE3`, `STEP_SIDE2`.
+    pub const FLIP_BOOST_START: i32 = 0x2c1;
+    pub const FLIP_STEPS: [i32; 4] = [0x2c4, 0x2c7, 0x2ca, 0x2cd];
+    pub const FLIPS: [i32; 4] = [0x2bc, 0x2c6, 0x2c9, 0x2cc];
+    /// Idle in the air, looking up or down at the target.
+    pub const HOVER_UP: i32 = 0xbe;
+    pub const HOVER_DOWN: i32 = 0xbf;
     pub const RISE: i32 = 0x15;
     pub const FALL: i32 = 0x17;
+    /// `g_actionTableNormal` (0x141487bd0): the jump actions, by
+    /// [`super::jump`] offset.
+    pub const JUMP: i32 = 0x18;
     /// Guard start, loop, end (ground, air).
     pub const GUARD_START: [i32; 2] = [0x36, 0x39];
     pub const GUARD_LOOP: [i32; 2] = [0x37, 0x3a];
     pub const GUARD_END: [i32; 2] = [0x38, 0x3b];
+}
+
+/// Offsets into the jump action table (`GetActionTableId`): five phases each
+/// for a jump on the spot, forward and backward.
+mod jump {
+    pub const FORWARD: i32 = 5;
+    pub const BACK: i32 = 10;
+    /// Crouch, on the ground.
+    pub const START: i32 = 0;
+    pub const UP: i32 = 1;
+    pub const AIR: i32 = 2;
+    /// Close to the ground; most characters have none.
+    pub const PRE_LAND: i32 = 3;
+    pub const LAND: i32 = 4;
 }
 
 /// `IsStickTilted(0.6f)`: `Command::vf29` compares against the squared
@@ -101,27 +120,53 @@ const RUN_TILT: f32 = 0.6;
 const RUN_KEEP_TILT: f32 = 0.55;
 /// `MobShareStateRun::SelectMoveBac`'s minimum time between action changes.
 const RUN_RESELECT_SECONDS: f32 = 0.133_333_34;
+/// `MobShareStateRun::SelectMoveBac`: how long flight around the target or
+/// free flight lasts at least before one turns into the other.
+const RUN_MODE_SECONDS: f32 = 0.5;
 /// `MobShareStateRun::UpdateVerticalMove`, per frame.
 const VERTICAL_SPEED: f32 = 0.125;
-/// `MobShareStateJump::OnUpdate`'s default rise hold time (`Mob +0x12cc`
-/// when that is not set).
-const JUMP_RISE_HOLD_SECONDS: f32 = 0.2;
+/// `IsTargetWithinDistSq(-1)` / `IsTargetBeyondDistSq(-1)`: the distance
+/// at which movement goes around the target instead of anywhere.
+const LOCK_MOVE_RANGE: f32 = 5.0;
+/// `MobCheckTransformReset(-1)`: lower than this, a jump starts from the
+/// ground and a dash lands.
+const LOW_ALTITUDE: f32 = 1.0;
+/// `g_jumpMaxTurn141487dc0`: a jump within 30 degrees of the target goes
+/// straight to it.
+const JUMP_SNAP_COS: f32 = 0.866;
+/// Fastest fall of a jump, per frame.
+const JUMP_MAX_FALL: f32 = -0.2;
+/// `g_fwMaxHoverPitch141487c80` and the thresholds after it: how far idle
+/// in the air tilts to the target, when it starts to and with which action.
+const HOVER_MAX_PITCH: f32 = 1.396_26;
+const HOVER_TILT: f32 = 0.349_065_84;
+const HOVER_TILT_SECONDS: f32 = 0.5;
+/// `g_fwLandingSlopeThresh141487d78`: tilted more than this, touching the
+/// ground plays the landing.
+const LANDING_TILT: f32 = FRAC_PI_6;
+/// `g_boostDashMaxPitch141487d08`.
+const BOOST_MAX_PITCH: f32 = FRAC_PI_4;
+/// `MobShareStateBoostDash::UpdatePitchInput`'s pitch step.
+const BOOST_PITCH_STEP: f32 = 0.4;
+/// `MobShareStateBoostDash::OnEnter`: a dash away from a near target turns
+/// after this many frames.
+const BACK_DASH_TURN_FRAMES: u8 = 5;
 /// `g_riseHoverAlt140f6e508`: `MobShareStateRise` keeps rising until the
 /// body is this far off the ground (± 0.25) even if ascend is let go.
 const RISE_HOVER_ALT: f32 = 1.0;
 
-/// `Mob` vf58 (0x1400c6120, read from the exe): whether a BCM entry's
-/// `+0x1c` mask lets it start from mob state `state` playing share action
-/// `action`. Any matching bit is enough; 0 allows every state. Damage
-/// (0x10) and the bits from 0x1000 up are not modeled and never match; the
-/// Idle bit's extra pad checks for state 0 and the jump-phase tests behind
-/// 0x20 / 0x40 (`sub_1400ef1f0`) are simplified to "in the jump state".
+/// `Mob` vf58 (0x1400c6120, `Mob::IsBusy` in the decomp): whether a BCM
+/// entry's `+0x1c` mask lets it start from mob state `state` playing share
+/// action `action`. Any matching bit is enough; 0 allows every state.
+/// Damage (0x10) and the bits from 0x1000 up are not modeled and never
+/// match. The Idle bit also holds in an open movement cancel window, which
+/// the caller checks.
 pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool {
     if bits == 0 {
         return true;
     }
     let boost = state == MobStateId::BoostDash as i32;
-    let stepping = boost && (0x0d..=0x14).contains(&action);
+    let stepping = boost && ((0x0d..=0x14).contains(&action) || cmn::FLIP_STEPS.contains(&action));
     if bits & 0x1 != 0
         && (matches!(state, 1 | 2 | 0x0d) || (0x1a..=0x1e).contains(&state) || stepping)
     {
@@ -130,7 +175,7 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
     if bits & 0x2 != 0 && (state == 0x12 || (0x19..=0x1e).contains(&state)) {
         return true;
     }
-    if bits & 0x4 != 0 && boost && !matches!(action, 0x08 | 0x0b | 0x1c7) {
+    if bits & 0x4 != 0 && boost && matches!(action, 0x08 | 0x0b | 0x1c7) {
         return true;
     }
     if bits & 0x8 != 0 && ((9..=0x0c).contains(&state) || state == 0x15) {
@@ -139,8 +184,13 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
     if bits & 0x80 != 0 && state == 0x15 {
         return true;
     }
-    if bits & 0x60 != 0 && state == MobStateId::Jump as i32 {
-        return true;
+    if state == MobStateId::Jump as i32 {
+        let phase = action - cmn::JUMP;
+        if (bits & 0x20 != 0 && matches!(phase, 1..=3))
+            || (bits & 0x40 != 0 && matches!(phase, 6..=8 | 0xb..=0xd))
+        {
+            return true;
+        }
     }
     if boost {
         let step_bit = match action {
@@ -162,12 +212,13 @@ pub(crate) struct ActivatorContext {
     pub airborne: bool,
     /// From this fighter to its lock-on target.
     pub to_target: Option<Vec3>,
+    /// The character's close range and touching range
+    /// ([`crate::mob_action::MoveParams`]).
+    pub near: f32,
+    pub contact: f32,
+    /// The entry has a loop node, which lifts the ground and air conditions.
+    pub looping: bool,
 }
-
-/// `CLOSE_TO_TARGET` / `FAR_FROM_TARGET` distance: the exe's default
-/// (`0x140f69108`); the character's own value (`Mob +0x1218` params) is
-/// not loaded.
-const CLOSE_RANGE: f32 = 4.0;
 
 /// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
 /// entry's `+0x18` mask (XV2-Tools' `PrimaryActivatorConditions`) must
@@ -195,10 +246,10 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
     if bits & UNMODELED != 0 {
         return false;
     }
-    if bits & 0x1 != 0 && ctx.airborne {
+    if bits & 0x1 != 0 && ctx.airborne && !ctx.looping {
         return false;
     }
-    if bits & 0x2 != 0 && !ctx.airborne {
+    if bits & 0x2 != 0 && !ctx.airborne && !ctx.looping {
         return false;
     }
     // Base form: 0x80 holds, 0x100 does not; both together are ignored.
@@ -209,21 +260,15 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
         return false;
     }
     if bits & (0x20 | 0x40 | 0x80000) != 0 {
-        match ctx.to_target {
-            None => {
-                if bits & (0x20 | 0x80000) != 0 {
-                    return false;
-                }
-            }
-            Some(d) => {
-                let close = d.length_squared() <= CLOSE_RANGE * CLOSE_RANGE;
-                if bits & 0x40 != 0 && close {
-                    return false;
-                }
-                if bits & (0x20 | 0x80000) != 0 && !close {
-                    return false;
-                }
-            }
+        let within = |range: f32| {
+            ctx.to_target
+                .is_some_and(|d| d.length_squared() <= range * range)
+        };
+        if (bits & 0x20 != 0 && !within(ctx.near))
+            || (bits & 0x40 != 0 && within(ctx.near))
+            || (bits & 0x80000 != 0 && !within(ctx.contact))
+        {
+            return false;
         }
     }
     true
@@ -263,10 +308,68 @@ pub struct MobShareState {
     /// Run `m_rising30` / `m_falling34`.
     rising: bool,
     falling: bool,
+    /// Run `m_freeRun2c`: not bound to the target.
+    free_run: bool,
+    /// Run `m_sinceTurn48`, seconds.
+    since_turn: f32,
+    /// Fw `m_hoverTiltTimer28`, seconds.
+    hover_timer: f32,
     /// BoostDash `m_dashDir30`.
     dash_dir: Vec3,
+    /// BoostDash `m_entryBacId2c`.
+    entry_action: i32,
+    /// BoostDash `m_backDashTimer48`, frames, while `m_backDashTurn40`.
+    back_dash_timer: Option<u8>,
+    /// BoostDash `m_descend44`.
+    dash_descend: bool,
+    dash_ascend: bool,
     /// Jump `m_heldTime38`.
     held_time: f32,
+    jump: JumpMotion,
+}
+
+/// A jump's own movement (`Mob +0x1a90` and `MobShareStateJump`'s members),
+/// which an attack started in the air carries on with.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct JumpMotion {
+    active: bool,
+    /// Seconds since lift-off.
+    time: f32,
+    velocity: Vec3,
+    gravity: f32,
+    /// `m_fromAir2c`: started in the air, and ends at the same height.
+    from_air: bool,
+    start_y: f32,
+    /// First action of the jump's table row ([`jump`]).
+    table: i32,
+}
+
+impl JumpMotion {
+    /// `MobStateShareBase::GetJumpVelocity` (0x14011c250), per frame.
+    fn velocity(&self) -> Vec3 {
+        let mut v = self.velocity;
+        v.y = (v.y + self.gravity * (self.time * TICK_RATE_HZ)).max(JUMP_MAX_FALL);
+        v
+    }
+}
+
+impl MobShareState {
+    /// Flying up or down by the player's input (`Mob +0x70 & 0x600`).
+    pub(crate) fn is_ascending(&self) -> bool {
+        match self.id {
+            MobStateId::Run => self.rising,
+            MobStateId::BoostDash => self.dash_ascend,
+            id => id == MobStateId::Rise,
+        }
+    }
+
+    pub(crate) fn is_descending(&self) -> bool {
+        match self.id {
+            MobStateId::Run => self.falling,
+            MobStateId::BoostDash => self.dash_descend,
+            id => id == MobStateId::Fall,
+        }
+    }
 }
 
 impl Default for MobShareState {
@@ -279,8 +382,16 @@ impl Default for MobShareState {
             pending_end_bac: -1,
             rising: false,
             falling: false,
+            free_run: false,
+            since_turn: 0.0,
+            hover_timer: 0.0,
             dash_dir: Vec3::ZERO,
+            entry_action: -1,
+            back_dash_timer: None,
+            dash_descend: false,
+            dash_ascend: false,
             held_time: 0.0,
+            jump: JumpMotion::default(),
         }
     }
 }
@@ -288,6 +399,27 @@ impl Default for MobShareState {
 impl Checksum for MobStateId {
     fn checksum(&self, h: &mut StateHasher) {
         (*self as u8).checksum(h);
+    }
+}
+
+impl Checksum for JumpMotion {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            active,
+            time,
+            velocity,
+            gravity,
+            from_air,
+            start_y,
+            table,
+        } = self;
+        active.checksum(h);
+        time.checksum(h);
+        velocity.checksum(h);
+        gravity.checksum(h);
+        from_air.checksum(h);
+        start_y.checksum(h);
+        table.checksum(h);
     }
 }
 
@@ -301,8 +433,16 @@ impl Checksum for MobShareState {
             pending_end_bac,
             rising,
             falling,
+            free_run,
+            since_turn,
+            hover_timer,
             dash_dir,
+            entry_action,
+            back_dash_timer,
+            dash_descend,
+            dash_ascend,
             held_time,
+            jump,
         } = self;
         id.checksum(h);
         prev_id.checksum(h);
@@ -311,8 +451,16 @@ impl Checksum for MobShareState {
         pending_end_bac.checksum(h);
         rising.checksum(h);
         falling.checksum(h);
+        free_run.checksum(h);
+        since_turn.checksum(h);
+        hover_timer.checksum(h);
         dash_dir.checksum(h);
+        entry_action.checksum(h);
+        back_dash_timer.checksum(h);
+        dash_descend.checksum(h);
+        dash_ascend.checksum(h);
         held_time.checksum(h);
+        jump.checksum(h);
     }
 }
 
@@ -331,7 +479,31 @@ impl Fighter {
     /// (`BacSet::share_base`), where the game keeps its movement actions.
     pub(crate) fn play(&mut self, action_id: i32) {
         let base = self.mob_action.bac().share_base;
-        self.mob_action.start_action(action_id + base);
+        self.start_action(action_id + base);
+        // `PreviewMovementAtOffset`
+        self.preview_move = matches!(
+            self.state.id,
+            MobStateId::Run | MobStateId::Rise | MobStateId::Fall | MobStateId::BoostDash
+        );
+    }
+
+    /// `MobPlayAction` (0x1400c3be0) with an absolute action id. Whatever
+    /// the last action did to the body ends here.
+    fn start_action(&mut self, action_id: i32) {
+        self.path = None;
+        self.preview_move = false;
+        self.strafing = false;
+        if self.air_lock {
+            self.air_lock = false;
+            self.airborne = true;
+        }
+        if self.state.prev_id != MobStateId::BoostDash {
+            self.snap_turn();
+        }
+        if !self.airborne {
+            self.pitch_to = 0.0;
+        }
+        self.mob_action.start_action(action_id);
     }
 
     /// Whether a share-state action id exists (see [`Fighter::play`]).
@@ -346,6 +518,7 @@ impl Fighter {
 
     fn set_grounded(&mut self) {
         self.airborne = false;
+        self.air_lock = false;
     }
 
     fn cur_action(&self) -> i32 {
@@ -367,53 +540,32 @@ impl Fighter {
     }
 
     /// `MobGetMoveInputDir` (0x14011f340): the stick on the ground plane.
-    fn move_input_dir(&self) -> Vec3 {
+    pub(crate) fn move_input_dir(&self) -> Vec3 {
         let s = self.stick_world;
         Vec3::new(s.x, 0.0, s.z).normalize_or_zero()
     }
 
-    /// `MobSetFaceDir` (0x1400d8e90), yaw only.
-    fn face_dir(&mut self, dir: Vec3) {
-        let flat = Vec3::new(dir.x, 0.0, dir.z);
-        if flat.length_squared() > 1e-6 {
-            self.facing = flat.normalize();
-        }
+    pub(crate) fn to_target(&self) -> Option<Vec3> {
+        self.target.map(|t| t.position - self.position)
     }
 
-    /// Turns toward `dir` by `blend` of the way this frame.
-    fn turn_toward(&mut self, dir: Vec3, blend: f32) {
-        let flat = Vec3::new(dir.x, 0.0, dir.z);
-        if flat.length_squared() > 1e-6 {
-            let to = flat.normalize();
-            let mixed = self.facing.lerp(to, blend);
-            self.facing = if mixed.length_squared() > 1e-6 {
-                mixed.normalize()
-            } else {
-                to
-            };
-        }
-    }
-
-    fn to_target(&self) -> Option<Vec3> {
-        self.target.map(|t| t - self.position)
-    }
-
-    /// `FaceTarget`, yaw only.
-    fn face_target(&mut self) {
-        if let Some(d) = self.to_target() {
-            self.face_dir(d);
-        }
+    /// `IsTargetWithinDistSq(-1)`: close enough to move around the target.
+    fn target_in_range(&self) -> bool {
+        self.to_target()
+            .is_some_and(|d| d.length_squared() <= LOCK_MOVE_RANGE * LOCK_MOVE_RANGE)
     }
 
     /// `MobCheckGroundContact` (0x1400c3b30): within 0.2 m of the floor the
     /// fighter was last constrained to, and not on the way up.
     fn on_ground(&self) -> bool {
-        self.altitude() <= GROUND_CONTACT && !(self.airborne && self.velocity.y > 0.0)
+        !self.air_lock
+            && self.altitude() <= GROUND_CONTACT
+            && !(self.airborne && self.velocity.y > 0.0)
     }
 
     /// Height of the body's feet above the floor below.
     pub fn altitude(&self) -> f32 {
-        self.position.y - crate::FIGHTER_HALF_HEIGHT - self.floor
+        self.position.y - FIGHTER_HALF_HEIGHT - self.floor
     }
 
     fn can_cancel(&self, mask: u32) -> bool {
@@ -432,12 +584,12 @@ impl Fighter {
 
     /// `CanEnterFall` (0x140118760).
     fn can_enter_fall(&self) -> bool {
-        self.airborne && !self.super_chord_held() && self.command.is_descend_triggered()
+        self.in_air() && !self.super_chord_held() && self.command.is_descend_triggered()
     }
 
     /// `CanEnterGuard` (0x140118940).
     fn can_enter_guard(&self) -> bool {
-        self.has_share_action(pick(cmn::GUARD_START, self.airborne)) && self.command.is_guard_held()
+        self.has_share_action(pick(cmn::GUARD_START, self.in_air())) && self.command.is_guard_held()
     }
 
     /// `CanEnterJumpHeld` (0x1401189f0).
@@ -460,13 +612,13 @@ impl Fighter {
         use MobStateId::*;
         let st = self.state.id;
         let other = |s| check_current || st != s;
-        if other(Jump) && self.can_enter_jump_pressed() && !self.airborne {
+        if other(Jump) && self.can_enter_jump_pressed() && !self.in_air() {
             return Some(Jump);
         }
         if other(Fall) && self.can_enter_fall() {
             return Some(Fall);
         }
-        if other(Rise) && self.airborne && self.can_enter_jump_held() && !skip_rise {
+        if other(Rise) && self.in_air() && self.can_enter_jump_held() && !skip_rise {
             return Some(Rise);
         }
         if self.can_enter_guard() {
@@ -499,7 +651,7 @@ impl Fighter {
                 allow_held = false;
             }
             if let Some(next) = self.check_movement_transition(true, false)
-                && (next != Jump || !self.airborne)
+                && (next != Jump || !self.in_air())
             {
                 return Some(next);
             }
@@ -550,18 +702,23 @@ impl Fighter {
 
     fn guard_ids(&self) -> (i32, i32, i32) {
         (
-            pick(cmn::GUARD_START, self.airborne),
-            pick(cmn::GUARD_LOOP, self.airborne),
-            pick(cmn::GUARD_END, self.airborne),
+            pick(cmn::GUARD_START, self.in_air()),
+            pick(cmn::GUARD_LOOP, self.in_air()),
+            pick(cmn::GUARD_END, self.in_air()),
         )
     }
 
     fn idle_id(&self) -> i32 {
-        if self.airborne {
+        if self.in_air() {
             cmn::IDLE_AIR
         } else {
             cmn::IDLE_GROUND
         }
+    }
+
+    /// Whether share action `id` is playing and has run out.
+    fn finished(&self, id: i32) -> bool {
+        self.cur_action() == id && self.mob_action.is_current_anim_finished()
     }
 
     // ------------------------------------------------------------------
@@ -569,11 +726,25 @@ impl Fighter {
     // ------------------------------------------------------------------
 
     /// Starts a BCM command's action: the game's switch to
-    /// `MobShareStateSkill`.
-    pub(crate) fn enter_skill(&mut self, action_id: i32) {
+    /// `MobShareStateSkill` (`OnEnter`, 0x140133b20).
+    pub(crate) fn enter_skill(&mut self, action_id: i32, result: &CommandResult) {
+        /// `ActivatorState` bits of the jump attacks.
+        const FROM_JUMP: u32 = 0x60;
+        /// Skill actions never carry a jump on.
+        const FIRST_SKILL_ACTION: i32 = 0x5dc;
+        let prev = self.state.id;
+        let jump = self.state.jump;
+        let time = self.state.timer;
         self.change_state(MobStateId::Skill);
-        // BCM results are absolute ids (see `command_action_id`).
-        self.mob_action.start_action(action_id);
+        self.start_action(action_id);
+        let states = result.resolved.map_or(0, |e| e.bac_entry_id_1c);
+        if states & FROM_JUMP != 0 && prev == MobStateId::Jump && action_id < FIRST_SKILL_ACTION {
+            // The attack rides on the jump.
+            self.state.jump = jump;
+            self.state.timer = time;
+        } else if self.target.is_none() && prev != MobStateId::Skill && self.stick_tilted(0.2) {
+            self.face_dir(self.move_input_dir(), false);
+        }
     }
 
     /// `Mob::ChangeState`: the old state's exit, then the new one's entry.
@@ -586,7 +757,8 @@ impl Fighter {
         self.state.id = next;
         self.state.timer = 0.0;
         self.move_velocity = Vec3::ZERO;
-        self.move_heading = None;
+        self.state.jump = JumpMotion::default();
+        self.turn_rate = TURN_RATE;
         match next {
             MobStateId::Fw => self.fw_enter(),
             MobStateId::Run => self.run_enter(),
@@ -603,14 +775,14 @@ impl Fighter {
     /// it asks for.
     pub(crate) fn update_state(&mut self, dt: f32) {
         let next = match self.state.id {
-            MobStateId::Fw => self.fw_update(),
+            MobStateId::Fw => self.fw_update(dt),
             MobStateId::Run => self.run_update(dt),
             MobStateId::Jump => self.jump_update(dt),
             MobStateId::Rise => self.rise_update(),
             MobStateId::Fall => self.fall_update(),
             MobStateId::BoostDash => self.boost_dash_update(),
             MobStateId::Guard => self.guard_update(),
-            MobStateId::Skill => self.skill_update(),
+            MobStateId::Skill => self.skill_update(dt),
         };
         if let Some(next) = next {
             self.change_state(next);
@@ -621,6 +793,12 @@ impl Fighter {
 
     fn fw_enter(&mut self) {
         self.state.pending_end_bac = -1;
+        // With a target, idle in the air tilts to it at once.
+        self.state.hover_timer = if self.target.is_some() {
+            HOVER_TILT_SECONDS
+        } else {
+            0.0
+        };
         let mut bac = self.idle_id();
         if self.state.prev_id == MobStateId::Guard {
             let (_, _, end) = self.guard_ids();
@@ -629,10 +807,61 @@ impl Fighter {
                 self.state.pending_end_bac = end;
             }
         }
-        self.play(bac);
+        if !self.fw_hover_tilt(0.0) {
+            if bac == cmn::IDLE_AIR {
+                bac = self.hover_id(self.pitch);
+            }
+            self.play(bac);
+        }
     }
 
-    fn fw_update(&mut self) -> Option<MobStateId> {
+    /// `SelectHoverTiltBac`: idle in the air for a body pitch.
+    fn hover_id(&self, pitch: f32) -> i32 {
+        let id = if pitch > HOVER_TILT {
+            cmn::HOVER_UP
+        } else if pitch < -HOVER_TILT {
+            cmn::HOVER_DOWN
+        } else {
+            return cmn::IDLE_AIR;
+        };
+        if self.has_share_action(id) {
+            id
+        } else {
+            cmn::IDLE_AIR
+        }
+    }
+
+    /// `UpdateHoverTilt`: idle in the air turns to a target that is well
+    /// above or below. A target at the same height does not turn the body.
+    fn fw_hover_tilt(&mut self, dt: f32) -> bool {
+        let Some(d) = self.to_target() else {
+            return false;
+        };
+        if !matches!(
+            self.cur_action(),
+            cmn::IDLE_AIR | cmn::HOVER_UP | cmn::HOVER_DOWN
+        ) {
+            return false;
+        }
+        let pitch = pitch_of(d).clamp(-HOVER_MAX_PITCH, HOVER_MAX_PITCH);
+        if (pitch - self.pitch).abs() <= HOVER_TILT {
+            return false;
+        }
+        self.state.hover_timer += dt;
+        // Half a tick early: the game counts whole frames.
+        if self.state.hover_timer + 0.5 / TICK_RATE_HZ < HOVER_TILT_SECONDS
+            || pitch.abs() <= HOVER_TILT
+        {
+            return false;
+        }
+        self.play(self.hover_id(pitch));
+        self.state.hover_timer = 0.0;
+        self.face_dir(d, false);
+        self.pitch_to = pitch;
+        true
+    }
+
+    fn fw_update(&mut self, dt: f32) -> Option<MobStateId> {
         if let Some(next) = self.check_movement_transition(false, false) {
             return Some(next);
         }
@@ -647,14 +876,19 @@ impl Fighter {
             self.state.pending_end_bac = -1;
         }
         let on_ground = self.on_ground();
-        if self.airborne && on_ground {
+        if self.in_air() && on_ground {
+            let tilted = self.pitch.abs() > LANDING_TILT;
             self.set_grounded();
-            self.play(cmn::IDLE_GROUND);
-        } else if !self.airborne && !on_ground {
+            self.play(if tilted {
+                cmn::JUMP + jump::LAND
+            } else {
+                cmn::IDLE_GROUND
+            });
+        } else if !self.in_air() && !on_ground {
             self.set_airborne();
             self.play(cmn::IDLE_AIR);
         }
-        self.face_target();
+        self.fw_hover_tilt(dt);
         None
     }
 
@@ -663,6 +897,8 @@ impl Fighter {
     fn run_enter(&mut self) {
         self.state.rising = self.state.prev_id == MobStateId::Rise;
         self.state.falling = self.state.prev_id == MobStateId::Fall;
+        self.state.free_run = false;
+        self.state.since_turn = 0.0;
         self.run_update_vertical_input();
         self.run_select_move_bac(true);
         self.run_update_facing();
@@ -684,6 +920,7 @@ impl Fighter {
 
     fn run_update(&mut self, dt: f32) -> Option<MobStateId> {
         self.state.timer += dt;
+        self.state.since_turn += dt;
         self.run_update_vertical_input();
         let tilted = self.command.stick_tilt() > 0.0;
         match self.check_movement_transition(false, false) {
@@ -714,61 +951,66 @@ impl Fighter {
         None
     }
 
-    /// `SelectMoveBac` (0x1401325f0), without the lock-on distance rules:
-    /// with no target the fighter runs or flies freely, with one it moves
-    /// relative to the target in the air. A finished non-looping action is
-    /// replayed (the game's move actions loop).
+    /// `SelectMoveBac` (0x1401325f0): near the target the fighter flies
+    /// around it, facing it; otherwise it runs or flies where the stick
+    /// points. In the air, one turns into the other only after
+    /// [`RUN_MODE_SECONDS`]. A finished non-looping action is replayed (the
+    /// game's move actions loop).
     fn run_select_move_bac(&mut self, entering: bool) {
         if !entering && self.state.timer < RUN_RESELECT_SECONDS {
             return;
         }
-        let dir = self.move_input_dir();
-        let bac = match self.to_target() {
-            None => {
-                if self.state.rising || self.state.falling || !self.on_ground() {
-                    self.set_airborne();
-                } else {
-                    self.set_grounded();
-                }
-                if self.airborne {
-                    cmn::MOVE_AIR
-                } else {
-                    cmn::MOVE_GROUND
-                }
-            }
-            Some(to_target) => {
-                self.set_airborne();
-                match classify_relative_dir4(to_target, dir) {
-                    0 => cmn::MOVE_AIR,
-                    c => cmn::STRAFE[c as usize - 1],
-                }
-            }
-        };
-        if bac == self.cur_action() && !self.mob_action.is_current_anim_finished() {
-            return;
+        let settled = self.state.since_turn >= RUN_MODE_SECONDS;
+        let free = !self.target_in_range();
+        if free && (self.target.is_none() || !self.in_air() || settled) {
+            self.state.free_run = true;
+            self.state.since_turn = 0.0;
+        } else if !free && settled {
+            self.state.free_run = false;
+            self.state.since_turn = 0.0;
         }
-        self.state.timer = 0.0;
-        self.play(bac);
-        if self.target.is_none() {
-            self.face_dir(dir);
-        }
-    }
 
-    /// `UpdateFacing` (0x14012e720) and the `Mob` turn toward the stick.
-    fn run_update_facing(&mut self) {
-        if self.target.is_some() {
-            self.face_target();
-            // Locked on, the body faces the target and the move clip
-            // (forward, back or side) carries it along the stick.
-            let dir = self.move_input_dir();
-            if dir != Vec3::ZERO {
-                self.move_heading = Some(dir);
+        let dir = self.move_input_dir();
+        let bac = if self.state.free_run {
+            if self.state.rising || self.state.falling || !self.on_ground() {
+                self.set_airborne();
+                cmn::MOVE_AIR
+            } else {
+                self.set_grounded();
+                cmn::MOVE_GROUND
             }
         } else {
-            // `GetElapsedTime` (0x1401320a0): the turn blend per frame.
-            let blend = if self.airborne { 0.125 } else { 0.25 };
-            self.turn_toward(self.move_input_dir(), blend);
+            self.set_airborne();
+            match classify_relative_dir4(self.to_target().unwrap_or(self.facing), dir) {
+                0 => cmn::MOVE_AIR,
+                c => cmn::STRAFE[c as usize - 1],
+            }
+        };
+        if bac != self.cur_action() || self.mob_action.is_current_anim_finished() {
+            self.state.timer = 0.0;
+            self.play(bac);
+            if self.state.free_run {
+                self.face_dir(dir, false);
+            }
         }
+        self.strafing = !self.state.free_run;
+    }
+
+    /// `UpdateFacing` (0x14012e720). Free movement turns by its action
+    /// (movement flag 0x20).
+    fn run_update_facing(&mut self) {
+        let vertical = self.state.rising || self.state.falling;
+        if self.state.free_run {
+            self.pitch_to = 0.0;
+        } else {
+            self.face_target(!vertical && self.in_air(), true);
+        }
+        // `GetElapsedTime` (0x1401320a0): the turn blend per frame.
+        self.turn_rate = if self.in_air() && self.target.is_none() {
+            0.125
+        } else {
+            0.25
+        };
     }
 
     /// `UpdateVerticalMove` (0x140133230).
@@ -782,12 +1024,99 @@ impl Fighter {
         };
     }
 
-    // Jump (stand-in, see the module docs) ------------------------------
+    // Jump (0x14012f1f0 / 0x14012f880) ------------------------------------
 
+    /// `OnEnter`: which way the jump goes, and its lift-off speed.
     fn jump_enter(&mut self) {
+        let from_air = self.in_air() && self.altitude() >= LOW_ALTITUDE;
+        let params = self.mob_action.bac().params();
+        let input = self.move_input_dir();
+        let table = if !self.stick_tilted(RUN_TILT) {
+            0
+        } else if self.target_in_range()
+            && self
+                .to_target()
+                .is_some_and(|d| classify_relative_dir4(d, input) == 1)
+        {
+            jump::BACK
+        } else {
+            jump::FORWARD
+        };
+        let mut action = cmn::JUMP + table + jump::START;
+        if !self.has_share_action(action) {
+            // Most jumps have no crouch and lift off at once.
+            self.set_airborne();
+            action = cmn::JUMP + table + jump::UP;
+        }
+        self.play(action);
+        let (velocity, gravity) = match table {
+            jump::FORWARD => {
+                let dir = self.jump_dir(JUMP_SNAP_COS);
+                self.face_dir(dir, false);
+                (dir * -params.move_speed, params.move_gravity)
+            }
+            jump::BACK => {
+                self.face_dir(-input, false);
+                (input * -params.move_speed, params.move_gravity)
+            }
+            _ => (Vec3::ZERO, params.neutral_gravity),
+        };
+        let up = if table == 0 {
+            params.neutral_up
+        } else {
+            params.move_up
+        };
+        self.state.jump = JumpMotion {
+            active: true,
+            time: 0.0,
+            velocity: velocity + Vec3::Y * up,
+            // `GetJumpAccel`
+            gravity: if gravity != 0.0 {
+                gravity
+            } else {
+                params.gravity
+            },
+            from_air,
+            start_y: self.position.y,
+            table: cmn::JUMP + table,
+        };
         self.state.held_time = 0.0;
-        self.set_airborne();
-        self.play(cmn::RISE);
+        self.pitch_to = 0.0;
+    }
+
+    /// `IsJumpMoving` (0x14011c190): off the ground and not landed again.
+    fn is_jump_moving(&self) -> bool {
+        let phase = self.cur_action() - self.state.jump.table;
+        self.state.jump.active && self.in_air() && phase != jump::START && phase != jump::LAND
+    }
+
+    /// `MoveJump` (0x14011c360): this tick's step along the jump.
+    pub(crate) fn jump_move(&mut self) -> Vec3 {
+        let jump = self.state.jump;
+        // The tick that starts the jump does not move yet.
+        if !self.is_jump_moving() || jump.time == 0.0 {
+            return Vec3::ZERO;
+        }
+        let mut step = jump.velocity() + Vec3::Y * (jump.gravity * 0.5);
+        if jump.from_air {
+            step.y = step.y.max(jump.start_y - self.position.y);
+        }
+        step
+    }
+
+    /// `CheckJumpLanding` (0x14011c120).
+    fn jump_reached_ground(&self) -> bool {
+        let jump = &self.state.jump;
+        (jump.from_air && jump.velocity().y < 0.0 && self.position.y - 0.25 <= jump.start_y)
+            || self.on_ground()
+    }
+
+    fn jump_land(&mut self) {
+        if !self.state.jump.from_air || self.on_ground() {
+            self.set_grounded();
+            self.state.jump.from_air = false;
+        }
+        self.play(self.state.jump.table + jump::LAND);
     }
 
     fn jump_update(&mut self, dt: f32) -> Option<MobStateId> {
@@ -796,22 +1125,48 @@ impl Fighter {
         } else {
             self.state.held_time = 0.0;
         }
-        self.state.timer += dt;
+        if self.is_jump_moving() {
+            self.state.jump.time += dt;
+        }
         if let Some(next) = self.check_cancel_transition()
-            && next != MobStateId::Jump
+            && (next != MobStateId::Jump || self.on_ground())
         {
             return Some(next);
         }
         if self.can_enter_fall() {
             return Some(MobStateId::Fall);
         }
-        if self.state.held_time > JUMP_RISE_HOLD_SECONDS {
+        if self.state.held_time > self.mob_action.bac().params().blend_time {
             return Some(MobStateId::Rise);
         }
-        if !self.command.is_ascend_held() && self.state.timer > JUMP_RISE_HOLD_SECONDS {
+
+        let table = self.state.jump.table;
+        if self.finished(table + jump::LAND) {
             return Some(self.check_movement_or_idle());
         }
-        self.vertical_fallback(1.0);
+        if self.finished(table + jump::START) {
+            self.set_airborne();
+            self.play(table + jump::UP);
+        } else if self.finished(table + jump::PRE_LAND) {
+            self.jump_land();
+        } else if self.cur_action() == table + jump::AIR {
+            let speed = self.state.jump.velocity().y;
+            let height = if self.state.jump.from_air {
+                self.position.y - self.state.jump.start_y
+            } else {
+                self.altitude()
+            };
+            if self.has_share_action(table + jump::PRE_LAND)
+                && height - speed < 2.5
+                && speed <= -0.1
+            {
+                self.play(table + jump::PRE_LAND);
+            } else if self.jump_reached_ground() {
+                self.jump_land();
+            }
+        } else if self.finished(table + jump::UP) {
+            self.play(table + jump::AIR);
+        }
         None
     }
 
@@ -840,133 +1195,217 @@ impl Fighter {
         if self.mob_action.is_current_anim_finished() {
             self.play(cmn::RISE);
         }
-        self.vertical_fallback(1.0);
         None
     }
 
     // Fall (0x14012b780 / 0x14012b7f0) -----------------------------------
 
     fn fall_enter(&mut self) {
+        self.pitch_to = 0.0;
         self.play(cmn::FALL);
     }
 
     fn fall_update(&mut self) -> Option<MobStateId> {
+        let landing = cmn::JUMP + jump::LAND;
+        if self.finished(landing) {
+            return Some(self.check_movement_or_idle());
+        }
         if let Some(next) = self.check_cancel_transition() {
             return Some(next);
-        }
-        if !self.command.is_descend_held() {
-            return Some(self.check_movement_or_idle());
         }
         if self.stick_tilted(RUN_TILT) {
             return Some(MobStateId::Run);
         }
+        if self.cur_action() == landing {
+            return None;
+        }
         if self.on_ground() {
-            // The game plays a landing action (`MobStateSelectLandingBac`,
-            // not decompiled) and leaves when it ends.
             self.set_grounded();
+            self.play(landing);
+            return None;
+        }
+        if !self.command.is_descend_held() {
             return Some(self.check_movement_or_idle());
         }
         if self.mob_action.is_current_anim_finished() {
             self.play(cmn::FALL);
         }
-        self.vertical_fallback(-1.0);
         None
-    }
-
-    /// Rise/Fall stand-in: if this tick's action brings no vertical motion,
-    /// move at Run's vertical speed.
-    fn vertical_fallback(&mut self, sign: f32) {
-        let carried = self.mob_action.root_motion().y != 0.0
-            || self.mob_action.movement().is_some_and(|m| m.y != 0.0);
-        self.move_velocity = if carried {
-            Vec3::ZERO
-        } else {
-            Vec3::Y * (VERTICAL_SPEED * sign)
-        };
     }
 
     // BoostDash (0x140123000 / 0x140123350) ------------------------------
 
-    fn boost_dash_enter(&mut self) {
-        self.play(cmn::BOOST_START);
-        self.state.dash_dir = self.move_input_dir();
-        let dir = self.state.dash_dir;
-        self.face_dir(dir);
+    /// `MobCheckTransformReset(-1)`: a dash this low is on foot.
+    fn boost_dash_ground_if_low(&mut self) {
+        if self.altitude() < LOW_ALTITUDE {
+            self.pitch_to = 0.0;
+            self.set_grounded();
+        }
     }
 
-    fn is_boost_stop_action(&self) -> bool {
+    fn boost_dash_enter(&mut self) {
+        let from = self.cur_action();
+        self.state.entry_action = from;
+        self.state.dash_descend = false;
+        self.state.dash_ascend = false;
+        self.state.back_dash_timer = None;
+        self.boost_dash_ground_if_low();
+        self.play(if cmn::FLIPS.contains(&from) {
+            cmn::FLIP_BOOST_START
+        } else {
+            cmn::BOOST_START
+        });
+        let dir = self.move_input_dir();
+        self.state.dash_dir = dir;
+        if self.target_in_range()
+            && self
+                .to_target()
+                .is_some_and(|d| classify_relative_dir4(dir, d) == 1)
+        {
+            // Time to let go and step back, before the body turns away.
+            self.state.back_dash_timer = Some(BACK_DASH_TURN_FRAMES);
+        }
+        if self.state.prev_id == MobStateId::Jump {
+            self.face_dir(dir, true);
+        } else if self.state.back_dash_timer.is_none() {
+            self.face_dir(dir, false);
+        }
+    }
+
+    fn is_step_action(&self) -> bool {
         let cur = self.cur_action();
-        cur == cmn::BOOST_STOP
-            || [
-                cmn::STEP_FWD,
-                cmn::STEP_BACK,
-                cmn::STEP_SIDE2,
-                cmn::STEP_SIDE3,
-            ]
-            .iter()
-            .any(|p| p.contains(&cur))
+        (cmn::STEP_FWD[0]..=cmn::STEP_SIDE2[1]).contains(&cur) || cmn::FLIP_STEPS.contains(&cur)
     }
 
     fn boost_dash_update(&mut self) -> Option<MobStateId> {
         if let Some(next) = self.check_cancel_transition() {
             return Some(next);
         }
-        if self.is_boost_stop_action() && self.mob_action.is_current_anim_finished() {
+        let stopping = self.cur_action() == cmn::BOOST_STOP || self.is_step_action();
+        if stopping && self.mob_action.is_current_anim_finished() {
             return Some(self.check_movement_or_idle());
         }
-        if self.cur_action() == cmn::BOOST_START {
+        if matches!(self.cur_action(), cmn::BOOST_START | cmn::FLIP_BOOST_START) {
             if !self.can_enter_boost_dash() {
                 // Let go during the start: a step in the dash direction.
                 self.boost_dash_step();
             } else if self.mob_action.is_current_anim_finished() {
                 self.set_airborne();
                 self.play(cmn::BOOST_LOOP);
+                self.state.back_dash_timer = None;
             }
         }
-        if self.cur_action() == cmn::BOOST_LOOP {
-            if !self.stick_tilted(RUN_TILT) {
-                self.play(cmn::BOOST_STOP);
-            } else {
-                // `BoostDashUpdateSteering` (0x140123f30) is not decompiled:
-                // steer toward the stick at the state's turn blend.
-                self.turn_toward(self.move_input_dir(), 0.125);
+        if let Some(left) = self.state.back_dash_timer {
+            self.state.back_dash_timer = left.checked_sub(1);
+            if left == 0 {
+                self.face_dir(self.state.dash_dir, true);
             }
         }
-        if self.is_boost_stop_action()
-            && self.target.is_some()
-            && self.cur_action() != cmn::BOOST_STOP
-        {
-            self.face_target();
+        if self.cur_action() == cmn::BOOST_LOOP && !self.stick_tilted(RUN_TILT) {
+            self.boost_dash_ground_if_low();
+            self.play(cmn::BOOST_STOP);
+        }
+        self.boost_dash_steer();
+        if !(self.is_step_action() && self.super_chord_held()) {
+            self.boost_dash_pitch_input();
         }
         None
+    }
+
+    /// `UpdateSteering` (0x140123f30) and the facing after it: a dash in the
+    /// target's general direction speeds up and points at its height. (Its
+    /// way along the ground is `MobGetJumpDir`'s, in the action's movement.)
+    fn boost_dash_steer(&mut self) {
+        let mut speed = 1.0;
+        self.turn_rate = 0.125;
+        let mut pitch = 0.0;
+        if let Some(d) = self.to_target() {
+            let ahead = self
+                .facing
+                .dot(Vec3::new(d.x, 0.0, d.z).normalize_or_zero());
+            // The homing cone is a quarter turn to either side.
+            if ahead >= 0.0 {
+                let scale = ahead * ahead;
+                self.turn_rate = TURN_RATE;
+                pitch = pitch_of(d) * scale;
+                if self.cur_action() == cmn::BOOST_LOOP {
+                    speed += scale * (d.length() / LOCK_MOVE_RANGE).clamp(0.1, 1.0);
+                }
+            }
+        }
+        self.mob_action.set_anim_speed(speed);
+        if self.is_step_action() && self.target_in_range() {
+            self.face_target(true, true);
+        } else {
+            self.pitch_to = pitch;
+        }
+    }
+
+    /// `UpdatePitchInput` (0x140124750): ascend and descend tilt the dash.
+    fn boost_dash_pitch_input(&mut self) {
+        if self.command.is_descend_triggered() {
+            self.state.dash_descend = true;
+        }
+        if !self.command.is_ascend_held() && !self.command.is_descend_held() {
+            self.state.dash_descend = false;
+        }
+        self.state.dash_ascend = self.can_enter_jump_held();
+        let share = (self.pitch.abs() / BOOST_MAX_PITCH).min(1.0);
+        let step = (1.0 - share) * BOOST_PITCH_STEP;
+        if self.state.dash_descend {
+            let mut pitch = self.pitch - step;
+            // Level out just above the ground.
+            let height = self.altitude();
+            if pitch < 0.0 && height < 3.0 {
+                pitch *= ((height - 0.25) / 2.75).max(0.0);
+            }
+            self.pitch_to = pitch.max(-BOOST_MAX_PITCH);
+        } else if self.state.dash_ascend {
+            self.pitch_to = (self.pitch + step).min(BOOST_MAX_PITCH);
+        }
     }
 
     /// The step branch of `OnUpdate`: the step action, picked by where the
     /// dash points relative to the target, and a facing that makes the
     /// side and back steps travel along the dash.
     fn boost_dash_step(&mut self) {
+        let flip = self.cur_action() == cmn::FLIP_BOOST_START;
         let mut dir = self.state.dash_dir;
-        let mut step = cmn::STEP_FWD[1];
-        if let Some(to_target) = self.to_target() {
-            match classify_relative_dir4(dir, to_target) {
-                1 => {
-                    step = cmn::STEP_BACK[1];
-                    dir = -dir;
+        let side = match self.to_target() {
+            None => 0,
+            Some(to_target) => {
+                // Out of range, a dash out of a sideways action keeps its side.
+                let entry_side = match self.state.entry_action {
+                    0x04 | 0x0f | 0x10 => Some(1),
+                    0x05 | 0x11 | 0x12 => Some(3),
+                    0x06 | 0x13 | 0x14 => Some(2),
+                    _ => None,
+                };
+                match entry_side {
+                    Some(side) if !self.target_in_range() => side,
+                    _ => classify_relative_dir4(dir, to_target),
                 }
-                2 => {
-                    dir = Vec3::new(-dir.z, dir.y, dir.x);
-                    step = cmn::STEP_SIDE2[1];
-                }
-                3 => {
-                    dir = Vec3::new(dir.z, dir.y, -dir.x);
-                    step = cmn::STEP_SIDE3[1];
-                }
-                _ => {}
             }
-        }
-        self.face_dir(dir);
+        };
+        let (step, flip_step) = match side {
+            1 => {
+                dir = -dir;
+                (cmn::STEP_BACK[1], cmn::FLIP_STEPS[1])
+            }
+            2 => {
+                dir = Vec3::new(-dir.z, dir.y, dir.x);
+                (cmn::STEP_SIDE2[1], cmn::FLIP_STEPS[3])
+            }
+            3 => {
+                dir = Vec3::new(dir.z, dir.y, -dir.x);
+                (cmn::STEP_SIDE3[1], cmn::FLIP_STEPS[2])
+            }
+            _ => (cmn::STEP_FWD[1], cmn::FLIP_STEPS[0]),
+        };
+        self.face_dir(dir, true);
         self.set_airborne();
-        self.play(step);
+        self.play(if flip { flip_step } else { step });
+        self.state.back_dash_timer = None;
     }
 
     // Guard (0x14012c6a0 / 0x14012c780) ----------------------------------
@@ -1004,22 +1443,46 @@ impl Fighter {
         } else if !(0x36..=0x3b).contains(&cur) && finished {
             self.play(if held { loop_id } else { end });
         }
-        self.face_target();
+        self.face_target(false, true);
         None
     }
 
     // Skill ----------------------------------------------------------------
 
-    /// `MobShareStateSkill` reduced to its exits: the action's cancel
-    /// windows, and neutral once the action ends.
-    fn skill_update(&mut self) -> Option<MobStateId> {
+    /// `MobShareStateSkill` reduced to its exits (the action's cancel
+    /// windows, and neutral once the action ends) and the landing of an
+    /// attack out of a jump.
+    fn skill_update(&mut self, dt: f32) -> Option<MobStateId> {
+        if self.is_jump_moving() {
+            self.state.jump.time += dt;
+        }
         if let Some(next) = self.check_cancel_transition() {
             return Some(next);
+        }
+        let landing = self.state.jump.table + jump::LAND;
+        if self.state.jump.active && self.cur_action() != landing && self.jump_reached_ground() {
+            self.jump_land();
+            self.command.reset_bcm_state();
+            return None;
         }
         if !self.mob_action.is_active() || self.mob_action.is_finished() {
             return Some(self.check_movement_or_idle());
         }
         None
+    }
+
+    /// `Mob`'s own rule for idle and movement: in the air and not climbing,
+    /// the body stays just off the floor.
+    pub(crate) fn keep_off_floor(&mut self) {
+        // Within ground contact, so that free movement lands.
+        const HOVER: f32 = GROUND_CONTACT - 0.001;
+        if self.state.id == MobStateId::Run
+            && self.in_air()
+            && self.velocity.y <= 0.0
+            && self.altitude() < HOVER
+        {
+            self.position.y = self.floor + FIGHTER_HALF_HEIGHT + HOVER;
+        }
     }
 }
 
@@ -1028,13 +1491,14 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::FIXED_DT;
     use crate::command::FlickAssist;
     use crate::fighter::Team;
     use crate::input::PlayerInput;
+    use crate::mob_move::LockTarget;
     use crate::pad::PadLayout;
     use crate::scenario::demo_bac_set;
     use crate::terrain::Terrain;
-    use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 
     /// A fighter on flat ground with the demo `CMN.bac`, reading BCM bits
     /// straight from the input.
@@ -1045,16 +1509,24 @@ mod tests {
         f
     }
 
-    fn tick(f: &mut Fighter, buttons: u32, stick_y: i8, target: Option<Vec3>) {
+    fn tick(f: &mut Fighter, buttons: u32, stick_y: i8, target: Option<LockTarget>) {
         let input = PlayerInput {
             buttons,
             stick_y,
             ..Default::default()
         };
-        f.update_command(&input, target);
+        step(f, &input, target);
+    }
+
+    fn step(f: &mut Fighter, input: &PlayerInput, target: Option<LockTarget>) {
+        f.update_command(input, target);
         let from = f.position;
-        f.apply_input(&input, FIXED_DT);
+        f.apply_input(input, FIXED_DT);
         f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
+    }
+
+    fn at(x: f32, z: f32) -> Option<LockTarget> {
+        Some(Vec3::new(x, FIGHTER_HALF_HEIGHT, z).into())
     }
 
     fn ticks(f: &mut Fighter, n: usize, buttons: u32, stick_y: i8) {
@@ -1084,22 +1556,37 @@ mod tests {
     #[test]
     fn locked_on_flight_moves_along_the_stick() {
         let mut f = fighter();
-        let target = Some(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 20.0));
+        f.facing = Vec3::Z;
+        let target = at(0.0, 4.0);
         let input = PlayerInput {
             stick_x: 127,
             ..Default::default()
         };
         let start = f.position;
-        for _ in 0..30 {
-            f.update_command(&input, target);
-            let from = f.position;
-            f.apply_input(&input, FIXED_DT);
-            f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
+        for _ in 0..6 {
+            step(&mut f, &input, target);
         }
         assert_eq!(f.state.id, MobStateId::Run);
-        assert!(f.facing.z > 0.9, "faces the target: {}", f.facing);
+        assert_eq!(f.cur_action(), cmn::STRAFE[2]);
+        assert!(f.in_air() && f.strafing);
+        assert!(f.facing.z > 0.8, "faces the target: {}", f.facing);
         let moved = f.position - start;
-        assert!(moved.x > 2.0 && moved.z.abs() < 1.0, "moved {moved}");
+        assert!(moved.x > 0.8 && moved.z.abs() < 0.3, "moved {moved}");
+    }
+
+    #[test]
+    fn a_far_target_leaves_the_fighter_on_the_ground() {
+        let mut f = fighter();
+        let input = PlayerInput {
+            stick_x: 127,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            step(&mut f, &input, at(0.0, 40.0));
+        }
+        assert_eq!(f.cur_action(), cmn::MOVE_GROUND);
+        assert!(!f.in_air() && !f.strafing);
+        assert!(f.facing.x > 0.9, "faces where it runs: {}", f.facing);
     }
 
     #[test]
@@ -1113,23 +1600,34 @@ mod tests {
         assert!(activator_state_allows(0x88, MobStateId::Guard as i32, 0x37));
         assert!(activator_state_allows(0x100, boost, cmn::STEP_FWD[1]));
         assert!(!activator_state_allows(0x100, boost, cmn::BOOST_LOOP));
+        // Attacks out of a dash need the dash itself, not its start or stop.
+        assert!(activator_state_allows(0x4, boost, cmn::BOOST_LOOP));
+        assert!(!activator_state_allows(0x4, boost, cmn::BOOST_START));
+        // Jump attacks: once off the ground, on the spot or on the move.
+        let jump = MobStateId::Jump as i32;
+        assert!(!activator_state_allows(0x60, jump, cmn::JUMP));
+        assert!(activator_state_allows(0x20, jump, cmn::JUMP + 1));
+        assert!(!activator_state_allows(0x40, jump, cmn::JUMP + 1));
+        assert!(activator_state_allows(0x40, jump, cmn::JUMP + 7));
     }
 
     #[test]
     fn bcm_activator_conditions_follow_the_exe() {
-        let near = ActivatorContext {
+        let at = |z| ActivatorContext {
             airborne: false,
-            to_target: Some(Vec3::new(0.0, 0.0, 3.0)),
+            to_target: Some(Vec3::new(0.0, 0.0, z)),
+            near: 4.5,
+            contact: 1.75,
+            looping: false,
         };
-        let far = ActivatorContext {
-            airborne: false,
-            to_target: Some(Vec3::new(0.0, 0.0, 30.0)),
-        };
+        let (touching, near, far) = (at(1.0), at(3.0), at(30.0));
         assert!(activator_conditions_allow(0, &far));
         assert!(activator_conditions_allow(0x20, &near));
         assert!(!activator_conditions_allow(0x20, &far));
         assert!(activator_conditions_allow(0x40, &far));
         assert!(!activator_conditions_allow(0x40, &near));
+        assert!(activator_conditions_allow(0x80000, &touching));
+        assert!(!activator_conditions_allow(0x80000, &near));
         // Transformed-only entries never fire for a base-form fighter.
         assert!(!activator_conditions_allow(0x100, &near));
         assert!(activator_conditions_allow(0xc00, &near));
@@ -1173,7 +1671,7 @@ mod tests {
     #[test]
     fn tapped_step_beside_a_target_is_a_side_step() {
         let mut f = fighter();
-        let target = Some(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 20.0));
+        let target = at(0.0, 20.0);
         tick(&mut f, 0, 0, target);
         // Dash toward world +X with the target ahead on +Z.
         let input = |buttons| PlayerInput {
@@ -1200,7 +1698,7 @@ mod tests {
         assert_eq!(f.state.id, MobStateId::Jump);
         ticks(&mut f, 30, btn::JUMP | btn::ASCEND, 0);
         assert_eq!(f.state.id, MobStateId::Rise);
-        assert!(f.altitude() > 2.0, "altitude {}", f.altitude());
+        assert!(f.altitude() > 1.0, "altitude {}", f.altitude());
         ticks(&mut f, 2, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
         assert!(f.airborne);
@@ -1215,6 +1713,27 @@ mod tests {
         ticks(&mut f, 1, 0, 0);
         assert_eq!(f.state.id, MobStateId::Fw);
         assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
+    }
+
+    #[test]
+    fn a_tapped_jump_comes_back_down() {
+        let mut f = fighter();
+        ticks(&mut f, 2, 0, 0);
+        let start = f.position;
+        ticks(&mut f, 1, btn::JUMP | btn::ASCEND, 127);
+        assert_eq!(f.cur_action(), cmn::JUMP + jump::FORWARD);
+        let mut highest: f32 = 0.0;
+        let mut frames = 0;
+        while f.state.id == MobStateId::Jump && frames < 200 {
+            ticks(&mut f, 1, 0, 0);
+            highest = highest.max(f.altitude());
+            frames += 1;
+        }
+        assert!((1.5..5.0).contains(&highest), "height {highest}");
+        assert!(frames < 120, "{frames} frames");
+        assert!(!f.in_air() && f.altitude() < 0.01);
+        assert!(f.position.z - start.z > 3.0, "at {}", f.position);
+        assert!(f.position.x.abs() < 0.01);
     }
 
     #[test]

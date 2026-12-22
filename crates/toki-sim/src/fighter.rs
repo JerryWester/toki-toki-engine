@@ -3,14 +3,17 @@ use std::sync::Arc;
 use glam::Vec3;
 
 use crate::checksum::{Checksum, StateHasher};
-use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
+use crate::command::{
+    BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
+};
 use crate::input::PlayerInput;
 use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
+use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
 use crate::mob_state::{
     ActivatorContext, MobShareState, activator_conditions_allow, activator_state_allows,
 };
 use crate::pad::PadLayout;
-use crate::stage_mesh::Body;
+use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 use toki_formats::bcm::BcmEntry;
@@ -43,19 +46,39 @@ pub struct Fighter {
     pub max_stamina: f32,
     /// `Mob` state machine (`Mob +0x15c0` and the share states).
     pub state: MobShareState,
-    /// `Mob +0x54 & 0x30`: in the air (flying) rather than on the ground.
+    /// `Mob +0x54 & 0x10`: in the air (flying) rather than on the ground.
+    /// See [`Self::in_air`].
     pub airborne: bool,
+    /// `Mob +0x54 & 0x20`: the action keeps the fighter in the air.
+    pub air_lock: bool,
+    /// `Mob +0x54 & 0x200`: moving relative to the lock-on target, which
+    /// the body keeps facing.
+    pub strafing: bool,
+    /// Yaw still to turn, in radians, and the share of it done per frame
+    /// (`Mob +0x1cb0`, `+0x1ce0`).
+    pub turn: f32,
+    pub turn_rate: f32,
+    /// The body's pitch, up positive, and the one it eases toward.
+    pub pitch: f32,
+    pub pitch_to: f32,
     /// `Mob +0x1a90`: velocity the states set in code, world units per frame.
     pub move_velocity: Vec3,
     /// This tick's stick in world space (camera yaw applied), for the
     /// share states' move direction.
     pub stick_world: Vec3,
-    /// Direction the action's BAC movement pushes along, when it is not
-    /// the facing: locked-on flight faces the target but moves along the
-    /// stick (its back / side clips all move along local `-Z`).
-    pub move_heading: Option<Vec3>,
-    /// Position of the lock-on target this tick (`Mob +0x2020`), if any.
-    pub target: Option<Vec3>,
+    /// This tick's stick as the pad reports it.
+    pub stick_raw: (i8, i8),
+    /// `Mob +0x1ae0` / `+0x1af0`: the stick direction movement last read,
+    /// and the world direction it stood for.
+    pub held_dir: Option<(Vec3, Vec3)>,
+    /// `Mob +0x1bf0`: the homing path being followed.
+    pub path: Option<HomingPath>,
+    /// Where a warp this tick leaves the body, from the target.
+    pub(crate) warp_offset: Option<Vec3>,
+    /// The action that just started moves the body one frame at once.
+    pub(crate) preview_move: bool,
+    /// The lock-on target this tick (`Mob +0x2020`), if any.
+    pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
     /// Spawn / anchor point (used by idle AI behaviors).
@@ -72,6 +95,7 @@ pub(crate) struct FighterMobView<'a> {
     facing: Vec3,
     to_target: Option<Vec3>,
     airborne: bool,
+    stamina: f32,
     state: i32,
     /// The playing action as a share-state id (see `BacSet::share_base`).
     share_action: i32,
@@ -99,14 +123,35 @@ impl CommandMob for FighterMobView<'_> {
         self.to_target.is_some()
     }
     fn check_bcm_resources(&self, _slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
+        // Entries for one character model: created characters (1) or the
+        // models 0x64..=0x6b (2..=9), none of which the sim has.
+        if resolved.model != 0 {
+            return false;
+        }
+        // Attacks with a partner, which a 1v1 never has (Guard + Heavy).
+        if matches!(resolved.receiver_type, 11 | 12) {
+            return false;
+        }
+        if resolved.stamina_cost as f32 > self.stamina {
+            return false;
+        }
+        let params = self.action.bac().params();
         let ctx = ActivatorContext {
             airborne: self.airborne,
             to_target: self.to_target,
+            near: params.near,
+            contact: params.contact,
+            looping: resolved.loop_node.is_some(),
         };
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
-    fn check_bcm_bac_entry(&self, states: u32, _entry: &BcmEntry) -> bool {
-        activator_state_allows(states, self.state, self.share_action)
+    fn check_bcm_bac_entry(&self, states: u32, entry: &BcmEntry) -> bool {
+        // An action that lets the fighter move again counts as idle.
+        let frame = self.action.frame() >> 16;
+        let open = |mask| self.action.is_active() && self.action.is_in_cancel_window(mask, frame);
+        let free = states & 1 != 0
+            && (open(0x2) || (open(0x10_0000) && matches!(entry.receiver_type, 1 | 10)));
+        free || activator_state_allows(states, self.state, self.share_action)
     }
     fn action_state(&self) -> i32 {
         self.state
@@ -117,19 +162,6 @@ impl CommandMob for FighterMobView<'_> {
     fn facing(&self) -> Vec3 {
         self.facing
     }
-}
-
-/// The action id a committed command starts. Skill BCMs already carry
-/// absolute ids (`PatchBcmSkillOffsets`); the character BCM's ids are local
-/// to `_PLAYER.bac`, so they get its slot base. The `Mob` code that does
-/// this is not decompiled, so the base-BCM offset is inferred from the BAC
-/// slot table.
-pub fn command_action_id(result: &CommandResult) -> Option<i32> {
-    let bac = result.bac_id()? as i32;
-    Some(match result.node?.slot {
-        BcmSlot::Base => bac + SLOT_BASE_IDS[slot::CHARA],
-        BcmSlot::Skill(_) => bac,
-    })
 }
 
 impl Fighter {
@@ -150,9 +182,19 @@ impl Fighter {
             max_stamina: 500.0,
             state: MobShareState::default(),
             airborne: false,
+            air_lock: false,
+            strafing: false,
+            turn: 0.0,
+            turn_rate: TURN_RATE,
+            pitch: 0.0,
+            pitch_to: 0.0,
             move_velocity: Vec3::ZERO,
             stick_world: Vec3::ZERO,
-            move_heading: None,
+            stick_raw: (0, 0),
+            held_dir: None,
+            path: None,
+            warp_offset: None,
+            preview_move: false,
             target: None,
             floor: 0.0,
             home: position,
@@ -188,28 +230,83 @@ impl Fighter {
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
         FighterMobView {
             facing: self.facing,
-            to_target: self.target.map(|t| t - self.position),
-            airborne: self.airborne,
+            to_target: self.to_target(),
+            airborne: self.in_air(),
+            stamina: self.stamina,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
         }
     }
 
+    /// `Mob +0x54 & 0x30`: in the air, whether flying or held there by the
+    /// action.
+    pub fn in_air(&self) -> bool {
+        self.airborne || self.air_lock
+    }
+
+    /// `Mob::ResolveAction` (0x1400c1160): the action a committed command
+    /// starts, after putting the fighter on the ground or in the air as the
+    /// entry wants. An entry can name one action for the ground, one for the
+    /// air and one for a locked-on target.
+    ///
+    /// Skill BCMs already carry absolute ids (`PatchBcmSkillOffsets`); the
+    /// character BCM's ids are local to `_PLAYER.bac`, so they get its slot
+    /// base.
+    fn resolve_action(&mut self, result: &CommandResult) -> Option<i32> {
+        const CONDITION_GROUND: u32 = 0x1;
+        const CONDITION_AIR: u32 = 0x2;
+        let entry = result.resolved?;
+        let bac_id = result.bac_id()? as i32;
+        let (mut id, base) = match result.node?.slot {
+            BcmSlot::Base => {
+                let base = SLOT_BASE_IDS[slot::CHARA];
+                (bac_id + base, base)
+            }
+            BcmSlot::Skill(s) => (bac_id, SKILL_BAC_BASE[s as usize]),
+        };
+        if let Some(air_id) = entry.air_bac_id() {
+            self.airborne = self.acts_in_air();
+            if self.airborne {
+                id = air_id as i32 + base;
+            }
+        } else if entry.cancel_flags & CONDITION_GROUND != 0 {
+            self.airborne = false;
+        } else if entry.cancel_flags & CONDITION_AIR != 0 {
+            self.airborne = true;
+        }
+        if self.target.is_some()
+            && let Some(target_id) = entry.target_bac_id()
+        {
+            id = target_id as i32 + base;
+        }
+        Some(id)
+    }
+
+    /// `Mob::IsAirborne(entry)`: whether an entry's air version applies,
+    /// because this fighter or its target is off the ground. (Actions that
+    /// ignore the target, by a type 0x0e item, are not told apart.)
+    fn acts_in_air(&self) -> bool {
+        self.altitude() >= 0.5 || self.target.is_some_and(|t| t.airborne && t.altitude >= 1.0)
+    }
+
     /// One tick of `Mob`'s update: advances the current action, samples
     /// input into the command ring and evaluates the BCM tree. A matched
     /// command starts its action (the skill state); otherwise the current
-    /// state runs. `target` is the lock-on target's position.
-    pub fn update_command(&mut self, input: &PlayerInput, target: Option<Vec3>) {
+    /// state runs. Then the action's items turn the body, warp it or start
+    /// a homing path. `target` is the lock-on target.
+    pub fn update_command(&mut self, input: &PlayerInput, target: Option<LockTarget>) {
         self.target = target;
         self.stick_world = input.world_stick();
+        self.stick_raw = (input.stick_x, input.stick_y);
         if self.mob_action.is_active() {
             self.mob_action.advance();
         }
         let view = FighterMobView {
             facing: self.facing,
-            to_target: target.map(|t| t - self.position),
-            airborne: self.airborne,
+            to_target: self.to_target(),
+            airborne: self.in_air(),
+            stamina: self.stamina,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -217,26 +314,23 @@ impl Fighter {
         self.command.update_input(input, &view);
         let result = self.command.update_command(&view);
         if result.is_valid()
-            && let Some(id) = command_action_id(&result)
+            && let Some(id) = self.resolve_action(&result)
         {
-            self.enter_skill(id);
+            self.enter_skill(id, &result);
         } else {
             self.update_state(FIXED_DT);
         }
+        self.run_body_items();
+        self.ease_facing();
     }
 
-    /// Moves the body by this tick's action (BAC movement items and
-    /// animation root motion, in character space) plus the velocity the
-    /// state set.
+    /// Moves the body by this tick's action (BAC movement items, homing and
+    /// animation root motion) plus the velocity the state set.
     pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
-        let movement = self.mob_action.movement().unwrap_or(Vec3::ZERO);
-        let movement = match self.move_heading {
-            Some(heading) => Self::local_to_world_along(heading, movement),
-            None => self.local_to_world(movement),
-        };
-        let delta =
-            movement + self.local_to_world(self.mob_action.root_motion()) + self.move_velocity;
-        self.velocity = delta / dt;
+        let warped = self.warp_offset.is_some();
+        let delta = self.action_move() + self.move_velocity + self.jump_move();
+        // A warp is no speed: nothing should lead the target by it.
+        self.velocity = if warped { Vec3::ZERO } else { delta / dt };
         self.position += delta;
     }
 
@@ -259,14 +353,21 @@ impl Fighter {
     pub fn constrain(&mut self, from: Vec3, terrain: &Terrain, arena_radius: f32, ceiling: f32) {
         let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
         let mut to = self.position;
-        if !self.airborne {
+        let on_path = self.path.is_some();
+        let in_air = self.in_air() || on_path;
+        if !in_air {
             // On foot the floor sets the height; an action's own vertical
             // motion does not lift the body off it.
             to.y = from.y;
         }
-        let moved = terrain.move_body(from - to_feet, to - to_feet, self.body, self.airborne);
+        let moved = terrain.move_body(from - to_feet, to - to_feet, self.body, in_air);
         self.floor = moved.floor;
         self.position = moved.feet + to_feet;
+        if on_path && !self.air_lock {
+            // `UpdateGrounded` after a step along the path.
+            self.airborne = self.altitude() > GROUND_CONTACT;
+        }
+        self.keep_off_floor();
         if moved.feet.y <= moved.floor {
             self.velocity.y = self.velocity.y.max(0.0);
         }
@@ -316,9 +417,19 @@ impl Checksum for Fighter {
             max_stamina,
             state,
             airborne,
+            air_lock,
+            strafing,
+            turn,
+            turn_rate,
+            pitch,
+            pitch_to,
             move_velocity,
             stick_world,
-            move_heading,
+            stick_raw,
+            held_dir,
+            path,
+            warp_offset,
+            preview_move,
             target,
             floor,
             home,
@@ -341,9 +452,21 @@ impl Checksum for Fighter {
         max_stamina.checksum(h);
         state.checksum(h);
         airborne.checksum(h);
+        air_lock.checksum(h);
+        strafing.checksum(h);
+        turn.checksum(h);
+        turn_rate.checksum(h);
+        pitch.checksum(h);
+        pitch_to.checksum(h);
         move_velocity.checksum(h);
         stick_world.checksum(h);
-        move_heading.checksum(h);
+        stick_raw.0.checksum(h);
+        stick_raw.1.checksum(h);
+        held_dir.map(|(raw, _)| raw).checksum(h);
+        held_dir.map(|(_, dir)| dir).checksum(h);
+        path.checksum(h);
+        warp_offset.checksum(h);
+        preview_move.checksum(h);
         target.checksum(h);
         floor.checksum(h);
         home.checksum(h);
