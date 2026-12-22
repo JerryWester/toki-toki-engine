@@ -28,6 +28,12 @@ jobs:
       - name: Sync test (native)
         run: cargo test -p toki-sim
 
+      - name: Rollback sessions (two players over a lossy link and UDP)
+        run: |
+          cargo clippy -p toki-net --no-deps --all-targets -- -D warnings
+          cargo test -p toki-net
+          cargo check -p toki-net --target wasm32-unknown-unknown
+
       - name: Sync test (wasm32-wasip1)
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime

@@ -1,0 +1,33 @@
+//! Rollback sessions for online 1v1 battles.
+//!
+//! [GGRS](https://docs.rs/ggrs) does the netcode: input delay, prediction of
+//! the remote player's input, resending, time sync and checksum exchange.
+//! This crate connects it to [`toki_sim::BattleWorld`]:
+//!
+//! 1. A [`Transport`] moves packets between the two players
+//!    ([`UdpTransport`] on native builds).
+//! 2. A [`Lobby`] swaps each player's [`MatchSetup`] over it, because the sim
+//!    depends on things that are not in the inputs: both button layouts, the
+//!    stage and the RNG seed.
+//! 3. [`Lobby::start`] turns into a [`Session`], and [`Session::advance`]
+//!    replaces `BattleWorld::step`. It saves, rolls back and re-simulates the
+//!    world as late inputs come in.
+//!
+//! Nothing here is rolled-back state, so wall clocks are fine in this crate.
+//! See `docs/NETCODE.md`.
+
+mod link;
+mod lobby;
+mod session;
+mod setup;
+mod transport;
+
+pub use lobby::Lobby;
+pub use session::{Event, Progress, Session, SessionConfig, SessionError, Stats};
+pub use setup::{Controls, MatchSetup, SetupError};
+pub use transport::Transport;
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::UdpTransport;
+
+/// Players in a match, and fighters their inputs drive.
+pub const PLAYERS: usize = 2;
