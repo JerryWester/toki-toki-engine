@@ -5,7 +5,7 @@
 //! toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine]
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
-//!           [--shader-cache FILE] [--no-color-correction]
+//!           [--shader-cache FILE] [--no-color-correction] [--no-shadows]
 //! ```
 //!
 //! Reads the character and `adam_shader/*.emz` in place from the CPK. Works
@@ -23,11 +23,12 @@ use toki_formats::fmp::Fmp;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
-use toki_render::camera::{CameraUniform, SceneView};
+use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::lighting::SceneLighting;
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
+use toki_render::shadow::{ShadowFrame, ShadowMap};
 use toki_render::stage::StageGpu;
 use wgpu::util::DeviceExt;
 
@@ -84,6 +85,7 @@ fn main() -> Result<(), Error> {
     );
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
+    let mut shadows = true;
     let (mut eye, mut look, mut at, mut time) = (
         Vec3::new(0.0, 1.0, -3.2),
         Vec3::new(0.0, 0.95, 0.0),
@@ -96,6 +98,7 @@ fn main() -> Result<(), Error> {
             "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
+            "--no-shadows" => shadows = false,
             "--stage" => stage_code = Some(args.next().ok_or("--stage")?),
             "--shader-cache" => shader_cache = Some(args.next().ok_or("--shader-cache")?),
             "--eye" => eye = vec3(&args.next().ok_or("--eye")?)?,
@@ -124,7 +127,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows]"
         );
         std::process::exit(2);
     };
@@ -197,6 +200,14 @@ fn main() -> Result<(), Error> {
         view,
         projection,
         eye,
+        shadow: ShadowFrame::new(
+            &lighting.shadow,
+            lighting.stage_light.direction,
+            view,
+            projection,
+            eye,
+            look,
+        ),
         lighting: &lighting,
         time,
         screen: size,
@@ -230,7 +241,14 @@ fn main() -> Result<(), Error> {
         }],
     });
 
-    let pipeline = CharaPipeline::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH);
+    let shadow_map = ShadowMap::new(&device);
+    let targets = SceneTargets {
+        camera_bgl: &camera_bgl,
+        color_format: SCENE_FORMAT,
+        depth_format: DEPTH,
+        shadow: &shadow_map,
+    };
+    let pipeline = CharaPipeline::new(&device, &targets);
     let saved = match &shader_cache {
         Some(path) => WgslCache::from_bytes(&std::fs::read(path).unwrap_or_default()),
         None => WgslCache::default(),
@@ -238,17 +256,9 @@ fn main() -> Result<(), Error> {
     log::info!("{} saved shaders", saved.len());
     let started = std::time::Instant::now();
     let mut cache = (!engine).then(|| GameShaderCache::new(archive, saved, SCENE_FORMAT, DEPTH));
-    let mut stage_gpu = stage.as_ref().map(|s| {
-        StageGpu::new(
-            &device,
-            &queue,
-            &camera_bgl,
-            SCENE_FORMAT,
-            DEPTH,
-            s,
-            cache.as_mut(),
-        )
-    });
+    let mut stage_gpu = stage
+        .as_ref()
+        .map(|s| StageGpu::new(&device, &queue, &targets, s, cache.as_mut()));
     let environment_toon = stage
         .as_ref()
         .and_then(|s| s.lighting.environment_toon.as_ref());
@@ -297,6 +307,15 @@ fn main() -> Result<(), Error> {
     };
     post.set_color_correction(&queue, correction);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = shadow_map.begin(&queue, &mut encoder, &scene.shadow, time);
+        if shadows {
+            if let Some(s) = &stage_gpu {
+                s.draw_shadow(&mut pass);
+            }
+            gpu.draw_shadow(&mut pass, &pipeline);
+        }
+    }
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,

@@ -10,11 +10,10 @@ use toki_formats::emd::TextureAddress;
 use toki_formats::stage::{BlendMode, StageAsset, StageDraw, StageGameMaterial, StageTexture};
 use wgpu::util::DeviceExt;
 
-use crate::camera::SceneView;
+use crate::camera::{SceneTargets, SceneView};
 use crate::game_shader::{
-    Blend, DrawMaterial, FallbackTextures, FrameConstants, GameDraw, GameShaderCache,
-    MaterialState, SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube,
-    write_mips,
+    Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, MaterialState, SceneTextures,
+    SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube, write_mips,
 };
 
 const FLAG_ALPHA_TEST: u32 = 2;
@@ -117,6 +116,8 @@ impl Layer {
 
 struct DrawCall {
     layer: Layer,
+    /// Whether shadows are cut out by the texture's alpha.
+    cutout: bool,
     /// Set when the material's own technique draws this; otherwise the
     /// engine's shader does, with `bind_group`.
     game: Option<GameDraw>,
@@ -133,6 +134,8 @@ pub struct StageGpu {
     blend_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     subtract_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_cutout_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     draws: Vec<DrawCall>,
@@ -145,9 +148,7 @@ impl StageGpu {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        camera_bgl: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        depth_format: wgpu::TextureFormat,
+        targets: &SceneTargets,
         stage: &StageAsset,
         mut game_shaders: Option<&mut GameShaderCache>,
     ) -> Self {
@@ -181,7 +182,7 @@ impl StageGpu {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("stage-pipeline-layout"),
-            bind_group_layouts: &[Some(camera_bgl), Some(&material_bgl)],
+            bind_group_layouts: &[Some(targets.camera_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
 
@@ -199,7 +200,7 @@ impl StageGpu {
                     module: &shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
+                        format: targets.color_format,
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -212,7 +213,7 @@ impl StageGpu {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
+                    format: targets.depth_format,
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
@@ -257,6 +258,19 @@ impl StageGpu {
             false,
         );
 
+        let caster = |label, vertex, fragment| {
+            targets.shadow.caster_pipeline(
+                device,
+                label,
+                vertex,
+                fragment,
+                GpuVertex::layout(),
+                &material_bgl,
+            )
+        };
+        let shadow_pipeline = caster("stage-shadow", "vs_stage", None);
+        let shadow_cutout_pipeline = caster("stage-shadow-cutout", "vs_cutout", Some("fs_cutout"));
+
         // Textures (plus a 1×1 white fallback at the end).
         let mut textures: Vec<wgpu::Texture> = stage
             .textures
@@ -296,7 +310,7 @@ impl StageGpu {
             .environment_cube
             .as_ref()
             .map(|faces| upload_cube(device, queue, faces));
-        let fallback = FallbackTextures::new(device, queue);
+        let scene_textures = SceneTextures::new(device, queue, targets.shadow);
         let mut shared_cbuffers = SharedCbuffers::default();
 
         let sampler = stage_sampler(device, TextureAddress::Wrap, TextureAddress::Wrap);
@@ -352,7 +366,7 @@ impl StageGpu {
                         technique,
                         material,
                         &mut shared_cbuffers,
-                        &fallback,
+                        &scene_textures,
                         |b| match (stage_texture_role(b.name.as_deref())?, &b.kind) {
                             (StageTextureRole::EnvironmentCube, _) => environment.as_ref(),
                             // Slot 0 of glass materials holds the cubemap itself.
@@ -435,6 +449,7 @@ impl StageGpu {
 
             draws.push(DrawCall {
                 layer,
+                cutout: m.blend == BlendMode::AlphaTest,
                 game,
                 bind_group,
                 first_index,
@@ -470,6 +485,8 @@ impl StageGpu {
             blend_pipeline,
             additive_pipeline,
             subtract_pipeline,
+            shadow_pipeline,
+            shadow_cutout_pipeline,
             vertex_buffer,
             index_buffer,
             draws,
@@ -491,6 +508,7 @@ impl StageGpu {
             projection: view.projection,
             model: Mat4::IDENTITY,
             eye: view.eye,
+            shadow: &view.shadow,
             lighting: view.lighting,
             light: view.lighting.stage_light,
             hemisphere: view.lighting.stage_hemisphere,
@@ -558,6 +576,29 @@ impl StageGpu {
         });
         for d in draws {
             self.draw_one(pass, camera_bg, d);
+        }
+    }
+
+    /// Draws the solid stage geometry into the shadow map. The game draws every
+    /// visible object; blended materials are left out here, as they mostly
+    /// are light shafts and painted-on shadows.
+    pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass) {
+        self.bind_geometry(pass);
+        for (cutout, pipeline) in [
+            (false, &self.shadow_pipeline),
+            (true, &self.shadow_cutout_pipeline),
+        ] {
+            pass.set_pipeline(pipeline);
+            for d in &self.draws {
+                if d.layer == Layer::MainOpaque && d.cutout == cutout {
+                    pass.set_bind_group(1, &d.bind_group, &[]);
+                    pass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.base_vertex,
+                        0..1,
+                    );
+                }
+            }
         }
     }
 
