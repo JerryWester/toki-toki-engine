@@ -17,7 +17,7 @@
 //! Everything here is render-only and never feeds `toki-sim`.
 
 use glam::{Mat4, Vec3, Vec4};
-use toki_formats::spm::{Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmLight};
+use toki_formats::spm::{Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmLight, SpmShadow};
 
 /// A directional light in the units of `Eva::EmShaderContext`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,7 +152,7 @@ pub struct SceneLighting {
     pub stage_light: KeyLight,
     pub stage_hemisphere: HemisphereLight,
     pub fog: Fog,
-    pub shadow_color: Vec4,
+    pub shadow: SpmShadow,
     /// Colour correction of the finished picture (see [`crate::post`]).
     pub color_correction: SpmColorCorrection,
 }
@@ -173,7 +173,7 @@ impl SceneLighting {
             stage_light: KeyLight::EVA_DEFAULT,
             stage_hemisphere: HemisphereLight::WHITE,
             fog: Fog::OFF,
-            shadow_color: Vec4::new(0.25, 0.25, 0.25, 0.0),
+            shadow: SpmShadow::default(),
             color_correction: SpmColorCorrection::default(),
         }
     }
@@ -188,7 +188,7 @@ impl SceneLighting {
             stage_light: e.stage_light.into(),
             stage_hemisphere: e.stage_hemisphere.into(),
             fog: e.fog.into(),
-            shadow_color: e.shadow_color.into(),
+            shadow: e.shadow,
             color_correction: e.color_correction,
         }
     }

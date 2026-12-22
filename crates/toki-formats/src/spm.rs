@@ -11,7 +11,9 @@
 //!
 //! Only what the renderer can use is read. Not covered: the hue shift (0x118,
 //! 0 in every stage), a gamma the game leaves switched off (0x14c), depth of
-//! field (0x160), glare (0x17c), the shadow projection (0x16c), HUD edges (0x320), grass (0x390) and the height fog parameters
+//! field (0x160), glare (0x17c), a second shadow colour the game copies but
+//! never uses (0x290), the box a few stages fit their shadows to (0x16c, 0x368
+//! to 0x380), HUD edges (0x320), grass (0x390) and the height fog parameters
 //! (0x22c, 0x2c0, 0x420), whose consumer is not known yet.
 
 use crate::bin_util::*;
@@ -83,6 +85,33 @@ impl Default for SpmColorCorrection {
     }
 }
 
+/// Shadow map settings (`Game::Common::ShadowParam`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmShadow {
+    /// Shadowed pixels are multiplied by this.
+    pub color: [f32; 4],
+    /// How far from the camera shadows reach.
+    pub far: f32,
+    /// Fraction of `far` where shadows start fading out.
+    pub fade_start: f32,
+    /// Depth bias, in units of the shadow map's depth.
+    pub bias: f32,
+    /// Distance between filter samples, in shadow map texels.
+    pub filter_width: f32,
+}
+
+impl Default for SpmShadow {
+    fn default() -> Self {
+        Self {
+            color: [0.25, 0.25, 0.25, 0.0],
+            far: 60.0,
+            fade_start: 0.9,
+            bias: 0.00006,
+            filter_width: 1.0,
+        }
+    }
+}
+
 /// One entry of a `.spm` file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpmEntry {
@@ -99,8 +128,7 @@ pub struct SpmEntry {
     pub stage_light: SpmLight,
     pub stage_hemisphere: Hemisphere,
     pub fog: SpmFog,
-    /// Colour the shadow map multiplies shadowed pixels by.
-    pub shadow_color: [f32; 4],
+    pub shadow: SpmShadow,
     pub color_correction: SpmColorCorrection,
 }
 
@@ -143,6 +171,20 @@ impl EntryReader<'_> {
             temperature,
             intensity,
             tint: self.floats(0x150, d.tint),
+        }
+    }
+
+    fn shadow(&self) -> SpmShadow {
+        let d = SpmShadow::default();
+        let [filter_width, bias] = self.floats(0xE8, [d.filter_width, d.bias]);
+        let [far] = self.floats(0x170, [d.far]);
+        let [fade_start] = self.floats(0x178, [d.fade_start]);
+        SpmShadow {
+            color: self.floats(0x2A0, d.color),
+            far,
+            fade_start,
+            bias,
+            filter_width,
         }
     }
 
@@ -196,7 +238,7 @@ impl Spm {
                 start,
                 end,
             },
-            shadow_color: r.floats(0x290, [0.25, 0.25, 0.25, 0.0]),
+            shadow: r.shadow(),
             color_correction: r.color_correction(),
         })
     }
@@ -239,6 +281,10 @@ mod tests {
             e[0x228] = 1;
             put(e, 0x240, &[0.1, 0.2, 0.3, 2.0]);
             put(e, 0x260, &[0.0, -1.0, 0.5]);
+            put(e, 0xE8, &[0.5, 0.001]);
+            put(e, 0x170, &[50.0, 0.0, 0.5]);
+            put(e, 0x290, &[9.0; 4]);
+            put(e, 0x2A0, &[0.5, 0.6, 0.7, 1.0]);
         });
         let spm = Spm::parse(&d).unwrap();
         let e = &spm.entries[0];
@@ -250,6 +296,16 @@ mod tests {
         assert_eq!(e.fog.multiply, [0.5, 0.6, 0.7, 1.0]);
         assert_eq!(e.stage_hemisphere.middle, [0.1, 0.2, 0.3, 2.0]);
         assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.5]);
+        assert_eq!(
+            e.shadow,
+            SpmShadow {
+                color: [0.5, 0.6, 0.7, 1.0],
+                far: 50.0,
+                fade_start: 0.5,
+                bias: 0.001,
+                filter_width: 0.5,
+            }
+        );
         assert_eq!(
             e.color_correction,
             SpmColorCorrection {
@@ -271,7 +327,7 @@ mod tests {
         assert!(!e.fog.enabled);
         assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.0]);
         assert_eq!(e.stage_hemisphere.upper, [1.0; 4]);
-        assert_eq!(e.shadow_color, [0.25, 0.25, 0.25, 0.0]);
+        assert_eq!(e.shadow.color, SpmShadow::default().color);
     }
 
     #[test]
