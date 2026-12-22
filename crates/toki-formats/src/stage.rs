@@ -23,7 +23,7 @@ use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
 use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
-use crate::fmp::Fmp;
+use crate::fmp::{Fmp, is_quest_object};
 use crate::spm::{Spm, SpmEntry, stage_spm_path};
 
 /// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
@@ -125,8 +125,8 @@ impl StageDef {
         let mut instances = Vec::new();
 
         for obj in &fmp.objects {
-            // Skip quest/story portal rings.
-            if obj.name.starts_with("GATE_") {
+            // Skip quest objects.
+            if is_quest_object(&obj.name) {
                 continue;
             }
             // Destructible FMP objects store two entities: entity 0 is the pre-fractured
@@ -746,16 +746,23 @@ fn build_draw(
     role: StageRole,
     cache: &mut TextureCache<'_>,
 ) -> Option<StageDraw> {
-    let indices: Vec<u32> = sub
-        .triangle_lists
-        .iter()
-        .flat_map(|t| t.indices.iter().copied())
-        .filter(|&i| (i as usize) < sub.vertices.len())
-        .collect();
-    if indices.len() < 3 || sub.vertices.is_empty() {
+    let in_range = |t: &&[u32]| t.iter().all(|&i| (i as usize) < sub.vertices.len());
+    let triangles = || {
+        sub.triangle_lists
+            .iter()
+            .flat_map(|t| t.indices.chunks_exact(3))
+    };
+    let indices: Vec<u32> = triangles().filter(in_range).flatten().copied().collect();
+    let dropped = triangles().count() - indices.len() / 3;
+    if dropped > 0 {
+        cache.warnings.push(format!(
+            "{}: {dropped} triangles use vertices that do not exist",
+            sub.name
+        ));
+    }
+    if indices.is_empty() {
         return None;
     }
-    let indices: Vec<u32> = indices[..indices.len() / 3 * 3].to_vec();
 
     let normal_m = glam::Mat3::from_mat4(transform).inverse().transpose();
     let mut bmin = [f32::MAX; 3];
@@ -916,6 +923,48 @@ mod tests {
         assert_eq!(classify_material(Some(&m)).0, BlendMode::Subtract);
         let add = emm_material("T1_ADD", &[("AlphaBlend", 1, 1), ("AlphaBlendType", 1, 1)]);
         assert_eq!(classify_material(Some(&add)).0, BlendMode::Additive);
+    }
+
+    #[test]
+    fn leaves_quest_objects_out() {
+        let object = |name: &str| crate::fmp::FmpObject {
+            name: name.into(),
+            flags: 1,
+            transform: Mat4::IDENTITY,
+            entities: vec![crate::fmp::FmpEntity {
+                visual: crate::fmp::FmpVisual {
+                    name: String::new(),
+                    flags: 0,
+                    nsk: Some("data/stage/COM/COMa02.nsk".into()),
+                    emb: None,
+                    emm: None,
+                    ema: None,
+                },
+                transform: Mat4::IDENTITY,
+            }],
+        };
+        let fmp = Fmp {
+            objects: [
+                "bnBFcel00",
+                "GATE_to_BFkoh",
+                "GATE_EXP_IN",
+                "GBBGATE_to_BFtwh",
+                "QUEST_DB_COLLECT",
+                "hRISAN_Worm_Hole_0",
+            ]
+            .map(object)
+            .into(),
+            nsk_paths: Vec::new(),
+            emb_paths: Vec::new(),
+            emm_paths: Vec::new(),
+            ema_paths: Vec::new(),
+            collision: Arc::default(),
+        };
+        let def = StageDef::from_fmp("BFcel", &fmp);
+        let names: Vec<_> = def.instances.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["bnBFcel00"]);
+        // Their positions stay available, as for any other named object.
+        assert!(def.markers.contains_key("GBBGATE_to_BFtwh"));
     }
 
     #[test]

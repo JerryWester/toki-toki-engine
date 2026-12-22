@@ -236,6 +236,22 @@ fn read_vertex(d: &[u8], mut o: usize, flags: u32) -> Result<EmdVertex> {
     Ok(v)
 }
 
+/// Reads a triangle list's vertex indices. They are 16-bit unless the list
+/// itself has more than 65535 of them; the number of vertices plays no part.
+fn read_indices(d: &[u8], off: usize, count: usize) -> Result<Vec<u32>> {
+    let wide = count > u16::MAX as usize;
+    check(d, off, count * if wide { 4 } else { 2 })?;
+    (0..count)
+        .map(|i| {
+            if wide {
+                u32_at(d, off + i * 4)
+            } else {
+                Ok(u16_at(d, off + i * 2)? as u32)
+            }
+        })
+        .collect()
+}
+
 fn read_submesh(d: &[u8], base: usize) -> Result<EmdSubmesh> {
     let aabb = read_aabb(d, base)?;
     let vertex_flags = u32_at(d, base + 0x30)?;
@@ -274,7 +290,6 @@ fn read_submesh(d: &[u8], base: usize) -> Result<EmdSubmesh> {
         });
     }
 
-    let wide = vertex_count > u16::MAX as usize;
     let mut triangle_lists = Vec::with_capacity(tri_count);
     for i in 0..tri_count {
         let t = base + u32_at(d, base + tri_table + i * 4)? as usize;
@@ -283,14 +298,7 @@ fn read_submesh(d: &[u8], base: usize) -> Result<EmdSubmesh> {
         let face_off = t + u32_at(d, t + 8)? as usize;
         let bone_off = u32_at(d, t + 12)? as usize;
 
-        let mut indices = Vec::with_capacity(face_count);
-        for f in 0..face_count {
-            indices.push(if wide {
-                u32_at(d, face_off + f * 4)?
-            } else {
-                u16_at(d, face_off + f * 2)? as u32
-            });
-        }
+        let indices = read_indices(d, face_off, face_count)?;
 
         let mut bone_names = Vec::with_capacity(bone_count);
         if bone_off != 0 {
@@ -389,6 +397,17 @@ mod tests {
         assert_eq!(def(0x00).address_u(), TextureAddress::Wrap);
         assert_eq!(def(0x12).address_u(), TextureAddress::Mirror);
         assert_eq!(def(0x12).address_v(), TextureAddress::Clamp);
+    }
+
+    #[test]
+    fn index_width_follows_the_index_count() {
+        let wide: Vec<u8> = (0..65_538u32).flat_map(|i| (i % 7).to_le_bytes()).collect();
+        let got = read_indices(&wide, 0, 65_538).unwrap();
+        assert!(got.iter().enumerate().all(|(i, &v)| v == i as u32 % 7));
+
+        let narrow: Vec<u8> = (0..65_535u16).flat_map(|i| (i % 7).to_le_bytes()).collect();
+        let got = read_indices(&narrow, 0, 65_535).unwrap();
+        assert!(got.iter().enumerate().all(|(i, &v)| v == i as u32 % 7));
     }
 
     #[test]

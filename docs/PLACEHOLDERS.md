@@ -18,7 +18,7 @@
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
-| Stage Shader & Reflections | Partial (game shaders, shadows, floor reflections and water) | `crates/toki-render/src/{stage,reflection,scene_depth}.rs`, `crates/toki-render/src/shaders/stage.wgsl` | `render_pass_x64/Game/Common/*` |
+| Stage Shader & Reflections | Partial (game shaders, shadows, floor reflections and water) | `crates/toki-render/src/{stage,reflection,scene_depth,screen_reflection}.rs`, `crates/toki-render/src/shaders/stage.wgsl` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
 | Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
@@ -130,11 +130,12 @@
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
 - **Floor reflections and water (`crates/toki-render/src/reflection.rs`, `scene_depth.rs`) — Partial.** The stage's mirror scenery is drawn from a flipped camera into its own image, which the game's `Plane_Reflect_*`, `Step_Reflect_*`, `U2_MUV_L_S_Reflect` and `Plane_Water_*` shaders read at slot 8.
-  - From the game: map objects named `REF*` are drawn only into the reflection, and only when the map has `WATER*` objects (`DBXV2.exe` `0x140268640`, `0x1402680c0`). They are simplified copies of the scenery; fighters and other props are not mirrored. The view is flipped across `y = 0` with fog off (`render_pass_x64` `0x180033850`).
+  - From the game: map objects named `REF*` are drawn only into the reflection, and only when the map has `WATER*` objects (`DBXV2.exe` `0x140268640`, `0x1402680c0`). The view is flipped across `y = 0` with fog off (`render_pass_x64` `0x180033850`).
   - Water also reads the depth of the solid scene (`SamplerAlphaDepth`), to fade out at the shore. `g_vParam0` / `g_vParam1` are worked out from the shader's own maths; the code that sets them is not traced.
   - Not covered: the refraction image (`SamplerProjectionMap`, canvas `PlaneRefract`). Water reads only its alpha, and an empty image leaves the colour alone.
+  - The buildings and props on screen are added to that image by a screen-space step (`screen_reflection.rs`), after `SSReflectionScreen` and `CarrotBlur` (`render_pass_x64` `0x180027fe0`). What is off screen or hidden is not mirrored. Measured in a video of the Hyperbolic Time Chamber, not traced: half strength, no fighters, no distant backdrop (cut at 200 units here).
   - Not traced: the game's reflection image size and clear colour (1920x1080 and black here), whether water casts shadows (it does not here), and where water is drawn among the other blended layers.
-  - Checked on `BFsei` against a video of the camera orbiting the fighter with the unmodded game: the open floor is within about 8 of 255 of the video at the same screen heights. The water stages (`BFlnd`, `BFnmc` and `BFund`) were only looked at.
+  - Checked on `BFsei` against a video of the camera orbiting the fighter with the unmodded game: the open floor is within about 8 of 255 of the video at the same screen heights, and the mirrored roof and dome are within 2 to 5 from a matching camera position. The water stages (`BFlnd`, `BFnmc` and `BFund`) were only looked at.
 - **Shadows (`crates/toki-render/src/shadow.rs`, `shadow.wgsl`) — Partial.** Fighters and solid stage geometry are drawn from the stage light into one 2048x2048 depth map (the game's default quality), which the game's own shaders read.
   - From the game: `.spm` colour (0x2a0), distance (0x170), fade start (0x178), bias (0xec) and filter width (0xe8), the shader constants, the extra bias for a close camera, and alpha-tested casters at 0x80. As in the game, the toon techniques seen so far do not read the map, so fighters cast shadows but receive none.
   - Approximated: the map is fitted with the published light space perspective method. `XG::MapShadow` (`DBXV2.exe` `0x14033f560`, `0x140340030`) uses the same method with extra tuning terms, so texel sizes differ a little. A slope-scaled bias is the engine's own, against striping on stages with a tiny `.spm` bias.
@@ -183,7 +184,7 @@
   - The push-out is our own (deepest contact first), not Havok's character proxy. Walking up steps, corners and slopes may feel slightly different.
   - Fighters do not collide with each other, and the per-character size scales are not applied.
   - Walking off a ledge leaves the fighter in the air; the game's own ledge handling is not decompiled.
-  - Split-screen and raid walls (`LOCALBATTLE`, `GBBBATTLE`, `ORERAID`) are always off. Water surfaces and event triggers are ignored.
+  - Split-screen and raid walls (`LOCALBATTLE`, `GBBBATTLE`, `ORERAID`) are always off, and so are quest objects (`GATE_*`, `GBBGATE_*`, `QUEST_DB_COLLECT`, `hRISAN_Worm_Hole_*`), which are not drawn either. Water surfaces and event triggers are ignored.
   - The lobby maps `BFlbn` and `BFlby` have no versus spawn markers, so fighters start outside their walls.
   - Stages without collision data, and the training arena, still use the 1 m `Heightfield` and the arena cylinder. Maps older than `#FMP` version `0x20900` (a few `_EVE` and lobby maps) are not read.
 - **Needs reimplementation:**
