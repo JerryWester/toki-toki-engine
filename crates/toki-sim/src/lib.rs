@@ -14,8 +14,10 @@
 //! rules are in `docs/DETERMINISM.md`; [`rollback::SyncTest`] enforces them.
 
 pub mod camera;
+pub mod camera_system;
 pub mod checksum;
 pub mod command;
+pub mod default_camera;
 pub mod fighter;
 pub mod hit;
 pub mod input;
@@ -35,8 +37,10 @@ use std::sync::Arc;
 use glam::Vec3;
 
 pub use camera::{BattleCamera, FreeCamInput};
+pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
+pub use default_camera::{CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera};
 pub use fighter::{Fighter, Team};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
@@ -46,7 +50,7 @@ pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
-pub use stage_mesh::{Body, StageMesh};
+pub use stage_mesh::{Body, SphereHit, StageMesh};
 pub use terrain::{Heightfield, Terrain};
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.
@@ -231,6 +235,22 @@ impl BattleWorld {
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
         self.update_hits();
+        self.update_lock_on();
+    }
+
+    /// The player's lock-on button lets go of the target, or takes the first
+    /// opponent. A stand-in: the game's target search is in `Mob`.
+    fn update_lock_on(&mut self) {
+        let Some(player) = self.fighters.get(self.player_index) else {
+            return;
+        };
+        if !player.command.is_lock_on_triggered() {
+            return;
+        }
+        self.lock_on_target = match self.lock_on_target {
+            Some(_) => None,
+            None => self.fighters.iter().position(|f| f.team != player.team),
+        };
     }
 
     pub fn elapsed_seconds(&self) -> f32 {

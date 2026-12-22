@@ -684,7 +684,7 @@ fn report_collision(
     for t in &def.collision.triangles {
         *layers.entry(t.layer).or_insert(0) += 1;
     }
-    let mesh = StageMesh::new(def.collision.triangles.iter().map(|t| t.vertices));
+    let mesh = StageMesh::new(def.collision.on_layers(toki_formats::collision::layer::is_solid));
     println!("{code}: triangles by layer {layers:?}, loaded in {:?}", start.elapsed());
     for w in &def.collision.warnings {
         println!("  warning: {w}");

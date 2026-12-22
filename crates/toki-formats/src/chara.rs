@@ -75,6 +75,8 @@ impl CharaPartDef {
 pub struct CharaDef {
     pub code: String,
     pub costume: u32,
+    /// Size the battle camera follows the character by, from the `.bcs`.
+    pub view_height: f32,
     /// Height and radius of the collision capsule from the `.bcs`, in metres;
     /// 0 when unset.
     pub body_height: f32,
@@ -127,6 +129,7 @@ impl CharaDef {
         (!parts.is_empty()).then(|| Self {
             code: code.to_owned(),
             costume,
+            view_height: bcs.view_height,
             body_height: bcs.body_height,
             body_radius: bcs.body_radius,
             esk,
@@ -419,6 +422,8 @@ pub struct CharaTexture {
 pub struct CharaAsset {
     pub code: String,
     pub costume: u32,
+    /// Size the battle camera follows the character by, from the `.bcs`.
+    pub view_height: f32,
     /// Height and radius of the collision capsule from the `.bcs`, in metres;
     /// 0 when unset.
     pub body_height: f32,
@@ -766,6 +771,7 @@ pub fn build_character<'a>(
     Ok(CharaAsset {
         code: def.code.clone(),
         costume: def.costume,
+        view_height: def.view_height,
         body_height: def.body_height,
         body_radius: def.body_radius,
         skeleton,

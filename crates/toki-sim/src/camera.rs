@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec3};
 
-use crate::Fighter;
 use crate::math;
+use crate::{CameraPose, Fighter};
 
 /// Local free-camera controls for one rendered frame. Never sent over the
 /// network and never fed to [`crate::BattleWorld`].
@@ -31,7 +31,9 @@ const BASE_MOVE_SPEED: f32 = 18.0;
 const FAST_MOVE_SPEED: f32 = 55.0;
 const SLOW_MOVE_SPEED: f32 = 4.0;
 
-/// Free-moving placeholder camera for inspecting stages and characters.
+/// The camera the renderer draws with. It shows either the battle camera
+/// ([`crate::DefaultCamera`]) or a free-moving debug view for inspecting
+/// stages and characters.
 ///
 /// Presentation only: it lives on each machine, outside the rolled-back
 /// [`crate::BattleWorld`] state.
@@ -103,6 +105,14 @@ impl BattleCamera {
         self.yaw = math::atan2(dir.x, dir.z);
         self.pitch = math::asin(dir.y.clamp(-1.0, 1.0)).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
         self.sync_target();
+    }
+
+    /// Shows the battle camera's view.
+    pub fn show(&mut self, pose: &CameraPose) {
+        self.look_at(pose.position, pose.interest);
+        // Keep the real distance: the shadow bias depends on it.
+        self.target = pose.interest;
+        self.fov_y_radians = pose.fov_y;
     }
 
     fn sync_target(&mut self) {

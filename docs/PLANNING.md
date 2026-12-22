@@ -87,15 +87,20 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   missing there (the engine's port of it was read from the exe).
 - Skill `.bdm` files parse, but come in with 2B.
 
-### 1C. Battle camera
-- Replace the flycam with `CameraDefault` lock-on framing: distance,
-  pitch, shoulder offset and FOV from separation and height difference,
-  plus target-switch smoothing. Keep the flycam behind a debug toggle.
-- Make the stick camera-relative for real, since `PlayerInput` already
-  carries the camera yaw.
-- Decomp: `CameraBase` / `CameraDefault` / `CameraLocal` headers exist.
-  The camera lives in render/app state, not in the rollback sim, except
-  for the yaw that goes into `PlayerInput`.
+### 1C. Battle camera (started)
+- Done: `CameraDefault` drives the view (`toki-sim/src/default_camera.rs`),
+  the stick is relative to it, and the flycam is a debug toggle (`Tab`).
+- Framing values come from the game's `camera.cam`, per character.
+- `CameraLocal`, the camera of two players on one screen, is ported and can
+  be tried with `Tab`. A local two-player mode has to select it.
+- `CameraSystem` holds the cameras and blends from one to the next. A new
+  camera goes in there.
+- Next: a move's camera (`CameraMotion` and `CameraSystem::StartEvent`, with
+  2C), shakes and the other timed effects of `CameraBase`. Other cameras
+  (`CameraEvent`, `CameraScouter`, `CameraSsp`) come later.
+- Lock-on needs the game's target search (`MobTarget`).
+- The camera lives in app state, not in the rollback sim, except for the
+  yaw that goes into `PlayerInput`.
 
 ### 1D. Stage lighting and look (done, with follow-ups)
 - Done: `.spm` light, ambient, rim, fog and the environment toon texture;

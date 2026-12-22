@@ -8,6 +8,7 @@ pub mod bcm;
 pub mod bcs;
 pub mod bdm;
 pub mod bin_util;
+pub mod camera;
 pub mod chara;
 pub mod collision;
 pub mod cpk;

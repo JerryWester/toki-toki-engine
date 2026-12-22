@@ -79,6 +79,12 @@ flick_forward = none
 # original | lenient
 flick_assist = original
 
+# Turning the camera without a lock-on: 1 (slow) to 10 (fast), in the game's
+# steps, and yes | no
+camera_speed = 5
+camera_invert_x = no
+camera_invert_y = no
+
 # Keyboard keys to pad buttons (winit KeyCode names). The first `key` line
 # replaces the whole default keyboard map.
 key KeyJ = x

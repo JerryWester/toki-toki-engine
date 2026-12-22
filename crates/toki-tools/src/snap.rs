@@ -6,10 +6,14 @@
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
+//!           [--no-culling] [--profile FRAMES]
 //! ```
 //!
 //! `--mod` names a folder of loose files that replace those under `data/`
 //! in the CPK, laid out the same way (`DIR/chara/GOK/...`).
+//!
+//! `--profile` draws that many frames and prints how long the GPU takes for
+//! each part of them (the median, each part on its own).
 //!
 //! Reads the character and `adam_shader/*.emz` in place from the CPK. Works
 //! on any wgpu adapter, including software Vulkan (lavapipe).
@@ -129,6 +133,8 @@ fn main() -> Result<(), Error> {
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
     let mut shadows = true;
+    let mut culling = true;
+    let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
     let (mut eye, mut look, mut at, mut time) = (
         Vec3::new(0.0, 1.0, -3.2),
@@ -143,6 +149,8 @@ fn main() -> Result<(), Error> {
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
             "--no-shadows" => shadows = false,
+            "--no-culling" => culling = false,
+            "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
             "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
             "--stage" => stage_code = Some(args.next().ok_or("--stage")?),
             "--shader-cache" => shader_cache = Some(args.next().ok_or("--shader-cache")?),
@@ -172,7 +180,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES]"
         );
         std::process::exit(2);
     };
@@ -319,6 +327,9 @@ fn main() -> Result<(), Error> {
     let mut stage_gpu = stage
         .as_ref()
         .map(|s| StageGpu::new(&device, &queue, &targets, s, cache.as_mut()));
+    if let Some(s) = &mut stage_gpu {
+        s.cull = culling;
+    }
     let environment_toon = stage
         .as_ref()
         .and_then(|s| s.lighting.environment_toon.as_ref());
@@ -357,6 +368,11 @@ fn main() -> Result<(), Error> {
         );
     }
 
+    if let Some(s) = &stage_gpu {
+        let (visible, all) = s.draws_in_view();
+        log::info!("{visible} of {all} stage draws in view");
+    }
+
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     let post = PostPass::new(&device, COLOR, w, h);
@@ -366,55 +382,98 @@ fn main() -> Result<(), Error> {
         Mat4::IDENTITY
     };
     post.set_color_correction(&queue, correction);
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = shadow_map.begin(&queue, &mut encoder, &scene.shadow, time);
-        if shadows {
-            if let Some(s) = &stage_gpu {
-                s.draw_shadow(&mut pass);
+    let screen_reflection = ScreenReflection::new(&device);
+    let sky = wgpu::Color {
+        r: 0.735,
+        g: 0.767,
+        b: 0.797,
+        a: 1.0,
+    };
+    let stage = stage_gpu.as_ref();
+    let scene_color = post.scene_view();
+    // The frame of `Renderer::render`, cut into parts that can be timed.
+    type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
+    let parts: [Part; 9] = [
+        ("shadows", &|e| {
+            let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
+            if shadows {
+                if let Some(s) = stage {
+                    s.draw_shadow(&mut pass);
+                }
+                gpu.draw_shadow(&mut pass, &pipeline);
             }
-            gpu.draw_shadow(&mut pass, &pipeline);
-        }
-    }
-    if let Some(s) = &stage_gpu {
-        s.draw_reflection(&queue, &mut encoder, &reflection, &scene);
-    }
-    {
-        let sky = wgpu::Color {
-            r: 0.735,
-            g: 0.767,
-            b: 0.797,
-            a: 1.0,
-        };
-        let color = post.scene_view();
-        let mut pass = begin_main_pass(&mut encoder, color, &depth_view, Some(sky));
-        if let Some(s) = &stage_gpu {
-            s.draw_opaque(&mut pass, &camera_bg);
-            if s.has_water() {
-                drop(pass);
-                ScreenReflection::new(&device).draw(
+        }),
+        ("reflected sky", &|e| {
+            if let Some(s) = stage {
+                s.draw_reflection(&queue, e, &reflection, &scene);
+            }
+        }),
+        ("solid stage", &|e| {
+            let mut pass = begin_main_pass(e, scene_color, &depth_view, Some(sky));
+            if let Some(s) = stage {
+                s.draw_opaque(&mut pass, &camera_bg);
+            }
+        }),
+        ("reflected scenery", &|e| {
+            if stage.is_some_and(StageGpu::needs_reflection) {
+                screen_reflection.draw(
                     &device,
                     &queue,
-                    &mut encoder,
+                    e,
                     &reflection,
                     &scene,
-                    color,
+                    scene_color,
                     &depth_view,
                 );
-                pass = begin_main_pass(&mut encoder, color, &depth_view, None);
+            }
+        }),
+        ("fighter", &|e| {
+            let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+            gpu.draw(&mut pass, &pipeline, &camera_bg);
+        }),
+        ("depth copy", &|e| {
+            if stage.is_some_and(StageGpu::needs_scene_depth) {
+                scene_depth.capture(&device, e, &depth_view);
+            }
+        }),
+        ("water", &|e| {
+            if let Some(s) = stage {
+                let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+                s.draw_water(&mut pass, &camera_bg, eye);
+            }
+        }),
+        ("blended stage", &|e| {
+            if let Some(s) = stage {
+                let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+                s.draw_transparent(&mut pass, &camera_bg, eye);
+            }
+        }),
+        ("post-processing", &|e| post.draw(e, &color_view)),
+    ];
+    let draw_part = |(_, record): &Part| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        record(&mut encoder);
+        encoder.finish()
+    };
+    queue.submit(parts.iter().map(draw_part));
+    if profile > 0 {
+        let mut times = vec![Vec::new(); parts.len()];
+        for _ in 0..profile {
+            for (part, times) in parts.iter().zip(&mut times) {
+                let commands = draw_part(part);
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                let started = std::time::Instant::now();
+                queue.submit([commands]);
+                device.poll(wgpu::PollType::wait_indefinitely())?;
+                times.push(started.elapsed());
             }
         }
-        gpu.draw(&mut pass, &pipeline, &camera_bg);
-        if let Some(s) = &stage_gpu {
-            if s.reads_scene_depth() {
-                drop(pass);
-                scene_depth.capture(&device, &mut encoder, &depth_view);
-                pass = begin_main_pass(&mut encoder, color, &depth_view, None);
-            }
-            s.draw_transparent(&mut pass, &camera_bg, eye);
+        for ((name, _), times) in parts.iter().zip(&mut times) {
+            times.sort();
+            println!("{name:>18}: {:.2?}", times[times.len() / 2]);
         }
     }
-    post.draw(&mut encoder, &color_view);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     let row = (w * 4).div_ceil(256) * 256;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
