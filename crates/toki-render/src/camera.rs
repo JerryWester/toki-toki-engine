@@ -2,6 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 use crate::lighting::SceneLighting;
+use crate::reflection::ReflectionMap;
+use crate::scene_depth::SceneDepth;
 use crate::shadow::{ShadowFrame, ShadowMap};
 
 /// What every pipeline that draws into the scene is built against.
@@ -10,6 +12,8 @@ pub struct SceneTargets<'a> {
     pub color_format: wgpu::TextureFormat,
     pub depth_format: wgpu::TextureFormat,
     pub shadow: &'a ShadowMap,
+    pub reflection: &'a ReflectionMap,
+    pub depth: &'a SceneDepth,
 }
 
 /// The camera and scene state one frame is drawn with.

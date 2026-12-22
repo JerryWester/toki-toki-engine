@@ -101,9 +101,9 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 - `toki-snap --stage CODE` renders a stage offscreen for comparisons.
 - Per-stage colour correction in a post-processing pass
   (`PLACEHOLDERS.md` 3.4).
-- Shadow maps for fighters and stage (`PLACEHOLDERS.md` 3.2).
-- Follow-ups (`PLACEHOLDERS.md` 3.2 and 3.4): planar reflections next, then
-  YEBIS glare and depth of field, instanced grass, skinned stage parts.
+- Shadow maps for fighters and stage, floor reflections and water
+  (`PLACEHOLDERS.md` 3.2).
+- Follow-ups (`PLACEHOLDERS.md` 3.2 and 3.4): YEBIS glare and depth of field, instanced grass, skinned stage parts.
 
 ### 1E. Character assembly (`.bcs`) (mostly done)
 - Costumes are assembled from `<CODE>.bcs` part sets. This fixed Goku's

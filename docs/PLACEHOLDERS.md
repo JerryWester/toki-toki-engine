@@ -18,7 +18,7 @@
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
-| Stage Shader & Reflections | Placeholder (mirrored pass + mist veil, no `.spm`) | `crates/toki-render/src/{stage.rs,shaders/stage.wgsl}` | `render_pass_x64/Game/Common/*` |
+| Stage Shader & Reflections | Partial (game shaders, shadows, floor reflections and water) | `crates/toki-render/src/{stage,reflection,scene_depth}.rs`, `crates/toki-render/src/shaders/stage.wgsl` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
 | Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
@@ -121,19 +121,24 @@
 
 ### 3.2 Stage Renderer (`crates/toki-render/src/stage.rs`, `stage.wgsl`) — Partial
 - **Current state:** Above-ground stage materials run the game's own techniques with `.spm` light, ambient and fog, normal maps, the stage's environment cubemap, per-slot address modes and tiling, and the material state from `Eva::EmMaterial::BeginContext` (`AlphaBlend*`, `BackFace` / `TwoSidedRender`, `ZTestMask`, `ZWriteMask`, `AlphaTest`). The `U2_*` and `T1_*` techniques have no N·L term: light is baked into lightmaps and vertex colours.
-- **Engine shader (`stage.wgsl`)** draws the planar-reflection stand-in (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil) and techniques that cannot run:
+- **Engine shader (`stage.wgsl`)** draws techniques that cannot run:
   - Instanced grass and props (`GI_*`, input `INSTDATA`) need instance data the loader does not build.
   - Skinned stage parts (`T1_C_W4_S_MTN`, `T1_C_L_SM_W`) need bone weights in the stage vertex and stage animation.
-  - `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) needs a real reflection render-to-texture. The game does this with a mirrored camera: `render_pass_x64` `0x180033850` flips the view across the ground plane, turns fog off and draws scene pass 10 into the texture that the floor shader samples at slot 8. In battle that pass (`DBXV2.exe` `0x140164550` -> `0x1402680c0`) draws only the stage's object list, not the fighters. Not traced: which stage objects are in that list.
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
   - Post-processing beyond colour correction (3.4): glare/bloom, depth of field, radial blur.
   - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
+- **Floor reflections and water (`crates/toki-render/src/reflection.rs`, `scene_depth.rs`) — Partial.** The stage's mirror scenery is drawn from a flipped camera into its own image, which the game's `Plane_Reflect_*`, `Step_Reflect_*`, `U2_MUV_L_S_Reflect` and `Plane_Water_*` shaders read at slot 8.
+  - From the game: map objects named `REF*` are drawn only into the reflection, and only when the map has `WATER*` objects (`DBXV2.exe` `0x140268640`, `0x1402680c0`). They are simplified copies of the scenery; fighters and other props are not mirrored. The view is flipped across `y = 0` with fog off (`render_pass_x64` `0x180033850`).
+  - Water also reads the depth of the solid scene (`SamplerAlphaDepth`), to fade out at the shore. `g_vParam0` / `g_vParam1` are worked out from the shader's own maths; the code that sets them is not traced.
+  - Not covered: the refraction image (`SamplerProjectionMap`, canvas `PlaneRefract`). Water reads only its alpha, and an empty image leaves the colour alone.
+  - Not traced: the game's reflection image size and clear colour (1920x1080 and black here), whether water casts shadows (it does not here), and where water is drawn among the other blended layers.
+  - Checked on `BFsei` against a video of the camera orbiting the fighter with the unmodded game: the open floor is within about 8 of 255 of the video at the same screen heights. The water stages (`BFlnd`, `BFnmc` and `BFund`) were only looked at.
 - **Shadows (`crates/toki-render/src/shadow.rs`, `shadow.wgsl`) — Partial.** Fighters and solid stage geometry are drawn from the stage light into one 2048x2048 depth map (the game's default quality), which the game's own shaders read.
   - From the game: `.spm` colour (0x2a0), distance (0x170), fade start (0x178), bias (0xec) and filter width (0xe8), the shader constants, the extra bias for a close camera, and alpha-tested casters at 0x80. As in the game, the toon techniques seen so far do not read the map, so fighters cast shadows but receive none.
   - Approximated: the map is fitted with the published light space perspective method. `XG::MapShadow` (`DBXV2.exe` `0x14033f560`, `0x140340030`) uses the same method with extra tuning terms, so texel sizes differ a little. A slope-scaled bias is the engine's own, against striping on stages with a tiny `.spm` bias.
-  - Not covered: the scene-box fit of `CommonSceneShadow` (`.spm` 0x16c, 0x368-0x380, for stages that set a scene box); blended materials cast nothing here, while the game's rule for them is not traced; draws on the engine's fallback shaders do not receive shadows (including the `BFsei` mirror floor).
+  - Not covered: the scene-box fit of `CommonSceneShadow` (`.spm` 0x16c, 0x368-0x380, for stages that set a scene box); blended materials cast nothing here, while the game's rule for them is not traced; draws on the engine's fallback shaders do not receive shadows.
   - Checked on `BFcel` against the reference videos: shadowed arena floor has about the same brightness (132 to 155 of 255), and against a video of the camera orbiting the fighter with the unmodded game: the lit floor brightens and darkens over the same range with the view direction (199 to 234 here, 201 to 239 in the game) and shadowed floor sits at 0.65 to 0.75 of it in both. The earlier videos were recorded with a mod that changes character models, so use the orbit videos for fighters.
 
 ### 3.3 VFX & Particles — Not Implemented

@@ -73,6 +73,29 @@ fn is_default_model(stem: &str, code: &str, has_ema: bool) -> bool {
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
+/// What the game does with a map object, going by its name
+/// (`DBXV2.exe` 0x140268640).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageRole {
+    Scenery,
+    /// `REF*`: drawn only into the floor reflection.
+    Reflected,
+    /// `WATER*`: surfaces that show the reflection.
+    Water,
+}
+
+impl StageRole {
+    fn of_object(name: &str) -> Self {
+        if name.starts_with("REF") {
+            Self::Reflected
+        } else if name.starts_with("WATER") {
+            Self::Water
+        } else {
+            Self::Scenery
+        }
+    }
+}
+
 /// One placed model instance inside a stage.
 #[derive(Debug, Clone)]
 pub struct StageInstanceDef {
@@ -81,7 +104,7 @@ pub struct StageInstanceDef {
     pub emm: Option<String>,
     pub emb: Option<String>,
     pub transform: Mat4,
-    pub is_reflection: bool,
+    pub role: StageRole,
 }
 
 /// Resolved list of placed instances and archive paths required to build a stage.
@@ -91,8 +114,6 @@ pub struct StageDef {
     pub instances: Vec<StageInstanceDef>,
     /// Named spawn/event markers collected from `.map` and `_EVE.map`.
     pub markers: HashMap<String, SpawnMarker>,
-    /// True if the stage has a planar reflection floor (`WATER` + `REF00`).
-    pub has_mirror_floor: bool,
     /// Solid surfaces from the `.map`; empty when the stage has none.
     pub collision: Arc<CollisionMesh>,
 }
@@ -101,23 +122,11 @@ impl StageDef {
     /// Builds a stage definition from its parsed `#FMP` map file, preserving exact
     /// object positions, rotations, scales, and multiple instances (e.g. left/right props).
     pub fn from_fmp(code: &str, fmp: &Fmp) -> Self {
-        let has_ref00 = fmp
-            .objects
-            .iter()
-            .any(|o| o.name.eq_ignore_ascii_case("REF00"));
-        let has_water = fmp
-            .objects
-            .iter()
-            .any(|o| o.name.eq_ignore_ascii_case("WATER"));
-        let has_mirror_floor = has_ref00 && has_water;
-
-        let mirror_y = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
         let mut instances = Vec::new();
-        let mut mirror_props = Vec::new();
 
         for obj in &fmp.objects {
-            // Skip quest/story portal rings and planar-reflection overlay planes.
-            if obj.name.starts_with("GATE_") || obj.name.eq_ignore_ascii_case("WATER") {
+            // Skip quest/story portal rings.
+            if obj.name.starts_with("GATE_") {
                 continue;
             }
             // Destructible FMP objects store two entities: entity 0 is the pre-fractured
@@ -136,49 +145,20 @@ impl StageDef {
             };
             let world_xform = obj.transform * entity.transform;
 
-            if obj.name.eq_ignore_ascii_case("REF00") {
-                if has_mirror_floor {
-                    instances.push(StageInstanceDef {
-                        name: obj.name.clone(),
-                        nsk,
-                        emm: entity.visual.emm.clone(),
-                        emb: entity.visual.emb.clone(),
-                        transform: mirror_y * world_xform,
-                        is_reflection: true,
-                    });
-                }
-                continue;
-            }
-
-            // Mirror major above-ground architecture/props into the floor reflection when present.
-            if has_mirror_floor && obj.name.starts_with("hn") {
-                mirror_props.push(StageInstanceDef {
-                    name: format!("{}_ref", obj.name),
-                    nsk: nsk.clone(),
-                    emm: entity.visual.emm.clone(),
-                    emb: entity.visual.emb.clone(),
-                    transform: mirror_y * world_xform,
-                    is_reflection: true,
-                });
-            }
-
             instances.push(StageInstanceDef {
                 name: obj.name.clone(),
                 nsk,
                 emm: entity.visual.emm.clone(),
                 emb: entity.visual.emb.clone(),
                 transform: world_xform,
-                is_reflection: false,
+                role: StageRole::of_object(&obj.name),
             });
         }
-
-        instances.extend(mirror_props);
 
         let mut def = Self {
             code: code.to_owned(),
             instances,
             markers: HashMap::new(),
-            has_mirror_floor,
             collision: Arc::clone(&fmp.collision),
         };
         def.add_markers_from_fmp(fmp);
@@ -234,7 +214,7 @@ impl StageDef {
                 emm: exists(&emm).then_some(emm),
                 emb,
                 transform: Mat4::IDENTITY,
-                is_reflection: false,
+                role: StageRole::Scenery,
             });
         }
 
@@ -242,7 +222,6 @@ impl StageDef {
             code: code.to_owned(),
             instances,
             markers: HashMap::new(),
-            has_mirror_floor: false,
             collision: Arc::default(),
         })
     }
@@ -302,10 +281,7 @@ pub struct StageMaterial {
     /// UV scroll speed (units per second).
     pub uv_scroll: [f32; 2],
     pub use_vertex_color: bool,
-    /// True for mirrored reflection geometry (clipped above `y = 0`).
-    pub is_reflection: bool,
-    /// True for the translucent mirror-floor mist veil drawn between reflection and main scene.
-    pub is_floor_veil: bool,
+    pub role: StageRole,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -385,8 +361,7 @@ impl StageAsset {
         let origin = Vec3::new(x, y_max, z);
         let mut best: Option<f32> = None;
         for draw in self.draws.iter().filter(|d| {
-            !d.material.is_reflection
-                && !d.material.is_floor_veil
+            d.material.role == StageRole::Scenery
                 && matches!(d.material.blend, BlendMode::Opaque | BlendMode::AlphaTest)
                 && x >= d.bounds_min[0]
                 && x <= d.bounds_max[0]
@@ -426,8 +401,7 @@ impl StageAsset {
             (c >= 0.0 && (c as usize) < n).then_some(c as usize)
         };
         for draw in self.draws.iter().filter(|d| {
-            !d.material.is_reflection
-                && !d.material.is_floor_veil
+            d.material.role == StageRole::Scenery
                 && matches!(d.material.blend, BlendMode::Opaque | BlendMode::AlphaTest)
         }) {
             for tri in draw.indices.chunks_exact(3) {
@@ -543,9 +517,6 @@ fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, f32) {
         } else {
             (BlendMode::Opaque, 1.0)
         };
-    }
-    if shader.contains("Reflect") {
-        return (BlendMode::AlphaBlend, 0.45);
     }
     if alpha_blend {
         // Eva::EmMaterial::BeginContext: type 0 alpha, 1 additive, 2 subtractive.
@@ -730,18 +701,7 @@ pub fn build_stage<'a>(
                     .or_else(|| bone_by_name.get(emd_model.name.as_str()))
                     .map(|&i| bones[i])
                     .unwrap_or(Mat4::IDENTITY);
-                let mut world_xform = inst.transform * bone_xform;
-
-                // When the stage has a mirror floor, turn the white cloud floor plane into a
-                // translucent mist veil right at y = -0.02 so the mirrored sky/aurora/building
-                // show softly beneath it, matching Xenoverse 2's planar reflection.
-                let is_floor_veil = def.has_mirror_floor
-                    && !inst.is_reflection
-                    && mesh.name.starts_with("floorCloud");
-                if is_floor_veil {
-                    // Lift floorCloud from y = -1.0 to y = -0.02 (just under the courtyard base).
-                    world_xform.w_axis.y = -0.02;
-                }
+                let world_xform = inst.transform * bone_xform;
 
                 for sub in &mesh.submeshes {
                     let material = emm.and_then(|e| e.find(&sub.name));
@@ -750,8 +710,7 @@ pub fn build_stage<'a>(
                         material,
                         world_xform,
                         inst.emb.as_deref(),
-                        inst.is_reflection,
-                        is_floor_veil,
+                        inst.role,
                         &mut cache,
                     ) {
                         draws.push(d);
@@ -784,8 +743,7 @@ fn build_draw(
     material: Option<&EmmMaterial>,
     transform: Mat4,
     emb_path: Option<&str>,
-    is_reflection: bool,
-    is_floor_veil: bool,
+    role: StageRole,
     cache: &mut TextureCache<'_>,
 ) -> Option<StageDraw> {
     let indices: Vec<u32> = sub
@@ -826,11 +784,7 @@ fn build_draw(
         })
         .collect();
 
-    let (mut blend, mut opacity) = classify_material(material);
-    if is_floor_veil {
-        blend = BlendMode::AlphaBlend;
-        opacity = 0.68;
-    }
+    let (blend, opacity) = classify_material(material);
 
     let shader = material.map(|m| m.shader.as_str()).unwrap_or("");
     let defs = &sub.texture_defs;
@@ -906,8 +860,7 @@ fn build_draw(
             // The shaders add `seconds * U` and subtract `seconds * V`.
             uv_scroll: [scroll[0], -scroll[1]],
             use_vertex_color: sub.vertex_flags & vertex_flags::COLOR != 0,
-            is_reflection,
-            is_floor_veil,
+            role,
         },
         game,
         bounds_min: bmin,
@@ -918,6 +871,19 @@ fn build_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_names_set_their_role() {
+        for (name, role) in [
+            ("REF00", StageRole::Reflected),
+            ("WATER", StageRole::Water),
+            ("WATER01", StageRole::Water),
+            ("BG_REF", StageRole::Scenery),
+            ("hn00", StageRole::Scenery),
+        ] {
+            assert_eq!(StageRole::of_object(name), role, "{name}");
+        }
+    }
 
     fn emm_material(shader: &str, params: &[(&str, u32, u32)]) -> EmmMaterial {
         EmmMaterial {

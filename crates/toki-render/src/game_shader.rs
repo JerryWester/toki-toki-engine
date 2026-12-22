@@ -119,6 +119,8 @@ pub struct MaterialState {
     pub cull_back: bool,
     pub depth_test: bool,
     pub depth_write: bool,
+    /// Drawn by a mirrored camera, which turns front faces around.
+    pub mirrored: bool,
 }
 
 impl MaterialState {
@@ -135,6 +137,7 @@ impl MaterialState {
             cull_back: !(on("BackFace") || on("TwoSidedRender")),
             depth_test: !on("ZTestMask"),
             depth_write: !on("ZWriteMask"),
+            mirrored: false,
         }
     }
 
@@ -220,7 +223,11 @@ impl GameTechnique {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 // Direct3D's default winding.
-                front_face: wgpu::FrontFace::Cw,
+                front_face: if state.mirrored {
+                    wgpu::FrontFace::Ccw
+                } else {
+                    wgpu::FrontFace::Cw
+                },
                 cull_mode: state.cull_back.then_some(wgpu::Face::Back),
                 ..Default::default()
             },
@@ -470,6 +477,8 @@ pub struct SceneTextures {
     /// A 1x1 mid-grey environment cubemap.
     cube: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
+    /// A 1x1 transparent image, for [`StageTextureRole::Refraction`].
+    pub(crate) empty: wgpu::TextureView,
 }
 
 impl SceneTextures {
@@ -479,7 +488,21 @@ impl SceneTextures {
             height: 1,
             mips: vec![vec![128, 128, 128, 255]],
         };
+        let empty = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("empty"),
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
         Self {
+            empty,
             shadow: shadow.clone(),
             cube: upload_cube(device, queue, &vec![grey; 6]),
             linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -566,6 +589,8 @@ pub struct DrawMaterial {
     pub emm: Option<EmmMaterial>,
     /// UV repeat of texture slots 0-3 (`EmdTextureDef`); empty means 1.
     pub tiles: Vec<[f32; 2]>,
+    /// See [`MaterialState::mirrored`].
+    pub mirrored: bool,
 }
 
 /// A draw that uses a translated game technique.
@@ -662,7 +687,7 @@ impl GameDraw {
         material: DrawMaterial,
         shared: &mut SharedCbuffers,
         scene: &'a SceneTextures,
-        texture: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::TextureView>,
+        mut texture: impl FnMut(&wgsl::ResourceBinding) -> Option<&'a wgpu::TextureView>,
         sampler: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::Sampler>,
     ) -> Option<Self> {
         // Textures first: a missing one gives up before any buffer is made.
@@ -746,7 +771,10 @@ impl GameDraw {
             layout: &technique.layout,
             entries: &entries,
         });
-        let state = MaterialState::from_emm(material.emm.as_ref());
+        let state = MaterialState {
+            mirrored: material.mirrored,
+            ..MaterialState::from_emm(material.emm.as_ref())
+        };
         Some(Self {
             pipeline: technique.pipeline(device, state),
             bind_group,
@@ -979,6 +1007,12 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vAltFadeMulti" => Some(vec![1.0; 4]),
         // DynToon light: no colour without an added point light, base alpha 1.
         "g_vColor0" | "g_vColor1" | "g_vColor2" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        // Water: how to read the scene depth, and the middle of the screen.
+        // Fighter shaders use these two for other things.
+        "g_vParam0" if frame.skin.is_empty() => {
+            v4(crate::scene_depth::decode_parameter(frame.projection))
+        }
+        "g_vParam1" if frame.skin.is_empty() => Some(vec![0.5, 0.5, 0.0, 0.0]),
         "g_vParam3" => Some(vec![1.0, 0.0, 0.0, 0.0]),
         "g_vParam4" | "g_vParam5" => Some(vec![0.0; 4]),
         // Automatic edge softness by distance (`DfdAaParam`, constant in the exe).
@@ -1109,14 +1143,29 @@ pub enum StageTextureRole {
     Slot(usize),
     /// `Texture_SamplerCubeMap`: the stage's environment cubemap.
     EnvironmentCube,
+    /// `Texture_SamplerReflect`: the floor reflection.
+    Reflection,
+    /// `Texture_SamplerAlphaDepth`: the depth of the solid scene.
+    SceneDepth,
+    /// `Texture_SamplerProjectionMap`: the game's refraction image. Water
+    /// reads only its alpha, where empty means no change.
+    Refraction,
 }
 
-/// `None` for textures the engine cannot provide (such as the planar
-/// reflection), which leaves the draw to the engine's shader.
+/// `None` for textures the engine cannot provide, which leaves the draw to the engine's shader.
 pub fn stage_texture_role(name: Option<&str>) -> Option<StageTextureRole> {
     let name = name?;
     if name.ends_with("SamplerCubeMap") {
         return Some(StageTextureRole::EnvironmentCube);
+    }
+    if name.ends_with("SamplerReflect") {
+        return Some(StageTextureRole::Reflection);
+    }
+    if name.ends_with("SamplerAlphaDepth") {
+        return Some(StageTextureRole::SceneDepth);
+    }
+    if name.ends_with("SamplerProjectionMap") {
+        return Some(StageTextureRole::Refraction);
     }
     let (_, index) = name.split_once("ImageSampler")?;
     index.parse().ok().map(StageTextureRole::Slot)
@@ -1165,6 +1214,7 @@ mod tests {
                     .collect(),
             }),
             tiles: Vec::new(),
+            mirrored: false,
         }
     }
 
@@ -1371,7 +1421,10 @@ mod tests {
             stage_texture_role(Some("Texture_SamplerCubeMap")),
             Some(StageTextureRole::EnvironmentCube)
         );
-        assert_eq!(stage_texture_role(Some("Texture_SamplerReflect")), None);
+        assert_eq!(
+            stage_texture_role(Some("Texture_SamplerReflect")),
+            Some(StageTextureRole::Reflection)
+        );
         assert_eq!(stage_texture_role(None), None);
     }
 }

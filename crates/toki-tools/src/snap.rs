@@ -27,11 +27,14 @@ use toki_formats::fmp::Fmp;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
+use toki_render::begin_main_pass;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::lighting::SceneLighting;
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
+use toki_render::reflection::ReflectionMap;
+use toki_render::scene_depth::SceneDepth;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
 use toki_render::stage::StageGpu;
 use wgpu::util::DeviceExt;
@@ -237,7 +240,10 @@ fn main() -> Result<(), Error> {
         COLOR,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
-    let depth = target(DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let depth = target(
+        DEPTH,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
 
     let scene_entry = stage.as_ref().and_then(|s| s.lighting.scene.as_ref());
     let lighting = scene_entry.map_or_else(SceneLighting::fallback, SceneLighting::from_spm);
@@ -291,11 +297,15 @@ fn main() -> Result<(), Error> {
     });
 
     let shadow_map = ShadowMap::new(&device);
+    let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH);
+    let scene_depth = SceneDepth::new(&device);
     let targets = SceneTargets {
         camera_bgl: &camera_bgl,
         color_format: SCENE_FORMAT,
         depth_format: DEPTH,
         shadow: &shadow_map,
+        reflection: &reflection,
+        depth: &scene_depth,
     };
     let pipeline = CharaPipeline::new(&device, &targets);
     let saved = match &shader_cache {
@@ -365,40 +375,28 @@ fn main() -> Result<(), Error> {
             gpu.draw_shadow(&mut pass, &pipeline);
         }
     }
+    if let Some(s) = &stage_gpu {
+        s.draw_reflection(&queue, &mut encoder, &reflection, &scene);
+    }
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: post.scene_view(),
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.735,
-                        g: 0.767,
-                        b: 0.797,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let sky = wgpu::Color {
+            r: 0.735,
+            g: 0.767,
+            b: 0.797,
+            a: 1.0,
+        };
+        let color = post.scene_view();
+        let mut pass = begin_main_pass(&mut encoder, color, &depth_view, Some(sky));
         if let Some(s) = &stage_gpu {
-            s.draw_opaque(&mut pass, &camera_bg, eye);
+            s.draw_opaque(&mut pass, &camera_bg);
         }
         gpu.draw(&mut pass, &pipeline, &camera_bg);
         if let Some(s) = &stage_gpu {
+            if s.reads_scene_depth() {
+                drop(pass);
+                scene_depth.capture(&device, &mut encoder, &depth_view);
+                pass = begin_main_pass(&mut encoder, color, &depth_view, None);
+            }
             s.draw_transparent(&mut pass, &camera_bg, eye);
         }
     }
