@@ -170,6 +170,24 @@ kbd {
   background: #fb923c;
 }
 
+.stage-label {
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+
+.stage-select {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 0.8rem;
+}
+
+.stage-select:disabled {
+  opacity: 0.6;
+}
+
 .muted {
   font-size: 0.74rem;
   line-height: 1.35;

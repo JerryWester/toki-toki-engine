@@ -33,13 +33,13 @@ toki-toki-engine/
 ## Development Commands
 
 ### Run native desktop build
-Automatically loads the **Hyperbolic Time Chamber (`BFsei`)** directly from `orig/data.cpk` in place (without unpacking).
+Automatically loads the **Cell Games Arena (`BFcel`)** directly from `orig/data.cpk` in place (without unpacking). `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to start on another one (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
 ```bash
 cargo run -p toki-app --bin toki-desktop
 ```
 
 ### Build WASM and start the Vite web dev server
-In the browser HUD, click **Load Hyperbolic Time Chamber (data.cpk)** and select `orig/data.cpk` — only the required byte slices are read in memory via `File.slice()`.
+Click **Select orig/data.cpk** and pick the file, then choose a stage from the **Stage** dropdown in the HUD — only the required byte slices are read in memory via `File.slice()`.
 ```bash
 cd web
 npm install

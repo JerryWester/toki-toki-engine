@@ -99,8 +99,10 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   stage materials on the game's own shaders with their culling, depth and
   address modes; translated WGSL cached on disk and in IndexedDB.
 - `toki-snap --stage CODE` renders a stage offscreen for comparisons.
-- Follow-ups, largest visible gain first (`PLACEHOLDERS.md` 3.2): YEBIS
-  tone mapping and glare, shadow maps, planar reflections, instanced
+- Per-stage colour correction in a post-processing pass
+  (`PLACEHOLDERS.md` 3.4).
+- Follow-ups, largest visible gain first (`PLACEHOLDERS.md` 3.2 and 3.4):
+  shadow maps, YEBIS glare and depth of field, planar reflections, instanced
   grass, skinned stage parts.
 
 ### 1E. Character assembly (`.bcs`) (mostly done)

@@ -5,6 +5,7 @@ pub mod chara;
 pub mod game_shader;
 pub mod lighting;
 pub mod loading;
+pub mod post;
 pub mod stage;
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ use crate::chara::{CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
+use crate::post::{PostPass, SCENE_FORMAT};
 use crate::stage::StageGpu;
 
 /// Cross-fade between two action clips. BAC animation items carry their own
@@ -40,6 +42,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
+    post: PostPass,
     camera_buffer: wgpu::Buffer,
     camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
@@ -119,6 +122,8 @@ impl Renderer {
         let depth_view = create_depth_view(&device, width, height);
 
         let lighting = SceneLighting::default();
+        let post = PostPass::new(&device, config.format, width, height);
+        post.set_color_correction(&queue, post::color_correction(&lighting.color_correction));
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera-uniform-buffer"),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -150,7 +155,7 @@ impl Renderer {
         });
 
         let loading_screen = LoadingScreen::new(&device, config.format);
-        let chara_pipeline = CharaPipeline::new(&device, &camera_bgl, config.format, DEPTH_FORMAT);
+        let chara_pipeline = CharaPipeline::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
 
         Ok(Self {
             surface,
@@ -158,6 +163,7 @@ impl Renderer {
             queue,
             config,
             depth_view,
+            post,
             camera_buffer,
             camera_bgl,
             camera_bind_group,
@@ -179,12 +185,16 @@ impl Renderer {
             Some(scene) => SceneLighting::from_spm(scene),
             None => SceneLighting::fallback(),
         };
+        self.post.set_color_correction(
+            &self.queue,
+            post::color_correction(&self.lighting.color_correction),
+        );
         self.environment_toon = stage.lighting.environment_toon.clone();
         self.stage = Some(StageGpu::new(
             &self.device,
             &self.queue,
             &self.camera_bgl,
-            self.config.format,
+            SCENE_FORMAT,
             DEPTH_FORMAT,
             stage,
             self.game_shaders.as_mut(),
@@ -203,7 +213,7 @@ impl Renderer {
         self.game_shaders = Some(GameShaderCache::new(
             archive,
             saved,
-            self.config.format,
+            SCENE_FORMAT,
             DEPTH_FORMAT,
         ));
     }
@@ -244,6 +254,7 @@ impl Renderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.depth_view = create_depth_view(&self.device, width, height);
+        self.post.resize(&self.device, width, height);
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -337,13 +348,13 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("battle-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: self.post.scene_view(),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.92,
-                            g: 0.94,
-                            b: 0.96,
+                            r: 0.964,
+                            g: 0.973,
+                            b: 0.982,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -372,6 +383,9 @@ impl Renderer {
             }
 
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
+            drop(pass);
+
+            self.post.draw(&mut encoder, &view);
         } else {
             self.loading_screen
                 .update(&self.queue, wall_elapsed_seconds, aspect);

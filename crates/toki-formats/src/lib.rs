@@ -24,6 +24,7 @@ pub mod sds;
 pub mod shader_archive;
 pub mod spm;
 pub mod stage;
+pub mod stage_list;
 pub mod types;
 pub mod utf;
 pub mod wgsl_cache;
