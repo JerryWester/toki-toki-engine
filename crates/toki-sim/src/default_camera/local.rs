@@ -39,9 +39,16 @@ impl LocalCamera {
         self.common.pose()
     }
 
-    /// Yaw of the view, see [`DefaultCamera::yaw`].
-    pub fn yaw(&self) -> f32 {
-        self.common.yaw()
+    pub(crate) fn set_blending(&mut self, blending: bool) {
+        self.common.set_blending(blending);
+    }
+
+    /// `vf22`: takes over from another camera's view.
+    pub(crate) fn look_from(&mut self, view: &CameraPose) {
+        let c = &mut self.common;
+        c.camera.position = view.position;
+        c.camera.interest = view.interest;
+        c.direction = flat(view.interest - view.position).normalize_or(c.direction);
     }
 
     /// Starts behind the first player at once.

@@ -15,8 +15,8 @@ use toki_formats::stage_list::StageChoice;
 use toki_render::Renderer;
 use controls::{ControlMode, ControlSettings, Gamepads};
 use toki_sim::{
-    BacSet, BattleCamera, BattleWorld, BcmSet, CameraParams, CameraStick, DefaultCamera, LocalCamera, FIXED_DT,
-    FreeCamInput, PlayerInput, SpawnTransform,
+    BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams, CameraStick,
+    CameraSystem, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -55,8 +55,7 @@ struct App {
     /// What is drawn: the battle camera's view, or the free camera.
     /// Presentation only, outside the rolled-back state.
     camera: BattleCamera,
-    battle_camera: DefaultCamera,
-    local_camera: LocalCamera,
+    battle_cameras: CameraSystem,
     control_mode: ControlMode,
     gamepads: Gamepads,
     /// Player 1's keys, button layout and flick assist.
@@ -193,8 +192,7 @@ impl App {
             battle_ready: false,
             world,
             camera: BattleCamera::default(),
-            battle_camera: DefaultCamera::new(CameraParams::STAND_IN),
-            local_camera: LocalCamera::new(CameraParams::STAND_IN),
+            battle_cameras: CameraSystem::new(controls.camera),
             control_mode: ControlMode::Fighter,
             gamepads: Gamepads::new(),
             controls,
@@ -228,8 +226,7 @@ impl App {
         // A stage change starts the battle over.
         self.world = new_world(&self.controls);
         let setup = stage_loader::prepare(&bundle.stage);
-        self.battle_camera.stage = Arc::new(setup.camera);
-        self.battle_camera.params = CameraParams::STAND_IN;
+        let mut camera_params = CameraParams::STAND_IN;
         self.world
             .apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
                 bundle.stage.markers.get(name).map(|m| SpawnTransform {
@@ -256,7 +253,7 @@ impl App {
                 Some((size, params)) => {
                     fighter.size_class = size;
                     if *fighter_id == player_id {
-                        self.battle_camera.params = params;
+                        camera_params = params;
                     }
                 }
                 None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
@@ -290,10 +287,9 @@ impl App {
             self.world.player_index,
             self.world.lock_on_target,
         );
-        let common = &self.battle_camera;
-        self.local_camera
-            .set_stage(common.params, Arc::clone(&common.stage));
-        self.reset_battle_cameras();
+        self.battle_cameras
+            .set_stage(camera_params, Arc::new(setup.camera));
+        self.battle_cameras.reset(&self.world);
         self.show_battle_camera();
         for fighter in &self.world.fighters {
             log::info!(
@@ -382,18 +378,25 @@ impl App {
         input
     }
 
-    fn reset_battle_cameras(&mut self) {
-        self.battle_camera.reset(&self.world);
-        self.local_camera.reset(&self.world);
+    /// Gives the renderer the battle cameras' view.
+    fn show_battle_camera(&mut self) {
+        if self.control_mode != ControlMode::FreeCamera {
+            self.camera.show(&self.battle_cameras.pose());
+        }
     }
 
-    /// Gives the renderer the view of the camera in use.
-    fn show_battle_camera(&mut self) {
+    fn change_control_mode(&mut self) {
+        self.control_mode = self.control_mode.toggled();
         match self.control_mode {
-            ControlMode::Fighter => self.camera.show(&self.battle_camera.pose()),
-            ControlMode::SharedScreen => self.camera.show(&self.local_camera.pose()),
-            ControlMode::FreeCamera => {}
+            ControlMode::SharedScreen => {
+                self.battle_cameras.set_camera(CameraIndex::Local, BLEND_FRAMES);
+            }
+            // The free camera hides the change back.
+            ControlMode::FreeCamera | ControlMode::Fighter => {
+                self.battle_cameras.set_camera(CameraIndex::Default, 0);
+            }
         }
+        log::info!("control mode: {}", self.control_mode.label());
     }
 
     fn step_simulation(&mut self) {
@@ -415,10 +418,9 @@ impl App {
                 };
                 self.pending_scroll_delta = 0.0;
                 if std::mem::take(&mut self.pending_camera_reset) {
-                    self.reset_battle_cameras();
+                    self.battle_cameras.reset(&self.world);
                 }
-                self.battle_camera.update(&self.world, &look);
-                self.local_camera.update(&self.world);
+                self.battle_cameras.update(&self.world, &look);
                 self.show_battle_camera();
             } else {
                 // The keyboard flies the camera; a gamepad still drives
@@ -427,8 +429,7 @@ impl App {
                 inputs[0] = pad.to_player_input(self.camera.yaw);
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
                 self.world.step(&inputs);
-                self.battle_camera.update(&self.world, &CameraStick::default());
-                self.local_camera.update(&self.world);
+                self.battle_cameras.update(&self.world, &CameraStick::default());
             }
             self.accumulator -= FIXED_DT;
         }
@@ -689,8 +690,7 @@ impl ApplicationHandler<AppEvent> for App {
                         self.pending_camera_reset = true;
                     }
                     if code == KeyCode::Tab && !repeat {
-                        self.control_mode = self.control_mode.toggled();
-                        log::info!("control mode: {}", self.control_mode.label());
+                        self.change_control_mode();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if !repeat && matches!(code, KeyCode::PageUp | KeyCode::PageDown) {

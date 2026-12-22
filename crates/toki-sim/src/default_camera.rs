@@ -262,6 +262,8 @@ pub struct DefaultCamera {
     stick_turn: f32,
     slide_turn: f32,
     hover_time: f32,
+    /// Another camera's view is still being left (`m_word310`).
+    blending: bool,
 }
 
 impl DefaultCamera {
@@ -301,6 +303,7 @@ impl DefaultCamera {
             stick_turn: 0.0,
             slide_turn: 0.0,
             hover_time: 0.0,
+            blending: false,
         }
     }
 
@@ -313,6 +316,27 @@ impl DefaultCamera {
     pub fn yaw(&self) -> f32 {
         let way = self.camera.interest - self.camera.position;
         math::atan2(way.x, way.z)
+    }
+
+    /// The ground does not move the camera while the view blends over.
+    pub(crate) fn set_blending(&mut self, blending: bool) {
+        self.blending = blending;
+    }
+
+    /// `vf22`: takes over from another camera's view, on the side of the
+    /// fighter it was on.
+    pub(crate) fn look_from(&mut self, view: &CameraPose) {
+        self.camera.position = view.position;
+        self.camera.interest = view.interest;
+        let way = flat(view.interest - view.position);
+        self.direction = way.normalize_or(self.direction);
+        // `vf23`.
+        let side = flat(self.position - self.target).cross(Vec3::Y);
+        let sign = if side.dot(-way) > 0.0 { -1.0 } else { 1.0 };
+        self.angle = self.angle_limit * 0.5 * sign;
+        if self.locked.is_none() {
+            self.reset_target(self.direction);
+        }
     }
 
     /// Starts behind the player at once: `vf01`, then `vf03`.
@@ -853,6 +877,9 @@ impl DefaultCamera {
     /// Moves a camera close to the height of the fighter's floor off it, to
     /// `above` over it or `below` under it.
     fn keep_above_ground(&mut self, subject: &Subject, above: f32, below: f32) {
+        if self.blending {
+            return;
+        }
         let y = &mut self.camera.position.y;
         let ground = subject.floor;
         if *y > ground && *y < ground + above {
@@ -911,13 +938,13 @@ fn lower_target(height: f32, target: &mut f32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::stage_mesh::tests::quad;
     use crate::{PlayerInput, pad_buttons};
     use glam::Vec4;
 
-    pub(super) fn world() -> BattleWorld {
+    pub(crate) fn world() -> BattleWorld {
         let mut w = BattleWorld::new_training_arena();
         place(&mut w, Vec3::ZERO, Vec3::Z * 12.0);
         w

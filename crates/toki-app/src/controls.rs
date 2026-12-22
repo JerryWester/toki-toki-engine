@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use toki_sim::input::pad;
 use toki_sim::math::radians_to_bam16;
-use toki_sim::{ButtonMap, FlickAssist, PadLayout, PlayerInput};
+use toki_sim::{ButtonMap, CameraOptions, FlickAssist, PadLayout, PlayerInput};
 use winit::keyboard::KeyCode;
 
 /// What the keyboard drives.
@@ -74,6 +74,7 @@ pub struct ControlSettings {
     pub keys: Vec<(KeyCode, u32)>,
     pub buttons: ButtonMap,
     pub flick_assist: FlickAssist,
+    pub camera: CameraOptions,
 }
 
 impl Default for ControlSettings {
@@ -82,6 +83,7 @@ impl Default for ControlSettings {
             keys: DEFAULT_KEYS.to_vec(),
             buttons: ButtonMap::default(),
             flick_assist: FlickAssist::Original,
+            camera: CameraOptions::default(),
         }
     }
 }
@@ -92,8 +94,9 @@ impl ControlSettings {
     }
 
     /// Applies a `controls.cfg` on top of these settings. Each line is
-    /// `key <KeyName> = <pad>`, `<function> = <pad>` or `flick_assist = original|lenient`; `#` starts a comment. Returns
-    /// one message per line it could not use.
+    /// `key <KeyName> = <pad>`, `<function> = <pad>` or an option such as
+    /// `flick_assist = original|lenient`; `#` starts a comment. Returns one
+    /// message per line it could not use.
     pub fn apply_config(&mut self, text: &str) -> Vec<String> {
         let mut errors = Vec::new();
         let mut keys_reset = false;
@@ -150,6 +153,27 @@ impl ControlSettings {
                         ));
                     }
                 };
+                return Ok(());
+            }
+            "camera_speed" => {
+                self.camera.speed = value
+                    .parse()
+                    .ok()
+                    .filter(|speed| (1..=10).contains(speed))
+                    .ok_or_else(|| format!("camera_speed is 1 to 10, not `{value}`"))?;
+                return Ok(());
+            }
+            "camera_invert_x" | "camera_invert_y" => {
+                let invert = match value {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(format!("{name} is `yes` or `no`, not `{value}`")),
+                };
+                if name == "camera_invert_x" {
+                    self.camera.invert_x = invert;
+                } else {
+                    self.camera.invert_y = invert;
+                }
                 return Ok(());
             }
             _ => {}
@@ -404,14 +428,18 @@ mod tests {
              descend = lt\n\
              boost_hold_frames = 8\n\
              flick_assist = lenient\n\
+             camera_speed = 8\n\
+             camera_speed = 11\n\
+             camera_invert_y = yes\n\
              key KeyJ = x\n\
              key ShiftLeft = lb  # now boost/step\n\
              bogus = a\n",
         );
-        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(s.buttons.boost_step, pad::LB);
         assert_eq!(s.buttons.descend, pad::LT);
         assert_eq!(s.flick_assist, FlickAssist::Lenient);
+        assert_eq!((s.camera.speed, s.camera.invert_x, s.camera.invert_y), (8, false, true));
         assert_eq!(
             s.keys,
             vec![(KeyCode::KeyJ, pad::WEST), (KeyCode::ShiftLeft, pad::LB)]

@@ -90,10 +90,11 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 - Framing values come from the game's `camera.cam`, per character.
 - `CameraLocal`, the camera of two players on one screen, is ported and can
   be tried with `Tab`. A local two-player mode has to select it.
-- Next: a move's camera (`CameraMotion`, with 2C), shakes and the other
-  timed effects of `CameraBase`. Other cameras (`CameraEvent`,
-  `CameraScouter`, `CameraSsp`) and the switching between
-  them (`CameraManager`) come later.
+- `CameraSystem` holds the cameras and blends from one to the next. A new
+  camera goes in there.
+- Next: a move's camera (`CameraMotion` and `CameraSystem::StartEvent`, with
+  2C), shakes and the other timed effects of `CameraBase`. Other cameras
+  (`CameraEvent`, `CameraScouter`, `CameraSsp`) come later.
 - Lock-on needs the game's target search (`MobTarget`).
 - The camera lives in app state, not in the rollback sim, except for the
   yaw that goes into `PlayerInput`.
