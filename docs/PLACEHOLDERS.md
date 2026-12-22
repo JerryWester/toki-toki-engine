@@ -16,7 +16,7 @@
 | **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-sim/src/pad.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
-| **Camera System** | **Partly ported** (`CameraDefault`: lock-on framing, free look, walls, ground, hover sway; stand-in framing values, no effects or other cameras) | `crates/toki-sim/src/{default_camera,camera}.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
+| **Camera System** | **Partly ported** (`CameraDefault`: lock-on framing, free look, walls, ground, hover sway, the game's framing values; no effects or other cameras) | `crates/toki-sim/src/{default_camera,camera}.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
 | Stage Shader & Reflections | Partial (game shaders, shadows, floor reflections and water) | `crates/toki-render/src/{stage,reflection,scene_depth,screen_reflection}.rs`, `crates/toki-render/src/shaders/stage.wgsl` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
@@ -94,17 +94,15 @@
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
 
 - **Ported:** `DefaultCamera` follows the decomp's `CameraDefault` and `CameraBase::vf02`/`vf30`-`vf34`: the near and far view sets blended by distance and height, the angle kept to the target line (with the swing-out while attacking and the mirroring when fighters pass each other), pitch limits, lock-on and release, stick and mouse look without a target, walls (side switch, sliding along them), ground and hover sway. It is local to each machine; only its yaw reaches the sim, in `PlayerInput`. `Tab` switches to the debug flycam (`BattleCamera`).
-- **Stand-ins, to replace with the game's values or code:**
-  - **All framing values** (`CameraParams::STAND_IN`): distances, angles, heights, FOV and turn rates were picked to frame both fighters. The game reads them per character from a table of 0x194-byte records (`CameraSkillData`, looked up by `0x14085c620`; the ids are `Mob +0xc8`-`+0xd4`, and 999 is the common record). The file behind that table is not identified yet.
-  - `GetWallDistance` (`0x140098e10`): 0.3 is a guess.
-  - `StopAtWall` (`0x1400ba030`) and `StopAtHit` (`0x1400ba600`): here a sphere cast against the stage. That `StopAtWall` lets the camera through the ground from above is inferred from `KeepAboveGround` and `UpdateUnderGround`.
-  - `SnapRates` (`0x140098560`): sets both follow rates to 1 for good, from the decomp's comment; its 15 bytes are not decompiled.
-  - `GetAxisAngle` (`0x140279130`): the sign of the turn is the one that keeps the view still.
-  - The mouse's pitch factor is the yaw's 0.005; the decomp has 0.05.
+- **From the game's files** (`crates/toki-formats/src/camera.rs`): framing comes from `data/system/camera.cam` (0x194-byte records, looked up by `0x14085c620`). `parameter_spec_char.psc` gives each costume its record ids (`+0x08` usual, `+0x0C` against size class 5, `+0x10` against transformed giants, `+0x14` against size class 6), record 999 is the camera without a target, and `char_model_spec.cms` `+0x10` is the size class. The camera follows a point 1.2 times the `.bcs` header's `+0x34` above the feet (2.2 times for a giant target). `CameraParams::STAND_IN` is only used when these files cannot be read.
+- **Read from the exe:** the camera keeps 0.2 from walls (0.4 on `BFsei`; `GetWallDistance` `0x140098e10`), and is stopped by the map's `Camera` layers: ground, walls, objects and camera-only walls, but not the fighters' invisible walls. `SnapRates` (`0x140098560`) sets both follow rates to 1 for good. Every battle stage's map asks for a 45 degree FOV without a target.
+- **Stand-ins:**
+  - The followed point ignores the pelvis bone, which the game uses when it is higher (some flips and throws).
+  - The mouse's pitch factor is the yaw's 0.005; the decomp has 0.05, and the unit of the game's mouse movement is not known.
   - After a reset the camera starts at half the angle limit, to one side of the target line.
-  - The lock-on button takes the first opponent; the game's target search is in `Mob`.
-- **Not ported:** shakes and the other timed effects (`vf37`-`vf61`), a move's camera tracks (`vf08`-`vf18`, `UpdateTracks` `0x14009b350`; BAC type 0x0a), camera scenes (`CameraScene`), sets for giant characters and forms, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
-- **Other cameras:** `.cam.ean` playback (`EmCamera::AssignMotion`), split-screen (`CameraLocal`), events (`CameraEvent`) and scouter (`CameraScouter`).
+  - The lock-on button takes the first opponent. The game's target search is `MobTarget` in the decomp.
+- **Not ported:** shakes and the other timed effects (`vf37`-`vf61`), a move's camera tracks (`vf08`-`vf18`, `UpdateTracks` `0x14009b350`; BAC type 0x0a), camera scenes (`CameraScene`), records 1000 and 1001 and the `+0x10` one for giant transformations, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
+- **Other cameras:** `.cam.ean` playback of moves (`CameraMotion`, `EmCamera::AssignMotion`), Ssp attacks (`CameraSsp`), the switch between cameras and shared or split screens (`CameraManager`; its `CameraSystem` has no source yet), split-screen (`CameraLocal`), events (`CameraEvent`) and scouter (`CameraScouter`).
 
 ---
 

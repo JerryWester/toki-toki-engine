@@ -48,17 +48,9 @@ impl Terrain {
         }
     }
 
-    /// Where a sphere moving from `from` to `to` first touches the stage;
-    /// with `walls_only`, ground does not stop it from above.
-    pub fn cast_sphere(
-        &self,
-        from: Vec3,
-        to: Vec3,
-        radius: f32,
-        walls_only: bool,
-    ) -> Option<SphereHit> {
+    /// Where a sphere moving from `from` to `to` first touches the stage.
+    pub fn cast_sphere(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SphereHit> {
         match self {
-            Self::Heights(_) if walls_only => None,
             Self::Heights(h) => {
                 // Treated as level ground at the height below the end.
                 let floor = h.height_at_point(to) + radius;
@@ -67,7 +59,7 @@ impl Terrain {
                     normal: Vec3::Y,
                 })
             }
-            Self::Mesh(m) => m.cast_sphere(from, to, radius, walls_only),
+            Self::Mesh(m) => m.cast_sphere(from, to, radius),
         }
     }
 }

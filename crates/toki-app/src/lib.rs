@@ -226,6 +226,8 @@ impl App {
         // A stage change starts the battle over.
         self.world = new_world(&self.controls);
         let setup = stage_loader::prepare(&bundle.stage);
+        self.battle_camera.stage = Arc::new(setup.camera);
+        self.battle_camera.params = CameraParams::STAND_IN;
         self.world
             .apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
                 bundle.stage.markers.get(name).map(|m| SpawnTransform {
@@ -233,6 +235,7 @@ impl App {
                     forward: Vec3::from(m.forward),
                 })
             });
+        let player_id = self.world.fighters[self.world.player_index].id;
         for (fighter_id, chara) in &bundle.characters {
             let Some(fighter) = self.world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
                 continue;
@@ -242,6 +245,19 @@ impl App {
                     height: chara.body_height,
                     radius: chara.body_radius,
                 };
+            }
+            if chara.view_height > 0.0 {
+                fighter.view_height = chara.view_height;
+            }
+            let camera = bundle.camera.as_ref();
+            match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
+                Some((size, params)) => {
+                    fighter.size_class = size;
+                    if *fighter_id == player_id {
+                        self.battle_camera.params = params;
+                    }
+                }
+                None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
             }
             match &chara.bcm {
                 Some(bcm) => {

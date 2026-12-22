@@ -87,11 +87,12 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 ### 1C. Battle camera (started)
 - Done: `CameraDefault` drives the view (`toki-sim/src/default_camera.rs`),
   the stick is relative to it, and the flycam is a debug toggle (`Tab`).
-- Next: load the game's own framing values, and check the functions listed
-  as stand-ins in `PLACEHOLDERS.md` 2 against the exe.
-- Then: a move's camera tracks, shakes and the other timed effects of
-  `CameraBase`. Other cameras (`CameraLocal`, `CameraEvent`,
-  `CameraScouter`) come later.
+- Framing values come from the game's `camera.cam`, per character.
+- Next: a move's camera (`CameraMotion`, with 2C), shakes and the other
+  timed effects of `CameraBase`. Other cameras (`CameraLocal`,
+  `CameraEvent`, `CameraScouter`, `CameraSsp`) and the switching between
+  them (`CameraManager`) come later.
+- Lock-on needs the game's target search (`MobTarget`).
 - The camera lives in app state, not in the rollback sim, except for the
   yaw that goes into `PlayerInput`.
 

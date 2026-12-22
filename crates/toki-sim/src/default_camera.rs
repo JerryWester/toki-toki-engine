@@ -9,14 +9,21 @@
 //! Not ported: camera scenes (`CameraScene`), timed effects and shakes
 //! (`CameraBase::vf37`-`vf61`), a move's camera tracks (`UpdateTracks`),
 //! other things to look at than the target (`CameraLookObject`), the sets for
-//! giant characters and forms, fog below the ground and `HideNearMobs`.
+//! giant transformations, fog below the ground and `HideNearMobs`.
 //!
-//! The numbers in [`CameraParams::STAND_IN`] are not the game's; see there.
+//! The framing values come from the game's `camera.cam`
+//! ([`toki_formats::camera`]).
+
+use std::sync::Arc;
 
 use glam::{Quat, Vec3};
+use toki_formats::camera::{
+    COMMON_RECORD, CameraIds, CameraTable, SIZE_COUNT, ViewData, ViewKind, ViewSet,
+};
 
 use crate::math;
 use crate::mob_state::MobStateId;
+use crate::stage_mesh::{SphereHit, StageMesh};
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, FIXED_DT, Fighter};
 
@@ -26,72 +33,39 @@ const SLIDE_YAW: f32 = 0.017_453_3;
 const SLIDE_PITCH: f32 = 0.002_618;
 const SAME_POINT: f32 = 1.192_092_9e-7;
 
-/// What `CameraBase::GetWallDistance` (0x140098e10) returns: the radius the
-/// camera keeps from walls. Not decompiled, so this is a guess.
-const WALL_DISTANCE: f32 = 0.3;
+/// Vertical field of view without a target, in degrees. The game reads it
+/// from the stage's `.map` header, but every battle stage has this value.
+const FREE_FOV_Y: f32 = 45.0;
+/// Size classes from here on are giants.
+const GIANT: usize = 5;
 
-/// `CameraViewKind`: framing for one size class of fighter.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewKind {
-    /// Scales the camera's distance to the fighter. In the common set: added
-    /// to the distance when there is no target.
-    pub distance_rate: f32,
-    /// Degrees off the line to the target. In the common set: how far the
-    /// player can look up and down without a target.
-    pub angle: f32,
-    /// Camera height. In the common set: height of the point it turns around.
-    pub height: f32,
-}
-
-/// `CameraViewSet`: framing for one distance between fighter and target.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewSet {
-    /// Distance to the target this set is for.
-    pub distance: f32,
-    /// Where on the line from fighter to target the camera looks.
-    pub interest_rate: f32,
-    /// Turn speed, in 1/300 of the way per frame. In the common set: how
-    /// fast the stick turns.
-    pub turn_rate: f32,
-    /// Share of the height difference taken off the camera's height: from
-    /// the near set below the target, from the far set above it.
-    pub height_rate: f32,
-    /// Vertical field of view in degrees.
-    pub fov_y: f32,
-    /// As `distance`, for the difference in height.
-    pub height: f32,
-    /// Extra distance when the view is steeper than the pitch limit.
-    pub distance_below: f32,
-    /// Steepest view upwards, in degrees.
-    pub pitch_up: f32,
-    pub distance_above: f32,
-    /// Steepest view downwards, in degrees.
-    pub pitch_down: f32,
-    pub kind: ViewKind,
-}
-
-/// `CameraSkillData`: a near and a far [`ViewSet`], blended by distance.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewData {
-    pub near: ViewSet,
-    pub far: ViewSet,
-}
-
-/// The two records a fighter of normal size uses.
+/// The records a fighter uses.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraParams {
     /// The fighter's own record (`m_dataSubject3c8`).
-    pub subject: ViewData,
+    pub usual: ViewData,
+    /// Against targets of size class 5 (`m_dataKind5_3d8`).
+    pub giant: ViewData,
+    /// Against targets of size class 6 (`m_dataKind6_3f8`).
+    pub huge: ViewData,
     /// Record 999 (`m_dataCommon3d0`): the camera without a target.
     pub common: ViewData,
-    /// Vertical field of view without a target, in degrees. The game takes
-    /// it from the battle settings (`CameraBattleSystem +0x395c`).
-    pub free_fov_y: f32,
 }
 
 impl CameraParams {
-    /// Values chosen for this engine so that both fighters are framed
-    /// sensibly. The game reads its own from a table that is not loaded yet.
+    /// The game's own framing for a character; `None` for an empty table.
+    pub fn from_table(table: &CameraTable, ids: CameraIds) -> Option<Self> {
+        let get = |id| table.get_or_default(id).copied();
+        Some(Self {
+            usual: get(ids.usual)?,
+            giant: get(ids.giant)?,
+            huge: get(ids.huge)?,
+            common: get(COMMON_RECORD)?,
+        })
+    }
+
+    /// Used when the game's table is not loaded. The values are chosen for
+    /// this engine so that both fighters are framed sensibly.
     pub const STAND_IN: Self = {
         let near = ViewSet {
             distance: 4.0,
@@ -104,11 +78,11 @@ impl CameraParams {
             pitch_up: 60.0,
             distance_above: 0.5,
             pitch_down: 60.0,
-            kind: ViewKind {
+            kinds: [ViewKind {
                 distance_rate: 1.0,
                 angle: 24.0,
                 height: 0.9,
-            },
+            }; SIZE_COUNT],
         };
         let far = ViewSet {
             distance: 30.0,
@@ -117,31 +91,63 @@ impl CameraParams {
             height: 15.0,
             pitch_up: 70.0,
             pitch_down: 70.0,
-            kind: ViewKind {
+            kinds: [ViewKind {
                 distance_rate: 0.85,
                 angle: 10.0,
                 height: 1.2,
-            },
+            }; SIZE_COUNT],
             ..near
         };
         let common = ViewSet {
             turn_rate: 1.2,
-            kind: ViewKind {
+            kinds: [ViewKind {
                 distance_rate: 0.5,
                 angle: 70.0,
                 height: 0.35,
-            },
+            }; SIZE_COUNT],
             ..near
         };
+        let usual = ViewData { near, far };
         Self {
-            subject: ViewData { near, far },
+            usual,
+            giant: usual,
+            huge: usual,
             common: ViewData {
                 near: common,
                 far: common,
             },
-            free_fov_y: 45.0,
         }
     };
+}
+
+/// What stops the camera on a stage.
+#[derive(Debug, Clone)]
+pub struct CameraStage {
+    /// Triangles on the layers that stop the camera. `None`: the fighters'
+    /// own terrain.
+    pub mesh: Option<StageMesh>,
+    /// `CameraBase::GetWallDistance`: the radius the camera keeps from walls.
+    pub wall_distance: f32,
+}
+
+impl Default for CameraStage {
+    fn default() -> Self {
+        Self {
+            mesh: None,
+            wall_distance: 0.2,
+        }
+    }
+}
+
+impl CameraStage {
+    /// The settings for the stage with this code.
+    pub fn new(code: &str, mesh: Option<StageMesh>) -> Self {
+        Self {
+            mesh,
+            // The one stage the game makes an exception for.
+            wall_distance: if code == "BFsei" { 0.4 } else { 0.2 },
+        }
+    }
 }
 
 /// The player's camera input for one tick. Only turns the camera while there
@@ -165,8 +171,12 @@ pub struct CameraPose {
 /// What the camera reads from a fighter.
 #[derive(Debug, Clone, Copy)]
 struct Subject {
-    /// `CameraBase::vf62`: the middle of the body.
+    /// `CameraBase::vf62`: the point the camera follows, about chest high.
+    /// The game takes the pelvis if that is higher, as in some flips.
     center: Vec3,
+    /// `CameraBase::vf63`: the same for a giant target.
+    giant_center: Vec3,
+    size: usize,
     facing: Vec3,
     airborne: bool,
     /// `m_state15c0 == 4`.
@@ -180,7 +190,9 @@ impl Subject {
     fn of(f: &Fighter) -> Self {
         let feet = f.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
         Self {
-            center: feet + Vec3::Y * (f.body.height * 0.5),
+            center: feet + Vec3::Y * (f.view_height * 1.2),
+            giant_center: feet + Vec3::Y * (f.view_height * 2.2),
+            size: f.size_class.min(SIZE_COUNT - 1),
             facing: f.facing,
             airborne: f.airborne,
             jumping: f.state.id == MobStateId::Jump,
@@ -194,6 +206,7 @@ impl Subject {
 #[derive(Debug, Clone)]
 pub struct DefaultCamera {
     pub params: CameraParams,
+    pub stage: Arc<CameraStage>,
     /// Scales the stick and mouse (`m_stickRate460`); negative inverts.
     pub stick_rate: (f32, f32),
     /// The view being built (`m_camera008`).
@@ -205,6 +218,9 @@ pub struct DefaultCamera {
     interest_rate: f32,
     /// Fighter index of the target of the last frame (`m_target3a8`).
     locked: Option<usize>,
+    /// Size class the view is made for: the target's, or the last one's
+    /// (`m_kind3b0`).
+    size: usize,
     distance_blend: f32,
     height_blend: f32,
     position: Vec3,
@@ -237,16 +253,18 @@ impl DefaultCamera {
         let pose = CameraPose {
             position: Vec3::new(-5.0, 2.0, -5.0),
             interest: Vec3::Y,
-            fov_y: params.free_fov_y.to_radians(),
+            fov_y: FREE_FOV_Y.to_radians(),
         };
         Self {
             params,
+            stage: Arc::default(),
             stick_rate: (1.0, 1.0),
             camera: pose,
             previous: pose,
             position_rate: 0.5,
             interest_rate: 0.5,
             locked: None,
+            size: 0,
             distance_blend: 0.5,
             height_blend: 0.0,
             position: Vec3::ZERO,
@@ -287,7 +305,9 @@ impl DefaultCamera {
             return;
         };
         *self = Self {
+            stage: Arc::clone(&self.stage),
             stick_rate: self.stick_rate,
+            size: subject.size,
             ..Self::new(self.params)
         };
         let facing = flat(subject.facing).normalize_or(Vec3::Z);
@@ -358,19 +378,33 @@ impl DefaultCamera {
 
     fn fov_y(&self) -> f32 {
         if self.locked.is_none() {
-            return self.params.free_fov_y.to_radians();
+            return FREE_FOV_Y.to_radians();
         }
         self.blend(|s| s.fov_y, self.distance_blend).to_radians()
     }
 
+    /// The record in use (`m_data3c0`).
+    fn data(&self) -> &ViewData {
+        match self.size {
+            0..GIANT => &self.params.usual,
+            GIANT => &self.params.giant,
+            _ => &self.params.huge,
+        }
+    }
+
+    /// The common record's values for the size class.
+    fn common_kind(&self) -> ViewKind {
+        self.params.common.near.kinds[self.size]
+    }
+
     fn blend(&self, value: impl Fn(&ViewSet) -> f32, t: f32) -> f32 {
-        let data = &self.params.subject;
+        let data = self.data();
         let (near, far) = (value(&data.near), value(&data.far));
         (far - near) * t.clamp(0.0, 1.0) + near
     }
 
     fn update_blends(&mut self) {
-        let ViewData { near, far } = &self.params.subject;
+        let ViewData { near, far } = *self.data();
         let way = self.target - self.position;
         self.distance_blend = blend_between(way.length(), near.distance, far.distance);
         self.height_blend = blend_between(way.y.abs(), near.height, far.height);
@@ -406,12 +440,16 @@ impl DefaultCamera {
     }
 
     fn update_position(&mut self, subject: &Subject, target: Option<&(usize, Subject)>) {
+        if let Some((_, t)) = target {
+            self.size = t.size;
+        }
         self.update_target(subject, target.map(|t| t.0));
         self.last_position = self.position;
         self.last_target = self.target;
         self.position = subject.center;
-        let common = self.params.common.near.kind;
+        let common = self.common_kind();
         match target {
+            Some((_, t)) if self.size == GIANT => self.target = t.giant_center,
             Some((_, t)) => self.target = t.center,
             None => {
                 self.position.y += common.height;
@@ -432,10 +470,10 @@ impl DefaultCamera {
         }
         half.y *= self.direction.y.abs();
         distance = distance * 1.2 + 3.0 + self.limit_pitch();
-        let height = self.blend(|s| s.kind.height, self.height_blend);
+        let height = self.blend(|s| s.kinds[self.size].height, self.height_blend);
         let behind = self.position + half - self.direction * distance + Vec3::Y * (height - 0.25);
         // The rate shortens the way from the fighter, not from the middle.
-        let rate = self.blend(|s| s.kind.distance_rate, self.distance_blend);
+        let rate = self.blend(|s| s.kinds[self.size].distance_rate, self.distance_blend);
         let mut position = self.position + (behind - self.position) * rate;
 
         let share = self.blend(|s| s.interest_rate, self.distance_blend);
@@ -443,7 +481,7 @@ impl DefaultCamera {
         if target.is_some() {
             interest += (position - interest).normalize_or_zero() * 1.7;
             let above = self.position.y - self.target.y;
-            let data = &self.params.subject;
+            let data = self.data();
             let rate = if above < -3.0 {
                 data.near.height_rate
             } else if above > 3.0 {
@@ -459,12 +497,13 @@ impl DefaultCamera {
 
     fn is_target_near(&self) -> bool {
         self.locked.is_some()
-            && flat(self.position - self.target).length() < self.params.subject.near.distance * 0.5
+            && self.size < GIANT
+            && flat(self.position - self.target).length() < self.data().near.distance * 0.5
     }
 
     /// `GetAngleLimit`, in radians.
     fn angle_limit_at(&self, t: f32) -> f32 {
-        self.blend(|s| s.kind.angle, t).to_radians().max(0.0)
+        self.blend(|s| s.kinds[self.size].angle, t).to_radians().max(0.0)
     }
 
     /// Share of the way the direction turns per frame.
@@ -549,7 +588,7 @@ impl DefaultCamera {
     /// Keeps the direction from being too steep. Returns how much farther
     /// away the camera has to be.
     fn limit_pitch(&mut self) -> f32 {
-        let ViewData { near, far } = self.params.subject;
+        let ViewData { near, far } = *self.data();
         let distance = self.target.distance(self.position);
         if distance < near.height {
             return 0.0;
@@ -620,7 +659,7 @@ impl DefaultCamera {
     }
 
     fn clamp_input_pitch(&mut self) {
-        let limit = self.params.common.near.kind.angle.to_radians();
+        let limit = self.common_kind().angle.to_radians();
         self.input_pitch = self.input_pitch.clamp(-limit, limit);
     }
 
@@ -659,15 +698,13 @@ impl DefaultCamera {
         subject: &Subject,
         terrain: &Terrain,
     ) {
-        // `StopAtHit` (0x1400ba600) and `StopAtWall` (0x1400ba030). Neither is
-        // decompiled. That the second lets the camera through the ground is a
-        // guess: `KeepAboveGround` moves the camera quickly past the floor's
-        // height and `UpdateUnderGround` changes the fog below it, so the
-        // game's camera does get there when the target is high up.
-        let stop_at_hit =
-            |from: Vec3, to: Vec3| terrain.cast_sphere(from, to, WALL_DISTANCE, false);
-        let stop_at_wall =
-            |from: Vec3, to: Vec3| terrain.cast_sphere(from, to, WALL_DISTANCE, true);
+        // `StopAtWall`, and `StopAtHit` below.
+        let stage = Arc::clone(&self.stage);
+        let radius = stage.wall_distance;
+        let stop_at_wall = |from: Vec3, to: Vec3| match &stage.mesh {
+            Some(mesh) => mesh.cast_sphere(from, to, radius),
+            None => terrain.cast_sphere(from, to, radius),
+        };
         let position = self.camera.position;
         let mut interest = self.camera.interest;
         // The body never touches a wall, but the raised point the free
@@ -699,13 +736,13 @@ impl DefaultCamera {
                 }
             }
             dir = (self.position - position).normalize_or_zero();
-            distance = position.distance(stop) + WALL_DISTANCE;
+            distance = position.distance(stop) + radius;
         } else {
             if !self.is_target_near()
-                && let Some(hit) = stop_at_hit(interest, position)
+                && let Some(hit) = stop_at_wall(interest, position)
                 && hit.normal.y.abs() < 0.8
             {
-                self.turn_to_open_side(interest, position, hit.center, &stop_at_hit);
+                self.turn_to_open_side(interest, position, hit.center, &stop_at_wall);
             }
             dir = self.direction;
             if let Some(hit) = stop_at_wall(center, position) {
@@ -727,7 +764,7 @@ impl DefaultCamera {
         interest: Vec3,
         position: Vec3,
         stop: Vec3,
-        stop_at: &dyn Fn(Vec3, Vec3) -> Option<crate::stage_mesh::SphereHit>,
+        stop_at: &dyn Fn(Vec3, Vec3) -> Option<SphereHit>,
     ) {
         let blocked = stop.distance_squared(interest);
         let angle = math::atan2(blocked, position.distance_squared(interest) + blocked);
@@ -843,7 +880,7 @@ fn lower_target(height: f32, target: &mut f32) {
 mod tests {
     use super::*;
     use crate::stage_mesh::tests::quad;
-    use crate::{PlayerInput, StageMesh, pad_buttons};
+    use crate::{PlayerInput, pad_buttons};
     use glam::Vec4;
 
     fn world() -> BattleWorld {
@@ -909,7 +946,9 @@ mod tests {
                 }
                 for (a, b) in [(0.0, height), (height, 0.0)] {
                     let mut w = world();
-                    place(&mut w, Vec3::Y * a, Vec3::new(0.0, b, distance));
+                    // High enough that the ground does not stop the camera.
+                    let air = Vec3::Y * 40.0;
+                    place(&mut w, air + Vec3::Y * a, air + Vec3::new(0.0, b, distance));
                     let mut c = started(&w);
                     run(&mut c, &w, &CameraStick::default(), 240);
                     let what = format!("distance {distance}, heights {a} and {b}");
@@ -1009,6 +1048,49 @@ mod tests {
                 assert!(p.y > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn stays_above_the_ground_under_a_high_target() {
+        let mut w = world();
+        place(&mut w, Vec3::ZERO, Vec3::new(0.0, 15.0, 12.0));
+        let mut c = started(&w);
+        for _ in 0..240 {
+            run(&mut c, &w, &CameraStick::default(), 1);
+            assert!(c.pose().position.y > 0.0, "{:?}", c.pose());
+        }
+    }
+
+    #[test]
+    fn camera_has_its_own_walls() {
+        // A wall behind the player that only the camera's mesh has.
+        let mut w = world();
+        w.lock_on_target = None;
+        let wall = quad(Vec3::new(-50.0, 0.0, -1.5), Vec3::X * 100.0, Vec3::Y * 30.0);
+        let mut c = DefaultCamera::new(CameraParams::STAND_IN);
+        c.stage = Arc::new(CameraStage::new("BFtst", StageMesh::new(wall)));
+        c.reset(&w);
+        run(&mut c, &w, &CameraStick::default(), 1);
+        assert!(c.pose().position.z > -1.5);
+        assert!(started(&w).pose().position.z < -1.5);
+    }
+
+    #[test]
+    fn size_of_the_target_selects_the_record() {
+        let mut params = CameraParams::STAND_IN;
+        params.giant.near.kinds[5].distance_rate = 3.0;
+        params.giant.far.kinds[5].distance_rate = 3.0;
+        let mut w = world();
+        let mut c = DefaultCamera::new(params);
+        let mut distance = |size| {
+            w.fighters[1].size_class = size;
+            c.reset(&w);
+            run(&mut c, &w, &CameraStick::default(), 240);
+            c.pose().position.distance(w.fighters[0].position)
+        };
+        let usual = distance(2);
+        assert!(distance(5) > usual * 2.0);
+        assert!((distance(2) - usual).abs() < 0.01);
     }
 
     #[test]

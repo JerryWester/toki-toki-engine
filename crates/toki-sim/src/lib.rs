@@ -36,7 +36,7 @@ use glam::Vec3;
 pub use camera::{BattleCamera, FreeCamInput};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
-pub use default_camera::{CameraParams, CameraPose, CameraStick, DefaultCamera};
+pub use default_camera::{CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera};
 pub use fighter::{Fighter, Team};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
 pub use mob_action::{BacSet, MobAction};

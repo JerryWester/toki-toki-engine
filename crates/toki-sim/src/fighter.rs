@@ -30,6 +30,11 @@ pub struct Fighter {
     pub position: Vec3,
     /// Size of the collision capsule (`Mob +0x300` / `+0x304`).
     pub body: Body,
+    /// Size the battle camera follows the fighter by (`.bcs` header `+0x34`).
+    pub view_height: f32,
+    /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
+    /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
+    pub size_class: usize,
     pub velocity: Vec3,
     pub facing: Vec3,
     /// Current and maximum HP.
@@ -140,6 +145,8 @@ impl Fighter {
             team,
             position,
             body: Body::default(),
+            view_height: 1.0,
+            size_class: 2,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             health: 20_000.0,
@@ -306,6 +313,8 @@ impl Checksum for Fighter {
             team,
             position,
             body,
+            view_height,
+            size_class,
             velocity,
             facing,
             health,
@@ -331,6 +340,8 @@ impl Checksum for Fighter {
         team.checksum(h);
         position.checksum(h);
         body.checksum(h);
+        view_height.checksum(h);
+        size_class.checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
         health.checksum(h);

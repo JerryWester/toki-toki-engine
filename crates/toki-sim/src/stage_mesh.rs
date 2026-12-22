@@ -221,14 +221,8 @@ impl StageMesh {
 
     /// Moves a sphere from `from` to `to` and returns where it first touches
     /// the stage. A surface it already touches counts only if it moves
-    /// further into it. With `walls_only`, ground does not stop it from above.
-    pub fn cast_sphere(
-        &self,
-        from: Vec3,
-        to: Vec3,
-        radius: f32,
-        walls_only: bool,
-    ) -> Option<SphereHit> {
+    /// further into it.
+    pub fn cast_sphere(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SphereHit> {
         let length = from.distance(to);
         let dir = (to - from).try_normalize()?;
         let reach = Vec3::splat(radius);
@@ -240,10 +234,7 @@ impl StageMesh {
         let mut nearest = length;
         let mut hit = None;
         self.for_each_near(&area, |t| {
-            let is_ground = t.normal.y.abs() >= WALKABLE_NORMAL_Y;
-            if let Some((way, normal)) = t.sphere_hit(from, dir, nearest, radius)
-                && !(walls_only && is_ground && normal.y > 0.0)
-            {
+            if let Some((way, normal)) = t.sphere_hit(from, dir, nearest, radius) {
                 nearest = way;
                 hit = Some(SphereHit {
                     center: from + dir * way,
@@ -565,20 +556,20 @@ pub(crate) mod tests {
         .unwrap();
         let from = Vec3::new(0.0, 5.0, 0.0);
         let hit = mesh
-            .cast_sphere(from, Vec3::new(10.0, 5.0, 0.0), 0.5, false)
+            .cast_sphere(from, Vec3::new(10.0, 5.0, 0.0), 0.5)
             .unwrap();
         assert!((hit.center - Vec3::new(4.5, 5.0, 0.0)).length() < 0.01);
         assert!((hit.normal - Vec3::NEG_X).length() < 0.01);
         // A shallow angle, short of the wall, away from it, and past its end.
         let hit = mesh
-            .cast_sphere(Vec3::new(4.0, 5.0, -8.0), Vec3::new(5.0, 5.0, 8.0), 0.5, false)
+            .cast_sphere(Vec3::new(4.0, 5.0, -8.0), Vec3::new(5.0, 5.0, 8.0), 0.5)
             .unwrap();
         assert!((hit.center.x - 4.5).abs() < 0.01, "{hit:?}");
-        assert!(mesh.cast_sphere(from, Vec3::new(4.4, 5.0, 0.0), 0.5, false).is_none());
+        assert!(mesh.cast_sphere(from, Vec3::new(4.4, 5.0, 0.0), 0.5).is_none());
         let touching = Vec3::new(4.6, 5.0, 0.0);
-        assert!(mesh.cast_sphere(touching, from, 0.5, false).is_none());
+        assert!(mesh.cast_sphere(touching, from, 0.5).is_none());
         assert!(
-            mesh.cast_sphere(Vec3::new(0.0, 5.0, 11.0), Vec3::new(20.0, 5.0, 11.0), 0.5, false)
+            mesh.cast_sphere(Vec3::new(0.0, 5.0, 11.0), Vec3::new(20.0, 5.0, 11.0), 0.5)
                 .is_none()
         );
     }
