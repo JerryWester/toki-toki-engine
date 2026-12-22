@@ -3,8 +3,6 @@
 mod controls;
 mod shader_store;
 mod stage_loader;
-#[cfg(any(windows, test))]
-mod xinput;
 
 use std::collections::HashSet;
 use std::sync::Arc;
