@@ -13,6 +13,7 @@
 //! toki-cpk magic <prefix>
 //! toki-cpk nsk <path.nsk>
 //! toki-cpk stage [code]
+//! toki-cpk stages
 //! toki-cpk bcs <CODE|path.bcs> [part_set]
 //! toki-cpk costumes <CODE>...
 //! ```
@@ -430,16 +431,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{code}: {built} costumes assembled, up to {max_bones} bones");
             }
         }
+        Some("stages") => {
+            for s in toki_formats::stage_list::available_stages(&cpk.toc) {
+                println!("{:<10} {}", s.code, s.label);
+            }
+        }
         Some("stage") => {
             use toki_formats::fmp::Fmp;
             use toki_formats::stage::{
-                HYPERBOLIC_TIME_CHAMBER, StageDef, build_stage, eve_map_path, map_path,
+                StageDef, build_stage, eve_map_path, map_path,
             };
+            use toki_formats::stage_list::DEFAULT_STAGE;
 
             let code = args
                 .get(1)
                 .map(String::as_str)
-                .unwrap_or(HYPERBOLIC_TIME_CHAMBER);
+                .unwrap_or(DEFAULT_STAGE);
             let start = std::time::Instant::now();
             let mp = map_path(code);
             let mut def = if cpk.toc.find(&mp).is_some() {

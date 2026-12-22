@@ -4,6 +4,7 @@
 use toki_formats::chara::CharaAsset;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
+use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::Heightfield;
 
@@ -80,6 +81,16 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
         arena_radius: 250.0,
         ceiling: 200.0,
     }
+}
+
+/// Stages in a local CPK that can be loaded.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>, String> {
+    let file =
+        std::fs::File::open(cpk_path).map_err(|e| format!("{}: {e}", cpk_path.display()))?;
+    let cpk = toki_formats::cpk::CpkReader::open(std::io::BufReader::new(file))
+        .map_err(|e| e.to_string())?;
+    Ok(available_stages(&cpk.toc))
 }
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
@@ -185,19 +196,10 @@ pub fn load_battle_from_cpk(
     })
 }
 
-/// Reads and assembles a stage plus default fighters directly from a browser `File`
-/// via random-access `Blob.slice()` reads — never loads the full CPK or unpacks to disk.
+/// Reads the table of contents of a CPK picked in the browser.
 #[cfg(target_arch = "wasm32")]
-pub async fn load_battle_from_web_file(
-    file: &web_sys::File,
-    code: &str,
-) -> Result<BattleBundle, String> {
-    use std::collections::HashMap;
-    use toki_formats::bcs::Bcs;
-    use toki_formats::chara::{CharaDef, build_character};
+async fn read_web_toc(file: &web_sys::File) -> Result<toki_formats::cpk::CpkToc, String> {
     use toki_formats::cpk::{CPK_PROBE_LEN, CpkHeader, CpkToc};
-    use toki_formats::fmp::Fmp;
-    use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
 
     let probe = read_blob_range(file, 0, CPK_PROBE_LEN as u64).await?;
     let mut header = CpkHeader::parse(&probe).map_err(|e| e.to_string())?;
@@ -210,7 +212,29 @@ pub async fn load_battle_from_web_file(
         .toc_range()
         .ok_or_else(|| "CPK archive has no TOC".to_owned())?;
     let toc_bytes = read_blob_range(file, toc_off, toc_len).await?;
-    let toc = CpkToc::parse(&header, &toc_bytes).map_err(|e| e.to_string())?;
+    CpkToc::parse(&header, &toc_bytes).map_err(|e| e.to_string())
+}
+
+/// Stages in a CPK picked in the browser that can be loaded.
+#[cfg(target_arch = "wasm32")]
+pub async fn list_stages_in_web_file(file: &web_sys::File) -> Result<Vec<StageChoice>, String> {
+    Ok(available_stages(&read_web_toc(file).await?))
+}
+
+/// Reads and assembles a stage plus default fighters directly from a browser `File`
+/// via random-access `Blob.slice()` reads — never loads the full CPK or unpacks to disk.
+#[cfg(target_arch = "wasm32")]
+pub async fn load_battle_from_web_file(
+    file: &web_sys::File,
+    code: &str,
+) -> Result<BattleBundle, String> {
+    use std::collections::HashMap;
+    use toki_formats::bcs::Bcs;
+    use toki_formats::chara::{CharaDef, build_character};
+    use toki_formats::fmp::Fmp;
+    use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
+
+    let toc = read_web_toc(file).await?;
 
     let mp = map_path(code);
     let mut def = if let Some(map_entry) = toc.find(&mp) {

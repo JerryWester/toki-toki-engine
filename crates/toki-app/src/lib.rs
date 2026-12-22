@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use stage_loader::BattleBundle;
+use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::stage_list::StageChoice;
 use toki_render::Renderer;
 use controls::{ControlMode, ControlSettings, Gamepads};
 use toki_sim::{BacSet, BattleCamera, BattleWorld, BcmSet, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform};
@@ -52,6 +55,8 @@ struct App {
     gamepads: Gamepads,
     /// Player 1's keys, button layout and flick assist.
     controls: ControlSettings,
+    #[cfg(not(target_arch = "wasm32"))]
+    stages: StageCycler,
     /// Last text shown in the command debug overlay.
     command_debug: String,
     pressed_keys: HashSet<KeyCode>,
@@ -86,17 +91,93 @@ fn load_control_settings() -> ControlSettings {
     settings
 }
 
+/// A fresh battle with player 1's control settings.
+fn new_world(controls: &ControlSettings) -> BattleWorld {
+    let mut world = BattleWorld::new_training_arena();
+    if let Some(p1) = world.fighters.get_mut(world.player_index) {
+        p1.set_controls(controls.layout(), controls.flick_assist);
+    }
+    world
+}
+
+/// Loads stages in the background for the desktop build, which has no menu
+/// yet: PageUp and PageDown step through the stages in the CPK.
+#[cfg(not(target_arch = "wasm32"))]
+struct StageCycler {
+    proxy: EventLoopProxy<AppEvent>,
+    cpk_path: std::path::PathBuf,
+    stages: Vec<StageChoice>,
+    /// Stage last asked for.
+    code: String,
+    loading: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StageCycler {
+    fn new(proxy: EventLoopProxy<AppEvent>, cpk_path: std::path::PathBuf, code: String) -> Self {
+        let stages = stage_loader::list_stages_in_cpk(&cpk_path).unwrap_or_else(|e| {
+            log::warn!("no stage list: {e}");
+            Vec::new()
+        });
+        Self {
+            proxy,
+            cpk_path,
+            stages,
+            code,
+            loading: false,
+        }
+    }
+
+    fn load(&mut self) {
+        self.loading = true;
+        let (proxy, cpk_path, code) = (self.proxy.clone(), self.cpk_path.clone(), self.code.clone());
+        std::thread::spawn(move || {
+            log::info!(
+                "Loading {} + Goku/Vegeta in-place from {}...",
+                stage_label(&code),
+                cpk_path.display()
+            );
+            let event = match stage_loader::load_battle_from_cpk(&cpk_path, &code) {
+                Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
+                Err(err) => AppEvent::BattleError(err),
+            };
+            let _ = proxy.send_event(event);
+        });
+    }
+
+    /// Loads the next (or previous) stage, unless one is still loading.
+    fn step(&mut self, forward: bool) {
+        let n = self.stages.len();
+        if self.loading || n == 0 {
+            return;
+        }
+        let next = match self.stages.iter().position(|s| s.code == self.code) {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None => 0,
+        };
+        self.code = self.stages[next].code.clone();
+        self.load();
+    }
+}
+
+/// A stage's name and code, for logs and titles.
+fn stage_label(code: &str) -> String {
+    match stage_name(code) {
+        Some(name) => format!("{name} ({code})"),
+        None => code.to_owned(),
+    }
+}
+
 impl App {
     fn new(
         #[cfg(target_arch = "wasm32")] proxy: EventLoopProxy<AppEvent>,
         #[cfg(target_arch = "wasm32")] canvas_id: String,
+        #[cfg(not(target_arch = "wasm32"))] stages: StageCycler,
     ) -> Self {
         let now = Instant::now();
         let controls = load_control_settings();
-        let mut world = BattleWorld::new_training_arena();
-        if let Some(p1) = world.fighters.get_mut(world.player_index) {
-            p1.set_controls(controls.layout(), controls.flick_assist);
-        }
+        let world = new_world(&controls);
         Self {
             #[cfg(target_arch = "wasm32")]
             proxy,
@@ -109,6 +190,8 @@ impl App {
             control_mode: ControlMode::FreeCamera,
             gamepads: Gamepads::new(),
             controls,
+            #[cfg(not(target_arch = "wasm32"))]
+            stages,
             command_debug: String::new(),
             pressed_keys: HashSet::new(),
             mouse_dragging: false,
@@ -134,6 +217,8 @@ impl App {
             }
         }
 
+        // A stage change starts the battle over.
+        self.world = new_world(&self.controls);
         let setup = stage_loader::prepare(&bundle.stage);
         self.world
             .apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
@@ -195,7 +280,7 @@ impl App {
             self.last_frame = Instant::now();
             self.accumulator = 0.0;
             if let Some(window) = &self.window {
-                window.set_title(&format!("Toki-Toki Engine — Stage {}", bundle.stage.code));
+                window.set_title(&format!("Toki-Toki Engine — {}", stage_label(&bundle.stage.code)));
                 window.request_redraw();
             }
         } else {
@@ -415,7 +500,7 @@ impl ApplicationHandler<AppEvent> for App {
                         self.battle_ready = true;
                         self.last_frame = Instant::now();
                         self.accumulator = 0.0;
-                        window.set_title(&format!("Toki-Toki Engine — Stage {}", bundle.stage.code));
+                        window.set_title(&format!("Toki-Toki Engine — {}", stage_label(&bundle.stage.code)));
                     }
                     self.renderer = Some(renderer);
                     window.request_redraw();
@@ -466,6 +551,10 @@ impl ApplicationHandler<AppEvent> for App {
                 event_loop.exit();
             }
             AppEvent::BattleLoaded(bundle) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.stages.loading = false;
+                }
                 log::info!(
                     "Loaded stage {} ({} draws, {} triangles) + {} characters",
                     bundle.stage.code,
@@ -476,6 +565,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.install_bundle(*bundle);
             }
             AppEvent::BattleError(err) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.stages.loading = false;
+                }
                 log::error!("Failed to load battle assets from CPK: {err}");
                 if let Some(window) = &self.window {
                     window.set_title("Toki-Toki Engine — Asset Load Error");
@@ -543,6 +636,10 @@ impl ApplicationHandler<AppEvent> for App {
                         log::info!("control mode: {}", self.control_mode.label());
                     }
                     #[cfg(not(target_arch = "wasm32"))]
+                    if !repeat && matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
+                        self.stages.step(code == KeyCode::PageDown);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if code == KeyCode::Escape {
                         event_loop.exit();
                     }
@@ -570,8 +667,9 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
-/// Launches the native desktop window and loads the Hyperbolic Time Chamber plus
-/// Goku (P1) and Vegeta (P2) in-place from `orig/data.cpk` (or `TOKI_CPK`).
+/// Launches the native desktop window and loads the Cell Games Arena (or the
+/// stage code in `TOKI_STAGE`) plus Goku (P1) and Vegeta (P2) in-place from
+/// `orig/data.cpk` (or `TOKI_CPK`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -585,23 +683,11 @@ pub fn run_native() {
         std::env::var("TOKI_CPK").unwrap_or_else(|_| "orig/data.cpk".to_owned()),
     );
     let stage_code = std::env::var("TOKI_STAGE")
-        .unwrap_or_else(|_| toki_formats::stage::HYPERBOLIC_TIME_CHAMBER.to_owned());
+        .unwrap_or_else(|_| DEFAULT_STAGE.to_owned());
 
+    let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
     if cpk_path.exists() {
-        std::thread::spawn(move || {
-            log::info!(
-                "Loading stage {stage_code} + Goku/Vegeta in-place from {}...",
-                cpk_path.display()
-            );
-            match stage_loader::load_battle_from_cpk(&cpk_path, &stage_code) {
-                Ok(bundle) => {
-                    let _ = proxy.send_event(AppEvent::BattleLoaded(Box::new(bundle)));
-                }
-                Err(err) => {
-                    let _ = proxy.send_event(AppEvent::BattleError(err));
-                }
-            }
-        });
+        stages.load();
     } else {
         log::warn!(
             "{} not found — waiting on loading screen (place data.cpk in orig/ or set TOKI_CPK)",
@@ -609,7 +695,7 @@ pub fn run_native() {
         );
     }
 
-    let mut app = App::new();
+    let mut app = App::new(stages);
     event_loop.run_app(&mut app).expect("event loop error");
 }
 
@@ -632,6 +718,26 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Stages in a user-selected `data.cpk`, as `[code, label]` pairs in menu order.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub async fn list_stages(file: web_sys::File) -> Result<js_sys::Array, JsValue> {
+    let stages = stage_loader::list_stages_in_web_file(&file)
+        .await
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(stages
+        .iter()
+        .map(|s| js_sys::Array::of2(&s.code.as_str().into(), &s.label.as_str().into()))
+        .collect())
+}
+
+/// Code of the stage that `load_stage_from_cpk` loads when none is given.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn default_stage() -> String {
+    DEFAULT_STAGE.to_owned()
+}
+
 /// Reads the stage + Goku/Vegeta directly from a user-selected `data.cpk` via `File.slice()`
 /// (no unpacking) and swaps them into the live WebGPU viewport.
 #[cfg(target_arch = "wasm32")]
@@ -642,7 +748,7 @@ pub async fn load_stage_from_cpk(
 ) -> Result<String, JsValue> {
     let code = stage_code
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| toki_formats::stage::HYPERBOLIC_TIME_CHAMBER.to_owned());
+        .unwrap_or_else(|| DEFAULT_STAGE.to_owned());
 
     let bundle = stage_loader::load_battle_from_web_file(&file, &code)
         .await
@@ -654,8 +760,8 @@ pub async fn load_stage_from_cpk(
         .map(|(_, c)| format!("{}_{:03}", c.code, c.costume))
         .collect();
     let summary = format!(
-        "{} ({} draws) + [{}]",
-        bundle.stage.code,
+        "{}: {} draws + [{}]",
+        stage_label(&bundle.stage.code),
         bundle.stage.draws.len(),
         charas.join(", ")
     );

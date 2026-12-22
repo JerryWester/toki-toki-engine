@@ -41,7 +41,8 @@ pub fn eve_map_path(code: &str) -> String {
 
 /// Archive path to a stage's environment cubemap bank (glass and `ENVMAP` materials).
 pub fn environment_cube_path(code: &str) -> String {
-    format!("{STAGE_ROOT}/{code}/{code}ENV.emb")
+    let (dir, stem) = crate::stage_list::asset_location(code);
+    format!("{STAGE_ROOT}/{dir}/{stem}ENV.emb")
 }
 
 /// Archive paths to a stage's environment toon texture, best match first. The
