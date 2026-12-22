@@ -759,7 +759,7 @@ fn parse_num(s: &str) -> Option<usize> {
 /// Everything that decides if a command entry starts, and what it plays.
 fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
     format!(
-        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} v2e={} recv={} ki={} stamina={} model={}",
+        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} charged={} v2e={} recv={} ki={} stamina={} model={}",
         e.button_mask,
         e.dir_condition,
         e.hold_type,
@@ -771,6 +771,7 @@ fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
         e.bac_id,
         e.air_bac_id(),
         e.target_bac_id(),
+        e.aux_22[0] as i16,
         e.aux_22[6],
         e.receiver_type,
         e.ki_cost(),
@@ -810,6 +811,9 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
         TimeScale(v) => v.iter().for_each(|i| println!("    time     {} {}", span(&i.hdr), i.time_scale)),
         Function(v) => v.iter().for_each(|i| {
             println!("    func     {} {:#x}/{:#x} {:?}", span(&i.hdr), i.func_type, i.unk0a, i.params)
+        }),
+        ChargeA(v) | ChargeB(v) => v.iter().for_each(|i| {
+            println!("    charge{} {} mode={} param={} ticks={}", if matches!(t, ChargeA(_)) { "A" } else { "B" }, span(&i.hdr), i.mode, i.param, i.loop_frame)
         }),
         other => println!("    type {:#04x} x{}", other.type_id(), other.len()),
     }
