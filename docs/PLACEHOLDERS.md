@@ -12,11 +12,11 @@
 | Character Assembly | Partial (`.bcs` part sets; no colour selectors, body scales or accessories) | `crates/toki-formats/src/{bcs,chara}.rs` | `CharacterFileTable`, `.bcs` |
 | Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Partly ported** (movement share states: idle, run, rise, fall, boost dash/step, guard, skill; stats and damage pending) | `crates/toki-sim/src/fighter.rs`, `crates/toki-sim/src/mob_state.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
-| **Combat: Mob Actions** | **Partly ported** (timeline, slot resolution, trigger windows, cancel windows, time scale, movement, EAN root motion; hitboxes/effects/camera/sound pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/mob_action.rs` | `XG::Game::Battle::MobAction` |
+| **Combat: Mob Actions** | **Partly ported** (timeline, slot resolution, trigger windows, cancel windows, time scale, movement, EAN root motion, hitboxes; effects/camera/sound pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/mob_action.rs` | `XG::Game::Battle::MobAction` |
 | **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-sim/src/pad.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
-| **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
+| **Combat: Hit** | **Detection only** (`#BDM` parser, bone-attached hitboxes against body capsules; no damage or reactions) | `crates/toki-formats/src/bdm.rs`, `crates/toki-sim/src/{hit,pose}.rs` | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
-| **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
+| **Camera System** | **Partly ported** (`CameraDefault`: lock-on framing, free look, walls, ground, hover sway, the game's framing values; `CameraLocal` for a shared screen; no effects or other cameras) | `crates/toki-sim/src/{camera_system,default_camera,default_camera/local,camera}.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
 | Stage Shader & Reflections | Partial (game shaders, shadows, floor reflections and water) | `crates/toki-render/src/{stage,reflection,scene_depth,screen_reflection}.rs`, `crates/toki-render/src/shaders/stage.wgsl` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
@@ -60,10 +60,10 @@
   - Movement follows the action's own frames (`Mob::ApplyMovement`), so slow motion covers the same distance. The renderer's cross-fade between action clips is a fixed 0.1 s; the items' own blend times are not read yet.
   - Slot 0 is the character's `_PLAYER.bac` and slot 1 `CMN.bac`: BCM action ids and the share states' ids are `_PLAYER.bac` entries (the exe compares `m_actionIdB8` with 0x0e for a forward step, and `ResolveBacFile` falls back to slot 0, entry 0). Which slot `CMN.bac` really loads into is not confirmed.
   - Item condition flags (`m_flagsB0`, throw partner, camera focus) pass unconditionally.
-  - Not run yet: hitboxes (needs `Hit` / `#BDM`), invulnerability, charge, effects, projectiles, camera, sound, part invisibility, status flags, type 0x0f functions, throws, physics, eye movement, and the share states beyond 1.1.
+  - Not run yet: invulnerability, charge, effects, projectiles, camera, sound, part invisibility, status flags, type 0x0f functions, throws, physics, eye movement, and the share states beyond 1.1.
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
-- **Current state:** `crates/toki-sim/src/command.rs` ports `Command` from the decomp function by function: the 64-frame `CommandInputFrame` ring, `vf02`/`vf03`/`vf04` sampling (camera- and character-relative directions, flicks, hitstop-extended buffering), the `vf05`..`vf30` button queries, hold loops (`vf32`..`vf34`), `vf37` cancel categories, and `EvaluateBcm` / `SearchBcmBranch` / `CanExecuteBcmEntry` / `CommitRingResult`. Each fighter loads `<CODE>_PLAYER.bcm` from `data.cpk`. Keyboard and gamepad map to `PlayerInput` in `crates/toki-app/src/controls.rs` (`Tab` switches the keyboard between the free camera and player 1).
+- **Current state:** `crates/toki-sim/src/command.rs` ports `Command` from the decomp function by function: the 64-frame `CommandInputFrame` ring, `vf02`/`vf03`/`vf04` sampling (camera- and character-relative directions, flicks, hitstop-extended buffering), the `vf05`..`vf30` button queries, hold loops (`vf32`..`vf34`), `vf37` cancel categories, and `EvaluateBcm` / `SearchBcmBranch` / `CanExecuteBcmEntry` / `CommitRingResult`. Each fighter loads `<CODE>_PLAYER.bcm` from `data.cpk`. Keyboard and gamepad map to `PlayerInput` in `crates/toki-app/src/controls.rs` (`Tab` switches the keyboard between player 1 and the free camera).
 - **Remaining gaps:**
   - `Command` asks its `Mob` through the `CommandMob` trait. Cancel windows come from the ported `MobAction`. `vf58` (the entry's `+0x1c` state mask, XV2-Tools' `ActivatorState`) and the condition part of `vf57` (the resolved entry's `+0x18` mask, XV2-Tools' `PrimaryActivatorConditions`) were read from the exe and are ported in `mob_state.rs` for the states and conditions the sim has (ground/air, target distance with the character's own ranges, base form, lock target); conditions it cannot evaluate yet (hits, blocks, damage, projectiles, health) fail. Ki costs, `vf56` mob-condition flags and skill locks are stubbed. The decomp names these fields `m_cancelFlags18` and `m_bacEntryId1c`; `toki-formats` keeps `cancel_flags` and `bac_entry_id_1c`.
   - Timing globals `g_141581800..g_141581814` (6, 6, 24, 6, 12, 3 frames) and the skill BAC bases `g_14157f99c` (1500 + 100 per slot) were read from DBXV2.exe 1.27.00 (static initializers and battle setup). `PatchBcmSkillOffsets` (0x140195db0) is not decompiled.
@@ -74,10 +74,19 @@
   - Not in the game: the optional stamina-break assists (`FlickAssist::Lenient`, one-button stamina break).
 
 ### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)
-- **Current placeholder:** None.
+- **Current state:** detection only; nothing reacts to a hit. `crates/toki-formats/src/bdm.rs` parses `#BDM`, and each fighter loads `CMN.bdm` and `<CODE>_PLAYER.bdm`. After the fighters have moved, `crates/toki-sim/src/hit.rs` turns the live BAC type 0x01 items into world-space spheres, capsules and boxes on the posed bones (`pose.rs`), tests them against the other fighters and lists the results in `BattleWorld::hits` with the BDM version that applies (`Mob::vf74`). One swing hits a target once. The app logs each hit. `toki-cpk bdm` and `toki-cpk hitboxes` inspect the real files.
+- **How complete the decomp is:** all 41 functions listed for `Hit` are written, but only 24 match byte for byte (2,785 of 9,384 bytes); the rest are functional equivalents. The function that resolves a contact (0x140149390, about 3.3 KB) is not decompiled. What it does was read from the exe and is ported: who may hit whom, the contact point and the hit direction. (0x14014a0a0, next to it, handles hits on stage objects.)
+- **Checked on real files:** every `.bdm` of the characters tried parses, including the older layout 25 characters use, and every damage id their moves name exists. `toki-cpk hitboxes CODE` also plays each attack at a second fighter 1, 2 and 4 m away.
+- **Read from the exe or game files:** the layer filter (each `#FMP` stage lists which layers meet: attacks 0x20 / 0x22 meet the other side's bodies, attacks and projectiles; layers 0x2a to 0x33 meet only projectiles), the bone names of all 35 body slots, the default body spheres (pelvis 0.5 m, head 0.2 m, head wins), the box angles, and the 105 degree limit for hits from behind.
+- **Stand-ins and gaps:**
+  - **Fighters pass through each other.** Many attacks lunge 1 to 3 m, so up close the attacker slides through the target before the hitbox starts and misses. In Goku's file 22 of 55 attacks hit from 1 m and 30 from 2 m.
+  - Shapes are intersected directly instead of through Havok. A body is the collision capsule plus the two default spheres; the game uses its physics body's shapes, and other spheres or scales for some characters (`Mob::vf16`).
+  - Two attacks meeting (layers 0x20 and 0x22) is not reported yet.
+  - Hitboxes on slot 0 skip the game's extra turn around the pelvis, because the sim does not tilt fighters.
+  - The pose snaps to the new clip: no cross-fade, face layers or helper-bone solvers. Per-character hitbox scale (0x14085c850) is not applied.
+  - Skill BDMs are not loaded, so skill hitboxes do nothing. As in the game, an item whose BDM file is missing also stops the items after it.
+  - Sensor items, items that need a grabbed victim, and invincibility (BAC type 0x03) are not run.
 - **Needs reimplementation & accuracy check:**
-  - `#BDM` (Battle Damage) binary parser (`CMN.bdm`, character/skill `.bdm`).
-  - Bone-attached hitbox and hurtbox capsule/sphere queries per tick (`Hit`).
   - Hit confirmation, multi-hit intervals, priority/clashes, and Dokabaki / throw-tech resolution.
   - Guard, Just Guard, Guard Break, and Super Armor checks.
   - Damage formulas, combo scaling, knockback vectors, hitstun / blockstun / blowdown durations, hitstop freeze frames, and Ki/Stamina awards on hit or guard.
@@ -96,15 +105,20 @@
 
 ---
 
-## 2. Camera System (`crates/toki-sim/src/camera.rs`) — Placeholder
+## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
 
-- **Current placeholder:** `BattleCamera` is a free-moving 3D flycam (`WASD`, `Space`/`E`/`C`/`Q`, mouse drag / arrow keys, `Shift`/`Alt` speed, scroll dolly, `R` reset) initialized behind P1 on stage load for inspecting stages and characters.
-- **Needs reimplementation & accuracy check (`CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent`, `EmCamera`):**
-  - Dynamic lock-on framing (distance, pitch, lateral shoulder offset, and FOV scaling based on separation, elevation delta, and combat state such as Boost Dash, knockback, or close-quarters combos).
-  - Free-camera vs. lock-on transitions, target-switch smoothing, and camera roll (`EmCamera::m_roll`).
-  - Stage collision clamping so the camera never clips behind walls or beneath the ground.
-  - `.cam.ean` animation playback (`EmCamera::AssignMotion`) for intros, throws, ultimates, and finishers.
-  - Local VS shared camera (`CameraLocal`) and scouter camera (`CameraScouter`).
+- **Ported:** `DefaultCamera` follows the decomp's `CameraDefault` and `CameraBase::vf02`/`vf30`-`vf34`: the near and far view sets blended by distance and height, the angle kept to the target line (with the swing-out while attacking and the mirroring when fighters pass each other), pitch limits, lock-on and release, stick and mouse look without a target, walls (side switch, sliding along them), ground and hover sway. It is local to each machine; only its yaw reaches the sim, in `PlayerInput`. `Tab` goes on to the shared-screen camera and the debug flycam (`BattleCamera`).
+- **Shared screen:** `LocalCamera` (`crates/toki-sim/src/default_camera/local.rs`) ports `CameraLocal`, which the game uses instead of `CameraDefault` when two local players share one screen (battle `+0xa8`, `0x14015b5eb`), and in one more mode (`+0xac`) that looks like watching a match. It takes no input, ignores the lock-on, turns to a free angle at walls and can look from the target's side during a throw. The engine has no local two-player mode yet, so it is only a view on `Tab`; that mode should select it with `CameraSystem::set_camera`. Not ported: the change of side when only one fighter is in a hit reaction (the sim has no such states) and the giant records.
+- **Changing cameras:** `CameraSystem` (`crates/toki-sim/src/camera_system.rs`) ports the part of the decomp's `CameraSystem` for these two cameras: only the one in use is updated, the view blends over in 15 frames (16.16 fixed point, direction and distance apart as in `EmCamera::Interpolate`), and the stick does nothing meanwhile. It also has the game's ten steps for the camera speed and the axis inversion (`controls.cfg`); which step the game starts with is not known. Missing: `Play` / `StartEvent` for a move's camera actions, the return from a camera that ends (`m_return20`), and the extra views of `AddViews`. These come with `CameraMotion`.
+- **From the game's files** (`crates/toki-formats/src/camera.rs`): framing comes from `data/system/camera.cam` (0x194-byte records, looked up by `0x14085c620`). `parameter_spec_char.psc` gives each costume its record ids (`+0x08` usual, `+0x0C` against size class 5, `+0x10` against transformed giants, `+0x14` against size class 6), record 999 is the camera without a target, and `char_model_spec.cms` `+0x10` is the size class. The camera follows a point 1.2 times the `.bcs` header's `+0x34` above the feet (2.2 times for a giant target). `CameraParams::STAND_IN` is only used when these files cannot be read.
+- **Read from the exe:** the camera keeps 0.2 from walls (0.4 on `BFsei`; `GetWallDistance` `0x140098e10`), and is stopped by the map's `Camera` layers: ground, walls, objects and camera-only walls, but not the fighters' invisible walls. `SnapRates` (`0x140098560`) sets both follow rates to 1 for good. Every battle stage's map asks for a 45 degree FOV without a target.
+- **Stand-ins:**
+  - The followed point ignores the pelvis bone, which the game uses when it is higher (some flips and throws).
+  - The mouse's pitch factor is the yaw's 0.005; the decomp has 0.05, and the unit of the game's mouse movement is not known.
+  - After a reset the camera starts at half the angle limit, to one side of the target line.
+  - The lock-on button takes the first opponent. The game's target search is `MobTarget` in the decomp.
+- **Not ported:** shakes and the other timed effects (`vf37`-`vf61`), a move's camera tracks (`vf08`-`vf18`, `UpdateTracks` `0x14009b350`; BAC type 0x0a), camera scenes (`CameraScene`), records 1000 and 1001 and the `+0x10` one for giant transformations, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
+- **Other cameras:** `.cam.ean` playback of moves (`CameraMotion`, `EmCamera::AssignMotion`), Ssp attacks (`CameraSsp`), one set of cameras per screen (`CameraManager`), events (`CameraEvent`) and scouter (`CameraScouter`).
 
 ---
 
@@ -132,6 +146,7 @@
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
   - Post-processing beyond colour correction (3.4): glare/bloom, depth of field, radial blur.
   - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
+  - Draws whose bounds are out of view are skipped, for the camera, the shadow map and the reflection alike; the reflection images are only made when something in view reads them. The game's own visibility rules are not traced. `toki-snap --profile N` times each part of a frame, and `--no-culling` turns this off to compare.
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
 - **Floor reflections and water (`crates/toki-render/src/reflection.rs`, `scene_depth.rs`) — Partial.** The stage's mirror scenery is drawn from a flipped camera into its own image, which the game's `Plane_Reflect_*`, `Step_Reflect_*`, `U2_MUV_L_S_Reflect` and `Plane_Water_*` shaders read at slot 8.

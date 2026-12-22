@@ -168,6 +168,9 @@ pub struct BoneScale {
 pub struct Bcs {
     pub race: u8,
     pub gender: u8,
+    /// Size that the battle camera follows the character by (`Chara::vf98`);
+    /// 1 for Goku.
+    pub view_height: f32,
     /// Height and radius of the collision capsule, in metres; 0 when unset.
     pub body_height: f32,
     pub body_radius: f32,
@@ -216,6 +219,7 @@ impl Bcs {
         Ok(Self {
             race: u8_at(d, 0x2C)?,
             gender: u8_at(d, 0x2D)?,
+            view_height: f32_at(d, 0x34)?,
             body_height: f32_at(d, 0x3C)?,
             body_radius: f32_at(d, 0x40)?,
             part_sets,
@@ -369,6 +373,7 @@ mod tests {
         put16(&mut d, 0x0C, 2);
         put32(&mut d, 0x18, 0x4C);
         d[0x2C] = 1;
+        put32(&mut d, 0x34, 1.5f32.to_bits());
         put32(&mut d, 0x3C, 2.0f32.to_bits());
         put32(&mut d, 0x40, 0.65f32.to_bits());
         let set = 0x60;
@@ -404,6 +409,7 @@ mod tests {
         let bcs = Bcs::parse(&sample()).unwrap();
         assert_eq!((bcs.race, bcs.part_sets.len()), (1, 2));
         assert_eq!((bcs.body_height, bcs.body_radius), (2.0, 0.65));
+        assert_eq!(bcs.view_height, 1.5);
         assert!(bcs.part_set(0).is_none() && bcs.part_set(2).is_none());
         let set = bcs.part_set(1).unwrap();
         assert_eq!(set.iter().count(), 1);

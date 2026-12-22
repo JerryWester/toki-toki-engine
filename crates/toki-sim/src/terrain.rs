@@ -1,6 +1,6 @@
 use glam::Vec3;
 
-use crate::stage_mesh::{Body, Moved, StageMesh};
+use crate::stage_mesh::{Body, Moved, SphereHit, StageMesh};
 
 /// What fighters stand on and bump into. Static stage data.
 #[derive(Debug, Clone)]
@@ -45,6 +45,21 @@ impl Terrain {
                 }
             }
             Self::Mesh(m) => m.move_body(from, to, body, airborne),
+        }
+    }
+
+    /// Where a sphere moving from `from` to `to` first touches the stage.
+    pub fn cast_sphere(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SphereHit> {
+        match self {
+            Self::Heights(h) => {
+                // Treated as level ground at the height below the end.
+                let floor = h.height_at_point(to) + radius;
+                (from.y > floor && to.y < floor).then(|| SphereHit {
+                    center: from.lerp(to, (from.y - floor) / (from.y - to.y)),
+                    normal: Vec3::Y,
+                })
+            }
+            Self::Mesh(m) => m.cast_sphere(from, to, radius),
         }
     }
 }

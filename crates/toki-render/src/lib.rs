@@ -415,7 +415,7 @@ impl Renderer {
             let mut pass = begin_main_pass(&mut encoder, color, &self.depth_view, Some(sky));
 
             stage.draw_opaque(&mut pass, &self.camera_bind_group);
-            if stage.has_water() {
+            if stage.needs_reflection() {
                 drop(pass);
                 self.screen_reflection.draw(
                     &self.device,
@@ -435,12 +435,13 @@ impl Renderer {
                 }
             }
 
-            if stage.reads_scene_depth() {
+            if stage.needs_scene_depth() {
                 drop(pass);
                 self.scene_depth
                     .capture(&self.device, &mut encoder, &self.depth_view);
                 pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
             }
+            stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
             drop(pass);
 

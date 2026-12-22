@@ -1,12 +1,16 @@
 //! Battle asset loading: reads the stage and fighter models straight out of a CPK
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
+use toki_formats::camera::{
+    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+};
 use toki_formats::chara::CharaAsset;
+use toki_formats::collision::layer;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
-use toki_sim::{Heightfield, StageMesh, Terrain};
+use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
 
 /// Default 1v1 roster loaded from `data.cpk`: P1 Goku (costume 0) vs P2 Vegeta (costume 0).
 pub const DEFAULT_FIGHTERS: &[(u32, &str, u32)] = &[(0, "GOK", 0), (1, "VGT", 0)];
@@ -20,6 +24,8 @@ const GRID_CELL: f32 = 1.0;
 pub struct BattleBundle {
     pub stage: StageAsset,
     pub characters: Vec<(u32, CharaAsset)>,
+    /// The game's camera framing; `None` keeps the engine's own.
+    pub camera: Option<CameraFiles>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
     /// when the stage and characters are uploaded. `None` keeps the engine's own shaders.
     pub shaders: Option<ShaderArchive>,
@@ -52,15 +58,51 @@ fn shader_archive(files: Vec<(&str, Result<Vec<u8>, String>)>) -> Option<ShaderA
     }
 }
 
+/// Files that frame the battle camera for each character.
+pub struct CameraFiles {
+    table: CameraTable,
+    chara_spec: Vec<u8>,
+    chara_model: Vec<u8>,
+}
+
+impl CameraFiles {
+    /// In the order [`CameraFiles::new`] takes them.
+    const PATHS: [&str; 3] = [CAMERA_PATH, CHARA_SPEC_PATH, CHARA_MODEL_PATH];
+
+    fn new(files: [Result<Vec<u8>, String>; 3]) -> Option<Self> {
+        let load = || {
+            let [table, chara_spec, chara_model] = files;
+            Ok::<_, String>(Self {
+                table: CameraTable::parse(&table?).map_err(|e| format!("{CAMERA_PATH}: {e}"))?,
+                chara_spec: chara_spec?,
+                chara_model: chara_model?,
+            })
+        };
+        load()
+            .inspect_err(|e| log::warn!("no battle camera values: {e}"))
+            .ok()
+    }
+
+    /// Size class and camera records of a character's costume.
+    pub fn chara(&self, code: &str, costume: u32) -> Option<(usize, CameraParams)> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
+        Some((model.size, CameraParams::from_table(&self.table, ids)?))
+    }
+}
+
 /// Simulation parameters derived from a loaded stage.
 pub struct StageSetup {
     pub terrain: Terrain,
     pub arena_radius: f32,
     pub ceiling: f32,
+    pub camera: CameraStage,
 }
 
 pub fn prepare(asset: &StageAsset) -> StageSetup {
-    let solid = asset.collision.triangles.iter().map(|t| t.vertices);
+    let solid = asset.collision.on_layers(layer::is_solid);
+    let camera = StageMesh::new(asset.collision.on_layers(layer::stops_camera));
+    let camera = CameraStage::new(&asset.code, camera);
     if let Some(mesh) = StageMesh::new(solid) {
         log::info!("Stage collision: {} triangles", mesh.triangle_count());
         // The map's own walls bound the arena; these only catch escapes.
@@ -70,6 +112,7 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
             arena_radius: glam::Vec2::new(corner.x, corner.z).length(),
             ceiling: max.y,
             terrain: Terrain::Mesh(mesh),
+            camera,
         };
     }
     log::warn!("stage {} has no collision data; using its visible floor", asset.code);
@@ -94,6 +137,7 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
         }),
         arena_radius: 250.0,
         ceiling: 200.0,
+        camera,
     }
 }
 
@@ -187,6 +231,10 @@ pub fn load_battle_from_cpk(
         }
     }
 
+    let camera = CameraFiles::new(
+        CameraFiles::PATHS.map(|p| cpk.read(p).map_err(|e| format!("{p}: {e}"))),
+    );
+
     let shaders = if game_shaders_enabled() {
         let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
             .into_iter()
@@ -205,6 +253,7 @@ pub fn load_battle_from_cpk(
     Ok(BattleBundle {
         stage,
         characters,
+        camera,
         shaders,
         saved_shaders: crate::shader_store::load(),
     })
@@ -332,25 +381,40 @@ pub async fn load_battle_from_web_file(
         }
     }
 
+    let [table, chara_spec, chara_model] = CameraFiles::PATHS;
+    let camera = CameraFiles::new([
+        read_web_entry(file, &toc, table).await,
+        read_web_entry(file, &toc, chara_spec).await,
+        read_web_entry(file, &toc, chara_model).await,
+    ]);
+
     let mut shader_files = Vec::new();
     for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
-        let bytes = match toc.find(path) {
-            Some(entry) => match read_blob_range(file, entry.offset, entry.stored_size).await {
-                Ok(raw) => entry.decode(raw).map_err(|e| e.to_string()),
-                Err(e) => Err(e),
-            },
-            None => Err("not in the CPK".to_owned()),
-        };
-        shader_files.push((path, bytes));
+        shader_files.push((path, read_web_entry(file, &toc, path).await));
     }
     let shaders = shader_archive(shader_files);
 
     Ok(BattleBundle {
         stage,
         characters,
+        camera,
         shaders,
         saved_shaders: crate::shader_store::load().await,
     })
+}
+
+/// Reads and unpacks one file of the CPK.
+#[cfg(target_arch = "wasm32")]
+async fn read_web_entry(
+    file: &web_sys::File,
+    toc: &toki_formats::cpk::CpkToc,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    let entry = toc
+        .find(path)
+        .ok_or_else(|| format!("{path}: not in the CPK"))?;
+    let raw = read_blob_range(file, entry.offset, entry.stored_size).await?;
+    entry.decode(raw).map_err(|e| format!("{path}: {e}"))
 }
 
 #[cfg(target_arch = "wasm32")]

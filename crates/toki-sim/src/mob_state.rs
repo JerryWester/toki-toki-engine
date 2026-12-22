@@ -488,8 +488,10 @@ impl Fighter {
     }
 
     /// `MobPlayAction` (0x1400c3be0) with an absolute action id. Whatever
-    /// the last action did to the body ends here.
+    /// the last action did to the body ends here, and its hitboxes may hit
+    /// everyone again.
     fn start_action(&mut self, action_id: i32) {
+        self.hits_dealt.clear();
         self.path = None;
         self.preview_move = false;
         self.strafing = false;
@@ -727,7 +729,7 @@ impl Fighter {
 
     /// Starts a BCM command's action: the game's switch to
     /// `MobShareStateSkill` (`OnEnter`, 0x140133b20).
-    pub(crate) fn enter_skill(&mut self, action_id: i32, result: &CommandResult) {
+    pub fn enter_skill(&mut self, action_id: i32, result: &CommandResult) {
         /// `ActivatorState` bits of the jump attacks.
         const FROM_JUMP: u32 = 0x60;
         /// Skill actions never carry a jump on.

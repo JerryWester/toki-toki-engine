@@ -20,6 +20,8 @@
 //! toki-cpk stages
 //! toki-cpk bcs <CODE|path.bcs> [part_set]
 //! toki-cpk costumes <CODE>...
+//! toki-cpk bdm <path.bdm> [entry_id]
+//! toki-cpk hitboxes <CODE>...
 //! ```
 
 use std::collections::HashMap;
@@ -422,6 +424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     // The motion files are the same for every costume.
                     (def.ean, def.bcm, def.bac, def.cmn_bac, def.cmn_ean) = Default::default();
+                    (def.bdm, def.cmn_bdm) = Default::default();
                     let mut files = HashMap::new();
                     for p in def.required_paths() {
                         files.insert(p.clone(), cpk.read(&p)?);
@@ -499,6 +502,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stage.ground_height_at(-17.5, 30.0, 50.0),
             );
         }
+        Some("bdm") => {
+            use toki_formats::bdm::BdmFile;
+            let path = args.get(1).ok_or("usage: bdm <path.bdm> [entry_id]")?;
+            let bdm = BdmFile::parse(&cpk.read(path)?)?;
+            let wanted: Option<i32> = args.get(2).map(|s| s.parse()).transpose()?;
+            println!("{path}: {} entries", bdm.entries.len());
+            for e in &bdm.entries {
+                if wanted.is_some_and(|id| id != e.id) {
+                    continue;
+                }
+                let versions = if wanted.is_some() { e.sub_entries.len() } else { 1 };
+                for (k, s) in e.sub_entries[..versions].iter().enumerate() {
+                    println!(
+                        "{:>5}.{k} type={:#04x} damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x}",
+                        e.id, s.damage_type, s.damage_amount, s.push_speed, s.push_decay,
+                        s.launch, s.launch_accel_y, s.invincible_time, s.status, s.flags
+                    );
+                }
+            }
+        }
+        Some("hitboxes") => {
+            for code in &args[1..] {
+                report_hitboxes(&mut cpk, code)?;
+            }
+        }
         Some("collision") => {
             let mut codes = args[1..].to_vec();
             if codes.is_empty() {
@@ -528,6 +556,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Counts a character's hitbox items by shape, bone and flags, lists the ones
+/// whose damage entry is missing, and plays every attack at a second fighter.
+fn report_hitboxes(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bac::BacFile;
+    use toki_formats::bcs::Bcs;
+    use toki_formats::bdm::BdmFile;
+    use toki_formats::chara::CharaDef;
+    use toki_formats::ean::Ean;
+    use toki_formats::esk::Esk;
+    use toki_sim::hit::item_flags;
+    use toki_sim::mob_action::{AnimBank, slot};
+    use toki_sim::{BacSet, BattleWorld, PlayerInput, Rig};
+
+    let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
+    let def = CharaDef::resolve(&cpk.toc, code, 0, &bcs).ok_or("character not found")?;
+    let mut bdm = |path: &Option<String>| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(match path {
+            Some(p) => Some(BdmFile::parse(&cpk.read(p)?)?),
+            None => None,
+        })
+    };
+    let banks = [bdm(&def.cmn_bdm)?, bdm(&def.bdm)?];
+    println!(
+        "{code}: CMN.bdm {:?} entries, own .bdm {:?} entries",
+        banks[0].as_ref().map(|b| b.entries.len()),
+        banks[1].as_ref().map(|b| b.entries.len())
+    );
+    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&def.esk)?)?);
+    for path in [&def.bac, &def.cmn_bac].into_iter().flatten() {
+        let bac = BacFile::parse(&cpk.read(path)?)?;
+        let mut kinds: BTreeMap<(u8, u16, u16, u8), usize> = BTreeMap::new();
+        let mut missing = Vec::new();
+        for e in &bac.entries {
+            for item in e.hitboxes() {
+                let key = (item.shape_flags, item.bone_index, item.hitbox_flags, item.bdm_bank);
+                *kinds.entry(key).or_default() += 1;
+                let known = match banks.get(item.bdm_bank as usize) {
+                    Some(b) => b.as_ref().is_some_and(|b| b.find(item.bdm_entry_id as i32).is_some()),
+                    // Skill and later banks are not loaded here.
+                    None => true,
+                };
+                if !known {
+                    missing.push((e.index, item.bdm_bank, item.bdm_entry_id));
+                }
+            }
+        }
+        println!("  {path}: {} hitbox items", kinds.values().sum::<usize>());
+        for ((shape, bone, flags, bank), n) in &kinds {
+            let found = if rig.slot(*bone).is_some() { "" } else { " (no such bone)" };
+            println!("    {n:>4} x shape={shape:#04x} bone={bone}{found} flags={flags:#06x} bank={bank}");
+        }
+        println!("    missing (action, bank, damage id): {missing:?}");
+    }
+
+    let mut set = BacSet::default();
+    for (path, slot) in [(&def.bac, slot::CHARA), (&def.cmn_bac, slot::CMN)] {
+        if let Some(p) = path {
+            set.slots[slot] = Some(BacFile::parse(&cpk.read(p)?)?);
+        }
+    }
+    for (path, anims) in [(&def.ean, &mut set.chara_anims), (&def.cmn_ean, &mut set.cmn_anims)] {
+        if let Some(p) = path {
+            *anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(p)?)?, Some(&rig)));
+        }
+    }
+    set.rig = Some(rig);
+    [set.cmn_bdm, set.chara_bdm] = banks;
+    // Attacks on the plain layer; the others hit nothing or their own side.
+    let special = item_flags::GRABBED
+        | item_flags::OWN_SIDE
+        | item_flags::SENSOR
+        | item_flags::ERASE_SHOT
+        | item_flags::ABSORB_SHOT
+        | item_flags::REFLECT_SHOT
+        | item_flags::BOUNCE_SHOT
+        | item_flags::COUNTER_SHOT;
+    let attacks: Vec<i32> = set.slots[slot::CHARA]
+        .iter()
+        .flat_map(|bac| &bac.entries)
+        .filter(|e| e.hitboxes().iter().any(|i| i.hitbox_flags & special == 0))
+        .map(|e| e.index as i32)
+        .collect();
+    let set = std::sync::Arc::new(set);
+    for gap in [1.0, 2.0, 4.0] {
+        let mut whiffs = Vec::new();
+        let (mut hits, mut head) = (0, 0);
+        for &action in &attacks {
+            let mut world = BattleWorld::new_training_arena();
+            for (i, f) in world.fighters.iter_mut().enumerate() {
+                f.set_bac(std::sync::Arc::clone(&set));
+                f.position = glam::Vec3::new(0.0, toki_sim::FIGHTER_HALF_HEIGHT, -gap * i as f32);
+                f.facing = if i == 0 { glam::Vec3::NEG_Z } else { glam::Vec3::Z };
+            }
+            world.fighters[0].enter_skill(action, &Default::default());
+            let mut landed = 0;
+            for _ in 0..180 {
+                world.step(&[PlayerInput::default(); 2]);
+                landed += world.hits.len();
+                head += world.hits.iter().filter(|h| h.priority > 0).count();
+            }
+            hits += landed;
+            if landed == 0 {
+                whiffs.push(action);
+            }
+        }
+        println!(
+            "  {gap} m apart: {} of {} attacks hit ({hits} hits, {head} on the head); missed: {whiffs:?}",
+            attacks.len() - whiffs.len(),
+            attacks.len()
+        );
+    }
+    Ok(())
+}
+
 /// Lists a stage's solid triangles by layer, sends a body off in every
 /// direction to see that the walls hold it, then lets two scripted fighters
 /// loose in the stage for a minute.
@@ -550,7 +695,7 @@ fn report_collision(
     for t in &def.collision.triangles {
         *layers.entry(t.layer).or_insert(0) += 1;
     }
-    let mesh = StageMesh::new(def.collision.triangles.iter().map(|t| t.vertices));
+    let mesh = StageMesh::new(def.collision.on_layers(toki_formats::collision::layer::is_solid));
     println!("{code}: triangles by layer {layers:?}, loaded in {:?}", start.elapsed());
     for w in &def.collision.warnings {
         println!("  warning: {w}");
@@ -661,8 +806,8 @@ fn report_moves(
     let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
     let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&format!("{dir}_PLAYER.bac"))?)?);
     bac.slots[slot::CMN] = Some(BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?);
-    bac.cmn_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?));
-    bac.chara_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?));
+    bac.cmn_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?, None));
+    bac.chara_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?, None));
 
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None);

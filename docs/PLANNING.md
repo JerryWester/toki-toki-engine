@@ -63,24 +63,32 @@ when an item lands.
   `m_cancelFlags18` and the activator-state mask `m_bacEntryId1c`. The
   rename touches `Command.cpp` and `Mob.cpp`, so it needs their claims.
 
-### 1B. `#BDM` parser and hitbox queries (start of `Hit`)
-- Parse `#BDM` (`CMN.bdm`, `<CODE>_PLAYER.bdm`, skill `.bdm`) in
-  `toki-formats`.
-- Run BAC type 0x01 hitbox items in `MobAction` and do bone-attached
-  hitbox versus hurtbox tests per tick. Detection only, no reactions
-  yet.
-- Decomp side: claim and decompile `XG::Game::Battle::Hit`.
-- Independent of 1A: it needs `MobAction` (done), not the share states.
+### 1B. `#BDM` parser and hitbox queries (start of `Hit`) (done, with follow-ups)
+- Done: `#BDM` parser, bones posed in the sim, and bone-attached hitboxes
+  tested against the other fighters every tick. Results are in
+  `BattleWorld::hits`; 2A starts there. Nothing reacts yet.
+- Checked on the real `data.cpk` with `toki-cpk hitboxes <CODE>...`.
+- First follow-up: fighters must block each other. Today lunging attacks
+  slide through a close target and miss. Find how the game does it (the
+  `Chara` and `CharaBody` layers) before 2A.
+- Decomp side: `Hit` is written but not finished; 0x140149390 is still
+  missing there (the engine's port of it was read from the exe).
+- Skill `.bdm` files parse, but come in with 2B.
 
-### 1C. Battle camera
-- Replace the flycam with `CameraDefault` lock-on framing: distance,
-  pitch, shoulder offset and FOV from separation and height difference,
-  plus target-switch smoothing. Keep the flycam behind a debug toggle.
-- Make the stick camera-relative for real, since `PlayerInput` already
-  carries the camera yaw.
-- Decomp: `CameraBase` / `CameraDefault` / `CameraLocal` headers exist.
-  The camera lives in render/app state, not in the rollback sim, except
-  for the yaw that goes into `PlayerInput`.
+### 1C. Battle camera (started)
+- Done: `CameraDefault` drives the view (`toki-sim/src/default_camera.rs`),
+  the stick is relative to it, and the flycam is a debug toggle (`Tab`).
+- Framing values come from the game's `camera.cam`, per character.
+- `CameraLocal`, the camera of two players on one screen, is ported and can
+  be tried with `Tab`. A local two-player mode has to select it.
+- `CameraSystem` holds the cameras and blends from one to the next. A new
+  camera goes in there.
+- Next: a move's camera (`CameraMotion` and `CameraSystem::StartEvent`, with
+  2C), shakes and the other timed effects of `CameraBase`. Other cameras
+  (`CameraEvent`, `CameraScouter`, `CameraSsp`) come later.
+- Lock-on needs the game's target search (`MobTarget`).
+- The camera lives in app state, not in the rollback sim, except for the
+  yaw that goes into `PlayerInput`.
 
 ### 1D. Stage lighting and look (done, with follow-ups)
 - Done: `.spm` light, ambient, rim, fog and the environment toon texture;

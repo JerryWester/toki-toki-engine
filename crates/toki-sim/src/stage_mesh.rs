@@ -55,7 +55,7 @@ impl Default for Body {
 
 impl Body {
     /// End points of the capsule's axis for a body standing at `feet`.
-    fn axis(&self, feet: Vec3) -> (Vec3, Vec3) {
+    pub(crate) fn axis(&self, feet: Vec3) -> (Vec3, Vec3) {
         let bottom = self.radius + CAPSULE_LIFT;
         let top = (self.height - self.radius).max(bottom + 0.01);
         (feet + Vec3::Y * bottom, feet + Vec3::Y * top)
@@ -74,6 +74,14 @@ pub struct Moved {
 struct Triangle {
     v: [Vec3; 3],
     normal: Vec3,
+}
+
+/// Where [`StageMesh::cast_sphere`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphereHit {
+    pub center: Vec3,
+    /// From the surface towards the sphere.
+    pub normal: Vec3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,6 +217,32 @@ impl StageMesh {
         let half = body.height * 0.5;
         self.floor_below(feet + Vec3::Y * half, half + RAY_REACH)
             .unwrap_or(feet.y - RAY_REACH)
+    }
+
+    /// Moves a sphere from `from` to `to` and returns where it first touches
+    /// the stage. A surface it already touches counts only if it moves
+    /// further into it.
+    pub fn cast_sphere(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SphereHit> {
+        let length = from.distance(to);
+        let dir = (to - from).try_normalize()?;
+        let reach = Vec3::splat(radius);
+        let path = Bounds::of([from, to]);
+        let area = Bounds {
+            min: path.min - reach,
+            max: path.max + reach,
+        };
+        let mut nearest = length;
+        let mut hit = None;
+        self.for_each_near(&area, |t| {
+            if let Some((way, normal)) = t.sphere_hit(from, dir, nearest, radius) {
+                nearest = way;
+                hit = Some(SphereHit {
+                    center: from + dir * way,
+                    normal,
+                });
+            }
+        });
+        hit
     }
 
     /// Moves a body from `from` to `to` (feet positions), sliding along
@@ -387,6 +421,35 @@ impl Triangle {
         Some(flat * ((wanted - flat_dist) / flat_dist))
     }
 
+    /// How far a sphere at `from` can move along `dir` (at most `length`)
+    /// until it touches the triangle, and the direction of the contact.
+    fn sphere_hit(&self, from: Vec3, dir: Vec3, length: f32, radius: f32) -> Option<(f32, Vec3)> {
+        // Close enough to count as touching.
+        const TOUCH: f32 = 0.001;
+        // The gap to a flat, convex shape is a convex function of the way,
+        // so Newton's method closes in from before the contact and never
+        // jumps past it.
+        let mut way = 0.0;
+        for _ in 0..32 {
+            let center = from + dir * way;
+            let away = center - self.closest_to_point(center);
+            let gap = away.length() - radius;
+            let normal = away.try_normalize().unwrap_or(-dir);
+            let closing = -normal.dot(dir);
+            if closing <= EPSILON {
+                return None;
+            }
+            if gap <= TOUCH {
+                return Some((way, normal));
+            }
+            way += gap / closing;
+            if way >= length {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Closest pair of points: one on the segment, one on the triangle.
     fn closest_to_segment(&self, p: Vec3, q: Vec3) -> (Vec3, Vec3) {
         let [a, b, c] = self.v;
@@ -438,7 +501,7 @@ impl Triangle {
     }
 }
 
-fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let ab = b - a;
     let len = ab.length_squared();
     if len <= 0.0 {
@@ -448,7 +511,7 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 }
 
 /// Closest points of the segments `p`..`q` and `a`..`b`.
-fn closest_between_segments(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn closest_between_segments(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> (Vec3, Vec3) {
     let (d1, d2, r) = (q - p, b - a, p - a);
     let (len1, len2) = (d1.length_squared(), d2.length_squared());
     let (along, c) = (d1.dot(d2), d1.dot(r));
@@ -477,6 +540,38 @@ pub(crate) mod tests {
             Vec3::Z * 2.0 * half,
             Vec3::X * 2.0 * half,
         )
+    }
+
+    #[test]
+    fn sphere_stops_at_the_first_wall() {
+        let mesh = StageMesh::new(
+            quad(Vec3::new(5.0, 0.0, -10.0), Vec3::Z * 20.0, Vec3::Y * 10.0)
+                .into_iter()
+                .chain(quad(
+                    Vec3::new(8.0, 0.0, -10.0),
+                    Vec3::Z * 20.0,
+                    Vec3::Y * 10.0,
+                )),
+        )
+        .unwrap();
+        let from = Vec3::new(0.0, 5.0, 0.0);
+        let hit = mesh
+            .cast_sphere(from, Vec3::new(10.0, 5.0, 0.0), 0.5)
+            .unwrap();
+        assert!((hit.center - Vec3::new(4.5, 5.0, 0.0)).length() < 0.01);
+        assert!((hit.normal - Vec3::NEG_X).length() < 0.01);
+        // A shallow angle, short of the wall, away from it, and past its end.
+        let hit = mesh
+            .cast_sphere(Vec3::new(4.0, 5.0, -8.0), Vec3::new(5.0, 5.0, 8.0), 0.5)
+            .unwrap();
+        assert!((hit.center.x - 4.5).abs() < 0.01, "{hit:?}");
+        assert!(mesh.cast_sphere(from, Vec3::new(4.4, 5.0, 0.0), 0.5).is_none());
+        let touching = Vec3::new(4.6, 5.0, 0.0);
+        assert!(mesh.cast_sphere(touching, from, 0.5).is_none());
+        assert!(
+            mesh.cast_sphere(Vec3::new(0.0, 5.0, 11.0), Vec3::new(20.0, 5.0, 11.0), 0.5)
+                .is_none()
+        );
     }
 
     /// Wall along Z at `x`, from the ground to `height`.

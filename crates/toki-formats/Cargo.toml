@@ -8,6 +8,9 @@ description = "Parsers for Dragon Ball Xenoverse 2 asset formats (CPK, EMD, EMB,
 [dependencies]
 byteorder.workspace = true
 glam.workspace = true
+# The battle sim samples animations through this crate, so its trig must give
+# the same bits on every platform. See docs/DETERMINISM.md.
+libm.workspace = true
 miniz_oxide.workspace = true
 thiserror.workspace = true
 
