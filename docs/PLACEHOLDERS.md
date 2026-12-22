@@ -20,7 +20,7 @@
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
 | Stage Shader & Reflections | Placeholder (mirrored pass + mist veil, no `.spm`) | `crates/toki-render/src/{stage.rs,shaders/stage.wgsl}` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
-| Stage Collision & Destruction | Placeholder (1m heightfield, static cylinder) | `crates/toki-sim/src/terrain.rs` | `#FMP` collision section, `NeStageBreak` |
+| Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
 | VFX / Particles / Audio / HUD | Not implemented | — | `MassPtcl`, `HudCockpit`, CRIWARE ADX2 |
 | Online Netcode (rollback) | Groundwork only (deterministic sim rules, snapshot/checksum, `SyncTest`, native-vs-wasm CI trace; no networking) | `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
@@ -33,7 +33,7 @@
 
 ### 1.1 Mobs (`XG::Game::Battle::Mob`)
 - **Current state:** `Fighter` (`crates/toki-sim/src/fighter.rs`) runs `Mob`'s update order: advance the action, sample input, evaluate the BCM tree (a match enters the skill state), else run the current share state. `crates/toki-sim/src/mob_state.rs` ports `MobStateShareBase` (`CheckMovementTransition`, `CheckCancelTransition`, `CheckMovementOrIdle`, the `CanEnter*` checks) and the Fw, Run, Rise, Fall, BoostDash (with the tap-to-step branch), Guard and Skill states. States play their actions from the character's `<CODE>_PLAYER.bac` (slot 0, ids from 0; `BacSet::share_base`), where the game keeps idle, run, fly, boost, step, rise, fall and guard; bodies move mainly by those actions' BAC movement items (per frame), plus EAN root motion on the step clips and the few velocities the states set in code. The move direction is the stick in world space (camera yaw applied); locked on, the fighter faces the target, plays the forward / back / side flight clip and moves along the stick (`Fighter::move_heading`). The renderer poses the model with the clip the action's main animation item names, at the sim's frame, and pins `b_C_Base` on the axes the sim already moves along. `ClassifyRelativeDir4` was read from the exe.
-- **Stand-ins in the share states:** Jump (landing tables and jump parameters are not decompiled) lifts off with the rise action; Rise/Fall fall back to Run's 0.125-per-frame vertical speed when their actions carry no vertical motion; turning toward the stick blends at the states' turn rates and locked states face the target at once; ground contact is the heightfield; lock-on distance rules, hover tilt, deflects, guard dash/run, ki-blast idle, suite height, Limit Burst, Flash Revive, stamina drain/break, transformations and remote/replay modes are not modeled. `HP`/`Ki`/stamina stay flat values.
+- **Stand-ins in the share states:** Jump (landing tables and jump parameters are not decompiled) lifts off with the rise action; Rise/Fall fall back to Run's 0.125-per-frame vertical speed when their actions carry no vertical motion; turning toward the stick blends at the states' turn rates and locked states face the target at once; lock-on distance rules, hover tilt, deflects, guard dash/run, ki-blast idle, suite height, Limit Burst, Flash Revive, stamina drain/break, transformations and remote/replay modes are not modeled. `HP`/`Ki`/stamina stay flat values.
 - **Unfinished: playtest of PR 5 (Dec 21, 2026).** Jerry accepted the share states as "good enough for now", not finished. Compared with the real game, these are wrong. Reference videos of each case are in Jerry's local `orig/` (game captures: never commit them).
   - **Movement is always airborne.** Ground and air are detected correctly, but `run_select_move_bac` puts a locked-on fighter in flight whenever it moves (a stand-in for `SelectMoveBac`'s lock-on distance rules, which are not ported), so it never runs on the ground while locked on.
   - **Guard + Heavy fires an attack.** Most characters' base BCM has no Guard + Heavy move for this situation (Ultra Instinct uses the chord for a charge skill). Here it starts BAC 476 (Goku: the Heavy + Ki rush animation) and the fighter snaps back to where it started when the action ends. Likely an activator condition or BCM field the port does not check yet, and a position hand-off at the action's end.
@@ -166,12 +166,17 @@
 
 ---
 
-## 5. Stage Collision & Destruction (`crates/toki-sim/src/terrain.rs`, `crates/toki-formats/src/fmp.rs`) — Placeholder
+## 5. Stage Collision & Destruction (`crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/{stage_mesh,terrain}.rs`) — Collision done, destruction missing
 
-- **Current placeholder:** Samples a 128×128 (1m cell) `Heightfield` from opaque visual triangles and clamps fighters to a hardcoded `arena_radius = 250m`, `ceiling = 200m` cylinder. Only entity `1` (`*s.nsk`, intact mesh) of `#FMP` destructibles is loaded.
+- **Current state:** The `#FMP` collision section (collider trees, layers, Havok tagfile shapes, primitives) is read into world-space triangles. Fighters are capsules of the size in their `.bcs` (header `+0x3C` height, `+0x40` radius), pushed out of walls and ceilings, with the game's floor ray (mid-body to 200 m below the feet), 0.2 m ground contact and 60° slope limit. Solid means the layers the game's `CheckBg` filter hits. Every battle stage was checked by pushing a body in 32 directions on foot, level, up and down: none gets out (`toki-cpk collision [CODE]...`).
+- **Stand-ins:**
+  - The push-out is our own (deepest contact first), not Havok's character proxy. Walking up steps, corners and slopes may feel slightly different.
+  - Fighters do not collide with each other, and the per-character size scales are not applied.
+  - Walking off a ledge leaves the fighter in the air; the game's own ledge handling is not decompiled.
+  - Split-screen and raid walls (`LOCALBATTLE`, `GBBBATTLE`, `ORERAID`) are always off. Water surfaces and event triggers are ignored.
+  - The lobby maps `BFlbn` and `BFlby` have no versus spawn markers, so fighters start outside their walls.
+  - Stages without collision data, and the training arena, still use the 1 m `Heightfield` and the arena cylinder. Maps older than `#FMP` version `0x20900` (a few `_EVE` and lobby maps) are not read.
 - **Needs reimplementation:**
-  - Parse the `#FMP` collision section (`+0x38` in `BFsei.map`: `Ground`, `Wall`, `InvisibleWall`, `BgObject`, `WaterSurface`, `COL_*` collision meshes/BVH) instead of raycasting visual meshes.
-  - Enforce stage walls, ceilings, and interior building collision (currently fighters can walk straight through building walls and climb onto rooftops via heightfield snapping).
   - Stage destruction (`NeStageBreak`): health/impact triggers on destructible `#FMP` objects, swapping intact entity `1` (`*s.nsk`) → fractured entity `0` (`*hNN.nsk`), piece physics, and `.ema` break animations.
 
 ---

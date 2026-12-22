@@ -14,6 +14,7 @@ path = "src/main.rs"
 glam.workspace = true
 toki-formats.workspace = true
 toki-render.workspace = true
+toki-sim.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true

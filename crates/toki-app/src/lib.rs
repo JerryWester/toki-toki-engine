@@ -208,7 +208,7 @@ impl App {
     }
 
     fn install_bundle(&mut self, bundle: BattleBundle) {
-        for w in &bundle.stage.warnings {
+        for w in bundle.stage.warnings.iter().chain(&bundle.stage.collision.warnings) {
             log::warn!("stage {}: {w}", bundle.stage.code);
         }
         for (_, chara) in &bundle.characters {
@@ -231,6 +231,12 @@ impl App {
             let Some(fighter) = self.world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
                 continue;
             };
+            if chara.body_height > 0.0 && chara.body_radius > 0.0 {
+                fighter.body = toki_sim::Body {
+                    height: chara.body_height,
+                    radius: chara.body_radius,
+                };
+            }
             match &chara.bcm {
                 Some(bcm) => {
                     log::info!(

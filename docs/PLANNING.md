@@ -112,11 +112,11 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   (PLACEHOLDERS.md 4.2). Only avatars and a few other characters need them.
 
 ### 1F. Stage collision (`#FMP` collision section)
-- Parse the `#FMP` collision data (ground, walls, invisible walls,
-  objects) and replace the 1 m heightfield and hard-coded arena
-  cylinder in `terrain.rs`.
-- Sim-side and deterministic: no float trig from the platform, fixed
-  iteration order.
+- Done: fighters collide with the ground, walls, invisible walls and
+  intact objects of every battle stage. What is simplified is listed in
+  PLACEHOLDERS.md 5.
+- Left for other items: camera clamping, and destruction (3F). The parsed
+  triangles keep their layer, so both can use them.
 
 ### 1G. Rollback session layer (no game logic needed)
 - Build the session on top of the existing `SyncTest`: input delay,

@@ -35,6 +35,7 @@ use glam::Vec3;
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::input::buttons as btn;
+use crate::stage_mesh::GROUND_CONTACT;
 
 /// `MobStateId` values the sim uses (`MobStateShareBase.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +109,6 @@ const JUMP_RISE_HOLD_SECONDS: f32 = 0.2;
 /// `g_riseHoverAlt140f6e508`: `MobShareStateRise` keeps rising until the
 /// body is this far off the ground (± 0.25) even if ascend is let go.
 const RISE_HOVER_ALT: f32 = 1.0;
-/// How close to the floor counts as ground contact (`MobCheckGroundContact`
-/// is a physics query, not decompiled).
-const GROUND_EPSILON: f32 = 0.05;
 
 /// `Mob` vf58 (0x1400c6120, read from the exe): whether a BCM entry's
 /// `+0x1c` mask lets it start from mob state `state` playing share action
@@ -407,10 +405,10 @@ impl Fighter {
         }
     }
 
-    /// `MobCheckGroundContact` (0x1400c3b30), against the heightfield the
-    /// fighter was last constrained to.
+    /// `MobCheckGroundContact` (0x1400c3b30): within 0.2 m of the floor the
+    /// fighter was last constrained to, and not on the way up.
     fn on_ground(&self) -> bool {
-        self.altitude() <= GROUND_EPSILON
+        self.altitude() <= GROUND_CONTACT && !(self.airborne && self.velocity.y > 0.0)
     }
 
     /// Height of the body's feet above the floor below.
@@ -1035,7 +1033,7 @@ mod tests {
     use crate::input::PlayerInput;
     use crate::pad::PadLayout;
     use crate::scenario::demo_bac_set;
-    use crate::terrain::Heightfield;
+    use crate::terrain::Terrain;
     use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 
     /// A fighter on flat ground with the demo `CMN.bac`, reading BCM bits
@@ -1054,8 +1052,9 @@ mod tests {
             ..Default::default()
         };
         f.update_command(&input, target);
+        let from = f.position;
         f.apply_input(&input, FIXED_DT);
-        f.constrain(&Heightfield::flat(0.0), 1000.0, 100.0);
+        f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
     }
 
     fn ticks(f: &mut Fighter, n: usize, buttons: u32, stick_y: i8) {
@@ -1093,8 +1092,9 @@ mod tests {
         let start = f.position;
         for _ in 0..30 {
             f.update_command(&input, target);
+            let from = f.position;
             f.apply_input(&input, FIXED_DT);
-            f.constrain(&Heightfield::flat(0.0), 1000.0, 100.0);
+            f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
         }
         assert_eq!(f.state.id, MobStateId::Run);
         assert!(f.facing.z > 0.9, "faces the target: {}", f.facing);

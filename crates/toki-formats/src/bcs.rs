@@ -168,6 +168,9 @@ pub struct BoneScale {
 pub struct Bcs {
     pub race: u8,
     pub gender: u8,
+    /// Height and radius of the collision capsule, in metres; 0 when unset.
+    pub body_height: f32,
+    pub body_radius: f32,
     /// Indexed by part set id; unused ids are `None`.
     pub part_sets: Vec<Option<PartSet>>,
     pub part_colors: Vec<Option<PartColors>>,
@@ -213,6 +216,8 @@ impl Bcs {
         Ok(Self {
             race: u8_at(d, 0x2C)?,
             gender: u8_at(d, 0x2D)?,
+            body_height: f32_at(d, 0x3C)?,
+            body_radius: f32_at(d, 0x40)?,
             part_sets,
             part_colors,
             bodies,
@@ -364,6 +369,8 @@ mod tests {
         put16(&mut d, 0x0C, 2);
         put32(&mut d, 0x18, 0x4C);
         d[0x2C] = 1;
+        put32(&mut d, 0x3C, 2.0f32.to_bits());
+        put32(&mut d, 0x40, 0.65f32.to_bits());
         let set = 0x60;
         put32(&mut d, 0x4C + 4, set as u32);
         put32(&mut d, set + 0x14, 10);
@@ -396,6 +403,7 @@ mod tests {
     fn parses_part_sets() {
         let bcs = Bcs::parse(&sample()).unwrap();
         assert_eq!((bcs.race, bcs.part_sets.len()), (1, 2));
+        assert_eq!((bcs.body_height, bcs.body_radius), (2.0, 0.65));
         assert!(bcs.part_set(0).is_none() && bcs.part_set(2).is_none());
         let set = bcs.part_set(1).unwrap();
         assert_eq!(set.iter().count(), 1);

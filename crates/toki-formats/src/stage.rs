@@ -12,10 +12,12 @@
 //! Nothing is ever written to disk.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 
 use crate::Result;
+use crate::collision::CollisionMesh;
 use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
@@ -91,6 +93,8 @@ pub struct StageDef {
     pub markers: HashMap<String, SpawnMarker>,
     /// True if the stage has a planar reflection floor (`WATER` + `REF00`).
     pub has_mirror_floor: bool,
+    /// Solid surfaces from the `.map`; empty when the stage has none.
+    pub collision: Arc<CollisionMesh>,
 }
 
 impl StageDef {
@@ -175,6 +179,7 @@ impl StageDef {
             instances,
             markers: HashMap::new(),
             has_mirror_floor,
+            collision: Arc::clone(&fmp.collision),
         };
         def.add_markers_from_fmp(fmp);
         def
@@ -238,6 +243,7 @@ impl StageDef {
             instances,
             markers: HashMap::new(),
             has_mirror_floor: false,
+            collision: Arc::default(),
         })
     }
 
@@ -369,6 +375,7 @@ pub struct StageAsset {
     pub textures: Vec<StageTexture>,
     pub markers: HashMap<String, SpawnMarker>,
     pub lighting: StageLighting,
+    pub collision: Arc<CollisionMesh>,
     pub warnings: Vec<String>,
 }
 
@@ -762,6 +769,7 @@ pub fn build_stage<'a>(
         textures: cache.textures,
         markers: def.markers.clone(),
         lighting,
+        collision: Arc::clone(&def.collision),
         warnings,
     })
 }

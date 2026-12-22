@@ -25,6 +25,7 @@ pub mod pad;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
+pub mod stage_mesh;
 pub mod terrain;
 
 use std::sync::Arc;
@@ -41,7 +42,8 @@ pub use mob_state::{MobShareState, MobStateId};
 pub use pad::{ButtonMap, PadLayout};
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
-pub use terrain::Heightfield;
+pub use stage_mesh::{Body, StageMesh};
+pub use terrain::{Heightfield, Terrain};
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.
 pub const TICK_RATE_HZ: f32 = 60.0;
@@ -77,10 +79,11 @@ pub struct BattleWorld {
     pub lock_on_target: Option<usize>,
     /// Battle-wide random source (`XG::Eva::EmRandom`).
     pub rng: EmRandom,
-    /// Walkable ground beneath fighters. Static stage data, shared between
+    /// The ground and walls around the fighters. Static stage data, shared between
     /// snapshots; never mutate it during a battle.
-    pub terrain: Arc<Heightfield>,
-    /// Horizontal battle boundary radius around the origin.
+    pub terrain: Arc<Terrain>,
+    /// Horizontal battle boundary radius around the origin. On stages with
+    /// collision data the walls come first; this only catches escapes.
     pub arena_radius: f32,
     /// Maximum flight altitude.
     pub ceiling: f32,
@@ -102,7 +105,7 @@ impl BattleWorld {
             player_index: 0,
             lock_on_target: Some(1),
             rng: EmRandom::new(DEFAULT_SEED),
-            terrain: Arc::new(Heightfield::flat(0.0)),
+            terrain: Arc::new(Terrain::flat(0.0)),
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
         }
@@ -172,9 +175,9 @@ impl BattleWorld {
             };
 
             let spawn = find_marker(&marker_name).unwrap_or(fallback);
-            let ground = self.terrain.height_at_point(spawn.position);
             // XV2 character origins are at the feet; our placeholder body is centered at +FIGHTER_HALF_HEIGHT.
-            let body_y = (spawn.position.y + FIGHTER_HALF_HEIGHT).max(ground + FIGHTER_HALF_HEIGHT);
+            let feet_y = self.terrain.spawn_height(spawn.position, fighter.body);
+            let body_y = feet_y + FIGHTER_HALF_HEIGHT;
             fighter.position = Vec3::new(spawn.position.x, body_y, spawn.position.z);
             fighter.facing = spawn.forward.normalize_or(Vec3::Z);
             fighter.velocity = Vec3::ZERO;
@@ -185,7 +188,7 @@ impl BattleWorld {
     /// Swaps in a loaded stage's ground and boundary, then spawns fighters via [`Self::init_positions`].
     pub fn apply_stage<F>(
         &mut self,
-        terrain: Heightfield,
+        terrain: Terrain,
         arena_radius: f32,
         ceiling: f32,
         find_marker: F,
@@ -223,8 +226,9 @@ impl BattleWorld {
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.update_command(&input, targets[i]);
+            let from = fighter.position;
             fighter.apply_input(&input, FIXED_DT);
-            fighter.constrain(&ground_terrain, self.arena_radius, self.ceiling);
+            fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
     }
 

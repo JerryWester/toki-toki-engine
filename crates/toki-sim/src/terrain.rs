@@ -1,8 +1,63 @@
 use glam::Vec3;
 
+use crate::stage_mesh::{Body, Moved, StageMesh};
+
+/// What fighters stand on and bump into. Static stage data.
+#[derive(Debug, Clone)]
+pub enum Terrain {
+    /// Ground heights only: the training arena, and stages whose map has no
+    /// collision section.
+    Heights(Heightfield),
+    /// The stage's own collision triangles.
+    Mesh(StageMesh),
+}
+
+impl Terrain {
+    pub fn flat(height: f32) -> Self {
+        Self::Heights(Heightfield::flat(height))
+    }
+
+    /// Where a body spawned at `feet` stands: never below the ground.
+    pub fn spawn_height(&self, feet: Vec3, body: Body) -> f32 {
+        const REACH: f32 = 200.0;
+        // A marker inside the ground: come out on top, but do not mistake
+        // the arena's lid for the ground.
+        const BURIED: f32 = 10.0;
+        let ground = match self {
+            Self::Heights(h) => Some(h.height_at_point(feet)),
+            Self::Mesh(m) => m
+                .floor_below(feet + Vec3::Y * body.height * 0.5, REACH)
+                .or_else(|| m.ceiling_above(feet, BURIED)),
+        };
+        ground.map_or(feet.y, |g| g.max(feet.y))
+    }
+
+    /// Moves a body from `from` to `to` (feet positions) as far as the
+    /// stage allows.
+    pub fn move_body(&self, from: Vec3, to: Vec3, body: Body, airborne: bool) -> Moved {
+        match self {
+            Self::Heights(h) => {
+                let floor = h.height_at_point(to);
+                let y = if airborne { to.y.max(floor) } else { floor };
+                Moved {
+                    feet: Vec3::new(to.x, y, to.z),
+                    floor,
+                }
+            }
+            Self::Mesh(m) => m.move_body(from, to, body, airborne),
+        }
+    }
+}
+
+impl From<Heightfield> for Terrain {
+    fn from(h: Heightfield) -> Self {
+        Self::Heights(h)
+    }
+}
+
 /// Coarse ground-height grid used to keep fighters on top of stage geometry.
 ///
-/// Built once from stage collision-relevant meshes; queried with bilinear-free
+/// Built once from the stage's visible meshes when it has no collision data; queried with bilinear-free
 /// nearest-cell lookup (cheap, deterministic, and plenty for a first pass).
 #[derive(Debug, Clone)]
 pub struct Heightfield {

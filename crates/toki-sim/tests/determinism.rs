@@ -7,38 +7,64 @@
 //! CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test -p toki-sim --target wasm32-wasip1
 //! ```
 
-use std::sync::Arc;
-
-use toki_sim::scenario::{ScriptedInputs, demo_bac_set, demo_bcm};
-use toki_sim::{BattleWorld, BcmSet, Simulation, SpawnTransform, SyncTest};
+use toki_sim::scenario::{ScriptedInputs, demo_world};
+use toki_sim::{BattleWorld, FIGHTER_HALF_HEIGHT, Simulation, SyncTest};
 
 const FRAMES: usize = 1200; // 20 seconds at 60 Hz.
 const ROLLBACK_FRAMES: usize = 8;
 
 fn world() -> BattleWorld {
-    let mut world = BattleWorld::new_training_arena();
-    world.init_positions(false, |_| None::<SpawnTransform>);
-    let bcm = Arc::new(BcmSet::with_base(demo_bcm()));
-    let bac = Arc::new(demo_bac_set());
-    for f in &mut world.fighters {
-        f.set_bcm(Arc::clone(&bcm));
-        f.set_bac(Arc::clone(&bac));
-    }
-    world
+    demo_world(false)
 }
 
 /// Every frame, roll back 8 frames and re-simulate them; the checksums must
 /// match the first simulation exactly.
 #[test]
 fn sync_test_rolls_back_every_frame() {
-    let mut inputs = ScriptedInputs::new(1, 2);
-    let mut test = SyncTest::new(world(), ROLLBACK_FRAMES);
-    for _ in 0..FRAMES {
-        if let Err(desync) = test.advance(&inputs.next_tick()) {
-            panic!("{desync}");
+    for walled in [false, true] {
+        let mut inputs = ScriptedInputs::new(1, 2);
+        let mut test = SyncTest::new(demo_world(walled), ROLLBACK_FRAMES);
+        for _ in 0..FRAMES {
+            if let Err(desync) = test.advance(&inputs.next_tick()) {
+                panic!("{desync}");
+            }
+        }
+        assert_eq!(test.frame(), FRAMES as u64);
+    }
+}
+
+/// Mashing for a minute never gets a fighter through the stage's walls, and
+/// does run into them.
+#[test]
+fn walled_stage_holds_the_fighters() {
+    let mut touched_wall = false;
+    let mut stood_on_platform = false;
+    for seed in 1..=4 {
+        let mut w = demo_world(true);
+        let mut inputs = ScriptedInputs::new(seed, 2);
+        for frame in 0..3600 {
+            w.advance(&inputs.next_tick());
+            for f in &w.fighters {
+                let p = f.position;
+                let side = 20.0 - f.body.radius;
+                assert!(
+                    p.x.abs() < side + 0.02 && p.z.abs() < side + 0.02,
+                    "seed {seed} frame {frame}: {} at {p}",
+                    f.name
+                );
+                let feet = p.y - FIGHTER_HALF_HEIGHT;
+                assert!(
+                    (0.0..=15.0 - f.body.height + 0.02).contains(&feet),
+                    "seed {seed} frame {frame}: {} feet at {feet}",
+                    f.name
+                );
+                touched_wall |= p.x.abs().max(p.z.abs()) > side - 0.02;
+                stood_on_platform |= !f.airborne && (feet - 3.5).abs() < 0.01;
+            }
         }
     }
-    assert_eq!(test.frame(), FRAMES as u64);
+    assert!(touched_wall);
+    assert!(stood_on_platform);
 }
 
 /// Two independent runs of the same inputs agree on every frame.
