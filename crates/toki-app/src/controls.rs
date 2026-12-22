@@ -17,23 +17,27 @@ use std::sync::Arc;
 
 use toki_sim::input::pad;
 use toki_sim::math::radians_to_bam16;
-use toki_sim::{ButtonMap, FlickAssist, PadLayout, PlayerInput};
+use toki_sim::{ButtonMap, CameraOptions, FlickAssist, PadLayout, PlayerInput};
 use winit::keyboard::KeyCode;
 
 /// What the keyboard drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlMode {
-    /// WASD flies the free camera (the original model-viewer behaviour).
+    /// Debug view: WASD flies the free camera.
     FreeCamera,
-    /// WASD and the action keys drive player 1; the mouse still looks.
+    /// The battle camera follows player 1, whom WASD and the action keys
+    /// drive. Mouse, arrows and right stick turn it without a lock-on.
     Fighter,
+    /// The same with the camera of two players on one screen.
+    SharedScreen,
 }
 
 impl ControlMode {
     pub fn toggled(self) -> Self {
         match self {
             Self::FreeCamera => Self::Fighter,
-            Self::Fighter => Self::FreeCamera,
+            Self::Fighter => Self::SharedScreen,
+            Self::SharedScreen => Self::FreeCamera,
         }
     }
 
@@ -41,6 +45,7 @@ impl ControlMode {
         match self {
             Self::FreeCamera => "free camera",
             Self::Fighter => "fighter",
+            Self::SharedScreen => "fighter, shared screen camera",
         }
     }
 }
@@ -69,6 +74,7 @@ pub struct ControlSettings {
     pub keys: Vec<(KeyCode, u32)>,
     pub buttons: ButtonMap,
     pub flick_assist: FlickAssist,
+    pub camera: CameraOptions,
 }
 
 impl Default for ControlSettings {
@@ -77,6 +83,7 @@ impl Default for ControlSettings {
             keys: DEFAULT_KEYS.to_vec(),
             buttons: ButtonMap::default(),
             flick_assist: FlickAssist::Original,
+            camera: CameraOptions::default(),
         }
     }
 }
@@ -87,8 +94,9 @@ impl ControlSettings {
     }
 
     /// Applies a `controls.cfg` on top of these settings. Each line is
-    /// `key <KeyName> = <pad>`, `<function> = <pad>` or `flick_assist = original|lenient`; `#` starts a comment. Returns
-    /// one message per line it could not use.
+    /// `key <KeyName> = <pad>`, `<function> = <pad>` or an option such as
+    /// `flick_assist = original|lenient`; `#` starts a comment. Returns one
+    /// message per line it could not use.
     pub fn apply_config(&mut self, text: &str) -> Vec<String> {
         let mut errors = Vec::new();
         let mut keys_reset = false;
@@ -145,6 +153,27 @@ impl ControlSettings {
                         ));
                     }
                 };
+                return Ok(());
+            }
+            "camera_speed" => {
+                self.camera.speed = value
+                    .parse()
+                    .ok()
+                    .filter(|speed| (1..=10).contains(speed))
+                    .ok_or_else(|| format!("camera_speed is 1 to 10, not `{value}`"))?;
+                return Ok(());
+            }
+            "camera_invert_x" | "camera_invert_y" => {
+                let invert = match value {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(format!("{name} is `yes` or `no`, not `{value}`")),
+                };
+                if name == "camera_invert_x" {
+                    self.camera.invert_x = invert;
+                } else {
+                    self.camera.invert_y = invert;
+                }
                 return Ok(());
             }
             _ => {}
@@ -256,19 +285,19 @@ pub struct DeviceState {
     pub buttons: u32,
     /// Stick `(x, y)`: `+x` right, `+y` forward, each in `[-1, 1]`.
     pub stick: (f32, f32),
+    /// Right stick, same axes. Stays local: it only turns the camera.
+    pub look: (f32, f32),
 }
 
 impl DeviceState {
     /// Merges another device: buttons are OR-ed, the more tilted stick wins.
     pub fn merge(self, other: DeviceState) -> DeviceState {
         let tilt = |s: (f32, f32)| s.0 * s.0 + s.1 * s.1;
+        let more = |a, b| if tilt(b) > tilt(a) { b } else { a };
         DeviceState {
             buttons: self.buttons | other.buttons,
-            stick: if tilt(other.stick) > tilt(self.stick) {
-                other.stick
-            } else {
-                self.stick
-            },
+            stick: more(self.stick, other.stick),
+            look: more(self.look, other.look),
         }
     }
 
@@ -303,6 +332,10 @@ pub fn keyboard_state(keys: &HashSet<KeyCode>, bindings: &[(KeyCode, u32)]) -> D
     } else {
         (x, y)
     };
+    s.look = (
+        axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
+        axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
+    );
     s
 }
 
@@ -365,13 +398,17 @@ impl Gamepads {
                     s.buttons |= bits;
                 }
             }
-            let (x, y) = (gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY));
-            const DEADZONE: f32 = 0.15;
-            s.stick = if x * x + y * y < DEADZONE * DEADZONE {
-                (0.0, 0.0)
-            } else {
-                (x, y)
+            let tilt = |x: Axis, y: Axis| {
+                const DEADZONE: f32 = 0.15;
+                let (x, y) = (gp.value(x), gp.value(y));
+                if x * x + y * y < DEADZONE * DEADZONE {
+                    (0.0, 0.0)
+                } else {
+                    (x, y)
+                }
             };
+            s.stick = tilt(Axis::LeftStickX, Axis::LeftStickY);
+            s.look = tilt(Axis::RightStickX, Axis::RightStickY);
             return s;
         }
         DeviceState::default()
@@ -391,14 +428,18 @@ mod tests {
              descend = lt\n\
              boost_hold_frames = 8\n\
              flick_assist = lenient\n\
+             camera_speed = 8\n\
+             camera_speed = 11\n\
+             camera_invert_y = yes\n\
              key KeyJ = x\n\
              key ShiftLeft = lb  # now boost/step\n\
              bogus = a\n",
         );
-        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(s.buttons.boost_step, pad::LB);
         assert_eq!(s.buttons.descend, pad::LT);
         assert_eq!(s.flick_assist, FlickAssist::Lenient);
+        assert_eq!((s.camera.speed, s.camera.invert_x, s.camera.invert_y), (8, false, true));
         assert_eq!(
             s.keys,
             vec![(KeyCode::KeyJ, pad::WEST), (KeyCode::ShiftLeft, pad::LB)]

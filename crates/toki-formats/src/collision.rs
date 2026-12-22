@@ -5,7 +5,8 @@
 //! settings. The shapes themselves are Havok tagfiles ([`crate::havok`]) or
 //! plain primitives.
 //!
-//! Everything a fighter can touch is flattened into world-space triangles.
+//! Everything a fighter or the camera can touch is flattened into
+//! world-space triangles.
 //! Only the intact state of destructible objects is read.
 
 use glam::{Mat4, Vec3};
@@ -33,6 +34,7 @@ pub mod layer {
     pub const BG_OBJECT: u32 = 4;
     pub const BG_OBJECT_BIG: u32 = 9;
     pub const INVISIBLE_WALL_CAMERA: u32 = 12;
+    pub const CAMERA_ONLY: u32 = 13;
 
     /// The layers the game's `CheckBg` ray tests hit. The rest are broken
     /// pieces, water, event triggers and camera-only walls.
@@ -40,6 +42,14 @@ pub mod layer {
         matches!(
             layer,
             GROUND | WALL | INVISIBLE_WALL | BG_OBJECT | BG_OBJECT_BIG | INVISIBLE_WALL_CAMERA
+        )
+    }
+
+    /// The layers that stop the battle camera (`Camera`, layer 22).
+    pub fn stops_camera(layer: u32) -> bool {
+        matches!(
+            layer,
+            GROUND | WALL | BG_OBJECT | BG_OBJECT_BIG | INVISIBLE_WALL_CAMERA | CAMERA_ONLY
         )
     }
 }
@@ -51,11 +61,11 @@ const MODE_OBJECTS: [&str; 3] = ["LOCALBATTLE", "GBBBATTLE", "ORERAID"];
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CollisionTriangle {
     pub vertices: [Vec3; 3],
-    /// One of the solid [`layer`]s.
+    /// A [`layer`] that stops fighters, the camera or both.
     pub layer: u32,
 }
 
-/// A stage's solid surfaces in world space.
+/// A stage's solid surfaces in world space, and those only the camera hits.
 #[derive(Debug, Clone, Default)]
 pub struct CollisionMesh {
     pub triangles: Vec<CollisionTriangle>,
@@ -64,6 +74,14 @@ pub struct CollisionMesh {
 }
 
 impl CollisionMesh {
+    /// The triangles on the layers a filter keeps, such as [`layer::is_solid`].
+    pub fn on_layers(&self, keep: fn(u32) -> bool) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        self.triangles
+            .iter()
+            .filter(move |t| keep(t.layer))
+            .map(|t| t.vertices)
+    }
+
     /// Reads the collision section of an `#FMP` file. `objects` holds the
     /// name, record offset and transform of each placed object.
     pub(crate) fn from_fmp<'a>(
@@ -164,7 +182,7 @@ impl ColliderTree<'_> {
                 None if i < layer_count => u32_at(d, layers + i * 8)?,
                 None => continue,
             };
-            if !layer::is_solid(layer) {
+            if !(layer::is_solid(layer) || layer::stops_camera(layer)) {
                 continue;
             }
             let parts = u32_at(d, shapes + i * 8 + 4)? as usize;
