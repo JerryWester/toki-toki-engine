@@ -11,13 +11,14 @@ use toki_formats::esk::Esk;
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
-    DrawMaterial, FallbackTextures, FrameConstants, GameDraw, GameShaderCache, SharedCbuffers,
-    TextureRole, VertexSource, texture_role, write_mips,
+    Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, MaterialState, SceneTextures,
+    SharedCbuffers, TextureRole, VertexSource, texture_role, write_mips,
 };
 
 pub const MAX_BONES: usize = 192;
 
-use crate::camera::SceneView;
+use crate::camera::{SceneTargets, SceneView};
+use crate::shadow::ShadowMap;
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -83,6 +84,7 @@ struct CharaDrawCall {
     first_index: u32,
     index_count: u32,
     base_vertex: i32,
+    casts_shadow: bool,
     /// Set when the material's technique runs with the game's own shader.
     game: Option<GameDraw>,
 }
@@ -90,6 +92,8 @@ struct CharaDrawCall {
 /// Shared WebGPU pipelines and bind group layouts for all skinned characters.
 pub struct CharaPipeline {
     pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow: ShadowMap,
     pose_bgl: wgpu::BindGroupLayout,
     material_bgl: wgpu::BindGroupLayout,
     data_sampler: wgpu::Sampler,
@@ -97,12 +101,7 @@ pub struct CharaPipeline {
 }
 
 impl CharaPipeline {
-    pub fn new(
-        device: &wgpu::Device,
-        camera_bgl: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        depth_format: wgpu::TextureFormat,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, targets: &SceneTargets) -> Self {
         let pose_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chara-pose-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -144,7 +143,11 @@ impl CharaPipeline {
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("chara-pipeline-layout"),
-            bind_group_layouts: &[Some(camera_bgl), Some(&pose_bgl), Some(&material_bgl)],
+            bind_group_layouts: &[
+                Some(targets.camera_bgl),
+                Some(&pose_bgl),
+                Some(&material_bgl),
+            ],
             immediate_size: 0,
         });
 
@@ -161,7 +164,7 @@ impl CharaPipeline {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: targets.color_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -173,7 +176,7 @@ impl CharaPipeline {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
+                format: targets.depth_format,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
@@ -206,8 +209,19 @@ impl CharaPipeline {
             ..Default::default()
         });
 
+        let shadow_pipeline = targets.shadow.caster_pipeline(
+            device,
+            "chara-shadow",
+            "vs_skinned",
+            None,
+            GpuSkinnedVertex::layout(),
+            &pose_bgl,
+        );
+
         Self {
             pipeline,
+            shadow_pipeline,
+            shadow: targets.shadow.clone(),
             pose_bgl,
             material_bgl,
             data_sampler,
@@ -340,7 +354,7 @@ impl CharaGpu {
             })
             .collect();
         let mut shared_cbuffers = SharedCbuffers::default();
-        let fallback = FallbackTextures::new(device, queue);
+        let scene_textures = SceneTextures::new(device, queue, &shared.shadow);
 
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
@@ -433,7 +447,7 @@ impl CharaGpu {
                         technique,
                         material,
                         &mut shared_cbuffers,
-                        &fallback,
+                        &scene_textures,
                         |b| {
                             use toki_formats::dxbc::wgsl::{ResourceKind, TextureDim};
                             if matches!(
@@ -470,6 +484,7 @@ impl CharaGpu {
                 first_index,
                 index_count: d.indices.len() as u32,
                 base_vertex,
+                casts_shadow: MaterialState::from_emm(d.emm.as_ref()).blend == Blend::Opaque,
                 game,
             });
         }
@@ -544,6 +559,7 @@ impl CharaGpu {
             projection: view.projection,
             model: self.model,
             eye: view.eye,
+            shadow: &view.shadow,
             lighting: view.lighting,
             light: view.lighting.chara_light_world(view.view),
             hemisphere: view.lighting.chara_hemisphere,
@@ -660,6 +676,21 @@ impl CharaGpu {
         queue.write_buffer(&self.pose_buffer, 0, bytemuck::bytes_of(&pose));
         self.model = model;
         self.skin = skin;
+    }
+
+    /// Draws the fighter into the shadow map (after [`Self::update_pose`]).
+    pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass, shared: &CharaPipeline) {
+        pass.set_pipeline(&shared.shadow_pipeline);
+        pass.set_bind_group(1, &self.pose_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for d in self.draws.iter().filter(|d| d.casts_shadow) {
+            pass.draw_indexed(
+                d.first_index..d.first_index + d.index_count,
+                d.base_vertex,
+                0..1,
+            );
+        }
     }
 
     pub fn draw<'a>(

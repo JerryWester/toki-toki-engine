@@ -25,9 +25,7 @@
 //! - Fade (`g_vFadeMulti/Rim/Add_PS`): `EmShaderContext` defaults.
 //!
 //! Anything else keeps the default stored in the shader, or zero.
-//!
-//! There is no shadow map yet: shadow lookups are given a map that is lit
-//! everywhere.
+//! - Shadow map lookups: [`crate::shadow`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -40,6 +38,7 @@ use toki_formats::shader_archive::ShaderArchive;
 use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
 use crate::lighting::{HemisphereLight, KeyLight, SceneLighting};
+use crate::shadow::{ShadowFrame, ShadowMap};
 
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
 pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
@@ -464,68 +463,24 @@ fn validate(source: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stand-ins for textures the engine does not produce yet.
-pub struct FallbackTextures {
-    /// A shadow map at the far plane, and its comparison sampler: lit everywhere.
-    shadow: wgpu::TextureView,
-    shadow_sampler: wgpu::Sampler,
+/// Textures that do not come from the material: the shadow map, and a
+/// stand-in for a missing cubemap.
+pub struct SceneTextures {
+    shadow: ShadowMap,
     /// A 1x1 mid-grey environment cubemap.
     cube: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
 }
 
-impl FallbackTextures {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let one = wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        };
-        let shadow = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("lit-shadow-map"),
-                size: one,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        // Depth textures are filled by a clear.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear-lit-shadow-map"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &shadow,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        queue.submit([encoder.finish()]);
-
+impl SceneTextures {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, shadow: &ShadowMap) -> Self {
         let grey = toki_formats::dds::RgbaImage {
             width: 1,
             height: 1,
             mips: vec![vec![128, 128, 128, 255]],
         };
         Self {
-            shadow,
-            shadow_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("shadow-sampler"),
-                compare: Some(wgpu::CompareFunction::LessEqual),
-                ..Default::default()
-            }),
+            shadow: shadow.clone(),
             cube: upload_cube(device, queue, &vec![grey; 6]),
             linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("game-linear-sampler"),
@@ -699,14 +654,14 @@ impl SharedCbuffers {
 impl GameDraw {
     /// Binds a technique for one material. `texture` and `sampler` pick the
     /// caller's resources by the shader's name for them; the shadow map and a
-    /// missing cubemap come from `fallback`. `None` when the caller has no
+    /// missing cubemap come from `scene`. `None` when the caller has no
     /// texture for one of the slots.
     pub fn new<'a>(
         device: &wgpu::Device,
         technique: Arc<GameTechnique>,
         material: DrawMaterial,
         shared: &mut SharedCbuffers,
-        fallback: &'a FallbackTextures,
+        scene: &'a SceneTextures,
         texture: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::TextureView>,
         sampler: impl Fn(&wgsl::ResourceBinding) -> Option<&'a wgpu::Sampler>,
     ) -> Option<Self> {
@@ -718,21 +673,21 @@ impl GameDraw {
                 ResourceKind::Texture {
                     sample: TextureSample::Depth,
                     ..
-                } => Some(wgpu::BindingResource::TextureView(&fallback.shadow)),
+                } => Some(wgpu::BindingResource::TextureView(&scene.shadow.view)),
                 ResourceKind::Texture {
                     dim: TextureDim::Cube,
                     ..
                 } => Some(wgpu::BindingResource::TextureView(
-                    texture(b).unwrap_or(&fallback.cube),
+                    texture(b).unwrap_or(&scene.cube),
                 )),
                 ResourceKind::Texture { .. } => {
                     Some(wgpu::BindingResource::TextureView(texture(b)?))
                 }
                 ResourceKind::Sampler { comparison: true } => {
-                    Some(wgpu::BindingResource::Sampler(&fallback.shadow_sampler))
+                    Some(wgpu::BindingResource::Sampler(&scene.shadow.sampler))
                 }
                 ResourceKind::Sampler { .. } => Some(wgpu::BindingResource::Sampler(
-                    sampler(b).unwrap_or(&fallback.linear_sampler),
+                    sampler(b).unwrap_or(&scene.linear_sampler),
                 )),
             });
         }
@@ -816,6 +771,7 @@ pub struct FrameConstants<'a> {
     pub model: Mat4,
     /// Camera position in world space.
     pub eye: Vec3,
+    pub shadow: &'a ShadowFrame,
     pub lighting: &'a SceneLighting,
     /// The light and ambient of this model's group (fighters or stage), with
     /// the light's direction in world space.
@@ -1015,11 +971,10 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
         "g_vFogMultiColor" => v4(lit.fog.multiply),
         "g_vFogAddColor" => v4(lit.fog.add),
-        // Shadow lookups always hit the centre of the lit map.
-        "g_mWLPB_SM" => Some([[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0]].concat()),
-        "g_vShadowMap" => Some(vec![1.0, 1.0, 0.0, 0.0]),
-        "g_vShadowColor" => v4(lit.shadow_color),
-        "g_vShadowParam" => Some(vec![0.0, 1.0, 0.0, 0.0]),
+        "g_mWLPB_SM" => Some(rows(frame.shadow.lookup(frame.model), 4)),
+        "g_vShadowMap" => v4(frame.shadow.map),
+        "g_vShadowColor" => v4(lit.shadow.color.into()),
+        "g_vShadowParam" => v4(frame.shadow.fade),
         "g_vFadeMulti" => Some(vec![1.0, 1.0, 1.0, 0.0]),
         "g_vAltFadeMulti" => Some(vec![1.0; 4]),
         // DynToon light: no colour without an added point light, base alpha 1.
@@ -1213,12 +1168,19 @@ mod tests {
         }
     }
 
+    const SHADOW: ShadowFrame = ShadowFrame {
+        view_proj: Mat4::IDENTITY,
+        map: Vec4::ZERO,
+        fade: Vec4::ZERO,
+    };
+
     fn frame<'a>(lighting: &'a SceneLighting, skin: &'a [Mat4]) -> FrameConstants<'a> {
         FrameConstants {
             view: Mat4::IDENTITY,
             projection: Mat4::IDENTITY,
             model: Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)),
             eye: Vec3::new(1.0, 2.0, -3.0),
+            shadow: &SHADOW,
             lighting,
             light: lighting.stage_light,
             hemisphere: lighting.stage_hemisphere,

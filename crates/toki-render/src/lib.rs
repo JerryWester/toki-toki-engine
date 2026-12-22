@@ -6,6 +6,7 @@ pub mod game_shader;
 pub mod lighting;
 pub mod loading;
 pub mod post;
+pub mod shadow;
 pub mod stage;
 
 #[cfg(test)]
@@ -20,12 +21,13 @@ use toki_formats::stage::StageAsset;
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 
-use crate::camera::{CameraUniform, SceneView};
+use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
 use crate::post::{PostPass, SCENE_FORMAT};
+use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::stage::StageGpu;
 
 /// Cross-fade between two action clips. BAC animation items carry their own
@@ -43,6 +45,7 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
     post: PostPass,
+    shadow: ShadowMap,
     camera_buffer: wgpu::Buffer,
     camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
@@ -155,7 +158,16 @@ impl Renderer {
         });
 
         let loading_screen = LoadingScreen::new(&device, config.format);
-        let chara_pipeline = CharaPipeline::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
+        let shadow = ShadowMap::new(&device);
+        let chara_pipeline = CharaPipeline::new(
+            &device,
+            &SceneTargets {
+                camera_bgl: &camera_bgl,
+                color_format: SCENE_FORMAT,
+                depth_format: DEPTH_FORMAT,
+                shadow: &shadow,
+            },
+        );
 
         Ok(Self {
             surface,
@@ -164,6 +176,7 @@ impl Renderer {
             config,
             depth_view,
             post,
+            shadow,
             camera_buffer,
             camera_bgl,
             camera_bind_group,
@@ -193,9 +206,12 @@ impl Renderer {
         self.stage = Some(StageGpu::new(
             &self.device,
             &self.queue,
-            &self.camera_bgl,
-            SCENE_FORMAT,
-            DEPTH_FORMAT,
+            &SceneTargets {
+                camera_bgl: &self.camera_bgl,
+                color_format: SCENE_FORMAT,
+                depth_format: DEPTH_FORMAT,
+                shadow: &self.shadow,
+            },
             stage,
             self.game_shaders.as_mut(),
         ));
@@ -307,6 +323,14 @@ impl Renderer {
                 view: view_matrix,
                 projection,
                 eye: camera.eye,
+                shadow: ShadowFrame::new(
+                    &self.lighting.shadow,
+                    self.lighting.stage_light.direction,
+                    view_matrix,
+                    projection,
+                    camera.eye,
+                    camera.target,
+                ),
                 lighting: &self.lighting,
                 time: world.elapsed_seconds(),
                 screen: (self.config.width, self.config.height),
@@ -344,6 +368,17 @@ impl Renderer {
                     chara.update_game_constants(&self.queue, &scene);
                 }
             }
+
+            let mut pass = self
+                .shadow
+                .begin(&self.queue, &mut encoder, &scene.shadow, scene.time);
+            stage.draw_shadow(&mut pass);
+            for fighter in &world.fighters {
+                if let Some(chara) = self.characters.get(&fighter.id) {
+                    chara.draw_shadow(&mut pass, &self.chara_pipeline);
+                }
+            }
+            drop(pass);
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("battle-main-pass"),

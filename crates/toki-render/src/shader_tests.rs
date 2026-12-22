@@ -60,6 +60,19 @@ fn post_shader_matches_uniform() {
 }
 
 #[test]
+fn shadow_shader_matches_uniforms() {
+    let m = parse("shadow.wgsl", include_str!("shaders/shadow.wgsl"));
+    assert_eq!(
+        struct_size(&m, "ShadowUniform") as usize,
+        std::mem::size_of::<crate::shadow::ShadowUniform>()
+    );
+    assert_eq!(
+        struct_size(&m, "Material") as usize,
+        crate::stage::GPU_MATERIAL_SIZE
+    );
+}
+
+#[test]
 fn loading_shader_validates() {
     parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
 }

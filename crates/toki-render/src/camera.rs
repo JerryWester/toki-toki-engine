@@ -2,6 +2,15 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 use crate::lighting::SceneLighting;
+use crate::shadow::{ShadowFrame, ShadowMap};
+
+/// What every pipeline that draws into the scene is built against.
+pub struct SceneTargets<'a> {
+    pub camera_bgl: &'a wgpu::BindGroupLayout,
+    pub color_format: wgpu::TextureFormat,
+    pub depth_format: wgpu::TextureFormat,
+    pub shadow: &'a ShadowMap,
+}
 
 /// The camera and scene state one frame is drawn with.
 pub struct SceneView<'a> {
@@ -9,6 +18,7 @@ pub struct SceneView<'a> {
     pub projection: Mat4,
     /// Camera position in world space.
     pub eye: Vec3,
+    pub shadow: ShadowFrame,
     pub lighting: &'a SceneLighting,
     /// Seconds of stage time.
     pub time: f32,
