@@ -16,7 +16,7 @@
 | **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-sim/src/pad.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
 | **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
-| **Camera System** | **Placeholder** (free-moving flycam for map/model inspection) | `crates/toki-sim/src/camera.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
+| **Camera System** | **Partly ported** (`CameraDefault`: lock-on framing, free look, walls, ground, hover sway; stand-in framing values, no effects or other cameras) | `crates/toki-sim/src/{default_camera,camera}.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
 | Stage Shader & Reflections | Partial (game shaders, shadows, floor reflections and water) | `crates/toki-render/src/{stage,reflection,scene_depth,screen_reflection}.rs`, `crates/toki-render/src/shaders/stage.wgsl` | `render_pass_x64/Game/Common/*` |
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
@@ -91,15 +91,20 @@
 
 ---
 
-## 2. Camera System (`crates/toki-sim/src/camera.rs`) — Placeholder
+## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
 
-- **Current placeholder:** `BattleCamera` is a free-moving 3D flycam (`WASD`, `Space`/`E`/`C`/`Q`, mouse drag / arrow keys, `Shift`/`Alt` speed, scroll dolly, `R` reset) initialized behind P1 on stage load for inspecting stages and characters.
-- **Needs reimplementation & accuracy check (`CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent`, `EmCamera`):**
-  - Dynamic lock-on framing (distance, pitch, lateral shoulder offset, and FOV scaling based on separation, elevation delta, and combat state such as Boost Dash, knockback, or close-quarters combos).
-  - Free-camera vs. lock-on transitions, target-switch smoothing, and camera roll (`EmCamera::m_roll`).
-  - Stage collision clamping so the camera never clips behind walls or beneath the ground.
-  - `.cam.ean` animation playback (`EmCamera::AssignMotion`) for intros, throws, ultimates, and finishers.
-  - Local VS shared camera (`CameraLocal`) and scouter camera (`CameraScouter`).
+- **Ported:** `DefaultCamera` follows the decomp's `CameraDefault` and `CameraBase::vf02`/`vf30`-`vf34`: the near and far view sets blended by distance and height, the angle kept to the target line (with the swing-out while attacking and the mirroring when fighters pass each other), pitch limits, lock-on and release, stick and mouse look without a target, walls (side switch, sliding along them), ground and hover sway. It is local to each machine; only its yaw reaches the sim, in `PlayerInput`. `Tab` switches to the debug flycam (`BattleCamera`).
+- **Stand-ins, to replace with the game's values or code:**
+  - **All framing values** (`CameraParams::STAND_IN`): distances, angles, heights, FOV and turn rates were picked to frame both fighters. The game reads them per character from a table of 0x194-byte records (`CameraSkillData`, looked up by `0x14085c620`; the ids are `Mob +0xc8`-`+0xd4`, and 999 is the common record). The file behind that table is not identified yet.
+  - `GetWallDistance` (`0x140098e10`): 0.3 is a guess.
+  - `StopAtWall` (`0x1400ba030`) and `StopAtHit` (`0x1400ba600`): here a sphere cast against the stage. That `StopAtWall` lets the camera through the ground from above is inferred from `KeepAboveGround` and `UpdateUnderGround`.
+  - `SnapRates` (`0x140098560`): sets both follow rates to 1 for good, from the decomp's comment; its 15 bytes are not decompiled.
+  - `GetAxisAngle` (`0x140279130`): the sign of the turn is the one that keeps the view still.
+  - The mouse's pitch factor is the yaw's 0.005; the decomp has 0.05.
+  - After a reset the camera starts at half the angle limit, to one side of the target line.
+  - The lock-on button takes the first opponent; the game's target search is in `Mob`.
+- **Not ported:** shakes and the other timed effects (`vf37`-`vf61`), a move's camera tracks (`vf08`-`vf18`, `UpdateTracks` `0x14009b350`; BAC type 0x0a), camera scenes (`CameraScene`), sets for giant characters and forms, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
+- **Other cameras:** `.cam.ean` playback (`EmCamera::AssignMotion`), split-screen (`CameraLocal`), events (`CameraEvent`) and scouter (`CameraScouter`).
 
 ---
 

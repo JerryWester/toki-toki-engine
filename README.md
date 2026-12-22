@@ -73,9 +73,11 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Q` | Guard |
 | `U` | Super menu |
 | `H` / `Y` | Stamina break (heavy / light) in one press |
-| `Tab` | Switch the keyboard between the free camera and player 1 |
+| `F` | Lock on / release |
+| Mouse drag, arrows, right stick | Turn the camera (without a lock-on) |
+| `R` | Put the camera back behind player 1 |
+| `Tab` | Switch between the battle camera and the debug free camera |
 
 Keys, gamepad buttons and the stamina-break assist can be changed in
 `controls.cfg`; see [docs/CONTROLS.md](docs/CONTROLS.md).
-| `←` / `→` | Orbit camera yaw |
 | `Esc` | Quit (native) |

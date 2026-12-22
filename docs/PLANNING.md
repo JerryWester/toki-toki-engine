@@ -84,15 +84,16 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 - Decomp side: claim and decompile `XG::Game::Battle::Hit`.
 - Independent of 1A: it needs `MobAction` (done), not the share states.
 
-### 1C. Battle camera
-- Replace the flycam with `CameraDefault` lock-on framing: distance,
-  pitch, shoulder offset and FOV from separation and height difference,
-  plus target-switch smoothing. Keep the flycam behind a debug toggle.
-- Make the stick camera-relative for real, since `PlayerInput` already
-  carries the camera yaw.
-- Decomp: `CameraBase` / `CameraDefault` / `CameraLocal` headers exist.
-  The camera lives in render/app state, not in the rollback sim, except
-  for the yaw that goes into `PlayerInput`.
+### 1C. Battle camera (started)
+- Done: `CameraDefault` drives the view (`toki-sim/src/default_camera.rs`),
+  the stick is relative to it, and the flycam is a debug toggle (`Tab`).
+- Next: load the game's own framing values, and check the functions listed
+  as stand-ins in `PLACEHOLDERS.md` 2 against the exe.
+- Then: a move's camera tracks, shakes and the other timed effects of
+  `CameraBase`. Other cameras (`CameraLocal`, `CameraEvent`,
+  `CameraScouter`) come later.
+- The camera lives in app state, not in the rollback sim, except for the
+  yaw that goes into `PlayerInput`.
 
 ### 1D. Stage lighting and look (done, with follow-ups)
 - Done: `.spm` light, ambient, rim, fog and the environment toon texture;

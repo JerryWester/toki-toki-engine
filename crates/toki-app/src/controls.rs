@@ -23,9 +23,10 @@ use winit::keyboard::KeyCode;
 /// What the keyboard drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlMode {
-    /// WASD flies the free camera (the original model-viewer behaviour).
+    /// Debug view: WASD flies the free camera.
     FreeCamera,
-    /// WASD and the action keys drive player 1; the mouse still looks.
+    /// The battle camera follows player 1, whom WASD and the action keys
+    /// drive. Mouse, arrows and right stick turn it without a lock-on.
     Fighter,
 }
 
@@ -256,19 +257,19 @@ pub struct DeviceState {
     pub buttons: u32,
     /// Stick `(x, y)`: `+x` right, `+y` forward, each in `[-1, 1]`.
     pub stick: (f32, f32),
+    /// Right stick, same axes. Stays local: it only turns the camera.
+    pub look: (f32, f32),
 }
 
 impl DeviceState {
     /// Merges another device: buttons are OR-ed, the more tilted stick wins.
     pub fn merge(self, other: DeviceState) -> DeviceState {
         let tilt = |s: (f32, f32)| s.0 * s.0 + s.1 * s.1;
+        let more = |a, b| if tilt(b) > tilt(a) { b } else { a };
         DeviceState {
             buttons: self.buttons | other.buttons,
-            stick: if tilt(other.stick) > tilt(self.stick) {
-                other.stick
-            } else {
-                self.stick
-            },
+            stick: more(self.stick, other.stick),
+            look: more(self.look, other.look),
         }
     }
 
@@ -303,6 +304,10 @@ pub fn keyboard_state(keys: &HashSet<KeyCode>, bindings: &[(KeyCode, u32)]) -> D
     } else {
         (x, y)
     };
+    s.look = (
+        axis(KeyCode::ArrowRight, KeyCode::ArrowLeft),
+        axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
+    );
     s
 }
 
@@ -365,13 +370,17 @@ impl Gamepads {
                     s.buttons |= bits;
                 }
             }
-            let (x, y) = (gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY));
-            const DEADZONE: f32 = 0.15;
-            s.stick = if x * x + y * y < DEADZONE * DEADZONE {
-                (0.0, 0.0)
-            } else {
-                (x, y)
+            let tilt = |x: Axis, y: Axis| {
+                const DEADZONE: f32 = 0.15;
+                let (x, y) = (gp.value(x), gp.value(y));
+                if x * x + y * y < DEADZONE * DEADZONE {
+                    (0.0, 0.0)
+                } else {
+                    (x, y)
+                }
             };
+            s.stick = tilt(Axis::LeftStickX, Axis::LeftStickY);
+            s.look = tilt(Axis::RightStickX, Axis::RightStickY);
             return s;
         }
         DeviceState::default()
