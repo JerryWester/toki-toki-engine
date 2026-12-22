@@ -62,8 +62,13 @@ impl FmpObject {
 /// - `GATE_EXP_*`: the way in and out of an expert mission's inner area.
 /// - `QUEST_DB_COLLECT`: where a quest's Dragon Balls are handed in
 ///   (`QuestDBCollectObject`).
+/// - `hRISAN_Worm_Hole_*`: floating rocks that some expert missions use as
+///   targets, with an HP bar.
 pub(crate) fn is_quest_object(name: &str) -> bool {
-    name.starts_with("GATE_") || name.starts_with("GBBGATE_") || name == "QUEST_DB_COLLECT"
+    ["GATE_", "GBBGATE_", "hRISAN_Worm_Hole_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name == "QUEST_DB_COLLECT"
 }
 
 /// Decoded `#FMP` map file.

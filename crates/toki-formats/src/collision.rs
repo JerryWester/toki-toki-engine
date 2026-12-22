@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn skips_split_screen_walls_and_quest_objects() {
-        for name in ["LOCALBATTLE", "GATE_to_BFkoh", "GBBGATE_to_BFtwh"] {
+        for name in ["LOCALBATTLE", "GBBGATE_to_BFtwh", "QUEST_DB_COLLECT"] {
             assert!(triangles(&map(name, None)).is_empty(), "{name}");
         }
     }

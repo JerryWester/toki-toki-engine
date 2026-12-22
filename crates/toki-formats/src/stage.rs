@@ -977,6 +977,7 @@ mod tests {
                 "GATE_EXP_IN",
                 "GBBGATE_to_BFtwh",
                 "QUEST_DB_COLLECT",
+                "hRISAN_Worm_Hole_0",
             ]
             .map(object)
             .into(),
