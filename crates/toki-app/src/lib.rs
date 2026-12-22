@@ -442,8 +442,6 @@ impl App {
                 self.world.step(&inputs);
                 self.battle_cameras.update(&self.world, &CameraStick::default());
             }
-            self.camera.apply_free_input(&cam_input, FIXED_DT);
-            self.world.step(&inputs);
             self.log_hits();
             self.accumulator -= FIXED_DT;
         }
