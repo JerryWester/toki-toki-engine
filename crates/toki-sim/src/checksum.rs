@@ -4,6 +4,8 @@
 //! checksums of the same frame simulated twice. Floats are hashed by their
 //! bits, so any rounding difference shows up as a mismatch.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use glam::Vec3;
 
 /// FNV-1a over 64 bits. Not cryptographic; it only has to be cheap and
@@ -105,6 +107,25 @@ impl<T: Checksum> Checksum for [T] {
 impl<T: Checksum> Checksum for Vec<T> {
     fn checksum(&self, h: &mut StateHasher) {
         self.as_slice().checksum(h);
+    }
+}
+
+impl<T: Checksum> Checksum for BTreeSet<T> {
+    fn checksum(&self, h: &mut StateHasher) {
+        self.len().checksum(h);
+        for v in self {
+            v.checksum(h);
+        }
+    }
+}
+
+impl<K: Checksum, V: Checksum> Checksum for BTreeMap<K, V> {
+    fn checksum(&self, h: &mut StateHasher) {
+        self.len().checksum(h);
+        for (k, v) in self {
+            k.checksum(h);
+            v.checksum(h);
+        }
     }
 }
 

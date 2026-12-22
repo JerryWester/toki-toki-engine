@@ -1,0 +1,752 @@
+//! Start of `XG::Game::Battle::Hit`: which hitboxes touch which fighters.
+//!
+//! Every tick, after the fighters have moved, the live hitbox items (BAC type
+//! 0x01) of each fighter's action become world-space shapes and are tested
+//! against the other fighters' bodies. What touches ends up in
+//! [`crate::BattleWorld::hits`]. Nothing reacts to a hit yet.
+//!
+//! From the decomp:
+//!
+//! - which items are live, and their ids, layers and shapes:
+//!   `MobAction::vf05` (0x1400f7110) and `BuildHitShape` (0x1400f6510);
+//! - one hit per swing and target: the attacker's list of `{hit id, target}`
+//!   (`Mob +0x1d40`), emptied when an action starts;
+//! - of several body parts touched by one hitbox, the one with the highest
+//!   priority counts: `Hit::QueueHitResult` (0x140146350);
+//! - which version of the BDM entry applies: `Mob::vf74` (0x1400c8bf0).
+//!
+//! Stand-ins, because the code is Havok's or is not decompiled:
+//!
+//! - **The overlap test.** The game registers the shapes with Havok and
+//!   resolves its events in 0x14014a0a0 and 0x140149390. Here the shapes are
+//!   intersected directly.
+//! - **Which layers meet.** That is in Havok's collision filter. Only the
+//!   plain attack layers are matched with bodies (see [`layer`]).
+//! - **Contact point and direction** (0x140149390): the point of the body
+//!   nearest the attack, and the level direction from attacker to victim.
+//! - **Bodies** are the collision capsule alone. The game adds up to three
+//!   spheres on bones (`Mob::vf68`, 0x1400d4c50) whose sizes are in the exe.
+//! - **Turning a box** by its item's angles (`sub_1400a85b0`) follows
+//!   `EmQuat::FromEuler`, in radians.
+//!
+//! Not modeled: sensor items, items that need a grabbed victim, projectiles,
+//! invincibility, and per-character hitbox scales (0x14085c850).
+
+use glam::{Mat3, Quat, Vec3};
+use toki_formats::bac::BacHitbox;
+use toki_formats::bdm::{BdmEntry, BdmSubEntry, state_index};
+use toki_formats::ean::quat_from_euler;
+
+use crate::checksum::{Checksum, StateHasher};
+use crate::fighter::{Fighter, Team};
+use crate::mob_state::MobStateId;
+use crate::pose::SLOT_BASE;
+use crate::stage_mesh::closest_between_segments;
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT};
+
+/// `BacHitbox::hitbox_flags`.
+pub mod item_flags {
+    /// Lives only while the attacker holds a grabbed fighter.
+    pub const GRABBED: u16 = 0x1;
+    /// Hits the attacker's own side.
+    pub const OWN_SIDE: u16 = 0x2;
+    /// Not an attack: a volume that reports what enters it.
+    pub const SENSOR: u16 = 0x8;
+    pub const LAYER_2C: u16 = 0x10;
+    pub const LAYER_2E: u16 = 0x20;
+    /// Follows the lock-on target's body instead of the attacker's.
+    pub const ON_TARGET: u16 = 0x80;
+    pub const LAYER_2A: u16 = 0x100;
+    pub const LAYER_30: u16 = 0x800;
+    pub const LAYER_32: u16 = 0x1000;
+    /// Gone once it has hit anyone.
+    pub const ONCE: u16 = 0x2000;
+    /// Hits only the attacker.
+    pub const SELF_ONLY: u16 = 0x8000;
+}
+
+/// `BacHitbox::shape_flags` bit: hits only the fighter locked on to when the
+/// item started.
+const TRACKS_TARGET: u8 = 0x10;
+
+/// `HitLayer`. Each kind has one layer per side. The decomp's header calls
+/// 0x21 and 0x23 shot layers, but `Mob::vf68` puts fighters' bodies on them
+/// and `Mob::vf73` looks for hits whose defender is on them.
+pub mod layer {
+    pub const ATTACK_ALPHA: u8 = 0x20;
+    pub const BODY_ALPHA: u8 = 0x21;
+    pub const ATTACK_BETA: u8 = 0x22;
+    pub const BODY_BETA: u8 = 0x23;
+    pub const SPECIAL_2A: u8 = 0x2a;
+    pub const SPECIAL_2C: u8 = 0x2c;
+    pub const SPECIAL_2E: u8 = 0x2e;
+    pub const SPECIAL_30: u8 = 0x30;
+    pub const SPECIAL_32: u8 = 0x32;
+}
+
+/// The body layer an attack layer hits, as far as it is known. What the
+/// special layers meet is in Havok's filter, which has not been read.
+fn body_layer_hit_by(attack: u8) -> Option<u8> {
+    match attack {
+        layer::ATTACK_ALPHA => Some(layer::BODY_BETA),
+        layer::ATTACK_BETA => Some(layer::BODY_ALPHA),
+        _ => None,
+    }
+}
+
+/// `Hit::GetAttackLayer`.
+fn attack_layer(team: Team) -> u8 {
+    match team {
+        Team::Alpha => layer::ATTACK_ALPHA,
+        Team::Beta => layer::ATTACK_BETA,
+    }
+}
+
+/// `Hit::GetShotAttackLayer`, the layer of a fighter's body.
+fn body_layer(team: Team) -> u8 {
+    match team {
+        Team::Alpha => layer::BODY_ALPHA,
+        Team::Beta => layer::BODY_BETA,
+    }
+}
+
+/// The layer `vf05` gives an item; its tests in the game's order. Grab items
+/// never get here.
+fn item_layer(item: &BacHitbox, team: Team) -> u8 {
+    use item_flags::*;
+    let beta = (team == Team::Beta) as u8;
+    let special = [
+        (LAYER_2A, layer::SPECIAL_2A),
+        (LAYER_2C, layer::SPECIAL_2C),
+        (LAYER_2E, layer::SPECIAL_2E),
+        (LAYER_30, layer::SPECIAL_30),
+        (LAYER_32, layer::SPECIAL_32),
+    ];
+    if let Some((_, base)) = special.iter().find(|(f, _)| item.hitbox_flags & f != 0) {
+        return base + beta;
+    }
+    if item.hitbox_flags & OWN_SIDE != 0 {
+        return attack_layer(match team {
+            Team::Alpha => Team::Beta,
+            Team::Beta => Team::Alpha,
+        });
+    }
+    attack_layer(team)
+}
+
+/// `BdmBank`: which file a hitbox's BDM entry is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BdmBank {
+    Cmn = 0,
+    Chara = 1,
+    Skill = 2,
+}
+
+impl BdmBank {
+    pub fn from_item(item: &BacHitbox) -> Option<Self> {
+        match item.bdm_bank {
+            0 => Some(Self::Cmn),
+            1 => Some(Self::Chara),
+            2 => Some(Self::Skill),
+            _ => None,
+        }
+    }
+}
+
+/// A shape in world space (`HitShape`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HitShape {
+    /// A sphere, when `a == b`, or a capsule.
+    Capsule { a: Vec3, b: Vec3, radius: f32 },
+    /// Half sizes along the columns of `axes`.
+    Box {
+        center: Vec3,
+        half: Vec3,
+        axes: Mat3,
+    },
+}
+
+impl HitShape {
+    /// `BuildHitShape`: `item` attached at `origin` with the bone's axes
+    /// (and scale) in `bone`. `lift` raises the offset along the bone's Y.
+    /// A box turns with the fighter (`body`), not with the bone.
+    fn from_item(item: &BacHitbox, origin: Vec3, bone: Mat3, body: Mat3, lift: f32) -> Self {
+        let p = &item.params;
+        let center = origin + bone * Vec3::new(p[0], p[1] + lift, p[2]);
+        match item.shape_flags & 0xf {
+            1 | 4 => Self::Capsule {
+                // Two ends relative to the centre. `Hit::BuildShape` stores
+                // Havok's capsules the same way, with one end at zero.
+                a: center + bone * Vec3::new(p[4], p[5], p[6]),
+                b: center + bone * Vec3::new(p[7], p[8], p[9]),
+                radius: p[3],
+            },
+            2 | 5 => Self::Box {
+                center,
+                half: Vec3::new(p[3], p[4], p[5]),
+                axes: body * Mat3::from_quat(Quat::from_array(quat_from_euler(p[6], p[7], p[8]))),
+            },
+            // The game leaves kinds above 5 as an empty sphere at the centre.
+            kind => Self::Capsule {
+                a: center,
+                b: center,
+                radius: if matches!(kind, 0 | 3) { p[3] } else { 0.0 },
+            },
+        }
+    }
+
+    /// Whether the shape touches the capsule `p`..`q`, and if so the point
+    /// of the capsule's surface nearest to it.
+    pub fn touches_capsule(&self, p: Vec3, q: Vec3, radius: f32) -> Option<Vec3> {
+        let (on_axis, on_shape, reach) = match *self {
+            Self::Capsule { a, b, radius: r } => {
+                let (on_axis, on_shape) = closest_between_segments(p, q, a, b);
+                (on_axis, on_shape, r)
+            }
+            Self::Box { center, half, axes } => {
+                let (on_axis, on_shape) = closest_to_box(p, q, center, half, axes);
+                (on_axis, on_shape, 0.0)
+            }
+        };
+        let to_shape = on_shape - on_axis;
+        let dist = to_shape.length();
+        // Written so that a NaN from bad data is a miss.
+        let touches = dist <= radius + reach;
+        touches.then(|| on_axis + to_shape.normalize_or_zero() * dist.min(radius))
+    }
+
+    /// Middle of the shape.
+    pub fn center(&self) -> Vec3 {
+        match *self {
+            Self::Capsule { a, b, .. } => (a + b) * 0.5,
+            Self::Box { center, .. } => center,
+        }
+    }
+}
+
+/// Closest points of the segment `p`..`q` and a solid box.
+fn closest_to_box(p: Vec3, q: Vec3, center: Vec3, half: Vec3, axes: Mat3) -> (Vec3, Vec3) {
+    let to_box = axes.transpose();
+    let (p, q) = (to_box * (p - center), to_box * (q - center));
+    let (half, d) = (half.abs(), q - p);
+    let nearest = |t: f32| {
+        let on = p + d * t;
+        (on, on.clamp(-half, half))
+    };
+    // The squared distance is convex in `t`, so its slope changes sign once.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        let (on, clamped) = nearest(mid);
+        let slope = d.dot(on - clamped);
+        if slope > 0.0 {
+            hi = mid;
+        } else if slope < 0.0 {
+            lo = mid;
+        } else {
+            (lo, hi) = (mid, mid);
+            break;
+        }
+    }
+    // The bisection only approaches the ends.
+    let gap = |t: f32| {
+        let (on, clamped) = nearest(t);
+        on.distance_squared(clamped)
+    };
+    let mut t = (lo + hi) * 0.5;
+    for end in [0.0, 1.0] {
+        if gap(end) < gap(t) {
+            t = end;
+        }
+    }
+    let (on, clamped) = nearest(t);
+    (center + axes * on, center + axes * clamped)
+}
+
+/// A live hitbox (`HitAttackVolume`), for one tick.
+#[derive(Debug, Clone, Copy)]
+pub struct AttackVolume {
+    pub shape: HitShape,
+    /// Index of the attacker in [`BattleWorld::fighters`].
+    pub owner: usize,
+    /// Index of the BAC item in its entry.
+    pub item: u16,
+    pub hit_id: u32,
+    pub layer: u8,
+    /// The only fighter it can hit, or -1 for anyone.
+    pub only_target: i16,
+    pub flags: u16,
+    pub bank: BdmBank,
+    pub bdm_entry_id: u16,
+    pub skill_slot: i32,
+}
+
+/// `m_targetMobSlotDA` for a tracking item that started without a target.
+const NO_TARGET: i16 = 0xe;
+
+/// One fighter hit by one hitbox this tick (`HitResultEntry`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitResult {
+    /// Indices in [`BattleWorld::fighters`].
+    pub attacker: usize,
+    pub victim: usize,
+    pub hit_id: u32,
+    /// Index of the hitbox item in the attacker's BAC entry.
+    pub item: u16,
+    pub attacker_layer: u8,
+    pub victim_layer: u8,
+    /// `BacHitbox::hitbox_flags`.
+    pub flags: u16,
+    /// Contact point on the victim's body.
+    pub point: Vec3,
+    /// Unit direction the hit travels in.
+    pub direction: Vec3,
+    /// Middle of the hitbox.
+    pub origin: Vec3,
+    pub bank: BdmBank,
+    pub bdm_entry_id: u16,
+    /// Skill slot of the attacker's action, or -1.
+    pub skill_slot: i32,
+    /// Which version of the BDM entry applies ([`state_index`]).
+    pub bdm_state: u8,
+}
+
+/// Part of a fighter's body that can be hit. The game gives each part a
+/// priority; with one part there is nothing to choose between yet.
+fn body_capsule(f: &Fighter) -> (Vec3, Vec3, f32) {
+    let (a, b) = f.body.axis(f.feet());
+    (a, b, f.body.radius)
+}
+
+/// `Mob::vf74`: the BDM version for a victim, for the states the sim has.
+/// The status checks (`vf77`), ground bounce, knock-away and lying down come
+/// with those states.
+fn bdm_state(victim: &Fighter, direction: Vec3) -> usize {
+    // Stands in for 0x14011fb50, which tells the damage states whether to
+    // play their hit-from-behind actions.
+    let from_behind = direction.dot(victim.facing) > 0.0;
+    match (victim.state.id, from_behind) {
+        (MobStateId::Guard, false) => state_index::GUARD,
+        (MobStateId::Skill, true) => state_index::SKILL_FROM_BEHIND,
+        (MobStateId::Skill, false) => state_index::SKILL,
+        (_, true) => state_index::FROM_BEHIND,
+        (_, false) => state_index::DEFAULT,
+    }
+}
+
+impl Fighter {
+    /// The ground point the body stands on (`b_C_Base`).
+    pub fn feet(&self) -> Vec3 {
+        self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
+    }
+
+    /// The body's axes in the world: a rotation about Y that takes `-Z` to
+    /// the facing.
+    fn orientation(&self) -> Mat3 {
+        Mat3::from_cols(
+            self.local_to_world(Vec3::X),
+            Vec3::Y,
+            self.local_to_world(Vec3::Z),
+        )
+    }
+
+    /// World position and axes of the bone in `slot`; the fighter's own if
+    /// there is no such bone.
+    fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
+        let body = self.orientation();
+        match self.mob_action.slot_transform(slot) {
+            Some(t) => {
+                let bone = Mat3::from_quat(t.rot_quat().normalize());
+                (
+                    self.feet() + body * t.pos_vec3(),
+                    body * bone * Mat3::from_diagonal(t.scale_vec3()),
+                )
+            }
+            None => (self.feet(), body),
+        }
+    }
+}
+
+impl BattleWorld {
+    /// The fighter that `index` is locked on to.
+    pub(crate) fn lock_target_of(&self, index: usize) -> Option<usize> {
+        let target = self.lock_on_target?;
+        let other = if index == self.player_index {
+            target
+        } else if index == target {
+            self.player_index
+        } else {
+            return None;
+        };
+        (other < self.fighters.len()).then_some(other)
+    }
+
+    /// `Hit::AllocHitId` (0x140147230).
+    fn alloc_hit_id(last: &mut u32) -> u32 {
+        *last = last.wrapping_add(1);
+        if *last == u32::MAX {
+            *last = FIRST_HIT_ID;
+        }
+        *last
+    }
+
+    /// `MobAction::vf05` for one fighter: this tick's attack volumes.
+    fn attack_volumes(&mut self, owner: usize) -> Vec<AttackVolume> {
+        let target = self.lock_target_of(owner);
+        let mut out = Vec::new();
+        // The game does not switch back to the attacker's body for the items
+        // after one that sits on the target.
+        let mut body = owner;
+        for (index, item) in self.fighters[owner].mob_action.active_hitboxes() {
+            let mut stands = owner;
+            if item.hitbox_flags & item_flags::ON_TARGET != 0
+                && let Some(t) = target
+            {
+                (body, stands) = (t, t);
+            }
+            if item.hitbox_flags & (item_flags::GRABBED | item_flags::SENSOR) != 0 {
+                continue;
+            }
+            let f = &self.fighters[owner];
+            let (origin, bone, lift) = if item.bone_index == SLOT_BASE {
+                let (base, _) = self.fighters[body].slot_world(SLOT_BASE);
+                let (own_base, _) = f.slot_world(SLOT_BASE);
+                // Undoes the clip's own vertical motion of the base bone.
+                let lift = f.feet().y - own_base.y;
+                (base, self.fighters[stands].orientation(), lift)
+            } else {
+                let (at, axes) = self.fighters[body].slot_world(item.bone_index);
+                (at, axes, 0.0)
+            };
+            let shape = HitShape::from_item(&item, origin, bone, f.orientation(), lift);
+            let layer = item_layer(&item, f.team);
+
+            let skill_slot = f.mob_action.active_skill_slot();
+            // As in the game, an item without its BDM file ends the loop.
+            let Some(bank) = BdmBank::from_item(&item) else {
+                break;
+            };
+            if f.mob_action.bac().bdm(bank, skill_slot).is_none() {
+                break;
+            }
+
+            let action = &mut self.fighters[owner].mob_action;
+            let plain = layer_is_plain(&item);
+            let only_target = if plain && item.shape_flags & TRACKS_TARGET != 0 {
+                action.lock_target_slot(index, target.map_or(NO_TARGET, |t| t as i16))
+            } else {
+                -1
+            };
+            let last = &mut self.last_hit_id;
+            out.push(AttackVolume {
+                shape,
+                owner,
+                item: index,
+                hit_id: action.hit_id(index, || Self::alloc_hit_id(last)),
+                layer,
+                only_target,
+                flags: item.hitbox_flags,
+                bank,
+                bdm_entry_id: item.bdm_entry_id,
+                skill_slot,
+            });
+        }
+        out
+    }
+
+    /// Finds this tick's hits, from the fighters' positions after they moved.
+    pub(crate) fn update_hits(&mut self) {
+        self.hits.clear();
+        let volumes: Vec<AttackVolume> = (0..self.fighters.len())
+            .flat_map(|i| self.attack_volumes(i))
+            .collect();
+        for v in &volumes {
+            for victim in 0..self.fighters.len() {
+                if let Some(hit) = self.test(v, victim) {
+                    self.fighters[v.owner]
+                        .hits_dealt
+                        .push((v.hit_id, victim as u32));
+                    self.fighters[v.owner].mob_action.on_hitbox_hit(v.item);
+                    self.hits.push(hit);
+                }
+            }
+        }
+    }
+
+    fn test(&self, v: &AttackVolume, victim: usize) -> Option<HitResult> {
+        let (attacker, f) = (&self.fighters[v.owner], &self.fighters[victim]);
+        let victim_layer = body_layer(f.team);
+        let self_only = v.flags & item_flags::SELF_ONLY != 0;
+        if body_layer_hit_by(v.layer) != Some(victim_layer)
+            || (victim == v.owner) != self_only
+            || (v.only_target >= 0 && v.only_target as usize != victim)
+            || attacker.hits_dealt.contains(&(v.hit_id, victim as u32))
+        {
+            return None;
+        }
+        let (a, b, radius) = body_capsule(f);
+        let point = v.shape.touches_capsule(a, b, radius)?;
+        // An id the file does not have is no hit (`Mob::vf73`).
+        let bdm = attacker.mob_action.bac().bdm(v.bank, v.skill_slot)?;
+        bdm.find(v.bdm_entry_id as i32)?;
+        let away = f.position - attacker.position;
+        let direction = Vec3::new(away.x, 0.0, away.z)
+            .try_normalize()
+            .unwrap_or_else(|| attacker.local_to_world(Vec3::NEG_Z));
+        Some(HitResult {
+            attacker: v.owner,
+            victim,
+            hit_id: v.hit_id,
+            item: v.item,
+            attacker_layer: v.layer,
+            victim_layer,
+            flags: v.flags,
+            point,
+            direction,
+            origin: v.shape.center(),
+            bank: v.bank,
+            bdm_entry_id: v.bdm_entry_id,
+            skill_slot: v.skill_slot,
+            bdm_state: bdm_state(f, direction) as u8,
+        })
+    }
+
+    /// The BDM entry behind a hit, while the attacker keeps its files.
+    pub fn hit_entry(&self, hit: &HitResult) -> Option<&BdmEntry> {
+        self.fighters
+            .get(hit.attacker)?
+            .mob_action
+            .bac()
+            .bdm(hit.bank, hit.skill_slot)?
+            .find(hit.bdm_entry_id as i32)
+    }
+
+    /// The version of the BDM entry that applies to the victim.
+    pub fn hit_damage(&self, hit: &HitResult) -> Option<&BdmSubEntry> {
+        self.hit_entry(hit)?.sub_entries.get(hit.bdm_state as usize)
+    }
+}
+
+/// Whether an item is on the attacker's plain attack layer, the only case
+/// where the game looks at its tracking bit.
+fn layer_is_plain(item: &BacHitbox) -> bool {
+    use item_flags::*;
+    item.hitbox_flags & (OWN_SIDE | LAYER_2A | LAYER_2C | LAYER_2E | LAYER_30 | LAYER_32) == 0
+}
+
+/// Where `Hit::AllocHitId` starts counting; lower ids are bodies'.
+pub const FIRST_HIT_ID: u32 = 0x1_0000;
+
+impl Checksum for HitResult {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            attacker,
+            victim,
+            hit_id,
+            item,
+            attacker_layer,
+            victim_layer,
+            flags,
+            point,
+            direction,
+            origin,
+            bank,
+            bdm_entry_id,
+            skill_slot,
+            bdm_state,
+        } = self;
+        attacker.checksum(h);
+        victim.checksum(h);
+        hit_id.checksum(h);
+        item.checksum(h);
+        attacker_layer.checksum(h);
+        victim_layer.checksum(h);
+        flags.checksum(h);
+        point.checksum(h);
+        direction.checksum(h);
+        origin.checksum(h);
+        (*bank as u8).checksum(h);
+        bdm_entry_id.checksum(h);
+        skill_slot.checksum(h);
+        bdm_state.checksum(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use toki_formats::bac::{BacFile, BacTypeItems};
+
+    use super::*;
+    use crate::PlayerInput;
+    use crate::mob_action::BacSet;
+    use crate::scenario::{DEMO_HITBOX_FRAMES, demo_bac, demo_bac_set};
+
+    fn hitbox(bac: &mut BacFile, action: usize) -> &mut BacHitbox {
+        bac.entries[action]
+            .types
+            .iter_mut()
+            .find_map(|t| match t {
+                BacTypeItems::Hitbox(items) => Some(&mut items[0]),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn set_with(edit: impl FnOnce(&mut BacFile)) -> BacSet {
+        let mut set = demo_bac_set();
+        let mut bac = demo_bac();
+        edit(&mut bac);
+        set.slots[crate::mob_action::slot::CHARA] = Some(bac);
+        set
+    }
+
+    /// Two fighters on the ground, `gap` apart, the player facing the rival.
+    fn duel(gap: f32, set: BacSet) -> BattleWorld {
+        let mut w = BattleWorld::new_training_arena();
+        let set = Arc::new(set);
+        for (i, f) in w.fighters.iter_mut().enumerate() {
+            f.position = Vec3::new(3.0, FIGHTER_HALF_HEIGHT, -4.0 - gap * i as f32);
+            f.facing = if i == 0 { Vec3::NEG_Z } else { Vec3::Z };
+            f.set_bac(Arc::clone(&set));
+        }
+        w
+    }
+
+    /// Runs demo action `action` for the player; returns hits by tick.
+    fn swing(w: &mut BattleWorld, action: i32) -> Vec<(u32, HitResult)> {
+        w.fighters[0].enter_skill(action);
+        let mut out = Vec::new();
+        for tick in 0..30 {
+            w.step(&[PlayerInput::default(); 2]);
+            out.extend(w.hits.iter().map(|h| (tick, h.clone())));
+        }
+        out
+    }
+
+    #[test]
+    fn every_shape_hits_once_per_swing() {
+        for action in [20, 10, 12] {
+            let mut w = duel(1.1, demo_bac_set());
+            let hits = swing(&mut w, action);
+            assert_eq!(hits.len(), 1, "action {action}: {hits:?}");
+            let (tick, h) = &hits[0];
+            let (from, len) = DEMO_HITBOX_FRAMES;
+            assert!(
+                (from as u32 - 1..=(from + len) as u32).contains(tick),
+                "{tick}"
+            );
+            assert_eq!((h.attacker, h.victim), (0, 1));
+            assert_eq!(h.hit_id, FIRST_HIT_ID);
+            assert_eq!((h.attacker_layer, h.victim_layer), (0x20, 0x23));
+            assert!(h.direction.distance(Vec3::NEG_Z) < 1e-5);
+            let damage = w.hit_damage(h).unwrap().damage_amount;
+            assert_eq!(damage as i32, action * 10);
+            // The contact point is on the rival's body.
+            let (a, b, r) = body_capsule(&w.fighters[1]);
+            let axis = crate::stage_mesh::closest_on_segment(h.point, a, b);
+            assert!(h.point.distance(axis) <= r + 1e-4);
+
+            // A new swing gets a new id and may hit again.
+            let again = swing(&mut w, action);
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0].1.hit_id, FIRST_HIT_ID + 1);
+        }
+    }
+
+    #[test]
+    fn whiffs_out_of_reach_and_behind() {
+        for action in [20, 10, 12] {
+            assert!(swing(&mut duel(4.0, demo_bac_set()), action).is_empty());
+        }
+        let mut w = duel(1.1, demo_bac_set());
+        w.fighters[1].position.z = w.fighters[0].position.z + 1.4;
+        w.lock_on_target = None;
+        assert!(swing(&mut w, 20).is_empty());
+    }
+
+    #[test]
+    fn own_side_is_hit_only_when_the_item_says_so() {
+        let mut w = duel(1.1, demo_bac_set());
+        w.fighters[1].team = Team::Alpha;
+        assert!(swing(&mut w, 20).is_empty());
+
+        let own = set_with(|b| hitbox(b, 20).hitbox_flags = item_flags::OWN_SIDE);
+        let mut w = duel(1.1, own.clone());
+        w.fighters[1].team = Team::Alpha;
+        assert_eq!(swing(&mut w, 20).len(), 1);
+        assert!(swing(&mut duel(1.1, own), 20).is_empty());
+    }
+
+    #[test]
+    fn sensors_grabs_and_missing_damage_data_hit_nothing() {
+        for flag in [item_flags::SENSOR, item_flags::GRABBED] {
+            let set = set_with(|b| hitbox(b, 20).hitbox_flags = flag);
+            assert!(swing(&mut duel(1.1, set), 20).is_empty());
+        }
+        let set = set_with(|b| hitbox(b, 20).bdm_entry_id = 999);
+        assert!(swing(&mut duel(1.1, set), 20).is_empty());
+        // No skill BDMs are loaded.
+        let set = set_with(|b| hitbox(b, 20).bdm_bank = 2);
+        assert!(swing(&mut duel(1.1, set), 20).is_empty());
+    }
+
+    #[test]
+    fn tracking_hitboxes_need_a_lock_target() {
+        let set = set_with(|b| hitbox(b, 20).shape_flags |= TRACKS_TARGET);
+        assert_eq!(swing(&mut duel(1.1, set.clone()), 20).len(), 1);
+        let mut w = duel(1.1, set);
+        w.lock_on_target = None;
+        assert!(swing(&mut w, 20).is_empty());
+    }
+
+    #[test]
+    fn hitboxes_on_the_target_reach_any_distance() {
+        let set = set_with(|b| {
+            let item = hitbox(b, 20);
+            item.hitbox_flags = item_flags::ON_TARGET;
+            item.bone_index = 4;
+        });
+        assert_eq!(swing(&mut duel(9.0, set), 20).len(), 1);
+    }
+
+    #[test]
+    fn hits_from_behind_use_their_own_version() {
+        let mut w = duel(1.1, demo_bac_set());
+        w.lock_on_target = None;
+        w.fighters[1].facing = Vec3::NEG_Z;
+        let hits = swing(&mut w, 20);
+        assert_eq!(hits[0].1.bdm_state as usize, state_index::FROM_BEHIND);
+        assert_eq!(w.hit_damage(&hits[0].1).unwrap().damage_amount, 203);
+    }
+
+    #[test]
+    fn box_distance_matches_sampling() {
+        let axes = Mat3::from_quat(Quat::from_array(quat_from_euler(0.3, 0.9, -0.5)));
+        let (center, half) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.5, 0.25, 1.5));
+        let mut rng = crate::rng::EmRandom::new(5);
+        let mut unit = || (rng.next_u32() >> 16) as f32 / 65536.0 * 8.0 - 4.0;
+        for _ in 0..200 {
+            let p = center + Vec3::new(unit(), unit(), unit());
+            let q = center + Vec3::new(unit(), unit(), unit());
+            let (on, at) = closest_to_box(p, q, center, half, axes);
+            let best = (0..=400)
+                .map(|i| {
+                    let s = p + (q - p) * (i as f32 / 400.0);
+                    let l = axes.transpose() * (s - center);
+                    l.distance(l.clamp(-half, half))
+                })
+                .fold(f32::MAX, f32::min);
+            assert!((on.distance(at) - best).abs() < 0.02, "{p} {q}");
+            assert!(on.distance(at) <= best + 1e-4);
+        }
+    }
+
+    #[test]
+    fn hit_ids_wrap_back_to_the_first() {
+        let mut last = u32::MAX - 2;
+        assert_eq!(BattleWorld::alloc_hit_id(&mut last), u32::MAX - 1);
+        assert_eq!(BattleWorld::alloc_hit_id(&mut last), FIRST_HIT_ID);
+    }
+}

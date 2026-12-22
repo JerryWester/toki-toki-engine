@@ -1,0 +1,264 @@
+//! Bone positions for the sim: just enough of a fighter's skeleton to place
+//! the hitboxes that follow a bone.
+//!
+//! The renderer poses the whole skeleton with the same clip and frame. The
+//! sim keeps only the bones a hitbox can name and their parents, and samples
+//! them on demand.
+//!
+//! Not modeled: cross-fades between actions (the pose snaps to the new
+//! clip), layered face or upper-body clips, and the helper-bone solvers,
+//! which only move twist bones.
+
+use toki_formats::ean::EanNode;
+use toki_formats::esk::{BoneTransform, Esk};
+
+/// Body slots (`Chara::m_node_slot4e0`), which BAC items use to name bones.
+/// `Chara` finds these bones by name; the names live in the exe. These are
+/// the ones XV2-Tools lists. The decomp agrees where it shows a slot's use:
+/// 0 is the base, 2 the head (`CameraScouter`), 4 the pelvis.
+const SLOT_BONES: [&str; 25] = [
+    "b_C_Base",
+    "b_C_Chest",
+    "b_C_Head",
+    "b_C_Neck1",
+    "b_C_Pelvis",
+    "b_C_Spine1",
+    "b_C_Spine2",
+    "b_R_Hand",
+    "b_L_Hand",
+    "b_R_Elbow",
+    "b_L_Elbow",
+    "b_R_Shoulder",
+    "b_L_Shoulder",
+    "b_R_Foot",
+    "b_L_Foot",
+    "b_R_Leg1",
+    "b_L_Leg1",
+    "g_C_Head",
+    "g_C_Pelvis",
+    "g_L_Foot",
+    "g_L_Hand",
+    "g_R_Foot",
+    "g_R_Hand",
+    "g_x_CAM",
+    "g_x_LND",
+];
+
+/// Slot of `b_C_Base`, the bone that stands at the fighter's feet.
+pub const SLOT_BASE: u16 = 0;
+
+#[derive(Debug, Clone)]
+struct RigBone {
+    name: String,
+    /// Always an earlier bone.
+    parent: Option<usize>,
+    bind: BoneTransform,
+}
+
+/// The bones of a skeleton that [`SLOT_BONES`] names, and their parents.
+#[derive(Debug, Clone)]
+pub struct Rig {
+    bones: Vec<RigBone>,
+    slots: [Option<usize>; SLOT_BONES.len()],
+}
+
+impl Rig {
+    pub fn from_esk(esk: &Esk) -> Self {
+        let mut rig = Self {
+            bones: Vec::new(),
+            slots: [None; SLOT_BONES.len()],
+        };
+        for (slot, name) in SLOT_BONES.iter().enumerate() {
+            rig.slots[slot] = esk.find_bone_index(name).map(|i| rig.add(esk, i));
+        }
+        rig
+    }
+
+    /// Adds bone `index` after its parents; returns its index in the rig.
+    fn add(&mut self, esk: &Esk, index: usize) -> usize {
+        // From the bone up to its root. A broken file could hold a cycle.
+        let mut chain = vec![index];
+        while let Some(p) = esk.bones[chain[chain.len() - 1]].parent {
+            if chain.contains(&p) {
+                break;
+            }
+            chain.push(p);
+        }
+        let mut parent = None;
+        for i in chain.into_iter().rev() {
+            let bone = &esk.bones[i];
+            parent = Some(self.bone(&bone.name).unwrap_or_else(|| {
+                self.bones.push(RigBone {
+                    name: bone.name.clone(),
+                    parent,
+                    bind: bone.relative,
+                });
+                self.bones.len() - 1
+            }));
+        }
+        parent.expect("the chain holds at least the bone itself")
+    }
+
+    /// Index of the bone called `name`, ignoring case like the game.
+    pub fn bone(&self, name: &str) -> Option<usize> {
+        self.bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The bone in a body slot.
+    pub fn slot(&self, slot: u16) -> Option<usize> {
+        *self.slots.get(slot as usize)?
+    }
+
+    /// `bone`'s transform in character space with `tracks` (by rig bone) at
+    /// `frame`. A channel without a track keeps its bind value
+    /// (`SkeletonAnimator::Visit`). `pinned` holds the axes (bits 0, 1, 2)
+    /// on which `b_C_Base` moves the fighter instead of the pose.
+    pub fn global(
+        &self,
+        bone: usize,
+        tracks: &[(usize, EanNode)],
+        frame: f32,
+        pinned: u32,
+    ) -> BoneTransform {
+        let mut out = self.local(bone, tracks, frame, pinned);
+        let mut at = self.bones[bone].parent;
+        while let Some(i) = at {
+            out = self.local(i, tracks, frame, pinned).compose(&out);
+            at = self.bones[i].parent;
+        }
+        out
+    }
+
+    fn local(
+        &self,
+        bone: usize,
+        tracks: &[(usize, EanNode)],
+        frame: f32,
+        pinned: u32,
+    ) -> BoneTransform {
+        let bind = self.bones[bone].bind;
+        let Some((_, node)) = tracks.iter().find(|(i, _)| *i == bone) else {
+            return bind;
+        };
+        let mut out = bind;
+        if let Some(p) = node.position.as_ref().and_then(|t| t.sample_vec4(frame)) {
+            out.position = p;
+            if self.slots[SLOT_BASE as usize] == Some(bone) {
+                for axis in 0..3 {
+                    if pinned & (1 << axis) != 0 {
+                        out.position[axis] = bind.position[axis];
+                    }
+                }
+            }
+        }
+        // An Euler track wins over a quaternion one (`sampleEanPose`).
+        let euler = node.euler.as_ref();
+        if let Some(r) = euler
+            .and_then(|t| t.sample_euler_quat(frame, None))
+            .or_else(|| node.rotation.as_ref()?.sample_quat(frame))
+        {
+            out.rotation = r;
+        }
+        if let Some(s) = node.scale.as_ref().and_then(|t| t.sample_vec4(frame)) {
+            out.scale = s;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Quat, Vec3};
+    use toki_formats::ean::KeyframeTrack;
+    use toki_formats::esk::Bone;
+
+    fn bone(name: &str, parent: Option<usize>, pos: [f32; 3]) -> Bone {
+        Bone {
+            name: name.to_owned(),
+            parent,
+            child: None,
+            sibling: None,
+            relative: BoneTransform {
+                position: [pos[0], pos[1], pos[2], 1.0],
+                ..Default::default()
+            },
+            inv_bind: None,
+        }
+    }
+
+    fn esk() -> Esk {
+        Esk {
+            bones: vec![
+                bone("NULL", None, [0.0; 3]),
+                bone("b_C_Base", Some(0), [0.0; 3]),
+                bone("b_C_Pelvis", Some(1), [0.0, 1.0, 0.0]),
+                bone("cloth", Some(2), [0.0; 3]),
+                bone("b_R_Arm1", Some(2), [0.25, 0.5, 0.0]),
+                bone("b_R_Hand", Some(4), [0.5, 0.0, 0.0]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn spin(rig: &Rig) -> Vec<(usize, EanNode)> {
+        // The arm turns a quarter about Y over 10 frames; the base walks.
+        let q = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+        let arm = EanNode {
+            rotation: Some(KeyframeTrack {
+                frames: vec![0, 10],
+                values: vec![[0.0, 0.0, 0.0, 1.0], q.to_array()],
+            }),
+            ..Default::default()
+        };
+        let base = EanNode {
+            position: Some(KeyframeTrack {
+                frames: vec![0, 10],
+                values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 2.0, -4.0, 1.0]],
+            }),
+            ..Default::default()
+        };
+        vec![
+            (rig.bone("b_R_Arm1").unwrap(), arm),
+            (rig.bone("b_c_base").unwrap(), base),
+        ]
+    }
+
+    #[test]
+    fn keeps_only_slot_bones_and_their_parents() {
+        let rig = Rig::from_esk(&esk());
+        assert_eq!(rig.bones.len(), 5);
+        assert!(rig.bone("cloth").is_none());
+        assert!(rig.slot(2).is_none(), "this skeleton has no head");
+        assert!(rig.slot(999).is_none());
+        for (i, b) in rig.bones.iter().enumerate() {
+            assert!(b.parent.is_none_or(|p| p < i));
+        }
+    }
+
+    #[test]
+    fn poses_match_the_whole_skeleton() {
+        let esk = esk();
+        let rig = Rig::from_esk(&esk);
+        let hand = rig.slot(7).unwrap();
+        let at = |tracks: &[_], frame, pinned| rig.global(hand, tracks, frame, pinned).pos_vec3();
+        assert_eq!(at(&[], 0.0, 0), Vec3::new(0.75, 1.5, 0.0));
+        let tracks = spin(&rig);
+        let close = |a: Vec3, b: Vec3| assert!(a.distance(b) < 1e-5, "{a} {b}");
+        close(at(&tracks, 10.0, 0), Vec3::new(0.25, 3.5, -4.5));
+        // Pinned axes stay put: there the fighter itself moves.
+        close(at(&tracks, 10.0, 0b100), Vec3::new(0.25, 3.5, -0.5));
+        // Frames past the clip hold its last pose.
+        assert_eq!(at(&tracks, 99.0, 0), at(&tracks, 10.0, 0));
+
+        // The same pose through the renderer's path.
+        let mut local: Vec<_> = esk.bones.iter().map(|b| b.relative).collect();
+        local[1].position = [0.0, 1.0, -2.0, 1.0];
+        let half = Quat::from_rotation_y(core::f32::consts::FRAC_PI_4);
+        local[4].rotation = half.to_array();
+        let whole = esk.compute_global_transforms(&local)[5].pos_vec3();
+        close(at(&tracks, 5.0, 0), whole);
+    }
+}

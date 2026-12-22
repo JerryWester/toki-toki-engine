@@ -398,6 +398,7 @@ fn parse_clip_at(
 // ============================================================================
 
 /// Spherical linear interpolation along the shorter arc (`QuatSlerp` in `TransformMath.cpp`).
+/// The trig goes through `libm`, not `std`: the sim needs the same bits on every platform.
 pub fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     if t <= 0.0 {
         return a;
@@ -416,11 +417,14 @@ pub fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
         1.0
     };
     let (wa, wb) = if cosine < 1.0 - f32::EPSILON {
-        let angle = cosine.clamp(-1.0, 1.0).acos();
+        let angle = libm::acosf(cosine.clamp(-1.0, 1.0));
         let sin_a = (1.0 - cosine * cosine).max(0.0).sqrt();
         if sin_a > 0.0 {
             let inv = 1.0 / sin_a;
-            (((1.0 - t) * angle).sin() * inv, (angle * t).sin() * inv)
+            (
+                libm::sinf((1.0 - t) * angle) * inv,
+                libm::sinf(angle * t) * inv,
+            )
         } else {
             (1.0 - t, t)
         }
@@ -438,9 +442,9 @@ pub fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 
 /// Converts radians `(x, y, z)` into a quaternion matching `EmQuat::FromEuler` / `QuatFromEuler`.
 pub fn quat_from_euler(x: f32, y: f32, z: f32) -> [f32; 4] {
-    let (sx, cx) = (x * 0.5).sin_cos();
-    let (sy, cy) = (y * 0.5).sin_cos();
-    let (sz, cz) = (z * 0.5).sin_cos();
+    let (sx, cx) = libm::sincosf(x * 0.5);
+    let (sy, cy) = libm::sincosf(y * 0.5);
+    let (sz, cz) = libm::sincosf(z * 0.5);
     [
         cy * sx * cz - sy * cx * sz,
         sy * cx * cz + cy * sx * sz,

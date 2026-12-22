@@ -55,7 +55,7 @@ impl Default for Body {
 
 impl Body {
     /// End points of the capsule's axis for a body standing at `feet`.
-    fn axis(&self, feet: Vec3) -> (Vec3, Vec3) {
+    pub(crate) fn axis(&self, feet: Vec3) -> (Vec3, Vec3) {
         let bottom = self.radius + CAPSULE_LIFT;
         let top = (self.height - self.radius).max(bottom + 0.01);
         (feet + Vec3::Y * bottom, feet + Vec3::Y * top)
@@ -438,7 +438,7 @@ impl Triangle {
     }
 }
 
-fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let ab = b - a;
     let len = ab.length_squared();
     if len <= 0.0 {
@@ -448,7 +448,7 @@ fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
 }
 
 /// Closest points of the segments `p`..`q` and `a`..`b`.
-fn closest_between_segments(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn closest_between_segments(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> (Vec3, Vec3) {
     let (d1, d2, r) = (q - p, b - a, p - a);
     let (len1, len2) = (d1.length_squared(), d2.length_squared());
     let (along, c) = (d1.dot(d2), d1.dot(r));

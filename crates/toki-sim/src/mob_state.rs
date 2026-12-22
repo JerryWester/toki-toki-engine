@@ -331,7 +331,13 @@ impl Fighter {
     /// (`BacSet::share_base`), where the game keeps its movement actions.
     pub(crate) fn play(&mut self, action_id: i32) {
         let base = self.mob_action.bac().share_base;
-        self.mob_action.start_action(action_id + base);
+        self.start_action(action_id + base);
+    }
+
+    /// Starts an action by absolute id; its hitboxes may hit everyone again.
+    fn start_action(&mut self, action_id: i32) {
+        self.hits_dealt.clear();
+        self.mob_action.start_action(action_id);
     }
 
     /// Whether a share-state action id exists (see [`Fighter::play`]).
@@ -573,7 +579,7 @@ impl Fighter {
     pub(crate) fn enter_skill(&mut self, action_id: i32) {
         self.change_state(MobStateId::Skill);
         // BCM results are absolute ids (see `command_action_id`).
-        self.mob_action.start_action(action_id);
+        self.start_action(action_id);
     }
 
     /// `Mob::ChangeState`: the old state's exit, then the new one's entry.

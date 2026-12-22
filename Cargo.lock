@@ -2011,6 +2011,7 @@ version = "0.1.0"
 dependencies = [
  "byteorder",
  "glam",
+ "libm",
  "miniz_oxide",
  "naga",
  "thiserror 2.0.21",

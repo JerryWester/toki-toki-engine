@@ -7,7 +7,7 @@
 //! CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test -p toki-sim --target wasm32-wasip1
 //! ```
 
-use toki_sim::scenario::{ScriptedInputs, demo_world};
+use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
 use toki_sim::{BattleWorld, FIGHTER_HALF_HEIGHT, Simulation, SyncTest};
 
 const FRAMES: usize = 1200; // 20 seconds at 60 Hz.
@@ -21,9 +21,9 @@ fn world() -> BattleWorld {
 /// match the first simulation exactly.
 #[test]
 fn sync_test_rolls_back_every_frame() {
-    for walled in [false, true] {
+    for world in [demo_world(false), demo_world(true), demo_brawl()] {
         let mut inputs = ScriptedInputs::new(1, 2);
-        let mut test = SyncTest::new(demo_world(walled), ROLLBACK_FRAMES);
+        let mut test = SyncTest::new(world, ROLLBACK_FRAMES);
         for _ in 0..FRAMES {
             if let Err(desync) = test.advance(&inputs.next_tick()) {
                 panic!("{desync}");
@@ -140,4 +140,20 @@ fn scenario_commits_commands() {
             "BAC {bac} never committed; saw {seen:?}"
         );
     }
+}
+
+/// The brawl must land hits with every hitbox shape, or the sync test does
+/// not cover hit detection.
+#[test]
+fn scenario_lands_hits() {
+    let mut shapes = [0; 3];
+    let mut w = demo_brawl();
+    let mut inputs = ScriptedInputs::new(1, 2);
+    for _ in 0..FRAMES {
+        w.advance(&inputs.next_tick());
+        for hit in &w.hits {
+            shapes[hit.bdm_entry_id as usize % 3] += 1;
+        }
+    }
+    assert!(shapes.iter().all(|&n| n > 0), "hits by shape: {shapes:?}");
 }

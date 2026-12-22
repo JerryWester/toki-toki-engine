@@ -21,19 +21,24 @@
 //!   yet.
 //! - **"Main animation layer".** `MobBody::IsMainAnimLayer` is not
 //!   decompiled; every animation item counts.
-//! - **Only timeline, cancel windows, time scale and movement** are run.
-//!   Hitboxes, effects, camera, sound and the type 0x0f functions wait for
-//!   `Hit`, rendering and the rest of `Mob`.
+//! - **Only timeline, cancel windows, time scale, movement and hitboxes**
+//!   (see [`crate::hit`]) are run. Effects, camera, sound and the type 0x0f
+//!   functions wait for rendering and the rest of `Mob`.
 //! - **The `Mob` driver is not decompiled.** When an action ends, the
 //!   fighter returns to neutral (see `crate::fighter`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use glam::Vec3;
-use toki_formats::bac::{BacAnimation, BacEntry, BacFile, BacItemHeader, BacTypeItems};
-use toki_formats::ean::{Ean, KeyframeTrack};
+use toki_formats::bac::{BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacTypeItems};
+use toki_formats::bdm::BdmFile;
+use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
+use toki_formats::esk::BoneTransform;
 
 use crate::checksum::{Checksum, StateHasher};
+use crate::hit::BdmBank;
+use crate::pose::Rig;
 
 /// `m_bacSlots28` indices.
 ///
@@ -61,13 +66,16 @@ pub const SLOT_BASE_IDS: [i32; SLOT_COUNT] = [
     0, 1000, 1100, 0, 0, 1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2400,
 ];
 
-/// What the sim keeps of one EAN clip: its length and the `b_C_Base`
-/// translation track, which carries the root motion.
+/// What the sim keeps of one EAN clip: its length, the `b_C_Base`
+/// translation track, which carries the root motion, and the tracks of the
+/// bones hitboxes attach to.
 #[derive(Debug, Clone, Default)]
 pub struct ClipMotion {
     /// `AnimationSequencer::GetAnimationFrameNum`.
     pub frame_count: u32,
     pub base: Option<KeyframeTrack>,
+    /// Tracks by [`Rig`] bone index; empty without a rig.
+    pub bones: Vec<(usize, EanNode)>,
 }
 
 impl ClipMotion {
@@ -89,7 +97,8 @@ pub struct AnimBank {
 }
 
 impl AnimBank {
-    pub fn from_ean(ean: &Ean) -> Self {
+    /// `rig` picks the bones whose tracks are kept for posing.
+    pub fn from_ean(ean: &Ean, rig: Option<&Rig>) -> Self {
         Self {
             clips: ean
                 .clips
@@ -98,6 +107,12 @@ impl AnimBank {
                     c.as_ref().map(|c| ClipMotion {
                         frame_count: c.frame_count,
                         base: c.node("b_C_Base").and_then(|n| n.position.clone()),
+                        bones: rig.map_or_else(Vec::new, |rig| {
+                            c.nodes
+                                .iter()
+                                .filter_map(|n| Some((rig.bone(&n.bone_name)?, n.clone())))
+                                .collect()
+                        }),
                     })
                 })
                 .collect(),
@@ -123,7 +138,7 @@ pub mod anim_flags {
 
 /// A fighter's BAC files and the animation banks they play. Static data,
 /// shared between snapshots.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BacSet {
     pub slots: [Option<BacFile>; SLOT_COUNT],
     pub base_ids: [i32; SLOT_COUNT],
@@ -131,6 +146,15 @@ pub struct BacSet {
     pub cmn_anims: Option<AnimBank>,
     /// The character's `.ean` (BAC EAN type 5).
     pub chara_anims: Option<AnimBank>,
+    /// Bones for hitboxes to attach to. Without it they sit at the feet.
+    pub rig: Option<Rig>,
+    /// `CMN.bdm` (`Mob +0x4f0`).
+    pub cmn_bdm: Option<BdmFile>,
+    /// The character's `_PLAYER.bdm` (`Mob +0x4f8`).
+    pub chara_bdm: Option<BdmFile>,
+    /// The equipped skills' BDMs (`Mob +0x500`), by skill slot. Not loaded
+    /// yet.
+    pub skill_bdm: [Option<BdmFile>; 9],
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -145,6 +169,10 @@ impl Default for BacSet {
             base_ids: SLOT_BASE_IDS,
             cmn_anims: None,
             chara_anims: None,
+            rig: None,
+            cmn_bdm: None,
+            chara_bdm: None,
+            skill_bdm: Default::default(),
             share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
@@ -181,6 +209,18 @@ impl BacSet {
             0 => self.cmn_anims.as_ref(),
             5 => self.chara_anims.as_ref(),
             _ => None,
+        }
+    }
+
+    /// `Hit::ResolveBdmFile` (0x140148f30), without the shots' bank.
+    pub fn bdm(&self, bank: BdmBank, skill_slot: i32) -> Option<&BdmFile> {
+        match bank {
+            BdmBank::Cmn => self.cmn_bdm.as_ref(),
+            BdmBank::Chara => self.chara_bdm.as_ref(),
+            BdmBank::Skill => self
+                .skill_bdm
+                .get(usize::try_from(skill_slot).ok()?)?
+                .as_ref(),
         }
     }
 
@@ -290,6 +330,10 @@ pub struct MobAction {
     end_frame: i32,                        // m_endFrameF4
     cancel_windows: [Vec<(i32, i32)>; 20], // m_cancelWindows180
     active_skill_slot: i32,                // m_activeSkillSlot364
+    /// Hitbox items that have hit someone (`m_hitboxHitCounts368`).
+    hitbox_has_hit: BTreeSet<u16>,
+    hitbox_ids: BTreeMap<u16, u32>,   // m_hitboxIdMap388
+    lock_targets: BTreeMap<u16, i16>, // m_lockTargetMap3e0
 }
 
 impl MobAction {
@@ -308,6 +352,9 @@ impl MobAction {
             end_frame: 0,
             cancel_windows: Default::default(),
             active_skill_slot: -1,
+            hitbox_has_hit: BTreeSet::new(),
+            hitbox_ids: BTreeMap::new(),
+            lock_targets: BTreeMap::new(),
         }
     }
 
@@ -389,6 +436,9 @@ impl MobAction {
             w.clear();
         }
         self.active_skill_slot = -1;
+        self.hitbox_has_hit.clear();
+        self.hitbox_ids.clear();
+        self.lock_targets.clear();
     }
 
     /// `StartAction` (0x1400f3da0). Returns `false` if no BAC holds the id
@@ -719,6 +769,59 @@ impl MobAction {
     }
 }
 
+/// Hitbox items (type 0x01); see [`crate::hit`].
+impl MobAction {
+    /// The hitbox items live this tick, with their index in the entry: the
+    /// tests at the top of `vf05`'s loop (0x1400f7110).
+    pub fn active_hitboxes(&self) -> Vec<(u16, BacHitbox)> {
+        let Some(e) = self.entry() else {
+            return Vec::new();
+        };
+        e.hitboxes()
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (i as u16, *item))
+            .filter(|(i, item)| {
+                let spent = item.hitbox_flags & crate::hit::item_flags::ONCE != 0
+                    && self.hitbox_has_hit.contains(i);
+                !spent && !matches!(self.trigger(&item.hdr), Trigger::Inactive | Trigger::Exit)
+            })
+            .collect()
+    }
+
+    /// `GetOrAllocHitId` (0x1400f4df0): an item keeps one hit id for as long
+    /// as the action runs, so one swing cannot hit the same target twice.
+    pub(crate) fn hit_id(&mut self, item: u16, alloc: impl FnOnce() -> u32) -> u32 {
+        *self.hitbox_ids.entry(item).or_insert_with(alloc)
+    }
+
+    /// The one fighter a tracking hitbox can hit: whoever was locked on to
+    /// when the item started (`SetLockTargetSlot`).
+    pub(crate) fn lock_target_slot(&mut self, item: u16, current: i16) -> i16 {
+        *self.lock_targets.entry(item).or_insert(current)
+    }
+
+    /// `OnHitboxHit` (0x1400f5be0).
+    pub(crate) fn on_hitbox_hit(&mut self, item: u16) {
+        self.hitbox_has_hit.insert(item);
+    }
+
+    /// Where the bone in body slot `slot` is in the playing clip, relative
+    /// to the fighter's feet and facing. `None` if the rig has no such bone.
+    pub fn slot_transform(&self, slot: u16) -> Option<BoneTransform> {
+        let rig = self.bac.rig.as_ref()?;
+        let bone = rig.slot(slot)?;
+        let playing = self.current_clip().and_then(|(ty, index, frame, flags)| {
+            let clip = self.bac.anim_bank(ty)?.clip(index)?;
+            Some((clip, frame, flags & anim_flags::MOVE_MASK))
+        });
+        Some(match playing {
+            Some((clip, frame, pinned)) => rig.global(bone, &clip.bones, frame, pinned),
+            None => rig.global(bone, &[], 0.0, 0),
+        })
+    }
+}
+
 /// `MobBody::IsMainAnimLayer` is not decompiled: face animations (EAN types
 /// 9 and 10, XV2-Tools' `FaceBase` / `FaceForehead`) play on their own
 /// layer and never drive the body or the timeline.
@@ -761,6 +864,9 @@ impl Checksum for MobAction {
             end_frame,
             cancel_windows,
             active_skill_slot,
+            hitbox_has_hit,
+            hitbox_ids,
+            lock_targets,
         } = self;
         action_id.checksum(h);
         prev_action_id.checksum(h);
@@ -780,6 +886,9 @@ impl Checksum for MobAction {
             }
         }
         active_skill_slot.checksum(h);
+        hitbox_has_hit.checksum(h);
+        hitbox_ids.checksum(h);
+        lock_targets.checksum(h);
     }
 }
 
@@ -872,6 +981,7 @@ mod tests {
                     [0.0, 0.05 * len as f32, -0.1 * len as f32, 1.0],
                 ],
             }),
+            ..Default::default()
         };
         let mut set = BacSet::with_chara(bac);
         let mut clips = vec![None; 31];

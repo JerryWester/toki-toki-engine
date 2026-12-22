@@ -89,6 +89,10 @@ pub struct CharaDef {
     pub cmn_bac: Option<String>,
     /// `CMN/CMN.ean`: the animations `CMN.bac` plays (EAN type 0).
     pub cmn_ean: Option<String>,
+    /// `{code}_PLAYER.bdm`: what the character's hitboxes do (BDM bank 1).
+    pub bdm: Option<String>,
+    /// `CMN/CMN.bdm`: the same for shared hitboxes (BDM bank 0).
+    pub cmn_bdm: Option<String>,
     pub parts: Vec<CharaPartDef>,
 }
 
@@ -115,6 +119,8 @@ impl CharaDef {
         let bac = format!("{dir}{code}_PLAYER.bac");
         let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
         let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
+        let bdm = format!("{dir}{code}_PLAYER.bdm");
+        let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
 
         let parts = resolve_part_set(bcs.part_set(costume)?, &exists);
 
@@ -129,6 +135,8 @@ impl CharaDef {
             bac: exists(&bac).then_some(bac),
             cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
+            bdm: exists(&bdm).then_some(bdm),
+            cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
             parts,
         })
     }
@@ -139,9 +147,16 @@ impl CharaDef {
         if let Some(ean) = &self.ean {
             out.push(ean.clone());
         }
-        for p in [&self.bcm, &self.bac, &self.cmn_bac, &self.cmn_ean]
-            .into_iter()
-            .flatten()
+        for p in [
+            &self.bcm,
+            &self.bac,
+            &self.cmn_bac,
+            &self.cmn_ean,
+            &self.bdm,
+            &self.cmn_bdm,
+        ]
+        .into_iter()
+        .flatten()
         {
             out.push(p.clone());
         }
@@ -420,6 +435,10 @@ pub struct CharaAsset {
     pub cmn_bac: Option<crate::bac::BacFile>,
     /// Parsed `CMN.ean`.
     pub cmn_ean: Option<Ean>,
+    /// Parsed `{code}_PLAYER.bdm`.
+    pub bdm: Option<crate::bdm::BdmFile>,
+    /// Parsed `CMN.bdm`.
+    pub cmn_bdm: Option<crate::bdm::BdmFile>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -720,6 +739,19 @@ pub fn build_character<'a>(
     };
     let bac = parse_bac(def.bac.as_deref());
     let cmn_bac = parse_bac(def.cmn_bac.as_deref());
+    let mut parse_bdm = |path: Option<&str>| {
+        let path = path?;
+        let bytes = files(path)?;
+        match crate::bdm::BdmFile::parse(bytes) {
+            Ok(bdm) => Some(bdm),
+            Err(err) => {
+                warnings.push(format!("{path}: {err}"));
+                None
+            }
+        }
+    };
+    let bdm = parse_bdm(def.bdm.as_deref());
+    let cmn_bdm = parse_bdm(def.cmn_bdm.as_deref());
     let cmn_ean = def.cmn_ean.as_deref().and_then(|path| {
         let bytes = files(path)?;
         match Ean::parse(bytes) {
@@ -743,6 +775,8 @@ pub fn build_character<'a>(
         bac,
         cmn_bac,
         cmn_ean,
+        bdm,
+        cmn_bdm,
         draws,
         textures,
         warnings,
