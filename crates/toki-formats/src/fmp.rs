@@ -53,6 +53,24 @@ impl FmpObject {
     }
 }
 
+/// Whether an object belongs to the quest system. Quests switch these on, so a
+/// normal battle has none of them:
+///
+/// - `GATE_to_*` and `GBBGATE_to_*`: warp gates between a quest's areas. The
+///   game hides every one the current quest does not open (`DBXV2.exe`
+///   `0x140268b93`, `0x14026e7c9`).
+/// - `GATE_EXP_*`: the way in and out of an expert mission's inner area.
+/// - `QUEST_DB_COLLECT`: where a quest's Dragon Balls are handed in
+///   (`QuestDBCollectObject`).
+/// - `hRISAN_Worm_Hole_*`: floating rocks that some expert missions use as
+///   targets, with an HP bar.
+pub(crate) fn is_quest_object(name: &str) -> bool {
+    ["GATE_", "GBBGATE_", "hRISAN_Worm_Hole_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name == "QUEST_DB_COLLECT"
+}
+
 /// Decoded `#FMP` map file.
 #[derive(Debug, Clone)]
 pub struct Fmp {

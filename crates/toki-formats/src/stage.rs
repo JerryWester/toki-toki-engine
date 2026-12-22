@@ -23,7 +23,7 @@ use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
 use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
-use crate::fmp::Fmp;
+use crate::fmp::{Fmp, is_quest_object};
 use crate::spm::{Spm, SpmEntry, stage_spm_path};
 
 /// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
@@ -116,8 +116,8 @@ impl StageDef {
         let mut mirror_props = Vec::new();
 
         for obj in &fmp.objects {
-            // Skip quest/story portal rings and planar-reflection overlay planes.
-            if obj.name.starts_with("GATE_") || obj.name.eq_ignore_ascii_case("WATER") {
+            // Skip quest objects and planar-reflection overlay planes.
+            if is_quest_object(&obj.name) || obj.name.eq_ignore_ascii_case("WATER") {
                 continue;
             }
             // Destructible FMP objects store two entities: entity 0 is the pre-fractured
@@ -950,6 +950,48 @@ mod tests {
         assert_eq!(classify_material(Some(&m)).0, BlendMode::Subtract);
         let add = emm_material("T1_ADD", &[("AlphaBlend", 1, 1), ("AlphaBlendType", 1, 1)]);
         assert_eq!(classify_material(Some(&add)).0, BlendMode::Additive);
+    }
+
+    #[test]
+    fn leaves_quest_objects_out() {
+        let object = |name: &str| crate::fmp::FmpObject {
+            name: name.into(),
+            flags: 1,
+            transform: Mat4::IDENTITY,
+            entities: vec![crate::fmp::FmpEntity {
+                visual: crate::fmp::FmpVisual {
+                    name: String::new(),
+                    flags: 0,
+                    nsk: Some("data/stage/COM/COMa02.nsk".into()),
+                    emb: None,
+                    emm: None,
+                    ema: None,
+                },
+                transform: Mat4::IDENTITY,
+            }],
+        };
+        let fmp = Fmp {
+            objects: [
+                "bnBFcel00",
+                "GATE_to_BFkoh",
+                "GATE_EXP_IN",
+                "GBBGATE_to_BFtwh",
+                "QUEST_DB_COLLECT",
+                "hRISAN_Worm_Hole_0",
+            ]
+            .map(object)
+            .into(),
+            nsk_paths: Vec::new(),
+            emb_paths: Vec::new(),
+            emm_paths: Vec::new(),
+            ema_paths: Vec::new(),
+            collision: Arc::default(),
+        };
+        let def = StageDef::from_fmp("BFcel", &fmp);
+        let names: Vec<_> = def.instances.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["bnBFcel00"]);
+        // Their positions stay available, as for any other named object.
+        assert!(def.markers.contains_key("GBBGATE_to_BFtwh"));
     }
 
     #[test]

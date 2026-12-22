@@ -11,7 +11,7 @@
 use glam::{Mat4, Vec3};
 
 use crate::bin_util::*;
-use crate::fmp::read_mat3x4;
+use crate::fmp::{is_quest_object, read_mat3x4};
 use crate::havok::{ShapeMesh, read_shape};
 use crate::{FormatError, Result};
 
@@ -78,7 +78,7 @@ impl CollisionMesh {
             return Err(FormatError::Unsupported("#FMP collision version"));
         }
         for (name, record, transform) in objects {
-            if MODE_OBJECTS.contains(&name) {
+            if MODE_OBJECTS.contains(&name) || is_quest_object(name) {
                 continue;
             }
             let group = u16_at(d, record + 0x08)?;
@@ -417,8 +417,10 @@ mod tests {
     }
 
     #[test]
-    fn skips_split_screen_walls() {
-        assert!(triangles(&map("LOCALBATTLE", None)).is_empty());
+    fn skips_split_screen_walls_and_quest_objects() {
+        for name in ["LOCALBATTLE", "GBBGATE_to_BFtwh", "QUEST_DB_COLLECT"] {
+            assert!(triangles(&map(name, None)).is_empty(), "{name}");
+        }
     }
 
     #[test]
