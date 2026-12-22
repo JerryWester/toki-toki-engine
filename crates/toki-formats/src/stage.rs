@@ -23,7 +23,7 @@ use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
 use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
-use crate::fmp::{Fmp, is_quest_object};
+use crate::fmp::{Fmp, is_debris_template, is_quest_object};
 use crate::spm::{Spm, SpmEntry, stage_spm_path};
 
 /// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
@@ -125,8 +125,8 @@ impl StageDef {
         let mut instances = Vec::new();
 
         for obj in &fmp.objects {
-            // Skip quest objects.
-            if is_quest_object(&obj.name) {
+            // Skip quest objects and debris templates.
+            if is_quest_object(&obj.name) || is_debris_template(&obj.name) {
                 continue;
             }
             // Destructible FMP objects store two entities: entity 0 is the pre-fractured
@@ -951,6 +951,8 @@ mod tests {
                 "GBBGATE_to_BFtwh",
                 "QUEST_DB_COLLECT",
                 "hRISAN_Worm_Hole_0",
+                "FragmentsF03_conc00",
+                "Scatter Fragments01",
             ]
             .map(object)
             .into(),
@@ -962,7 +964,7 @@ mod tests {
         };
         let def = StageDef::from_fmp("BFcel", &fmp);
         let names: Vec<_> = def.instances.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["bnBFcel00"]);
+        assert_eq!(names, ["bnBFcel00", "Scatter Fragments01"]);
         // Their positions stay available, as for any other named object.
         assert!(def.markers.contains_key("GBBGATE_to_BFtwh"));
     }
