@@ -339,13 +339,22 @@ pub fn keyboard_state(keys: &HashSet<KeyCode>, bindings: &[(KeyCode, u32)]) -> D
     s
 }
 
-/// Gamepads through gilrs (XInput/WGI on Windows, IOKit on macOS, the
-/// Gamepad API in browsers). Linux desktop builds skip gamepads so they do
+/// Gamepads through XInput on Windows, or else gilrs (Windows Gaming Input,
+/// IOKit on macOS, the Gamepad API in browsers). Linux desktop builds skip gamepads so they do
 /// not need libudev.
 pub struct Gamepads {
     #[cfg(not(target_os = "linux"))]
     gilrs: Option<gilrs::Gilrs>,
+    /// The gilrs pad last written to the log.
+    #[cfg(not(target_os = "linux"))]
+    reported: Option<gilrs::GamepadId>,
+    #[cfg(windows)]
+    xinput: crate::xinput::XInput,
 }
+
+/// Stick tilts below this do nothing.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) const STICK_DEADZONE: f32 = 0.15;
 
 impl Gamepads {
     pub fn new() -> Self {
@@ -358,7 +367,12 @@ impl Gamepads {
                     None
                 }
             };
-            Self { gilrs }
+            Self {
+                gilrs,
+                reported: None,
+                #[cfg(windows)]
+                xinput: Default::default(),
+            }
         }
         #[cfg(target_os = "linux")]
         Self {}
@@ -367,13 +381,31 @@ impl Gamepads {
     /// Drains events and reads the first connected pad. Buttons map one to
     /// one onto [`pad`] bits; what they do is the [`ButtonMap`]'s business.
     pub fn poll(&mut self) -> DeviceState {
+        // Also when XInput has a pad, or the events would pile up.
         #[cfg(not(target_os = "linux"))]
         if let Some(gilrs) = &mut self.gilrs {
-            use gilrs::{Axis, Button};
             while gilrs.next_event().is_some() {}
-            let Some((_, gp)) = gilrs.gamepads().next() else {
+        }
+        #[cfg(windows)]
+        if let Some(state) = self.xinput.poll() {
+            return state;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(gilrs) = &self.gilrs {
+            use gilrs::{Axis, Button};
+            let Some((id, gp)) = gilrs.gamepads().next() else {
+                self.reported = None;
                 return DeviceState::default();
             };
+            if self.reported.replace(id) != Some(id) {
+                log::info!(
+                    "using gamepad {:?} (vendor {:04x?}, product {:04x?}, mapping {:?})",
+                    gp.name(),
+                    gp.vendor_id(),
+                    gp.product_id(),
+                    gp.mapping_source()
+                );
+            }
             const MAP: &[(Button, u32)] = &[
                 (Button::South, pad::SOUTH),
                 (Button::East, pad::EAST),
@@ -399,9 +431,8 @@ impl Gamepads {
                 }
             }
             let tilt = |x: Axis, y: Axis| {
-                const DEADZONE: f32 = 0.15;
                 let (x, y) = (gp.value(x), gp.value(y));
-                if x * x + y * y < DEADZONE * DEADZONE {
+                if x * x + y * y < STICK_DEADZONE * STICK_DEADZONE {
                     (0.0, 0.0)
                 } else {
                     (x, y)
