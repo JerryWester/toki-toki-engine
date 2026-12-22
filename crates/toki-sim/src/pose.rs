@@ -13,10 +13,8 @@ use toki_formats::ean::EanNode;
 use toki_formats::esk::{BoneTransform, Esk};
 
 /// Body slots (`Chara::m_node_slot4e0`), which BAC items use to name bones.
-/// `Chara` finds these bones by name; the names live in the exe. These are
-/// the ones XV2-Tools lists. The decomp agrees where it shows a slot's use:
-/// 0 is the base, 2 the head (`CameraScouter`), 4 the pelvis.
-const SLOT_BONES: [&str; 25] = [
+/// `Chara` finds these bones by name, from the exe's table at 0x14148a2f0.
+const SLOT_BONES: [&str; 35] = [
     "b_C_Base",
     "b_C_Chest",
     "b_C_Head",
@@ -32,8 +30,8 @@ const SLOT_BONES: [&str; 25] = [
     "b_L_Shoulder",
     "b_R_Foot",
     "b_L_Foot",
-    "b_R_Leg1",
-    "b_L_Leg1",
+    "b_R_Knee",
+    "b_L_Knee",
     "g_C_Head",
     "g_C_Pelvis",
     "g_L_Foot",
@@ -42,6 +40,16 @@ const SLOT_BONES: [&str; 25] = [
     "g_R_Hand",
     "g_x_CAM",
     "g_x_LND",
+    "h_L_Thumb3",
+    "h_L_Index3",
+    "h_L_Middle3",
+    "h_L_Ring3",
+    "h_L_Pinky3",
+    "h_R_Thumb3",
+    "h_R_Index3",
+    "h_R_Middle3",
+    "h_R_Ring3",
+    "h_R_Pinky3",
 ];
 
 /// Slot of `b_C_Base`, the bone that stands at the fighter's feet.

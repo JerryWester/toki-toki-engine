@@ -15,6 +15,12 @@ use crate::{FormatError, Result};
 
 /// `sizeof(BdmSubEntry)`.
 pub const BDM_SUB_ENTRY_SIZE: usize = 0x80;
+/// Size of a version in the older layout. The characters that still use it
+/// (`GHM`, `CL4`, ... 25 of the 144 in `data.cpk`) have no flag for it in the
+/// header, only a smaller table.
+const OLD_SUB_ENTRY_SIZE: usize = 0x6C;
+/// Where the newer layout has eight more bytes.
+const OLD_SPLIT: usize = 0x20;
 /// Versions of the hit in one entry.
 pub const BDM_SUB_ENTRY_COUNT: usize = 10;
 /// `sizeof(BdmEntry)`: the id, then the ten versions.
@@ -70,7 +76,8 @@ pub struct BdmSubEntry {
     /// Kind of reaction: 6 and 0x15 count as their own knock-away kind, 0xa
     /// is a grab, 0x14 the heavy stamina break, 0x16 never sent online.
     pub damage_type: u16,
-    pub damage_secondary: u16,
+    /// Usually 100. The decomp names the field after it the amount, but that
+    /// one is 0 throughout `CMN.bdm`.
     pub damage_amount: u16,
     pub damage_special: u16,
     /// Push along the hit direction, per frame, and how fast it fades
@@ -97,18 +104,26 @@ pub struct BdmSubEntry {
     pub mash: f32,
     /// [`hit_flags`].
     pub flags: u32,
-    /// The whole record as stored.
+    /// The whole record in the newer layout.
     pub raw: [u8; BDM_SUB_ENTRY_SIZE],
 }
 
 impl BdmSubEntry {
-    fn parse(d: &[u8], o: usize) -> Result<Self> {
+    fn parse(d: &[u8], o: usize, size: usize) -> Result<Self> {
+        let stored = slice_at(d, o, size)?;
         let mut raw = [0; BDM_SUB_ENTRY_SIZE];
-        raw.copy_from_slice(slice_at(d, o, BDM_SUB_ENTRY_SIZE)?);
+        if size == OLD_SUB_ENTRY_SIZE {
+            // Lined up on real files: the same fields, eight bytes later
+            // from here on. The new bytes start with -1, "none".
+            raw[..OLD_SPLIT].copy_from_slice(&stored[..OLD_SPLIT]);
+            raw[OLD_SPLIT..OLD_SPLIT + 2].fill(0xFF);
+            raw[OLD_SPLIT + 8..size + 8].copy_from_slice(&stored[OLD_SPLIT..]);
+        } else {
+            raw.copy_from_slice(stored);
+        }
         Ok(Self {
             damage_type: u16_at(&raw, 0x00)?,
-            damage_secondary: u16_at(&raw, 0x02)?,
-            damage_amount: u16_at(&raw, 0x04)?,
+            damage_amount: u16_at(&raw, 0x02)?,
             damage_special: u16_at(&raw, 0x06)?,
             push_speed: f32_at(&raw, 0x28)?,
             push_decay: f32_at(&raw, 0x2C)?,
@@ -153,14 +168,21 @@ impl BdmFile {
             return Err(FormatError::Unsupported("BDM entry table offset < 0x10"));
         }
         let count = count as usize;
-        check(d, base, count.saturating_mul(BDM_ENTRY_SIZE))?;
+        let entry_size = |size| 4 + BDM_SUB_ENTRY_COUNT * size;
+        let table = d.len().saturating_sub(base);
+        let size = if table == count.saturating_mul(entry_size(OLD_SUB_ENTRY_SIZE)) {
+            OLD_SUB_ENTRY_SIZE
+        } else {
+            BDM_SUB_ENTRY_SIZE
+        };
+        check(d, base, count.saturating_mul(entry_size(size)))?;
         let entries = (0..count)
             .map(|i| {
-                let o = base + i * BDM_ENTRY_SIZE;
-                let first = BdmSubEntry::parse(d, o + 4)?;
+                let o = base + i * entry_size(size);
+                let first = BdmSubEntry::parse(d, o + 4, size)?;
                 let mut sub_entries = [first; BDM_SUB_ENTRY_COUNT];
                 for (k, sub) in sub_entries.iter_mut().enumerate().skip(1) {
-                    *sub = BdmSubEntry::parse(d, o + 4 + k * BDM_SUB_ENTRY_SIZE)?;
+                    *sub = BdmSubEntry::parse(d, o + 4 + k * size, size)?;
                 }
                 Ok(BdmEntry {
                     id: i32_at(d, o)?,
@@ -195,7 +217,7 @@ mod tests {
             for k in 0..BDM_SUB_ENTRY_COUNT {
                 let s = o + 4 + k * BDM_SUB_ENTRY_SIZE;
                 let amount = (i * 100 + k) as u16;
-                d[s + 4..s + 6].copy_from_slice(&amount.to_le_bytes());
+                d[s + 2..s + 4].copy_from_slice(&amount.to_le_bytes());
                 d[s + 0x28..s + 0x2C].copy_from_slice(&0.25f32.to_le_bytes());
                 d[s + 0x44..s + 0x48].copy_from_slice(&(-1.5f32).to_le_bytes());
                 d[s + 0x50..s + 0x52].copy_from_slice(&(-1i16).to_le_bytes());
@@ -218,6 +240,29 @@ mod tests {
             assert_eq!(s.flags, hit_flags::PULL);
         }
         assert!(bdm.find(8).is_none());
+    }
+
+    #[test]
+    fn reads_the_older_layout() {
+        let new = file(&[7, 300]);
+        let mut old = new[..0x20].to_vec();
+        for e in new[0x20..].chunks(BDM_ENTRY_SIZE) {
+            old.extend(&e[..4]);
+            for s in e[4..].chunks(BDM_SUB_ENTRY_SIZE) {
+                old.extend(&s[..0x20]);
+                old.extend(&s[0x28..0x74]);
+            }
+        }
+        let (new, old) = (BdmFile::parse(&new).unwrap(), BdmFile::parse(&old).unwrap());
+        assert_eq!(old.entries.len(), 2);
+        for (a, b) in new.entries.iter().zip(&old.entries) {
+            assert_eq!(a.id, b.id);
+            for (a, b) in a.sub_entries.iter().zip(&b.sub_entries) {
+                assert_eq!(a.raw[..0x20], b.raw[..0x20]);
+                assert_eq!(a.raw[0x28..], b.raw[0x28..]);
+                assert_eq!((a.launch, a.flags), (b.launch, b.flags));
+            }
+        }
     }
 
     #[test]

@@ -79,12 +79,12 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 - Done: `#BDM` parser, bones posed in the sim, and bone-attached hitboxes
   tested against the other fighters every tick. Results are in
   `BattleWorld::hits`; 2A starts there. Nothing reacts yet.
-- First follow-up: run `toki-cpk hitboxes <CODE>...` on the real
-  `data.cpk` and play a few moves with the log open. Only made-up data has
-  been through it so far.
-- Decomp side: `Hit` is written but not finished. Read 0x140149390 (which
-  layers meet, contact point, hit direction) and the body spheres at
-  0x1414877f0, then replace the stand-ins in `PLACEHOLDERS.md` 1.4.
+- Checked on the real `data.cpk` with `toki-cpk hitboxes <CODE>...`.
+- First follow-up: fighters must block each other. Today lunging attacks
+  slide through a close target and miss. Find how the game does it (the
+  `Chara` and `CharaBody` layers) before 2A.
+- Decomp side: `Hit` is written but not finished; 0x140149390 is still
+  missing there (the engine's port of it was read from the exe).
 - Skill `.bdm` files parse, but come in with 2B.
 
 ### 1C. Battle camera

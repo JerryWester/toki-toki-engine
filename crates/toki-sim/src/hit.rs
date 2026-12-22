@@ -15,19 +15,22 @@
 //!   priority counts: `Hit::QueueHitResult` (0x140146350);
 //! - which version of the BDM entry applies: `Mob::vf74` (0x1400c8bf0).
 //!
-//! Stand-ins, because the code is Havok's or is not decompiled:
+//! Read from the exe:
 //!
-//! - **The overlap test.** The game registers the shapes with Havok and
-//!   resolves its events in 0x14014a0a0 and 0x140149390. Here the shapes are
+//! - Contact point, hit direction and who may hit whom: 0x140149390.
+//! - Which layers meet: the filter table in every stage's `#FMP` file (see
+//!   [`layer`]).
+//! - The two default body spheres: the initializer at 0x140001bc8.
+//! - What counts as from behind: 0x14011fb50.
+//!
+//! Stand-ins:
+//!
+//! - **The overlap test** is Havok's in the game. Here the shapes are
 //!   intersected directly.
-//! - **Which layers meet.** That is in Havok's collision filter. Only the
-//!   plain attack layers are matched with bodies (see [`layer`]).
-//! - **Contact point and direction** (0x140149390): the point of the body
-//!   nearest the attack, and the level direction from attacker to victim.
-//! - **Bodies** are the collision capsule alone. The game adds up to three
-//!   spheres on bones (`Mob::vf68`, 0x1400d4c50) whose sizes are in the exe.
-//! - **Turning a box** by its item's angles (`sub_1400a85b0`) follows
-//!   `EmQuat::FromEuler`, in radians.
+//! - **The body's own shape** is the collision capsule; the game takes the
+//!   physics body's shapes (`PhysVarChar`).
+//! - **Special bodies.** A few characters have other spheres (`Mob::vf16`),
+//!   and a table scales the spheres of some more. Neither is applied.
 //!
 //! Not modeled: sensor items, items that need a grabbed victim, projectiles,
 //! invincibility, and per-character hitbox scales (0x14085c850).
@@ -52,13 +55,13 @@ pub mod item_flags {
     pub const OWN_SIDE: u16 = 0x2;
     /// Not an attack: a volume that reports what enters it.
     pub const SENSOR: u16 = 0x8;
-    pub const LAYER_2C: u16 = 0x10;
-    pub const LAYER_2E: u16 = 0x20;
+    pub const ABSORB_SHOT: u16 = 0x10;
+    pub const REFLECT_SHOT: u16 = 0x20;
     /// Follows the lock-on target's body instead of the attacker's.
     pub const ON_TARGET: u16 = 0x80;
-    pub const LAYER_2A: u16 = 0x100;
-    pub const LAYER_30: u16 = 0x800;
-    pub const LAYER_32: u16 = 0x1000;
+    pub const ERASE_SHOT: u16 = 0x100;
+    pub const BOUNCE_SHOT: u16 = 0x800;
+    pub const COUNTER_SHOT: u16 = 0x1000;
     /// Gone once it has hit anyone.
     pub const ONCE: u16 = 0x2000;
     /// Hits only the attacker.
@@ -69,23 +72,27 @@ pub mod item_flags {
 /// item started.
 const TRACKS_TARGET: u8 = 0x10;
 
-/// `HitLayer`. Each kind has one layer per side. The decomp's header calls
-/// 0x21 and 0x23 shot layers, but `Mob::vf68` puts fighters' bodies on them
-/// and `Mob::vf73` looks for hits whose defender is on them.
+/// `HitLayer`: collision layers, one per side for each kind. Every `#FMP`
+/// stage names them and lists which ones meet. An attack ("Atari") meets the
+/// other side's bodies ("Kurai"), attacks and projectiles.
 pub mod layer {
+    /// `PlayerFriendAtari`.
     pub const ATTACK_ALPHA: u8 = 0x20;
+    /// `PlayerFriendKurai`; the decomp calls it a shot layer.
     pub const BODY_ALPHA: u8 = 0x21;
+    /// `PlayerRivalAtari`.
     pub const ATTACK_BETA: u8 = 0x22;
+    /// `PlayerRivalKurai`.
     pub const BODY_BETA: u8 = 0x23;
-    pub const SPECIAL_2A: u8 = 0x2a;
-    pub const SPECIAL_2C: u8 = 0x2c;
-    pub const SPECIAL_2E: u8 = 0x2e;
-    pub const SPECIAL_30: u8 = 0x30;
-    pub const SPECIAL_32: u8 = 0x32;
+    // These meet only projectiles: erase, absorb, reflect, bounce, counter.
+    pub const ERASE_SHOT: u8 = 0x2a;
+    pub const ABSORB_SHOT: u8 = 0x2c;
+    pub const REFLECT_SHOT: u8 = 0x2e;
+    pub const BOUNCE_SHOT: u8 = 0x30;
+    pub const COUNTER_SHOT: u8 = 0x32;
 }
 
-/// The body layer an attack layer hits, as far as it is known. What the
-/// special layers meet is in Havok's filter, which has not been read.
+/// The body layer an attack layer meets.
 fn body_layer_hit_by(attack: u8) -> Option<u8> {
     match attack {
         layer::ATTACK_ALPHA => Some(layer::BODY_BETA),
@@ -116,11 +123,11 @@ fn item_layer(item: &BacHitbox, team: Team) -> u8 {
     use item_flags::*;
     let beta = (team == Team::Beta) as u8;
     let special = [
-        (LAYER_2A, layer::SPECIAL_2A),
-        (LAYER_2C, layer::SPECIAL_2C),
-        (LAYER_2E, layer::SPECIAL_2E),
-        (LAYER_30, layer::SPECIAL_30),
-        (LAYER_32, layer::SPECIAL_32),
+        (ERASE_SHOT, layer::ERASE_SHOT),
+        (ABSORB_SHOT, layer::ABSORB_SHOT),
+        (REFLECT_SHOT, layer::REFLECT_SHOT),
+        (BOUNCE_SHOT, layer::BOUNCE_SHOT),
+        (COUNTER_SHOT, layer::COUNTER_SHOT),
     ];
     if let Some((_, base)) = special.iter().find(|(f, _)| item.hitbox_flags & f != 0) {
         return base + beta;
@@ -157,7 +164,13 @@ impl BdmBank {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HitShape {
     /// A sphere, when `a == b`, or a capsule.
-    Capsule { a: Vec3, b: Vec3, radius: f32 },
+    /// `center` is what `a` and `b` are measured from.
+    Capsule {
+        center: Vec3,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+    },
     /// Half sizes along the columns of `axes`.
     Box {
         center: Vec3,
@@ -175,6 +188,7 @@ impl HitShape {
         let center = origin + bone * Vec3::new(p[0], p[1] + lift, p[2]);
         match item.shape_flags & 0xf {
             1 | 4 => Self::Capsule {
+                center,
                 // Two ends relative to the centre. `Hit::BuildShape` stores
                 // Havok's capsules the same way, with one end at zero.
                 a: center + bone * Vec3::new(p[4], p[5], p[6]),
@@ -188,6 +202,7 @@ impl HitShape {
             },
             // The game leaves kinds above 5 as an empty sphere at the centre.
             kind => Self::Capsule {
+                center,
                 a: center,
                 b: center,
                 radius: if matches!(kind, 0 | 3) { p[3] } else { 0.0 },
@@ -195,31 +210,46 @@ impl HitShape {
         }
     }
 
-    /// Whether the shape touches the capsule `p`..`q`, and if so the point
-    /// of the capsule's surface nearest to it.
-    pub fn touches_capsule(&self, p: Vec3, q: Vec3, radius: f32) -> Option<Vec3> {
+    /// Whether the shape touches the body part `p`, and if so where the game
+    /// puts the contact point (0x140149390).
+    pub fn touches(&self, p: &BodyPart) -> Option<Vec3> {
         let (on_axis, on_shape, reach) = match *self {
-            Self::Capsule { a, b, radius: r } => {
-                let (on_axis, on_shape) = closest_between_segments(p, q, a, b);
-                (on_axis, on_shape, r)
+            Self::Capsule { a, b, radius, .. } => {
+                let (on_axis, on_shape) = closest_between_segments(p.a, p.b, a, b);
+                (on_axis, on_shape, radius)
             }
             Self::Box { center, half, axes } => {
-                let (on_axis, on_shape) = closest_to_box(p, q, center, half, axes);
+                let (on_axis, on_shape) = closest_to_box(p.a, p.b, center, half, axes);
                 (on_axis, on_shape, 0.0)
             }
         };
-        let to_shape = on_shape - on_axis;
-        let dist = to_shape.length();
         // Written so that a NaN from bad data is a miss.
-        let touches = dist <= radius + reach;
-        touches.then(|| on_axis + to_shape.normalize_or_zero() * dist.min(radius))
+        let touches = on_axis.distance(on_shape) <= p.radius + reach;
+        touches.then(|| self.contact_point(p, on_axis))
     }
 
-    /// Middle of the shape.
+    fn contact_point(&self, p: &BodyPart, on_axis: Vec3) -> Vec3 {
+        let center = self.center();
+        // The point of the part's surface towards the hitbox's centre.
+        let surface = |from: Vec3| from + (center - from).normalize_or_zero() * p.radius;
+        if p.a == p.b {
+            return surface(p.a);
+        }
+        match *self {
+            Self::Capsule { a, b, .. } if a == b => surface(on_axis),
+            Self::Capsule { .. } => on_axis,
+            Self::Box { .. } => {
+                let middle = (p.a + p.b) * 0.5;
+                let axis = (p.b - p.a).normalize_or_zero();
+                (middle + axis * axis.dot(center - middle) + center) * 0.5
+            }
+        }
+    }
+
+    /// The point the shape is built around.
     pub fn center(&self) -> Vec3 {
         match *self {
-            Self::Capsule { a, b, .. } => (a + b) * 0.5,
-            Self::Box { center, .. } => center,
+            Self::Capsule { center, .. } | Self::Box { center, .. } => center,
         }
     }
 }
@@ -293,15 +323,17 @@ pub struct HitResult {
     pub hit_id: u32,
     /// Index of the hitbox item in the attacker's BAC entry.
     pub item: u16,
+    /// Of the body part hit: 1 for the head, 0 for the rest.
+    pub priority: i32,
     pub attacker_layer: u8,
     pub victim_layer: u8,
     /// `BacHitbox::hitbox_flags`.
     pub flags: u16,
-    /// Contact point on the victim's body.
+    /// Where the two touch.
     pub point: Vec3,
-    /// Unit direction the hit travels in.
+    /// Unit direction from the attacker to the victim.
     pub direction: Vec3,
-    /// Middle of the hitbox.
+    /// Centre of the hitbox.
     pub origin: Vec3,
     pub bank: BdmBank,
     pub bdm_entry_id: u16,
@@ -311,20 +343,59 @@ pub struct HitResult {
     pub bdm_state: u8,
 }
 
-/// Part of a fighter's body that can be hit. The game gives each part a
-/// priority; with one part there is nothing to choose between yet.
-fn body_capsule(f: &Fighter) -> (Vec3, Vec3, f32) {
-    let (a, b) = f.body.axis(f.feet());
-    (a, b, f.body.radius)
+/// One volume of a fighter's body: a capsule, or a sphere if `a == b`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyPart {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+    /// Of the parts one hitbox touches, the highest counts.
+    pub priority: i32,
 }
+
+/// The default `MobBodySphere`s: bone slot, offset in the bone's axes, radius
+/// and priority.
+const BODY_SPHERES: [(u16, Vec3, f32, i32); 2] = [
+    // Pelvis.
+    (4, Vec3::new(0.0, -0.2, 0.0), 0.5, 0),
+    // Head.
+    (2, Vec3::ZERO, 0.2, 1),
+];
+
+/// `Mob::vf68`: what of a fighter can be hit.
+fn body_parts(f: &Fighter) -> Vec<BodyPart> {
+    let (a, b) = f.body.axis(f.feet());
+    let mut parts = vec![BodyPart {
+        a,
+        b,
+        radius: f.body.radius,
+        priority: 0,
+    }];
+    for (slot, offset, radius, priority) in BODY_SPHERES {
+        if f.mob_action.slot_transform(slot).is_some() {
+            let (at, axes) = f.slot_world(slot);
+            let center = at + axes * offset;
+            parts.push(BodyPart {
+                a: center,
+                b: center,
+                radius,
+                priority,
+            });
+        }
+    }
+    parts
+}
+
+/// Cosine past which a hit comes from behind (0x14148a26c, 105 degrees off
+/// the front).
+const FROM_BEHIND: f32 = 0.258_819;
 
 /// `Mob::vf74`: the BDM version for a victim, for the states the sim has.
 /// The status checks (`vf77`), ground bounce, knock-away and lying down come
 /// with those states.
 fn bdm_state(victim: &Fighter, direction: Vec3) -> usize {
-    // Stands in for 0x14011fb50, which tells the damage states whether to
-    // play their hit-from-behind actions.
-    let from_behind = direction.dot(victim.facing) > 0.0;
+    let flat = Vec3::new(direction.x, 0.0, direction.z).normalize_or_zero();
+    let from_behind = flat.dot(victim.facing) > FROM_BEHIND;
     match (victim.state.id, from_behind) {
         (MobStateId::Guard, false) => state_index::GUARD,
         (MobStateId::Skill, true) => state_index::SKILL_FROM_BEHIND,
@@ -484,20 +555,26 @@ impl BattleWorld {
         {
             return None;
         }
-        let (a, b, radius) = body_capsule(f);
-        let point = v.shape.touches_capsule(a, b, radius)?;
+        // `Hit::QueueHitResult` keeps the first of equal priorities.
+        let mut found: Option<(i32, Vec3)> = None;
+        for part in body_parts(f) {
+            if found.is_none_or(|(best, _)| best < part.priority)
+                && let Some(point) = v.shape.touches(&part)
+            {
+                found = Some((part.priority, point));
+            }
+        }
+        let (priority, point) = found?;
         // An id the file does not have is no hit (`Mob::vf73`).
         let bdm = attacker.mob_action.bac().bdm(v.bank, v.skill_slot)?;
         bdm.find(v.bdm_entry_id as i32)?;
-        let away = f.position - attacker.position;
-        let direction = Vec3::new(away.x, 0.0, away.z)
-            .try_normalize()
-            .unwrap_or_else(|| attacker.local_to_world(Vec3::NEG_Z));
+        let direction = (f.position - attacker.position).normalize_or_zero();
         Some(HitResult {
             attacker: v.owner,
             victim,
             hit_id: v.hit_id,
             item: v.item,
+            priority,
             attacker_layer: v.layer,
             victim_layer,
             flags: v.flags,
@@ -531,7 +608,9 @@ impl BattleWorld {
 /// where the game looks at its tracking bit.
 fn layer_is_plain(item: &BacHitbox) -> bool {
     use item_flags::*;
-    item.hitbox_flags & (OWN_SIDE | LAYER_2A | LAYER_2C | LAYER_2E | LAYER_30 | LAYER_32) == 0
+    item.hitbox_flags
+        & (OWN_SIDE | ERASE_SHOT | ABSORB_SHOT | REFLECT_SHOT | BOUNCE_SHOT | COUNTER_SHOT)
+        == 0
 }
 
 /// Where `Hit::AllocHitId` starts counting; lower ids are bodies'.
@@ -544,6 +623,7 @@ impl Checksum for HitResult {
             victim,
             hit_id,
             item,
+            priority,
             attacker_layer,
             victim_layer,
             flags,
@@ -559,6 +639,7 @@ impl Checksum for HitResult {
         victim.checksum(h);
         hit_id.checksum(h);
         item.checksum(h);
+        priority.checksum(h);
         attacker_layer.checksum(h);
         victim_layer.checksum(h);
         flags.checksum(h);
@@ -643,10 +724,12 @@ mod tests {
             assert!(h.direction.distance(Vec3::NEG_Z) < 1e-5);
             let damage = w.hit_damage(h).unwrap().damage_amount;
             assert_eq!(damage as i32, action * 10);
-            // The contact point is on the rival's body.
-            let (a, b, r) = body_capsule(&w.fighters[1]);
-            let axis = crate::stage_mesh::closest_on_segment(h.point, a, b);
-            assert!(h.point.distance(axis) <= r + 1e-4);
+            // The contact point is at the rival's body.
+            let near = body_parts(&w.fighters[1]).iter().any(|p| {
+                let axis = crate::stage_mesh::closest_on_segment(h.point, p.a, p.b);
+                h.point.distance(axis) <= p.radius + 0.1
+            });
+            assert!(near, "action {action}: {}", h.point);
 
             // A new swing gets a new id and may hit again.
             let again = swing(&mut w, action);
@@ -719,6 +802,50 @@ mod tests {
         let hits = swing(&mut w, 20);
         assert_eq!(hits[0].1.bdm_state as usize, state_index::FROM_BEHIND);
         assert_eq!(w.hit_damage(&hits[0].1).unwrap().damage_amount, 203);
+    }
+
+    #[test]
+    fn the_side_is_not_behind() {
+        let mut w = duel(1.1, demo_bac_set());
+        let f = &mut w.fighters[1];
+        for (degrees, behind) in [(0.0f32, true), (74.0, true), (76.0, false), (180.0, false)] {
+            let yaw = degrees.to_radians();
+            f.facing = Vec3::new(crate::math::sin(yaw), 0.0, -crate::math::cos(yaw));
+            let state = bdm_state(f, Vec3::NEG_Z);
+            assert_eq!(state == state_index::FROM_BEHIND, behind, "{degrees}");
+        }
+    }
+
+    #[test]
+    fn contact_points() {
+        let ball = |center, radius| HitShape::Capsule {
+            center,
+            a: center,
+            b: center,
+            radius,
+        };
+        let part = |a, b| BodyPart {
+            a,
+            b,
+            radius: 0.5,
+            priority: 0,
+        };
+        let at = Vec3::new;
+        // A sphere against a sphere, and against the side of a capsule.
+        let sphere = part(Vec3::ZERO, Vec3::ZERO);
+        let post = part(at(0.0, 0.0, 0.0), at(0.0, 2.0, 0.0));
+        let hit = ball(at(0.0, 1.0, 0.75), 0.5);
+        assert_eq!(hit.touches(&post), Some(at(0.0, 1.0, 0.5)));
+        assert_eq!(hit.touches(&sphere), None);
+        let hit = ball(at(0.75, 0.0, 0.0), 0.5);
+        assert_eq!(hit.touches(&sphere), Some(at(0.5, 0.0, 0.0)));
+        // A box: halfway between its centre and the capsule's axis.
+        let hit = HitShape::Box {
+            center: at(0.0, 1.5, 1.0),
+            half: Vec3::splat(0.6),
+            axes: Mat3::IDENTITY,
+        };
+        assert_eq!(hit.touches(&post), Some(at(0.0, 1.5, 0.5)));
     }
 
     #[test]

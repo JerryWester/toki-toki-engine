@@ -70,17 +70,15 @@
 
 ### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)
 - **Current state:** detection only; nothing reacts to a hit. `crates/toki-formats/src/bdm.rs` parses `#BDM`, and each fighter loads `CMN.bdm` and `<CODE>_PLAYER.bdm`. After the fighters have moved, `crates/toki-sim/src/hit.rs` turns the live BAC type 0x01 items into world-space spheres, capsules and boxes on the posed bones (`pose.rs`), tests them against the other fighters and lists the results in `BattleWorld::hits` with the BDM version that applies (`Mob::vf74`). One swing hits a target once. The app logs each hit. `toki-cpk bdm` and `toki-cpk hitboxes` inspect the real files.
-- **How complete the decomp is:** all 41 functions listed for `Hit` are written, but only 24 match byte for byte (2,785 of 9,384 bytes); the rest are functional equivalents. The code that creates the attack shapes (0x140146710, 0x140146ae0, 0x140146d90), dispatches Havok's events (0x14014a0a0) and resolves an overlap (0x140149390, about 3.3 KB) is not decompiled, so contact rules below are inferred.
-- **Not checked against real files yet:** the parser and hitboxes have only run on made-up data.
+- **How complete the decomp is:** all 41 functions listed for `Hit` are written, but only 24 match byte for byte (2,785 of 9,384 bytes); the rest are functional equivalents. The function that resolves a contact (0x140149390, about 3.3 KB) is not decompiled. What it does was read from the exe and is ported: who may hit whom, the contact point and the hit direction. (0x14014a0a0, next to it, handles hits on stage objects.)
+- **Checked on real files:** every `.bdm` of the characters tried parses, including the older layout 25 characters use, and every damage id their moves name exists. `toki-cpk hitboxes CODE` also plays each attack at a second fighter 1, 2 and 4 m away.
+- **Read from the exe or game files:** the layer filter (each `#FMP` stage lists which layers meet: attacks 0x20 / 0x22 meet the other side's bodies, attacks and projectiles; layers 0x2a to 0x33 meet only projectiles), the bone names of all 35 body slots, the default body spheres (pelvis 0.5 m, head 0.2 m, head wins), the box angles, and the 105 degree limit for hits from behind.
 - **Stand-ins and gaps:**
-  - Shapes are intersected directly instead of through Havok. The contact point is the point of the body nearest the hitbox, and the hit direction is level, from attacker to victim (0x140149390 decides both).
-  - A body is the fighter's collision capsule. The game uses its physics body shapes plus up to three spheres on bones (`Mob::vf68`), with sizes from the exe (0x1414877f0).
-  - Attack layers 0x20 and 0x22 hit the other side's bodies (0x23 and 0x21). This is inferred; the real filter is Havok's. The special layers 0x2a to 0x33 hit nothing yet.
-  - A hitbox slot names a bone through a table in the exe; the names used here are XV2-Tools', confirmed by the decomp only for slots 0, 2 and 4. A slot without a bone uses the fighter's root.
-  - A box's three angles are taken as radians in `EmQuat::FromEuler` order (`sub_1400a85b0` is not decompiled). Capsule ends are offsets from the centre, as `Hit::BuildShape` stores body capsules.
+  - **Fighters pass through each other.** Many attacks lunge 1 to 3 m, so up close the attacker slides through the target before the hitbox starts and misses. In Goku's file 22 of 55 attacks hit from 1 m and 30 from 2 m.
+  - Shapes are intersected directly instead of through Havok. A body is the collision capsule plus the two default spheres; the game uses its physics body's shapes, and other spheres or scales for some characters (`Mob::vf16`).
+  - Two attacks meeting (layers 0x20 and 0x22) is not reported yet.
   - Hitboxes on slot 0 skip the game's extra turn around the pelvis, because the sim does not tilt fighters.
   - The pose snaps to the new clip: no cross-fade, face layers or helper-bone solvers. Per-character hitbox scale (0x14085c850) is not applied.
-  - "Hit from behind" is a facing test standing in for 0x14011fb50.
   - Skill BDMs are not loaded, so skill hitboxes do nothing. As in the game, an item whose BDM file is missing also stops the items after it.
   - Sensor items, items that need a grabbed victim, and invincibility (BAC type 0x03) are not run.
 - **Needs reimplementation & accuracy check:**

@@ -545,8 +545,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Counts a character's hitbox items by shape, bone and flags, and lists the
-/// ones whose damage entry is missing.
+/// Counts a character's hitbox items by shape, bone and flags, lists the ones
+/// whose damage entry is missing, and plays every attack at a second fighter.
 fn report_hitboxes(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
@@ -555,8 +555,11 @@ fn report_hitboxes(
     use toki_formats::bcs::Bcs;
     use toki_formats::bdm::BdmFile;
     use toki_formats::chara::CharaDef;
+    use toki_formats::ean::Ean;
     use toki_formats::esk::Esk;
-    use toki_sim::Rig;
+    use toki_sim::hit::item_flags;
+    use toki_sim::mob_action::{AnimBank, slot};
+    use toki_sim::{BacSet, BattleWorld, PlayerInput, Rig};
 
     let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
     let def = CharaDef::resolve(&cpk.toc, code, 0, &bcs).ok_or("character not found")?;
@@ -597,6 +600,64 @@ fn report_hitboxes(
             println!("    {n:>4} x shape={shape:#04x} bone={bone}{found} flags={flags:#06x} bank={bank}");
         }
         println!("    missing (action, bank, damage id): {missing:?}");
+    }
+
+    let mut set = BacSet::default();
+    for (path, slot) in [(&def.bac, slot::CHARA), (&def.cmn_bac, slot::CMN)] {
+        if let Some(p) = path {
+            set.slots[slot] = Some(BacFile::parse(&cpk.read(p)?)?);
+        }
+    }
+    for (path, anims) in [(&def.ean, &mut set.chara_anims), (&def.cmn_ean, &mut set.cmn_anims)] {
+        if let Some(p) = path {
+            *anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(p)?)?, Some(&rig)));
+        }
+    }
+    set.rig = Some(rig);
+    [set.cmn_bdm, set.chara_bdm] = banks;
+    // Attacks on the plain layer; the others hit nothing or their own side.
+    let special = item_flags::GRABBED
+        | item_flags::OWN_SIDE
+        | item_flags::SENSOR
+        | item_flags::ERASE_SHOT
+        | item_flags::ABSORB_SHOT
+        | item_flags::REFLECT_SHOT
+        | item_flags::BOUNCE_SHOT
+        | item_flags::COUNTER_SHOT;
+    let attacks: Vec<i32> = set.slots[slot::CHARA]
+        .iter()
+        .flat_map(|bac| &bac.entries)
+        .filter(|e| e.hitboxes().iter().any(|i| i.hitbox_flags & special == 0))
+        .map(|e| e.index as i32)
+        .collect();
+    let set = std::sync::Arc::new(set);
+    for gap in [1.0, 2.0, 4.0] {
+        let mut whiffs = Vec::new();
+        let (mut hits, mut head) = (0, 0);
+        for &action in &attacks {
+            let mut world = BattleWorld::new_training_arena();
+            for (i, f) in world.fighters.iter_mut().enumerate() {
+                f.set_bac(std::sync::Arc::clone(&set));
+                f.position = glam::Vec3::new(0.0, toki_sim::FIGHTER_HALF_HEIGHT, -gap * i as f32);
+                f.facing = if i == 0 { glam::Vec3::NEG_Z } else { glam::Vec3::Z };
+            }
+            world.fighters[0].enter_skill(action);
+            let mut landed = 0;
+            for _ in 0..180 {
+                world.step(&[PlayerInput::default(); 2]);
+                landed += world.hits.len();
+                head += world.hits.iter().filter(|h| h.priority > 0).count();
+            }
+            hits += landed;
+            if landed == 0 {
+                whiffs.push(action);
+            }
+        }
+        println!(
+            "  {gap} m apart: {} of {} attacks hit ({hits} hits, {head} on the head); missed: {whiffs:?}",
+            attacks.len() - whiffs.len(),
+            attacks.len()
+        );
     }
     Ok(())
 }

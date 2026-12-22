@@ -576,7 +576,7 @@ impl Fighter {
 
     /// Starts a BCM command's action: the game's switch to
     /// `MobShareStateSkill`.
-    pub(crate) fn enter_skill(&mut self, action_id: i32) {
+    pub fn enter_skill(&mut self, action_id: i32) {
         self.change_state(MobStateId::Skill);
         // BCM results are absolute ids (see `command_action_id`).
         self.start_action(action_id);
