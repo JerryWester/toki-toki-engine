@@ -785,7 +785,7 @@ fn probe_walls(world: &toki_sim::BattleWorld) {
 const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, ki, jump, descend,
-boost, guard. A negative distance puts the target in the air, 0 leaves it out.";
+boost, guard; \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.";
 
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
@@ -800,7 +800,7 @@ fn report_moves(
     use glam::Vec3;
     use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
     use toki_sim::mob_action::{AnimBank, slot};
-    use toki_sim::{BacSet, BattleWorld, BcmSet, FlickAssist, PadLayout, PlayerInput, buttons};
+    use toki_sim::{BacSet, BattleWorld, BcmSet, FlickAssist, Homebrew, PadLayout, PlayerInput, buttons};
 
     let dir = format!("data/chara/{code}/{code}");
     let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
@@ -830,6 +830,9 @@ fn report_moves(
         world.fighters[1].position.y += 4.0;
     }
 
+    // The options the app reads from the environment work here too.
+    let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
+    world.fighters[0].homebrew = homebrew;
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;
     let mut last = None;
@@ -849,6 +852,8 @@ fn report_moves(
                 "descend" => input.buttons |= buttons::DESCEND,
                 "boost" => input.buttons |= buttons::BOOST,
                 "guard" => input.buttons |= buttons::GUARD,
+                // Looks away from the target, as after flying off.
+                "away" => world.fighters[0].facing = Vec3::NEG_Z,
                 _ => return Err(format!("{name}?\n{MOVES_USAGE}").into()),
             }
         }

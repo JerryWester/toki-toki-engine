@@ -10,7 +10,8 @@ use crate::input::PlayerInput;
 use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
 use crate::mob_state::{
-    ActivatorContext, MobShareState, activator_conditions_allow, activator_state_allows,
+    ActivatorContext, Homebrew, MobShareState, PendingState, activator_conditions_allow,
+    activator_state_allows,
 };
 use crate::pad::PadLayout;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
@@ -93,6 +94,10 @@ pub struct Fighter {
     /// BAC timeline runner (`Mob +0x11d0`): the action the last command
     /// started.
     pub mob_action: MobAction,
+    /// The state waiting for a turn-around to end.
+    pub(crate) pending: Option<PendingState>,
+    /// Options that change the game's rules.
+    pub homebrew: Homebrew,
     /// `{hit id, victim}` of every hit this action landed (`Mob +0x1d40`).
     pub hits_dealt: Vec<(u32, u32)>,
 }
@@ -209,6 +214,8 @@ impl Fighter {
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
+            pending: None,
+            homebrew: Homebrew::default(),
             hits_dealt: Vec::new(),
         }
     }
@@ -249,6 +256,20 @@ impl Fighter {
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
         }
+    }
+
+    /// The command to change, with what the fighter tells it.
+    pub(crate) fn command_and_view(&mut self) -> (&mut Command, FighterMobView<'_>) {
+        let view = FighterMobView {
+            facing: self.facing,
+            to_target: self.to_target(),
+            airborne: self.in_air(),
+            stamina: self.stamina,
+            state: self.state.id as i32,
+            share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
+            action: &self.mob_action,
+        };
+        (&mut self.command, view)
     }
 
     /// `Mob +0x54 & 0x30`: in the air, whether flying or held there by the
@@ -314,22 +335,15 @@ impl Fighter {
         if self.mob_action.is_active() {
             self.mob_action.advance();
         }
-        let view = FighterMobView {
-            facing: self.facing,
-            to_target: self.to_target(),
-            airborne: self.in_air(),
-            stamina: self.stamina,
-            state: self.state.id as i32,
-            share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
-            action: &self.mob_action,
-        };
-        self.command.update_input(input, &view);
-        let result = self.command.update_command(&view);
+        let (command, view) = self.command_and_view();
+        command.update_input(input, &view);
+        let result = command.update_command(&view);
         if result.is_valid()
             && let Some(id) = self.resolve_action(&result)
         {
-            self.enter_skill(id, &result);
-        } else {
+            self.begin_skill(id, &result);
+        } else if !self.update_delayed_state() {
+            self.update_charge();
             self.update_state(FIXED_DT);
         }
         self.run_body_items();
@@ -449,6 +463,8 @@ impl Checksum for Fighter {
             home,
             command,
             mob_action,
+            pending,
+            homebrew,
             hits_dealt,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
@@ -489,6 +505,8 @@ impl Checksum for Fighter {
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);
+        pending.checksum(h);
+        homebrew.checksum(h);
         hits_dealt.len().checksum(h);
         for (id, victim) in hits_dealt {
             id.checksum(h);

@@ -372,8 +372,8 @@ fn demo_chara_anims(rig: &Rig) -> AnimBank {
     };
     let clip = ClipMotion {
         frame_count: DEMO_ACTION_LENGTH as u32,
-        base: None,
         bones: vec![(shoulder, swing)],
+        ..Default::default()
     };
     AnimBank {
         clips: vec![Some(clip); 64],

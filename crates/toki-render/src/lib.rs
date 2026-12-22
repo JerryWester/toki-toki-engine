@@ -373,6 +373,13 @@ impl Renderer {
                         Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
                     // Pose the clip the fighter's BAC action is playing, at
                     // the sim's frame; without one, keep the idle loop.
+                    // After a turn-around the body itself has turned, so
+                    // blending from the old pose would spin it.
+                    let blend = if fighter.just_turned_around() {
+                        0.0
+                    } else {
+                        ACTION_BLEND_SECONDS
+                    };
                     let frame = match fighter.mob_action.current_clip() {
                         Some((ean_type, index, frame, flags))
                             if index >= 0
@@ -380,7 +387,7 @@ impl Renderer {
                                     ean_type,
                                     index as usize,
                                     flags,
-                                    ACTION_BLEND_SECONDS,
+                                    blend,
                                 ) =>
                         {
                             frame

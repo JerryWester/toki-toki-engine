@@ -2865,4 +2865,51 @@ mod tests {
         assert_eq!(cmd.hold_slot_index(btn::ULT1), 0);
         assert_eq!(cmd.hold_slot_index(btn::SUPER3), 3);
     }
+
+    /// Holds heavy for `held` ticks; returns the actions played.
+    fn charge(held: usize) -> Vec<i32> {
+        use toki_formats::bac::{BacCharge, BacItemHeader, BacTypeItems};
+
+        let mut tree = combo_tree();
+        // Entry 4: heavy, action 20, charged up to 22.
+        tree.entries[4].aux_22[0] = 22;
+        let mut bac = demo_bac();
+        bac.entries[20]
+            .types
+            .push(BacTypeItems::ChargeA(vec![BacCharge {
+                hdr: BacItemHeader {
+                    start_time: 4,
+                    duration: 2,
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                mode: 0,
+                param: 0,
+                loop_frame: 30,
+                unk0e: 0,
+            }]));
+        let mut f = fighter(tree);
+        f.set_bac(Arc::new(BacSet::with_chara(bac)));
+        let mut seen = Vec::new();
+        for tick in 0..60 {
+            let input = PlayerInput {
+                buttons: if tick < held { btn::HEAVY } else { 0 },
+                ..Default::default()
+            };
+            f.update_command(&input, None);
+            let id = f.mob_action.action_id();
+            if (20..=22).contains(&id) && seen.last() != Some(&id) {
+                seen.push(id);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn holding_an_attack_charges_it_in_two_steps() {
+        assert_eq!(charge(1), [20], "a tap");
+        assert_eq!(charge(12), [20], "let go early");
+        assert_eq!(charge(25), [20, 21], "past half");
+        assert_eq!(charge(60), [20, 22], "held all the way");
+    }
 }

@@ -16,7 +16,7 @@ use toki_render::Renderer;
 use controls::{ControlMode, ControlSettings, Gamepads};
 use toki_sim::{
     BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams, CameraStick,
-    CameraSystem, FIXED_DT, FreeCamInput, PlayerInput, SpawnTransform,
+    CameraSystem, FIXED_DT, FreeCamInput, Homebrew, PlayerInput, SpawnTransform,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -101,6 +101,8 @@ fn new_world(controls: &ControlSettings) -> BattleWorld {
     let mut world = BattleWorld::new_training_arena();
     if let Some(p1) = world.fighters.get_mut(world.player_index) {
         p1.set_controls(controls.layout(), controls.flick_assist);
+        // The web build has no environment, so it keeps the game's rules.
+        p1.homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     }
     world
 }

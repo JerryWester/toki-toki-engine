@@ -20,14 +20,15 @@
 //! (`ShootingFw`), suite height, Limit Burst, Flash Revive, stamina drain
 //! and break, transformations, giant and replay modes.
 
-use std::f32::consts::{FRAC_PI_4, FRAC_PI_6};
+use std::f32::consts::{FRAC_PI_4, FRAC_PI_6, PI};
 
 use glam::Vec3;
 
 use crate::checksum::{Checksum, StateHasher};
-use crate::command::CommandResult;
+use crate::command::{CommandResult, dir};
 use crate::fighter::Fighter;
 use crate::input::buttons as btn;
+use crate::math;
 use crate::mob_move::{TURN_RATE, pitch_of};
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
@@ -98,6 +99,13 @@ pub mod cmn {
     pub const GUARD_LOOP: [i32; 2] = [0x37, 0x3a];
     pub const GUARD_END: [i32; 2] = [0x38, 0x3b];
 }
+
+/// The turn-around, an entry of `CMN.bac` (absolute id).
+const TURN_AROUND: i32 = 0xcc;
+/// A body that still turns by more than this (radians) does not start a
+/// turn-around. The game asks whether the facing was set since the last
+/// frame (`Mob +0x5c & 4`).
+const TURN_SETTLED: f32 = 0.01;
 
 /// Offsets into the jump action table (`GetActionTableId`): five phases each
 /// for a jump on the spot, forward and backward.
@@ -289,6 +297,62 @@ pub fn classify_relative_dir4(reference: Vec3, dir: Vec3) -> u8 {
         3
     } else {
         2
+    }
+}
+
+/// A state that waits for the turn-around to end (`Mob +0x287c`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PendingState {
+    Run,
+    /// The command's action and the command itself.
+    Skill(i32, CommandResult),
+}
+
+impl Checksum for PendingState {
+    fn checksum(&self, h: &mut StateHasher) {
+        match self {
+            Self::Run => 1u8.checksum(h),
+            Self::Skill(id, result) => {
+                2u8.checksum(h);
+                id.checksum(h);
+                result.checksum(h);
+            }
+        }
+    }
+}
+
+/// Changes to the game's rules that are not in the game, off by default.
+/// Part of match setup, like the controls: online, both peers must agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Homebrew {
+    /// Never play the turn-around animation before moving or attacking with
+    /// the back to the target.
+    pub no_turn_around: bool,
+    /// In the air, keep facing the target and strafing at any distance,
+    /// where the game switches to flying freely beyond [`LOCK_MOVE_RANGE`].
+    pub keep_strafing: bool,
+}
+
+impl Homebrew {
+    /// Reads the options from environment variables, through `get`: on if
+    /// set to anything but nothing or `0`.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let on = |name| get(name).is_some_and(|v| !v.is_empty() && v != "0");
+        Self {
+            no_turn_around: on("TOKI_NO_TURN_AROUND"),
+            keep_strafing: on("TOKI_KEEP_STRAFING"),
+        }
+    }
+}
+
+impl Checksum for Homebrew {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            no_turn_around,
+            keep_strafing,
+        } = self;
+        no_turn_around.checksum(h);
+        keep_strafing.checksum(h);
     }
 }
 
@@ -505,7 +569,133 @@ impl Fighter {
         if !self.airborne {
             self.pitch_to = 0.0;
         }
+        if self.is_turning_around() {
+            // `Mob::TurnToRoot` (0x1400c30d0): the body now faces the way
+            // the clip left it. The game does this after every action.
+            let (s, c) = math::sin_cos(self.mob_action.root_yaw().unwrap_or(PI));
+            self.facing = self
+                .local_to_world(Vec3::new(-s, 0.0, -c))
+                .normalize_or(self.facing);
+        }
         self.mob_action.start_action(action_id);
+    }
+
+    // ------------------------------------------------------------------
+    // Charged attacks
+    // ------------------------------------------------------------------
+
+    /// `MobCharge` (0x140105950): an attack whose button stays down is held
+    /// back, and goes on as a stronger one: halfway through the charge as
+    /// the action after it, at full charge as the one its entry names.
+    pub(crate) fn update_charge(&mut self) {
+        let Some(window) = self.mob_action.charge_window() else {
+            return;
+        };
+        let (command, view) = self.command_and_view();
+        let (held, at_end) = command.update_hold_release_cancel(
+            window.stops_at_end,
+            window.start,
+            window.end,
+            &view,
+        );
+        let Some(ratio) = self.mob_action.update_charge(held, at_end) else {
+            return;
+        };
+        let cur = self.mob_action.action_id();
+        let charged = self
+            .command
+            .buffered_result()
+            .resolved
+            .map_or(0, |e| e.aux_22[0] as i16 as i32);
+        if charged <= 0 || charged == cur {
+            return;
+        }
+        let by = ((charged - cur) as f32 * ratio) as i32;
+        if by != 0 {
+            self.hits_dealt.clear();
+            self.mob_action.replace_action(cur + by);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Turning around
+    // ------------------------------------------------------------------
+
+    /// Playing the turn-around before a run or an attack.
+    pub fn is_turning_around(&self) -> bool {
+        self.mob_action.action_id() == TURN_AROUND
+    }
+
+    /// The action before this one was the turn-around, whose turn the body
+    /// has taken over.
+    pub fn just_turned_around(&self) -> bool {
+        self.mob_action.prev_action_id() == TURN_AROUND
+    }
+
+    /// `Mob::DelayState` (0x1400e2980): with its back to the target, the
+    /// fighter turns around before the new state starts. `next` waits.
+    fn delay_state(&mut self, next: PendingState) -> bool {
+        let input = self.command.head_frame();
+        let toward_back = input.dir & dir::CHARA_BACK != 0;
+        let wanted = match &next {
+            PendingState::Run => self.state.id != MobStateId::Skill && toward_back,
+            PendingState::Skill(_, result) => {
+                /// Entry `+0x2e`: the attack turns by itself.
+                const NO_TURN: u16 = 2;
+                self.state.id == MobStateId::Run
+                    && result.resolved.is_none_or(|e| e.aux_22[6] != NO_TURN)
+                    && !(input.buttons != 0 && toward_back)
+            }
+        };
+        let behind = self
+            .to_target()
+            .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1);
+        if !wanted
+            || !behind
+            || self.homebrew.no_turn_around
+            || self.turn.abs() > TURN_SETTLED
+            || !self.mob_action.has_action(TURN_AROUND)
+        {
+            return false;
+        }
+        self.start_action(TURN_AROUND);
+        self.move_velocity = Vec3::ZERO;
+        self.pending = Some(next);
+        true
+    }
+
+    /// Starts a BCM command's action, after a turn-around if it needs one.
+    pub(crate) fn begin_skill(&mut self, action_id: i32, result: &CommandResult) {
+        let next = PendingState::Skill(action_id, *result);
+        if matches!(self.pending, Some(PendingState::Skill(..))) {
+            // Already turning; the newest command counts.
+            self.pending = Some(next);
+        } else if !self.delay_state(next) {
+            self.enter_skill(action_id, result);
+        }
+    }
+
+    /// `Mob::UpdateDelayedState` (0x1400e8470): once turned around, enters
+    /// the state that waited. While turning towards a run, any other
+    /// movement still starts at once. Returns whether the turn took the
+    /// tick.
+    pub(crate) fn update_delayed_state(&mut self) -> bool {
+        if !self.is_turning_around() {
+            self.pending = None;
+            return false;
+        }
+        if self.mob_action.is_current_anim_finished() {
+            match self.pending.take() {
+                Some(PendingState::Skill(id, result)) => self.enter_skill(id, &result),
+                _ => self.change_state(MobStateId::Fw),
+            }
+        } else if matches!(self.pending, Some(PendingState::Run))
+            && let Some(next) = self.check_movement_transition(true, false)
+            && next != MobStateId::Run
+        {
+            self.change_state(next);
+        }
+        true
     }
 
     /// Whether a share-state action id exists (see [`Fighter::play`]).
@@ -751,6 +941,10 @@ impl Fighter {
 
     /// `Mob::ChangeState`: the old state's exit, then the new one's entry.
     pub(crate) fn change_state(&mut self, next: MobStateId) {
+        if next == MobStateId::Run && self.delay_state(PendingState::Run) {
+            return;
+        }
+        self.pending = None;
         if self.state.id == MobStateId::Skill && next != MobStateId::Skill {
             // Back to neutral: the BCM tree restarts from its root.
             self.command.reset_bcm_state();
@@ -963,7 +1157,11 @@ impl Fighter {
             return;
         }
         let settled = self.state.since_turn >= RUN_MODE_SECONDS;
-        let free = !self.target_in_range();
+        // Homebrew: a target keeps the fighter facing it all through the air.
+        let bound = self.homebrew.keep_strafing
+            && self.target.is_some()
+            && (self.state.rising || (self.in_air() && !self.on_ground()));
+        let free = !self.target_in_range() && !bound;
         if free && (self.target.is_none() || !self.in_air() || settled) {
             self.state.free_run = true;
             self.state.since_turn = 0.0;
@@ -1445,7 +1643,6 @@ impl Fighter {
         } else if !(0x36..=0x3b).contains(&cur) && finished {
             self.play(if held { loop_id } else { end });
         }
-        self.face_target(false, true);
         None
     }
 
@@ -1764,5 +1961,158 @@ mod tests {
         assert_eq!(classify_relative_dir4(fwd, Vec3::new(1.0, 0.0, 0.3)), 1);
         assert_eq!(classify_relative_dir4(fwd, Vec3::new(1.0, 0.0, 0.0)), 2);
         assert_eq!(classify_relative_dir4(fwd, Vec3::new(-1.0, 0.0, 0.0)), 3);
+    }
+
+    /// The demo's actions plus a turn-around: 28 frames that take the body
+    /// half a turn around.
+    fn turning_fighter() -> Fighter {
+        use toki_formats::bac::{BacEntry, BacTypeItems};
+        use toki_formats::ean::{EanNode, KeyframeTrack};
+
+        let mut set = demo_bac_set();
+        let anims = set.cmn_anims.as_mut().unwrap();
+        let mut clip = anims.clips[0x38].clone().unwrap();
+        clip.frame_count = 28;
+        clip.base_node = Some(EanNode {
+            rotation: Some(KeyframeTrack {
+                frames: vec![0, 27],
+                values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]],
+            }),
+            ..Default::default()
+        });
+        anims.clips.push(Some(clip));
+        let index = anims.clips.len() as i16 - 1;
+        let bac = set.slots[crate::mob_action::slot::CMN].as_mut().unwrap();
+        let mut turn = bac.entries[0x38].clone();
+        let BacTypeItems::Animation(items) = &mut turn.types[0] else {
+            unreachable!()
+        };
+        items[0].ean_index = index;
+        while bac.entries.len() < TURN_AROUND as usize {
+            bac.entries.push(BacEntry {
+                index: bac.entries.len(),
+                flags: 0,
+                unk06: 0,
+                types: Vec::new(),
+            });
+        }
+        turn.index = bac.entries.len();
+        bac.entries.push(turn);
+        let mut f = fighter();
+        f.set_bac(Arc::new(set));
+        f.facing = Vec3::NEG_Z;
+        f
+    }
+
+    #[test]
+    fn turns_around_before_moving_with_the_back_to_the_target() {
+        let mut f = turning_fighter();
+        let target = at(0.0, 20.0);
+        tick(&mut f, 0, 0, target);
+        // Stick up is toward the target, behind the fighter.
+        tick(&mut f, 0, 127, target);
+        assert!(f.is_turning_around());
+        assert_eq!(f.facing, Vec3::NEG_Z, "the clip turns the body");
+        let mut frames = 1;
+        while f.is_turning_around() {
+            tick(&mut f, 0, 127, target);
+            frames += 1;
+        }
+        assert_eq!(frames, 28);
+        assert!(f.just_turned_around());
+        assert!(f.facing.z > 0.99, "facing {}", f.facing);
+        ticks_at(&mut f, 3, 127, target);
+        assert_eq!(f.state.id, MobStateId::Run);
+        assert!(!f.is_turning_around());
+    }
+
+    fn ticks_at(f: &mut Fighter, n: usize, stick_y: i8, target: Option<LockTarget>) {
+        for _ in 0..n {
+            tick(f, 0, stick_y, target);
+        }
+    }
+
+    #[test]
+    fn no_turn_around_when_moving_on_or_switched_off() {
+        // Away from the target is ahead for this fighter.
+        let target = at(0.0, 20.0);
+        let mut f = turning_fighter();
+        tick(&mut f, 0, 0, target);
+        tick(&mut f, 0, -127, target);
+        assert_eq!(f.state.id, MobStateId::Run);
+        assert!(!f.is_turning_around());
+
+        let mut f = turning_fighter();
+        f.homebrew.no_turn_around = true;
+        tick(&mut f, 0, 0, target);
+        tick(&mut f, 0, 127, target);
+        assert_eq!(f.state.id, MobStateId::Run);
+        assert!(!f.is_turning_around());
+    }
+
+    #[test]
+    fn an_attack_while_running_away_waits_for_the_turn_around() {
+        let target = at(0.0, 20.0);
+        let mut f = turning_fighter();
+        ticks_at(&mut f, 20, -127, target);
+        assert_eq!(f.state.id, MobStateId::Run);
+        f.begin_skill(30, &CommandResult::default());
+        assert!(f.is_turning_around());
+        ticks_at(&mut f, 40, 0, target);
+        assert_eq!(f.state.id, MobStateId::Skill);
+        assert_eq!(f.mob_action.action_id(), 30);
+        assert!(f.facing.z > 0.99, "facing {}", f.facing);
+    }
+
+    #[test]
+    fn a_guard_interrupts_the_turn_around() {
+        let target = at(0.0, 20.0);
+        let mut f = turning_fighter();
+        tick(&mut f, 0, 0, target);
+        ticks_at(&mut f, 5, 127, target);
+        assert!(f.is_turning_around());
+        tick(&mut f, btn::GUARD, 0, target);
+        assert_eq!(f.state.id, MobStateId::Guard);
+        assert!(f.pending.is_none());
+    }
+
+    #[test]
+    fn guarding_does_not_turn_to_the_target() {
+        let mut f = fighter();
+        f.facing = Vec3::X;
+        for _ in 0..40 {
+            tick(&mut f, btn::GUARD, 0, at(0.0, 4.0));
+        }
+        assert_eq!(f.state.id, MobStateId::Guard);
+        assert_eq!(f.facing, Vec3::X);
+    }
+
+    #[test]
+    fn flying_away_from_the_target_ends_strafing_unless_kept() {
+        let strafing_after = |keep_strafing| {
+            let mut f = fighter();
+            f.homebrew.keep_strafing = keep_strafing;
+            f.position.y += 5.0;
+            f.airborne = true;
+            f.facing = Vec3::Z;
+            // Away from the target, past the range it is circled in.
+            for _ in 0..90 {
+                tick(&mut f, 0, -127, at(0.0, 4.0));
+            }
+            assert!(f.position.z < -2.0, "at {}", f.position);
+            assert_eq!(f.state.id, MobStateId::Run);
+            (f.strafing, f.facing.z > 0.99)
+        };
+        assert_eq!(strafing_after(false), (false, false));
+        assert_eq!(strafing_after(true), (true, true));
+    }
+
+    #[test]
+    fn homebrew_options_read_the_environment() {
+        let with = |value: &'static str| {
+            Homebrew::from_env(|name| (name == "TOKI_KEEP_STRAFING").then(|| value.to_owned()))
+        };
+        assert!(with("1").keep_strafing && !with("1").no_turn_around);
+        assert_eq!(with("0"), Homebrew::default());
     }
 }

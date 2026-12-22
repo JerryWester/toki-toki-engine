@@ -38,6 +38,7 @@ use toki_formats::esk::BoneTransform;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::hit::BdmBank;
+use crate::math;
 use crate::pose::Rig;
 
 /// `m_bacSlots28` indices.
@@ -116,6 +117,8 @@ pub struct ClipMotion {
     /// `AnimationSequencer::GetAnimationFrameNum`.
     pub frame_count: u32,
     pub base: Option<KeyframeTrack>,
+    /// `b_C_Base` itself, for clips that turn the body.
+    pub base_node: Option<EanNode>,
     /// Tracks by [`Rig`] bone index; empty without a rig.
     pub bones: Vec<(usize, EanNode)>,
 }
@@ -127,6 +130,24 @@ impl ClipMotion {
             .as_ref()
             .and_then(|t| t.sample_vec4(frame))
             .map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]) * v[3])
+    }
+
+    /// How far `b_C_Base` has turned about the vertical at `frame`.
+    fn base_yaw_at(&self, frame: f32) -> f32 {
+        let Some(node) = &self.base_node else {
+            return 0.0;
+        };
+        // An Euler track wins over a quaternion one (`sampleEanPose`).
+        let turned = node
+            .euler
+            .as_ref()
+            .and_then(|t| t.sample_euler_quat(frame, None))
+            .or_else(|| node.rotation.as_ref()?.sample_quat(frame));
+        let Some([x, y, z, w]) = turned else {
+            return 0.0;
+        };
+        // Where the rotation takes local +Z.
+        math::atan2(2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y))
     }
 }
 
@@ -149,6 +170,7 @@ impl AnimBank {
                     c.as_ref().map(|c| ClipMotion {
                         frame_count: c.frame_count,
                         base: c.node("b_C_Base").and_then(|n| n.position.clone()),
+                        base_node: c.node("b_C_Base").cloned(),
                         bones: rig.map_or_else(Vec::new, |rig| {
                             c.nodes
                                 .iter()
@@ -417,6 +439,30 @@ pub struct MobAction {
     hitbox_has_hit: BTreeSet<u16>,
     hitbox_ids: BTreeMap<u16, u32>,   // m_hitboxIdMap388
     lock_targets: BTreeMap<u16, i16>, // m_lockTargetMap3e0
+    charge: Charge,
+}
+
+/// `Mob +0x9f0`: an attack held back while its button stays down. Set up by
+/// a type 0x06 item (`vf11`, 0x1400f8930); all times are 16.16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Charge {
+    /// The frames the action crosses while charging.
+    start: i32,
+    end: i32,
+    /// How long a full charge takes.
+    ticks: i32,
+    /// Item mode 1: the action keeps its speed.
+    full_speed: bool,
+    active: bool,
+    elapsed: i32,
+}
+
+/// See [`MobAction::charge_window`]; frames are 16.16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChargeWindow {
+    pub start: i32,
+    pub end: i32,
+    pub stops_at_end: bool,
 }
 
 /// One movement item's share of this tick.
@@ -458,6 +504,7 @@ impl MobAction {
             hitbox_has_hit: BTreeSet::new(),
             hitbox_ids: BTreeMap::new(),
             lock_targets: BTreeMap::new(),
+            charge: Charge::default(),
         }
     }
 
@@ -555,6 +602,7 @@ impl MobAction {
         self.hitbox_has_hit.clear();
         self.hitbox_ids.clear();
         self.lock_targets.clear();
+        self.charge = Charge::default();
     }
 
     /// `StartAction` (0x1400f3da0). Returns `false` if no BAC holds the id
@@ -695,6 +743,8 @@ impl MobAction {
         if !self.is_active() {
             return false;
         }
+        let charge = self.charge;
+        let slowed = charge.active && !charge.full_speed;
         let scale = self.time_scale() * self.anim_speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
@@ -704,14 +754,88 @@ impl MobAction {
             self.frame
         };
         // Exact 0x10000 per tick at scale 1, so 60 Hz is bit-exact.
-        let step = if scale == 1.0 {
+        let step = if slowed {
+            // A full charge takes the action from its start to its end.
+            (((charge.end - charge.start) as i64) << 16) / charge.ticks as i64
+        } else if scale == 1.0 {
             0x1_0000
         } else {
-            (scale * 65536.0) as i32
+            (scale * 65536.0) as i64
         };
-        self.frame = base + step.max(0);
+        self.frame = base + step.max(0) as i32;
         self.wrap_loop();
         first
+    }
+
+    /// The charge frames set by the action's type 0x06 items, if any: from
+    /// which frame the button must be held, and where the charge ends.
+    pub(crate) fn charge_window(&mut self) -> Option<ChargeWindow> {
+        let set = self.entry().and_then(|e| {
+            e.types.iter().find_map(|t| match t {
+                BacTypeItems::ChargeA(items) => items
+                    .iter()
+                    .find(|i| i.hdr.duration != 0 && self.trigger(&i.hdr).is_active())
+                    .copied(),
+                _ => None,
+            })
+        });
+        if let Some(item) = set {
+            let start = item.hdr.start_time as i32;
+            self.charge.full_speed |= item.mode == 1;
+            self.charge.start = start << 16;
+            self.charge.end = (start + item.hdr.duration as i32) << 16;
+            self.charge.ticks = (item.loop_frame as i32) << 16;
+        }
+        let c = &self.charge;
+        (c.start < c.end && c.ticks > 0).then_some(ChargeWindow {
+            start: c.start,
+            end: c.end,
+            stops_at_end: !c.full_speed,
+        })
+    }
+
+    /// One tick of `MobCharge` (0x140105950): `held` and `at_end` are what
+    /// `Command::update_hold_release_cancel` reports for the window. Once
+    /// the charge is let go or full, returns the share of it reached.
+    pub(crate) fn update_charge(&mut self, mut held: bool, mut at_end: bool) -> Option<f32> {
+        if held && !self.charge.active {
+            self.charge.active = true;
+            self.charge.elapsed = 0;
+            self.frame = self.charge.start;
+        } else if held {
+            self.charge.elapsed += 0x1_0000;
+            if self.charge.elapsed >= self.charge.ticks {
+                at_end = true;
+                held = false;
+            }
+        }
+        if held || !self.charge.active {
+            return None;
+        }
+        self.charge.active = false;
+        self.frame = self.frame.min(self.charge.end);
+        Some(if at_end {
+            1.0
+        } else {
+            self.charge.elapsed as f32 / self.charge.ticks as f32
+        })
+    }
+
+    /// `Mob::ReplaceAction` (0x1400c4340): goes on with `action_id` from the
+    /// frame the current action is at.
+    pub(crate) fn replace_action(&mut self, action_id: i32) {
+        let frame = self.frame();
+        self.start_action(action_id);
+        self.frame = frame;
+        self.prev_frame = frame - 1;
+    }
+
+    /// How far the playing clip has turned the body, in radians about the
+    /// vertical (the yaw `Mob::TurnToRoot` reads). `None` without a clip.
+    pub(crate) fn root_yaw(&self) -> Option<f32> {
+        let (index, anim) = self.anim_at(self.frame())?;
+        let clip = self.bac.clip_of(anim)?;
+        Some(clip.base_yaw_at(self.local_anim_frame(index, anim, self.frame())))
     }
 
     /// Past the end, an action whose last animation loops goes back to the
@@ -1010,6 +1134,7 @@ impl Checksum for MobAction {
             hitbox_has_hit,
             hitbox_ids,
             lock_targets,
+            charge,
         } = self;
         action_id.checksum(h);
         prev_action_id.checksum(h);
@@ -1033,6 +1158,20 @@ impl Checksum for MobAction {
         hitbox_has_hit.checksum(h);
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);
+        let Charge {
+            start,
+            end,
+            ticks,
+            full_speed,
+            active,
+            elapsed,
+        } = charge;
+        start.checksum(h);
+        end.checksum(h);
+        ticks.checksum(h);
+        full_speed.checksum(h);
+        active.checksum(h);
+        elapsed.checksum(h);
     }
 }
 
