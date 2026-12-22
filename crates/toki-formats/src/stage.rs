@@ -527,6 +527,12 @@ fn bone_world_matrices(esk: &Esk) -> Vec<Mat4> {
         .collect()
 }
 
+/// Polished solid floors (Kami's Lookout, the Nameless Planet): lightmapped
+/// tiles that the game adds a faint reflection to, not a see-through mirror.
+fn is_solid_reflective(mat: &EmmMaterial) -> bool {
+    mat.shader.eq_ignore_ascii_case("U2_MUV_L_S_Reflect")
+}
+
 fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, f32) {
     let Some(mat) = mat else {
         return (BlendMode::Opaque, 1.0);
@@ -544,7 +550,7 @@ fn classify_material(mat: Option<&EmmMaterial>) -> (BlendMode, f32) {
             (BlendMode::Opaque, 1.0)
         };
     }
-    if shader.contains("Reflect") {
+    if shader.contains("Reflect") && !is_solid_reflective(mat) {
         return (BlendMode::AlphaBlend, 0.45);
     }
     if alpha_blend {
@@ -689,7 +695,22 @@ pub fn build_stage<'a>(
     let mut parsed_emms: HashMap<String, Option<Emm>> = HashMap::new();
     let mut draws = Vec::new();
 
+    // The flipped scenery only stands in for a reflection seen through the
+    // floor. Under a solid floor it would just hang below the stage.
+    let solid_floor = def.instances.iter().any(|inst| {
+        inst.emm.as_ref().is_some_and(|path| {
+            parsed_emms
+                .entry(path.clone())
+                .or_insert_with(|| files(path).and_then(|b| Emm::parse(b).ok()))
+                .as_ref()
+                .is_some_and(|e| e.materials.iter().any(is_solid_reflective))
+        })
+    });
+
     for inst in &def.instances {
+        if inst.is_reflection && solid_floor {
+            continue;
+        }
         let nsk = parsed_nsks.entry(inst.nsk.clone()).or_insert_with(|| {
             let Some(bytes) = files(&inst.nsk) else {
                 cache.warnings.push(format!("missing {}", inst.nsk));
@@ -788,16 +809,23 @@ fn build_draw(
     is_floor_veil: bool,
     cache: &mut TextureCache<'_>,
 ) -> Option<StageDraw> {
-    let indices: Vec<u32> = sub
-        .triangle_lists
-        .iter()
-        .flat_map(|t| t.indices.iter().copied())
-        .filter(|&i| (i as usize) < sub.vertices.len())
-        .collect();
-    if indices.len() < 3 || sub.vertices.is_empty() {
+    let in_range = |t: &&[u32]| t.iter().all(|&i| (i as usize) < sub.vertices.len());
+    let triangles = || {
+        sub.triangle_lists
+            .iter()
+            .flat_map(|t| t.indices.chunks_exact(3))
+    };
+    let indices: Vec<u32> = triangles().filter(in_range).flatten().copied().collect();
+    let dropped = triangles().count() - indices.len() / 3;
+    if dropped > 0 {
+        cache.warnings.push(format!(
+            "{}: {dropped} triangles use vertices that do not exist",
+            sub.name
+        ));
+    }
+    if indices.is_empty() {
         return None;
     }
-    let indices: Vec<u32> = indices[..indices.len() / 3 * 3].to_vec();
 
     let normal_m = glam::Mat3::from_mat4(transform).inverse().transpose();
     let mut bmin = [f32::MAX; 3];
