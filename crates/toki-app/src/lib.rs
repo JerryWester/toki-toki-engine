@@ -281,6 +281,11 @@ impl App {
             bac.cmn_anims = bank(&chara.cmn_ean);
             bac.chara_anims = bank(&chara.ean);
             bac.rig = Some(rig);
+            let cameras = |ean: &Option<toki_formats::ean::Ean>| {
+                ean.as_ref().map(toki_sim::CameraBank::from_ean)
+            };
+            bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
+            bac.chara_cameras = cameras(&chara.cam_ean);
             bac.cmn_bdm = chara.cmn_bdm.clone();
             bac.chara_bdm = chara.bdm.clone();
             if bac.chara_bdm.is_none() {

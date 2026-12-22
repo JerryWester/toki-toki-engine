@@ -95,6 +95,10 @@ pub struct CharaDef {
     pub bdm: Option<String>,
     /// `CMN/CMN.bdm`: the same for shared hitboxes (BDM bank 0).
     pub cmn_bdm: Option<String>,
+    /// `{code}.cam.ean`: the cameras of the character's own moves.
+    pub cam_ean: Option<String>,
+    /// `CMN/CMN.cam.ean`: cameras every character's moves use.
+    pub cmn_cam_ean: Option<String>,
     pub parts: Vec<CharaPartDef>,
 }
 
@@ -123,6 +127,8 @@ impl CharaDef {
         let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
         let bdm = format!("{dir}{code}_PLAYER.bdm");
         let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
+        let cam_ean = format!("{dir}{code}.cam.ean");
+        let cmn_cam_ean = format!("{CHARA_ROOT}/CMN/CMN.cam.ean");
 
         let parts = resolve_part_set(bcs.part_set(costume)?, &exists);
 
@@ -140,6 +146,8 @@ impl CharaDef {
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
             bdm: exists(&bdm).then_some(bdm),
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
+            cam_ean: exists(&cam_ean).then_some(cam_ean),
+            cmn_cam_ean: exists(&cmn_cam_ean).then_some(cmn_cam_ean),
             parts,
         })
     }
@@ -157,6 +165,8 @@ impl CharaDef {
             &self.cmn_ean,
             &self.bdm,
             &self.cmn_bdm,
+            &self.cam_ean,
+            &self.cmn_cam_ean,
         ]
         .into_iter()
         .flatten()
@@ -444,6 +454,9 @@ pub struct CharaAsset {
     pub bdm: Option<crate::bdm::BdmFile>,
     /// Parsed `CMN.bdm`.
     pub cmn_bdm: Option<crate::bdm::BdmFile>,
+    /// Parsed `{code}.cam.ean` and `CMN.cam.ean` (cameras of moves).
+    pub cam_ean: Option<Ean>,
+    pub cmn_cam_ean: Option<Ean>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -757,7 +770,8 @@ pub fn build_character<'a>(
     };
     let bdm = parse_bdm(def.bdm.as_deref());
     let cmn_bdm = parse_bdm(def.cmn_bdm.as_deref());
-    let cmn_ean = def.cmn_ean.as_deref().and_then(|path| {
+    let mut parse_ean = |path: Option<&str>| {
+        let path = path?;
         let bytes = files(path)?;
         match Ean::parse(bytes) {
             Ok(bank) => Some(bank),
@@ -766,7 +780,10 @@ pub fn build_character<'a>(
                 None
             }
         }
-    });
+    };
+    let cmn_ean = parse_ean(def.cmn_ean.as_deref());
+    let cam_ean = parse_ean(def.cam_ean.as_deref());
+    let cmn_cam_ean = parse_ean(def.cmn_cam_ean.as_deref());
 
     Ok(CharaAsset {
         code: def.code.clone(),
@@ -783,6 +800,8 @@ pub fn build_character<'a>(
         cmn_ean,
         bdm,
         cmn_bdm,
+        cam_ean,
+        cmn_cam_ean,
         draws,
         textures,
         warnings,
