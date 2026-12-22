@@ -104,6 +104,13 @@ pub struct BdmSubEntry {
     pub mash: f32,
     /// [`hit_flags`].
     pub flags: u32,
+    /// Frames the attacker stands still.
+    pub hit_stop: i16,
+    /// Shake or view of the camera, as [`crate::bac::BacCamera::kind`]; -1
+    /// for none.
+    pub camera_kind: i8,
+    /// How long it lasts, the hit stop included, in frames.
+    pub camera_frames: u16,
     /// The whole record in the newer layout.
     pub raw: [u8; BDM_SUB_ENTRY_SIZE],
 }
@@ -136,6 +143,9 @@ impl BdmSubEntry {
             status_time: f32_at(&raw, 0x5C)?,
             mash: f32_at(&raw, 0x60)?,
             flags: u32_at(&raw, 0x64)?,
+            hit_stop: i16_at(&raw, 0x30)?,
+            camera_kind: raw[0x68] as i8,
+            camera_frames: u16_at(&raw, 0x6A)?,
             raw,
         })
     }

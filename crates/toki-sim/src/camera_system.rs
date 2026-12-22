@@ -1,20 +1,28 @@
 //! The battle cameras of one screen and the change from one to another.
 //!
 //! Ported from the decomp's `CameraSystem` (`src/DBXV2/Game/Battle/
-//! CameraSystem.cpp`), with the two of its ten cameras that exist here. Only
+//! CameraSystem.cpp`), with the three of its ten cameras that exist here. Only
 //! the camera in use is updated; the one before keeps its last view, from
 //! which the picture blends over. Like the cameras it is presentation only.
 //!
-//! Not ported: a move's camera actions (`Play`, `StartEvent`), the return
-//! from a camera that ends (`m_return20`), the extra views of `AddViews`,
-//! and the flags that change how a blend starts.
+//! It also watches the fighters' actions and hits for the camera items they
+//! start. In the game `MobAction` (0x1400f7d50) and `Mob::vf75` report them.
+//!
+//! Not ported: the extra views of `AddViews`, and the flags only skills and
+//! demos use (`FLAG_KEEP_SIDE`, `FLAG_KEEP_TRACKS`, `FLAG_SKIP_BLEND`).
 
+use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
-use crate::BattleWorld;
+use toki_formats::bac::{BacCamera, camera_flags};
+
+use crate::camera_effects::{CameraTracks, Origin, Struck, kind};
+use crate::camera_motion::MotionCamera;
 use crate::default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera,
 };
+use crate::mob_action::{Trigger, item_trigger};
+use crate::{BattleWorld, FIXED_DT};
 
 /// Frames the game usually takes to go from one camera to another.
 pub const BLEND_FRAMES: u32 = 15;
@@ -49,6 +57,28 @@ pub enum CameraIndex {
     Default,
     /// `CameraLocal`: two players on one screen.
     Local,
+    /// `CameraMotion`: the recorded camera of a move.
+    Motion,
+}
+
+/// Hits a combo needs for [`camera_flags::COMBO`].
+const COMBO_HITS: u32 = 10;
+/// A combo ends this many frames after its last hit. A stand-in: in the game
+/// it ends when the victim recovers, and the sim has no hit reactions yet.
+const COMBO_FRAMES: u32 = 60;
+/// How long a recorded camera's last view can be held (`CameraFixedView`).
+const HELD_FRAMES: u32 = 15;
+
+/// What the cameras know of a fighter's action from the last frame.
+#[derive(Debug, Clone, Default)]
+struct Watched {
+    /// `MobAction::starts`.
+    starts: u32,
+    /// Items whose time had come.
+    items: Vec<BacCamera>,
+    /// Hits taken in the running combo, and frames until it ends.
+    combo: u32,
+    combo_rest: u32,
 }
 
 /// `CameraSystem`.
@@ -56,6 +86,7 @@ pub enum CameraIndex {
 pub struct CameraSystem {
     default: DefaultCamera,
     local: LocalCamera,
+    motion: MotionCamera,
     current: CameraIndex,
     /// The blend starts from its view.
     last: CameraIndex,
@@ -64,6 +95,14 @@ pub struct CameraSystem {
     blend_step: i32,
     /// The view shown.
     view: CameraPose,
+    watched: Vec<Watched>,
+    /// The next change of camera is a cut (`FLAG_CUT_ONCE`).
+    cut_once: bool,
+    /// Walls end the recorded camera (`FLAG_10`).
+    walls_end: bool,
+    /// The recorded camera's last view and the frames it can be held.
+    held: CameraPose,
+    held_frames: u32,
 }
 
 impl CameraSystem {
@@ -78,8 +117,14 @@ impl CameraSystem {
             local: LocalCamera::new(CameraParams::STAND_IN),
             current: CameraIndex::Default,
             last: CameraIndex::Default,
+            motion: MotionCamera::default(),
             blend: 0,
             blend_step: 0,
+            watched: Vec::new(),
+            cut_once: false,
+            walls_end: false,
+            held: CameraPose::default(),
+            held_frames: 0,
         }
     }
 
@@ -87,6 +132,7 @@ impl CameraSystem {
     pub fn set_stage(&mut self, params: CameraParams, stage: Arc<CameraStage>) {
         self.default.params = params;
         self.default.stage = Arc::clone(&stage);
+        self.motion.stage = Arc::clone(&stage);
         self.local.set_stage(params, stage);
     }
 
@@ -99,6 +145,21 @@ impl CameraSystem {
     pub fn reset(&mut self, world: &BattleWorld) {
         self.default.reset(world);
         self.local.reset(world);
+        self.motion.stop();
+        if self.current == CameraIndex::Motion {
+            self.current = CameraIndex::Default;
+        }
+        self.watched = Vec::new();
+        for f in &world.fighters {
+            // What runs already does not start again.
+            self.watched.push(Watched {
+                starts: f.mob_action.starts(),
+                ..Watched::default()
+            });
+        }
+        self.cut_once = false;
+        self.walls_end = false;
+        self.held_frames = 0;
         self.blend = 0;
         self.view = self.camera_pose(self.current);
     }
@@ -108,6 +169,22 @@ impl CameraSystem {
     pub fn set_camera(&mut self, camera: CameraIndex, frames: u32) {
         if self.current == camera {
             return;
+        }
+        let frames = if std::mem::take(&mut self.cut_once) {
+            0
+        } else {
+            frames
+        };
+        match self.current {
+            CameraIndex::Default => {
+                self.default.effects.stop_all();
+                self.default.tracks.reset();
+            }
+            CameraIndex::Local => {}
+            CameraIndex::Motion => {
+                self.motion.stop();
+                self.walls_end = false;
+            }
         }
         self.last = self.current;
         self.current = camera;
@@ -121,11 +198,15 @@ impl CameraSystem {
         match camera {
             CameraIndex::Default => self.default.look_from(&from),
             CameraIndex::Local => self.local.look_from(&from),
+            // Its recording says where it goes.
+            CameraIndex::Motion => {}
         }
     }
 
     /// `Update`: one 60 Hz frame. The camera gets no input during a blend.
     pub fn update(&mut self, world: &BattleWorld, stick: &CameraStick) {
+        self.watch_actions(world);
+        self.watch_hits(world);
         let blending = self.blend != 0;
         match self.current {
             CameraIndex::Default => {
@@ -141,6 +222,15 @@ impl CameraSystem {
                 self.local.set_blending(blending);
                 self.local.update(world);
             }
+            CameraIndex::Motion => {
+                if self.motion.update(world, self.walls_end) {
+                    self.held = self.motion.pose();
+                    self.held_frames = HELD_FRAMES + 1;
+                }
+                if !self.motion.is_playing() {
+                    self.set_camera(CameraIndex::Default, BLEND_FRAMES);
+                }
+            }
         }
         let share = self.blend as f32 / 65536.0;
         self.view = interpolate(
@@ -149,12 +239,212 @@ impl CameraSystem {
             share,
         );
         self.blend = (self.blend - self.blend_step).max(0);
+        self.held_frames = self.held_frames.saturating_sub(1);
+    }
+
+    /// Starts and stops the camera items of the fighters' actions.
+    fn watch_actions(&mut self, world: &BattleWorld) {
+        self.watched
+            .resize_with(world.fighters.len(), Watched::default);
+        for (i, mob) in world.fighters.iter().enumerate() {
+            let action = &mob.mob_action;
+            let is_player = i == world.player_index;
+            let is_new = self.watched[i].starts != action.starts();
+            let before = std::mem::take(&mut self.watched[i].items);
+            if is_new && is_player {
+                // `MobAction::Reset`.
+                for item in &before {
+                    if item.flags & camera_flags::TRACKS != 0 {
+                        self.reset_tracks();
+                    }
+                    self.stop_item(item, i);
+                }
+            }
+            self.watched[i].starts = action.starts();
+            let Some(entry) = action.entry() else {
+                continue;
+            };
+            let from = if is_new { -1 } else { action.prev_frame() };
+            for item in entry.cameras() {
+                let trigger = item_trigger(from, action.raw_frame(), &item.hdr, action.end_frame());
+                if !trigger.is_active() {
+                    continue;
+                }
+                self.watched[i].items.push(*item);
+                if !is_player && item.flags & camera_flags::EVERYONE == 0 {
+                    continue;
+                }
+                match trigger {
+                    Trigger::Enter => self.start_item(item, i, world, action.raw_frame()),
+                    Trigger::Exit | Trigger::EnterAndExit => {
+                        self.stop_item(item, i);
+                        // `CameraManager::PlayOn`.
+                        if item.flags & camera_flags::CUT_AT_END != 0
+                            && self.current == CameraIndex::Motion
+                            && self.motion.subject() == i
+                        {
+                            self.set_camera(CameraIndex::Default, 0);
+                        }
+                    }
+                    Trigger::Stay | Trigger::Inactive => {}
+                }
+            }
+        }
+    }
+
+    /// Starts what the damage entries of this frame's hits ask for
+    /// (`Mob::vf75`): shakes for both sides, close views for the attacker.
+    fn watch_hits(&mut self, world: &BattleWorld) {
+        for watched in &mut self.watched {
+            watched.combo_rest = watched.combo_rest.saturating_sub(1);
+            if watched.combo_rest == 0 {
+                watched.combo = 0;
+            }
+        }
+        for hit in &world.hits {
+            if let Some(victim) = self.watched.get_mut(hit.victim) {
+                victim.combo += 1;
+                victim.combo_rest = COMBO_FRAMES;
+            }
+            let Some(damage) = world.hit_damage(hit) else {
+                continue;
+            };
+            let Ok(kind) = u16::try_from(damage.camera_kind) else {
+                continue;
+            };
+            let attacks = hit.attacker == world.player_index;
+            let shown = match kind {
+                kind::SHAKE_WEAK
+                | kind::SHAKE_MIDDLE
+                | kind::SHAKE_STRONG
+                | kind::SHAKE_FAINT
+                | kind::SHAKE_VIOLENT
+                | kind::HIT => attacks || hit.victim == world.player_index,
+                kind::FIXED | kind::THROW | kind::BACK => attacks,
+                _ => false,
+            };
+            if !shown || self.current != CameraIndex::Default {
+                continue;
+            }
+            // `GetShakeTime`.
+            let frames = f32::from(damage.camera_frames) - f32::from(damage.hit_stop);
+            let struck = Struck {
+                victim: hit.victim,
+                direction: hit.direction,
+            };
+            self.default.effects.start(
+                kind,
+                frames.max(1.0) * FIXED_DT - 0.001,
+                0,
+                world,
+                &self.default.pose(),
+                Some(Origin::Hit(struck)),
+            );
+        }
+    }
+
+    /// `StartEvent`. `frame` is the action's, 16.16 fixed point.
+    fn start_item(&mut self, item: &BacCamera, index: usize, world: &BattleWorld, frame: i32) {
+        let target = world.lock_target_of(index);
+        if item.flags & camera_flags::COMBO != 0
+            && target.is_some_and(|t| self.watched[t].combo < COMBO_HITS)
+        {
+            return;
+        }
+        if item.flags & camera_flags::CUT != 0 {
+            self.cut_once = true;
+        }
+        match (self.current, item.kind) {
+            // Moves only shake the pad.
+            (CameraIndex::Local, _) => return,
+            (_, kind::MOTION_CMN | kind::MOTION_CHARA | kind::MOTION_SKILL) => {
+                let subject = target
+                    .filter(|_| item.flags & camera_flags::AT_TARGET != 0)
+                    .unwrap_or(index);
+                self.walls_end |= item.kind != kind::MOTION_CMN;
+                let bac = world.fighters[index].mob_action.bac();
+                let clip = bac.camera_bank(item.kind);
+                if let Some(clip) = clip.and_then(|b| b.clip(item.ean_index)) {
+                    let blend =
+                        subject != world.player_index || item.flags & camera_flags::BLEND != 0;
+                    if self.current == CameraIndex::Motion && !self.motion.is_playing() {
+                        self.set_camera(CameraIndex::Default, BLEND_FRAMES);
+                    }
+                    let walls_end = self.walls_end;
+                    self.motion.start(clip, item, subject, world);
+                    self.set_camera(CameraIndex::Motion, if blend { BLEND_FRAMES } else { 0 });
+                    self.walls_end = walls_end;
+                }
+            }
+            (current, _) => {
+                let held = (self.held_frames > 0).then_some(Origin::Held(self.held));
+                if item.kind == kind::FIXED && held.is_some() {
+                    self.blend = 0;
+                }
+                if current == CameraIndex::Default {
+                    self.default.effects.start(
+                        item.kind,
+                        (f32::from(item.hdr.duration as u16) + 1.0) * FIXED_DT,
+                        item.flags,
+                        world,
+                        &self.default.pose(),
+                        held,
+                    );
+                }
+            }
+        }
+        // The game takes the start frame off the fixed point frame as it is,
+        // so only the items of an action's first frame have no end here; for
+        // the others it never comes, but walls end them.
+        let start = i32::from(item.hdr.start_time as u16);
+        let frames = if start == 0 { 0 } else { frame - start };
+        self.tracks()
+            .start(item, u32::try_from(frames).unwrap_or(0));
+    }
+
+    /// `CameraSystem::Play`: the end of a camera item.
+    fn stop_item(&mut self, item: &BacCamera, index: usize) {
+        if item.flags & camera_flags::STAY != 0 {
+            return;
+        }
+        match item.kind {
+            kind::MOTION_CMN | kind::MOTION_CHARA => {
+                let shown = self.motion.subject() == index;
+                if shown || item.flags & camera_flags::AT_TARGET != 0 {
+                    self.motion.stop();
+                }
+            }
+            kind::MOTION_SKILL | kind::HIT | kind::THROW | kind::BACK | 9 | 11 | 13 | 16 => {}
+            _ => {
+                if self.current == CameraIndex::Default {
+                    for kind in [kind::THROW, kind::THROW_BEHIND, item.kind] {
+                        self.default.effects.stop(kind);
+                    }
+                }
+                if item.flags & camera_flags::TRACKS != 0 {
+                    self.reset_tracks();
+                }
+            }
+        }
+    }
+
+    /// The tracks of the camera in use. `CameraLocal` never gets any.
+    fn tracks(&mut self) -> &mut CameraTracks {
+        match self.current {
+            CameraIndex::Motion => &mut self.motion.tracks,
+            CameraIndex::Default | CameraIndex::Local => &mut self.default.tracks,
+        }
+    }
+
+    fn reset_tracks(&mut self) {
+        self.tracks().reset();
     }
 
     fn camera_pose(&self, camera: CameraIndex) -> CameraPose {
         match camera {
             CameraIndex::Default => self.default.pose(),
             CameraIndex::Local => self.local.pose(),
+            CameraIndex::Motion => self.motion.pose(),
         }
     }
 }
@@ -180,13 +470,22 @@ fn interpolate(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
         position,
         interest: position + dir * length,
         fov_y: a.fov_y + (b.fov_y - a.fov_y) * t,
+        // The short way round.
+        roll: a.roll + ((b.roll - a.roll + PI).rem_euclid(TAU) - PI) * t,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use toki_formats::bac::BacTypeItems;
+    use toki_formats::ean::KeyframeTrack;
+
     use super::*;
+    use crate::camera_effects::tests::item;
     use crate::default_camera::tests::world;
+    use crate::mob_action::slot;
+    use crate::scenario::demo_bac_set;
+    use crate::{CameraBank, CameraClip, PlayerInput};
 
     const NONE: CameraStick = CameraStick {
         stick: (0.0, 0.0),
@@ -271,5 +570,128 @@ mod tests {
         assert_eq!(rate(5, false), (1.0, 1.0));
         assert_eq!(rate(10, true), (-2.2, 2.2));
         assert_eq!(rate(0, false), (0.2, 0.2));
+    }
+
+    /// The training arena with one action, 40, that has these camera items.
+    fn world_with(items: Vec<BacCamera>) -> BattleWorld {
+        let mut set = demo_bac_set();
+        let slot = set.slots[slot::CHARA].as_mut().unwrap();
+        let mut entry = slot.entries[0].clone();
+        entry.types.push(BacTypeItems::Camera(items));
+        if slot.entries.len() < 41 {
+            slot.entries.resize(41, entry.clone());
+        }
+        slot.entries[40] = entry;
+        // From 3 m ahead of the fighter back at it, a metre up, with a roll.
+        let still = |v: [f32; 4]| KeyframeTrack {
+            frames: vec![0],
+            values: vec![v],
+        };
+        let clip = CameraClip {
+            frame_count: 30,
+            position: still([0.0, 1.0, -3.0, 1.0]),
+            interest: still([0.0, 1.0, 0.0, 1.0]),
+            roll_fov: still([0.1, 0.5, 0.0, 0.0]),
+        };
+        set.cmn_cameras = Some(CameraBank {
+            clips: vec![Some(Arc::new(clip))],
+        });
+        let mut w = world();
+        let set = Arc::new(set);
+        for f in &mut w.fighters {
+            f.set_bac(Arc::clone(&set));
+        }
+        w
+    }
+
+    fn step(c: &mut CameraSystem, w: &mut BattleWorld, frames: usize) {
+        for _ in 0..frames {
+            w.step(&[PlayerInput::default(); 2]);
+            c.update(w, &NONE);
+        }
+    }
+
+    #[test]
+    fn recorded_camera_shows_the_move_and_goes_back() {
+        let mut w = world_with(vec![item(kind::MOTION_CMN)]);
+        let mut c = started(&w);
+        w.fighters[0].enter_skill(40);
+        step(&mut c, &mut w, 2);
+        assert_eq!(c.current, CameraIndex::Motion);
+        let (pose, player) = (c.pose(), &w.fighters[0]);
+        let ahead = pose.position - pose.interest;
+        assert!(ahead.distance(player.facing * 3.0) < 1e-3, "{ahead}");
+        assert!(
+            pose.interest
+                .distance(player.camera_bone(0) + glam::Vec3::Y)
+                < 1e-3
+        );
+        assert!((pose.roll - 0.1).abs() < 1e-6 && (pose.fov_y - 0.5).abs() < 1e-6);
+        step(&mut c, &mut w, 12);
+        assert_eq!(c.current, CameraIndex::Default);
+        step(&mut c, &mut w, 60);
+        assert_eq!((c.blend, c.current), (0, CameraIndex::Default));
+        assert!(c.pose().roll.abs() < 1e-3);
+    }
+
+    #[test]
+    fn rivals_move_shows_nothing_unless_it_is_for_everyone() {
+        for (flags, camera) in [
+            (0, CameraIndex::Default),
+            (camera_flags::EVERYONE, CameraIndex::Motion),
+        ] {
+            let mut i = item(kind::MOTION_CMN);
+            i.flags = flags;
+            let mut w = world_with(vec![i]);
+            let mut c = started(&w);
+            w.fighters[1].enter_skill(40);
+            step(&mut c, &mut w, 2);
+            assert_eq!(c.current, camera);
+        }
+    }
+
+    #[test]
+    fn moves_do_not_change_the_shared_camera() {
+        let mut w = world_with(vec![item(kind::MOTION_CMN)]);
+        let mut c = started(&w);
+        c.set_camera(CameraIndex::Local, 0);
+        w.fighters[0].enter_skill(40);
+        step(&mut c, &mut w, 3);
+        assert_eq!(c.current, CameraIndex::Local);
+    }
+
+    #[test]
+    fn a_new_action_ends_the_effects_of_the_last() {
+        for flags in [0, camera_flags::STAY] {
+            let mut i = item(kind::ABOVE);
+            i.flags = flags;
+            let mut w = world_with(vec![i]);
+            let mut c = started(&w);
+            w.fighters[0].enter_skill(40);
+            step(&mut c, &mut w, 3);
+            assert!(c.default.effects.is_running(kind::ABOVE));
+            w.fighters[0].enter_skill(0);
+            step(&mut c, &mut w, 1);
+            let stays = flags == camera_flags::STAY;
+            assert_eq!(c.default.effects.is_running(kind::ABOVE), stays);
+        }
+    }
+
+    #[test]
+    fn view_after_a_recorded_camera_holds_its_last_picture() {
+        let mut hold = item(kind::FIXED);
+        hold.hdr.start_time = 8;
+        hold.hdr.duration = 12;
+        let mut motion = item(kind::MOTION_CMN);
+        motion.hdr.duration = 6;
+        let mut w = world_with(vec![motion, hold]);
+        let mut c = started(&w);
+        w.fighters[0].enter_skill(40);
+        step(&mut c, &mut w, 5);
+        let shown = c.pose();
+        step(&mut c, &mut w, 7);
+        assert_eq!(c.current, CameraIndex::Default);
+        assert!(c.pose().position.distance(shown.position) < 0.3);
+        assert!((c.pose().roll - shown.roll).abs() < 1e-6);
     }
 }

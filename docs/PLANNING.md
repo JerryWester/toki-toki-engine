@@ -95,9 +95,9 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   be tried with `Tab`. A local two-player mode has to select it.
 - `CameraSystem` holds the cameras and blends from one to the next. A new
   camera goes in there.
-- Next: a move's camera (`CameraMotion` and `CameraSystem::StartEvent`, with
-  2C), shakes and the other timed effects of `CameraBase`. Other cameras
-  (`CameraEvent`, `CameraScouter`, `CameraSsp`) come later.
+- Moves and hits start their recorded cameras (`CameraMotion`), shakes and
+  timed views. Other cameras (`CameraEvent`, `CameraScouter`, `CameraSsp`)
+  come later.
 - Lock-on needs the game's target search (`MobTarget`).
 - The camera lives in app state, not in the rollback sim, except for the
   yaw that goes into `PlayerInput`.
@@ -156,8 +156,9 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   from bones, homing, beams, multi-hit, clashes.
 
 ### 2C. Camera events (needs 1C)
-- `#EMA` parser and `.cam.ean` playback (`EmCamera::AssignMotion`) for
-  throws, supers, ultimates and finishers.
+- `.cam.ean` playback works for `CMN` and the characters' own moves. Left:
+  the skills' files (kind 5, needs 2B), and an `#EMA` parser for the cameras
+  of finishers.
 
 ### 2D. Minimal VFX (needs 1D; looks best with 2A)
 - `.eepk` / `.emp` / `.etr` for hit sparks, ki blasts, auras, speed

@@ -6,9 +6,10 @@
 //! only: it reads the battle and never feeds back, except for the yaw that
 //! each player's stick is relative to.
 //!
-//! Not ported: camera scenes (`CameraScene`), timed effects and shakes
-//! (`CameraBase::vf37`-`vf61`), a move's camera tracks (`UpdateTracks`),
-//! other things to look at than the target (`CameraLookObject`), the sets for
+//! Shakes, timed views and a move's camera tracks are in
+//! [`crate::camera_effects`].
+//!
+//! Not ported: camera scenes (`CameraScene`), other things to look at than the target (`CameraLookObject`), the sets for
 //! giant transformations, fog below the ground and `HideNearMobs`.
 //!
 //! The framing values come from the game's `camera.cam`
@@ -25,6 +26,7 @@ use toki_formats::camera::{
 
 pub use local::LocalCamera;
 
+use crate::camera_effects::{CameraEffects, CameraTracks, EffectView};
 use crate::math;
 use crate::mob_state::MobStateId;
 use crate::stage_mesh::{SphereHit, StageMesh};
@@ -39,7 +41,7 @@ const SAME_POINT: f32 = 1.192_092_9e-7;
 
 /// Vertical field of view without a target, in degrees. The game reads it
 /// from the stage's `.map` header, but every battle stage has this value.
-const FREE_FOV_Y: f32 = 45.0;
+pub(crate) const FREE_FOV_Y: f32 = 45.0;
 /// Size classes from here on are giants.
 const GIANT: usize = 5;
 
@@ -154,10 +156,26 @@ impl CameraStage {
     }
 
     /// `StopAtWall` and `StopAtHit`: where the camera is stopped on its way.
-    fn cast(&self, terrain: &Terrain, from: Vec3, to: Vec3) -> Option<SphereHit> {
+    pub(crate) fn cast(&self, terrain: &Terrain, from: Vec3, to: Vec3) -> Option<SphereHit> {
+        self.cast_sphere(terrain, from, to, self.wall_distance)
+    }
+
+    /// Whether anything is between two points. The game casts a ray; this is
+    /// a sphere of a millimetre.
+    pub(crate) fn blocks(&self, terrain: &Terrain, from: Vec3, to: Vec3) -> bool {
+        self.cast_sphere(terrain, from, to, 0.001).is_some()
+    }
+
+    fn cast_sphere(
+        &self,
+        terrain: &Terrain,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+    ) -> Option<SphereHit> {
         match &self.mesh {
-            Some(mesh) => mesh.cast_sphere(from, to, self.wall_distance),
-            None => terrain.cast_sphere(from, to, self.wall_distance),
+            Some(mesh) => mesh.cast_sphere(from, to, radius),
+            None => terrain.cast_sphere(from, to, radius),
         }
     }
 }
@@ -172,12 +190,31 @@ pub struct CameraStick {
     pub mouse: (f32, f32),
 }
 
+impl CameraStick {
+    fn is_moved(&self) -> bool {
+        self.stick.0.abs() > 0.05 || self.stick.1.abs() > 0.05 || self.mouse != (0.0, 0.0)
+    }
+}
+
 /// What the camera shows: `EmCamera`'s position, interest, roll and FOV.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraPose {
     pub position: Vec3,
     pub interest: Vec3,
     pub fov_y: f32,
+    /// Turn around the view direction, in radians.
+    pub roll: f32,
+}
+
+impl Default for CameraPose {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(-5.0, 2.0, -5.0),
+            interest: Vec3::Y,
+            fov_y: FREE_FOV_Y.to_radians(),
+            roll: 0.0,
+        }
+    }
 }
 
 /// What the camera reads from a fighter.
@@ -225,6 +262,8 @@ pub struct DefaultCamera {
     pub stage: Arc<CameraStage>,
     /// Scales the stick and mouse (`m_stickRate460`); negative inverts.
     pub stick_rate: (f32, f32),
+    pub(crate) effects: CameraEffects,
+    pub(crate) tracks: CameraTracks,
     /// The view being built (`m_camera008`).
     camera: CameraPose,
     /// Last frame's view before walls and ground (`m_prevCamera010`).
@@ -264,19 +303,19 @@ pub struct DefaultCamera {
     hover_time: f32,
     /// Another camera's view is still being left (`m_word310`).
     blending: bool,
+    /// Take the next view at once.
+    jump: bool,
 }
 
 impl DefaultCamera {
     pub fn new(params: CameraParams) -> Self {
-        let pose = CameraPose {
-            position: Vec3::new(-5.0, 2.0, -5.0),
-            interest: Vec3::Y,
-            fov_y: FREE_FOV_Y.to_radians(),
-        };
+        let pose = CameraPose::default();
         Self {
             params,
             stage: Arc::default(),
             stick_rate: (1.0, 1.0),
+            effects: CameraEffects::default(),
+            tracks: CameraTracks::default(),
             camera: pose,
             previous: pose,
             position_rate: 0.5,
@@ -304,6 +343,7 @@ impl DefaultCamera {
             slide_turn: 0.0,
             hover_time: 0.0,
             blending: false,
+            jump: false,
         }
     }
 
@@ -389,6 +429,8 @@ impl DefaultCamera {
         // Not while the camera is near height 0.
         self.update_hover(subject.airborne && self.shown.position.y >= 0.1, 0.03);
         self.follow();
+        self.run_effects(world, stick.is_moved());
+        self.tracks.update(&mut self.camera, world, &self.stage);
         self.keep_out_of_walls(target.as_ref(), &subject, &world.terrain);
         self.keep_above_ground(&subject, 0.1, 0.3);
         // The camera must not be at the point it looks at.
@@ -401,12 +443,44 @@ impl DefaultCamera {
         }
     }
 
+    /// `CameraBase::vf37`.
+    fn run_effects(&mut self, world: &BattleWorld, moved: bool) {
+        let after = self.effects.run(&mut EffectView {
+            world,
+            stage: &self.stage,
+            camera: &mut self.camera,
+            previous: &mut self.previous,
+            position_rate: self.position_rate,
+            interest_rate: self.interest_rate,
+            moved,
+        });
+        if after.look_from {
+            let view = self.camera;
+            self.look_from(&view);
+        }
+        if after.jump {
+            // The game goes there in the same frame, this in the next one.
+            self.jump = true;
+        }
+    }
+
     /// `CameraBase::vf30`-`vf34`: goes a share of the way from the last view.
     fn follow(&mut self) {
         let (last, now) = (self.previous, &mut self.camera);
-        now.position = now.position.lerp(last.position, 1.0 - self.position_rate);
-        now.interest = now.interest.lerp(last.interest, 1.0 - self.interest_rate);
-        let fov_y = self.fov_y();
+        let (position, interest) = if std::mem::take(&mut self.jump) {
+            (1.0, 1.0)
+        } else {
+            self.effects
+                .follow_rates(self.position_rate, self.interest_rate)
+        };
+        now.position = now.position.lerp(last.position, 1.0 - position);
+        now.interest = now.interest.lerp(last.interest, 1.0 - interest);
+        now.roll = last.roll * 0.9;
+        let fov_y = if self.effects.zooms() {
+            self.fov_y()
+        } else {
+            FREE_FOV_Y.to_radians()
+        };
         self.camera.fov_y = (last.fov_y - fov_y) * 0.9 + fov_y;
         self.previous = self.camera;
     }
@@ -906,7 +980,7 @@ fn flat(v: Vec3) -> Vec3 {
 }
 
 /// `RotationAxis`; the axis has length 1.
-fn rotation(axis: Vec3, angle: f32) -> Quat {
+pub(crate) fn rotation(axis: Vec3, angle: f32) -> Quat {
     let (s, c) = math::sin_cos(angle * 0.5);
     let v = axis * s;
     Quat::from_xyzw(v.x, v.y, v.z, c)

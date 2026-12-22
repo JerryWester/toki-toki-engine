@@ -50,7 +50,7 @@ pub mod bac_type {
 }
 
 /// Shared 8-byte header at the start of every BAC timeline item (`BacItemHeader`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BacItemHeader {
     /// Start frame in 60fps frames.
     pub start_time: i16,
@@ -195,11 +195,50 @@ pub struct BacProjectile {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacCamera {
     pub hdr: BacItemHeader,
-    pub ean_type: i16,
+    /// What the item does: a shake or view, or the file its recorded camera
+    /// is in (3 `CMN.cam.ean`, 4 the character's, 5 the skill's).
+    pub kind: u16,
+    /// Body slot a recorded camera is relative to.
     pub bone_link: u16,
     pub ean_index: u16,
-    pub start_frame: i16,
-    pub raw_10_4b: [u8; 0x3C],
+    /// First frame of the recorded camera.
+    pub start_frame: u16,
+    pub raw_10: u16,
+    /// Frames until [`Self::track_values`] apply in full.
+    pub blend_frames: u16,
+    /// Moves the camera away from its place, with
+    /// [`camera_flags::TRACKS`]: along the view, around the camera (yaw,
+    /// pitch), around the point it looks at (yaw, pitch), aside, up, field
+    /// of view and roll. Angles are in degrees.
+    pub track_values: [f32; 9],
+    /// Frames each value takes to grow from zero.
+    pub track_frames: [u16; 9],
+    /// [`camera_flags`].
+    pub flags: u16,
+}
+
+/// [`BacCamera::flags`], from the decomp's `CameraSystem::StartEvent` and the
+/// exe's camera item handler (0x1400f7d50).
+pub mod camera_flags {
+    /// Also for the moves of others than the local player.
+    pub const EVERYONE: u16 = 0x1;
+    /// The end of the item cuts back to the usual camera.
+    pub const CUT_AT_END: u16 = 0x2;
+    /// Shows the target instead.
+    pub const AT_TARGET: u16 = 0x4;
+    /// Shakes and views run only while the player turns the camera.
+    pub const WAIT_FOR_INPUT: u16 = 0x20;
+    /// Only in a combo of ten hits or more.
+    pub const COMBO: u16 = 0x40;
+    pub const TRACKS: u16 = 0x80;
+    /// The next change of camera is a cut.
+    pub const CUT: u16 = 0x200;
+    /// The change to the recorded camera is blended.
+    pub const BLEND: u16 = 0x400;
+    /// The end of the action does not stop it.
+    pub const STAY: u16 = 0x800;
+    /// A recorded camera is turned half around the fighter.
+    pub const TURN_BACK: u16 = 0x4000;
 }
 
 /// Type `0x0B`: Sound (`0x10` bytes).
@@ -451,6 +490,16 @@ impl BacEntry {
             .iter()
             .find_map(|t| match t {
                 BacTypeItems::Hitbox(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn cameras(&self) -> &[BacCamera] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Camera(v) => Some(v.as_slice()),
                 _ => None,
             })
             .unwrap_or(&[])
@@ -754,15 +803,21 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let o = base + i * 0x4C;
-                let mut raw_10_4b = [0u8; 0x3C];
-                raw_10_4b.copy_from_slice(slice_at(d, o + 0x10, 0x3C)?);
+                let mut track_frames = [0; 9];
+                for (k, frames) in track_frames.iter_mut().enumerate() {
+                    *frames = u16_at(d, o + 0x38 + k * 2)?;
+                }
                 out.push(BacCamera {
                     hdr: BacItemHeader::parse(d, o)?,
-                    ean_type: i16_at(d, o + 0x08)?,
+                    kind: u16_at(d, o + 0x08)?,
                     bone_link: u16_at(d, o + 0x0A)?,
                     ean_index: u16_at(d, o + 0x0C)?,
-                    start_frame: i16_at(d, o + 0x0E)?,
-                    raw_10_4b,
+                    start_frame: u16_at(d, o + 0x0E)?,
+                    raw_10: u16_at(d, o + 0x10)?,
+                    blend_frames: u16_at(d, o + 0x12)?,
+                    track_values: f32s_at(d, o + 0x14)?,
+                    track_frames,
+                    flags: u16_at(d, o + 0x4A)?,
                 });
             }
             Ok(BacTypeItems::Camera(out))

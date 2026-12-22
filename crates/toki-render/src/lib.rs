@@ -330,8 +330,7 @@ impl Renderer {
             });
 
         if let Some(stage) = &mut self.stage {
-            let view_matrix =
-                glam::camera::lh::view::look_at_mat4(camera.eye, camera.target, camera.up);
+            let view_matrix = camera.view();
             let projection = glam::camera::lh::proj::directx::perspective(
                 camera.fov_y_radians,
                 aspect.max(0.1),

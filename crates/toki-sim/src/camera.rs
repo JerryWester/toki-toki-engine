@@ -45,6 +45,8 @@ pub struct BattleCamera {
     pub target: Vec3,
     pub up: Vec3,
     pub fov_y_radians: f32,
+    /// Turn around the view direction, in radians.
+    pub roll: f32,
     pub near: f32,
     pub far: f32,
     /// Horizontal yaw in radians (`0` = `+Z`, `+π/2` = `+X` right).
@@ -64,6 +66,7 @@ impl Default for BattleCamera {
             target: Vec3::new(0.0, 1.5, 0.0),
             up: Vec3::Y,
             fov_y_radians: 50.0_f32.to_radians(),
+            roll: 0.0,
             near: 0.25,
             far: 6000.0,
             yaw: 0.0,
@@ -101,6 +104,7 @@ impl BattleCamera {
     /// Positions the camera at `eye` looking directly at `target`.
     pub fn look_at(&mut self, eye: Vec3, target: Vec3) {
         self.eye = eye;
+        self.roll = 0.0;
         let dir = (target - eye).normalize_or(Vec3::Z);
         self.yaw = math::atan2(dir.x, dir.z);
         self.pitch = math::asin(dir.y.clamp(-1.0, 1.0)).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
@@ -113,6 +117,7 @@ impl BattleCamera {
         // Keep the real distance: the shadow bias depends on it.
         self.target = pose.interest;
         self.fov_y_radians = pose.fov_y;
+        self.roll = pose.roll;
     }
 
     fn sync_target(&mut self) {
@@ -128,6 +133,7 @@ impl BattleCamera {
     /// Resets the free camera back to the stage's initial framing pose.
     pub fn reset_to_home(&mut self) {
         self.eye = self.home_eye;
+        self.roll = 0.0;
         self.yaw = self.home_yaw;
         self.pitch = self.home_pitch;
         self.sync_target();
@@ -197,15 +203,24 @@ impl BattleCamera {
 
     /// Computes a WebGPU-compatible left-handed perspective view-projection matrix
     /// (matches XV2 `xgcore` / DirectX: `+X` right, `+Y` up, `+Z` forward, NDC Z in `[0, 1]`).
-    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+    /// World to view space (`EmCamera::calcViewMatrix`).
+    pub fn view(&self) -> Mat4 {
         let view = glam::camera::lh::view::look_at_mat4(self.eye, self.target, self.up);
+        let (s, c) = math::sin_cos(-self.roll);
+        let roll = Mat4::from_cols_array(&[
+            c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        roll * view
+    }
+
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
         let proj = glam::camera::lh::proj::directx::perspective(
             self.fov_y_radians,
             aspect.max(0.1),
             self.near,
             self.far,
         );
-        proj * view
+        proj * self.view()
     }
 }
 

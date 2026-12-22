@@ -423,7 +423,7 @@ impl Fighter {
 
     /// World position and axes of the bone in `slot`; the fighter's own if
     /// there is no such bone.
-    fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
+    pub(crate) fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
         let body = self.orientation();
         match self.mob_action.slot_transform(slot) {
             Some(t) => {
