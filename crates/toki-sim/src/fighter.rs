@@ -70,6 +70,8 @@ pub struct Fighter {
     /// BAC timeline runner (`Mob +0x11d0`): the action the last command
     /// started.
     pub mob_action: MobAction,
+    /// `{hit id, victim}` of every hit this action landed (`Mob +0x1d40`).
+    pub hits_dealt: Vec<(u32, u32)>,
 }
 
 /// What the fighter tells its [`Command`].
@@ -165,6 +167,7 @@ impl Fighter {
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
+            hits_dealt: Vec::new(),
         }
     }
 
@@ -185,11 +188,13 @@ impl Fighter {
     pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
         self.command.set_bcm(bcm);
         self.mob_action.stop();
+        self.hits_dealt.clear();
     }
 
     /// Installs the character's BAC files and stops the current action.
     pub fn set_bac(&mut self, bac: Arc<BacSet>) {
         self.mob_action.set_bac(bac);
+        self.hits_dealt.clear();
     }
 
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
@@ -333,6 +338,7 @@ impl Checksum for Fighter {
             home,
             command,
             mob_action,
+            hits_dealt,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -360,5 +366,10 @@ impl Checksum for Fighter {
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);
+        hits_dealt.len().checksum(h);
+        for (id, victim) in hits_dealt {
+            id.checksum(h);
+            victim.checksum(h);
+        }
     }
 }

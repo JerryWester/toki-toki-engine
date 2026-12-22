@@ -7,15 +7,19 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::bac::{
-    BacAnimation, BacBcmCallback, BacEntry, BacFile, BacItemHeader, BacMovement, BacTypeItems,
+    BacAnimation, BacBcmCallback, BacEntry, BacFile, BacHitbox, BacItemHeader, BacMovement,
+    BacTypeItems,
 };
 use toki_formats::bcm::BcmFile;
-use toki_formats::ean::KeyframeTrack;
+use toki_formats::bdm::{BDM_ENTRY_SIZE, BDM_SUB_ENTRY_COUNT, BDM_SUB_ENTRY_SIZE, BdmFile};
+use toki_formats::ean::{EanNode, KeyframeTrack};
+use toki_formats::esk::{Bone, BoneTransform, Esk};
 
 use crate::command::dir;
 use crate::input::{PlayerInput, buttons, pad};
 use crate::mob_action::{AnimBank, BacSet, ClipMotion, anim_flags, slot};
 use crate::mob_state::cmn;
+use crate::pose::Rig;
 use crate::rng::EmRandom;
 use crate::stage_mesh::StageMesh;
 use crate::terrain::Terrain;
@@ -212,7 +216,8 @@ pub const DEMO_CANCEL_FLAGS: u32 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
 
 /// A `_PLAYER.bac` stand-in for [`demo_bcm`] (and the unit tests' trees):
 /// entries 0..64 are all 40-frame actions with a cancel window from frame
-/// 12, and the forward-flick heavy (30) lunges forward for 10 frames.
+/// 12 and a hitbox ([`demo_hitbox`]), and the forward-flick heavy (30)
+/// lunges forward for 10 frames.
 pub fn demo_bac() -> BacFile {
     let hdr = |start: i16, duration: i16| BacItemHeader {
         start_time: start,
@@ -240,6 +245,7 @@ pub fn demo_bac() -> BacFile {
                     hdr: hdr(DEMO_CANCEL_FROM, DEMO_ACTION_LENGTH - DEMO_CANCEL_FROM),
                     cancel_flags: DEMO_CANCEL_FLAGS,
                 }]),
+                BacTypeItems::Hitbox(vec![demo_hitbox(i)]),
             ];
             if i == 30 {
                 types.push(BacTypeItems::Movement(vec![BacMovement {
@@ -260,6 +266,109 @@ pub fn demo_bac() -> BacFile {
     BacFile {
         header_floats: [0.0; 12],
         entries,
+    }
+}
+
+/// First frame and length of every [`demo_hitbox`].
+pub const DEMO_HITBOX_FRAMES: (i16, i16) = (5, 6);
+
+/// The hitbox of demo action `action`: a sphere on the hand, a capsule along
+/// the arm or a box in front of the body, in turn.
+pub fn demo_hitbox(action: usize) -> BacHitbox {
+    let (shape_flags, bone_index, params) = match action % 3 {
+        0 => (0, 7, [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        1 => (1, 9, [0.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]),
+        _ => (2, 0, [0.0, 1.0, -0.8, 0.4, 0.3, 0.8, 0.0, 0.4, 0.0, 0.0]),
+    };
+    BacHitbox {
+        hdr: BacItemHeader {
+            start_time: DEMO_HITBOX_FRAMES.0,
+            duration: DEMO_HITBOX_FRAMES.1,
+            unk04: 0,
+            cond_flags: 0,
+        },
+        bdm_entry_id: action as u16,
+        hitbox_flags: 0,
+        damage_max: 0,
+        unk0e: 0,
+        unk10: 0,
+        shape_flags,
+        bdm_bank: 1,
+        unk14: 0,
+        bone_index,
+        params,
+    }
+}
+
+/// A `_PLAYER.bdm` stand-in: one entry per [`demo_bac`] action, with the
+/// damage `action * 10 + version`.
+pub fn demo_bdm() -> BdmFile {
+    const COUNT: usize = 64;
+    let mut b = vec![0u8; 0x10 + COUNT * BDM_ENTRY_SIZE];
+    b[0..4].copy_from_slice(b"#BDM");
+    b[8..12].copy_from_slice(&(COUNT as u32).to_le_bytes());
+    b[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    for id in 0..COUNT {
+        let o = 0x10 + id * BDM_ENTRY_SIZE;
+        b[o..o + 4].copy_from_slice(&(id as u32).to_le_bytes());
+        for k in 0..BDM_SUB_ENTRY_COUNT {
+            let damage = (id * 10 + k) as u16;
+            let at = o + 4 + k * BDM_SUB_ENTRY_SIZE + 2;
+            b[at..at + 2].copy_from_slice(&damage.to_le_bytes());
+        }
+    }
+    BdmFile::parse(&b).expect("synthetic BDM must parse")
+}
+
+/// A pelvis with one arm held out in front.
+fn demo_rig() -> Rig {
+    let bones = [
+        ("b_C_Base", None, [0.0, 0.0, 0.0, 1.0]),
+        ("b_C_Pelvis", Some(0), [0.0, 0.95, 0.0, 1.0]),
+        ("b_R_Shoulder", Some(1), [0.2, 0.45, 0.0, 1.0]),
+        ("b_R_Elbow", Some(2), [0.0, 0.0, -0.3, 1.0]),
+        ("b_R_Hand", Some(3), [0.0, 0.0, -0.35, 1.0]),
+    ];
+    Rig::from_esk(&Esk {
+        bones: bones
+            .into_iter()
+            .map(|(name, parent, position)| Bone {
+                name: name.to_owned(),
+                parent,
+                child: None,
+                sibling: None,
+                relative: BoneTransform {
+                    position,
+                    ..Default::default()
+                },
+                inv_bind: None,
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+/// The clips [`demo_bac`] plays: the arm swings across the front.
+fn demo_chara_anims(rig: &Rig) -> AnimBank {
+    let shoulder = rig.bone("b_R_Shoulder").expect("the demo rig has an arm");
+    // About a radian to each side, as unit quaternions about Y.
+    let swing = EanNode {
+        rotation: Some(KeyframeTrack {
+            frames: vec![0, 16],
+            values: vec![
+                [0.0, -0.48, 0.0, 0.877_268_5],
+                [0.0, 0.48, 0.0, 0.877_268_5],
+            ],
+        }),
+        ..Default::default()
+    };
+    let clip = ClipMotion {
+        frame_count: DEMO_ACTION_LENGTH as u32,
+        base: None,
+        bones: vec![(shoulder, swing)],
+    };
+    AnimBank {
+        clips: vec![Some(clip); 64],
     }
 }
 
@@ -341,17 +450,23 @@ pub fn demo_cmn_anims() -> AnimBank {
                         frames: vec![0, last],
                         values: vec![[0.0, 0.0, 0.0, 1.0], [end[0], end[1], end[2], 1.0]],
                     }),
+                    ..Default::default()
                 })
             })
             .collect(),
     }
 }
 
-/// [`demo_bac`] as the character BAC plus [`demo_cmn_bac`] and its clips.
+/// [`demo_bac`] as the character BAC plus [`demo_cmn_bac`], their clips and
+/// [`demo_bdm`].
 pub fn demo_bac_set() -> BacSet {
     let mut set = BacSet::with_chara(demo_bac());
     set.slots[slot::CMN] = Some(demo_cmn_bac());
     set.cmn_anims = Some(demo_cmn_anims());
+    let rig = demo_rig();
+    set.chara_anims = Some(demo_chara_anims(&rig));
+    set.rig = Some(rig);
+    set.chara_bdm = Some(demo_bdm());
     // The demo keeps its movement actions in the CMN slot.
     set.share_base = crate::mob_action::SLOT_BASE_IDS[slot::CMN];
     set
@@ -414,5 +529,13 @@ pub fn demo_world(walled: bool) -> BattleWorld {
         f.set_bcm(Arc::clone(&bcm));
         f.set_bac(Arc::clone(&bac));
     }
+    world
+}
+
+/// [`demo_world`] in a ring small enough that the mashing keeps landing hits.
+pub fn demo_brawl() -> BattleWorld {
+    let mut world = demo_world(false);
+    world.arena_radius = 1.5;
+    world.ceiling = 3.0;
     world
 }

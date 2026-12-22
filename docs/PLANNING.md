@@ -75,14 +75,17 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   mask and `m_bacEntryId1c` the activator-state mask).
 - **Done when** Jerry's videos and the engine look alike for each case.
 
-### 1B. `#BDM` parser and hitbox queries (start of `Hit`)
-- Parse `#BDM` (`CMN.bdm`, `<CODE>_PLAYER.bdm`, skill `.bdm`) in
-  `toki-formats`.
-- Run BAC type 0x01 hitbox items in `MobAction` and do bone-attached
-  hitbox versus hurtbox tests per tick. Detection only, no reactions
-  yet.
-- Decomp side: claim and decompile `XG::Game::Battle::Hit`.
-- Independent of 1A: it needs `MobAction` (done), not the share states.
+### 1B. `#BDM` parser and hitbox queries (start of `Hit`) (done, with follow-ups)
+- Done: `#BDM` parser, bones posed in the sim, and bone-attached hitboxes
+  tested against the other fighters every tick. Results are in
+  `BattleWorld::hits`; 2A starts there. Nothing reacts yet.
+- Checked on the real `data.cpk` with `toki-cpk hitboxes <CODE>...`.
+- First follow-up: fighters must block each other. Today lunging attacks
+  slide through a close target and miss. Find how the game does it (the
+  `Chara` and `CharaBody` layers) before 2A.
+- Decomp side: `Hit` is written but not finished; 0x140149390 is still
+  missing there (the engine's port of it was read from the exe).
+- Skill `.bdm` files parse, but come in with 2B.
 
 ### 1C. Battle camera (started)
 - Done: `CameraDefault` drives the view (`toki-sim/src/default_camera.rs`),

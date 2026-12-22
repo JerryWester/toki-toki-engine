@@ -273,8 +273,19 @@ impl App {
             let mut bac = BacSet::default();
             bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
             bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
-            bac.cmn_anims = chara.cmn_ean.as_ref().map(toki_sim::mob_action::AnimBank::from_ean);
-            bac.chara_anims = chara.ean.as_ref().map(toki_sim::mob_action::AnimBank::from_ean);
+            let rig = toki_sim::Rig::from_esk(&chara.skeleton);
+            let bank = |ean: &Option<toki_formats::ean::Ean>| {
+                ean.as_ref()
+                    .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
+            };
+            bac.cmn_anims = bank(&chara.cmn_ean);
+            bac.chara_anims = bank(&chara.ean);
+            bac.rig = Some(rig);
+            bac.cmn_bdm = chara.cmn_bdm.clone();
+            bac.chara_bdm = chara.bdm.clone();
+            if bac.chara_bdm.is_none() {
+                log::warn!("{}: no {}_PLAYER.bdm; its own hitboxes do nothing", fighter.name, chara.code);
+            }
             if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
                 log::warn!("{}: no {}_PLAYER.bac; commands start no actions", fighter.name, chara.code);
             }
@@ -431,9 +442,30 @@ impl App {
                 self.world.step(&inputs);
                 self.battle_cameras.update(&self.world, &CameraStick::default());
             }
+            self.camera.apply_free_input(&cam_input, FIXED_DT);
+            self.world.step(&inputs);
+            self.log_hits();
             self.accumulator -= FIXED_DT;
         }
         self.update_command_debug();
+    }
+
+    /// Hits have no visible effect yet, so the log is where they show.
+    fn log_hits(&self) {
+        for hit in &self.world.hits {
+            let name = |i: usize| self.world.fighters[i].name;
+            let action = self.world.fighters[hit.attacker].mob_action.action_id();
+            log::info!(
+                "{} hits {}: action {action} hitbox {}, {:?} BDM {} version {}, damage {:?}",
+                name(hit.attacker),
+                name(hit.victim),
+                hit.item,
+                hit.bank,
+                hit.bdm_entry_id,
+                hit.bdm_state,
+                self.world.hit_damage(hit).map(|d| d.damage_amount),
+            );
+        }
     }
 
     /// Text for the command debug overlay: player 1's position in the BCM

@@ -12,9 +12,9 @@
 | Character Assembly | Partial (`.bcs` part sets; no colour selectors, body scales or accessories) | `crates/toki-formats/src/{bcs,chara}.rs` | `CharacterFileTable`, `.bcs` |
 | Animation (`#EAN` / `#EMA`) | Partial (full `#EAN` bank, `AnimationSequencer`, `Lerp`/`Overwrite`/`Add`, mirror, merge solvers; no `#EMA` file parser yet) | `crates/toki-formats/src/{ean,esk}.rs` | `xgcore/Eva/{Animation,Skeleton,SkeletonMotioner,EmMotion}` |
 | **Combat: Mobs** | **Partly ported** (movement share states: idle, run, rise, fall, boost dash/step, guard, skill; stats and damage pending) | `crates/toki-sim/src/fighter.rs`, `crates/toki-sim/src/mob_state.rs` | `XG::Game::Battle::Mob`, `MobStatsB0`, `MobShareState*` |
-| **Combat: Mob Actions** | **Partly ported** (timeline, slot resolution, trigger windows, cancel windows, time scale, movement, EAN root motion; hitboxes/effects/camera/sound pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/mob_action.rs` | `XG::Game::Battle::MobAction` |
+| **Combat: Mob Actions** | **Partly ported** (timeline, slot resolution, trigger windows, cancel windows, time scale, movement, EAN root motion, hitboxes; effects/camera/sound pending) | `crates/toki-formats/src/bac.rs`, `crates/toki-sim/src/mob_action.rs` | `XG::Game::Battle::MobAction` |
 | **Combat: Command** | **Ported** (input ring, edge/hold/flick tracking, BCM tree evaluation; Mob-side checks stubbed; timing windows read from DBXV2.exe) | `crates/toki-sim/src/command.rs`, `crates/toki-sim/src/pad.rs`, `crates/toki-app/src/controls.rs` | `XG::Game::Battle::Command` |
-| **Combat: Hit** | **Not implemented** (no `#BDM` / hitboxes) | — | `XG::Game::Battle::Hit` |
+| **Combat: Hit** | **Detection only** (`#BDM` parser, bone-attached hitboxes against body capsules; no damage or reactions) | `crates/toki-formats/src/bdm.rs`, `crates/toki-sim/src/{hit,pose}.rs` | `XG::Game::Battle::Hit` |
 | **Combat: Shot** | **Not implemented** (no `#BSA` / projectiles) | — | `XG::Game::Battle::Shot::{Manager,Runtime,Actor}` |
 | **Camera System** | **Partly ported** (`CameraDefault`: lock-on framing, free look, walls, ground, hover sway, the game's framing values; `CameraLocal` for a shared screen; no effects or other cameras) | `crates/toki-sim/src/{camera_system,default_camera,default_camera/local,camera}.rs` | `CameraBase`, `CameraDefault`, `CameraLocal`, `CameraEvent` |
 | **Toon Shader** | **Game shaders at runtime** (the game's own `TOON_UNIF_*` shaders, translated from `data.cpk` to WGSL at load; constants filled from decomp-recovered producers; scene light textures and `.spm` lighting still defaults). Hand-written `chara.wgsl` remains the fallback | `crates/toki-formats/src/dxbc/wgsl.rs`, `crates/toki-render/src/game_shader.rs`, `crates/toki-render/src/shaders/chara.wgsl` | `render_pass_x64/DynToon/*`, `xgcore/Eva/EmShaderDriverParam.cpp` |
@@ -55,7 +55,7 @@
   - Movement applies `vel + accel * t` per frame in character space (`t` in frames); the real `sub_1400d2470` is not decompiled. The game's run is 0.185 and its boost dash 0.4 a frame. The renderer's cross-fade between action clips is a fixed 0.1 s; the items' own blend times are not read yet.
   - Slot 0 is the character's `_PLAYER.bac` and slot 1 `CMN.bac`: BCM action ids and the share states' ids are `_PLAYER.bac` entries (the exe compares `m_actionIdB8` with 0x0e for a forward step, and `ResolveBacFile` falls back to slot 0, entry 0). Which slot `CMN.bac` really loads into is not confirmed.
   - Item condition flags (`m_flagsB0`, throw partner, camera focus) pass unconditionally.
-  - Not run yet: hitboxes (needs `Hit` / `#BDM`), invulnerability, tracking, charge, effects, projectiles, camera, sound, part invisibility, status flags, type 0x0f functions, throws, physics, homing, eye movement, and the share states beyond 1.1.
+  - Not run yet: invulnerability, tracking, charge, effects, projectiles, camera, sound, part invisibility, status flags, type 0x0f functions, throws, physics, homing, eye movement, and the share states beyond 1.1.
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
 - **Current state:** `crates/toki-sim/src/command.rs` ports `Command` from the decomp function by function: the 64-frame `CommandInputFrame` ring, `vf02`/`vf03`/`vf04` sampling (camera- and character-relative directions, flicks, hitstop-extended buffering), the `vf05`..`vf30` button queries, hold loops (`vf32`..`vf34`), `vf37` cancel categories, and `EvaluateBcm` / `SearchBcmBranch` / `CanExecuteBcmEntry` / `CommitRingResult`. Each fighter loads `<CODE>_PLAYER.bcm` from `data.cpk`. Keyboard and gamepad map to `PlayerInput` in `crates/toki-app/src/controls.rs` (`Tab` switches the keyboard between player 1 and the free camera).
@@ -69,10 +69,19 @@
   - Not in the game: the optional stamina-break assists (`FlickAssist::Lenient`, one-button stamina break).
 
 ### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)
-- **Current placeholder:** None.
+- **Current state:** detection only; nothing reacts to a hit. `crates/toki-formats/src/bdm.rs` parses `#BDM`, and each fighter loads `CMN.bdm` and `<CODE>_PLAYER.bdm`. After the fighters have moved, `crates/toki-sim/src/hit.rs` turns the live BAC type 0x01 items into world-space spheres, capsules and boxes on the posed bones (`pose.rs`), tests them against the other fighters and lists the results in `BattleWorld::hits` with the BDM version that applies (`Mob::vf74`). One swing hits a target once. The app logs each hit. `toki-cpk bdm` and `toki-cpk hitboxes` inspect the real files.
+- **How complete the decomp is:** all 41 functions listed for `Hit` are written, but only 24 match byte for byte (2,785 of 9,384 bytes); the rest are functional equivalents. The function that resolves a contact (0x140149390, about 3.3 KB) is not decompiled. What it does was read from the exe and is ported: who may hit whom, the contact point and the hit direction. (0x14014a0a0, next to it, handles hits on stage objects.)
+- **Checked on real files:** every `.bdm` of the characters tried parses, including the older layout 25 characters use, and every damage id their moves name exists. `toki-cpk hitboxes CODE` also plays each attack at a second fighter 1, 2 and 4 m away.
+- **Read from the exe or game files:** the layer filter (each `#FMP` stage lists which layers meet: attacks 0x20 / 0x22 meet the other side's bodies, attacks and projectiles; layers 0x2a to 0x33 meet only projectiles), the bone names of all 35 body slots, the default body spheres (pelvis 0.5 m, head 0.2 m, head wins), the box angles, and the 105 degree limit for hits from behind.
+- **Stand-ins and gaps:**
+  - **Fighters pass through each other.** Many attacks lunge 1 to 3 m, so up close the attacker slides through the target before the hitbox starts and misses. In Goku's file 22 of 55 attacks hit from 1 m and 30 from 2 m.
+  - Shapes are intersected directly instead of through Havok. A body is the collision capsule plus the two default spheres; the game uses its physics body's shapes, and other spheres or scales for some characters (`Mob::vf16`).
+  - Two attacks meeting (layers 0x20 and 0x22) is not reported yet.
+  - Hitboxes on slot 0 skip the game's extra turn around the pelvis, because the sim does not tilt fighters.
+  - The pose snaps to the new clip: no cross-fade, face layers or helper-bone solvers. Per-character hitbox scale (0x14085c850) is not applied.
+  - Skill BDMs are not loaded, so skill hitboxes do nothing. As in the game, an item whose BDM file is missing also stops the items after it.
+  - Sensor items, items that need a grabbed victim, and invincibility (BAC type 0x03) are not run.
 - **Needs reimplementation & accuracy check:**
-  - `#BDM` (Battle Damage) binary parser (`CMN.bdm`, character/skill `.bdm`).
-  - Bone-attached hitbox and hurtbox capsule/sphere queries per tick (`Hit`).
   - Hit confirmation, multi-hit intervals, priority/clashes, and Dokabaki / throw-tech resolution.
   - Guard, Just Guard, Guard Break, and Super Armor checks.
   - Damage formulas, combo scaling, knockback vectors, hitstun / blockstun / blowdown durations, hitstop freeze frames, and Ki/Stamina awards on hit or guard.

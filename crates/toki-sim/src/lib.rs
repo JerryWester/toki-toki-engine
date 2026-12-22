@@ -19,11 +19,13 @@ pub mod checksum;
 pub mod command;
 pub mod default_camera;
 pub mod fighter;
+pub mod hit;
 pub mod input;
 pub mod math;
 pub mod mob_action;
 pub mod mob_state;
 pub mod pad;
+pub mod pose;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
@@ -40,10 +42,12 @@ pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
 pub use default_camera::{CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera};
 pub use fighter::{Fighter, Team};
+pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
 pub use mob_action::{BacSet, MobAction};
 pub use mob_state::{MobShareState, MobStateId};
 pub use pad::{ButtonMap, PadLayout};
+pub use pose::Rig;
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
 pub use stage_mesh::{Body, SphereHit, StageMesh};
@@ -91,6 +95,10 @@ pub struct BattleWorld {
     pub arena_radius: f32,
     /// Maximum flight altitude.
     pub ceiling: f32,
+    /// Hits that landed this tick, in fighter and BAC item order.
+    pub hits: Vec<HitResult>,
+    /// Last id [`hit`] gave a hitbox.
+    pub last_hit_id: u32,
 }
 
 impl BattleWorld {
@@ -112,6 +120,8 @@ impl BattleWorld {
             terrain: Arc::new(Terrain::flat(0.0)),
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
+            hits: Vec::new(),
+            last_hit_id: hit::FIRST_HIT_ID - 1,
         }
     }
 
@@ -215,17 +225,7 @@ impl BattleWorld {
         // The player locks on to `lock_on_target`, which locks back on to
         // the player.
         let targets: Vec<Option<Vec3>> = (0..self.fighters.len())
-            .map(|i| {
-                let target = self.lock_on_target?;
-                let other = if i == self.player_index {
-                    target
-                } else if i == target {
-                    self.player_index
-                } else {
-                    return None;
-                };
-                self.fighters.get(other).map(|f| f.position)
-            })
+            .map(|i| Some(self.fighters[self.lock_target_of(i)?].position))
             .collect();
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
@@ -234,6 +234,7 @@ impl BattleWorld {
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.update_hits();
         self.update_lock_on();
     }
 
@@ -269,6 +270,8 @@ impl Checksum for BattleWorld {
             terrain: _,
             arena_radius,
             ceiling,
+            hits,
+            last_hit_id,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -277,6 +280,8 @@ impl Checksum for BattleWorld {
         rng.checksum(h);
         arena_radius.checksum(h);
         ceiling.checksum(h);
+        hits.checksum(h);
+        last_hit_id.checksum(h);
     }
 }
 
