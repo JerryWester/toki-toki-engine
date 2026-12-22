@@ -178,7 +178,7 @@
   - The push-out is our own (deepest contact first), not Havok's character proxy. Walking up steps, corners and slopes may feel slightly different.
   - Fighters do not collide with each other, and the per-character size scales are not applied.
   - Walking off a ledge leaves the fighter in the air; the game's own ledge handling is not decompiled.
-  - Split-screen and raid walls (`LOCALBATTLE`, `GBBBATTLE`, `ORERAID`) are always off. Water surfaces and event triggers are ignored.
+  - Split-screen and raid walls (`LOCALBATTLE`, `GBBBATTLE`, `ORERAID`) are always off, and so are quest objects (`GATE_*`, `GBBGATE_*`, `QUEST_DB_COLLECT`), which are not drawn either. Water surfaces and event triggers are ignored.
   - The lobby maps `BFlbn` and `BFlby` have no versus spawn markers, so fighters start outside their walls.
   - Stages without collision data, and the training arena, still use the 1 m `Heightfield` and the arena cylinder. Maps older than `#FMP` version `0x20900` (a few `_EVE` and lobby maps) are not read.
 - **Needs reimplementation:**
