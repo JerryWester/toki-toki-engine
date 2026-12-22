@@ -14,6 +14,8 @@
 //! rules are in `docs/DETERMINISM.md`; [`rollback::SyncTest`] enforces them.
 
 pub mod camera;
+pub mod camera_effects;
+pub mod camera_motion;
 pub mod camera_system;
 pub mod checksum;
 pub mod command;
@@ -38,6 +40,7 @@ use std::sync::Arc;
 use glam::Vec3;
 
 pub use camera::{BattleCamera, FreeCamInput};
+pub use camera_motion::{CameraBank, CameraClip};
 pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};

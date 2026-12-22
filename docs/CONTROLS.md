@@ -7,6 +7,8 @@ Input goes through two layers:
    LB/RB/LT/RT, stick clicks, D-pad, start/select, and four extra buttons for
    keys or back paddles). Only these bits go into `PlayerInput`, which is what
    rollback netcode sends. This layer is local to your machine.
+   Pads go through gilrs, whose mapping table can be wrong for a pad on
+   Windows (`misnumbered_right_stick`). The log names the pad in use.
 2. **Pad to game** (`crates/toki-sim/src/pad.rs`). The player's `PadLayout`
    turns pad bits into the BCM buttons `Command` reads, the way the game's
    `CommandPadButton` objects (`Command::m_padD48`) do. This is where the left

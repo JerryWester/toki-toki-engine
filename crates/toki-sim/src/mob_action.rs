@@ -36,6 +36,7 @@ use toki_formats::bdm::BdmFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 
+use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
 use crate::hit::BdmBank;
 use crate::math;
@@ -225,6 +226,10 @@ pub struct BacSet {
     pub chara_anims: Option<AnimBank>,
     /// Bones for hitboxes to attach to. Without it they sit at the feet.
     pub rig: Option<Rig>,
+    /// `CMN.cam.ean` (camera item kind 3, `Mob +0x598`).
+    pub cmn_cameras: Option<CameraBank>,
+    /// The character's `.cam.ean` (kind 4, `Mob +0x548`).
+    pub chara_cameras: Option<CameraBank>,
     /// `CMN.bdm` (`Mob +0x4f0`).
     pub cmn_bdm: Option<BdmFile>,
     /// The character's `_PLAYER.bdm` (`Mob +0x4f8`).
@@ -247,6 +252,8 @@ impl Default for BacSet {
             cmn_anims: None,
             chara_anims: None,
             rig: None,
+            cmn_cameras: None,
+            chara_cameras: None,
             cmn_bdm: None,
             chara_bdm: None,
             skill_bdm: Default::default(),
@@ -310,6 +317,16 @@ impl BacSet {
         match ean_type {
             0 => self.cmn_anims.as_ref(),
             5 => self.chara_anims.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// `Mob::GetSequencer` (0x1400c8460) for the banks that are loaded. The
+    /// skills' (kind 5) and those of kinds 9 and 16 are not.
+    pub fn camera_bank(&self, kind: u16) -> Option<&CameraBank> {
+        match kind {
+            3 => self.cmn_cameras.as_ref(),
+            4 => self.chara_cameras.as_ref(),
             _ => None,
         }
     }
@@ -439,6 +456,8 @@ pub struct MobAction {
     hitbox_has_hit: BTreeSet<u16>,
     hitbox_ids: BTreeMap<u16, u32>,   // m_hitboxIdMap388
     lock_targets: BTreeMap<u16, i16>, // m_lockTargetMap3e0
+    /// Counts [`Self::start_action`], for the camera to notice a new one.
+    starts: u32,
     charge: Charge,
 }
 
@@ -504,6 +523,7 @@ impl MobAction {
             hitbox_has_hit: BTreeSet::new(),
             hitbox_ids: BTreeMap::new(),
             lock_targets: BTreeMap::new(),
+            starts: 0,
             charge: Charge::default(),
         }
     }
@@ -521,6 +541,7 @@ impl MobAction {
     pub fn set_bac(&mut self, bac: Arc<BacSet>) {
         *self = Self {
             action_change_count: self.action_change_count,
+            starts: self.starts,
             ..Self::new(bac)
         };
     }
@@ -532,6 +553,10 @@ impl MobAction {
 
     pub fn action_id(&self) -> i32 {
         if self.is_active() { self.action_id } else { -1 }
+    }
+
+    pub(crate) fn starts(&self) -> u32 {
+        self.starts
     }
 
     pub fn prev_action_id(&self) -> i32 {
@@ -611,6 +636,7 @@ impl MobAction {
     pub fn start_action(&mut self, action_id: i32) -> bool {
         let prev = self.action_id;
         self.reset();
+        self.starts = self.starts.wrapping_add(1);
         self.prev_action_id = prev;
         self.action_id = action_id;
         // The game bumps `m_actionChangeCountC8` only for some skill changes
@@ -1134,6 +1160,7 @@ impl Checksum for MobAction {
             hitbox_has_hit,
             hitbox_ids,
             lock_targets,
+            starts,
             charge,
         } = self;
         action_id.checksum(h);
@@ -1158,6 +1185,7 @@ impl Checksum for MobAction {
         hitbox_has_hit.checksum(h);
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);
+        starts.checksum(h);
         let Charge {
             start,
             end,

@@ -24,6 +24,8 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::window::Fullscreen;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 #[cfg(target_arch = "wasm32")]
@@ -105,6 +107,28 @@ fn new_world(controls: &ControlSettings) -> BattleWorld {
         p1.homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     }
     world
+}
+
+/// Whether pressing `code` switches between windowed and borderless
+/// fullscreen: F11, or Enter with either Alt held.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_fullscreen_shortcut(code: KeyCode, held: &HashSet<KeyCode>) -> bool {
+    match code {
+        KeyCode::F11 => true,
+        KeyCode::Enter => held.contains(&KeyCode::AltLeft) || held.contains(&KeyCode::AltRight),
+        _ => false,
+    }
+}
+
+/// Switches between windowed and borderless fullscreen on the monitor the
+/// window is on. The desktop's resolution and refresh rate are kept.
+#[cfg(not(target_arch = "wasm32"))]
+fn toggle_fullscreen(window: &Window) {
+    let next = match window.fullscreen() {
+        Some(_) => None,
+        None => Some(Fullscreen::Borderless(None)),
+    };
+    window.set_fullscreen(next);
 }
 
 /// Loads stages in the background for the desktop build, which has no menu
@@ -283,6 +307,11 @@ impl App {
             bac.cmn_anims = bank(&chara.cmn_ean);
             bac.chara_anims = bank(&chara.ean);
             bac.rig = Some(rig);
+            let cameras = |ean: &Option<toki_formats::ean::Ean>| {
+                ean.as_ref().map(toki_sim::CameraBank::from_ean)
+            };
+            bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
+            bac.chara_cameras = cameras(&chara.cam_ean);
             bac.cmn_bdm = chara.cmn_bdm.clone();
             bac.chara_bdm = chara.bdm.clone();
             if bac.chara_bdm.is_none() {
@@ -714,9 +743,20 @@ impl ApplicationHandler<AppEvent> for App {
                         repeat,
                         ..
                     },
+                is_synthetic: _is_synthetic,
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    // The shortcut never reaches the fighter's key bindings.
+                    // Synthetic presses are keys already down when the window
+                    // gains focus, which switching modes can itself cause.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if is_fullscreen_shortcut(code, &self.pressed_keys) {
+                        if let (false, false, Some(window)) = (repeat, _is_synthetic, &self.window) {
+                            toggle_fullscreen(window);
+                        }
+                        return;
+                    }
                     self.pressed_keys.insert(code);
                     if code == KeyCode::KeyR {
                         self.pending_camera_reset = true;
@@ -884,4 +924,21 @@ pub fn inspect_cpk_header(header_bytes: &[u8]) -> Result<String, JsValue> {
             "plaintext"
         }
     ))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_shortcut_is_f11_or_alt_enter() {
+        let none = HashSet::new();
+        assert!(is_fullscreen_shortcut(KeyCode::F11, &none));
+        assert!(!is_fullscreen_shortcut(KeyCode::Enter, &none));
+        for alt in [KeyCode::AltLeft, KeyCode::AltRight] {
+            let held = HashSet::from([alt]);
+            assert!(is_fullscreen_shortcut(KeyCode::Enter, &held));
+            assert!(!is_fullscreen_shortcut(KeyCode::KeyJ, &held));
+        }
+    }
 }

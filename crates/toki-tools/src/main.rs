@@ -425,6 +425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // The motion files are the same for every costume.
                     (def.ean, def.bcm, def.bac, def.cmn_bac, def.cmn_ean) = Default::default();
                     (def.bdm, def.cmn_bdm) = Default::default();
+                    (def.cam_ean, def.cmn_cam_ean) = Default::default();
                     let mut files = HashMap::new();
                     for p in def.required_paths() {
                         files.insert(p.clone(), cpk.read(&p)?);
