@@ -1,7 +1,6 @@
-// Engine stand-in for the game's stage shaders, used for the mirror image, the
-// floor veil and techniques that cannot run: albedo × optional lightmap ×
-// optional vertex color, with UV scrolling, alpha test, reflection clipping
-// and distance fog. Like the game's U2_* and T1_* techniques it applies no
+// Engine stand-in for the game's stage shaders, used for techniques that
+// cannot run: albedo × optional lightmap × optional vertex color, with UV
+// scrolling, alpha test and distance fog. Like the game's U2_* and T1_* techniques it applies no
 // directional light: that is baked into the lightmaps and vertex colors.
 
 struct CameraUniform {
@@ -37,7 +36,6 @@ const FLAG_VERTEX_COLOR: u32 = 4u;
 const FLAG_LIGHTMAP: u32 = 8u;
 const FLAG_ADDITIVE: u32 = 16u;
 const FLAG_OPAQUE: u32 = 32u;
-const FLAG_REFLECTION: u32 = 64u;
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 
@@ -101,11 +99,6 @@ fn vs_main(v: VertexInput) -> VertexOutput {
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let flags = material.flags.x;
-
-    // Clip mirrored reflection geometry strictly below the mirror floor plane.
-    if ((flags & FLAG_REFLECTION) != 0u && in.world_pos.y > -0.02) {
-        discard;
-    }
 
     var color = textureSample(albedo_tex, samp, in.uv);
     let lm = textureSample(lightmap_tex, samp, in.uv2);

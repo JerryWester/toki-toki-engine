@@ -465,8 +465,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for inst in &def.instances {
                 let p = inst.transform.w_axis;
                 println!(
-                    "  {:<18} pos=({:6.1},{:5.1},{:6.1}) ref={:<5} {}",
-                    inst.name, p.x, p.y, p.z, inst.is_reflection, inst.nsk
+                    "  {:<18} pos=({:6.1},{:5.1},{:6.1}) {:<9?} {}",
+                    inst.name, p.x, p.y, p.z, inst.role, inst.nsk
                 );
             }
             let mut files = HashMap::new();

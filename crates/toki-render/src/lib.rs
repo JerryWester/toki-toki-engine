@@ -6,6 +6,9 @@ pub mod game_shader;
 pub mod lighting;
 pub mod loading;
 pub mod post;
+pub mod reflection;
+pub mod scene_depth;
+pub mod screen_reflection;
 pub mod shadow;
 pub mod stage;
 
@@ -27,6 +30,9 @@ use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
 use crate::post::{PostPass, SCENE_FORMAT};
+use crate::reflection::ReflectionMap;
+use crate::scene_depth::SceneDepth;
+use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::stage::StageGpu;
 
@@ -46,6 +52,9 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     post: PostPass,
     shadow: ShadowMap,
+    reflection: ReflectionMap,
+    scene_depth: SceneDepth,
+    screen_reflection: ScreenReflection,
     camera_buffer: wgpu::Buffer,
     camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
@@ -159,6 +168,9 @@ impl Renderer {
 
         let loading_screen = LoadingScreen::new(&device, config.format);
         let shadow = ShadowMap::new(&device);
+        let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
+        let screen_reflection = ScreenReflection::new(&device);
+        let scene_depth = SceneDepth::new(&device);
         let chara_pipeline = CharaPipeline::new(
             &device,
             &SceneTargets {
@@ -166,6 +178,8 @@ impl Renderer {
                 color_format: SCENE_FORMAT,
                 depth_format: DEPTH_FORMAT,
                 shadow: &shadow,
+                reflection: &reflection,
+                depth: &scene_depth,
             },
         );
 
@@ -177,6 +191,9 @@ impl Renderer {
             depth_view,
             post,
             shadow,
+            reflection,
+            scene_depth,
+            screen_reflection,
             camera_buffer,
             camera_bgl,
             camera_bind_group,
@@ -211,6 +228,8 @@ impl Renderer {
                 color_format: SCENE_FORMAT,
                 depth_format: DEPTH_FORMAT,
                 shadow: &self.shadow,
+                reflection: &self.reflection,
+                depth: &self.scene_depth,
             },
             stage,
             self.game_shaders.as_mut(),
@@ -380,36 +399,31 @@ impl Renderer {
             }
             drop(pass);
 
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("battle-main-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self.post.scene_view(),
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.964,
-                            g: 0.973,
-                            b: 0.982,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            stage.draw_reflection(&self.queue, &mut encoder, &self.reflection, &scene);
 
-            stage.draw_opaque(&mut pass, &self.camera_bind_group, camera.eye);
+            let sky = wgpu::Color {
+                r: 0.964,
+                g: 0.973,
+                b: 0.982,
+                a: 1.0,
+            };
+            let color = self.post.scene_view();
+            let mut pass = begin_main_pass(&mut encoder, color, &self.depth_view, Some(sky));
+
+            stage.draw_opaque(&mut pass, &self.camera_bind_group);
+            if stage.has_water() {
+                drop(pass);
+                self.screen_reflection.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &self.reflection,
+                    &scene,
+                    color,
+                    &self.depth_view,
+                );
+                pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+            }
 
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get(&fighter.id) {
@@ -417,6 +431,12 @@ impl Renderer {
                 }
             }
 
+            if stage.reads_scene_depth() {
+                drop(pass);
+                self.scene_depth
+                    .capture(&self.device, &mut encoder, &self.depth_view);
+                pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+            }
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
             drop(pass);
 
@@ -459,6 +479,38 @@ impl Renderer {
     }
 }
 
+/// Starts drawing the scene: over `clear`, or on top of what is there.
+pub fn begin_main_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    color: &wgpu::TextureView,
+    depth: &wgpu::TextureView,
+    clear: Option<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("battle-main-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: clear.map_or(wgpu::LoadOp::Load, |_| wgpu::LoadOp::Clear(1.0)),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth-texture"),
@@ -471,7 +523,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });

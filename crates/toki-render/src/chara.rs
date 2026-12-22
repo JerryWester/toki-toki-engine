@@ -441,6 +441,7 @@ impl CharaGpu {
                     let material = DrawMaterial {
                         emm: d.emm.clone(),
                         tiles: Vec::new(),
+                        mirrored: false,
                     };
                     GameDraw::new(
                         device,
