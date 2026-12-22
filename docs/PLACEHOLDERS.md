@@ -127,6 +127,7 @@
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
   - Post-processing beyond colour correction (3.4): glare/bloom, depth of field, radial blur.
   - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
+  - Draws whose bounds are out of view are skipped, for the camera, the shadow map and the reflection alike; the reflection images are only made when something in view reads them. The game's own visibility rules are not traced. `toki-snap --profile N` times each part of a frame, and `--no-culling` turns this off to compare.
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
 - **Floor reflections and water (`crates/toki-render/src/reflection.rs`, `scene_depth.rs`) — Partial.** The stage's mirror scenery is drawn from a flipped camera into its own image, which the game's `Plane_Reflect_*`, `Step_Reflect_*`, `U2_MUV_L_S_Reflect` and `Plane_Water_*` shaders read at slot 8.
