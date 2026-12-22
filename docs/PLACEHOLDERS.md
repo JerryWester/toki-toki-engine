@@ -134,7 +134,7 @@
   - From the game: `.spm` colour (0x2a0), distance (0x170), fade start (0x178), bias (0xec) and filter width (0xe8), the shader constants, the extra bias for a close camera, and alpha-tested casters at 0x80. As in the game, the toon techniques seen so far do not read the map, so fighters cast shadows but receive none.
   - Approximated: the map is fitted with the published light space perspective method. `XG::MapShadow` (`DBXV2.exe` `0x14033f560`, `0x140340030`) uses the same method with extra tuning terms, so texel sizes differ a little. A slope-scaled bias is the engine's own, against striping on stages with a tiny `.spm` bias.
   - Not covered: the scene-box fit of `CommonSceneShadow` (`.spm` 0x16c, 0x368-0x380, for stages that set a scene box); blended materials cast nothing here, while the game's rule for them is not traced; draws on the engine's fallback shaders do not receive shadows (including the `BFsei` mirror floor).
-  - Checked on `BFcel` against the reference videos: shadowed arena floor has about the same brightness (132 to 155 of 255).
+  - Checked on `BFcel` against the reference videos: shadowed arena floor has about the same brightness (132 to 155 of 255), and against a video of the camera orbiting the fighter with the unmodded game: the lit floor brightens and darkens over the same range with the view direction (199 to 234 here, 201 to 239 in the game) and shadowed floor sits at 0.65 to 0.75 of it in both. The earlier videos were recorded with a mod that changes character models, so use the orbit videos for fighters.
 
 ### 3.3 VFX & Particles — Not Implemented
 - No parser or renderer yet for `.eepk`, `.emp`, `.etr`, `.ecf` (auras, ki blasts, hit sparks, speed lines, dust, destruction debris; `MassPtcl`).

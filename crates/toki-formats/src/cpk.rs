@@ -200,6 +200,17 @@ impl CpkToc {
         Ok(Self { entries, by_path })
     }
 
+    /// Adds an entry, or replaces the one with the same path.
+    pub fn insert(&mut self, entry: CpkEntry) {
+        let key = entry.path.to_ascii_lowercase();
+        if let Some(&i) = self.by_path.get(&key) {
+            self.entries[i] = entry;
+        } else {
+            self.by_path.insert(key, self.entries.len());
+            self.entries.push(entry);
+        }
+    }
+
     /// Case-insensitive lookup by full path.
     pub fn find(&self, path: &str) -> Option<&CpkEntry> {
         self.by_path

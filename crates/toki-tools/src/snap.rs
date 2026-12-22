@@ -5,8 +5,11 @@
 //! toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine]
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
-//!           [--shader-cache FILE] [--no-color-correction] [--no-shadows]
+//!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //! ```
+//!
+//! `--mod` names a folder of loose files that replace those under `data/`
+//! in the CPK, laid out the same way (`DIR/chara/GOK/...`).
 //!
 //! Reads the character and `adam_shader/*.emz` in place from the CPK. Works
 //! on any wgpu adapter, including software Vulkan (lavapipe).
@@ -14,11 +17,12 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
+use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::bcs::Bcs;
 use toki_formats::chara::{CharaDef, build_character};
-use toki_formats::cpk::CpkReader;
+use toki_formats::cpk::{CpkEntry, CpkReader};
 use toki_formats::fmp::Fmp;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{StageAsset, StageDef, build_stage, map_path};
@@ -46,17 +50,52 @@ fn vec3(s: &str) -> Result<Vec3, Error> {
     Ok(v.into())
 }
 
-fn load_stage(cpk: &mut CpkReader<BufReader<File>>, code: &str) -> Result<StageAsset, Error> {
+/// `data.cpk`, with loose files from a mod's folder on top.
+struct GameFiles {
+    cpk: CpkReader<BufReader<File>>,
+    loose: HashMap<String, PathBuf>,
+}
+
+impl GameFiles {
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, Error> {
+        match self.loose.get(&path.to_ascii_lowercase()) {
+            Some(file) => Ok(std::fs::read(file)?),
+            None => self.cpk.read(path),
+        }
+    }
+
+    /// Makes the files under `dir` replace those under `path` in the archive.
+    fn add_loose(&mut self, dir: &Path, path: &str) -> Result<(), Error> {
+        for item in std::fs::read_dir(dir)? {
+            let item = item?;
+            let path = format!("{path}/{}", item.file_name().to_string_lossy());
+            if item.file_type()?.is_dir() {
+                self.add_loose(&item.path(), &path)?;
+            } else {
+                self.loose.insert(path.to_ascii_lowercase(), item.path());
+                self.cpk.toc.insert(CpkEntry {
+                    path,
+                    offset: 0,
+                    stored_size: 0,
+                    extract_size: 0,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_stage(game: &mut GameFiles, code: &str) -> Result<StageAsset, Error> {
     let map = map_path(code);
-    let def = if cpk.toc.find(&map).is_some() {
-        StageDef::from_fmp(code, &Fmp::parse(&cpk.read(&map)?)?)
+    let def = if game.cpk.toc.find(&map).is_some() {
+        StageDef::from_fmp(code, &Fmp::parse(&game.read(&map)?)?)
     } else {
-        StageDef::resolve(&cpk.toc, code).ok_or("stage not found")?
+        StageDef::resolve(&game.cpk.toc, code).ok_or("stage not found")?
     };
     let mut files = HashMap::new();
     for path in def.required_paths().into_iter().chain(def.optional_paths()) {
-        if cpk.toc.find(&path).is_some() {
-            let bytes = cpk.read(&path)?;
+        if game.cpk.toc.find(&path).is_some() {
+            let bytes = game.read(&path)?;
             files.insert(path, bytes);
         }
     }
@@ -86,6 +125,7 @@ fn main() -> Result<(), Error> {
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
     let mut shadows = true;
+    let mut mod_dir: Option<String> = None;
     let (mut eye, mut look, mut at, mut time) = (
         Vec3::new(0.0, 1.0, -3.2),
         Vec3::new(0.0, 0.95, 0.0),
@@ -99,6 +139,7 @@ fn main() -> Result<(), Error> {
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
             "--no-shadows" => shadows = false,
+            "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
             "--stage" => stage_code = Some(args.next().ok_or("--stage")?),
             "--shader-cache" => shader_cache = Some(args.next().ok_or("--shader-cache")?),
             "--eye" => eye = vec3(&args.next().ok_or("--eye")?)?,
@@ -127,35 +168,43 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]"
         );
         std::process::exit(2);
     };
 
-    let mut cpk = CpkReader::open(BufReader::new(File::open(cpk_path)?))?;
-    let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(&chara))?)?;
-    let def = CharaDef::resolve(&cpk.toc, &chara, costume, &bcs)
+    let mut game = GameFiles {
+        cpk: CpkReader::open(BufReader::new(File::open(cpk_path)?))?,
+        loose: HashMap::new(),
+    };
+    if let Some(dir) = &mod_dir {
+        game.add_loose(Path::new(dir), "data")?;
+        log::info!("{} files replaced or added by {dir}", game.loose.len());
+    }
+    let bcs = Bcs::parse(&game.read(&CharaDef::bcs_path(&chara))?)?;
+    let def = CharaDef::resolve(&game.cpk.toc, &chara, costume, &bcs)
         .ok_or("character or part set not found")?;
     let mut files = HashMap::new();
     for path in def.required_paths() {
-        files.insert(path.clone(), cpk.read(&path)?);
+        files.insert(path.clone(), game.read(&path)?);
     }
     let asset = build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice))?;
     let stage = stage_code
-        .map(|code| load_stage(&mut cpk, &code))
+        .map(|code| load_stage(&mut game, &code))
         .transpose()?;
     for w in &asset.warnings {
         log::warn!("{w}");
     }
     let mut archive = ShaderArchive::new();
     if !engine {
-        let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let paths: Vec<String> =
+            archive_paths(game.cpk.toc.entries.iter().map(|e| e.path.as_str()))
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         log::info!("shader archives: {paths:?}");
         for p in &paths {
-            archive.add_file(&cpk.read(p)?)?;
+            archive.add_file(&game.read(p)?)?;
         }
     }
 
