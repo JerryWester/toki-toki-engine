@@ -35,6 +35,7 @@ use toki_render::lighting::SceneLighting;
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
 use toki_render::scene_depth::SceneDepth;
+use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
 use toki_render::stage::StageGpu;
 use wgpu::util::DeviceExt;
@@ -389,6 +390,19 @@ fn main() -> Result<(), Error> {
         let mut pass = begin_main_pass(&mut encoder, color, &depth_view, Some(sky));
         if let Some(s) = &stage_gpu {
             s.draw_opaque(&mut pass, &camera_bg);
+            if s.has_water() {
+                drop(pass);
+                ScreenReflection::new(&device).draw(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &reflection,
+                    &scene,
+                    color,
+                    &depth_view,
+                );
+                pass = begin_main_pass(&mut encoder, color, &depth_view, None);
+            }
         }
         gpu.draw(&mut pass, &pipeline, &camera_bg);
         if let Some(s) = &stage_gpu {

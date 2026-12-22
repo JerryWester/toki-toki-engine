@@ -8,6 +8,7 @@ pub mod loading;
 pub mod post;
 pub mod reflection;
 pub mod scene_depth;
+pub mod screen_reflection;
 pub mod shadow;
 pub mod stage;
 
@@ -31,6 +32,7 @@ use crate::loading::LoadingScreen;
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
+use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::stage::StageGpu;
 
@@ -52,6 +54,7 @@ pub struct Renderer {
     shadow: ShadowMap,
     reflection: ReflectionMap,
     scene_depth: SceneDepth,
+    screen_reflection: ScreenReflection,
     camera_buffer: wgpu::Buffer,
     camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
@@ -166,6 +169,7 @@ impl Renderer {
         let loading_screen = LoadingScreen::new(&device, config.format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
+        let screen_reflection = ScreenReflection::new(&device);
         let scene_depth = SceneDepth::new(&device);
         let chara_pipeline = CharaPipeline::new(
             &device,
@@ -189,6 +193,7 @@ impl Renderer {
             shadow,
             reflection,
             scene_depth,
+            screen_reflection,
             camera_buffer,
             camera_bgl,
             camera_bind_group,
@@ -406,6 +411,19 @@ impl Renderer {
             let mut pass = begin_main_pass(&mut encoder, color, &self.depth_view, Some(sky));
 
             stage.draw_opaque(&mut pass, &self.camera_bind_group);
+            if stage.has_water() {
+                drop(pass);
+                self.screen_reflection.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &self.reflection,
+                    &scene,
+                    color,
+                    &self.depth_view,
+                );
+                pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+            }
 
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get(&fighter.id) {

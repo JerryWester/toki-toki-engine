@@ -534,7 +534,7 @@ impl StageGpu {
     /// Fills the constant buffers of the draws that use the game's shaders.
     pub fn update_game_constants(&mut self, queue: &wgpu::Queue, view: &SceneView) {
         fill_constants(queue, view, &mut self.shared_cbuffers, &mut self.draws);
-        if self.has_reflection() {
+        if self.has_water {
             let lighting = reflection::lighting(view.lighting);
             fill_constants(
                 queue,
@@ -550,12 +550,14 @@ impl StageGpu {
         self.reads_scene_depth
     }
 
-    /// Whether the stage has both something to reflect and a floor to show it.
-    fn has_reflection(&self) -> bool {
-        self.has_water && !self.reflected.is_empty()
+    /// Whether the stage has water or a mirror floor, which need the
+    /// reflection image.
+    pub fn has_water(&self) -> bool {
+        self.has_water
     }
 
-    /// Draws the floor reflection into its image, if the stage has one.
+    /// Draws the floor reflection into its image, if the stage has water.
+    /// [`crate::screen_reflection`] adds the rest of the scenery to it.
     pub fn draw_reflection(
         &self,
         queue: &wgpu::Queue,
@@ -563,7 +565,7 @@ impl StageGpu {
         map: &ReflectionMap,
         scene: &SceneView,
     ) {
-        if !self.has_reflection() {
+        if !self.has_water {
             return;
         }
         let lighting = reflection::lighting(scene.lighting);
