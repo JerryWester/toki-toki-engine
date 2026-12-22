@@ -71,6 +71,15 @@ pub(crate) fn is_quest_object(name: &str) -> bool {
         || name == "QUEST_DB_COLLECT"
 }
 
+/// Whether an object is one of the debris chunks (`FragmentsF00_soil00`, ...)
+/// that maps stack at the origin. They are templates, not scenery: the game
+/// throws copies of them around, such as when a fighter hits the ground
+/// (`DBXV2.exe` `0x1402775e0`, `0x140275b10`). `Scatter Fragments*` objects
+/// have places of their own and are not templates.
+pub(crate) fn is_debris_template(name: &str) -> bool {
+    name.starts_with("FragmentsF")
+}
+
 /// Decoded `#FMP` map file.
 #[derive(Debug, Clone)]
 pub struct Fmp {
