@@ -114,8 +114,8 @@
   - Texture slots: `t1` DATA, `t4` DYT and `t14` (sampled with the same layout; bound to the DYT) are known. `t15` is the stage's environment toon texture (`SceneEnvToonManager`: `data/lighting/environment/<CODE>.emb`, else `cmn.emb`).
   - Constants with no producer found yet keep their stored default or zero: `g_vColor4_PS` and `g_vParam8-10_PS` (chara sub-buffer draws), `g_vParam11-13_PS` (figure draws; `Param11.w` is set to 1 to avoid a divide by zero), `g_vColor12_PS` (glare colour; the glare MRT output is dropped).
   - `g_vUserFlag0_VS` is given the camera position, inferred from how the toon shaders use it; its producer is not found.
-  - `.spm` fields with no known consumer: height fog, glare thresholds and the other post-effect values. Only the first `.spm` entry is used. DynToon point lights (effects) and DYT blending / `DynToonCustomColor` palettes.
-  - The game renders in gamma space: textures are read without sRGB decoding and the output is decoded before the sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
+  - `.spm` fields with no known consumer: height fog, glare and depth of field. Only the first `.spm` entry is used. DynToon point lights (effects) and DYT blending / `DynToonCustomColor` palettes.
+  - The game renders in gamma space: textures are read without sRGB decoding, the scene image holds gamma-space colour, and the post pass (3.4) decodes it for an sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
 - **Engine shader (`shaders/chara.wgsl`)**, used when a technique is missing or cannot be translated: decomp-backed inputs (DYT 8×4 layout, key light, rim light, `MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower`) with an approximated combine.
 - Bone palette: `MAX_BONES = 192` in a uniform buffer for both paths; verify whether any giant boss / merged costume exceeds 192 bones.
 
@@ -124,16 +124,21 @@
 - **Engine shader (`stage.wgsl`)** draws the planar-reflection stand-in (mirrored geometry clipped at `y = -0.02` beneath a translucent `floorCloud` veil) and techniques that cannot run:
   - Instanced grass and props (`GI_*`, input `INSTDATA`) need instance data the loader does not build.
   - Skinned stage parts (`T1_C_W4_S_MTN`, `T1_C_L_SM_W`) need bone weights in the stage vertex and stage animation.
-  - `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) needs a real reflection render-to-texture, plus reflections of live fighters.
+  - `WATER` (`Plane_Reflect_BM_S` / `Step_Reflect_BM_S`) needs a real reflection render-to-texture. The game does this with a mirrored camera: `render_pass_x64` `0x180033850` flips the view across the ground plane, turns fog off and draws scene pass 10 into the texture that the floor shader samples at slot 8. In battle that pass (`DBXV2.exe` `0x140164550` -> `0x1402680c0`) draws only the stage's object list, not the fighters. Not traced: which stage objects are in that list.
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
   - Shadow mapping (`CommonSceneShadow` / `PB_LISPSM`): shadow lookups read a map that is lit everywhere, so neither fighters nor props cast shadows.
-  - Post-processing (`PostFx` / YEBIS: glare/bloom, tone mapping, depth of field, radial blur). Without it the picture is brighter and higher in contrast than the game: in the Hyperbolic Time Chamber a frame averages about 195 (of 255) here against about 155 in the reference videos (similar views, not the same camera).
-  - Blending happens in linear space (sRGB target); the game blends in gamma space.
+  - Post-processing beyond colour correction (3.4): glare/bloom, depth of field, radial blur.
   - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
 ### 3.3 VFX & Particles — Not Implemented
 - No parser or renderer yet for `.eepk`, `.emp`, `.etr`, `.ecf` (auras, ki blasts, hit sparks, speed lines, dust, destruction debris; `MassPtcl`).
+
+### 3.4 Post-processing (`crates/toki-render/src/post.rs`, `post.wgsl`) — Partial
+- **Ported:** the scene is drawn into an offscreen gamma-space image (so blending is in gamma space, like the game's), then a fullscreen pass applies the stage's colour matrix from its `.spm` (0x11c-0x15c): saturation, scale, contrast, offset, colour temperature and tint, in the order of `sub_1800706d0` in `render_pass_x64.dll`.
+- **Tone curve:** the game asks YEBIS for "premapped" extended Reinhard with exposure 1 and white point 32. Premapped means the curve is undone and redone around glare and depth of field, so at exposure 1 it changes nothing and is not drawn. Porting glare or depth of field needs it.
+- **Checked** against the reference videos, which are on the Cell Games Arena (`BFcel`), with similar views but not the same camera: the lit arena floor and the 75th to 98th percentiles of each channel are within about 7 of 255.
+- **Missing:** glare/bloom (`.spm` 0x17c), depth of field (0x160), radial blur, output dithering, and the colour filter that events can set (`PostFxColorFilterState_Yebis`; off by default). The hue shift (0x118) is 0 in every stage and is not read.
 
 ---
 
