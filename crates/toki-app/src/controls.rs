@@ -354,7 +354,13 @@ impl Gamepads {
     pub fn new() -> Self {
         #[cfg(not(target_os = "linux"))]
         {
-            let gilrs = match gilrs::Gilrs::new() {
+            // Without the default filters: they treat a right stick and a
+            // trigger that a wrong mapping calls one stick as a pair.
+            let gilrs = match gilrs::GilrsBuilder::new()
+                .with_default_filters(false)
+                .set_update_state(false)
+                .build()
+            {
                 Ok(g) => Some(g),
                 Err(err) => {
                     log::warn!("gamepad support unavailable: {err}");
@@ -376,7 +382,10 @@ impl Gamepads {
         #[cfg(not(target_os = "linux"))]
         if let Some(gilrs) = &mut self.gilrs {
             use gilrs::{Axis, Button};
-            while gilrs.next_event().is_some() {}
+            use gilrs::ev::filter::{Filter, axis_dpad_to_button};
+            while let Some(event) = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs) {
+                gilrs.update(&event);
+            }
             let Some((id, gp)) = gilrs.gamepads().next() else {
                 self.reported = None;
                 return DeviceState::default();
@@ -414,21 +423,50 @@ impl Gamepads {
                     s.buttons |= bits;
                 }
             }
-            let tilt = |x: Axis, y: Axis| {
+            let tilt = |(x, y): (f32, f32)| {
                 const DEADZONE: f32 = 0.15;
-                let (x, y) = (gp.value(x), gp.value(y));
                 if x * x + y * y < DEADZONE * DEADZONE {
                     (0.0, 0.0)
                 } else {
                     (x, y)
                 }
             };
-            s.stick = tilt(Axis::LeftStickX, Axis::LeftStickY);
-            s.look = tilt(Axis::RightStickX, Axis::RightStickY);
+            s.stick = tilt((gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY)));
+            s.look = tilt(
+                misnumbered_right_stick(&gp)
+                    .unwrap_or_else(|| (gp.value(Axis::RightStickX), gp.value(Axis::RightStickY))),
+            );
             return s;
         }
         DeviceState::default()
     }
+}
+
+/// The right stick of a pad whose entry in gilrs's mapping table is wrong for
+/// Windows Gaming Input. The table numbers axes as DirectInput does, Windows
+/// Gaming Input numbers them in the order the pad lists them.
+#[cfg(not(target_os = "linux"))]
+fn misnumbered_right_stick(pad: &gilrs::Gamepad) -> Option<(f32, f32)> {
+    // 8BitDo Ultimate 2 in its DirectInput mode: left stick, right stick,
+    // right trigger, left trigger. The table has the right stick at 3 and 4.
+    const ULTIMATE_2: (u16, u16) = (0x2dc8, 0x6012);
+    const RIGHT_STICK: (u32, u32) = (2, 3);
+    if !cfg!(windows)
+        || pad.mapping_source() != gilrs::MappingSource::SdlMappings
+        || (pad.vendor_id()?, pad.product_id()?) != ULTIMATE_2
+    {
+        return None;
+    }
+    // `Code` packs the kind, 1 for an axis, above the number.
+    let axis = |number: u32| {
+        pad.state()
+            .axes()
+            .find(|(code, _)| code.into_u32() == (1 << 16 | number))
+            .map_or(0.0, |(_, data)| data.value())
+    };
+    // The pad counts down as positive, and gilrs only flips what it takes
+    // for a Y axis.
+    Some((axis(RIGHT_STICK.0), -axis(RIGHT_STICK.1)))
 }
 
 #[cfg(test)]
