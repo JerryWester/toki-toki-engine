@@ -194,10 +194,16 @@
   - Fighters do not collide with each other, and the per-character size scales are not applied.
   - Walking off a ledge leaves the fighter in the air; the game's own ledge handling is not decompiled.
   - Split-screen and raid walls (`LOCALBATTLE`, `GBBBATTLE`, `ORERAID`) are always off, and so are quest objects (`GATE_*`, `GBBGATE_*`, `QUEST_DB_COLLECT`, `hRISAN_Worm_Hole_*`), which are not drawn either. Water surfaces and event triggers are ignored.
+  - Debris templates (`FragmentsF*`) are not drawn until destruction exists; see below. They have no solid collision here.
   - The lobby maps `BFlbn` and `BFlby` have no versus spawn markers, so fighters start outside their walls.
   - Stages without collision data, and the training arena, still use the 1 m `Heightfield` and the arena cylinder. Maps older than `#FMP` version `0x20900` (a few `_EVE` and lobby maps) are not read.
 - **Needs reimplementation:**
   - Stage destruction (`NeStageBreak`): health/impact triggers on destructible `#FMP` objects, swapping intact entity `1` (`*s.nsk`) → fractured entity `0` (`*hNN.nsk`), piece physics, and `.ema` break animations.
+  - Debris chunks: 28 stages stack small rock models named `FragmentsF00`–`F05_<soil|grass|conc|rock|ice>NN` at the map's origin. They are templates to copy, not scenery, so `is_debris_template` (`fmp.rs`) skips them. When destruction is built, load them as templates instead:
+    - The `#FMP` group table (header `+0x28` count, `+0x2C` offset; 12-byte entries of name, object count, offset of `i16` object indexes) sorts them into groups `Fragments_0`–`Fragments_16`. The number is probably the floor's surface type.
+    - At stage load the exe collects the groups (`0x1402775e0`). To spawn, it picks random members of one group and throws copies out as Havok bodies (`0x140275b10`, `0x140274e80`, class `FieldFragment`), then removes them later (`0x140277850`). Fighters hitting the ground use it too (`MobShareStateBound::SpawnGroundImpact`, `0x1401249f0`), so it is not only for breaking objects.
+    - Breakable floor tiles, such as the Cell Games Arena's 36 `hn41_tile*`, are separate and carry their own fractured model (entity `0`).
+    - Not traced: how the game hides the originals, and the spawn counts and speeds.
 
 ---
 

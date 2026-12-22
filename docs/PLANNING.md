@@ -176,7 +176,8 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
   and music.
 - **3E. Online 1v1:** run real battles over the 1G session layer (needs
   1G and the 2A/2B gameplay).
-- **3F. Stage destruction:** `NeStageBreak` (needs 1F, 2A).
+- **3F. Stage destruction:** `NeStageBreak` (needs 1F, 2A). Includes the
+  ground-impact debris chunks, hidden until then (PLACEHOLDERS.md section 5).
 
 ---
 
