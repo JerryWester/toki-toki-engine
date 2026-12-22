@@ -38,7 +38,7 @@
   - **Step vanish, burst dash, reverse burst dash:** ordinary BCM entries that need a step or an attack; their actions warp or home in on the target.
   - **Ranges** (close, touching) come from the BAC header (`Mob +0x1218` is that header; 4.5 m and 1.75 m on Goku, Vegeta and Frieza).
   - **Guard + Heavy** (BAC 476) is an attack with a partner (`receiver_type` 12), so it never starts in a 1v1.
-  - The heavy stamina break (BAC 461) has a small hop in its data, about 0.4 m. It looked like a leap because the port ignored the action's slow motion and moved it too far.
+  - The heavy stamina break (BAC 461) no longer leaps: its clip carries the body up 2 m (Goku), but its animation flags 0x400/0x800/0x1000 tell the game to draw the body without that travel (exe 0x14028b1ac); the renderer ignored them. Flags 0x10/0x20/0x40 of the same function are not ported. The action's movement items still lift the body a little (0.35 m on Goku, 0.7 m on Vegeta), as `Mob::ApplyMovement` does.
 - **Checked** with `toki-cpk moves CODE DISTANCE SCRIPT...`, which plays a button script with a character's real files and prints every action, position and speed. Not compared by eye with Jerry's reference videos yet (in his local `orig/`; never commit them).
 - **Stand-ins and gaps in the share states:**
   - Fighters do not push each other, so dashes and rush-ins that end at the target can pass through it.

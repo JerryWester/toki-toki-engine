@@ -161,6 +161,19 @@ pub mod anim_flags {
     pub const MOVE_Y: u32 = 0x2;
     pub const MOVE_Z: u32 = 0x4;
     pub const MOVE_MASK: u32 = MOVE_X | MOVE_Y | MOVE_Z;
+    /// Holds the drawn body on the fighter along X, Y or Z: the clip's own
+    /// `b_C_Base` travel on that axis is thrown away. Read from the exe
+    /// (0x14028b1ac): the model is shifted back by where the bone is.
+    pub const HOLD_X: u32 = 0x400;
+    pub const HOLD_Y: u32 = 0x800;
+    pub const HOLD_Z: u32 = 0x1000;
+
+    /// The axes (bits 0, 1, 2) on which the pose must not show `b_C_Base`'s
+    /// travel: either the fighter itself moves by it, or it is dropped.
+    pub const fn pinned_axes(flags: u32) -> u32 {
+        let held = (flags & (HOLD_X | HOLD_Y | HOLD_Z)) / HOLD_X;
+        (flags & MOVE_MASK) | held
+    }
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -928,6 +941,16 @@ mod tests {
     }
 
     const F: i32 = 0x1_0000;
+
+    #[test]
+    fn a_clips_travel_is_drawn_only_on_free_axes() {
+        assert_eq!(anim_flags::pinned_axes(0), 0);
+        // The heavy stamina break: a clip that leaps 2 m, held in place.
+        assert_eq!(anim_flags::pinned_axes(0x1c00), 0b111);
+        assert_eq!(anim_flags::pinned_axes(0x800), 0b010);
+        assert_eq!(anim_flags::pinned_axes(anim_flags::MOVE_Z | 0x400), 0b101);
+        assert_eq!(anim_flags::pinned_axes(0x8000), 0);
+    }
 
     #[test]
     fn trigger_matches_the_game() {
