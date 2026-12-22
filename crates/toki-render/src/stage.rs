@@ -12,7 +12,7 @@ use toki_formats::stage::{
 };
 use wgpu::util::DeviceExt;
 
-use crate::camera::{SceneTargets, SceneView};
+use crate::camera::{SceneTargets, SceneView, box_in_view};
 use crate::game_shader::{
     Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, MaterialState, SceneTextures,
     SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube, write_mips,
@@ -123,6 +123,13 @@ struct DrawCall {
     index_count: u32,
     base_vertex: i32,
     center: Vec3,
+    bounds: (Vec3, Vec3),
+    /// Whether any of it can be on screen this frame.
+    visible: bool,
+    /// The same for the shadow map.
+    casts_shadow: bool,
+    reads_scene_depth: bool,
+    reads_reflection: bool,
 }
 
 /// Uploaded stage ready for rendering.
@@ -139,7 +146,8 @@ pub struct StageGpu {
     /// `REF*` objects, drawn only into the floor reflection.
     reflected: Vec<DrawCall>,
     has_water: bool,
-    reads_scene_depth: bool,
+    /// Skips draws that are out of view. Only off to measure what it saves.
+    pub cull: bool,
     shared_cbuffers: SharedCbuffers,
     reflected_cbuffers: SharedCbuffers,
     _textures: Vec<wgpu::Texture>,
@@ -333,7 +341,6 @@ impl StageGpu {
         let mut indices: Vec<u32> = Vec::new();
         let mut draws = Vec::with_capacity(stage.draws.len());
         let mut reflected = Vec::new();
-        let mut reads_scene_depth = false;
         let mut buffers = Vec::with_capacity(stage.draws.len());
 
         for d in &stage.draws {
@@ -349,6 +356,8 @@ impl StageGpu {
             }));
             indices.extend_from_slice(&d.indices);
 
+            let mut reads_scene_depth = false;
+            let mut reads_reflection = false;
             let m = &d.material;
             let mirrored = m.role == StageRole::Reflected;
             let game = d.game.as_ref().and_then(|g| {
@@ -376,6 +385,7 @@ impl StageGpu {
                         (StageTextureRole::EnvironmentCube, _) => environment.as_ref(),
                         // The image cannot be read while it is drawn.
                         (StageTextureRole::Reflection, _) => {
+                            reads_reflection = true;
                             (!mirrored).then_some(&targets.reflection.view)
                         }
                         (StageTextureRole::SceneDepth, _) => {
@@ -462,6 +472,7 @@ impl StageGpu {
             buffers.push(buffer);
 
             let list = if mirrored { &mut reflected } else { &mut draws };
+            let bounds = (Vec3::from(d.bounds_min), Vec3::from(d.bounds_max));
             list.push(DrawCall {
                 layer,
                 cutout: m.blend == BlendMode::AlphaTest,
@@ -470,7 +481,12 @@ impl StageGpu {
                 first_index,
                 index_count: d.indices.len() as u32,
                 base_vertex,
-                center: (Vec3::from(d.bounds_min) + Vec3::from(d.bounds_max)) * 0.5,
+                center: (bounds.0 + bounds.1) * 0.5,
+                bounds,
+                visible: true,
+                casts_shadow: true,
+                reads_scene_depth,
+                reads_reflection,
             });
         }
 
@@ -510,7 +526,7 @@ impl StageGpu {
             index_buffer,
             draws,
             reflected,
-            reads_scene_depth,
+            cull: true,
             has_water: stage
                 .draws
                 .iter()
@@ -531,32 +547,48 @@ impl StageGpu {
             .count()
     }
 
-    /// Fills the constant buffers of the draws that use the game's shaders.
+    /// Gets the stage ready to draw `view`: finds the draws it can show, and
+    /// fills the constant buffers of those that use the game's shaders.
     pub fn update_game_constants(&mut self, queue: &wgpu::Queue, view: &SceneView) {
-        fill_constants(queue, view, &mut self.shared_cbuffers, &mut self.draws);
-        if self.has_water {
+        fill_constants(
+            queue,
+            view,
+            &mut self.shared_cbuffers,
+            &mut self.draws,
+            self.cull,
+        );
+        if self.needs_reflection() {
             let lighting = reflection::lighting(view.lighting);
             fill_constants(
                 queue,
                 &reflection::mirrored(view, &lighting),
                 &mut self.reflected_cbuffers,
                 &mut self.reflected,
+                self.cull,
             );
         }
     }
 
-    /// Whether [`Self::draw_transparent`] needs the scene depth captured first.
-    pub fn reads_scene_depth(&self) -> bool {
-        self.reads_scene_depth
+    /// How many draws are in view, and how many there are, without shadows
+    /// and reflections.
+    pub fn draws_in_view(&self) -> (usize, usize) {
+        let visible = self.draws.iter().filter(|d| d.visible).count();
+        (visible, self.draws.len())
     }
 
-    /// Whether the stage has water or a mirror floor, which need the
-    /// reflection image.
-    pub fn has_water(&self) -> bool {
-        self.has_water
+    /// Whether what is in view reads the scene depth, which then has to be
+    /// captured before [`Self::draw_water`].
+    pub fn needs_scene_depth(&self) -> bool {
+        self.draws.iter().any(|d| d.visible && d.reads_scene_depth)
     }
 
-    /// Draws the floor reflection into its image, if the stage has water.
+    /// Whether water or a mirror floor is in view, which needs the reflection
+    /// image. As in the game, only stages with `WATER*` objects have one.
+    pub fn needs_reflection(&self) -> bool {
+        self.has_water && self.draws.iter().any(|d| d.visible && d.reads_reflection)
+    }
+
+    /// Draws the floor reflection into its image, if anything in view shows it.
     /// [`crate::screen_reflection`] adds the rest of the scenery to it.
     pub fn draw_reflection(
         &self,
@@ -565,7 +597,7 @@ impl StageGpu {
         map: &ReflectionMap,
         scene: &SceneView,
     ) {
-        if !self.has_water {
+        if !self.needs_reflection() {
             return;
         }
         let lighting = reflection::lighting(scene.lighting);
@@ -618,7 +650,7 @@ impl StageGpu {
         draws: &[DrawCall],
         layer: Layer,
     ) {
-        for d in draws.iter().filter(|d| d.layer == layer) {
+        for d in draws.iter().filter(|d| d.visible && d.layer == layer) {
             self.draw_one(pass, camera_bg, d);
         }
     }
@@ -632,7 +664,10 @@ impl StageGpu {
         layer: Layer,
         eye: Vec3,
     ) {
-        let mut draws: Vec<&DrawCall> = draws.iter().filter(|d| d.layer == layer).collect();
+        let mut draws: Vec<&DrawCall> = draws
+            .iter()
+            .filter(|d| d.visible && d.layer == layer)
+            .collect();
         draws.sort_by(|a, b| {
             b.center
                 .distance_squared(eye)
@@ -654,7 +689,7 @@ impl StageGpu {
         ] {
             pass.set_pipeline(pipeline);
             for d in &self.draws {
-                if d.layer == Layer::MainOpaque && d.cutout == cutout {
+                if d.casts_shadow && d.layer == Layer::MainOpaque && d.cutout == cutout {
                     pass.set_bind_group(1, &d.bind_group, &[]);
                     pass.draw_indexed(
                         d.first_index..d.first_index + d.index_count,
@@ -672,7 +707,14 @@ impl StageGpu {
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainOpaque);
     }
 
-    /// Draws water, then blended geometry back-to-front, then additive geometry.
+    /// Draws water.
+    pub fn draw_water(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup, eye: Vec3) {
+        self.bind_geometry(pass);
+        self.draw_layer(pass, camera_bg, &self.draws, Layer::WaterOpaque);
+        self.draw_sorted(pass, camera_bg, &self.draws, Layer::Water, eye);
+    }
+
+    /// Draws blended geometry back-to-front, then additive geometry.
     pub fn draw_transparent(
         &self,
         pass: &mut wgpu::RenderPass,
@@ -680,19 +722,20 @@ impl StageGpu {
         eye: Vec3,
     ) {
         self.bind_geometry(pass);
-        self.draw_layer(pass, camera_bg, &self.draws, Layer::WaterOpaque);
-        self.draw_sorted(pass, camera_bg, &self.draws, Layer::Water, eye);
         self.draw_sorted(pass, camera_bg, &self.draws, Layer::MainBlend, eye);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainAdditive);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainSubtract);
     }
 }
 
+/// Marks the draws `view` can show and fills their constants. The others keep
+/// what they had until they come into view.
 fn fill_constants(
     queue: &wgpu::Queue,
     view: &SceneView,
     shared: &mut SharedCbuffers,
     draws: &mut [DrawCall],
+    cull: bool,
 ) {
     let frame = FrameConstants {
         view: view.view,
@@ -709,8 +752,13 @@ fn fill_constants(
         overrides: view.overrides,
     };
     shared.update(queue, &frame);
-    for g in draws.iter_mut().filter_map(|d| d.game.as_mut()) {
-        g.update(queue, &frame);
+    let view_proj = view.projection * view.view;
+    for d in draws {
+        d.visible = !cull || box_in_view(view_proj, d.bounds.0, d.bounds.1);
+        d.casts_shadow = !cull || box_in_view(view.shadow.view_proj, d.bounds.0, d.bounds.1);
+        if let Some(g) = d.game.as_mut().filter(|_| d.visible) {
+            g.update(queue, &frame);
+        }
     }
 }
 

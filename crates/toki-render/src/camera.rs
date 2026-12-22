@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::lighting::SceneLighting;
 use crate::reflection::ReflectionMap;
@@ -82,5 +82,60 @@ impl CameraUniform {
             fog_add: fog.add.to_array(),
             fog_range: fog.parameter().to_array(),
         }
+    }
+}
+
+/// Whether a box in world space can show up in the image `view_proj` makes.
+/// Only says no when all of it lies beyond one edge of the image, so a box
+/// near a corner may be kept for nothing.
+pub(crate) fn box_in_view(view_proj: Mat4, min: Vec3, max: Vec3) -> bool {
+    // One bit for each edge the corner lies beyond.
+    let outside = |i: u8| {
+        let pick = |bit: u8, low: f32, high: f32| if i & bit == 0 { low } else { high };
+        let corner = Vec4::new(
+            pick(1, min.x, max.x),
+            pick(2, min.y, max.y),
+            pick(4, min.z, max.z),
+            1.0,
+        );
+        let c = view_proj * corner;
+        [
+            c.x < -c.w,
+            c.x > c.w,
+            c.y < -c.w,
+            c.y > c.w,
+            c.z < 0.0,
+            c.z > c.w,
+        ]
+        .into_iter()
+        .fold(0u8, |bits, out| bits << 1 | u8::from(out))
+    };
+    (0..8).fold(0x3f, |all, i| all & outside(i)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::camera::lh;
+
+    #[test]
+    fn boxes_out_of_view_are_found() {
+        let view = lh::view::look_at_mat4(Vec3::ZERO, Vec3::Z, Vec3::Y);
+        let view_proj = lh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0) * view;
+        let seen = |center: Vec3, half: f32| {
+            box_in_view(
+                view_proj,
+                center - Vec3::splat(half),
+                center + Vec3::splat(half),
+            )
+        };
+        assert!(seen(Vec3::Z * 10.0, 1.0));
+        // Sticks into the view from the side, and around the camera.
+        assert!(seen(Vec3::new(6.0, 0.0, 10.0), 1.0));
+        assert!(seen(Vec3::ZERO, 500.0));
+        assert!(!seen(Vec3::new(20.0, 0.0, 10.0), 1.0));
+        assert!(!seen(Vec3::new(0.0, -20.0, 10.0), 1.0));
+        assert!(!seen(Vec3::Z * -10.0, 1.0));
+        assert!(!seen(Vec3::Z * 200.0, 1.0));
     }
 }
