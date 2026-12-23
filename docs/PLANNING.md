@@ -23,6 +23,22 @@ when an item lands.
   deterministic. See `docs/DETERMINISM.md`: no platform trig, no
   `HashMap` iteration, RNG in state, new state fields go in `Checksum`,
   sim/render split. CI compares native, release and wasm traces.
+- **Don't assume two sides.** More fighters and more teams (2v2, 2v2v2,
+  free-for-all with one fighter per team) may come later. New lock-on,
+  damage and targeting code should ask "is this fighter an enemy of that
+  one?" (today `a.team != b.team`), not look for "the other side" or "the
+  other fighter". Two-team battles must still match the game exactly.
+  This is a rule for new code, not a task: nobody needs to build these
+  modes now. What assumes two today:
+  - `Team` (`toki-sim/src/fighter.rs`) is only `Alpha` or `Beta`.
+  - `hit.rs` gives each team the game's own collision layers, and the game
+    has only a friend and a rival set. With more teams, compare the
+    attacker's and the victim's team, then apply the game's ally or enemy
+    rule.
+  - `BattleWorld::init_positions` has spawn markers for sides A and B only.
+  - Lock-on takes the first fighter of another team, and there is one
+    `lock_on_target` for the whole battle (`PLACEHOLDERS.md` 1.7).
+  - `toki_net::PLAYERS` is 2, and a session has one remote player.
 - **No game data in the repo.** Each contributor supplies their own
   copy. Jerry's copy (exe, `data.cpk`, reference videos) is in his local
   `orig/` folder. Read it only on his machine (the device VM). Never

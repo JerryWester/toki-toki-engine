@@ -124,6 +124,7 @@
   - `CheckLost`: drops a target that can no longer be kept, such as one that has been out of range for more than a second (60 frames). Nothing found in it drops a target that goes behind cover.
   - Targets are enemies, allies, stage markers (gates), quest objects and points, and single parts of a giant.
 - **To port:** first a target per fighter, each with their own button; that is enough for a 1v1. The search itself matters once there are more than two fighters.
+- **Teams:** pick targets by asking whether a fighter is an enemy, not by taking the one opposing side, so that more than two teams stay possible (`PLANNING.md`, ground rules).
 - **Rollback:** the cover check is safe. It needs only positions, poses and the stage, which both machines have. The sim has to get the stage's camera-stopping triangles (`layer::stops_camera`), which only the camera has now, and once stages can be destroyed (3F), what is destroyed has to be sim state.
 - **The screen check is not.** `IsOnScreen` reads the player's camera and window size, which differ per machine and are not in `PlayerInput` (only the yaw is). In a 1v1 it decides only the automatic lock of an attack, since the button takes the one opponent either way. Fix: each machine tests its own screen and sends the answer in one of the 12 unused bits of `PlayerInput::buttons`; the sim reads the bit and never the camera. `SelectByStick` works on screen positions too; with more than two fighters, the machine should send the chosen target instead.
 - **On hold** since Dec 22, 2026 (Jerry's call).
