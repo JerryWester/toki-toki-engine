@@ -17,7 +17,7 @@ use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
 use crate::ean::{Ean, EanClip};
 use crate::emb::{Emb, Emm};
-use crate::emd::Emd;
+use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
 use crate::{FormatError, Result};
 
@@ -337,9 +337,29 @@ pub struct SkinnedVertex {
     pub bone_weights: [f32; 4],
 }
 
+/// A texture the submesh binds to one of the shader's `ImageSampler` slots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharaTextureSlot {
+    /// Index into [`CharaAsset::textures`].
+    pub texture: usize,
+    pub address_u: TextureAddress,
+    pub address_v: TextureAddress,
+}
+
+/// How many `ImageSampler` slots a submesh can fill (`EmMeshGroup::SetTexture`).
+pub const TEXTURE_SLOTS: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharaMaterial {
-    /// Index into [`CharaAsset::textures`] for the `DATA000` paint/line/eye map.
+    /// The submesh's nth texture goes to the shader's `ImageSampler<n>`
+    /// (`EmMeshGroup::SetTexture`). Slot 1 is the paint / line map of the toon
+    /// shaders, slot 2 the light mask of the hair shaders, slot 0 the colour
+    /// of the shaders without a toon ramp.
+    pub slots: [Option<CharaTextureSlot>; TEXTURE_SLOTS],
+    /// UV repeat of each slot.
+    pub tiles: [[f32; 2]; TEXTURE_SLOTS],
+    /// Index into [`CharaAsset::textures`] for the `DATA000` paint/line/eye
+    /// map, for the engine's own shader.
     pub data_tex: Option<usize>,
     /// Index into [`CharaAsset::textures`] for the 128×128 `.dyt.emb` toon ramp.
     pub dyt_tex: Option<usize>,
@@ -622,25 +642,37 @@ pub fn build_character<'a>(
                 .map(|p| p.as_f32() >= 0.5)
                 .unwrap_or(false);
 
-            let data_slot = sub
-                .texture_defs
-                .first()
-                .map(|t| t.texture_index)
-                .unwrap_or(0);
             // Eye textures hold direct sRGB sclera/iris colors; body DATA maps hold linear masks.
             let emb_path = part.emb.as_deref().unwrap_or_default();
-            let data_tex = *emb_cache.entry((emb_path, data_slot, is_eye)).or_insert_with(|| {
-                emb.as_ref()
-                    .and_then(|b| b.entries.get(data_slot as usize))
-                    .and_then(|e| dds::decode_dds(&e.data).ok())
-                    .map(|image| {
-                        textures.push(CharaTexture {
-                            image,
-                            srgb: is_eye,
-                        });
-                        textures.len() - 1
-                    })
+            let mut texture = |index: u8| {
+                *emb_cache.entry((emb_path, index, is_eye)).or_insert_with(|| {
+                    emb.as_ref()
+                        .and_then(|b| b.entries.get(index as usize))
+                        .and_then(|e| dds::decode_dds(&e.data).ok())
+                        .map(|image| {
+                            textures.push(CharaTexture {
+                                image,
+                                srgb: is_eye,
+                            });
+                            textures.len() - 1
+                        })
+                })
+            };
+            let slots = std::array::from_fn(|i| {
+                let def = sub.texture_defs.get(i)?;
+                Some(CharaTextureSlot {
+                    texture: texture(def.texture_index)?,
+                    address_u: def.address_u(),
+                    address_v: def.address_v(),
+                })
             });
+            let tiles = std::array::from_fn(|i| {
+                sub.texture_defs
+                    .get(i)
+                    .map_or([1.0; 2], |def| [def.tile_u, def.tile_v])
+            });
+            let data_def = sub.texture_defs.get(1).or(sub.texture_defs.first());
+            let data_tex = texture(data_def.map_or(0, |t| t.texture_index));
 
             let rigid_bone = rigid_parts.get(&part.name).copied();
             let fallback_bone = rigid_bone
@@ -719,6 +751,8 @@ pub fn build_character<'a>(
                         vertices: verts,
                         indices,
                         material: CharaMaterial {
+                            slots,
+                            tiles,
                             data_tex,
                             dyt_tex,
                             dyt_band,
