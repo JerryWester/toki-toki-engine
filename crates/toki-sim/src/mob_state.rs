@@ -335,6 +335,10 @@ pub struct Homebrew {
     /// In the air, keep facing the target and strafing at any distance,
     /// where the game switches to flying freely beyond [`LOCK_MOVE_RANGE`].
     pub keep_strafing: bool,
+    /// While the stick is held, keep moving that way as the camera sees it.
+    /// With a target, the game keeps the direction in the world instead,
+    /// until the stick moves.
+    pub follow_camera: bool,
 }
 
 impl Homebrew {
@@ -345,6 +349,7 @@ impl Homebrew {
         Self {
             no_turn_around: on("TOKI_NO_TURN_AROUND"),
             keep_strafing: on("TOKI_KEEP_STRAFING"),
+            follow_camera: on("TOKI_FOLLOW_CAMERA"),
         }
     }
 }
@@ -354,9 +359,11 @@ impl Checksum for Homebrew {
         let Self {
             no_turn_around,
             keep_strafing,
+            follow_camera,
         } = self;
         no_turn_around.checksum(h);
         keep_strafing.checksum(h);
+        follow_camera.checksum(h);
     }
 }
 

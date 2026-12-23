@@ -635,13 +635,16 @@ impl Fighter {
 
     /// The stick's direction in the world. With a target it is kept for as
     /// long as the stick stays put, so the camera following the target does
-    /// not bend the way.
+    /// not bend the way (homebrew: it does).
     fn held_stick_dir(&mut self, flags: u32) -> Vec3 {
         if flags & move_flags::USE_STICK == 0 {
             return self.jump_dir(MOVE_SNAP_COS);
         }
         let raw = Vec3::new(self.stick_raw.0 as f32, self.stick_raw.1 as f32, 0.0) / 127.0;
-        if raw.length_squared() < LATCH_TILT_SQ || self.target.is_none() {
+        if raw.length_squared() < LATCH_TILT_SQ
+            || self.target.is_none()
+            || self.homebrew.follow_camera
+        {
             self.held_dir = None;
             return self.jump_dir(MOVE_SNAP_COS);
         }
@@ -730,6 +733,35 @@ mod tests {
         let from = f.position;
         f.apply_input(&input, FIXED_DT);
         f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
+    }
+
+    #[test]
+    fn a_held_direction_stays_in_the_world_unless_it_follows_the_camera() {
+        // Holds the stick to the right while the camera turns 90 degrees.
+        let last_move = |follow_camera| {
+            let mut f = attacker(vec![BacTypeItems::Movement(vec![BacMovement {
+                hdr: hdr(0, 100),
+                flags: move_flags::MODE_STICK | move_flags::USE_STICK,
+                vel: [0.0, 0.0, -0.2],
+                accel: [0.0; 3],
+            }])]);
+            f.homebrew.follow_camera = follow_camera;
+            let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 40.0));
+            let mut moved = Vec3::ZERO;
+            for i in 0..20 {
+                let input = PlayerInput {
+                    stick_x: 127,
+                    camera_yaw: (i * 0x400).min(0x4000),
+                    ..Default::default()
+                };
+                f.update_command(&input, Some(target));
+                moved = f.action_move();
+            }
+            moved.normalize()
+        };
+        assert!(last_move(false).x > 0.99);
+        // Right of a camera that looks along +X.
+        assert!(last_move(true).z < -0.99);
     }
 
     fn homing(speed: f32) -> BacTypeItems {

@@ -9,7 +9,7 @@ use toki_sim::scenario::{ScriptedInputs, demo_world};
 use toki_sim::{BattleWorld, FlickAssist, Homebrew, Simulation};
 
 /// Bump when the packets or the setup change shape.
-const PROTOCOL: u16 = 2;
+const PROTOCOL: u16 = 3;
 const MAGIC: [u8; 4] = *b"TOKI";
 
 /// One player's settings that the sim reads.
@@ -86,6 +86,7 @@ struct WireSetup {
     lenient_flick: bool,
     no_turn_around: bool,
     keep_strafing: bool,
+    follow_camera: bool,
     bindings: Vec<WireBinding>,
 }
 
@@ -111,6 +112,7 @@ impl MatchSetup {
         let Homebrew {
             no_turn_around,
             keep_strafing,
+            follow_camera,
         } = self.controls.homebrew;
         let bindings = self
             .controls
@@ -140,6 +142,7 @@ impl MatchSetup {
             lenient_flick: self.controls.flick_assist == FlickAssist::Lenient,
             no_turn_around,
             keep_strafing,
+            follow_camera,
             bindings,
         };
         let mut out = MAGIC.to_vec();
@@ -196,6 +199,7 @@ impl MatchSetup {
                 homebrew: Homebrew {
                     no_turn_around: wire.no_turn_around,
                     keep_strafing: wire.keep_strafing,
+                    follow_camera: wire.follow_camera,
                 },
             },
             seed_share: wire.seed_share,
@@ -269,6 +273,7 @@ mod tests {
         let mut s = setup(1);
         s.controls.flick_assist = FlickAssist::Lenient;
         s.controls.homebrew.keep_strafing = true;
+        s.controls.homebrew.follow_camera = true;
         s.controls.layout = PadLayout::new([
             Binding::held(Action::Light, 1),
             Binding {

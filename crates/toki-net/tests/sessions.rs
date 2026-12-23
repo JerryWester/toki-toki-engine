@@ -276,7 +276,7 @@ fn both_players_keep_their_own_controls() {
         flick_assist: FlickAssist::Lenient,
         homebrew: Homebrew {
             no_turn_around: true,
-            keep_strafing: false,
+            ..Default::default()
         },
     };
     let mut worlds = [demo_world(false), demo_world(false)];
