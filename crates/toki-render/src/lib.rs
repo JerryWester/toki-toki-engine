@@ -39,6 +39,9 @@ use crate::stage::StageGpu;
 /// Cross-fade between two action clips. BAC animation items carry their own
 /// blend time, which is not read yet.
 const ACTION_BLEND_SECONDS: f32 = 0.1;
+/// A clip that leaves the body turned by more than this (radians) is not blended
+/// into the next one.
+const ROOT_TURN_NO_BLEND: f32 = 0.2;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -385,9 +388,22 @@ impl Renderer {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
-                    let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), feet);
+                    // The body tilts about its middle, not its feet.
+                    let turn = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(fighter.pitch);
+                    let middle = Vec3::Y * FIGHTER_HALF_HEIGHT;
+                    let model =
+                        Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
                     // Pose the clip the fighter's BAC action is playing, at
                     // the sim's frame; without one, keep the idle loop.
+                    // The body has just taken over the last clip's turn, so
+                    // blending from the old pose would spin it. The game
+                    // drops the blend for any turn; a small one hardly
+                    // shows.
+                    let blend = if fighter.root_turn().abs() > ROOT_TURN_NO_BLEND {
+                        0.0
+                    } else {
+                        ACTION_BLEND_SECONDS
+                    };
                     let frame = match fighter.mob_action.current_clip() {
                         Some((ean_type, index, frame, flags))
                             if index >= 0
@@ -395,7 +411,7 @@ impl Renderer {
                                     ean_type,
                                     index as usize,
                                     flags,
-                                    ACTION_BLEND_SECONDS,
+                                    blend,
                                 ) =>
                         {
                             frame
@@ -412,7 +428,9 @@ impl Renderer {
                 .begin(&self.queue, &mut encoder, &scene.shadow, scene.time);
             stage.draw_shadow(&mut pass);
             for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id) {
+                if let Some(chara) = self.characters.get(&fighter.id)
+                    && !fighter.mob_action.is_hidden()
+                {
                     chara.draw_shadow(&mut pass, &self.chara_pipeline);
                 }
             }
@@ -445,7 +463,9 @@ impl Renderer {
             }
 
             for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id) {
+                if let Some(chara) = self.characters.get(&fighter.id)
+                    && !fighter.mob_action.is_hidden()
+                {
                     chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
                 }
             }

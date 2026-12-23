@@ -11,6 +11,7 @@ use toki_formats::ean::{
 };
 use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
+use toki_sim::mob_action::anim_flags::pinned_axes;
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
@@ -238,7 +239,7 @@ pub struct CharaGpu {
     /// The bank the last [`Self::play_action_clip`] picked: 0 = `CMN.ean`,
     /// 5 = the character's `.ean`.
     active_bank: i16,
-    /// The clip the sim's action asked for, and its BAC `MOVE_*` flags.
+    /// The clip the sim's action asked for, and the axes it is held on.
     action_clip: Option<(i16, usize)>,
     pin_axes: u32,
     blender: AnimLayerBlender,
@@ -604,15 +605,14 @@ impl CharaGpu {
     /// Plays the clip a BAC animation item names: `ean_type` 0 is
     /// `CMN.ean`, 5 the character's own. The sim drives the frame (see
     /// [`Self::update_pose`]), so the clip never loops on its own. Changing
-    /// clips cross-fades over `blend_sec`. `move_flags` are the item's BAC
-    /// `MOVE_*` bits (0x1/0x2/0x4): the sim already moves the body along
-    /// them, so the pose keeps `b_C_Base` at its bind position on those
-    /// axes. Returns false when that bank or clip is not loaded.
+    /// clips cross-fades over `blend_sec`. `flags` are the item's BAC flags:
+    /// on their `pinned_axes` the sim moves the body, or nothing does, so
+    /// the pose keeps `b_C_Base` at its bind position there. Returns false when that bank or clip is not loaded.
     pub fn play_action_clip(
         &mut self,
         ean_type: i16,
         clip_id: usize,
-        move_flags: u32,
+        flags: u32,
         blend_sec: f32,
     ) -> bool {
         let (ean, seq) = match ean_type {
@@ -626,7 +626,7 @@ impl CharaGpu {
         if ean.clip(clip_id).is_none() {
             return false;
         }
-        self.pin_axes = move_flags & 0x7;
+        self.pin_axes = pinned_axes(flags);
         if self.action_clip == Some((ean_type, clip_id)) {
             return true;
         }

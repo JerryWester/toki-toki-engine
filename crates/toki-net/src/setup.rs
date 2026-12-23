@@ -6,10 +6,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use toki_sim::pad::{Action, Binding, PadLayout, Press};
 use toki_sim::scenario::{ScriptedInputs, demo_world};
-use toki_sim::{BattleWorld, FlickAssist, Simulation};
+use toki_sim::{BattleWorld, FlickAssist, Homebrew, Simulation};
 
 /// Bump when the packets or the setup change shape.
-const PROTOCOL: u16 = 1;
+const PROTOCOL: u16 = 2;
 const MAGIC: [u8; 4] = *b"TOKI";
 
 /// One player's settings that the sim reads.
@@ -20,6 +20,8 @@ const MAGIC: [u8; 4] = *b"TOKI";
 pub struct Controls {
     pub layout: PadLayout,
     pub flick_assist: FlickAssist,
+    /// Applies to this player's own fighter only.
+    pub homebrew: Homebrew,
 }
 
 /// One player's half of the match setup.
@@ -82,6 +84,8 @@ struct WireSetup {
     stage: String,
     seed_share: u32,
     lenient_flick: bool,
+    no_turn_around: bool,
+    keep_strafing: bool,
     bindings: Vec<WireBinding>,
 }
 
@@ -104,6 +108,10 @@ enum WirePress {
 
 impl MatchSetup {
     pub(crate) fn encode(&self) -> Vec<u8> {
+        let Homebrew {
+            no_turn_around,
+            keep_strafing,
+        } = self.controls.homebrew;
         let bindings = self
             .controls
             .layout
@@ -130,6 +138,8 @@ impl MatchSetup {
             stage: self.stage.clone(),
             seed_share: self.seed_share,
             lenient_flick: self.controls.flick_assist == FlickAssist::Lenient,
+            no_turn_around,
+            keep_strafing,
             bindings,
         };
         let mut out = MAGIC.to_vec();
@@ -183,6 +193,10 @@ impl MatchSetup {
                 } else {
                     FlickAssist::Original
                 },
+                homebrew: Homebrew {
+                    no_turn_around: wire.no_turn_around,
+                    keep_strafing: wire.keep_strafing,
+                },
             },
             seed_share: wire.seed_share,
         }))
@@ -211,6 +225,7 @@ impl MatchSetup {
                     Arc::new(setup.controls.layout.clone()),
                     setup.controls.flick_assist,
                 );
+                fighter.homebrew = setup.controls.homebrew;
             }
         }
         let (first, second) = if self.player < theirs.player {
@@ -253,6 +268,7 @@ mod tests {
     fn setup_survives_the_wire() {
         let mut s = setup(1);
         s.controls.flick_assist = FlickAssist::Lenient;
+        s.controls.homebrew.keep_strafing = true;
         s.controls.layout = PadLayout::new([
             Binding::held(Action::Light, 1),
             Binding {

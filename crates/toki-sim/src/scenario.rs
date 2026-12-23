@@ -115,6 +115,8 @@ pub fn build_bcm(specs: &[BcmSpec]) -> BcmFile {
         b[o + 0x0c..o + 0x0e].copy_from_slice(&s.hold_type.to_le_bytes());
         b[o + 0x14..o + 0x16].copy_from_slice(&s.hold_frames.to_le_bytes());
         b[o + 0x20..o + 0x22].copy_from_slice(&s.bac.to_le_bytes());
+        // No other actions for the air or for a target.
+        b[o + 0x2a..o + 0x2e].fill(0xff);
         b[o + 0x30..o + 0x34].copy_from_slice(&s.sibling.map_or(0, off).to_le_bytes());
         b[o + 0x34..o + 0x38].copy_from_slice(&s.child.map_or(0, off).to_le_bytes());
         b[o + 0x38..o + 0x3c].copy_from_slice(&s.looped.map_or(0, off).to_le_bytes());
@@ -214,6 +216,12 @@ pub const DEMO_CANCEL_FROM: i16 = 12;
 /// (0x200/0x400) and 0x800/0x1000 (`receiver_type` 7/8).
 pub const DEMO_CANCEL_FLAGS: u32 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
 
+/// Movement parameters of [`demo_bac`], as a BAC header holds them (see
+/// `crate::mob_action::MoveParams`). Made up.
+const DEMO_PARAMS: [f32; 12] = [
+    -0.01, 0.4, -0.015, 0.3, -0.2, -0.0125, 4.0, 4.0, 6.0, 0.25, 1.5, 12.0,
+];
+
 /// A `_PLAYER.bac` stand-in for [`demo_bcm`] (and the unit tests' trees):
 /// entries 0..64 are all 40-frame actions with a cancel window from frame
 /// 12 and a hitbox ([`demo_hitbox`]), and the forward-flick heavy (30)
@@ -250,7 +258,7 @@ pub fn demo_bac() -> BacFile {
             if i == 30 {
                 types.push(BacTypeItems::Movement(vec![BacMovement {
                     hdr: hdr(0, 10),
-                    flags: 0,
+                    flags: 1,
                     vel: [0.0, 0.0, -0.3],
                     accel: [0.0, 0.0, 0.03],
                 }]));
@@ -264,7 +272,7 @@ pub fn demo_bac() -> BacFile {
         })
         .collect();
     BacFile {
-        header_floats: [0.0; 12],
+        header_floats: DEMO_PARAMS,
         entries,
     }
 }
@@ -364,8 +372,8 @@ fn demo_chara_anims(rig: &Rig) -> AnimBank {
     };
     let clip = ClipMotion {
         frame_count: DEMO_ACTION_LENGTH as u32,
-        base: None,
         bones: vec![(shoulder, swing)],
+        ..Default::default()
     };
     AnimBank {
         clips: vec![Some(clip); 64],
@@ -385,6 +393,8 @@ fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
         0x06 => (30, true, side(-0.2)),
         cmn::BOOST_START => (10, false, fwd(0.3)),
         cmn::BOOST_LOOP => (30, true, fwd(0.5)),
+        // Each jump's middle phase, which lasts until the ground.
+        0x1a | 0x1f | 0x24 => (30, true, [0.0; 3]),
         cmn::BOOST_STOP => (12, false, fwd(0.1)),
         0x0d | 0x0e => (15, false, fwd(0.4)),
         0x0f | 0x10 => (15, false, fwd(-0.4)),

@@ -697,7 +697,7 @@ mod tests {
 
     /// Runs demo action `action` for the player; returns hits by tick.
     fn swing(w: &mut BattleWorld, action: i32) -> Vec<(u32, HitResult)> {
-        w.fighters[0].enter_skill(action);
+        w.fighters[0].enter_skill(action, &Default::default());
         let mut out = Vec::new();
         for tick in 0..30 {
             w.step(&[PlayerInput::default(); 2]);

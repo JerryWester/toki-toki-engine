@@ -25,6 +25,7 @@ pub mod hit;
 pub mod input;
 pub mod math;
 pub mod mob_action;
+pub mod mob_move;
 pub mod mob_state;
 pub mod pad;
 pub mod pose;
@@ -48,7 +49,8 @@ pub use fighter::{Fighter, Team};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
 pub use mob_action::{BacSet, MobAction};
-pub use mob_state::{MobShareState, MobStateId};
+pub use mob_move::LockTarget;
+pub use mob_state::{Homebrew, MobShareState, MobStateId};
 pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
 pub use rng::EmRandom;
@@ -227,8 +229,8 @@ impl BattleWorld {
         let ground_terrain = Arc::clone(&self.terrain);
         // The player locks on to `lock_on_target`, which locks back on to
         // the player.
-        let targets: Vec<Option<Vec3>> = (0..self.fighters.len())
-            .map(|i| Some(self.fighters[self.lock_target_of(i)?].position))
+        let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
+            .map(|i| Some(LockTarget::from(&self.fighters[self.lock_target_of(i)?])))
             .collect();
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();

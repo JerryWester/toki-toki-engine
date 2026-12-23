@@ -21,11 +21,11 @@
 //!   yet.
 //! - **"Main animation layer".** `MobBody::IsMainAnimLayer` is not
 //!   decompiled; every animation item counts.
-//! - **Only timeline, cancel windows, time scale, movement and hitboxes**
-//!   (see [`crate::hit`]) are run. Effects, camera, sound and the type 0x0f
-//!   functions wait for rendering and the rest of `Mob`.
-//! - **The `Mob` driver is not decompiled.** When an action ends, the
-//!   fighter returns to neutral (see `crate::fighter`).
+//! - **Only timeline, cancel windows, time scale, hitboxes** (see
+//!   [`crate::hit`]) **and the items that move the body** are run (movement
+//!   here and in `crate::mob_move`; homing, tracking and ground/air flags in
+//!   `crate::mob_move`). Effects, camera, sound and the type 0x0f functions
+//!   wait for rendering and the rest of `Mob`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use toki_formats::esk::BoneTransform;
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
 use crate::hit::BdmBank;
+use crate::math;
 use crate::pose::Rig;
 
 /// `m_bacSlots28` indices.
@@ -58,6 +59,48 @@ pub mod slot {
     pub const SKILL0: usize = 5;
 }
 
+/// `header_floats` indices of the character's `_PLAYER.bac` (file `+0x20`,
+/// reached through `Mob +0x1218`).
+mod header {
+    pub const GRAVITY: usize = 0;
+    pub const NEUTRAL_UP: usize = 1;
+    pub const NEUTRAL_GRAVITY: usize = 2;
+    pub const MOVE_UP: usize = 3;
+    pub const MOVE_SPEED: usize = 4;
+    pub const MOVE_GRAVITY: usize = 5;
+    pub const NEAR: usize = 6;
+    pub const BLEND_TIME: usize = 9;
+    pub const CONTACT: usize = 10;
+}
+
+/// The movement parameters a character's BAC header carries. Speeds are per
+/// frame, distances in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoveParams {
+    /// Fallback jump gravity, for jumps without their own.
+    pub gravity: f32,
+    /// Jump on the spot: lift-off speed and gravity.
+    pub neutral_up: f32,
+    pub neutral_gravity: f32,
+    /// Jump with the stick tilted: lift-off speed, speed along the ground
+    /// (stored negative, `-Z` forward) and gravity.
+    pub move_up: f32,
+    pub move_speed: f32,
+    pub move_gravity: f32,
+    /// Close range to the lock-on target (`+0x38`).
+    pub near: f32,
+    /// Default blend time (`Mob +0x12cc`), which is also how long a jump is
+    /// held before it turns into a rise.
+    pub blend_time: f32,
+    /// Range of the BCM's "touching the target" condition (`+0x48`).
+    pub contact: f32,
+}
+
+/// The exe's close range when a header has none (`0x140f69108`).
+const DEFAULT_NEAR: f32 = 4.0;
+/// `MobShareStateJump::OnUpdate`'s hold time when the blend time is 0.
+const DEFAULT_BLEND_TIME: f32 = 0.2;
+
 /// Number of BAC slots (`m_bacSlots28[15]`).
 pub const SLOT_COUNT: usize = 15;
 
@@ -75,6 +118,8 @@ pub struct ClipMotion {
     /// `AnimationSequencer::GetAnimationFrameNum`.
     pub frame_count: u32,
     pub base: Option<KeyframeTrack>,
+    /// `b_C_Base` itself, for clips that turn the body.
+    pub base_node: Option<EanNode>,
     /// Tracks by [`Rig`] bone index; empty without a rig.
     pub bones: Vec<(usize, EanNode)>,
 }
@@ -86,6 +131,23 @@ impl ClipMotion {
             .as_ref()
             .and_then(|t| t.sample_vec4(frame))
             .map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]) * v[3])
+    }
+
+    /// Where `b_C_Base` takes local +Z at `frame` (x and z).
+    fn base_forward_at(&self, frame: f32) -> (f32, f32) {
+        let Some(node) = &self.base_node else {
+            return (0.0, 1.0);
+        };
+        // An Euler track wins over a quaternion one (`sampleEanPose`).
+        let turned = node
+            .euler
+            .as_ref()
+            .and_then(|t| t.sample_euler_quat(frame, None))
+            .or_else(|| node.rotation.as_ref()?.sample_quat(frame));
+        let Some([x, y, z, w]) = turned else {
+            return (0.0, 1.0);
+        };
+        (2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y))
     }
 }
 
@@ -108,6 +170,7 @@ impl AnimBank {
                     c.as_ref().map(|c| ClipMotion {
                         frame_count: c.frame_count,
                         base: c.node("b_C_Base").and_then(|n| n.position.clone()),
+                        base_node: c.node("b_C_Base").cloned(),
                         bones: rig.map_or_else(Vec::new, |rig| {
                             c.nodes
                                 .iter()
@@ -208,14 +271,39 @@ impl BacSet {
     /// `ResolveBacFile` (0x1400ee540) without its fallback: the slot and
     /// local index that hold `action_id`, searching the highest slot first.
     pub fn resolve(&self, action_id: i32) -> Option<(usize, usize)> {
-        (0..SLOT_COUNT).rev().find_map(|i| {
+        let lookup = |i: usize, base: i32| {
             let bac = self.slots[i].as_ref()?;
-            let local = action_id - self.base_ids[i];
-            let entry = usize::try_from(local)
-                .ok()
-                .and_then(|l| bac.entries.get(l))?;
-            (!entry.is_empty()).then_some((i, local as usize))
-        })
+            let local = usize::try_from(action_id - base).ok()?;
+            (!bac.entries.get(local)?.is_empty()).then_some((i, local))
+        };
+        (0..SLOT_COUNT)
+            .rev()
+            .find_map(|i| lookup(i, self.base_ids[i]))
+            // Ids the character's file leaves empty come from `CMN.bac` under
+            // the same number: the step-vanish follow-ups (700..717) that
+            // every BCM names exist only there. Slots 3 and 4 both have base
+            // 0 in the game, which would do exactly this; which file goes
+            // into which of them is inferred, not read from the exe.
+            .or_else(|| lookup(slot::CMN, 0))
+    }
+
+    /// The character's movement parameters, from its BAC header.
+    pub fn params(&self) -> MoveParams {
+        let h = self.slots[slot::CHARA]
+            .as_ref()
+            .map_or([0.0; 12], |b| b.header_floats);
+        let or = |v: f32, default: f32| if v > 0.0 { v } else { default };
+        MoveParams {
+            gravity: h[header::GRAVITY],
+            neutral_up: h[header::NEUTRAL_UP],
+            neutral_gravity: h[header::NEUTRAL_GRAVITY],
+            move_up: h[header::MOVE_UP],
+            move_speed: h[header::MOVE_SPEED],
+            move_gravity: h[header::MOVE_GRAVITY],
+            near: or(h[header::NEAR], DEFAULT_NEAR),
+            blend_time: or(h[header::BLEND_TIME], DEFAULT_BLEND_TIME),
+            contact: h[header::CONTACT],
+        }
     }
 
     fn entry(&self, at: (usize, usize)) -> Option<&BacEntry> {
@@ -360,12 +448,58 @@ pub struct MobAction {
     end_frame: i32,                        // m_endFrameF4
     cancel_windows: [Vec<(i32, i32)>; 20], // m_cancelWindows180
     active_skill_slot: i32,                // m_activeSkillSlot364
+    /// `MobSetAnimSpeed`: the animation sequencer's speed, which the frame
+    /// follows. The boost dash raises it toward its target.
+    anim_speed: f32,
     /// Hitbox items that have hit someone (`m_hitboxHitCounts368`).
     hitbox_has_hit: BTreeSet<u16>,
     hitbox_ids: BTreeMap<u16, u32>,   // m_hitboxIdMap388
     lock_targets: BTreeMap<u16, i16>, // m_lockTargetMap3e0
     /// Counts [`Self::start_action`], for the camera to notice a new one.
     starts: u32,
+    charge: Charge,
+}
+
+/// `Mob +0x9f0`: an attack held back while its button stays down. Set up by
+/// a type 0x06 item (`vf11`, 0x1400f8930); all times are 16.16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Charge {
+    /// The frames the action crosses while charging.
+    start: i32,
+    end: i32,
+    /// How long a full charge takes.
+    ticks: i32,
+    /// Item mode 1: the action keeps its speed.
+    full_speed: bool,
+    active: bool,
+    elapsed: i32,
+}
+
+/// See [`MobAction::charge_window`]; frames are 16.16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChargeWindow {
+    pub start: i32,
+    pub end: i32,
+    pub stops_at_end: bool,
+}
+
+/// One movement item's share of this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MovementStep {
+    pub flags: u32,
+    /// The item's velocity now, per frame.
+    pub vel: Vec3,
+    pub accel: Vec3,
+    /// How many action frames of the item this tick covers.
+    pub frames: f32,
+    pub trigger: Trigger,
+}
+
+impl MovementStep {
+    /// The distance covered, in the item's own space.
+    pub fn offset(&self) -> Vec3 {
+        self.vel * self.frames + self.accel * (0.5 * self.frames * self.frames)
+    }
 }
 
 impl MobAction {
@@ -384,11 +518,18 @@ impl MobAction {
             end_frame: 0,
             cancel_windows: Default::default(),
             active_skill_slot: -1,
+            anim_speed: 1.0,
             hitbox_has_hit: BTreeSet::new(),
             hitbox_ids: BTreeMap::new(),
             lock_targets: BTreeMap::new(),
             starts: 0,
+            charge: Charge::default(),
         }
+    }
+
+    /// `MobSetAnimSpeed`; an action starts at 1.
+    pub fn set_anim_speed(&mut self, speed: f32) {
+        self.anim_speed = speed;
     }
 
     pub fn bac(&self) -> &Arc<BacSet> {
@@ -454,6 +595,13 @@ impl MobAction {
         self.bac.entry((s as usize, i as usize))
     }
 
+    /// [`Self::entry`] in a set the caller holds, so that the fighter can
+    /// change while its items run.
+    pub(crate) fn entry_in<'a>(&self, bac: &'a BacSet) -> Option<&'a BacEntry> {
+        let (s, i) = self.entry?;
+        bac.entry((s as usize, i as usize))
+    }
+
     /// Stops the action (`Reset` without a new one).
     pub fn stop(&mut self) {
         self.prev_action_id = self.action_id;
@@ -474,9 +622,11 @@ impl MobAction {
             w.clear();
         }
         self.active_skill_slot = -1;
+        self.anim_speed = 1.0;
         self.hitbox_has_hit.clear();
         self.hitbox_ids.clear();
         self.lock_targets.clear();
+        self.charge = Charge::default();
     }
 
     /// `StartAction` (0x1400f3da0). Returns `false` if no BAC holds the id
@@ -618,7 +768,9 @@ impl MobAction {
         if !self.is_active() {
             return false;
         }
-        let scale = self.time_scale();
+        let charge = self.charge;
+        let slowed = charge.active && !charge.full_speed;
+        let scale = self.time_scale() * self.anim_speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
         let base = if first {
@@ -627,14 +779,135 @@ impl MobAction {
             self.frame
         };
         // Exact 0x10000 per tick at scale 1, so 60 Hz is bit-exact.
-        let step = if scale == 1.0 {
+        let step = if slowed {
+            // A full charge takes the action from its start to its end.
+            (((charge.end - charge.start) as i64) << 16) / charge.ticks as i64
+        } else if scale == 1.0 {
             0x1_0000
         } else {
-            (scale * 65536.0) as i32
+            (scale * 65536.0) as i64
         };
-        self.frame = base + step.max(0);
+        self.frame = base + step.max(0) as i32;
         self.wrap_loop();
         first
+    }
+
+    /// The charge frames set by the action's type 0x06 items, if any: from
+    /// which frame the button must be held, and where the charge ends.
+    pub(crate) fn charge_window(&mut self) -> Option<ChargeWindow> {
+        let set = self.entry().and_then(|e| {
+            e.types.iter().find_map(|t| match t {
+                BacTypeItems::ChargeA(items) => items
+                    .iter()
+                    .find(|i| i.hdr.duration != 0 && self.trigger(&i.hdr).is_active())
+                    .copied(),
+                _ => None,
+            })
+        });
+        if let Some(item) = set {
+            let start = item.hdr.start_time as i32;
+            self.charge.full_speed |= item.mode == 1;
+            self.charge.start = start << 16;
+            self.charge.end = (start + item.hdr.duration as i32) << 16;
+            self.charge.ticks = (item.loop_frame as i32) << 16;
+        }
+        let c = &self.charge;
+        (c.start < c.end && c.ticks > 0).then_some(ChargeWindow {
+            start: c.start,
+            end: c.end,
+            stops_at_end: !c.full_speed,
+        })
+    }
+
+    /// One tick of `MobCharge` (0x140105950): `held` and `at_end` are what
+    /// `Command::update_hold_release_cancel` reports for the window. Once
+    /// the charge is let go or full, returns the share of it reached.
+    pub(crate) fn update_charge(&mut self, mut held: bool, mut at_end: bool) -> Option<f32> {
+        if held && !self.charge.active {
+            self.charge.active = true;
+            self.charge.elapsed = 0;
+            self.frame = self.charge.start;
+        } else if held {
+            self.charge.elapsed += 0x1_0000;
+            if self.charge.elapsed >= self.charge.ticks {
+                at_end = true;
+                held = false;
+            }
+        }
+        if held || !self.charge.active {
+            return None;
+        }
+        self.charge.active = false;
+        self.frame = self.frame.min(self.charge.end);
+        Some(if at_end {
+            1.0
+        } else {
+            self.charge.elapsed as f32 / self.charge.ticks as f32
+        })
+    }
+
+    /// `Mob::ReplaceAction` (0x1400c4340): goes on with `action_id` from the
+    /// frame the current action is at.
+    pub(crate) fn replace_action(&mut self, action_id: i32) {
+        let frame = self.frame();
+        self.start_action(action_id);
+        self.frame = frame;
+        self.prev_frame = frame - 1;
+    }
+
+    /// The type 0x0f items of function 6 hide the body (`Mob +0x74 & 1`),
+    /// as a vanish does.
+    pub fn is_hidden(&self) -> bool {
+        const HIDE: u16 = 6;
+        self.entry().is_some_and(|e| {
+            e.types.iter().any(|t| match t {
+                BacTypeItems::Function(items) => items.iter().any(|i| {
+                    i.func_type == HIDE
+                        && matches!(self.trigger(&i.hdr), Trigger::Enter | Trigger::Stay)
+                }),
+                _ => false,
+            })
+        })
+    }
+
+    /// Whether the action has run for a tick since it started.
+    pub(crate) fn is_posed(&self) -> bool {
+        self.is_active() && self.prev_frame != -1
+    }
+
+    /// Where the clip has turned the body's +Z (x and z), in the last pose
+    /// drawn (what the game reads, as this tick's pose is not made yet), or
+    /// at the clip's end once the action is over.
+    fn root_forward(&self) -> (f32, f32) {
+        let frame = if self.is_finished() {
+            self.frame()
+        } else {
+            self.prev_frame
+        };
+        if !self.is_posed() {
+            return (0.0, 1.0);
+        }
+        self.anim_at(frame)
+            .and_then(|(index, anim)| {
+                let clip = self.bac.clip_of(anim)?;
+                Some(clip.base_forward_at(self.local_anim_frame(index, anim, frame)))
+            })
+            .unwrap_or((0.0, 1.0))
+    }
+
+    /// How far the clip has turned the body, in radians about the vertical
+    /// (`Mob::TurnToRoot`).
+    pub fn root_yaw(&self) -> f32 {
+        let (x, z) = self.root_forward();
+        math::atan2(x, z)
+    }
+
+    /// The same turn as an attack's tracking reads it: the middle one of
+    /// three Euler angles (0x1400afb10), which stays within a quarter turn.
+    /// A clip that has turned right around counts as not turned.
+    pub fn root_yaw_folded(&self) -> f32 {
+        let (x, _) = self.root_forward();
+        math::atan2(x, (1.0 - x * x).max(0.0).sqrt())
     }
 
     /// Past the end, an action whose last animation loops goes back to the
@@ -788,23 +1061,49 @@ impl MobAction {
         )
     }
 
-    /// Movement (type 0x02) active this tick, in character space (the same
-    /// axes as [`Self::root_motion`], so `-Z` is forward; the sign is
-    /// assumed): `vel + accel * t`, `t` in frames since the item started.
-    /// A stand-in for `sub_1400d2470`, which is not decompiled. Units are
-    /// per frame (`t` in frames): the game's run is 0.185 and its boost dash
-    /// 0.4 a frame, which only make sense per frame.
-    pub fn movement(&self) -> Option<Vec3> {
-        let e = self.entry()?;
-        let mut out = None;
-        for m in e.movements() {
-            if self.trigger(&m.hdr).is_active() {
-                let t = ((self.frame() >> 16) - m.hdr.start_time as i32).max(0) as f32;
-                let v = Vec3::from(m.vel) + Vec3::from(m.accel) * t;
-                out = Some(v);
-            }
-        }
-        out
+    /// How many action frames of an item's window this tick covers. An
+    /// action's first tick covers none, or one if `preview` is set
+    /// (`PreviewMovementAtOffset`, which the movement states call so that a
+    /// new action moves the body at once).
+    pub fn frames_in(&self, hdr: &BacItemHeader, preview: bool) -> f32 {
+        let cur = self.frame();
+        let start = ((hdr.start_time as u16 as i32) << 16).max(self.fallback_frame);
+        let stop = ((hdr.start_time as u16 as i32) << 16) + ((hdr.duration as u16 as i32) << 16);
+        let covered = match self.trigger(hdr) {
+            Trigger::Inactive => 0,
+            Trigger::Enter if self.prev_frame == -1 && preview => 0x1_0000,
+            Trigger::Enter => cur - start,
+            Trigger::Stay => cur - self.prev_frame,
+            Trigger::Exit => stop - self.prev_frame,
+            Trigger::EnterAndExit => stop - start,
+        };
+        covered.max(0) as f32 / 65536.0
+    }
+
+    /// The movement items (type 0x02) active this tick, in the order the
+    /// game applies them (`Mob::ApplyMovement`, 0x1400d2470). The distance
+    /// follows the action's own frames, so a slowed-down action covers the
+    /// same ground.
+    pub fn movement_steps(&self, preview: bool) -> Vec<MovementStep> {
+        let items = self.entry().map_or(&[][..], |e| e.movements());
+        items
+            .iter()
+            .filter_map(|m| {
+                let trigger = self.trigger(&m.hdr);
+                if !trigger.is_active() {
+                    return None;
+                }
+                let since = self.frame() - ((m.hdr.start_time as u16 as i32) << 16);
+                let accel = Vec3::from(m.accel);
+                Some(MovementStep {
+                    flags: m.flags,
+                    vel: Vec3::from(m.vel) + accel * (since.max(0) as f32 / 65536.0),
+                    accel,
+                    frames: self.frames_in(&m.hdr, preview),
+                    trigger,
+                })
+            })
+            .collect()
     }
 }
 
@@ -861,11 +1160,11 @@ impl MobAction {
     }
 }
 
-/// `MobBody::IsMainAnimLayer` is not decompiled: face animations (EAN types
-/// 9 and 10, XV2-Tools' `FaceBase` / `FaceForehead`) play on their own
-/// layer and never drive the body or the timeline.
+/// `MobBody::IsMainAnimLayer` is not decompiled: EAN types 9, 10 and 11
+/// (faces and tails) play on layers of their own, which `Mob::PlayAction`
+/// clears together, and never drive the body or the timeline.
 fn is_main_layer(a: &BacAnimation) -> bool {
-    !matches!(a.ean_type, 9 | 10)
+    !matches!(a.ean_type, 9..=11)
 }
 
 fn max_item_end(t: &BacTypeItems) -> i32 {
@@ -903,10 +1202,12 @@ impl Checksum for MobAction {
             end_frame,
             cancel_windows,
             active_skill_slot,
+            anim_speed,
             hitbox_has_hit,
             hitbox_ids,
             lock_targets,
             starts,
+            charge,
         } = self;
         action_id.checksum(h);
         prev_action_id.checksum(h);
@@ -926,10 +1227,25 @@ impl Checksum for MobAction {
             }
         }
         active_skill_slot.checksum(h);
+        anim_speed.checksum(h);
         hitbox_has_hit.checksum(h);
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);
         starts.checksum(h);
+        let Charge {
+            start,
+            end,
+            ticks,
+            full_speed,
+            active,
+            elapsed,
+        } = charge;
+        start.checksum(h);
+        end.checksum(h);
+        ticks.checksum(h);
+        full_speed.checksum(h);
+        active.checksum(h);
+        elapsed.checksum(h);
     }
 }
 
@@ -996,7 +1312,10 @@ mod tests {
         assert!(a.start_action(5000));
         assert!(a.start_action(30));
         assert_eq!(a.end_frame(), (DEMO_ACTION_LENGTH as i32) << 16);
-        assert_eq!(a.movement(), Some(Vec3::new(0.0, 0.0, -0.3)));
+        assert_eq!(a.movement_steps(false)[0].vel, Vec3::new(0.0, 0.0, -0.3));
+        // The first tick covers no time yet, unless the state asks for it.
+        assert_eq!(a.movement_steps(false)[0].offset(), Vec3::ZERO);
+        assert_eq!(a.movement_steps(true)[0].frames, 1.0);
         assert_eq!(a.cancel_window_count(0x100), 1);
         assert_eq!(a.cancel_window_count(0x8), 0);
         let mut ticks = 0;
@@ -1008,7 +1327,7 @@ mod tests {
             assert_eq!(a.is_in_cancel_window(0x100, f), open);
         }
         assert_eq!(ticks, DEMO_ACTION_LENGTH as i32);
-        assert_eq!(a.movement(), None);
+        assert!(a.movement_steps(false).is_empty());
     }
     #[test]
     fn root_motion_follows_the_base_bone_on_flagged_axes() {
@@ -1049,5 +1368,38 @@ mod tests {
             total += d;
         }
         assert!((total.z + 0.1 * len as f32).abs() < 1e-3, "total {total}");
+    }
+
+    #[test]
+    fn hide_functions_and_side_layers() {
+        use toki_formats::bac::BacFunction;
+
+        let mut bac = crate::scenario::demo_bac();
+        let types = &mut bac.entries[20].types;
+        types.push(BacTypeItems::Function(vec![BacFunction {
+            hdr: hdr(2, 3),
+            func_type: 6,
+            unk0a: 0,
+            params: [0.0; 5],
+        }]));
+        let BacTypeItems::Animation(anims) = &mut types[0] else {
+            unreachable!()
+        };
+        // A tail animation that starts later must not replace the body's.
+        let mut tail = anims[0];
+        tail.hdr = hdr(1, 40);
+        tail.ean_type = 11;
+        anims.push(tail);
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+        a.start_action(20);
+        let hidden: Vec<bool> = (0..8)
+            .map(|_| {
+                a.advance();
+                assert_eq!(a.current_clip().unwrap().0, 5);
+                a.is_hidden()
+            })
+            .collect();
+        assert_eq!(hidden.iter().filter(|h| **h).count(), 3);
+        assert!(!hidden[0] && !hidden[7]);
     }
 }

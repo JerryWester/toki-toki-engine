@@ -52,28 +52,16 @@ when an item lands.
 
 ## Tier 1: start now, all in parallel
 
-### 1A. Finish the movement share states
-Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
-1.1). Watch Jerry's videos in the device VM first.
-- **Ground vs. air.** Port `MobShareStateRun::SelectMoveBac`'s
-  lock-on distance rules (0x1401325f0) so a locked-on fighter on the
-  ground runs instead of always flying.
-- **Jump.** Decompile `MobStateSelectLandingBac` (0x14011c230) and the
-  jump parameters, then replace the jump stand-in.
-- **Step vanish, burst dash, reverse burst dash.** Find their share
-  states in the decomp. Burst dashes must home in on the lock-on target.
-  Decompile `BoostDashApplyMove` / `UpdateSteering` and the
-  `MobShareStateStep` entry.
-- **Rush-in distance.** Find where `Mob +0x1218` (character params:
-  close range at `+0x38`, `+0x48`, `+0x4c`) is loaded from, and load it
-  instead of the exe's default 4.0.
-- **Guard + Heavy and the heavy stamina-break leap.** Trace which BCM
-  entry fires and why (BCM fields the port doesn't check yet, such as
-  `+0x0e`, `+0x50` and `+0x68`, or the `CheckBcmMobCond` flags).
-- Decomp side: claim the `MobShareState*` units and fix the `Command.h`
-  names (`vf08`..`vf24`, `m_cancelFlags18` is the activator-condition
-  mask and `m_bacEntryId1c` the activator-state mask).
+### 1A. Movement share states (ported, waiting for a playtest)
+- Done: ground vs. air while locked on, the real jump, step vanish, burst
+  dash and reverse burst dash with homing, rush-in distance, Guard + Heavy
+  and the heavy stamina-break hop (`PLACEHOLDERS.md` 1.1).
 - **Done when** Jerry's videos and the engine look alike for each case.
+- Next: fighters must push each other apart (the `Chara` / `CharaBody`
+  layers), or dashes and lunges pass through a close target. 2A needs it.
+- Decomp side: `Command.h` still calls the activator-condition mask
+  `m_cancelFlags18` and the activator-state mask `m_bacEntryId1c`. The
+  rename touches `Command.cpp` and `Mob.cpp`, so it needs their claims.
 
 ### 1B. `#BDM` parser and hitbox queries (start of `Hit`) (done, with follow-ups)
 - Done: `#BDM` parser, bones posed in the sim, and bone-attached hitboxes

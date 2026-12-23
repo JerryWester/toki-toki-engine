@@ -54,6 +54,22 @@ land within about 4 frames. Two assists, both off by default:
 Online, the assists are part of each player's settings that both peers
 agree on; a lobby can later decide whether to allow them.
 
+## Homebrew options
+
+Changes to the game's own rules, for your own fighter. Off by default, and set with
+environment variables for now (`1` turns one on; the web build has no
+environment, so it always plays by the game's rules):
+
+- `TOKI_NO_TURN_AROUND=1`: no turn-around animation before running or
+  attacking with the back to the target. An attack faces the target at once
+  instead, then starts.
+- `TOKI_KEEP_STRAFING=1`: in the air, the fighter keeps facing its target and
+  strafing at any distance. The game switches to flying freely beyond 5 m.
+
+In the sim they are `Homebrew` on each `Fighter`. Online, each player's options
+are sent along with their controls (`toki_net::Controls`), and apply to that
+player's fighter on both machines.
+
 ## `controls.cfg`
 
 Native builds read `controls.cfg` from the working directory; the web build
