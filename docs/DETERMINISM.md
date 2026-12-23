@@ -87,5 +87,5 @@ diff native.txt wasm.txt
   as `Command`, `MobAction` and `Mob` are ported.
 - x86-64 and wasm32 are the checked targets. ARM (Apple Silicon, phones) is
   expected to match under these rules but is not in CI yet.
-- No networking yet; GGRS (sessions) and matchbox (browser WebRTC) come after
-  `Mob` works.
+- `toki-net` runs sessions over this sim (`docs/NETCODE.md`). Only native
+  builds can connect so far.

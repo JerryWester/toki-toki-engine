@@ -72,6 +72,26 @@ pub struct Renderer {
     game_shaders: Option<GameShaderCache>,
 }
 
+/// The wgpu instance settings that the app and the tools share.
+///
+/// On Windows this leaves out OpenGL. wgpu starts every backend it is given,
+/// and its OpenGL one loads the graphics driver, and any overlay hooked into
+/// it, on a thread with a 256 KB stack. That thread can overflow and kill the
+/// process at launch, even though Vulkan or DirectX 12 would be used.
+///
+/// `WGPU_BACKEND` (such as `vulkan`, `dx12` or `gl`) overrides the choice.
+pub fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    let backends = if cfg!(windows) {
+        wgpu::Backends::VULKAN | wgpu::Backends::DX12
+    } else {
+        wgpu::Backends::default()
+    };
+    wgpu::InstanceDescriptor {
+        backends: backends.with_env(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    }
+}
+
 impl Renderer {
     /// Initializes WebGPU for the given window/canvas surface.
     pub async fn new(
@@ -82,7 +102,7 @@ impl Renderer {
         let width = width.max(1);
         let height = height.max(1);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(instance_descriptor());
         let surface = instance
             .create_surface(target)
             .map_err(|e| format!("failed to create wgpu surface: {e}"))?;

@@ -1,6 +1,8 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
 mod controls;
+#[cfg(not(target_arch = "wasm32"))]
+mod online;
 mod shader_store;
 mod stage_loader;
 
@@ -14,6 +16,8 @@ use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 use toki_formats::stage_list::StageChoice;
 use toki_render::Renderer;
 use controls::{ControlMode, ControlSettings, Gamepads};
+#[cfg(not(target_arch = "wasm32"))]
+use online::{Online, OnlineSettings};
 use toki_sim::{
     BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams, CameraStick,
     CameraSystem, FIXED_DT, FreeCamInput, Homebrew, PlayerInput, SpawnTransform,
@@ -54,6 +58,15 @@ struct App {
     pending_bundle: Option<BattleBundle>,
     battle_ready: bool,
     world: BattleWorld,
+    /// The fighter this machine's input drives and its camera follows.
+    local_player: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    online_settings: Option<OnlineSettings>,
+    #[cfg(not(target_arch = "wasm32"))]
+    online: Option<Online>,
+    /// Whether the window has the keyboard.
+    #[cfg(not(target_arch = "wasm32"))]
+    focused: bool,
     /// What is drawn: the battle camera's view, or the free camera.
     /// Presentation only, outside the rolled-back state.
     camera: BattleCamera,
@@ -205,8 +218,13 @@ impl App {
         #[cfg(target_arch = "wasm32")] proxy: EventLoopProxy<AppEvent>,
         #[cfg(target_arch = "wasm32")] canvas_id: String,
         #[cfg(not(target_arch = "wasm32"))] stages: StageCycler,
+        #[cfg(not(target_arch = "wasm32"))] online_settings: Option<OnlineSettings>,
     ) -> Self {
         let now = Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let local_player = 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_player = online_settings.map_or(0, |o| o.player);
         let controls = load_control_settings();
         let world = new_world(&controls);
         Self {
@@ -217,6 +235,13 @@ impl App {
             pending_bundle: None,
             battle_ready: false,
             world,
+            local_player,
+            #[cfg(not(target_arch = "wasm32"))]
+            online_settings,
+            #[cfg(not(target_arch = "wasm32"))]
+            online: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            focused: true,
             camera: BattleCamera::default(),
             battle_cameras: CameraSystem::new(controls.camera),
             control_mode: ControlMode::Fighter,
@@ -260,7 +285,7 @@ impl App {
                     forward: Vec3::from(m.forward),
                 })
             });
-        let player_id = self.world.fighters[self.world.player_index].id;
+        let player_id = self.world.fighters[self.local_player].id;
         for (fighter_id, chara) in &bundle.characters {
             let Some(fighter) = self.world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
                 continue;
@@ -324,14 +349,12 @@ impl App {
         }
 
         self.camera = BattleCamera::default();
-        self.camera.snap_to_world(
-            &self.world.fighters,
-            self.world.player_index,
-            self.world.lock_on_target,
-        );
+        let view = self.world.seen_by(self.local_player);
+        self.camera
+            .snap_to_world(&view.fighters, view.player_index, view.lock_on_target);
         self.battle_cameras
             .set_stage(camera_params, Arc::new(setup.camera));
-        self.battle_cameras.reset(&self.world);
+        self.battle_cameras.reset(&view);
         self.show_battle_camera();
         for fighter in &self.world.fighters {
             log::info!(
@@ -345,6 +368,17 @@ impl App {
                 fighter.facing.y,
                 fighter.facing.z
             );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(settings) = self.online_settings {
+            // Any number that is unlikely to come up twice.
+            let seed_share = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_micros() as u32);
+            self.online = Online::new(settings, &bundle.stage.code, &self.controls, seed_share)
+                .inspect_err(|e| log::error!("online: {e}; playing offline"))
+                .ok();
         }
 
         if let Some(renderer) = &mut self.renderer {
@@ -447,36 +481,73 @@ impl App {
         self.last_frame = now;
         self.accumulator += frame_dt;
 
-        while self.accumulator >= FIXED_DT {
+        loop {
+            let tick_dt = self.tick_dt();
+            if self.accumulator < tick_dt {
+                break;
+            }
             let pad = self.gamepads.poll();
-            let mut inputs = [PlayerInput::default(); 2];
+            // Two windows on one machine share its gamepad; the one in front
+            // gets it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let pad = if self.online.is_some() && !self.focused {
+                Default::default()
+            } else {
+                pad
+            };
             if self.control_mode != ControlMode::FreeCamera {
                 let state = controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
-                inputs[0] = state.to_player_input(self.camera.yaw);
-                self.world.step(&inputs);
+                self.step_world(state.to_player_input(self.camera.yaw));
+                let view = self.world.seen_by(self.local_player);
                 let look = CameraStick {
                     stick: state.look,
                     mouse: std::mem::take(&mut self.pending_mouse_delta),
                 };
                 self.pending_scroll_delta = 0.0;
                 if std::mem::take(&mut self.pending_camera_reset) {
-                    self.battle_cameras.reset(&self.world);
+                    self.battle_cameras.reset(&view);
                 }
-                self.battle_cameras.update(&self.world, &look);
+                self.battle_cameras.update(&view, &look);
                 self.show_battle_camera();
             } else {
-                // The keyboard flies the camera; a gamepad still drives
-                // player 1.
+                // The keyboard flies the camera; a gamepad still drives the
+                // player.
                 let cam_input = self.take_camera_input();
-                inputs[0] = pad.to_player_input(self.camera.yaw);
+                let input = pad.to_player_input(self.camera.yaw);
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
-                self.world.step(&inputs);
-                self.battle_cameras.update(&self.world, &CameraStick::default());
+                self.step_world(input);
+                let view = self.world.seen_by(self.local_player);
+                self.battle_cameras.update(&view, &CameraStick::default());
             }
-            self.log_hits();
-            self.accumulator -= FIXED_DT;
+            self.accumulator -= tick_dt;
         }
         self.update_command_debug();
+    }
+
+    /// Seconds the next tick stands for: 1/60, or a little more while this
+    /// machine is ahead of the other player's.
+    fn tick_dt(&self) -> f32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(online) = &self.online {
+            return FIXED_DT * online.tick_scale();
+        }
+        FIXED_DT
+    }
+
+    /// Runs one tick with this machine's input. Online, the battle stands
+    /// still while it waits for the other player.
+    fn step_world(&mut self, input: PlayerInput) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(online) = &mut self.online {
+            if online.advance(&mut self.world, input) {
+                self.log_hits();
+            }
+            return;
+        }
+        let mut inputs = [PlayerInput::default(); 2];
+        inputs[self.local_player] = input;
+        self.world.step(&inputs);
+        self.log_hits();
     }
 
     /// Hits have no visible effect yet, so the log is where they show.
@@ -497,10 +568,10 @@ impl App {
         }
     }
 
-    /// Text for the command debug overlay: player 1's position in the BCM
+    /// Text for the command debug overlay: the player's position in the BCM
     /// tree and the last command it committed.
     fn command_debug_text(&self) -> String {
-        let Some(f) = self.world.fighters.get(self.world.player_index) else {
+        let Some(f) = self.world.fighters.get(self.local_player) else {
             return String::new();
         };
         let cmd = &f.command;
@@ -538,7 +609,12 @@ impl App {
     }
 
     fn update_command_debug(&mut self) {
-        let text = self.command_debug_text();
+        #[allow(unused_mut)]
+        let mut text = self.command_debug_text();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(online) = &self.online {
+            text.push_str(&format!("\nonline: {}", online.status()));
+        }
         if text == self.command_debug {
             return;
         }
@@ -554,7 +630,11 @@ impl App {
             // No text renderer yet: the title bar carries the summary.
             let mut lines = text.lines();
             let summary: Vec<_> = (&mut lines).skip(2).take(3).collect();
-            window.set_title(&format!("Toki-Toki Engine | {}", summary.join(" | ")));
+            let online = self
+                .online
+                .as_ref()
+                .map_or_else(String::new, |o| format!(" | {}", o.status()));
+            window.set_title(&format!("Toki-Toki Engine{online} | {}", summary.join(" | ")));
         }
         self.command_debug = text;
     }
@@ -730,7 +810,17 @@ impl ApplicationHandler<AppEvent> for App {
                 };
                 self.pending_scroll_delta += y;
             }
+            WindowEvent::Focused(true) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.focused = true;
+                }
+            }
             WindowEvent::Focused(false) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.focused = false;
+                }
                 self.pressed_keys.clear();
                 self.mouse_dragging = false;
                 self.last_cursor_pos = None;
@@ -765,7 +855,10 @@ impl ApplicationHandler<AppEvent> for App {
                         self.change_control_mode();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
-                    if !repeat && matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
+                    if !repeat
+                        && self.online_settings.is_none()
+                        && matches!(code, KeyCode::PageUp | KeyCode::PageDown)
+                    {
                         self.stages.step(code == KeyCode::PageDown);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -824,7 +917,11 @@ pub fn run_native() {
         );
     }
 
-    let mut app = App::new(stages);
+    let online = OnlineSettings::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|e| {
+        log::error!("{e}; playing offline");
+        None
+    });
+    let mut app = App::new(stages, online);
     event_loop.run_app(&mut app).expect("event loop error");
 }
 

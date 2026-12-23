@@ -1,0 +1,308 @@
+//! What both players have to agree on before the first tick.
+
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use toki_sim::pad::{Action, Binding, PadLayout, Press};
+use toki_sim::scenario::{ScriptedInputs, demo_world};
+use toki_sim::{BattleWorld, FlickAssist, Simulation};
+
+/// Bump when the packets or the setup change shape.
+const PROTOCOL: u16 = 1;
+const MAGIC: [u8; 4] = *b"TOKI";
+
+/// One player's settings that the sim reads.
+///
+/// Every per-player option that changes how the sim behaves belongs here, or
+/// the two machines simulate different fights.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Controls {
+    pub layout: PadLayout,
+    pub flick_assist: FlickAssist,
+}
+
+/// One player's half of the match setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchSetup {
+    /// 0 or 1: the fighter this player drives.
+    pub player: usize,
+    /// Stage code; both players must have loaded the same one.
+    pub stage: String,
+    pub controls: Controls,
+    /// Any number that differs between matches. The battle seed comes from
+    /// both players' numbers.
+    pub seed_share: u32,
+}
+
+/// Why two players cannot play together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupError {
+    Protocol {
+        ours: u16,
+        theirs: u16,
+    },
+    /// The two builds' sims give different results for the same inputs.
+    DifferentSim,
+    SamePlayer(usize),
+    Stage {
+        ours: String,
+        theirs: String,
+    },
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol { ours, theirs } => write!(
+                f,
+                "the other player's build speaks protocol {theirs}, this one {ours}"
+            ),
+            Self::DifferentSim => write!(
+                f,
+                "the other player's build simulates battles differently; use the same version"
+            ),
+            Self::SamePlayer(p) => write!(f, "both players are set to player {}", p + 1),
+            Self::Stage { ours, theirs } => {
+                write!(
+                    f,
+                    "the other player loaded stage {theirs}, this side {ours}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+#[derive(Serialize, Deserialize)]
+struct WireSetup {
+    sim: u64,
+    player: u8,
+    stage: String,
+    seed_share: u32,
+    lenient_flick: bool,
+    bindings: Vec<WireBinding>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBinding {
+    /// Index into [`Action::ALL`].
+    action: u8,
+    pad: u32,
+    with: u32,
+    without: u32,
+    press: WirePress,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WirePress {
+    Held,
+    HeldFor(u16),
+    Tap(u16),
+}
+
+impl MatchSetup {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let bindings = self
+            .controls
+            .layout
+            .bindings()
+            .iter()
+            .map(|b| WireBinding {
+                action: Action::ALL
+                    .iter()
+                    .position(|a| *a == b.action)
+                    .expect("Action::ALL lists every action") as u8,
+                pad: b.pad,
+                with: b.with,
+                without: b.without,
+                press: match b.press {
+                    Press::Held => WirePress::Held,
+                    Press::HeldFor(n) => WirePress::HeldFor(n),
+                    Press::Tap(n) => WirePress::Tap(n),
+                },
+            })
+            .collect();
+        let wire = WireSetup {
+            sim: sim_fingerprint(),
+            player: self.player as u8,
+            stage: self.stage.clone(),
+            seed_share: self.seed_share,
+            lenient_flick: self.controls.flick_assist == FlickAssist::Lenient,
+            bindings,
+        };
+        let mut out = MAGIC.to_vec();
+        out.extend(PROTOCOL.to_le_bytes());
+        out.extend(bincode::serialize(&wire).expect("a setup always serializes"));
+        out
+    }
+
+    /// `None` if this is not a setup at all.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Result<Self, SetupError>> {
+        let rest = bytes.strip_prefix(&MAGIC)?;
+        let (version, rest) = rest.split_first_chunk::<2>()?;
+        let theirs = u16::from_le_bytes(*version);
+        if theirs != PROTOCOL {
+            return Some(Err(SetupError::Protocol {
+                ours: PROTOCOL,
+                theirs,
+            }));
+        }
+        let wire: WireSetup = bincode::deserialize(rest).ok()?;
+        if wire.sim != sim_fingerprint() {
+            return Some(Err(SetupError::DifferentSim));
+        }
+        if wire.player as usize >= crate::PLAYERS {
+            return None;
+        }
+        let bindings = wire
+            .bindings
+            .iter()
+            .map(|b| {
+                Some(Binding {
+                    action: *Action::ALL.get(b.action as usize)?,
+                    pad: b.pad,
+                    with: b.with,
+                    without: b.without,
+                    press: match b.press {
+                        WirePress::Held => Press::Held,
+                        WirePress::HeldFor(n) => Press::HeldFor(n),
+                        WirePress::Tap(n) => Press::Tap(n),
+                    },
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Ok(Self {
+            player: wire.player as usize,
+            stage: wire.stage,
+            controls: Controls {
+                layout: PadLayout::new(bindings),
+                flick_assist: if wire.lenient_flick {
+                    FlickAssist::Lenient
+                } else {
+                    FlickAssist::Original
+                },
+            },
+            seed_share: wire.seed_share,
+        }))
+    }
+
+    /// Checks the other player's setup against this one.
+    pub(crate) fn check(&self, theirs: &Self) -> Result<(), SetupError> {
+        if self.player == theirs.player {
+            return Err(SetupError::SamePlayer(self.player));
+        }
+        if self.stage != theirs.stage {
+            return Err(SetupError::Stage {
+                ours: self.stage.clone(),
+                theirs: theirs.stage.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Applies both halves to a freshly loaded battle. The result is the same
+    /// on both machines.
+    pub(crate) fn apply(&self, theirs: &Self, world: &mut BattleWorld) {
+        for setup in [self, theirs] {
+            if let Some(fighter) = world.fighters.get_mut(setup.player) {
+                fighter.set_controls(
+                    Arc::new(setup.controls.layout.clone()),
+                    setup.controls.flick_assist,
+                );
+            }
+        }
+        let (first, second) = if self.player < theirs.player {
+            (self, theirs)
+        } else {
+            (theirs, self)
+        };
+        world.reseed(first.seed_share ^ second.seed_share.rotate_left(16));
+    }
+}
+
+/// A checksum of what this build's sim makes of two seconds of scripted
+/// fighting. Builds that disagree here would desync.
+fn sim_fingerprint() -> u64 {
+    static FINGERPRINT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FINGERPRINT.get_or_init(|| {
+        let mut world = demo_world(true);
+        let mut inputs = ScriptedInputs::new(1, crate::PLAYERS);
+        for _ in 0..120 {
+            world.advance(&inputs.next_tick());
+        }
+        world.checksum()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(player: usize) -> MatchSetup {
+        MatchSetup {
+            player,
+            stage: "BFcel".to_owned(),
+            controls: Controls::default(),
+            seed_share: 7 + player as u32,
+        }
+    }
+
+    #[test]
+    fn setup_survives_the_wire() {
+        let mut s = setup(1);
+        s.controls.flick_assist = FlickAssist::Lenient;
+        s.controls.layout = PadLayout::new([
+            Binding::held(Action::Light, 1),
+            Binding {
+                with: 2,
+                without: 4,
+                press: Press::Tap(9),
+                ..Binding::held(Action::FlickForward, 8)
+            },
+            Binding {
+                press: Press::HeldFor(3),
+                ..Binding::held(Action::UltMod, 16)
+            },
+        ]);
+        assert_eq!(MatchSetup::decode(&s.encode()), Some(Ok(s)));
+    }
+
+    #[test]
+    fn garbage_is_not_a_setup() {
+        let good = setup(0).encode();
+        assert_eq!(MatchSetup::decode(b""), None);
+        assert_eq!(MatchSetup::decode(b"hello there"), None);
+        for len in 0..good.len() {
+            assert_eq!(MatchSetup::decode(&good[..len]), None, "cut to {len} bytes");
+        }
+    }
+
+    #[test]
+    fn other_builds_are_turned_away() {
+        let mut protocol = setup(0).encode();
+        protocol[4] += 1;
+        assert!(matches!(
+            MatchSetup::decode(&protocol),
+            Some(Err(SetupError::Protocol { .. }))
+        ));
+        let mut sim = setup(0).encode();
+        sim[6] ^= 1;
+        assert_eq!(
+            MatchSetup::decode(&sim),
+            Some(Err(SetupError::DifferentSim))
+        );
+    }
+
+    #[test]
+    fn both_sides_build_the_same_world() {
+        let (mut a, b) = (setup(0), setup(1));
+        a.controls.flick_assist = FlickAssist::Lenient;
+        let mut worlds = [demo_world(false), demo_world(false)];
+        a.apply(&b, &mut worlds[0]);
+        b.apply(&a, &mut worlds[1]);
+        assert_eq!(worlds[0].checksum(), worlds[1].checksum());
+        assert_ne!(worlds[0].checksum(), demo_world(false).checksum());
+    }
+}

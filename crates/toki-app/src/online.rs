@@ -1,0 +1,287 @@
+//! Online 1v1 for the app: settings, the wait for the other player, and
+//! stepping the battle through a [`toki_net::Session`].
+//!
+//! There is no menu yet, so the desktop build reads environment variables.
+//! See `docs/NETCODE.md`.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use toki_net::{
+    Controls, Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, UdpTransport,
+};
+use toki_sim::{BattleWorld, PlayerInput};
+
+use crate::controls::ControlSettings;
+
+/// Player 1 listens on this port and player 2 on the next, unless told
+/// otherwise.
+const FIRST_PORT: u16 = 7001;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnlineSettings {
+    /// 0 or 1.
+    pub player: usize,
+    port: u16,
+    peer: SocketAddr,
+    input_delay: usize,
+}
+
+impl OnlineSettings {
+    /// Reads `TOKI_PLAYER` (1 or 2; turns online play on), `TOKI_PEER` (the
+    /// other machine's `ip` or `ip:port`; default this machine), `TOKI_PORT`
+    /// and `TOKI_INPUT_DELAY` through `get`.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let get = |name| get(name).filter(|v| !v.trim().is_empty());
+        let player = match get("TOKI_PLAYER").as_deref().map(str::trim) {
+            None => return Ok(None),
+            Some("1") => 0,
+            Some("2") => 1,
+            Some(other) => return Err(format!("TOKI_PLAYER is 1 or 2, not `{other}`")),
+        };
+        let default_port = |player: usize| FIRST_PORT + player as u16;
+        let port = match get("TOKI_PORT") {
+            None => default_port(player),
+            Some(v) => v
+                .trim()
+                .parse()
+                .map_err(|_| format!("TOKI_PORT is a port number, not `{v}`"))?,
+        };
+        let peer = match get("TOKI_PEER") {
+            None => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), default_port(1 - player)),
+            Some(v) => {
+                let v = v.trim();
+                v.parse::<SocketAddr>()
+                    .or_else(|_| {
+                        v.parse::<IpAddr>()
+                            .map(|ip| SocketAddr::new(ip, default_port(1 - player)))
+                    })
+                    .map_err(|_| format!("TOKI_PEER is `ip` or `ip:port`, not `{v}`"))?
+            }
+        };
+        let input_delay = match get("TOKI_INPUT_DELAY") {
+            None => SessionConfig::default().input_delay,
+            Some(v) => v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|d| *d <= 10)
+                .ok_or_else(|| format!("TOKI_INPUT_DELAY is 0 to 10 frames, not `{v}`"))?,
+        };
+        Ok(Some(Self {
+            player,
+            port,
+            peer,
+            input_delay,
+        }))
+    }
+}
+
+enum Phase {
+    /// Waiting, with the last complaint about the other player's setup.
+    Lobby(Box<Lobby>, Option<SetupError>),
+    Match(Box<Session>),
+    /// The session could not start.
+    Failed,
+}
+
+/// The online half of a battle, from the moment the stage has loaded.
+pub struct Online {
+    settings: OnlineSettings,
+    phase: Phase,
+}
+
+impl Online {
+    pub fn new(
+        settings: OnlineSettings,
+        stage: &str,
+        controls: &ControlSettings,
+        seed_share: u32,
+    ) -> std::io::Result<Self> {
+        let transport = UdpTransport::new(settings.port, settings.peer)?;
+        log::info!(
+            "online: player {} on port {}, waiting for {}",
+            settings.player + 1,
+            settings.port,
+            settings.peer
+        );
+        let setup = MatchSetup {
+            player: settings.player,
+            stage: stage.to_owned(),
+            controls: Controls {
+                layout: (*controls.layout()).clone(),
+                flick_assist: controls.flick_assist,
+            },
+            seed_share,
+        };
+        Ok(Self {
+            settings,
+            phase: Phase::Lobby(Box::new(Lobby::new(transport, setup)), None),
+        })
+    }
+
+    /// Runs one tick, or as much of it as the other player allows. Returns
+    /// whether the battle moved on.
+    pub fn advance(&mut self, world: &mut BattleWorld, input: PlayerInput) -> bool {
+        if let Phase::Lobby(lobby, last_error) = &mut self.phase {
+            match lobby.poll() {
+                Ok(true) => self.start(world),
+                Ok(false) => {}
+                Err(e) => {
+                    if last_error.as_ref() != Some(&e) {
+                        log::error!("online: {e}");
+                        *last_error = Some(e);
+                    }
+                }
+            }
+        }
+        let Phase::Match(session) = &mut self.phase else {
+            return false;
+        };
+        let progress = session.advance(world, input);
+        for event in session.take_events() {
+            match event {
+                Event::Connected => log::info!("online: connected, fight!"),
+                Event::Interrupted { disconnect_in } => log::warn!(
+                    "online: nothing from the other player; giving up in {:.1} s",
+                    disconnect_in.as_secs_f32()
+                ),
+                Event::Resumed => log::info!("online: the other player is back"),
+                Event::Disconnected => {
+                    log::warn!("online: the other player left; {:?}", session.stats())
+                }
+                Event::Desync { tick, ours, theirs } => log::error!(
+                    "online: DESYNC by tick {tick} ({ours:#018x} here, {theirs:#018x} there): \
+                     the two players no longer see the same fight"
+                ),
+            }
+        }
+        progress == Progress::Stepped
+    }
+
+    fn start(&mut self, world: &mut BattleWorld) {
+        let Phase::Lobby(lobby, _) = std::mem::replace(&mut self.phase, Phase::Failed) else {
+            return;
+        };
+        let config = SessionConfig {
+            input_delay: self.settings.input_delay,
+            ..Default::default()
+        };
+        match lobby.start(world, config) {
+            Ok(session) => self.phase = Phase::Match(Box::new(session)),
+            Err(e) => log::error!("online: {e}"),
+        }
+    }
+
+    /// How much longer than usual the next tick should take.
+    pub fn tick_scale(&self) -> f32 {
+        match &self.phase {
+            Phase::Match(session) => session.tick_scale(),
+            _ => 1.0,
+        }
+    }
+
+    /// One line for the debug overlay.
+    pub fn status(&self) -> String {
+        match &self.phase {
+            Phase::Lobby(_, None) => format!("waiting for player {}", 2 - self.settings.player),
+            Phase::Lobby(_, Some(e)) => e.to_string(),
+            Phase::Match(session) => match session.ping() {
+                Some(ping) => format!("P{} ping {} ms", self.settings.player + 1, ping.as_millis()),
+                None => format!("P{}", self.settings.player + 1),
+            },
+            Phase::Failed => "failed".to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(vars: &[(&str, &str)]) -> Result<Option<OnlineSettings>, String> {
+        OnlineSettings::from_env(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    }
+
+    #[test]
+    fn two_windows_on_one_machine_need_only_the_player() {
+        let one = read(&[("TOKI_PLAYER", "1")]).unwrap().unwrap();
+        let two = read(&[("TOKI_PLAYER", "2")]).unwrap().unwrap();
+        assert_eq!((one.player, two.player), (0, 1));
+        assert_eq!(one.peer.port(), two.port);
+        assert_eq!(two.peer.port(), one.port);
+        assert!(one.peer.ip().is_loopback());
+    }
+
+    /// Both windows' halves in one process, without the windows.
+    #[test]
+    fn two_windows_fight() {
+        use toki_sim::Simulation;
+        use toki_sim::scenario::{ScriptedInputs, demo_world};
+
+        // Not the default ports, which a running game may hold.
+        let mut sides = [
+            ("1", "7951", "127.0.0.1:7952"),
+            ("2", "7952", "127.0.0.1:7951"),
+        ]
+        .map(|(player, port, peer)| {
+            let settings = read(&[
+                ("TOKI_PLAYER", player),
+                ("TOKI_PORT", port),
+                ("TOKI_PEER", peer),
+            ]);
+            let controls = ControlSettings::default();
+            let online = Online::new(settings.unwrap().unwrap(), "BFcel", &controls, 5);
+            (online.expect("the port is free"), demo_world(false))
+        });
+        assert_eq!(sides[0].0.status(), "waiting for player 2");
+
+        // Mash for 400 ticks, then let go until every prediction is settled.
+        let mut script = ScriptedInputs::new(1, 2);
+        let mashing: Vec<_> = (0..400).map(|_| script.next_tick()).collect();
+        let mut ticks = [0; 2];
+        for _ in 0..20_000 {
+            for (p, (online, world)) in sides.iter_mut().enumerate() {
+                let input = mashing.get(ticks[p]).map(|t| t[p]).unwrap_or_default();
+                if ticks[p] < 460 && online.advance(world, input) {
+                    ticks[p] += 1;
+                }
+            }
+            if ticks == [460, 460] {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        assert_eq!(ticks, [460, 460], "the match got stuck");
+        assert_eq!(sides[0].1.checksum(), sides[1].1.checksum());
+        // Player 1's machine saw both of them move.
+        for (now, start) in sides[0].1.fighters.iter().zip(demo_world(false).fighters) {
+            assert_ne!(now.position, start.position, "{}", now.name);
+        }
+    }
+
+    #[test]
+    fn a_remote_address_may_leave_out_the_port() {
+        let s = read(&[("TOKI_PLAYER", "1"), ("TOKI_PEER", "192.168.1.5")]);
+        assert_eq!(s.unwrap().unwrap().peer.to_string(), "192.168.1.5:7002");
+        let s = read(&[("TOKI_PLAYER", "1"), ("TOKI_PEER", "192.168.1.5:9000")]);
+        assert_eq!(s.unwrap().unwrap().peer.to_string(), "192.168.1.5:9000");
+    }
+
+    #[test]
+    fn offline_by_default_and_typos_are_errors() {
+        assert_eq!(read(&[]), Ok(None));
+        assert_eq!(read(&[("TOKI_PEER", "10.0.0.1")]), Ok(None));
+        for vars in [
+            [("TOKI_PLAYER", "3"), ("TOKI_PORT", "")],
+            [("TOKI_PLAYER", "1"), ("TOKI_PORT", "x")],
+            [("TOKI_PLAYER", "1"), ("TOKI_PEER", "somewhere")],
+            [("TOKI_PLAYER", "1"), ("TOKI_INPUT_DELAY", "99")],
+        ] {
+            assert!(read(&vars).is_err(), "{vars:?}");
+        }
+    }
+}

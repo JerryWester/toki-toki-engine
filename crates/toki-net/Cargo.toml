@@ -1,0 +1,18 @@
+[package]
+name = "toki-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rollback sessions for online 1v1 battles over toki-sim"
+
+[dependencies]
+bincode.workspace = true
+ggrs.workspace = true
+log.workspace = true
+serde.workspace = true
+toki-sim.workspace = true
+web-time.workspace = true
+
+# GGRS reads the browser's clock and random numbers.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+ggrs = { workspace = true, features = ["wasm-bindgen"] }

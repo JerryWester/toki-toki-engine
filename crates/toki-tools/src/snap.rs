@@ -220,7 +220,7 @@ fn main() -> Result<(), Error> {
         }
     }
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = wgpu::Instance::new(toki_render::instance_descriptor());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
     log::info!("adapter: {:?}", adapter.get_info());

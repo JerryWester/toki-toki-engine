@@ -114,13 +114,16 @@ when an item lands.
 - Left for other items: camera clamping, and destruction (3F). The parsed
   triangles keep their layer, so both can use them.
 
-### 1G. Rollback session layer (no game logic needed)
-- Build the session on top of the existing `SyncTest`: input delay,
-  prediction, rollback-and-resimulate, desync detection by checksum.
-- Then a transport: WebRTC data channels for web, UDP for native. Start
-  with two local instances.
-- Independent of every other item. Every later sim feature has to keep
-  passing `SyncTest`.
+### 1G. Rollback session layer (native done, web left)
+- Done: `toki-net`, a session on GGRS with input delay, prediction,
+  rollback, time sync and desync detection; a handshake that swaps both
+  players' controls; and a UDP transport. Two desktop windows can fight each
+  other. See `docs/NETCODE.md`, which also lists what is missing.
+- Next: a WebRTC transport for the web build (`matchbox_socket`). Browsers
+  need a small signaling server to find each other, so somebody has to host
+  one.
+- Every later sim feature has to keep passing `SyncTest`. A new per-player
+  option that the sim reads also has to go into `toki_net::Controls`.
 
 ---
 

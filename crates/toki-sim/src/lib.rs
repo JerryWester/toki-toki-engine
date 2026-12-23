@@ -258,6 +258,15 @@ impl BattleWorld {
         };
     }
 
+    /// This world with `player` as the one the camera follows. For drawing
+    /// only: online, both machines must simulate the same `player_index`.
+    pub fn seen_by(&self, player: usize) -> Self {
+        let mut view = self.clone();
+        view.lock_on_target = self.lock_target_of(player);
+        view.player_index = player;
+        view
+    }
+
     pub fn elapsed_seconds(&self) -> f32 {
         self.tick as f32 * FIXED_DT
     }
@@ -324,6 +333,17 @@ mod tests {
         assert!((world.elapsed_seconds() - 1.0).abs() < 1e-5);
         assert!(world.fighters[0].position.z > start.z);
         assert_eq!(world.fighters[1].velocity, Vec3::ZERO);
+    }
+
+    #[test]
+    fn each_player_sees_their_own_side() {
+        let world = BattleWorld::new_training_arena();
+        let hash = checksum::checksum_of::<BattleWorld>;
+        assert_eq!(hash(&world.seen_by(0)), hash(&world));
+        let p2 = world.seen_by(1);
+        assert_eq!((p2.player_index, p2.lock_on_target), (1, Some(0)));
+        // The view's own look-ups still lead both ways.
+        assert_eq!(p2.lock_target_of(0), Some(1));
     }
 
     #[test]
