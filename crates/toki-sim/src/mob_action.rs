@@ -870,6 +870,11 @@ impl MobAction {
         })
     }
 
+    /// Whether the action has run for a tick since it started.
+    pub(crate) fn is_posed(&self) -> bool {
+        self.is_active() && self.prev_frame != -1
+    }
+
     /// Where the clip has turned the body's +Z (x and z), in the last pose
     /// drawn (what the game reads, as this tick's pose is not made yet), or
     /// at the clip's end once the action is over.
@@ -879,7 +884,7 @@ impl MobAction {
         } else {
             self.prev_frame
         };
-        if !self.is_active() || self.prev_frame == -1 {
+        if !self.is_posed() {
             return (0.0, 1.0);
         }
         self.anim_at(frame)

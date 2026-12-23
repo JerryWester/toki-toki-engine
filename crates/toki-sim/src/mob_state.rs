@@ -584,8 +584,11 @@ impl Fighter {
 
     /// `Mob::TurnToRoot` (0x1400c30d0): the body takes over the way the
     /// last action's clip left it facing. An action replaced in the tick it
-    /// started was never posed, and leaves no turn.
+    /// started was never posed: the turn before it still counts.
     fn turn_to_root(&mut self) {
+        if !self.mob_action.is_posed() {
+            return;
+        }
         self.root_turn = 0.0;
         let yaw = self.mob_action.root_yaw();
         if yaw.abs() > ROOT_TURN_MIN {
@@ -646,13 +649,13 @@ impl Fighter {
         self.root_turn
     }
 
-    /// The target is more than 105 degrees off the facing (`Mob +0x2878`).
-    pub(crate) fn target_behind(&self) -> bool {
+    /// Whether the target is more than 105 degrees off the facing.
+    pub(crate) fn is_target_behind(&self) -> bool {
         self.to_target()
             .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1)
     }
 
-    /// [`Self::target_behind`] for an attack's tracking. A stand-in: the
+    /// `target_behind` for an attack's tracking. A stand-in: the
     /// game's fighters block each other, but here an attack can carry the
     /// body through a target it began in front of. One that close still
     /// counts as ahead, so that a combo stays on it.
@@ -662,11 +665,16 @@ impl Fighter {
             && self
                 .to_target()
                 .is_some_and(|d| d.length_squared() <= contact * contact);
-        self.target_behind() && !passed_through
+        self.target_behind && !passed_through
     }
 
     /// `Mob::DelayState` (0x1400e2980): with its back to the target, the
     /// fighter turns around before the new state starts. `next` waits.
+    ///
+    /// While it already turns, only a backhit, an attack that turns by
+    /// itself or a target that is no longer behind lets a new attack
+    /// through. Any other one replaces an attack that waits, and is lost
+    /// if a run does (its button press can still count after the turn).
     fn delay_state(&mut self, next: PendingState) -> bool {
         let input = self.command.head_frame();
         let toward_back = input.dir & dir::CHARA_BACK != 0;
@@ -682,14 +690,22 @@ impl Fighter {
                     && !(input.buttons != 0 && toward_back)
             }
         };
-        if !wanted || !self.target_behind() {
+        if !wanted || !self.target_behind {
             return false;
+        }
+        if self.is_turning_around() && self.pending.is_some() {
+            if let (Some(PendingState::Skill(..)), PendingState::Skill(..)) = (&self.pending, &next)
+            {
+                self.pending = Some(next);
+            }
+            return true;
         }
         if self.homebrew.no_turn_around {
             // An attack still starts facing the target; a run turns by
             // itself.
             if let (PendingState::Skill(..), Some(d)) = (&next, self.to_target()) {
                 self.face_dir(d, true);
+                self.target_behind = false;
             }
             return false;
         }
@@ -705,35 +721,31 @@ impl Fighter {
     /// Starts a BCM command's action, after a turn-around if it needs one.
     pub(crate) fn begin_skill(&mut self, action_id: i32, result: &CommandResult) {
         let next = PendingState::Skill(action_id, *result);
-        if matches!(self.pending, Some(PendingState::Skill(..))) {
-            // Already turning; the newest command counts.
-            self.pending = Some(next);
-        } else if !self.delay_state(next) {
+        if !self.delay_state(next) {
             self.enter_skill(action_id, result);
         }
     }
 
     /// `Mob::UpdateDelayedState` (0x1400e8470): once turned around, enters
-    /// the state that waited. While turning towards a run, any other
-    /// movement still starts at once. Returns whether the turn took the
-    /// tick.
+    /// the state that waited. Until then the game's idle and run states do
+    /// nothing (0x140133943, 0x140132310), so no guard, jump or boost can
+    /// cut the turn short. Returns whether the turn took the tick.
     pub(crate) fn update_delayed_state(&mut self) -> bool {
         if !self.is_turning_around() {
             self.pending = None;
             return false;
         }
-        if self.mob_action.is_current_anim_finished() {
-            match self.pending.take() {
-                Some(PendingState::Skill(id, result)) => self.enter_skill(id, &result),
-                _ => self.change_state(MobStateId::Fw),
-            }
-        } else if matches!(self.pending, Some(PendingState::Run))
-            && let Some(next) = self.check_movement_transition(true, false)
-            && next != MobStateId::Run
-        {
-            self.change_state(next);
+        if !self.mob_action.is_current_anim_finished() {
+            return true;
         }
-        true
+        self.target_behind = false;
+        if let Some(PendingState::Skill(id, result)) = self.pending {
+            self.enter_skill(id, &result);
+            return true;
+        }
+        // Back to idle, which moves on in the same tick.
+        self.change_state(MobStateId::Fw);
+        false
     }
 
     /// Whether a share-state action id exists (see [`Fighter::play`]).
@@ -968,7 +980,7 @@ impl Fighter {
         self.change_state(MobStateId::Skill);
         self.start_action(action_id);
         if prev != MobStateId::Skill {
-            self.state.attacks_front = !self.target_behind();
+            self.state.attacks_front = !self.is_target_behind();
         }
         let states = result.resolved.map_or(0, |e| e.bac_entry_id_1c);
         if states & FROM_JUMP != 0 && prev == MobStateId::Jump && action_id < FIRST_SKILL_ACTION {
@@ -986,8 +998,10 @@ impl Fighter {
             return;
         }
         self.pending = None;
-        if self.state.id == MobStateId::Skill && next != MobStateId::Skill {
-            // Back to neutral: the BCM tree restarts from its root.
+        if next != MobStateId::Skill {
+            // `Mob::SetupState`: the BCM tree restarts from its root. After
+            // a turn-around the game does it on the step from Fw to
+            // `ShootingFw`, in the same tick.
             self.command.reset_bcm_state();
         }
         self.state.prev_id = self.state.id;
@@ -2071,6 +2085,45 @@ mod tests {
         assert!(!f.is_turning_around());
     }
 
+    #[test]
+    fn attacks_still_work_after_one_was_lost_in_a_turn() {
+        let target = at(0.0, 20.0);
+        let mut f = turning_fighter();
+        f.set_bcm(demo_commands());
+        tick(&mut f, 0, 0, target);
+        tick(&mut f, 0, 127, target);
+        assert!(f.is_turning_around());
+        ticks_at(&mut f, 5, 0, target);
+        tick(&mut f, btn::LIGHT, 0, target);
+        assert!(f.command.current_entry().is_some_and(|e| e.bac_id > 0));
+        assert_eq!(f.pending, Some(PendingState::Run));
+        ticks_at(&mut f, 40, 0, target);
+        assert_eq!(f.state.id, MobStateId::Fw);
+        tick(&mut f, btn::LIGHT, 0, target);
+        assert_eq!(f.state.id, MobStateId::Skill);
+    }
+
+    #[test]
+    fn taking_over_a_turn_keeps_the_target_behind_for_the_tick() {
+        let target = at(0.0, 20.0);
+        let mut f = turning_fighter();
+        f.set_bcm(demo_commands());
+        tick(&mut f, 0, 0, target);
+        tick(&mut f, 0, 127, target);
+        ticks_at(&mut f, 18, 0, target);
+        assert!(f.target_behind);
+        tick(&mut f, btn::LIGHT, 127, target);
+        assert!(!f.is_turning_around());
+        assert!(!f.is_target_behind(), "the clip had turned the body");
+        assert!(f.target_behind);
+        tick(&mut f, 0, 0, target);
+        assert!(!f.target_behind);
+    }
+
+    fn demo_commands() -> Arc<crate::BcmSet> {
+        Arc::new(crate::BcmSet::with_base(crate::scenario::demo_bcm()))
+    }
+
     fn ticks_at(f: &mut Fighter, n: usize, stick_y: i8, target: Option<LockTarget>) {
         for _ in 0..n {
             tick(f, 0, stick_y, target);
@@ -2134,14 +2187,33 @@ mod tests {
     }
 
     #[test]
-    fn a_guard_interrupts_the_turn_around() {
+    fn nothing_but_a_backhit_cuts_the_turn_around_short() {
         let target = at(0.0, 20.0);
-        let mut f = turning_fighter();
+        let turning = || {
+            let mut f = turning_fighter();
+            tick(&mut f, 0, 0, target);
+            ticks_at(&mut f, 5, 127, target);
+            assert!(f.is_turning_around());
+            f
+        };
+        for button in [btn::GUARD, btn::BOOST, btn::ASCEND] {
+            let mut f = turning();
+            for _ in 0..15 {
+                tick(&mut f, button, 0, target);
+                assert!(f.is_turning_around(), "button {button:#x}");
+            }
+        }
+
+        // An attack is lost while a run waits.
+        let mut f = turning();
         tick(&mut f, 0, 0, target);
-        ticks_at(&mut f, 5, 127, target);
+        f.begin_skill(30, &CommandResult::default());
         assert!(f.is_turning_around());
-        tick(&mut f, btn::GUARD, 0, target);
-        assert_eq!(f.state.id, MobStateId::Guard);
+        assert_eq!(f.pending, Some(PendingState::Run));
+        // A backhit (stick at the target behind) is not.
+        tick(&mut f, btn::LIGHT, 127, target);
+        f.begin_skill(30, &CommandResult::default());
+        assert_eq!(f.mob_action.action_id(), 30);
         assert!(f.pending.is_none());
     }
 

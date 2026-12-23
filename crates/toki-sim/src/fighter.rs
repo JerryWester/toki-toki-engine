@@ -97,6 +97,10 @@ pub struct Fighter {
     /// How far the last action's clip had turned the body when this action
     /// took that turn over, in radians.
     pub(crate) root_turn: f32,
+    /// `Mob +0x2878`: the target was more than 105 degrees off the facing
+    /// at the start of the tick. An action that starts in the tick and
+    /// takes over a clip's turn does not change it.
+    pub(crate) target_behind: bool,
     /// The state waiting for a turn-around to end.
     pub(crate) pending: Option<PendingState>,
     /// Options that change the game's rules.
@@ -218,6 +222,7 @@ impl Fighter {
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
             root_turn: 0.0,
+            target_behind: false,
             pending: None,
             homebrew: Homebrew::default(),
             hits_dealt: Vec::new(),
@@ -339,6 +344,7 @@ impl Fighter {
         if self.mob_action.is_active() {
             self.mob_action.advance();
         }
+        self.target_behind = self.is_target_behind();
         let (command, view) = self.command_and_view();
         command.update_input(input, &view);
         let result = command.update_command(&view);
@@ -468,6 +474,7 @@ impl Checksum for Fighter {
             command,
             mob_action,
             root_turn,
+            target_behind,
             pending,
             homebrew,
             hits_dealt,
@@ -511,6 +518,7 @@ impl Checksum for Fighter {
         command.checksum(h);
         mob_action.checksum(h);
         root_turn.checksum(h);
+        target_behind.checksum(h);
         pending.checksum(h);
         homebrew.checksum(h);
         hits_dealt.len().checksum(h);
