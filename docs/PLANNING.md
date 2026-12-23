@@ -170,6 +170,8 @@ Fix the five discrepancies from the PR 5 playtest (`PLACEHOLDERS.md`
 ### 2E. Secondary physics (needs 1E)
 - `.scd` cloth and hair simulation for `SCD_*` bones. Render-side only,
   so it doesn't need to be deterministic.
+- Scoped, not started. File layout, unknowns and build order:
+  [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md).
 
 ---
 
