@@ -98,6 +98,18 @@
   - `DemoBegining` / `DemoLoading` / `DemoResult` battle state flow.
   - AI controller parsing `.bai` / `.amk` / skill selection for CPU opponents.
 
+### 1.7 Lock-on & Targeting (`XG::Game::Battle::MobTarget`)
+- **Current state:** a stand-in. `BattleWorld::lock_on_target` is the only lock-on, and it belongs to the fighter at `player_index` (player 1). Its button lets go of the target or takes the first opponent (`update_lock_on`). The other fighter locks back on to player 1 (`lock_target_of`), so player 2's lock-on button does nothing online, and player 2 loses the target whenever player 1 lets go.
+- **In the game:** every `Mob` has its own `MobTarget` (`Mob +0x1fd0`, 0x230 bytes). The decomp has all of its functions written (`src/DBXV2/Game/Battle/MobTarget.cpp` and `MobTargetList.cpp`), though not all match exactly yet; class and member names are guesses.
+  - `UpdateButton`: the lock-on button toggles the lock.
+  - `Select`: takes the nearest target, preferring those that are both within 15 m and on the screen, then near ones, then ones on the screen, then any. Downed allies can come first.
+  - `SelectByStick`: changes to the target the stick points at.
+  - `CheckLost`: drops a target that can no longer be kept, such as one that has been out of range for more than a second (60 frames).
+  - Targets are enemies, allies, stage markers (gates), quest objects and points, and single parts of a giant.
+- **To port:** first a target per fighter, each with their own button; that is enough for a 1v1. The search itself matters once there are more than two fighters.
+- **Watch out for rollback:** `IsOnScreen` reads the player's camera and window size, which differ per machine and are not in `PlayerInput` (only the yaw is). Used as it is, it would desync. What it needs has to travel with the input, or the player's machine picks the target and sends the choice.
+- **On hold** since Dec 22, 2026 (Jerry's call).
+
 ---
 
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
@@ -118,7 +130,7 @@
   - The followed point ignores the pelvis bone, which the game uses when it is higher (some flips and throws).
   - The mouse's pitch factor is the yaw's 0.005; the decomp has 0.05, and the unit of the game's mouse movement is not known.
   - After a reset the camera starts at half the angle limit, to one side of the target line.
-  - The lock-on button takes the first opponent. The game's target search is `MobTarget` in the decomp.
+  - The lock-on button takes the first opponent (1.7).
 - **Not ported:** kind 5 (skill cameras, with 2B), kinds 9, 11, 16, 20 and 24-31, flags 0x100 and 0x1000, the recorded cameras' adjustments for unusual body sizes, camera scenes (`CameraScene`), records 1000 and 1001 and the `+0x10` one for giant transformations, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
 - **Other cameras:** Ssp attacks (`CameraSsp`), one set of cameras per screen (`CameraManager`), events (`CameraEvent`) and scouter (`CameraScouter`).
 
