@@ -209,8 +209,8 @@
   - Whether hiding a slot also hides its physics parts is unverified; they stay visible.
 
 ### 4.3 Secondary Physics (`.scd`, `.fpf`) — Not Implemented
-- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet.
-- `.fpf` (`FpfFile`, `FpfOperator`) facial/part data is not parsed yet.
+- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet. What is known about them: [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md).
+- `.fpf` (`FpfFile`, `FpfOperator`) is not parsed yet. It holds whole-body poses and eye values, not physics.
 
 ---
 
