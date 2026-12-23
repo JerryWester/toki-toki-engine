@@ -2045,10 +2045,14 @@ mod tests {
         assert!(f.is_turning_around());
         assert_eq!(f.facing, Vec3::NEG_Z, "the clip turns the body");
         let mut frames = 1;
+        let (mut yaw, mut folded) = (0.0, 0.0);
         while f.is_turning_around() {
+            (yaw, folded) = (f.mob_action.root_yaw(), f.mob_action.root_yaw_folded());
             tick(&mut f, 0, 127, target);
             frames += 1;
         }
+        // Tracking reads a clip that has turned right around as not turned.
+        assert!(yaw.abs() > 2.9 && folded.abs() < 0.25, "{yaw} {folded}");
         assert_eq!(frames, 28);
         assert!(f.root_turn().abs() > 3.0);
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
