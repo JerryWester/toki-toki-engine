@@ -34,8 +34,6 @@ mod move_flags {
     pub const MODE_WORLD: u32 = 2;
     pub const MODE_STICK: u32 = 4;
     pub const MODE_WARP: u32 = 8;
-    /// Mode 4 reads the stick.
-    pub const USE_STICK: u32 = 0x10;
     /// Turn to the movement.
     pub const TURN: u32 = 0x20;
     /// Level the body out.
@@ -78,10 +76,6 @@ mod air_flags {
 
 /// `MobGetJumpDir`'s cosine for movement: about 16.5 degrees.
 const MOVE_SNAP_COS: f32 = 0.958_82;
-/// Two stick directions closer than this are the same (`g_mob_same_dir`).
-const SAME_DIR_COS: f32 = 0.999_998;
-/// Squared stick tilt below which the held direction is forgotten.
-const LATCH_TILT_SQ: f32 = 0.1;
 /// `g_mob_path_steps`.
 const PATH_STEPS: u32 = 100;
 /// How far a path's control point lies past its end.
@@ -579,10 +573,6 @@ impl Fighter {
         }
         let preview = std::mem::take(&mut self.preview_move);
         let steps = self.mob_action.movement_steps(preview);
-        let on_stick = |s: &MovementStep| s.flags & move_flags::MODE_MASK == move_flags::MODE_STICK;
-        if !steps.iter().any(on_stick) {
-            self.held_dir = None;
-        }
         let mut delta = self.local_to_world(self.mob_action.root_motion());
         for step in steps {
             delta += self.movement_item(&step);
@@ -611,9 +601,12 @@ impl Fighter {
     }
 
     /// Movement mode 4: along the stick, or along the body once it turns
-    /// to the stick by itself.
+    /// to the stick by itself. The stick is read against the camera every
+    /// tick, so a held direction turns with the camera. (The game can keep
+    /// a direction at `Mob +0x1af0`, but only once its target has changed
+    /// for ten ticks on end, `+0x2068`.)
     fn stick_move(&mut self, step: &MovementStep) -> Vec3 {
-        let dir = self.held_stick_dir(step.flags);
+        let dir = self.jump_dir(MOVE_SNAP_COS);
         let turn = step.flags & move_flags::TURN != 0 && !self.strafing;
         let offset = step.offset();
         let own_way = matches!(self.state.id, MobStateId::Run | MobStateId::BoostDash);
@@ -631,32 +624,6 @@ impl Fighter {
             self.face_dir(way, false);
         }
         way * -offset.z + Vec3::Y * offset.y
-    }
-
-    /// The stick's direction in the world. With a target it is kept for as
-    /// long as the stick stays put, so the camera following the target does
-    /// not bend the way (homebrew: it does).
-    fn held_stick_dir(&mut self, flags: u32) -> Vec3 {
-        if flags & move_flags::USE_STICK == 0 {
-            return self.jump_dir(MOVE_SNAP_COS);
-        }
-        let raw = Vec3::new(self.stick_raw.0 as f32, self.stick_raw.1 as f32, 0.0) / 127.0;
-        if raw.length_squared() < LATCH_TILT_SQ
-            || self.target.is_none()
-            || self.homebrew.follow_camera
-        {
-            self.held_dir = None;
-            return self.jump_dir(MOVE_SNAP_COS);
-        }
-        let raw = raw.normalize();
-        match self.held_dir {
-            Some((held, dir)) if held.dot(raw) >= SAME_DIR_COS => dir,
-            _ => {
-                let dir = self.jump_dir(MOVE_SNAP_COS);
-                self.held_dir = Some((raw, dir));
-                dir
-            }
-        }
     }
 }
 
@@ -736,32 +703,27 @@ mod tests {
     }
 
     #[test]
-    fn a_held_direction_stays_in_the_world_unless_it_follows_the_camera() {
+    fn a_held_direction_turns_with_the_camera() {
+        let mut f = attacker(vec![BacTypeItems::Movement(vec![BacMovement {
+            hdr: hdr(0, 100),
+            flags: move_flags::MODE_STICK | 0x10,
+            vel: [0.0, 0.0, -0.2],
+            accel: [0.0; 3],
+        }])]);
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 40.0));
+        let mut moved = Vec3::ZERO;
         // Holds the stick to the right while the camera turns 90 degrees.
-        let last_move = |follow_camera| {
-            let mut f = attacker(vec![BacTypeItems::Movement(vec![BacMovement {
-                hdr: hdr(0, 100),
-                flags: move_flags::MODE_STICK | move_flags::USE_STICK,
-                vel: [0.0, 0.0, -0.2],
-                accel: [0.0; 3],
-            }])]);
-            f.homebrew.follow_camera = follow_camera;
-            let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 40.0));
-            let mut moved = Vec3::ZERO;
-            for i in 0..20 {
-                let input = PlayerInput {
-                    stick_x: 127,
-                    camera_yaw: (i * 0x400).min(0x4000),
-                    ..Default::default()
-                };
-                f.update_command(&input, Some(target));
-                moved = f.action_move();
-            }
-            moved.normalize()
-        };
-        assert!(last_move(false).x > 0.99);
+        for i in 0..20 {
+            let input = PlayerInput {
+                stick_x: 127,
+                camera_yaw: (i * 0x400).min(0x4000),
+                ..Default::default()
+            };
+            f.update_command(&input, Some(target));
+            moved = f.action_move();
+        }
         // Right of a camera that looks along +X.
-        assert!(last_move(true).z < -0.99);
+        assert!(moved.normalize().z < -0.99);
     }
 
     fn homing(speed: f32) -> BacTypeItems {

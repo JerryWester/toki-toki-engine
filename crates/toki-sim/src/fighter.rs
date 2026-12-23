@@ -74,9 +74,6 @@ pub struct Fighter {
     pub stick_world: Vec3,
     /// This tick's stick as the pad reports it.
     pub stick_raw: (i8, i8),
-    /// `Mob +0x1ae0` / `+0x1af0`: the stick direction movement last read,
-    /// and the world direction it stood for.
-    pub held_dir: Option<(Vec3, Vec3)>,
     /// `Mob +0x1bf0`: the homing path being followed.
     pub path: Option<HomingPath>,
     /// Where a warp this tick leaves the body, from the target.
@@ -212,7 +209,6 @@ impl Fighter {
             move_velocity: Vec3::ZERO,
             stick_world: Vec3::ZERO,
             stick_raw: (0, 0),
-            held_dir: None,
             path: None,
             warp_offset: None,
             preview_move: false,
@@ -464,7 +460,6 @@ impl Checksum for Fighter {
             move_velocity,
             stick_world,
             stick_raw,
-            held_dir,
             path,
             warp_offset,
             preview_move,
@@ -507,8 +502,6 @@ impl Checksum for Fighter {
         stick_world.checksum(h);
         stick_raw.0.checksum(h);
         stick_raw.1.checksum(h);
-        held_dir.map(|(raw, _)| raw).checksum(h);
-        held_dir.map(|(_, dir)| dir).checksum(h);
         path.checksum(h);
         warp_offset.checksum(h);
         preview_move.checksum(h);

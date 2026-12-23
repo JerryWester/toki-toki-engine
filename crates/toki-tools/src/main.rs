@@ -786,10 +786,10 @@ fn probe_walls(world: &toki_sim::BattleWorld) {
 const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, ki, jump, descend,
-boost, guard; \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1, TOKI_KEEP_STRAFING=1 and
-TOKI_FOLLOW_CAMERA=1 apply. The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the
-stick goes by the battle camera instead, and \"way\" is the movement's direction on the screen,
-and TOKI_MOVES_EVERY_TICK=1 prints every tick.";
+boost, guard; \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
+The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
+camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
+\"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick.";
 
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
@@ -802,11 +802,14 @@ fn report_moves(
     use std::sync::Arc;
 
     use glam::Vec3;
+    use toki_formats::camera::{
+        CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+    };
     use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
     use toki_sim::mob_action::{AnimBank, slot};
     use toki_sim::{
-        BacSet, BattleWorld, BcmSet, CameraOptions, CameraStick, CameraSystem, FlickAssist, Homebrew, PadLayout,
-        PlayerInput, buttons,
+        BacSet, BattleWorld, BcmSet, CameraOptions, CameraParams, CameraStage, CameraStick, CameraSystem, FlickAssist,
+        Homebrew, PadLayout, PlayerInput, buttons,
     };
 
     let dir = format!("data/chara/{code}/{code}");
@@ -844,11 +847,20 @@ fn report_moves(
     let start = world.fighters[0].position;
     let mut last = None;
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
-    let mut camera = std::env::var_os("TOKI_MOVES_CAMERA").map(|_| {
-        let mut camera = CameraSystem::new(CameraOptions::default());
-        camera.reset(&world);
-        camera
-    });
+    let mut camera = None;
+    if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
+        let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
+        let ids = camera_ids(&cpk.read(CHARA_SPEC_PATH)?, model.id, 0)?.ok_or("no camera values")?;
+        let table = CameraTable::parse(&cpk.read(CAMERA_PATH)?)?;
+        let params = CameraParams::from_table(&table, ids).ok_or("no camera values")?;
+        for f in &mut world.fighters {
+            f.size_class = model.size;
+        }
+        let mut c = CameraSystem::new(CameraOptions::default());
+        c.set_stage(params, Arc::new(CameraStage::default()));
+        c.reset(&world);
+        camera = Some(c);
+    }
     for step in script.split_whitespace() {
         let (frames, held) = step.split_once(':').unwrap_or((step, ""));
         let mut input = PlayerInput::default();
@@ -892,7 +904,7 @@ fn report_moves(
                 camera.update(&world, &CameraStick::default());
                 if d.x != 0.0 || d.z != 0.0 {
                     let turn = (d.x.atan2(d.z) - yaw).sin_cos();
-                    way = format!(" way {:.0}", turn.0.atan2(turn.1).to_degrees());
+                    way = format!(" camera {:.1} way {:.0}", yaw.to_degrees(), turn.0.atan2(turn.1).to_degrees());
                 }
             }
             let f = &world.fighters[0];

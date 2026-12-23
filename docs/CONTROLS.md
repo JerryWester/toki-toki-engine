@@ -65,9 +65,6 @@ environment, so it always plays by the game's rules):
   instead, then starts.
 - `TOKI_KEEP_STRAFING=1`: in the air, the fighter keeps facing its target and
   strafing at any distance. The game switches to flying freely beyond 5 m.
-- `TOKI_FOLLOW_CAMERA=1`: a held direction turns with the camera, so holding
-  right keeps moving right on the screen. Locked on, the game takes the
-  direction when the stick moves and then keeps it in the world.
 
 In the sim they are `Homebrew` on each `Fighter`. Online, each player's options
 are sent along with their controls (`toki_net::Controls`), and apply to that
