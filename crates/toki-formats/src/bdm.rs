@@ -76,8 +76,9 @@ pub struct BdmSubEntry {
     /// Kind of reaction: 6 and 0x15 count as their own knock-away kind, 0xa
     /// is a grab, 0x14 the heavy stamina break, 0x16 never sent online.
     pub damage_type: u16,
-    /// Usually 100. The decomp names the field after it the amount, but that
-    /// one is 0 throughout `CMN.bdm`.
+    /// Added to the damage of the hitbox item itself (`Mob::vf70`), so it is
+    /// often 0, as throughout `CMN.bdm`. Not to be mixed up with the unknown
+    /// value before it at +0x02, which is usually 100.
     pub damage_amount: u16,
     pub damage_special: u16,
     /// Push along the hit direction, per frame, and how fast it fades
@@ -130,7 +131,7 @@ impl BdmSubEntry {
         }
         Ok(Self {
             damage_type: u16_at(&raw, 0x00)?,
-            damage_amount: u16_at(&raw, 0x02)?,
+            damage_amount: u16_at(&raw, 0x04)?,
             damage_special: u16_at(&raw, 0x06)?,
             push_speed: f32_at(&raw, 0x28)?,
             push_decay: f32_at(&raw, 0x2C)?,
@@ -227,7 +228,8 @@ mod tests {
             for k in 0..BDM_SUB_ENTRY_COUNT {
                 let s = o + 4 + k * BDM_SUB_ENTRY_SIZE;
                 let amount = (i * 100 + k) as u16;
-                d[s + 2..s + 4].copy_from_slice(&amount.to_le_bytes());
+                d[s + 2..s + 4].copy_from_slice(&9999u16.to_le_bytes());
+                d[s + 4..s + 6].copy_from_slice(&amount.to_le_bytes());
                 d[s + 0x28..s + 0x2C].copy_from_slice(&0.25f32.to_le_bytes());
                 d[s + 0x44..s + 0x48].copy_from_slice(&(-1.5f32).to_le_bytes());
                 d[s + 0x50..s + 0x52].copy_from_slice(&(-1i16).to_le_bytes());

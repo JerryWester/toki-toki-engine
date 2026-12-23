@@ -513,7 +513,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let versions = if wanted.is_some() { e.sub_entries.len() } else { 1 };
                 for (k, s) in e.sub_entries[..versions].iter().enumerate() {
                     println!(
-                        "{:>5}.{k} type={:#04x} damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x}",
+                        "{:>5}.{k} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x}",
                         e.id, s.damage_type, s.damage_amount, s.push_speed, s.push_decay,
                         s.launch, s.launch_accel_y, s.invincible_time, s.status, s.flags
                     );

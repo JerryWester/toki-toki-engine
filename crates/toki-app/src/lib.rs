@@ -554,7 +554,7 @@ impl App {
             let name = |i: usize| self.world.fighters[i].name;
             let action = self.world.fighters[hit.attacker].mob_action.action_id();
             log::info!(
-                "{} hits {}: action {action} hitbox {}, {:?} BDM {} version {}, damage {:?}",
+                "{} hits {}: action {action} hitbox {}, {:?} BDM {} version {}, added damage {:?}",
                 name(hit.attacker),
                 name(hit.victim),
                 hit.item,
