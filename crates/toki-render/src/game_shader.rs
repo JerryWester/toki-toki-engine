@@ -1111,8 +1111,10 @@ fn is_material_cbuffer(cb: &ConstantBuffer) -> bool {
 /// Which character texture a translated shader's texture slot reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureRole {
-    /// `DATA000`: the paint / line mask map (`Texture_ImageSampler1`).
-    Data,
+    /// `Texture_ImageSampler<n>`: the submesh's nth texture. The toon shaders
+    /// keep their paint / line map in slot 1, and the hair shaders a mask in
+    /// slot 2 that scales the light, rim and specular.
+    Slot(usize),
     /// The `.dyt.emb` toon ramp (`Texture_SamplerToon`, and the temp slot 14
     /// that the toon shaders sample with the same layout).
     Toon,
@@ -1123,14 +1125,19 @@ pub enum TextureRole {
     White,
 }
 
+/// The `n` of `Texture_ImageSampler<n>` or `State_ImageSampler<n>`.
+fn image_sampler_index(name: &str) -> Option<usize> {
+    name.split_once("ImageSampler")?.1.parse().ok()
+}
+
 pub fn texture_role(name: Option<&str>, register: u32) -> TextureRole {
     let name = name.unwrap_or("");
     if name.contains("SamplerToon") || register == 4 || register == 14 {
         TextureRole::Toon
     } else if name.ends_with("Temp15") || register == 15 {
         TextureRole::EnvironmentToon
-    } else if name.ends_with("ImageSampler1") || register == 1 {
-        TextureRole::Data
+    } else if let Some(slot) = image_sampler_index(name) {
+        TextureRole::Slot(slot)
     } else {
         TextureRole::White
     }
@@ -1167,8 +1174,7 @@ pub fn stage_texture_role(name: Option<&str>) -> Option<StageTextureRole> {
     if name.ends_with("SamplerProjectionMap") {
         return Some(StageTextureRole::Refraction);
     }
-    let (_, index) = name.split_once("ImageSampler")?;
-    index.parse().ok().map(StageTextureRole::Slot)
+    image_sampler_index(name).map(StageTextureRole::Slot)
 }
 
 #[cfg(test)]
@@ -1426,5 +1432,21 @@ mod tests {
             Some(StageTextureRole::Reflection)
         );
         assert_eq!(stage_texture_role(None), None);
+    }
+
+    #[test]
+    fn character_texture_slots_follow_the_shader_names() {
+        let role = |name, register| texture_role(Some(name), register);
+        assert_eq!(role("Texture_ImageSampler0", 0), TextureRole::Slot(0));
+        assert_eq!(role("Texture_ImageSampler1", 1), TextureRole::Slot(1));
+        // The mask of the hair shaders.
+        assert_eq!(role("State_ImageSampler2", 2), TextureRole::Slot(2));
+        assert_eq!(role("Texture_SamplerToon", 4), TextureRole::Toon);
+        assert_eq!(role("Texture_ImageSamplerTemp14", 14), TextureRole::Toon);
+        assert_eq!(
+            role("Texture_ImageSamplerTemp15", 15),
+            TextureRole::EnvironmentToon
+        );
+        assert_eq!(role("Texture_SamplerReflect", 5), TextureRole::White);
     }
 }

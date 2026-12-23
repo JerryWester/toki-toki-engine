@@ -762,16 +762,19 @@ fn fill_constants(
     }
 }
 
-fn stage_sampler(device: &wgpu::Device, u: TextureAddress, v: TextureAddress) -> wgpu::Sampler {
-    let mode = |a| match a {
+pub(crate) fn address_mode(address: TextureAddress) -> wgpu::AddressMode {
+    match address {
         TextureAddress::Wrap => wgpu::AddressMode::Repeat,
         TextureAddress::Mirror => wgpu::AddressMode::MirrorRepeat,
         TextureAddress::Clamp => wgpu::AddressMode::ClampToEdge,
-    };
+    }
+}
+
+fn stage_sampler(device: &wgpu::Device, u: TextureAddress, v: TextureAddress) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("stage-sampler"),
-        address_mode_u: mode(u),
-        address_mode_v: mode(v),
+        address_mode_u: address_mode(u),
+        address_mode_v: address_mode(v),
         address_mode_w: wgpu::AddressMode::Repeat,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,

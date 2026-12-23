@@ -1,5 +1,7 @@
 //! GPU resources and pose evaluation for skinned Xenoverse 2 character models.
 
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use toki_formats::chara::{CharaAsset, CharaTexture};
@@ -7,6 +9,7 @@ use toki_formats::dds::RgbaImage;
 use toki_formats::ean::{
     AnimLayerBlender, AnimationSequencer, Ean, EanComposition, apply_pose_to_skeleton,
 };
+use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
 use wgpu::util::DeviceExt;
 
@@ -19,6 +22,7 @@ pub const MAX_BONES: usize = 192;
 
 use crate::camera::{SceneTargets, SceneView};
 use crate::shadow::ShadowMap;
+use crate::stage::address_mode;
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -187,16 +191,7 @@ impl CharaPipeline {
             cache: None,
         });
 
-        let data_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("chara-data-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let data_sampler = slot_sampler(device, TextureAddress::Wrap, TextureAddress::Wrap);
 
         let dyt_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("chara-dyt-sampler"),
@@ -356,6 +351,14 @@ impl CharaGpu {
         let mut shared_cbuffers = SharedCbuffers::default();
         let scene_textures = SceneTextures::new(device, queue, &shared.shadow);
 
+        let mut slot_samplers: HashMap<(TextureAddress, TextureAddress), wgpu::Sampler> =
+            HashMap::new();
+        for slot in asset.draws.iter().flat_map(|d| d.material.slots).flatten() {
+            slot_samplers
+                .entry((slot.address_u, slot.address_v))
+                .or_insert_with(|| slot_sampler(device, slot.address_u, slot.address_v));
+        }
+
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut draws = Vec::with_capacity(asset.draws.len());
@@ -440,7 +443,7 @@ impl CharaGpu {
                 .and_then(|technique| {
                     let material = DrawMaterial {
                         emm: d.emm.clone(),
-                        tiles: Vec::new(),
+                        tiles: m.tiles.to_vec(),
                         mirrored: false,
                     };
                     GameDraw::new(
@@ -461,8 +464,14 @@ impl CharaGpu {
                                 return None;
                             }
                             Some(match texture_role(b.name.as_deref(), b.register) {
-                                TextureRole::Data => {
-                                    &raw_views[m.data_tex.unwrap_or(neutral_data_idx)]
+                                TextureRole::Slot(i) => {
+                                    let missing = if i == 1 {
+                                        neutral_data_idx
+                                    } else {
+                                        white_dyt_idx
+                                    };
+                                    let slot = m.slots.get(i).copied().flatten();
+                                    &raw_views[slot.map_or(missing, |s| s.texture)]
                                 }
                                 TextureRole::Toon => &raw_views[m.dyt_tex.unwrap_or(white_dyt_idx)],
                                 TextureRole::EnvironmentToon => &raw_views[environment_idx],
@@ -474,7 +483,14 @@ impl CharaGpu {
                                 TextureRole::Toon | TextureRole::EnvironmentToon => {
                                     &shared.dyt_sampler
                                 }
-                                _ => &shared.data_sampler,
+                                TextureRole::Slot(i) => m
+                                    .slots
+                                    .get(i)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|s| slot_samplers.get(&(s.address_u, s.address_v)))
+                                    .unwrap_or(&shared.data_sampler),
+                                TextureRole::White => &shared.data_sampler,
                             })
                         },
                     )
@@ -747,6 +763,20 @@ fn samp_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
+}
+
+/// The sampler of a texture slot, with the address modes its submesh gives.
+fn slot_sampler(device: &wgpu::Device, u: TextureAddress, v: TextureAddress) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("chara-slot-sampler"),
+        address_mode_u: address_mode(u),
+        address_mode_v: address_mode(v),
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    })
 }
 
 fn upload_chara_texture(
