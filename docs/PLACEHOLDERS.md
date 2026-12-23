@@ -112,6 +112,21 @@
   - `DemoBegining` / `DemoLoading` / `DemoResult` battle state flow.
   - AI controller parsing `.bai` / `.amk` / skill selection for CPU opponents.
 
+### 1.7 Lock-on & Targeting (`XG::Game::Battle::MobTarget`)
+- **Current state:** a stand-in. `BattleWorld::lock_on_target` is the only lock-on, and it belongs to the fighter at `player_index` (player 1). Its button lets go of the target or takes the first opponent (`update_lock_on`). The other fighter locks back on to player 1 (`lock_target_of`), so player 2's lock-on button does nothing online, and player 2 loses the target whenever player 1 lets go.
+- **In the game:** every `Mob` has its own `MobTarget` (`Mob +0x1fd0`, 0x230 bytes). The decomp has all of its functions written (`src/DBXV2/Game/Battle/MobTarget.cpp` and `MobTargetList.cpp`), though not all match exactly yet; class and member names are guesses.
+  - `UpdateButton`: the lock-on button toggles the lock.
+  - `Collect`: lists what can be aimed at: in range, and with nothing of the stage between the two fighters (a ray from body point 2 to body point 2, probably the heads, against the layers that stop the camera; `sub_1401441f0` with 0x16). This is why a fighter behind cover cannot be locked on to.
+  - `Select`: takes the nearest of them, preferring enemies that are both within 10 m and on the screen, then near ones, then ones on the screen, then any. Downed allies can come first (within 15 m).
+  - An attack without a target (BAC 300 to 409, or 435) locks on by itself, but only to an enemy within 10 m and on the screen (`Search`).
+  - `SelectByStick`: changes to the target the stick points at.
+  - `CheckLost`: drops a target that can no longer be kept, such as one that has been out of range for more than a second (60 frames). Nothing found in it drops a target that goes behind cover.
+  - Targets are enemies, allies, stage markers (gates), quest objects and points, and single parts of a giant.
+- **To port:** first a target per fighter, each with their own button; that is enough for a 1v1. The search itself matters once there are more than two fighters.
+- **Rollback:** the cover check is safe. It needs only positions, poses and the stage, which both machines have. The sim has to get the stage's camera-stopping triangles (`layer::stops_camera`), which only the camera has now, and once stages can be destroyed (3F), what is destroyed has to be sim state.
+- **The screen check is not.** `IsOnScreen` reads the player's camera and window size, which differ per machine and are not in `PlayerInput` (only the yaw is). In a 1v1 it decides only the automatic lock of an attack, since the button takes the one opponent either way. Fix: each machine tests its own screen and sends the answer in one of the 12 unused bits of `PlayerInput::buttons`; the sim reads the bit and never the camera. `SelectByStick` works on screen positions too; with more than two fighters, the machine should send the chosen target instead.
+- **On hold** since Dec 22, 2026 (Jerry's call).
+
 ---
 
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
@@ -133,7 +148,7 @@
   - The mouse's pitch factor is the yaw's 0.005; the decomp has 0.05, and the unit of the game's mouse movement is not known.
   - After a reset the camera starts at half the angle limit, to one side of the target line.
   - The engine updates the camera 60 times a second. The game does so once per drawn frame, and most of its steps are not scaled by time: the turn towards the target line, the follow rates, the way back to the angle limit (0.006 rad) and the zoom. So its camera turns and follows faster at a higher frame rate. `orig/holding_forward.mkv` fits about 144 frames a second (uneven steps in a 60 fps recording, and the match at 2.4 updates per tick). With the game capped at 60 fps the swings are gone, as Jerry checked (`orig/holding_forward_2.mkv`). Jerry chose to keep the engine at 60 (Dec 23).
-  - The lock-on button takes the first opponent. The game's target search is `MobTarget` in the decomp.
+  - The lock-on button takes the first opponent (1.7).
 - **Not ported:** kind 5 (skill cameras, with 2B), kinds 9, 11, 16, 20 and 24-31, flags 0x100 and 0x1000, the recorded cameras' adjustments for unusual body sizes, camera scenes (`CameraScene`), records 1000 and 1001 and the `+0x10` one for giant transformations, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
 - **Other cameras:** Ssp attacks (`CameraSsp`), one set of cameras per screen (`CameraManager`), events (`CameraEvent`) and scouter (`CameraScouter`).
 
@@ -209,8 +224,8 @@
   - Whether hiding a slot also hides its physics parts is unverified; they stay visible.
 
 ### 4.3 Secondary Physics (`.scd`, `.fpf`) — Not Implemented
-- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet.
-- `.fpf` (`FpfFile`, `FpfOperator`) facial/part data is not parsed yet.
+- `SCD_*` bones (hair strands, Goku's obi, Vegeta's armor skirt, capes) are merged into the skeleton at their rest transforms (`compute_scd_bind_offset`) but do not simulate dynamic cloth/hair physics from `.scd` files yet. What is known about them: [SECONDARY_PHYSICS.md](SECONDARY_PHYSICS.md).
+- `.fpf` (`FpfFile`, `FpfOperator`) is not parsed yet. It holds whole-body poses and eye values, not physics.
 
 ---
 
