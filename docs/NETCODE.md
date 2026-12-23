@@ -1,0 +1,88 @@
+# Online play
+
+Online 1v1 uses rollback netcode. Each machine runs the whole battle, sends
+only its own player's inputs, and guesses the other player's. When a guess was
+wrong, it goes back to the last correct tick and plays the ticks since again.
+That needs a deterministic sim; the rules are in [DETERMINISM.md](DETERMINISM.md).
+
+This is not how Xenoverse 2 does it (one machine hosts the battle there).
+
+## Try it
+
+On one machine, open two terminals. The first window is player 1, the second
+player 2:
+
+```powershell
+$env:TOKI_PLAYER = "1"; cargo run -p toki-app --bin toki-desktop
+$env:TOKI_PLAYER = "2"; cargo run -p toki-app --bin toki-desktop
+```
+
+The window in front gets the keyboard and the gamepad. The battle stands still
+until both have loaded the stage. The window title shows the ping, and the log
+shows when a player connects, leaves or desyncs.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `TOKI_PLAYER` | `1` or `2`. Turns online play on | offline |
+| `TOKI_PEER` | The other machine: `ip` or `ip:port` | this machine |
+| `TOKI_PORT` | UDP port to listen on | 7001 for player 1, 7002 for player 2 |
+| `TOKI_INPUT_DELAY` | Frames from press to effect, 0 to 10 | 2 |
+
+Between two machines, set `TOKI_PEER` on both. There is no NAT traversal: over
+the internet, forward each machine's UDP port or use a VPN such as Tailscale.
+Both players need the same `TOKI_STAGE`, the same build and the same
+`data.cpk`. Stages cannot be switched during an online battle.
+
+## How it is built
+
+The session logic is [GGRS](https://github.com/gschup/ggrs), a Rust version of
+GGPO. `crates/toki-net` connects it to the sim:
+
+- **`Transport`** moves packets between the two players and may lose or reorder
+  them. `UdpTransport` is the native one.
+- **`Lobby`** swaps the match setup first. The sim reads things that are not in
+  the inputs, so both machines need them: both players' button layouts and
+  flick assist, the stage, and a random seed made from both sides' numbers. It
+  refuses a player with another stage, the same player number, or a build whose
+  sim behaves differently (it compares a checksum of two seconds of scripted
+  fighting).
+- **`Session::advance`** replaces `BattleWorld::step`. It returns `Waiting`
+  without a new tick when the other player is more than 8 ticks behind.
+- The player who is ahead runs 10% slower until both are level
+  (`Session::tick_scale`).
+- Every 10 ticks, the machines compare a checksum of a tick that both know all
+  inputs for. A mismatch is a desync, and is logged as an error.
+
+The camera yaw is part of the input only because the stick is relative to it.
+The session drops it while the stick is neutral, or a turning camera would make
+every prediction wrong.
+
+Rolling back 8 ticks costs about 0.2 ms in a release build with the demo
+characters.
+
+## Rules for new sim features
+
+- A per-player option that changes the sim (like the flick assist) goes into
+  `toki_net::Controls` and its wire format in `setup.rs`. Raise `PROTOCOL`
+  there. An option that is left out works offline and desyncs online.
+- `BattleWorld::player_index` is part of the synced state, so it is 0 on both
+  machines. Code that asks "which fighter is mine" for drawing uses
+  `BattleWorld::seen_by`.
+- After a rollback, things that already happened can turn out not to have.
+  Sound, effects and hit messages must allow for that.
+
+## Tests
+
+`cargo test -p toki-net` plays scripted fights between two sessions, over a
+link with delay, reordering and 20% loss, and over real UDP. The result must be
+bit-identical to the same inputs played offline.
+
+## Missing
+
+- **Web.** The browser needs a WebRTC transport (`matchbox_socket`) and a
+  signaling server where the two players find each other.
+- **Different game files.** Two players with different (modded) `data.cpk`
+  files connect and then desync; the lobby does not compare the files.
+- **Player 2's lock-on button.** The sim has one lock-on, which player 1
+  controls. It needs a target per fighter (`MobTarget`).
+- Menus, matchmaking, rematches, rejoining after a disconnect, spectators.
