@@ -102,12 +102,15 @@
 - **Current state:** a stand-in. `BattleWorld::lock_on_target` is the only lock-on, and it belongs to the fighter at `player_index` (player 1). Its button lets go of the target or takes the first opponent (`update_lock_on`). The other fighter locks back on to player 1 (`lock_target_of`), so player 2's lock-on button does nothing online, and player 2 loses the target whenever player 1 lets go.
 - **In the game:** every `Mob` has its own `MobTarget` (`Mob +0x1fd0`, 0x230 bytes). The decomp has all of its functions written (`src/DBXV2/Game/Battle/MobTarget.cpp` and `MobTargetList.cpp`), though not all match exactly yet; class and member names are guesses.
   - `UpdateButton`: the lock-on button toggles the lock.
-  - `Select`: takes the nearest target, preferring those that are both within 15 m and on the screen, then near ones, then ones on the screen, then any. Downed allies can come first.
+  - `Collect`: lists what can be aimed at: in range, and with nothing of the stage between the two fighters (a ray from body point 2 to body point 2, probably the heads, against the layers that stop the camera; `sub_1401441f0` with 0x16). This is why a fighter behind cover cannot be locked on to.
+  - `Select`: takes the nearest of them, preferring enemies that are both within 10 m and on the screen, then near ones, then ones on the screen, then any. Downed allies can come first (within 15 m).
+  - An attack without a target (BAC 300 to 409, or 435) locks on by itself, but only to an enemy within 10 m and on the screen (`Search`).
   - `SelectByStick`: changes to the target the stick points at.
-  - `CheckLost`: drops a target that can no longer be kept, such as one that has been out of range for more than a second (60 frames).
+  - `CheckLost`: drops a target that can no longer be kept, such as one that has been out of range for more than a second (60 frames). Nothing found in it drops a target that goes behind cover.
   - Targets are enemies, allies, stage markers (gates), quest objects and points, and single parts of a giant.
 - **To port:** first a target per fighter, each with their own button; that is enough for a 1v1. The search itself matters once there are more than two fighters.
-- **Watch out for rollback:** `IsOnScreen` reads the player's camera and window size, which differ per machine and are not in `PlayerInput` (only the yaw is). Used as it is, it would desync. What it needs has to travel with the input, or the player's machine picks the target and sends the choice.
+- **Rollback:** the cover check is safe. It needs only positions, poses and the stage, which both machines have. The sim has to get the stage's camera-stopping triangles (`layer::stops_camera`), which only the camera has now, and once stages can be destroyed (3F), what is destroyed has to be sim state.
+- **The screen check is not.** `IsOnScreen` reads the player's camera and window size, which differ per machine and are not in `PlayerInput` (only the yaw is). In a 1v1 it decides only the automatic lock of an attack, since the button takes the one opponent either way. Fix: each machine tests its own screen and sends the answer in one of the 12 unused bits of `PlayerInput::buttons`; the sim reads the bit and never the camera. `SelectByStick` works on screen positions too; with more than two fighters, the machine should send the chosen target instead.
 - **On hold** since Dec 22, 2026 (Jerry's call).
 
 ---
