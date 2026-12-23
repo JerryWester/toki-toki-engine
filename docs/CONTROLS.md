@@ -60,8 +60,9 @@ Changes to the game's own rules, for your own fighter. Off by default, and set w
 environment variables for now (`1` turns one on; the web build has no
 environment, so it always plays by the game's rules):
 
-- `TOKI_NO_TURN_AROUND=1`: no turn-around animation before running, or before
-  attacking out of a run, with the back to the target.
+- `TOKI_NO_TURN_AROUND=1`: no turn-around animation before running or
+  attacking with the back to the target. An attack faces the target at once
+  instead, then starts.
 - `TOKI_KEEP_STRAFING=1`: in the air, the fighter keeps facing its target and
   strafing at any distance. The game switches to flying freely beyond 5 m.
 

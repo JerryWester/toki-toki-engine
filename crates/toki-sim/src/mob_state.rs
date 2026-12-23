@@ -16,8 +16,10 @@
 //! step or an attack (`activator_state_allows`), and their actions warp or
 //! home in on the target by themselves.
 //!
-//! Not modeled: guard deflects, guard dash/run modes, ki-blast idle
-//! (`ShootingFw`), suite height, Limit Burst, Flash Revive, stamina drain
+//! In the game, a fighter with a target idles in `ShootingFw` (0x0d) from
+//! the fifth frame on (`Mob +0x64 & 1`) and not in Fw. Here Fw covers both.
+//!
+//! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive, stamina drain
 //! and break, transformations, giant and replay modes.
 
 use std::f32::consts::{FRAC_PI_4, FRAC_PI_6};
@@ -673,17 +675,25 @@ impl Fighter {
             PendingState::Skill(_, result) => {
                 /// Entry `+0x2e`: the attack turns by itself.
                 const NO_TURN: u16 = 2;
-                self.state.id == MobStateId::Run
+                // Idle with a target is the game's `ShootingFw`, which waits
+                // for the turn like Run does.
+                matches!(self.state.id, MobStateId::Fw | MobStateId::Run)
                     && result.resolved.is_none_or(|e| e.aux_22[6] != NO_TURN)
                     && !(input.buttons != 0 && toward_back)
             }
         };
-        if !wanted
-            || !self.target_behind()
-            || self.homebrew.no_turn_around
-            || self.turn.abs() > TURN_SETTLED
-            || !self.mob_action.has_action(TURN_AROUND)
-        {
+        if !wanted || !self.target_behind() {
+            return false;
+        }
+        if self.homebrew.no_turn_around {
+            // An attack still starts facing the target; a run turns by
+            // itself.
+            if let (PendingState::Skill(..), Some(d)) = (&next, self.to_target()) {
+                self.face_dir(d, true);
+            }
+            return false;
+        }
+        if self.turn.abs() > TURN_SETTLED || !self.mob_action.has_action(TURN_AROUND) {
             return false;
         }
         self.start_action(TURN_AROUND);
@@ -2097,6 +2107,30 @@ mod tests {
         assert_eq!(f.state.id, MobStateId::Skill);
         assert_eq!(f.mob_action.action_id(), 30);
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
+    }
+
+    #[test]
+    fn an_attack_from_idle_turns_to_the_target_first() {
+        let target = at(0.0, 20.0);
+        let mut f = turning_fighter();
+        ticks_at(&mut f, 10, 0, target);
+        assert_eq!(f.state.id, MobStateId::Fw);
+        f.begin_skill(30, &CommandResult::default());
+        assert!(f.is_turning_around());
+        ticks_at(&mut f, 28, 0, target);
+        assert_eq!(f.mob_action.action_id(), 30);
+        assert!(f.facing.z > 0.99, "facing {}", f.facing);
+
+        // Without the animation, it faces the target at once.
+        for stick_y in [0, -127] {
+            let mut f = turning_fighter();
+            f.homebrew.no_turn_around = true;
+            ticks_at(&mut f, 20, stick_y, target);
+            assert_eq!(f.facing, Vec3::NEG_Z);
+            f.begin_skill(30, &CommandResult::default());
+            assert_eq!(f.mob_action.action_id(), 30);
+            assert!(f.facing.z > 0.99, "facing {}", f.facing);
+        }
     }
 
     #[test]
