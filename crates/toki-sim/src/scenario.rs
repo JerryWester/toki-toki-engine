@@ -313,7 +313,7 @@ pub fn demo_bdm() -> BdmFile {
         b[o..o + 4].copy_from_slice(&(id as u32).to_le_bytes());
         for k in 0..BDM_SUB_ENTRY_COUNT {
             let damage = (id * 10 + k) as u16;
-            let at = o + 4 + k * BDM_SUB_ENTRY_SIZE + 2;
+            let at = o + 4 + k * BDM_SUB_ENTRY_SIZE + 4;
             b[at..at + 2].copy_from_slice(&damage.to_le_bytes());
         }
     }
