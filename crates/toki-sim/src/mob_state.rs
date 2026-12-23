@@ -20,7 +20,7 @@
 //! (`ShootingFw`), suite height, Limit Burst, Flash Revive, stamina drain
 //! and break, transformations, giant and replay modes.
 
-use std::f32::consts::{FRAC_PI_4, FRAC_PI_6, PI};
+use std::f32::consts::{FRAC_PI_4, FRAC_PI_6};
 
 use glam::Vec3;
 
@@ -28,8 +28,7 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::command::{CommandResult, dir};
 use crate::fighter::Fighter;
 use crate::input::buttons as btn;
-use crate::math;
-use crate::mob_move::{TURN_RATE, pitch_of};
+use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
@@ -106,6 +105,9 @@ const TURN_AROUND: i32 = 0xcc;
 /// turn-around. The game asks whether the facing was set since the last
 /// frame (`Mob +0x5c & 4`).
 const TURN_SETTLED: f32 = 0.01;
+
+/// `g_mob_turn_min`: the smallest turn of a clip that turns the body.
+pub(crate) const ROOT_TURN_MIN: f32 = 0.000_174_533;
 
 /// Offsets into the jump action table (`GetActionTableId`): five phases each
 /// for a jump on the spot, forward and backward.
@@ -390,6 +392,8 @@ pub struct MobShareState {
     /// Jump `m_heldTime38`.
     held_time: f32,
     jump: JumpMotion,
+    /// Skill: the target was not behind when the attacks began.
+    attacks_front: bool,
 }
 
 /// A jump's own movement (`Mob +0x1a90` and `MobShareStateJump`'s members),
@@ -456,6 +460,7 @@ impl Default for MobShareState {
             dash_ascend: false,
             held_time: 0.0,
             jump: JumpMotion::default(),
+            attacks_front: false,
         }
     }
 }
@@ -507,6 +512,7 @@ impl Checksum for MobShareState {
             dash_ascend,
             held_time,
             jump,
+            attacks_front,
         } = self;
         id.checksum(h);
         prev_id.checksum(h);
@@ -525,6 +531,7 @@ impl Checksum for MobShareState {
         dash_ascend.checksum(h);
         held_time.checksum(h);
         jump.checksum(h);
+        attacks_front.checksum(h);
     }
 }
 
@@ -569,15 +576,20 @@ impl Fighter {
         if !self.airborne {
             self.pitch_to = 0.0;
         }
-        if self.is_turning_around() {
-            // `Mob::TurnToRoot` (0x1400c30d0): the body now faces the way
-            // the clip left it. The game does this after every action.
-            let (s, c) = math::sin_cos(self.mob_action.root_yaw().unwrap_or(PI));
-            self.facing = self
-                .local_to_world(Vec3::new(-s, 0.0, -c))
-                .normalize_or(self.facing);
-        }
+        self.turn_to_root();
         self.mob_action.start_action(action_id);
+    }
+
+    /// `Mob::TurnToRoot` (0x1400c30d0): the body takes over the way the
+    /// last action's clip left it facing. An action replaced in the tick it
+    /// started was never posed, and leaves no turn.
+    fn turn_to_root(&mut self) {
+        self.root_turn = 0.0;
+        let yaw = self.mob_action.root_yaw();
+        if yaw.abs() > ROOT_TURN_MIN {
+            self.facing = rotate_y(self.facing, yaw).normalize_or(self.facing);
+            self.root_turn = yaw;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -626,10 +638,29 @@ impl Fighter {
         self.mob_action.action_id() == TURN_AROUND
     }
 
-    /// The action before this one was the turn-around, whose turn the body
-    /// has taken over.
-    pub fn just_turned_around(&self) -> bool {
-        self.mob_action.prev_action_id() == TURN_AROUND
+    /// How far the body turned, in radians, when it took over the last
+    /// action's turn at the start of this one.
+    pub fn root_turn(&self) -> f32 {
+        self.root_turn
+    }
+
+    /// The target is more than 105 degrees off the facing (`Mob +0x2878`).
+    pub(crate) fn target_behind(&self) -> bool {
+        self.to_target()
+            .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1)
+    }
+
+    /// [`Self::target_behind`] for an attack's tracking. A stand-in: the
+    /// game's fighters block each other, but here an attack can carry the
+    /// body through a target it began in front of. One that close still
+    /// counts as ahead, so that a combo stays on it.
+    pub(crate) fn attack_target_behind(&self) -> bool {
+        let contact = self.mob_action.bac().params().contact;
+        let passed_through = self.state.attacks_front
+            && self
+                .to_target()
+                .is_some_and(|d| d.length_squared() <= contact * contact);
+        self.target_behind() && !passed_through
     }
 
     /// `Mob::DelayState` (0x1400e2980): with its back to the target, the
@@ -647,11 +678,8 @@ impl Fighter {
                     && !(input.buttons != 0 && toward_back)
             }
         };
-        let behind = self
-            .to_target()
-            .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1);
         if !wanted
-            || !behind
+            || !self.target_behind()
             || self.homebrew.no_turn_around
             || self.turn.abs() > TURN_SETTLED
             || !self.mob_action.has_action(TURN_AROUND)
@@ -929,6 +957,9 @@ impl Fighter {
         let time = self.state.timer;
         self.change_state(MobStateId::Skill);
         self.start_action(action_id);
+        if prev != MobStateId::Skill {
+            self.state.attacks_front = !self.target_behind();
+        }
         let states = result.resolved.map_or(0, |e| e.bac_entry_id_1c);
         if states & FROM_JUMP != 0 && prev == MobStateId::Jump && action_id < FIRST_SKILL_ACTION {
             // The attack rides on the jump.
@@ -2019,7 +2050,7 @@ mod tests {
             frames += 1;
         }
         assert_eq!(frames, 28);
-        assert!(f.just_turned_around());
+        assert!(f.root_turn().abs() > 3.0);
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
         ticks_at(&mut f, 3, 127, target);
         assert_eq!(f.state.id, MobStateId::Run);

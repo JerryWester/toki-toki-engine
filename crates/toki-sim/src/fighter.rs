@@ -94,6 +94,9 @@ pub struct Fighter {
     /// BAC timeline runner (`Mob +0x11d0`): the action the last command
     /// started.
     pub mob_action: MobAction,
+    /// How far the last action's clip had turned the body when this action
+    /// took that turn over, in radians.
+    pub(crate) root_turn: f32,
     /// The state waiting for a turn-around to end.
     pub(crate) pending: Option<PendingState>,
     /// Options that change the game's rules.
@@ -214,6 +217,7 @@ impl Fighter {
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
+            root_turn: 0.0,
             pending: None,
             homebrew: Homebrew::default(),
             hits_dealt: Vec::new(),
@@ -463,6 +467,7 @@ impl Checksum for Fighter {
             home,
             command,
             mob_action,
+            root_turn,
             pending,
             homebrew,
             hits_dealt,
@@ -505,6 +510,7 @@ impl Checksum for Fighter {
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);
+        root_turn.checksum(h);
         pending.checksum(h);
         homebrew.checksum(h);
         hits_dealt.len().checksum(h);

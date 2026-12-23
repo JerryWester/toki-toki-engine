@@ -39,6 +39,9 @@ use crate::stage::StageGpu;
 /// Cross-fade between two action clips. BAC animation items carry their own
 /// blend time, which is not read yet.
 const ACTION_BLEND_SECONDS: f32 = 0.1;
+/// A clip that leaves the body turned by more than this (radians) is not blended
+/// into the next one.
+const ROOT_TURN_NO_BLEND: f32 = 0.2;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -372,9 +375,11 @@ impl Renderer {
                         Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
                     // Pose the clip the fighter's BAC action is playing, at
                     // the sim's frame; without one, keep the idle loop.
-                    // After a turn-around the body itself has turned, so
-                    // blending from the old pose would spin it.
-                    let blend = if fighter.just_turned_around() {
+                    // The body has just taken over the last clip's turn, so
+                    // blending from the old pose would spin it. The game
+                    // drops the blend for any turn; a small one hardly
+                    // shows.
+                    let blend = if fighter.root_turn().abs() > ROOT_TURN_NO_BLEND {
                         0.0
                     } else {
                         ACTION_BLEND_SECONDS
@@ -403,7 +408,9 @@ impl Renderer {
                 .begin(&self.queue, &mut encoder, &scene.shadow, scene.time);
             stage.draw_shadow(&mut pass);
             for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id) {
+                if let Some(chara) = self.characters.get(&fighter.id)
+                    && !fighter.mob_action.is_hidden()
+                {
                     chara.draw_shadow(&mut pass, &self.chara_pipeline);
                 }
             }
@@ -436,7 +443,9 @@ impl Renderer {
             }
 
             for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id) {
+                if let Some(chara) = self.characters.get(&fighter.id)
+                    && !fighter.mob_action.is_hidden()
+                {
                     chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
                 }
             }

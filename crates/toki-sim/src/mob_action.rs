@@ -133,10 +133,10 @@ impl ClipMotion {
             .map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]) * v[3])
     }
 
-    /// How far `b_C_Base` has turned about the vertical at `frame`.
-    fn base_yaw_at(&self, frame: f32) -> f32 {
+    /// Where `b_C_Base` takes local +Z at `frame` (x and z).
+    fn base_forward_at(&self, frame: f32) -> (f32, f32) {
         let Some(node) = &self.base_node else {
-            return 0.0;
+            return (0.0, 1.0);
         };
         // An Euler track wins over a quaternion one (`sampleEanPose`).
         let turned = node
@@ -145,10 +145,9 @@ impl ClipMotion {
             .and_then(|t| t.sample_euler_quat(frame, None))
             .or_else(|| node.rotation.as_ref()?.sample_quat(frame));
         let Some([x, y, z, w]) = turned else {
-            return 0.0;
+            return (0.0, 1.0);
         };
-        // Where the rotation takes local +Z.
-        math::atan2(2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y))
+        (2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y))
     }
 }
 
@@ -856,12 +855,54 @@ impl MobAction {
         self.prev_frame = frame - 1;
     }
 
-    /// How far the playing clip has turned the body, in radians about the
-    /// vertical (the yaw `Mob::TurnToRoot` reads). `None` without a clip.
-    pub(crate) fn root_yaw(&self) -> Option<f32> {
-        let (index, anim) = self.anim_at(self.frame())?;
-        let clip = self.bac.clip_of(anim)?;
-        Some(clip.base_yaw_at(self.local_anim_frame(index, anim, self.frame())))
+    /// The type 0x0f items of function 6 hide the body (`Mob +0x74 & 1`),
+    /// as a vanish does.
+    pub fn is_hidden(&self) -> bool {
+        const HIDE: u16 = 6;
+        self.entry().is_some_and(|e| {
+            e.types.iter().any(|t| match t {
+                BacTypeItems::Function(items) => items.iter().any(|i| {
+                    i.func_type == HIDE
+                        && matches!(self.trigger(&i.hdr), Trigger::Enter | Trigger::Stay)
+                }),
+                _ => false,
+            })
+        })
+    }
+
+    /// Where the clip has turned the body's +Z (x and z), in the last pose
+    /// drawn (what the game reads, as this tick's pose is not made yet), or
+    /// at the clip's end once the action is over.
+    fn root_forward(&self) -> (f32, f32) {
+        let frame = if self.is_finished() {
+            self.frame()
+        } else {
+            self.prev_frame
+        };
+        if !self.is_active() || self.prev_frame == -1 {
+            return (0.0, 1.0);
+        }
+        self.anim_at(frame)
+            .and_then(|(index, anim)| {
+                let clip = self.bac.clip_of(anim)?;
+                Some(clip.base_forward_at(self.local_anim_frame(index, anim, frame)))
+            })
+            .unwrap_or((0.0, 1.0))
+    }
+
+    /// How far the clip has turned the body, in radians about the vertical
+    /// (`Mob::TurnToRoot`).
+    pub fn root_yaw(&self) -> f32 {
+        let (x, z) = self.root_forward();
+        math::atan2(x, z)
+    }
+
+    /// The same turn as an attack's tracking reads it: the middle one of
+    /// three Euler angles (0x1400afb10), which stays within a quarter turn.
+    /// A clip that has turned right around counts as not turned.
+    pub fn root_yaw_folded(&self) -> f32 {
+        let (x, _) = self.root_forward();
+        math::atan2(x, (1.0 - x * x).max(0.0).sqrt())
     }
 
     /// Past the end, an action whose last animation loops goes back to the
@@ -1114,11 +1155,11 @@ impl MobAction {
     }
 }
 
-/// `MobBody::IsMainAnimLayer` is not decompiled: face animations (EAN types
-/// 9 and 10, XV2-Tools' `FaceBase` / `FaceForehead`) play on their own
-/// layer and never drive the body or the timeline.
+/// `MobBody::IsMainAnimLayer` is not decompiled: EAN types 9, 10 and 11
+/// (faces and tails) play on layers of their own, which `Mob::PlayAction`
+/// clears together, and never drive the body or the timeline.
 fn is_main_layer(a: &BacAnimation) -> bool {
-    !matches!(a.ean_type, 9 | 10)
+    !matches!(a.ean_type, 9..=11)
 }
 
 fn max_item_end(t: &BacTypeItems) -> i32 {
@@ -1322,5 +1363,38 @@ mod tests {
             total += d;
         }
         assert!((total.z + 0.1 * len as f32).abs() < 1e-3, "total {total}");
+    }
+
+    #[test]
+    fn hide_functions_and_side_layers() {
+        use toki_formats::bac::BacFunction;
+
+        let mut bac = crate::scenario::demo_bac();
+        let types = &mut bac.entries[20].types;
+        types.push(BacTypeItems::Function(vec![BacFunction {
+            hdr: hdr(2, 3),
+            func_type: 6,
+            unk0a: 0,
+            params: [0.0; 5],
+        }]));
+        let BacTypeItems::Animation(anims) = &mut types[0] else {
+            unreachable!()
+        };
+        // A tail animation that starts later must not replace the body's.
+        let mut tail = anims[0];
+        tail.hdr = hdr(1, 40);
+        tail.ean_type = 11;
+        anims.push(tail);
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+        a.start_action(20);
+        let hidden: Vec<bool> = (0..8)
+            .map(|_| {
+                a.advance();
+                assert_eq!(a.current_clip().unwrap().0, 5);
+                a.is_hidden()
+            })
+            .collect();
+        assert_eq!(hidden.iter().filter(|h| **h).count(), 3);
+        assert!(!hidden[0] && !hidden[7]);
     }
 }

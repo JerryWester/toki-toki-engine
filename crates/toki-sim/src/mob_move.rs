@@ -22,7 +22,7 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
-use crate::mob_state::MobStateId;
+use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 
@@ -60,6 +60,10 @@ mod path_flags {
 /// `BacType05Tracking` flags.
 mod track_flags {
     pub const NO_YAW: u8 = 0x1;
+    /// Also turns to a target behind the body, which others ignore.
+    pub const FROM_BEHIND: u8 = 0x4;
+    /// Only turns while the target is behind the body.
+    pub const ONLY_BEHIND: u8 = 0x8;
     pub const REVERSE_YAW: u8 = 0x10;
     pub const REVERSE_PITCH: u8 = 0x20;
 }
@@ -210,7 +214,7 @@ fn flat(v: Vec3) -> Vec3 {
 }
 
 /// `v` turned about the up axis so that `+Z` moves toward `+X`.
-fn rotate_y(v: Vec3, angle: f32) -> Vec3 {
+pub(crate) fn rotate_y(v: Vec3, angle: f32) -> Vec3 {
     let (s, c) = math::sin_cos(angle);
     Vec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
 }
@@ -393,12 +397,23 @@ impl Fighter {
         }
     }
 
-    /// Type 0x05: turns an attack toward the lock-on target.
+    /// Type 0x05 (0x1400f6c80): turns an attack toward the lock-on target,
+    /// or its back for a backhit. What the clip has turned already counts.
     fn run_tracking(&mut self, item: &BacTracking) {
         if self.state.id != MobStateId::Skill {
             return;
         }
         let Some(d) = self.to_target() else { return };
+        let needed = if self.attack_target_behind() {
+            track_flags::FROM_BEHIND
+        } else {
+            0
+        };
+        if item.flags & needed != needed
+            || (needed == 0 && item.flags & track_flags::ONLY_BEHIND != 0)
+        {
+            return;
+        }
         if item.flags & track_flags::NO_YAW == 0 {
             let to = if item.flags & track_flags::REVERSE_YAW != 0 {
                 -d
@@ -406,7 +421,13 @@ impl Fighter {
                 d
             };
             if flat(to).length_squared() > 1e-6 {
-                let turn = yaw_between(self.facing, to) * item.rate.clamp(0.0, 1.0);
+                let mut turn = yaw_between(self.facing, to);
+                let clip = self.mob_action.root_yaw_folded();
+                if clip.abs() > ROOT_TURN_MIN {
+                    let (s, c) = math::sin_cos(turn - clip);
+                    turn = math::atan2(s, c);
+                }
+                turn *= item.rate.clamp(0.0, 1.0);
                 self.facing = rotate_y(self.facing, turn).normalize_or(self.facing);
                 self.turn = 0.0;
             }
@@ -806,5 +827,39 @@ mod tests {
         set.slots[slot::CMN] = Some(demo_cmn_bac());
         assert_eq!(set.resolve(7), Some((slot::CMN, 7)));
         assert_eq!(set.resolve(8), Some((slot::CHARA, 8)));
+    }
+
+    /// Runs a tracking item for ten ticks on a fighter facing +Z.
+    fn tracked(flags: u8, target: Vec3) -> Vec3 {
+        let mut f = attacker(vec![BacTypeItems::Tracking(vec![BacTracking {
+            hdr: hdr(0, 10),
+            rate: 1.0,
+            mode: 0,
+            flags,
+            pad0e: 0,
+        }])]);
+        for _ in 0..10 {
+            f.update_command(&PlayerInput::default(), Some(target.into()));
+        }
+        f.facing
+    }
+
+    #[test]
+    fn a_target_behind_is_tracked_only_when_the_item_says_so() {
+        let feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
+        let (ahead, behind) = (
+            feet + Vec3::new(1.0, 0.0, 3.0),
+            feet + Vec3::new(1.0, 0.0, -3.0),
+        );
+        let to = |t: Vec3| flat(t).normalize();
+        let same = |a: Vec3, b: Vec3| (a - b).length() < 1e-3;
+        assert!(same(tracked(0, ahead), to(ahead)));
+        assert_eq!(tracked(0, behind), Vec3::Z);
+        assert!(same(tracked(track_flags::FROM_BEHIND, behind), to(behind)));
+        // A backhit lines its back up with a target behind it, and strikes
+        // away from one ahead.
+        let backhit = 0x3c;
+        assert!(same(tracked(backhit, behind), -to(behind)));
+        assert_eq!(tracked(backhit, ahead), Vec3::Z);
     }
 }

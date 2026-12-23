@@ -786,7 +786,8 @@ fn probe_walls(world: &toki_sim::BattleWorld) {
 const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, ki, jump, descend,
-boost, guard; \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.";
+boost, guard; \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply,
+and TOKI_MOVES_EVERY_TICK=1 prints every tick.";
 
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
@@ -837,6 +838,7 @@ fn report_moves(
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;
     let mut last = None;
+    let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     for step in script.split_whitespace() {
         let (frames, held) = step.split_once(':').unwrap_or((step, ""));
         let mut input = PlayerInput::default();
@@ -869,12 +871,12 @@ fn report_moves(
             world.step(&[input]);
             let f = &world.fighters[0];
             let now = (f.state.id, f.mob_action.action_id(), f.in_air());
-            if last != Some(now) {
+            if last != Some(now) || every_tick {
                 last = Some(now);
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
-                     target {:.2}",
+                     target {:.2} clip {:4.0}{}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -885,6 +887,8 @@ fn report_moves(
                     f.facing.z,
                     f.pitch,
                     to.length(),
+                    f.mob_action.root_yaw().to_degrees(),
+                    if f.mob_action.is_hidden() { " hidden" } else { "" },
                 );
             }
         }
