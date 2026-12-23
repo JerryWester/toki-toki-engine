@@ -11,7 +11,9 @@ use toki_net::{
 };
 use toki_sim::pad::{Action, Binding, PadLayout};
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
-use toki_sim::{BattleWorld, EmRandom, FlickAssist, PlayerInput, Simulation, pad_buttons};
+use toki_sim::{
+    BattleWorld, EmRandom, FlickAssist, Homebrew, PlayerInput, Simulation, pad_buttons,
+};
 
 /// Packets on their way in one direction, with the poll they arrive on.
 type Wire = Rc<RefCell<VecDeque<(u32, Vec<u8>)>>>;
@@ -272,13 +274,24 @@ fn both_players_keep_their_own_controls() {
     theirs.controls = Controls {
         layout: PadLayout::new([Binding::held(Action::Light, pad_buttons::EXTRA4)]),
         flick_assist: FlickAssist::Lenient,
+        homebrew: Homebrew {
+            no_turn_around: true,
+            keep_strafing: false,
+        },
     };
     let mut worlds = [demo_world(false), demo_world(false)];
+    // What player 2's machine set up before the match must not stay on
+    // player 1's fighter.
+    worlds[1].fighters[0].homebrew.keep_strafing = true;
     let mut sessions = meet(
         [Lobby::new(a, setup(0)), Lobby::new(b, theirs)],
         &mut worlds,
         SessionConfig::default(),
     );
+    for w in &worlds {
+        assert_eq!(w.fighters[0].homebrew, Homebrew::default());
+        assert!(w.fighters[1].homebrew.no_turn_around);
+    }
     assert_eq!(worlds[0].checksum(), worlds[1].checksum());
     let press = PlayerInput {
         buttons: pad_buttons::EXTRA4,
