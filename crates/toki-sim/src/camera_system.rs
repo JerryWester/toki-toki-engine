@@ -615,7 +615,7 @@ mod tests {
     fn recorded_camera_shows_the_move_and_goes_back() {
         let mut w = world_with(vec![item(kind::MOTION_CMN)]);
         let mut c = started(&w);
-        w.fighters[0].enter_skill(40);
+        w.fighters[0].enter_skill(40, &Default::default());
         step(&mut c, &mut w, 2);
         assert_eq!(c.current, CameraIndex::Motion);
         let (pose, player) = (c.pose(), &w.fighters[0]);
@@ -644,7 +644,7 @@ mod tests {
             i.flags = flags;
             let mut w = world_with(vec![i]);
             let mut c = started(&w);
-            w.fighters[1].enter_skill(40);
+            w.fighters[1].enter_skill(40, &Default::default());
             step(&mut c, &mut w, 2);
             assert_eq!(c.current, camera);
         }
@@ -655,7 +655,7 @@ mod tests {
         let mut w = world_with(vec![item(kind::MOTION_CMN)]);
         let mut c = started(&w);
         c.set_camera(CameraIndex::Local, 0);
-        w.fighters[0].enter_skill(40);
+        w.fighters[0].enter_skill(40, &Default::default());
         step(&mut c, &mut w, 3);
         assert_eq!(c.current, CameraIndex::Local);
     }
@@ -667,10 +667,10 @@ mod tests {
             i.flags = flags;
             let mut w = world_with(vec![i]);
             let mut c = started(&w);
-            w.fighters[0].enter_skill(40);
+            w.fighters[0].enter_skill(40, &Default::default());
             step(&mut c, &mut w, 3);
             assert!(c.default.effects.is_running(kind::ABOVE));
-            w.fighters[0].enter_skill(0);
+            w.fighters[0].enter_skill(0, &Default::default());
             step(&mut c, &mut w, 1);
             let stays = flags == camera_flags::STAY;
             assert_eq!(c.default.effects.is_running(kind::ABOVE), stays);
@@ -686,7 +686,7 @@ mod tests {
         motion.hdr.duration = 6;
         let mut w = world_with(vec![motion, hold]);
         let mut c = started(&w);
-        w.fighters[0].enter_skill(40);
+        w.fighters[0].enter_skill(40, &Default::default());
         step(&mut c, &mut w, 5);
         let shown = c.pose();
         step(&mut c, &mut w, 7);
