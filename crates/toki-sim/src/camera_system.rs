@@ -450,7 +450,15 @@ impl CameraSystem {
                     self.motion.stop();
                 }
             }
-            kind::MOTION_SKILL | kind::HIT | kind::THROW | kind::BACK | 9 | 11 | 13 | 16 => {}
+            kind::THROW | kind::THROW_BEHIND => {
+                if item.flags & camera_flags::TRACKS != 0 {
+                    if let Some(w) = self.watched.get_mut(index) {
+                        w.started_tracks = false;
+                    }
+                    self.reset_tracks();
+                }
+            }
+            kind::MOTION_SKILL | kind::HIT | kind::BACK | 9 | 11 | 16 => {}
             _ => {
                 if self.current == CameraIndex::Default {
                     for kind in [kind::THROW, kind::THROW_BEHIND, item.kind] {
@@ -476,7 +484,10 @@ impl CameraSystem {
     }
 
     fn reset_tracks(&mut self) {
-        self.tracks().reset();
+        match self.current {
+            CameraIndex::Motion => self.motion.tracks.reset(),
+            CameraIndex::Default | CameraIndex::Local => self.default.reset_tracks(),
+        }
     }
 
     fn camera_pose(&self, camera: CameraIndex) -> CameraPose {
@@ -828,9 +839,26 @@ mod tests {
             c.pose().fov_y
         );
 
-        // Finish action 40 (through cam 84+15 and past frame 120 back to idle),
-        // then allow DefaultCamera::follow to ease FOV back to baseline.
-        step(&mut c, &mut w, 120);
+        // Finish action 40 (past cam 59+25's exit at frame 84, through cam 84+15
+        // and past frame 120 back to idle). After cam 59+25 ends at frame 84,
+        // FOV must neither keep zooming out nor snap abruptly in a single frame.
+        let mut prev_fov = c.pose().fov_y;
+        let mut max_jump = 0.0f32;
+        for _ in 0..120 {
+            step(&mut c, &mut w, 1);
+            let now_fov = c.pose().fov_y;
+            assert!(
+                now_fov <= frozen_fov + 0.5f32.to_radians(),
+                "FOV must not keep zooming out after cam 59+25 ends: frozen={frozen_fov}, now={now_fov}"
+            );
+            max_jump = max_jump.max((now_fov - prev_fov).abs());
+            prev_fov = now_fov;
+        }
+        assert!(
+            max_jump < 2.0f32.to_radians(),
+            "FOV should ease back smoothly without snapping: max single-frame jump = {:.2} deg",
+            max_jump.to_degrees()
+        );
         assert!(
             (c.pose().fov_y - base_fov).abs() < 0.5f32.to_radians(),
             "FOV must reset after HLHLH final hit finishes: base={base_fov}, final={}",

@@ -672,6 +672,10 @@ pub(crate) struct CameraTracks {
 }
 
 impl CameraTracks {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }

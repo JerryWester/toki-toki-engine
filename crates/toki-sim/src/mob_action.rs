@@ -198,6 +198,11 @@ pub mod anim_flags {
     pub const MOVE_Y: u32 = 0x2;
     pub const MOVE_Z: u32 = 0x4;
     pub const MOVE_MASK: u32 = MOVE_X | MOVE_Y | MOVE_Z;
+    /// `CharaAnimation::PLAY_FLAG_KEEP_FRAME` (`0x200`): continues playing
+    /// from the previous animation's current frame instead of restarting at
+    /// `frame_start` (used e.g. by stamina-break hit-confirm actions `460->462`
+    /// and `461->463`).
+    pub const KEEP_FRAME: u32 = 0x200;
     /// Holds the drawn body on the fighter along X, Y or Z: the clip's own
     /// `b_C_Base` travel on that axis is thrown away. Read from the exe
     /// (0x14028b1ac): the model is shifted back by where the bone is.
@@ -683,6 +688,14 @@ impl MobAction {
     /// the sim stops instead).
     pub fn start_action(&mut self, action_id: i32) -> bool {
         let prev = self.action_id;
+        let kept_anim_frame = self
+            .is_active()
+            .then(|| {
+                let cur = self.frame();
+                let (i, a) = self.anim_at(cur)?;
+                Some(self.local_anim_frame(i, a, cur))
+            })
+            .flatten();
         self.reset();
         self.starts = self.starts.wrapping_add(1);
         self.prev_action_id = prev;
@@ -706,13 +719,26 @@ impl MobAction {
         let anims = self.entry().map_or(&[][..], |e| e.animations());
         let first = anims.iter().position(is_main_layer).map(|i| i as u16);
         let last = anims.iter().rposition(is_main_layer).map(|i| i as u16);
+        let first_anim = first.and_then(|i| anims.get(i as usize)).copied();
         self.first_anim = first;
         self.last_anim = last;
 
-        let start = self.start_frame();
-        self.frame = start;
-        self.fallback_frame = start;
         self.end_frame = self.compute_end_frame();
+        if let (Some(anim), Some(local_f)) = (first_anim, kept_anim_frame)
+            && anim.flags & anim_flags::KEEP_FRAME != 0
+        {
+            let start_time = (anim.hdr.start_time as u16 as i32) << 16;
+            let kept = (start_time + (local_f.max(0.0) * 65536.0) as i32).min(self.end_frame);
+            self.frame = kept;
+            self.fallback_frame = kept;
+            if kept > 0 {
+                self.prev_frame = kept - 1;
+            }
+        } else {
+            let start = self.start_frame();
+            self.frame = start;
+            self.fallback_frame = start;
+        }
         self.build_cancel_windows();
         true
     }
@@ -1461,5 +1487,35 @@ mod tests {
             .collect();
         assert_eq!(hidden.iter().filter(|h| **h).count(), 3);
         assert!(!hidden[0] && !hidden[7]);
+    }
+
+    #[test]
+    fn keep_frame_flag_continues_animation_from_current_frame() {
+        // Models stamina-break hit-confirm transition (e.g. GOK 460 -> 462 and 461 -> 463),
+        // where the follow-through BAC plays the same clip with `PLAY_FLAG_KEEP_FRAME` (0x200).
+        let mut bac = crate::scenario::demo_bac();
+        if let BacTypeItems::Animation(anims) = &mut bac.entries[20].types[0] {
+            anims[0].frame_start = 0;
+            anims[0].frame_end = 30;
+            anims[0].flags = anim_flags::MOVE_Z;
+        }
+        if let BacTypeItems::Animation(anims) = &mut bac.entries[21].types[0] {
+            anims[0].frame_start = 0;
+            anims[0].frame_end = 30;
+            anims[0].flags = anim_flags::MOVE_Z | anim_flags::KEEP_FRAME;
+        }
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+        assert!(a.start_action(20));
+        for _ in 0..9 {
+            a.advance();
+        }
+        let frame_before = a.frame();
+        assert_eq!(frame_before >> 16, 9);
+
+        // Transition to the KEEP_FRAME follow-up: must continue at frame 9 instead of restarting at 0.
+        assert!(a.start_action(21));
+        assert_eq!(a.frame(), frame_before);
+        a.advance();
+        assert_eq!(a.frame() >> 16, 10);
     }
 }
