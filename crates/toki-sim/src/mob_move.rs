@@ -15,9 +15,10 @@
 
 use glam::Vec3;
 use toki_formats::bac::{
-    BacHomingMovement, BacItemHeader, BacTargetColFlags, BacTracking, BacTypeItems,
+    BacFunction, BacHomingMovement, BacItemHeader, BacTargetColFlags, BacTracking, BacTypeItems,
 };
 
+use crate::chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::math;
@@ -373,8 +374,32 @@ impl Fighter {
                         }
                     }
                 }
+                BacTypeItems::Function(v) => {
+                    for item in v {
+                        if let Some(t) = active(self, &item.hdr) {
+                            self.run_physics_function(item, t);
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Type 0x0f physics/collision functions (`MobAction::vf24`, `0x1400f6d00`).
+    fn run_physics_function(&mut self, item: &BacFunction, trigger: Trigger) {
+        const SET_HEAVY_MASS: u16 = 0x21;
+        const ENABLE_CHARA_COLLISION: u16 = 0x48;
+        const DISABLE_CHARA_COLLISION: u16 = 0x49;
+        match item.func_type {
+            SET_HEAVY_MASS => match trigger {
+                Trigger::Enter | Trigger::Stay => self.phys_mass = HEAVY_PHYS_MASS,
+                Trigger::Exit | Trigger::EnterAndExit => self.phys_mass = DEFAULT_PHYS_MASS,
+                Trigger::Inactive => {}
+            },
+            ENABLE_CHARA_COLLISION => self.chara_collision = true,
+            DISABLE_CHARA_COLLISION => self.chara_collision = false,
+            _ => {}
         }
     }
 

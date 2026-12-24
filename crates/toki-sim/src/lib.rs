@@ -17,6 +17,7 @@ pub mod camera;
 pub mod camera_effects;
 pub mod camera_motion;
 pub mod camera_system;
+pub mod chara_collision;
 pub mod checksum;
 pub mod command;
 pub mod default_camera;
@@ -42,9 +43,12 @@ use glam::Vec3;
 pub use camera::{BattleCamera, FreeCamInput};
 pub use camera_motion::{CameraBank, CameraClip};
 pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem};
+pub use chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
-pub use default_camera::{CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera};
+pub use default_camera::{
+    CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera,
+};
 pub use fighter::{Fighter, Team};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
@@ -232,13 +236,16 @@ impl BattleWorld {
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
             .map(|i| Some(LockTarget::from(&self.fighters[self.lock_target_of(i)?])))
             .collect();
+        let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.update_command(&input, targets[i]);
             let from = fighter.position;
+            from_positions.push(from);
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.resolve_chara_collisions(&from_positions, &ground_terrain);
         self.update_hits();
         self.update_lock_on();
     }
