@@ -740,7 +740,16 @@ impl CameraTracks {
         camera.fov_y = FREE_FOV_Y.to_radians() + fov_y;
         camera.roll = roll;
 
-        self.blend_elapsed = (self.blend_elapsed + FIXED_DT).min(self.blend_duration);
+        let step = if world
+            .fighters
+            .get(world.player_index)
+            .is_some_and(|f| f.damage.in_hitstop)
+        {
+            0.0
+        } else {
+            FIXED_DT
+        };
+        self.blend_elapsed = (self.blend_elapsed + step).min(self.blend_duration);
         if self.blend_duration > TINY {
             let rate = self.blend_elapsed / self.blend_duration;
             position = camera.position.lerp(position, rate);
@@ -750,10 +759,10 @@ impl CameraTracks {
         }
         if (self.blend_elapsed - self.blend_duration).abs() < TINY {
             for t in &mut self.tracks {
-                t.elapsed = (t.elapsed + FIXED_DT).min(t.duration);
+                t.elapsed = (t.elapsed + step).min(t.duration);
             }
         }
-        self.elapsed += FIXED_DT;
+        self.elapsed += step;
         let mut ended = false;
         if self.duration > TINY {
             let middle = (position + interest) * 0.5;

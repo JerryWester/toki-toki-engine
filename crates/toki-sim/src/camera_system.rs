@@ -70,15 +70,34 @@ const COMBO_FRAMES: u32 = 60;
 const HELD_FRAMES: u32 = 15;
 
 /// What the cameras know of a fighter's action from the last frame.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Watched {
     /// `MobAction::starts`.
     starts: u32,
+    /// Last `MobAction::raw_frame` processed, so frozen hitstop ticks do not
+    /// re-trigger enter/exit events.
+    last_frame: i32,
+    /// Whether this action started non-`STAY` camera tracks that must be
+    /// cleared when the action ends (even if the item's own span ended earlier).
+    started_tracks: bool,
     /// Items whose time had come.
     items: Vec<BacCamera>,
     /// Hits taken in the running combo, and frames until it ends.
     combo: u32,
     combo_rest: u32,
+}
+
+impl Default for Watched {
+    fn default() -> Self {
+        Self {
+            starts: 0,
+            last_frame: -1,
+            started_tracks: false,
+            items: Vec::new(),
+            combo: 0,
+            combo_rest: 0,
+        }
+    }
 }
 
 /// `CameraSystem`.
@@ -154,6 +173,7 @@ impl CameraSystem {
             // What runs already does not start again.
             self.watched.push(Watched {
                 starts: f.mob_action.starts(),
+                last_frame: f.mob_action.raw_frame(),
                 ..Watched::default()
             });
         }
@@ -250,17 +270,28 @@ impl CameraSystem {
             let action = &mob.mob_action;
             let is_player = i == world.player_index;
             let is_new = self.watched[i].starts != action.starts();
+            if !is_new && self.watched[i].last_frame == action.raw_frame() {
+                continue;
+            }
             let before = std::mem::take(&mut self.watched[i].items);
             if is_new && is_player {
-                // `MobAction::Reset`.
+                // `MobAction::Reset`: also reset tracks if an earlier item of
+                // this action started non-`STAY` tracks whose own span ended
+                // before the action did (e.g. `THROW_BEHIND` on `GOK[352]`).
+                if std::mem::take(&mut self.watched[i].started_tracks) {
+                    self.reset_tracks();
+                }
                 for item in &before {
                     if item.flags & camera_flags::TRACKS != 0 {
                         self.reset_tracks();
                     }
                     self.stop_item(item, i);
                 }
+            } else if is_new {
+                self.watched[i].started_tracks = false;
             }
             self.watched[i].starts = action.starts();
+            self.watched[i].last_frame = action.raw_frame();
             let Some(entry) = action.entry() else {
                 continue;
             };
@@ -396,10 +427,15 @@ impl CameraSystem {
         // The game takes the start frame off the fixed point frame as it is,
         // so only the items of an action's first frame have no end here; for
         // the others it never comes, but walls end them.
-        let start = i32::from(item.hdr.start_time as u16);
-        let frames = if start == 0 { 0 } else { frame - start };
-        self.tracks()
-            .start(item, u32::try_from(frames).unwrap_or(0));
+        if item.flags & camera_flags::TRACKS != 0 {
+            if index == world.player_index {
+                self.watched[index].started_tracks = item.flags & camera_flags::STAY == 0;
+            }
+            let start = i32::from(item.hdr.start_time as u16);
+            let frames = if start == 0 { 0 } else { frame - start };
+            self.tracks()
+                .start(item, u32::try_from(frames).unwrap_or(0));
+        }
     }
 
     /// `CameraSystem::Play`: the end of a camera item.
@@ -422,6 +458,9 @@ impl CameraSystem {
                     }
                 }
                 if item.flags & camera_flags::TRACKS != 0 {
+                    if let Some(w) = self.watched.get_mut(index) {
+                        w.started_tracks = false;
+                    }
                     self.reset_tracks();
                 }
             }
@@ -693,5 +732,109 @@ mod tests {
         assert_eq!(c.current, CameraIndex::Default);
         assert!(c.pose().position.distance(shown.position) < 0.3);
         assert!((c.pose().roll - shown.roll).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hlhlh_final_hit_fov_track_resets_after_action_finishes() {
+        // Models `GOK_PLAYER.bac[352]` (final hit of HLHLH):
+        // - cam 0+35  kind=13 flags=0x80 (orbit -12)
+        // - cam 35+24 kind=12 flags=0x82 blend=60
+        // - cam 59+25 kind=13 flags=0x82 (fov +30 over 100f)
+        // - cam 84+15 kind=11 flags=0x02
+        let mut c0 = item(kind::THROW_BEHIND);
+        c0.hdr.start_time = 0;
+        c0.hdr.duration = 35;
+        c0.flags = camera_flags::TRACKS;
+        c0.track_values[3] = -12.0;
+
+        let mut c1 = item(kind::ABOVE);
+        c1.hdr.start_time = 35;
+        c1.hdr.duration = 24;
+        c1.flags = camera_flags::TRACKS | camera_flags::CUT_AT_END;
+        c1.blend_frames = 60;
+        c1.track_values[0] = 35.0;
+
+        let mut c2 = item(kind::THROW_BEHIND);
+        c2.hdr.start_time = 59;
+        c2.hdr.duration = 25;
+        c2.flags = camera_flags::TRACKS | camera_flags::CUT_AT_END;
+        c2.track_values[3] = 30.0;
+        c2.track_values[7] = 30.0;
+        c2.track_frames[3] = 30;
+        c2.track_frames[7] = 100;
+
+        let mut c3 = item(11);
+        c3.hdr.start_time = 84;
+        c3.hdr.duration = 15;
+        c3.flags = camera_flags::CUT_AT_END;
+
+        let mut set = demo_bac_set();
+        let slot = set.slots[slot::CHARA].as_mut().unwrap();
+        let mut entry = slot.entries[0].clone();
+        // Make action 40 last 120 frames so all 4 cameras end before the action does.
+        entry.types.clear();
+        entry.types.push(BacTypeItems::Animation(vec![
+            toki_formats::bac::BacAnimation {
+                hdr: toki_formats::bac::BacItemHeader {
+                    start_time: 0,
+                    duration: 1,
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                ean_type: 0,
+                ean_index: 0,
+                frame_start: 0,
+                frame_end: 120,
+                frame_loop: -1,
+                unk16: 0,
+                speed: 1.0,
+                blend_weight: 0.0,
+                blend_time: 0.0,
+                flags: 0,
+            },
+        ]));
+        entry.types.push(BacTypeItems::Camera(vec![c0, c1, c2, c3]));
+        if slot.entries.len() < 41 {
+            slot.entries.resize(41, entry.clone());
+        }
+        slot.entries[40] = entry;
+        let mut w = world();
+        let set = Arc::new(set);
+        for f in &mut w.fighters {
+            f.set_bac(Arc::clone(&set));
+        }
+
+        let mut c = started(&w);
+        let base_fov = c.pose().fov_y;
+        w.fighters[0].enter_skill(40, &Default::default());
+
+        // Advance to frame 75 (inside cam 59+25): FOV should have widened.
+        step(&mut c, &mut w, 75);
+        let widened_fov = c.pose().fov_y;
+        assert!(
+            widened_fov > base_fov + 2.0f32.to_radians(),
+            "expected FOV to widen during HLHLH final hit: base={base_fov}, widened={widened_fov}"
+        );
+
+        // Freeze attacker in hitstop for 40 frames at frame 83: FOV must hold steady.
+        step(&mut c, &mut w, 8);
+        w.fighters[0].damage.raise_hitstop(40.0);
+        step(&mut c, &mut w, 1);
+        let frozen_fov = c.pose().fov_y;
+        step(&mut c, &mut w, 39);
+        assert!(
+            (c.pose().fov_y - frozen_fov).abs() < 1e-4,
+            "FOV track should pause during hitstop: {frozen_fov} vs {}",
+            c.pose().fov_y
+        );
+
+        // Finish action 40 (through cam 84+15 and past frame 120 back to idle),
+        // then allow DefaultCamera::follow to ease FOV back to baseline.
+        step(&mut c, &mut w, 120);
+        assert!(
+            (c.pose().fov_y - base_fov).abs() < 0.5f32.to_radians(),
+            "FOV must reset after HLHLH final hit finishes: base={base_fov}, final={}",
+            c.pose().fov_y
+        );
     }
 }

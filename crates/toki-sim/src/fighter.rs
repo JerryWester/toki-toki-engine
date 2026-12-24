@@ -139,6 +139,7 @@ pub(crate) struct FighterMobView<'a> {
     hit_guarded: bool,
     in_hitstop: bool,
     cancel_locked: bool,
+    vanish_lock: f32,
     target_air_damage: bool,
     state: i32,
     /// The playing action as a share-state id (see `BacSet::share_base`).
@@ -215,10 +216,14 @@ impl CommandMob for FighterMobView<'_> {
                 return false;
             }
         }
-        // Stamina cost (`Mob::vf57`, lines 14030..14042).
+        // Stamina cost (`Mob::vf57`, lines 14030..14045).
         if resolved.stamina_cost > 0
             && (resolved.stamina_cost as f32 > self.stamina || self.stamina_broken)
         {
+            return false;
+        }
+        // Z-vanish lockout (`Mob::vf57`, line 14043: `Timer1e38(4) > 0`).
+        if resolved.receiver_type == 7 && self.vanish_lock > 0.0 {
             return false;
         }
         let params = self.action.bac().params();
@@ -360,6 +365,7 @@ impl Fighter {
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
+            vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
@@ -382,6 +388,7 @@ impl Fighter {
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
+            vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
@@ -567,8 +574,12 @@ impl Fighter {
             let horiz = Vec3::new(self.move_velocity.x, 0.0, self.move_velocity.z);
             if horiz.length_squared() > 1e-4 {
                 let dir = horiz.normalize();
+                // `Mob::FindWall` (`mob_decomp.cpp:15848`): steep head-on
+                // impact against a splattable (non-invisible) wall.
                 if let Some(hit) = terrain.cast_sphere(from, from + dir * 0.6, 0.5)
-                    && hit.normal.y.abs() < 0.5
+                    && hit.splattable
+                    && hit.normal.y.abs() < 0.3
+                    && hit.normal.dot(dir) < -0.5
                 {
                     let n = Vec3::new(hit.normal.x, 0.0, hit.normal.z).normalize_or_zero();
                     if n != Vec3::ZERO {
@@ -583,9 +594,6 @@ impl Fighter {
             let pulled = flat * (arena_radius / dist);
             self.position.x = pulled.x;
             self.position.z = pulled.z;
-            if self.state.id == MobStateId::BlowDown && self.damage.hit_wall_normal.is_none() {
-                self.damage.hit_wall_normal = Some((-flat / dist).normalize_or_zero());
-            }
         }
     }
 }

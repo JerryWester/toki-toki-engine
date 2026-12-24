@@ -74,6 +74,7 @@ pub struct Moved {
 struct Triangle {
     v: [Vec3; 3],
     normal: Vec3,
+    splattable: bool,
 }
 
 /// Where [`StageMesh::cast_sphere`] stopped.
@@ -82,6 +83,9 @@ pub struct SphereHit {
     pub center: Vec3,
     /// From the surface towards the sphere.
     pub normal: Vec3,
+    /// Whether this surface can trigger a `WallDown` wall-splat (false for
+    /// invisible arena boundaries).
+    pub splattable: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -126,13 +130,24 @@ pub struct StageMesh {
 }
 
 impl StageMesh {
-    /// Builds the tree; `None` if no triangle has an area.
+    /// Builds the tree with every triangle marked splattable; `None` if no
+    /// triangle has an area.
     pub fn new(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Option<Self> {
+        Self::new_with_splat(triangles.into_iter().map(|v| (v, true)))
+    }
+
+    /// Builds the tree preserving per-triangle wall-splat eligibility; `None`
+    /// if no triangle has an area.
+    pub fn new_with_splat(triangles: impl IntoIterator<Item = ([Vec3; 3], bool)>) -> Option<Self> {
         let mut triangles: Vec<Triangle> = triangles
             .into_iter()
-            .filter_map(|v| {
+            .filter_map(|(v, splattable)| {
                 let normal = (v[1] - v[0]).cross(v[2] - v[0]).try_normalize()?;
-                Some(Triangle { v, normal })
+                Some(Triangle {
+                    v,
+                    normal,
+                    splattable,
+                })
             })
             .collect();
         if triangles.is_empty() {
@@ -239,6 +254,7 @@ impl StageMesh {
                 hit = Some(SphereHit {
                     center: from + dir * way,
                     normal,
+                    splattable: t.splattable,
                 });
             }
         });
@@ -565,7 +581,10 @@ pub(crate) mod tests {
             .cast_sphere(Vec3::new(4.0, 5.0, -8.0), Vec3::new(5.0, 5.0, 8.0), 0.5)
             .unwrap();
         assert!((hit.center.x - 4.5).abs() < 0.01, "{hit:?}");
-        assert!(mesh.cast_sphere(from, Vec3::new(4.4, 5.0, 0.0), 0.5).is_none());
+        assert!(
+            mesh.cast_sphere(from, Vec3::new(4.4, 5.0, 0.0), 0.5)
+                .is_none()
+        );
         let touching = Vec3::new(4.6, 5.0, 0.0);
         assert!(mesh.cast_sphere(touching, from, 0.5).is_none());
         assert!(

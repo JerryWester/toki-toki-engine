@@ -26,6 +26,7 @@ use crate::hit::HitResult;
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
+use crate::terrain::Terrain;
 use crate::{BattleWorld, DEFAULT_SEED, FIXED_DT, math};
 
 /// BAC Type `0x03` invulnerability / super-armor types (`Mob::vf77`).
@@ -146,15 +147,17 @@ pub struct DamageState {
     pub pull_decay: f32,
     pub pull_in_air: bool,
 
-    // Timers (`Mob::Timer1e38(0..4)`)
-    /// `Timer1e38(0)` (`+0x1e38`): knockback gravity-delay timer, frames.
+    // Timers (`Mob::Timer1e38(0..5)`)
+    /// `Timer1e38(0)` (`+0x1e38`): knockback gravity-delay timer, frames (`BDM +0x4E`).
     pub knockback_delay: f32,
-    /// `Timer1e38(1)` (`+0x1e3c`): ukemi / `DownRecovery` lock timer, frames.
+    /// `Timer1e38(1)` (`+0x1e3c`): ukemi / `DownRecovery` lock timer, frames (`BDM +0x34`).
     pub recovery_lock: f32,
-    /// `Timer1e38(2)` (`+0x1e40`): ground `Down` lock timer, frames.
+    /// `Timer1e38(2)` (`+0x1e40`): ground `Down` lock timer, frames (`BDM +0x36`).
     pub down_lock: f32,
-    /// `Timer1e38(3)` (`+0x1e44`): ground bounce lock timer, frames.
+    /// `Timer1e38(3)` (`+0x1e44`): ground bounce lock timer, frames (`BDM +0x38`).
     pub ground_bounce_lock: f32,
+    /// `Timer1e38(4)` (`+0x1e48`): Z-vanish lockout timer, frames (`BDM +0x72`).
+    pub vanish_lock: f32,
 
     // Snapshot of the winning hit (`Mob +0x1d70` / `+0x1d94`)
     pub hit_dir: Vec3,
@@ -163,6 +166,8 @@ pub struct DamageState {
     pub last_bdm_launch: Vec3,
     pub last_bdm_gravity: f32,
     pub last_bdm_status_time: f32,
+    /// `Mob::m_hitSteer1dce * 0.01` (`BDM +0x3A`).
+    pub last_bdm_steer_weight: f32,
 
     /// Ground/knockdown posture (`Mob +0x8c`): `1` = on back, `2` = face down.
     pub posture: u8,
@@ -220,12 +225,14 @@ impl DamageState {
             recovery_lock: 0.0,
             down_lock: 0.0,
             ground_bounce_lock: 0.0,
+            vanish_lock: 0.0,
             hit_dir: Vec3::Z,
             last_bdm_type: 0,
             last_bdm_flags: 0,
             last_bdm_launch: Vec3::ZERO,
             last_bdm_gravity: 0.0,
             last_bdm_status_time: 0.0,
+            last_bdm_steer_weight: 0.0,
             posture: 1,
             hit_wall_normal: None,
             ceiling_hit: false,
@@ -260,6 +267,7 @@ impl DamageState {
         self.recovery_lock = 0.0;
         self.down_lock = 0.0;
         self.ground_bounce_lock = 0.0;
+        self.vanish_lock = 0.0;
         self.hit_wall_normal = None;
         self.ceiling_hit = false;
         self.air_ceiling_clamped = false;
@@ -313,12 +321,14 @@ impl Checksum for DamageState {
             recovery_lock,
             down_lock,
             ground_bounce_lock,
+            vanish_lock,
             hit_dir,
             last_bdm_type,
             last_bdm_flags,
             last_bdm_launch,
             last_bdm_gravity,
             last_bdm_status_time,
+            last_bdm_steer_weight,
             posture,
             hit_wall_normal,
             ceiling_hit,
@@ -359,12 +369,14 @@ impl Checksum for DamageState {
         recovery_lock.checksum(h);
         down_lock.checksum(h);
         ground_bounce_lock.checksum(h);
+        vanish_lock.checksum(h);
         hit_dir.checksum(h);
         last_bdm_type.checksum(h);
         last_bdm_flags.checksum(h);
         last_bdm_launch.checksum(h);
         last_bdm_gravity.checksum(h);
         last_bdm_status_time.checksum(h);
+        last_bdm_steer_weight.checksum(h);
         posture.checksum(h);
         hit_wall_normal.checksum(h);
         ceiling_hit.checksum(h);
@@ -525,10 +537,21 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
     }
 }
 
+/// Candidate yaw offsets (degrees) swept by `MobStateUtil::CalcThrow`
+/// (`MobStateUtil.cpp:323`) to steer knockbacks away from walls.
+const THROW_ANGLES_DEG: [f32; 11] = [
+    0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, -120.0, 120.0, -135.0, 135.0,
+];
+
 /// `MobStateUtil::CalcThrow` (`MobStateUtil.cpp:329`): computes world-space
 /// launch velocity (per frame) and gravity acceleration (per frame^2) from
-/// the victim's saved BDM hit snapshot.
-pub fn calc_throw_velocity(victim: &Fighter, attacker_facing: Option<Vec3>) -> (Vec3, Vec3) {
+/// the victim's saved BDM hit snapshot, steering away from stage walls when
+/// `terrain` is provided.
+pub fn calc_throw_velocity(
+    victim: &Fighter,
+    attacker_facing: Option<Vec3>,
+    terrain: Option<&Terrain>,
+) -> (Vec3, Vec3) {
     let speed = victim.damage.last_bdm_launch;
     let flags = victim.damage.last_bdm_flags;
 
@@ -542,8 +565,9 @@ pub fn calc_throw_velocity(victim: &Fighter, attacker_facing: Option<Vec3>) -> (
         && let Some(aim) = attacker_facing
     {
         let aim_flat = Vec3::new(aim.x, 0.0, aim.z).normalize_or_zero();
-        if aim_flat != Vec3::ZERO && dir.dot(aim_flat) >= 0.0 {
-            dir = (dir + aim_flat).normalize_or(dir);
+        let weight = victim.damage.last_bdm_steer_weight.clamp(0.0, 1.0);
+        if aim_flat != Vec3::ZERO && weight > 0.0 && dir.dot(aim_flat) >= 0.0 {
+            dir = dir.lerp(aim_flat, weight).normalize_or(dir);
         }
     }
 
@@ -554,10 +578,56 @@ pub fn calc_throw_velocity(victim: &Fighter, attacker_facing: Option<Vec3>) -> (
         velocity.y = speed.y;
     }
 
+    // Wall-avoidance sweep (`MobStateUtil.cpp:415..452`): take the first
+    // unblocked angle (or the angle with the longest free flight).
+    let pull_time = victim.damage.knockback_delay;
+    if let Some(terrain) = terrain
+        && flags & hit_flags::THROW_IGNORE_WALLS == 0
+        && pull_time > 0.0
+        && velocity.normalize_or_zero().y.abs() <= 0.5
+    {
+        let from = victim.feet() + Vec3::Y * 0.25;
+        let mut best_dist_sq = -1.0f32;
+        let mut best_vel = velocity;
+        for &deg in &THROW_ANGLES_DEG {
+            let rad = deg * (std::f32::consts::PI / 180.0);
+            let s = math::sin(rad);
+            let c = math::cos(rad);
+            let mut turned = Vec3::new(
+                c * velocity.x + s * velocity.z,
+                velocity.y,
+                -s * velocity.x + c * velocity.z,
+            );
+            let to = from + turned * pull_time;
+            let (dist_sq, blocked) = if let Some(hit) = terrain.cast_sphere(from, to, 0.05) {
+                if hit.normal.y <= -0.9 && velocity.normalize_or_zero().y.abs() < 0.5 {
+                    velocity.y = -velocity.y.abs();
+                    turned.y = velocity.y;
+                }
+                (hit.center.distance_squared(from), true)
+            } else {
+                (to.distance_squared(from), false)
+            };
+            if dist_sq > best_dist_sq {
+                best_dist_sq = dist_sq;
+                best_vel = turned;
+            }
+            if !blocked {
+                break;
+            }
+        }
+        velocity = best_vel;
+    }
+
     let grav_y = if victim.damage.last_bdm_gravity != 0.0 {
         victim.damage.last_bdm_gravity
     } else {
-        DEFAULT_LAUNCH_GRAVITY
+        let bac_grav = victim.mob_action.bac().params().gravity;
+        if bac_grav != 0.0 {
+            bac_grav
+        } else {
+            DEFAULT_LAUNCH_GRAVITY
+        }
     };
     let accel = Vec3::new(0.0, grav_y, 0.0);
     (velocity, accel)
@@ -636,6 +706,9 @@ impl Fighter {
         }
         if self.damage.ground_bounce_lock > 0.0 {
             self.damage.ground_bounce_lock = (self.damage.ground_bounce_lock - 1.0).max(0.0);
+        }
+        if self.damage.vanish_lock > 0.0 {
+            self.damage.vanish_lock = (self.damage.vanish_lock - 1.0).max(0.0);
         }
 
         // Track guard-start frames for Just Guard (`m_guardTime2f4`).
@@ -872,6 +945,8 @@ impl BattleWorld {
             v.damage.recovery_lock = f32::from(sub.recovery_lock());
             v.damage.down_lock = f32::from(sub.down_lock());
             v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
+            v.damage.vanish_lock = f32::from(sub.vanish_lock());
+            v.damage.last_bdm_steer_weight = f32::from(sub.throw_steer_weight()) * 0.01;
             v.stats.last_attacker = Some(attacker_idx);
         }
 
@@ -1007,11 +1082,13 @@ impl BattleWorld {
 
         // Transition victim into reaction state and initialize knockback physics.
         if let Some(target_state) = next_state {
+            let terrain = &self.terrain;
             self.fighters[victim_idx].enter_damage_state(
                 target_state,
                 &sub,
                 attacker_pos,
                 attacker_facing,
+                terrain,
             );
         }
 
@@ -1092,6 +1169,7 @@ impl Fighter {
         sub: &BdmSubEntry,
         attacker_pos: Vec3,
         attacker_facing: Vec3,
+        terrain: &Terrain,
     ) {
         self.damage.push_active = false;
         self.damage.launch_active = false;
@@ -1137,12 +1215,16 @@ impl Fighter {
         // Airborne launch states (`DamageAir`, `BlowDown`, `FloatDown`):
         // initialize launch velocity & gravity (`MobStateUtil::ReadVelocity`).
         if target_state.is_air_damage_state() {
-            let (vel, accel) = calc_throw_velocity(self, Some(attacker_facing));
+            let (vel, accel) = calc_throw_velocity(self, Some(attacker_facing), Some(terrain));
             self.move_velocity = vel;
-            self.damage.launch_accel = accel;
             self.damage.launch_active = true;
             self.damage.air_saved_accel = accel;
             self.damage.air_delay_accel = Vec3::new(0.0, self.damage.last_bdm_gravity, 0.0);
+            self.damage.launch_accel = if self.damage.knockback_delay > 0.0 {
+                self.damage.air_delay_accel
+            } else {
+                accel
+            };
         }
     }
 
@@ -1496,6 +1578,206 @@ mod tests {
         assert!(
             saw_wall,
             "BlowDown colliding with stage wall must trigger WallDown"
+        );
+    }
+
+    #[test]
+    fn bdm_l7_float_height_and_h5_ground_bounce_use_correct_timers() {
+        // Case A: Goku L7 (`GOK_PLAYER.bdm[0]`): FLOAT_BACK, launch=[0, 0.075, 0.015],
+        // ay=0, +0x4E (knockback_delay)=8, +0x34 (recovery_lock)=42, +0x3A (steer)=100.
+        let bdm_l7 = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::FLOAT_BACK,
+                100,
+                0,
+                0.0,
+                0.0,
+                0,
+                0,
+                [0.0, 0.075, 0.015],
+                0.0,
+                0x82,
+            );
+            raw[0x34..0x36].copy_from_slice(&42u16.to_le_bytes());
+            raw[0x3A..0x3C].copy_from_slice(&100u16.to_le_bytes());
+            raw[0x4E..0x50].copy_from_slice(&8u16.to_le_bytes());
+        });
+        let mut w = combat_world(bdm_l7, |_| {});
+        let start_y = w.fighters[1].position.y;
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut peak_rise = 0.0f32;
+        let mut saw_float = false;
+        let mut saw_recovery_lock = 0.0f32;
+        for _ in 0..50 {
+            w.step(&[PlayerInput::default(); 2]);
+            if w.fighters[1].state.id == MobStateId::FloatDown {
+                if !saw_float {
+                    saw_recovery_lock = w.fighters[1].damage.recovery_lock;
+                }
+                saw_float = true;
+            }
+            peak_rise = peak_rise.max(w.fighters[1].position.y - start_y);
+        }
+        assert!(saw_float);
+        assert!(
+            (saw_recovery_lock - 42.0).abs() <= 1.0,
+            "recovery_lock should come from +0x34 (~42), got {saw_recovery_lock}"
+        );
+        assert!(
+            peak_rise < 1.3,
+            "L7 float peak should stay low enough to combo (<1.3m), got {peak_rise:.3}m"
+        );
+
+        // Case B: Goku H5 (`CMN.bdm[110]`): BLOW_DOWN, launch=[0, -1.3, 0.2],
+        // ay=0, +0x38 (ground_bounce_lock)=0, +0x3A (steer)=100.
+        let bdm_h5 = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::BLOW_DOWN,
+                250,
+                0,
+                0.0,
+                0.0,
+                0,
+                0,
+                [0.0, -1.3, 0.2],
+                0.0,
+                0x82,
+            );
+            raw[0x38..0x3A].copy_from_slice(&0u16.to_le_bytes());
+            raw[0x3A..0x3C].copy_from_slice(&100u16.to_le_bytes());
+            raw[0x4E..0x50].copy_from_slice(&15u16.to_le_bytes());
+        });
+        let mut w = combat_world(bdm_h5, |_| {});
+        let start_z = w.fighters[1].position.z;
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut hit_tick = None;
+        let mut bound_tick = None;
+        for tick in 0..40 {
+            w.step(&[PlayerInput::default(); 2]);
+            if hit_tick.is_none() && !w.resolved_hits.is_empty() {
+                hit_tick = Some(tick);
+            }
+            if bound_tick.is_none() && w.fighters[1].state.id == MobStateId::Bound {
+                bound_tick = Some(tick);
+            }
+        }
+        let hit_tick = hit_tick.expect("H5 should land");
+        let bound_tick = bound_tick.expect("H5 should bounce into Bound instead of sliding");
+        assert!(
+            bound_tick - hit_tick <= 5,
+            "H5 should bounce immediately (within 5 frames), took {} frames",
+            bound_tick - hit_tick
+        );
+        assert!(
+            (w.fighters[1].position.z - start_z).abs() < 4.0,
+            "H5 should not slide far across the ground"
+        );
+    }
+
+    #[test]
+    fn invisible_wall_does_not_splat_and_calc_throw_steers_away_from_walls() {
+        use crate::stage_mesh::StageMesh;
+
+        // Build a stage with a splattable floor and an INVISIBLE wall at z = -5.
+        let floor_tris = [
+            (
+                [
+                    Vec3::new(-40.0, 0.0, -40.0),
+                    Vec3::new(40.0, 0.0, -40.0),
+                    Vec3::new(40.0, 0.0, 40.0),
+                ],
+                true,
+            ),
+            (
+                [
+                    Vec3::new(-40.0, 0.0, -40.0),
+                    Vec3::new(40.0, 0.0, 40.0),
+                    Vec3::new(-40.0, 0.0, 40.0),
+                ],
+                true,
+            ),
+        ];
+        let invis_wall_tris = [
+            (
+                [
+                    Vec3::new(-40.0, 0.0, -5.0),
+                    Vec3::new(40.0, 0.0, -5.0),
+                    Vec3::new(40.0, 30.0, -5.0),
+                ],
+                false,
+            ),
+            (
+                [
+                    Vec3::new(-40.0, 0.0, -5.0),
+                    Vec3::new(40.0, 30.0, -5.0),
+                    Vec3::new(-40.0, 30.0, -5.0),
+                ],
+                false,
+            ),
+        ];
+        let mesh = StageMesh::new_with_splat(floor_tris.into_iter().chain(invis_wall_tris))
+            .expect("stage mesh");
+        let terrain = Terrain::Mesh(mesh);
+
+        // Part 1: BlowDown directly into the invisible wall (`THROW_IGNORE_WALLS`)
+        // must be stopped by the boundary without entering `WallDown`.
+        let bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::BLOW_DOWN,
+                200,
+                0,
+                0.0,
+                0.0,
+                0,
+                0,
+                [0.0, 0.12, 0.9],
+                -0.01,
+                0x82 | hit_flags::THROW_IGNORE_WALLS,
+            );
+        });
+        let mut w = combat_world(bdm, |_| {});
+        w.apply_stage(terrain.clone(), 40.0, 30.0, |_| None);
+        w.fighters[0].position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT + 2.0, -2.0);
+        w.fighters[1].position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT + 2.0, -3.1);
+        w.fighters[0].facing = Vec3::NEG_Z;
+        w.fighters[1].facing = Vec3::Z;
+        w.fighters[0].airborne = true;
+        w.fighters[1].airborne = true;
+
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut saw_blow = false;
+        for _ in 0..80 {
+            w.step(&[PlayerInput::default(); 2]);
+            if w.fighters[1].state.id == MobStateId::BlowDown {
+                saw_blow = true;
+            }
+            assert_ne!(
+                w.fighters[1].state.id,
+                MobStateId::WallDown,
+                "invisible walls must never trigger WallDown"
+            );
+            assert!(
+                w.fighters[1].position.z >= -5.0,
+                "invisible wall must still contain fighter"
+            );
+        }
+        assert!(saw_blow);
+
+        // Part 2: `CalcThrow` without `THROW_IGNORE_WALLS` sweeps `THROW_ANGLES`
+        // and steers knockback away from the wall into open space.
+        let mut victim = w.fighters[1].clone();
+        victim.position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT + 2.0, -3.0);
+        victim.damage.hit_dir = Vec3::NEG_Z;
+        victim.damage.last_bdm_launch = Vec3::new(0.0, 0.0, 0.8);
+        victim.damage.last_bdm_flags = 0;
+        victim.damage.knockback_delay = 20.0;
+        let (vel, _) = calc_throw_velocity(&victim, None, Some(&terrain));
+        assert!(
+            vel.x.abs() > 0.5 && vel.z >= -0.05,
+            "CalcThrow must steer away from the z=-5 wall, got {vel}"
         );
     }
 

@@ -78,10 +78,10 @@ pub mod hit_flags {
     pub const SHARE_HP: u32 = 1 << 17;
     /// Clears victim's lock-on target (`Mob::vf76`).
     pub const CLEAR_LOCK: u32 = 1 << 18;
-    /// Steers knockback launch toward attacker's facing/velocity (`MobStateUtil::CalcThrow`).
-    pub const THROW_STEERED: u32 = 1 << 11;
-    /// Ignores walls when choosing throw direction (`MobStateUtil::CalcThrow`).
-    pub const THROW_IGNORE_WALLS: u32 = 1 << 12;
+    /// Ignores walls when choosing throw direction (`MobStateUtil::CalcThrow`, `0x8000`).
+    pub const THROW_IGNORE_WALLS: u32 = 1 << 15;
+    /// Steers knockback launch toward attacker's facing/velocity (`MobStateUtil::CalcThrow`, `0x200000`).
+    pub const THROW_STEERED: u32 = 1 << 21;
 }
 
 /// [`BdmSubEntry::damage_type`] codes mapped to fighter states by `Mob::Func0E1590`.
@@ -200,24 +200,34 @@ impl BdmSubEntry {
         ])
     }
 
-    /// Knockback delay timer in frames (`MobHitEntry::m_stop34`, `+0x34` -> `Timer1e38(0)`).
+    /// Knockback gravity-delay / pull duration in frames (`MobHitEntry::m_time4e`, `+0x4E` -> `Timer1e38(0)`).
     pub fn knockback_delay(&self) -> u16 {
+        self.pull_time
+    }
+
+    /// Recovery / ukemi lock timer in frames (`MobHitEntry::m_stop34`, `+0x34` -> `Timer1e38(1)`).
+    pub fn recovery_lock(&self) -> u16 {
         u16::from_le_bytes([self.raw[0x34], self.raw[0x35]])
     }
 
-    /// Recovery / ukemi lock timer in frames (`MobHitEntry::m_time36`, `+0x36` -> `Timer1e38(1)`).
-    pub fn recovery_lock(&self) -> u16 {
+    /// Ground knockdown lock timer in frames (`MobHitEntry::m_time36`, `+0x36` -> `Timer1e38(2)`).
+    pub fn down_lock(&self) -> u16 {
         u16::from_le_bytes([self.raw[0x36], self.raw[0x37]])
     }
 
-    /// Ground knockdown lock timer in frames (`MobHitEntry::m_time38`, `+0x38` -> `Timer1e38(2)`).
-    pub fn down_lock(&self) -> u16 {
+    /// Ground bounce lock timer in frames (`MobHitEntry::m_time38`, `+0x38` -> `Timer1e38(3)`).
+    pub fn ground_bounce_lock(&self) -> u16 {
         u16::from_le_bytes([self.raw[0x38], self.raw[0x39]])
     }
 
-    /// Ground bounce lock timer in frames (`+0x3A` -> `Timer1e38(3)`).
-    pub fn ground_bounce_lock(&self) -> u16 {
+    /// Throw-steering weight in percent (`Mob::m_hitSteer1dce`, `+0x3A`; `100` = 100%).
+    pub fn throw_steer_weight(&self) -> u16 {
         u16::from_le_bytes([self.raw[0x3A], self.raw[0x3B]])
+    }
+
+    /// Vanish / Z-vanish lockout timer in frames (`MobHitEntry::m_time72`, `+0x72` -> `Timer1e38(4)`).
+    pub fn vanish_lock(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x72], self.raw[0x73]])
     }
 
     /// Alternate BDM entry ID used when this hit is lethal (`MobHitEntry::m_lastHitTable4c`, `+0x4C`; `-1` for none).
@@ -407,5 +417,27 @@ mod tests {
         let mut d = file(&[1]);
         d[8..12].copy_from_slice(&i32::MAX.to_le_bytes());
         assert!(BdmFile::parse(&d).is_err());
+    }
+
+    #[test]
+    fn reads_timer_and_steer_offsets_matching_mob_vf70() {
+        let mut d = file(&[0]);
+        let s = 0x20 + 4;
+        d[s + 0x34..s + 0x36].copy_from_slice(&42u16.to_le_bytes());
+        d[s + 0x36..s + 0x38].copy_from_slice(&12u16.to_le_bytes());
+        d[s + 0x38..s + 0x3A].copy_from_slice(&5u16.to_le_bytes());
+        d[s + 0x3A..s + 0x3C].copy_from_slice(&100u16.to_le_bytes());
+        d[s + 0x4E..s + 0x50].copy_from_slice(&8u16.to_le_bytes());
+        d[s + 0x72..s + 0x74].copy_from_slice(&18u16.to_le_bytes());
+        let bdm = BdmFile::parse(&d).unwrap();
+        let sub = &bdm.find(0).unwrap().sub_entries[0];
+        assert_eq!(sub.knockback_delay(), 8);
+        assert_eq!(sub.recovery_lock(), 42);
+        assert_eq!(sub.down_lock(), 12);
+        assert_eq!(sub.ground_bounce_lock(), 5);
+        assert_eq!(sub.throw_steer_weight(), 100);
+        assert_eq!(sub.vanish_lock(), 18);
+        assert_eq!(hit_flags::THROW_IGNORE_WALLS, 0x8000);
+        assert_eq!(hit_flags::THROW_STEERED, 0x20_0000);
     }
 }
