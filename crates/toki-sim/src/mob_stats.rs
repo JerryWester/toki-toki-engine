@@ -1,0 +1,304 @@
+//! Port of `XG::Game::Battle::MobStatsB0`: fighter HP, Ki, stamina,
+//! stamina-break timers, passive regeneration, attack/defense modifiers,
+//! and combo tracking.
+//!
+//! Sources in `dbxv2_slop_decomp`:
+//! - `MobStatsB0.h` / `MobStatsB0.cpp`
+//! - `MobStateUtil::CalcDamage` (`MobStateUtil.cpp`)
+//! - `Mob::Damage` (`0x1400c7500` / `Mob.cpp`), `Mob::vf79` (`0x1400c9910`)
+//! - `Mob::StartStaminaBreak` (`0x1400d8f50`)
+//! - `Mob::Func0EA5A0` (`0x1400ea5a0`, per-frame Ki & stamina regen / break fill)
+
+use crate::checksum::{Checksum, StateHasher};
+
+/// One bar of Ki or Stamina in XV2 units (100 = 1 bar).
+pub const GAUGE_BAR: f32 = 100.0;
+
+/// Default maximum HP (2 full XV2 health bars = 20,000).
+pub const DEFAULT_MAX_HEALTH: f32 = 20_000.0;
+
+/// Default maximum Ki (5 bars = 500).
+pub const DEFAULT_MAX_KI: f32 = 500.0;
+
+/// Default starting Ki (3 bars = 300, matching existing starter defaults).
+pub const DEFAULT_START_KI: f32 = 300.0;
+
+/// Default maximum stamina (5 bars = 500).
+pub const DEFAULT_MAX_STAMINA: f32 = 500.0;
+
+/// Baseline stamina used by `Mob::StartStaminaBreak` to scale break length.
+const BASE_STAMINA_FOR_BREAK: f32 = 300.0;
+const MAX_STAMINA_FOR_BREAK: f32 = 1000.0;
+const BREAK_SCALE_AT_MAX: f32 = 2.0;
+
+/// Default base stamina-break duration in seconds (`MobStatsB0::m_factor2fc`).
+pub const DEFAULT_BREAK_SECONDS: f32 = 4.0;
+
+/// Default passive stamina regeneration per 60 Hz frame (`MobStatsB0`).
+/// - Moving / attacking (`m_factor0c4`): ~27 stamina/s
+/// - Air idle (`m_factor0c8`): ~45 stamina/s
+/// - Ground idle (`m_factor0cc`): ~81 stamina/s
+pub const DEFAULT_STAMINA_REGEN_MOVE: f32 = 0.45;
+pub const DEFAULT_STAMINA_REGEN_AIR_IDLE: f32 = 0.75;
+pub const DEFAULT_STAMINA_REGEN_GROUND_IDLE: f32 = 1.35;
+
+/// Fighter combat statistics and mutable battle gauges (`Mob +0x0b0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MobStats {
+    /// Recoverable HP (`m_recoverable058`), earned from hits with `recover_rate > 0`.
+    pub recoverable_hp: f32,
+    /// Remaining stamina-break duration in 60 Hz frames (`m_breakTime2f8`).
+    /// `> 0.0` means the fighter is stamina-broken (cannot guard or vanish).
+    pub stamina_break_frames: f32,
+    /// Initial stamina-break duration in 60 Hz frames (`m_breakTotal2fc`),
+    /// used to linearly refill the stamina gauge while broken.
+    pub stamina_break_total: f32,
+    /// Base stamina-break duration in seconds (`m_factor2fc`).
+    pub break_base_seconds: f32,
+    /// Passive stamina regen per frame while moving (`m_factor0c4`).
+    pub stamina_regen_move: f32,
+    /// Passive stamina regen per frame while hovering idle (`m_factor0c8`).
+    pub stamina_regen_air_idle: f32,
+    /// Passive stamina regen per frame while standing idle (`m_factor0cc`).
+    pub stamina_regen_ground_idle: f32,
+    /// Basic / melee attack stat (`MobHitRecord::m_attack84`, 100 = 1.0x raw).
+    pub attack_melee: f32,
+    /// Ki blast / shot attack stat (100 = 1.0x raw).
+    pub attack_ki: f32,
+    /// Flat defense subtracted in `CalcDamage` (`Mob::vf30`).
+    pub defense: f32,
+    /// Outgoing damage multipliers (`m_factor088`..`094`).
+    pub melee_attack_scale: f32,
+    pub ki_attack_scale: f32,
+    /// Incoming damage multipliers (`m_factor098`..`0a4`).
+    pub melee_defense_scale: f32,
+    pub ki_defense_scale: f32,
+    /// Outgoing/incoming stamina damage multipliers (`m_factor0d0` / `m_factor0d4`).
+    pub stamina_attack_scale: f32,
+    pub stamina_defense_scale: f32,
+    /// Ki gain multiplier (`m_factor074`).
+    pub ki_gain_rate: f32,
+    /// Current hit-combo count taken without returning to neutral (`m_comboCount1e8c`).
+    pub combo_count: u32,
+    /// Cumulative damage taken during the current combo (`m_comboDamage1e50`).
+    pub combo_damage: f32,
+    /// Damage of the single most recent hit (`m_lastDamage1e4c`).
+    pub last_damage: f32,
+    /// Fighter index of the most recent attacker (`m_link1e20[0]`).
+    pub last_attacker: Option<usize>,
+    /// Whether this fighter has been KO'd (`Mob::vf62`, HP depleted).
+    pub ko: bool,
+}
+
+impl Default for MobStats {
+    fn default() -> Self {
+        Self {
+            recoverable_hp: 0.0,
+            stamina_break_frames: 0.0,
+            stamina_break_total: 0.0,
+            break_base_seconds: DEFAULT_BREAK_SECONDS,
+            stamina_regen_move: DEFAULT_STAMINA_REGEN_MOVE,
+            stamina_regen_air_idle: DEFAULT_STAMINA_REGEN_AIR_IDLE,
+            stamina_regen_ground_idle: DEFAULT_STAMINA_REGEN_GROUND_IDLE,
+            attack_melee: 100.0,
+            attack_ki: 100.0,
+            defense: 0.0,
+            melee_attack_scale: 1.0,
+            ki_attack_scale: 1.0,
+            melee_defense_scale: 1.0,
+            ki_defense_scale: 1.0,
+            stamina_attack_scale: 1.0,
+            stamina_defense_scale: 1.0,
+            ki_gain_rate: 1.0,
+            combo_count: 0,
+            combo_damage: 0.0,
+            last_damage: 0.0,
+            last_attacker: None,
+            ko: false,
+        }
+    }
+}
+
+/// `MobStateUtil::CalcDamage`: `max(0, attack * 0.01 * amount - defense)`.
+pub fn calc_damage(attack: f32, amount: f32, defense: f32) -> f32 {
+    let dmg = attack * 0.01 * amount - defense;
+    if dmg > 0.0 { dmg } else { 0.0 }
+}
+
+impl MobStats {
+    /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
+    pub fn is_stamina_broken(&self) -> bool {
+        self.stamina_break_frames > 0.0
+    }
+
+    /// `Mob::StartStaminaBreak` (`0x1400d8f50`): starts a stamina break.
+    /// `seconds <= 0.0` uses `self.break_base_seconds`; fighters with higher
+    /// `max_stamina` stay broken longer.
+    pub fn start_stamina_break(&mut self, seconds: f32, stamina: &mut f32, max_stamina: f32) {
+        let mut secs = if seconds <= 0.0 {
+            self.break_base_seconds
+        } else {
+            seconds
+        };
+        let span = MAX_STAMINA_FOR_BREAK - BASE_STAMINA_FOR_BREAK;
+        if span > 0.0 {
+            let slope = (secs * BREAK_SCALE_AT_MAX - secs) / span;
+            secs += (max_stamina - BASE_STAMINA_FOR_BREAK).max(0.0) * slope;
+        }
+        let frames = (secs * 60.0).max(1.0);
+        self.stamina_break_total = frames;
+        self.stamina_break_frames = frames;
+        *stamina = 0.0;
+    }
+
+    /// `Mob::Damage` (`0x1400c7500`): subtracts HP, updates recoverable HP,
+    /// and sets `ko` if HP hits `0.0`. Returns `true` if HP reached `0.0`.
+    pub fn apply_damage(
+        &mut self,
+        health: &mut f32,
+        max_health: f32,
+        amount: f32,
+        recover_rate: f32,
+        clear_recoverable: bool,
+    ) -> bool {
+        let dmg = amount.max(0.0);
+        *health -= dmg;
+        if clear_recoverable {
+            self.recoverable_hp = 0.0;
+        }
+        if *health <= 0.0 {
+            *health = 0.0;
+            self.recoverable_hp = 0.0;
+            self.ko = true;
+            true
+        } else {
+            if recover_rate > 0.0 {
+                self.recoverable_hp =
+                    (self.recoverable_hp + dmg * recover_rate).min(max_health - *health);
+            }
+            false
+        }
+    }
+
+    /// `Mob::Heal` (`0x1400c0e00`): restores HP unless KO'd.
+    pub fn heal(&mut self, health: &mut f32, max_health: f32, amount: f32) {
+        if self.ko || amount < 0.0 {
+            return;
+        }
+        *health = (*health + amount).clamp(0.0, max_health);
+        if *health + self.recoverable_hp > max_health {
+            self.recoverable_hp = (max_health - *health).max(0.0);
+        }
+    }
+
+    /// `Mob::vf79` (`0x1400c9910`): drains stamina. Returns `true` if stamina
+    /// reached `0.0` (`Mob::vf32(-1) != 0`).
+    pub fn drain_stamina(&mut self, stamina: &mut f32, amount: f32) -> bool {
+        let cost = amount.max(0.0);
+        *stamina = (*stamina - cost).max(0.0);
+        *stamina <= 0.0
+    }
+
+    /// Adds Ki clamped to `[0, max_ki]`.
+    pub fn add_ki(ki: &mut f32, max_ki: f32, amount: f32) {
+        *ki = (*ki + amount).clamp(0.0, max_ki);
+    }
+
+    /// Resets per-combo counters (`Mob::ResetDamageState`).
+    pub fn reset_combo(&mut self) {
+        self.combo_count = 0;
+        self.combo_damage = 0.0;
+        self.last_damage = 0.0;
+    }
+
+    /// Advances stamina-break countdown/refill or passive stamina regeneration
+    /// by `frames` (1.0 per 60 Hz tick), matching `Mob::Func0EA5A0` and
+    /// `Mob::Update` (`mob_decomp.cpp:9433` & `10140..10220`).
+    pub fn tick_stamina(
+        &mut self,
+        stamina: &mut f32,
+        max_stamina: f32,
+        frames: f32,
+        can_regen: bool,
+        airborne: bool,
+        is_idle: bool,
+    ) {
+        if self.stamina_break_frames > 0.0 {
+            self.stamina_break_frames = (self.stamina_break_frames - frames).max(0.0);
+            if self.stamina_break_frames <= 0.0 {
+                self.stamina_break_frames = 0.0;
+                self.stamina_break_total = 0.0;
+                *stamina = max_stamina;
+            } else {
+                let share = if self.stamina_break_total > 0.0 {
+                    (self.stamina_break_frames / self.stamina_break_total).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                *stamina = ((1.0 - share) * max_stamina).clamp(0.0, max_stamina);
+            }
+        } else if can_regen {
+            let rate = if is_idle {
+                if airborne {
+                    self.stamina_regen_air_idle
+                } else {
+                    self.stamina_regen_ground_idle
+                }
+            } else {
+                self.stamina_regen_move
+            };
+            *stamina = (*stamina + rate.max(0.0) * frames).min(max_stamina);
+        }
+    }
+}
+
+impl Checksum for MobStats {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            recoverable_hp,
+            stamina_break_frames,
+            stamina_break_total,
+            break_base_seconds,
+            stamina_regen_move,
+            stamina_regen_air_idle,
+            stamina_regen_ground_idle,
+            attack_melee,
+            attack_ki,
+            defense,
+            melee_attack_scale,
+            ki_attack_scale,
+            melee_defense_scale,
+            ki_defense_scale,
+            stamina_attack_scale,
+            stamina_defense_scale,
+            ki_gain_rate,
+            combo_count,
+            combo_damage,
+            last_damage,
+            last_attacker,
+            ko,
+        } = self;
+        recoverable_hp.checksum(h);
+        stamina_break_frames.checksum(h);
+        stamina_break_total.checksum(h);
+        break_base_seconds.checksum(h);
+        stamina_regen_move.checksum(h);
+        stamina_regen_air_idle.checksum(h);
+        stamina_regen_ground_idle.checksum(h);
+        attack_melee.checksum(h);
+        attack_ki.checksum(h);
+        defense.checksum(h);
+        melee_attack_scale.checksum(h);
+        ki_attack_scale.checksum(h);
+        melee_defense_scale.checksum(h);
+        ki_defense_scale.checksum(h);
+        stamina_attack_scale.checksum(h);
+        stamina_defense_scale.checksum(h);
+        ki_gain_rate.checksum(h);
+        combo_count.checksum(h);
+        combo_damage.checksum(h);
+        last_damage.checksum(h);
+        last_attacker.checksum(h);
+        ko.checksum(h);
+    }
+}

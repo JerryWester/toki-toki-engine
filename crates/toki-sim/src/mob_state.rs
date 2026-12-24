@@ -22,20 +22,25 @@
 //! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive, stamina drain
 //! and break, transformations, giant and replay modes.
 
-use std::f32::consts::{FRAC_PI_4, FRAC_PI_6};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6};
 
 use glam::Vec3;
+use toki_formats::bdm::{damage_type, hit_flags};
 
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{CommandResult, dir};
+use crate::damage::{
+    JUST_GUARD_INVINCIBLE_FRAMES, JUST_GUARD_KI_BONUS, adjust_damage_reaction_flags,
+};
 use crate::fighter::Fighter;
 use crate::input::buttons as btn;
 use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
+use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
-/// `MobStateId` values the sim uses (`MobStateShareBase.h`).
+/// `MobStateId` values (`MobStateShareBase.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MobStateId {
@@ -46,7 +51,24 @@ pub enum MobStateId {
     Fall = 0x06,
     BoostDash = 0x08,
     Guard = 0x09,
+    Bound = 0x0e,
+    Down = 0x0f,
+    Wakeup = 0x10,
+    DownRecovery = 0x11,
     Skill = 0x12,
+    Damage = 0x13,
+    DamageAir = 0x14,
+    DamageGuard = 0x15,
+    GuardBreak = 0x16,
+    YorokeDamage = 0x17,
+    FloatDown = 0x1f,
+    BlowDown = 0x20,
+    WallDown = 0x22,
+    KuzureDown = 0x23,
+    Stun = 0x26,
+    Dead = 0x3d,
+    JustGuard = 0x3f,
+    JustGuardDamage = 0x40,
 }
 
 impl MobStateId {
@@ -59,8 +81,65 @@ impl MobStateId {
             MobStateId::Fall => "Fall",
             MobStateId::BoostDash => "BoostDash",
             MobStateId::Guard => "Guard",
+            MobStateId::Bound => "Bound",
+            MobStateId::Down => "Down",
+            MobStateId::Wakeup => "Wakeup",
+            MobStateId::DownRecovery => "DownRecovery",
             MobStateId::Skill => "Skill",
+            MobStateId::Damage => "Damage",
+            MobStateId::DamageAir => "DamageAir",
+            MobStateId::DamageGuard => "DamageGuard",
+            MobStateId::GuardBreak => "GuardBreak",
+            MobStateId::YorokeDamage => "YorokeDamage",
+            MobStateId::FloatDown => "FloatDown",
+            MobStateId::BlowDown => "BlowDown",
+            MobStateId::WallDown => "WallDown",
+            MobStateId::KuzureDown => "KuzureDown",
+            MobStateId::Stun => "Stun",
+            MobStateId::Dead => "Dead",
+            MobStateId::JustGuard => "JustGuard",
+            MobStateId::JustGuardDamage => "JustGuardDamage",
         }
+    }
+
+    /// `MobStateUtil::IsDamageState` (`MobStateUtil.cpp:1052`).
+    pub fn is_damage_state(self) -> bool {
+        matches!(
+            self,
+            Self::Bound
+                | Self::Down
+                | Self::Damage
+                | Self::DamageAir
+                | Self::GuardBreak
+                | Self::YorokeDamage
+                | Self::FloatDown
+                | Self::BlowDown
+                | Self::WallDown
+                | Self::KuzureDown
+                | Self::Stun
+        )
+    }
+
+    /// `MobStateUtil::IsAirDamageState` (`MobStateUtil.cpp:1241`).
+    pub fn is_air_damage_state(self) -> bool {
+        matches!(self, Self::DamageAir | Self::FloatDown | Self::BlowDown)
+    }
+
+    /// `!MobStateUtil::IsNotGuardState` (`MobStateUtil.cpp:1149`).
+    pub fn is_guard_state(self) -> bool {
+        matches!(self, Self::Guard | Self::DamageGuard | Self::GuardBreak)
+    }
+
+    /// `MobStateUtil::IsStaggerState` (`MobStateUtil.cpp:1228`).
+    pub fn is_stagger_state(self) -> bool {
+        matches!(
+            self,
+            Self::Damage
+                | Self::GuardBreak
+                | Self::YorokeDamage
+                | Self::WallDown
+                | Self::KuzureDown
+        )
     }
 }
 
@@ -100,6 +179,33 @@ pub mod cmn {
     pub const GUARD_START: [i32; 2] = [0x36, 0x39];
     pub const GUARD_LOOP: [i32; 2] = [0x37, 0x3a];
     pub const GUARD_END: [i32; 2] = [0x38, 0x3b];
+    /// Guard hitstun (light, medium, heavy; +1 for air).
+    pub const DAMAGE_GUARD_LIGHT: i32 = 0x3c;
+    pub const DAMAGE_GUARD_MED: i32 = 0x3e;
+    pub const DAMAGE_GUARD_HEAVY: i32 = 0x40;
+    /// Guard break (ground, air).
+    pub const GUARD_BREAK: [i32; 2] = [0x42, 0x43];
+    /// Stun start, loop, end (ground, air).
+    pub const STUN_START: [i32; 2] = [0x44, 0x47];
+    pub const STUN_LOOP: [i32; 2] = [0x45, 0x48];
+    pub const STUN_END: [i32; 2] = [0x46, 0x49];
+    /// Wall splat stick & fall (back, front).
+    pub const WALL_STICK_BACK: i32 = 0xab;
+    pub const WALL_FALL_BACK: i32 = 0xac;
+    pub const WALL_STICK_FRONT: i32 = 0xad;
+    pub const WALL_FALL_FRONT: i32 = 0xae;
+    /// Down recovery / ukemi actions (`MobShareStateDownRecovery.cpp`).
+    pub const RECOVER_STAND: i32 = 0x55;
+    pub const RECOVER_FRONT: i32 = 0x56;
+    pub const RECOVER_BACK: i32 = 0x57;
+    pub const RECOVER_LEFT: i32 = 0x58;
+    pub const RECOVER_RIGHT: i32 = 0x59;
+    pub const RECOVER_BUTTON: i32 = 0x5a;
+    pub const RECOVER_AIR: i32 = 0x5b;
+    pub const RECOVER_AIR_FACE_DOWN: i32 = 0x5c;
+    pub const RECOVER_BACK_HIGH: i32 = 0xc7;
+    /// Collapse (`KuzureDown`, finite collapse into `Down`).
+    pub const KUZURE_DOWN: i32 = 0xaf;
 }
 
 /// The turn-around, an entry of `CMN.bac` (absolute id).
@@ -194,6 +300,15 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
     if bits & 0x8 != 0 && ((9..=0x0c).contains(&state) || state == 0x15) {
         return true;
     }
+    // `0x10`: damage states (evasive skills & vanish out of hitstun/knockback).
+    if bits & 0x10 != 0
+        && matches!(
+            state,
+            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f | 0x20 | 0x22 | 0x23 | 0x26
+        )
+    {
+        return true;
+    }
     if bits & 0x80 != 0 && state == 0x15 {
         return true;
     }
@@ -231,25 +346,28 @@ pub(crate) struct ActivatorContext {
     pub contact: f32,
     /// The entry has a loop node, which lifts the ground and air conditions.
     pub looping: bool,
+    /// `Mob +0x54 & 0x10000`: current action landed an unblocked hit.
+    pub hit_landed: bool,
+    /// `Mob +0x54 & 0x20000`: current action was guarded/blocked.
+    pub hit_guarded: bool,
+    /// Target is currently in an airborne damage state (`Mob::vf57` bit `0x100000`).
+    pub target_air_damage: bool,
+    /// Fighter is currently stamina-broken (`Mob::Func0CFFE0`, bit `0x2000000`).
+    pub stamina_broken: bool,
 }
 
 /// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
 /// entry's `+0x18` mask (XV2-Tools' `PrimaryActivatorConditions`) must
-/// hold. Read from the exe for 0x1/0x2 (ground/air), 0x20/0x40/0x80000
-/// (target distance), 0x80/0x100 (`Mob +0xb0 & 0x10`, set by the awoken /
-/// transformation code: a fighter here is always in base form), 0x400 /
-/// 0x800 (`Mob +0x58` flags, always clear here) and 0x400000 (a lock
-/// target). Conditions the sim cannot evaluate yet (hits, blocks, damage
-/// states, projectiles, health) fail, so their entries never fire; ki and
-/// stamina bits pass. Costs are not charged.
+/// hold. Evaluates ground/air (`0x1`/`0x2`), attack hit/blocked (`0x8`/`0x10`),
+/// target distance (`0x20`/`0x40`/`0x80000`), base vs transformed (`0x80`/`0x100`),
+/// target airborne damage (`0x100000`), lock target (`0x400000`), and not
+/// stamina-broken (`0x2000000`). Still-unmodeled bits (projectiles, linked
+/// skills, once-only skills) fail safely.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x8
-        | 0x10
-        | 0x200
+    const UNMODELED: u32 = 0x200
         | 0x1000
         | 0x10000
         | 0x20000
-        | 0x100000
         | 0x200000
         | 0x1000000
         | 0x1000_0000
@@ -263,6 +381,24 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
         return false;
     }
     if bits & 0x2 != 0 && !ctx.airborne && !ctx.looping {
+        return false;
+    }
+    // `Mob::vf57` lines 14079..14089: hit (`0x8`), guarded (`0x10`), or either (`0x18`).
+    if bits & 0x18 == 0x18 {
+        if !ctx.hit_landed && !ctx.hit_guarded {
+            return false;
+        }
+    } else if bits & 0x8 != 0 {
+        if !ctx.hit_landed {
+            return false;
+        }
+    } else if bits & 0x10 != 0 && !ctx.hit_guarded {
+        return false;
+    }
+    if bits & 0x100000 != 0 && !ctx.target_air_damage {
+        return false;
+    }
+    if bits & 0x2000000 != 0 && ctx.stamina_broken {
         return false;
     }
     // Base form: 0x80 holds, 0x100 does not; both together are ignored.
@@ -566,6 +702,8 @@ impl Fighter {
     /// everyone again.
     fn start_action(&mut self, action_id: i32) {
         self.hits_dealt.clear();
+        self.damage.hit_landed = false;
+        self.damage.hit_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
         self.path = None;
         self.preview_move = false;
@@ -831,9 +969,20 @@ impl Fighter {
         self.in_air() && !self.super_chord_held() && self.command.is_descend_triggered()
     }
 
-    /// `CanEnterGuard` (0x140118940).
+    /// `CanEnterAction` (`0x140118700`): ukemi / recovery press while
+    /// knocked away, bouncing, or lying down.
+    fn can_enter_action(&self) -> bool {
+        !self.stats.ko
+            && self.damage.recovery_lock <= 0.0
+            && !self.stats.is_stamina_broken()
+            && self.command.is_any_action_pressed_buffered()
+    }
+
+    /// `CanEnterGuard` (0x140118940): cannot guard while stamina-broken.
     fn can_enter_guard(&self) -> bool {
-        self.has_share_action(pick(cmn::GUARD_START, self.in_air())) && self.command.is_guard_held()
+        !self.stats.is_stamina_broken()
+            && self.has_share_action(pick(cmn::GUARD_START, self.in_air()))
+            && self.command.is_guard_held()
     }
 
     /// `CanEnterJumpHeld` (0x1401189f0).
@@ -979,6 +1128,20 @@ impl Fighter {
         let prev = self.state.id;
         let jump = self.state.jump;
         let time = self.state.timer;
+        // Deduct BCM resource costs (`ki_cost`, `stamina_cost`, `health_cost`).
+        if let Some(entry) = result.resolved {
+            let ki_cost = entry.ki_cost();
+            if ki_cost != 0 {
+                self.ki = (self.ki - f32::from(ki_cost)).max(0.0);
+            }
+            if entry.stamina_cost != 0 {
+                self.stamina = (self.stamina - entry.stamina_cost as f32).max(0.0);
+            }
+            let hp_cost = entry.health_cost();
+            if hp_cost != 0 {
+                self.health = (self.health - f32::from(hp_cost)).max(1.0);
+            }
+        }
         self.change_state(MobStateId::Skill);
         self.start_action(action_id);
         if prev != MobStateId::Skill {
@@ -1012,6 +1175,11 @@ impl Fighter {
         self.move_velocity = Vec3::ZERO;
         self.state.jump = JumpMotion::default();
         self.turn_rate = TURN_RATE;
+        // `Mob::ResetDamageState` when leaving damage states for neutral/action/guard.
+        if self.state.prev_id.is_damage_state() && !next.is_damage_state() {
+            self.damage.reset_reaction_physics();
+            self.stats.reset_combo();
+        }
         match next {
             MobStateId::Fw => self.fw_enter(),
             MobStateId::Run => self.run_enter(),
@@ -1020,7 +1188,24 @@ impl Fighter {
             MobStateId::Fall => self.fall_enter(),
             MobStateId::BoostDash => self.boost_dash_enter(),
             MobStateId::Guard => self.guard_enter(),
+            MobStateId::Bound => self.bound_enter(),
+            MobStateId::Down => self.down_enter(),
+            MobStateId::Wakeup => self.wakeup_enter(),
+            MobStateId::DownRecovery => self.down_recovery_enter(),
             MobStateId::Skill => {}
+            MobStateId::Damage => self.damage_enter(),
+            MobStateId::DamageAir => self.damage_air_enter(),
+            MobStateId::DamageGuard => self.damage_guard_enter(),
+            MobStateId::GuardBreak => self.guard_break_enter(),
+            MobStateId::YorokeDamage => self.yoroke_damage_enter(),
+            MobStateId::FloatDown => self.float_down_enter(),
+            MobStateId::BlowDown => self.blow_down_enter(),
+            MobStateId::WallDown => self.wall_down_enter(),
+            MobStateId::KuzureDown => self.kuzure_down_enter(),
+            MobStateId::Stun => self.stun_enter(),
+            MobStateId::Dead => self.dead_enter(),
+            MobStateId::JustGuard => self.just_guard_enter(),
+            MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
         }
     }
 
@@ -1035,7 +1220,24 @@ impl Fighter {
             MobStateId::Fall => self.fall_update(),
             MobStateId::BoostDash => self.boost_dash_update(),
             MobStateId::Guard => self.guard_update(),
+            MobStateId::Bound => self.bound_update(),
+            MobStateId::Down => self.down_update(dt),
+            MobStateId::Wakeup => self.wakeup_update(),
+            MobStateId::DownRecovery => self.down_recovery_update(),
             MobStateId::Skill => self.skill_update(dt),
+            MobStateId::Damage => self.damage_update(),
+            MobStateId::DamageAir => self.damage_air_update(),
+            MobStateId::DamageGuard => self.damage_guard_update(),
+            MobStateId::GuardBreak => self.guard_break_update(),
+            MobStateId::YorokeDamage => self.yoroke_damage_update(),
+            MobStateId::FloatDown => self.float_down_update(dt),
+            MobStateId::BlowDown => self.blow_down_update(dt),
+            MobStateId::WallDown => self.wall_down_update(dt),
+            MobStateId::KuzureDown => self.kuzure_down_update(),
+            MobStateId::Stun => self.stun_update(dt),
+            MobStateId::Dead => None,
+            MobStateId::JustGuard => self.just_guard_update(dt),
+            MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
         };
         if let Some(next) = next {
             self.change_state(next);
@@ -1669,8 +1871,15 @@ impl Fighter {
 
     fn guard_enter(&mut self) {
         let (start, loop_id, _) = self.guard_ids();
+        let fresh = !matches!(
+            self.state.prev_id,
+            MobStateId::Guard | MobStateId::DamageGuard | MobStateId::JustGuard
+        );
+        if fresh {
+            self.damage.guard_time = 0.0;
+        }
         if loop_id != self.cur_action() {
-            if self.has_share_action(start) && self.state.prev_id != MobStateId::Guard {
+            if self.has_share_action(start) && fresh {
                 self.play(start);
             } else {
                 self.play(loop_id);
@@ -1725,6 +1934,887 @@ impl Fighter {
             return Some(self.check_movement_or_idle());
         }
         None
+    }
+
+    // Damage / Guard / Recovery share states ------------------------------
+
+    /// Plays `action_id` if the character's share BAC has it; otherwise stops
+    /// the current action so finite reaction states still terminate cleanly
+    /// even with minimal synthetic BACs.
+    fn play_or_finish(&mut self, action_id: i32) {
+        if self.has_share_action(action_id) {
+            self.play(action_id);
+        } else {
+            self.mob_action.stop();
+        }
+    }
+
+    // Damage (MobShareStateDamage.cpp: 0x140128650 / 0x1401286e0) ---------
+
+    fn damage_enter(&mut self) {
+        let bac_id = self.select_damage_bac_id();
+        self.play_or_finish(bac_id);
+    }
+
+    fn damage_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    /// `MobShareStateDamage::SelectDamageBacId` (`0x140128780`).
+    fn select_damage_bac_id(&mut self) -> i32 {
+        const FALLBACK: [i32; 36] = [
+            0x5d, 0x5f, 0x61, 0x63, 0x65, 0x67, 0x69, 0x6b, 0xe2, 0xe4, 0xe6, 0xe8, 0x6d, 0x6f,
+            0x71, 0x73, 0x75, 0x77, 0x79, 0x7b, 0xea, 0xec, 0xee, 0xf0, 0x7d, 0x7f, 0x81, 0x83,
+            0x85, 0x87, 0x89, 0x8b, 0xf2, 0xf4, 0xf6, 0xf8,
+        ];
+        let mut flags = self.damage.last_bdm_flags;
+        let back = adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
+        let mut candidates = [0i32; 36];
+        let mut count = 0usize;
+        let mut push = |id: i32| {
+            if count < candidates.len() {
+                candidates[count] = id;
+                count += 1;
+            }
+        };
+        let zones: [(u32, [i32; 3]); 3] = [
+            (0x01, [0x6d, 0x75, 0xea]),
+            (0x02, [0x5d, 0x65, 0xe2]),
+            (0x04, [0x7d, 0x85, 0xf2]),
+        ];
+        let sides = [0x08u32, 0x10, 0x20];
+        for (zone_bit, bases) in zones {
+            if flags & zone_bit == 0 {
+                continue;
+            }
+            for (side_bit, base) in sides.into_iter().zip(bases) {
+                if flags & side_bit == 0 {
+                    continue;
+                }
+                if back {
+                    push(base + 2);
+                }
+                if flags & 0x80 != 0 {
+                    push(base);
+                }
+                if flags & 0x100 != 0 {
+                    push(base + 4);
+                }
+                if flags & 0x200 != 0 {
+                    push(base + 6);
+                }
+            }
+        }
+        let air = i32::from(self.in_air());
+        let base = if count > 0 {
+            candidates[(self.damage.rng.next_u32() as usize) % count]
+        } else {
+            FALLBACK[(self.damage.rng.next_u32() as usize) % FALLBACK.len()]
+        };
+        base + air
+    }
+
+    // DamageAir (MobShareStateDamageAir.cpp: 0x140128b20 / 0x140128d50) ---
+
+    fn damage_air_enter(&mut self) {
+        const FALLBACK: [i32; 5] = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5];
+        let mut flags = self.damage.last_bdm_flags;
+        let allow_light =
+            adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
+        let mut candidates = [0i32; 4];
+        let mut count = 0usize;
+        if flags & 0x80 != 0 || allow_light {
+            candidates[count] = 0xa1;
+            count += 1;
+        }
+        if flags & 0x100 != 0 {
+            candidates[count] = 0xa2;
+            count += 1;
+        }
+        if flags & 0x200 != 0 {
+            candidates[count] = 0xa3;
+            count += 1;
+        }
+        let bac_id = if count > 0 {
+            candidates[(self.damage.rng.next_u32() as usize) % count]
+        } else {
+            FALLBACK[(self.damage.rng.next_u32() as usize) % FALLBACK.len()]
+        };
+        self.play_or_finish(bac_id);
+        self.set_airborne();
+        self.damage.air_vel_applied = false;
+        self.damage.air_vel_timer_mode = if self.damage.knockback_delay > 0.0 {
+            1
+        } else {
+            0
+        };
+    }
+
+    fn damage_air_update(&mut self) -> Option<MobStateId> {
+        if !self.damage.air_vel_applied
+            && ((self.damage.air_vel_timer_mode == 1 && self.damage.knockback_delay <= 0.0)
+                || self.damage.recovery_lock <= 0.0)
+        {
+            self.damage.air_vel_applied = true;
+            self.damage.launch_accel = self.damage.air_saved_accel;
+            self.damage.pull_active = false;
+        }
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.on_ground() && self.damage.ground_bounce_lock <= 0.0 {
+            self.set_grounded();
+            if self.can_enter_action() {
+                return Some(MobStateId::DownRecovery);
+            }
+            return Some(if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
+                MobStateId::Down
+            } else {
+                MobStateId::Bound
+            });
+        }
+        if self.can_enter_action() {
+            return Some(MobStateId::DownRecovery);
+        }
+        None
+    }
+
+    // DamageGuard (MobShareStateDamageGuard.cpp: 0x140128e80 / 0x140128f50)
+
+    fn damage_guard_enter(&mut self) {
+        let mut flags = self.damage.last_bdm_flags;
+        adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
+        let mut bac_id = cmn::DAMAGE_GUARD_LIGHT;
+        if flags & 0x100 != 0 {
+            bac_id = cmn::DAMAGE_GUARD_MED;
+        } else if flags & 0x200 != 0 {
+            bac_id = cmn::DAMAGE_GUARD_HEAVY;
+        }
+        bac_id += i32::from(self.in_air());
+        self.play_or_finish(bac_id);
+    }
+
+    fn damage_guard_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            if self.can_enter_guard() {
+                return Some(MobStateId::Guard);
+            }
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    // JustGuard / JustGuardDamage (MobShareStateJustGuard.cpp) ------------
+
+    fn just_guard_enter(&mut self) {
+        self.damage.set_invincible(JUST_GUARD_INVINCIBLE_FRAMES);
+        MobStats::add_ki(&mut self.ki, self.max_ki, JUST_GUARD_KI_BONUS);
+        let (_, loop_id, _) = self.guard_ids();
+        self.play_or_finish(loop_id);
+        self.damage.just_guard_freeze = 0x4_0000;
+    }
+
+    fn just_guard_update(&mut self, dt: f32) -> Option<MobStateId> {
+        const FIXED_FRAMES_PER_SEC: f32 = 3_932_160.0;
+        self.damage.just_guard_freeze -= (dt * FIXED_FRAMES_PER_SEC) as i32;
+        if self.damage.just_guard_freeze <= 0 {
+            if self.can_enter_guard() {
+                return Some(MobStateId::Guard);
+            }
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    fn just_guard_damage_enter(&mut self) {
+        self.damage.just_guard_phase = 0;
+        self.damage.just_guard_freeze = 0x14_0000;
+        self.damage.just_guard_saved_speed = self.mob_action.anim_speed();
+        self.mob_action.set_anim_speed(0.0);
+    }
+
+    fn just_guard_damage_update(&mut self, dt: f32) -> Option<MobStateId> {
+        const FIXED_FRAMES_PER_SEC: f32 = 3_932_160.0;
+        match self.damage.just_guard_phase {
+            0 => {
+                self.damage.just_guard_freeze -= (dt * FIXED_FRAMES_PER_SEC) as i32;
+                if self.damage.just_guard_freeze <= 0 {
+                    self.mob_action
+                        .set_anim_speed(self.damage.just_guard_saved_speed);
+                    self.damage.just_guard_phase = 1;
+                }
+            }
+            _ => {
+                if self.mob_action.is_current_anim_finished() {
+                    return Some(self.check_movement_or_idle());
+                }
+            }
+        }
+        None
+    }
+
+    // GuardBreak (MobShareStateGuardBreak.cpp: 0x14012caa0) ---------------
+
+    fn guard_break_enter(&mut self) {
+        self.stats
+            .start_stamina_break(-1.0, &mut self.stamina, self.max_stamina);
+        let bac_id = pick(cmn::GUARD_BREAK, self.in_air());
+        self.play_or_finish(bac_id);
+    }
+
+    fn guard_break_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    // YorokeDamage (MobShareStateYorokeDamage.cpp: 0x14013a3e0) -----------
+
+    fn yoroke_damage_enter(&mut self) {
+        const FALLBACK: [i32; 20] = [
+            0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
+            0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0,
+        ];
+        let mut flags = self.damage.last_bdm_flags;
+        let allow_light =
+            adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
+        let mut candidates = [0i32; 16];
+        let mut count = 0usize;
+        let mut push = |id: i32| {
+            if count < candidates.len() {
+                candidates[count] = id;
+                count += 1;
+            }
+        };
+        if flags & 0x01 != 0 {
+            if allow_light {
+                push(0x97);
+            }
+            if flags & 0x80 != 0 {
+                push(0x95);
+            }
+            if flags & 0x100 != 0 {
+                push(0x99);
+            }
+            if flags & 0x200 != 0 {
+                push(0x9b);
+            }
+        }
+        if flags & 0x02 != 0 {
+            if allow_light {
+                push(0x8f);
+            }
+            if flags & 0x80 != 0 {
+                push(0x8d);
+            }
+            if flags & 0x100 != 0 {
+                push(0x91);
+            }
+            if flags & 0x200 != 0 {
+                push(0x93);
+            }
+        }
+        if flags & 0x04 != 0 {
+            if allow_light {
+                push(0x9f);
+            }
+            if flags & 0x80 != 0 {
+                push(0x9d);
+            }
+        }
+        let air = i32::from(self.in_air());
+        let bac_id = if count > 0 {
+            candidates[(self.damage.rng.next_u32() as usize) % count] + air
+        } else {
+            FALLBACK[(self.damage.rng.next_u32() as usize) % FALLBACK.len()] + air
+        };
+        self.play_or_finish(bac_id);
+    }
+
+    fn yoroke_damage_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    // BlowDown (MobShareStateBlowDown.cpp: 0x140122530 / 0x140122970) -----
+
+    fn blow_down_enter(&mut self) {
+        self.damage.air_facing_applied = false;
+        self.damage.air_ceiling_clamped = false;
+        self.damage.air_ceiling_vel = Vec3::ZERO;
+        self.damage.air_ceiling_disp = Vec3::ZERO;
+
+        let mut flags = self.damage.last_bdm_flags;
+        let back_hit = adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
+        let bdm_type = self.damage.last_bdm_type;
+        let mut bac_id = match bdm_type {
+            damage_type::BLOW_A => 0x115 + i32::from(back_hit),
+            damage_type::BLOW_B => 0x117 + i32::from(back_hit),
+            damage_type::BLOW_C => 0x119 + i32::from(back_hit),
+            _ => 0xa8 + i32::from(back_hit),
+        };
+        if self.damage.last_bdm_launch.length() < 0.05 {
+            if back_hit {
+                bac_id = if flags & 0x100 != 0 { 0xc6 } else { 0xc5 };
+            } else {
+                bac_id = if flags & 0x100 != 0 { 0xc4 } else { 0xc3 };
+            }
+        }
+        if self.damage.last_bdm_flags & hit_flags::FORCE_FRONT != 0 {
+            bac_id = match bdm_type {
+                damage_type::BLOW_A => 0x115,
+                damage_type::BLOW_B => 0x117,
+                damage_type::BLOW_C => 0x119,
+                _ => 0xa8,
+            };
+        }
+
+        // Heavy stamina break (`damage_type == 0x14`, `MobShareStateBlowDown::OnEnter`).
+        if self.state.prev_id != MobStateId::Stun && bdm_type == damage_type::HEAVY_STAMINA_BREAK {
+            let pct = if self.max_stamina > 0.0 {
+                (self.stamina / self.max_stamina) * 100.0
+            } else {
+                0.0
+            };
+            let break_secs = if pct > 25.0 { 4.0 } else { -1.0 };
+            self.stats
+                .start_stamina_break(break_secs, &mut self.stamina, self.max_stamina);
+        }
+
+        self.set_airborne();
+        self.play_or_finish(bac_id);
+        self.damage.posture = match bac_id {
+            0xa8 | 0xc3 | 0xc4 | 0x115 | 0x117 | 0x119 => 1,
+            _ => 2,
+        };
+    }
+
+    fn blow_down_update(&mut self, dt: f32) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if !self.damage.air_facing_applied && !self.damage.in_hitstop {
+            let vel = self.move_velocity;
+            let horiz = Vec3::new(vel.x, 0.0, vel.z);
+            if horiz.length_squared() > 1e-6 {
+                let face = if self.damage.posture == 1 {
+                    -horiz
+                } else {
+                    horiz
+                };
+                self.face_dir(face, true);
+            }
+            if vel.y > -0.9 && vel.length() < 0.05 {
+                self.move_velocity.y = 0.0;
+            }
+            self.damage.air_facing_applied = true;
+        }
+
+        // Ceiling clamp (`MobShareStateBlowDown::OnUpdate`).
+        if self.damage.air_ceiling_clamped && self.damage.air_ceiling_disp.y >= 0.0 {
+            let frames = dt * TICK_RATE_HZ;
+            let accel = if self.damage.knockback_delay > 0.0 {
+                self.damage.air_delay_accel
+            } else {
+                self.damage.air_saved_accel
+            };
+            let move_d = self.damage.air_ceiling_vel * frames + accel * (0.5 * frames * frames);
+            self.damage.air_ceiling_vel += accel * frames;
+            self.damage.air_ceiling_disp += move_d;
+        } else if self.damage.knockback_delay > 0.0 {
+            self.damage.launch_accel = self.damage.air_delay_accel;
+        } else {
+            self.damage.launch_accel = self.damage.air_saved_accel;
+        }
+        if !self.damage.air_ceiling_clamped && self.damage.ceiling_hit {
+            self.damage.air_ceiling_vel = self.move_velocity;
+            self.move_velocity.y = 0.0;
+            self.damage.launch_accel.y = 0.0;
+            self.damage.air_ceiling_clamped = true;
+        }
+
+        // Ground contact -> DownRecovery (ukemi) or Down / Bound.
+        if self.on_ground() && self.damage.ground_bounce_lock <= 0.0 {
+            self.set_grounded();
+            if self.can_enter_action() {
+                return Some(MobStateId::DownRecovery);
+            }
+            return Some(if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
+                MobStateId::Down
+            } else {
+                MobStateId::Bound
+            });
+        }
+        if self.can_enter_action() {
+            return Some(MobStateId::DownRecovery);
+        }
+        // Wall splat -> WallDown.
+        if let Some(normal) = self.damage.hit_wall_normal.take() {
+            self.face_dir(normal, true);
+            return Some(MobStateId::WallDown);
+        }
+
+        let vel = self.move_velocity;
+        if vel.length_squared() > 1e-6 {
+            let mut p = pitch_of(vel);
+            let cur = self.cur_action();
+            if matches!(cur, 0xa9 | 0x116 | 0x118) {
+                p = -p;
+            } else if matches!(cur, 0x119 | 0x11a) {
+                p = 0.0;
+            }
+            self.pitch = p;
+        }
+        None
+    }
+
+    // FloatDown (MobShareStateFloatDown.cpp: 0x14012ba20 / 0x14012bba0) ---
+
+    fn float_down_enter(&mut self) {
+        self.damage.float_delayed = true;
+        self.damage.air_ceiling_clamped = false;
+        self.damage.air_ceiling_vel = Vec3::ZERO;
+        self.damage.air_ceiling_disp = Vec3::ZERO;
+
+        let mut flags = self.damage.last_bdm_flags;
+        self.damage.float_back_hit =
+            adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
+
+        if self.state.prev_id != MobStateId::Stun
+            && self.damage.last_bdm_type == damage_type::FLOAT_STAMINA_BREAK
+        {
+            let pct = if self.max_stamina > 0.0 {
+                (self.stamina / self.max_stamina) * 100.0
+            } else {
+                0.0
+            };
+            let break_secs = if pct > 25.0 { 4.0 } else { -1.0 };
+            self.stats
+                .start_stamina_break(break_secs, &mut self.stamina, self.max_stamina);
+        }
+
+        self.play_float_action();
+        self.set_airborne();
+        self.damage.posture = if !self.damage.float_back_hit
+            && self.damage.last_bdm_type == damage_type::FLOAT_BACK
+        {
+            2
+        } else {
+            1
+        };
+    }
+
+    fn play_float_action(&mut self) {
+        const TABLE: [i32; 12] = [
+            0x109, 0x10d, 0x111, 0x10a, 0x10e, 0x112, 0x10b, 0x10f, 0x113, 0x10c, 0x110, 0x114,
+        ];
+        let base = match self.damage.last_bdm_type {
+            damage_type::FLOAT_LOW => Some(0usize),
+            damage_type::FLOAT_HIGH | damage_type::FLOAT_STAMINA_BREAK => Some(1),
+            damage_type::FLOAT_BACK => Some(2),
+            _ => None,
+        };
+        let bac_id = match base {
+            Some(mut idx) => {
+                if self.damage.float_back_hit {
+                    idx += 6;
+                }
+                if !self.damage.float_delayed {
+                    idx += 3;
+                }
+                TABLE[idx]
+            }
+            None => 0x10a,
+        };
+        self.play_or_finish(bac_id);
+    }
+
+    fn float_down_update(&mut self, dt: f32) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        let bdm_type = self.damage.last_bdm_type;
+        let is_high = matches!(
+            bdm_type,
+            damage_type::FLOAT_HIGH | damage_type::FLOAT_STAMINA_BREAK
+        );
+        if self.damage.air_ceiling_clamped && self.damage.air_ceiling_disp.y >= 0.0 {
+            let frames = dt * TICK_RATE_HZ;
+            let accel = if self.damage.knockback_delay <= 0.0 && !is_high {
+                self.damage.air_saved_accel
+            } else {
+                self.damage.air_delay_accel
+            };
+            let move_d = self.damage.air_ceiling_vel * frames + accel * (0.5 * frames * frames);
+            self.damage.air_ceiling_vel += accel * frames;
+            self.damage.air_ceiling_disp += move_d;
+        } else if self.damage.knockback_delay > 0.0 {
+            self.damage.launch_accel = self.damage.air_delay_accel;
+        } else if !is_high {
+            self.damage.launch_accel = self.damage.air_saved_accel;
+        }
+        if !self.damage.air_ceiling_clamped && self.damage.ceiling_hit {
+            self.damage.air_ceiling_vel = self.move_velocity;
+            self.move_velocity.y = 0.0;
+            self.damage.launch_accel.y = 0.0;
+            self.damage.air_ceiling_clamped = true;
+        }
+        if self.damage.float_delayed && self.damage.knockback_delay <= 0.0 {
+            self.damage.float_delayed = false;
+            self.play_float_action();
+        }
+        if self.on_ground() && self.damage.ground_bounce_lock <= 0.0 {
+            self.set_grounded();
+            if self.can_enter_action() {
+                return Some(MobStateId::DownRecovery);
+            }
+            return Some(if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
+                MobStateId::Down
+            } else {
+                MobStateId::Bound
+            });
+        }
+        if self.can_enter_action() {
+            return Some(MobStateId::DownRecovery);
+        }
+        if is_high && self.mob_action.is_current_anim_finished() {
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    // WallDown (MobShareStateWallDown.cpp: 0x14013a090 / 0x14013a290) -----
+
+    fn wall_down_enter(&mut self) {
+        let bac_id = if self.damage.posture == 1 {
+            cmn::WALL_STICK_BACK
+        } else {
+            let back = -self.facing;
+            self.face_dir(back, true);
+            cmn::WALL_STICK_FRONT
+        };
+        // Flips posture when peeling off the wall.
+        if self.damage.posture == 1 {
+            self.damage.posture = 2;
+        } else if self.damage.posture == 2 {
+            self.damage.posture = 1;
+        }
+        self.damage.launch_active = false;
+        self.damage.launch_accel = Vec3::ZERO;
+        self.move_velocity = Vec3::ZERO;
+        self.pitch = 0.0;
+        self.pitch_to = 0.0;
+        self.play_or_finish(bac_id);
+    }
+
+    fn wall_down_update(&mut self, dt: f32) -> Option<MobStateId> {
+        let cur = self.cur_action();
+        let is_front = matches!(cur, cmn::WALL_STICK_FRONT | cmn::WALL_FALL_FRONT);
+        let stick = if is_front {
+            cmn::WALL_STICK_FRONT
+        } else {
+            cmn::WALL_STICK_BACK
+        };
+        let fall = if is_front {
+            cmn::WALL_FALL_FRONT
+        } else {
+            cmn::WALL_FALL_BACK
+        };
+        if cur != stick {
+            self.state.timer += dt;
+        }
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if cur == fall && self.on_ground() {
+            self.set_grounded();
+            return Some(if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
+                MobStateId::Down
+            } else {
+                MobStateId::Bound
+            });
+        }
+        if cur == stick && self.mob_action.is_current_anim_finished() {
+            self.play_or_finish(fall);
+        }
+        None
+    }
+
+    // KuzureDown (MobShareStateKuzureDown.cpp: 0x140130100) ---------------
+
+    fn kuzure_down_enter(&mut self) {
+        self.play_or_finish(cmn::KUZURE_DOWN);
+    }
+
+    fn kuzure_down_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            self.damage.posture = 2;
+            return Some(MobStateId::Down);
+        }
+        None
+    }
+
+    // Bound (MobShareStateBound.cpp: 0x1401247b0 / 0x140124920) -----------
+
+    fn bound_enter(&mut self) {
+        let prev = self.state.prev_id;
+        let on_back = self.damage.posture == 1;
+        let bac_id = if prev == MobStateId::BlowDown {
+            let dir = self.damage.last_bdm_launch.normalize_or_zero();
+            if dir.y < -0.98 {
+                if on_back { 0x4c } else { 0x4d }
+            } else if on_back {
+                0x4e
+            } else {
+                0x4f
+            }
+        } else if self.damage.last_bdm_flags & 0x400000 != 0 {
+            if on_back { 0x4c } else { 0x4d }
+        } else if on_back {
+            0x4a
+        } else {
+            0x4b
+        };
+        self.play_or_finish(bac_id);
+        self.damage.launch_active = true;
+        self.damage.launch_accel = Vec3::ZERO;
+    }
+
+    fn bound_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.can_enter_action() {
+            return Some(MobStateId::DownRecovery);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            if self.cur_action() == 0x4e {
+                self.damage.posture = 2;
+            }
+            return Some(MobStateId::Down);
+        }
+        self.move_velocity.y = 0.0;
+        self.move_velocity *= 0.9;
+        None
+    }
+
+    // Down (MobShareStateDown.cpp: 0x1401295b0 / 0x140129670) -------------
+
+    fn down_enter(&mut self) {
+        const TABLE: [i32; 6] = [0x51, 0x52, 0xc8, 0xc9, 0x2ee, 0x2ef];
+        let mut idx = usize::from(self.damage.posture == 2);
+        if self.in_air() {
+            idx += 2;
+        } else if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
+            idx += 4;
+        }
+        let bac_id = TABLE[idx.min(TABLE.len() - 1)];
+        self.damage.launch_active = false;
+        self.damage.push_active = false;
+        self.move_velocity = Vec3::ZERO;
+        self.play_or_finish(bac_id);
+        self.state.timer = 1.0 / 6.0;
+    }
+
+    fn down_update(&mut self, dt: f32) -> Option<MobStateId> {
+        if self.stats.ko {
+            return Some(MobStateId::Dead);
+        }
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.damage.down_lock <= 0.0 {
+            if self.can_enter_action() {
+                return Some(MobStateId::DownRecovery);
+            }
+            if self.state.timer <= 0.0 {
+                return Some(MobStateId::Wakeup);
+            }
+        }
+        self.state.timer = (self.state.timer - dt).max(0.0);
+        None
+    }
+
+    // Wakeup (MobShareStateWakeup.cpp: 0x140139c40 / 0x140139dc0) ---------
+
+    fn wakeup_enter(&mut self) {
+        let on_back = self.damage.posture == 1;
+        let bac_id = match (on_back, self.in_air()) {
+            (true, false) => 0x53,
+            (true, true) => 0xca,
+            (false, false) => 0x54,
+            (false, true) => 0xcb,
+        };
+        // Brief wakeup invincibility so ground loops cannot hit immediately.
+        self.damage.set_invincible(15.0);
+        self.play_or_finish(bac_id);
+    }
+
+    fn wakeup_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK {
+                return Some(MobStateId::Stun);
+            }
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    // DownRecovery (MobShareStateDownRecovery.cpp: 0x140129760) -----------
+
+    fn down_recovery_enter(&mut self) {
+        let input = self.move_input_dir();
+        let tilted = input.length_squared() >= RUN_TILT;
+        let bac = if !tilted {
+            if self.command.is_boost_held() {
+                cmn::RECOVER_BUTTON
+            } else if self.in_air() {
+                if self.damage.posture == 2 {
+                    let back = -self.facing;
+                    self.face_dir(back, false);
+                    cmn::RECOVER_AIR_FACE_DOWN
+                } else {
+                    cmn::RECOVER_AIR
+                }
+            } else {
+                cmn::RECOVER_STAND
+            }
+        } else {
+            let mut ref_dir = self.facing;
+            if self.cur_action() != 0x112 && self.damage.posture == 2 {
+                ref_dir = -ref_dir;
+            }
+            match classify_relative_dir4(ref_dir, input) {
+                1 => {
+                    if self.altitude() < 0.2 {
+                        cmn::RECOVER_BACK
+                    } else {
+                        cmn::RECOVER_BACK_HIGH
+                    }
+                }
+                2 => cmn::RECOVER_RIGHT,
+                3 => cmn::RECOVER_LEFT,
+                _ => cmn::RECOVER_FRONT,
+            }
+        };
+
+        match bac {
+            cmn::RECOVER_FRONT => self.face_dir(input, true),
+            cmn::RECOVER_BACK => self.face_dir(-input, true),
+            cmn::RECOVER_LEFT => self.face_dir(rotate_y(input, FRAC_PI_2), true),
+            cmn::RECOVER_RIGHT => self.face_dir(rotate_y(input, -FRAC_PI_2), true),
+            _ => {}
+        }
+
+        self.damage.launch_active = false;
+        self.damage.push_active = false;
+        self.damage.set_invincible(15.0);
+
+        if matches!(bac, cmn::RECOVER_AIR | cmn::RECOVER_AIR_FACE_DOWN) {
+            self.set_airborne();
+            self.move_velocity *= 0.8;
+        } else if self.altitude() < LOW_ALTITUDE {
+            self.set_grounded();
+        }
+        self.play_or_finish(bac);
+    }
+
+    fn down_recovery_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        if self.mob_action.is_current_anim_finished() {
+            return Some(self.check_movement_or_idle());
+        }
+        let cur = self.cur_action();
+        if !matches!(cur, cmn::RECOVER_AIR | cmn::RECOVER_AIR_FACE_DOWN)
+            && self.altitude() < LOW_ALTITUDE
+        {
+            self.pitch = 0.0;
+            self.pitch_to = 0.0;
+            self.set_grounded();
+        }
+        None
+    }
+
+    // Stun (MobShareStateStun.cpp: 0x140136e20 / 0x140136ed0) -------------
+
+    fn stun_enter(&mut self) {
+        let frames = if self.damage.last_bdm_status_time > 0.0 {
+            self.damage.last_bdm_status_time * TICK_RATE_HZ
+        } else {
+            90.0
+        };
+        self.damage.stun_duration_frames = frames;
+        let bac_id = pick(cmn::STUN_START, self.in_air());
+        self.play_or_finish(bac_id);
+    }
+
+    fn stun_update(&mut self, dt: f32) -> Option<MobStateId> {
+        let air = self.in_air();
+        let start_bac = pick(cmn::STUN_START, air);
+        let loop_bac = pick(cmn::STUN_LOOP, air);
+        let end_bac = pick(cmn::STUN_END, air);
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        let cur = self.cur_action();
+        if cur == start_bac {
+            if self.mob_action.is_current_anim_finished() {
+                self.play_or_finish(loop_bac);
+            }
+        } else if cur == loop_bac {
+            // Mashing face buttons accelerates stun recovery.
+            let mash_bonus = if self.command.is_any_action_pressed_buffered() {
+                3.0 * dt
+            } else {
+                0.0
+            };
+            self.state.timer += dt + mash_bonus;
+            if self.state.timer * TICK_RATE_HZ >= self.damage.stun_duration_frames {
+                self.play_or_finish(end_bac);
+            }
+        } else if cur == end_bac {
+            if self.mob_action.is_current_anim_finished() {
+                return Some(self.check_movement_or_idle());
+            }
+        } else {
+            return Some(self.check_movement_or_idle());
+        }
+        None
+    }
+
+    // Dead (MobShareStateDead.cpp: 0x140128fe0) ---------------------------
+
+    fn dead_enter(&mut self) {
+        self.stats.ko = true;
+        self.damage.reset_reaction_physics();
+        self.move_velocity = Vec3::ZERO;
+        self.velocity = Vec3::ZERO;
     }
 
     /// `Mob`'s own rule for idle and movement: in the air and not climbing,
@@ -1875,6 +2965,10 @@ mod tests {
             near: 4.5,
             contact: 1.75,
             looping: false,
+            hit_landed: false,
+            hit_guarded: false,
+            target_air_damage: false,
+            stamina_broken: false,
         };
         let (touching, near, far) = (at(1.0), at(3.0), at(30.0));
         assert!(activator_conditions_allow(0, &far));
@@ -1888,6 +2982,24 @@ mod tests {
         assert!(!activator_conditions_allow(0x100, &near));
         assert!(activator_conditions_allow(0xc00, &near));
         assert!(!activator_conditions_allow(0x2, &near));
+        // Hit / block / air-damage / stamina-broken conditions.
+        assert!(!activator_conditions_allow(0x8, &near));
+        assert!(!activator_conditions_allow(0x10, &near));
+        assert!(!activator_conditions_allow(0x18, &near));
+        let mut hit_ctx = at(3.0);
+        hit_ctx.hit_landed = true;
+        assert!(activator_conditions_allow(0x8, &hit_ctx));
+        assert!(!activator_conditions_allow(0x10, &hit_ctx));
+        assert!(activator_conditions_allow(0x18, &hit_ctx));
+        let mut blk_ctx = at(3.0);
+        blk_ctx.hit_guarded = true;
+        assert!(!activator_conditions_allow(0x8, &blk_ctx));
+        assert!(activator_conditions_allow(0x10, &blk_ctx));
+        assert!(activator_conditions_allow(0x18, &blk_ctx));
+        let mut broken_ctx = at(3.0);
+        broken_ctx.stamina_broken = true;
+        assert!(!activator_conditions_allow(0x2000000, &broken_ctx));
+        assert!(activator_conditions_allow(0x2000000, &near));
     }
 
     #[test]
@@ -2045,7 +3157,8 @@ mod tests {
             unreachable!()
         };
         items[0].ean_index = index;
-        while bac.entries.len() < TURN_AROUND as usize {
+        let turn_idx = TURN_AROUND as usize;
+        while bac.entries.len() <= turn_idx {
             bac.entries.push(BacEntry {
                 index: bac.entries.len(),
                 flags: 0,
@@ -2053,8 +3166,8 @@ mod tests {
                 types: Vec::new(),
             });
         }
-        turn.index = bac.entries.len();
-        bac.entries.push(turn);
+        turn.index = turn_idx;
+        bac.entries[turn_idx] = turn;
         let mut f = fighter();
         f.set_bac(Arc::new(set));
         f.facing = Vec3::NEG_Z;

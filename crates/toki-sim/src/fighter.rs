@@ -7,12 +7,16 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
+use crate::damage::DamageState;
 use crate::input::PlayerInput;
 use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
 use crate::mob_state::{
-    ActivatorContext, Homebrew, MobShareState, PendingState, activator_conditions_allow,
-    activator_state_allows,
+    ActivatorContext, Homebrew, MobShareState, MobStateId, PendingState,
+    activator_conditions_allow, activator_state_allows,
+};
+use crate::mob_stats::{
+    DEFAULT_MAX_HEALTH, DEFAULT_MAX_KI, DEFAULT_MAX_STAMINA, DEFAULT_START_KI, MobStats,
 };
 use crate::pad::PadLayout;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
@@ -59,6 +63,12 @@ pub struct Fighter {
     /// Stamina meter in hundredths of a bar (e.g., 500 = 5 bars).
     pub stamina: f32,
     pub max_stamina: f32,
+    /// `MobStatsB0`: attack/defense multipliers, stamina break, regen, combo counters.
+    pub stats: MobStats,
+    /// Combat reaction state: hitstop, invincibility, knockback physics, guard timer.
+    pub damage: DamageState,
+    /// Whether the current lock-on target is in an airborne damage state (`Mob::vf57` bit `0x100000`).
+    pub(crate) target_air_damage: bool,
     /// `Mob` state machine (`Mob +0x15c0` and the share states).
     pub state: MobShareState,
     /// `Mob +0x54 & 0x10`: in the air (flying) rather than on the ground.
@@ -120,7 +130,16 @@ pub(crate) struct FighterMobView<'a> {
     facing: Vec3,
     to_target: Option<Vec3>,
     airborne: bool,
+    health: f32,
+    max_health: f32,
+    ki: f32,
     stamina: f32,
+    stamina_broken: bool,
+    hit_landed: bool,
+    hit_guarded: bool,
+    in_hitstop: bool,
+    cancel_locked: bool,
+    target_air_damage: bool,
     state: i32,
     /// The playing action as a share-state id (see `BacSet::share_base`).
     share_action: i32,
@@ -157,7 +176,49 @@ impl CommandMob for FighterMobView<'_> {
         if matches!(resolved.receiver_type, 11 | 12) {
             return false;
         }
-        if resolved.stamina_cost as f32 > self.stamina {
+        // Ki cost & threshold (`Mob::vf57`, lines 13970..13995).
+        let ki_cost = resolved.ki_cost();
+        if ki_cost != 0 && f32::from(ki_cost) > self.ki {
+            return false;
+        }
+        if resolved.ki_limit != 0 {
+            if resolved.ki_limit > 0 {
+                if self.ki < f32::from(resolved.ki_limit) {
+                    return false;
+                }
+            } else if self.ki > f32::from(-resolved.ki_limit) {
+                return false;
+            }
+        }
+        // Health cost & threshold (`Mob::vf57`, lines 14003..14027).
+        let health_cost = resolved.health_cost();
+        if health_cost != 0 && f32::from(health_cost) >= self.health {
+            return false;
+        }
+        let health_limit = resolved.health_limit();
+        let health_rate = resolved.health_rate();
+        if health_limit != 0 {
+            if health_limit > 0 {
+                if f32::from(health_limit) > self.health {
+                    return false;
+                }
+            } else if f32::from(-health_limit) < self.health {
+                return false;
+            }
+        } else if health_rate != 0.0 && self.max_health > 0.0 {
+            let rate = self.health / self.max_health;
+            if health_rate > 0.0 {
+                if rate < health_rate {
+                    return false;
+                }
+            } else if rate > -health_rate {
+                return false;
+            }
+        }
+        // Stamina cost (`Mob::vf57`, lines 14030..14042).
+        if resolved.stamina_cost > 0
+            && (resolved.stamina_cost as f32 > self.stamina || self.stamina_broken)
+        {
             return false;
         }
         let params = self.action.bac().params();
@@ -167,6 +228,10 @@ impl CommandMob for FighterMobView<'_> {
             near: params.near,
             contact: params.contact,
             looping: resolved.loop_node.is_some(),
+            hit_landed: self.hit_landed,
+            hit_guarded: self.hit_guarded,
+            target_air_damage: self.target_air_damage,
+            stamina_broken: self.stamina_broken,
         };
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
@@ -182,7 +247,23 @@ impl CommandMob for FighterMobView<'_> {
         self.state
     }
     fn flags_54(&self) -> u32 {
-        if self.airborne { 0x10 } else { 0 }
+        let mut f = 0u32;
+        if self.airborne {
+            f |= 0x10;
+        }
+        if self.cancel_locked {
+            f |= 0x100;
+        }
+        if self.in_hitstop {
+            f |= 0x2000;
+        }
+        if self.hit_landed {
+            f |= 0x10000;
+        }
+        if self.hit_guarded {
+            f |= 0x20000;
+        }
+        f
     }
     fn facing(&self) -> Vec3 {
         self.facing
@@ -203,12 +284,15 @@ impl Fighter {
             size_class: 2,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
-            health: 20_000.0,
-            max_health: 20_000.0,
-            ki: 300.0,
-            max_ki: 500.0,
-            stamina: 500.0,
-            max_stamina: 500.0,
+            health: DEFAULT_MAX_HEALTH,
+            max_health: DEFAULT_MAX_HEALTH,
+            ki: DEFAULT_START_KI,
+            max_ki: DEFAULT_MAX_KI,
+            stamina: DEFAULT_MAX_STAMINA,
+            max_stamina: DEFAULT_MAX_STAMINA,
+            stats: MobStats::default(),
+            damage: DamageState::new(id),
+            target_air_damage: false,
             state: MobShareState::default(),
             airborne: false,
             air_lock: false,
@@ -267,7 +351,16 @@ impl Fighter {
             facing: self.facing,
             to_target: self.to_target(),
             airborne: self.in_air(),
+            health: self.health,
+            max_health: self.max_health,
+            ki: self.ki,
             stamina: self.stamina,
+            stamina_broken: self.stats.is_stamina_broken(),
+            hit_landed: self.damage.hit_landed,
+            hit_guarded: self.damage.hit_guarded,
+            in_hitstop: self.damage.in_hitstop,
+            cancel_locked: self.damage.cancel_locked,
+            target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -280,7 +373,16 @@ impl Fighter {
             facing: self.facing,
             to_target: self.to_target(),
             airborne: self.in_air(),
+            health: self.health,
+            max_health: self.max_health,
+            ki: self.ki,
             stamina: self.stamina,
+            stamina_broken: self.stats.is_stamina_broken(),
+            hit_landed: self.damage.hit_landed,
+            hit_guarded: self.damage.hit_guarded,
+            in_hitstop: self.damage.in_hitstop,
+            cancel_locked: self.damage.cancel_locked,
+            target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -348,8 +450,20 @@ impl Fighter {
         self.target = target;
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
+        self.tick_combat_timers();
+        if self.tick_hitstop() {
+            // Frozen in hitstop (`Mob::Func0EB1C0`): keep sampling the input
+            // ring (which extends the buffer while `flags_54 & 0x2000` is set),
+            // but freeze action playback and state transitions.
+            let (command, view) = self.command_and_view();
+            command.update_input(input, &view);
+            return;
+        }
         if self.mob_action.is_active() {
             self.mob_action.advance();
+        }
+        if self.state.id == MobStateId::Dead {
+            return;
         }
         self.target_behind = self.is_target_behind();
         let (command, view) = self.command_and_view();
@@ -370,8 +484,25 @@ impl Fighter {
     /// Moves the body by this tick's action (BAC movement items, homing and
     /// animation root motion) plus the velocity the state set.
     pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
+        if self.damage.in_hitstop || self.state.id == MobStateId::Dead {
+            self.velocity = Vec3::ZERO;
+            return;
+        }
         let warped = self.warp_offset.is_some();
-        let delta = self.action_move() + self.move_velocity + self.jump_move();
+        let delta =
+            if self.damage.pull_active || self.damage.launch_active || self.damage.push_active {
+                self.action_move() + self.damage_physics_step()
+            } else if self.state.id == MobStateId::WallDown {
+                let act = self.mob_action.action_id() - self.mob_action.bac().share_base;
+                let fall = if matches!(act, 0xac | 0xae) {
+                    self.wall_fall_step(self.state.timer)
+                } else {
+                    Vec3::ZERO
+                };
+                self.action_move() + fall
+            } else {
+                self.action_move() + self.move_velocity + self.jump_move()
+            };
         // A warp is no speed: nothing should lead the target by it.
         self.velocity = if warped { Vec3::ZERO } else { delta / dt };
         self.position += delta;
@@ -418,12 +549,43 @@ impl Fighter {
             self.position.y = ceiling;
             self.velocity.y = self.velocity.y.min(0.0);
         }
+        // Ceiling & wall contact detection for airborne knockback states
+        // (`MobCheckCeilingContact(2.0)` and `MobStateCheckWallCollision(0.5)`).
+        self.damage.ceiling_hit = false;
+        self.damage.hit_wall_normal = None;
+        if matches!(self.state.id, MobStateId::BlowDown | MobStateId::FloatDown) {
+            if ceiling - self.position.y <= 2.0 {
+                self.damage.ceiling_hit = true;
+            } else if let Some(hit) =
+                terrain.cast_sphere(self.position, self.position + Vec3::Y * 2.0, 0.3)
+                && hit.normal.y < -0.5
+            {
+                self.damage.ceiling_hit = true;
+            }
+        }
+        if self.state.id == MobStateId::BlowDown {
+            let horiz = Vec3::new(self.move_velocity.x, 0.0, self.move_velocity.z);
+            if horiz.length_squared() > 1e-4 {
+                let dir = horiz.normalize();
+                if let Some(hit) = terrain.cast_sphere(from, from + dir * 0.6, 0.5)
+                    && hit.normal.y.abs() < 0.5
+                {
+                    let n = Vec3::new(hit.normal.x, 0.0, hit.normal.z).normalize_or_zero();
+                    if n != Vec3::ZERO {
+                        self.damage.hit_wall_normal = Some(n);
+                    }
+                }
+            }
+        }
         let flat = Vec3::new(self.position.x, 0.0, self.position.z);
         let dist = flat.length();
         if dist > arena_radius {
             let pulled = flat * (arena_radius / dist);
             self.position.x = pulled.x;
             self.position.z = pulled.z;
+            if self.state.id == MobStateId::BlowDown && self.damage.hit_wall_normal.is_none() {
+                self.damage.hit_wall_normal = Some((-flat / dist).normalize_or_zero());
+            }
         }
     }
 }
@@ -462,6 +624,9 @@ impl Checksum for Fighter {
             max_ki,
             stamina,
             max_stamina,
+            stats,
+            damage,
+            target_air_damage,
             state,
             airborne,
             air_lock,
@@ -505,6 +670,9 @@ impl Checksum for Fighter {
         max_ki.checksum(h);
         stamina.checksum(h);
         max_stamina.checksum(h);
+        stats.checksum(h);
+        damage.checksum(h);
+        target_air_damage.checksum(h);
         state.checksum(h);
         airborne.checksum(h);
         air_lock.checksum(h);

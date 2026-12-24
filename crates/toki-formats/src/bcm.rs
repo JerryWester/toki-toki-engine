@@ -120,6 +120,10 @@ pub struct BcmEntry {
     pub mob_cond: u8,
     /// Stamina the entry costs (`+0x54`).
     pub stamina_cost: u32,
+    /// `+0x5C`: Ki threshold (`> 0` requires at least `ki_limit`, `< 0` at most `-ki_limit`).
+    pub ki_limit: i16,
+    /// `+0x60`: IEEE-754 f32 bits of health-ratio threshold (`Mob::vf57`, `m_healthRate60`).
+    pub health_rate_bits: u32,
     pub extra_flags: u8,
     /// `+0x6C`: `1` = created characters only, `2..=9` = models `0x64..=0x6B`.
     pub model: u8,
@@ -139,6 +143,21 @@ impl BcmEntry {
     /// `+0x40`: ki the entry costs.
     pub fn ki_cost(&self) -> u16 {
         self.aux_3c[1] as u16
+    }
+
+    /// `+0x42`: health the entry costs (`m_healthCost42`).
+    pub fn health_cost(&self) -> u16 {
+        (self.aux_3c[1] >> 16) as u16
+    }
+
+    /// `+0x50`: health threshold (`m_healthLimit50`; `> 0` minimum, `< 0` maximum).
+    pub fn health_limit(&self) -> i16 {
+        self.unk50 as i16
+    }
+
+    /// `+0x60`: health ratio threshold (`m_healthRate60`; `> 0` minimum, `< 0` maximum).
+    pub fn health_rate(&self) -> f32 {
+        f32::from_bits(self.health_rate_bits)
     }
 }
 
@@ -208,6 +227,8 @@ impl BcmFile {
                 unk50: u16_at(d, o + 0x50)?,
                 mob_cond: u8_at(d, o + 0x52)?,
                 stamina_cost: u32_at(d, o + 0x54)?,
+                ki_limit: i16_at(d, o + 0x5C)?,
+                health_rate_bits: u32_at(d, o + 0x60)?,
                 extra_flags: u8_at(d, o + 0x68)?,
                 model: u8_at(d, o + 0x6C)?,
             });
@@ -272,13 +293,15 @@ mod tests {
         buf[0x0C..0x10].copy_from_slice(&0x10u32.to_le_bytes());
 
         // Root (0) -> child = 1 (offset 0x80)
-        buf[0x10 + 0x34..0x10 + 0x38].copy_from_slice(&(0x10u32 + BCM_ENTRY_SIZE as u32).to_le_bytes());
+        buf[0x10 + 0x34..0x10 + 0x38]
+            .copy_from_slice(&(0x10u32 + BCM_ENTRY_SIZE as u32).to_le_bytes());
 
         // Node 1 (offset 0x80): Light press -> bac_id 100, sibling = 2 (offset 0xF0)
         let n1 = 0x10 + BCM_ENTRY_SIZE;
         buf[n1 + 0x08..n1 + 0x0C].copy_from_slice(&button_bits::LIGHT.to_le_bytes());
         buf[n1 + 0x20..n1 + 0x22].copy_from_slice(&100i16.to_le_bytes());
-        buf[n1 + 0x30..n1 + 0x34].copy_from_slice(&(0x10u32 + 2 * BCM_ENTRY_SIZE as u32).to_le_bytes());
+        buf[n1 + 0x30..n1 + 0x34]
+            .copy_from_slice(&(0x10u32 + 2 * BCM_ENTRY_SIZE as u32).to_le_bytes());
 
         // Node 2 (offset 0xF0): Heavy hold -> bac_id 200
         let n2 = 0x10 + 2 * BCM_ENTRY_SIZE;

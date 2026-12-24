@@ -451,6 +451,11 @@ pub struct MobAction {
     /// `MobSetAnimSpeed`: the animation sequencer's speed, which the frame
     /// follows. The boost dash raises it toward its target.
     anim_speed: f32,
+    /// Temporary rate override remaining in 16.16 fixed frames (`Mob +0x2728`,
+    /// e.g. Just Guard `0.25x` slowdown for 30 frames).
+    rate_override_frames: i32,
+    /// Speed to restore when `rate_override_frames` expires (`Mob +0x272c`).
+    rate_after: f32,
     /// Hitbox items that have hit someone (`m_hitboxHitCounts368`).
     hitbox_has_hit: BTreeSet<u16>,
     hitbox_ids: BTreeMap<u16, u32>,   // m_hitboxIdMap388
@@ -519,6 +524,8 @@ impl MobAction {
             cancel_windows: Default::default(),
             active_skill_slot: -1,
             anim_speed: 1.0,
+            rate_override_frames: 0,
+            rate_after: 1.0,
             hitbox_has_hit: BTreeSet::new(),
             hitbox_ids: BTreeMap::new(),
             lock_targets: BTreeMap::new(),
@@ -530,6 +537,46 @@ impl MobAction {
     /// `MobSetAnimSpeed`; an action starts at 1.
     pub fn set_anim_speed(&mut self, speed: f32) {
         self.anim_speed = speed;
+    }
+
+    pub fn anim_speed(&self) -> f32 {
+        self.anim_speed
+    }
+
+    /// Temporarily overrides action playback speed (`Mob::Func0D9390` Just
+    /// Guard slowdown: `0.25x` for 30 frames, or hit slow-motion).
+    pub fn set_rate_override(&mut self, rate: f32, frames: f32) {
+        let fixed = (frames * 65536.0) as i32;
+        if fixed <= 0 {
+            return;
+        }
+        if self.rate_override_frames <= 0 {
+            self.rate_after = self.anim_speed;
+        }
+        self.anim_speed = rate.max(0.0);
+        self.rate_override_frames = fixed;
+    }
+
+    pub fn has_rate_override(&self) -> bool {
+        self.rate_override_frames > 0
+    }
+
+    /// Active BAC Type `0x03` invulnerability / super-armor type this tick
+    /// (`Mob::vf77`), if any.
+    ///
+    /// Key values from `Mob.cpp`:
+    /// - `0`: full invulnerability (ignores hits)
+    /// - `2`, `0x14`: super armor (takes damage, resists hitstun)
+    /// - `3`, `0x13`: unbreakable armor (no victim Ki gain)
+    /// - `5`, `0x15`: stamina-draining super armor (breaks if stamina hits 0)
+    pub fn active_invulnerability(&self) -> Option<i16> {
+        let e = self.entry()?;
+        for item in e.invulnerabilities() {
+            if matches!(self.trigger(&item.hdr), Trigger::Enter | Trigger::Stay) {
+                return Some(item.invuln_type);
+            }
+        }
+        None
     }
 
     pub fn bac(&self) -> &Arc<BacSet> {
@@ -623,6 +670,8 @@ impl MobAction {
         }
         self.active_skill_slot = -1;
         self.anim_speed = 1.0;
+        self.rate_override_frames = 0;
+        self.rate_after = 1.0;
         self.hitbox_has_hit.clear();
         self.hitbox_ids.clear();
         self.lock_targets.clear();
@@ -767,6 +816,13 @@ impl MobAction {
     pub fn advance(&mut self) -> bool {
         if !self.is_active() {
             return false;
+        }
+        if self.rate_override_frames > 0 {
+            self.rate_override_frames -= 0x1_0000;
+            if self.rate_override_frames <= 0 {
+                self.rate_override_frames = 0;
+                self.anim_speed = self.rate_after;
+            }
         }
         let charge = self.charge;
         let slowed = charge.active && !charge.full_speed;
@@ -1203,6 +1259,8 @@ impl Checksum for MobAction {
             cancel_windows,
             active_skill_slot,
             anim_speed,
+            rate_override_frames,
+            rate_after,
             hitbox_has_hit,
             hitbox_ids,
             lock_targets,
@@ -1228,6 +1286,8 @@ impl Checksum for MobAction {
         }
         active_skill_slot.checksum(h);
         anim_speed.checksum(h);
+        rate_override_frames.checksum(h);
+        rate_after.checksum(h);
         hitbox_has_hit.checksum(h);
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);

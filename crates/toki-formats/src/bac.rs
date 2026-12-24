@@ -2,8 +2,8 @@
 //!
 //! Layout, type IDs, and item field semantics match `DBXV2/Game/Battle/MobAction.h`.
 
-use crate::bin_util::*;
 use crate::Result;
+use crate::bin_util::*;
 
 /// Entry condition flags (`BacItemHeader::cond_flags`, `MobAction.h::BacConditionFlag`).
 pub mod cond_flags {
@@ -109,6 +109,23 @@ pub struct BacHitbox {
     pub unk14: u16,
     pub bone_index: u16,
     pub params: [f32; 10],
+}
+
+impl BacHitbox {
+    /// Base hit damage added to `BdmSubEntry::damage_amount` (`MobHitRecord::m_damage88`, `+0x0C`).
+    pub fn damage(&self) -> u16 {
+        self.damage_max
+    }
+
+    /// Guard damage added to `BdmSubEntry::damage_amount` when guarded (`MobHitRecord::m_guardDamage8a`, `+0x0E`).
+    pub fn guard_damage(&self) -> u16 {
+        self.unk0e
+    }
+
+    /// Stamina/ki damage added to `BdmSubEntry::damage_special` (`MobHitRecord::m_ki8c`, `+0x10`).
+    pub fn ki_damage(&self) -> u16 {
+        self.unk10
+    }
 }
 
 /// Type `0x02`: Movement (`0x24` bytes, `BacType02Movement`).
@@ -510,6 +527,16 @@ impl BacEntry {
             .iter()
             .find_map(|t| match t {
                 BacTypeItems::Movement(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn invulnerabilities(&self) -> &[BacInvulnerability] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Invulnerability(v) => Some(v.as_slice()),
                 _ => None,
             })
             .unwrap_or(&[])
