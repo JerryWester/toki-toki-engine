@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
+use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
@@ -34,6 +35,14 @@ pub struct Fighter {
     pub position: Vec3,
     /// Size of the collision capsule (`Mob +0x300` / `+0x304`).
     pub body: Body,
+    /// `PhysChar` compound Part 0 (`Chara` layer, `0x0E`): fighter-vs-fighter
+    /// solid collision. Toggled by `PhysChar::SetFirstPart` (`0x140140210`:
+    /// grabs, Dual Ultimates, and BAC type `0x0F` functions `0x48` / `0x49`).
+    /// Part 1 (`FieldOnly`) always keeps stage collision active.
+    pub chara_collision: bool,
+    /// `PhysChar::m_value88`: rigid-body mass (`70.0` default; `99999.0` while
+    /// BAC type `0x0F` function `0x21` is active; restored on `start_action`).
+    pub phys_mass: f32,
     /// Size the battle camera follows the fighter by (`.bcs` header `+0x34`).
     pub view_height: f32,
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
@@ -188,6 +197,8 @@ impl Fighter {
             team,
             position,
             body: Body::default(),
+            chara_collision: true,
+            phys_mass: DEFAULT_PHYS_MASS,
             view_height: 1.0,
             size_class: 2,
             velocity: Vec3::ZERO,
@@ -439,6 +450,8 @@ impl Checksum for Fighter {
             team,
             position,
             body,
+            chara_collision,
+            phys_mass,
             view_height,
             size_class,
             velocity,
@@ -480,6 +493,8 @@ impl Checksum for Fighter {
         team.checksum(h);
         position.checksum(h);
         body.checksum(h);
+        chara_collision.checksum(h);
+        phys_mass.checksum(h);
         view_height.checksum(h);
         size_class.checksum(h);
         velocity.checksum(h);

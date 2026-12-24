@@ -26,6 +26,7 @@ use std::f32::consts::{FRAC_PI_4, FRAC_PI_6};
 
 use glam::Vec3;
 
+use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{CommandResult, dir};
 use crate::fighter::Fighter;
@@ -565,6 +566,7 @@ impl Fighter {
     /// everyone again.
     fn start_action(&mut self, action_id: i32) {
         self.hits_dealt.clear();
+        self.phys_mass = DEFAULT_PHYS_MASS;
         self.path = None;
         self.preview_move = false;
         self.strafing = false;
