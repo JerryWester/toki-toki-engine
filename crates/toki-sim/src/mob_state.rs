@@ -1834,6 +1834,29 @@ impl Fighter {
         }
     }
 
+    /// `IsUndirectedBac` (`MobShareStateBoostDash.cpp:285`): standing,
+    /// flip, and step actions always reclassify the next step against the
+    /// target instead of inheriting the previous action's side.
+    fn is_undirected_bac(bac_id: i32) -> bool {
+        (0x0d..=0x14).contains(&bac_id)
+            || matches!(
+                bac_id,
+                0x00 | 0x01 | 0x2bc | 0x2c4 | 0x2c6 | 0x2c7 | 0x2c9 | 0x2ca | 0x2cc | 0x2cd
+            )
+    }
+
+    /// `DirectionOfBac` (`MobShareStateBoostDash.cpp:324`): out of lock
+    /// range, strafing actions keep their side; other directed actions step
+    /// forward.
+    fn direction_of_bac(bac_id: i32) -> u8 {
+        match bac_id {
+            0x04 | 0x89a | 0x89f => 1,
+            0x05 | 0x89b | 0x8a0 => 3,
+            0x06 | 0x89c | 0x8a1 => 2,
+            _ => 0,
+        }
+    }
+
     /// The step branch of `OnUpdate`: the step action, picked by where the
     /// dash points relative to the target, and a facing that makes the
     /// side and back steps travel along the dash.
@@ -1843,16 +1866,10 @@ impl Fighter {
         let side = match self.to_target() {
             None => 0,
             Some(to_target) => {
-                // Out of range, a dash out of a sideways action keeps its side.
-                let entry_side = match self.state.entry_action {
-                    0x04 | 0x0f | 0x10 => Some(1),
-                    0x05 | 0x11 | 0x12 => Some(3),
-                    0x06 | 0x13 | 0x14 => Some(2),
-                    _ => None,
-                };
-                match entry_side {
-                    Some(side) if !self.target_in_range() => side,
-                    _ => classify_relative_dir4(dir, to_target),
+                if self.target_in_range() || Self::is_undirected_bac(self.state.entry_action) {
+                    classify_relative_dir4(dir, to_target)
+                } else {
+                    Self::direction_of_bac(self.state.entry_action)
                 }
             }
         };
@@ -3127,6 +3144,47 @@ mod tests {
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
         let along = f.local_to_world(-Vec3::X);
         assert!(along.x > 0.99, "side step goes {along}");
+    }
+
+    #[test]
+    fn step_cancel_out_of_back_step_reorients_toward_target_past_lock_range() {
+        let mut f = fighter();
+        // Beyond LOCK_MOVE_RANGE (5 m): previously `entry_action = STEP_BACK`
+        // inherited side=1, forcing a second STEP_BACK facing away from target.
+        let target = at(0.0, 10.0);
+        tick(&mut f, 0, 0, target);
+        // Step 1: back-step away from target (-Z, stick_y = -127 with camera_yaw = 0).
+        let back_in = |buttons| PlayerInput {
+            buttons,
+            stick_y: -127,
+            ..Default::default()
+        };
+        for b in [btn::BOOST, 0] {
+            f.update_command(&back_in(b), target);
+        }
+        assert_eq!(f.cur_action(), cmn::STEP_BACK[1]);
+        assert!(f.facing.z > 0.99, "back step faces target: {}", f.facing);
+
+        // Cancel directly from STEP_BACK into a forward step toward target (+Z, stick_y = +127).
+        let fwd_in = |buttons| PlayerInput {
+            buttons,
+            stick_y: 127,
+            ..Default::default()
+        };
+        f.stick_world = fwd_in(btn::BOOST).world_stick();
+        f.change_state(MobStateId::BoostDash);
+        assert_eq!(f.state.entry_action, cmn::STEP_BACK[1]);
+        f.update_command(&fwd_in(0), target);
+        assert_eq!(
+            f.cur_action(),
+            cmn::STEP_FWD[1],
+            "cancelling back-step toward target must play STEP_FWD"
+        );
+        assert!(
+            f.facing.z > 0.99,
+            "forward step after back-step must face target (+Z), got {}",
+            f.facing
+        );
     }
 
     #[test]
