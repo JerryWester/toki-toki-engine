@@ -198,6 +198,10 @@ pub mod anim_flags {
     pub const MOVE_Y: u32 = 0x2;
     pub const MOVE_Z: u32 = 0x4;
     pub const MOVE_MASK: u32 = MOVE_X | MOVE_Y | MOVE_Z;
+    /// `Chara::Update` (`0x14028b1ac`): zeroes the clip's `b_C_Base` offset so
+    /// sub-clips that start mid-animation (e.g. throw release `BAC[603]` at
+    /// frame 156) do not shift the character off its physics origin.
+    pub const PIN_ROOT: u32 = 0x20;
     /// `CharaAnimation::PLAY_FLAG_KEEP_FRAME` (`0x200`): continues playing
     /// from the previous animation's current frame instead of restarting at
     /// `frame_start` (used e.g. by stamina-break hit-confirm actions `460->462`
@@ -213,6 +217,9 @@ pub mod anim_flags {
     /// The axes (bits 0, 1, 2) on which the pose must not show `b_C_Base`'s
     /// travel: either the fighter itself moves by it, or it is dropped.
     pub const fn pinned_axes(flags: u32) -> u32 {
+        if flags & PIN_ROOT != 0 {
+            return MOVE_MASK;
+        }
         let held = (flags & (HOLD_X | HOLD_Y | HOLD_Z)) / HOLD_X;
         (flags & MOVE_MASK) | held
     }
@@ -441,6 +448,9 @@ fn cancel_list_index(mask: u32) -> usize {
 #[derive(Debug, Clone)]
 pub struct MobAction {
     bac: Arc<BacSet>,
+    /// Borrowed `BacSet` while playing another fighter's throw-victim actions
+    /// (`MobAction::m_borrowedSet0a0` during `LockSkillDamage`).
+    borrowed_bac: Option<Arc<BacSet>>,
     action_id: i32,                        // m_actionIdB8
     prev_action_id: i32,                   // m_prevActionIdBC
     entry: Option<(u8, u16)>,              // m_curBacFileB0 / m_curBacEntryC0
@@ -467,6 +477,12 @@ pub struct MobAction {
     lock_targets: BTreeMap<u16, i16>, // m_lockTargetMap3e0
     /// Counts [`Self::start_action`], for the camera to notice a new one.
     starts: u32,
+    /// Loop replay tracking (`m_replayCount100` / `m_replayStart104` /
+    /// `m_replayFrame108`): keeps `BacMovement` acceleration continuous across
+    /// looping animation clips (e.g. throw arcs in `GOK`/`VGT` `BAC[603]`).
+    replay_count: i32,
+    replay_start: i32,
+    replay_end: i32,
     charge: Charge,
 }
 
@@ -516,6 +532,7 @@ impl MobAction {
     pub fn new(bac: Arc<BacSet>) -> Self {
         Self {
             bac,
+            borrowed_bac: None,
             action_id: -1,
             prev_action_id: -1,
             entry: None,
@@ -535,6 +552,9 @@ impl MobAction {
             hitbox_ids: BTreeMap::new(),
             lock_targets: BTreeMap::new(),
             starts: 0,
+            replay_count: 0,
+            replay_start: 0,
+            replay_end: 0,
             charge: Charge::default(),
         }
     }
@@ -586,6 +606,28 @@ impl MobAction {
 
     pub fn bac(&self) -> &Arc<BacSet> {
         &self.bac
+    }
+
+    /// The `BacSet` currently resolving actions and animation clips: the
+    /// borrowed attacker set during `LockSkillDamage`, or this fighter's own.
+    pub fn active_bac(&self) -> &Arc<BacSet> {
+        self.borrowed_bac.as_ref().unwrap_or(&self.bac)
+    }
+
+    /// Sets or clears a borrowed `BacSet` (`MobAction::m_borrowedSet0a0`).
+    pub fn set_borrowed_bac(&mut self, bac: Option<Arc<BacSet>>) {
+        self.borrowed_bac = bac;
+    }
+
+    pub fn is_borrowing_bac(&self) -> bool {
+        self.borrowed_bac.is_some()
+    }
+
+    /// `MobAction::GetCurrentBacBaseId`: base action id of the slot holding
+    /// the currently playing entry.
+    pub fn current_bac_base_id(&self) -> i32 {
+        self.entry
+            .map_or(0, |(s, _)| self.active_bac().base_ids[s as usize])
     }
 
     /// Replaces the BAC files and stops the current action.
@@ -644,7 +686,7 @@ impl MobAction {
     /// The BAC entry being played.
     pub fn entry(&self) -> Option<&BacEntry> {
         let (s, i) = self.entry?;
-        self.bac.entry((s as usize, i as usize))
+        self.active_bac().entry((s as usize, i as usize))
     }
 
     /// [`Self::entry`] in a set the caller holds, so that the fighter can
@@ -680,6 +722,9 @@ impl MobAction {
         self.hitbox_has_hit.clear();
         self.hitbox_ids.clear();
         self.lock_targets.clear();
+        self.replay_count = 0;
+        self.replay_start = 0;
+        self.replay_end = 0;
         self.charge = Charge::default();
     }
 
@@ -703,8 +748,9 @@ impl MobAction {
         // The game bumps `m_actionChangeCountC8` only for some skill changes
         // (`sub_1400f5790`, not decompiled); the count is kept but unused.
 
-        let found = self.bac.resolve(action_id).or_else(|| {
-            let first = self.bac.slots[0].as_ref()?;
+        let active = self.active_bac();
+        let found = active.resolve(action_id).or_else(|| {
+            let first = active.slots[0].as_ref()?;
             (!first.entries.is_empty()).then_some((0, 0))
         });
         let Some((s, i)) = found else {
@@ -761,7 +807,7 @@ impl MobAction {
         };
         let last_anim = &anims[last as usize];
         let end = if last_anim.frame_end < 0 {
-            match self.bac.clip_of(last_anim) {
+            match self.active_bac().clip_of(last_anim) {
                 Some(clip) => clip.frame_count as i32 - 1,
                 // No EAN loaded: the item's duration stands in.
                 None => {
@@ -784,7 +830,7 @@ impl MobAction {
             w.clear();
         }
         let Some((s, i)) = self.entry else { return };
-        let bac = Arc::clone(&self.bac);
+        let bac = Arc::clone(self.active_bac());
         let Some(e) = bac.entry((s as usize, i as usize)) else {
             return;
         };
@@ -971,7 +1017,7 @@ impl MobAction {
         }
         self.anim_at(frame)
             .and_then(|(index, anim)| {
-                let clip = self.bac.clip_of(anim)?;
+                let clip = self.active_bac().clip_of(anim)?;
                 Some(clip.base_forward_at(self.local_anim_frame(index, anim, frame)))
             })
             .unwrap_or((0.0, 1.0))
@@ -1009,13 +1055,17 @@ impl MobAction {
         if last != first {
             loop_at -= a.frame_start as i32;
         }
-        let span = self.end_frame - (loop_at << 16);
+        let loop_fixed = loop_at << 16;
+        let span = self.end_frame - loop_fixed;
         if span <= 0 {
             return;
         }
         while self.frame > self.end_frame {
             self.frame -= span;
             self.prev_frame -= span;
+            self.replay_start = loop_fixed;
+            self.replay_end = self.end_frame;
+            self.replay_count += 1;
         }
     }
 
@@ -1041,7 +1091,7 @@ impl MobAction {
 
     /// `HasActionEntry` (0x1400ef470): some loaded BAC holds `action_id`.
     pub fn has_action(&self, action_id: i32) -> bool {
-        self.bac.resolve(action_id).is_some()
+        self.active_bac().resolve(action_id).is_some()
     }
 
     /// `IsCurrentAnimFinished` (0x1400ef230): the last animation item is
@@ -1105,7 +1155,7 @@ impl MobAction {
         if mask == 0 {
             return Vec3::ZERO;
         }
-        let Some(clip) = self.bac.clip_of(anim) else {
+        let Some(clip) = self.active_bac().clip_of(anim) else {
             return Vec3::ZERO;
         };
         let end = if anim.frame_end >= 0 {
@@ -1175,11 +1225,23 @@ impl MobAction {
                 if !trigger.is_active() {
                     return None;
                 }
-                let since = self.frame() - ((m.hdr.start_time as u16 as i32) << 16);
+                let raw_start = (m.hdr.start_time as u16 as i32) << 16;
+                let end_fixed = raw_start + ((m.hdr.duration as u16 as i32) << 16);
+                let start_fixed = raw_start.max(self.fallback_frame);
+                let mut since = (self.frame() - start_fixed).max(0) as i64;
+                if self.replay_count > 0
+                    && self.replay_end <= end_fixed
+                    && self.replay_start >= start_fixed
+                {
+                    let hi = end_fixed.min(self.replay_end);
+                    let lo = start_fixed.max(self.replay_start);
+                    let span = (hi - lo).max(0) as i64;
+                    since += span * self.replay_count as i64;
+                }
                 let accel = Vec3::from(m.accel);
                 Some(MovementStep {
                     flags: m.flags,
-                    vel: Vec3::from(m.vel) + accel * (since.max(0) as f32 / 65536.0),
+                    vel: Vec3::from(m.vel) + accel * (since as f32 / 65536.0),
                     accel,
                     frames: self.frames_in(&m.hdr, preview),
                     trigger,
@@ -1231,11 +1293,15 @@ impl MobAction {
     pub fn slot_transform(&self, slot: u16) -> Option<BoneTransform> {
         let rig = self.bac.rig.as_ref()?;
         let bone = rig.slot(slot)?;
+        let active = self.active_bac();
         let playing = self.current_clip().and_then(|(ty, index, frame, flags)| {
-            let clip = self.bac.anim_bank(ty)?.clip(index)?;
+            let clip = active.anim_bank(ty)?.clip(index)?;
             Some((clip, frame, anim_flags::pinned_axes(flags)))
         });
         Some(match playing {
+            Some((clip, frame, pinned)) if self.borrowed_bac.is_some() => {
+                rig.global_by_name(bone, &clip.bones, frame, pinned)
+            }
             Some((clip, frame, pinned)) => rig.global(bone, &clip.bones, frame, pinned),
             None => rig.global(bone, &[], 0.0, 0),
         })
@@ -1264,6 +1330,7 @@ fn max_item_end(t: &BacTypeItems) -> i32 {
         BacTypeItems::Movement(v) => max_of!(v),
         BacTypeItems::TimeScale(v) => max_of!(v),
         BacTypeItems::BcmCallback(v) => max_of!(v),
+        BacTypeItems::ThrowHandler(v) => max_of!(v),
         _ => 0,
     }
 }
@@ -1272,6 +1339,7 @@ impl Checksum for MobAction {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             bac: _, // static data
+            borrowed_bac,
             action_id,
             prev_action_id,
             entry,
@@ -1291,8 +1359,12 @@ impl Checksum for MobAction {
             hitbox_ids,
             lock_targets,
             starts,
+            replay_count,
+            replay_start,
+            replay_end,
             charge,
         } = self;
+        borrowed_bac.is_some().checksum(h);
         action_id.checksum(h);
         prev_action_id.checksum(h);
         entry.map(|(s, i)| (s as u32) << 16 | i as u32).checksum(h);
@@ -1318,6 +1390,9 @@ impl Checksum for MobAction {
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);
         starts.checksum(h);
+        replay_count.checksum(h);
+        replay_start.checksum(h);
+        replay_end.checksum(h);
         let Charge {
             start,
             end,

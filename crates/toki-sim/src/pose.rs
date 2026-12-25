@@ -130,10 +130,29 @@ impl Rig {
         frame: f32,
         pinned: u32,
     ) -> BoneTransform {
-        let mut out = self.local(bone, tracks, frame, pinned);
+        let mut out = self.local(bone, tracks, frame, pinned, false);
         let mut at = self.bones[bone].parent;
         while let Some(i) = at {
-            out = self.local(i, tracks, frame, pinned).compose(&out);
+            out = self.local(i, tracks, frame, pinned, false).compose(&out);
+            at = self.bones[i].parent;
+        }
+        out
+    }
+
+    /// Like [`Self::global`], but matches tracks by bone name (case-insensitive)
+    /// so clips borrowed from another fighter's `AnimBank` (grabs) pose cleanly
+    /// onto this skeleton regardless of bone index ordering.
+    pub fn global_by_name(
+        &self,
+        bone: usize,
+        tracks: &[(usize, EanNode)],
+        frame: f32,
+        pinned: u32,
+    ) -> BoneTransform {
+        let mut out = self.local(bone, tracks, frame, pinned, true);
+        let mut at = self.bones[bone].parent;
+        while let Some(i) = at {
+            out = self.local(i, tracks, frame, pinned, true).compose(&out);
             at = self.bones[i].parent;
         }
         out
@@ -145,9 +164,19 @@ impl Rig {
         tracks: &[(usize, EanNode)],
         frame: f32,
         pinned: u32,
+        by_name: bool,
     ) -> BoneTransform {
         let bind = self.bones[bone].bind;
-        let Some((_, node)) = tracks.iter().find(|(i, _)| *i == bone) else {
+        let node = if by_name {
+            let name = &self.bones[bone].name;
+            tracks
+                .iter()
+                .find(|(_, n)| n.bone_name.eq_ignore_ascii_case(name))
+                .map(|(_, n)| n)
+        } else {
+            tracks.iter().find(|(i, _)| *i == bone).map(|(_, n)| n)
+        };
+        let Some(node) = node else {
             return bind;
         };
         let mut out = bind;

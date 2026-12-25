@@ -15,12 +15,14 @@
 
 use glam::Vec3;
 use toki_formats::bac::{
-    BacFunction, BacHomingMovement, BacItemHeader, BacTargetColFlags, BacTracking, BacTypeItems,
+    BacFunction, BacHomingMovement, BacItemHeader, BacTargetColFlags, BacThrowHandler, BacTracking,
+    BacTypeItems,
 };
 
 use crate::chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
+use crate::grab::{PendingGrabDamage, hold_flags, step_flags};
 use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
@@ -338,7 +340,7 @@ impl Fighter {
 
     /// Runs this tick's ground/air, tracking, warp and homing items.
     pub(crate) fn run_body_items(&mut self) {
-        let bac = std::sync::Arc::clone(self.mob_action.bac());
+        let bac = std::sync::Arc::clone(self.mob_action.active_bac());
         let Some(entry) = self.mob_action.entry_in(&bac) else {
             return;
         };
@@ -392,17 +394,81 @@ impl Fighter {
                         }
                     }
                 }
+                BacTypeItems::ThrowHandler(v) => {
+                    for item in v {
+                        if let Some(t) = active(self, &item.hdr) {
+                            self.run_throw_handler(item, t);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    /// Type 0x0f physics/collision functions (`MobAction::vf24`, `0x1400f6d00`).
+    /// Type 0x11 `ThrowHandler` (`MobAction::vf27`, `MobAction.cpp:3280`).
+    fn run_throw_handler(&mut self, item: &BacThrowHandler, trigger: Trigger) {
+        match trigger {
+            Trigger::Enter | Trigger::Stay => {
+                if self.state.id == MobStateId::LockSkill {
+                    if item.flags & hold_flags::BIND_0 != 0 {
+                        let offset = Vec3::from(item.pos);
+                        self.grab
+                            .set_hold(item.bone_user, item.bone_victim, offset, item.flags);
+                        if item.flags & hold_flags::KEEP_PITCH == 0 {
+                            self.set_pitch(0.0, false);
+                        }
+                    } else {
+                        self.grab.hold.active = false;
+                    }
+                }
+                if item.flags & step_flags::END_MASK != 0 {
+                    let mut action = item.bac_entry_id as i32;
+                    if action >= 0 {
+                        action += self.mob_action.current_bac_base_id();
+                    }
+                    self.grab.next_action = action;
+                    self.grab.end_state = item.end_state;
+                    self.grab.step_flags = item.flags;
+                }
+                if item.flags & step_flags::RESTORE_COLLISION != 0 {
+                    self.chara_collision = true;
+                    self.grab.restore_partner_collision = true;
+                }
+            }
+            Trigger::Exit | Trigger::EnterAndExit => {
+                if item.flags & hold_flags::BIND_0 != 0 {
+                    self.grab.hold.active = false;
+                }
+            }
+            Trigger::Inactive => {}
+        }
+    }
+
+    /// Type 0x0f functions (`MobAction::vf21` & `vf24`).
     fn run_physics_function(&mut self, item: &BacFunction, trigger: Trigger) {
+        const GRAB_DAMAGE: u16 = 0x02;
+        const TURN_AROUND: u16 = 0x07;
+        const SET_GRAB_STUN: u16 = 0x0b;
         const SET_HEAVY_MASS: u16 = 0x21;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
+        let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
+            GRAB_DAMAGE if starting => {
+                self.grab.pending_damage = Some(PendingGrabDamage {
+                    amount: item.params[0],
+                    kind: item.params[2] as i32,
+                });
+            }
+            TURN_AROUND if starting => {
+                let back = -self.facing;
+                self.face_dir(back, false);
+            }
+            SET_GRAB_STUN if starting => {
+                self.grab.apply_stun = false;
+                self.grab.stun_frames = item.params[0];
+            }
             SET_HEAVY_MASS => match trigger {
                 Trigger::Enter | Trigger::Stay => self.phys_mass = HEAVY_PHYS_MASS,
                 Trigger::Exit | Trigger::EnterAndExit => self.phys_mass = DEFAULT_PHYS_MASS,
@@ -430,7 +496,7 @@ impl Fighter {
     /// Type 0x05 (0x1400f6c80): turns an attack toward the lock-on target,
     /// or its back for a backhit. What the clip has turned already counts.
     fn run_tracking(&mut self, item: &BacTracking) {
-        if self.state.id != MobStateId::Skill {
+        if !matches!(self.state.id, MobStateId::Skill | MobStateId::LockSkill) {
             return;
         }
         let Some(d) = self.to_target() else { return };

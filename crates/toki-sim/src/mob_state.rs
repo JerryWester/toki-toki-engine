@@ -34,6 +34,7 @@ use crate::damage::{
     JUST_GUARD_INVINCIBLE_FRAMES, JUST_GUARD_KI_BONUS, adjust_damage_reaction_flags,
 };
 use crate::fighter::Fighter;
+use crate::grab::{end_state as grab_end, step_flags as grab_step};
 use crate::input::buttons as btn;
 use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
 use crate::mob_stats::MobStats;
@@ -67,6 +68,8 @@ pub enum MobStateId {
     WallDown = 0x22,
     KuzureDown = 0x23,
     Stun = 0x26,
+    LockSkill = 0x33,
+    LockSkillDamage = 0x34,
     Dead = 0x3d,
     JustGuard = 0x3f,
     JustGuardDamage = 0x40,
@@ -98,6 +101,8 @@ impl MobStateId {
             MobStateId::WallDown => "WallDown",
             MobStateId::KuzureDown => "KuzureDown",
             MobStateId::Stun => "Stun",
+            MobStateId::LockSkill => "LockSkill",
+            MobStateId::LockSkillDamage => "LockSkillDamage",
             MobStateId::Dead => "Dead",
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
@@ -146,6 +151,11 @@ impl MobStateId {
                 | Self::WallDown
                 | Self::KuzureDown
         )
+    }
+
+    /// `MobStateUtil::IsInLockSkill`: participating in a melee grab / throw.
+    pub fn is_lock_skill(self) -> bool {
+        matches!(self, Self::LockSkill | Self::LockSkillDamage)
     }
 }
 
@@ -541,6 +551,9 @@ pub struct MobShareState {
     jump: JumpMotion,
     /// Skill: the target was not behind when the attacks began.
     attacks_front: bool,
+    /// Grab follow-up actions `(attacker_action, victim_action)` from the
+    /// active BCM entry's `aux_22[2..=3]` (absolute BAC action ids).
+    pub(crate) skill_grab_actions: Option<(i32, i32)>,
 }
 
 /// A jump's own movement (`Mob +0x1a90` and `MobShareStateJump`'s members),
@@ -608,6 +621,7 @@ impl Default for MobShareState {
             held_time: 0.0,
             jump: JumpMotion::default(),
             attacks_front: false,
+            skill_grab_actions: None,
         }
     }
 }
@@ -660,6 +674,7 @@ impl Checksum for MobShareState {
             held_time,
             jump,
             attacks_front,
+            skill_grab_actions,
         } = self;
         id.checksum(h);
         prev_id.checksum(h);
@@ -679,6 +694,11 @@ impl Checksum for MobShareState {
         held_time.checksum(h);
         jump.checksum(h);
         attacks_front.checksum(h);
+        skill_grab_actions.is_some().checksum(h);
+        if let Some((a, v)) = skill_grab_actions {
+            a.checksum(h);
+            v.checksum(h);
+        }
     }
 }
 
@@ -947,7 +967,7 @@ impl Fighter {
 
     /// `MobCheckGroundContact` (0x1400c3b30): within 0.2 m of the floor the
     /// fighter was last constrained to, and not on the way up.
-    fn on_ground(&self) -> bool {
+    pub(crate) fn on_ground(&self) -> bool {
         !self.air_lock
             && self.altitude() <= GROUND_CONTACT
             && !(self.airborne && self.velocity.y > 0.0)
@@ -1151,6 +1171,20 @@ impl Fighter {
             }
         }
         self.change_state(MobStateId::Skill);
+        self.state.skill_grab_actions = result.resolved.and_then(|e| {
+            let atk = e.aux_22[2] as i16 as i32;
+            let vic = e.aux_22[3] as i16 as i32;
+            if (atk <= 0 && vic <= 0) || atk < 0 || vic < 0 {
+                return None;
+            }
+            let base = match result.node?.slot {
+                crate::command::BcmSlot::Base => {
+                    crate::mob_action::SLOT_BASE_IDS[crate::mob_action::slot::CHARA]
+                }
+                crate::command::BcmSlot::Skill(s) => crate::command::SKILL_BAC_BASE[s as usize],
+            };
+            Some((atk + base, vic + base))
+        });
         self.start_action(action_id);
         if prev != MobStateId::Skill {
             self.state.attacks_front = !self.is_target_behind();
@@ -1176,6 +1210,24 @@ impl Fighter {
             // a turn-around the game does it on the step from Fw to
             // `ShootingFw`, in the same tick.
             self.command.reset_bcm_state();
+            self.state.skill_grab_actions = None;
+        }
+        // Exit cleanup for lock-skill states (`MobShareStateLockSkill*::OnExit`).
+        match self.state.id {
+            MobStateId::LockSkill => {
+                self.chara_collision = true;
+                self.grab.clear_on_exit();
+            }
+            MobStateId::LockSkillDamage => {
+                self.chara_collision = true;
+                self.mob_action.set_borrowed_bac(None);
+                if !self.grab.released {
+                    self.facing = self.grab.start_dir;
+                    self.turn = 0.0;
+                }
+                self.grab.clear_on_exit();
+            }
+            _ => {}
         }
         self.state.prev_id = self.state.id;
         self.state.id = next;
@@ -1212,6 +1264,8 @@ impl Fighter {
             MobStateId::WallDown => self.wall_down_enter(),
             MobStateId::KuzureDown => self.kuzure_down_enter(),
             MobStateId::Stun => self.stun_enter(),
+            MobStateId::LockSkill => self.lock_skill_enter(),
+            MobStateId::LockSkillDamage => self.lock_skill_damage_enter(),
             MobStateId::Dead => self.dead_enter(),
             MobStateId::JustGuard => self.just_guard_enter(),
             MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
@@ -1245,6 +1299,8 @@ impl Fighter {
             MobStateId::WallDown => self.wall_down_update(dt),
             MobStateId::KuzureDown => self.kuzure_down_update(),
             MobStateId::Stun => self.stun_update(dt),
+            MobStateId::LockSkill => self.lock_skill_update(),
+            MobStateId::LockSkillDamage => self.lock_skill_damage_update(dt),
             MobStateId::Dead => None,
             MobStateId::JustGuard => self.just_guard_update(dt),
             MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
@@ -2847,6 +2903,155 @@ impl Fighter {
             self.set_grounded();
         }
         None
+    }
+
+    // LockSkill / LockSkillDamage (MobShareStateLockSkill.cpp) ------------
+
+    fn lock_skill_enter(&mut self) {
+        self.grab.clear_step();
+        self.grab.stun_frames = -1.0;
+        self.grab.apply_stun = false;
+        let action = self.grab.attacker_action;
+        if action >= 0 {
+            self.start_action(action);
+        }
+    }
+
+    fn lock_skill_damage_enter(&mut self) {
+        self.grab.clear_step();
+        self.grab.released = false;
+        self.grab.lock_time = 0.0;
+        self.grab.stun_set = false;
+        self.grab.stun_applied = false;
+        self.grab.stun_frames = -1.0;
+        self.grab.apply_stun = false;
+        let action = self.grab.victim_action;
+        if action >= 0 {
+            self.start_action(action);
+        }
+    }
+
+    /// `UpdateLockSteps` (`MobShareStateLockSkill.cpp:276..328`): advances
+    /// linked grab actions via `ThrowHandler` completion conditions.
+    fn update_lock_steps(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        let mut flags = self.grab.step_flags;
+        if flags & grab_step::END_MASK == 0 {
+            flags |= grab_step::END_ACTION;
+        }
+        let done =
+            if flags & grab_step::END_ACTION != 0 && self.mob_action.is_current_anim_finished() {
+                grab_step::END_ACTION
+            } else if flags & grab_step::END_LANDED != 0
+                && self.on_ground()
+                && self.damage.ground_bounce_lock <= 0.0
+            {
+                grab_step::END_LANDED
+            } else if flags & grab_step::END_VICTIM_LANDED != 0 && self.grab.partner_landed {
+                grab_step::END_VICTIM_LANDED
+            } else {
+                0
+            };
+        if done == 0 {
+            return None;
+        }
+        if done & (grab_step::END_LANDED | grab_step::END_VICTIM_LANDED) != 0 {
+            self.set_grounded();
+        }
+        if flags & grab_step::TURN_AROUND != 0 {
+            let back = -self.facing;
+            self.face_dir(back, true);
+        }
+        if flags & grab_step::READY1 != 0 {
+            self.damage.posture = 1;
+        } else if flags & grab_step::READY2 != 0 {
+            self.damage.posture = 2;
+        }
+        let next_bac = self.grab.next_action;
+        let end = self.grab.end_state;
+        if next_bac < 0 {
+            return Some(match end {
+                grab_end::BOUND => MobStateId::Bound,
+                grab_end::DOWN => MobStateId::Down,
+                _ => {
+                    if self.stats.ko {
+                        if self.in_air() {
+                            MobStateId::BlowDown
+                        } else {
+                            MobStateId::KuzureDown
+                        }
+                    } else {
+                        MobStateId::Fw
+                    }
+                }
+            });
+        }
+        self.grab.clear_step();
+        self.start_action(next_bac);
+        None
+    }
+
+    fn lock_skill_update(&mut self) -> Option<MobStateId> {
+        let next = self.update_lock_steps();
+        if !self.grab.partner_alive {
+            return Some(MobStateId::DownRecovery);
+        }
+        if !self.mob_action.is_active() {
+            return Some(MobStateId::DownRecovery);
+        }
+        next
+    }
+
+    fn lock_skill_damage_update(&mut self, dt: f32) -> Option<MobStateId> {
+        let next = self.update_lock_steps();
+        if !self.grab.partner_alive {
+            self.facing = self.grab.start_dir;
+            self.turn = 0.0;
+            self.grab.released = true;
+            return Some(MobStateId::DownRecovery);
+        }
+        if self.grab.next_action < 0 {
+            if !self.grab.stun_applied || self.grab.apply_stun {
+                if !self.grab.stun_set {
+                    self.damage.recovery_lock = 60.0;
+                    self.grab.stun_set = true;
+                }
+                if self.grab.stun_frames >= 0.0 {
+                    self.damage.recovery_lock = self.grab.stun_frames;
+                    self.grab.stun_applied = true;
+                }
+                self.grab.apply_stun = false;
+            }
+            self.grab.released = true;
+            if self.can_enter_action() {
+                return Some(MobStateId::DownRecovery);
+            }
+        } else {
+            if !self.grab.stun_applied || self.grab.apply_stun {
+                if self.grab.stun_frames >= 0.0 {
+                    self.damage.recovery_lock = self.grab.stun_frames;
+                    self.grab.stun_applied = true;
+                }
+                self.grab.apply_stun = false;
+            }
+            if self.grab.stun_applied {
+                self.grab.released = true;
+                if self.can_enter_action() {
+                    return Some(MobStateId::DownRecovery);
+                }
+            }
+        }
+        self.grab.lock_time += dt * TICK_RATE_HZ;
+        if !self.mob_action.is_active() {
+            self.grab.released = true;
+            return Some(MobStateId::DownRecovery);
+        }
+        if next.is_some() {
+            self.grab.released = true;
+        }
+        next
     }
 
     // Stun (MobShareStateStun.cpp: 0x140136e20 / 0x140136ed0) -------------

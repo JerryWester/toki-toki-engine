@@ -448,7 +448,7 @@ impl Fighter {
     }
 
     /// The body's axes in the world: yaw and pitch included (`sub_140096150`).
-    fn orientation(&self) -> Mat3 {
+    pub(crate) fn orientation(&self) -> Mat3 {
         Mat3::from_cols(
             self.body_to_world(Vec3::X),
             self.body_to_world(Vec3::Y),
@@ -510,7 +510,12 @@ impl BattleWorld {
             {
                 (body, stands) = (t, t);
             }
-            if item.hitbox_flags & (item_flags::GRABBED | item_flags::SENSOR) != 0 {
+            if item.hitbox_flags & item_flags::SENSOR != 0 {
+                continue;
+            }
+            if item.hitbox_flags & item_flags::GRABBED != 0
+                && self.fighters[owner].state.id != MobStateId::LockSkill
+            {
                 continue;
             }
             let f = &self.fighters[owner];
@@ -534,7 +539,7 @@ impl BattleWorld {
             let Some(bank) = BdmBank::from_item(&item) else {
                 break;
             };
-            if f.mob_action.bac().bdm(bank, skill_slot).is_none() {
+            if f.mob_action.active_bac().bdm(bank, skill_slot).is_none() {
                 break;
             }
 

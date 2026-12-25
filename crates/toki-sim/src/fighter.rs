@@ -8,6 +8,7 @@ use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
 use crate::damage::DamageState;
+use crate::grab::GrabState;
 use crate::input::PlayerInput;
 use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
@@ -67,6 +68,8 @@ pub struct Fighter {
     pub stats: MobStats,
     /// Combat reaction state: hitstop, invincibility, knockback physics, guard timer.
     pub damage: DamageState,
+    /// Grab / lock-skill state (`Mob::m_sub_a10`).
+    pub grab: GrabState,
     /// Whether the current lock-on target is in an airborne damage state (`Mob::vf57` bit `0x100000`).
     pub(crate) target_air_damage: bool,
     /// `Mob` state machine (`Mob +0x15c0` and the share states).
@@ -297,6 +300,7 @@ impl Fighter {
             max_stamina: DEFAULT_MAX_STAMINA,
             stats: MobStats::default(),
             damage: DamageState::new(id),
+            grab: GrabState::default(),
             target_air_damage: false,
             state: MobShareState::default(),
             airborne: false,
@@ -349,6 +353,15 @@ impl Fighter {
     pub fn set_bac(&mut self, bac: Arc<BacSet>) {
         self.mob_action.set_bac(bac);
         self.hits_dealt.clear();
+    }
+
+    /// While playing an attacker's borrowed animation in `LockSkillDamage`,
+    /// returns the attacker's fighter `id` so the renderer can pose this
+    /// character with the attacker's `.ean` bank.
+    pub fn grab_anim_owner(&self) -> Option<u32> {
+        (self.state.id == MobStateId::LockSkillDamage)
+            .then_some(self.grab.attacker_id)
+            .flatten()
     }
 
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
@@ -637,6 +650,7 @@ impl Checksum for Fighter {
             max_stamina,
             stats,
             damage,
+            grab,
             target_air_damage,
             state,
             airborne,
@@ -683,6 +697,7 @@ impl Checksum for Fighter {
         max_stamina.checksum(h);
         stats.checksum(h);
         damage.checksum(h);
+        grab.checksum(h);
         target_air_damage.checksum(h);
         state.checksum(h);
         airborne.checksum(h);

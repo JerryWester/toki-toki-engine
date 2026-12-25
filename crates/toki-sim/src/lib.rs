@@ -23,6 +23,7 @@ pub mod command;
 pub mod damage;
 pub mod default_camera;
 pub mod fighter;
+pub mod grab;
 pub mod hit;
 pub mod input;
 pub mod math;
@@ -53,6 +54,7 @@ pub use default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera,
 };
 pub use fighter::{Fighter, Team};
+pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
 pub use mob_action::{BacSet, MobAction};
@@ -259,6 +261,7 @@ impl BattleWorld {
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
         self.update_hits();
         self.resolve_hits();

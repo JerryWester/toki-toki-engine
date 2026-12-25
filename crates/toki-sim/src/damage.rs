@@ -744,7 +744,13 @@ impl Fighter {
         if self.stats.ko || self.state.id.is_guard_state() {
             return false;
         }
-        if self.state.id == MobStateId::Skill || self.state.id == MobStateId::Dead {
+        if matches!(
+            self.state.id,
+            MobStateId::Skill
+                | MobStateId::Dead
+                | MobStateId::LockSkill
+                | MobStateId::LockSkillDamage
+        ) {
             return false;
         }
         if self.state.id == MobStateId::BoostDash {
@@ -814,12 +820,18 @@ impl BattleWorld {
             return;
         }
 
+        // Grabs resolve before normal damage hits (`HitCheck.cpp:117..212`).
+        let grabbed = self.resolve_grab_hits();
+
         // Snapshot hit list so we can mutate fighters cleanly in deterministic
         // victim-index order (`0..fighters.len()`).
         let hits: Vec<HitResult> = self.hits.clone();
         let fighter_count = self.fighters.len();
 
-        for victim_idx in 0..fighter_count {
+        for (victim_idx, &was_grabbed) in grabbed.iter().enumerate().take(fighter_count) {
+            if was_grabbed {
+                continue;
+            }
             // Pick highest-priority hit for this victim (`best < code`).
             let mut best: Option<(&HitResult, BdmSubEntry, u16)> = None;
             for hit in &hits {
@@ -856,10 +868,17 @@ impl BattleWorld {
     /// Looks up the active BDM sub-entry for `hit`, applying `last_hit_table`
     /// (lethal hit override) and `break_table` (stamina-broken override) per
     /// `Mob::vf70` (`mob_decomp.cpp:14755`).
-    fn resolve_sub_entry(&self, hit: &HitResult, victim_idx: usize) -> Option<BdmSubEntry> {
+    pub(crate) fn resolve_sub_entry(
+        &self,
+        hit: &HitResult,
+        victim_idx: usize,
+    ) -> Option<BdmSubEntry> {
         let attacker = self.fighters.get(hit.attacker)?;
         let victim = self.fighters.get(victim_idx)?;
-        let bdm_file = attacker.mob_action.bac().bdm(hit.bank, hit.skill_slot)?;
+        let bdm_file = attacker
+            .mob_action
+            .active_bac()
+            .bdm(hit.bank, hit.skill_slot)?;
         let entry = bdm_file.find(hit.bdm_entry_id as i32)?;
         let kind = hit.bdm_state as usize;
         let mut sub = *entry.sub_entries.get(kind)?;
