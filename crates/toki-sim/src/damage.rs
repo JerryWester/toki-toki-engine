@@ -526,7 +526,8 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
         | damage_type::BLOW_B
         | damage_type::BLOW_C
         | damage_type::BLOW_D => Some(MobStateId::BlowDown),
-        damage_type::SPIN_DOWN | damage_type::LARGE_SHOT => Some(MobStateId::BlowDown),
+        damage_type::SPIN_DOWN => Some(MobStateId::SpinDown),
+        damage_type::LARGE_SHOT => Some(MobStateId::BlowDown),
         damage_type::KUZURE_DOWN => Some(if victim.stats.ko {
             ko_state()
         } else {
@@ -2034,13 +2035,129 @@ mod tests {
     }
 
     #[test]
+    fn spindown_plays_tailspin_stays_level_no_wall_splat_and_bounds_with_0x50() {
+        let bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::SPIN_DOWN,
+                250,
+                0,
+                0.0,
+                0.0,
+                2,
+                2,
+                [0.0, 0.22, 0.25],
+                -0.02,
+                0x90,
+            );
+        });
+
+        // Path A: SpinDown plays CMN.bac[0xaa], keeps pitch level, lands in Bound[0x50].
+        let mut w = combat_world(bdm.clone(), |_| {});
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut saw_spin_down = false;
+        let mut spin_action = -1;
+        let mut max_spin_pitch = 0.0f32;
+        let mut bound_action = -1;
+        for _ in 0..160 {
+            w.step(&[PlayerInput::default(); 2]);
+            let v = &w.fighters[1];
+            if v.state.id == MobStateId::SpinDown {
+                saw_spin_down = true;
+                spin_action = v.mob_action.action_id() - v.mob_action.bac().share_base;
+                max_spin_pitch = max_spin_pitch.max(v.pitch.abs());
+            } else if v.state.id == MobStateId::Bound && bound_action < 0 {
+                bound_action = v.mob_action.action_id() - v.mob_action.bac().share_base;
+            }
+        }
+        assert!(saw_spin_down, "SPIN_DOWN must enter MobStateId::SpinDown");
+        assert_eq!(spin_action, 0xaa, "SpinDown must play CMN.bac[0xaa]");
+        assert!(
+            max_spin_pitch < 1e-4,
+            "SpinDown must keep pitch level (got {max_spin_pitch})"
+        );
+        assert_eq!(
+            bound_action, 0x50,
+            "landing from SpinDown must play Bound CMN.bac[0x50]"
+        );
+
+        // Path B: SpinDown colliding with a splattable wall must NOT enter WallDown.
+        let wall_bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::SPIN_DOWN,
+                200,
+                0,
+                0.0,
+                0.0,
+                0,
+                0,
+                [0.0, 0.12, 0.9],
+                -0.01,
+                0x82,
+            );
+        });
+        let mut w = combat_world(wall_bdm, |_| {});
+        w.apply_stage(Terrain::Mesh(demo_stage()), 40.0, 30.0, |_| None);
+        w.fighters[0].position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT + 2.0, -17.0);
+        w.fighters[1].position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT + 2.0, -18.1);
+        w.fighters[0].facing = Vec3::NEG_Z;
+        w.fighters[1].facing = Vec3::Z;
+        w.fighters[0].airborne = true;
+        w.fighters[1].airborne = true;
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut saw_spin = false;
+        let mut saw_wall = false;
+        for _ in 0..80 {
+            w.step(&[PlayerInput::default(); 2]);
+            if w.fighters[1].state.id == MobStateId::SpinDown {
+                saw_spin = true;
+            }
+            if w.fighters[1].state.id == MobStateId::WallDown {
+                saw_wall = true;
+            }
+        }
+        assert!(saw_spin, "victim must enter SpinDown");
+        assert!(
+            !saw_wall,
+            "SpinDown must not transition into WallDown on wall contact"
+        );
+
+        // Path C: Ukemi out of SpinDown -> DownRecovery -> Fw.
+        let mut w = combat_world(bdm, |_| {});
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut saw_recovery = false;
+        for tick in 0..80 {
+            let def_in = if tick == 15 {
+                PlayerInput {
+                    buttons: btn::LIGHT,
+                    ..Default::default()
+                }
+            } else {
+                PlayerInput::default()
+            };
+            w.step(&[PlayerInput::default(), def_in]);
+            if w.fighters[1].state.id == MobStateId::DownRecovery {
+                saw_recovery = true;
+            }
+        }
+        assert!(
+            saw_recovery,
+            "pressing action during SpinDown should ukemi into DownRecovery"
+        );
+        assert_eq!(w.fighters[1].state.id, MobStateId::Fw);
+    }
+
+    #[test]
     fn sync_test_passes_with_live_damage_reactions() {
         let bdm = build_bdm(64, |id, k, raw| {
             let dt = if k == state_index::GUARD {
                 damage_type::GUARD
-            } else if id % 3 == 0 {
+            } else if id % 4 == 0 {
                 damage_type::BLOW_DOWN
-            } else if id % 3 == 1 {
+            } else if id % 4 == 1 {
+                damage_type::SPIN_DOWN
+            } else if id % 4 == 2 {
                 damage_type::YOROKE
             } else {
                 damage_type::NORMAL

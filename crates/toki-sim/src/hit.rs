@@ -408,7 +408,10 @@ fn bdm_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> us
         MobStateId::Bound => state_index::BOUND,
         MobStateId::Down => state_index::DOWN,
         MobStateId::Stun | MobStateId::GuardBreak => state_index::DISABLED,
-        MobStateId::BlowDown | MobStateId::FloatDown | MobStateId::WallDown => {
+        MobStateId::BlowDown
+        | MobStateId::SpinDown
+        | MobStateId::FloatDown
+        | MobStateId::WallDown => {
             if matches!(victim.damage.last_bdm_type, 6 | 0x15) {
                 state_index::KNOCKED_AWAY_TYPE_6
             } else {
@@ -444,13 +447,12 @@ impl Fighter {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
     }
 
-    /// The body's axes in the world: a rotation about Y that takes `-Z` to
-    /// the facing.
+    /// The body's axes in the world: yaw and pitch included (`sub_140096150`).
     fn orientation(&self) -> Mat3 {
         Mat3::from_cols(
-            self.local_to_world(Vec3::X),
-            Vec3::Y,
-            self.local_to_world(Vec3::Z),
+            self.body_to_world(Vec3::X),
+            self.body_to_world(Vec3::Y),
+            self.body_to_world(Vec3::Z),
         )
     }
 
@@ -514,9 +516,11 @@ impl BattleWorld {
             let f = &self.fighters[owner];
             let (origin, bone, lift) = if item.bone_index == SLOT_BASE {
                 let (base, _) = self.fighters[body].slot_world(SLOT_BASE);
-                let (own_base, _) = f.slot_world(SLOT_BASE);
                 // Undoes the clip's own vertical motion of the base bone.
-                let lift = f.feet().y - own_base.y;
+                let lift = f
+                    .mob_action
+                    .slot_transform(SLOT_BASE)
+                    .map_or(0.0, |t| -t.pos_vec3().y);
                 (base, self.fighters[stands].orientation(), lift)
             } else {
                 let (at, axes) = self.fighters[body].slot_world(item.bone_index);
@@ -918,6 +922,41 @@ mod tests {
             assert!((on.distance(at) - best).abs() < 0.02, "{p} {q}");
             assert!(on.distance(at) <= best + 1e-4);
         }
+    }
+
+    #[test]
+    fn hitboxes_pitch_with_fighter_orientation() {
+        let set = set_with(|bac| {
+            let hb = hitbox(bac, 20);
+            hb.hdr.start_time = 0;
+            hb.hdr.duration = 10;
+            hb.shape_flags = 0; // sphere
+            hb.bone_index = SLOT_BASE;
+            hb.params = [0.0, 0.0, -2.0, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        });
+        let mut w = duel(1.4, set);
+        // Place defender elevated ahead of an airborne attacker (~45° up).
+        w.fighters[0].airborne = true;
+        w.fighters[0].position = Vec3::new(0.0, 3.0, 0.0);
+        w.fighters[0].facing = Vec3::NEG_Z;
+        w.fighters[1].airborne = true;
+        w.fighters[1].position = Vec3::new(0.0, 4.4, -1.4);
+        w.fighters[1].facing = Vec3::Z;
+
+        // Horizontal (pitch = 0): forward sphere at local (0, 0, -2.0) misses overhead target.
+        w.fighters[0].mob_action.start_action(20);
+        w.fighters[0].mob_action.advance();
+        w.fighters[0].pitch = 0.0;
+        w.update_hits();
+        assert!(w.hits.is_empty(), "level hitbox must miss overhead target");
+
+        // Pitched +45° up: the same forward hitbox tilts upward and connects.
+        w.fighters[0].hits_dealt.clear();
+        w.fighters[0].mob_action.start_action(20);
+        w.fighters[0].mob_action.advance();
+        w.fighters[0].pitch = std::f32::consts::FRAC_PI_4;
+        w.update_hits();
+        assert_eq!(w.hits.len(), 1, "pitched hitbox must connect overhead");
     }
 
     #[test]

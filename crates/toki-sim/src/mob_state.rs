@@ -63,6 +63,7 @@ pub enum MobStateId {
     YorokeDamage = 0x17,
     FloatDown = 0x1f,
     BlowDown = 0x20,
+    SpinDown = 0x21,
     WallDown = 0x22,
     KuzureDown = 0x23,
     Stun = 0x26,
@@ -93,6 +94,7 @@ impl MobStateId {
             MobStateId::YorokeDamage => "YorokeDamage",
             MobStateId::FloatDown => "FloatDown",
             MobStateId::BlowDown => "BlowDown",
+            MobStateId::SpinDown => "SpinDown",
             MobStateId::WallDown => "WallDown",
             MobStateId::KuzureDown => "KuzureDown",
             MobStateId::Stun => "Stun",
@@ -114,6 +116,7 @@ impl MobStateId {
                 | Self::YorokeDamage
                 | Self::FloatDown
                 | Self::BlowDown
+                | Self::SpinDown
                 | Self::WallDown
                 | Self::KuzureDown
                 | Self::Stun
@@ -122,7 +125,10 @@ impl MobStateId {
 
     /// `MobStateUtil::IsAirDamageState` (`MobStateUtil.cpp:1241`).
     pub fn is_air_damage_state(self) -> bool {
-        matches!(self, Self::DamageAir | Self::FloatDown | Self::BlowDown)
+        matches!(
+            self,
+            Self::DamageAir | Self::FloatDown | Self::BlowDown | Self::SpinDown
+        )
     }
 
     /// `!MobStateUtil::IsNotGuardState` (`MobStateUtil.cpp:1149`).
@@ -189,6 +195,8 @@ pub mod cmn {
     pub const STUN_START: [i32; 2] = [0x44, 0x47];
     pub const STUN_LOOP: [i32; 2] = [0x45, 0x48];
     pub const STUN_END: [i32; 2] = [0x46, 0x49];
+    /// Spin-down tailspin (`MobShareStateSpinDown.cpp`).
+    pub const SPIN_DOWN: i32 = 0xaa;
     /// Wall splat stick & fall (back, front).
     pub const WALL_STICK_BACK: i32 = 0xab;
     pub const WALL_FALL_BACK: i32 = 0xac;
@@ -304,7 +312,7 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
     if bits & 0x10 != 0
         && matches!(
             state,
-            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f | 0x20 | 0x22 | 0x23 | 0x26
+            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x26
         )
     {
         return true;
@@ -1200,6 +1208,7 @@ impl Fighter {
             MobStateId::YorokeDamage => self.yoroke_damage_enter(),
             MobStateId::FloatDown => self.float_down_enter(),
             MobStateId::BlowDown => self.blow_down_enter(),
+            MobStateId::SpinDown => self.spin_down_enter(),
             MobStateId::WallDown => self.wall_down_enter(),
             MobStateId::KuzureDown => self.kuzure_down_enter(),
             MobStateId::Stun => self.stun_enter(),
@@ -1232,6 +1241,7 @@ impl Fighter {
             MobStateId::YorokeDamage => self.yoroke_damage_update(),
             MobStateId::FloatDown => self.float_down_update(dt),
             MobStateId::BlowDown => self.blow_down_update(dt),
+            MobStateId::SpinDown => self.spin_down_update(dt),
             MobStateId::WallDown => self.wall_down_update(dt),
             MobStateId::KuzureDown => self.kuzure_down_update(),
             MobStateId::Stun => self.stun_update(dt),
@@ -2386,6 +2396,65 @@ impl Fighter {
         None
     }
 
+    // SpinDown (MobShareStateSpinDown.cpp: 0x1401356f0 / 0x140135890) -----
+
+    fn spin_down_enter(&mut self) {
+        self.damage.air_ceiling_clamped = false;
+        self.damage.air_ceiling_vel = Vec3::ZERO;
+        self.damage.air_ceiling_disp = Vec3::ZERO;
+        self.damage.posture = 1;
+        // Faces against the launch direction (`MobSetFaceDir(&negDir, 1)`).
+        let neg_dir = -self.damage.hit_dir.normalize_or_zero();
+        self.face_dir(neg_dir, true);
+        self.pitch_to = 0.0;
+        self.set_airborne();
+        self.play_or_finish(cmn::SPIN_DOWN);
+    }
+
+    fn spin_down_update(&mut self, dt: f32) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        // Ceiling clamp (`MobShareStateSpinDown::OnUpdate`).
+        if self.damage.air_ceiling_clamped && self.damage.air_ceiling_disp.y >= 0.0 {
+            let frames = dt * TICK_RATE_HZ;
+            let accel = if self.damage.knockback_delay > 0.0 {
+                self.damage.air_delay_accel
+            } else {
+                self.damage.air_saved_accel
+            };
+            let move_d = self.damage.air_ceiling_vel * frames + accel * (0.5 * frames * frames);
+            self.damage.air_ceiling_vel += accel * frames;
+            self.damage.air_ceiling_disp += move_d;
+        } else if self.damage.knockback_delay > 0.0 {
+            self.damage.launch_accel = self.damage.air_delay_accel;
+        } else {
+            self.damage.launch_accel = self.damage.air_saved_accel;
+        }
+        if !self.damage.air_ceiling_clamped && self.damage.ceiling_hit {
+            self.damage.air_ceiling_vel = self.move_velocity;
+            self.move_velocity.y = 0.0;
+            self.damage.launch_accel.y = 0.0;
+            self.damage.air_ceiling_clamped = true;
+        }
+        // Ground contact -> DownRecovery (ukemi) or Down / Bound.
+        if self.on_ground() && self.damage.ground_bounce_lock <= 0.0 {
+            self.set_grounded();
+            if self.can_enter_action() {
+                return Some(MobStateId::DownRecovery);
+            }
+            return Some(if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
+                MobStateId::Down
+            } else {
+                MobStateId::Bound
+            });
+        }
+        if self.can_enter_action() {
+            return Some(MobStateId::DownRecovery);
+        }
+        None
+    }
+
     // FloatDown (MobShareStateFloatDown.cpp: 0x14012ba20 / 0x14012bba0) ---
 
     fn float_down_enter(&mut self) {
@@ -2580,7 +2649,9 @@ impl Fighter {
     fn bound_enter(&mut self) {
         let prev = self.state.prev_id;
         let on_back = self.damage.posture == 1;
-        let bac_id = if prev == MobStateId::BlowDown {
+        let bac_id = if prev == MobStateId::SpinDown {
+            0x50
+        } else if prev == MobStateId::BlowDown {
             let dir = self.damage.last_bdm_launch.normalize_or_zero();
             if dir.y < -0.98 {
                 if on_back { 0x4c } else { 0x4d }

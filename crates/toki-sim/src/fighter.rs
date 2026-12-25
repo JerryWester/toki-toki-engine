@@ -560,7 +560,10 @@ impl Fighter {
         // (`MobCheckCeilingContact(2.0)` and `MobStateCheckWallCollision(0.5)`).
         self.damage.ceiling_hit = false;
         self.damage.hit_wall_normal = None;
-        if matches!(self.state.id, MobStateId::BlowDown | MobStateId::FloatDown) {
+        if matches!(
+            self.state.id,
+            MobStateId::BlowDown | MobStateId::SpinDown | MobStateId::FloatDown
+        ) {
             if ceiling - self.position.y <= 2.0 {
                 self.damage.ceiling_hit = true;
             } else if let Some(hit) =

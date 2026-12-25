@@ -83,6 +83,8 @@ const PATH_STEPS: u32 = 100;
 const CONTROL_REACH: f32 = 1.1;
 /// Default turn blend per frame (`GetElapsedTime` of most states).
 pub(crate) const TURN_RATE: f32 = 0.5;
+/// `g_mob_pitch_max` (`0x141487c80`): 80 degrees in radians (`Mob::SetPitch`).
+pub(crate) const MAX_PITCH: f32 = 1.396_263_4;
 
 /// What a fighter knows about its lock-on target this tick (`Mob +0x2020`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,6 +257,15 @@ impl Fighter {
         }
     }
 
+    /// `Mob::SetPitch` (0x1400e7950): clamps `pitch` to ±80° (`g_mob_pitch_max`).
+    pub(crate) fn set_pitch(&mut self, pitch: f32, now: bool) {
+        let clamped = pitch.clamp(-MAX_PITCH, MAX_PITCH);
+        self.pitch_to = clamped;
+        if now {
+            self.pitch = clamped;
+        }
+    }
+
     /// `FaceTarget` (0x14011ad60): turns to the lock-on target, in pitch
     /// only when asked to.
     pub(crate) fn face_target(&mut self, pitch: bool, yaw: bool) {
@@ -262,7 +273,7 @@ impl Fighter {
             self.pitch_to = 0.0;
             return;
         };
-        self.pitch_to = if pitch { pitch_of(d) } else { 0.0 };
+        self.set_pitch(if pitch { pitch_of(d) } else { 0.0 }, false);
         if yaw {
             self.face_dir(d, false);
         }
@@ -302,7 +313,7 @@ impl Fighter {
     }
 
     /// Character space to world along the whole body, pitch included.
-    fn body_to_world(&self, local: Vec3) -> Vec3 {
+    pub(crate) fn body_to_world(&self, local: Vec3) -> Vec3 {
         let forward = self.forward();
         let right = self.facing.cross(Vec3::Y);
         right * local.x + right.cross(forward) * local.y - forward * local.z
@@ -433,7 +444,10 @@ impl Fighter {
         {
             return;
         }
-        if item.flags & track_flags::NO_YAW == 0 {
+        // Right above or below the target (`MobAction::UpdateTracking`):
+        // avoid spinning yaw around the vertical gimbal axis.
+        let directly_vertical = d.y.abs() > 1.0 && flat(d).length_squared() < 1.0;
+        if item.flags & track_flags::NO_YAW == 0 && !directly_vertical {
             let to = if item.flags & track_flags::REVERSE_YAW != 0 {
                 -d
             } else {
@@ -456,7 +470,10 @@ impl Fighter {
             if item.flags & track_flags::REVERSE_PITCH != 0 {
                 to = -to;
             }
-            self.pitch_to = self.pitch + (to - self.pitch) * item.rate;
+            self.set_pitch(
+                self.pitch + (to - self.pitch) * item.rate.clamp(0.0, 1.0),
+                false,
+            );
         }
     }
 
@@ -578,7 +595,7 @@ impl Fighter {
             self.face_dir(to_goal, false);
         }
         if path.flags & path_flags::PITCH != 0 {
-            self.pitch_to = pitch_of(to_goal);
+            self.set_pitch(pitch_of(to_goal), false);
         }
         self.path = Some(path);
         Some(delta)
@@ -598,7 +615,9 @@ impl Fighter {
         }
         let preview = std::mem::take(&mut self.preview_move);
         let steps = self.mob_action.movement_steps(preview);
-        let mut delta = self.local_to_world(self.mob_action.root_motion());
+        // `Mob::GetRootMotion` (0x1400e1a80): root bone displacement is
+        // rotated by the full body orientation (pitch included).
+        let mut delta = self.body_to_world(self.mob_action.root_motion());
         for step in steps {
             delta += self.movement_item(&step);
         }
@@ -614,6 +633,7 @@ impl Fighter {
             return Vec3::ZERO;
         }
         if flags & move_flags::LEVEL != 0 {
+            self.pitch = 0.0;
             self.pitch_to = 0.0;
         }
         match flags & move_flags::MODE_MASK {
@@ -880,5 +900,51 @@ mod tests {
         let backhit = 0x3c;
         assert!(same(tracked(backhit, behind), -to(behind)));
         assert_eq!(tracked(backhit, ahead), Vec3::Z);
+    }
+
+    #[test]
+    fn pitch_clamps_to_80_deg_and_overhead_tracking_preserves_yaw() {
+        let mut f = attacker(vec![BacTypeItems::Tracking(vec![BacTracking {
+            hdr: hdr(0, 10),
+            rate: 1.0,
+            mode: 0,
+            flags: 0,
+            pad0e: 0,
+        }])]);
+        f.airborne = true;
+        f.position = Vec3::new(0.0, 2.0, 0.0);
+        f.facing = Vec3::NEG_Z;
+        // Target nearly straight overhead (89°): yaw must stay stable and pitch_to must clamp to MAX_PITCH (80°).
+        let overhead = LockTarget::from(Vec3::new(0.05, 10.0, 0.05));
+        f.update_command(&PlayerInput::default(), Some(overhead));
+        assert_eq!(
+            f.facing,
+            Vec3::NEG_Z,
+            "tracking directly below target must not spin yaw"
+        );
+        assert!(
+            f.pitch_to <= MAX_PITCH + 1e-5,
+            "pitch_to must clamp to 80 deg, got {}",
+            f.pitch_to
+        );
+
+        // `face_target` also clamps pitch_to to ±MAX_PITCH.
+        f.face_target(true, false);
+        assert!((f.pitch_to - MAX_PITCH).abs() < 1e-5);
+        f.target = Some(LockTarget::from(Vec3::new(0.0, -20.0, 0.01)));
+        f.face_target(true, false);
+        assert!((f.pitch_to + MAX_PITCH).abs() < 1e-5);
+    }
+
+    #[test]
+    fn body_to_world_lifts_forward_motion_when_pitched_up() {
+        let mut f = Fighter::new(0, "test", Team::Alpha, Vec3::new(0.0, 2.0, 0.0));
+        f.facing = Vec3::NEG_Z;
+        f.pitch = std::f32::consts::FRAC_PI_4;
+        // Local -Z is forward; pitched +45° up should move equally in +Y and -Z.
+        let world = f.body_to_world(Vec3::new(0.0, 0.0, -1.0));
+        let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((world.y - half_sqrt2).abs() < 1e-4, "world={world}");
+        assert!((world.z + half_sqrt2).abs() < 1e-4, "world={world}");
     }
 }
