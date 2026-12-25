@@ -76,3 +76,11 @@ fn shadow_shader_matches_uniforms() {
 fn loading_shader_validates() {
     parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
 }
+
+#[test]
+fn sub_buffer_merge_shader_validates() {
+    parse(
+        "sub_buffer_merge.wgsl",
+        include_str!("shaders/sub_buffer_merge.wgsl"),
+    );
+}

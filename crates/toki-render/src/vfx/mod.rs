@@ -890,6 +890,7 @@ impl VfxSystem {
                 time: scene.time,
                 elapsed_time: draw.elapsed_time,
                 fade: FadeColors::default(),
+                sub_buffer: Default::default(),
                 screen: scene.screen,
                 skin: &[],
                 overrides: scene.overrides,

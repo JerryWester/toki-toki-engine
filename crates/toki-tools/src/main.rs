@@ -1949,6 +1949,22 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
                 i.unk0c
             )
         }),
+        Transparency2(v) => v.iter().for_each(|i| {
+            println!(
+                "    trans2   {} flags={:#x} hide=({},{}) show=({},{}) skew=({},{}) tint={:?} fresnel={:?} unk30={}",
+                span(&i.hdr),
+                i.flags,
+                i.hide_x,
+                i.hide_y,
+                i.show_x,
+                i.show_y,
+                i.skew_x,
+                i.skew_y,
+                i.tint,
+                i.fresnel,
+                i.unk30
+            )
+        }),
         ChargeA(v) | ChargeB(v) => v.iter().for_each(|i| {
             println!(
                 "    charge{} {} mode={} param={} ticks={}",

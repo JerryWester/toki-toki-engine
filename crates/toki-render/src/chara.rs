@@ -25,6 +25,7 @@ pub const MAX_BONES: usize = 192;
 use crate::camera::{SceneTargets, SceneView};
 use crate::shadow::ShadowMap;
 use crate::stage::address_mode;
+use crate::sub_buffer::CharaSubBufferParams;
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -603,6 +604,18 @@ impl CharaGpu {
         view: &SceneView,
         fade: FadeColors,
     ) {
+        self.update_game_constants_with_effects(queue, view, fade, CharaSubBufferParams::default());
+    }
+
+    /// Refills the game shaders' constant buffers with active `#ECF` color fade and
+    /// BAC Type `0x17` character sub-buffer parameters.
+    pub fn update_game_constants_with_effects(
+        &mut self,
+        queue: &wgpu::Queue,
+        view: &SceneView,
+        fade: FadeColors,
+        sub_buffer: CharaSubBufferParams,
+    ) {
         let frame = FrameConstants {
             view: view.view,
             projection: view.projection,
@@ -615,6 +628,7 @@ impl CharaGpu {
             time: view.time,
             elapsed_time: 0.0,
             fade,
+            sub_buffer,
             screen: view.screen,
             skin: &self.skin,
             overrides: view.overrides,

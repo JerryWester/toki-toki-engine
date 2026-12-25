@@ -11,6 +11,7 @@ pub mod scene_depth;
 pub mod screen_reflection;
 pub mod shadow;
 pub mod stage;
+pub mod sub_buffer;
 pub mod vfx;
 
 #[cfg(test)]
@@ -36,6 +37,7 @@ use crate::scene_depth::SceneDepth;
 use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::stage::StageGpu;
+use crate::sub_buffer::{CharaSubBufferPass, CharaTransparencyObserver};
 use crate::vfx::battle::BattleVfxObserver;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
@@ -76,6 +78,8 @@ pub struct Renderer {
     game_shaders: Option<GameShaderCache>,
     vfx: VfxSystem,
     vfx_observer: BattleVfxObserver,
+    sub_buffer: CharaSubBufferPass,
+    transparency_observer: CharaTransparencyObserver,
 }
 
 /// The wgpu instance settings that the app and the tools share.
@@ -210,6 +214,7 @@ impl Renderer {
         };
         let chara_pipeline = CharaPipeline::new(&device, &scene_targets);
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
+        let sub_buffer = CharaSubBufferPass::new(&device, width, height);
 
         Ok(Self {
             surface,
@@ -234,6 +239,8 @@ impl Renderer {
             game_shaders: None,
             vfx,
             vfx_observer: BattleVfxObserver::default(),
+            sub_buffer,
+            transparency_observer: CharaTransparencyObserver::default(),
         })
     }
 
@@ -303,6 +310,7 @@ impl Renderer {
         self.vfx.clear_active();
         self.vfx_observer.reset();
         self.vfx_observer.set_stage_vfx_id(stage_vfx_id);
+        self.transparency_observer.reset();
     }
 
     /// Associates a fighter ID with its CMS ID, costume, and character `.eepk` ID.
@@ -349,6 +357,7 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
         self.depth_view = create_depth_view(&self.device, width, height);
         self.post.resize(&self.device, width, height);
+        self.sub_buffer.resize(&self.device, width, height);
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -478,15 +487,21 @@ impl Renderer {
             }
 
             // Observe battle triggers & advance VFX before updating character shader constants
-            // so `#ECF` ColorFade effects apply on the very same frame.
+            // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
             let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
             self.vfx_observer
                 .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
+            self.transparency_observer.observe(world);
 
+            let mut has_translucent_chara = false;
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let fade = self.vfx.fighter_fade(fighter.id);
-                    chara.update_game_constants_with_fade(&self.queue, &scene, fade);
+                    let sub_params = self.transparency_observer.params(fighter.id);
+                    if !fighter.mob_action.is_hidden() && sub_params.is_translucent() {
+                        has_translucent_chara = true;
+                    }
+                    chara.update_game_constants_with_effects(&self.queue, &scene, fade, sub_params);
                 }
             }
             self.vfx.prepare(
@@ -539,6 +554,10 @@ impl Renderer {
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get(&fighter.id)
                     && !fighter.mob_action.is_hidden()
+                    && !self
+                        .transparency_observer
+                        .params(fighter.id)
+                        .is_translucent()
                 {
                     chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
                 }
@@ -556,6 +575,26 @@ impl Renderer {
             }
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
+            if has_translucent_chara {
+                drop(pass);
+                let mut sub_pass = self
+                    .sub_buffer
+                    .begin_capture(&mut encoder, &self.depth_view);
+                for fighter in &world.fighters {
+                    if let Some(chara) = self.characters.get(&fighter.id)
+                        && !fighter.mob_action.is_hidden()
+                        && self
+                            .transparency_observer
+                            .params(fighter.id)
+                            .is_translucent()
+                    {
+                        chara.draw(&mut sub_pass, &self.chara_pipeline, &self.camera_bind_group);
+                    }
+                }
+                drop(sub_pass);
+                self.sub_buffer.merge(&mut encoder, color);
+                pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+            }
             self.vfx.draw(&mut pass);
             drop(pass);
 
