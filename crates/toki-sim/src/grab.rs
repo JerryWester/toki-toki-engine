@@ -673,38 +673,68 @@ impl BattleWorld {
                 g.blend = (g.blend + FIXED_DT * 8.0).clamp(0.0, 1.0);
             }
 
-            // `kStopAtWall` (`MobGrab.cpp:441`): do not push into a wall.
+            // `kStopAtWall` (`MobGrab.cpp:441`): reject the move completely if a
+            // wall sits between the old and target positions. Even without
+            // `kStopAtWall`, always sweep through `terrain.move_body` so a grab
+            // swing next to an invisible or solid wall can never teleport the
+            // attached fighter through the boundary out of bounds.
             let blocked_by_wall = hold.flags & hold_flags::STOP_AT_WALL != 0
                 && terrain
                     .cast_sphere(moved_old_pos + Vec3::Y * 0.1, target_pos, 0.2)
                     .is_some();
             if !blocked_by_wall {
-                let moved = &mut self.fighters[moved_idx];
                 let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
-                let probe = terrain.move_body(
-                    moved_old_pos - to_feet,
-                    target_pos - to_feet,
-                    moved.body,
-                    true,
-                );
-                moved.floor = probe.floor;
-                let min_y = probe.floor + FIGHTER_HALF_HEIGHT;
-                if target_pos.y < min_y {
-                    target_pos.y = min_y;
+                let (pos, horiz_push) = {
+                    let moved = &mut self.fighters[moved_idx];
+                    let constrained = terrain.move_body(
+                        moved_old_pos - to_feet,
+                        target_pos - to_feet,
+                        moved.body,
+                        true,
+                    );
+                    moved.floor = constrained.floor;
+                    let mut pos = constrained.feet + to_feet;
+                    if pos.y > self.ceiling {
+                        pos.y = self.ceiling;
+                    }
+                    let flat = Vec3::new(pos.x, 0.0, pos.z);
+                    let dist = flat.length();
+                    if dist > self.arena_radius {
+                        let pulled = flat * (self.arena_radius / dist);
+                        pos.x = pulled.x;
+                        pos.z = pulled.z;
+                    }
+                    moved.position = pos;
+                    moved.velocity = Vec3::ZERO;
+                    moved.grab.attached = true;
+                    (
+                        pos,
+                        Vec3::new(pos.x - target_pos.x, 0.0, pos.z - target_pos.z),
+                    )
+                };
+                // When a wall blocks the swung fighter, shift the leader away
+                // from the wall by the same horizontal amount so both stay
+                // aligned and strictly inside the arena.
+                if horiz_push.length_squared() > 1e-4 {
+                    let leader = &mut self.fighters[leader_idx];
+                    let from = leader.position - to_feet;
+                    let to = from + horiz_push;
+                    let constrained = terrain.move_body(from, to, leader.body, leader.in_air());
+                    leader.floor = constrained.floor;
+                    let mut lpos = constrained.feet + to_feet;
+                    if lpos.y > self.ceiling {
+                        lpos.y = self.ceiling;
+                    }
+                    let flat = Vec3::new(lpos.x, 0.0, lpos.z);
+                    let dist = flat.length();
+                    if dist > self.arena_radius {
+                        let pulled = flat * (self.arena_radius / dist);
+                        lpos.x = pulled.x;
+                        lpos.z = pulled.z;
+                    }
+                    leader.position = lpos;
                 }
-                if target_pos.y > self.ceiling {
-                    target_pos.y = self.ceiling;
-                }
-                let flat = Vec3::new(target_pos.x, 0.0, target_pos.z);
-                let dist = flat.length();
-                if dist > self.arena_radius {
-                    let pulled = flat * (self.arena_radius / dist);
-                    target_pos.x = pulled.x;
-                    target_pos.z = pulled.z;
-                }
-                moved.position = target_pos;
-                moved.velocity = Vec3::ZERO;
-                moved.grab.attached = true;
+                let _ = pos;
             }
         }
 
@@ -1316,5 +1346,74 @@ mod tests {
             }
         }
         assert_eq!(sync.frame(), 110);
+    }
+
+    #[test]
+    fn grab_against_invisible_wall_never_pushes_either_fighter_out_of_bounds() {
+        use crate::stage_mesh::StageMesh;
+        use crate::terrain::Terrain;
+
+        // Enclosed box: floor at y=0, invisible walls at z = -4.0 and x = ±4.0.
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [([a, b, c], false), ([a, c, d], false)];
+        let mut tris = Vec::new();
+        // Floor y = 0
+        tris.extend(quad(
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+        ));
+        // Invisible north wall at z = -4.0
+        tris.extend(quad(
+            Vec3::new(-10.0, 0.0, -4.0),
+            Vec3::new(10.0, 0.0, -4.0),
+            Vec3::new(10.0, 20.0, -4.0),
+            Vec3::new(-10.0, 20.0, -4.0),
+        ));
+        let mesh = StageMesh::new_with_splat(tris).unwrap();
+
+        // Hand reaches 2.5 m forward (-Z) — well past the z = -4.0 wall when
+        // grabbing from z = -2.2.
+        let bcm = grab_bcm();
+        let bac_a = grab_bac([0.0, 1.5, -2.5], [0.0, 0.1, 0.0], 60.0);
+        let bac_b = grab_bac([0.0, 1.5, -2.5], [0.0, 0.2, 0.0], 60.0);
+
+        for (label, atk_z, vic_z) in [
+            ("facing_wall_close_by_wall", -2.8f32, -3.3f32),
+            ("facing_wall_mid_range", -2.1f32, -3.1f32),
+        ] {
+            let mut w = BattleWorld::new_training_arena();
+            w.terrain = Arc::new(Terrain::Mesh(mesh.clone()));
+            for (i, bac) in [(0usize, Arc::clone(&bac_a)), (1, Arc::clone(&bac_b))] {
+                w.fighters[i].set_bcm(Arc::clone(&bcm));
+                w.fighters[i].set_bac(bac);
+                w.fighters[i]
+                    .set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+            }
+            w.fighters[0].position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT, atk_z);
+            w.fighters[0].facing = Vec3::NEG_Z;
+            w.fighters[1].position = Vec3::new(0.0, FIGHTER_HALF_HEIGHT, vic_z);
+            w.fighters[1].facing = Vec3::Z;
+
+            let mut grabbed = false;
+            for tick in 0..120 {
+                let mut in0 = PlayerInput::default();
+                if tick == 2 {
+                    in0.buttons = buttons::GUARD | buttons::KIBLAST;
+                }
+                w.step(&[in0, PlayerInput::default()]);
+                if w.fighters[1].state.id == MobStateId::LockSkillDamage {
+                    grabbed = true;
+                }
+                for (fi, f) in w.fighters.iter().enumerate() {
+                    assert!(
+                        f.position.z > -4.0,
+                        "{label} tick {tick}: fighter {fi} escaped invisible wall at z=-4.0 (z={})",
+                        f.position.z
+                    );
+                }
+            }
+            assert!(grabbed, "{label}: grab should have connected");
+        }
     }
 }
