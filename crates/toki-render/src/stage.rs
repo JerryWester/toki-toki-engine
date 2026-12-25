@@ -750,6 +750,7 @@ fn fill_constants(
         time: view.time,
         elapsed_time: 0.0,
         fade: Default::default(),
+        dyn_toon: Default::default(),
         screen: view.screen,
         skin: &[],
         overrides: view.overrides,
