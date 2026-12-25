@@ -180,14 +180,20 @@ pub struct BacBcmCallback {
     pub cancel_flags: u32,
 }
 
-/// Type `0x08`: VFX Effect (`0x30` bytes).
+/// Type `0x08`: VFX Effect (`0x30` bytes, `BacType08Effect`).
+///
+/// Field layout verified against `MobAction::vf13` (`src/DBXV2/Game/Battle/MobAction.cpp`):
+/// - `+0x08`: `eepk_type` (bank: `0=cmn/BTL_CMN`, `1=stage/BG`, `2=chara`, `3=active skill`, `5..12=skill subtypes`)
+/// - `+0x0A`: `bone_link` (body bone slot passed to `GetBoneMatrix240`)
+/// - `+0x0C`: `skill_id` (`-1` / `0xFFFFFFFF` for common bank)
+/// - `+0x10`: `effect_id`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacEffect {
     pub hdr: BacItemHeader,
     pub eepk_type: u16,
-    pub skill_id: u16,
-    pub effect_id: u32,
-    pub bone_link: u32,
+    pub bone_link: u16,
+    pub skill_id: i32,
+    pub effect_id: i32,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
     pub flags: u32,
@@ -559,6 +565,26 @@ impl BacEntry {
             .unwrap_or(&[])
     }
 
+    pub fn effects(&self) -> &[BacEffect] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Effect(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn aura_effects(&self) -> &[BacAuraEffect] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::AuraEffect(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
     pub fn functions(&self) -> &[BacFunction] {
         self.types
             .iter()
@@ -798,9 +824,9 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
                 out.push(BacEffect {
                     hdr: BacItemHeader::parse(d, o)?,
                     eepk_type: u16_at(d, o + 0x08)?,
-                    skill_id: u16_at(d, o + 0x0A)?,
-                    effect_id: u32_at(d, o + 0x0C)?,
-                    bone_link: u32_at(d, o + 0x10)?,
+                    bone_link: u16_at(d, o + 0x0A)?,
+                    skill_id: i32_at(d, o + 0x0C)?,
+                    effect_id: i32_at(d, o + 0x10)?,
                     pos: f32s_at::<3>(d, o + 0x14)?,
                     rot: f32s_at::<3>(d, o + 0x20)?,
                     flags: u32_at(d, o + 0x2C)?,
@@ -1153,5 +1179,40 @@ mod tests {
         assert_eq!(th.bac_entry_id, 603);
         assert_eq!(th.end_state, 2);
         assert_eq!(th.pos, [0.25, -0.5, 1.0]);
+    }
+
+    #[test]
+    fn parses_effect_layout_matching_mob_action_vf13() {
+        let mut buf = vec![0u8; 0xB0];
+        buf[0..4].copy_from_slice(b"#BAC");
+        buf[4..6].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        buf[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x10..0x18].copy_from_slice(&0x60u64.to_le_bytes());
+        buf[0x64..0x66].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x68..0x70].copy_from_slice(&0x70u64.to_le_bytes());
+        buf[0x70..0x72].copy_from_slice(&bac_type::EFFECT.to_le_bytes());
+        buf[0x72..0x74].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x78..0x80].copy_from_slice(&0x80u64.to_le_bytes());
+        // Effect item at 0x80 (0x30 bytes)
+        buf[0x80..0x82].copy_from_slice(&4i16.to_le_bytes()); // start_time
+        buf[0x82..0x84].copy_from_slice(&1i16.to_le_bytes()); // duration
+        buf[0x88..0x8A].copy_from_slice(&0u16.to_le_bytes()); // eepk_type (bank 0)
+        buf[0x8A..0x8C].copy_from_slice(&18u16.to_le_bytes()); // bone_link (g_C_Pelvis)
+        buf[0x8C..0x90].copy_from_slice(&(-1i32).to_le_bytes()); // skill_id (-1 = CMN)
+        buf[0x90..0x94].copy_from_slice(&491i32.to_le_bytes()); // effect_id (step vanish)
+        buf[0x94..0x98].copy_from_slice(&0.5f32.to_le_bytes()); // pos.x
+        buf[0xA0..0xA4].copy_from_slice(&1.5f32.to_le_bytes()); // rot.x
+        buf[0xAC..0xB0].copy_from_slice(&0x4u32.to_le_bytes()); // flags (target)
+
+        let bac = BacFile::parse(&buf).unwrap();
+        let effs = bac.entry(0).unwrap().effects();
+        assert_eq!(effs.len(), 1);
+        assert_eq!(effs[0].eepk_type, 0);
+        assert_eq!(effs[0].bone_link, 18);
+        assert_eq!(effs[0].skill_id, -1);
+        assert_eq!(effs[0].effect_id, 491);
+        assert_eq!(effs[0].pos, [0.5, 0.0, 0.0]);
+        assert_eq!(effs[0].rot, [1.5, 0.0, 0.0]);
+        assert_eq!(effs[0].flags, 0x4);
     }
 }

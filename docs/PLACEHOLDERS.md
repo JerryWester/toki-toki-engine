@@ -22,7 +22,8 @@
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
 | Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
-| VFX / Particles / Audio / HUD | Not implemented | — | `MassPtcl`, `HudCockpit`, CRIWARE ADX2 |
+| VFX / Particles | **Minimal VFX implemented (render-side)** (`#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`, `#ECF` parsers; WebGPU particle/ribbon simulator & renderer for auras, vanish effects, hit/guard/stamina-break sparks, stage dust, and speed lines; no `#EMO` 3D effect objects, light motions, color fades, or `MassPtcl` GPU particles yet) | `crates/toki-formats/src/vfx.rs`, `crates/toki-render/src/{vfx,vfx_driver}.rs`, `crates/toki-render/src/shaders/vfx.wgsl` | `Game/Vfx/*`, `xgcore/Eva/{EmParticle*,EmTrace*}` |
+| Audio / HUD | Not implemented | — | `HudCockpit`, CRIWARE ADX2 |
 | Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. No WebRTC, matchmaking or menu; player 2 cannot change the lock-on | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
@@ -197,8 +198,14 @@
   - Not covered: the scene-box fit of `CommonSceneShadow` (`.spm` 0x16c, 0x368-0x380, for stages that set a scene box); blended materials cast nothing here, while the game's rule for them is not traced; draws on the engine's fallback shaders do not receive shadows.
   - Checked on `BFcel` against the reference videos: shadowed arena floor has about the same brightness (132 to 155 of 255), and against a video of the camera orbiting the fighter with the unmodded game: the lit floor brightens and darkens over the same range with the view direction (199 to 234 here, 201 to 239 in the game) and shadowed floor sits at 0.65 to 0.75 of it in both. The earlier videos were recorded with a mod that changes character models, so use the orbit videos for fighters.
 
-### 3.3 VFX & Particles — Not Implemented
-- No parser or renderer yet for `.eepk`, `.emp`, `.etr`, `.ecf` (auras, ki blasts, hit sparks, speed lines, dust, destruction debris; `MassPtcl`).
+### 3.3 VFX & Particles (`crates/toki-formats/src/vfx.rs`, `crates/toki-render/src/{vfx,vfx_driver}.rs`) — Minimal (2D)
+- **Implemented:** Pure-Rust parsers for `#ERS` (`vfx_spec.ers`), `#AUR` (`aura_setting.aur`), `#EPK` (`.eepk`), `#EMP` (`.pbind.emb` particle trees, emitter/visual nodes, keyframe tracks, fixed/scroll/flipbook UVs), `#ETR` (`.tbind.emb` ribbon/trace emitters), and `#ECF` (`.cbind.emb` color fades) — verified across all 817 `.eepk` packages (8,574 `#EMP`s, 627 `#ETR`s) in `orig/data.cpk`.
+- **Renderer & live triggers (render-side only, rollback-safe):** `VfxSystem` uploads decoded DDS textures and `.emm` blend/glare states (`Alpha`/`Additive`/`Subtractive`, `ZTestMask`) and simulates `#EMP` billboards/streaks/oriented quads/trails/cones and `#ETR` bone-attached ribbons into `SCENE_FORMAT` before `PostPass`. `VfxDriver` watches `BattleWorld` outside the sim to trigger:
+  - **Auras** (`BacType13AuraEffect` + `MobStateId::BoostDash` / homing burst dash via `aura_setting.aur` → `BTL_AURA.eepk`),
+  - **Vanish & action effects** (`BacType08Effect` → `BTL_CMN.eepk`, `BTL_AURA.eepk`, and stage `BG_*.eepk`),
+  - **Hit effects** (`BdmSubEntry::effects()` with HP-threshold scaling, guard, Just Guard, and stamina-break bursts),
+  - **Speed lines** (`BTL_CMN` boost-dash `#ETR` trails plus velocity-aligned motion streaks).
+- **Missing / follow-ups:** `EepkAssetKind::Object` 3D animated effect meshes (`#EMO`/`#EMA` — e.g. aura cone meshes in `BTL_AURA.eepk`), `LightMotion` point lights, `ColorFade` shader tint overlays, `0x204` custom `EMP_MESH` vertex geometry, `MassPtcl` GPU-instanced particles, and skill-specific `.eepk` loading (waits for 2B).
 
 ### 3.4 Post-processing (`crates/toki-render/src/post.rs`, `post.wgsl`) — Partial
 - **Ported:** the scene is drawn into an offscreen gamma-space image (so blending is in gamma space, like the game's), then a fullscreen pass applies the stage's colour matrix from its `.spm` (0x11c-0x15c): saturation, scale, contrast, offset, colour temperature and tint, in the order of `sub_1800706d0` in `render_pass_x64.dll`.

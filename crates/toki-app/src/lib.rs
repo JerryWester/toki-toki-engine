@@ -563,6 +563,9 @@ impl App {
         if let Some(online) = &mut self.online {
             if online.advance(&mut self.world, input) {
                 self.log_hits();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.update_vfx(&self.world);
+                }
             }
             return;
         }
@@ -570,6 +573,9 @@ impl App {
         inputs[self.local_player] = input;
         self.world.step(&inputs);
         self.log_hits();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.update_vfx(&self.world);
+        }
     }
 
     /// Logs resolved hits (damage, guard/Just Guard/guard break, KO, state).
@@ -716,6 +722,16 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     renderer.set_stage(&bundle.stage);
     for (fighter_id, chara) in &bundle.characters {
         renderer.set_character(*fighter_id, chara);
+    }
+    renderer.reset_vfx();
+    if let Some(aur) = &bundle.vfx.aur {
+        renderer.set_vfx_aur(aur.clone());
+    }
+    for (key, pkg) in &bundle.vfx.packages {
+        renderer.set_vfx_package(*key, pkg);
+    }
+    for &(fighter_id, aura_id) in &bundle.vfx.fighter_auras {
+        renderer.set_fighter_aura_id(fighter_id, aura_id);
     }
     if let Some(blob) = renderer.take_unsaved_shaders() {
         shader_store::save(blob);

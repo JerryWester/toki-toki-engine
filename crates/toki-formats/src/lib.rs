@@ -29,6 +29,7 @@ pub mod stage;
 pub mod stage_list;
 pub mod types;
 pub mod utf;
+pub mod vfx;
 pub mod wgsl_cache;
 
 use thiserror::Error;

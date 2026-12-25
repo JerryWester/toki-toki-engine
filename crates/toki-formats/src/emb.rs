@@ -1,7 +1,7 @@
 //! `#EMB` binary packs (used for texture banks) and `#EMM` material sets.
 
-use crate::bin_util::*;
 use crate::Result;
+use crate::bin_util::*;
 
 #[derive(Debug, Clone)]
 pub struct EmbEntry {
@@ -68,7 +68,9 @@ pub struct EmmMaterial {
 
 impl EmmMaterial {
     pub fn param(&self, name: &str) -> Option<&EmmParam> {
-        self.params.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+        self.params
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -112,5 +114,40 @@ impl Emm {
 
     pub fn find(&self, name: &str) -> Option<&EmmMaterial> {
         self.materials.iter().find(|m| m.name == name)
+    }
+
+    /// Parses `#EMM` preserving slot indices (empty offset slots become `None`),
+    /// needed by `#EMP` and `#ETR` material indices.
+    pub fn parse_indexed(d: &[u8]) -> Result<Vec<Option<EmmMaterial>>> {
+        expect_magic(d, b"#EMM")?;
+        let section = u32_at(d, 0x0C)? as usize;
+        let count = u32_at(d, section)? as usize;
+        let mut materials = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = u32_at(d, section + 4 + i * 4)? as usize;
+            if off == 0 {
+                materials.push(None);
+                continue;
+            }
+            let m = section + off;
+            let name = fixed_str_at(d, m, 32)?;
+            let shader = fixed_str_at(d, m + 32, 32)?;
+            let param_count = u16_at(d, m + 64)? as usize;
+            let mut params = Vec::with_capacity(param_count);
+            for p in 0..param_count {
+                let po = m + 68 + p * 40;
+                params.push(EmmParam {
+                    name: fixed_str_at(d, po, 32)?,
+                    ty: u32_at(d, po + 32)?,
+                    raw: u32_at(d, po + 36)?,
+                });
+            }
+            materials.push(Some(EmmMaterial {
+                name,
+                shader,
+                params,
+            }));
+        }
+        Ok(materials)
     }
 }

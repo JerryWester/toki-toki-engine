@@ -552,6 +552,129 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_moves(&mut cpk, code, distance.parse()?, script)?;
             }
         }
+        Some("ers") => {
+            use toki_formats::vfx::ErsFile;
+            let ers = ErsFile::parse(&cpk.read("data/vfx/vfx_spec.ers")?)?;
+            println!("vfx_spec.ers: {} groups", ers.groups.len());
+            for g in &ers.groups {
+                println!("  group {:>2}: {} entries", g.group_id, g.entries.len());
+                for e in g.entries.iter().take(12) {
+                    println!("    [{:>4}] {:<10} {}", e.id, e.name, e.cpk_path());
+                }
+            }
+        }
+        Some("aur") => {
+            use toki_formats::vfx::AurFile;
+            let aur = AurFile::parse(&cpk.read("data/system/aura_setting.aur")?)?;
+            println!(
+                "aura_setting.aur: {} auras, {} types {:?}, {} chara mappings",
+                aur.auras.len(),
+                aur.effect_types.len(),
+                aur.effect_types,
+                aur.chara_auras.len()
+            );
+            for a in aur.auras.iter().take(12) {
+                println!("  aura {:>3}: slots={:?}", a.id, a.slots);
+            }
+            for c in aur.chara_auras.iter().take(12) {
+                println!(
+                    "  chara {:>3} costume {:>2} -> aura {} (glare={})",
+                    c.chara_id, c.costume, c.aura_id, c.glare
+                );
+            }
+        }
+        Some("vfx") => {
+            use toki_formats::vfx::{EepkFile, VfxPackage, VfxPackageBlobs, VfxPackagePaths};
+            let path = args.get(1).ok_or("usage: vfx <path.eepk | all> [effect_id]")?;
+            if path == "all" {
+                let paths: Vec<String> = cpk
+                    .toc
+                    .entries
+                    .iter()
+                    .filter(|e| e.path.ends_with(".eepk"))
+                    .map(|e| e.path.clone())
+                    .collect();
+                let mut ok = 0usize;
+                let mut emps = 0usize;
+                let mut etrs = 0usize;
+                let mut warnings = 0usize;
+                for p in &paths {
+                    let eepk = EepkFile::parse(&cpk.read(p)?)?;
+                    let req = VfxPackagePaths::from_eepk(&eepk, p);
+                    let blobs = VfxPackageBlobs {
+                        pbind: req.pbind.as_deref().and_then(|s| cpk.read(s).ok()),
+                        ptcl_emm: req.ptcl_emm.as_deref().and_then(|s| cpk.read(s).ok()),
+                        ptcl_emb: None,
+                        tbind: req.tbind.as_deref().and_then(|s| cpk.read(s).ok()),
+                        trc_emm: req.trc_emm.as_deref().and_then(|s| cpk.read(s).ok()),
+                        trc_emb: None,
+                        cbind: req.cbind.as_deref().and_then(|s| cpk.read(s).ok()),
+                    };
+                    let pkg = VfxPackage::from_blobs(p, eepk, &blobs);
+                    ok += 1;
+                    emps += pkg.particles.iter().filter(|x| x.is_some()).count();
+                    etrs += pkg.traces.iter().filter(|x| x.is_some()).count();
+                    warnings += pkg.warnings.len();
+                    if !pkg.warnings.is_empty() {
+                        println!("  warn {p}: {:?}", &pkg.warnings[..pkg.warnings.len().min(3)]);
+                    }
+                }
+                println!(
+                    "Parsed {ok}/{} .eepk packages: {emps} EMPs, {etrs} ETRs, {warnings} warnings",
+                    paths.len()
+                );
+            } else {
+                let eepk = EepkFile::parse(&cpk.read(path)?)?;
+                let req = VfxPackagePaths::from_eepk(&eepk, path);
+                let blobs = VfxPackageBlobs {
+                    pbind: req.pbind.as_deref().and_then(|s| cpk.read(s).ok()),
+                    ptcl_emm: req.ptcl_emm.as_deref().and_then(|s| cpk.read(s).ok()),
+                    ptcl_emb: req.ptcl_emb.as_deref().and_then(|s| cpk.read(s).ok()),
+                    tbind: req.tbind.as_deref().and_then(|s| cpk.read(s).ok()),
+                    trc_emm: req.trc_emm.as_deref().and_then(|s| cpk.read(s).ok()),
+                    trc_emb: req.trc_emb.as_deref().and_then(|s| cpk.read(s).ok()),
+                    cbind: req.cbind.as_deref().and_then(|s| cpk.read(s).ok()),
+                };
+                let pkg = VfxPackage::from_blobs(path, eepk, &blobs);
+                println!(
+                    "{path}: {} effects, {} EMPs, {} ptcl mats, {} ptcl tex, {} ETRs, {} trc mats, {} trc tex, {} ECFs, {} warnings",
+                    pkg.eepk.effects.len(),
+                    pkg.particles.len(),
+                    pkg.particle_materials.len(),
+                    pkg.particle_textures.len(),
+                    pkg.traces.len(),
+                    pkg.trace_materials.len(),
+                    pkg.trace_textures.len(),
+                    pkg.color_fades.len(),
+                    pkg.warnings.len()
+                );
+                for w in pkg.warnings.iter().take(10) {
+                    println!("  warn: {w}");
+                }
+                if let Some(id_str) = args.get(2) {
+                    let id = parse_num(id_str).ok_or("invalid effect_id")? as u32;
+                    if let Some(eff) = pkg.eepk.effect(id) {
+                        println!("  effect {id}: {} spawns", eff.spawns.len());
+                        for s in &eff.spawns {
+                            println!(
+                                "    kind={:?} asset={} attach={} orient={} delay={} scale={}..{} bone={:?} pos={:?}",
+                                s.asset_kind,
+                                s.asset_index,
+                                s.attach_type,
+                                s.orientation_mode,
+                                s.delay_frames,
+                                s.scale_min,
+                                s.scale_max,
+                                s.bone_name,
+                                s.pos_offset
+                            );
+                        }
+                    } else {
+                        println!("  effect {id} not found");
+                    }
+                }
+            }
+        }
         Some(other) => return Err(format!("unknown command: {other}").into()),
     }
     Ok(())
@@ -1004,6 +1127,18 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
         TimeScale(v) => v.iter().for_each(|i| println!("    time     {} {}", span(&i.hdr), i.time_scale)),
         Function(v) => v.iter().for_each(|i| {
             println!("    func     {} {:#x}/{:#x} {:?}", span(&i.hdr), i.func_type, i.unk0a, i.params)
+        }),
+        Effect(v) => v.iter().for_each(|i| {
+            println!(
+                "    effect   {} bank={} bone={} skill={} id={} pos={:?} rot={:?} flags={:#x}",
+                span(&i.hdr), i.eepk_type, i.bone_link, i.skill_id, i.effect_id, i.pos, i.rot, i.flags
+            )
+        }),
+        AuraEffect(v) => v.iter().for_each(|i| {
+            println!(
+                "    aura     {} type={} flags={:#x} unk0c={:#x}",
+                span(&i.hdr), i.aura_type, i.flags, i.unk0c
+            )
         }),
         ChargeA(v) | ChargeB(v) => v.iter().for_each(|i| {
             println!("    charge{} {} mode={} param={} ticks={}", if matches!(t, ChargeA(_)) { "A" } else { "B" }, span(&i.hdr), i.mode, i.param, i.loop_frame)

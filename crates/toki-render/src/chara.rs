@@ -232,6 +232,8 @@ impl CharaPipeline {
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
+    bind_global: Vec<Mat4>,
+    slot_bones: [Option<usize>; 35],
     ean: Option<Arc<Ean>>,
     sequencer: Option<AnimationSequencer>,
     /// Borrowed attacker `#EAN` and sequencer while this character is grabbed
@@ -547,9 +549,14 @@ impl CharaGpu {
             asset.idle_clip().map(|c| c.name.as_str())
         );
 
+        let bind_global: Vec<Mat4> = asset.inv_bind.iter().map(|m| m.inverse()).collect();
+        let slot_bones = resolve_slot_bones(&asset.skeleton);
+
         Self {
             skeleton: asset.skeleton.clone(),
             inv_bind: asset.inv_bind.clone(),
+            bind_global,
+            slot_bones,
             ean,
             sequencer,
             borrowed_ean: None,
@@ -578,6 +585,29 @@ impl CharaGpu {
     /// grab victims while playing the attacker's throw-victim clips).
     pub fn ean(&self) -> Option<Arc<Ean>> {
         self.ean.clone()
+    }
+
+    /// World-space root transform of this character from the last [`Self::update_pose`].
+    pub fn model_matrix(&self) -> Mat4 {
+        self.model
+    }
+
+    /// World-space transform of a posed bone by name (case-insensitive).
+    pub fn bone_world_matrix(&self, name: &str) -> Option<Mat4> {
+        let idx = self.skeleton.find_bone_index(name)?;
+        self.bone_world_matrix_by_index(idx)
+    }
+
+    /// World-space transform of a posed body bone slot (`0..35`, matching `toki_sim::pose`).
+    pub fn bone_world_matrix_by_slot(&self, slot: u16) -> Option<Mat4> {
+        let idx = (*self.slot_bones.get(slot as usize)?)?;
+        self.bone_world_matrix_by_index(idx)
+    }
+
+    fn bone_world_matrix_by_index(&self, idx: usize) -> Option<Mat4> {
+        let skin = *self.skin.get(idx)?;
+        let bind = *self.bind_global.get(idx)?;
+        Some(self.model * skin * bind)
     }
 
     /// How many draws run with the game's own shaders.
@@ -793,6 +823,51 @@ impl CharaGpu {
             pass.draw_indexed(range, d.base_vertex, 0..1);
         }
     }
+}
+
+fn resolve_slot_bones(esk: &Esk) -> [Option<usize>; 35] {
+    const NAMES: [&str; 35] = [
+        "b_C_Base",
+        "b_C_Chest",
+        "b_C_Head",
+        "b_C_Neck1",
+        "b_C_Pelvis",
+        "b_C_Spine1",
+        "b_C_Spine2",
+        "b_R_Hand",
+        "b_L_Hand",
+        "b_R_Elbow",
+        "b_L_Elbow",
+        "b_R_Shoulder",
+        "b_L_Shoulder",
+        "b_R_Foot",
+        "b_L_Foot",
+        "b_R_Knee",
+        "b_L_Knee",
+        "g_C_Head",
+        "g_C_Pelvis",
+        "g_L_Foot",
+        "g_L_Hand",
+        "g_R_Foot",
+        "g_R_Hand",
+        "g_x_CAM",
+        "g_x_LND",
+        "h_L_Thumb3",
+        "h_L_Index3",
+        "h_L_Middle3",
+        "h_L_Ring3",
+        "h_L_Pinky3",
+        "h_R_Thumb3",
+        "h_R_Index3",
+        "h_R_Middle3",
+        "h_R_Ring3",
+        "h_R_Pinky3",
+    ];
+    let mut out = [None; 35];
+    for (i, name) in NAMES.iter().enumerate() {
+        out[i] = esk.find_bone_index(name);
+    }
+    out
 }
 
 fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

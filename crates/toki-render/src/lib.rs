@@ -11,6 +11,8 @@ pub mod scene_depth;
 pub mod screen_reflection;
 pub mod shadow;
 pub mod stage;
+pub mod vfx;
+pub mod vfx_driver;
 
 #[cfg(test)]
 mod shader_tests;
@@ -21,6 +23,7 @@ use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::RgbaImage;
 use toki_formats::stage::StageAsset;
+use toki_formats::vfx::{AurFile, VfxPackage};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 
@@ -35,6 +38,8 @@ use crate::scene_depth::SceneDepth;
 use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::stage::StageGpu;
+use crate::vfx::{BoneMatrixLookup, VfxPackageKey, VfxSystem};
+use crate::vfx_driver::VfxDriver;
 
 /// Cross-fade between two action clips. BAC animation items carry their own
 /// blend time, which is not read yet.
@@ -65,6 +70,8 @@ pub struct Renderer {
     stage: Option<StageGpu>,
     chara_pipeline: CharaPipeline,
     characters: HashMap<u32, CharaGpu>,
+    vfx: VfxSystem,
+    vfx_driver: VfxDriver,
     lighting: SceneLighting,
     /// The stage's texture that the toon shaders add to fighters.
     environment_toon: Option<RgbaImage>,
@@ -194,17 +201,16 @@ impl Renderer {
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
         let screen_reflection = ScreenReflection::new(&device);
         let scene_depth = SceneDepth::new(&device);
-        let chara_pipeline = CharaPipeline::new(
-            &device,
-            &SceneTargets {
-                camera_bgl: &camera_bgl,
-                color_format: SCENE_FORMAT,
-                depth_format: DEPTH_FORMAT,
-                shadow: &shadow,
-                reflection: &reflection,
-                depth: &scene_depth,
-            },
-        );
+        let targets = SceneTargets {
+            camera_bgl: &camera_bgl,
+            color_format: SCENE_FORMAT,
+            depth_format: DEPTH_FORMAT,
+            shadow: &shadow,
+            reflection: &reflection,
+            depth: &scene_depth,
+        };
+        let chara_pipeline = CharaPipeline::new(&device, &targets);
+        let vfx = VfxSystem::new(&device, &queue, &targets);
 
         Ok(Self {
             surface,
@@ -224,6 +230,8 @@ impl Renderer {
             stage: None,
             chara_pipeline,
             characters: HashMap::new(),
+            vfx,
+            vfx_driver: VfxDriver::new(),
             lighting,
             environment_toon: None,
             game_shaders: None,
@@ -297,6 +305,37 @@ impl Renderer {
             asset.draws.len()
         );
         self.characters.insert(fighter_id, gpu);
+    }
+
+    /// Uploads and registers a decoded `.eepk` VFX package under `key`.
+    pub fn set_vfx_package(&mut self, key: VfxPackageKey, pkg: &VfxPackage) {
+        self.vfx
+            .register_package(&self.device, &self.queue, key, pkg);
+    }
+
+    /// Installs `aura_setting.aur` for resolving character boost/dash auras.
+    pub fn set_vfx_aur(&mut self, aur: AurFile) {
+        self.vfx_driver.set_aur(aur);
+    }
+
+    /// Assigns `fighter_id`'s aura ID from `aura_setting.aur`.
+    pub fn set_fighter_aura_id(&mut self, fighter_id: u32, aura_id: u32) {
+        self.vfx_driver.set_fighter_aura_id(fighter_id, aura_id);
+    }
+
+    /// Clears active VFX particles/trails and resets watcher state (on stage reload).
+    pub fn reset_vfx(&mut self) {
+        self.vfx.clear_active();
+        self.vfx_driver.reset();
+    }
+
+    /// Advances render-side VFX simulation from the latest [`BattleWorld`] tick.
+    pub fn update_vfx(&mut self, world: &BattleWorld) {
+        let lookup = CharaBoneLookup {
+            characters: &self.characters,
+            world,
+        };
+        self.vfx_driver.update(world, &mut self.vfx, &lookup);
     }
 
     pub fn is_battle_ready(&self) -> bool {
@@ -487,6 +526,11 @@ impl Renderer {
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
             drop(pass);
 
+            self.vfx.prepare(&self.queue, view_matrix, camera.eye);
+            let mut vfx_pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+            self.vfx.draw(&mut vfx_pass, &self.camera_bind_group);
+            drop(vfx_pass);
+
             self.post.draw(&mut encoder, &view);
         } else {
             self.loading_screen
@@ -523,6 +567,38 @@ impl Renderer {
         if needs_reconfigure {
             self.surface.configure(&self.device, &self.config);
         }
+    }
+}
+
+struct CharaBoneLookup<'a> {
+    characters: &'a HashMap<u32, CharaGpu>,
+    world: &'a BattleWorld,
+}
+
+impl BoneMatrixLookup for CharaBoneLookup<'_> {
+    fn fighter_root_matrix(&self, fighter_id: u32) -> Option<Mat4> {
+        if let Some(c) = self.characters.get(&fighter_id) {
+            return Some(c.model_matrix());
+        }
+        let f = self.world.fighters.iter().find(|f| f.id == fighter_id)?;
+        let yaw = (-f.facing.x).atan2(-f.facing.z);
+        let feet = f.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
+        let turn = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(f.pitch);
+        let middle = Vec3::Y * FIGHTER_HALF_HEIGHT;
+        Some(Mat4::from_rotation_translation(
+            turn,
+            feet + middle - turn * middle,
+        ))
+    }
+
+    fn fighter_bone_by_name(&self, fighter_id: u32, name: &str) -> Option<Mat4> {
+        self.characters.get(&fighter_id)?.bone_world_matrix(name)
+    }
+
+    fn fighter_bone_by_slot(&self, fighter_id: u32, slot: u16) -> Option<Mat4> {
+        self.characters
+            .get(&fighter_id)?
+            .bone_world_matrix_by_slot(slot)
     }
 }
 

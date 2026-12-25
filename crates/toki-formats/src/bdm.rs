@@ -109,6 +109,17 @@ pub mod damage_type {
     pub const NO_REACTION_1D: u16 = 0x1D;
 }
 
+/// One hit-effect slot stored inside a [`BdmSubEntry`] (`+0x10..+0x28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BdmEffectEntry {
+    /// Effect ID in the target `.eepk`; negative means none.
+    pub effect_id: i16,
+    /// Body bone slot to attach to (or negative for contact point / default).
+    pub bone: i16,
+    /// Bank/place selector (`0` = `BTL_CMN.eepk`, `6` = active skill).
+    pub place: i8,
+}
+
 /// One version of a hit (`BdmSubEntry`, 0x80 bytes).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BdmSubEntry {
@@ -228,6 +239,24 @@ impl BdmSubEntry {
     /// Vanish / Z-vanish lockout timer in frames (`MobHitEntry::m_time72`, `+0x72` -> `Timer1e38(4)`).
     pub fn vanish_lock(&self) -> u16 {
         u16::from_le_bytes([self.raw[0x72], self.raw[0x73]])
+    }
+
+    /// Three VFX slots triggered on hit (`MobStatusEffects::m_entries10[3]`, `+0x10..+0x28`).
+    ///
+    /// Verified against `Mob.h` / `Mob.cpp`: each 8-byte slot holds
+    /// `(effect_id: i16, bone: i16, place: i8)` where negative `effect_id` means none,
+    /// `place == 0` targets `BTL_CMN.eepk`, and `place == 6` targets the active skill.
+    pub fn effects(&self) -> [BdmEffectEntry; 3] {
+        let mut out = [BdmEffectEntry::default(); 3];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let o = 0x10 + i * 8;
+            *slot = BdmEffectEntry {
+                effect_id: i16::from_le_bytes([self.raw[o], self.raw[o + 1]]),
+                bone: i16::from_le_bytes([self.raw[o + 2], self.raw[o + 3]]),
+                place: self.raw[o + 4] as i8,
+            };
+        }
+        out
     }
 
     /// Alternate BDM entry ID used when this hit is lethal (`MobHitEntry::m_lastHitTable4c`, `+0x4C`; `-1` for none).
@@ -439,5 +468,41 @@ mod tests {
         assert_eq!(sub.vanish_lock(), 18);
         assert_eq!(hit_flags::THROW_IGNORE_WALLS, 0x8000);
         assert_eq!(hit_flags::THROW_STEERED, 0x20_0000);
+    }
+
+    #[test]
+    fn reads_effect_slots_matching_mob_status_effects() {
+        let mut d = file(&[0]);
+        let s = 0x20 + 4;
+        // Slot 0: effect 20, bone 4, place 0 (BTL_CMN)
+        d[s + 0x10..s + 0x12].copy_from_slice(&20i16.to_le_bytes());
+        d[s + 0x12..s + 0x14].copy_from_slice(&4i16.to_le_bytes());
+        d[s + 0x14] = 0;
+        // Slot 1: effect -1 (none)
+        d[s + 0x18..s + 0x1A].copy_from_slice(&(-1i16).to_le_bytes());
+        // Slot 2: effect 50, bone -1, place 6 (skill)
+        d[s + 0x20..s + 0x22].copy_from_slice(&50i16.to_le_bytes());
+        d[s + 0x22..s + 0x24].copy_from_slice(&(-1i16).to_le_bytes());
+        d[s + 0x24] = 6;
+
+        let bdm = BdmFile::parse(&d).unwrap();
+        let effects = bdm.find(0).unwrap().sub_entries[0].effects();
+        assert_eq!(
+            effects[0],
+            BdmEffectEntry {
+                effect_id: 20,
+                bone: 4,
+                place: 0
+            }
+        );
+        assert_eq!(effects[1].effect_id, -1);
+        assert_eq!(
+            effects[2],
+            BdmEffectEntry {
+                effect_id: 50,
+                bone: -1,
+                place: 6
+            }
+        );
     }
 }

@@ -9,7 +9,9 @@ use toki_formats::collision::layer;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
+use toki_formats::vfx::{AurFile, EepkFile, ErsFile, VfxPackage, VfxPackageBlobs, VfxPackagePaths};
 use toki_formats::wgsl_cache::WgslCache;
+use toki_render::vfx::VfxPackageKey;
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
 
 /// Default 1v1 roster loaded from `data.cpk`: P1 Goku (costume 0) vs P2 Vegeta (costume 0).
@@ -19,6 +21,14 @@ pub const DEFAULT_FIGHTERS: &[(u32, &str, u32)] = &[(0, "GOK", 0), (1, "VGT", 0)
 const VOID_FLOOR: f32 = 0.0;
 const GRID_HALF_EXTENT: f32 = 64.0;
 const GRID_CELL: f32 = 1.0;
+
+/// Decoded VFX packages and aura tables loaded in-place from `data.cpk`.
+#[derive(Default)]
+pub struct VfxBundle {
+    pub aur: Option<AurFile>,
+    pub packages: Vec<(VfxPackageKey, VfxPackage)>,
+    pub fighter_auras: Vec<(u32, u32)>,
+}
 
 /// Combined stage + character assets assembled in memory from `data.cpk`.
 pub struct BattleBundle {
@@ -31,6 +41,8 @@ pub struct BattleBundle {
     pub shaders: Option<ShaderArchive>,
     /// Shader translations saved by an earlier run.
     pub saved_shaders: WgslCache,
+    /// Decoded VFX packages (`BTL_CMN`, `BTL_AURA`, stage `BG_*`) and aura tables.
+    pub vfx: VfxBundle,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -89,6 +101,54 @@ impl CameraFiles {
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
         Some((model.size, CameraParams::from_table(&self.table, ids)?))
     }
+
+    /// Numeric CMS character ID (used by `aura_setting.aur`).
+    pub fn chara_id(&self, code: &str) -> Option<u32> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        u32::try_from(model.id).ok()
+    }
+}
+
+const VFX_ERS_PATH: &str = "data/vfx/vfx_spec.ers";
+const VFX_AUR_PATH: &str = "data/system/aura_setting.aur";
+
+fn stage_vfx_path(ers: Option<&ErsFile>, stage_code: &str) -> Option<String> {
+    if let Some(ers) = ers {
+        for gid in [1u32, 11u32] {
+            if let Some(group) = ers.groups.iter().find(|g| g.group_id == gid)
+                && let Some(entry) = group
+                    .entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(stage_code))
+            {
+                return Some(entry.cpk_path());
+            }
+        }
+    }
+    let suffix = stage_code
+        .strip_prefix("BF")
+        .unwrap_or(stage_code)
+        .to_ascii_uppercase();
+    Some(format!("data/vfx/bg/{suffix}/BG_{suffix}.eepk"))
+}
+
+fn resolve_fighter_auras(
+    aur: Option<&AurFile>,
+    camera: Option<&CameraFiles>,
+    characters: &[(u32, CharaAsset)],
+) -> Vec<(u32, u32)> {
+    let Some(aur) = aur else {
+        return Vec::new();
+    };
+    characters
+        .iter()
+        .map(|(fid, chara)| {
+            let aura_id = camera
+                .and_then(|c| c.chara_id(&chara.code))
+                .map_or(0, |cid| aur.aura_id_for_chara(cid, chara.costume));
+            (*fid, aura_id)
+        })
+        .collect()
 }
 
 /// Simulation parameters derived from a loaded stage.
@@ -256,13 +316,90 @@ pub fn load_battle_from_cpk(
         None
     };
 
+    let vfx = load_vfx_from_cpk(&mut cpk, code, camera.as_ref(), &characters);
+
     Ok(BattleBundle {
         stage,
         characters,
         camera,
         shaders,
         saved_shaders: crate::shader_store::load(),
+        vfx,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_vfx_from_cpk<R: std::io::Read + std::io::Seek>(
+    cpk: &mut toki_formats::cpk::CpkReader<R>,
+    stage_code: &str,
+    camera: Option<&CameraFiles>,
+    characters: &[(u32, CharaAsset)],
+) -> VfxBundle {
+    let ers = cpk
+        .read(VFX_ERS_PATH)
+        .ok()
+        .and_then(|b| ErsFile::parse(&b).ok());
+    let aur = cpk
+        .read(VFX_AUR_PATH)
+        .ok()
+        .and_then(|b| AurFile::parse(&b).ok());
+
+    let mut targets: Vec<(VfxPackageKey, String)> = vec![
+        (
+            VfxPackageKey::BTL_CMN,
+            "data/vfx/cmn/BTL_CMN.eepk".to_owned(),
+        ),
+        (
+            VfxPackageKey::BTL_AURA,
+            "data/vfx/cmn/BTL_AURA.eepk".to_owned(),
+        ),
+        (
+            VfxPackageKey::BTL_KDN,
+            "data/vfx/cmn/BTL_KDN.eepk".to_owned(),
+        ),
+        (
+            VfxPackageKey::BTL_CMN2,
+            "data/vfx/cmn/BTL_CMN2.eepk".to_owned(),
+        ),
+    ];
+    if let Some(bg_path) = stage_vfx_path(ers.as_ref(), stage_code)
+        && cpk.toc.find(&bg_path).is_some()
+    {
+        targets.push((VfxPackageKey::STAGE, bg_path));
+    }
+
+    let mut packages = Vec::new();
+    for (key, path) in targets {
+        let Ok(eepk_bytes) = cpk.read(&path) else {
+            continue;
+        };
+        let Ok(eepk) = EepkFile::parse(&eepk_bytes) else {
+            log::warn!("Failed to parse {path}");
+            continue;
+        };
+        let req = VfxPackagePaths::from_eepk(&eepk, &path);
+        let blobs = VfxPackageBlobs {
+            pbind: req.pbind.as_deref().and_then(|p| cpk.read(p).ok()),
+            ptcl_emm: req.ptcl_emm.as_deref().and_then(|p| cpk.read(p).ok()),
+            ptcl_emb: req.ptcl_emb.as_deref().and_then(|p| cpk.read(p).ok()),
+            tbind: req.tbind.as_deref().and_then(|p| cpk.read(p).ok()),
+            trc_emm: req.trc_emm.as_deref().and_then(|p| cpk.read(p).ok()),
+            trc_emb: req.trc_emb.as_deref().and_then(|p| cpk.read(p).ok()),
+            cbind: req.cbind.as_deref().and_then(|p| cpk.read(p).ok()),
+        };
+        let pkg = VfxPackage::from_blobs(&path, eepk, &blobs);
+        for w in &pkg.warnings {
+            log::warn!("VFX {path}: {w}");
+        }
+        packages.push((key, pkg));
+    }
+
+    let fighter_auras = resolve_fighter_auras(aur.as_ref(), camera, characters);
+    VfxBundle {
+        aur,
+        packages,
+        fighter_auras,
+    }
 }
 
 /// Reads the table of contents of a CPK picked in the browser.
@@ -400,13 +537,97 @@ pub async fn load_battle_from_web_file(
     }
     let shaders = shader_archive(shader_files);
 
+    let vfx = load_vfx_from_web_file(file, &toc, code, camera.as_ref(), &characters).await;
+
     Ok(BattleBundle {
         stage,
         characters,
         camera,
         shaders,
         saved_shaders: crate::shader_store::load().await,
+        vfx,
     })
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn load_vfx_from_web_file(
+    file: &web_sys::File,
+    toc: &toki_formats::cpk::CpkToc,
+    stage_code: &str,
+    camera: Option<&CameraFiles>,
+    characters: &[(u32, CharaAsset)],
+) -> VfxBundle {
+    let ers = read_web_entry(file, toc, VFX_ERS_PATH)
+        .await
+        .ok()
+        .and_then(|b| ErsFile::parse(&b).ok());
+    let aur = read_web_entry(file, toc, VFX_AUR_PATH)
+        .await
+        .ok()
+        .and_then(|b| AurFile::parse(&b).ok());
+
+    let mut targets: Vec<(VfxPackageKey, String)> = vec![
+        (
+            VfxPackageKey::BTL_CMN,
+            "data/vfx/cmn/BTL_CMN.eepk".to_owned(),
+        ),
+        (
+            VfxPackageKey::BTL_AURA,
+            "data/vfx/cmn/BTL_AURA.eepk".to_owned(),
+        ),
+        (
+            VfxPackageKey::BTL_KDN,
+            "data/vfx/cmn/BTL_KDN.eepk".to_owned(),
+        ),
+        (
+            VfxPackageKey::BTL_CMN2,
+            "data/vfx/cmn/BTL_CMN2.eepk".to_owned(),
+        ),
+    ];
+    if let Some(bg_path) = stage_vfx_path(ers.as_ref(), stage_code)
+        && toc.find(&bg_path).is_some()
+    {
+        targets.push((VfxPackageKey::STAGE, bg_path));
+    }
+
+    let mut packages = Vec::new();
+    for (key, path) in targets {
+        let Ok(eepk_bytes) = read_web_entry(file, toc, &path).await else {
+            continue;
+        };
+        let Ok(eepk) = EepkFile::parse(&eepk_bytes) else {
+            log::warn!("Failed to parse {path}");
+            continue;
+        };
+        let req = VfxPackagePaths::from_eepk(&eepk, &path);
+        let read_opt = |p: Option<String>| async move {
+            match p {
+                Some(path) => read_web_entry(file, toc, &path).await.ok(),
+                None => None,
+            }
+        };
+        let blobs = VfxPackageBlobs {
+            pbind: read_opt(req.pbind).await,
+            ptcl_emm: read_opt(req.ptcl_emm).await,
+            ptcl_emb: read_opt(req.ptcl_emb).await,
+            tbind: read_opt(req.tbind).await,
+            trc_emm: read_opt(req.trc_emm).await,
+            trc_emb: read_opt(req.trc_emb).await,
+            cbind: read_opt(req.cbind).await,
+        };
+        let pkg = VfxPackage::from_blobs(&path, eepk, &blobs);
+        for w in &pkg.warnings {
+            log::warn!("VFX {path}: {w}");
+        }
+        packages.push((key, pkg));
+    }
+
+    let fighter_auras = resolve_fighter_auras(aur.as_ref(), camera, characters);
+    VfxBundle {
+        aur,
+        packages,
+        fighter_auras,
+    }
 }
 
 /// Reads and unpacks one file of the CPK.

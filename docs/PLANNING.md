@@ -175,9 +175,18 @@ when an item lands.
   the skills' files (kind 5, needs 2B), and an `#EMA` parser for the cameras
   of finishers.
 
-### 2D. Minimal VFX (needs 1D; looks best with 2A)
-- `.eepk` / `.emp` / `.etr` for hit sparks, ki blasts, auras, speed
-  lines and dust. Render-side only.
+### 2D. Minimal VFX (done, with follow-ups)
+- Done: generic `#ERS` / `#AUR` / `#EPK` / `#EMP` / `#ETR` / `#ECF` parsers
+  and in-place Native + WASM package loading (`BTL_CMN`, `BTL_AURA`,
+  `BTL_CMN2`, stage `BG_*`).
+- Done: render-side WebGPU particle (`#EMP`) and ribbon/trace (`#ETR`)
+  simulator & batched renderer wired to auras (boost dash, burst dash,
+  `BacType13AuraEffect`), vanish & action effects (`BacType08Effect`),
+  hit/guard/Just Guard/stamina-break effects (`BdmSubEntry::effects()`),
+  and speed lines. Strictly outside `BattleWorld` (rollback-safe).
+- Follow-ups: `EepkAssetKind::Object` (`#EMO`/`#EMA` 3D aura/beam meshes),
+  `LightMotion`, `ColorFade` overlays, `0x204` `EMP_MESH` geometry,
+  `MassPtcl` GPU particles, and per-skill `.eepk` loading (with 2B).
 
 ### 2E. Secondary physics (needs 1E)
 - `.scd` cloth and hair simulation for `SCD_*` bones. Render-side only,

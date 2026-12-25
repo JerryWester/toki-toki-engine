@@ -648,7 +648,7 @@ impl MobAction {
         if self.is_active() { self.action_id } else { -1 }
     }
 
-    pub(crate) fn starts(&self) -> u32 {
+    pub fn starts(&self) -> u32 {
         self.starts
     }
 
