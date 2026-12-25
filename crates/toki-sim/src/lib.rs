@@ -127,6 +127,8 @@ impl BattleWorld {
         let bac = Arc::new(scenario::demo_bac_set());
         player.set_bac(Arc::clone(&bac));
         rival.set_bac(bac);
+        player.ceiling_height = 30.0;
+        rival.ceiling_height = 30.0;
 
         Self {
             tick: 0,
@@ -214,6 +216,12 @@ impl BattleWorld {
             fighter.facing = spawn.forward.normalize_or(Vec3::Z);
             fighter.velocity = Vec3::ZERO;
             fighter.home = fighter.position;
+            let half = fighter.body.height * 0.5;
+            fighter.ceiling_height = self.terrain.ceiling_above(
+                fighter.feet() + Vec3::Y * half,
+                (200.0 - half).max(0.0),
+                self.ceiling,
+            );
         }
     }
 
@@ -255,7 +263,7 @@ impl BattleWorld {
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.target_air_damage = target_air_damages[i];
-            fighter.update_command(&input, targets[i]);
+            fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
             let from = fighter.position;
             from_positions.push(from);
             fighter.apply_input(&input, FIXED_DT);

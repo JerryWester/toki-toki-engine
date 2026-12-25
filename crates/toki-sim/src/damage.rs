@@ -2214,4 +2214,164 @@ mod tests {
         }
         assert_eq!(test.frame(), 600);
     }
+
+    fn lidded_stage(ceiling_y: f32) -> crate::stage_mesh::StageMesh {
+        let half = 40.0;
+        let floor = [
+            [
+                Vec3::new(-half, 0.0, -half),
+                Vec3::new(-half, 0.0, half),
+                Vec3::new(half, 0.0, half),
+            ],
+            [
+                Vec3::new(-half, 0.0, -half),
+                Vec3::new(half, 0.0, half),
+                Vec3::new(half, 0.0, -half),
+            ],
+        ];
+        // Downward-facing lid (`normal = -Y`).
+        let lid = [
+            [
+                Vec3::new(-half, ceiling_y, -half),
+                Vec3::new(half, ceiling_y, half),
+                Vec3::new(-half, ceiling_y, half),
+            ],
+            [
+                Vec3::new(-half, ceiling_y, -half),
+                Vec3::new(half, ceiling_y, -half),
+                Vec3::new(half, ceiling_y, half),
+            ],
+        ];
+        crate::stage_mesh::StageMesh::new(floor.into_iter().chain(lid)).unwrap()
+    }
+
+    #[test]
+    fn downward_spike_near_ceiling_is_not_clamped_by_ceiling_hit() {
+        // Goku HLLLL finisher (`GOK_PLAYER.bdm[12]`): BlowDown (`BLOW_C`) with
+        // steep downward spike (`launch = [0.0, -2.6, 0.18]`).
+        let spike_bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::BLOW_C,
+                200,
+                0,
+                0.01,
+                0.05,
+                4,
+                4,
+                [0.0, -2.6, 0.18],
+                0.0,
+                0x0040_0010,
+            );
+        });
+
+        for use_mesh in [true, false] {
+            let mut w = combat_world(spike_bdm.clone(), |_| {});
+            let ceiling_y = 12.0;
+            if use_mesh {
+                w.apply_stage(
+                    Terrain::Mesh(lidded_stage(ceiling_y)),
+                    40.0,
+                    ceiling_y,
+                    |_| None,
+                );
+            } else {
+                w.apply_stage(Terrain::flat(0.0), 40.0, ceiling_y, |_| None);
+            }
+            // Place both fighters right under the ceiling (`feet.y = 9.8`,
+            // well within 2.0m of the 12.0m ceiling).
+            let start_y = 10.65;
+            w.fighters[0].position = Vec3::new(0.0, start_y, 0.0);
+            w.fighters[1].position = Vec3::new(0.0, start_y, 1.0);
+            w.fighters[0].facing = Vec3::Z;
+            w.fighters[1].facing = Vec3::NEG_Z;
+            w.fighters[0].airborne = true;
+            w.fighters[1].airborne = true;
+            w.fighters[0].enter_skill(20, &Default::default());
+
+            let mut max_drop_per_tick = 0.0f32;
+            let mut saw_bound = false;
+            let mut prev_y = start_y;
+            for _ in 0..45 {
+                w.step(&[PlayerInput::default(); 2]);
+                let v = &w.fighters[1];
+                assert!(
+                    !v.damage.ceiling_hit,
+                    "use_mesh={use_mesh}: downward spike must not trigger ceiling_hit"
+                );
+                assert!(
+                    !v.damage.air_ceiling_clamped,
+                    "use_mesh={use_mesh}: downward spike must not ceiling-clamp move_velocity.y"
+                );
+                max_drop_per_tick = max_drop_per_tick.max(prev_y - v.position.y);
+                prev_y = v.position.y;
+                if v.state.id == MobStateId::Bound {
+                    saw_bound = true;
+                    break;
+                }
+            }
+            assert!(
+                max_drop_per_tick > 2.0,
+                "use_mesh={use_mesh}: expected initial -2.6 downward spike, max single-tick drop was {max_drop_per_tick}"
+            );
+            assert!(
+                saw_bound,
+                "use_mesh={use_mesh}: victim should spike straight to the ground into Bound"
+            );
+        }
+    }
+
+    #[test]
+    fn upward_launch_into_ceiling_still_clamps_rise() {
+        // Goku HLLL (`GOK_PLAYER.bdm[11]`): SpinDown upward launch into lid.
+        let up_bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::SPIN_DOWN,
+                150,
+                0,
+                0.2,
+                0.7,
+                2,
+                2,
+                [0.0, 0.19, 0.1],
+                0.0,
+                0x90,
+            );
+        });
+        let mut w = combat_world(up_bdm, |_| {});
+        let ceiling_y = 12.0;
+        w.apply_stage(
+            Terrain::Mesh(lidded_stage(ceiling_y)),
+            40.0,
+            ceiling_y,
+            |_| None,
+        );
+        let start_y = 10.4;
+        w.fighters[0].position = Vec3::new(0.0, start_y, 0.0);
+        w.fighters[1].position = Vec3::new(0.0, start_y, 1.0);
+        w.fighters[0].facing = Vec3::Z;
+        w.fighters[1].facing = Vec3::NEG_Z;
+        w.fighters[0].airborne = true;
+        w.fighters[1].airborne = true;
+        w.fighters[0].enter_skill(20, &Default::default());
+
+        let mut clamped = false;
+        for _ in 0..20 {
+            w.step(&[PlayerInput::default(); 2]);
+            let v = &w.fighters[1];
+            if v.state.id == MobStateId::SpinDown && v.damage.air_ceiling_clamped {
+                clamped = true;
+                assert_eq!(
+                    v.move_velocity.y, 0.0,
+                    "ceiling clamp must zero upward move_velocity.y"
+                );
+                break;
+            }
+        }
+        assert!(
+            clamped,
+            "upward SpinDown launch into a flat ceiling must trigger ceiling clamp"
+        );
+    }
 }

@@ -63,6 +63,18 @@ impl Terrain {
             Self::Mesh(m) => m.cast_sphere(from, to, radius),
         }
     }
+
+    /// Lowest overhead surface above `p` within `reach`, or `fallback_ceiling`
+    /// when no ceiling geometry is present (`PhysChar::m_ceilingHeightb4`).
+    pub fn ceiling_above(&self, p: Vec3, reach: f32, fallback_ceiling: f32) -> f32 {
+        match self {
+            Self::Heights(_) => fallback_ceiling,
+            Self::Mesh(m) => m
+                .ceiling_above(p, reach)
+                .unwrap_or(p.y + reach)
+                .min(fallback_ceiling),
+        }
+    }
 }
 
 impl From<Heightfield> for Terrain {

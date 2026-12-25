@@ -8,10 +8,10 @@
 //! Differences from the game:
 //! - Bone-to-bone paths (flag 0x8), quest goals (0x40) and warps to
 //!   partners or fixed places are not ported.
-//! - A path's bend is not pulled in front of walls; the body itself still
-//!   stops at them.
-//! - A target's velocity is how far it really moved last tick. The game
-//!   prefers the velocity its state set in code.
+//! - A path's control-point bend is not pulled in front of walls; `kind == 0`
+//!   still clamps its initial endpoint against stage collision (`MobBodyCastRay`)
+//!   and the target's ceiling (`PhysChar::m_ceilingHeightb4`), and the body
+//!   itself stops at walls.
 
 use glam::Vec3;
 use toki_formats::bac::{
@@ -27,6 +27,7 @@ use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::stage_mesh::GROUND_CONTACT;
+use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 
 /// `BacType02Movement` flags.
@@ -55,6 +56,9 @@ mod path_flags {
     pub const FACE: u16 = 0x1;
     pub const CONSTANT_SPEED: u16 = 0x2;
     pub const PITCH: u16 = 0x4;
+    /// `StartPath` (`0x10`): orient the initial offset along `dest - center`
+    /// instead of the target's velocity.
+    pub const OFFSET_FROM_LINE: u16 = 0x10;
     pub const FROM_FEET: u16 = 0x20;
 }
 
@@ -94,10 +98,14 @@ pub struct LockTarget {
     pub position: Vec3,
     /// Movement over the last tick.
     pub velocity: Vec3,
+    /// `Mob +0x1a90`: velocity the target's state set in code (world units/frame).
+    pub move_velocity: Vec3,
     pub facing: Vec3,
     pub airborne: bool,
     /// Height of its feet above the floor.
     pub altitude: f32,
+    /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the target.
+    pub ceiling: f32,
 }
 
 impl From<Vec3> for LockTarget {
@@ -106,9 +114,11 @@ impl From<Vec3> for LockTarget {
         Self {
             position,
             velocity: Vec3::ZERO,
+            move_velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             airborne: false,
             altitude: 0.0,
+            ceiling: position.y + 200.0,
         }
     }
 }
@@ -118,9 +128,11 @@ impl From<&Fighter> for LockTarget {
         Self {
             position: f.position,
             velocity: f.velocity * FIXED_DT,
+            move_velocity: f.move_velocity,
             facing: f.facing,
             airborne: f.in_air(),
             altitude: f.altitude(),
+            ceiling: f.ceiling_height,
         }
     }
 }
@@ -130,15 +142,19 @@ impl Checksum for LockTarget {
         let Self {
             position,
             velocity,
+            move_velocity,
             facing,
             airborne,
             altitude,
+            ceiling,
         } = self;
         position.checksum(h);
         velocity.checksum(h);
+        move_velocity.checksum(h);
         facing.checksum(h);
         airborne.checksum(h);
         altitude.checksum(h);
+        ceiling.checksum(h);
     }
 }
 
@@ -167,10 +183,14 @@ pub struct HomingPath {
     lead: f32,
     offset: Vec3,
     start: Vec3,
+    /// `MobSub1BF0::m_end40`: current endpoint computed by `StartPath` and
+    /// updated each tick in `Func0E8EC0`.
+    end: Vec3,
     control: Vec3,
     /// Direction from the start to where the target was.
     way: Vec3,
-    /// The target's velocity when the path started.
+    /// `MobSub1BF0::m_velocity90`: target's state velocity, refreshed each tick
+    /// while non-zero.
     velocity: Vec3,
     time: f32,
     /// How many of the path's hundredths are behind.
@@ -187,6 +207,7 @@ impl Checksum for HomingPath {
             lead,
             offset,
             start,
+            end,
             control,
             way,
             velocity,
@@ -200,6 +221,7 @@ impl Checksum for HomingPath {
         lead.checksum(h);
         offset.checksum(h);
         start.checksum(h);
+        end.checksum(h);
         control.checksum(h);
         way.checksum(h);
         velocity.checksum(h);
@@ -339,7 +361,7 @@ impl Fighter {
     // ------------------------------------------------------------------
 
     /// Runs this tick's ground/air, tracking, warp and homing items.
-    pub(crate) fn run_body_items(&mut self) {
+    pub(crate) fn run_body_items(&mut self, terrain: Option<&Terrain>) {
         let bac = std::sync::Arc::clone(self.mob_action.active_bac());
         let Some(entry) = self.mob_action.entry_in(&bac) else {
             return;
@@ -379,7 +401,9 @@ impl Fighter {
                 BacTypeItems::HomingMovement(v) => {
                     for item in v {
                         match active(self, &item.hdr) {
-                            Some(Trigger::Enter | Trigger::EnterAndExit) => self.start_path(item),
+                            Some(Trigger::Enter | Trigger::EnterAndExit) => {
+                                self.start_path(item, terrain);
+                            }
                             Some(Trigger::Exit) if item.flags & path_flags::CONSTANT_SPEED != 0 => {
                                 self.path = None;
                             }
@@ -566,9 +590,9 @@ impl Fighter {
     // Homing
     // ------------------------------------------------------------------
 
-    /// `Mob::StartPath`. Path points are where the game puts the feet, but
-    /// it measures from body centre to body centre.
-    fn start_path(&mut self, item: &BacHomingMovement) {
+    /// `Mob::StartPath` (`0x1400d72e0`). Path points are where the game puts
+    /// the feet, but it measures from body centre to body centre.
+    fn start_path(&mut self, item: &BacHomingMovement, terrain: Option<&Terrain>) {
         self.path = None;
         let Some(t) = self.target else { return };
         let kind = match item.homing_type {
@@ -591,23 +615,52 @@ impl Fighter {
         if speed <= 0.0 && frames <= 0.0 {
             return;
         }
-        let mut path = HomingPath {
-            kind,
-            flags: item.flags,
-            speed,
-            frames,
-            lead: item.unk10 as f32,
-            offset: Vec3::from(item.offset),
-            start,
-            control: Vec3::ZERO,
-            way: (t.position - start).normalize_or(self.facing),
-            velocity: t.velocity,
-            time: 0.0,
-            step: 0,
+        // `StartPath` reads `target->m_velocity1a90` first, falling back to
+        // last-tick displacement when no state velocity is active.
+        let velocity = if t.move_velocity != Vec3::ZERO {
+            t.move_velocity
+        } else {
+            t.velocity
         };
-        let end = path.end(&t);
+        let lead = item.unk10 as f32;
+        let offset = Vec3::from(item.offset);
+        let mut end = match kind {
+            PathKind::Intercept => {
+                let left = lead.max(0.0);
+                let mut step = velocity * left;
+                let candidate = t.position + step;
+                if let Some(Terrain::Mesh(mesh)) = terrain
+                    && let Some(hit) = mesh.cast_sphere(start, candidate, self.body.radius)
+                {
+                    let dist = start.distance(candidate);
+                    let share = if dist > 1e-6 {
+                        (start.distance(hit.center) / dist).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    start + (candidate - start) * (share * 0.9)
+                } else {
+                    if step.y > 0.0 && t.position.y + step.y > t.ceiling {
+                        let scale = (t.ceiling - t.position.y).max(0.0) / step.y;
+                        step *= scale;
+                    }
+                    t.position + step
+                }
+            }
+            PathKind::Follow | PathKind::Curve => t.position,
+        };
+        if offset != Vec3::ZERO {
+            let raw_way = if item.flags & path_flags::OFFSET_FROM_LINE != 0 {
+                t.position - self.position
+            } else {
+                velocity
+            };
+            let way = raw_way.normalize_or_zero();
+            let dir = if way == Vec3::ZERO { t.facing } else { way };
+            end += along_way(offset, dir);
+        }
         let way = end - start;
-        path.control = match kind {
+        let control = match kind {
             PathKind::Intercept => start + rotate_y(way, math::asin(0.342_020_15)) * CONTROL_REACH,
             PathKind::Follow => start + way * 0.5,
             PathKind::Curve => {
@@ -617,27 +670,59 @@ impl Fighter {
                 start + self.body_to_world(local) * CONTROL_REACH
             }
         };
-        self.path = Some(path);
+        self.path = Some(HomingPath {
+            kind,
+            flags: item.flags,
+            speed,
+            frames,
+            lead,
+            offset,
+            start,
+            end,
+            control,
+            way: (t.position - start).normalize_or(self.facing),
+            velocity,
+            time: 0.0,
+            step: 0,
+        });
     }
 
-    /// 0x1400e8ec0: this tick's step along the path, or `None` once there
-    /// is no path (any more).
+    /// `Mob::Func0E8EC0` (`0x1400e8ec0`): this tick's step along the path, or
+    /// `None` once there is no path (any more).
     fn follow_path(&mut self) -> Option<Vec3> {
         let mut path = self.path.take()?;
         let t = self.target?;
         let constant = path.flags & path_flags::CONSTANT_SPEED != 0;
-        let over = match path.kind {
-            PathKind::Follow => path.time >= path.lead + path.frames,
-            _ => path.time >= path.frames && path.time >= path.lead,
-        };
-        if over && !constant {
-            return None;
+        if t.move_velocity != Vec3::ZERO {
+            path.velocity = t.move_velocity;
         }
-        let end = path.end(&t);
-        if path.kind == PathKind::Follow {
-            path.control = (path.start + end) * 0.5;
+        // `Func0E8EC0` reads `end = path.m_end40` before the per-kind update;
+        // only `curved` (`Follow`) refreshes `end` immediately for this tick.
+        let mut end = path.end;
+        match path.kind {
+            PathKind::Follow => {
+                if !constant && path.time >= path.lead + path.frames {
+                    return None;
+                }
+                path.end = path.follow_end(&t);
+                end = path.end;
+                end.y -= FIGHTER_HALF_HEIGHT;
+                path.control = (path.start + end) * 0.5;
+            }
+            PathKind::Intercept => {
+                path.end = path.intercept_end(&t);
+                if !constant && path.time >= path.frames && path.time >= path.lead {
+                    return None;
+                }
+            }
+            PathKind::Curve => {
+                path.end = path.curve_end(&t);
+                if !constant && path.time >= path.frames && path.time >= path.lead {
+                    return None;
+                }
+            }
         }
-        let at = |t: f32| bezier(path.start, path.control, end, t);
+        let at = |u: f32| bezier(path.start, path.control, end, u);
         path.time += 1.0;
         let point = if constant {
             let share = |step: u32| step as f32 / PATH_STEPS as f32;
@@ -739,27 +824,52 @@ impl Fighter {
 }
 
 impl HomingPath {
-    /// Where the path ends, with the target where it is now.
-    fn end(&self, t: &LockTarget) -> Vec3 {
+    /// `Func0E8EC0` `case 1` (`Follow`): `goal + offset` in body-center space.
+    fn follow_end(&self, t: &LockTarget) -> Vec3 {
         let mut end = t.position;
-        let way = match self.kind {
-            PathKind::Curve => self.way,
-            _ => self.velocity.normalize_or_zero(),
-        };
-        if self.kind == PathKind::Intercept {
-            end += self.velocity * (self.lead - self.time).max(0.0);
-        }
         if self.offset != Vec3::ZERO {
-            end += if self.kind == PathKind::Follow && way == Vec3::ZERO {
+            let way = self.velocity.normalize_or_zero();
+            end += if way == Vec3::ZERO {
                 Fighter::local_to_world_along(t.facing, self.offset)
-            } else if way == Vec3::ZERO || way.y.abs() > 0.95 {
-                along_way(self.offset, t.facing)
             } else {
                 along_way(self.offset, way)
             };
         }
-        if self.kind == PathKind::Follow {
-            end.y -= FIGHTER_HALF_HEIGHT;
+        end
+    }
+
+    /// `Func0E8EC0` `case 0` (`Intercept`): projects `velocity * (lead - time)`
+    /// clamped proportionally in 3D against `t.ceiling`, then adds `offset`.
+    fn intercept_end(&self, t: &LockTarget) -> Vec3 {
+        let mut step = self.velocity * (self.lead - self.time).max(0.0);
+        if step.y > 0.0 && t.position.y + step.y > t.ceiling {
+            let scale = (t.ceiling - t.position.y).max(0.0) / step.y;
+            step *= scale;
+        }
+        let mut end = t.position + step;
+        if self.offset != Vec3::ZERO {
+            let way = self.velocity.normalize_or_zero();
+            let dir = if way == Vec3::ZERO || way.y.abs() > 0.95 {
+                t.facing
+            } else {
+                way
+            };
+            end += along_way(self.offset, dir);
+        }
+        end
+    }
+
+    /// `Func0E8EC0` `case 2` (`Curve`): `goal + offset` along `self.way`.
+    fn curve_end(&self, t: &LockTarget) -> Vec3 {
+        let mut end = t.position;
+        if self.offset != Vec3::ZERO {
+            let way = self.way.normalize_or_zero();
+            let dir = if way == Vec3::ZERO || way.y.abs() > 0.95 {
+                t.facing
+            } else {
+                way
+            };
+            end += along_way(self.offset, dir);
         }
         end
     }
@@ -1012,5 +1122,91 @@ mod tests {
         let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
         assert!((world.y - half_sqrt2).abs() < 1e-4, "world={world}");
         assert!((world.z + half_sqrt2).abs() < 1e-4, "world={world}");
+    }
+
+    #[test]
+    fn intercept_path_clamps_projection_to_ceiling_and_tracks_live_move_velocity() {
+        // Goku HLLLL (`GOK_PLAYER.bac[343]`) homing item: Intercept (`kind = 0`),
+        // `frames = 2`, `lead = 62`, `offset = [0.0, -1.2, 2.0]`, `flags = FACE`.
+        // `attacker()` starts at frame 0 before the first `advance()`, so
+        // `hdr(1, 1)` triggers on the first `step` tick.
+        let intercept = BacTypeItems::HomingMovement(vec![BacHomingMovement {
+            hdr: hdr(1, 1),
+            homing_type: 0,
+            flags: path_flags::FACE,
+            speed: f32::from_bits(2),
+            unk10: 62,
+            offset: [0.0, -1.2, 2.0],
+            unk20: 0,
+            unk24: 0,
+            pad28: [0; 8],
+        }]);
+        let mut f = attacker(vec![intercept]);
+        f.airborne = true;
+        f.position = Vec3::new(0.0, 18.0, 0.0);
+
+        let ceiling = 20.0;
+        let mut target = LockTarget::from(Vec3::new(0.0, 18.85, 2.0));
+        target.airborne = true;
+        target.altitude = 18.0;
+        target.facing = Vec3::NEG_Z;
+        target.ceiling = ceiling;
+        // Target initially rising into the ceiling (`GOK_PLAYER.bdm[11]` launch).
+        target.move_velocity = Vec3::new(0.0, 0.19, 0.1);
+
+        let terrain = Terrain::flat(0.0);
+        // Tick 0..=2: initial projection scales down proportionally in 3D against
+        // `target.ceiling` instead of projecting `+0.1 * 62 = +6.2m` past target.
+        for tick in 0..3 {
+            let input = PlayerInput::default();
+            f.update_command_in(&input, Some(target), Some(&terrain));
+            if tick == 0 {
+                assert!(f.path.is_some(), "Intercept path should start on tick 0");
+            }
+            let from = f.position;
+            f.apply_input(&input, FIXED_DT);
+            f.constrain(from, &terrain, 1000.0, ceiling);
+            target.position.z += target.move_velocity.z;
+            target.position.y = (target.position.y + target.move_velocity.y).min(ceiling - 1.15);
+        }
+        assert!(
+            (f.position.z - target.position.z).abs() < 3.5,
+            "3D ceiling clamp must scale horizontal lead too; fighter={}, target={}",
+            f.position,
+            target.position
+        );
+
+        // Target hits ceiling (`vy = 0`) and then falls (`vy = -0.40`): `follow_path`
+        // refreshes `path.velocity` from `target.move_velocity` every tick.
+        for tick in 3..61 {
+            target.move_velocity = if tick < 30 {
+                Vec3::new(0.0, 0.0, 0.1)
+            } else {
+                Vec3::new(0.0, -0.40, 0.1)
+            };
+            let input = PlayerInput::default();
+            f.update_command_in(&input, Some(target), Some(&terrain));
+            let from = f.position;
+            f.apply_input(&input, FIXED_DT);
+            f.constrain(from, &terrain, 1000.0, ceiling);
+            target.position += target.move_velocity;
+            target.position.y = target.position.y.clamp(FIGHTER_HALF_HEIGHT, ceiling - 1.15);
+        }
+        // At tick 61 (when `BAC 343` hitbox fires), Goku should sit cleanly in
+        // front of Vegeta (within hitbox reach `0.9 + 1.3 + 0.65 = 2.85m`) and
+        // slightly below/aligned instead of overshooting off-axis.
+        let dist = f.position.distance(target.position);
+        assert!(
+            dist < 2.5,
+            "fighter should be cleanly in hitbox range at lead end; dist={dist}, fighter={}, target={}",
+            f.position,
+            target.position
+        );
+        assert!(
+            f.position.y < target.position.y,
+            "offset.y = -1.2 should place fighter below target center; fighter={}, target={}",
+            f.position,
+            target.position
+        );
     }
 }

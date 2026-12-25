@@ -453,7 +453,7 @@ impl BattleWorld {
                 };
                 atk.chara_collision = false;
                 atk.change_state(MobStateId::LockSkill);
-                atk.run_body_items();
+                atk.run_body_items(Some(&self.terrain));
             }
 
             // Set up victim grab state, borrow attacker's BAC/EAN, match
@@ -483,7 +483,7 @@ impl BattleWorld {
                 vic.pitch_to = 0.0;
                 vic.mob_action.set_borrowed_bac(Some(attacker_bac));
                 vic.change_state(MobStateId::LockSkillDamage);
-                vic.run_body_items();
+                vic.run_body_items(Some(&self.terrain));
             }
 
             grabbed[attacker_idx] = true;

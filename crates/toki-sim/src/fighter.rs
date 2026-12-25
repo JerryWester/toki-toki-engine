@@ -106,6 +106,9 @@ pub struct Fighter {
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
+    /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the fighter,
+    /// refreshed each tick in [`Self::constrain`].
+    pub ceiling_height: f32,
     /// Spawn / anchor point (used by idle AI behaviors).
     pub home: Vec3,
     /// Input ring and BCM evaluator (`Mob +0x4e8`).
@@ -318,6 +321,7 @@ impl Fighter {
             preview_move: false,
             target: None,
             floor: 0.0,
+            ceiling_height: 200.0,
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
@@ -467,6 +471,17 @@ impl Fighter {
     /// state runs. Then the action's items turn the body, warp it or start
     /// a homing path. `target` is the lock-on target.
     pub fn update_command(&mut self, input: &PlayerInput, target: Option<LockTarget>) {
+        self.update_command_in(input, target, None);
+    }
+
+    /// [`Self::update_command`] with stage geometry for `Mob::StartPath`'s
+    /// initial body raycast (`MobBodyCastRay`).
+    pub(crate) fn update_command_in(
+        &mut self,
+        input: &PlayerInput,
+        target: Option<LockTarget>,
+        terrain: Option<&Terrain>,
+    ) {
         self.target = target;
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
@@ -497,7 +512,7 @@ impl Fighter {
             self.update_charge();
             self.update_state(FIXED_DT);
         }
-        self.run_body_items();
+        self.run_body_items(terrain);
         self.ease_facing();
     }
 
@@ -569,21 +584,41 @@ impl Fighter {
             self.position.y = ceiling;
             self.velocity.y = self.velocity.y.min(0.0);
         }
+        // `PhysChar::m_ceilingHeightb4` (`PhysChar.cpp:386..415`): ray from
+        // mid-body up to `feet.y + 200.0`.
+        let half = self.body.height * 0.5;
+        self.ceiling_height = terrain.ceiling_above(
+            self.feet() + Vec3::Y * half,
+            (200.0 - half).max(0.0),
+            ceiling,
+        );
         // Ceiling & wall contact detection for airborne knockback states
-        // (`MobCheckCeilingContact(2.0)` and `MobStateCheckWallCollision(0.5)`).
+        // (`BattleUtil::HitsCeiling(mob, 2.0)` 0x140279620 and
+        // `MobStateCheckWallCollision(0.5)`).
         self.damage.ceiling_hit = false;
         self.damage.hit_wall_normal = None;
         if matches!(
             self.state.id,
             MobStateId::BlowDown | MobStateId::SpinDown | MobStateId::FloatDown
-        ) {
-            if ceiling - self.position.y <= 2.0 {
-                self.damage.ceiling_hit = true;
-            } else if let Some(hit) =
-                terrain.cast_sphere(self.position, self.position + Vec3::Y * 2.0, 0.3)
-                && hit.normal.y < -0.5
-            {
-                self.damage.ceiling_hit = true;
+        ) && let Some(way) = self.move_velocity.try_normalize()
+        {
+            const CEILING_CHECK_DIST: f32 = 2.0;
+            let check_from = self.feet() + Vec3::Y * self.body.radius;
+            match terrain {
+                Terrain::Mesh(mesh) => {
+                    if let Some(hit) =
+                        mesh.cast_sphere(check_from, check_from + way * CEILING_CHECK_DIST, 0.05)
+                        && hit.normal.y <= -0.9
+                        && hit.center.distance(check_from) < CEILING_CHECK_DIST
+                    {
+                        self.damage.ceiling_hit = true;
+                    }
+                }
+                Terrain::Heights(_) => {
+                    if way.y > 0.0 && (ceiling - check_from.y) / way.y < CEILING_CHECK_DIST {
+                        self.damage.ceiling_hit = true;
+                    }
+                }
             }
         }
         if self.state.id == MobStateId::BlowDown {
@@ -668,6 +703,7 @@ impl Checksum for Fighter {
             preview_move,
             target,
             floor,
+            ceiling_height,
             home,
             command,
             mob_action,
@@ -716,6 +752,7 @@ impl Checksum for Fighter {
         preview_move.checksum(h);
         target.checksum(h);
         floor.checksum(h);
+        ceiling_height.checksum(h);
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);
