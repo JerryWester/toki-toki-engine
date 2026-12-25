@@ -27,6 +27,7 @@ use glam::{Mat4, Quat, Vec3};
 use toki_formats::bcs::Bcs;
 use toki_formats::chara::{CharaDef, build_character};
 use toki_formats::cpk::{CpkEntry, CpkReader};
+use toki_formats::eepk::EepkFile;
 use toki_formats::fmp::Fmp;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{StageAsset, StageDef, build_stage, map_path};
@@ -42,6 +43,9 @@ use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
 use toki_render::stage::StageGpu;
+use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
+use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
+use toki_render::vfx::{PlayVfxParams, VfxSystem};
 use wgpu::util::DeviceExt;
 
 type Error = Box<dyn std::error::Error>;
@@ -136,6 +140,9 @@ fn main() -> Result<(), Error> {
     let mut culling = true;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
+    let mut vfx_spec: Option<(String, u32, u32)> = None;
+    let mut vfx_vel = Vec3::ZERO;
+    let mut clip: Option<usize> = None;
     let (mut eye, mut look, mut at, mut time) = (
         Vec3::new(0.0, 1.0, -3.2),
         Vec3::new(0.0, 0.95, 0.0),
@@ -152,6 +159,17 @@ fn main() -> Result<(), Error> {
             "--no-culling" => culling = false,
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
             "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
+            "--vfx" => {
+                // e.g. data/vfx/cmn/BTL_AURA.eepk:31:15
+                let s = args.next().ok_or("--vfx PATH:ID:TICKS")?;
+                let mut parts = s.split(':');
+                let p = parts.next().ok_or("--vfx PATH")?.to_owned();
+                let id: u32 = parts.next().ok_or("--vfx ID")?.parse()?;
+                let ticks: u32 = parts.next().unwrap_or("12").parse()?;
+                vfx_spec = Some((p, id, ticks));
+            }
+            "--vfx-vel" => vfx_vel = vec3(&args.next().ok_or("--vfx-vel")?)?,
+            "--clip" => clip = Some(args.next().ok_or("--clip")?.parse()?),
             "--stage" => stage_code = Some(args.next().ok_or("--stage")?),
             "--shader-cache" => shader_cache = Some(args.next().ok_or("--shader-cache")?),
             "--eye" => eye = vec3(&args.next().ok_or("--eye")?)?,
@@ -353,12 +371,84 @@ fn main() -> Result<(), Error> {
         gpu.game_shader_draws(),
         asset.draws.len()
     );
+    if let Some(cid) = clip {
+        gpu.play_clip(cid, true, false, 0.0);
+    }
     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), at);
     gpu.update_pose(&queue, model, frame);
+
+    let mut vfx = VfxSystem::new(&device, &queue, &targets);
+    let vfx_camera = VfxCamera::from_view_proj(view, projection, eye);
+    if let Some((eepk_path, effect_id, ticks)) = &vfx_spec {
+        let eepk = EepkFile::parse(&game.read(eepk_path)?)?;
+        let deps = package_dependency_paths(&eepk, eepk_path);
+        let mut vfiles = HashMap::new();
+        for p in deps {
+            if game.cpk.toc.find(&p).is_some()
+                && let Ok(b) = game.read(&p)
+            {
+                vfiles.insert(p, b);
+            }
+        }
+        let pkg = build_vfx_package((0, 0), eepk_path, eepk, &|p| {
+            vfiles.get(p).map(Vec::as_slice)
+        });
+        vfx.load_package(&device, &queue, &pkg);
+        let mut cur_at = at - vfx_vel * (*ticks as f32);
+        let make_owner = |pos: Vec3, gpu: &mut CharaGpu| {
+            let m = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), pos);
+            gpu.update_pose(&queue, m, frame);
+            let fwd = (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize();
+            let mut map = HashMap::new();
+            map.insert(
+                0u32,
+                VfxOwnerState {
+                    fighter_id: 0,
+                    world_matrix: m,
+                    position: pos + Vec3::Y * 0.9,
+                    forward: fwd,
+                    up: Vec3::Y,
+                    ground_height: 0.0,
+                    scale: Vec3::ONE,
+                    visible: true,
+                    time_scale: 1.0,
+                    bones: gpu.bone_world_matrices(),
+                },
+            );
+            map
+        };
+        let owners0 = make_owner(cur_at, &mut gpu);
+        vfx.play(
+            &PlayVfxParams {
+                bank: 0,
+                package_id: 0,
+                effect_id: *effect_id,
+                owner_id: Some(0),
+                place: cur_at + Vec3::Y * 1.0,
+                direction: (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize(),
+                extra_euler: Vec3::ZERO,
+                ground_height: 0.0,
+            },
+            &owners0,
+            &vfx_camera,
+        );
+        for _ in 0..*ticks {
+            cur_at += vfx_vel;
+            let owners = make_owner(cur_at, &mut gpu);
+            vfx.update(1.0, &owners, &vfx_camera);
+        }
+        log::info!(
+            "VFX {}:{effect_id} after {ticks} ticks -> active (ptcl, trc, obj) = {:?}",
+            eepk_path,
+            vfx.active_counts()
+        );
+    }
+
     // Twice, because the first frame also works out the material values.
+    let fade = vfx.fighter_fade(0);
     for frame in ["first", "next"] {
         let started = std::time::Instant::now();
-        gpu.update_game_constants(&queue, &scene);
+        gpu.update_game_constants_with_fade(&queue, &scene, fade);
         if let Some(s) = &mut stage_gpu {
             s.update_game_constants(&queue, &scene);
         }
@@ -367,6 +457,7 @@ fn main() -> Result<(), Error> {
             started.elapsed()
         );
     }
+    vfx.prepare(&device, &queue, &scene, &vfx_camera, cache.as_mut());
 
     if let Some(s) = &stage_gpu {
         let (visible, all) = s.draws_in_view();
@@ -432,8 +523,11 @@ fn main() -> Result<(), Error> {
             gpu.draw(&mut pass, &pipeline, &camera_bg);
         }),
         ("depth copy", &|e| {
-            if stage.is_some_and(StageGpu::needs_scene_depth) {
+            if stage.is_some_and(StageGpu::needs_scene_depth) || vfx.has_draws() {
                 scene_depth.capture(&device, e, &depth_view);
+            }
+            if vfx.has_draws() {
+                vfx.capture_scene_color(&device, e, scene_color);
             }
         }),
         ("water", &|e| {
@@ -443,10 +537,11 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("blended stage", &|e| {
+            let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
             if let Some(s) = stage {
-                let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
+            vfx.draw(&mut pass);
         }),
         ("post-processing", &|e| post.draw(e, &color_view)),
     ];

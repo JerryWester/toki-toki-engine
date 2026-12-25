@@ -168,6 +168,10 @@ fn read_aabb(d: &[u8], off: usize) -> Result<Aabb> {
     })
 }
 
+pub(crate) fn decode_vertex(d: &[u8], off: usize, flags: u32) -> Result<EmdVertex> {
+    read_vertex(d, off, flags)
+}
+
 fn read_vertex(d: &[u8], mut o: usize, flags: u32) -> Result<EmdVertex> {
     use vertex_flags::*;
     let c = flags & COMPRESSED != 0;

@@ -53,13 +53,19 @@ pub enum VertexSource {
     Skinned,
     /// `stage::GpuVertex`, already in world space.
     Stage,
+    /// `vfx::VfxVertex`, dynamic/effect geometry (particles, traces, `#EMO` objects).
+    Vfx,
 }
+
+/// Bytes per [`crate::vfx::VfxVertex`].
+pub const VFX_VERTEX_SIZE: usize = 68;
 
 impl VertexSource {
     fn stride(self) -> u64 {
         match self {
             Self::Skinned => crate::chara::SKINNED_VERTEX_SIZE as u64,
             Self::Stage => crate::stage::STAGE_VERTEX_SIZE as u64,
+            Self::Vfx => VFX_VERTEX_SIZE as u64,
         }
     }
 
@@ -86,7 +92,7 @@ impl VertexSource {
         match (self, semantic, index) {
             (_, "POSITION", 0) => floats(0, 3),
             (_, "NORMAL", 0) => floats(12, 3),
-            (_, "TEXCOORD", 0) => floats(24, 2),
+            (Self::Skinned | Self::Stage, "TEXCOORD", 0) => floats(24, 2),
             (Self::Skinned, "BLENDINDICES", 0) => match (component_type, components) {
                 (2, 4) => Some((32, F::Sint32x4)),
                 (1, 4) => Some((32, F::Uint32x4)),
@@ -96,6 +102,10 @@ impl VertexSource {
             (Self::Stage, "TEXCOORD", 1) => floats(32, 2),
             (Self::Stage, "COLOR", 0) if component_type == FLOAT => Some((40, F::Unorm8x4)),
             (Self::Stage, "TANGENT", 0) => floats(44, 3),
+            (Self::Vfx, "TANGENT", 0) => floats(24, 3),
+            (Self::Vfx, "TEXCOORD", 0) => floats(36, 2),
+            (Self::Vfx, "TEXCOORD", 1) => floats(44, 2),
+            (Self::Vfx, "COLOR", 0) => floats(52, 4),
             _ => None,
         }
     }
@@ -583,6 +593,35 @@ pub(crate) fn write_mips(
     }
 }
 
+/// Per-draw animated overrides from `#EMA` material motion (`EmMaterialValue`)
+/// or `#ECF` / VFX object fade.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MaterialAnimOverrides {
+    pub colors: [Option<[f32; 4]>; 4],
+    pub uv_scrolls: [Option<[f32; 2]>; 4],
+}
+
+/// Active `#ECF` color fade state (`EmShaderContext::m_fade_color`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FadeColors {
+    /// `g_vFadeMulti_PS` (`xyz` = multiply/blend color, `w` = blend parameter).
+    pub multi: Vec4,
+    /// `g_vFadeRim_PS`.
+    pub rim: Vec4,
+    /// `g_vFadeAdd_PS`.
+    pub add: Vec4,
+}
+
+impl Default for FadeColors {
+    fn default() -> Self {
+        Self {
+            multi: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            rim: Vec4::ZERO,
+            add: Vec4::ZERO,
+        }
+    }
+}
+
 /// The material inputs of one draw.
 #[derive(Debug, Clone, Default)]
 pub struct DrawMaterial {
@@ -591,6 +630,8 @@ pub struct DrawMaterial {
     pub tiles: Vec<[f32; 2]>,
     /// See [`MaterialState::mirrored`].
     pub mirrored: bool,
+    /// Animated `.mat.ema` color/UV overrides.
+    pub anim: MaterialAnimOverrides,
 }
 
 /// A draw that uses a translated game technique.
@@ -790,6 +831,17 @@ impl GameDraw {
             slot.update(queue, &self.technique, frame, Some(&self.material));
         }
     }
+
+    /// Updates animated `.mat.ema` color/UV overrides on this draw and invalidates
+    /// cached material cbuffer bytes if changed.
+    pub fn set_anim_overrides(&mut self, anim: MaterialAnimOverrides) {
+        if self.material.anim != anim {
+            self.material.anim = anim;
+            for slot in &mut self.own {
+                slot.material = None;
+            }
+        }
+    }
 }
 
 /// Per-frame inputs shared by every game-shader draw of one model.
@@ -807,6 +859,10 @@ pub struct FrameConstants<'a> {
     pub hemisphere: HemisphereLight,
     /// Seconds of stage time; drives texture scrolling.
     pub time: f32,
+    /// Effect elapsed time (`g_ElapsedTime_VS/PS`, set by `Trace::vf02` and VFX `Object`).
+    pub elapsed_time: f32,
+    /// Active `#ECF` color fade (`g_vFadeMulti/Rim/Add_PS`).
+    pub fade: FadeColors,
     pub screen: (u32, u32),
     /// Bone palette; empty for unskinned models.
     pub skin: &'a [Mat4],
@@ -876,6 +932,7 @@ fn is_material_variable(name: &str) -> bool {
     base.starts_with("g_Material")
         || base.starts_with("g_TexScroll")
         || base.starts_with("g_vTexTile")
+        || base.starts_with("g_bVersatile")
         || matches!(
             base,
             "g_vLightDif0"
@@ -888,6 +945,11 @@ fn is_material_variable(name: &str) -> bool {
                 | "g_vRim"
                 | "g_Reflection"
                 | "g_vAlphaTest"
+                | "g_AlphaFade"
+                | "g_Incidence"
+                | "g_Gradient"
+                | "g_GlareCoeff"
+                | "g_ElapsedTime"
         )
 }
 
@@ -934,9 +996,42 @@ fn material_value(name: &str, frame: &FrameConstants, material: &DrawMaterial) -
         }
         "g_vTexTile01" => Some([tile(0), tile(1)].concat()),
         "g_vTexTile23" => Some([tile(2), tile(3)].concat()),
+        // VFX shader drivers (`EmShaderDriverParam.cpp`).
+        "g_AlphaFade" => Some(emm_values(emm, ["FadeInit", "FadeSpeed"], [0.0, 0.0]).to_vec()),
+        "g_Incidence" => Some(
+            [
+                emm_param(emm, "IncidencePower").unwrap_or(8.0),
+                emm_param(emm, "IncidenceAlphaBias").unwrap_or(1.0),
+                8.0,
+                0.0,
+            ]
+            .to_vec(),
+        ),
+        "g_Gradient" => {
+            Some(emm_values(emm, ["GradientInit", "GradientSpeed"], [0.0, 0.0]).to_vec())
+        }
+        "g_GlareCoeff" => Some(
+            emm_values(
+                emm,
+                ["GlareColR", "GlareColG", "GlareColB", "GlareColA"],
+                [1.0; 4],
+            )
+            .to_vec(),
+        ),
         _ => {
             if let Some(index) = base.strip_prefix("g_TexScroll") {
+                if let Ok(i) = index.parse::<usize>()
+                    && let Some(ov) = material.anim.uv_scrolls.get(i).and_then(|v| *v)
+                {
+                    return Some(vec![ov[0], ov[1], 0.0, 0.0]);
+                }
                 return Some(emm_indexed(emm, "TexScrl", index, ["U", "V"], [0.0; 2]).to_vec());
+            }
+            if let Some(index) = base.strip_prefix("g_MaterialCol")
+                && let Ok(i) = index.parse::<usize>()
+                && let Some(ov) = material.anim.colors.get(i).and_then(|v| *v)
+            {
+                return Some(ov.to_vec());
             }
             for (prefix, emm_prefix, suffixes, default) in [
                 ("g_MaterialCol", "MatCol", ["R", "G", "B", "A"], [1.0; 4]),
@@ -994,6 +1089,9 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
             Some(vec![w, h, 1.0 / w, 1.0 / h])
         }
         "g_SystemTime" => Some(vec![frame.time, 0.0, 0.0, 0.0]),
+        "g_ElapsedTime" => Some(vec![frame.elapsed_time, 0.0, 0.0, 0.0]),
+        "g_vScale" => Some(vec![1.0, 0.0, 0.0, 0.0]),
+        "g_vTone" => Some(vec![1.0, 1.0, 1.0, 0.0]),
         "g_vFog" => v4(lit.fog.parameter()),
         // Height fog off (`EmShaderContext`'s initial range); 1 everywhere.
         "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
@@ -1003,7 +1101,9 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vShadowMap" => v4(frame.shadow.map),
         "g_vShadowColor" => v4(lit.shadow.color.into()),
         "g_vShadowParam" => v4(frame.shadow.fade),
-        "g_vFadeMulti" => Some(vec![1.0, 1.0, 1.0, 0.0]),
+        "g_vFadeMulti" => v4(frame.fade.multi),
+        "g_vFadeRim" => v4(frame.fade.rim),
+        "g_vFadeAdd" => v4(frame.fade.add),
         "g_vAltFadeMulti" => Some(vec![1.0; 4]),
         // DynToon light: no colour without an added point light, base alpha 1.
         "g_vColor0" | "g_vColor1" | "g_vColor2" => Some(vec![0.0, 0.0, 0.0, 1.0]),
@@ -1070,8 +1170,18 @@ fn fill_material_values(
     frame: &FrameConstants,
     material: &DrawMaterial,
 ) {
+    let emm = material.emm.as_ref();
     for v in cb.variables.iter().filter(|v| v.used) {
-        if let Some(values) = material_value(&v.name, frame, material) {
+        if let Some(idx) = v
+            .name
+            .strip_prefix("g_bVersatile")
+            .and_then(|s| s.strip_suffix("_VS"))
+        {
+            let on = emm_param(emm, &format!("VsFlag{idx}")).unwrap_or(0.0) != 0.0;
+            if let Some(dst) = bytes.get_mut(v.offset as usize..v.offset as usize + 4) {
+                dst.copy_from_slice(&u32::from(on).to_le_bytes());
+            }
+        } else if let Some(values) = material_value(&v.name, frame, material) {
             put(bytes, v, &values);
         }
     }
@@ -1221,6 +1331,7 @@ mod tests {
             }),
             tiles: Vec::new(),
             mirrored: false,
+            anim: MaterialAnimOverrides::default(),
         }
     }
 
@@ -1241,6 +1352,8 @@ mod tests {
             light: lighting.stage_light,
             hemisphere: lighting.stage_hemisphere,
             time: 2.0,
+            elapsed_time: 0.0,
+            fade: FadeColors::default(),
             screen: (1280, 720),
             skin,
             overrides: &[],

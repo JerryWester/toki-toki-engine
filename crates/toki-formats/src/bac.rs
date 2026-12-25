@@ -180,16 +180,24 @@ pub struct BacBcmCallback {
     pub cancel_flags: u32,
 }
 
-/// Type `0x08`: VFX Effect (`0x30` bytes).
+/// Type `0x08`: VFX Effect (`0x30` bytes, `BacType08Effect`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacEffect {
     pub hdr: BacItemHeader,
-    pub eepk_type: u16,
-    pub skill_id: u16,
-    pub effect_id: u32,
-    pub bone_link: u32,
+    /// `m_bank08`: `0` = `BTL_CMN` / common, `1` = character, `3` = running skill, `0xA` = common.
+    pub bank: i16,
+    /// `m_bone0a`: body bone slot (`SLOT_BONES`).
+    pub bone: u16,
+    /// `m_skillId0c`: skill ID (when `bank != 3`).
+    pub skill_id: i32,
+    /// `m_effectId10`: effect entry ID inside the target `.eepk`.
+    pub effect_id: i32,
+    /// `m_posX14..Z1c`: local offset relative to the bone.
     pub pos: [f32; 3],
+    /// `m_rotX20..Z28`: Euler rotation angles.
     pub rot: [f32; 3],
+    /// `m_flags2c`: `0x1` = off, `0x2` = tilted, `0x4` = at target, `0x8` = allow replay,
+    /// `0x10` = only when shown, `0x20` = VS screen side, `0x40` = camera subject, `0x80` = local only.
     pub flags: u32,
 }
 
@@ -797,10 +805,10 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
                 let o = base + i * 0x30;
                 out.push(BacEffect {
                     hdr: BacItemHeader::parse(d, o)?,
-                    eepk_type: u16_at(d, o + 0x08)?,
-                    skill_id: u16_at(d, o + 0x0A)?,
-                    effect_id: u32_at(d, o + 0x0C)?,
-                    bone_link: u32_at(d, o + 0x10)?,
+                    bank: i16_at(d, o + 0x08)?,
+                    bone: u16_at(d, o + 0x0A)?,
+                    skill_id: i32_at(d, o + 0x0C)?,
+                    effect_id: i32_at(d, o + 0x10)?,
                     pos: f32s_at::<3>(d, o + 0x14)?,
                     rot: f32s_at::<3>(d, o + 0x20)?,
                     flags: u32_at(d, o + 0x2C)?,

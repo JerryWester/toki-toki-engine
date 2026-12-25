@@ -22,7 +22,8 @@
 | **Loading Screen** | **Placeholder** (procedural fullscreen WebGPU spinner) | `crates/toki-render/src/{loading.rs,shaders/loading.wgsl}`, `web/` | `XG::Game::Battle::DemoLoading` |
 | Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair / Face Physics | Not implemented (rigid rest pose) | — | `.scd`, `FpfFile` / `FpfOperator` |
-| VFX / Particles / Audio / HUD | Not implemented | — | `MassPtcl`, `HudCockpit`, CRIWARE ADX2 |
+| VFX & Particles | **Partly ported (2D)** (`#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`, `#EMO`, `#EMA`, `#ECF` parsers; game-shader VFX runtime with live `SceneColor` refraction, LOD `[fade_near, fade_far]` culling, `#ECF` character color fades, and rollback-safe battle observer for auras, hit/guard/stamina-break sparks, vanishes, and speed lines) | `crates/toki-formats/src/{ers,aur,eepk,emp,etr,emo,ema,ecf}.rs`, `crates/toki-render/src/vfx/*` | `DBXV2/Game/Vfx/*`, `xgcore/Eva/EmParticle*`, `EmTrace*`, `EmObject*`, `IEmColorFadeEngine` |
+| Audio / HUD | Not implemented | — | `HudCockpit`, CRIWARE ADX2 |
 | Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. No WebRTC, matchmaking or menu; player 2 cannot change the lock-on | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
@@ -197,8 +198,15 @@
   - Not covered: the scene-box fit of `CommonSceneShadow` (`.spm` 0x16c, 0x368-0x380, for stages that set a scene box); blended materials cast nothing here, while the game's rule for them is not traced; draws on the engine's fallback shaders do not receive shadows.
   - Checked on `BFcel` against the reference videos: shadowed arena floor has about the same brightness (132 to 155 of 255), and against a video of the camera orbiting the fighter with the unmodded game: the lit floor brightens and darkens over the same range with the view direction (199 to 234 here, 201 to 239 in the game) and shadowed floor sits at 0.65 to 0.75 of it in both. The earlier videos were recorded with a mod that changes character models, so use the orbit videos for fighters.
 
-### 3.3 VFX & Particles — Not Implemented
-- No parser or renderer yet for `.eepk`, `.emp`, `.etr`, `.ecf` (auras, ki blasts, hit sparks, speed lines, dust, destruction debris; `MassPtcl`).
+### 3.3 VFX & Particles (`crates/toki-formats/src/{ers,aur,eepk,emp,etr,emo,ema,ecf}.rs`, `crates/toki-render/src/vfx/*`) — Partial
+- **Ported (2D):**
+  - Binary parsers reading assets directly in place from `orig/data.cpk`: `vfx_spec.ers` (`#ERS`), `aura_setting.aur` (`#AUR`), `.eepk` (`#EPK`), `.emp` (`#EMP`), `.etr` (`#ETR`), `.emo` (`#EMO`), `.ema` (`#EMA`), and `.ecf` (`#ECF`), plus `BAC Type 0x08` (`BacEffect`) and `Type 0x13` (`BacAuraEffect`).
+  - General game-shader VFX renderer (`VfxSystem`) translating and executing the game's own techniques (`ParticleDecal`, `ParticleDecalPT`, `SoftParticleDecal`, `T1_VFX`, `T1_VFX_MTN`, `T1_VFX_MTN_REFRACT`, `T1_VFX_TRC_RI`, `ScreenRefract`, `ParticleRefract`), backed by live `SceneDepth` (`SamplerAlphaDepth`) and `SceneColor` (`SamplerCurrentScene`) captures before the translucent VFX pass.
+  - Distance-gated LOD `[fade_near, fade_far]` culling & `FADE_NEAR_FAR` (`0x10000`) smooth fading (`EffectTransform`), EMP node/emitter/modifier runtime (`0x000`, `0x100..0x104`, `0x200..0x205`, modifiers `1..5/7/9/11`), `#ETR` ribbons, `#EMO` + `.obj.ema` / `.mat.ema` meshes, and `#ECF` character color fades driving `g_vFadeMulti/Rim/Add_PS`.
+  - Rollback-safe `BattleVfxObserver` (strictly render-side, zero `toki-sim` mutations) dispatching boost-dash / burst-dash auras (`BTL_AURA`), step-vanish & Z-vanish effects (`BTL_CMN:80/81/83/490..493`), light/heavy/smash/guard/Just-Guard/stamina-break hit sparks (`BTL_CMN:0/2/5/9/...`), and flying speed lines (`BTL_CMN:40/41`).
+- **Remaining follow-ups:**
+  - Character vanish scanline slicing (`BAC Type 0x17`, `TransparencyEffect2`) on fighter toon shaders.
+  - Pool kind `3` (`Light` dynamic point lights / `DynToon` light injection), `MassPtcl` GPU particles, screen-flash / glare MRT bloom (`GlareCol*`), and skill/projectile `.eepk` packages (depends on 2B `#BSA`).
 
 ### 3.4 Post-processing (`crates/toki-render/src/post.rs`, `post.wgsl`) — Partial
 - **Ported:** the scene is drawn into an offscreen gamma-space image (so blending is in gamma space, like the game's), then a fullscreen pass applies the stage's colour matrix from its `.spm` (0x11c-0x15c): saturation, scale, contrast, offset, colour temperature and tint, in the order of `sub_1800706d0` in `render_pass_x64.dll`.
