@@ -1,16 +1,24 @@
 //! Battle asset loading: reads the stage and fighter models straight out of a CPK
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
+use toki_formats::aur::AurFile;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
 };
 use toki_formats::chara::CharaAsset;
 use toki_formats::collision::layer;
+use toki_formats::eepk::EepkFile;
+use toki_formats::ers::ErsFile;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
+use toki_render::vfx::VfxPackageAsset;
+use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
+
+const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
+const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
 
 /// Default 1v1 roster loaded from `data.cpk`: P1 Goku (costume 0) vs P2 Vegeta (costume 0).
 pub const DEFAULT_FIGHTERS: &[(u32, &str, u32)] = &[(0, "GOK", 0), (1, "VGT", 0)];
@@ -31,6 +39,14 @@ pub struct BattleBundle {
     pub shaders: Option<ShaderArchive>,
     /// Shader translations saved by an earlier run.
     pub saved_shaders: WgslCache,
+    /// Loaded `.eepk` VFX packages (`BTL_CMN`, `BTL_AURA`, stage, character).
+    pub vfx_packages: Vec<VfxPackageAsset>,
+    /// `data/system/aura_setting.aur`.
+    pub aura_setting: Option<AurFile>,
+    /// Stage VFX ID in `vfx_spec.ers` group `1`, or `-1`.
+    pub stage_vfx_id: i32,
+    /// `(fighter_id, cms_id, costume, chara_vfx_id)` for each loaded character.
+    pub fighter_vfx: Vec<(u32, u32, u32, i32)>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -89,6 +105,62 @@ impl CameraFiles {
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
         Some((model.size, CameraParams::from_table(&self.table, ids)?))
     }
+
+    /// Character CMS ID (`char_model_spec.cms`), used by `aura_setting.aur` and `vfx_spec.ers`.
+    pub fn cms_id(&self, code: &str) -> Option<u32> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        (model.id >= 0).then_some(model.id as u32)
+    }
+}
+
+type VfxTargets = (Vec<((i16, i32), String)>, i32, Vec<(u32, u32, u32, i32)>);
+
+/// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
+/// active stage `BG_*`, and any character `.eepk` listed in `vfx_spec.ers`).
+fn collect_vfx_targets(
+    ers: Option<&ErsFile>,
+    stage_code: &str,
+    characters: &[(u32, CharaAsset)],
+    camera: Option<&CameraFiles>,
+) -> VfxTargets {
+    let mut targets: Vec<((i16, i32), String)> = Vec::new();
+    let cmn_path = ers
+        .and_then(|e| e.find(0, 0))
+        .map(|e| e.cpk_path())
+        .unwrap_or_else(|| "data/vfx/cmn/BTL_CMN.eepk".to_owned());
+    targets.push(((0, 0), cmn_path));
+
+    let aura_path = ers
+        .and_then(|e| e.find(0, 1))
+        .map(|e| e.cpk_path())
+        .unwrap_or_else(|| "data/vfx/cmn/BTL_AURA.eepk".to_owned());
+    targets.push(((0, 1), aura_path));
+
+    let mut stage_vfx_id = -1i32;
+    if let Some(entry) = ers.and_then(|e| e.find_by_name(1, stage_code)) {
+        stage_vfx_id = entry.id as i32;
+        targets.push(((1, stage_vfx_id), entry.cpk_path()));
+    }
+
+    let mut fighter_vfx = Vec::new();
+    for (fighter_id, chara) in characters {
+        let cms_id = camera.and_then(|c| c.cms_id(&chara.code)).unwrap_or(0);
+        let chara_entry = ers
+            .and_then(|e| e.find(2, cms_id as u16))
+            .or_else(|| ers.and_then(|e| e.find_by_name(2, &chara.code)));
+        let chara_vfx_id = if let Some(entry) = chara_entry {
+            let id = entry.id as i32;
+            if !targets.iter().any(|(k, _)| *k == (2, id)) {
+                targets.push(((2, id), entry.cpk_path()));
+            }
+            id
+        } else {
+            -1
+        };
+        fighter_vfx.push((*fighter_id, cms_id, chara.costume, chara_vfx_id));
+    }
+
+    (targets, stage_vfx_id, fighter_vfx)
 }
 
 /// Simulation parameters derived from a loaded stage.
@@ -187,12 +259,11 @@ pub fn load_battle_from_cpk(
     };
 
     let ep = eve_map_path(code);
-    if cpk.toc.find(&ep).is_some() {
-        if let Ok(eve_bytes) = cpk.read(&ep) {
-            if let Ok(eve_fmp) = Fmp::parse(&eve_bytes) {
-                def.add_markers_from_fmp(&eve_fmp);
-            }
-        }
+    if cpk.toc.find(&ep).is_some()
+        && let Ok(eve_bytes) = cpk.read(&ep)
+        && let Ok(eve_fmp) = Fmp::parse(&eve_bytes)
+    {
+        def.add_markers_from_fmp(&eve_fmp);
     }
 
     let mut stage_files = HashMap::new();
@@ -256,12 +327,50 @@ pub fn load_battle_from_cpk(
         None
     };
 
+    let ers = cpk
+        .read(VFX_SPEC_PATH)
+        .ok()
+        .and_then(|b| ErsFile::parse(&b).ok());
+    let aura_setting = cpk
+        .read(AURA_SETTING_PATH)
+        .ok()
+        .and_then(|b| AurFile::parse(&b).ok());
+    let (vfx_targets, stage_vfx_id, fighter_vfx) =
+        collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let mut vfx_packages = Vec::new();
+    for (key, eepk_path) in vfx_targets {
+        let Ok(eepk_bytes) = cpk.read(&eepk_path) else {
+            log::warn!("VFX package not found: {eepk_path}");
+            continue;
+        };
+        let Ok(eepk) = EepkFile::parse(&eepk_bytes) else {
+            log::warn!("VFX package failed to parse: {eepk_path}");
+            continue;
+        };
+        let deps = package_dependency_paths(&eepk, &eepk_path);
+        let mut files = HashMap::new();
+        for p in deps {
+            if cpk.toc.find(&p).is_some()
+                && let Ok(bytes) = cpk.read(&p)
+            {
+                files.insert(p, bytes);
+            }
+        }
+        vfx_packages.push(build_vfx_package(key, &eepk_path, eepk, &|p| {
+            files.get(p).map(Vec::as_slice)
+        }));
+    }
+
     Ok(BattleBundle {
         stage,
         characters,
         camera,
         shaders,
         saved_shaders: crate::shader_store::load(),
+        vfx_packages,
+        aura_setting,
+        stage_vfx_id,
+        fighter_vfx,
     })
 }
 
@@ -400,12 +509,50 @@ pub async fn load_battle_from_web_file(
     }
     let shaders = shader_archive(shader_files);
 
+    let ers = read_web_entry(file, &toc, VFX_SPEC_PATH)
+        .await
+        .ok()
+        .and_then(|b| ErsFile::parse(&b).ok());
+    let aura_setting = read_web_entry(file, &toc, AURA_SETTING_PATH)
+        .await
+        .ok()
+        .and_then(|b| AurFile::parse(&b).ok());
+    let (vfx_targets, stage_vfx_id, fighter_vfx) =
+        collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let mut vfx_packages = Vec::new();
+    for (key, eepk_path) in vfx_targets {
+        let Ok(eepk_bytes) = read_web_entry(file, &toc, &eepk_path).await else {
+            log::warn!("VFX package not found: {eepk_path}");
+            continue;
+        };
+        let Ok(eepk) = EepkFile::parse(&eepk_bytes) else {
+            log::warn!("VFX package failed to parse: {eepk_path}");
+            continue;
+        };
+        let deps = package_dependency_paths(&eepk, &eepk_path);
+        let mut files = HashMap::new();
+        for p in deps {
+            if toc.find(&p).is_some()
+                && let Ok(bytes) = read_web_entry(file, &toc, &p).await
+            {
+                files.insert(p, bytes);
+            }
+        }
+        vfx_packages.push(build_vfx_package(key, &eepk_path, eepk, &|p| {
+            files.get(p).map(Vec::as_slice)
+        }));
+    }
+
     Ok(BattleBundle {
         stage,
         characters,
         camera,
         shaders,
         saved_shaders: crate::shader_store::load().await,
+        vfx_packages,
+        aura_setting,
+        stage_vfx_id,
+        fighter_vfx,
     })
 }
 

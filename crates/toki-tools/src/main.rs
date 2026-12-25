@@ -24,8 +24,8 @@
 //! toki-cpk hitboxes <CODE>...
 //! ```
 
-use std::collections::HashMap;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 
@@ -51,7 +51,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     e.stored_size,
                     e.extract_size,
                     e.path,
-                    if e.is_compressed() { "  [CRILAYLA]" } else { "" }
+                    if e.is_compressed() {
+                        "  [CRILAYLA]"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -78,7 +82,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
                 let ascii: String = chunk
                     .iter()
-                    .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+                    .map(|&b| {
+                        if (0x20..0x7F).contains(&b) {
+                            b as char
+                        } else {
+                            '.'
+                        }
+                    })
                     .collect();
                 println!("{:08X}  {:<48} {}", start + i * 16, hex.join(" "), ascii);
             }
@@ -120,7 +130,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let magic: String = data
                     .iter()
                     .take(4)
-                    .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+                    .map(|&b| {
+                        if (0x20..0x7F).contains(&b) {
+                            b as char
+                        } else {
+                            '.'
+                        }
+                    })
                     .collect();
                 println!("{magic:<6} {:>10} {}", data.len(), e.path);
             }
@@ -141,7 +157,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     vertex_stride(sub.vertex_flags),
                     sub.vertices.len(),
                     tris,
-                    sub.texture_defs.iter().map(|t| t.texture_index).collect::<Vec<_>>(),
+                    sub.texture_defs
+                        .iter()
+                        .map(|t| t.texture_index)
+                        .collect::<Vec<_>>(),
                 );
             }
             let emm_path = path.replace(".nsk", ".emm");
@@ -156,7 +175,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let emb = Emb::parse(&bytes)?;
                 for (i, e) in emb.entries.iter().enumerate() {
                     match dds::decode_dds(&e.data) {
-                        Ok(img) => println!("  texture[{i}] {}x{} mips={}", img.width, img.height, img.mips.len()),
+                        Ok(img) => println!(
+                            "  texture[{i}] {}x{} mips={}",
+                            img.width,
+                            img.height,
+                            img.mips.len()
+                        ),
                         Err(err) => println!("  texture[{i}] {} bytes: {err}", e.data.len()),
                     }
                 }
@@ -172,7 +196,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let fwd = o.transform.z_axis;
                 println!(
                     "  [{i:2}] {:<24} pos=({:7.2},{:6.2},{:7.2}) z_axis=({:5.2},{:5.2},{:5.2}) ent={}",
-                    o.name, p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, o.entities.len()
+                    o.name,
+                    p.x,
+                    p.y,
+                    p.z,
+                    fwd.x,
+                    fwd.y,
+                    fwd.z,
+                    o.entities.len()
                 );
             }
         }
@@ -197,7 +228,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(clip) = ean.clip(idx) {
                     println!(
                         "  clip[{idx}] {} frames={} param={:#x} nodes={}",
-                        clip.name, clip.frame_count, clip.param, clip.nodes.len()
+                        clip.name,
+                        clip.frame_count,
+                        clip.param,
+                        clip.nodes.len()
                     );
                     for n in clip.nodes.iter().take(20) {
                         let bind = ean.skeleton.bones.get(n.bone_index).map(|b| b.relative);
@@ -221,7 +255,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(c) = c {
                         println!(
                             "  [{i:3}] {:<28} frames={:<4} nodes={:<3} param={:#x}",
-                            c.name, c.frame_count, c.nodes.len(), c.param
+                            c.name,
+                            c.frame_count,
+                            c.nodes.len(),
+                            c.param
                         );
                     }
                 }
@@ -262,7 +299,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("bcm") => {
             use toki_formats::bcm::BcmFile;
-            let path = args.get(1).ok_or("usage: bcm <path.bcm> [parent_idx | plays <bac_id>...]")?;
+            let path = args
+                .get(1)
+                .ok_or("usage: bcm <path.bcm> [parent_idx | plays <bac_id>...]")?;
             let bcm = BcmFile::parse(&cpk.read(path)?)?;
             println!(
                 "{path}: {} entries (offset={:#x})",
@@ -286,7 +325,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let parent_idx: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
                 for e in bcm.children_of(parent_idx) {
-                    println!("  idx={:<6}{} child={:?}", e.index, describe_bcm(e), e.child);
+                    println!(
+                        "  idx={:<6}{} child={:?}",
+                        e.index,
+                        describe_bcm(e),
+                        e.child
+                    );
                 }
             }
         }
@@ -318,8 +362,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for (ty, p) in set.iter() {
                     println!(
                         "    {ty:?}: {} model={} model2={} texture={} shader={} flags={:#x} hide={:#x} hide_mats={:#x} files={:?} colors={:?}",
-                        p.code, p.model, p.model2, p.texture, p.shader, p.flags, p.hide_parts, p.hide_mats, p.files,
-                        p.colors.iter().map(|c| (c.group, c.color)).collect::<Vec<_>>(),
+                        p.code,
+                        p.model,
+                        p.model2,
+                        p.texture,
+                        p.shader,
+                        p.flags,
+                        p.hide_parts,
+                        p.hide_mats,
+                        p.files,
+                        p.colors
+                            .iter()
+                            .map(|c| (c.group, c.color))
+                            .collect::<Vec<_>>(),
                     );
                     for x in &p.physics {
                         println!("      physics: {x:?}");
@@ -328,11 +383,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for (id, g) in bcs.part_colors.iter().enumerate() {
                 if let Some(g) = g {
-                    println!("  colors {id} {:?}: {} choices, first {:?}", g.name, g.colors.len(), g.colors.first());
+                    println!(
+                        "  colors {id} {:?}: {} choices, first {:?}",
+                        g.name,
+                        g.colors.len(),
+                        g.colors.first()
+                    );
                 }
             }
             for (id, b) in bcs.bodies.iter().enumerate() {
-                println!("  body {id}: {:?}", b.iter().map(|s| (s.bone.as_str(), s.scale)).collect::<Vec<_>>());
+                println!(
+                    "  body {id}: {:?}",
+                    b.iter()
+                        .map(|s| (s.bone.as_str(), s.scale))
+                        .collect::<Vec<_>>()
+                );
             }
         }
         Some("chara") => {
@@ -344,7 +409,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let costume: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
             let start = std::time::Instant::now();
             let bcs = toki_formats::bcs::Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
-            let def = CharaDef::resolve(&cpk.toc, code, costume, &bcs).ok_or("character or part set not found")?;
+            let def = CharaDef::resolve(&cpk.toc, code, costume, &bcs)
+                .ok_or("character or part set not found")?;
             let mut files = HashMap::new();
             for p in def.required_paths() {
                 files.insert(p.clone(), cpk.read(&p)?);
@@ -352,10 +418,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let main_esk = Esk::parse(&files[&def.esk])?;
             let main_bw = main_esk.bind_world_matrices();
             for name in ["b_C_Pelvis", "b_C_Spine1", "b_C_Chest", "b_C_Head"] {
-                if let Some((i, b)) = main_esk.bones.iter().enumerate().find(|(_, b)| b.name == name) {
-                    println!("  main {name:<12} bind_pos={:?} inv_bind_t={:?}",
+                if let Some((i, b)) = main_esk
+                    .bones
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.name == name)
+                {
+                    println!(
+                        "  main {name:<12} bind_pos={:?} inv_bind_t={:?}",
                         main_bw[i].w_axis.truncate(),
-                        b.inv_bind.map(|m| m.w_axis.truncate()));
+                        b.inv_bind.map(|m| m.w_axis.truncate())
+                    );
                 }
             }
             for part in &def.parts {
@@ -363,16 +436,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
                 for (_, _, sub) in emd.submeshes() {
                     for v in &sub.vertices {
-                        for k in 0..3 { mn[k] = mn[k].min(v.position[k]); mx[k] = mx[k].max(v.position[k]); }
+                        for k in 0..3 {
+                            mn[k] = mn[k].min(v.position[k]);
+                            mx[k] = mx[k].max(v.position[k]);
+                        }
                     }
                 }
-                println!("  part {:<22} raw_emd_y=[{:.3}..{:.3}] scd_esk={:?}", part.name, mn[1], mx[1], part.scd_esk.is_some());
+                println!(
+                    "  part {:<22} raw_emd_y=[{:.3}..{:.3}] scd_esk={:?}",
+                    part.name,
+                    mn[1],
+                    mx[1],
+                    part.scd_esk.is_some()
+                );
                 if let Some(sp) = &part.scd_esk {
                     let scd = Esk::parse(&files[sp])?;
                     let sbw = scd.bind_world_matrices();
                     for (i, b) in scd.bones.iter().enumerate().take(8) {
-                        println!("    scd[{i:2}] {:<20} p={:?} rel_p={:?} bw={:?} inv_t={:?}",
-                            b.name, b.parent, &b.relative.position[..3], sbw[i].w_axis.truncate(), b.inv_bind.map(|m| m.w_axis.truncate()));
+                        println!(
+                            "    scd[{i:2}] {:<20} p={:?} rel_p={:?} bw={:?} inv_t={:?}",
+                            b.name,
+                            b.parent,
+                            &b.relative.position[..3],
+                            sbw[i].w_axis.truncate(),
+                            b.inv_bind.map(|m| m.w_axis.truncate())
+                        );
                     }
                 }
             }
@@ -385,10 +473,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 chara.triangle_count(),
                 chara.textures.len(),
                 chara.ean.as_ref().map(|e| e.non_empty_count()).unwrap_or(0),
-                chara.idle_clip().map(|c| (&c.name, c.frame_count, c.nodes.len())),
+                chara
+                    .idle_clip()
+                    .map(|c| (&c.name, c.frame_count, c.nodes.len())),
                 start.elapsed().as_millis(),
             );
-            let mats = evaluate_skin_matrices(&chara.skeleton, &chara.inv_bind, chara.idle_clip(), 0.0);
+            let mats =
+                evaluate_skin_matrices(&chara.skeleton, &chara.inv_bind, chara.idle_clip(), 0.0);
             for d in &chara.draws {
                 let (mut mn, mut mx) = (f32::MAX, f32::MIN);
                 let mut max_w_err = 0.0f32;
@@ -397,14 +488,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut sp = glam::Vec3::ZERO;
                     for k in 0..4 {
                         if v.bone_weights[k] > 0.0 {
-                            sp += mats[v.bone_indices[k] as usize].transform_point3(p) * v.bone_weights[k];
+                            sp += mats[v.bone_indices[k] as usize].transform_point3(p)
+                                * v.bone_weights[k];
                         }
                     }
-                    mn = mn.min(sp.y); mx = mx.max(sp.y);
+                    mn = mn.min(sp.y);
+                    mx = mx.max(sp.y);
                     let wsum: f32 = v.bone_weights.iter().sum();
                     max_w_err = max_w_err.max((wsum - 1.0).abs());
                 }
-                println!("  draw {:<38} skinned_y=[{mn:.3}..{mx:.3}] dyt_band={} eye={}", d.name, d.material.dyt_band, d.material.is_eye);
+                println!(
+                    "  draw {:<38} skinned_y=[{mn:.3}..{mx:.3}] dyt_band={} eye={}",
+                    d.name, d.material.dyt_band, d.material.is_eye
+                );
             }
         }
         Some("costumes") => {
@@ -447,15 +543,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("stage") => {
             use toki_formats::fmp::Fmp;
-            use toki_formats::stage::{
-                StageDef, build_stage, eve_map_path, map_path,
-            };
+            use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
             use toki_formats::stage_list::DEFAULT_STAGE;
 
-            let code = args
-                .get(1)
-                .map(String::as_str)
-                .unwrap_or(DEFAULT_STAGE);
+            let code = args.get(1).map(String::as_str).unwrap_or(DEFAULT_STAGE);
             let start = std::time::Instant::now();
             let mp = map_path(code);
             let mut def = if cpk.toc.find(&mp).is_some() {
@@ -513,12 +604,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if wanted.is_some_and(|id| id != e.id) {
                     continue;
                 }
-                let versions = if wanted.is_some() { e.sub_entries.len() } else { 1 };
+                let versions = if wanted.is_some() {
+                    e.sub_entries.len()
+                } else {
+                    1
+                };
                 for (k, s) in e.sub_entries[..versions].iter().enumerate() {
+                    let fx: Vec<String> = s
+                        .hit_effects()
+                        .iter()
+                        .filter(|e| e.effect_id >= 0)
+                        .map(|e| format!("{}:{}:{}", e.place, e.effect_id, e.bone))
+                        .collect();
                     println!(
-                        "{:>5}.{k} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x}",
-                        e.id, s.damage_type, s.damage_amount, s.push_speed, s.push_decay,
-                        s.launch, s.launch_accel_y, s.invincible_time, s.status, s.flags
+                        "{:>5}.{k} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x} vfx=[{}]",
+                        e.id,
+                        s.damage_type,
+                        s.damage_amount,
+                        s.push_speed,
+                        s.push_decay,
+                        s.launch,
+                        s.launch_accel_y,
+                        s.invincible_time,
+                        s.status,
+                        s.flags,
+                        fx.join(",")
                     );
                 }
             }
@@ -550,6 +660,735 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             for script in script {
                 report_moves(&mut cpk, code, distance.parse()?, script)?;
+            }
+        }
+        Some("ers") => {
+            use toki_formats::ers::ErsFile;
+            let ers = ErsFile::parse(&cpk.read("data/vfx/vfx_spec.ers")?)?;
+            for g in ers.groups.iter().flatten() {
+                println!("group[{}]: {} entries", g.index, g.entries.len());
+                for e in g.entries.iter().take(20) {
+                    println!("  id={:<4} name={:<8} path={}", e.id, e.name, e.path);
+                }
+            }
+        }
+        Some("aur") => {
+            use toki_formats::aur::AurFile;
+            let aur = AurFile::parse(&cpk.read("data/system/aura_setting.aur")?)?;
+            println!(
+                "aura_setting.aur: {} auras, {} types ({:?}), {} chara mappings",
+                aur.auras.len(),
+                aur.type_names.len(),
+                aur.type_names,
+                aur.charas.len()
+            );
+            for a in aur.auras.iter().take(12) {
+                let ids: Vec<String> = a
+                    .effects
+                    .iter()
+                    .map(|e| format!("{}:{}", e.aura_type, e.effect_id))
+                    .collect();
+                println!("  aura[{:2}] {}", a.id, ids.join(" "));
+            }
+            for c in aur.charas.iter().take(20) {
+                println!(
+                    "  chara id={:<3} costume={:<2} aura={:<2} glare={}",
+                    c.chara_id, c.costume, c.aura_id, c.glare
+                );
+            }
+        }
+        Some("eepk") => {
+            use toki_formats::eepk::EepkFile;
+            let path = args
+                .get(1)
+                .ok_or("usage: eepk <path.eepk> [effect_id]...")?;
+            let ids: Vec<usize> = args[2..].iter().filter_map(|s| parse_num(s)).collect();
+            let eepk = EepkFile::parse(&cpk.read(path)?)?;
+            println!(
+                "{path}: {} pools, {} effect slots",
+                eepk.pools.len(),
+                eepk.effects.len()
+            );
+            for p in &eepk.pools {
+                println!(
+                    "  pool {:?}: size={} elems={} coll={:?} mat={:?} tex={:?}",
+                    p.kind,
+                    p.pool_size,
+                    p.elements.len(),
+                    p.collection_file,
+                    p.material_file,
+                    p.texture_file
+                );
+            }
+            for id in &ids {
+                match eepk.effect(*id) {
+                    Some(eff) => {
+                        println!(
+                            "  effect[{id}] (id={}): {} spawns",
+                            eff.id,
+                            eff.spawns.len()
+                        );
+                        for s in &eff.spawns {
+                            println!(
+                                "    pool={:?} res={} attach={} turn={} rel={} axis={} delay={} mot={} f20={:#x} f24={:#x} off={:?} scale={:?} loop={}..{} bone={:?}",
+                                s.pool_kind(),
+                                s.resource_index,
+                                s.attach_type,
+                                s.turn_mode,
+                                s.release_mode,
+                                s.axis,
+                                s.delay_frames,
+                                s.motion_id,
+                                s.flags20,
+                                s.flags24,
+                                s.offset,
+                                s.scale,
+                                s.loop_start,
+                                s.loop_end,
+                                s.bone_name
+                            );
+                        }
+                    }
+                    None => println!("  effect[{id}] <empty>"),
+                }
+            }
+        }
+        Some("vfx-audit") => {
+            use toki_formats::{
+                ecf::EcfFile,
+                eepk::{EepkFile, PoolKind},
+                ema::EmaFile,
+                emb::Emb,
+                emo::EmoFile,
+                emp::EmpFile,
+                etr::EtrFile,
+            };
+            let target = args
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("data/vfx/cmn/BTL_CMN.eepk");
+            let dir = target
+                .rsplit_once('/')
+                .map(|(d, _)| format!("{d}/"))
+                .unwrap_or_default();
+            let eepk = EepkFile::parse(&cpk.read(target)?)?;
+            println!(
+                "Auditing {target} ({} active effects)...",
+                eepk.effects.iter().flatten().count()
+            );
+            for p in &eepk.pools {
+                match p.kind {
+                    PoolKind::Particle => {
+                        if let Some(c) = &p.collection_file {
+                            let emb = Emb::parse(&cpk.read(&format!("{dir}{c}"))?)?;
+                            let (mut ok, mut err, mut nodes) = (0, 0, 0);
+                            for e in &emb.entries {
+                                match EmpFile::parse(&e.data) {
+                                    Ok(emp) => {
+                                        ok += 1;
+                                        nodes += emp.roots.len();
+                                    }
+                                    Err(ex) => {
+                                        err += 1;
+                                        println!("  EMP err {:?}: {ex}", e.name);
+                                    }
+                                }
+                            }
+                            println!("  Particles ({c}): {ok} ok, {err} err, {nodes} root nodes");
+                        }
+                    }
+                    PoolKind::Trace => {
+                        if let Some(c) = &p.collection_file {
+                            let emb = Emb::parse(&cpk.read(&format!("{dir}{c}"))?)?;
+                            let (mut ok, mut err, mut ems) = (0, 0, 0);
+                            for e in &emb.entries {
+                                match EtrFile::parse(&e.data) {
+                                    Ok(etr) => {
+                                        ok += 1;
+                                        ems += etr.emitters.len();
+                                    }
+                                    Err(ex) => {
+                                        err += 1;
+                                        println!("  ETR err {:?}: {ex}", e.name);
+                                    }
+                                }
+                            }
+                            println!("  Traces ({c}): {ok} ok, {err} err, {ems} emitters");
+                        }
+                    }
+                    PoolKind::ColorFade => {
+                        if let Some(c) = &p.collection_file {
+                            let emb = Emb::parse(&cpk.read(&format!("{dir}{c}"))?)?;
+                            let (mut ok, mut err) = (0, 0);
+                            for e in &emb.entries {
+                                match EcfFile::parse(&e.data) {
+                                    Ok(_) => ok += 1,
+                                    Err(ex) => {
+                                        err += 1;
+                                        println!("  ECF err {:?}: {ex}", e.name);
+                                    }
+                                }
+                            }
+                            println!("  ColorFades ({c}): {ok} ok, {err} err");
+                        }
+                    }
+                    PoolKind::Object => {
+                        let (mut emo_ok, mut ema_ok, mut err) = (0, 0, 0);
+                        for el in &p.elements {
+                            for f in &el.files {
+                                let full = format!("{dir}{}", f.name);
+                                if f.kind == 0 {
+                                    match cpk.read(&full).and_then(|b| Ok(EmoFile::parse(&b)?)) {
+                                        Ok(_) => emo_ok += 1,
+                                        Err(ex) => {
+                                            err += 1;
+                                            println!("  EMO err {full}: {ex}");
+                                        }
+                                    }
+                                } else if f.kind == 3 {
+                                    match cpk.read(&full).and_then(|b| Ok(EmaFile::parse(&b)?)) {
+                                        Ok(_) => ema_ok += 1,
+                                        Err(ex) => {
+                                            err += 1;
+                                            println!("  EMA err {full}: {ex}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        println!("  Objects: {emo_ok} EMO ok, {ema_ok} EMA ok, {err} err");
+                    }
+                    PoolKind::Light => {
+                        println!("  Lights: {} elements", p.elements.len());
+                    }
+                }
+            }
+        }
+        Some("vfx-shaders") => {
+            use std::collections::BTreeSet;
+            use toki_formats::emb::Emm;
+            use toki_formats::shader_archive::{ShaderArchive, archive_paths};
+            let mut archive = ShaderArchive::new();
+            let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            for p in &paths {
+                archive.add_file(&cpk.read(p)?)?;
+            }
+            let mut wanted = BTreeSet::new();
+            for name in [
+                "T1_VFX",
+                "T1_VFX_MTN",
+                "T1_VFX_MTN_REFRACT",
+                "T1_VFX_TRC_RI",
+            ] {
+                wanted.insert(name.to_owned());
+            }
+            for emm_path in [
+                "data/vfx/cmn/BTL_AURA.ptcl.emm",
+                "data/vfx/cmn/BTL_AURA.trc.emm",
+                "data/vfx/cmn/BTL_CMN.ptcl.emm",
+                "data/vfx/cmn/BTL_CMN.trc.emm",
+            ] {
+                if let Ok(bytes) = cpk.read(emm_path)
+                    && let Ok(emm) = Emm::parse(&bytes)
+                {
+                    let mut uniq = BTreeSet::new();
+                    for m in &emm.materials {
+                        uniq.insert(m.shader.clone());
+                        wanted.insert(m.shader.clone());
+                    }
+                    println!(
+                        "{emm_path}: {} mats, shaders={:?}",
+                        emm.materials.len(),
+                        uniq
+                    );
+                }
+            }
+            for tech_name in &wanted {
+                if let Some(t) = archive.technique(tech_name)
+                    && let Ok((vs, ps)) = archive.technique_shaders(t)
+                {
+                    let vs_vars: Vec<String> = vs
+                        .cbuffers
+                        .iter()
+                        .flat_map(|cb| {
+                            cb.variables
+                                .iter()
+                                .filter(|v| v.used)
+                                .map(|v| v.name.clone())
+                        })
+                        .collect();
+                    let ps_vars: Vec<String> = ps
+                        .cbuffers
+                        .iter()
+                        .flat_map(|cb| {
+                            cb.variables
+                                .iter()
+                                .filter(|v| v.used)
+                                .map(|v| v.name.clone())
+                        })
+                        .collect();
+                    let vs_in: Vec<String> = vs
+                        .inputs
+                        .iter()
+                        .map(|i| format!("{}{}", i.semantic, i.semantic_index))
+                        .collect();
+                    let ps_tex: Vec<String> = ps
+                        .bindings
+                        .iter()
+                        .map(|b| format!("{:?}:{}", b.kind, b.name))
+                        .collect();
+                    println!("TECH {tech_name}: vs_in={vs_in:?}");
+                    println!("  VS vars: {vs_vars:?}");
+                    println!("  PS vars: {ps_vars:?}");
+                    println!("  PS bind: {ps_tex:?}");
+                    if args
+                        .get(1)
+                        .is_some_and(|a| a.eq_ignore_ascii_case(tech_name))
+                    {
+                        let opts = toki_formats::dxbc::wgsl::Options {
+                            color_targets: 1,
+                            min_cbuffer_rows: Vec::new(),
+                            linearize_target0: false,
+                        };
+                        if let Ok(tr) = toki_formats::dxbc::wgsl::translate_pair(&vs, &ps, &opts) {
+                            println!("--- WGSL {tech_name} ---\n{}", tr.source);
+                        }
+                    }
+                }
+            }
+        }
+        Some("vfx-dump") => {
+            use toki_formats::{
+                eepk::{EepkFile, PoolKind},
+                ema::EmaFile,
+                emb::{Emb, Emm},
+                emo::EmoFile,
+                emp::EmpFile,
+                esk::Esk,
+                etr::EtrFile,
+            };
+            let target = args
+                .get(1)
+                .ok_or("usage: vfx-dump <path.eepk> <effect_id>")?;
+            let effect_id: usize = args
+                .get(2)
+                .ok_or("usage: vfx-dump <path.eepk> <effect_id>")?
+                .parse()?;
+            let dir = target
+                .rsplit_once('/')
+                .map(|(d, _)| format!("{d}/"))
+                .unwrap_or_default();
+            let eepk = EepkFile::parse(&cpk.read(target)?)?;
+            let eff = eepk.effect(effect_id).ok_or("effect not found")?;
+            println!("{target} effect[{effect_id}]: {} spawns", eff.spawns.len());
+            for (si, s) in eff.spawns.iter().enumerate() {
+                println!(
+                    "  spawn[{si}] pool={:?} res={} attach={} turn={} axis={} mot={} f20={:#x} f24={:#x} fade=({},{}) off={:?} off_sc={} rot=({:?},{:?},{:?}) scale={:?} loop={}..{} bone={:?}",
+                    s.pool_kind(),
+                    s.resource_index,
+                    s.attach_type,
+                    s.turn_mode,
+                    s.axis,
+                    s.motion_id,
+                    s.flags20,
+                    s.flags24,
+                    s.fade_near,
+                    s.fade_far,
+                    s.offset,
+                    s.offset_scale,
+                    s.rot_x,
+                    s.rot_y,
+                    s.rot_z,
+                    s.scale,
+                    s.loop_start,
+                    s.loop_end,
+                    s.bone_name
+                );
+                let Some(kind) = s.pool_kind() else { continue };
+                let Some(pool) = eepk.pools.iter().find(|p| p.kind == kind) else {
+                    continue;
+                };
+                let res = s.resource_index as usize;
+                match kind {
+                    PoolKind::Object => {
+                        if let Some(el) = pool.elements.get(res) {
+                            for f in &el.files {
+                                let full = format!("{dir}{}", f.name);
+                                println!("    file kind={} {}", f.kind, full);
+                                match f.kind {
+                                    0 => {
+                                        if let Ok(emo) =
+                                            cpk.read(&full).and_then(|b| Ok(EmoFile::parse(&b)?))
+                                        {
+                                            println!("      EMO nodes={}", emo.nodes.len());
+                                            for (ni, n) in emo.nodes.iter().enumerate() {
+                                                let (sc, q, t) =
+                                                    n.local_matrix.to_scale_rotation_translation();
+                                                println!(
+                                                    "        node[{ni}] {:<16} parent={} flags={:#x} t={:?} q={:?} s={:?} inv_bind={}",
+                                                    n.name,
+                                                    n.parent,
+                                                    n.flags,
+                                                    t.to_array(),
+                                                    q.to_array(),
+                                                    sc.to_array(),
+                                                    n.inverse_bind.is_some()
+                                                );
+                                            }
+                                            for (gi, g) in emo.model_groups.iter().enumerate() {
+                                                for (mi, m) in g.models.iter().enumerate() {
+                                                    if let Some(m) = m {
+                                                        for (mgi, mg) in
+                                                            m.mesh_groups.iter().enumerate()
+                                                        {
+                                                            let mut lo = [f32::INFINITY; 3];
+                                                            let mut hi = [f32::NEG_INFINITY; 3];
+                                                            for v in &mg.vertices {
+                                                                for k in 0..3 {
+                                                                    lo[k] =
+                                                                        lo[k].min(v.position[k]);
+                                                                    hi[k] =
+                                                                        hi[k].max(v.position[k]);
+                                                                }
+                                                            }
+                                                            println!(
+                                                                "        group[{gi}].model[{mi}].mg[{mgi}] node={} vflags={:#x} verts={} bounds={:?}..{:?} tex_groups={:?}",
+                                                                m.node_index,
+                                                                mg.vertex_flags,
+                                                                mg.vertices.len(),
+                                                                lo,
+                                                                hi,
+                                                                mg.texture_groups
+                                                                    .iter()
+                                                                    .map(|tg| tg
+                                                                        .iter()
+                                                                        .map(|t| (
+                                                                            t.texture_index,
+                                                                            t.tile_u,
+                                                                            t.tile_v
+                                                                        ))
+                                                                        .collect::<Vec<_>>())
+                                                                    .collect::<Vec<_>>()
+                                                            );
+                                                            for mesh in &mg.meshes {
+                                                                println!(
+                                                                    "          mesh mat={} tex_grp={} tris={} bones={:?}",
+                                                                    mesh.material_name,
+                                                                    mesh.texture_group_index,
+                                                                    mesh.indices.len() / 3,
+                                                                    mesh.bones
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    1 => {
+                                        if let Ok(emm) =
+                                            cpk.read(&full).and_then(|b| Ok(Emm::parse(&b)?))
+                                        {
+                                            for mat in &emm.materials {
+                                                let ps: Vec<String> = mat
+                                                    .params
+                                                    .iter()
+                                                    .map(|p| format!("{}={}", p.name, p.as_f32()))
+                                                    .collect();
+                                                println!(
+                                                    "      EMM {} shader={} [{}]",
+                                                    mat.name,
+                                                    mat.shader,
+                                                    ps.join(", ")
+                                                );
+                                            }
+                                        }
+                                    }
+                                    3 => {
+                                        if let Ok(ema) =
+                                            cpk.read(&full).and_then(|b| Ok(EmaFile::parse(&b)?))
+                                        {
+                                            println!(
+                                                "      EMA val_cnt={} nodes={:?} motions={}",
+                                                ema.value_count,
+                                                ema.node_names,
+                                                ema.motions.len()
+                                            );
+                                            for (mi, mot) in ema.motions.iter().enumerate() {
+                                                if let Some(mot) = mot {
+                                                    println!(
+                                                        "        mot[{mi}] name={} frames={} kind={} param={} tracks={}",
+                                                        mot.name,
+                                                        mot.frame_count,
+                                                        mot.kind,
+                                                        mot.param,
+                                                        mot.tracks.len()
+                                                    );
+                                                    for tr in mot.tracks.iter().take(40) {
+                                                        let k0 = tr
+                                                            .keys
+                                                            .first()
+                                                            .map(|k| (k.frame, k.value));
+                                                        let km = tr
+                                                            .keys
+                                                            .get(tr.keys.len() / 2)
+                                                            .map(|k| (k.frame, k.value));
+                                                        let kl = tr
+                                                            .keys
+                                                            .last()
+                                                            .map(|k| (k.frame, k.value));
+                                                        println!(
+                                                            "          tr target={} comp={} axis={} interp={} rel={} keys={} {:?}..{:?}..{:?}",
+                                                            tr.target_index,
+                                                            tr.component,
+                                                            tr.axis,
+                                                            tr.interp,
+                                                            tr.relative,
+                                                            tr.keys.len(),
+                                                            k0,
+                                                            km,
+                                                            kl
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    PoolKind::Particle => {
+                        let emm = pool
+                            .material_file
+                            .as_ref()
+                            .and_then(|m| cpk.read(&format!("{dir}{m}")).ok())
+                            .and_then(|b| Emm::parse(&b).ok());
+                        let tex_emb = pool
+                            .texture_file
+                            .as_ref()
+                            .and_then(|t| cpk.read(&format!("{dir}{t}")).ok())
+                            .and_then(|b| Emb::parse(&b).ok());
+                        if let Some(c) = &pool.collection_file {
+                            let emb = Emb::parse(&cpk.read(&format!("{dir}{c}"))?)?;
+                            if let Some(entry) = emb.entries.get(res) {
+                                let emp = EmpFile::parse(&entry.data)?;
+                                println!(
+                                    "    EMP[{res}] {:?} roots={}",
+                                    entry.name,
+                                    emp.roots.len()
+                                );
+                                fn show_emp(
+                                    n: &toki_formats::emp::EmpNode,
+                                    emm: Option<&Emm>,
+                                    tex_emb: Option<&Emb>,
+                                    depth: usize,
+                                ) {
+                                    let pad = "  ".repeat(depth + 3);
+                                    let mat_info = if n.material_index >= 0 {
+                                        emm.and_then(|e| e.materials.get(n.material_index as usize))
+                                            .map(|m| {
+                                                let ps: Vec<String> = m
+                                                    .params
+                                                    .iter()
+                                                    .map(|p| format!("{}={}", p.name, p.as_f32()))
+                                                    .collect();
+                                                format!(
+                                                    "{}({} [{}])",
+                                                    m.name,
+                                                    m.shader,
+                                                    ps.join(", ")
+                                                )
+                                            })
+                                            .unwrap_or_else(|| format!("#{}", n.material_index))
+                                    } else {
+                                        "-".to_owned()
+                                    };
+                                    let tex_info: Vec<String> = n
+                                        .textures
+                                        .iter()
+                                        .map(|t| {
+                                            let stats = tex_emb
+                                                .and_then(|te| {
+                                                    te.entries.get(t.texture_index as usize)
+                                                })
+                                                .and_then(|e| {
+                                                    toki_formats::dds::decode_dds(&e.data).ok()
+                                                })
+                                                .map(|img| {
+                                                    let m0 = &img.mips[0];
+                                                    let w = img.width as usize;
+                                                    let h = img.height as usize;
+                                                    let px = |x: usize, y: usize| -> [u8; 4] {
+                                                        let i =
+                                                            (y.min(h - 1) * w + x.min(w - 1)) * 4;
+                                                        [m0[i], m0[i + 1], m0[i + 2], m0[i + 3]]
+                                                    };
+                                                    format!(
+                                                        "{w}x{h} tl={:?} mid={:?} bl={:?}",
+                                                        px(0, 0),
+                                                        px(w / 2, h / 2),
+                                                        px(0, h - 1)
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            format!(
+                                                "{}({:?} f={:#x} a={} mx={} my={} {stats})",
+                                                t.texture_index,
+                                                t.mode,
+                                                t.flags,
+                                                t.address,
+                                                t.mirror_x,
+                                                t.mirror_y
+                                            )
+                                        })
+                                        .collect();
+                                    println!(
+                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} del={}+{} iv={}+{} max={} u32={:#x} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} seg={} mat={mat_info} tex={tex_info:?} ch={}",
+                                        n.name,
+                                        n.kind,
+                                        n.node_flags,
+                                        n.life,
+                                        n.life_random,
+                                        n.delay,
+                                        n.delay_random,
+                                        n.interval,
+                                        n.interval_random,
+                                        n.max_particles,
+                                        n.unk32,
+                                        n.amount,
+                                        n.amount_random,
+                                        n.emit,
+                                        &n.position[..3],
+                                        &n.position_range[..3],
+                                        &n.rotation[..3],
+                                        &n.rotation_range[..3],
+                                        n.size_x,
+                                        n.size_y,
+                                        n.size_z,
+                                        n.size_x_range,
+                                        n.size_y_range,
+                                        n.size_z_range,
+                                        n.color,
+                                        n.color2,
+                                        n.segment_count,
+                                        n.children.len()
+                                    );
+                                    for tr in &n.animation.tracks {
+                                        let pairs: Vec<_> =
+                                            tr.keys.iter().zip(&tr.values).collect();
+                                        println!(
+                                            "{pad}  tr p={} c={} hi={} rnd={} {:?}",
+                                            tr.parameter,
+                                            tr.component,
+                                            tr.unk01_hi,
+                                            tr.random_range,
+                                            pairs
+                                        );
+                                    }
+                                    for m in &n.modifiers {
+                                        println!("{pad}  mod kind={} flags={:#x}", m.kind, m.flags);
+                                        for tr in &m.tracks {
+                                            let pairs: Vec<_> =
+                                                tr.keys.iter().zip(&tr.values).collect();
+                                            println!(
+                                                "{pad}    mtr p={} c={} hi={} {:?}",
+                                                tr.parameter, tr.component, tr.unk01_hi, pairs
+                                            );
+                                        }
+                                    }
+                                    for c in &n.children {
+                                        show_emp(c, emm, tex_emb, depth + 1);
+                                    }
+                                }
+                                for r in &emp.roots {
+                                    show_emp(r, emm.as_ref(), tex_emb.as_ref(), 0);
+                                }
+                            }
+                        }
+                    }
+                    PoolKind::Trace => {
+                        if let Some(c) = &pool.collection_file {
+                            let emb = Emb::parse(&cpk.read(&format!("{dir}{c}"))?)?;
+                            if let Some(entry) = emb.entries.get(res) {
+                                let etr = EtrFile::parse(&entry.data)?;
+                                println!(
+                                    "    ETR[{res}] {:?} emitters={}",
+                                    entry.name,
+                                    etr.emitters.len()
+                                );
+                                for (ei, e) in etr.emitters.iter().enumerate() {
+                                    println!(
+                                        "      em[{ei}] bone='{}' flags={:#x} start={} dur={} life={} width={} sides={} div={} mat={} tex={:?} pos={:?} rot={:?} c0={:?} c1={:?} tracks={} elems={}",
+                                        e.node_name,
+                                        e.flags,
+                                        e.start,
+                                        e.duration,
+                                        e.node.life,
+                                        e.node.width,
+                                        e.node.sides,
+                                        e.divisions,
+                                        e.material_index,
+                                        e.textures
+                                            .iter()
+                                            .map(|t| t.texture_index)
+                                            .collect::<Vec<_>>(),
+                                        e.position,
+                                        e.rotation,
+                                        e.node.colors[0],
+                                        e.node.colors[1],
+                                        e.node.animation.tracks.len(),
+                                        e.node.elements.len()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(esk_bytes) = cpk.read("data/chara/GOK/GOK_000.esk")
+                && let Ok(esk) = Esk::parse(&esk_bytes)
+            {
+                println!("  GOK.esk pelvis/chest/head bones:");
+                for (i, b) in esk.bones.iter().enumerate() {
+                    if b.name.contains("Pelvis")
+                        || b.name.contains("Base")
+                        || b.name.contains("Chest")
+                        || b.name.contains("Head")
+                    {
+                        let inv = b.inv_bind.map(|m| m.inverse());
+                        let (x, y, z, w) = inv.map_or(
+                            (
+                                glam::Vec3::X,
+                                glam::Vec3::Y,
+                                glam::Vec3::Z,
+                                glam::Vec3::ZERO,
+                            ),
+                            |m| {
+                                (
+                                    m.x_axis.truncate(),
+                                    m.y_axis.truncate(),
+                                    m.z_axis.truncate(),
+                                    m.w_axis.truncate(),
+                                )
+                            },
+                        );
+                        println!(
+                            "    [{i:3}] {:<16} parent={:?} world_pos={:?} X={:?} Y={:?} Z={:?}",
+                            b.name,
+                            b.parent,
+                            w.to_array(),
+                            x.to_array(),
+                            y.to_array(),
+                            z.to_array()
+                        );
+                    }
+                }
             }
         }
         Some(other) => return Err(format!("unknown command: {other}").into()),
@@ -594,10 +1433,17 @@ fn report_hitboxes(
         let mut missing = Vec::new();
         for e in &bac.entries {
             for item in e.hitboxes() {
-                let key = (item.shape_flags, item.bone_index, item.hitbox_flags, item.bdm_bank);
+                let key = (
+                    item.shape_flags,
+                    item.bone_index,
+                    item.hitbox_flags,
+                    item.bdm_bank,
+                );
                 *kinds.entry(key).or_default() += 1;
                 let known = match banks.get(item.bdm_bank as usize) {
-                    Some(b) => b.as_ref().is_some_and(|b| b.find(item.bdm_entry_id as i32).is_some()),
+                    Some(b) => b
+                        .as_ref()
+                        .is_some_and(|b| b.find(item.bdm_entry_id as i32).is_some()),
                     // Skill and later banks are not loaded here.
                     None => true,
                 };
@@ -608,8 +1454,14 @@ fn report_hitboxes(
         }
         println!("  {path}: {} hitbox items", kinds.values().sum::<usize>());
         for ((shape, bone, flags, bank), n) in &kinds {
-            let found = if rig.slot(*bone).is_some() { "" } else { " (no such bone)" };
-            println!("    {n:>4} x shape={shape:#04x} bone={bone}{found} flags={flags:#06x} bank={bank}");
+            let found = if rig.slot(*bone).is_some() {
+                ""
+            } else {
+                " (no such bone)"
+            };
+            println!(
+                "    {n:>4} x shape={shape:#04x} bone={bone}{found} flags={flags:#06x} bank={bank}"
+            );
         }
         println!("    missing (action, bank, damage id): {missing:?}");
     }
@@ -620,7 +1472,10 @@ fn report_hitboxes(
             set.slots[slot] = Some(BacFile::parse(&cpk.read(p)?)?);
         }
     }
-    for (path, anims) in [(&def.ean, &mut set.chara_anims), (&def.cmn_ean, &mut set.cmn_anims)] {
+    for (path, anims) in [
+        (&def.ean, &mut set.chara_anims),
+        (&def.cmn_ean, &mut set.cmn_anims),
+    ] {
         if let Some(p) = path {
             *anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(p)?)?, Some(&rig)));
         }
@@ -651,7 +1506,11 @@ fn report_hitboxes(
             for (i, f) in world.fighters.iter_mut().enumerate() {
                 f.set_bac(std::sync::Arc::clone(&set));
                 f.position = glam::Vec3::new(0.0, toki_sim::FIGHTER_HALF_HEIGHT, -gap * i as f32);
-                f.facing = if i == 0 { glam::Vec3::NEG_Z } else { glam::Vec3::Z };
+                f.facing = if i == 0 {
+                    glam::Vec3::NEG_Z
+                } else {
+                    glam::Vec3::Z
+                };
             }
             world.fighters[0].enter_skill(action, &Default::default());
             let mut landed = 0;
@@ -696,8 +1555,14 @@ fn report_collision(
     for t in &def.collision.triangles {
         *layers.entry(t.layer).or_insert(0) += 1;
     }
-    let mesh = StageMesh::new(def.collision.on_layers(toki_formats::collision::layer::is_solid));
-    println!("{code}: triangles by layer {layers:?}, loaded in {:?}", start.elapsed());
+    let mesh = StageMesh::new(
+        def.collision
+            .on_layers(toki_formats::collision::layer::is_solid),
+    );
+    println!(
+        "{code}: triangles by layer {layers:?}, loaded in {:?}",
+        start.elapsed()
+    );
     for w in &def.collision.warnings {
         println!("  warning: {w}");
     }
@@ -808,16 +1673,22 @@ fn report_moves(
     use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
     use toki_sim::mob_action::{AnimBank, slot};
     use toki_sim::{
-        BacSet, BattleWorld, BcmSet, CameraOptions, CameraParams, CameraStage, CameraStick, CameraSystem, FlickAssist,
-        Homebrew, PadLayout, PlayerInput, buttons,
+        BacSet, BattleWorld, BcmSet, CameraOptions, CameraParams, CameraStage, CameraStick,
+        CameraSystem, FlickAssist, Homebrew, PadLayout, PlayerInput, buttons,
     };
 
     let dir = format!("data/chara/{code}/{code}");
     let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
     let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&format!("{dir}_PLAYER.bac"))?)?);
     bac.slots[slot::CMN] = Some(BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?);
-    bac.cmn_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?, None));
-    bac.chara_anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?, None));
+    bac.cmn_anims = Some(AnimBank::from_ean(
+        &Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?,
+        None,
+    ));
+    bac.chara_anims = Some(AnimBank::from_ean(
+        &Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?,
+        None,
+    ));
 
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None);
@@ -849,8 +1720,10 @@ fn report_moves(
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
-        let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
-        let ids = camera_ids(&cpk.read(CHARA_SPEC_PATH)?, model.id, 0)?.ok_or("no camera values")?;
+        let model =
+            chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
+        let ids =
+            camera_ids(&cpk.read(CHARA_SPEC_PATH)?, model.id, 0)?.ok_or("no camera values")?;
         let table = CameraTable::parse(&cpk.read(CAMERA_PATH)?)?;
         let params = CameraParams::from_table(&table, ids).ok_or("no camera values")?;
         for f in &mut world.fighters {
@@ -904,7 +1777,11 @@ fn report_moves(
                 camera.update(&world, &CameraStick::default());
                 if d.x != 0.0 || d.z != 0.0 {
                     let turn = (d.x.atan2(d.z) - yaw).sin_cos();
-                    way = format!(" camera {:.1} way {:.0}", yaw.to_degrees(), turn.0.atan2(turn.1).to_degrees());
+                    way = format!(
+                        " camera {:.1} way {:.0}",
+                        yaw.to_degrees(),
+                        turn.0.atan2(turn.1).to_degrees()
+                    );
                 }
             }
             let f = &world.fighters[0];
@@ -926,7 +1803,11 @@ fn report_moves(
                     f.pitch,
                     to.length(),
                     f.mob_action.root_yaw().to_degrees(),
-                    if f.mob_action.is_hidden() { " hidden" } else { "" },
+                    if f.mob_action.is_hidden() {
+                        " hidden"
+                    } else {
+                        ""
+                    },
                 );
             }
         }
@@ -981,32 +1862,102 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
         Animation(v) => v.iter().for_each(|i| {
             println!(
                 "    anim     {} ean={}:{} flags={:#x} frames={}..{} loop={} speed={} blend={}/{}",
-                span(&i.hdr), i.ean_type, i.ean_index, i.flags, i.frame_start, i.frame_end,
-                i.frame_loop, i.speed, i.blend_weight, i.blend_time
+                span(&i.hdr),
+                i.ean_type,
+                i.ean_index,
+                i.flags,
+                i.frame_start,
+                i.frame_end,
+                i.frame_loop,
+                i.speed,
+                i.blend_weight,
+                i.blend_time
             )
         }),
         Movement(v) => v.iter().for_each(|i| {
-            println!("    move     {} flags={:#x} vel={:?} accel={:?}", span(&i.hdr), i.flags, i.vel, i.accel)
+            println!(
+                "    move     {} flags={:#x} vel={:?} accel={:?}",
+                span(&i.hdr),
+                i.flags,
+                i.vel,
+                i.accel
+            )
         }),
         Tracking(v) => v.iter().for_each(|i| {
-            println!("    track    {} rate={} mode={} flags={:#x}", span(&i.hdr), i.rate, i.mode, i.flags)
+            println!(
+                "    track    {} rate={} mode={} flags={:#x}",
+                span(&i.hdr),
+                i.rate,
+                i.mode,
+                i.flags
+            )
         }),
         HomingMovement(v) => v.iter().for_each(|i| {
             println!(
                 "    homing   {} kind={} flags={:#x} speed={} ({}) lead={} offset={:?} bones={}/{}",
-                span(&i.hdr), i.homing_type, i.flags, i.speed, i.speed.to_bits() as i32, i.unk10,
-                i.offset, i.unk20, i.unk24
+                span(&i.hdr),
+                i.homing_type,
+                i.flags,
+                i.speed,
+                i.speed.to_bits() as i32,
+                i.unk10,
+                i.offset,
+                i.unk20,
+                i.unk24
             )
         }),
-        TargetColFlags(v) => v.iter().for_each(|i| println!("    colflags {} {:#x}", span(&i.hdr), i.flags)),
-        MobStatusFlags(v) => v.iter().for_each(|i| println!("    status   {} {:#x}", span(&i.hdr), i.flags)),
-        BcmCallback(v) => v.iter().for_each(|i| println!("    cancel   {} {:#x}", span(&i.hdr), i.cancel_flags)),
-        TimeScale(v) => v.iter().for_each(|i| println!("    time     {} {}", span(&i.hdr), i.time_scale)),
+        TargetColFlags(v) => v
+            .iter()
+            .for_each(|i| println!("    colflags {} {:#x}", span(&i.hdr), i.flags)),
+        MobStatusFlags(v) => v
+            .iter()
+            .for_each(|i| println!("    status   {} {:#x}", span(&i.hdr), i.flags)),
+        BcmCallback(v) => v
+            .iter()
+            .for_each(|i| println!("    cancel   {} {:#x}", span(&i.hdr), i.cancel_flags)),
+        TimeScale(v) => v
+            .iter()
+            .for_each(|i| println!("    time     {} {}", span(&i.hdr), i.time_scale)),
         Function(v) => v.iter().for_each(|i| {
-            println!("    func     {} {:#x}/{:#x} {:?}", span(&i.hdr), i.func_type, i.unk0a, i.params)
+            println!(
+                "    func     {} {:#x}/{:#x} {:?}",
+                span(&i.hdr),
+                i.func_type,
+                i.unk0a,
+                i.params
+            )
+        }),
+        Effect(v) => v.iter().for_each(|i| {
+            println!(
+                "    effect   {} bank={} bone={} skill={} id={} pos={:?} rot={:?} flags={:#x}",
+                span(&i.hdr),
+                i.bank,
+                i.bone,
+                i.skill_id,
+                i.effect_id,
+                i.pos,
+                i.rot,
+                i.flags
+            )
+        }),
+        AuraEffect(v) => v.iter().for_each(|i| {
+            println!(
+                "    aura     {} type={} flags={:#x} unk={:#x}",
+                span(&i.hdr),
+                i.aura_type,
+                i.flags,
+                i.unk0c
+            )
         }),
         ChargeA(v) | ChargeB(v) => v.iter().for_each(|i| {
-            println!("    charge{} {} mode={} param={} ticks={}", if matches!(t, ChargeA(_)) { "A" } else { "B" }, span(&i.hdr), i.mode, i.param, i.loop_frame)
+            println!(
+                "    charge{} {} mode={} param={} ticks={}",
+                if matches!(t, ChargeA(_)) { "A" } else { "B" },
+                span(&i.hdr),
+                i.mode,
+                i.param,
+                i.loop_frame
+            )
         }),
         other => println!("    type {:#04x} x{}", other.type_id(), other.len()),
     }

@@ -370,6 +370,7 @@ impl StageGpu {
                     emm: Some(g.emm.clone()),
                     tiles: g.slots.iter().map(|s| s.tile).collect(),
                     mirrored,
+                    anim: Default::default(),
                 };
                 GameDraw::new(
                     device,
@@ -747,6 +748,8 @@ fn fill_constants(
         light: view.lighting.stage_light,
         hemisphere: view.lighting.stage_hemisphere,
         time: view.time,
+        elapsed_time: 0.0,
+        fade: Default::default(),
         screen: view.screen,
         skin: &[],
         overrides: view.overrides,

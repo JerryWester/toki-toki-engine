@@ -175,9 +175,16 @@ when an item lands.
   the skills' files (kind 5, needs 2B), and an `#EMA` parser for the cameras
   of finishers.
 
-### 2D. Minimal VFX (needs 1D; looks best with 2A)
-- `.eepk` / `.emp` / `.etr` for hit sparks, ki blasts, auras, speed
-  lines and dust. Render-side only.
+### 2D. Minimal VFX (done, with follow-ups)
+- Done: in-place parsers for `#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`,
+  `#EMO`, `#EMA`, and `#ECF`, plus a render-side game-shader VFX runtime
+  (`crates/toki-render/src/vfx/*`) with live `SceneColor` refraction,
+  `SceneDepth`, LOD `[fade_near, fade_far]` culling, `#ECF` character
+  fades, and rollback-safe battle triggers for boost/burst auras,
+  step/Z-vanish, hit/guard/stamina-break sparks, and speed lines.
+- Follow-ups (`PLACEHOLDERS.md` 3.3): `BAC Type 0x17` character vanish
+  scanline slicing, dynamic VFX point lights, glare/bloom MRT, `MassPtcl`,
+  and skill/projectile `.eepk` packages (with 2B).
 
 ### 2E. Secondary physics (needs 1E)
 - `.scd` cloth and hair simulation for `SCD_*` bones. Render-side only,
