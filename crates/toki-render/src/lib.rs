@@ -385,6 +385,12 @@ impl Renderer {
             // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
             let anim_frame = world.elapsed_seconds() * 60.0;
             for fighter in &world.fighters {
+                let borrowed = fighter.grab_anim_owner().and_then(|owner_id| {
+                    self.characters
+                        .get(&owner_id)?
+                        .ean()
+                        .map(|ean| (owner_id, ean))
+                });
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
@@ -407,11 +413,12 @@ impl Renderer {
                     let frame = match fighter.mob_action.current_clip() {
                         Some((ean_type, index, frame, flags))
                             if index >= 0
-                                && chara.play_action_clip(
+                                && chara.play_action_clip_with_owner(
                                     ean_type,
                                     index as usize,
                                     flags,
                                     blend,
+                                    borrowed,
                                 ) =>
                         {
                             frame

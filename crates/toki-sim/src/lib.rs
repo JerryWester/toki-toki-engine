@@ -20,14 +20,17 @@ pub mod camera_system;
 pub mod chara_collision;
 pub mod checksum;
 pub mod command;
+pub mod damage;
 pub mod default_camera;
 pub mod fighter;
+pub mod grab;
 pub mod hit;
 pub mod input;
 pub mod math;
 pub mod mob_action;
 pub mod mob_move;
 pub mod mob_state;
+pub mod mob_stats;
 pub mod pad;
 pub mod pose;
 pub mod rng;
@@ -46,15 +49,18 @@ pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem};
 pub use chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
+pub use damage::{DamageState, ResolvedHit};
 pub use default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera,
 };
 pub use fighter::{Fighter, Team};
+pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
 pub use mob_action::{BacSet, MobAction};
 pub use mob_move::LockTarget;
 pub use mob_state::{Homebrew, MobShareState, MobStateId};
+pub use mob_stats::{MobStats, calc_damage};
 pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
 pub use rng::EmRandom;
@@ -106,6 +112,8 @@ pub struct BattleWorld {
     pub ceiling: f32,
     /// Hits that landed this tick, in fighter and BAC item order.
     pub hits: Vec<HitResult>,
+    /// Outcomes of resolving `hits` this tick (damage, guard, Just Guard, KO, state changes).
+    pub resolved_hits: Vec<ResolvedHit>,
     /// Last id [`hit`] gave a hitbox.
     pub last_hit_id: u32,
 }
@@ -130,6 +138,7 @@ impl BattleWorld {
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
             hits: Vec::new(),
+            resolved_hits: Vec::new(),
             last_hit_id: hit::FIRST_HIT_ID - 1,
         }
     }
@@ -236,17 +245,26 @@ impl BattleWorld {
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
             .map(|i| Some(LockTarget::from(&self.fighters[self.lock_target_of(i)?])))
             .collect();
+        let target_air_damages: Vec<bool> = (0..self.fighters.len())
+            .map(|i| {
+                self.lock_target_of(i)
+                    .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
+            })
+            .collect();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
+            fighter.target_air_damage = target_air_damages[i];
             fighter.update_command(&input, targets[i]);
             let from = fighter.position;
             from_positions.push(from);
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
         self.update_hits();
+        self.resolve_hits();
         self.update_lock_on();
     }
 
@@ -292,6 +310,7 @@ impl Checksum for BattleWorld {
             arena_radius,
             ceiling,
             hits,
+            resolved_hits,
             last_hit_id,
         } = self;
         tick.checksum(h);
@@ -302,6 +321,7 @@ impl Checksum for BattleWorld {
         arena_radius.checksum(h);
         ceiling.checksum(h);
         hits.checksum(h);
+        resolved_hits.checksum(h);
         last_hit_id.checksum(h);
     }
 }

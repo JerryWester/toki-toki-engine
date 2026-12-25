@@ -2,8 +2,8 @@
 //!
 //! Layout, type IDs, and item field semantics match `DBXV2/Game/Battle/MobAction.h`.
 
-use crate::bin_util::*;
 use crate::Result;
+use crate::bin_util::*;
 
 /// Entry condition flags (`BacItemHeader::cond_flags`, `MobAction.h::BacConditionFlag`).
 pub mod cond_flags {
@@ -109,6 +109,23 @@ pub struct BacHitbox {
     pub unk14: u16,
     pub bone_index: u16,
     pub params: [f32; 10],
+}
+
+impl BacHitbox {
+    /// Base hit damage added to `BdmSubEntry::damage_amount` (`MobHitRecord::m_damage88`, `+0x0C`).
+    pub fn damage(&self) -> u16 {
+        self.damage_max
+    }
+
+    /// Guard damage added to `BdmSubEntry::damage_amount` when guarded (`MobHitRecord::m_guardDamage8a`, `+0x0E`).
+    pub fn guard_damage(&self) -> u16 {
+        self.unk0e
+    }
+
+    /// Stamina/ki damage added to `BdmSubEntry::damage_special` (`MobHitRecord::m_ki8c`, `+0x10`).
+    pub fn ki_damage(&self) -> u16 {
+        self.unk10
+    }
 }
 
 /// Type `0x02`: Movement (`0x24` bytes, `BacType02Movement`).
@@ -291,15 +308,22 @@ pub struct BacPostEffect {
     pub params: [f32; 5],
 }
 
-/// Type `0x11`: ThrowHandler (`0x20` bytes).
+/// Type `0x11`: ThrowHandler (`0x20` bytes, `BacType11Throw`, `MobAction.cpp:3280`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacThrowHandler {
     pub hdr: BacItemHeader,
-    pub flags: u16,
-    pub unk0a: u16,
-    pub bac_entry_id: i32,
+    /// `m_flags08`: bind bits (`0x1`/`0x2`), step flags (`0x4..0x20`, `0x8000`),
+    /// end triggers (`0x80`/`0x100`/`0x200`), hold flags (`0x400..0x200000`).
+    pub flags: u32,
+    /// `m_bone0c`: attacker bone slot (`SLOT_BONES`).
     pub bone_user: u16,
+    /// `m_bone0e`: victim bone slot (`SLOT_BONES`).
     pub bone_victim: u16,
+    /// `m_actionId10`: next linked BAC action id, or `-1` at the end.
+    pub bac_entry_id: i16,
+    /// `m_unk12`: state to enter when `bac_entry_id < 0` (`0` = Fw, `1` = Bound, `2` = Down).
+    pub end_state: u16,
+    /// `m_offsetX14..Z1c`: local attachment offset.
     pub pos: [f32; 3],
 }
 
@@ -510,6 +534,16 @@ impl BacEntry {
             .iter()
             .find_map(|t| match t {
                 BacTypeItems::Movement(v) => Some(v.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub fn invulnerabilities(&self) -> &[BacInvulnerability] {
+        self.types
+            .iter()
+            .find_map(|t| match t {
+                BacTypeItems::Invulnerability(v) => Some(v.as_slice()),
                 _ => None,
             })
             .unwrap_or(&[])
@@ -902,11 +936,11 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
                 let o = base + i * 0x20;
                 out.push(BacThrowHandler {
                     hdr: BacItemHeader::parse(d, o)?,
-                    flags: u16_at(d, o + 0x08)?,
-                    unk0a: u16_at(d, o + 0x0A)?,
-                    bac_entry_id: i32_at(d, o + 0x0C)?,
-                    bone_user: u16_at(d, o + 0x10)?,
-                    bone_victim: u16_at(d, o + 0x12)?,
+                    flags: u32_at(d, o + 0x08)?,
+                    bone_user: u16_at(d, o + 0x0C)?,
+                    bone_victim: u16_at(d, o + 0x0E)?,
+                    bac_entry_id: i16_at(d, o + 0x10)?,
+                    end_state: u16_at(d, o + 0x12)?,
                     pos: f32s_at::<3>(d, o + 0x14)?,
                 });
             }
@@ -1076,5 +1110,48 @@ mod tests {
         assert_eq!(anims[0].ean_index, 42);
         assert_eq!(anims[0].hdr.duration, 12);
         assert!((anims[0].speed - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_throw_handler_layout_matching_mob_action_vf27() {
+        let mut buf = vec![0u8; 0xA0];
+        buf[0..4].copy_from_slice(b"#BAC");
+        buf[4..6].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        buf[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x10..0x18].copy_from_slice(&0x60u64.to_le_bytes());
+        // Entry 0 at 0x60
+        buf[0x64..0x66].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x68..0x70].copy_from_slice(&0x70u64.to_le_bytes());
+        // TypeList 0 at 0x70: ThrowHandler (0x11), count=1, data_off=0x80
+        buf[0x70..0x72].copy_from_slice(&bac_type::THROW_HANDLER.to_le_bytes());
+        buf[0x72..0x74].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x78..0x80].copy_from_slice(&0x80u64.to_le_bytes());
+        // ThrowHandler at 0x80 (0x20 bytes)
+        buf[0x80..0x82].copy_from_slice(&58i16.to_le_bytes()); // start_time
+        buf[0x82..0x84].copy_from_slice(&102i16.to_le_bytes()); // duration
+        buf[0x88..0x8C].copy_from_slice(&0x0010_0201u32.to_le_bytes()); // flags
+        buf[0x8C..0x8E].copy_from_slice(&22u16.to_le_bytes()); // bone_user
+        buf[0x8E..0x90].copy_from_slice(&19u16.to_le_bytes()); // bone_victim
+        buf[0x90..0x92].copy_from_slice(&603i16.to_le_bytes()); // bac_entry_id
+        buf[0x92..0x94].copy_from_slice(&2u16.to_le_bytes()); // end_state
+        buf[0x94..0x98].copy_from_slice(&0.25f32.to_le_bytes()); // pos.x
+        buf[0x98..0x9C].copy_from_slice(&(-0.5f32).to_le_bytes()); // pos.y
+        buf[0x9C..0xA0].copy_from_slice(&1.0f32.to_le_bytes()); // pos.z
+
+        let bac = BacFile::parse(&buf).unwrap();
+        let e = bac.entry(0).unwrap();
+        let BacTypeItems::ThrowHandler(items) = &e.types[0] else {
+            panic!("expected ThrowHandler");
+        };
+        assert_eq!(items.len(), 1);
+        let th = items[0];
+        assert_eq!(th.hdr.start_time, 58);
+        assert_eq!(th.hdr.duration, 102);
+        assert_eq!(th.flags, 0x0010_0201);
+        assert_eq!(th.bone_user, 22);
+        assert_eq!(th.bone_victim, 19);
+        assert_eq!(th.bac_entry_id, 603);
+        assert_eq!(th.end_state, 2);
+        assert_eq!(th.pos, [0.25, -0.5, 1.0]);
     }
 }

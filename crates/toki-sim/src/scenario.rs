@@ -402,41 +402,78 @@ fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
         0x13 | 0x14 => (15, false, side(-0.4)),
         cmn::RISE => (30, true, [0.0, 0.1, 0.0]),
         cmn::FALL => (30, true, [0.0, -0.1, 0.0]),
-        0x00 | 0x01 | 0x37 | 0x3a => (60, true, [0.0; 3]),
+        0x00
+        | 0x01
+        | 0x37
+        | 0x3a
+        | 0x45
+        | 0x48
+        | 0x51
+        | 0x52
+        | 0xc8
+        | 0xc9
+        | 0xa8
+        | 0xa9
+        | 0x115..=0x11a => (60, true, [0.0; 3]),
+        0x3c..=0x41 => (14, false, [0.0; 3]),
+        0x42 | 0x43 => (45, false, [0.0; 3]),
+        0x4a..=0x50 => (18, false, [0.0; 3]),
+        0x53..=0x5c | 0xc7 | 0xca | 0xcb => (20, false, [0.0; 3]),
+        0x5d..=0xa5 | 0xe2..=0xf9 => (18, false, [0.0; 3]),
+        0xab | 0xad => (16, false, [0.0; 3]),
+        0xac | 0xae => (60, true, [0.0; 3]),
+        0x109..=0x114 => (24, false, [0.0; 3]),
         _ => (20, false, [0.0; 3]),
     }
 }
 
-/// A `CMN.bac` stand-in for worlds without game data: entries 0..0x40,
+/// Number of entries in [`demo_cmn_bac`] (covers movement, guard, damage,
+/// knockdown, wall-down, stun, and float-down share actions `0x00..0x120`).
+const DEMO_CMN_COUNT: usize = 0x120;
+
+/// A `CMN.bac` stand-in for worlds without game data: entries `0..0x120`,
 /// each one animation from [`demo_cmn_anims`] with root motion on all axes.
 /// The speeds are made up; they only give the share states something to
 /// move.
 pub fn demo_cmn_bac() -> BacFile {
-    let entries = (0..0x40)
+    let entries = (0..DEMO_CMN_COUNT)
         .map(|i| {
             let (frames, looping, _) = demo_cmn_motion(i as i32);
-            BacEntry {
-                index: i,
-                flags: 0,
-                unk06: 0,
-                types: vec![BacTypeItems::Animation(vec![BacAnimation {
+            let mut types = vec![BacTypeItems::Animation(vec![BacAnimation {
+                hdr: BacItemHeader {
+                    start_time: 0,
+                    duration: if looping { i16::MAX } else { frames as i16 },
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                ean_type: 0,
+                ean_index: i as i16,
+                flags: anim_flags::MOVE_MASK,
+                frame_start: 0,
+                frame_end: -1,
+                frame_loop: if looping { 0 } else { -1 },
+                unk16: 0,
+                speed: 1.0,
+                blend_weight: 1.0,
+                blend_time: 0.0,
+            }])];
+            // Damage & knockback actions open evasive/vanish cancel windows (`0x800 | 0x1000`).
+            if matches!(i, 0x42..=0x49 | 0x5d..=0xa9 | 0x109..=0x11a) {
+                types.push(BacTypeItems::BcmCallback(vec![BacBcmCallback {
                     hdr: BacItemHeader {
                         start_time: 0,
                         duration: if looping { i16::MAX } else { frames as i16 },
                         unk04: 0,
                         cond_flags: 0,
                     },
-                    ean_type: 0,
-                    ean_index: i as i16,
-                    flags: anim_flags::MOVE_MASK,
-                    frame_start: 0,
-                    frame_end: -1,
-                    frame_loop: if looping { 0 } else { -1 },
-                    unk16: 0,
-                    speed: 1.0,
-                    blend_weight: 1.0,
-                    blend_time: 0.0,
-                }])],
+                    cancel_flags: 0x800 | 0x1000,
+                }]));
+            }
+            BacEntry {
+                index: i,
+                flags: 0,
+                unk06: 0,
+                types,
             }
         })
         .collect();
@@ -449,9 +486,9 @@ pub fn demo_cmn_bac() -> BacFile {
 /// The clips [`demo_cmn_bac`] plays: `b_C_Base` moving at a constant speed.
 pub fn demo_cmn_anims() -> AnimBank {
     AnimBank {
-        clips: (0..0x40)
+        clips: (0..DEMO_CMN_COUNT)
             .map(|i| {
-                let (frames, _, per_frame) = demo_cmn_motion(i);
+                let (frames, _, per_frame) = demo_cmn_motion(i as i32);
                 let last = frames - 1;
                 let end = per_frame.map(|v| v * last as f32);
                 Some(ClipMotion {

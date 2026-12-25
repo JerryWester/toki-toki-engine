@@ -485,6 +485,17 @@ impl DefaultCamera {
         self.previous = self.camera;
     }
 
+    /// Stops active camera tracks, preserving the last track-modified FOV and
+    /// roll in `previous` so [`Self::follow`] eases back smoothly instead of
+    /// snapping in a single frame.
+    pub(crate) fn reset_tracks(&mut self) {
+        if self.tracks.is_enabled() {
+            self.previous.fov_y = self.camera.fov_y;
+            self.previous.roll = self.camera.roll;
+        }
+        self.tracks.reset();
+    }
+
     /// `CameraBase::SnapRates`: from now on takes each new view at once.
     fn snap_rates(&mut self) {
         self.position_rate = 1.0;

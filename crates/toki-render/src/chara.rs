@@ -1,6 +1,7 @@
 //! GPU resources and pose evaluation for skinned Xenoverse 2 character models.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
@@ -231,16 +232,22 @@ impl CharaPipeline {
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
-    ean: Option<Ean>,
+    ean: Option<Arc<Ean>>,
     sequencer: Option<AnimationSequencer>,
+    /// Borrowed attacker `#EAN` and sequencer while this character is grabbed
+    /// (`LockSkillDamage` playing the attacker's throw-victim clip).
+    borrowed_ean: Option<(u32, Arc<Ean>)>,
+    borrowed_sequencer: Option<AnimationSequencer>,
+    use_borrowed: bool,
     /// `CMN.ean` (BAC EAN type 0) and its own player.
     cmn_ean: Option<Ean>,
     cmn_sequencer: Option<AnimationSequencer>,
     /// The bank the last [`Self::play_action_clip`] picked: 0 = `CMN.ean`,
-    /// 5 = the character's `.ean`.
+    /// 5 = the character's `.ean` (or `borrowed_ean` when `use_borrowed`).
     active_bank: i16,
-    /// The clip the sim's action asked for, and the axes it is held on.
-    action_clip: Option<(i16, usize)>,
+    /// The clip the sim's action asked for `(bank, clip_id, borrowed_owner)`,
+    /// and the axes it is held on.
+    action_clip: Option<(i16, usize, Option<u32>)>,
     pin_axes: u32,
     blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
@@ -518,8 +525,8 @@ impl CharaGpu {
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let ean = asset.ean.clone();
-        let sequencer = ean.as_ref().map(|bank| {
+        let ean = asset.ean.clone().map(Arc::new);
+        let sequencer = ean.as_deref().map(|bank| {
             let mut seq = AnimationSequencer::new(bank);
             seq.looped = true;
             seq.set_id(bank, 0);
@@ -545,6 +552,9 @@ impl CharaGpu {
             inv_bind: asset.inv_bind.clone(),
             ean,
             sequencer,
+            borrowed_ean: None,
+            borrowed_sequencer: None,
+            use_borrowed: false,
             cmn_ean,
             cmn_sequencer,
             active_bank: 5,
@@ -562,6 +572,12 @@ impl CharaGpu {
             _textures: textures,
             _buffers: buffers,
         }
+    }
+
+    /// Shared reference to this character's `#EAN` animation bank (borrowed by
+    /// grab victims while playing the attacker's throw-victim clips).
+    pub fn ean(&self) -> Option<Arc<Ean>> {
+        self.ean.clone()
     }
 
     /// How many draws run with the game's own shaders.
@@ -615,9 +631,36 @@ impl CharaGpu {
         flags: u32,
         blend_sec: f32,
     ) -> bool {
-        let (ean, seq) = match ean_type {
-            0 => (&self.cmn_ean, &mut self.cmn_sequencer),
-            5 => (&self.ean, &mut self.sequencer),
+        self.play_action_clip_with_owner(ean_type, clip_id, flags, blend_sec, None)
+    }
+
+    /// Like [`Self::play_action_clip`], optionally borrowing another character's
+    /// `#EAN` bank for `ean_type == 5` (used by grab victims in `LockSkillDamage`).
+    pub fn play_action_clip_with_owner(
+        &mut self,
+        ean_type: i16,
+        clip_id: usize,
+        flags: u32,
+        blend_sec: f32,
+        borrowed: Option<(u32, Arc<Ean>)>,
+    ) -> bool {
+        let mut borrowed_owner = None;
+        if ean_type == 5
+            && let Some((owner_id, b_ean)) = borrowed
+        {
+            if self.borrowed_ean.as_ref().map(|(id, _)| *id) != Some(owner_id) {
+                self.borrowed_sequencer = Some(AnimationSequencer::new(&b_ean));
+                self.borrowed_ean = Some((owner_id, b_ean));
+            }
+            borrowed_owner = Some(owner_id);
+        }
+        let (ean, seq): (Option<&Ean>, Option<&mut AnimationSequencer>) = match ean_type {
+            0 => (self.cmn_ean.as_ref(), self.cmn_sequencer.as_mut()),
+            5 if borrowed_owner.is_some() => (
+                self.borrowed_ean.as_ref().map(|(_, e)| e.as_ref()),
+                self.borrowed_sequencer.as_mut(),
+            ),
+            5 => (self.ean.as_deref(), self.sequencer.as_mut()),
             _ => return false,
         };
         let (Some(ean), Some(seq)) = (ean, seq) else {
@@ -627,14 +670,18 @@ impl CharaGpu {
             return false;
         }
         self.pin_axes = pinned_axes(flags);
-        if self.action_clip == Some((ean_type, clip_id)) {
+        let key = (ean_type, clip_id, borrowed_owner);
+        if self.action_clip == Some(key) {
+            self.use_borrowed = borrowed_owner.is_some();
+            self.active_bank = ean_type;
             return true;
         }
         if self.action_clip.is_some() {
             self.blender.start_transition(blend_sec);
         }
-        self.action_clip = Some((ean_type, clip_id));
+        self.action_clip = Some(key);
         self.active_bank = ean_type;
+        self.use_borrowed = borrowed_owner.is_some();
         seq.looped = false;
         seq.mirrored = false;
         seq.set_id(ean, clip_id);
@@ -644,10 +691,15 @@ impl CharaGpu {
     /// Evaluates the active animation pose at `frame` via `AnimationSequencer` +
     /// `SkeletonAnimator::Visit` and uploads its world & bone skinning matrices.
     pub fn update_pose(&mut self, queue: &wgpu::Queue, model: Mat4, frame: f32) {
-        let (ean, seq) = if self.active_bank == 0 {
-            (&self.cmn_ean, &mut self.cmn_sequencer)
+        let (ean, seq): (Option<&Ean>, Option<&mut AnimationSequencer>) = if self.active_bank == 0 {
+            (self.cmn_ean.as_ref(), self.cmn_sequencer.as_mut())
+        } else if self.use_borrowed {
+            (
+                self.borrowed_ean.as_ref().map(|(_, e)| e.as_ref()),
+                self.borrowed_sequencer.as_mut(),
+            )
         } else {
-            (&self.ean, &mut self.sequencer)
+            (self.ean.as_deref(), self.sequencer.as_mut())
         };
         let skin = if let (Some(ean), Some(seq)) = (ean, seq) {
             seq.set_frame(frame);

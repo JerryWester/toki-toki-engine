@@ -145,15 +145,23 @@ when an item lands.
 
 ## Tier 2: after the Tier 1 item each one names
 
-### 2A. Damage and reactions (needs 1A, 1B)
-- Hit confirmation, damage formulas, knockback vectors, hitstun,
-  blockstun, hitstop freeze frames, Ki and stamina awards.
-- Damage share states (stagger, knockdown, wall bounce, recovery),
-  guard, Just Guard, guard break, super armor.
-- `MobStatsB0`: HP, Ki, stamina as real state instead of flat values.
-- Re-enable the BCM conditions that `activator_conditions_allow`
-  currently fails on purpose ("attack hit", "attack blocked", damage
-  states, health thresholds).
+### 2A. Damage and reactions (done, with follow-ups)
+- Done: `Mob::vf70`/`vf74`/`vf75`/`vf76` hit resolution (`damage.rs`),
+  `MobStateUtil::CalcDamage`, combo counters & damage tracking, push/launch/pull
+  knockback physics, hitstun, blockstun, hitstop freeze frames, Ki and stamina
+  awards, and BAC Type `0x03` invulnerability / super armor.
+- Done: damage, guard, and recovery share states (`Damage`, `DamageAir`,
+  `DamageGuard`, `JustGuard`, `JustGuardDamage`, `GuardBreak`, `YorokeDamage`,
+  `FloatDown`, `BlowDown`, `WallDown`, `KuzureDown`, `Bound`, `Down`,
+  `DownRecovery`, `Wakeup`, `Stun`, `Dead`).
+- Done: `MobStats` (`mob_stats.rs`) for HP, recoverable HP, Ki, stamina,
+  stamina-break countdown/linear refill, and passive stamina regen.
+- Done: re-enabled BCM hit/block (`0x8`/`0x10`/`0x18`), damage-state (`0x10`),
+  target air-damage (`0x100000`), stamina-break (`0x2000000`), and
+  Ki/HP/stamina cost & threshold checks (with cost deduction on commit).
+- Follow-ups: `.psc` per-character base stats, grabs (`damage_type == 0x0a`),
+  attack-vs-attack clashes / Dokabaki, and status-effect states (`Taiyou`,
+  `Shock`, `Sleep`, `Paralysis`, `TimeStop`).
 
 ### 2B. Skills and projectiles (needs 1B; skills alone need only 1A)
 - Load skill BCM / BAC / EAN banks per equipped slot (CUS skill table

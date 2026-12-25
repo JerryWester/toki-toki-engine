@@ -100,10 +100,15 @@ pub struct StageSetup {
 }
 
 pub fn prepare(asset: &StageAsset) -> StageSetup {
-    let solid = asset.collision.on_layers(layer::is_solid);
+    let solid = asset
+        .collision
+        .triangles
+        .iter()
+        .filter(|t| layer::is_solid(t.layer))
+        .map(|t| (t.vertices, layer::is_splattable(t.layer)));
     let camera = StageMesh::new(asset.collision.on_layers(layer::stops_camera));
     let camera = CameraStage::new(&asset.code, camera);
-    if let Some(mesh) = StageMesh::new(solid) {
+    if let Some(mesh) = StageMesh::new_with_splat(solid) {
         log::info!("Stage collision: {} triangles", mesh.triangle_count());
         // The map's own walls bound the arena; these only catch escapes.
         let (min, max) = mesh.bounds();
@@ -115,7 +120,10 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
             camera,
         };
     }
-    log::warn!("stage {} has no collision data; using its visible floor", asset.code);
+    log::warn!(
+        "stage {} has no collision data; using its visible floor",
+        asset.code
+    );
 
     let n = (GRID_HALF_EXTENT * 2.0 / GRID_CELL) as usize;
     let min = -GRID_HALF_EXTENT;
@@ -144,8 +152,7 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
 /// Stages in a local CPK that can be loaded.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>, String> {
-    let file =
-        std::fs::File::open(cpk_path).map_err(|e| format!("{}: {e}", cpk_path.display()))?;
+    let file = std::fs::File::open(cpk_path).map_err(|e| format!("{}: {e}", cpk_path.display()))?;
     let cpk = toki_formats::cpk::CpkReader::open(std::io::BufReader::new(file))
         .map_err(|e| e.to_string())?;
     Ok(available_stages(&cpk.toc))
@@ -231,9 +238,8 @@ pub fn load_battle_from_cpk(
         }
     }
 
-    let camera = CameraFiles::new(
-        CameraFiles::PATHS.map(|p| cpk.read(p).map_err(|e| format!("{p}: {e}"))),
-    );
+    let camera =
+        CameraFiles::new(CameraFiles::PATHS.map(|p| cpk.read(p).map_err(|e| format!("{p}: {e}"))));
 
     let shaders = if game_shaders_enabled() {
         let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))

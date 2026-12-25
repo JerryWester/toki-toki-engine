@@ -68,6 +68,45 @@ pub mod hit_flags {
     /// Of the entry's first version: keeps the guard version from applying
     /// just because of a guarding status (`Mob::vf74`'s `arg3`).
     pub const IGNORE_GUARD_STATUS: u32 = 1 << 27;
+    /// Forces front-facing blowdown reaction even if hit from behind (`MobShareStateBlowDown`).
+    pub const FORCE_FRONT: u32 = 1 << 28;
+    /// Unblockable / cannot be Just-Guarded (`Mob::vf70`).
+    pub const UNBLOCKABLE: u32 = 1 << 30;
+    /// Heals the victim instead of dealing damage (`Mob::vf70`).
+    pub const HEAL: u32 = 1 << 16;
+    /// Deals damage as a percentage of max HP (`Mob::vf70`).
+    pub const SHARE_HP: u32 = 1 << 17;
+    /// Clears victim's lock-on target (`Mob::vf76`).
+    pub const CLEAR_LOCK: u32 = 1 << 18;
+    /// Ignores walls when choosing throw direction (`MobStateUtil::CalcThrow`, `0x8000`).
+    pub const THROW_IGNORE_WALLS: u32 = 1 << 15;
+    /// Steers knockback launch toward attacker's facing/velocity (`MobStateUtil::CalcThrow`, `0x200000`).
+    pub const THROW_STEERED: u32 = 1 << 21;
+}
+
+/// [`BdmSubEntry::damage_type`] codes mapped to fighter states by `Mob::Func0E1590`.
+pub mod damage_type {
+    pub const NONE: u16 = 0x00;
+    pub const GUARD: u16 = 0x01;
+    pub const GUARD_BREAK: u16 = 0x02;
+    pub const NORMAL: u16 = 0x03;
+    pub const YOROKE: u16 = 0x04;
+    pub const FLOAT_LOW: u16 = 0x05;
+    pub const FLOAT_HIGH: u16 = 0x06;
+    pub const BLOW_DOWN: u16 = 0x07;
+    pub const FLOAT_BACK: u16 = 0x08;
+    pub const SPIN_DOWN: u16 = 0x09;
+    pub const GRAB: u16 = 0x0A;
+    pub const KUZURE_DOWN: u16 = 0x0B;
+    pub const HEAVY_STAMINA_BREAK: u16 = 0x14;
+    pub const FLOAT_STAMINA_BREAK: u16 = 0x15;
+    pub const RECEIVE: u16 = 0x16;
+    pub const LARGE_SHOT: u16 = 0x18;
+    pub const BLOW_A: u16 = 0x19;
+    pub const BLOW_B: u16 = 0x1A;
+    pub const BLOW_C: u16 = 0x1B;
+    pub const BLOW_D: u16 = 0x1C;
+    pub const NO_REACTION_1D: u16 = 0x1D;
 }
 
 /// One version of a hit (`BdmSubEntry`, 0x80 bytes).
@@ -149,6 +188,86 @@ impl BdmSubEntry {
             camera_frames: u16_at(&raw, 0x6A)?,
             raw,
         })
+    }
+
+    /// Share of damage stored as recoverable HP (`MobHitEntry::m_recover08`, `+0x08`).
+    pub fn recover_rate(&self) -> f32 {
+        f32::from_le_bytes([
+            self.raw[0x08],
+            self.raw[0x09],
+            self.raw[0x0A],
+            self.raw[0x0B],
+        ])
+    }
+
+    /// Knockback gravity-delay / pull duration in frames (`MobHitEntry::m_time4e`, `+0x4E` -> `Timer1e38(0)`).
+    pub fn knockback_delay(&self) -> u16 {
+        self.pull_time
+    }
+
+    /// Recovery / ukemi lock timer in frames (`MobHitEntry::m_stop34`, `+0x34` -> `Timer1e38(1)`).
+    pub fn recovery_lock(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x34], self.raw[0x35]])
+    }
+
+    /// Ground knockdown lock timer in frames (`MobHitEntry::m_time36`, `+0x36` -> `Timer1e38(2)`).
+    pub fn down_lock(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x36], self.raw[0x37]])
+    }
+
+    /// Ground bounce lock timer in frames (`MobHitEntry::m_time38`, `+0x38` -> `Timer1e38(3)`).
+    pub fn ground_bounce_lock(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x38], self.raw[0x39]])
+    }
+
+    /// Throw-steering weight in percent (`Mob::m_hitSteer1dce`, `+0x3A`; `100` = 100%).
+    pub fn throw_steer_weight(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x3A], self.raw[0x3B]])
+    }
+
+    /// Vanish / Z-vanish lockout timer in frames (`MobHitEntry::m_time72`, `+0x72` -> `Timer1e38(4)`).
+    pub fn vanish_lock(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x72], self.raw[0x73]])
+    }
+
+    /// Alternate BDM entry ID used when this hit is lethal (`MobHitEntry::m_lastHitTable4c`, `+0x4C`; `-1` for none).
+    pub fn last_hit_table(&self) -> i16 {
+        i16::from_le_bytes([self.raw[0x4C], self.raw[0x4D]])
+    }
+
+    /// Alternate BDM entry ID used when the victim is stamina-broken (`MobHitEntry::m_breakTable70`, `+0x70`; `-1` for none).
+    pub fn break_table(&self) -> i16 {
+        i16::from_le_bytes([self.raw[0x70], self.raw[0x71]])
+    }
+
+    /// Slow-motion duration for the attacker (`MobHitEntry::m_stop74`, `+0x74`), in frames.
+    pub fn attacker_slow_frames(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x74], self.raw[0x75]])
+    }
+
+    /// Slow-motion duration for the victim (`MobHitEntry::m_stop76`, `+0x76`), in frames.
+    pub fn victim_slow_frames(&self) -> u16 {
+        u16::from_le_bytes([self.raw[0x76], self.raw[0x77]])
+    }
+
+    /// Slow-motion speed scale for the attacker (`MobHitEntry::m_stop78`, `+0x78`).
+    pub fn attacker_slow_rate(&self) -> f32 {
+        f32::from_le_bytes([
+            self.raw[0x78],
+            self.raw[0x79],
+            self.raw[0x7A],
+            self.raw[0x7B],
+        ])
+    }
+
+    /// Slow-motion speed scale for the victim (`MobHitEntry::m_stop7c`, `+0x7C`).
+    pub fn victim_slow_rate(&self) -> f32 {
+        f32::from_le_bytes([
+            self.raw[0x7C],
+            self.raw[0x7D],
+            self.raw[0x7E],
+            self.raw[0x7F],
+        ])
     }
 }
 
@@ -298,5 +417,27 @@ mod tests {
         let mut d = file(&[1]);
         d[8..12].copy_from_slice(&i32::MAX.to_le_bytes());
         assert!(BdmFile::parse(&d).is_err());
+    }
+
+    #[test]
+    fn reads_timer_and_steer_offsets_matching_mob_vf70() {
+        let mut d = file(&[0]);
+        let s = 0x20 + 4;
+        d[s + 0x34..s + 0x36].copy_from_slice(&42u16.to_le_bytes());
+        d[s + 0x36..s + 0x38].copy_from_slice(&12u16.to_le_bytes());
+        d[s + 0x38..s + 0x3A].copy_from_slice(&5u16.to_le_bytes());
+        d[s + 0x3A..s + 0x3C].copy_from_slice(&100u16.to_le_bytes());
+        d[s + 0x4E..s + 0x50].copy_from_slice(&8u16.to_le_bytes());
+        d[s + 0x72..s + 0x74].copy_from_slice(&18u16.to_le_bytes());
+        let bdm = BdmFile::parse(&d).unwrap();
+        let sub = &bdm.find(0).unwrap().sub_entries[0];
+        assert_eq!(sub.knockback_delay(), 8);
+        assert_eq!(sub.recovery_lock(), 42);
+        assert_eq!(sub.down_lock(), 12);
+        assert_eq!(sub.ground_bounce_lock(), 5);
+        assert_eq!(sub.throw_steer_weight(), 100);
+        assert_eq!(sub.vanish_lock(), 18);
+        assert_eq!(hit_flags::THROW_IGNORE_WALLS, 0x8000);
+        assert_eq!(hit_flags::THROW_STEERED, 0x20_0000);
     }
 }

@@ -52,6 +52,12 @@ pub mod layer {
             GROUND | WALL | BG_OBJECT | BG_OBJECT_BIG | INVISIBLE_WALL_CAMERA | CAMERA_ONLY
         )
     }
+
+    /// Whether a solid surface can trigger a `WallDown` wall-splat on knockback.
+    /// Excludes invisible arena boundary walls (`INVISIBLE_WALL`, `INVISIBLE_WALL_CAMERA`).
+    pub fn is_splattable(layer: u32) -> bool {
+        matches!(layer, GROUND | WALL | BG_OBJECT | BG_OBJECT_BIG)
+    }
 }
 
 /// Objects the game only switches on in one mode: split-screen, and two

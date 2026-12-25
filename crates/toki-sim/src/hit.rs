@@ -309,6 +309,9 @@ pub struct AttackVolume {
     pub bank: BdmBank,
     pub bdm_entry_id: u16,
     pub skill_slot: i32,
+    pub damage_bac: u16,
+    pub guard_damage_bac: u16,
+    pub ki_bac: u16,
 }
 
 /// `m_targetMobSlotDA` for a tracking item that started without a target.
@@ -341,6 +344,12 @@ pub struct HitResult {
     pub skill_slot: i32,
     /// Which version of the BDM entry applies ([`state_index`]).
     pub bdm_state: u8,
+    /// `BacHitbox::damage()` (`MobHitRecord::m_damage88`).
+    pub damage_bac: u16,
+    /// `BacHitbox::guard_damage()` (`MobHitRecord::m_guardDamage8a`).
+    pub guard_damage_bac: u16,
+    /// `BacHitbox::ki_damage()` (`MobHitRecord::m_ki8c`).
+    pub ki_bac: u16,
 }
 
 /// One volume of a fighter's body: a capsule, or a sphere if `a == b`.
@@ -390,18 +399,45 @@ fn body_parts(f: &Fighter) -> Vec<BodyPart> {
 /// the front).
 const FROM_BEHIND: f32 = 0.258_819;
 
-/// `Mob::vf74`: the BDM version for a victim, for the states the sim has.
-/// The status checks (`vf77`), ground bounce, knock-away and lying down come
-/// with those states.
-fn bdm_state(victim: &Fighter, direction: Vec3) -> usize {
+/// `Mob::vf74` (`0x1400c8bf0`): picks which of the ten BDM sub-entry versions
+/// applies based on the victim's current state, posture, and hit direction.
+fn bdm_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> usize {
     let flat = Vec3::new(direction.x, 0.0, direction.z).normalize_or_zero();
     let from_behind = flat.dot(victim.facing) > FROM_BEHIND;
-    match (victim.state.id, from_behind) {
-        (MobStateId::Guard, false) => state_index::GUARD,
-        (MobStateId::Skill, true) => state_index::SKILL_FROM_BEHIND,
-        (MobStateId::Skill, false) => state_index::SKILL,
-        (_, true) => state_index::FROM_BEHIND,
-        (_, false) => state_index::DEFAULT,
+    match victim.state.id {
+        MobStateId::Bound => state_index::BOUND,
+        MobStateId::Down => state_index::DOWN,
+        MobStateId::Stun | MobStateId::GuardBreak => state_index::DISABLED,
+        MobStateId::BlowDown
+        | MobStateId::SpinDown
+        | MobStateId::FloatDown
+        | MobStateId::WallDown => {
+            if matches!(victim.damage.last_bdm_type, 6 | 0x15) {
+                state_index::KNOCKED_AWAY_TYPE_6
+            } else {
+                state_index::KNOCKED_AWAY
+            }
+        }
+        MobStateId::DamageAir => state_index::KNOCKED_AWAY,
+        MobStateId::Guard | MobStateId::DamageGuard
+            if !from_behind && !ignore_guard_status && !victim.stats.is_stamina_broken() =>
+        {
+            state_index::GUARD
+        }
+        MobStateId::Skill => {
+            if from_behind {
+                state_index::SKILL_FROM_BEHIND
+            } else {
+                state_index::SKILL
+            }
+        }
+        _ => {
+            if from_behind {
+                state_index::FROM_BEHIND
+            } else {
+                state_index::DEFAULT
+            }
+        }
     }
 }
 
@@ -411,13 +447,12 @@ impl Fighter {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
     }
 
-    /// The body's axes in the world: a rotation about Y that takes `-Z` to
-    /// the facing.
-    fn orientation(&self) -> Mat3 {
+    /// The body's axes in the world: yaw and pitch included (`sub_140096150`).
+    pub(crate) fn orientation(&self) -> Mat3 {
         Mat3::from_cols(
-            self.local_to_world(Vec3::X),
-            Vec3::Y,
-            self.local_to_world(Vec3::Z),
+            self.body_to_world(Vec3::X),
+            self.body_to_world(Vec3::Y),
+            self.body_to_world(Vec3::Z),
         )
     }
 
@@ -475,15 +510,22 @@ impl BattleWorld {
             {
                 (body, stands) = (t, t);
             }
-            if item.hitbox_flags & (item_flags::GRABBED | item_flags::SENSOR) != 0 {
+            if item.hitbox_flags & item_flags::SENSOR != 0 {
+                continue;
+            }
+            if item.hitbox_flags & item_flags::GRABBED != 0
+                && self.fighters[owner].state.id != MobStateId::LockSkill
+            {
                 continue;
             }
             let f = &self.fighters[owner];
             let (origin, bone, lift) = if item.bone_index == SLOT_BASE {
                 let (base, _) = self.fighters[body].slot_world(SLOT_BASE);
-                let (own_base, _) = f.slot_world(SLOT_BASE);
                 // Undoes the clip's own vertical motion of the base bone.
-                let lift = f.feet().y - own_base.y;
+                let lift = f
+                    .mob_action
+                    .slot_transform(SLOT_BASE)
+                    .map_or(0.0, |t| -t.pos_vec3().y);
                 (base, self.fighters[stands].orientation(), lift)
             } else {
                 let (at, axes) = self.fighters[body].slot_world(item.bone_index);
@@ -497,7 +539,7 @@ impl BattleWorld {
             let Some(bank) = BdmBank::from_item(&item) else {
                 break;
             };
-            if f.mob_action.bac().bdm(bank, skill_slot).is_none() {
+            if f.mob_action.active_bac().bdm(bank, skill_slot).is_none() {
                 break;
             }
 
@@ -520,6 +562,9 @@ impl BattleWorld {
                 bank,
                 bdm_entry_id: item.bdm_entry_id,
                 skill_slot,
+                damage_bac: item.damage(),
+                guard_damage_bac: item.guard_damage(),
+                ki_bac: item.ki_damage(),
             });
         }
         out
@@ -546,6 +591,9 @@ impl BattleWorld {
 
     fn test(&self, v: &AttackVolume, victim: usize) -> Option<HitResult> {
         let (attacker, f) = (&self.fighters[v.owner], &self.fighters[victim]);
+        if f.is_invincible() {
+            return None;
+        }
         let victim_layer = body_layer(f.team);
         let self_only = v.flags & item_flags::SELF_ONLY != 0;
         if body_layer_hit_by(v.layer) != Some(victim_layer)
@@ -567,7 +615,9 @@ impl BattleWorld {
         let (priority, point) = found?;
         // An id the file does not have is no hit (`Mob::vf73`).
         let bdm = attacker.mob_action.bac().bdm(v.bank, v.skill_slot)?;
-        bdm.find(v.bdm_entry_id as i32)?;
+        let entry = bdm.find(v.bdm_entry_id as i32)?;
+        let ignore_guard =
+            entry.sub_entries[0].flags & toki_formats::bdm::hit_flags::IGNORE_GUARD_STATUS != 0;
         let direction = (f.position - attacker.position).normalize_or_zero();
         Some(HitResult {
             attacker: v.owner,
@@ -584,7 +634,10 @@ impl BattleWorld {
             bank: v.bank,
             bdm_entry_id: v.bdm_entry_id,
             skill_slot: v.skill_slot,
-            bdm_state: bdm_state(f, direction) as u8,
+            bdm_state: bdm_state(f, direction, ignore_guard) as u8,
+            damage_bac: v.damage_bac,
+            guard_damage_bac: v.guard_damage_bac,
+            ki_bac: v.ki_bac,
         })
     }
 
@@ -634,6 +687,9 @@ impl Checksum for HitResult {
             bdm_entry_id,
             skill_slot,
             bdm_state,
+            damage_bac,
+            guard_damage_bac,
+            ki_bac,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -650,6 +706,9 @@ impl Checksum for HitResult {
         bdm_entry_id.checksum(h);
         skill_slot.checksum(h);
         bdm_state.checksum(h);
+        damage_bac.checksum(h);
+        guard_damage_bac.checksum(h);
+        ki_bac.checksum(h);
     }
 }
 
@@ -811,7 +870,7 @@ mod tests {
         for (degrees, behind) in [(0.0f32, true), (74.0, true), (76.0, false), (180.0, false)] {
             let yaw = degrees.to_radians();
             f.facing = Vec3::new(crate::math::sin(yaw), 0.0, -crate::math::cos(yaw));
-            let state = bdm_state(f, Vec3::NEG_Z);
+            let state = bdm_state(f, Vec3::NEG_Z, false);
             assert_eq!(state == state_index::FROM_BEHIND, behind, "{degrees}");
         }
     }
@@ -868,6 +927,41 @@ mod tests {
             assert!((on.distance(at) - best).abs() < 0.02, "{p} {q}");
             assert!(on.distance(at) <= best + 1e-4);
         }
+    }
+
+    #[test]
+    fn hitboxes_pitch_with_fighter_orientation() {
+        let set = set_with(|bac| {
+            let hb = hitbox(bac, 20);
+            hb.hdr.start_time = 0;
+            hb.hdr.duration = 10;
+            hb.shape_flags = 0; // sphere
+            hb.bone_index = SLOT_BASE;
+            hb.params = [0.0, 0.0, -2.0, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        });
+        let mut w = duel(1.4, set);
+        // Place defender elevated ahead of an airborne attacker (~45° up).
+        w.fighters[0].airborne = true;
+        w.fighters[0].position = Vec3::new(0.0, 3.0, 0.0);
+        w.fighters[0].facing = Vec3::NEG_Z;
+        w.fighters[1].airborne = true;
+        w.fighters[1].position = Vec3::new(0.0, 4.4, -1.4);
+        w.fighters[1].facing = Vec3::Z;
+
+        // Horizontal (pitch = 0): forward sphere at local (0, 0, -2.0) misses overhead target.
+        w.fighters[0].mob_action.start_action(20);
+        w.fighters[0].mob_action.advance();
+        w.fighters[0].pitch = 0.0;
+        w.update_hits();
+        assert!(w.hits.is_empty(), "level hitbox must miss overhead target");
+
+        // Pitched +45° up: the same forward hitbox tilts upward and connects.
+        w.fighters[0].hits_dealt.clear();
+        w.fighters[0].mob_action.start_action(20);
+        w.fighters[0].mob_action.advance();
+        w.fighters[0].pitch = std::f32::consts::FRAC_PI_4;
+        w.update_hits();
+        assert_eq!(w.hits.len(), 1, "pitched hitbox must connect overhead");
     }
 
     #[test]

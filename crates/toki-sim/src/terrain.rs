@@ -57,6 +57,7 @@ impl Terrain {
                 (from.y > floor && to.y < floor).then(|| SphereHit {
                     center: from.lerp(to, (from.y - floor) / (from.y - to.y)),
                     normal: Vec3::Y,
+                    splattable: false,
                 })
             }
             Self::Mesh(m) => m.cast_sphere(from, to, radius),

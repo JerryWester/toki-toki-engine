@@ -9,18 +9,18 @@ mod stage_loader;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use glam::Vec3;
-use stage_loader::BattleBundle;
-use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
-#[cfg(not(target_arch = "wasm32"))]
-use toki_formats::stage_list::StageChoice;
-use toki_render::Renderer;
 use controls::{ControlMode, ControlSettings, Gamepads};
+use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
+use stage_loader::BattleBundle;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::stage_list::StageChoice;
+use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
+use toki_render::Renderer;
 use toki_sim::{
-    BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams, CameraStick,
-    CameraSystem, FIXED_DT, FreeCamInput, Homebrew, PlayerInput, SpawnTransform,
+    BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
+    CameraStick, CameraSystem, FIXED_DT, FreeCamInput, Homebrew, PlayerInput, SpawnTransform,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -174,7 +174,8 @@ impl StageCycler {
 
     fn load(&mut self) {
         self.loading = true;
-        let (proxy, cpk_path, code) = (self.proxy.clone(), self.cpk_path.clone(), self.code.clone());
+        let (proxy, cpk_path, code) =
+            (self.proxy.clone(), self.cpk_path.clone(), self.code.clone());
         std::thread::spawn(move || {
             log::info!(
                 "Loading {} + Goku/Vegeta in-place from {}...",
@@ -265,7 +266,12 @@ impl App {
     }
 
     fn install_bundle(&mut self, bundle: BattleBundle) {
-        for w in bundle.stage.warnings.iter().chain(&bundle.stage.collision.warnings) {
+        for w in bundle
+            .stage
+            .warnings
+            .iter()
+            .chain(&bundle.stage.collision.warnings)
+        {
             log::warn!("stage {}: {w}", bundle.stage.code);
         }
         for (_, chara) in &bundle.characters {
@@ -319,7 +325,11 @@ impl App {
                     );
                     fighter.set_bcm(Arc::new(BcmSet::with_base(bcm.clone())));
                 }
-                None => log::warn!("{}: no {}_PLAYER.bcm; commands disabled", fighter.name, chara.code),
+                None => log::warn!(
+                    "{}: no {}_PLAYER.bcm; commands disabled",
+                    fighter.name,
+                    chara.code
+                ),
             }
             let mut bac = BacSet::default();
             bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
@@ -340,10 +350,18 @@ impl App {
             bac.cmn_bdm = chara.cmn_bdm.clone();
             bac.chara_bdm = chara.bdm.clone();
             if bac.chara_bdm.is_none() {
-                log::warn!("{}: no {}_PLAYER.bdm; its own hitboxes do nothing", fighter.name, chara.code);
+                log::warn!(
+                    "{}: no {}_PLAYER.bdm; its own hitboxes do nothing",
+                    fighter.name,
+                    chara.code
+                );
             }
             if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
-                log::warn!("{}: no {}_PLAYER.bac; commands start no actions", fighter.name, chara.code);
+                log::warn!(
+                    "{}: no {}_PLAYER.bac; commands start no actions",
+                    fighter.name,
+                    chara.code
+                );
             }
             fighter.set_bac(Arc::new(bac));
         }
@@ -387,7 +405,10 @@ impl App {
             self.last_frame = Instant::now();
             self.accumulator = 0.0;
             if let Some(window) = &self.window {
-                window.set_title(&format!("Toki-Toki Engine — {}", stage_label(&bundle.stage.code)));
+                window.set_title(&format!(
+                    "Toki-Toki Engine — {}",
+                    stage_label(&bundle.stage.code)
+                ));
                 window.request_redraw();
             }
         } else {
@@ -409,8 +430,7 @@ impl App {
         if self.pressed_keys.contains(&KeyCode::KeyA) {
             input.move_x -= 1.0;
         }
-        if self.pressed_keys.contains(&KeyCode::Space)
-            || self.pressed_keys.contains(&KeyCode::KeyE)
+        if self.pressed_keys.contains(&KeyCode::Space) || self.pressed_keys.contains(&KeyCode::KeyE)
         {
             input.vertical += 1.0;
         }
@@ -465,7 +485,8 @@ impl App {
         self.control_mode = self.control_mode.toggled();
         match self.control_mode {
             ControlMode::SharedScreen => {
-                self.battle_cameras.set_camera(CameraIndex::Local, BLEND_FRAMES);
+                self.battle_cameras
+                    .set_camera(CameraIndex::Local, BLEND_FRAMES);
             }
             // The free camera hides the change back.
             ControlMode::FreeCamera | ControlMode::Fighter => {
@@ -496,7 +517,8 @@ impl App {
                 pad
             };
             if self.control_mode != ControlMode::FreeCamera {
-                let state = controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
+                let state =
+                    controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
                 self.step_world(state.to_player_input(self.camera.yaw));
                 let view = self.world.seen_by(self.local_player);
                 let look = CameraStick {
@@ -550,20 +572,29 @@ impl App {
         self.log_hits();
     }
 
-    /// Hits have no visible effect yet, so the log is where they show.
+    /// Logs resolved hits (damage, guard/Just Guard/guard break, KO, state).
     fn log_hits(&self) {
-        for hit in &self.world.hits {
+        for hit in &self.world.resolved_hits {
             let name = |i: usize| self.world.fighters[i].name;
-            let action = self.world.fighters[hit.attacker].mob_action.action_id();
+            let victim = &self.world.fighters[hit.victim];
             log::info!(
-                "{} hits {}: action {action} hitbox {}, {:?} BDM {} version {}, added damage {:?}",
+                "{} -> {}: dmg={:.0} hp={:.0}/{:.0} stam={:.0}/{:.0} ki={:.0} guard={} jg={} break={} armor={} ko={} state={:?} combo={} ({:.0})",
                 name(hit.attacker),
-                name(hit.victim),
-                hit.item,
-                hit.bank,
-                hit.bdm_entry_id,
-                hit.bdm_state,
-                self.world.hit_damage(hit).map(|d| d.damage_amount),
+                victim.name,
+                hit.damage,
+                victim.health,
+                victim.max_health,
+                victim.stamina,
+                victim.max_stamina,
+                victim.ki,
+                hit.guarded,
+                hit.just_guarded,
+                hit.guard_broken,
+                hit.super_armored,
+                hit.ko,
+                hit.next_state,
+                victim.stats.combo_count,
+                victim.stats.combo_damage,
             );
         }
     }
@@ -575,9 +606,10 @@ impl App {
             return String::new();
         };
         let cmd = &f.command;
-        let node = cmd
-            .current_node()
-            .map_or_else(|| "none".to_owned(), |n| format!("{:?} #{}", n.slot, n.index));
+        let node = cmd.current_node().map_or_else(
+            || "none".to_owned(),
+            |n| format!("{:?} #{}", n.slot, n.index),
+        );
         let last = cmd.buffered_result();
         let last = match (last.node, last.bac_id()) {
             (Some(n), Some(bac)) => format!("#{} -> BAC {bac}", n.index),
@@ -597,10 +629,44 @@ impl App {
             "idle".to_owned()
         };
         let head = cmd.head_frame();
+        let opp_hp = self
+            .world
+            .fighters
+            .iter()
+            .find(|other| other.team != f.team)
+            .map(|o| {
+                format!(
+                    "\ntarget {}: HP {:.0}/{:.0} STAM {:.0}/{:.0}{} combo {} ({:.0})",
+                    o.name,
+                    o.health,
+                    o.max_health,
+                    o.stamina,
+                    o.max_stamina,
+                    if o.stats.is_stamina_broken() {
+                        " [BROKEN]"
+                    } else {
+                        ""
+                    },
+                    o.stats.combo_count,
+                    o.stats.combo_damage,
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}\nflick assist: {:?}",
+            "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\nHP {:.0}/{:.0} KI {:.0}/{:.0} STAM {:.0}/{:.0}{}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}\nflick assist: {:?}{opp_hp}",
             self.control_mode.label(),
             cmd.bcm().base.as_ref().map_or(0, |b| b.entries.len()),
+            f.health,
+            f.max_health,
+            f.ki,
+            f.max_ki,
+            f.stamina,
+            f.max_stamina,
+            if f.stats.is_stamina_broken() {
+                " [BROKEN]"
+            } else {
+                ""
+            },
             cmd.active_cancel_mask(),
             head.buttons,
             head.dir,
@@ -634,7 +700,10 @@ impl App {
                 .online
                 .as_ref()
                 .map_or_else(String::new, |o| format!(" | {}", o.status()));
-            window.set_title(&format!("Toki-Toki Engine{online} | {}", summary.join(" | ")));
+            window.set_title(&format!(
+                "Toki-Toki Engine{online} | {}",
+                summary.join(" | ")
+            ));
         }
         self.command_debug = text;
     }
@@ -699,7 +768,10 @@ impl ApplicationHandler<AppEvent> for App {
                         self.battle_ready = true;
                         self.last_frame = Instant::now();
                         self.accumulator = 0.0;
-                        window.set_title(&format!("Toki-Toki Engine — {}", stage_label(&bundle.stage.code)));
+                        window.set_title(&format!(
+                            "Toki-Toki Engine — {}",
+                            stage_label(&bundle.stage.code)
+                        ));
                     }
                     self.renderer = Some(renderer);
                     window.request_redraw();
@@ -842,7 +914,8 @@ impl ApplicationHandler<AppEvent> for App {
                     // gains focus, which switching modes can itself cause.
                     #[cfg(not(target_arch = "wasm32"))]
                     if is_fullscreen_shortcut(code, &self.pressed_keys) {
-                        if let (false, false, Some(window)) = (repeat, _is_synthetic, &self.window) {
+                        if let (false, false, Some(window)) = (repeat, _is_synthetic, &self.window)
+                        {
                             toggle_fullscreen(window);
                         }
                         return;
@@ -904,8 +977,7 @@ pub fn run_native() {
     let cpk_path = std::path::PathBuf::from(
         std::env::var("TOKI_CPK").unwrap_or_else(|_| "orig/data.cpk".to_owned()),
     );
-    let stage_code = std::env::var("TOKI_STAGE")
-        .unwrap_or_else(|_| DEFAULT_STAGE.to_owned());
+    let stage_code = std::env::var("TOKI_STAGE").unwrap_or_else(|_| DEFAULT_STAGE.to_owned());
 
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
     if cpk_path.exists() {
@@ -995,7 +1067,10 @@ pub async fn load_stage_from_cpk(
     let sent = APP_PROXY.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|p| p.send_event(AppEvent::BattleLoaded(Box::new(bundle))).is_ok())
+            .map(|p| {
+                p.send_event(AppEvent::BattleLoaded(Box::new(bundle)))
+                    .is_ok()
+            })
             .unwrap_or(false)
     });
     if !sent {
