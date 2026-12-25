@@ -167,9 +167,9 @@
 - **Constants** are filled by reflected variable name in `crates/toki-render/src/game_shader.rs`, from the decomp: matrices and a bone palette resized to the whole skeleton (`EmModel`), `.emm` `MatCol*` / `MatScale*` / `MatOffset*` over the driver defaults, the DynToon light (`DynToonLightInterface::ApplyShaderConstants`, `DynToonLightSourceBasic` defaults), colour customisation off (`DynToonRenderingUnitEmtc::SetShaderParameter`), fade defaults (`EmShaderContext`).
 - **Still defaults / unknown:**
   - Texture slots: `t0`-`t3` are the submesh's own textures in order, with their address modes and tiling (`EmMeshGroup::SetTexture`); `t1` is the DATA map, and `t2` of the hair shaders a mask that scales light, rim and specular. `t4` is the DYT, and `t14` (sampled with the same layout) is bound to the DYT too. `t15` is the stage's environment toon texture (`SceneEnvToonManager`: `data/lighting/environment/<CODE>.emb`, else `cmn.emb`).
-  - Constants with no producer found yet keep their stored default or zero: `g_vColor4_PS` and `g_vParam8-10_PS` (chara sub-buffer draws), `g_vParam11-13_PS` (figure draws; `Param11.w` is set to 1 to avoid a divide by zero), `g_vColor12_PS` (glare colour; the glare MRT output is dropped).
+  - Constants with no producer found yet keep their stored default or zero: `g_vColor4_PS` and `g_vParam8-10_PS` (chara sub-buffer draws), `g_vParam11-13_PS` (figure draws; `Param11.w` is set to 1 to avoid a divide by zero). `g_vColor12_PS` (`sp.glare_chara`), `g_vTone_PS` (`PS_MRT_GLARE`, `sp.glare` / `sp.glare_vfx`), `g_GlareCoeff_VS/PS` (`GlareCol*`), and per-material `g_bOutputGlareMRT_PS` (`Glare` flag) now drive the second MRT glare attachment (`Mrt Scene`).
   - `g_vUserFlag0_VS` is given the camera position, inferred from how the toon shaders use it; its producer is not found.
-  - `.spm` fields with no known consumer: height fog, glare and depth of field. Only the first `.spm` entry is used. DynToon point lights (effects) and DYT blending / `DynToonCustomColor` palettes.
+  - `.spm` fields with no known consumer: height fog and depth of field. Only the first `.spm` entry is used. DynToon point lights (effects) and DYT blending / `DynToonCustomColor` palettes.
   - The game renders in gamma space: textures are read without sRGB decoding, the scene image holds gamma-space colour, and the post pass (3.4) decodes it for an sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
 - **Engine shader (`shaders/chara.wgsl`)**, used when a technique is missing or cannot be translated: decomp-backed inputs (DYT 8×4 layout, key light, rim light, `MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower`) with an approximated combine.
 - Bone palette: `MAX_BONES = 192` in a uniform buffer for both paths; verify whether any giant boss / merged costume exceeds 192 bones.
@@ -180,7 +180,7 @@
   - Instanced grass and props (`GI_*`, input `INSTDATA`) need instance data the loader does not build.
   - Skinned stage parts (`T1_C_W4_S_MTN`, `T1_C_L_SM_W`) need bone weights in the stage vertex and stage animation.
 - **Needs reimplementation & accuracy check (`render_pass_x64/Game/Common/*`):**
-  - Post-processing beyond colour correction (3.4): glare/bloom, depth of field, radial blur.
+  - Post-processing beyond glare/bloom and colour correction (3.4): depth of field, radial blur.
   - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
   - Draws whose bounds are out of view are skipped, for the camera, the shadow map and the reflection alike; the reflection images are only made when something in view reads them. The game's own visibility rules are not traced. `toki-snap --profile N` times each part of a frame, and `--no-culling` turns this off to compare.
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
@@ -206,13 +206,16 @@
   - Rollback-safe `BattleVfxObserver` (strictly render-side, zero `toki-sim` mutations) dispatching boost-dash / burst-dash auras (`BTL_AURA`), step-vanish & Z-vanish effects (`BTL_CMN:80/81/83/490..493`), light/heavy/smash/guard/Just-Guard/stamina-break hit sparks (`BTL_CMN:0/2/5/9/...`), and flying speed lines (`BTL_CMN:40/41`).
 - **Remaining follow-ups:**
   - Character vanish scanline slicing (`BAC Type 0x17`, `TransparencyEffect2`) on fighter toon shaders.
-  - Pool kind `3` (`Light` dynamic point lights / `DynToon` light injection), `MassPtcl` GPU particles, screen-flash / glare MRT bloom (`GlareCol*`), and skill/projectile `.eepk` packages (depends on 2B `#BSA`).
+  - Pool kind `3` (`Light` dynamic point lights / `DynToon` light injection), `MassPtcl` GPU particles, screen-flash / `BAC Type 0x10` post-effects, and skill/projectile `.eepk` packages (depends on 2B `#BSA`).
 
-### 3.4 Post-processing (`crates/toki-render/src/post.rs`, `post.wgsl`) — Partial
-- **Ported:** the scene is drawn into an offscreen gamma-space image (so blending is in gamma space, like the game's), then a fullscreen pass applies the stage's colour matrix from its `.spm` (0x11c-0x15c): saturation, scale, contrast, offset, colour temperature and tint, in the order of `sub_1800706d0` in `render_pass_x64.dll`.
-- **Tone curve:** the game asks YEBIS for "premapped" extended Reinhard with exposure 1 and white point 32. Premapped means the curve is undone and redone around glare and depth of field, so at exposure 1 it changes nothing and is not drawn. Porting glare or depth of field needs it.
-- **Checked** against the reference videos, which are on the Cell Games Arena (`BFcel`), with similar views but not the same camera: the lit arena floor and the 75th to 98th percentiles of each channel are within about 7 of 255.
-- **Missing:** glare/bloom (`.spm` 0x17c), depth of field (0x160), radial blur, output dithering, and the colour filter that events can set (`PostFxColorFilterState_Yebis`; off by default). The hue shift (0x118) is 0 in every stage and is not read.
+### 3.4 Post-processing (`crates/toki-render/src/post.rs`, `post.wgsl`, `glare.wgsl`) — Partial
+- **Ported:**
+  - The scene is drawn into two offscreen gamma-space MRT targets (`Main Scene` and `Mrt Scene`, both `Rgba8Unorm`), so blending happens in gamma space like the game's. Translated game shaders write glare to `SV_Target1` when both the pass enables MRT glare (`GLARE_TARGET_STAGE` or `GLARE_TARGET_VFX`) and the material sets `Glare != 0` (`EmMaterial::BeginContext`), using `.spm` `m_glare` (`+0x190`), `m_glare_vfx` (`+0x1a8`), `m_glare_chara` (`+0x1bc`), and `.emm` `GlareCol*`.
+  - A 5-level `Rgba16Float` bloom pyramid (`1/2` through `1/32`: 4-tap downsample, 9-tap separable Gaussian blur, progressive additive tent upsample) blurs `Mrt Scene` and scales it by `.spm` `m_postfx_u14[0]`.
+  - **Tone curve:** YEBIS's "premapped" extended Reinhard (exposure 1, white point 32) is undone on `Main Scene`, combined additively with bloom, and redone (`reinhard(inv_reinhard(scene) + bloom)`), reducing to identity when bloom is zero.
+  - A fullscreen pass then applies the stage's colour matrix from its `.spm` (0x11c-0x15c): saturation, scale, contrast, offset, colour temperature and tint, in the order of `sub_1800706d0` in `render_pass_x64.dll`. (`toki-snap --no-glare` toggles glare off for A/B comparison.)
+- **Checked** against the reference videos, which are on the Cell Games Arena (`BFcel`), with similar views but not the same camera: the lit arena floor and the 75th to 98th percentiles of each channel are within about 7 of 255. Glare verified offscreen with `toki-snap` on `BFsei`, `BFcel` + `BTL_AURA:31` (ki aura), and `BFcel` + `BTL_CMN:5` (hit spark).
+- **Missing:** YEBIS glare star/ghost shapes (`u20` / `u18` / `u1c` fine tuning), depth of field (0x160), radial blur, output dithering, and the colour filter that events can set (`PostFxColorFilterState_Yebis`; off by default). The hue shift (0x118) is 0 in every stage and is not read.
 
 ---
 

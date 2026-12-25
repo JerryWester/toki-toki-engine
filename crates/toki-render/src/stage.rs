@@ -14,8 +14,9 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{SceneTargets, SceneView, box_in_view};
 use crate::game_shader::{
-    Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, MaterialState, SceneTextures,
-    SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube, write_mips,
+    Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, GlareTarget, MaterialState,
+    SceneTextures, SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube,
+    write_mips,
 };
 use crate::reflection::{self, ReflectionMap};
 
@@ -138,6 +139,10 @@ pub struct StageGpu {
     blend_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     subtract_pipeline: wgpu::RenderPipeline,
+    reflected_opaque_pipeline: wgpu::RenderPipeline,
+    reflected_blend_pipeline: wgpu::RenderPipeline,
+    reflected_additive_pipeline: wgpu::RenderPipeline,
+    reflected_subtract_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
@@ -196,77 +201,93 @@ impl StageGpu {
             immediate_size: 0,
         });
 
-        let make_pipeline = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(GpuVertex::layout())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: targets.color_format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    // Source winding conventions vary per asset; draw both faces.
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: targets.depth_format,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let make_pipeline =
+            |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, mrt: bool| {
+                let target = wgpu::ColorTargetState {
+                    format: targets.color_format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                };
+                let targets_single = [Some(target.clone())];
+                let targets_mrt = [Some(target.clone()), Some(target)];
+                let color_targets: &[Option<wgpu::ColorTargetState>] =
+                    if mrt { &targets_mrt } else { &targets_single };
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[Some(GpuVertex::layout())],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        targets: color_targets,
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        // Source winding conventions vary per asset; draw both faces.
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: targets.depth_format,
+                        depth_write_enabled: Some(depth_write),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
 
-        let opaque_pipeline = make_pipeline("stage-opaque", None, true);
-        let blend_pipeline =
-            make_pipeline("stage-blend", Some(wgpu::BlendState::ALPHA_BLENDING), false);
-        let additive_pipeline = make_pipeline(
-            "stage-additive",
-            Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent::OVER,
-            }),
-            false,
-        );
+        let additive_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        });
         // Eva BLEND_SUB: dst - src * src_alpha (the shader premultiplies by alpha).
-        let subtract_pipeline = make_pipeline(
-            "stage-subtract",
-            Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::ReverseSubtract,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            }),
+        let subtract_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::ReverseSubtract,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        });
+        let opaque_pipeline = make_pipeline("stage-opaque", None, true, true);
+        let blend_pipeline = make_pipeline(
+            "stage-blend",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            true,
+        );
+        let additive_pipeline = make_pipeline("stage-additive", additive_blend, false, true);
+        let subtract_pipeline = make_pipeline("stage-subtract", subtract_blend, false, true);
+
+        let reflected_opaque_pipeline = make_pipeline("stage-ref-opaque", None, true, false);
+        let reflected_blend_pipeline = make_pipeline(
+            "stage-ref-blend",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
             false,
         );
+        let reflected_additive_pipeline =
+            make_pipeline("stage-ref-additive", additive_blend, false, false);
+        let reflected_subtract_pipeline =
+            make_pipeline("stage-ref-subtract", subtract_blend, false, false);
 
         let caster = |label, vertex, fragment| {
             targets.shadow.caster_pipeline(
@@ -521,6 +542,10 @@ impl StageGpu {
             blend_pipeline,
             additive_pipeline,
             subtract_pipeline,
+            reflected_opaque_pipeline,
+            reflected_blend_pipeline,
+            reflected_additive_pipeline,
+            reflected_subtract_pipeline,
             shadow_pipeline,
             shadow_cutout_pipeline,
             vertex_buffer,
@@ -557,6 +582,7 @@ impl StageGpu {
             &mut self.shared_cbuffers,
             &mut self.draws,
             self.cull,
+            GlareTarget::Stage,
         );
         if self.needs_reflection() {
             let lighting = reflection::lighting(view.lighting);
@@ -566,6 +592,7 @@ impl StageGpu {
                 &mut self.reflected_cbuffers,
                 &mut self.reflected,
                 self.cull,
+                GlareTarget::None,
             );
         }
     }
@@ -607,10 +634,10 @@ impl StageGpu {
         self.bind_geometry(&mut pass);
         let camera = &map.camera_bind_group;
         let list = &self.reflected;
-        self.draw_layer(&mut pass, camera, list, Layer::MainOpaque);
-        self.draw_sorted(&mut pass, camera, list, Layer::MainBlend, scene.eye);
-        self.draw_layer(&mut pass, camera, list, Layer::MainAdditive);
-        self.draw_layer(&mut pass, camera, list, Layer::MainSubtract);
+        self.draw_layer(&mut pass, camera, list, Layer::MainOpaque, false);
+        self.draw_sorted(&mut pass, camera, list, Layer::MainBlend, scene.eye, false);
+        self.draw_layer(&mut pass, camera, list, Layer::MainAdditive, false);
+        self.draw_layer(&mut pass, camera, list, Layer::MainSubtract, false);
     }
 
     fn bind_geometry(&self, pass: &mut wgpu::RenderPass) {
@@ -619,21 +646,36 @@ impl StageGpu {
     }
 
     /// The engine's pipeline for a layer.
-    fn engine_pipeline(&self, layer: Layer) -> &wgpu::RenderPipeline {
-        match layer {
-            Layer::MainOpaque | Layer::WaterOpaque => &self.opaque_pipeline,
-            Layer::Water | Layer::MainBlend => &self.blend_pipeline,
-            Layer::MainAdditive => &self.additive_pipeline,
-            Layer::MainSubtract => &self.subtract_pipeline,
+    fn engine_pipeline(&self, layer: Layer, mrt: bool) -> &wgpu::RenderPipeline {
+        if mrt {
+            match layer {
+                Layer::MainOpaque | Layer::WaterOpaque => &self.opaque_pipeline,
+                Layer::Water | Layer::MainBlend => &self.blend_pipeline,
+                Layer::MainAdditive => &self.additive_pipeline,
+                Layer::MainSubtract => &self.subtract_pipeline,
+            }
+        } else {
+            match layer {
+                Layer::MainOpaque | Layer::WaterOpaque => &self.reflected_opaque_pipeline,
+                Layer::Water | Layer::MainBlend => &self.reflected_blend_pipeline,
+                Layer::MainAdditive => &self.reflected_additive_pipeline,
+                Layer::MainSubtract => &self.reflected_subtract_pipeline,
+            }
         }
     }
 
-    fn draw_one(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup, d: &DrawCall) {
+    fn draw_one(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        camera_bg: &wgpu::BindGroup,
+        d: &DrawCall,
+        mrt: bool,
+    ) {
         if let Some(g) = &d.game {
             pass.set_pipeline(&g.pipeline);
             pass.set_bind_group(0, &g.bind_group, &[]);
         } else {
-            pass.set_pipeline(self.engine_pipeline(d.layer));
+            pass.set_pipeline(self.engine_pipeline(d.layer, mrt));
             pass.set_bind_group(0, camera_bg, &[]);
             pass.set_bind_group(1, &d.bind_group, &[]);
         }
@@ -650,9 +692,10 @@ impl StageGpu {
         camera_bg: &wgpu::BindGroup,
         draws: &[DrawCall],
         layer: Layer,
+        mrt: bool,
     ) {
         for d in draws.iter().filter(|d| d.visible && d.layer == layer) {
-            self.draw_one(pass, camera_bg, d);
+            self.draw_one(pass, camera_bg, d, mrt);
         }
     }
 
@@ -664,6 +707,7 @@ impl StageGpu {
         draws: &[DrawCall],
         layer: Layer,
         eye: Vec3,
+        mrt: bool,
     ) {
         let mut draws: Vec<&DrawCall> = draws
             .iter()
@@ -675,7 +719,7 @@ impl StageGpu {
                 .total_cmp(&a.center.distance_squared(eye))
         });
         for d in draws {
-            self.draw_one(pass, camera_bg, d);
+            self.draw_one(pass, camera_bg, d, mrt);
         }
     }
 
@@ -705,14 +749,14 @@ impl StageGpu {
     /// Draws the solid stage geometry.
     pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup) {
         self.bind_geometry(pass);
-        self.draw_layer(pass, camera_bg, &self.draws, Layer::MainOpaque);
+        self.draw_layer(pass, camera_bg, &self.draws, Layer::MainOpaque, true);
     }
 
     /// Draws water.
     pub fn draw_water(&self, pass: &mut wgpu::RenderPass, camera_bg: &wgpu::BindGroup, eye: Vec3) {
         self.bind_geometry(pass);
-        self.draw_layer(pass, camera_bg, &self.draws, Layer::WaterOpaque);
-        self.draw_sorted(pass, camera_bg, &self.draws, Layer::Water, eye);
+        self.draw_layer(pass, camera_bg, &self.draws, Layer::WaterOpaque, true);
+        self.draw_sorted(pass, camera_bg, &self.draws, Layer::Water, eye, true);
     }
 
     /// Draws blended geometry back-to-front, then additive geometry.
@@ -723,9 +767,9 @@ impl StageGpu {
         eye: Vec3,
     ) {
         self.bind_geometry(pass);
-        self.draw_sorted(pass, camera_bg, &self.draws, Layer::MainBlend, eye);
-        self.draw_layer(pass, camera_bg, &self.draws, Layer::MainAdditive);
-        self.draw_layer(pass, camera_bg, &self.draws, Layer::MainSubtract);
+        self.draw_sorted(pass, camera_bg, &self.draws, Layer::MainBlend, eye, true);
+        self.draw_layer(pass, camera_bg, &self.draws, Layer::MainAdditive, true);
+        self.draw_layer(pass, camera_bg, &self.draws, Layer::MainSubtract, true);
     }
 }
 
@@ -737,6 +781,7 @@ fn fill_constants(
     shared: &mut SharedCbuffers,
     draws: &mut [DrawCall],
     cull: bool,
+    glare_target: GlareTarget,
 ) {
     let frame = FrameConstants {
         view: view.view,
@@ -750,6 +795,7 @@ fn fill_constants(
         time: view.time,
         elapsed_time: 0.0,
         fade: Default::default(),
+        glare_target,
         screen: view.screen,
         skin: &[],
         overrides: view.overrides,

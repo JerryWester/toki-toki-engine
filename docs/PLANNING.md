@@ -111,11 +111,11 @@ when an item lands.
   stage materials on the game's own shaders with their culling, depth and
   address modes; translated WGSL cached on disk and in IndexedDB.
 - `toki-snap --stage CODE` renders a stage offscreen for comparisons.
-- Per-stage colour correction in a post-processing pass
+- Per-stage colour correction and MRT glare / bloom post-processing
   (`PLACEHOLDERS.md` 3.4).
 - Shadow maps for fighters and stage, floor reflections and water
   (`PLACEHOLDERS.md` 3.2).
-- Follow-ups (`PLACEHOLDERS.md` 3.2 and 3.4): YEBIS glare and depth of field, instanced grass, skinned stage parts.
+- Follow-ups (`PLACEHOLDERS.md` 3.2 and 3.4): YEBIS depth of field, instanced grass, skinned stage parts.
 
 ### 1E. Character assembly (`.bcs`) (mostly done)
 - Costumes are assembled from `<CODE>.bcs` part sets. This fixed Goku's
@@ -183,8 +183,8 @@ when an item lands.
   fades, and rollback-safe battle triggers for boost/burst auras,
   step/Z-vanish, hit/guard/stamina-break sparks, and speed lines.
 - Follow-ups (`PLACEHOLDERS.md` 3.3): `BAC Type 0x17` character vanish
-  scanline slicing, dynamic VFX point lights, glare/bloom MRT, `MassPtcl`,
-  and skill/projectile `.eepk` packages (with 2B).
+  scanline slicing, dynamic VFX point lights, `MassPtcl`, and
+  skill/projectile `.eepk` packages (with 2B).
 
 ### 2E. Secondary physics (needs 1E)
 - `.scd` cloth and hair simulation for `SCD_*` bones. Render-side only,

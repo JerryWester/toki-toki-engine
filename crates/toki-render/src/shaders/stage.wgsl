@@ -96,8 +96,13 @@ fn vs_main(v: VertexInput) -> VertexOutput {
     return out;
 }
 
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    @location(1) glare: vec4<f32>,
+};
+
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput) -> FragmentOutput {
     let flags = material.flags.x;
 
     var color = textureSample(albedo_tex, samp, in.uv);
@@ -117,13 +122,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let alpha = color.a * material.scroll.z;
     if ((flags & FLAG_OPAQUE) != 0u) {
-        return vec4<f32>(color.rgb, 1.0);
+        return FragmentOutput(vec4<f32>(color.rgb, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     }
     // Additive (AlphaBlendType 1) and subtractive (2) both weight the source by
     // its alpha (Eva BLEND_ADD / BLEND_SUB use SRC_ALPHA, ONE); the pipeline adds
     // or subtracts it.
     if ((flags & FLAG_ADDITIVE) != 0u) {
-        return vec4<f32>(color.rgb * alpha, 1.0);
+        return FragmentOutput(vec4<f32>(color.rgb * alpha, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
     }
-    return vec4<f32>(color.rgb, alpha);
+    return FragmentOutput(vec4<f32>(color.rgb, alpha), vec4<f32>(0.0, 0.0, 0.0, alpha));
 }

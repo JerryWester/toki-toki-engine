@@ -1,27 +1,49 @@
-//! The post-processing pass: a stage's colour correction.
+//! The post-processing pass: MRT glare / bloom pyramid, premapped extended
+//! Reinhard tone curve, and stage colour correction.
 //!
-//! The game hands the finished scene to YEBIS (`PostFxInterface::applyYebisPfxState`
-//! in `render_pass_x64.dll`), whose last shader tone maps it and applies a
-//! colour matrix. The pieces, as the game sets them up:
+//! The game hands `Main Scene` (`RenderColorBufferId(0)`) and `Mrt Scene`
+//! (`RenderColorBufferId(1)`) to YEBIS (`PostFxInterface::applyYebisPfxState`
+//! in `render_pass_x64.dll`), which blurs the MRT glare buffer, adds it in
+//! premapped HDR space, re-applies the tone curve, and applies the colour
+//! correction matrix:
 //!
-//! - **Tone curve**: extended Reinhard, exposure 1, white point 32, in its
-//!   "premapped" form. The scene image counts as already tone mapped, so the
-//!   curve is undone before glare and depth of field and redone after them.
-//!   With exposure fixed at 1 the two cancel, so there is nothing to draw here.
+//! - **MRT glare pyramid**: 5-level half-resolution downsample + 9-tap
+//!   separable Gaussian blur + progressive tent upsample on `Mrt Scene`,
+//!   weighted across scales and scaled by `.spm` `m_postfx_u14[0]` (default
+//!   `3.0`).
+//! - **Tone curve**: extended Reinhard, exposure 1, white point 32
+//!   (`PostFxInterface.cpp`, `sub_18007c4c0(ctx, 1.0, 1.0, -1, 32.0, ...)`),
+//!   in its "premapped" form: undone on `Main Scene`, combined additively with
+//!   bloom, and redone. When bloom is zero, the inverse and forward curves
+//!   cancel to float32 precision.
 //! - **Gamma**: 1.0, that is none. The scene image is gamma-space colour from
 //!   the shaders to the screen, and blending happens in gamma space too.
 //! - **Colour matrix**: built by [`color_correction`] from the stage's `.spm`.
-//!   This is what gives each stage its look.
 //!
-//! Glare, depth of field and dithering are not covered.
+//! Depth of field, motion blur, light shafts and dithering are not covered.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3, Vec4};
-use toki_formats::spm::SpmColorCorrection;
+use toki_formats::spm::{SpmColorCorrection, SpmGlare};
+use wgpu::util::DeviceExt;
 
-/// Format of the image the scene is drawn into. It holds gamma-space colour,
-/// so it must not be an sRGB format.
+/// Format of the scene and MRT glare render targets. Both hold gamma-space
+/// colour, so they must not be sRGB formats.
 pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Format of the intermediate bloom pyramid targets (`Rgba16Float` is
+/// renderable and linear-filterable in core WebGPU without optional features).
+const GLARE_PYRAMID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Extended Reinhard white point (`PostFxInterface::applyYebisPfxState`).
+const REINHARD_WHITE: f32 = 32.0;
+
+/// Number of mip levels in the bloom pyramid (`1/2`, `1/4`, `1/8`, `1/16`, `1/32`).
+const GLARE_LEVELS: usize = 5;
+
+/// Normalized per-level bloom weights (sum = 1.0), combining a crisp core
+/// (`1/2`, `1/4`) with a wide YEBIS-style halo (`1/8`, `1/16`, `1/32`).
+const GLARE_LEVEL_WEIGHTS: [f32; GLARE_LEVELS] = [0.15, 0.20, 0.25, 0.22, 0.18];
 
 /// Rec. 709 luminance weights.
 const LUMINANCE: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
@@ -104,20 +126,51 @@ fn daylight_rgb(kelvin: f32) -> DVec3 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GlarePassUniform {
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct PostUniform {
     color_correction: [[f32; 4]; 4],
+    glare: [f32; 4],
     output: [u32; 4],
 }
 
-/// Owns the scene image, and draws it to the screen with the stage's colour
-/// correction.
-pub struct PostPass {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
-    output_is_srgb: bool,
+struct GlareLevel {
+    ping: wgpu::TextureView,
+    pong: wgpu::TextureView,
+    downsample_bg: wgpu::BindGroup,
+    blur_h_bg: wgpu::BindGroup,
+    blur_v_bg: wgpu::BindGroup,
+    upsample_bg: Option<wgpu::BindGroup>,
+    _uniforms: Vec<wgpu::Buffer>,
+}
+
+struct Targets {
     scene_view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
+    glare_view: wgpu::TextureView,
+    levels: Vec<GlareLevel>,
+    post_bg: wgpu::BindGroup,
+}
+
+/// Owns `Main Scene` and `Mrt Scene`, runs the glare bloom pyramid, and draws
+/// the tone-mapped, colour-corrected frame to the output target.
+pub struct PostPass {
+    post_pipeline: wgpu::RenderPipeline,
+    post_layout: wgpu::BindGroupLayout,
+    glare_layout: wgpu::BindGroupLayout,
+    downsample_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    upsample_pipeline: wgpu::RenderPipeline,
+    linear_sampler: wgpu::Sampler,
+    uniform: wgpu::Buffer,
+    color_correction: Mat4,
+    glare_intensity: f32,
+    glare_enabled: bool,
+    output_is_srgb: bool,
+    targets: Targets,
 }
 
 impl PostPass {
@@ -127,7 +180,98 @@ impl PostPass {
         width: u32,
         height: u32,
     ) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post-glare-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let glare_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glare-pass-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let glare_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/glare.wgsl"));
+        let glare_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("glare-pipeline-layout"),
+                bind_group_layouts: &[Some(&glare_layout)],
+                immediate_size: 0,
+            });
+        let make_glare_pipeline = |label, entry, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&glare_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &glare_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &glare_shader,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: GLARE_PYRAMID_FORMAT,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let downsample_pipeline = make_glare_pipeline("glare-downsample", "fs_downsample", None);
+        let blur_pipeline = make_glare_pipeline("glare-blur", "fs_blur", None);
+        let upsample_pipeline = make_glare_pipeline(
+            "glare-upsample",
+            "fs_upsample",
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            }),
+        );
+
+        let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post-bind-group-layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -150,25 +294,41 @@ impl PostPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/post.wgsl"));
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let post_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/post.wgsl"));
+        let post_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post-pipeline-layout"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&post_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("post-pipeline"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&post_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &post_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &post_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(output_format.into())],
@@ -185,38 +345,158 @@ impl PostPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (scene_view, bind_group) = scene_target(device, &layout, &uniform, width, height);
+        let targets = build_targets(
+            device,
+            &post_layout,
+            &glare_layout,
+            &linear_sampler,
+            &uniform,
+            width,
+            height,
+        );
         Self {
-            pipeline,
-            layout,
+            post_pipeline,
+            post_layout,
+            glare_layout,
+            downsample_pipeline,
+            blur_pipeline,
+            upsample_pipeline,
+            linear_sampler,
             uniform,
+            color_correction: Mat4::IDENTITY,
+            glare_intensity: SpmGlare::default().postfx_intensity,
+            glare_enabled: true,
             output_is_srgb: output_format.has_srgb_suffix(),
-            scene_view,
-            bind_group,
+            targets,
         }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        (self.scene_view, self.bind_group) =
-            scene_target(device, &self.layout, &self.uniform, width, height);
+        self.targets = build_targets(
+            device,
+            &self.post_layout,
+            &self.glare_layout,
+            &self.linear_sampler,
+            &self.uniform,
+            width,
+            height,
+        );
     }
 
-    /// The image to draw the scene into, in [`SCENE_FORMAT`].
+    /// The image to draw the scene into (`Main Scene`), in [`SCENE_FORMAT`].
     pub fn scene_view(&self) -> &wgpu::TextureView {
-        &self.scene_view
+        &self.targets.scene_view
+    }
+
+    /// The MRT glare attachment (`Mrt Scene`), in [`SCENE_FORMAT`].
+    pub fn glare_view(&self) -> &wgpu::TextureView {
+        &self.targets.glare_view
     }
 
     /// Sets the colour matrix. Call it before the first [`Self::draw`].
-    pub fn set_color_correction(&self, queue: &wgpu::Queue, matrix: Mat4) {
+    pub fn set_color_correction(&mut self, queue: &wgpu::Queue, matrix: Mat4) {
+        self.color_correction = matrix;
+        self.upload_uniform(queue);
+    }
+
+    /// Updates the YEBIS glare settings from the stage's `.spm`.
+    pub fn set_glare(&mut self, queue: &wgpu::Queue, glare: &SpmGlare, enabled: bool) {
+        self.glare_intensity = glare.postfx_intensity.max(0.0);
+        self.glare_enabled = enabled && self.glare_intensity > 0.0;
+        self.upload_uniform(queue);
+    }
+
+    fn upload_uniform(&self, queue: &wgpu::Queue) {
         let data = PostUniform {
-            color_correction: matrix.to_cols_array_2d(),
+            color_correction: self.color_correction.to_cols_array_2d(),
+            glare: [
+                self.glare_intensity,
+                1.0 / (REINHARD_WHITE * REINHARD_WHITE),
+                if self.glare_enabled { 1.0 } else { 0.0 },
+                0.0,
+            ],
             output: [u32::from(self.output_is_srgb), 0, 0, 0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&data));
     }
 
-    /// Draws the scene image over the whole of `output`.
+    /// Runs the glare bloom pyramid (when enabled) and draws the composited,
+    /// tone-mapped, colour-corrected frame over the whole of `output`.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        if self.glare_enabled {
+            let run_pass = |encoder: &mut wgpu::CommandEncoder,
+                            label: &str,
+                            target: &wgpu::TextureView,
+                            load: wgpu::LoadOp<wgpu::Color>,
+                            pipeline: &wgpu::RenderPipeline,
+                            bg: &wgpu::BindGroup| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw(0..3, 0..1);
+            };
+
+            // 1. Progressive 4-tap downsample chain from `Mrt Scene` down to 1/32.
+            for level in &self.targets.levels {
+                run_pass(
+                    encoder,
+                    "glare-downsample",
+                    &level.ping,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    &self.downsample_pipeline,
+                    &level.downsample_bg,
+                );
+            }
+            // 2. Separable 9-tap Gaussian blur on each mip level (vertical pass
+            //    scales by its normalized energy weight).
+            for level in &self.targets.levels {
+                run_pass(
+                    encoder,
+                    "glare-blur-h",
+                    &level.pong,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    &self.blur_pipeline,
+                    &level.blur_h_bg,
+                );
+                run_pass(
+                    encoder,
+                    "glare-blur-v",
+                    &level.ping,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    &self.blur_pipeline,
+                    &level.blur_v_bg,
+                );
+            }
+            // 3. Progressive tent upsample from coarsest to finest (additive).
+            for i in (0..self.targets.levels.len() - 1).rev() {
+                if let Some(bg) = &self.targets.levels[i].upsample_bg {
+                    run_pass(
+                        encoder,
+                        "glare-upsample",
+                        &self.targets.levels[i].ping,
+                        wgpu::LoadOp::Load,
+                        &self.upsample_pipeline,
+                        bg,
+                    );
+                }
+            }
+        }
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("post-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -233,22 +513,22 @@ impl PostPass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_pipeline(&self.post_pipeline);
+        pass.set_bind_group(0, &self.targets.post_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 }
 
-fn scene_target(
+fn create_rt(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uniform: &wgpu::Buffer,
+    label: &str,
+    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
-) -> (wgpu::TextureView, wgpu::BindGroup) {
-    let view = device
+) -> wgpu::TextureView {
+    device
         .create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene-texture"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: width.max(1),
                 height: height.max(1),
@@ -257,15 +537,141 @@ fn scene_target(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SCENE_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         })
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("post-bind-group"),
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn glare_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    src: &wgpu::TextureView,
+    params: [f32; 4],
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let data = GlarePassUniform { params };
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("glare-pass-uniform"),
+        contents: bytemuck::bytes_of(&data),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("glare-pass-bg"),
         layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(src),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (buf, bg)
+}
+
+fn build_targets(
+    device: &wgpu::Device,
+    post_layout: &wgpu::BindGroupLayout,
+    glare_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    uniform: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+) -> Targets {
+    let w0 = width.max(1);
+    let h0 = height.max(1);
+    let scene_view = create_rt(device, "scene-texture", SCENE_FORMAT, w0, h0);
+    let glare_view = create_rt(device, "mrt-glare-texture", SCENE_FORMAT, w0, h0);
+
+    let mut sizes = Vec::with_capacity(GLARE_LEVELS);
+    let mut pings = Vec::with_capacity(GLARE_LEVELS);
+    let mut pongs = Vec::with_capacity(GLARE_LEVELS);
+    let (mut w, mut h) = (w0, h0);
+    for i in 0..GLARE_LEVELS {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        sizes.push((w, h));
+        pings.push(create_rt(
+            device,
+            &format!("glare-mip-{i}-a"),
+            GLARE_PYRAMID_FORMAT,
+            w,
+            h,
+        ));
+        pongs.push(create_rt(
+            device,
+            &format!("glare-mip-{i}-b"),
+            GLARE_PYRAMID_FORMAT,
+            w,
+            h,
+        ));
+    }
+
+    let mut levels = Vec::with_capacity(GLARE_LEVELS);
+    for i in 0..GLARE_LEVELS {
+        let (src_w, src_h) = if i == 0 { (w0, h0) } else { sizes[i - 1] };
+        let src_view = if i == 0 { &glare_view } else { &pings[i - 1] };
+        let (ds_buf, downsample_bg) = glare_bg(
+            device,
+            glare_layout,
+            sampler,
+            src_view,
+            [0.5 / src_w as f32, 0.5 / src_h as f32, 1.0, 0.0],
+        );
+        let (lw, lh) = sizes[i];
+        let (bh_buf, blur_h_bg) = glare_bg(
+            device,
+            glare_layout,
+            sampler,
+            &pings[i],
+            [1.0 / lw as f32, 0.0, 1.0, 0.0],
+        );
+        let (bv_buf, blur_v_bg) = glare_bg(
+            device,
+            glare_layout,
+            sampler,
+            &pongs[i],
+            [0.0, 1.0 / lh as f32, GLARE_LEVEL_WEIGHTS[i], 0.0],
+        );
+        let mut uniforms = vec![ds_buf, bh_buf, bv_buf];
+        let upsample_bg = if i + 1 < GLARE_LEVELS {
+            let (cw, ch) = sizes[i + 1];
+            let (up_buf, up_bg) = glare_bg(
+                device,
+                glare_layout,
+                sampler,
+                &pings[i + 1],
+                [0.5 / cw as f32, 0.5 / ch as f32, 1.0, 0.0],
+            );
+            uniforms.push(up_buf);
+            Some(up_bg)
+        } else {
+            None
+        };
+        levels.push(GlareLevel {
+            ping: pings[i].clone(),
+            pong: pongs[i].clone(),
+            downsample_bg,
+            blur_h_bg,
+            blur_v_bg,
+            upsample_bg,
+            _uniforms: uniforms,
+        });
+    }
+
+    let post_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("post-bind-group"),
+        layout: post_layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -273,11 +679,25 @@ fn scene_target(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(&scene_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&levels[0].ping),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
     });
-    (view, bind_group)
+
+    Targets {
+        scene_view,
+        glare_view,
+        levels,
+        post_bg,
+    }
 }
 
 #[cfg(test)]
@@ -349,5 +769,22 @@ mod tests {
     fn zero_intensity_leaves_brightness_alone() {
         assert_eq!(white_balance(6500.0, 0.0), Vec3::ONE);
         assert!(white_balance(5000.0, 0.0).min_element() > 0.0);
+    }
+
+    #[test]
+    fn extended_reinhard_roundtrips_and_weights_sum_to_one() {
+        let inv_w2 = 1.0 / (REINHARD_WHITE * REINHARD_WHITE);
+        let inv = |y: f32| {
+            let one_minus = 1.0 - y;
+            (2.0 * y) / (one_minus + (one_minus * one_minus + 4.0 * y * inv_w2).sqrt())
+        };
+        let fwd = |x: f32| (x * (1.0 + x * inv_w2)) / (1.0 + x);
+        for &y in &[0.0f32, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0] {
+            let rt = fwd(inv(y));
+            assert!((rt - y).abs() < 1e-5, "y={y} roundtripped to {rt}");
+        }
+        assert!((inv(1.0) - REINHARD_WHITE).abs() < 1e-4);
+        let sum: f32 = GLARE_LEVEL_WEIGHTS.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "weights sum = {sum}");
     }
 }

@@ -180,12 +180,26 @@ impl MaterialState {
     }
 }
 
+/// Which scene glare parameter set is active for this draw
+/// (`XG::Game::Common::Scene::GlareTarget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlareTarget {
+    /// MRT glare disabled (`GLARE_TARGET_NONE`, e.g. reflection pass).
+    #[default]
+    None,
+    /// Stage and character draws (`GLARE_TARGET_STAGE`, `sp.glare` + `sp.glare_chara`).
+    Stage,
+    /// Particle, trace and `#EMO` VFX draws (`GLARE_TARGET_VFX`, `sp.glare_vfx`).
+    Vfx,
+}
+
 /// A translated technique with its pipelines.
 pub struct GameTechnique {
     pub name: String,
     source: VertexSource,
     vs: Shader,
     ps: Shader,
+    has_target1: bool,
     translated: Translated,
     module: wgpu::ShaderModule,
     attributes: Vec<wgpu::VertexAttribute>,
@@ -207,6 +221,28 @@ impl GameTechnique {
     }
 
     fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
+        let target0 = wgpu::ColorTargetState {
+            format: self.color_format,
+            blend: Some(state.blend_state()),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let targets_single = [Some(target0.clone())];
+        // `EmMaterial::BeginContext` (`setBlendPair`) applies the same blend
+        // state to MRT 0 (Main Scene) and MRT 1 (Mrt Scene). Shaders without
+        // `SV_Target1` leave attachment 1 unbound (`None`).
+        let targets_mrt = [
+            Some(target0),
+            self.has_target1.then(|| wgpu::ColorTargetState {
+                format: self.color_format,
+                blend: Some(state.blend_state()),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let targets: &[Option<wgpu::ColorTargetState>] = if state.mirrored {
+            &targets_single
+        } else {
+            &targets_mrt
+        };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&self.name),
             layout: Some(&self.pipeline_layout),
@@ -223,11 +259,7 @@ impl GameTechnique {
             fragment: Some(wgpu::FragmentState {
                 module: &self.module,
                 entry_point: Some(self.translated.fragment_entry),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.color_format,
-                    blend: Some(state.blend_state()),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -343,7 +375,7 @@ impl GameShaderCache {
             .technique_shaders(t)
             .map_err(|e| e.to_string())?;
         let opts = wgsl::Options {
-            color_targets: 1,
+            color_targets: 2,
             min_cbuffer_rows: vec![(PALETTE_CBUFFER.to_owned(), PALETTE_BONES * 3)],
             linearize_target0: self.color_format.remove_srgb_suffix() != self.color_format,
         };
@@ -409,11 +441,16 @@ impl GameShaderCache {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let has_target1 = ps.outputs.iter().any(|e| {
+            (e.system_value == 64 || e.semantic.eq_ignore_ascii_case("SV_Target"))
+                && e.semantic_index == 1
+        });
         Ok(GameTechnique {
             name,
             source,
             vs,
             ps,
+            has_target1,
             translated,
             module,
             attributes,
@@ -692,7 +729,7 @@ impl CbufferSlot {
                 bytes
             }
         };
-        fill_frame_values(cb, &mut bytes, frame, material.is_some());
+        fill_frame_values(cb, &mut bytes, frame, material);
         if bytes != self.contents {
             queue.write_buffer(&self.buffer, 0, &bytes);
             self.contents = bytes;
@@ -863,6 +900,8 @@ pub struct FrameConstants<'a> {
     pub elapsed_time: f32,
     /// Active `#ECF` color fade (`g_vFadeMulti/Rim/Add_PS`).
     pub fade: FadeColors,
+    /// Which MRT glare parameters (`g_vTone_PS`) and enable gate apply.
+    pub glare_target: GlareTarget,
     pub screen: (u32, u32),
     /// Bone palette; empty for unskinned models.
     pub skin: &'a [Mat4],
@@ -950,6 +989,7 @@ fn is_material_variable(name: &str) -> bool {
                 | "g_Gradient"
                 | "g_GlareCoeff"
                 | "g_ElapsedTime"
+                | "g_bOutputGlareMRT"
         )
 }
 
@@ -1091,7 +1131,15 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_SystemTime" => Some(vec![frame.time, 0.0, 0.0, 0.0]),
         "g_ElapsedTime" => Some(vec![frame.elapsed_time, 0.0, 0.0, 0.0]),
         "g_vScale" => Some(vec![1.0, 0.0, 0.0, 0.0]),
-        "g_vTone" => Some(vec![1.0, 1.0, 1.0, 0.0]),
+        // `EmShaderContext::SetMrtGlareEnable` writes PS c7 (`PS_MRT_GLARE`).
+        "g_vTone" => {
+            let param = match frame.glare_target {
+                GlareTarget::Stage => &lit.glare.stage,
+                GlareTarget::Vfx => &lit.glare.vfx,
+                GlareTarget::None => return Some(vec![0.0, 0.0, 0.0, 1.0]),
+            };
+            v4(SceneLighting::glare_tone_parameter(param))
+        }
         "g_vFog" => v4(lit.fog.parameter()),
         // Height fog off (`EmShaderContext`'s initial range); 1 everywhere.
         "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
@@ -1120,6 +1168,8 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         // Colour customisation off.
         "g_vColor7" => Some(vec![0.0; 4]),
         "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        // `Scene::PreRenderMain` uploads `sp.glare_chara` to PS c0x6a (`g_vColor12_PS`).
+        "g_vColor12" => v4(Vec3::from(lit.glare.chara).extend(0.0)),
         // Avoid dividing by zero where the shader quantises toon coordinates.
         "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         _ => None,
@@ -1127,10 +1177,16 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
 }
 
 /// Booleans the game sets in `cb_*_bool` buffers.
-fn bool_value(name: &str, frame: &FrameConstants) -> Option<bool> {
+fn bool_value(name: &str, frame: &FrameConstants, material: Option<&DrawMaterial>) -> Option<bool> {
     match name {
         "g_bSkinning_VS" => Some(!frame.skin.is_empty()),
-        "g_bOutputGlareMRT_PS" => Some(false),
+        // `EmMaterial::BeginContext`: enabled only when both the material has
+        // `FLAG_GLARE` (`Glare != 0`) and the pass has `m_mrt_glare_enable`.
+        "g_bOutputGlareMRT_PS" => Some(
+            frame.glare_target != GlareTarget::None
+                && material
+                    .is_some_and(|m| emm_param(m.emm.as_ref(), "Glare").unwrap_or(0.0) != 0.0),
+        ),
         "g_bFog_PS" => Some(frame.lighting.fog.enabled),
         _ => None,
     }
@@ -1187,20 +1243,22 @@ fn fill_material_values(
     }
 }
 
-/// Fills everything but the material values. With `only_used`, variables the
-/// shader never reads keep their default, so they cause no uploads; a shared
-/// buffer needs them all, because another shader may read them.
+/// Fills everything but the material values. When `material` is `Some`,
+/// variables the shader never reads keep their default, so they cause no
+/// uploads; a shared buffer (`None`) needs them all, because another shader
+/// may read them.
 fn fill_frame_values(
     cb: &ConstantBuffer,
     bytes: &mut [u8],
     frame: &FrameConstants,
-    only_used: bool,
+    material: Option<&DrawMaterial>,
 ) {
+    let only_used = material.is_some();
     for v in cb.variables.iter().filter(|v| v.used || !only_used) {
         let overridden = frame.overrides.iter().find(|(n, _)| *n == v.name);
         if let Some((_, values)) = overridden {
             put(bytes, v, values);
-        } else if let Some(b) = bool_value(&v.name, frame) {
+        } else if let Some(b) = bool_value(&v.name, frame, material) {
             if let Some(dst) = bytes.get_mut(v.offset as usize..v.offset as usize + 4) {
                 dst.copy_from_slice(&u32::from(b).to_le_bytes());
             }
@@ -1354,6 +1412,7 @@ mod tests {
             time: 2.0,
             elapsed_time: 0.0,
             fade: FadeColors::default(),
+            glare_target: GlareTarget::Stage,
             screen: (1280, 720),
             skin,
             overrides: &[],
@@ -1370,7 +1429,7 @@ mod tests {
         if let Some(m) = material {
             fill_material_values(cb, &mut bytes, frame, m);
         }
-        fill_frame_values(cb, &mut bytes, frame, material.is_some());
+        fill_frame_values(cb, &mut bytes, frame, material);
         bytes
     }
 
@@ -1443,6 +1502,21 @@ mod tests {
         assert_eq!(&f[0..4], &[3.0, 1.0, 1.0, 1.0]);
         assert_eq!(&f[4..8], &[1.0; 4]);
         assert_eq!(f[8], 0.0);
+
+        // `Glare = 1` enables `g_bOutputGlareMRT_PS` when a glare target is active.
+        let bytes = fill_cbuffer(
+            &cb,
+            48,
+            &frame(&lighting, &[]),
+            Some(&material(&[("Glare", 1.0)])),
+        );
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 1);
+
+        // Disabled when `glare_target` is `None` (e.g. reflection pass).
+        let mut no_glare = frame(&lighting, &[]);
+        no_glare.glare_target = GlareTarget::None;
+        let bytes = fill_cbuffer(&cb, 48, &no_glare, Some(&material(&[("Glare", 1.0)])));
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0);
     }
 
     #[test]

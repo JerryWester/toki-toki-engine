@@ -11,10 +11,10 @@
 //!
 //! Only what the renderer can use is read. Not covered: the hue shift (0x118,
 //! 0 in every stage), a gamma the game leaves switched off (0x14c), depth of
-//! field (0x160), glare (0x17c), a second shadow colour the game copies but
-//! never uses (0x290), the box a few stages fit their shadows to (0x16c, 0x368
-//! to 0x380), HUD edges (0x320), grass (0x390) and the height fog parameters
-//! (0x22c, 0x2c0, 0x420), whose consumer is not known yet.
+//! field (0x160), a second shadow colour the game copies but never uses
+//! (0x290), the box a few stages fit their shadows to (0x16c, 0x368 to 0x380),
+//! HUD edges (0x320), grass (0x390) and the height fog parameters (0x22c,
+//! 0x2c0, 0x420), whose consumer is not known yet.
 
 use crate::bin_util::*;
 use crate::{FormatError, Result};
@@ -112,6 +112,60 @@ impl Default for SpmShadow {
     }
 }
 
+/// Per-target MRT glare extraction settings (`Game::Common::GlareParam`).
+///
+/// Uploaded to PS `c7` (`g_vTone_PS`) as `(color * scale, threshold)` by
+/// `EmShaderContext::SetMrtGlareEnable`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmGlareParam {
+    /// Luminance/channel threshold (`GlareParam::unk00`).
+    pub threshold: f32,
+    /// Glare tint RGB (`GlareParam::color`).
+    pub color: [f32; 3],
+    /// Glare multiplier (`GlareParam::unk20`).
+    pub scale: f32,
+}
+
+impl Default for SpmGlareParam {
+    fn default() -> Self {
+        Self {
+            threshold: 1.0,
+            color: [1.0; 3],
+            scale: 1.0,
+        }
+    }
+}
+
+/// Glare / bloom parameters (`SceneShaderParamRecord`: `m_postfx_u14` at
+/// `+0x17c`, `m_glare` at `+0x190`, `m_glare_vfx` at `+0x1a8`, `m_glare_chara`
+/// at `+0x1bc`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmGlare {
+    /// YEBIS glare parameters `m_postfx_u14[0..3]` (`PostFxState_Yebis::u14/u18/u1c`).
+    pub postfx_intensity: f32,
+    pub postfx_threshold: f32,
+    pub postfx_scale: f32,
+    /// Stage / default MRT glare (`GLARE_TARGET_STAGE`).
+    pub stage: SpmGlareParam,
+    /// VFX MRT glare (`GLARE_TARGET_VFX`).
+    pub vfx: SpmGlareParam,
+    /// Additive character MRT glare tint (`sp.glare_chara`, PS `c0x6a` = `g_vColor12_PS`).
+    pub chara: [f32; 3],
+}
+
+impl Default for SpmGlare {
+    fn default() -> Self {
+        Self {
+            postfx_intensity: 3.0,
+            postfx_threshold: 0.0,
+            postfx_scale: 1.0,
+            stage: SpmGlareParam::default(),
+            vfx: SpmGlareParam::default(),
+            chara: [0.0; 3],
+        }
+    }
+}
+
 /// One entry of a `.spm` file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpmEntry {
@@ -130,6 +184,7 @@ pub struct SpmEntry {
     pub fog: SpmFog,
     pub shadow: SpmShadow,
     pub color_correction: SpmColorCorrection,
+    pub glare: SpmGlare,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -188,6 +243,35 @@ impl EntryReader<'_> {
         }
     }
 
+    fn glare_param(&self, offset: usize) -> SpmGlareParam {
+        let d = SpmGlareParam::default();
+        let [threshold, r, g, b, scale] = self.floats(
+            offset,
+            [d.threshold, d.color[0], d.color[1], d.color[2], d.scale],
+        );
+        SpmGlareParam {
+            threshold,
+            color: [r, g, b],
+            scale,
+        }
+    }
+
+    fn glare(&self) -> SpmGlare {
+        let d = SpmGlare::default();
+        let [postfx_intensity, postfx_threshold, postfx_scale] = self.floats(
+            0x17C,
+            [d.postfx_intensity, d.postfx_threshold, d.postfx_scale],
+        );
+        SpmGlare {
+            postfx_intensity,
+            postfx_threshold,
+            postfx_scale,
+            stage: self.glare_param(0x190),
+            vfx: self.glare_param(0x1A8),
+            chara: self.floats(0x1BC, d.chara),
+        }
+    }
+
     fn hemisphere(&self, offset: usize) -> Hemisphere {
         Hemisphere {
             upper: self.floats(offset, [1.0; 4]),
@@ -240,6 +324,7 @@ impl Spm {
             },
             shadow: r.shadow(),
             color_correction: r.color_correction(),
+            glare: r.glare(),
         })
     }
 }
@@ -283,6 +368,10 @@ mod tests {
             put(e, 0x260, &[0.0, -1.0, 0.5]);
             put(e, 0xE8, &[0.5, 0.001]);
             put(e, 0x170, &[50.0, 0.0, 0.5]);
+            put(e, 0x17C, &[2.5, 0.3, 1.0]);
+            put(e, 0x190, &[0.512, 1.0, 0.9, 0.8, 0.043]);
+            put(e, 0x1A8, &[0.95, 0.8, 0.9, 1.0, 0.7]);
+            put(e, 0x1BC, &[0.1, 0.2, 0.3]);
             put(e, 0x290, &[9.0; 4]);
             put(e, 0x2A0, &[0.5, 0.6, 0.7, 1.0]);
         });
@@ -316,6 +405,25 @@ mod tests {
                 temperature: 6300.0,
                 intensity: 0.95,
                 tint: [0.2, 0.4, 0.6, 0.5],
+            }
+        );
+        assert_eq!(
+            e.glare,
+            SpmGlare {
+                postfx_intensity: 2.5,
+                postfx_threshold: 0.3,
+                postfx_scale: 1.0,
+                stage: SpmGlareParam {
+                    threshold: 0.512,
+                    color: [1.0, 0.9, 0.8],
+                    scale: 0.043,
+                },
+                vfx: SpmGlareParam {
+                    threshold: 0.95,
+                    color: [0.8, 0.9, 1.0],
+                    scale: 0.7,
+                },
+                chara: [0.1, 0.2, 0.3],
             }
         );
     }
