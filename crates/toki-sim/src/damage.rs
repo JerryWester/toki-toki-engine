@@ -33,12 +33,14 @@ use crate::{BattleWorld, DEFAULT_SEED, FIXED_DT, math};
 pub mod invuln_type {
     /// Full invulnerability: ignores all hits.
     pub const FULL: i16 = 0;
-    /// Super armor: takes damage (with victim Ki gain), resists hitstun.
+    /// Super armor: takes the damage and gains ki, but no reaction.
     pub const SUPER_ARMOR: i16 = 2;
-    /// Guard / unbreakable armor: resists hitstun, no victim Ki gain.
+    /// Neither damage nor reaction nor ki.
     pub const UNBREAKABLE_ARMOR: i16 = 3;
-    /// Stamina-draining super armor: takes damage & drains stamina, breaks at 0.
+    /// Loses stamina instead of health, until it breaks.
     pub const STAMINA_ARMOR: i16 = 5;
+    /// Takes every hit without damage or reaction.
+    pub const ABSORB: i16 = 8;
     /// Extended super armor variants (`Mob::vf70` / `Mob::Func0DF7B0`).
     pub const UNBREAKABLE_ARMOR_EXT: i16 = 0x13;
     pub const SUPER_ARMOR_EXT: i16 = 0x14;
@@ -76,6 +78,8 @@ pub struct ResolvedHit {
     pub attacker: usize,
     pub victim: usize,
     pub hit_id: u32,
+    /// The BDM entry that counted, after the tables for special cases.
+    pub bdm_entry_id: i32,
     pub damage: f32,
     pub guarded: bool,
     pub just_guarded: bool,
@@ -91,6 +95,7 @@ impl Checksum for ResolvedHit {
             attacker,
             victim,
             hit_id,
+            bdm_entry_id,
             damage,
             guarded,
             just_guarded,
@@ -102,6 +107,7 @@ impl Checksum for ResolvedHit {
         attacker.checksum(h);
         victim.checksum(h);
         hit_id.checksum(h);
+        bdm_entry_id.checksum(h);
         damage.checksum(h);
         guarded.checksum(h);
         just_guarded.checksum(h);
@@ -119,6 +125,10 @@ pub struct DamageState {
     pub hitstop_frames: f32,
     /// `Mob +0x54 & 0x2000`: frozen in hitstop this tick (extends BCM buffer).
     pub in_hitstop: bool,
+    /// Slow motion after a hit: how long it lasts and the share of the speed
+    /// that is left (`Mob +0x1eac` and `+0x1eb0`). The next state ends it.
+    pub slow_frames: f32,
+    pub slow_rate: f32,
     /// Post-hit / Just Guard / wakeup invincibility frames remaining (`m_invincibleTime1e98`).
     pub invincible_frames: f32,
     /// Frames elapsed since entering guard start (`m_sub1fd0.m_guardTime2f4`).
@@ -168,6 +178,13 @@ pub struct DamageState {
     pub last_bdm_status_time: f32,
     /// `Mob::m_hitSteer1dce * 0.01` (`BDM +0x3A`).
     pub last_bdm_steer_weight: f32,
+    /// `Mob::m_hitTime1de2` (`BDM +0x4E`): frames of the flight that must be free of walls.
+    pub last_bdm_flight_frames: f32,
+
+    /// Hits with this code do nothing for some frames (`m_code1e9c`, `m_time1ea0`; BAC function
+    /// 0x63).
+    pub ignored_code: i32,
+    pub ignored_code_frames: f32,
 
     /// Ground/knockdown posture (`Mob +0x8c`): `1` = on back, `2` = face down.
     pub posture: u8,
@@ -206,6 +223,8 @@ impl DamageState {
         Self {
             hitstop_frames: 0.0,
             in_hitstop: false,
+            slow_frames: 0.0,
+            slow_rate: 0.0,
             invincible_frames: 0.0,
             guard_time: 0.0,
             hit_landed: false,
@@ -233,6 +252,9 @@ impl DamageState {
             last_bdm_gravity: 0.0,
             last_bdm_status_time: 0.0,
             last_bdm_steer_weight: 0.0,
+            last_bdm_flight_frames: 0.0,
+            ignored_code: -1,
+            ignored_code_frames: 0.0,
             posture: 1,
             hit_wall_normal: None,
             ceiling_hit: false,
@@ -289,11 +311,31 @@ impl DamageState {
         }
     }
 
-    /// `Mob::SetInvincibleTime` (`0x1400e55d0`).
-    pub fn set_invincible(&mut self, frames: f32) {
-        if frames > self.invincible_frames {
-            self.invincible_frames = frames;
+    /// Slows the fighter down after a hit (`Mob::vf75`, `Mob::vf76`); the
+    /// longer time and the higher speed win over what is left of another hit.
+    pub fn raise_slow(&mut self, frames: f32, rate: f32) {
+        self.slow_frames = self.slow_frames.max(frames);
+        self.slow_rate = self.slow_rate.max(rate);
+    }
+
+    /// `Mob::ChangeState`: a new state starts at full speed.
+    pub fn clear_slow(&mut self) {
+        self.slow_frames = 0.0;
+        self.slow_rate = 0.0;
+    }
+
+    /// The share of its speed that the fighter moves at.
+    pub fn speed(&self) -> f32 {
+        if self.slow_frames > 0.0 && self.slow_rate > 0.0 {
+            self.slow_rate
+        } else {
+            1.0
         }
+    }
+
+    /// Hits pass for `frames` from now on, whatever was left before.
+    pub fn set_invincible(&mut self, frames: f32) {
+        self.invincible_frames = frames;
     }
 }
 
@@ -302,6 +344,8 @@ impl Checksum for DamageState {
         let Self {
             hitstop_frames,
             in_hitstop,
+            slow_frames,
+            slow_rate,
             invincible_frames,
             guard_time,
             hit_landed,
@@ -329,6 +373,9 @@ impl Checksum for DamageState {
             last_bdm_gravity,
             last_bdm_status_time,
             last_bdm_steer_weight,
+            last_bdm_flight_frames,
+            ignored_code,
+            ignored_code_frames,
             posture,
             hit_wall_normal,
             ceiling_hit,
@@ -350,6 +397,8 @@ impl Checksum for DamageState {
         } = self;
         hitstop_frames.checksum(h);
         in_hitstop.checksum(h);
+        slow_frames.checksum(h);
+        slow_rate.checksum(h);
         invincible_frames.checksum(h);
         guard_time.checksum(h);
         hit_landed.checksum(h);
@@ -377,6 +426,9 @@ impl Checksum for DamageState {
         last_bdm_gravity.checksum(h);
         last_bdm_status_time.checksum(h);
         last_bdm_steer_weight.checksum(h);
+        last_bdm_flight_frames.checksum(h);
+        ignored_code.checksum(h);
+        ignored_code_frames.checksum(h);
         posture.checksum(h);
         hit_wall_normal.checksum(h);
         ceiling_hit.checksum(h);
@@ -527,22 +579,35 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
         | damage_type::BLOW_C
         | damage_type::BLOW_D => Some(MobStateId::BlowDown),
         damage_type::SPIN_DOWN => Some(MobStateId::SpinDown),
+        // Stand-in for the state 0x25.
         damage_type::LARGE_SHOT => Some(MobStateId::BlowDown),
         damage_type::KUZURE_DOWN => Some(if victim.stats.ko {
             ko_state()
         } else {
             MobStateId::KuzureDown
         }),
+        // Stands in for the states 0x27 to 0x2c.
         0x0C | 0x0E..=0x11 | 0x1F => Some(MobStateId::Stun),
+        // The states of 0x0d, 0x12, 0x13, 0x16, 0x17 and 0x1e are not there yet.
         _ => victim.stats.ko.then(ko_state),
     }
 }
+
+/// How far off the throw the attacker may look to bend it: the cosine of 100 degrees.
+const THROW_STEER_COS: f32 = -0.173_648_18;
 
 /// Candidate yaw offsets (degrees) swept by `MobStateUtil::CalcThrow`
 /// (`MobStateUtil.cpp:323`) to steer knockbacks away from walls.
 const THROW_ANGLES_DEG: [f32; 11] = [
     0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, -120.0, 120.0, -135.0, 135.0,
 ];
+
+/// The velocity that a hit throws `f` with, while it is being thrown. Its own hits throw
+/// their victims the same way.
+pub(crate) fn thrown_velocity(f: &Fighter) -> Option<Vec3> {
+    (f.state.id.is_air_damage_state() && f.damage.last_bdm_flags & hit_flags::THROWN_HITS != 0)
+        .then_some(f.move_velocity)
+}
 
 /// `MobStateUtil::CalcThrow` (`MobStateUtil.cpp:329`): computes world-space
 /// launch velocity (per frame) and gravity acceleration (per frame^2) from
@@ -551,6 +616,7 @@ const THROW_ANGLES_DEG: [f32; 11] = [
 pub fn calc_throw_velocity(
     victim: &Fighter,
     attacker_facing: Option<Vec3>,
+    attacker_thrown: Option<Vec3>,
     terrain: Option<&Terrain>,
 ) -> (Vec3, Vec3) {
     let speed = victim.damage.last_bdm_launch;
@@ -562,14 +628,26 @@ pub fn calc_throw_velocity(
         dir = Vec3::new(-victim.facing.x, 0.0, -victim.facing.z).normalize_or(Vec3::Z);
     }
 
-    if flags & hit_flags::THROW_STEERED != 0
-        && let Some(aim) = attacker_facing
-    {
-        let aim_flat = Vec3::new(aim.x, 0.0, aim.z).normalize_or_zero();
-        let weight = victim.damage.last_bdm_steer_weight.clamp(0.0, 1.0);
-        if aim_flat != Vec3::ZERO && weight > 0.0 && dir.dot(aim_flat) >= 0.0 {
-            dir = dir.lerp(aim_flat, weight).normalize_or(dir);
+    // Bent towards where the attacker looks, or where it is thrown itself.
+    let steer = match attacker_thrown {
+        Some(velocity) => Some((
+            Vec3::new(velocity.x, 0.0, velocity.z).normalize_or_zero(),
+            0.9,
+        )),
+        None if flags & hit_flags::THROW_STEERED != 0 => {
+            attacker_facing.map(|aim| (aim, victim.damage.last_bdm_steer_weight))
         }
+        None => None,
+    };
+    if let Some((aim, weight)) = steer
+        && dir.dot(aim) >= THROW_STEER_COS
+    {
+        // The rotation to the direction halfway there applied twice, which is all the way, eased
+        // from none by the weight without making it a unit quaternion again.
+        let half = (dir + aim).normalize_or_zero();
+        let turn = dir.cross(half) * weight;
+        let w = 1.0 + (half.dot(dir) - 1.0) * weight;
+        dir += 2.0 * turn.cross(turn.cross(dir) + dir * w);
     }
 
     let side = Vec3::Y.cross(dir);
@@ -581,7 +659,7 @@ pub fn calc_throw_velocity(
 
     // Wall-avoidance sweep (`MobStateUtil.cpp:415..452`): take the first
     // unblocked angle (or the angle with the longest free flight).
-    let pull_time = victim.damage.knockback_delay;
+    let pull_time = victim.damage.last_bdm_flight_frames;
     if let Some(terrain) = terrain
         && flags & hit_flags::THROW_IGNORE_WALLS == 0
         && pull_time > 0.0
@@ -634,33 +712,87 @@ pub fn calc_throw_velocity(
     (velocity, accel)
 }
 
-/// Whether `invuln` (from BAC Type `0x03`) grants super armor that resists
-/// hitstun transitions.
-fn is_super_armor(invuln: Option<i16>) -> bool {
-    matches!(
-        invuln,
-        Some(
-            invuln_type::SUPER_ARMOR
-                | invuln_type::UNBREAKABLE_ARMOR
-                | invuln_type::STAMINA_ARMOR
-                | invuln_type::UNBREAKABLE_ARMOR_EXT
-                | invuln_type::SUPER_ARMOR_EXT
-                | invuln_type::STAMINA_ARMOR_EXT
+/// One hit while `Mob::vf70` works out what it does.
+#[derive(Debug, Clone, Copy)]
+struct TakenHit {
+    code: u16,
+    damage: f32,
+    recover_rate: f32,
+    /// The armour of the victim's action took it.
+    armored: bool,
+    /// The recoverable health so far is lost.
+    clears_recoverable: bool,
+}
+
+/// `Mob::Func0DF7B0` (`0x1400df7b0`): what the armour of the victim's action (BAC type `0x03`)
+/// makes of a hit. The kinds that answer shots (0x16 to 0x18) and those of giants are left out.
+fn apply_armor(victim: &Fighter, flags: u32, hit: &mut TakenHit) {
+    use invuln_type::*;
+    if matches!(hit.code, 0x16 | 0x17 | 0x18 | 0x1C | 0x1E) {
+        return;
+    }
+    let Some(kind) = victim.mob_action.active_invulnerability() else {
+        return;
+    };
+    if kind == ABSORB {
+        hit.damage = 0.0;
+        hit.recover_rate = 0.0;
+        hit.code = damage_type::NONE;
+        hit.armored = true;
+        hit.clears_recoverable = true;
+        return;
+    }
+    if flags & hit_flags::BREAKS_ARMOR != 0
+        && matches!(
+            kind,
+            SUPER_ARMOR | STAMINA_ARMOR | STAMINA_ARMOR_EXT | SUPER_ARMOR_EXT
         )
-    )
-}
-
-/// Whether `invuln` suppresses victim Ki gain on hit (`Mob::vf70` line 15300).
-fn suppresses_victim_ki(invuln: Option<i16>) -> bool {
-    matches!(invuln, Some(3..=7 | 0x13 | 0x15..=0x18))
-}
-
-/// Whether `invuln` drains stamina when absorbing a hit (`Mob::vf70` line 15515).
-fn armor_drains_stamina(invuln: Option<i16>, guarding: bool) -> bool {
-    match invuln {
-        Some(invuln_type::STAMINA_ARMOR | invuln_type::STAMINA_ARMOR_EXT) => true,
-        Some(invuln_type::SUPER_ARMOR | invuln_type::SUPER_ARMOR_EXT) => guarding,
+    {
+        return;
+    }
+    if !matches!(kind, 1..=7 | 0x0F..=0x15 | 0x19) {
+        return;
+    }
+    if matches!(kind, 3..=7 | UNBREAKABLE_ARMOR_EXT | STAMINA_ARMOR_EXT) {
+        hit.damage = 0.0;
+        hit.recover_rate = 1.0;
+    }
+    let broken = victim.stats.is_stamina_broken();
+    let breaks_guard = hit.code == damage_type::GUARD_BREAK && victim.state.id == MobStateId::Guard;
+    let reacts = match kind {
+        0x10 | 0x19 => hit.code != damage_type::GRAB,
+        SUPER_ARMOR | SUPER_ARMOR_EXT => hit.code == damage_type::GRAB || breaks_guard,
+        0x0F => breaks_guard,
+        STAMINA_ARMOR | STAMINA_ARMOR_EXT => broken || hit.code == damage_type::GUARD_BREAK,
+        0x11 => broken,
+        0x12 => broken && hit.code != damage_type::GRAB,
         _ => false,
+    };
+    if !reacts {
+        hit.code = damage_type::NONE;
+        hit.armored = true;
+        hit.clears_recoverable = false;
+    }
+}
+
+/// The victim's share of the ki of a hit (`Mob::vf70`).
+fn victim_ki_share(kind: Option<i16>, state: Option<MobStateId>) -> f32 {
+    match kind {
+        Some(3..=7 | 0x13 | 0x15..=0x18) => 0.0,
+        Some(1 | 2 | 0x14) => 0.25,
+        _ if state == Some(MobStateId::DamageGuard) => 0.125,
+        _ => 0.25,
+    }
+}
+
+/// Whether a hit takes stamina (`Mob::vf70`): while guarding, and through some armour.
+fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> bool {
+    let in_guard = matches!(victim.state.id, MobStateId::Guard);
+    let guards = state == Some(MobStateId::DamageGuard);
+    match victim.mob_action.active_invulnerability() {
+        Some(5 | 0x15 | 0x11 | 0x12) if armored => true,
+        Some(2 | 0x14) if armored => in_guard || guards,
+        _ => guards,
     }
 }
 
@@ -686,11 +818,20 @@ impl Fighter {
         true
     }
 
-    /// Ticks per-frame invincibility, damage timers (`Timer1e38(0..3)`),
-    /// guard-start timer (`m_guardTime2f4`), and stamina regen / break fill.
+    /// Ticks per-frame invincibility, damage timers (`Timer1e38(0..4)`) and the
+    /// guard-start timer (`m_guardTime2f4`). `Mob::vf37` leaves them all alone
+    /// during hitstop: a launched victim hangs for as long as its hit says
+    /// after the freeze, not during it.
     pub(crate) fn tick_combat_timers(&mut self) {
+        // The slow motion of a hit does not count the start of an action.
+        if self.damage.slow_frames > 0.0 && self.mob_action.raw_frame() != -1 {
+            self.damage.slow_frames = (self.damage.slow_frames - 1.0).max(0.0);
+        }
         if self.damage.invincible_frames > 0.0 {
             self.damage.invincible_frames = (self.damage.invincible_frames - 1.0).max(0.0);
+        }
+        if self.damage.ignored_code_frames > 0.0 {
+            self.damage.ignored_code_frames = (self.damage.ignored_code_frames - 1.0).max(0.0);
         }
         if self.damage.knockback_delay > 0.0 {
             self.damage.knockback_delay = (self.damage.knockback_delay - 1.0).max(0.0);
@@ -724,8 +865,12 @@ impl Fighter {
         if self.damage.cancel_locked && !self.mob_action.has_rate_override() {
             self.damage.cancel_locked = false;
         }
+    }
 
-        // Passive stamina regen or stamina-break recovery (`Mob::Func0EA5A0`).
+    /// Passive stamina regen or stamina-break recovery (`Mob::Func0EA5A0`),
+    /// which goes on during hitstop.
+    pub(crate) fn tick_stamina(&mut self) {
+        let share_act = self.mob_action.action_id() - self.mob_action.bac().share_base;
         let can_regen = self.can_regen_stamina();
         let airborne = self.in_air();
         let is_idle = matches!(share_act, 0x00 | 0x01 | 0xbe | 0xbf);
@@ -787,7 +932,7 @@ impl Fighter {
 
         if self.damage.launch_active {
             // `mob_decomp.cpp:9554`: velocity += accel; clamp y >= -0.4
-            let step = self.move_velocity + self.damage.launch_accel * 0.5;
+            let step = self.move_velocity * self.damage.speed() + self.damage.launch_accel * 0.5;
             self.move_velocity += self.damage.launch_accel;
             if self.move_velocity.y < AIR_DAMAGE_MAX_FALL {
                 self.move_velocity.y = AIR_DAMAGE_MAX_FALL;
@@ -832,74 +977,120 @@ impl BattleWorld {
             if was_grabbed {
                 continue;
             }
-            // Pick highest-priority hit for this victim (`best < code`).
-            let mut best: Option<(&HitResult, BdmSubEntry, u16)> = None;
-            for hit in &hits {
-                if hit.victim != victim_idx {
-                    continue;
-                }
+            // The hit that counts is the one with the highest code, after the armour.
+            let mut best: Option<(&HitResult, BdmSubEntry, TakenHit)> = None;
+            let mut clears_recoverable = true;
+            for hit in hits.iter().filter(|h| h.victim == victim_idx) {
                 let Some(sub) = self.resolve_sub_entry(hit, victim_idx) else {
                     continue;
                 };
-                let code = sub.damage_type;
-                // Skip grab codes (`0x0a`) when no grab handler exists.
-                if code == damage_type::GRAB {
+                // A grab that took nobody does nothing.
+                if sub.damage_type == damage_type::GRAB {
                     continue;
                 }
-                let dominated = match &best {
-                    None => true,
-                    Some((_, _, best_code)) => {
-                        *best_code == damage_type::NO_REACTION_1D || *best_code < code
+                let victim = &mut self.fighters[victim_idx];
+                // A fighter that is finished on the ground no longer flinches.
+                if !victim.in_air() && victim.stats.ko && sub.damage_type <= damage_type::NORMAL {
+                    continue;
+                }
+                if victim.damage.ignored_code_frames > 0.0 {
+                    if victim.damage.ignored_code == i32::from(sub.damage_type) {
+                        continue;
                     }
+                    victim.damage.ignored_code = -1;
+                    victim.damage.ignored_code_frames = 0.0;
+                }
+                let mut taken = TakenHit {
+                    code: sub.damage_type,
+                    damage: self.provisional_damage(hit, victim_idx).unwrap_or(0.0),
+                    recover_rate: sub.recover_rate(),
+                    armored: false,
+                    clears_recoverable,
                 };
-                if dominated {
-                    best = Some((hit, sub, code));
+                apply_armor(&self.fighters[victim_idx], sub.flags, &mut taken);
+                clears_recoverable = taken.clears_recoverable;
+                if best.is_none_or(|(_, _, b)| {
+                    b.code == damage_type::NO_REACTION_1D || b.code < taken.code
+                }) {
+                    if taken.code == damage_type::GUARD {
+                        clears_recoverable = false;
+                    }
+                    best = Some((hit, sub, taken));
                 }
             }
 
-            let Some((hit, sub, code)) = best else {
+            let Some((hit, sub, mut taken)) = best else {
                 continue;
             };
-            let resolved = self.apply_hit_to_victim(hit, sub, code);
+            taken.clears_recoverable = clears_recoverable;
+            let resolved = self.apply_hit_to_victim(hit, sub, taken);
             self.resolved_hits.push(resolved);
         }
     }
 
-    /// Looks up the active BDM sub-entry for `hit`, applying `last_hit_table`
-    /// (lethal hit override) and `break_table` (stamina-broken override) per
-    /// `Mob::vf70` (`mob_decomp.cpp:14755`).
+    /// The hit's own version of its BDM entry, before the tables for special cases.
+    fn first_sub_entry(&self, hit: &HitResult) -> Option<BdmSubEntry> {
+        self.fighters
+            .get(hit.attacker)?
+            .mob_action
+            .active_bac()
+            .bdm(hit.bank, hit.skill_slot)?
+            .find(hit.bdm_entry_id as i32)?
+            .sub_entries
+            .get(hit.bdm_state as usize)
+            .copied()
+    }
+
+    /// The damage of a hit. It stays that of the first entry when another table replaces it.
+    fn provisional_damage(&self, hit: &HitResult, victim_idx: usize) -> Option<f32> {
+        let sub = self.first_sub_entry(hit)?;
+        let raw = Self::raw_hit_amount(hit, &sub, hit.bdm_state as usize);
+        Some(Self::compute_hit_damage(
+            self.fighters.get(hit.attacker)?,
+            self.fighters.get(victim_idx)?,
+            raw,
+            hit.skill_slot,
+        ))
+    }
+
+    /// The BDM version that counts for `hit`: another table of the file takes over for the last
+    /// hit or, if the entry has none for that, while the stamina is broken (`Mob::vf70`).
     pub(crate) fn resolve_sub_entry(
         &self,
         hit: &HitResult,
         victim_idx: usize,
     ) -> Option<BdmSubEntry> {
-        let attacker = self.fighters.get(hit.attacker)?;
+        self.fighters[hit.attacker]
+            .mob_action
+            .active_bac()
+            .bdm(hit.bank, hit.skill_slot)?
+            .find(self.counting_entry(hit, victim_idx)?)?
+            .sub_entries
+            .get(hit.bdm_state as usize)
+            .copied()
+    }
+
+    /// The id of the BDM entry with that version.
+    fn counting_entry(&self, hit: &HitResult, victim_idx: usize) -> Option<i32> {
+        let sub = self.first_sub_entry(hit)?;
         let victim = self.fighters.get(victim_idx)?;
-        let bdm_file = attacker
+        let table = if sub.last_hit_table() >= 0 {
+            (victim.health - self.provisional_damage(hit, victim_idx)? <= 0.0)
+                .then(|| sub.last_hit_table())
+        } else {
+            (sub.break_table() >= 0 && victim.stats.is_stamina_broken()).then(|| sub.break_table())
+        };
+        // A table that the file does not have leaves the first entry.
+        let bdm = self.fighters[hit.attacker]
             .mob_action
             .active_bac()
             .bdm(hit.bank, hit.skill_slot)?;
-        let entry = bdm_file.find(hit.bdm_entry_id as i32)?;
-        let kind = hit.bdm_state as usize;
-        let mut sub = *entry.sub_entries.get(kind)?;
-
-        // Compute provisional damage to check `last_hit_table`.
-        let raw = Self::raw_hit_amount(hit, &sub, kind);
-        let provisional = Self::compute_hit_damage(attacker, victim, raw, hit.skill_slot);
-        let alt_id = if sub.last_hit_table() >= 0 && victim.health - provisional <= 0.0 {
-            Some(sub.last_hit_table() as i32)
-        } else if sub.break_table() >= 0 && victim.stats.is_stamina_broken() {
-            Some(sub.break_table() as i32)
-        } else {
-            None
-        };
-        if let Some(id) = alt_id
-            && let Some(alt_entry) = bdm_file.find(id)
-            && let Some(alt_sub) = alt_entry.sub_entries.get(kind)
-        {
-            sub = *alt_sub;
-        }
-        Some(sub)
+        Some(
+            table
+                .map(i32::from)
+                .filter(|id| bdm.find(*id).is_some())
+                .unwrap_or(hit.bdm_entry_id as i32),
+        )
     }
 
     fn raw_hit_amount(hit: &HitResult, sub: &BdmSubEntry, kind: usize) -> f32 {
@@ -916,43 +1107,40 @@ impl BattleWorld {
         base * attacker.stats.melee_attack_scale * victim.stats.melee_defense_scale
     }
 
-    fn apply_hit_to_victim(&mut self, hit: &HitResult, sub: BdmSubEntry, code: u16) -> ResolvedHit {
+    fn apply_hit_to_victim(
+        &mut self,
+        hit: &HitResult,
+        sub: BdmSubEntry,
+        taken: TakenHit,
+    ) -> ResolvedHit {
         let attacker_idx = hit.attacker;
         let victim_idx = hit.victim;
         let kind = hit.bdm_state as usize;
+        let TakenHit {
+            code,
+            mut damage,
+            recover_rate,
+            armored,
+            clears_recoverable,
+        } = taken;
 
-        let raw = Self::raw_hit_amount(hit, &sub, kind);
-        let mut damage = Self::compute_hit_damage(
-            &self.fighters[attacker_idx],
-            &self.fighters[victim_idx],
-            raw,
-            hit.skill_slot,
-        );
+        let bdm_entry_id = self
+            .counting_entry(hit, victim_idx)
+            .unwrap_or(hit.bdm_entry_id as i32);
+        let raw = self
+            .first_sub_entry(hit)
+            .map_or(0.0, |first| Self::raw_hit_amount(hit, &first, kind));
         let stamina_rate = self.fighters[attacker_idx].stats.stamina_attack_scale
             * self.fighters[victim_idx].stats.stamina_defense_scale;
         let stamina_cost = (f32::from(sub.damage_special) + f32::from(hit.ki_bac)) * stamina_rate;
 
         let attacker_facing = self.fighters[attacker_idx].facing;
         let attacker_pos = self.fighters[attacker_idx].position;
+        // `Mob +0x54 & 0x400`: an attacker that was thrown into the victim passes its way on.
+        let a = &self.fighters[attacker_idx];
+        let attacker_thrown = thrown_velocity(a);
 
-        // Check Just Guard (`Mob::vf70` line 15178):
-        // unblockable == 0, code in 1..=2, guard_time in (0..=12], playing 0x36/0x39.
-        let unblockable = sub.flags & hit_flags::UNBLOCKABLE != 0;
-        let share_act = self.fighters[victim_idx].mob_action.action_id()
-            - self.fighters[victim_idx].mob_action.bac().share_base;
-        let in_guard_start = self.fighters[victim_idx].state.id == MobStateId::Guard
-            && matches!(share_act, 0x36 | 0x39);
-        let can_just_guard = !unblockable
-            && (code == damage_type::GUARD || code == damage_type::GUARD_BREAK)
-            && in_guard_start
-            && self.fighters[victim_idx].damage.guard_time > 0.0
-            && self.fighters[victim_idx].damage.guard_time <= JUST_GUARD_WINDOW_FRAMES;
-
-        if can_just_guard {
-            return self.apply_just_guard(attacker_idx, victim_idx, hit.hit_id);
-        }
-
-        // Snapshot hit metadata onto victim (`Mob::Func0E6AA0`).
+        // Snapshot of the hit (`Mob::Func0E6AA0`).
         {
             let v = &mut self.fighters[victim_idx];
             v.damage.hit_dir = hit.direction;
@@ -961,85 +1149,65 @@ impl BattleWorld {
             v.damage.last_bdm_launch = Vec3::from(sub.launch);
             v.damage.last_bdm_gravity = sub.launch_accel_y;
             v.damage.last_bdm_status_time = sub.status_time;
-            v.damage.knockback_delay = f32::from(sub.knockback_delay());
-            v.damage.recovery_lock = f32::from(sub.recovery_lock());
-            v.damage.down_lock = f32::from(sub.down_lock());
-            v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
-            v.damage.vanish_lock = f32::from(sub.vanish_lock());
+            v.damage.last_bdm_flight_frames = f32::from(sub.knockback_delay());
             v.damage.last_bdm_steer_weight = f32::from(sub.throw_steer_weight()) * 0.01;
+            if code != damage_type::NONE {
+                v.damage.knockback_delay = f32::from(sub.knockback_delay());
+                v.damage.recovery_lock = f32::from(sub.recovery_lock());
+                v.damage.down_lock = f32::from(sub.down_lock());
+                v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
+                v.damage.vanish_lock = f32::from(sub.vanish_lock());
+            }
             v.stats.last_attacker = Some(attacker_idx);
         }
 
-        // Apply HP change (heal / % max HP / standard damage).
-        let is_heal = sub.flags & hit_flags::HEAL != 0;
-        let is_share_hp = sub.flags & hit_flags::SHARE_HP != 0;
-        let ko = if is_heal {
-            let v = &mut self.fighters[victim_idx];
-            v.stats.heal(&mut v.health, v.max_health, damage);
-            damage = 0.0;
-            false
-        } else {
-            let v = &mut self.fighters[victim_idx];
-            if is_share_hp {
-                damage = (v.health - (1.0 - raw * 0.01) * v.max_health).max(0.0);
-            }
-            v.stats.apply_damage(
-                &mut v.health,
-                v.max_health,
-                damage,
-                sub.recover_rate(),
-                false,
-            )
-        };
+        // Just Guard: a guard hit in the first twelve frames of putting the guard up.
+        let v = &self.fighters[victim_idx];
+        let share_act = v.mob_action.action_id() - v.mob_action.bac().share_base;
+        let just_guards = sub.flags & hit_flags::UNBLOCKABLE == 0
+            && matches!(code, damage_type::GUARD | damage_type::GUARD_BREAK)
+            && matches!(share_act, 0x36 | 0x39)
+            && v.damage.guard_time > 0.0
+            && v.damage.guard_time <= JUST_GUARD_WINDOW_FRAMES;
 
-        // Determine target reaction state (`Mob::Func0E1590`) & super armor.
+        let mut ko = false;
+        if !just_guards {
+            let v = &mut self.fighters[victim_idx];
+            if sub.flags & hit_flags::HEAL != 0 {
+                v.stats.heal(&mut v.health, v.max_health, damage);
+                damage = 0.0;
+            } else {
+                if sub.flags & hit_flags::SHARE_HP != 0 {
+                    damage = (v.health - (1.0 - raw * 0.01) * v.max_health).max(0.0);
+                }
+                ko = v
+                    .stats
+                    .apply_damage(&mut v.health, damage, recover_rate, clears_recoverable);
+            }
+        }
+
+        let mut next_state = damage_type_to_state(code, &self.fighters[victim_idx]);
         let invuln = self.fighters[victim_idx]
             .mob_action
             .active_invulnerability();
-        let super_armored = !ko && is_super_armor(invuln);
-        let mut next_state = if super_armored {
-            None
-        } else {
-            damage_type_to_state(code, &self.fighters[victim_idx])
-        };
 
-        // Guard / armor stamina drain -> GuardBreak if stamina reaches 0.
-        let mut guard_broken = false;
-        let guarded = kind == state_index::GUARD || next_state == Some(MobStateId::DamageGuard);
-        let drains_stamina = next_state == Some(MobStateId::DamageGuard)
-            || (super_armored && armor_drains_stamina(invuln, guarded));
-        if drains_stamina && stamina_cost > 0.0 {
-            let v = &mut self.fighters[victim_idx];
-            if v.stats.drain_stamina(&mut v.stamina, stamina_cost) {
-                next_state = Some(MobStateId::GuardBreak);
-                guard_broken = true;
-            }
-        }
-        if next_state == Some(MobStateId::GuardBreak) {
-            guard_broken = true;
-        }
-
-        // Post-hit invincibility (`Mob::vf70` line 15275).
-        if code != damage_type::NONE && code != damage_type::NO_REACTION_1D {
-            let inv = if sub.invincible_time >= 0 {
+        // `Mob::SetInvincibleTime`. The hit's own time wins, also when it is shorter.
+        if sub.damage_type != code
+            || !matches!(
+                code,
+                damage_type::NONE | damage_type::NO_REACTION_1D | damage_type::REFLECT
+            )
+        {
+            self.fighters[victim_idx].damage.invincible_frames = if sub.invincible_time >= 0 {
                 f32::from(sub.invincible_time)
             } else {
                 DEFAULT_HIT_INVINCIBLE_FRAMES
             };
-            if inv > 0.0 {
-                self.fighters[victim_idx].damage.set_invincible(inv);
-            }
         }
 
-        // Victim Ki gain (`Mob::vf70` line 15300).
-        if !suppresses_victim_ki(invuln) {
-            let share = if guarded && !super_armored {
-                0.125
-            } else {
-                0.25
-            };
+        {
             let v = &mut self.fighters[victim_idx];
-            let gain = raw * v.stats.ki_gain_rate * share;
+            let gain = raw * v.stats.ki_gain_rate * victim_ki_share(invuln, next_state);
             crate::mob_stats::MobStats::add_ki(&mut v.ki, v.max_ki, gain);
         }
 
@@ -1050,20 +1218,52 @@ impl BattleWorld {
             crate::mob_stats::MobStats::add_ki(&mut a.ki, a.max_ki, gain);
         }
 
-        // Combo tracking (`Mob::vf70` line 15425): count non-guard, non-super-armor hits.
-        let counts_combo = !guarded && !super_armored && next_state.is_some();
-        if counts_combo {
-            let v = &mut self.fighters[victim_idx];
-            v.stats.last_damage = damage;
-            if v.stats.combo_count >= 1 {
-                v.stats.combo_damage += damage;
-            } else {
-                v.stats.combo_damage = damage;
-            }
-            v.stats.combo_count += 1;
-        } else if damage > 0.0 {
-            self.fighters[victim_idx].stats.last_damage = damage;
+        // What the attacker learns: its hit was held off, or it landed.
+        let held_off =
+            kind == state_index::GUARD || next_state == Some(MobStateId::DamageGuard) || armored;
+        if held_off {
+            self.fighters[attacker_idx].damage.hit_guarded = true;
+        } else if code > 0 {
+            self.fighters[attacker_idx].damage.hit_landed = true;
         }
+
+        if just_guards {
+            for (fighter, frames) in [(attacker_idx, sub.hit_stop), (victim_idx, sub.remote_time)] {
+                self.fighters[fighter]
+                    .damage
+                    .raise_hitstop(f32::from(frames));
+            }
+            return self.apply_just_guard(attacker_idx, victim_idx, hit.hit_id, bdm_entry_id);
+        }
+
+        // The damage and the number of the hits of a combo.
+        {
+            let stats = &mut self.fighters[victim_idx].stats;
+            if sub.flags & hit_flags::HEAL == 0 {
+                stats.last_damage = damage;
+                if stats.combo_count >= 1 {
+                    stats.combo_damage += damage;
+                } else {
+                    stats.combo_damage = damage;
+                }
+            }
+            if next_state.is_some_and(|s| s != MobStateId::DamageGuard)
+                && !(armored && matches!(invuln, Some(5 | 0x15)))
+            {
+                stats.combo_count += 1;
+            }
+        }
+
+        // Without stamina left the guard breaks.
+        if takes_stamina(&self.fighters[victim_idx], armored, next_state) {
+            let v = &mut self.fighters[victim_idx];
+            let broken = v.stats.is_stamina_broken();
+            if !broken && v.stats.drain_stamina(&mut v.stamina, stamina_cost) {
+                next_state = Some(MobStateId::GuardBreak);
+            }
+        }
+        let guard_broken = next_state == Some(MobStateId::GuardBreak);
+        let guarded = held_off && !armored;
 
         // Hitstop & slow-motion (`Mob::vf75` & `Mob::vf76`).
         if sub.hit_stop > 0 {
@@ -1076,24 +1276,10 @@ impl BattleWorld {
                 .damage
                 .raise_hitstop(f32::from(sub.remote_time));
         }
-        if sub.attacker_slow_frames() > 0 && sub.attacker_slow_rate() > 0.0 {
-            self.fighters[attacker_idx].mob_action.set_rate_override(
-                sub.attacker_slow_rate(),
-                f32::from(sub.attacker_slow_frames()),
-            );
-        }
-        if sub.victim_slow_frames() > 0 && sub.victim_slow_rate() > 0.0 {
-            self.fighters[victim_idx]
-                .mob_action
-                .set_rate_override(sub.victim_slow_rate(), f32::from(sub.victim_slow_frames()));
-        }
-
-        // Attacker hit / block cancel flags (`Mob::vf75` lines 8424..8427).
-        if guarded {
-            self.fighters[attacker_idx].damage.hit_guarded = true;
-        } else {
-            self.fighters[attacker_idx].damage.hit_landed = true;
-        }
+        self.fighters[attacker_idx].damage.raise_slow(
+            f32::from(sub.attacker_slow_frames()),
+            sub.attacker_slow_rate(),
+        );
 
         // Clear lock-on target if flagged (`hit_flags::CLEAR_LOCK`).
         if sub.flags & hit_flags::CLEAR_LOCK != 0 && victim_idx == self.player_index {
@@ -1108,19 +1294,25 @@ impl BattleWorld {
                 &sub,
                 attacker_pos,
                 attacker_facing,
+                attacker_thrown,
                 terrain,
             );
         }
+        // After the change of state, which ends the slow motion of earlier hits.
+        self.fighters[victim_idx]
+            .damage
+            .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
 
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
             hit_id: hit.hit_id,
+            bdm_entry_id,
             damage,
             guarded,
             just_guarded: false,
             guard_broken,
-            super_armored,
+            super_armored: armored,
             ko,
             next_state,
         }
@@ -1133,42 +1325,50 @@ impl BattleWorld {
         attacker_idx: usize,
         victim_idx: usize,
         hit_id: u32,
+        bdm_entry_id: i32,
     ) -> ResolvedHit {
         let victim_pos = self.fighters[victim_idx].position;
         let attacker_pos = self.fighters[attacker_idx].position;
+        let self_guards_again = self.fighters[victim_idx].state.id == MobStateId::JustGuard;
 
-        // Defender enters JustGuard (`+100` Ki, 20f invuln, 4f freeze).
-        self.fighters[victim_idx].stats.last_attacker = Some(attacker_idx);
-        self.fighters[victim_idx].change_state(MobStateId::JustGuard);
-
-        // Attacker receives `Func0D9390`: 0.25x slow for 30f, pushback if <= 3m,
-        // -100 stamina (-> GuardBreak if 0), cancel lockout.
+        // Attacker first (`Mob::Func0D9390`), unless an earlier one still slows it: slow for 30
+        // frames, except in the moves 360 to 362, pushed back from up to 3 m, 100 stamina less.
         let mut attacker_guard_broken = false;
-        {
-            let a = &mut self.fighters[attacker_idx];
-            a.mob_action.set_rate_override(
-                JUST_GUARD_ATTACKER_SLOW_RATE,
-                JUST_GUARD_ATTACKER_SLOW_FRAMES,
-            );
-            a.damage.cancel_locked = true;
+        let a = &mut self.fighters[attacker_idx];
+        if self_guards_again {
+            // The defender is still in the state of the last one.
+        } else if !(a.damage.cancel_locked && a.mob_action.has_rate_override()) {
+            let rate = if matches!(a.mob_action.action_id(), 360..=362) {
+                1.0
+            } else {
+                JUST_GUARD_ATTACKER_SLOW_RATE
+            };
+            a.mob_action
+                .set_rate_override(rate, JUST_GUARD_ATTACKER_SLOW_FRAMES);
             let away = attacker_pos - victim_pos;
             if away.length_squared() <= 9.0 {
-                let push_dir = away.normalize_or_zero();
-                a.damage.set_push(push_dir * 0.5, 0.6);
+                a.damage.set_push(away.normalize_or_zero() * 0.5, 0.6);
             }
-            if a.stats
-                .drain_stamina(&mut a.stamina, JUST_GUARD_ATTACKER_STAMINA_LOSS)
-                && !a.stats.is_stamina_broken()
+            if !a.stats.is_stamina_broken()
+                && a.stats
+                    .drain_stamina(&mut a.stamina, JUST_GUARD_ATTACKER_STAMINA_LOSS)
             {
                 a.change_state(MobStateId::GuardBreak);
                 attacker_guard_broken = true;
             }
+            a.damage.cancel_locked = true;
+        }
+
+        // Then the defender (`+100` ki, 20 frames without hits, 4 frames of freeze).
+        if !self_guards_again {
+            self.fighters[victim_idx].change_state(MobStateId::JustGuard);
         }
 
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
             hit_id,
+            bdm_entry_id,
             damage: 0.0,
             guarded: true,
             just_guarded: true,
@@ -1189,6 +1389,7 @@ impl Fighter {
         sub: &BdmSubEntry,
         attacker_pos: Vec3,
         attacker_facing: Vec3,
+        attacker_thrown: Option<Vec3>,
         terrain: &Terrain,
     ) {
         self.damage.push_active = false;
@@ -1235,7 +1436,8 @@ impl Fighter {
         // Airborne launch states (`DamageAir`, `BlowDown`, `FloatDown`):
         // initialize launch velocity & gravity (`MobStateUtil::ReadVelocity`).
         if target_state.is_air_damage_state() {
-            let (vel, accel) = calc_throw_velocity(self, Some(attacker_facing), Some(terrain));
+            let (vel, accel) =
+                calc_throw_velocity(self, Some(attacker_facing), attacker_thrown, Some(terrain));
             self.move_velocity = vel;
             self.damage.launch_active = true;
             self.damage.air_saved_accel = accel;
@@ -1601,6 +1803,91 @@ mod tests {
         );
     }
 
+    /// The later heavy attacks of Goku's string freeze both fighters for 30 frames
+    /// and hold the victim up for 32. If the freeze used up that time, the victim
+    /// would fall below the next attack.
+    #[test]
+    fn launched_victim_hangs_after_the_hitstop() {
+        const STOP: i16 = 30;
+        const HANG: u16 = 32;
+        let bdm = build_bdm(64, |_, _, raw| {
+            let launch = [0.0, 0.0, 0.05];
+            let kind = damage_type::BLOW_DOWN;
+            write_sub(raw, kind, 15, 0, 0.0, 0.0, STOP, STOP, launch, 0.0, 0x82);
+            raw[0x4E..0x50].copy_from_slice(&HANG.to_le_bytes());
+        });
+        let mut w = combat_world(bdm, |_| {});
+        for f in &mut w.fighters {
+            f.airborne = true;
+            f.position.y += 5.0;
+        }
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut height = 0.0;
+        let (mut frozen, mut hung) = (0, 0);
+        for _ in 0..120 {
+            w.step(&[PlayerInput::default(); 2]);
+            let victim = &w.fighters[1];
+            if victim.state.id != MobStateId::BlowDown {
+                height = victim.position.y;
+            } else if victim.damage.in_hitstop {
+                frozen += 1;
+            } else if victim.position.y > height - 1e-3 {
+                hung += 1;
+            }
+        }
+        assert_eq!(frozen, STOP as i32);
+        assert!((HANG as i32..HANG as i32 + 3).contains(&hung), "{hung}");
+    }
+
+    /// A fully charged heavy freezes its victim for a moment, then lets it fly off in slow
+    /// motion.
+    #[test]
+    fn launched_victim_flies_off_in_slow_motion() {
+        const SLOW: u16 = 20;
+        /// Frames the victim's action has played and how far it was thrown, `ticks` after the hit.
+        fn after(slow: u16, ticks: u32) -> (f32, f32) {
+            let bdm = build_bdm(64, |_, _, raw| {
+                let launch = [0.0, 0.0, 0.2];
+                let kind = damage_type::BLOW_DOWN;
+                write_sub(raw, kind, 15, 0, 0.0, 0.0, 4, 4, launch, 0.0, 0x82);
+                raw[0x76..0x78].copy_from_slice(&slow.to_le_bytes());
+                raw[0x7C..0x80].copy_from_slice(&0.25f32.to_le_bytes());
+            });
+            let mut w = combat_world(bdm, |_| {});
+            for f in &mut w.fighters {
+                f.airborne = true;
+                f.position.y += 5.0;
+            }
+            w.fighters[0].enter_skill(20, &Default::default());
+            let start = w.fighters[1].position;
+            let mut since = 0;
+            for _ in 0..200 {
+                if since == ticks {
+                    break;
+                }
+                w.step(&[PlayerInput::default(); 2]);
+                let victim = &w.fighters[1];
+                if victim.state.id == MobStateId::BlowDown && !victim.damage.in_hitstop {
+                    since += 1;
+                }
+            }
+            assert_eq!(since, ticks, "still flying");
+            let victim = &w.fighters[1];
+            let moved = victim.position - start;
+            (
+                victim.mob_action.raw_frame() as f32 / 65536.0,
+                math::hypot(moved.x, moved.z),
+            )
+        }
+        let (frames, way) = after(0, 12);
+        let (slow_frames, slow_way) = after(SLOW, 12);
+        assert!(slow_frames < frames * 0.4, "{slow_frames} of {frames}");
+        assert!(slow_way < way * 0.4, "{slow_way} of {way}");
+        // It ends on time.
+        let (a, b) = (after(SLOW, 24).0, after(SLOW, 34).0);
+        assert!((b - a - 10.0).abs() < 0.01, "{a} to {b}");
+    }
+
     #[test]
     fn bdm_l7_float_height_and_h5_ground_bounce_use_correct_timers() {
         // Case A: Goku L7 (`GOK_PLAYER.bdm[0]`): FLOAT_BACK, launch=[0, 0.075, 0.015],
@@ -1793,8 +2080,8 @@ mod tests {
         victim.damage.hit_dir = Vec3::NEG_Z;
         victim.damage.last_bdm_launch = Vec3::new(0.0, 0.0, 0.8);
         victim.damage.last_bdm_flags = 0;
-        victim.damage.knockback_delay = 20.0;
-        let (vel, _) = calc_throw_velocity(&victim, None, Some(&terrain));
+        victim.damage.last_bdm_flight_frames = 20.0;
+        let (vel, _) = calc_throw_velocity(&victim, None, None, Some(&terrain));
         assert!(
             vel.x.abs() > 0.5 && vel.z >= -0.05,
             "CalcThrow must steer away from the z=-5 wall, got {vel}"
@@ -1909,6 +2196,75 @@ mod tests {
         }
         assert!(saw_armor);
         assert!((hp0 - w.fighters[1].health - 300.0).abs() < 1e-3);
+    }
+
+    fn with_armor(kind: i16) -> Fighter {
+        let mut w = combat_world(build_bdm(1, |_, _, _| {}), |bac| {
+            bac.entries[10]
+                .types
+                .push(BacTypeItems::Invulnerability(vec![BacInvulnerability {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: 30,
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    invuln_type: kind,
+                    invuln_flags: 0,
+                }]));
+        });
+        w.fighters[1].enter_skill(10, &Default::default());
+        w.fighters.swap_remove(1)
+    }
+
+    fn armored(victim: &Fighter, code: u16, flags: u32) -> TakenHit {
+        let mut hit = TakenHit {
+            code,
+            damage: 300.0,
+            recover_rate: 0.5,
+            armored: false,
+            clears_recoverable: true,
+        };
+        apply_armor(victim, flags, &mut hit);
+        hit
+    }
+
+    #[test]
+    fn each_armor_takes_its_own_part_of_a_hit() {
+        // Kind 2 keeps standing but loses health, 3 loses nothing.
+        let hit = armored(&with_armor(2), damage_type::NORMAL, 0);
+        assert_eq!((hit.code, hit.damage, hit.armored), (0, 300.0, true));
+        assert!(!hit.clears_recoverable);
+        let hit = armored(&with_armor(3), damage_type::GUARD_BREAK, 0);
+        assert_eq!((hit.code, hit.damage, hit.armored), (0, 0.0, true));
+
+        // Kind 5 gives way to a guard break and once the stamina is broken.
+        let mut stamina = with_armor(5);
+        assert!(armored(&stamina, damage_type::NORMAL, 0).armored);
+        assert!(!armored(&stamina, damage_type::GUARD_BREAK, 0).armored);
+        stamina.stats.stamina_break_frames = 10.0;
+        assert!(!armored(&stamina, damage_type::NORMAL, 0).armored);
+
+        // Some hits go through 2 and 5 but not 3, others through every armour.
+        let breaks = hit_flags::BREAKS_ARMOR;
+        assert!(!armored(&with_armor(2), damage_type::NORMAL, breaks).armored);
+        assert!(armored(&with_armor(3), damage_type::NORMAL, breaks).armored);
+        assert!(!armored(&with_armor(3), damage_type::LARGE_SHOT, 0).armored);
+    }
+
+    #[test]
+    fn throws_bend_all_the_way_with_full_weight() {
+        let mut victim = with_armor(0);
+        victim.damage.hit_dir = Vec3::Z;
+        victim.damage.last_bdm_launch = Vec3::new(0.0, 0.0, 0.8);
+        victim.damage.last_bdm_flags = hit_flags::THROW_STEERED;
+        victim.damage.last_bdm_steer_weight = 1.0;
+        let aim = Vec3::new(1.0, 0.0, 0.0);
+        let (vel, _) = calc_throw_velocity(&victim, Some(aim), None, None);
+        assert!((vel - aim * 0.8).length() < 1e-5, "{vel}");
+        // Not when the attacker looks more than 100 degrees away.
+        let (vel, _) = calc_throw_velocity(&victim, Some(Vec3::NEG_Z), None, None);
+        assert!((vel - Vec3::Z * 0.8).length() < 1e-5, "{vel}");
     }
 
     #[test]

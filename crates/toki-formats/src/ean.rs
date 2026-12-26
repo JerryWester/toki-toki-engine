@@ -224,7 +224,9 @@ impl Ean {
         for i in 0..anim_count {
             let clip = parse_clip_at(d, anim_type, &skeleton, anim_tbl, name_tbl, i)?;
             if let Some(ref c) = clip {
-                by_name_upper.entry(c.name.to_ascii_uppercase()).or_insert(i);
+                by_name_upper
+                    .entry(c.name.to_ascii_uppercase())
+                    .or_insert(i);
             }
             clips.push(clip);
         }
@@ -1073,6 +1075,35 @@ impl AnimLayerBlender {
         }
     }
 
+    /// Blends by a weight kept elsewhere: `weight` of `current`, the rest of
+    /// the captured pose. The `root` bone is not blended, it stands where
+    /// `current` has it (`Chara::vf02`, 0x140284ff0).
+    pub fn evaluate_at(
+        &mut self,
+        current: &AnimationPose,
+        weight: f32,
+        root: &str,
+    ) -> &AnimationPose {
+        if weight >= 1.0 {
+            self.prev_pose = None;
+        }
+        let Some(prev) = &mut self.prev_pose else {
+            self.out_pose.copy_from(current);
+            return &self.out_pose;
+        };
+        if let (Some(to), Some(from)) = (prev.find_node(root), current.find_node(root)) {
+            prev.transforms[to].position = current.transforms[from].position;
+        }
+        self.out_pose
+            .lerp_from(prev, current, weight.max(0.0), false);
+        &self.out_pose
+    }
+
+    /// Keeps the last pose drawn for [`Self::evaluate_at`] to blend from.
+    pub fn capture(&mut self) {
+        self.prev_pose = Some(self.out_pose.clone());
+    }
+
     /// Advances the blend timer by `dt_sec` and produces the blended output pose.
     pub fn evaluate(&mut self, current: &AnimationPose, dt_sec: f32) -> &AnimationPose {
         if let Some(ref prev) = self.prev_pose {
@@ -1195,7 +1226,11 @@ pub fn evaluate_skin_matrices(
     for bone in &esk.bones {
         let mut t = bone.relative;
         if let Some(node) = clip.and_then(|c| c.node(&bone.name)) {
-            if let Some(p) = node.position.as_ref().and_then(|tr| tr.sample_vec4(wrapped_frame)) {
+            if let Some(p) = node
+                .position
+                .as_ref()
+                .and_then(|tr| tr.sample_vec4(wrapped_frame))
+            {
                 t.position = p;
             }
             if let Some(r) = node
@@ -1210,7 +1245,11 @@ pub fn evaluate_skin_matrices(
             {
                 t.rotation = r;
             }
-            if let Some(s) = node.scale.as_ref().and_then(|tr| tr.sample_vec4(wrapped_frame)) {
+            if let Some(s) = node
+                .scale
+                .as_ref()
+                .and_then(|tr| tr.sample_vec4(wrapped_frame))
+            {
                 t.scale = s;
             }
         }

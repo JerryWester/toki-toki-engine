@@ -313,11 +313,6 @@ impl Checksum for GrabState {
     }
 }
 
-/// Basic throw starter action ids (`IsBasicThrowHit`, `MobShareStateLockSkill.cpp:74`).
-fn is_basic_throw_starter(action_id: i32) -> bool {
-    matches!(action_id, 600 | 605 | 610 | 620 | 630)
-}
-
 impl BattleWorld {
     /// Resolves grab hits (`damage_type::GRAB`) before normal damage hits
     /// (`HitCheck.cpp:117..212`, `Mob::vf71`).
@@ -423,16 +418,15 @@ impl BattleWorld {
             else {
                 continue;
             };
-            let starter_action = self.fighters[attacker_idx].mob_action.action_id();
             let attacker_pos = self.fighters[attacker_idx].position;
             let attacker_facing = self.fighters[attacker_idx].facing;
             let attacker_airborne = self.fighters[attacker_idx].in_air();
             let attacker_id = self.fighters[attacker_idx].id;
             let attacker_bac = Arc::clone(self.fighters[attacker_idx].mob_action.bac());
 
-            // Wall check for basic throws (`MobGrab.cpp:234`): flip attachment
-            // leader to the victim when grabbing right in front of a wall.
-            let by_wall = (is_basic_throw_starter(starter_action) || attacker_action == 600)
+            // Only the throw 600 looks for a wall right ahead (`MobGrab::Start`); the victim leads
+            // there.
+            let by_wall = attacker_action == 600
                 && self
                     .terrain
                     .cast_sphere(attacker_pos, attacker_pos + attacker_facing * 1.5, 0.25)
@@ -492,6 +486,7 @@ impl BattleWorld {
                 attacker: attacker_idx,
                 victim: victim_idx,
                 hit_id: hit.hit_id,
+                bdm_entry_id: hit.bdm_entry_id as i32,
                 damage: 0.0,
                 guarded: false,
                 just_guarded: false,
@@ -548,8 +543,7 @@ impl BattleWorld {
                 let base = calc_damage(attack_stat, dmg.amount, f.stats.defense);
                 let final_dmg = base * attack_scale * defense_scale;
                 if final_dmg > 0.0 {
-                    f.stats
-                        .apply_damage(&mut f.health, f.max_health, final_dmg, 0.0, false);
+                    f.stats.apply_damage(&mut f.health, final_dmg, 0.0, false);
                 }
             }
         }
@@ -624,8 +618,13 @@ impl BattleWorld {
 
             let mut own_leads = hold.flags & hold_flags::VICTIM_LEADS == 0;
             let mut blends = hold.flags & hold_flags::NO_BLEND == 0;
-            if hold.flags & (hold_flags::BY_REACH | hold_flags::BY_HEIGHT) != 0 {
-                blends = false;
+            let (own, other) = (&self.fighters[attacker_idx], &self.fighters[victim_idx]);
+            if hold.flags & (hold_flags::BY_REACH | hold_flags::BY_REACH_SMOOTH) != 0 {
+                own_leads = own.reach >= other.reach;
+                blends &= hold.flags & hold_flags::BY_REACH == 0;
+            } else if hold.flags & (hold_flags::BY_HEIGHT | hold_flags::BY_HEIGHT_SMOOTH) != 0 {
+                own_leads = own.view_height >= other.view_height;
+                blends &= hold.flags & hold_flags::BY_HEIGHT == 0;
             }
             if self.fighters[attacker_idx].grab.by_wall {
                 own_leads = false;

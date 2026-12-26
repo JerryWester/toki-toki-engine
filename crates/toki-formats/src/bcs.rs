@@ -171,6 +171,8 @@ pub struct Bcs {
     /// Size that the battle camera follows the character by (`Chara::vf98`);
     /// 1 for Goku.
     pub view_height: f32,
+    /// The size beside it, `Chara::vf97`: 1 for Goku, and compared in some grabs.
+    pub reach: f32,
     /// Height and radius of the collision capsule, in metres; 0 when unset.
     pub body_height: f32,
     pub body_radius: f32,
@@ -200,7 +202,9 @@ impl Bcs {
         }
         let table = |count: usize, offset: usize| -> Result<Vec<usize>> {
             let (n, base) = (u16_at(d, count)? as usize, u32_at(d, offset)? as usize);
-            (0..n).map(|i| Ok(u32_at(d, base + i * 4)? as usize)).collect()
+            (0..n)
+                .map(|i| Ok(u32_at(d, base + i * 4)? as usize))
+                .collect()
         };
 
         let part_sets = table(0x0C, 0x18)?
@@ -213,13 +217,20 @@ impl Bcs {
             .collect::<Result<_>>()?;
         let bodies = table(0x10, 0x20)?
             .into_iter()
-            .map(|o| if o != 0 { read_body(d, o) } else { Ok(Vec::new()) })
+            .map(|o| {
+                if o != 0 {
+                    read_body(d, o)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
             .collect::<Result<_>>()?;
 
         Ok(Self {
             race: u8_at(d, 0x2C)?,
             gender: u8_at(d, 0x2D)?,
             view_height: f32_at(d, 0x34)?,
+            reach: f32_at(d, 0x30)?,
             body_height: f32_at(d, 0x3C)?,
             body_radius: f32_at(d, 0x40)?,
             part_sets,

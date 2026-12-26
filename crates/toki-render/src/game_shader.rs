@@ -825,6 +825,11 @@ impl GameDraw {
         })
     }
 
+    /// The name of the material, or nothing without one.
+    pub fn material_name(&self) -> &str {
+        self.material.emm.as_ref().map_or("", |m| &m.name)
+    }
+
     /// Refills the buffers with material values for this frame.
     pub fn update(&mut self, queue: &wgpu::Queue, frame: &FrameConstants) {
         for slot in &mut self.own {
@@ -1210,12 +1215,12 @@ fn fill_frame_values(
     }
 }
 
-/// Whether the shader reads material values from a constant buffer (so each
-/// draw needs its own).
+/// Whether the shader reads values that go with the material from a constant buffer (so each
+/// draw needs its own). The color fade is chosen for each material too.
 fn is_material_cbuffer(cb: &ConstantBuffer) -> bool {
     cb.variables
         .iter()
-        .any(|v| v.used && is_material_variable(&v.name))
+        .any(|v| v.used && (is_material_variable(&v.name) || v.name.starts_with("g_vFade")))
 }
 
 /// Which character texture a translated shader's texture slot reads.

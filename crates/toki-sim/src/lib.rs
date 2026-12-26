@@ -286,7 +286,9 @@ impl BattleWorld {
                 .last_attacker
                 .and_then(|a| self.fighters.get(a));
             let facing = attacker.map(|a| a.facing);
-            seen.throw_velocity = damage::calc_throw_velocity(target, facing, Some(terrain)).0;
+            let thrown = attacker.and_then(damage::thrown_velocity);
+            seen.throw_velocity =
+                damage::calc_throw_velocity(target, facing, thrown, Some(terrain)).0;
         }
         seen
     }
