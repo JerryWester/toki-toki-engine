@@ -3,9 +3,12 @@
 //! Layout comes directly from `xgcore/Eva/EmParticleEngine.h`, `EmParticle.cpp`,
 //! `EmParticleNode1.cpp`, `EmParticleNode2.cpp`, and `EmParticleTexture.cpp`
 //! (`EMP_HEADER`, `EMP_NODE`, `EMP_ANIMATION`, `EMP_TRACK`, `EMP_TEXTURE`,
-//! `EMP_TEXTURE_FRAMES`, `EMP_MESH`).
+//! `EMP_TEXTURE_FRAMES`). The models of the types `0x104` and `0x204` are `EMG_HEADER`s,
+//! the same as inside an `#EMO` file.
 
 use crate::bin_util::*;
+use crate::emd::TextureAddress;
+use crate::emo::{EmoModel, parse_emg};
 use crate::{FormatError, Result};
 
 const MAGIC: [u8; 4] = *b"#EMP";
@@ -13,8 +16,12 @@ const MAGIC: [u8; 4] = *b"#EMP";
 /// `EMP_NODE::node_flags` (`EmParticleEngine.h`).
 pub mod node_flags {
     pub const LOOP: u32 = 0x0000_0002;
+    /// Emitters: their nodes only get the short update (`vf04`).
+    pub const POSITION_ONLY: u32 = 0x0000_0008;
     pub const ALONG_VELOCITY: u32 = 0x0000_0010;
     pub const HIDDEN: u32 = 0x0000_0800;
+    /// Type `0`: new nodes start right where the node is, without `Place`.
+    pub const NO_PLACE: u32 = 0x0000_1000;
     pub const SIZES: u32 = 0x0000_1000;
     pub const SIZE_RANGES: u32 = 0x0000_2000;
     pub const COLOR2: u32 = 0x0000_4000;
@@ -23,17 +30,29 @@ pub mod node_flags {
     pub const SAME_Z: u32 = 0x0002_0000;
     pub const SAME_MASK: u32 = 0x0003_8000;
     pub const BOTH_WAYS: u32 = 0x0010_0000;
+    /// Type `0x102`: along the outline, one after the other, instead of at random.
+    pub const OUTLINE: u32 = 0x0010_0000;
+    /// Type `0x104`: against the normal of the vertex.
+    pub const INWARD: u32 = 0x0010_0000;
+    /// Type `0x203`: its colors and textures do not move up while the line gets shorter.
+    pub const KEEP_LENGTH: u32 = 0x0020_0000;
     pub const RANDOM_AXIS: u32 = 0x0040_0000;
-    pub const FLAG_24: u32 = 0x0100_0000;
+    /// Type `0x200`: stands upright and faces the effect instead of the viewer.
+    pub const UPRIGHT: u32 = 0x0100_0000;
 }
 
 /// `EMP_NODE::flags` node kind (`EmParticleEngine.h`).
 pub mod node_kind {
     pub const EMPTY: u16 = 0x000;
+    /// In a cone around +Y.
     pub const EMITTER_0: u16 = 0x100;
+    /// From the centre to every side.
     pub const EMITTER_1: u16 = 0x101;
+    /// From the outline of a circle or a rectangle.
     pub const EMITTER_2: u16 = 0x102;
+    /// From the area of a circle or a rectangle.
     pub const EMITTER_3: u16 = 0x103;
+    /// From the vertices of a model.
     pub const EMITTER_4: u16 = 0x104;
     pub const BILLBOARD: u16 = 0x200;
     pub const DIRECTIONAL: u16 = 0x201;
@@ -51,43 +70,72 @@ pub mod tex_flags {
     pub const TURNED: u8 = 0x10;
 }
 
+/// How an [`EmpTrack`] goes from one key to the next (high nibble of `+0x01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmpInterpolation {
+    /// `0x00`: the value of the last key.
+    Step,
+    /// `0x10` and `0x20`.
+    Linear,
+    /// Anything else leaves the animated value alone.
+    None,
+}
+
 /// One animated channel in an [`EmpAnimation`] (`EMP_TRACK`, 16 bytes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmpTrack {
     pub parameter: u8,
     pub component: u8,
-    pub unk01_hi: u8,
+    pub interpolation: EmpInterpolation,
+    /// Bit 0 of `+0x02`: starts over after `duration - 1` frames.
+    pub looped: bool,
     pub random_range: f32,
-    pub keys: Vec<u16>,
+    /// In frames; from here on the last key counts.
+    pub duration: u16,
+    pub keys: Vec<i16>,
     pub values: Vec<f32>,
 }
 
 impl EmpTrack {
-    /// Evaluates this track at normalized life percent `pct` (`0.0..=100.0`).
-    pub fn evaluate(&self, pct: f32) -> Option<f32> {
-        let n = self.keys.len().min(self.values.len());
-        if n == 0 {
+    /// The value at `time` (16 bits behind the point), which runs from 0 to 100 over the
+    /// life of a node (`EvaluateAnimation`, `EmParticleNode1.cpp`).
+    pub fn evaluate(&self, time: i32) -> Option<f32> {
+        let count = self.keys.len().min(self.values.len());
+        if count == 0 {
             return None;
         }
-        if n == 1 || pct <= self.keys[0] as f32 {
-            return Some(self.values[0]);
-        }
-        if pct >= self.keys[n - 1] as f32 {
-            return Some(self.values[n - 1]);
-        }
-        let mut i0 = 0usize;
-        for i in 0..n - 1 {
-            if pct >= self.keys[i] as f32 {
-                i0 = i;
-            } else {
-                break;
+        let mut now = time;
+        if self.looped {
+            let last = (self.duration.max(2) - 1) as i16 as i32;
+            if last > 0 && now > last << 16 {
+                now -= ((now >> 16) / last * last) << 16;
             }
         }
-        let t0 = self.keys[i0] as f32;
-        let t1 = self.keys[i0 + 1] as f32;
-        let span = t1 - t0;
-        let ratio = if span > 0.0 { (pct - t0) / span } else { 0.0 };
-        Some(self.values[i0] * (1.0 - ratio) + self.values[i0 + 1] * ratio)
+        let frame = now >> 16;
+        // The file has a table with the key before each frame.
+        let index = if i32::from(self.duration) <= frame {
+            count - 1
+        } else {
+            self.keys[..count]
+                .iter()
+                .rposition(|&key| i32::from(key) <= frame)
+                .unwrap_or(0)
+        };
+        match self.interpolation {
+            EmpInterpolation::Step => Some(self.values[index]),
+            EmpInterpolation::Linear => {
+                let next = (index + 1).min(count - 1);
+                let start = i32::from(self.keys[index]) << 16;
+                let span = (i32::from(self.keys[next]) << 16) - start;
+                let part = if span != 0 {
+                    (now - start) as f32 / span as f32
+                } else {
+                    0.0
+                };
+                Some((1.0 - part) * self.values[index] + part * self.values[next])
+            }
+            EmpInterpolation::None => None,
+        }
     }
 }
 
@@ -119,25 +167,49 @@ pub enum EmpTextureMode {
 pub struct EmpTexture {
     pub texture_index: u8,
     pub flags: u8,
-    pub address: u8,
-    pub filter: u8,
+    /// How U and V repeat, from the bytes 6 and 7. The decomp has no names for these bytes;
+    /// XV2-Tools reads them this way.
+    pub address: [TextureAddress; 2],
     pub mirror_x: u8,
     pub mirror_y: u8,
     pub mode: EmpTextureMode,
 }
 
-/// One mesh part inside a `0x204` (`EMP_MESH_PART`) particle node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EmpMeshPart {
-    pub vertices: Vec<[f32; 3]>,
-    pub uvs: Vec<[f32; 2]>,
-    pub indices: Vec<u16>,
+/// `EMP_NODE::emit_shape` of the types `0x102` and `0x103`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitShape {
+    Circle,
+    Rectangle,
+    /// Neither: every node starts in the centre.
+    None,
 }
 
-/// Embedded mesh for `node_kind::MESH` (`0x204`) particle nodes (`EMP_MESH`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct EmpMesh {
-    pub parts: Vec<EmpMeshPart>,
+/// What only type `0x203` has, in the place of `angle` to `angle_speed_range`. From
+/// `xgcore.dll` (0x18004fe10 and 0x180051520); the decomp does not have these functions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EmpRibbon {
+    /// Frames that a point of the line lives (`+0x110`), with a random part (`+0x112`).
+    pub point_life: i16,
+    pub point_life_random: i16,
+    /// Frames between two points (`+0x114`).
+    pub interval: i16,
+    /// How the first point finds its side (`+0x118`): `0` turned with the velocity, `1`
+    /// level, anything else along x.
+    pub side: i8,
+    /// For each step between two points the shares of the two places and of their two
+    /// tangents (`+0x11c`, one more than the count at `+0x116`).
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// What only type `0x205` has, in the place of `axis` (`xgcore.dll` 0x1800564c0).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EmpRing {
+    /// Which way the ring looks (`+0x122`): `0` to the viewer, `1` to the middle of the
+    /// effect, `2` along the rotation of the node.
+    pub facing: i8,
+    /// Shares of the y and the x axis at each corner, the last one closes the ring
+    /// (`+0x124`, one more than the count at `+0x120`).
+    pub corners: Vec<[f32; 2]>,
 }
 
 /// One node in a `#EMP` particle tree (`EMP_NODE`).
@@ -147,14 +219,17 @@ pub struct EmpNode {
     pub node_flags: u32,
     /// Node type (`node_kind::*`, `EMP_NODE::flags`).
     pub kind: u16,
+    /// How many nodes its emitter may have at a time, `0`: no limit (`+0x26`).
+    pub max_nodes: i16,
     pub life: i16,
     pub life_random: i16,
-    pub delay: u8,
-    pub delay_random: u8,
+    /// Frame of the life of the node above at which the emitter of this node starts
+    /// (`+0x2c`, with a random part from `+0x2d`).
+    pub start: u8,
+    pub start_random: u8,
+    /// Frames between two bursts, `0`: `amount` nodes in every frame.
     pub interval: u8,
     pub interval_random: u8,
-    pub max_particles: u16,
-    pub unk32: u16,
     pub amount: i16,
     pub amount_random: i16,
     pub position: [f32; 4],
@@ -163,10 +238,18 @@ pub struct EmpNode {
     pub rotation_range: [f32; 4],
     pub animation: EmpAnimation,
     pub modifiers: Vec<EmpAnimation>,
-    /// Types `0x100..=0x104`: up to 3 `(value, range)` emission parameters.
-    pub emit: [(f32, f32); 3],
+    /// Types `0x100..=0x104`: `(value, range)` of the distance, the speed, the angle and
+    /// the two half sizes of the shape (`0x104`: distance, speed and scale of the model).
+    pub emit: [(f32, f32); 5],
+    pub emit_shape: EmitShape,
+    /// Type `0x102`: part of the outline between two nodes.
+    pub emit_step: f32,
+    /// Type `0x104`: nodes start at its vertices.
+    pub emit_model: Option<EmoModel>,
     /// Types `0x200..=0x205`: draw batch order (`unka0`).
     pub batch_order: u32,
+    /// Moves the node away from the viewer (`+0xa4`).
+    pub depth_shift: f32,
     pub material_index: i16,
     pub textures: Vec<EmpTexture>,
     pub size_x: f32,
@@ -183,8 +266,10 @@ pub struct EmpNode {
     pub angle_speed: f32,
     pub angle_speed_range: f32,
     pub axis: [f32; 4],
-    pub segment_count: i16,
-    pub mesh: Option<EmpMesh>,
+    pub ribbon: Option<EmpRibbon>,
+    pub ring: Option<EmpRing>,
+    /// Type `0x204`; the game draws the first mesh of the first group.
+    pub mesh: Option<EmoModel>,
     pub children: Vec<EmpNode>,
 }
 
@@ -218,8 +303,14 @@ fn parse_emp_animation(d: &[u8], off: usize) -> Result<EmpAnimation> {
             let parameter = u8_at(d, to)?;
             let b1 = u8_at(d, to + 1)?;
             let component = b1 & 0x0F;
-            let unk01_hi = b1 >> 4;
+            let interpolation = match b1 & 0xF0 {
+                0x00 => EmpInterpolation::Step,
+                0x10 | 0x20 => EmpInterpolation::Linear,
+                _ => EmpInterpolation::None,
+            };
+            let looped = (u8_at(d, to + 2)? & 1) != 0;
             let random_range = f32_at(d, to + 4)?;
+            let duration = u16_at(d, to + 8)?;
             let key_count = u16_at(d, to + 0x0A)? as usize;
             let keys_rel = u32_at(d, to + 0x0C)? as usize;
             let mut keys = Vec::with_capacity(key_count);
@@ -230,7 +321,7 @@ fn parse_emp_animation(d: &[u8], off: usize) -> Result<EmpAnimation> {
                 let vbase = kbase + padded * 2;
                 if vbase + key_count * 4 <= d.len() {
                     for ki in 0..key_count {
-                        keys.push(u16_at(d, kbase + ki * 2)?);
+                        keys.push(i16_at(d, kbase + ki * 2)?);
                         values.push(f32_at(d, vbase + ki * 4)?);
                     }
                 }
@@ -238,8 +329,10 @@ fn parse_emp_animation(d: &[u8], off: usize) -> Result<EmpAnimation> {
             tracks.push(EmpTrack {
                 parameter,
                 component,
-                unk01_hi,
+                interpolation,
+                looped,
                 random_range,
+                duration,
                 keys,
                 values,
             });
@@ -255,8 +348,10 @@ fn parse_emp_animation(d: &[u8], off: usize) -> Result<EmpAnimation> {
 fn parse_emp_texture(d: &[u8], off: usize) -> Result<EmpTexture> {
     let texture_index = u8_at(d, off + 1)?;
     let flags = u8_at(d, off + 2)?;
-    let address = u8_at(d, off + 4)?;
-    let filter = u8_at(d, off + 5)?;
+    let address = [u8_at(d, off + 6)?, u8_at(d, off + 7)?].map(|mode| match mode {
+        3 => TextureAddress::Clamp, // border
+        mode => TextureAddress::from_nibble(mode),
+    });
     let mirror_x = u8_at(d, off + 8)?;
     let mirror_y = u8_at(d, off + 9)?;
     let mode_raw = i16_at(d, off + 0x0A)?;
@@ -287,59 +382,24 @@ fn parse_emp_texture(d: &[u8], off: usize) -> Result<EmpTexture> {
         texture_index,
         flags,
         address,
-        filter,
         mirror_x,
         mirror_y,
         mode,
     })
 }
 
-fn parse_emp_mesh(d: &[u8], off: usize) -> Result<EmpMesh> {
-    if off + 8 > d.len() {
-        return Ok(EmpMesh { parts: Vec::new() });
+/// `count` rows of numbers at `rel` behind the node, none if it has no such table.
+fn parse_rows<const N: usize>(
+    d: &[u8],
+    node: usize,
+    rel: u32,
+    count: usize,
+) -> Result<Vec<[f32; N]>> {
+    let start = node + rel as usize;
+    if rel == 0 || start + count * N * 4 > d.len() {
+        return Ok(Vec::new());
     }
-    let part_count = u16_at(d, off + 6)? as usize;
-    let mut parts = Vec::with_capacity(part_count);
-    for i in 0..part_count {
-        if off + 8 + i * 4 + 4 > d.len() {
-            break;
-        }
-        let prel = u32_at(d, off + 8 + i * 4)? as usize;
-        if prel == 0 {
-            continue;
-        }
-        let po = off + prel;
-        if po + 0x18 > d.len() {
-            continue;
-        }
-        // EMP_MESH_PART: +0x10 vertex_count (u16), +0x12 index_count (u16),
-        // +0x14 vertex_offset (u32), +0x18 index_offset (u32) — or inline strip.
-        // We parse safely when offsets fall inside the file and leave empty otherwise.
-        let vert_count = u16_at(d, po + 0x10)? as usize;
-        let v_off = u32_at(d, po + 0x14).unwrap_or(0) as usize;
-        let mut vertices = Vec::new();
-        let mut uvs = Vec::new();
-        let mut indices = Vec::new();
-        if vert_count > 0 && v_off >= 0x18 && po + v_off + vert_count * 20 <= d.len() {
-            let vb = po + v_off;
-            vertices.reserve(vert_count);
-            uvs.reserve(vert_count);
-            for vi in 0..vert_count {
-                let vo = vb + vi * 20;
-                vertices.push(f32s_at(d, vo)?);
-                uvs.push(f32s_at(d, vo + 12)?);
-            }
-            for vi in 0..vert_count as u16 {
-                indices.push(vi);
-            }
-        }
-        parts.push(EmpMeshPart {
-            vertices,
-            uvs,
-            indices,
-        });
-    }
-    Ok(EmpMesh { parts })
+    (0..count).map(|i| f32s_at(d, start + i * N * 4)).collect()
 }
 
 fn parse_node_list(
@@ -359,14 +419,13 @@ fn parse_node_list(
         let name = fixed_str_at(d, cur, 0x20)?;
         let mut node_flags = u32_at(d, cur + 0x20)?;
         let kind = u16_at(d, cur + 0x24)?;
+        let max_nodes = i16_at(d, cur + 0x26)?;
         let life = i16_at(d, cur + 0x28)?;
         let life_random = i16_at(d, cur + 0x2A)?;
-        let delay = u8_at(d, cur + 0x2C)?;
-        let delay_random = u8_at(d, cur + 0x2D)?;
+        let start = u8_at(d, cur + 0x2C)?;
+        let start_random = u8_at(d, cur + 0x2D)?;
         let interval = u8_at(d, cur + 0x2E)?;
         let interval_random = u8_at(d, cur + 0x2F)?;
-        let max_particles = u16_at(d, cur + 0x30)?;
-        let unk32 = u16_at(d, cur + 0x32)?;
         let amount = i16_at(d, cur + 0x34)?;
         let amount_random = i16_at(d, cur + 0x36)?;
         let position = f32s_at(d, cur + 0x40)?;
@@ -389,8 +448,12 @@ fn parse_node_list(
         }
 
         let is_textured = (kind & node_kind::FLAG_TEXTURE) != 0;
-        let mut emit = [(0.0, 0.0); 3];
+        let mut emit = [(0.0, 0.0); 5];
+        let mut emit_shape = EmitShape::None;
+        let mut emit_step = 0.0f32;
+        let mut emit_model = None;
         let mut batch_order = 0u32;
+        let mut depth_shift = 0.0f32;
         let mut material_index = -1i16;
         let mut textures = Vec::new();
         let mut size_x = 1.0f32;
@@ -407,11 +470,13 @@ fn parse_node_list(
         let mut angle_speed = 0.0f32;
         let mut angle_speed_range = 0.0f32;
         let mut axis = [0.0, 0.0, 1.0, 0.0];
-        let mut segment_count = 0i16;
+        let mut ribbon = None;
+        let mut ring = None;
         let mut mesh = None;
 
         if is_textured && cur + 0x120 <= d.len() {
             batch_order = u32_at(d, cur + 0xA0)?;
+            depth_shift = f32_at(d, cur + 0xA4)?;
             material_index = i16_at(d, cur + 0xB0)?;
             let tex_count = i16_at(d, cur + 0xB2)?.max(0) as usize;
             let tex_table_rel = u32_at(d, cur + 0xB4)? as usize;
@@ -435,6 +500,16 @@ fn parse_node_list(
             color = f32s_at(d, cur + 0xD0)?;
             color_range = f32s_at(d, cur + 0xE0)?;
             color2 = f32s_at(d, cur + 0xF0)?;
+            if kind == node_kind::RIBBON_203 {
+                let count = i16_at(d, cur + 0x116)?.max(0) as usize + 1;
+                ribbon = Some(EmpRibbon {
+                    point_life: i16_at(d, cur + 0x110)?,
+                    point_life_random: i16_at(d, cur + 0x112)?,
+                    interval: i16_at(d, cur + 0x114)?,
+                    side: u8_at(d, cur + 0x118)? as i8,
+                    weights: parse_rows(d, cur, u32_at(d, cur + 0x11C)?, count)?,
+                });
+            }
             angle = f32_at(d, cur + 0x110)?;
             angle_range = f32_at(d, cur + 0x114)?;
             angle_speed = f32_at(d, cur + 0x118)?;
@@ -454,20 +529,40 @@ fn parse_node_list(
 
             if cur + 0x130 <= d.len() {
                 axis = f32s_at(d, cur + 0x120)?;
-                segment_count = i16_at(d, cur + 0x120)?;
+            }
+            if kind == node_kind::CONE && cur + 0x128 <= d.len() {
+                let count = i16_at(d, cur + 0x120)?.max(0) as usize + 1;
+                ring = Some(EmpRing {
+                    facing: u8_at(d, cur + 0x122)? as i8,
+                    corners: parse_rows(d, cur, u32_at(d, cur + 0x124)?, count)?,
+                });
             }
             if kind == node_kind::MESH && cur + 0x138 <= d.len() {
                 let mesh_rel = u32_at(d, cur + 0x134)? as usize;
                 if mesh_rel != 0 {
-                    mesh = Some(parse_emp_mesh(d, cur + mesh_rel)?);
+                    mesh = parse_emg(d, cur + mesh_rel).ok();
                 }
             }
-        } else if (kind & 0x100) != 0 && cur + 0xB8 <= d.len() {
-            for (ei, slot) in emit.iter_mut().enumerate() {
+        } else if (kind & 0x100) != 0 && cur + 0xD0 <= d.len() {
+            let count = if kind == node_kind::EMITTER_4 { 3 } else { 5 };
+            for (ei, slot) in emit.iter_mut().take(count).enumerate() {
                 *slot = (
                     f32_at(d, cur + 0xA0 + ei * 8)?,
                     f32_at(d, cur + 0xA4 + ei * 8)?,
                 );
+            }
+            if kind == node_kind::EMITTER_4 {
+                let model_rel = u32_at(d, cur + 0xBC)? as usize;
+                if model_rel != 0 {
+                    emit_model = parse_emg(d, cur + model_rel).ok();
+                }
+            } else {
+                emit_shape = match i16_at(d, cur + 0xC8)? {
+                    0 => EmitShape::Circle,
+                    1 => EmitShape::Rectangle,
+                    _ => EmitShape::None,
+                };
+                emit_step = f32_at(d, cur + 0xCC)?;
             }
         }
 
@@ -481,14 +576,13 @@ fn parse_node_list(
             name,
             node_flags,
             kind,
+            max_nodes,
             life,
             life_random,
-            delay,
-            delay_random,
+            start,
+            start_random,
             interval,
             interval_random,
-            max_particles,
-            unk32,
             amount,
             amount_random,
             position,
@@ -498,7 +592,11 @@ fn parse_node_list(
             animation,
             modifiers,
             emit,
+            emit_shape,
+            emit_step,
+            emit_model,
             batch_order,
+            depth_shift,
             material_index,
             textures,
             size_x,
@@ -515,7 +613,8 @@ fn parse_node_list(
             angle_speed,
             angle_speed_range,
             axis,
-            segment_count,
+            ribbon,
+            ring,
             mesh,
             children,
         });
@@ -569,19 +668,38 @@ mod tests {
         assert!(EmpFile::parse(b"#EMP\x00\x00").is_err());
     }
 
-    #[test]
-    fn emp_track_interpolates_and_clamps() {
-        let tr = EmpTrack {
+    fn track(interpolation: EmpInterpolation, looped: bool) -> EmpTrack {
+        EmpTrack {
             parameter: 2,
             component: 0,
-            unk01_hi: 1,
+            interpolation,
+            looped,
             random_range: 0.0,
+            duration: 101,
             keys: vec![0, 50, 100],
             values: vec![1.0, 3.0, 5.0],
+        }
+    }
+
+    #[test]
+    fn emp_track_interpolates_and_keeps_the_last_key() {
+        let tr = track(EmpInterpolation::Linear, false);
+        assert_eq!(tr.evaluate(0), Some(1.0));
+        assert_eq!(tr.evaluate(25 << 16), Some(2.0));
+        assert_eq!(tr.evaluate(75 << 16), Some(4.0));
+        assert_eq!(tr.evaluate(150 << 16), Some(5.0));
+    }
+
+    #[test]
+    fn emp_track_steps_and_loops() {
+        let tr = track(EmpInterpolation::Step, false);
+        assert_eq!(tr.evaluate(49 << 16), Some(1.0));
+        assert_eq!(tr.evaluate(50 << 16), Some(3.0));
+        let tr = EmpTrack {
+            duration: 51,
+            ..track(EmpInterpolation::Linear, true)
         };
-        assert_eq!(tr.evaluate(-10.0), Some(1.0));
-        assert_eq!(tr.evaluate(25.0), Some(2.0));
-        assert_eq!(tr.evaluate(75.0), Some(4.0));
-        assert_eq!(tr.evaluate(150.0), Some(5.0));
+        assert_eq!(tr.evaluate(75 << 16), Some(2.0));
+        assert_eq!(track(EmpInterpolation::None, false).evaluate(0), None);
     }
 }

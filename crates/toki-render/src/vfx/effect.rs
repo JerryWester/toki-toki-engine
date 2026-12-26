@@ -2,7 +2,7 @@
 //! (`DBXV2/Game/Vfx/Effect.cpp`, `VfxUtil.cpp`, `Manager.cpp`).
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use toki_formats::eepk::{SpawnEntry, attach_type, flags20, flags24, turn_mode};
+use toki_formats::eepk::{PoolKind, SpawnEntry, attach_type, flags20, flags24, turn_mode};
 
 /// Read-only snapshot of a fighter's render state used by VFX placement.
 /// Never mutates `BattleWorld`.
@@ -15,49 +15,45 @@ pub struct VfxOwnerState {
     pub up: Vec3,
     pub ground_height: f32,
     pub scale: Vec3,
-    pub visible: bool,
     pub time_scale: f32,
     pub bones: Vec<(String, Mat4)>,
+    /// Where each of `bones` is relative to its parent bone.
+    pub bone_offsets: Vec<Vec3>,
 }
 
 impl VfxOwnerState {
-    pub fn find_bone_matrix(&self, name: &str) -> Option<Mat4> {
-        // `VfxUtil.cpp::FindOwnerBone`: `"b_C_Hand"` averages both hands.
-        if name.eq_ignore_ascii_case("b_C_Hand") {
-            let l = self
-                .bones
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("b_L_Hand"))
-                .map(|(_, m)| *m);
-            let r = self
-                .bones
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("b_R_Hand"))
-                .map(|(_, m)| *m);
-            if let (Some(lm), Some(rm)) = (l, r) {
-                let pos = (lm.w_axis.truncate() + rm.w_axis.truncate()) * 0.5;
-                let ql = Quat::from_mat4(&lm);
-                let qr = Quat::from_mat4(&rm);
-                let q = ql.lerp(qr, 0.5).normalize();
-                return Some(Mat4::from_rotation_translation(q, pos));
-            }
-        }
+    fn find_exact(&self, name: &str) -> Option<usize> {
         self.bones
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, m)| *m)
-            .or_else(|| {
-                // `g_C_Pelvis` / `g_C_Head` are helper nodes that map to `b_C_*`
-                // on skeletons without separate `g_C_` helper bones.
-                let stripped = name
-                    .strip_prefix("g_")
-                    .or_else(|| name.strip_prefix("G_"))?;
-                let fallback = format!("b_{stripped}");
-                self.bones
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&fallback))
-                    .map(|(_, m)| *m)
-            })
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+    }
+
+    /// A bone, or the `b_` bone behind a missing `g_` helper bone: `g_C_Pelvis` and
+    /// `g_C_Head` only exist on some skeletons.
+    fn find_bone(&self, name: &str) -> Option<usize> {
+        self.find_exact(name).or_else(|| {
+            let stripped = name
+                .strip_prefix("g_")
+                .or_else(|| name.strip_prefix("G_"))?;
+            self.find_exact(&format!("b_{stripped}"))
+        })
+    }
+
+    pub fn find_bone_matrix(&self, name: &str) -> Option<Mat4> {
+        if let Some(i) = self.find_bone(name) {
+            return Some(self.bones[i].1);
+        }
+        // `VfxUtil.cpp::FindOwnerBone`: without a `b_C_Hand`, the middle of both hands, or of
+        // the lower arms where there are no hands.
+        if !name.eq_ignore_ascii_case("b_C_Hand") {
+            return None;
+        }
+        let pair = |l: &str, r: &str| Some((self.find_exact(l)?, self.find_exact(r)?));
+        let (l, r) = pair("b_L_Hand", "b_R_Hand").or_else(|| pair("b_L_Arm2", "b_R_Arm2"))?;
+        let (lm, rm) = (self.bones[l].1, self.bones[r].1);
+        let pos = (lm.w_axis.truncate() + rm.w_axis.truncate()) * 0.5;
+        let q = quat_from_basis(lm).lerp(quat_from_basis(rm), 0.5);
+        Some(Mat4::from_rotation_translation(q, pos))
     }
 
     pub fn bone_position(&self, name: Option<&str>) -> Vec3 {
@@ -67,6 +63,18 @@ impl VfxOwnerState {
             return m.w_axis.truncate();
         }
         self.world_matrix.w_axis.truncate()
+    }
+
+    /// The scale of a bone, or of the whole owner without one.
+    pub fn bone_scale(&self, name: Option<&str>) -> Vec3 {
+        let m = name
+            .and_then(|n| self.find_bone_matrix(n))
+            .unwrap_or(self.world_matrix);
+        Vec3::new(
+            m.x_axis.truncate().length(),
+            m.y_axis.truncate().length(),
+            m.z_axis.truncate().length(),
+        )
     }
 
     pub fn bone_rotation(&self, name: Option<&str>) -> Quat {
@@ -151,6 +159,22 @@ impl VfxRng {
     }
 }
 
+/// The part of the scale that the owner gives a new effect (`ParticleContainer::vf00`; the
+/// containers of the objects do the same).
+fn spawn_scale(entry: &SpawnEntry, owner: Option<&VfxOwnerState>) -> f32 {
+    let mut scale = 1.0;
+    let Some(owner) = owner else {
+        return scale;
+    };
+    if (entry.flags24 & flags24::SPAWN_OWNER_SCALE) != 0 {
+        scale *= owner.scale.max_element();
+    }
+    if (entry.flags24 & flags24::SPAWN_BONE_SCALE) != 0 {
+        scale *= owner.bone_scale(entry.bone_name.as_deref()).max_element();
+    }
+    scale
+}
+
 /// Live transform & visibility controller matching `XG::Game::Vfx::Effect`.
 #[derive(Debug, Clone)]
 pub struct EffectTransform {
@@ -167,9 +191,17 @@ pub struct EffectTransform {
     pub owner_scale: Vec3,
     pub direction: Vec3,
     pub ground_height: f32,
+    /// How far the place has moved over the ground since the ground was last looked for.
+    ground_moved: f32,
     pub delay_frames: f32,
+    /// What it does not follow for now (1 the place, 2 the rotation) and for how long.
+    held: (u32, f32),
     pub world_matrix: Mat4,
+    /// Particles scale their positions and sizes by this and leave the random scale of the
+    /// entry out of their matrix (`ParticleContainer::vf00`).
+    pub particle_scale: f32,
     pub visible: bool,
+    /// Of objects only: the game sets it for particles and traces too, but these ignore it.
     pub alpha: f32,
     pub released: bool,
     pub stopped: bool,
@@ -189,22 +221,6 @@ impl EffectTransform {
         camera: &VfxCamera,
         rng: &mut VfxRng,
     ) -> Self {
-        let mut start_pos = place;
-        match entry.attach_type {
-            attach_type::BONE => {
-                if let Some(o) = owner {
-                    start_pos = o.bone_position(entry.bone_name.as_deref());
-                }
-            }
-            attach_type::CAMERA => {
-                start_pos = camera.point_before_camera();
-            }
-            _ => {}
-        }
-        if (entry.flags20 & flags20::ON_GROUND) != 0 {
-            start_pos.y = ground_height;
-        }
-
         let rot_euler = if (entry.flags20 & flags20::RANDOM_ROTATION) != 0 {
             Vec3::new(
                 rng.range(entry.rot_x[0], entry.rot_x[1]),
@@ -223,22 +239,32 @@ impl EffectTransform {
             1.0
         };
         let base_scale = Vec3::splat(if s > 0.0 { s } else { 1.0 });
+        let particle_scale = base_scale.x * spawn_scale(&entry, owner);
+        // Traces only get the random scale of the entry (`TraceContainer::vf00`).
+        let base_scale = if entry.pool_kind() == Some(PoolKind::Object) {
+            base_scale * spawn_scale(&entry, owner)
+        } else {
+            base_scale
+        };
 
         let mut fx = Self {
             owner_id,
             flags_a4: entry.flags20,
             flags_24: entry.flags24,
-            base_pos: start_pos,
-            prev_pos: start_pos,
+            base_pos: place,
+            prev_pos: place,
             local_offset: Vec3::from(entry.offset),
             base_rot: Quat::IDENTITY,
             extra_rot,
             base_scale,
             owner_scale: Vec3::ONE,
-            direction: direction.normalize_or(Vec3::NEG_Z),
+            direction: direction.normalize_or_zero(),
             ground_height,
+            ground_moved: 0.0,
             delay_frames: entry.delay_frames.max(0) as f32,
+            held: (0, 0.0),
             world_matrix: Mat4::IDENTITY,
+            particle_scale,
             visible: true,
             alpha: 1.0,
             released: false,
@@ -250,9 +276,14 @@ impl EffectTransform {
         fx.update_rotation(owner, camera);
         fx.update_offset_and_scale(owner, camera);
         fx.compose_matrix(camera);
-        fx.update_visibility(owner, camera);
+        fx.update_visibility(camera);
         fx.first_update = false;
         fx
+    }
+
+    /// The matrix without the random scale of the entry, for particles.
+    pub fn particle_matrix(&self) -> Mat4 {
+        self.world_matrix * Mat4::from_scale(self.base_scale.recip())
     }
 
     /// `Effect::vf04`: stop/release by mode (`-1` uses `entry.release_mode`).
@@ -286,6 +317,22 @@ impl EffectTransform {
         self.stopped = true;
     }
 
+    /// `Effect::vf09`: stops following for some frames.
+    pub fn hold(&mut self, what: u32, frames: f32) {
+        self.held = (what, frames);
+    }
+
+    /// What every update does once the owner is gone, and what puts out an effect on the ground
+    /// that is too far above it: unless the entry asks for a release, the effect plays out.
+    fn lose_owner(&mut self) {
+        if self.entry.release_mode == 1 {
+            self.released = true;
+        } else {
+            self.stop();
+        }
+        self.owner_id = None;
+    }
+
     /// Advances delay timer and updates world transform; returns the effective
     /// frame delta (`0.0` while waiting on `delay_frames`).
     pub fn update(
@@ -298,29 +345,35 @@ impl EffectTransform {
             if let Some(o) = owner {
                 delta_frames * o.time_scale
             } else {
-                self.release_or_stop(-1);
-                return 0.0;
+                if self.owner_id.is_some() {
+                    self.lose_owner();
+                }
+                delta_frames
             }
         } else {
             delta_frames
         };
 
+        // The place is kept up to date while the effect waits.
         if self.delay_frames > 0.0 {
             self.delay_frames -= step;
-            self.visible = false;
-            return 0.0;
         }
 
-        if (self.flags_a4 & flags20::FOLLOW_POSITION) != 0 {
+        if self.held.1 > 0.0 {
+            self.held.1 -= step;
+        } else {
+            self.held.0 = 0;
+        }
+        if (self.held.0 & 1) == 0 && (self.flags_a4 & flags20::FOLLOW_POSITION) != 0 {
             self.update_position(owner, camera);
         }
-        if (self.flags_a4 & flags20::FOLLOW_ROTATION) != 0 {
+        if (self.held.0 & 2) == 0 && (self.flags_a4 & flags20::FOLLOW_ROTATION) != 0 {
             self.update_rotation(owner, camera);
         }
         self.update_offset_and_scale(owner, camera);
         self.compose_matrix(camera);
-        self.update_visibility(owner, camera);
-        step
+        self.update_visibility(camera);
+        if self.delay_frames > 0.0 { 0.0 } else { step }
     }
 
     fn update_position(&mut self, owner: Option<&VfxOwnerState>, camera: &VfxCamera) {
@@ -329,10 +382,8 @@ impl EffectTransform {
             attach_type::BONE => {
                 if let Some(o) = owner {
                     self.base_pos = o.bone_position(self.entry.bone_name.as_deref());
-                    self.ground_height = o.ground_height;
                 } else if self.owner_id.is_some() {
-                    self.release_or_stop(-1);
-                    return;
+                    self.lose_owner();
                 }
             }
             attach_type::CAMERA => {
@@ -341,8 +392,21 @@ impl EffectTransform {
             _ => {}
         }
         if (self.flags_a4 & flags20::ON_GROUND) != 0 {
+            if (self.flags_a4 & flags20::FOLLOW_POSITION) != 0 {
+                // Looks for the ground again after every five metres. The game casts a ray from
+                // two metres above to two below; the ground under the owner stands in for it.
+                let moved = (self.base_pos - self.prev_pos).abs();
+                self.ground_moved += moved.x + moved.z;
+                if self.ground_moved > 5.0 {
+                    self.ground_moved -= 5.0;
+                    self.ground_height = owner
+                        .map(|o| o.ground_height)
+                        .filter(|ground| (ground - self.base_pos.y).abs() <= 2.0)
+                        .unwrap_or(self.base_pos.y - 3.0);
+                }
+            }
             if self.ground_height + 2.0 < self.base_pos.y {
-                self.release_or_stop(-1);
+                self.lose_owner();
                 return;
             }
             self.base_pos.y = self.ground_height;
@@ -363,11 +427,11 @@ impl EffectTransform {
                 if (self.flags_a4 & flags20::FOLLOW_ROTATION) != 0
                     && let Some(o) = owner
                 {
-                    self.direction = o.forward.normalize_or(self.direction);
+                    self.direction = o.forward;
                 }
                 if (self.flags_a4 & flags20::ON_GROUND) != 0 && self.direction.y > 0.0 {
                     self.direction.y = 0.0;
-                    self.direction = self.direction.normalize_or(Vec3::NEG_Z);
+                    self.direction = self.direction.normalize_or_zero();
                 }
                 if self.direction.length_squared() > 1e-8 {
                     let dir = self.direction.normalize();
@@ -409,7 +473,7 @@ impl EffectTransform {
                 if let Some(o) = owner {
                     self.base_rot = o.bone_rotation(self.entry.bone_name.as_deref());
                 } else if self.owner_id.is_some() {
-                    self.release_or_stop(-1);
+                    self.lose_owner();
                 }
             }
             turn_mode::CAMERA => {
@@ -465,10 +529,38 @@ impl EffectTransform {
                 _ => self.base_rot * raw,
             };
         }
-        if (self.flags_24 & flags24::OWNER_SCALE) != 0
+        // `OWNER_SCALES_BONE` moves the offset by the bone's own offset times (scale - 1), which
+        // is nothing while the fighters keep their size.
+        if (self.flags_24 & flags24::LOWER_BY_BONE) != 0
+            && (self.flags_a4 & flags20::FOLLOW_POSITION) != 0
+            && self.entry.attach_type == attach_type::BONE
             && let Some(o) = owner
+            && let Some(bone) = self.entry.bone_name.as_deref().and_then(|n| o.find_bone(n))
         {
+            let down = -o.bones[bone].1.y_axis.truncate();
+            self.local_offset += down * o.bone_offsets.get(bone).map_or(0.0, |p| p.y);
+        }
+        let Some(o) = owner else {
+            if self.owner_id.is_some()
+                && (self.flags_24 & (flags24::OWNER_SCALE | flags24::BONE_SCALE)) != 0
+            {
+                self.lose_owner();
+            }
+            return;
+        };
+        if (self.flags_24 & flags24::OWNER_SCALE) != 0 {
             self.owner_scale = o.scale;
+        }
+        if (self.flags_24 & flags24::BONE_SCALE) != 0 {
+            if (self.flags_24 & flags24::OWNER_SCALE) == 0 {
+                self.owner_scale = Vec3::ONE;
+            }
+            let bone = self.entry.bone_name.as_deref();
+            if self.entry.attach_type != attach_type::BONE {
+                self.owner_scale *= o.bone_scale(None);
+            } else if bone.is_some_and(|n| o.find_bone(n).is_some()) {
+                self.owner_scale *= o.bone_scale(bone);
+            }
         }
     }
 
@@ -483,8 +575,12 @@ impl EffectTransform {
         self.world_matrix = Mat4::from_scale_rotation_translation(scale, rot, pos);
     }
 
-    /// Returns true if this spawn entry is outside its hard `[fade_near, fade_far]`
-    /// LOD range (when `FADE_NEAR_FAR` smooth fade is not set).
+    /// Whether a new effect is outside the distances of its entry and does not fade by them.
+    ///
+    /// A guess: `Effect::vf26` never hides such an effect for its distance, yet `BTL_CMN` has
+    /// near and far versions of one spark (0 to 30 m and 30 to 100 m) that would otherwise
+    /// play on top of each other. The choice is likely in `ManagerEntry::Dispatch`, which is
+    /// not decompiled.
     pub fn is_outside_lod_range(&self, camera: &VfxCamera) -> bool {
         let near = self.entry.fade_near;
         let far = self.entry.fade_far;
@@ -496,14 +592,10 @@ impl EffectTransform {
         }
     }
 
-    fn update_visibility(&mut self, owner: Option<&VfxOwnerState>, camera: &VfxCamera) {
+    /// A fighter whose body is hidden, as in a step vanish (`Mob +0x74 & 1`), keeps its
+    /// effects: `MobVfxOwner::IsVisible` asks for other flags, which cutscene-like moves set.
+    fn update_visibility(&mut self, camera: &VfxCamera) {
         if self.delay_frames > 0.0 || self.released {
-            self.visible = false;
-            return;
-        }
-        if let Some(o) = owner
-            && !o.visible
-        {
             self.visible = false;
             return;
         }
@@ -524,15 +616,12 @@ impl EffectTransform {
                 } else {
                     0.0
                 }
-            } else if dist < near || dist > far {
-                // Distance-gated LOD entry (e.g. `Btl_HitLOD.emp` `fade=(30, 100)`
-                // vs `Btl_HitS.emp` `fade=(0, 30)` in `BTL_CMN.eepk`).
-                0.0
             } else {
-                ((dist - 1.0) * 0.5).clamp(0.0, 1.0)
+                ((dist - 1.0) * 0.5).min(1.0)
             };
-            self.alpha = alpha;
-            if alpha <= 0.0 {
+            if alpha > 0.0 {
+                self.alpha = alpha;
+            } else {
                 self.visible = false;
             }
         }
@@ -576,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn lod_fade_culls_distant_lod_at_close_range() {
+    fn distances_choose_a_version_at_the_start_only() {
         let cam = test_camera(Vec3::new(0.0, 1.0, -5.0));
         let mut rng = VfxRng(42);
         let far_lod = EffectTransform::new(
@@ -591,7 +680,7 @@ mod tests {
             &mut rng,
         );
         assert!(far_lod.is_outside_lod_range(&cam));
-        assert!(!far_lod.visible);
+        assert!(far_lod.visible);
 
         let near_lod = EffectTransform::new(
             spawn_entry(0.0, 30.0, 0),
@@ -607,6 +696,83 @@ mod tests {
         assert!(!near_lod.is_outside_lod_range(&cam));
         assert!(near_lod.visible);
         assert_eq!(near_lod.alpha, 1.0);
+
+        let mut left_behind = near_lod.clone();
+        left_behind.update(1.0, None, &test_camera(Vec3::new(0.0, 0.0, -80.0)));
+        assert!(left_behind.visible);
+        left_behind.update(1.0, None, &test_camera(Vec3::new(0.0, 0.0, -0.9)));
+        assert!(!left_behind.visible, "too close to the camera");
+    }
+
+    fn owner(position: Vec3, ground_height: f32) -> VfxOwnerState {
+        VfxOwnerState {
+            fighter_id: 1,
+            world_matrix: Mat4::from_translation(position),
+            position,
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
+            ground_height,
+            scale: Vec3::ONE,
+            time_scale: 1.0,
+            bones: vec![("b_C_Base".into(), Mat4::from_translation(position))],
+            bone_offsets: vec![Vec3::new(0.0, 0.25, 0.0)],
+        }
+    }
+
+    fn attached(entry: SpawnEntry, owner: &VfxOwnerState) -> EffectTransform {
+        EffectTransform::new(
+            entry,
+            Some(1),
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::ZERO,
+            owner.ground_height,
+            Some(owner),
+            &test_camera(Vec3::new(0.0, 1.0, -5.0)),
+            &mut VfxRng(3),
+        )
+    }
+
+    #[test]
+    fn ground_effect_ends_two_metres_up() {
+        let mut entry = spawn_entry(0.0, 0.0, 0);
+        entry.attach_type = attach_type::BONE;
+        entry.flags20 = flags20::ON_GROUND | flags20::FOLLOW_POSITION;
+        let low = attached(entry.clone(), &owner(Vec3::new(0.0, 1.5, 0.0), 0.0));
+        assert!(!low.stopped);
+        assert_eq!(low.world_matrix.w_axis.y, 0.0);
+        let high = attached(entry.clone(), &owner(Vec3::new(0.0, 2.5, 0.0), 0.0));
+        assert!(high.stopped && !high.released);
+        entry.release_mode = 1;
+        assert!(attached(entry, &owner(Vec3::new(0.0, 2.5, 0.0), 0.0)).released);
+    }
+
+    #[test]
+    fn waiting_effect_keeps_following() {
+        let mut entry = spawn_entry(0.0, 0.0, 0);
+        entry.attach_type = attach_type::BONE;
+        entry.bone_name = Some("b_C_Base".into());
+        entry.flags20 = flags20::FOLLOW_POSITION;
+        entry.delay_frames = 2;
+        let mut fx = attached(entry, &owner(Vec3::ZERO, 0.0));
+        assert!(!fx.visible);
+        let cam = test_camera(Vec3::new(0.0, 1.0, -5.0));
+        let moved = owner(Vec3::X, 0.0);
+        assert_eq!(fx.update(1.0, Some(&moved), &cam), 0.0);
+        assert_eq!(fx.world_matrix.w_axis.x, 1.0);
+        assert_eq!(fx.update(1.0, Some(&moved), &cam), 1.0);
+        assert!(fx.visible);
+    }
+
+    #[test]
+    fn lost_owner_lets_the_effect_play_out() {
+        let mut entry = spawn_entry(0.0, 0.0, flags24::LOOP);
+        entry.attach_type = attach_type::BONE;
+        entry.flags20 = flags20::FOLLOW_POSITION;
+        let mut fx = attached(entry, &owner(Vec3::ZERO, 0.0));
+        fx.update(1.0, None, &test_camera(Vec3::new(0.0, 1.0, -5.0)));
+        assert!(fx.stopped && !fx.released && fx.owner_id.is_none());
+        assert_eq!(fx.flags_24 & flags24::LOOP, 0);
     }
 
     #[test]

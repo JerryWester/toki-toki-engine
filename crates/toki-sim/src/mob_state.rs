@@ -19,8 +19,8 @@
 //! In the game, a fighter with a target idles in `ShootingFw` (0x0d) from
 //! the fifth frame on (`Mob +0x64 & 1`) and not in Fw. Here Fw covers both.
 //!
-//! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive, stamina drain
-//! and break, transformations, giant and replay modes.
+//! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive,
+//! transformations, giant and replay modes.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6};
 
@@ -232,6 +232,15 @@ const TURN_AROUND: i32 = 0xcc;
 /// turn-around. The game asks whether the facing was set since the last
 /// frame (`Mob +0x5c & 4`).
 const TURN_SETTLED: f32 = 0.01;
+
+/// `MobShareStateRun::vf06` (0x140132130), 10 and 25 degrees.
+const RUN_LEAN_AIR: f32 = 0.174_532_92;
+const RUN_LEAN_GROUND: f32 = 0.436_332_32;
+/// `MobShareStateBoostDash::vf06`, 45 degrees.
+const BOOST_LEAN: f32 = FRAC_PI_4;
+/// `MobShareStateRun::StartMotionBlend`: how fast the clip of another
+/// direction blends in, per frame.
+const RUN_TURN_BLEND: f32 = 0.05;
 
 /// `g_mob_turn_min`: the smallest turn of a clip that turns the body.
 pub(crate) const ROOT_TURN_MIN: f32 = 0.000_174_533;
@@ -549,8 +558,6 @@ pub struct MobShareState {
     /// Jump `m_heldTime38`.
     held_time: f32,
     jump: JumpMotion,
-    /// Skill: the target was not behind when the attacks began.
-    attacks_front: bool,
     /// Grab follow-up actions `(attacker_action, victim_action)` from the
     /// active BCM entry's `aux_22[2..=3]` (absolute BAC action ids).
     pub(crate) skill_grab_actions: Option<(i32, i32)>,
@@ -620,7 +627,6 @@ impl Default for MobShareState {
             dash_ascend: false,
             held_time: 0.0,
             jump: JumpMotion::default(),
-            attacks_front: false,
             skill_grab_actions: None,
         }
     }
@@ -673,7 +679,6 @@ impl Checksum for MobShareState {
             dash_ascend,
             held_time,
             jump,
-            attacks_front,
             skill_grab_actions,
         } = self;
         id.checksum(h);
@@ -693,7 +698,6 @@ impl Checksum for MobShareState {
         dash_ascend.checksum(h);
         held_time.checksum(h);
         jump.checksum(h);
-        attacks_front.checksum(h);
         skill_grab_actions.is_some().checksum(h);
         if let Some((a, v)) = skill_grab_actions {
             a.checksum(h);
@@ -745,24 +749,42 @@ impl Fighter {
         }
         if !self.airborne {
             self.pitch_to = 0.0;
+            self.lean = 0.0;
         }
-        self.turn_to_root();
+        self.max_lean = self.state_max_lean();
+        let turned = self.turn_to_root();
         self.mob_action.start_action(action_id);
+        if turned {
+            self.mob_action.skip_blend();
+        }
+    }
+
+    /// `MobStateShareBase::vf06`: how far the body leans into a turn.
+    fn state_max_lean(&self) -> f32 {
+        match self.state.id {
+            MobStateId::Run if self.in_air() => RUN_LEAN_AIR,
+            MobStateId::Run => RUN_LEAN_GROUND,
+            MobStateId::BoostDash => BOOST_LEAN,
+            _ => 0.0,
+        }
     }
 
     /// `Mob::TurnToRoot` (0x1400c30d0): the body takes over the way the
     /// last action's clip left it facing. An action replaced in the tick it
     /// started was never posed: the turn before it still counts.
-    fn turn_to_root(&mut self) {
+    /// Whether there was a turn to take over.
+    fn turn_to_root(&mut self) -> bool {
         if !self.mob_action.is_posed() {
-            return;
+            return false;
         }
         self.root_turn = 0.0;
         let yaw = self.mob_action.root_yaw();
-        if yaw.abs() > ROOT_TURN_MIN {
+        let turned = yaw.abs() > ROOT_TURN_MIN;
+        if turned {
             self.facing = rotate_y(self.facing, yaw).normalize_or(self.facing);
             self.root_turn = yaw;
         }
+        turned
     }
 
     // ------------------------------------------------------------------
@@ -823,17 +845,10 @@ impl Fighter {
             .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1)
     }
 
-    /// `target_behind` for an attack's tracking. A stand-in: the
-    /// game's fighters block each other, but here an attack can carry the
-    /// body through a target it began in front of. One that close still
-    /// counts as ahead, so that a combo stays on it.
-    pub(crate) fn attack_target_behind(&self) -> bool {
-        let contact = self.mob_action.bac().params().contact;
-        let passed_through = self.state.attacks_front
-            && self
-                .to_target()
-                .is_some_and(|d| d.length_squared() <= contact * contact);
-        self.target_behind && !passed_through
+    /// Whether the attack carries a jump on (`Mob +0x1880`). Such an attack
+    /// turns to a target behind it, too.
+    pub(crate) fn attack_rides_jump(&self) -> bool {
+        self.state.id == MobStateId::Skill && self.state.jump.active
     }
 
     /// `Mob::DelayState` (0x1400e2980): with its back to the target, the
@@ -1186,9 +1201,6 @@ impl Fighter {
             Some((atk + base, vic + base))
         });
         self.start_action(action_id);
-        if prev != MobStateId::Skill {
-            self.state.attacks_front = !self.is_target_behind();
-        }
         let states = result.resolved.map_or(0, |e| e.bac_entry_id_1c);
         if states & FROM_JUMP != 0 && prev == MobStateId::Jump && action_id < FIRST_SKILL_ACTION {
             // The attack rides on the jump.
@@ -1205,6 +1217,7 @@ impl Fighter {
             return;
         }
         self.pending = None;
+        self.damage.clear_slow();
         if next != MobStateId::Skill {
             // `Mob::SetupState`: the BCM tree restarts from its root. After
             // a turn-around the game does it on the step from Fw to
@@ -1512,8 +1525,13 @@ impl Fighter {
             }
         };
         if bac != self.cur_action() || self.mob_action.is_current_anim_finished() {
+            let another = bac != self.cur_action();
             self.state.timer = 0.0;
             self.play(bac);
+            let vertical = self.state.rising || self.state.falling;
+            if if entering { vertical } else { another } {
+                self.mob_action.restart_blend(RUN_TURN_BLEND);
+            }
             if self.state.free_run {
                 self.face_dir(dir, false);
             }
@@ -2112,16 +2130,23 @@ impl Fighter {
             adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
         let mut candidates = [0i32; 4];
         let mut count = 0usize;
+        // From the spin into the two of its own.
+        let spun = self.state.prev_id == MobStateId::SpinDown;
         if flags & 0x80 != 0 || allow_light {
-            candidates[count] = 0xa1;
+            candidates[count] = if spun { 0xa4 } else { 0xa1 };
             count += 1;
+            if spun {
+                candidates[count] = 0xa5;
+                count += 1;
+                flags &= !0x300;
+            }
         }
         if flags & 0x100 != 0 {
-            candidates[count] = 0xa2;
+            candidates[count] = if spun { 0xa4 } else { 0xa2 };
             count += 1;
         }
         if flags & 0x200 != 0 {
-            candidates[count] = 0xa3;
+            candidates[count] = if spun { 0xa5 } else { 0xa3 };
             count += 1;
         }
         let bac_id = if count > 0 {
@@ -2810,8 +2835,6 @@ impl Fighter {
             (false, false) => 0x54,
             (false, true) => 0xcb,
         };
-        // Brief wakeup invincibility so ground loops cannot hit immediately.
-        self.damage.set_invincible(15.0);
         self.play_or_finish(bac_id);
     }
 
@@ -2876,7 +2899,6 @@ impl Fighter {
 
         self.damage.launch_active = false;
         self.damage.push_active = false;
-        self.damage.set_invincible(15.0);
 
         if matches!(bac, cmn::RECOVER_AIR | cmn::RECOVER_AIR_FACE_DOWN) {
             self.set_airborne();
@@ -3081,16 +3103,10 @@ impl Fighter {
                 self.play_or_finish(loop_bac);
             }
         } else if cur == loop_bac {
-            // Mashing face buttons accelerates stun recovery.
-            let mash_bonus = if self.command.is_any_action_pressed_buffered() {
-                3.0 * dt
-            } else {
-                0.0
-            };
-            self.state.timer += dt + mash_bonus;
             if self.state.timer * TICK_RATE_HZ >= self.damage.stun_duration_frames {
                 self.play_or_finish(end_bac);
             }
+            self.state.timer += dt;
         } else if cur == end_bac {
             if self.mob_action.is_current_anim_finished() {
                 return Some(self.check_movement_or_idle());
@@ -3211,6 +3227,87 @@ mod tests {
         assert!(f.facing.z > 0.8, "faces the target: {}", f.facing);
         let moved = f.position - start;
         assert!(moved.x > 0.8 && moved.z.abs() < 0.3, "moved {moved}");
+    }
+
+    #[test]
+    fn flight_around_a_target_has_the_fighters_own_speed_and_slow_blend() {
+        use toki_formats::bac::{BacItemHeader, BacMovement, BacTypeItems};
+        // The demo flies by root motion; the game by movement items.
+        let mut set = demo_bac_set();
+        let mut cmn = crate::scenario::demo_cmn_bac();
+        for (id, entry) in cmn.entries.iter_mut().enumerate() {
+            entry
+                .types
+                .retain(|t| !matches!(t, BacTypeItems::Movement(_)));
+            if cmn::STRAFE.contains(&(id as i32)) {
+                entry.types.push(BacTypeItems::Movement(vec![BacMovement {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: 255,
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    flags: 0x14,
+                    vel: [0.0, 0.0, -0.3],
+                    accel: [0.0; 3],
+                }]));
+            }
+        }
+        set.slots[crate::mob_action::slot::CMN] = Some(cmn);
+        set.cmn_anims = None;
+        let set = Arc::new(set);
+        let input = PlayerInput {
+            stick_x: 127,
+            ..Default::default()
+        };
+        let moved = |air_speed: f32| {
+            let mut f = fighter();
+            f.set_bac(Arc::clone(&set));
+            f.facing = Vec3::Z;
+            f.stats.air_speed = air_speed;
+            for _ in 0..10 {
+                step(&mut f, &input, at(0.0, 4.0));
+            }
+            let from = f.position;
+            step(&mut f, &input, at(0.0, 4.0));
+            assert!(f.in_air() && f.strafing);
+            (f.position - from).length()
+        };
+        assert!((moved(1.0) - 0.3).abs() < 1e-3);
+        assert!((moved(0.8) - 0.24).abs() < 1e-3);
+
+        // Another direction on the way blends in over 20 frames.
+        let mut f = fighter();
+        f.facing = Vec3::Z;
+        for _ in 0..20 {
+            step(&mut f, &input, at(0.0, 4.0));
+        }
+        let back = PlayerInput {
+            stick_x: -127,
+            ..Default::default()
+        };
+        let from = f.cur_action();
+        while f.cur_action() == from {
+            step(&mut f, &back, at(0.0, 4.0));
+        }
+        assert!(f.mob_action.blend_weight() <= 2.0 * RUN_TURN_BLEND);
+    }
+
+    #[test]
+    fn running_leans_into_a_turn() {
+        let mut f = fighter();
+        ticks(&mut f, 60, 0, 127);
+        assert_eq!(f.lean, 0.0);
+        let side = f.facing.cross(Vec3::Y);
+        f.face_dir(side, false);
+        let turn = f.turn;
+        f.ease_facing();
+        // A quarter of the way to the most that running allows.
+        assert!((f.lean - turn.signum() * RUN_LEAN_GROUND * 0.25).abs() < 1e-5);
+        for _ in 0..60 {
+            f.ease_facing();
+        }
+        assert!(f.lean.abs() < 1e-3);
     }
 
     #[test]
@@ -3553,20 +3650,68 @@ mod tests {
     }
 
     #[test]
-    fn taking_over_a_turn_keeps_the_target_behind_for_the_tick() {
+    fn an_attack_out_of_a_turn_has_the_target_in_front_for_the_tick() {
         let target = at(0.0, 20.0);
         let mut f = turning_fighter();
         f.set_bcm(demo_commands());
         tick(&mut f, 0, 0, target);
         tick(&mut f, 0, 127, target);
-        ticks_at(&mut f, 18, 0, target);
+        ticks_at(&mut f, 5, 0, target);
         assert!(f.target_behind);
         tick(&mut f, btn::LIGHT, 127, target);
         assert!(!f.is_turning_around());
-        assert!(!f.is_target_behind(), "the clip had turned the body");
-        assert!(f.target_behind);
-        tick(&mut f, 0, 0, target);
+        assert!(f.is_target_behind(), "the clip had only begun to turn");
         assert!(!f.target_behind);
+        tick(&mut f, 0, 0, target);
+        assert!(f.target_behind);
+    }
+
+    #[test]
+    fn follow_ups_go_the_way_an_attack_has_turned() {
+        use toki_formats::bac::{BacItemHeader, BacTracking, BacTypeItems};
+        /// The turning clip, as an attack such as a backhit.
+        const TURNING_ATTACK: i32 = TURN_AROUND - 1;
+
+        let mut f = turning_fighter();
+        let mut bac = Arc::clone(f.mob_action.bac());
+        let set = Arc::make_mut(&mut bac);
+        let cmn = set.slots[crate::mob_action::slot::CMN].as_mut().unwrap();
+        cmn.entries[TURNING_ATTACK as usize].types =
+            cmn.entries[TURN_AROUND as usize].types.clone();
+        // Every attack of the character turns to a target ahead.
+        let chara = set.slots[crate::mob_action::slot::CHARA].as_mut().unwrap();
+        for entry in &mut chara.entries {
+            entry.types.push(BacTypeItems::Tracking(vec![BacTracking {
+                hdr: BacItemHeader {
+                    start_time: 0,
+                    duration: 10,
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                rate: 1.0,
+                mode: 0,
+                flags: 0,
+                pad0e: 0,
+            }]));
+        }
+        f.set_bac(bac);
+        f.set_bcm(demo_commands());
+
+        // Both out of reach and close enough to touch.
+        for distance in [1.0, 6.0] {
+            let mut f = f.clone();
+            f.facing = Vec3::Z;
+            let target = at(0.0, distance);
+            tick(&mut f, 0, 0, target);
+            f.state.id = MobStateId::Skill;
+            f.play(TURNING_ATTACK);
+            ticks_at(&mut f, 26, 0, target);
+            tick(&mut f, btn::LIGHT, 0, target);
+            assert_ne!(f.cur_action(), TURNING_ATTACK);
+            ticks_at(&mut f, 5, 0, target);
+            assert_eq!(f.state.id, MobStateId::Skill);
+            assert!(f.facing.z < -0.9, "{distance} m: {}", f.facing);
+        }
     }
 
     fn demo_commands() -> Arc<crate::BcmSet> {
