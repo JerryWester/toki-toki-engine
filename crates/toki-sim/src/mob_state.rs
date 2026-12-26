@@ -1197,12 +1197,7 @@ impl Fighter {
             if (atk <= 0 && vic <= 0) || atk < 0 || vic < 0 {
                 return None;
             }
-            let base = match result.node?.slot {
-                crate::command::BcmSlot::Base => {
-                    crate::mob_action::SLOT_BASE_IDS[crate::mob_action::slot::CHARA]
-                }
-                crate::command::BcmSlot::Skill(s) => crate::command::SKILL_BAC_BASE[s as usize],
-            };
+            let base = result.action_base()?;
             Some((atk + base, vic + base))
         });
         self.start_action(action_id);

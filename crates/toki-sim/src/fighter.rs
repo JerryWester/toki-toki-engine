@@ -5,13 +5,11 @@ use toki_formats::collision::layer;
 
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
-use crate::command::{
-    BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
-};
+use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
 use crate::damage::DamageState;
 use crate::grab::GrabState;
 use crate::input::PlayerInput;
-use crate::mob_action::{BacSet, MobAction, SLOT_BASE_IDS, slot};
+use crate::mob_action::{BacSet, MobAction};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
 use crate::mob_state::{
     ActivatorContext, Homebrew, MobShareState, MobStateId, PendingState,
@@ -440,21 +438,13 @@ impl Fighter {
     /// entry wants. An entry can name one action for the ground, one for the
     /// air and one for a locked-on target.
     ///
-    /// Skill BCMs already carry absolute ids (`PatchBcmSkillOffsets`); the
-    /// character BCM's ids are local to `_PLAYER.bac`, so they get its slot
-    /// base.
+    /// All ids of the entry count from [`CommandResult::action_base`].
     fn resolve_action(&mut self, result: &CommandResult) -> Option<i32> {
         const CONDITION_GROUND: u32 = 0x1;
         const CONDITION_AIR: u32 = 0x2;
         let entry = result.resolved?;
-        let bac_id = result.bac_id()? as i32;
-        let (mut id, base) = match result.node?.slot {
-            BcmSlot::Base => {
-                let base = SLOT_BASE_IDS[slot::CHARA];
-                (bac_id + base, base)
-            }
-            BcmSlot::Skill(s) => (bac_id, SKILL_BAC_BASE[s as usize]),
-        };
+        let base = result.action_base()?;
+        let mut id = entry.bac_id as i32 + base;
         if let Some(air_id) = entry.air_bac_id() {
             self.airborne = self.acts_in_air();
             if self.airborne {

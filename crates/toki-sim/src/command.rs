@@ -36,6 +36,7 @@ use toki_formats::bcm::{BcmEntry, BcmFile, BcmHoldType};
 use crate::checksum::{Checksum, StateHasher};
 use crate::input::{PlayerInput, buttons as btn};
 use crate::math;
+use crate::mob_action::{SLOT_BASE_IDS, slot};
 use crate::pad::{CommandPad, PadLayout, PadOutput};
 
 /// Ring length (`Command::m_ring20[64]`).
@@ -235,11 +236,19 @@ impl NodeRef {
     }
 }
 
-/// `PatchBcmSkillOffsets` (0x140195db0) has not been decompiled. Assumed to
-/// add the slot's BAC base to the entry's BAC index.
+/// `PatchBcmSkillOffsets` (0x140195db0): a skill numbers its actions from the
+/// start of its own BAC file. Moves the seven action ids of an entry to where
+/// that file begins. The optional ones say "none" with 0 (`+0x22..+0x28`) or
+/// a negative id (`+0x2a`, `+0x2c`), which stays as it is.
 pub fn patch_bcm_skill_offsets(entry: &mut BcmEntry, base: i32) {
-    if base != 0 && entry.bac_id >= 0 {
-        entry.bac_id = (entry.bac_id as i32 + base) as i16;
+    let base = base as i16;
+    entry.bac_id = entry.bac_id.wrapping_add(base);
+    for (i, raw) in entry.aux_22[..6].iter_mut().enumerate() {
+        let id = *raw as i16;
+        let lowest = if i < 4 { 1 } else { 0 };
+        if id >= lowest {
+            *raw = id.wrapping_add(base) as u16;
+        }
     }
 }
 
@@ -282,6 +291,17 @@ impl CommandResult {
             0 => None,
             n => Some(n as u8 - 1),
         }
+    }
+
+    /// What to add to the action ids of the resolved entry to get absolute
+    /// ones. Those of a skill are absolute already
+    /// ([`patch_bcm_skill_offsets`]); those of the character's BCM are local
+    /// to `_PLAYER.bac`.
+    pub(crate) fn action_base(&self) -> Option<i32> {
+        Some(match self.node?.slot {
+            BcmSlot::Base => SLOT_BASE_IDS[slot::CHARA],
+            BcmSlot::Skill(_) => 0,
+        })
     }
 
     /// BAC action index to play (resolved entry's `bac_id`).
@@ -2866,8 +2886,10 @@ mod tests {
         assert_eq!(cmd.hold_slot_index(btn::SUPER3), 3);
     }
 
-    /// Holds heavy for `held` ticks; returns the actions played.
-    fn charge(held: usize) -> Vec<i32> {
+    /// Holds an attack's button for `held` ticks; returns the actions played,
+    /// numbered as in the attack's own BAC file. The attack is the
+    /// character's heavy, or a skill's when `skill` names its slot.
+    fn charge(skill: Option<u8>, held: usize) -> Vec<i32> {
         use toki_formats::bac::{BacCharge, BacItemHeader, BacTypeItems};
 
         let mut tree = combo_tree();
@@ -2888,16 +2910,30 @@ mod tests {
                 loop_frame: 30,
                 unk0e: 0,
             }]));
-        let mut f = fighter(tree);
-        f.set_bac(Arc::new(BacSet::with_chara(bac)));
+        let (mut f, button, base) = match skill {
+            None => {
+                let mut f = fighter(tree);
+                f.set_bac(Arc::new(BacSet::with_chara(bac)));
+                (f, btn::HEAVY, 0)
+            }
+            Some(s) => {
+                // The heavy is the skill's only move.
+                tree.entries[0].child = Some(4);
+                (
+                    skill_fighter(s, tree, bac),
+                    skill_buttons(s),
+                    SKILL_BAC_BASE[s as usize],
+                )
+            }
+        };
         let mut seen = Vec::new();
         for tick in 0..60 {
             let input = PlayerInput {
-                buttons: if tick < held { btn::HEAVY } else { 0 },
+                buttons: if tick < held { button } else { 0 },
                 ..Default::default()
             };
             f.update_command(&input, None);
-            let id = f.mob_action.action_id();
+            let id = f.mob_action.action_id() - base;
             if (20..=22).contains(&id) && seen.last() != Some(&id) {
                 seen.push(id);
             }
@@ -2907,9 +2943,117 @@ mod tests {
 
     #[test]
     fn holding_an_attack_charges_it_in_two_steps() {
-        assert_eq!(charge(1), [20], "a tap");
-        assert_eq!(charge(12), [20], "let go early");
-        assert_eq!(charge(25), [20, 21], "past half");
-        assert_eq!(charge(60), [20, 22], "held all the way");
+        for skill in [None, Some(0), Some(SKILL)] {
+            assert_eq!(charge(skill, 1), [20], "{skill:?}: a tap");
+            assert_eq!(charge(skill, 12), [20], "{skill:?}: let go early");
+            assert_eq!(charge(skill, 25), [20, 21], "{skill:?}: past half");
+            assert_eq!(charge(skill, 60), [20, 22], "{skill:?}: held all the way");
+        }
+    }
+
+    /// The slot of the made-up skill, and where its actions start.
+    const SKILL: u8 = 2;
+    const SKILL_BASE: i32 = 1700;
+
+    /// The buttons that use super `s`.
+    fn skill_buttons(s: u8) -> u32 {
+        btn::SKILL_MOD | [btn::LIGHT, btn::HEAVY, btn::KIBLAST, btn::JUMP][s as usize]
+    }
+
+    /// A fighter with a skill in super slot `s`.
+    fn skill_fighter(s: u8, tree: BcmFile, bac: toki_formats::bac::BacFile) -> Fighter {
+        let mut f = fighter(combo_tree());
+        let mut bcm = BcmSet::with_base(combo_tree());
+        bcm.skills[s as usize] = Some(tree);
+        f.set_bcm(Arc::new(bcm));
+        let mut set = BacSet::with_chara(demo_bac());
+        set.slots[slot::SKILL0 + s as usize] = Some(bac);
+        f.set_bac(Arc::new(set));
+        f
+    }
+
+    /// Uses a one-move skill (action 10) with these `+0x22..+0x2f` fields.
+    fn use_skill(aux_22: [u16; 7], airborne: bool, target: bool) -> Fighter {
+        let mut tree = bcm(&[
+            Spec {
+                child: Some(1),
+                ..Default::default()
+            },
+            Spec {
+                receiver: 1,
+                bac: 10,
+                ..Default::default()
+            },
+        ]);
+        tree.entries[1].aux_22 = aux_22;
+        let mut f = skill_fighter(SKILL, tree, demo_bac());
+        if airborne {
+            f.position.y += 5.0;
+            f.airborne = true;
+        }
+        let target = target.then(|| Vec3::new(0.0, 0.0, 10.0).into());
+        f.update_command(&press(0), target);
+        f.update_command(&press(skill_buttons(SKILL)), target);
+        assert_eq!(f.command.result().skill_slot(), Some(SKILL));
+        f
+    }
+
+    #[test]
+    fn a_skill_plays_the_actions_of_its_own_file() {
+        const NONE: u16 = u16::MAX;
+        // One action for the air (12) and one for a locked-on target (13).
+        let aux = |air, target| [0, 0, 0, 0, air, target, 0];
+        let play = |aux, airborne, target| {
+            use_skill(aux, airborne, target).mob_action.action_id() - SKILL_BASE
+        };
+        assert_eq!(play(aux(12, NONE), false, false), 10, "ground");
+        assert_eq!(play(aux(12, NONE), true, false), 12, "air");
+        assert_eq!(play(aux(12, 13), false, true), 13, "locked on");
+        assert_eq!(play(aux(12, 13), true, true), 13, "locked on in the air");
+        assert_eq!(play(aux(12, 13), false, false), 10, "nobody locked on");
+        // Action 0 is a real one for these two; only a negative id is none.
+        assert_eq!(play(aux(0, NONE), true, false), 0, "action 0 in the air");
+        assert_eq!(play(aux(NONE, 0), false, true), 0, "action 0 locked on");
+        assert_eq!(play(aux(NONE, NONE), true, true), 10, "no other actions");
+    }
+
+    #[test]
+    fn a_skill_grab_goes_on_with_the_actions_of_its_own_file() {
+        let grab = |attacker, victim| {
+            use_skill(
+                [0, 0, attacker, victim, u16::MAX, u16::MAX, 0],
+                false,
+                false,
+            )
+            .state
+            .skill_grab_actions
+        };
+        assert_eq!(grab(14, 15), Some((SKILL_BASE + 14, SKILL_BASE + 15)));
+        assert_eq!(grab(0, 0), None);
+        assert_eq!(grab(u16::MAX, u16::MAX), None);
+    }
+
+    #[test]
+    fn skill_offsets_move_all_seven_ids_and_keep_none() {
+        const NONE: u16 = u16::MAX;
+        let patched = |bac_id, aux_22, base| {
+            let mut e = combo_tree().entries[1];
+            e.bac_id = bac_id;
+            e.aux_22 = aux_22;
+            patch_bcm_skill_offsets(&mut e, base);
+            (e.bac_id, e.aux_22)
+        };
+        // The last field (`+0x2e`) is not an action.
+        assert_eq!(
+            patched(10, [1, 2, 3, 4, 5, 6, 7], 1700),
+            (1710, [1701, 1702, 1703, 1704, 1705, 1706, 7])
+        );
+        assert_eq!(
+            patched(0, [0; 7], 1700),
+            (1700, [0, 0, 0, 0, 1700, 1700, 0])
+        );
+        // The game moves the first id whatever it is.
+        assert_eq!(patched(-1, [NONE; 7], 1700), (1699, [NONE; 7]));
+        assert_eq!(patched(10, [1; 7], 0), (10, [1; 7]));
     }
 }
