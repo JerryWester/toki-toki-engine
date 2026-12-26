@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
+use toki_formats::emd::TextureAddress;
 use toki_formats::emp::{
     EmitShape, EmpAnimation, EmpFile, EmpNode, EmpTexture, EmpTextureMode, node_flags, node_kind,
     tex_flags,
@@ -586,8 +587,8 @@ impl Node {
                     texture.update(data, context.speed as f32 / ONE as f32, context.rng);
                 }
             }
-            self.position += (self.rows[LOCAL_POSITION] - previous).truncate()
-                + self.velocity * context.step;
+            self.position +=
+                (self.rows[LOCAL_POSITION] - previous).truncate() + self.velocity * context.step;
             if !short && !is_textured(data) {
                 self.update_shape_rotation(data);
             }
@@ -616,7 +617,11 @@ impl Node {
     }
 
     fn world_position(&self, scale: f32) -> Vec3 {
-        self.instance.position + self.instance.matrix.transform_vector3(self.position * scale)
+        self.instance.position
+            + self
+                .instance
+                .matrix
+                .transform_vector3(self.position * scale)
     }
 
     /// A stand-in: the code that adds the points of a `0x203` node is not decompiled.
@@ -1138,6 +1143,10 @@ pub struct ParticleInstance {
     emitters: Vec<Emitter>,
     rng: VfxRng,
     stopped: bool,
+    /// Whether a new effect of the same kind close by ends this one.
+    pub replaceable: bool,
+    /// Frames until it ends for that reason.
+    pub time_left: Option<f32>,
     pub finished: bool,
 }
 
@@ -1179,6 +1188,8 @@ impl ParticleInstance {
             emitters,
             rng,
             stopped: false,
+            replaceable: false,
+            time_left: None,
             finished: false,
         }
     }
@@ -1231,8 +1242,8 @@ impl ParticleInstance {
         }
         let mut batches = Vec::new();
         // Moves the nodes away from the viewer.
-        let away = (self.transform.world_matrix.w_axis.truncate() - camera.position)
-            .normalize_or_zero();
+        let away =
+            (self.transform.world_matrix.w_axis.truncate() - camera.position).normalize_or_zero();
         let view = DrawView {
             camera,
             away,
@@ -1249,8 +1260,8 @@ impl ParticleInstance {
 pub struct ParticleDrawBatch {
     pub order: u32,
     pub material_index: i16,
-    pub texture_index: Option<u8>,
-    pub texture_index2: Option<u8>,
+    /// The textures with how U and V repeat.
+    pub textures: [Option<(u8, [TextureAddress; 2])>; 2],
     pub vertices: Vec<VfxVertex>,
     pub indices: Vec<u32>,
 }
@@ -1388,7 +1399,8 @@ impl DrawView<'_> {
         for (i, &point) in points.iter().enumerate() {
             let part = i as f32 / (points.len() - 1) as f32;
             let next = points[(i + 1).min(points.len() - 1)];
-            let direction = (next - points[(i + 1).min(points.len() - 1) - 1]).normalize_or(Vec3::Y);
+            let direction =
+                (next - points[(i + 1).min(points.len() - 1) - 1]).normalize_or(Vec3::Y);
             let view = (self.camera.position - point).normalize_or(Vec3::Z);
             let side = direction.cross(view).normalize_or(self.camera.right) * half_width;
             let color = Vec4::from(look.lower)
@@ -1414,20 +1426,17 @@ fn batch_for<'a>(
     batches: &'a mut Vec<ParticleDrawBatch>,
     data: &EmpNode,
 ) -> &'a mut ParticleDrawBatch {
-    let texture = |i: usize| data.textures.get(i).map(|t| t.texture_index);
-    let (texture_index, texture_index2) = (texture(0), texture(1));
+    let textures = [0, 1].map(|i| data.textures.get(i).map(|t| (t.texture_index, t.address)));
     let found = batches.iter().position(|b| {
         b.order == data.batch_order
             && b.material_index == data.material_index
-            && b.texture_index == texture_index
-            && b.texture_index2 == texture_index2
+            && b.textures == textures
     });
     let index = found.unwrap_or_else(|| {
         batches.push(ParticleDrawBatch {
             order: data.batch_order,
             material_index: data.material_index,
-            texture_index,
-            texture_index2,
+            textures,
             vertices: Vec::new(),
             indices: Vec::new(),
         });
@@ -1508,13 +1517,7 @@ fn push_ring(
 
 /// Type `0x204`. The game gives its shader the colors and the parts of the textures as
 /// constants; here they are in the vertices.
-fn push_mesh(
-    data: &EmpNode,
-    world: Mat4,
-    node: &Node,
-    look: &Look,
-    batch: &mut ParticleDrawBatch,
-) {
+fn push_mesh(data: &EmpNode, world: Mat4, node: &Node, look: &Look, batch: &mut ParticleDrawBatch) {
     let Some(group) = data.mesh.as_ref().and_then(|m| m.mesh_groups.first()) else {
         return;
     };
@@ -1522,14 +1525,14 @@ fn push_mesh(
         return;
     };
     let base = batch.vertices.len() as u32;
-    let rect = |i: usize| node.textures.get(i).map_or([0.0, 0.0, 1.0, 1.0], |t| t.rect);
-    let (rect0, rect1) = (rect(0), rect(usize::from(node.textures.len() > 1)));
-    let place = |uv: [f32; 2], r: [f32; 4]| {
-        [
-            r[0] + uv[0] * (r[2] - r[0]),
-            r[1] + uv[1] * (r[3] - r[1]),
-        ]
+    let rect = |i: usize| {
+        node.textures
+            .get(i)
+            .map_or([0.0, 0.0, 1.0, 1.0], |t| t.rect)
     };
+    let (rect0, rect1) = (rect(0), rect(usize::from(node.textures.len() > 1)));
+    let place =
+        |uv: [f32; 2], r: [f32; 4]| [r[0] + uv[0] * (r[2] - r[0]), r[1] + uv[1] * (r[3] - r[1])];
     for vertex in &group.vertices {
         let color = Vec4::from(vertex.color.map(|c| f32::from(c) / 255.0));
         let normal = world.transform_vector3(Vec3::from(vertex.normal));
@@ -1788,7 +1791,10 @@ mod tests {
 
     #[test]
     fn only_first_nodes_follow_unless_asked() {
-        for (flag, follows) in [(0, false), (toki_formats::eepk::flags20::UPDATE_MATRIX, true)] {
+        for (flag, follows) in [
+            (0, false),
+            (toki_formats::eepk::flags20::UPDATE_MATRIX, true),
+        ] {
             let mut root = dummy_node("null", node_kind::EMPTY, 50, 0, 1);
             root.children
                 .push(dummy_node("child", node_kind::BILLBOARD, 50, 0, 1));
@@ -1797,10 +1803,7 @@ mod tests {
             inst.update(1.0);
             inst.transform.world_matrix = Mat4::from_translation(Vec3::X * 3.0);
             inst.update(1.0);
-            assert_eq!(
-                inst.emitters[0].nodes[0].world_position(1.0),
-                Vec3::X * 3.0
-            );
+            assert_eq!(inst.emitters[0].nodes[0].world_position(1.0), Vec3::X * 3.0);
             let expected = if follows { Vec3::X * 3.0 } else { Vec3::ZERO };
             assert_eq!(below(&inst)[0].world_position(1.0), expected);
         }
@@ -1849,8 +1852,7 @@ mod tests {
             room: 1,
         };
         let instance = Instance::new(Mat4::IDENTITY);
-        let mut node =
-            Node::new(data, &Create::default(), None, instance, &mut context).unwrap();
+        let mut node = Node::new(data, &Create::default(), None, instance, &mut context).unwrap();
         (0..count).map(|_| node.place(data, &mut rng)).collect()
     }
 

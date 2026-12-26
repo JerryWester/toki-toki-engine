@@ -111,7 +111,7 @@ pub struct PoolRecord {
 }
 
 /// One spawn instruction inside an [`EepkEffect`] (`SpawnEntry`, `0x64` bytes).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpawnEntry {
     /// Index into the pool selected by [`Self::pool_type`].
     pub resource_index: u16,

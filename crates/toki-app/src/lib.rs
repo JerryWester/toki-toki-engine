@@ -563,6 +563,7 @@ impl App {
         if let Some(online) = &mut self.online {
             if online.advance(&mut self.world, input) {
                 self.log_hits();
+                self.note_vfx_tick();
             }
             return;
         }
@@ -570,6 +571,13 @@ impl App {
         inputs[self.local_player] = input;
         self.world.step(&inputs);
         self.log_hits();
+        self.note_vfx_tick();
+    }
+
+    fn note_vfx_tick(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.note_vfx_tick(&self.world);
+        }
     }
 
     /// Logs resolved hits (damage, guard/Just Guard/guard break, KO, state).

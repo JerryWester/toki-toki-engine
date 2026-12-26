@@ -399,6 +399,7 @@ fn main() -> Result<(), Error> {
             let m = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), pos);
             gpu.update_pose(&queue, m, frame);
             let fwd = (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize();
+            let bones = gpu.bone_world_matrices();
             let mut map = HashMap::new();
             map.insert(
                 0u32,
@@ -412,7 +413,8 @@ fn main() -> Result<(), Error> {
                     scale: Vec3::ONE,
                     visible: true,
                     time_scale: 1.0,
-                    bones: gpu.bone_world_matrices(),
+                    bone_offsets: gpu.bone_offsets(&bones),
+                    bones,
                 },
             );
             map
@@ -426,8 +428,8 @@ fn main() -> Result<(), Error> {
                 owner_id: Some(0),
                 place: cur_at + Vec3::Y * 1.0,
                 direction: (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize(),
-                extra_euler: Vec3::ZERO,
                 ground_height: 0.0,
+                ..Default::default()
             },
             &owners0,
             &vfx_camera,
@@ -445,10 +447,9 @@ fn main() -> Result<(), Error> {
     }
 
     // Twice, because the first frame also works out the material values.
-    let fade = vfx.fighter_fade(0);
     for frame in ["first", "next"] {
         let started = std::time::Instant::now();
-        gpu.update_game_constants_with_fade(&queue, &scene, fade);
+        gpu.update_game_constants_with_fade(&queue, &scene, |m| vfx.fighter_fade(0, m));
         if let Some(s) = &mut stage_gpu {
             s.update_game_constants(&queue, &scene);
         }

@@ -64,7 +64,7 @@ pub struct EmoModelGroup {
 }
 
 /// Parsed `#EMO` file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EmoFile {
     pub nodes: Vec<EmoNode>,
     pub model_groups: Vec<EmoModelGroup>,

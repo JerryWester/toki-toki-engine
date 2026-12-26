@@ -7,6 +7,7 @@
 //! the same as inside an `#EMO` file.
 
 use crate::bin_util::*;
+use crate::emd::TextureAddress;
 use crate::emo::{EmoModel, parse_emg};
 use crate::{FormatError, Result};
 
@@ -164,8 +165,9 @@ pub enum EmpTextureMode {
 pub struct EmpTexture {
     pub texture_index: u8,
     pub flags: u8,
-    pub address: u8,
-    pub filter: u8,
+    /// How U and V repeat, from the bytes 6 and 7. The decomp has no names for these bytes;
+    /// XV2-Tools reads them this way.
+    pub address: [TextureAddress; 2],
     pub mirror_x: u8,
     pub mirror_y: u8,
     pub mode: EmpTextureMode,
@@ -318,8 +320,10 @@ fn parse_emp_animation(d: &[u8], off: usize) -> Result<EmpAnimation> {
 fn parse_emp_texture(d: &[u8], off: usize) -> Result<EmpTexture> {
     let texture_index = u8_at(d, off + 1)?;
     let flags = u8_at(d, off + 2)?;
-    let address = u8_at(d, off + 4)?;
-    let filter = u8_at(d, off + 5)?;
+    let address = [u8_at(d, off + 6)?, u8_at(d, off + 7)?].map(|mode| match mode {
+        3 => TextureAddress::Clamp, // border
+        mode => TextureAddress::from_nibble(mode),
+    });
     let mirror_x = u8_at(d, off + 8)?;
     let mirror_y = u8_at(d, off + 9)?;
     let mode_raw = i16_at(d, off + 0x0A)?;
@@ -350,7 +354,6 @@ fn parse_emp_texture(d: &[u8], off: usize) -> Result<EmpTexture> {
         texture_index,
         flags,
         address,
-        filter,
         mirror_x,
         mirror_y,
         mode,

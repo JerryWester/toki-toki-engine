@@ -1,10 +1,17 @@
 //! `#ETR` trace / ribbon runtime (`xgcore/Eva/EmTrace.cpp`, `IEmTraceEngine.cpp`,
 //! `EmTraceVertex.cpp`, `DBXV2/Game/Vfx/Trace.cpp`).
+//!
+//! The nodes of a strip stay in the world unless the entry asks for the effect's matrix
+//! (`flags20::UPDATE_MATRIX`). Mirrored strips are left out: `TraceContainer` never asks for them.
 
 use std::sync::Arc;
 
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
-use toki_formats::etr::{EtrAnimation, EtrEmitter, EtrFile, EtrUvMode, anim_flags, emitter_flags};
+use toki_formats::eepk::flags20;
+use toki_formats::emd::TextureAddress;
+use toki_formats::etr::{
+    EtrAnimation, EtrEmitter, EtrFile, EtrUvMode, anim_flags, emitter_flags, shape_flags,
+};
 
 use crate::vfx::VfxVertex;
 use crate::vfx::effect::{EffectTransform, VfxCamera, VfxOwnerState};
@@ -58,16 +65,19 @@ impl Default for TraceNode {
 struct TraceEmitterState {
     emitter_idx: usize,
     rot_matrix: Mat4,
-    scale: Vec3,
     time: f32,
     spawn_time: f32,
     uv_time: f32,
     duration: f32,
     active: bool,
     flags: u32,
-    bone_name: String,
+    /// The bone it follows; without it the strip never starts.
+    bone: String,
+    has_bone: bool,
+    /// The game's ring of nodes, turned so that the newest is first. The ones after `count` are
+    /// free but keep their time, velocity and element values for the node that comes next.
     nodes: Vec<TraceNode>,
-    capacity: usize,
+    count: usize,
 }
 
 impl TraceEmitterState {
@@ -79,33 +89,137 @@ impl TraceEmitterState {
             desc.rotation[1],
             desc.rotation[0],
         ));
-        let duration = if desc.duration < 0 {
-            f32::INFINITY
+        let endless = desc.duration < 0;
+        let life = desc.node.life.max(0);
+        let length = if endless {
+            life
+        } else if (desc.flags & emitter_flags::HOLD_AGE) != 0 {
+            desc.duration.max(life)
         } else {
-            desc.duration as f32
+            desc.duration.min(life)
         };
-        let life = desc.node.life.max(1) as usize;
-        let cap = if duration.is_finite() && (desc.flags & emitter_flags::HOLD_AGE) != 0 {
-            (duration as usize).max(life) + 4
-        } else if duration.is_finite() {
-            (duration as usize).min(life) + 4
-        } else {
-            life + 4
+        let capacity = (length as usize + 3) & !1;
+        let node = TraceNode {
+            elements: (0..desc.node.elements.len())
+                .map(|anim_idx| TraceElementState {
+                    anim_idx,
+                    values: [Vec4::ZERO; 3],
+                })
+                .collect(),
+            ..TraceNode::default()
         };
         Self {
             emitter_idx,
             rot_matrix,
-            scale: Vec3::ONE,
             time: 0.0,
-            spawn_time: desc.start as f32,
+            spawn_time: 0.0,
             uv_time: 0.0,
-            duration,
+            duration: if endless {
+                f32::INFINITY
+            } else {
+                f32::from(desc.duration)
+            },
             active: true,
             flags: desc.flags,
-            bone_name: desc.node_name.clone(),
-            nodes: Vec::with_capacity(cap.min(256)),
-            capacity: cap.clamp(4, 256),
+            bone: desc.node_name.clone(),
+            has_bone: true,
+            nodes: vec![node; capacity],
+            count: 0,
         }
+    }
+
+    fn live(&self) -> &[TraceNode] {
+        &self.nodes[..self.count]
+    }
+
+    /// `EmTraceEngine::advance`: starts a node when the emitter has moved or waited enough;
+    /// the newest one is written again otherwise.
+    fn advance(&mut self, desc: &EtrEmitter, position: Vec3) {
+        if (self.flags & emitter_flags::SPAWN_BY_DISTANCE) != 0 {
+            if self.count > 1
+                && (position - self.nodes[1].matrix.w_axis.truncate()).length()
+                    < desc.spawn_distance()
+            {
+                return;
+            }
+        } else {
+            if self.count > 1 && self.time < self.spawn_time {
+                return;
+            }
+            // The game divides by the interval, so a file with 0 would crash it.
+            let interval = desc.interval_frames();
+            if interval > 0 {
+                let since = self.time as i32 - i32::from(desc.start);
+                let count = since / i32::from(interval) + 1;
+                self.spawn_time = (count * i32::from(interval) + i32::from(desc.start)) as f32;
+            }
+        }
+        self.nodes.rotate_right(1);
+        self.count = (self.count + 1).min(self.nodes.len());
+    }
+
+    /// `EmTraceEngine::initializeNode`.
+    fn initialize_newest(
+        &mut self,
+        desc: &EtrEmitter,
+        matrix: Mat4,
+        eye_local: Vec3,
+        camera: Option<&VfxCamera>,
+    ) {
+        let rot = matrix * self.rot_matrix;
+        let node = &mut self.nodes[0];
+        node.matrix = matrix;
+        node.position =
+            matrix.w_axis.truncate() + matrix.transform_vector3(Vec3::from(desc.position));
+        node.direction = rot.transform_vector3(Vec3::Y);
+        if (self.flags & emitter_flags::CAMERA_FACING) != 0
+            && let Some(camera) = camera
+        {
+            face_camera(&mut self.nodes[..self.count], 0, camera);
+        }
+        let node = &mut self.nodes[0];
+        let toward = if camera.is_some() {
+            (eye_local - node.position).normalize_or_zero() * desc.camera_offset
+        } else {
+            Vec3::ZERO
+        };
+        node.edges = [
+            node.position - node.direction * desc.node.width + toward,
+            node.position + node.direction * desc.node.width + toward,
+        ];
+        node.colors = desc.node.colors.map(|c| Vec4::from(c).max(Vec4::ZERO));
+        node.width = desc.node.width;
+        node.age = 0.0;
+    }
+
+    /// `EmTraceEngine::updateAge`.
+    fn update_age(&mut self, index: usize, step: f32, life: i16) -> bool {
+        let newest_age = self.nodes[0].age;
+        let node = &mut self.nodes[index];
+        node.time += step;
+        if self.active && (self.flags & emitter_flags::HOLD_AGE) != 0 {
+            return true;
+        }
+        if !self.active && (self.flags & emitter_flags::FADE_TOGETHER) != 0 {
+            if node.age > newest_age {
+                return true;
+            }
+            node.age = newest_age;
+        }
+        node.age += step;
+        (node.age as i32) < i32::from(life)
+    }
+
+    /// `EmTraceEngine::mergeNewest`: drops the newest node when it is almost where the one
+    /// before it is.
+    fn merge_newest(&mut self) {
+        if self.count < 2 || (self.nodes[0].position - self.nodes[1].position).length() >= 0.01 {
+            return;
+        }
+        self.nodes[1] = self.nodes[0].clone();
+        self.nodes.rotate_left(1);
+        self.count -= 1;
+        self.spawn_time = self.time;
     }
 
     fn is_visible(&self) -> bool {
@@ -121,6 +235,9 @@ pub struct TraceInstance {
     pub transform: EffectTransform,
     pub etr: Arc<EtrFile>,
     emitters: Vec<TraceEmitterState>,
+    /// Whether the emitters have looked for their bones and started, as they do when the game
+    /// makes the trace.
+    started: bool,
     elapsed: f32,
     max_duration: f32,
     pub finished: bool,
@@ -140,8 +257,8 @@ impl TraceInstance {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let end = (e.node.life.max(0) + e.duration.max(0) + e.start.max(0)) as f32;
-                max_duration = max_duration.max(end);
+                let end = i32::from(e.node.life) + i32::from(e.duration) + i32::from(e.start);
+                max_duration = max_duration.max(end as f32);
                 TraceEmitterState::new(e, i)
             })
             .collect();
@@ -152,6 +269,7 @@ impl TraceInstance {
             transform,
             etr,
             emitters,
+            started: false,
             elapsed: 0.0,
             max_duration,
             finished: false,
@@ -165,6 +283,7 @@ impl TraceInstance {
         }
     }
 
+    /// The elapsed time that the shaders get (`Trace::vf02`).
     pub fn elapsed_normalized(&self) -> f32 {
         if self.max_duration > 0.0 {
             self.elapsed / self.max_duration
@@ -173,185 +292,144 @@ impl TraceInstance {
         }
     }
 
+    /// `Trace::vf21`: the space of the nodes.
+    pub fn matrix(&self) -> Mat4 {
+        if (self.transform.flags_a4 & flags20::UPDATE_MATRIX) != 0 {
+            self.transform.world_matrix
+        } else {
+            Mat4::IDENTITY
+        }
+    }
+
+    /// `EmTraceEngine::CreateTrace`: the nodes that are there before the first update.
+    fn start(&mut self, owner: Option<&VfxOwnerState>) {
+        self.started = true;
+        for em in &mut self.emitters {
+            let desc = &self.etr.emitters[em.emitter_idx];
+            let Some(matrix) = owner.and_then(|o| o.find_bone_matrix(&em.bone)) else {
+                em.has_bone = false;
+                em.active = false;
+                continue;
+            };
+            if desc.start <= 0 {
+                em.advance(desc, matrix.w_axis.truncate());
+                em.initialize_newest(desc, matrix, Vec3::ZERO, None);
+            }
+        }
+    }
+
+    /// `EmTraceEngine::UpdateTrace`.
     pub fn update(&mut self, step: f32, owner: Option<&VfxOwnerState>, camera: &VfxCamera) {
         if self.transform.released {
             self.finished = true;
             return;
         }
+        if !self.started {
+            self.start(owner);
+        }
         if step <= 0.0 {
             return;
         }
-        if self.transform.stopped {
-            for e in &mut self.emitters {
-                e.active = false;
-            }
+        if self.transform.stopped || owner.is_none() {
+            self.stop();
         }
         self.elapsed += step;
         let seconds = step / 60.0;
-
-        // Traces operate in trace-local space (world_matrix inverse) so moving
-        // or world-anchored traces match `EmTrace::SetMatrix`.
-        let trace_mat = self.transform.world_matrix;
+        let trace_mat = self.matrix();
         let inv_trace = trace_mat.inverse();
         let eye_local = inv_trace.transform_point3(camera.position);
-        let base_mat = owner.map_or(trace_mat, |o| o.world_matrix);
+        let base = owner.map_or(Mat4::IDENTITY, |o| o.world_matrix);
+        let origin = trace_mat.w_axis.truncate();
 
         for em in &mut self.emitters {
-            let desc = &self.etr.emitters[em.emitter_idx];
-            em.time += step;
-            let start = desc.start as f32;
-            if em.time < start {
+            if !em.has_bone {
                 continue;
             }
-            if em.duration.is_finite() && em.time > start + em.duration {
+            let desc = &self.etr.emitters[em.emitter_idx];
+            em.time += step;
+            if (em.time as i32) < i32::from(desc.start) {
+                continue;
+            }
+            let start = f32::from(desc.start);
+            if em.time > start + em.duration {
                 em.active = false;
             }
 
-            let node_world = if let Some(o) = owner {
-                if !em.bone_name.is_empty() {
-                    o.find_bone_matrix(&em.bone_name).unwrap_or(trace_mat)
-                } else {
-                    trace_mat
-                }
-            } else {
-                trace_mat
-            };
-
             let mut first = 0usize;
             if em.active {
-                let should_spawn = if (em.flags & emitter_flags::SPAWN_BY_DISTANCE) != 0 {
-                    if em.nodes.len() > 1 {
-                        let prev = &em.nodes[1];
-                        let cur_pos = inv_trace.transform_point3(node_world.w_axis.truncate());
-                        (cur_pos - prev.matrix.w_axis.truncate()).length() >= desc.spawn_distance()
-                    } else {
-                        true
-                    }
-                } else if em.nodes.len() > 1 && em.time < em.spawn_time {
-                    false
-                } else {
-                    let interval = desc.interval_frames().max(1) as f32;
-                    let count = ((em.time - start) / interval).floor() + 1.0;
-                    em.spawn_time = start + count * interval;
-                    true
-                };
-
-                let new_node = make_node(desc, em, node_world, inv_trace, eye_local, camera);
-                if should_spawn || em.nodes.is_empty() {
-                    em.nodes.insert(0, new_node);
-                    if em.nodes.len() > em.capacity {
-                        em.nodes.truncate(em.capacity);
-                    }
-                } else {
-                    em.nodes[0] = new_node;
-                }
+                let matrix = inv_trace
+                    * owner
+                        .and_then(|o| o.find_bone_matrix(&em.bone))
+                        .unwrap_or(Mat4::IDENTITY);
+                em.advance(desc, matrix.w_axis.truncate());
+                em.initialize_newest(desc, matrix, eye_local, Some(camera));
                 first = 1;
             }
 
-            let cam_offset = if let Some(newest) = em.nodes.first() {
-                (eye_local - newest.position).normalize_or(Vec3::ZERO) * desc.camera_offset
-            } else {
-                Vec3::ZERO
-            };
-
-            let total_nodes = em.nodes.len();
-            let ratio = if total_nodes > 1 {
-                1.0 / total_nodes as f32
+            let cam_offset = em.live().first().map_or(Vec3::ZERO, |newest| {
+                (eye_local - newest.position).normalize_or_zero() * desc.camera_offset
+            });
+            let ratio = if em.count > 1 {
+                1.0 / em.count as f32
             } else {
                 0.0
             };
-            let newest_age = em.nodes.first().map_or(desc.node.life as f32, |n| n.age);
 
-            // Age, animate, and apply element modifiers (oldest to newest, matching `UpdateTrace`).
-            let mut keep_len = em.nodes.len();
-            for j in (first..em.nodes.len()).rev() {
-                let node = &mut em.nodes[j];
-                node.time += step;
-                let alive = if em.active && (em.flags & emitter_flags::HOLD_AGE) != 0 {
-                    true
-                } else {
-                    if !em.active
-                        && (em.flags & emitter_flags::FADE_TOGETHER) != 0
-                        && node.age < newest_age
-                    {
-                        node.age = newest_age;
-                    }
-                    node.age += step;
-                    node.age < desc.node.life as f32
-                };
-                if !alive {
-                    keep_len = j;
+            // From the oldest to the newest.
+            for j in (first..em.count).rev() {
+                if !em.update_age(j, step, desc.node.life) {
+                    em.count -= 1;
                     continue;
                 }
-
-                let times = [
+                let node = &mut em.nodes[j];
+                let mut times = [
                     node.age,
-                    (em.time - start).max(0.0),
-                    (j + 1) as f32 * ratio * desc.node.life as f32,
+                    em.time - start,
+                    (j + 1) as f32 * ratio * f32::from(desc.node.life),
                 ];
                 animate_node(node, &desc.node.animation, &times);
-
-                let elem_times = [node.time, times[1], times[2]];
+                times[0] = node.time;
                 let mut elements = std::mem::take(&mut node.elements);
                 for el in &mut elements {
                     let anim = &desc.node.elements[el.anim_idx];
                     if !em.active && (anim.flags & anim_flags::LIVE_ONLY) != 0 {
                         continue;
                     }
-                    animate_vecs(&mut el.values, anim, &elem_times);
-                    apply_element(
-                        node,
-                        anim,
-                        &el.values,
-                        step,
-                        seconds,
-                        trace_mat.w_axis.truncate(),
-                        base_mat,
-                    );
+                    animate_vecs(&mut el.values, anim, &times);
+                    apply_element(node, anim, &el.values, step, seconds, origin, base);
                 }
                 node.elements = elements;
-
                 node.position += node.velocity * seconds;
-            }
-            em.nodes.truncate(keep_len);
 
-            // Face camera & compute edges
-            for j in 0..em.nodes.len() {
-                if (em.flags & emitter_flags::CAMERA_FACING) != 0 && em.nodes.len() >= 2 {
-                    face_camera(&mut em.nodes, j, eye_local, camera.up, em.flags);
+                if (em.flags & emitter_flags::CAMERA_FACING) != 0 {
+                    face_camera(&mut em.nodes[..em.count], j, camera);
                 }
                 let node = &mut em.nodes[j];
-                node.edges[0] = node.position - node.direction * node.width + cam_offset;
-                node.edges[1] = node.position + node.direction * node.width + cam_offset;
+                node.edges = [
+                    node.position - node.direction * node.width + cam_offset,
+                    node.position + node.direction * node.width + cam_offset,
+                ];
             }
 
-            // Merge newest if coincident (`EmTraceEngine::mergeNewest`)
-            if em.nodes.len() >= 2 && (em.nodes[0].position - em.nodes[1].position).length() < 0.01
-            {
-                let newest = em.nodes.remove(0);
-                em.nodes[0] = newest;
-                em.spawn_time = em.time;
-            }
-
-            if em.nodes.len() < 2 {
+            em.merge_newest();
+            if em.count < 2 {
                 continue;
             }
+            let nodes = &mut em.nodes[..em.count];
             if (em.flags & emitter_flags::SHARED_COLOR) != 0 {
-                for n in &mut em.nodes {
+                for n in nodes.iter_mut() {
                     n.colors[1] = n.colors[0];
                 }
             }
-            calc_tangents(&mut em.nodes, em.active);
-            for n in &mut em.nodes {
-                calc_sides(n);
+            calc_tangents(nodes, em.active);
+            if (desc.shape & shape_flags::NORMAL) != 0 {
+                let last = nodes.len() - 1;
+                nodes[..last].iter_mut().for_each(calc_sides);
             }
             update_uvs(desc, em, step);
         }
 
-        self.finished = self
-            .emitters
-            .iter()
-            .all(|e| !e.active && e.nodes.is_empty());
+        self.finished = self.emitters.iter().all(|e| !e.active && e.count == 0);
     }
 
     /// Builds `VfxVertex` triangle lists for each visible emitter (`EmTraceVertex.cpp`).
@@ -360,22 +438,24 @@ impl TraceInstance {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let alpha = self.transform.alpha;
-
         for em in &self.emitters {
-            if !em.is_visible() || em.nodes.len() < 2 {
+            if !em.is_visible() || em.count < 2 {
                 continue;
             }
             let desc = &self.etr.emitters[em.emitter_idx];
             let (vertices, indices) = if desc.node.sides > 2 && !desc.curve_points.is_empty() {
-                build_curved_strip(desc, em, alpha)
+                build_curved_strip(desc, em)
             } else {
-                build_flat_strip(desc, em, alpha)
+                build_flat_strip(desc, em)
             };
             if !indices.is_empty() {
                 out.push(TraceDrawBatch {
                     material_index: desc.material_index,
-                    texture_indices: desc.textures.iter().map(|t| t.texture_index).collect(),
+                    textures: desc
+                        .textures
+                        .iter()
+                        .map(|t| (t.texture_index, texture_address(t.address)))
+                        .collect(),
                     vertices,
                     indices,
                 });
@@ -387,72 +467,20 @@ impl TraceInstance {
 
 pub struct TraceDrawBatch {
     pub material_index: i16,
-    pub texture_indices: Vec<u8>,
+    /// Texture index and U and V addressing.
+    pub textures: Vec<(u8, [TextureAddress; 2])>,
     pub vertices: Vec<VfxVertex>,
     pub indices: Vec<u32>,
 }
 
-fn make_node(
-    desc: &EtrEmitter,
-    em: &TraceEmitterState,
-    node_world: Mat4,
-    inv_trace: Mat4,
-    eye_local: Vec3,
-    camera: &VfxCamera,
-) -> TraceNode {
-    let mut node_mat = inv_trace * node_world;
-    node_mat.x_axis *= em.scale.x;
-    node_mat.y_axis *= em.scale.y;
-    node_mat.z_axis *= em.scale.z;
-
-    let offset = node_mat.transform_vector3(Vec3::from(desc.position));
-    let pos = node_mat.w_axis.truncate() + offset;
-    let rot = node_mat * em.rot_matrix;
-    let mut dir = rot.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
-    if (em.flags & emitter_flags::CAMERA_FACING) != 0 && !em.nodes.is_empty() {
-        let view = (pos - eye_local).normalize_or(Vec3::Z);
-        let tangent = (em.nodes[0].position - pos).normalize_or(Vec3::NEG_Z);
-        let side = tangent.cross(view);
-        let s = if side.length_squared() > 1e-8 {
-            side
-        } else {
-            camera.up.cross(view)
-        };
-        dir = (if (em.flags & emitter_flags::MIRRORED) != 0 {
-            s
-        } else {
-            -s
-        })
-        .normalize_or(Vec3::Y);
-    }
-    let toward = (eye_local - pos).normalize_or(Vec3::ZERO) * desc.camera_offset;
-    let c0 = Vec4::from(desc.node.colors[0]).max(Vec4::ZERO);
-    let c1 = Vec4::from(desc.node.colors[1]).max(Vec4::ZERO);
-    let elements = (0..desc.node.elements.len())
-        .map(|i| TraceElementState {
-            anim_idx: i,
-            values: [Vec4::ZERO; 3],
-        })
-        .collect();
-
-    TraceNode {
-        age: 0.0,
-        time: 0.0,
-        position: pos,
-        direction: dir,
-        velocity: Vec3::ZERO,
-        matrix: node_mat,
-        edges: [
-            pos - dir * desc.node.width + toward,
-            pos + dir * desc.node.width + toward,
-        ],
-        sides: [Vec3::Y; 2],
-        tangents: [Vec3::Z; 2],
-        uvs: [Vec4::new(0.0, 0.0, 1.0, 1.0); 2],
-        colors: [c0, c1],
-        width: desc.node.width,
-        elements,
-    }
+/// `EmTrace.cpp::getAddress`: unlike models, the files count from 1 for wrapping, with 0 for it as
+/// well. The game's border addressing (4) is drawn as clamped.
+fn texture_address(address: u8) -> [TextureAddress; 2] {
+    [address >> 4, address & 0xF].map(|nibble| match nibble {
+        2 => TextureAddress::Mirror,
+        3 | 4 => TextureAddress::Clamp,
+        _ => TextureAddress::Wrap,
+    })
 }
 
 fn animate_node(node: &mut TraceNode, anim: &EtrAnimation, times: &[f32; 3]) {
@@ -477,7 +505,7 @@ fn animate_vecs(out: &mut [Vec4; 3], anim: &EtrAnimation, times: &[f32; 3]) {
         {
             let l = last as f32;
             if t > l {
-                t %= l;
+                t -= (t / l).floor() * l;
             }
         }
         if let Some(val) = track.evaluate(t) {
@@ -558,34 +586,31 @@ fn apply_element(
     }
 }
 
-fn face_camera(nodes: &mut [TraceNode], index: usize, eye: Vec3, cam_up: Vec3, flags: u32) {
-    let view = (nodes[index].position - eye).normalize_or(Vec3::Z);
+/// `EmTraceEngine::faceCamera`: turns the cross section of a node so that the strip faces the
+/// camera. Like the game, it takes the camera in the world even where the nodes are not.
+fn face_camera(nodes: &mut [TraceNode], index: usize, camera: &VfxCamera) {
+    if nodes.len() < 2 {
+        return;
+    }
+    let at = |i: usize| nodes[i].position;
+    let view = (at(index) - camera.position).normalize_or_zero();
     let tangent = if index == 0 {
-        let d = nodes[1].position - nodes[0].position;
-        if d.length_squared() > 1e-8 {
-            d.normalize()
+        let to_next = at(1) - at(0);
+        if to_next == Vec3::ZERO {
+            nodes[1].tangents[0].normalize_or_zero()
         } else {
-            nodes[1].tangents[0].normalize_or(Vec3::Z)
+            to_next
         }
-    } else if index + 1 >= nodes.len() {
-        (nodes[index].position - nodes[index - 1].position).normalize_or(Vec3::Z)
+    } else if index + 1 == nodes.len() {
+        (at(index) - at(index - 1)).normalize_or_zero()
     } else {
-        blend_dirs(
-            nodes[index].position - nodes[index - 1].position,
-            nodes[index + 1].position - nodes[index].position,
-        )
-        .normalize_or(Vec3::Z)
+        blend_dirs(at(index) - at(index - 1), at(index + 1) - at(index)).normalize_or_zero()
     };
     let mut side = tangent.cross(view);
-    if side.length_squared() < 1e-8 {
-        side = cam_up.cross(view);
+    if side == Vec3::ZERO {
+        side = camera.up.cross(view);
     }
-    let dir = if (flags & emitter_flags::MIRRORED) != 0 {
-        side
-    } else {
-        -side
-    };
-    nodes[index].direction = dir.normalize_or(Vec3::Y);
+    nodes[index].direction = -side.normalize_or_zero();
 }
 
 fn blend_dirs(a: Vec3, b: Vec3) -> Vec3 {
@@ -652,7 +677,7 @@ fn update_uvs(desc: &EtrEmitter, em: &mut TraceEmitterState, step: f32) {
         em.uv_time += step;
     }
     let count = desc.textures.len().min(2);
-    let node_count = em.nodes.len();
+    let node_count = em.count;
     for i in 0..count {
         let tex = &desc.textures[i];
         let mut rect = [0.0f32, 0.0, 1.0, 1.0];
@@ -682,7 +707,7 @@ fn update_uvs(desc: &EtrEmitter, em: &mut TraceEmitterState, step: f32) {
         if (em.flags & emitter_flags::UV_PER_NODE) == 0 && node_count > 1 {
             rect[3] /= (node_count - 1) as f32;
         }
-        for (j, node) in em.nodes.iter_mut().enumerate() {
+        for (j, node) in em.nodes[..node_count].iter_mut().enumerate() {
             let v = j as f32 * rect[3] + rect[1];
             if i == 0 {
                 node.uvs[0].x = rect[0];
@@ -715,24 +740,16 @@ fn hermite_weights(desc: &EtrEmitter, j: usize, divisions: usize) -> [f32; 4] {
     }
 }
 
-fn build_flat_strip(
-    desc: &EtrEmitter,
-    em: &TraceEmitterState,
-    alpha: f32,
-) -> (Vec<VfxVertex>, Vec<u32>) {
-    let last = em.nodes.len() - 1;
+fn build_flat_strip(desc: &EtrEmitter, em: &TraceEmitterState) -> (Vec<VfxVertex>, Vec<u32>) {
+    let nodes = em.live();
+    let last = nodes.len() - 1;
     let divisions = (desc.divisions.max(0) as usize) + 1;
     let step = 1.0 / divisions as f32;
-    let sign = if (em.flags & emitter_flags::MIRRORED) != 0 {
-        -1.0
-    } else {
-        1.0
-    };
 
     let mut verts = Vec::with_capacity((last * divisions + 1) * 2);
     for i in 0..last {
-        let a = &em.nodes[i];
-        let b = &em.nodes[i + 1];
+        let a = &nodes[i];
+        let b = &nodes[i + 1];
         for j in 0..divisions {
             let t = j as f32 * step;
             let s = 1.0 - t;
@@ -744,9 +761,8 @@ fn build_flat_strip(
                     + b.tangents[e] * w[3];
                 let normal = (a.sides[e] * s + b.sides[e] * t).normalize_or(Vec3::Y);
                 let col = a.colors[e] * s + b.colors[e] * t;
-                let tan = (a.tangents[e] + (b.tangents[e] - a.tangents[e]) * t)
-                    .normalize_or(Vec3::Z)
-                    * sign;
+                let tan =
+                    (a.tangents[e] + (b.tangents[e] - a.tangents[e]) * t).normalize_or(Vec3::Z);
                 verts.push(VfxVertex {
                     position: pos.to_array(),
                     normal: normal.to_array(),
@@ -757,26 +773,26 @@ fn build_flat_strip(
                         col.x.clamp(0.0, 1.0),
                         col.y.clamp(0.0, 1.0),
                         col.z.clamp(0.0, 1.0),
-                        (col.w * alpha).clamp(0.0, 1.0),
+                        col.w.clamp(0.0, 1.0),
                     ],
                 });
             }
         }
     }
-    let node = &em.nodes[last];
+    let node = &nodes[last];
     for e in 0..2 {
         let col = node.colors[e];
         verts.push(VfxVertex {
             position: node.edges[e].to_array(),
             normal: node.sides[e].to_array(),
-            tangent: (node.tangents[e].normalize_or(Vec3::Z) * sign).to_array(),
+            tangent: node.tangents[e].normalize_or(Vec3::Z).to_array(),
             uv0: [node.uvs[e].x, node.uvs[e].y],
             uv1: [node.uvs[e].z, node.uvs[e].w],
             color: [
                 col.x.clamp(0.0, 1.0),
                 col.y.clamp(0.0, 1.0),
                 col.z.clamp(0.0, 1.0),
-                (col.w * alpha).clamp(0.0, 1.0),
+                col.w.clamp(0.0, 1.0),
             ],
         });
     }
@@ -791,28 +807,20 @@ fn build_flat_strip(
     (verts, indices)
 }
 
-fn build_curved_strip(
-    desc: &EtrEmitter,
-    em: &TraceEmitterState,
-    alpha: f32,
-) -> (Vec<VfxVertex>, Vec<u32>) {
-    let last = em.nodes.len() - 1;
+fn build_curved_strip(desc: &EtrEmitter, em: &TraceEmitterState) -> (Vec<VfxVertex>, Vec<u32>) {
+    let nodes = em.live();
+    let last = nodes.len() - 1;
     let divisions = (desc.divisions.max(0) as usize) + 1;
     let points = desc.curve_points.len();
     let step = 1.0 / divisions as f32;
     let point_step = 1.0 / desc.node.sides.max(1) as f32;
     let around = (em.flags & emitter_flags::UV_AROUND) != 0;
-    let sign = if (em.flags & emitter_flags::MIRRORED) != 0 {
-        -1.0
-    } else {
-        1.0
-    };
 
     let mut verts = Vec::with_capacity((last * divisions + 1) * points);
-    let mut prev_pos = em.nodes[0].position - em.nodes[0].tangents[0];
     for i in 0..last {
-        let a = &em.nodes[i];
-        let b = &em.nodes[i + 1];
+        let a = &nodes[i];
+        let b = &nodes[i + 1];
+        let mut prev_pos = a.position - a.tangents[0];
         for j in 0..divisions {
             let t = j as f32 * step;
             let s = 1.0 - t;
@@ -821,9 +829,10 @@ fn build_curved_strip(
                 a.position * w[0] + b.position * w[1] + a.tangents[0] * w[2] + b.tangents[0] * w[3];
             let dir = (pos - prev_pos).normalize_or(Vec3::Z);
             prev_pos = pos;
-            let half_w = a.width * s + b.width * t;
-            let up = (a.direction * s + b.direction * t).normalize_or(Vec3::Y) * half_w;
-            let side = up.cross(dir).normalize_or(Vec3::X) * half_w;
+            let edge =
+                a.edges[0] * w[0] + b.edges[0] * w[1] + a.tangents[0] * w[2] + b.tangents[0] * w[3];
+            let up = edge - pos;
+            let side = dir.cross(up);
             let c0 = a.colors[0] * s + b.colors[0] * t;
             let c1 = a.colors[1] * s + b.colors[1] * t;
             let uv0_v = a.uvs[0].y * s + b.uvs[0].y * t;
@@ -832,7 +841,7 @@ fn build_curved_strip(
             for (k, pt) in desc.curve_points.iter().enumerate() {
                 let p = pos + up * pt[1] + side * pt[0];
                 let normal = (p - pos).normalize_or(Vec3::Y);
-                let across = ((1.0 - pt[1]) * 0.5).clamp(0.0, 1.0);
+                let across = (1.0 - pt[1]) * 0.5;
                 let u = if around {
                     k as f32 * point_step
                 } else {
@@ -842,27 +851,27 @@ fn build_curved_strip(
                 verts.push(VfxVertex {
                     position: p.to_array(),
                     normal: normal.to_array(),
-                    tangent: (dir * sign).to_array(),
+                    tangent: dir.to_array(),
                     uv0: [a.uvs[0].x * (1.0 - u) + a.uvs[1].x * u, uv0_v],
                     uv1: [a.uvs[0].z * (1.0 - u) + a.uvs[1].z * u, uv1_v],
                     color: [
                         col.x.clamp(0.0, 1.0),
                         col.y.clamp(0.0, 1.0),
                         col.z.clamp(0.0, 1.0),
-                        (col.w * alpha).clamp(0.0, 1.0),
+                        col.w.clamp(0.0, 1.0),
                     ],
                 });
             }
         }
     }
-    let node = &em.nodes[last];
+    let node = &nodes[last];
     let dir = node.tangents[0].normalize_or(Vec3::Z);
-    let up = node.direction.normalize_or(Vec3::Y) * node.width;
-    let side = up.cross(dir).normalize_or(Vec3::X) * node.width;
+    let up = -node.direction * node.width;
+    let side = dir.cross(up);
     for (k, pt) in desc.curve_points.iter().enumerate() {
         let p = node.position + up * pt[1] + side * pt[0];
         let normal = (p - node.position).normalize_or(Vec3::Y);
-        let across = ((1.0 - pt[1]) * 0.5).clamp(0.0, 1.0);
+        let across = (1.0 - pt[1]) * 0.5;
         let u = if around {
             k as f32 * point_step
         } else {
@@ -872,14 +881,14 @@ fn build_curved_strip(
         verts.push(VfxVertex {
             position: p.to_array(),
             normal: normal.to_array(),
-            tangent: (dir * sign).to_array(),
+            tangent: dir.to_array(),
             uv0: [node.uvs[0].x * (1.0 - u) + node.uvs[1].x * u, node.uvs[0].y],
             uv1: [node.uvs[0].z * (1.0 - u) + node.uvs[1].z * u, node.uvs[0].w],
             color: [
                 col.x.clamp(0.0, 1.0),
                 col.y.clamp(0.0, 1.0),
                 col.z.clamp(0.0, 1.0),
-                (col.w * alpha).clamp(0.0, 1.0),
+                col.w.clamp(0.0, 1.0),
             ],
         });
     }
@@ -902,4 +911,150 @@ fn build_curved_strip(
         }
     }
     (verts, indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfx::effect::VfxRng;
+    use toki_formats::eepk::SpawnEntry;
+    use toki_formats::etr::EtrNodeParam;
+
+    fn emitter(flags: u32, interval: i16, duration: i16, life: i16) -> EtrEmitter {
+        let no_animation = EtrAnimation {
+            kind: 0,
+            flags: 0,
+            tracks: Vec::new(),
+        };
+        EtrEmitter {
+            node_name: "b_C_Base".into(),
+            mirror_node_name: String::new(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            inversion: 0,
+            divisions: 0,
+            start: 0,
+            interval_raw: interval as u16,
+            duration,
+            flags,
+            shape: 0x41,
+            camera_offset: 0.0,
+            material_index: 0,
+            textures: Vec::new(),
+            curve_weights: Vec::new(),
+            curve_points: Vec::new(),
+            node: EtrNodeParam {
+                colors: [[1.0; 4]; 2],
+                width: 0.5,
+                sides: 0,
+                life,
+                elements: Vec::new(),
+                animation: no_animation,
+            },
+        }
+    }
+
+    fn camera() -> VfxCamera {
+        VfxCamera::from_view_proj(Mat4::IDENTITY, Mat4::IDENTITY, Vec3::new(0.0, 0.0, -10.0))
+    }
+
+    fn owner(x: f32) -> VfxOwnerState {
+        let matrix = Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+        VfxOwnerState {
+            fighter_id: 1,
+            world_matrix: matrix,
+            position: Vec3::new(x, 0.0, 0.0),
+            forward: Vec3::NEG_Z,
+            up: Vec3::Y,
+            ground_height: 0.0,
+            scale: Vec3::ONE,
+            visible: true,
+            time_scale: 1.0,
+            bones: vec![("b_C_Base".into(), matrix)],
+            bone_offsets: vec![Vec3::ZERO],
+        }
+    }
+
+    fn trace(emitter: EtrEmitter, flags20: u32) -> TraceInstance {
+        let entry = SpawnEntry {
+            flags20,
+            ..SpawnEntry::default()
+        };
+        let transform = EffectTransform::new(
+            entry,
+            Some(1),
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::NEG_Z,
+            Vec3::ZERO,
+            0.0,
+            None,
+            &camera(),
+            &mut VfxRng(1),
+        );
+        let etr = EtrFile {
+            emitters: vec![emitter],
+        };
+        TraceInstance::new(0, (0, 0), 0, transform, Arc::new(etr))
+    }
+
+    fn run(trace: &mut TraceInstance, frames: std::ops::Range<i32>) {
+        for i in frames {
+            trace.update(1.0, Some(&owner(i as f32)), &camera());
+        }
+    }
+
+    fn positions(trace: &TraceInstance) -> Vec<f32> {
+        let nodes = trace.emitters[0].live();
+        nodes.iter().map(|n| n.position.x).collect()
+    }
+
+    #[test]
+    fn strip_stays_in_the_world() {
+        let mut t = trace(emitter(0, 1, -1, 4), 0);
+        run(&mut t, 0..6);
+        // The newest node is at the bone; four frames of life leave three behind it.
+        assert_eq!(positions(&t), [5.0, 4.0, 3.0, 2.0]);
+        assert_eq!(t.matrix(), Mat4::IDENTITY);
+        let t = trace(emitter(0, 1, -1, 4), flags20::UPDATE_MATRIX);
+        assert_eq!(t.matrix().w_axis.x, 5.0);
+    }
+
+    #[test]
+    fn interval_keeps_moving_the_newest_node() {
+        let mut t = trace(emitter(0, 3, -1, 20), 0);
+        run(&mut t, 0..8);
+        // A new node in the frames 2, 3 and 6; the newest is wherever the bone is.
+        assert_eq!(positions(&t), [7.0, 4.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn missing_bone_gives_no_strip() {
+        let mut e = emitter(0, 1, -1, 4);
+        e.node_name = "x_T_Tail".into();
+        let mut t = trace(e, 0);
+        run(&mut t, 0..1);
+        assert!(t.finished && t.build_batches().is_empty());
+    }
+
+    #[test]
+    fn stopped_strip_fades_with_its_newest_node() {
+        let strip = |flags| {
+            let mut t = trace(emitter(flags, 1, -1, 10), 0);
+            run(&mut t, 0..8);
+            t.stop();
+            run(&mut t, 8..13);
+            positions(&t).len()
+        };
+        // Without the flag the old nodes go first; with it none is older than the newest yet
+        // nodes that already are older stop ageing until it has caught up.
+        assert_eq!(strip(0), 5);
+        assert_eq!(strip(emitter_flags::FADE_TOGETHER), 8);
+    }
+
+    #[test]
+    fn addressing_counts_from_one() {
+        use TextureAddress::*;
+        assert_eq!(texture_address(0x10), [Wrap, Wrap]);
+        assert_eq!(texture_address(0x23), [Mirror, Clamp]);
+    }
 }

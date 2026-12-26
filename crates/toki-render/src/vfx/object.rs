@@ -26,6 +26,14 @@ pub struct EmoResource {
     pub emm: Option<toki_formats::emb::Emm>,
 }
 
+/// A motion of an object with the frame it was last set to.
+#[derive(Debug, Clone, Copy)]
+struct PlayingMotion {
+    id: usize,
+    frame_count: f32,
+    frame: f32,
+}
+
 /// One live `#EMO` VFX instance (`XG::Game::Vfx::Object`).
 pub struct ObjectInstance {
     pub effect_id: u32,
@@ -33,9 +41,11 @@ pub struct ObjectInstance {
     pub resource_index: usize,
     pub transform: EffectTransform,
     pub resource: Arc<EmoResource>,
-    pub motion_id: usize,
-    pub frame: f32,
-    pub max_frame: f32,
+    /// Of the nodes and of the materials.
+    motions: [Option<PlayingMotion>; 2],
+    frame: f32,
+    /// One frame after the longest motion; 0 without motions.
+    max_frame: f32,
     pub finished: bool,
 }
 
@@ -47,60 +57,78 @@ impl ObjectInstance {
         transform: EffectTransform,
         resource: Arc<EmoResource>,
     ) -> Self {
-        let motion_id = transform.entry.motion_id as usize;
-        let obj_len = resource
-            .obj_motion
-            .as_ref()
-            .and_then(|m| m.motion(motion_id).or_else(|| m.motion(0)))
-            .map_or(0.0, |m| m.frame_count.saturating_sub(1) as f32);
-        let mat_len = resource
-            .mat_motion
-            .as_ref()
-            .and_then(|m| m.motion(motion_id).or_else(|| m.motion(0)))
-            .map_or(0.0, |m| m.frame_count.saturating_sub(1) as f32);
-        let max_frame = obj_len.max(mat_len).max(1.0);
+        // `Object::SetMotion`: an id that a file does not have plays its motion 0.
+        let motions = [&resource.obj_motion, &resource.mat_motion].map(|file| {
+            let file = file.as_ref()?;
+            let id = transform.entry.motion_id as usize;
+            let id = if file.motion(id).is_some() { id } else { 0 };
+            let frame_count = f32::from(file.motion(id)?.frame_count);
+            Some(PlayingMotion {
+                id,
+                frame_count,
+                frame: 0.0,
+            })
+        });
+        let mut max_frame = 0.0;
+        for motion in motions.iter().flatten() {
+            if max_frame < motion.frame_count {
+                max_frame = motion.frame_count + 1.0;
+            }
+        }
         Self {
             effect_id,
             package_key,
             resource_index,
             transform,
             resource,
-            motion_id,
+            motions,
             frame: 0.0,
             max_frame,
             finished: false,
         }
     }
 
+    /// `Object::Update`. An object without motions stays until it is released.
     pub fn update(&mut self, step: f32) {
         if self.transform.released {
             self.finished = true;
             return;
         }
-        if step <= 0.0 {
+        if step <= 0.0 || self.max_frame <= 0.0 {
             return;
         }
         self.frame += step;
-        let looped = (self.transform.flags_24 & flags24::LOOP) != 0;
-        if looped {
-            let ls = self.transform.entry.loop_start.max(0) as f32;
-            let le = self.transform.entry.loop_end.max(0) as f32;
-            let end = if ls < le { le } else { self.max_frame };
-            let start = if ls < le { ls } else { 0.0 };
-            if self.frame >= end && end > start {
-                self.frame = start + (self.frame - start) % (end - start);
+        for motion in self.motions.iter_mut().flatten() {
+            if (self.transform.flags_24 & flags24::LOOP) != 0 {
+                let start = f32::from(self.transform.entry.loop_start);
+                let mut end = f32::from(self.transform.entry.loop_end);
+                if start == end {
+                    end = motion.frame_count - 1.0;
+                }
+                let range = end - start;
+                // The game subtracts the range until the frame is before the end, which never
+                // happens with a negative one.
+                while range > 0.0 && self.frame >= end {
+                    self.frame -= range;
+                }
+            } else if self.frame >= motion.frame_count + 1.0 {
+                continue; // keeps its last pose while the other motion plays on
             }
-        } else if self.frame > self.max_frame {
+            motion.frame = self.frame;
+        }
+        if self.frame >= self.max_frame {
             self.finished = true;
         }
     }
 
+    /// The elapsed time that the shaders get (`Object::vf02`).
     pub fn elapsed_normalized(&self) -> f32 {
-        if self.max_frame > 0.0 {
-            (self.frame / self.max_frame).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
+        self.motions
+            .iter()
+            .flatten()
+            .map(|m| m.frame_count - 1.0)
+            .find(|&length| length > 0.0)
+            .map_or(0.0, |length| self.frame / length)
     }
 
     /// Evaluates `.obj.ema` node world matrices for the current frame,
@@ -129,7 +157,8 @@ impl ObjectInstance {
         let mut val_flags = vec![0u32; count];
 
         if let Some(ema) = &self.resource.obj_motion
-            && let Some(mot) = ema.motion(self.motion_id).or_else(|| ema.motion(0))
+            && let Some(playing) = self.motions[0]
+            && let Some(mot) = ema.motion(playing.id)
         {
             let node_map: Vec<Option<usize>> = if ema.node_names.is_empty() {
                 (0..count).map(Some).collect()
@@ -154,7 +183,7 @@ impl ObjectInstance {
                 else {
                     continue;
                 };
-                let Some(val) = track.evaluate(self.frame) else {
+                let Some(val) = track.evaluate(playing.frame) else {
                     continue;
                 };
                 let axis = track.axis as usize;
@@ -229,7 +258,10 @@ impl ObjectInstance {
         let Some(ema) = &self.resource.mat_motion else {
             return ov;
         };
-        let Some(mot) = ema.motion(self.motion_id).or_else(|| ema.motion(0)) else {
+        let Some(playing) = self.motions[1] else {
+            return ov;
+        };
+        let Some(mot) = ema.motion(playing.id) else {
             return ov;
         };
         let target_idx = ema
@@ -272,7 +304,7 @@ impl ObjectInstance {
             if track.target_index as usize != target_idx {
                 continue;
             }
-            let Some(val) = track.evaluate(self.frame) else {
+            let Some(val) = track.evaluate(playing.frame) else {
                 continue;
             };
             let axis = track.axis as usize;
@@ -313,7 +345,12 @@ impl ObjectInstance {
             })
             .collect();
 
-        let alpha = self.transform.alpha;
+        // The colour callback that carries the alpha is only there with this flag.
+        let alpha = if (self.transform.flags_24 & flags24::FADE_NEAR_FAR) != 0 {
+            self.transform.alpha
+        } else {
+            1.0
+        };
         let mut out = Vec::new();
 
         for group in &emo.model_groups {
@@ -404,4 +441,103 @@ pub struct ObjectDrawBatch {
     pub vertices: Vec<VfxVertex>,
     pub indices: Vec<u32>,
     pub anim: MaterialAnimOverrides,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfx::effect::{VfxCamera, VfxRng};
+    use toki_formats::eepk::SpawnEntry;
+    use toki_formats::ema::EmaMotion;
+
+    fn object(lengths: [Option<u16>; 2], flags24: u32, looped: [i16; 2]) -> ObjectInstance {
+        let [obj_motion, mat_motion] = lengths.map(|length| {
+            length.map(|frame_count| {
+                Arc::new(EmaFile {
+                    motions: vec![Some(EmaMotion {
+                        frame_count,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                })
+            })
+        });
+        let entry = SpawnEntry {
+            flags24,
+            loop_start: looped[0],
+            loop_end: looped[1],
+            ..SpawnEntry::default()
+        };
+        let camera = VfxCamera::from_view_proj(Mat4::IDENTITY, Mat4::IDENTITY, Vec3::ZERO);
+        let transform = EffectTransform::new(
+            entry,
+            None,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::ZERO,
+            0.0,
+            None,
+            &camera,
+            &mut VfxRng(1),
+        );
+        ObjectInstance::new(
+            0,
+            (0, 0),
+            0,
+            transform,
+            Arc::new(EmoResource {
+                emo: Arc::new(EmoFile::default()),
+                obj_motion,
+                mat_motion,
+                material_names: Vec::new(),
+                emm: None,
+            }),
+        )
+    }
+
+    fn updates_until_the_end(mut o: ObjectInstance) -> usize {
+        (1..1000)
+            .find(|_| {
+                o.update(1.0);
+                o.finished
+            })
+            .unwrap_or(1000)
+    }
+
+    #[test]
+    fn ends_a_frame_after_the_longest_motion() {
+        assert_eq!(
+            updates_until_the_end(object([Some(10), None], 0, [0; 2])),
+            11
+        );
+        assert_eq!(
+            updates_until_the_end(object([Some(4), Some(10)], 0, [0; 2])),
+            11
+        );
+        assert_eq!(updates_until_the_end(object([None, None], 0, [0; 2])), 1000);
+    }
+
+    #[test]
+    fn short_motion_keeps_its_last_pose() {
+        let mut o = object([Some(4), Some(10)], 0, [0; 2]);
+        for _ in 0..8 {
+            o.update(1.0);
+        }
+        let frames = o.motions.map(|m| m.unwrap().frame);
+        assert_eq!(frames, [4.0, 8.0]);
+    }
+
+    #[test]
+    fn loops_over_its_part_until_stopped() {
+        let mut o = object([Some(10), None], flags24::LOOP, [2, 5]);
+        let frames: Vec<f32> = (0..7)
+            .map(|_| {
+                o.update(1.0);
+                o.frame
+            })
+            .collect();
+        assert_eq!(frames, [1.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0]);
+        o.transform.stop();
+        assert_eq!(updates_until_the_end(o), 7);
+    }
 }

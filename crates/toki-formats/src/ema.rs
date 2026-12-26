@@ -95,7 +95,7 @@ impl EmaTrack {
 }
 
 /// One motion clip inside a `#EMA` file (`EmMotionInfo`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EmaMotion {
     pub name: String,
     pub frame_count: u16,
@@ -106,7 +106,7 @@ pub struct EmaMotion {
 }
 
 /// Parsed `#EMA` file (`EMA_HEADER`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EmaFile {
     pub value_count: u16,
     pub node_names: Vec<String>,

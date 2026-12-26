@@ -614,7 +614,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .hit_effects()
                         .iter()
                         .filter(|e| e.effect_id >= 0)
-                        .map(|e| format!("{}:{}:{}", e.place, e.effect_id, e.bone))
+                        .map(|e| format!("{}:{}:{}", e.bank, e.package_id, e.effect_id))
                         .collect();
                     println!(
                         "{:>5}.{k} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x} vfx=[{}]",
@@ -1237,7 +1237,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 })
                                                 .unwrap_or_default();
                                             format!(
-                                                "{}({:?} f={:#x} a={} mx={} my={} {stats})",
+                                                "{}({:?} f={:#x} a={:?} mx={} my={} {stats})",
                                                 t.texture_index,
                                                 t.mode,
                                                 t.flags,

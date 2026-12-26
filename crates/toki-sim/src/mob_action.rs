@@ -582,6 +582,11 @@ impl MobAction {
         self.rate_override_frames = fixed;
     }
 
+    /// How many times an `ActionTiming` item has played its frames again.
+    pub fn replay_count(&self) -> i32 {
+        self.replay_count
+    }
+
     pub fn has_rate_override(&self) -> bool {
         self.rate_override_frames > 0
     }

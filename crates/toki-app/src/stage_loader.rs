@@ -2,6 +2,7 @@
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
 use toki_formats::aur::AurFile;
+use toki_formats::bac::BacTypeItems;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
 };
@@ -160,7 +161,56 @@ fn collect_vfx_targets(
         fighter_vfx.push((*fighter_id, cms_id, chara.costume, chara_vfx_id));
     }
 
+    // Other packages that the moves name.
+    if let Some(ers) = ers {
+        for (_, chara) in characters {
+            for (bank, id) in named_packages(chara) {
+                let key = (bank, i32::from(id));
+                if let Some(entry) = ers.find(bank as usize, id)
+                    && !targets.iter().any(|(k, _)| *k == key)
+                {
+                    targets.push((key, entry.cpk_path()));
+                }
+            }
+        }
+    }
+
     (targets, stage_vfx_id, fighter_vfx)
+}
+
+/// The packages that the effects of a character's moves and hits name by their id. The banks of
+/// the stage and of the skills go another way (`Vfx::Manager::Play`).
+fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
+    let mut found = Vec::new();
+    for bac in [&chara.bac, &chara.cmn_bac].into_iter().flatten() {
+        let items = bac.entries.iter().flat_map(|e| &e.types);
+        for item in items {
+            if let BacTypeItems::Effect(effects) = item {
+                found.extend(effects.iter().map(|e| (i32::from(e.bank), e.skill_id)));
+            }
+        }
+    }
+    for bdm in [&chara.bdm, &chara.cmn_bdm].into_iter().flatten() {
+        for data in bdm.entries.iter().flat_map(|e| &e.sub_entries) {
+            for slot in data.hit_effects() {
+                if slot.effect_id >= 0 {
+                    found.push((slot.bank, i32::from(slot.package_id)));
+                }
+            }
+            // `Mob::Func0E1C30` plays its own effects for these two from the package 6.
+            if matches!(data.damage_type, 0x20 | 0x21) {
+                found.push((0, 6));
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+        .into_iter()
+        .filter(|(bank, id)| !matches!((bank, id), (1 | 3, _) | (2 | 11, ..0)))
+        .filter_map(|(bank, id)| Some((i16::try_from(bank).ok()?, u16::try_from(id.max(0)).ok()?)))
+        .filter(|(bank, _)| *bank >= 0)
+        .collect()
 }
 
 /// Simulation parameters derived from a loaded stage.

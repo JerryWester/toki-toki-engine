@@ -593,17 +593,17 @@ impl CharaGpu {
     /// Refills the game shaders' constant buffers for this frame (after
     /// [`Self::update_pose`]).
     pub fn update_game_constants(&mut self, queue: &wgpu::Queue, view: &SceneView) {
-        self.update_game_constants_with_fade(queue, view, FadeColors::default());
+        self.update_game_constants_with_fade(queue, view, |_| FadeColors::default());
     }
 
-    /// Refills the game shaders' constant buffers with an active `#ECF` color fade.
+    /// Refills the game shaders' constant buffers with the `#ECF` color fade of each material.
     pub fn update_game_constants_with_fade(
         &mut self,
         queue: &wgpu::Queue,
         view: &SceneView,
-        fade: FadeColors,
+        fade: impl Fn(&str) -> FadeColors,
     ) {
-        let frame = FrameConstants {
+        let mut frame = FrameConstants {
             view: view.view,
             projection: view.projection,
             model: self.model,
@@ -614,13 +614,14 @@ impl CharaGpu {
             hemisphere: view.lighting.chara_hemisphere,
             time: view.time,
             elapsed_time: 0.0,
-            fade,
+            fade: FadeColors::default(),
             screen: view.screen,
             skin: &self.skin,
             overrides: view.overrides,
         };
         self.shared_cbuffers.update(queue, &frame);
         for g in self.draws.iter_mut().filter_map(|d| d.game.as_mut()) {
+            frame.fade = fade(g.material_name());
             g.update(queue, &frame);
         }
     }
@@ -642,16 +643,21 @@ impl CharaGpu {
         Some(self.model * skin * bind)
     }
 
-    /// Model-space local bind position of a bone (for `kOwnerScalesBone` / `kLowerByBone`).
-    pub fn bone_local_position(&self, name: &str) -> Option<glam::Vec3> {
-        let idx = self
-            .skeleton
+    /// Where each posed bone is relative to its parent, in the order of
+    /// [`Self::bone_world_matrices`].
+    pub fn bone_offsets(&self, bones: &[(String, Mat4)]) -> Vec<glam::Vec3> {
+        self.skeleton
             .bones
             .iter()
-            .position(|b| b.name.eq_ignore_ascii_case(name))?;
-        Some(glam::Vec3::from_slice(
-            &self.skeleton.bones[idx].relative.position[..3],
-        ))
+            .zip(bones)
+            .map(|(b, (_, world))| {
+                let parent = b
+                    .parent
+                    .and_then(|p| bones.get(p))
+                    .map_or(self.model, |(_, m)| *m);
+                parent.inverse().transform_point3(world.w_axis.truncate())
+            })
+            .collect()
     }
 
     /// All posed bone world matrices keyed by bone name (for `VfxOwnerState`).

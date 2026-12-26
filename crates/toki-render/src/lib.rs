@@ -299,6 +299,12 @@ impl Renderer {
     }
 
     /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
+    /// Takes down the hits of a simulation tick, so that the next frame shows their effects
+    /// even when it covers several ticks.
+    pub fn note_vfx_tick(&mut self, world: &BattleWorld) {
+        self.vfx_observer.note_tick(world);
+    }
+
     pub fn reset_vfx_for_stage(&mut self, stage_vfx_id: i32) {
         self.vfx.clear_active();
         self.vfx_observer.reset();
@@ -457,6 +463,7 @@ impl Renderer {
                         _ => anim_frame,
                     };
                     chara.update_pose(&self.queue, model, frame);
+                    let bones = chara.bone_world_matrices();
                     vfx_owners.insert(
                         fighter.id,
                         VfxOwnerState {
@@ -471,7 +478,8 @@ impl Renderer {
                             scale: Vec3::ONE,
                             visible: !fighter.mob_action.is_hidden(),
                             time_scale: fighter.mob_action.anim_speed().max(0.0),
-                            bones: chara.bone_world_matrices(),
+                            bone_offsets: chara.bone_offsets(&bones),
+                            bones,
                         },
                     );
                 }
@@ -485,8 +493,9 @@ impl Renderer {
 
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
-                    let fade = self.vfx.fighter_fade(fighter.id);
-                    chara.update_game_constants_with_fade(&self.queue, &scene, fade);
+                    chara.update_game_constants_with_fade(&self.queue, &scene, |material| {
+                        self.vfx.fighter_fade(fighter.id, material)
+                    });
                 }
             }
             self.vfx.prepare(

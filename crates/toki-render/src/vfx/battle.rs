@@ -5,13 +5,16 @@
 //! simulation state, translating BAC Type `0x08` effects, BAC Type `0x13` &
 //! boost-dash auras (`aura_setting.aur` + `BTL_AURA.eepk`), and `#BDM` hit /
 //! guard / stamina-break effects into [`VfxSystem`] calls.
+//!
+//! Left out: the effects of skills (bank 3), the effects that go on while a status lasts
+//! (`Mob::m_hitEffects28d0`), and the hits of giants.
 
 use std::collections::HashMap;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use toki_formats::aur::{AurFile, aura_type};
-use toki_formats::bac::{BacAuraEffect, BacEffect, BacTypeItems};
-use toki_formats::bdm::damage_type;
+use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
+use toki_formats::bdm::BdmSubEntry;
 use toki_sim::mob_action::{Trigger, item_trigger};
 use toki_sim::mob_state::MobStateId;
 use toki_sim::{BattleWorld, Fighter};
@@ -100,6 +103,24 @@ pub struct BattleVfxObserver {
     last_tick: Option<u64>,
     watched: HashMap<u32, WatchedFighter>,
     rng: VfxRng,
+    /// The last tick whose hits are in `hits`.
+    noted_tick: Option<u64>,
+    hits: Vec<NotedHit>,
+}
+
+/// What the effects of a hit need, taken down in the tick of the hit.
+#[derive(Debug, Clone, Copy)]
+struct NotedHit {
+    victim: u32,
+    point: Vec3,
+    direction: Vec3,
+    /// Guarded, which includes a Just Guard.
+    blocked: bool,
+    just_guarded: bool,
+    guard_broken: bool,
+    /// Health of the victim in percent.
+    health: f32,
+    data: Option<BdmSubEntry>,
 }
 
 impl Default for BattleVfxObserver {
@@ -110,6 +131,8 @@ impl Default for BattleVfxObserver {
             last_tick: None,
             watched: HashMap::new(),
             rng: VfxRng(0xBADC_0FFE),
+            noted_tick: None,
+            hits: Vec::new(),
         }
     }
 }
@@ -144,10 +167,58 @@ impl BattleVfxObserver {
 
     pub fn reset(&mut self) {
         self.last_tick = None;
+        self.noted_tick = None;
+        self.hits.clear();
         for w in self.watched.values_mut() {
             w.action_id = -1;
             w.last_frame = -1;
             w.boost_aura_on = false;
+        }
+    }
+
+    /// Takes down the hits of a tick for the next frame that is drawn. Without it, only the
+    /// hits of the last tick before each frame show their effects.
+    pub fn note_tick(&mut self, world: &BattleWorld) {
+        // A tick that a rollback runs again has shown its hits already.
+        if self.noted_tick.is_some_and(|noted| world.tick <= noted) {
+            return;
+        }
+        self.noted_tick = Some(world.tick);
+        for resolved in &world.resolved_hits {
+            let Some(hit) = world.hits.iter().find(|h| {
+                h.hit_id == resolved.hit_id
+                    && h.attacker == resolved.attacker
+                    && h.victim == resolved.victim
+            }) else {
+                continue;
+            };
+            let (Some(attacker), Some(victim)) = (
+                world.fighters.get(hit.attacker),
+                world.fighters.get(hit.victim),
+            ) else {
+                continue;
+            };
+            let data = attacker
+                .mob_action
+                .active_bac()
+                .bdm(hit.bank, hit.skill_slot)
+                .and_then(|bdm| bdm.find(i32::from(hit.bdm_entry_id)))
+                .and_then(|e| e.sub_entries.get(usize::from(hit.bdm_state)))
+                .copied();
+            self.hits.push(NotedHit {
+                victim: victim.id,
+                point: hit.point,
+                direction: hit.direction,
+                blocked: resolved.guarded || resolved.just_guarded,
+                just_guarded: resolved.just_guarded,
+                guard_broken: resolved.guard_broken,
+                health: if victim.max_health > 0.0 {
+                    victim.health / victim.max_health * 100.0
+                } else {
+                    0.0
+                },
+                data,
+            });
         }
     }
 
@@ -159,11 +230,12 @@ impl BattleVfxObserver {
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
     ) {
+        self.note_tick(world);
         let tick = world.tick;
         let delta_ticks = match self.last_tick {
             None => {
                 self.last_tick = Some(tick);
-                0.0
+                0
             }
             Some(prev) if tick < prev => {
                 // Rollback occurred: resync cursors without re-spawning one-shots.
@@ -173,25 +245,27 @@ impl BattleVfxObserver {
                     w.action_id = f.mob_action.action_id();
                     w.last_frame = f.mob_action.raw_frame();
                 }
-                0.0
+                0
             }
             Some(prev) => {
                 self.last_tick = Some(tick);
-                (tick - prev).min(4) as f32
+                (tick - prev).min(4)
             }
         };
 
-        if delta_ticks > 0.0 {
+        if delta_ticks > 0 {
             // 1. Observe per-fighter BAC effects & auras
             for (idx, fighter) in world.fighters.iter().enumerate() {
                 self.observe_fighter(world, idx, fighter, owners, camera, vfx);
             }
 
             // 2. Observe hit sparks, guard flashes, and stamina breaks (`Mob::Func0E2620` / `0E1C30`)
-            self.observe_hits(world, owners, camera, vfx);
+            self.play_hits(owners, camera, vfx);
 
             // 3. Advance all active particles, traces, objects, and color fades
-            vfx.update(delta_ticks, owners, camera);
+            for _ in 0..delta_ticks {
+                vfx.update(1.0, owners, camera);
+            }
         }
     }
 
@@ -208,7 +282,7 @@ impl BattleVfxObserver {
         let cur_frame = fighter.mob_action.raw_frame();
         let end_frame = fighter.mob_action.end_frame();
 
-        let (prev_frame, aura_id, chara_vfx_id, prev_boost_aura) = {
+        let (prev_frame, aura_id, prev_boost_aura) = {
             let w = self.watched.entry(fighter.id).or_default();
             let prev = if w.action_id != cur_action {
                 w.action_id = cur_action;
@@ -218,7 +292,7 @@ impl BattleVfxObserver {
                 w.last_frame
             };
             w.last_frame = cur_frame;
-            (prev, w.aura_id, w.chara_vfx_id, w.boost_aura_on)
+            (prev, w.aura_id, w.boost_aura_on)
         };
 
         // --- Boost Dash / Burst Dash Aura (`MobShareStateBoostDash`) ---
@@ -242,8 +316,8 @@ impl BattleVfxObserver {
                                 owner_id: Some(fighter.id),
                                 place,
                                 direction: dir,
-                                extra_euler: Vec3::ZERO,
                                 ground_height: ground,
+                                ..PlayVfxParams::default()
                             },
                             owners,
                             camera,
@@ -258,8 +332,8 @@ impl BattleVfxObserver {
                                 owner_id: Some(fighter.id),
                                 place,
                                 direction: dir,
-                                extra_euler: Vec3::ZERO,
                                 ground_height: ground,
+                                ..PlayVfxParams::default()
                             },
                             owners,
                             camera,
@@ -281,8 +355,8 @@ impl BattleVfxObserver {
                                 owner_id: Some(fighter.id),
                                 place,
                                 direction: dir,
-                                extra_euler: Vec3::ZERO,
                                 ground_height: ground,
+                                ..PlayVfxParams::default()
                             },
                             owners,
                             camera,
@@ -321,15 +395,15 @@ impl BattleVfxObserver {
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }
-                        self.trigger_bac_effect(
-                            fighter,
-                            item,
-                            target_id,
-                            chara_vfx_id,
-                            owners,
-                            camera,
-                            vfx,
-                        );
+                        self.trigger_bac_effect(fighter, item, target_id, owners, camera, vfx);
+                    }
+                }
+                BacTypeItems::EffectHold(items) => {
+                    for item in items {
+                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        if matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
+                            self.trigger_bac_hold(fighter, item, vfx);
+                        }
                     }
                 }
                 BacTypeItems::AuraEffect(items) => {
@@ -352,20 +426,17 @@ impl BattleVfxObserver {
         fighter: &Fighter,
         item: &BacEffect,
         target_id: Option<u32>,
-        chara_vfx_id: i32,
         owners: &HashMap<u32, VfxOwnerState>,
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
     ) {
-        // `m_flags2c & 1` disables the effect (`MobAction.cpp::vf13`).
-        if (item.flags & 0x01) != 0 || item.effect_id < 0 {
+        // Frames that play again show only the effects with the flag 0x8 again.
+        if (item.flags & 0x08) == 0 && fighter.mob_action.replay_count() > 0 {
             return;
         }
-        // `m_bank08 == 1`: stage ground effect, skipped while flying off-ground.
-        if item.bank == 1 && fighter.altitude() > 2.0 {
-            return;
-        }
-
+        // Left out: 0x02 tilts the direction by `Mob::m_effectTilt22d8`, 0x10 and 0x40 ask the
+        // recorded cameras who is in view, 0x20 picks a side of the versus screen and 0x80 is
+        // for the players of this machine. Effects of the stage are also skipped over a void.
         let owner_id = if (item.flags & 0x04) != 0 {
             target_id.unwrap_or(fighter.id)
         } else {
@@ -374,6 +445,7 @@ impl BattleVfxObserver {
         let Some(owner) = owners.get(&owner_id) else {
             return;
         };
+        let owner_chara_vfx_id = self.watched.get(&owner_id).map_or(-1, |w| w.chara_vfx_id);
 
         // Bone matrix + rotated local offset (`MobAction.cpp::vf13`)
         let bone_mat = SLOT_BONES
@@ -395,36 +467,56 @@ impl BattleVfxObserver {
             .transform_vector3(Vec3::NEG_Z)
             .normalize_or(owner.forward);
 
-        let (bank, package_id) = match item.bank {
-            0 | 0x0A => (0, 0), // `BTL_CMN.eepk`
-            1 => {
-                if self.stage_vfx_id < 0 {
-                    return;
-                }
-                (1, self.stage_vfx_id)
-            }
-            2 => {
-                if chara_vfx_id < 0 {
-                    return;
-                }
-                (2, chara_vfx_id)
-            }
-            _ => return,
+        let (bank, package_id) = package(
+            self.stage_vfx_id,
+            i32::from(item.bank),
+            item.skill_id,
+            owner_chara_vfx_id,
+        );
+        let effect_id = u32::try_from(item.effect_id).ok();
+        // With the flag 1 `Vfx::Manager::Play` stops the effect instead; no id means all of them.
+        if (item.flags & 1) != 0 {
+            vfx.stop_effect(owner_id, Some((bank, package_id)), effect_id, -1);
+            return;
+        }
+        let Some(effect_id) = effect_id else {
+            return;
         };
-
         vfx.play(
             &PlayVfxParams {
                 bank,
                 package_id,
-                effect_id: item.effect_id as u32,
+                effect_id,
                 owner_id: Some(owner_id),
                 place,
                 direction,
-                extra_euler: Vec3::ZERO,
                 ground_height: owner.ground_height,
+                ..PlayVfxParams::default()
             },
             owners,
             camera,
+        );
+    }
+
+    /// `MobAction::vf36` (BAC type 0x1b): holds effects in place for a while.
+    fn trigger_bac_hold(&self, fighter: &Fighter, item: &BacEffectHold, vfx: &mut VfxSystem) {
+        if item.hdr.duration == 0 {
+            return;
+        }
+        let chara = self.watched.get(&fighter.id).map_or(-1, |w| w.chara_vfx_id);
+        let package = package(
+            self.stage_vfx_id,
+            i32::from(item.bank),
+            i32::from(item.package_id),
+            chara,
+        );
+        let (hold, frames) = item.hold();
+        vfx.hold_effect(
+            fighter.id,
+            package,
+            u32::try_from(item.effect_id).ok(),
+            hold,
+            f32::from(frames),
         );
     }
 
@@ -457,160 +549,181 @@ impl BattleVfxObserver {
                 owner_id: Some(fighter.id),
                 place: owner.map_or(fighter.position, |o| o.position),
                 direction: owner.map_or(fighter.facing, |o| o.forward),
-                extra_euler: Vec3::ZERO,
                 ground_height: owner.map_or(0.0, |o| o.ground_height),
+                ..PlayVfxParams::default()
             },
             owners,
             camera,
         );
     }
 
-    fn observe_hits(
+    fn play_hits(
         &mut self,
-        world: &BattleWorld,
         owners: &HashMap<u32, VfxOwnerState>,
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
     ) {
-        for hit in &world.hits {
-            let (Some(attacker), Some(victim)) = (
-                world.fighters.get(hit.attacker),
-                world.fighters.get(hit.victim),
-            ) else {
+        for hit in std::mem::take(&mut self.hits) {
+            let Some(owner) = owners.get(&hit.victim) else {
                 continue;
             };
-            let victim_owner = owners.get(&victim.id);
-            let floor = victim_owner.map_or(0.0, |o| o.ground_height) + 0.6;
-
-            // `Mob::Func0E1C30`: clamp above floor, jitter sideways in camera
-            // space, and pull 0.5m horizontally toward the camera.
-            let mut pos = hit.point;
-            if pos.y < floor {
-                pos.y = floor;
-            }
-            let side_shift = self.rng.next_f32() * 0.5 - 0.25;
-            let up_shift = self.rng.next_f32() * 0.5 - 0.25;
-            pos += camera.right * side_shift + Vec3::Y * up_shift;
-            let mut toward_cam = camera.position - pos;
-            toward_cam.y = 0.0;
-            pos += toward_cam.normalize_or(Vec3::ZERO) * 0.5;
-
-            let ground = victim_owner.map_or(0.0, |o| o.ground_height);
-            let dir = hit.direction.normalize_or(Vec3::NEG_Z);
-
-            // Guard / Just Guard / Stamina Break overrides (`Mob::Func0E2620` & `0E1C30`)
-            if matches!(
-                victim.state.id,
-                MobStateId::JustGuard | MobStateId::JustGuardDamage
-            ) {
+            let chara_vfx_id = self.watched.get(&hit.victim).map_or(-1, |w| w.chara_vfx_id);
+            let mut play = |(bank, package_id), effect_id, place, direction, replace_near| {
                 vfx.play(
                     &PlayVfxParams {
-                        bank: 0,
-                        package_id: 0,
-                        effect_id: 0x33,
-                        owner_id: Some(victim.id),
-                        place: pos,
-                        direction: dir,
-                        extra_euler: Vec3::ZERO,
-                        ground_height: ground,
-                    },
-                    owners,
-                    camera,
-                );
-                continue;
-            }
-            if victim.state.id == MobStateId::DamageGuard {
-                vfx.play(
-                    &PlayVfxParams {
-                        bank: 0,
-                        package_id: 0,
-                        effect_id: 0x21,
-                        owner_id: Some(victim.id),
-                        place: pos,
-                        direction: dir,
-                        extra_euler: Vec3::ZERO,
-                        ground_height: ground,
-                    },
-                    owners,
-                    camera,
-                );
-                continue;
-            }
-
-            let bdm_sub = attacker
-                .mob_action
-                .active_bac()
-                .bdm(hit.bank, hit.skill_slot)
-                .and_then(|bdm| bdm.find(hit.bdm_entry_id as i32))
-                .and_then(|e| e.sub_entries.get(hit.bdm_state as usize));
-
-            let is_stamina_break = victim.state.id == MobStateId::GuardBreak
-                || bdm_sub.is_some_and(|s| {
-                    matches!(
-                        s.damage_type,
-                        damage_type::GUARD_BREAK
-                            | damage_type::HEAVY_STAMINA_BREAK
-                            | damage_type::FLOAT_STAMINA_BREAK
-                    )
-                });
-            let Some(sub) = bdm_sub else {
-                // Fallback default light hit spark (or `BTL_CMN:5` heavy impact for stamina break)
-                vfx.play(
-                    &PlayVfxParams {
-                        bank: 0,
-                        package_id: 0,
-                        effect_id: if is_stamina_break { 5 } else { 0 },
-                        owner_id: Some(victim.id),
-                        place: pos,
-                        direction: dir,
-                        extra_euler: Vec3::ZERO,
-                        ground_height: ground,
-                    },
-                    owners,
-                    camera,
-                );
-                continue;
-            };
-
-            let hp_pct = if victim.max_health > 0.0 {
-                victim.health / victim.max_health * 100.0
-            } else {
-                100.0
-            };
-
-            for slot in sub.hit_effects() {
-                if slot.effect_id < 0 {
-                    continue;
-                }
-                if slot.place != 0 {
-                    continue;
-                }
-                let mut effect_id = slot.effect_id as u32;
-                // `Mob::Func0E1C30`: health-tiered upgrade for `0x14`/`0x15`
-                if effect_id == 0x14 || effect_id == 0x15 {
-                    effect_id += if hp_pct > 50.0 {
-                        0
-                    } else if hp_pct > 25.0 {
-                        0x23
-                    } else {
-                        0x25
-                    };
-                }
-                vfx.play(
-                    &PlayVfxParams {
-                        bank: 0,
-                        package_id: 0,
+                        bank,
+                        package_id,
                         effect_id,
-                        owner_id: Some(victim.id),
-                        place: pos,
-                        direction: dir,
-                        extra_euler: Vec3::ZERO,
-                        ground_height: ground,
+                        owner_id: Some(hit.victim),
+                        place,
+                        direction,
+                        ground_height: owner.ground_height,
+                        replace_near,
+                        ..PlayVfxParams::default()
                     },
                     owners,
                     camera,
                 );
+            };
+
+            // `Mob::Func0E2620` and `Mob::Func0E1C30`.
+            if let Some(data) = hit.data {
+                let place = hit_effect_place(hit.point, owner.ground_height, camera, &mut self.rng);
+                for slot in data.hit_effects() {
+                    let Ok(mut effect_id) = u32::try_from(slot.effect_id) else {
+                        continue;
+                    };
+                    let mut bank = slot.bank;
+                    let mut package_id = i32::from(slot.package_id);
+                    if hit.blocked && data.damage_type != 0x22 {
+                        (bank, package_id, effect_id) = (0, 0, 0x21);
+                    }
+                    let mut replace_near = true;
+                    if bank == 0 {
+                        replace_near = package_id > 0 || !is_world_effect(effect_id);
+                        // Three strengths, by the health that is left.
+                        if effect_id == 0x14 || effect_id == 0x15 {
+                            effect_id += if hit.health > 50.0 {
+                                0
+                            } else if hit.health > 25.0 {
+                                0x23
+                            } else {
+                                0x25
+                            };
+                        }
+                    }
+                    match data.damage_type {
+                        // Only the effects that go on with the status.
+                        0x0E..=0x11 | 0x1F => {}
+                        // 0x33 when a skill answers the hit (`Mob::IsAnswered`); skills are not
+                        // there yet.
+                        0x20 => play((0, 6), 0x32, place, hit.direction, replace_near),
+                        0x21 => play((0, 6), 0x46, place, hit.direction, replace_near),
+                        _ => play(
+                            package(self.stage_vfx_id, bank, package_id, chara_vfx_id),
+                            effect_id,
+                            place,
+                            hit.direction,
+                            replace_near,
+                        ),
+                    }
+                }
             }
+
+            if hit.just_guarded {
+                // `MobShareStateJustGuard::OnEnter`.
+                play((0, 0), 0x20, owner.position, Vec3::ZERO, false);
+                play(
+                    (1, self.stage_vfx_id),
+                    0x244,
+                    owner.position,
+                    Vec3::ZERO,
+                    false,
+                );
+            }
+            if hit.guard_broken {
+                // `MobShareStateGuardBreak::OnEnter`; its camera effect 0x2a is not there yet.
+                play((0, 0), 0x22, owner.position, Vec3::ZERO, false);
+            }
+        }
+    }
+}
+
+/// `Vfx::Manager::Play`: the package that a bank and an id stand for.
+fn package(stage_vfx_id: i32, bank: i32, id: i32, chara_vfx_id: i32) -> (i16, i32) {
+    let id = match bank {
+        1 => stage_vfx_id,
+        _ if id >= 0 => id,
+        11 => stage_vfx_id,
+        2 => chara_vfx_id,
+        _ => 0,
+    };
+    (bank as i16, id)
+}
+
+/// `MobIsWorldEffect`: effects that several hits near each other may each show.
+fn is_world_effect(effect_id: u32) -> bool {
+    matches!(
+        effect_id,
+        103 | 104
+            | 113
+            | 114
+            | 123
+            | 124
+            | 133
+            | 134
+            | 143
+            | 144
+            | 153
+            | 154
+            | 163
+            | 164
+            | 173
+            | 174
+    )
+}
+
+/// Where the effects of a hit go (`Mob::Func0E1C30`): not below 0.6 m, moved a little at random
+/// and half a metre towards the camera.
+fn hit_effect_place(point: Vec3, ground: f32, camera: &VfxCamera, rng: &mut VfxRng) -> Vec3 {
+    let mut place = point;
+    place.y = place.y.max(ground + 0.6);
+    // The game multiplies the shift with the sideways direction for each axis.
+    let side = (-camera.forward).cross(camera.up);
+    let sideways = rng.next_f32() * 0.5 - 0.25;
+    let upwards = rng.next_f32() * 0.5 - 0.25;
+    place += Vec3::new(sideways, upwards, sideways) * side;
+    let mut way = (camera.position - place).normalize_or_zero() * 0.5;
+    way.y = 0.0;
+    place + way
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banks_choose_their_package() {
+        assert_eq!(package(7, 0, 6, 3), (0, 6));
+        assert_eq!(package(7, 0, -1, 3), (0, 0));
+        // The stage's bank always means the current stage.
+        assert_eq!(package(7, 1, 5, 3), (1, 7));
+        assert_eq!(package(7, 11, 5, 3), (11, 5));
+        assert_eq!(package(7, 11, -1, 3), (11, 7));
+        assert_eq!(package(7, 2, -1, 3), (2, 3));
+        assert_eq!(package(7, 2, 40, 3), (2, 40));
+    }
+
+    #[test]
+    fn hit_effects_stay_above_the_ground_and_come_closer() {
+        let eye = Vec3::new(0.0, 1.0, -10.0);
+        let camera = VfxCamera::from_view_proj(Mat4::from_translation(-eye), Mat4::IDENTITY, eye);
+        let mut rng = VfxRng(9);
+        for _ in 0..50 {
+            let place = hit_effect_place(Vec3::ZERO, 0.0, &camera, &mut rng);
+            assert!((place.y - 0.6).abs() < 1e-6);
+            assert!(place.x.abs() < 0.3);
+            assert!(place.z < -0.45 && place.z > -0.51);
         }
     }
 }
