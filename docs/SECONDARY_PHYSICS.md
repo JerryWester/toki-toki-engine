@@ -5,6 +5,12 @@ How the game moves hair, belts, skirts and capes, what is known about its
 Findings come from reading `DBXV2.exe` (Steam v1.27.00) and every `.scd` file
 in `data.cpk` on 2026-12-23.
 
+**Update, December 26, 2026:** the decomp now has the loader, the physics model
+and the joints (written, not all byte-exact). Its
+`include/DBXV2/Game/Common/ScdFile.h` maps every body, joint and spring chunk
+and says what the numbers do. Where it differs from the tables below, trust
+the decomp. The marks below show what was known before that.
+
 Each claim is marked:
 
 - **[exe]** read in the disassembly.
@@ -58,7 +64,10 @@ attached part's scale multiplies lengths. [exe]
 
 ### `BDY5`
 
-The other body chunks are not mapped yet.
+The other body chunks are mapped in the decomp's `ScdFile.h`. It also corrects
+three guesses in this table: `+0x10` is the centre, `+0x1C` the axis of the
+angle limits, and the shapes 1, 2, 3 and 4 are box, sphere, convex and capsule
+(3 is not fully understood).
 
 | Offset | Meaning |
 |---|---|
@@ -84,7 +93,8 @@ The other body chunks are not mapped yet.
 | `+0x34`, `+0x40`, `+0x4C`, `+0x58` | Axes, two per body; the loader makes each pair perpendicular (read in `CSR2` only) [exe] |
 | `+0x64` onwards | Limits and strengths. The first is 10 or 40 in the samples, so probably degrees [guess] |
 
-Which Havok joint types 3 and 6 are is **not known**.
+Kind 3 is a limited hinge (one axis, between two angles) and kind 6 a ragdoll
+joint (limits for twist and swing), from `XG::SecondaryConstraint` in the decomp.
 
 ### `ACT0`
 
@@ -122,8 +132,9 @@ the physics model at `0x1403553c0`, which does this: [exe]
 | `0x140357cd0`-`0x14035cc80` | `XG::SecondaryAction`, `SecondaryBody`, `SecondaryConstraint` |
 | `0x140302110` and nearby | `XG::HavokWorld` |
 
-In the decomp, `CharaAttach` and `AttachResource` are done. The physics model,
-the `Secondary*` classes (together about 50 KB) and `HavokWorld` are not.
+In the decomp, all of these are written: `CharaAttach`, `CharaAttachPhysics` (the
+physics model), `CharaAttachPhysicsFile` (the loader) and the `Secondary*`
+classes. `HavokWorld` is written in part.
 
 In this engine, `bcs.rs` reads each part's `.scd` name and `chara.rs` merges
 the bones at rest. Nothing loads the file. The simulation would hook into
@@ -131,18 +142,19 @@ the bones at rest. Nothing loads the file. The simulation would hook into
 
 ## Unknowns
 
-- The Havok types and limits of joint kinds 3 and 6.
-- Gravity, time step and solver settings (`HavokWorld`, not read yet).
+- Gravity, time step and solver settings (`HavokWorld` in the decomp, not read for
+  this yet).
 - Which collision layers touch each other, and whether parts hit the body,
   the stage or the other fighter.
-- The unmapped fields above and the older body chunks.
+- The fields that `ScdFile.h` still calls `unknown`, and shape 3.
 
 ## Suggested order
 
 1. Write the `.scd` reader in `toki-formats`, with a `toki-cpk` check over all
    285 files.
-2. Decompile the `Secondary*` classes and the `HavokWorld` setup to settle the
-   unknowns. This can run in parallel with step 1.
+2. Read gravity, time step and the layer table from the decomp's `HavokWorld`.
+   This can run in parallel with step 1. (The `Secondary*` classes, once part
+   of this step, are done.)
 3. Simulate Goku's belt and hair (`GOK_000_obi.scd`, `GOK_000_hair.scd`).
    An existing library such as Rapier should save writing a solver; nobody has
    tried it here or measured what it adds to the web build.

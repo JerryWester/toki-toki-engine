@@ -717,6 +717,16 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     for (fighter_id, chara) in &bundle.characters {
         renderer.set_character(*fighter_id, chara);
     }
+    renderer.reset_vfx_for_stage(bundle.stage_vfx_id);
+    if let Some(aur) = &bundle.aura_setting {
+        renderer.set_aura_setting(aur.clone());
+    }
+    for &(fighter_id, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
+        renderer.register_vfx_fighter(fighter_id, cms_id, costume, chara_vfx_id);
+    }
+    for pkg in &bundle.vfx_packages {
+        renderer.load_vfx_package(pkg);
+    }
     if let Some(blob) = renderer.take_unsaved_shaders() {
         shader_store::save(blob);
     }
@@ -856,9 +866,11 @@ impl ApplicationHandler<AppEvent> for App {
                     renderer.resize(new_size.width, new_size.height);
                 }
             }
-            WindowEvent::MouseInput { state, button, .. }
-                if matches!(button, MouseButton::Left | MouseButton::Right) =>
-            {
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left | MouseButton::Right,
+                ..
+            } => {
                 self.mouse_dragging = state == ElementState::Pressed;
                 if !self.mouse_dragging {
                     self.last_cursor_pos = None;

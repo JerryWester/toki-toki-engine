@@ -3,6 +3,7 @@
 //! This crate intentionally has no GPU or windowing dependencies so it can be
 //! reused across native CLI tools, automated tests, and the WASM browser runtime.
 
+pub mod aur;
 pub mod bac;
 pub mod bcm;
 pub mod bcs;
@@ -16,10 +17,17 @@ pub mod crilayla;
 pub mod dds;
 pub mod dxbc;
 pub mod ean;
+pub mod ecf;
+pub mod eepk;
+pub mod ema;
 pub mod emb;
 pub mod emd;
+pub mod emo;
+pub mod emp;
 pub mod emz;
+pub mod ers;
 pub mod esk;
+pub mod etr;
 pub mod fmp;
 pub mod havok;
 pub mod sds;

@@ -1,0 +1,1146 @@
+//! Dragon Ball Xenoverse 2 VFX runtime & game-shader WebGPU renderer.
+//!
+//! Translates `xgcore/Eva` (`EmParticle`, `EmTrace`, `EmObject`, `EmMotion`,
+//! `IEmColorFadeEngine`) and `DBXV2/Game/Vfx` (`Manager`, `ResourceContainer`,
+//! `Effect`, `Particle`, `Trace`, `Object`, `ColorFade`) into a rollback-safe
+//! presentation subsystem that runs strictly outside `BattleWorld` and draws
+//! with the game's actual DXBC→WGSL shaders via [`GameShaderCache`].
+
+pub mod battle;
+pub mod color_fade;
+pub mod effect;
+pub mod loader;
+pub mod object;
+pub mod particle;
+pub mod trace;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use toki_formats::dds::RgbaImage;
+use toki_formats::ecf::EcfFile;
+use toki_formats::eepk::{EepkFile, PoolKind};
+use toki_formats::ema::EmaFile;
+use toki_formats::emb::{Emm, EmmMaterial};
+use toki_formats::emo::EmoFile;
+use toki_formats::emp::EmpFile;
+use toki_formats::etr::EtrFile;
+use wgpu::util::DeviceExt;
+
+use crate::camera::{SceneTargets, SceneView};
+use crate::game_shader::{
+    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache,
+    MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource, write_mips,
+};
+use crate::scene_depth::{SceneColor, SceneDepth};
+use crate::vfx::color_fade::{ColorFadeInstance, OwnerColorFades};
+use crate::vfx::effect::{EffectTransform, VfxCamera, VfxOwnerState, VfxRng};
+use crate::vfx::object::{EmoResource, ObjectInstance};
+use crate::vfx::particle::ParticleInstance;
+use crate::vfx::trace::TraceInstance;
+
+/// Unified VFX vertex layout matching [`VertexSource::Vfx`] (`68` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct VfxVertex {
+    pub position: [f32; 3], // 0  POSITION0
+    pub normal: [f32; 3],   // 12 NORMAL0
+    pub tangent: [f32; 3],  // 24 TANGENT0
+    pub uv0: [f32; 2],      // 36 TEXCOORD0
+    pub uv1: [f32; 2],      // 44 TEXCOORD1
+    pub color: [f32; 4],    // 52 COLOR0
+}
+
+const _: () = assert!(std::mem::size_of::<VfxVertex>() == crate::game_shader::VFX_VERTEX_SIZE);
+
+/// CPU-parsed `#EMO` object element inside a [`VfxPackageAsset`].
+#[derive(Debug, Clone)]
+pub struct VfxObjectAsset {
+    pub emo: Arc<EmoFile>,
+    pub emm: Option<Emm>,
+    pub textures: Vec<RgbaImage>,
+    pub obj_motion: Option<Arc<EmaFile>>,
+    pub mat_motion: Option<Arc<EmaFile>>,
+}
+
+/// Complete CPU-parsed `.eepk` package ready to upload to the GPU (works identically
+/// on native and WASM, with zero extracted files on disk).
+#[derive(Debug, Clone)]
+pub struct VfxPackageAsset {
+    /// `(bank, id)` routing key (e.g. `(0, 0)` = `BTL_CMN`, `(0, 1)` = `BTL_AURA`,
+    /// `(1, stage_id)` = stage `BG_*.eepk`, `(2, chara_id)` = character `.eepk`).
+    pub key: (i16, i32),
+    pub name: String,
+    pub eepk: EepkFile,
+    pub particles: Vec<Option<Arc<EmpFile>>>,
+    pub particle_emm: Option<Emm>,
+    pub particle_textures: Vec<RgbaImage>,
+    pub traces: Vec<Option<Arc<EtrFile>>>,
+    pub trace_emm: Option<Emm>,
+    pub trace_textures: Vec<RgbaImage>,
+    pub objects: Vec<Option<VfxObjectAsset>>,
+    pub color_fades: Vec<Option<Arc<EcfFile>>>,
+}
+
+/// Spawn parameters (`MobVfxParam` / `Vfx::Manager::Play`).
+#[derive(Debug, Clone)]
+pub struct PlayVfxParams {
+    pub bank: i16,
+    pub package_id: i32,
+    pub effect_id: u32,
+    pub owner_id: Option<u32>,
+    pub place: Vec3,
+    pub direction: Vec3,
+    pub extra_euler: Vec3,
+    pub ground_height: f32,
+}
+
+struct ObjectGpuResources {
+    resource: Arc<EmoResource>,
+    emm: Option<Emm>,
+    _textures: Vec<wgpu::Texture>,
+    views: Vec<wgpu::TextureView>,
+}
+
+struct PackageGpu {
+    eepk: EepkFile,
+    particles: Vec<Option<Arc<EmpFile>>>,
+    particle_emm: Option<Emm>,
+    _particle_textures: Vec<wgpu::Texture>,
+    particle_views: Vec<wgpu::TextureView>,
+    traces: Vec<Option<Arc<EtrFile>>>,
+    trace_emm: Option<Emm>,
+    _trace_textures: Vec<wgpu::Texture>,
+    trace_views: Vec<wgpu::TextureView>,
+    objects: Vec<Option<ObjectGpuResources>>,
+    color_fades: Vec<Option<Arc<EcfFile>>>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FallbackUniform {
+    view_proj: [[f32; 4]; 4],
+    color_tint: [f32; 4],
+}
+
+struct FallbackPipelines {
+    bgl: wgpu::BindGroupLayout,
+    opaque: wgpu::RenderPipeline,
+    alpha: wgpu::RenderPipeline,
+    additive: wgpu::RenderPipeline,
+    subtract: wgpu::RenderPipeline,
+}
+
+impl FallbackPipelines {
+    fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vfx-fallback-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vfx-fallback-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/vfx_fallback.wgsl").into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vfx-fallback-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let make = |label, blend: wgpu::BlendState, depth_write: bool| {
+            const ATTRIBS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x3,
+                3 => Float32x2,
+                4 => Float32x2,
+                5 => Float32x4,
+            ];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<VfxVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTRIBS,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let blend = |dst, op| wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: dst,
+                operation: op,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        Self {
+            bgl,
+            opaque: make("vfx-fb-opaque", wgpu::BlendState::REPLACE, true),
+            alpha: make(
+                "vfx-fb-alpha",
+                blend(
+                    wgpu::BlendFactor::OneMinusSrcAlpha,
+                    wgpu::BlendOperation::Add,
+                ),
+                false,
+            ),
+            additive: make(
+                "vfx-fb-add",
+                blend(wgpu::BlendFactor::One, wgpu::BlendOperation::Add),
+                false,
+            ),
+            subtract: make(
+                "vfx-fb-sub",
+                blend(
+                    wgpu::BlendFactor::One,
+                    wgpu::BlendOperation::ReverseSubtract,
+                ),
+                false,
+            ),
+        }
+    }
+
+    fn for_blend(&self, b: Blend) -> &wgpu::RenderPipeline {
+        match b {
+            Blend::Opaque => &self.opaque,
+            Blend::Alpha => &self.alpha,
+            Blend::Additive => &self.additive,
+            Blend::Subtract => &self.subtract,
+        }
+    }
+}
+
+/// Key for caching a compiled `GameDraw` for a VFX material + texture binding.
+/// `slot` separates multiple simultaneous draws using the same material so their
+/// per-draw uniform buffers (`model`, `elapsed_time`, `.mat.ema`) never alias.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VfxDrawKey {
+    package_key: (i16, i32),
+    pool: u8, // 0=Object, 1=Particle, 2=Trace
+    resource_index: usize,
+    material_name: String,
+    tex0: u16,
+    tex1: u16,
+    slot: u16,
+}
+
+struct CachedVfxDraw {
+    game: Option<GameDraw>,
+    fallback_blend: Blend,
+    fallback_tint: [f32; 4],
+    fallback_tex_idx: Option<usize>,
+    shared: SharedCbuffers,
+}
+
+struct PreparedDraw {
+    key: VfxDrawKey,
+    model: Mat4,
+    elapsed_time: f32,
+    anim: MaterialAnimOverrides,
+    tiles: Vec<[f32; 2]>,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+}
+
+/// Active VFX manager & WebGPU renderer owned by [`crate::Renderer`].
+pub struct VfxSystem {
+    packages: HashMap<(i16, i32), PackageGpu>,
+    particles: Vec<ParticleInstance>,
+    traces: Vec<TraceInstance>,
+    objects: Vec<ObjectInstance>,
+    color_fades: HashMap<u32, OwnerColorFades>,
+    rng: VfxRng,
+    scene_textures: SceneTextures,
+    scene_depth: SceneDepth,
+    scene_color: SceneColor,
+    white_view: wgpu::TextureView,
+    _white_tex: wgpu::Texture,
+    linear_sampler: wgpu::Sampler,
+    clamp_sampler: wgpu::Sampler,
+    fallback: FallbackPipelines,
+    draw_cache: HashMap<VfxDrawKey, CachedVfxDraw>,
+    fallback_buffers: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    vertex_cap: usize,
+    index_cap: usize,
+    prepared: Vec<PreparedDraw>,
+}
+
+impl VfxSystem {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, targets: &SceneTargets) -> Self {
+        let white_img = RgbaImage {
+            width: 1,
+            height: 1,
+            mips: vec![vec![255, 255, 255, 255]],
+        };
+        let white_tex = upload_rgba(device, queue, "vfx-white", &white_img);
+        let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vfx-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vfx-clamp-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let scene_color = SceneColor::new(device, targets.color_format);
+        let vertex_cap = 4096;
+        let index_cap = 8192;
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx-dynamic-vb"),
+            size: (vertex_cap * std::mem::size_of::<VfxVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx-dynamic-ib"),
+            size: (index_cap * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            packages: HashMap::new(),
+            particles: Vec::new(),
+            traces: Vec::new(),
+            objects: Vec::new(),
+            color_fades: HashMap::new(),
+            rng: VfxRng(0x5EED_1234),
+            scene_textures: SceneTextures::new(device, queue, targets.shadow),
+            scene_depth: targets.depth.clone(),
+            scene_color,
+            white_view,
+            _white_tex: white_tex,
+            linear_sampler,
+            clamp_sampler,
+            fallback: FallbackPipelines::new(device, targets.color_format, targets.depth_format),
+            draw_cache: HashMap::new(),
+            fallback_buffers: Vec::new(),
+            vertex_buffer,
+            index_buffer,
+            vertex_cap,
+            index_cap,
+            prepared: Vec::new(),
+        }
+    }
+
+    /// Uploads a parsed `.eepk` package to the GPU.
+    pub fn load_package(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        asset: &VfxPackageAsset,
+    ) {
+        let upload_list = |prefix: &str, imgs: &[RgbaImage]| {
+            let mut texs = Vec::with_capacity(imgs.len());
+            let mut views = Vec::with_capacity(imgs.len());
+            for (i, img) in imgs.iter().enumerate() {
+                let t = upload_rgba(device, queue, &format!("{prefix}-{i}"), img);
+                views.push(t.create_view(&wgpu::TextureViewDescriptor::default()));
+                texs.push(t);
+            }
+            (texs, views)
+        };
+
+        let (particle_textures, particle_views) =
+            upload_list(&format!("{}-ptcl", asset.name), &asset.particle_textures);
+        let (trace_textures, trace_views) =
+            upload_list(&format!("{}-trc", asset.name), &asset.trace_textures);
+
+        let objects: Vec<Option<ObjectGpuResources>> = asset
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let obj = opt.as_ref()?;
+                let (texs, views) = upload_list(&format!("{}-obj{idx}", asset.name), &obj.textures);
+                let mat_names = obj
+                    .emm
+                    .as_ref()
+                    .map(|e| e.materials.iter().map(|m| m.name.clone()).collect())
+                    .unwrap_or_default();
+                Some(ObjectGpuResources {
+                    resource: Arc::new(EmoResource {
+                        emo: Arc::clone(&obj.emo),
+                        obj_motion: obj.obj_motion.clone(),
+                        mat_motion: obj.mat_motion.clone(),
+                        material_names: mat_names,
+                        emm: obj.emm.clone(),
+                    }),
+                    emm: obj.emm.clone(),
+                    _textures: texs,
+                    views,
+                })
+            })
+            .collect();
+
+        log::info!(
+            "VFX package {} {:?}: {} effects, {} ptcl ({} tex), {} trc ({} tex), {} obj, {} cf",
+            asset.name,
+            asset.key,
+            asset.eepk.effects.iter().flatten().count(),
+            asset.particles.iter().flatten().count(),
+            particle_views.len(),
+            asset.traces.iter().flatten().count(),
+            trace_views.len(),
+            objects.iter().flatten().count(),
+            asset.color_fades.iter().flatten().count(),
+        );
+
+        self.packages.insert(
+            asset.key,
+            PackageGpu {
+                eepk: asset.eepk.clone(),
+                particles: asset.particles.clone(),
+                particle_emm: asset.particle_emm.clone(),
+                _particle_textures: particle_textures,
+                particle_views,
+                traces: asset.traces.clone(),
+                trace_emm: asset.trace_emm.clone(),
+                _trace_textures: trace_textures,
+                trace_views,
+                objects,
+                color_fades: asset.color_fades.clone(),
+            },
+        );
+    }
+
+    /// Clears all active VFX instances (e.g. on stage reload or battle reset).
+    pub fn clear_active(&mut self) {
+        self.particles.clear();
+        self.traces.clear();
+        self.objects.clear();
+        self.color_fades.clear();
+    }
+
+    /// Spawns every `SpawnEntry` of `(bank, package_id, effect_id)`.
+    pub fn play(
+        &mut self,
+        params: &PlayVfxParams,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+    ) {
+        let key = (params.bank, params.package_id);
+        let Some(pkg) = self.packages.get(&key) else {
+            return;
+        };
+        let Some(effect) = pkg.eepk.effect(params.effect_id as usize) else {
+            return;
+        };
+        let owner = params.owner_id.and_then(|id| owners.get(&id));
+
+        for spawn in &effect.spawns {
+            let Some(kind) = spawn.pool_kind() else {
+                continue;
+            };
+            let res_idx = spawn.resource_index as usize;
+            let tf = EffectTransform::new(
+                spawn.clone(),
+                params.owner_id,
+                params.place,
+                params.direction,
+                params.extra_euler,
+                params.ground_height,
+                owner,
+                camera,
+                &mut self.rng,
+            );
+            if tf.is_outside_lod_range(camera) {
+                continue;
+            }
+            match kind {
+                PoolKind::Particle => {
+                    if let Some(Some(emp)) = pkg.particles.get(res_idx) {
+                        let seed = self.rng.next_u32();
+                        self.particles.push(ParticleInstance::new(
+                            params.effect_id,
+                            key,
+                            res_idx,
+                            tf,
+                            Arc::clone(emp),
+                            seed,
+                        ));
+                    }
+                }
+                PoolKind::Trace => {
+                    if let Some(Some(etr)) = pkg.traces.get(res_idx) {
+                        self.traces.push(TraceInstance::new(
+                            params.effect_id,
+                            key,
+                            res_idx,
+                            tf,
+                            Arc::clone(etr),
+                        ));
+                    }
+                }
+                PoolKind::Object => {
+                    if let Some(Some(obj)) = pkg.objects.get(res_idx) {
+                        self.objects.push(ObjectInstance::new(
+                            params.effect_id,
+                            key,
+                            res_idx,
+                            tf,
+                            Arc::clone(&obj.resource),
+                        ));
+                    }
+                }
+                PoolKind::ColorFade => {
+                    if let Some(owner_id) = params.owner_id
+                        && let Some(Some(ecf)) = pkg.color_fades.get(res_idx)
+                    {
+                        let delay = spawn.delay_frames.max(0) as f32;
+                        self.color_fades
+                            .entry(owner_id)
+                            .or_default()
+                            .push(ColorFadeInstance::new(
+                                params.effect_id,
+                                Arc::clone(ecf),
+                                delay,
+                            ));
+                    }
+                }
+                PoolKind::Light => {
+                    // Light motions (type 3) — dynamic point lights deferred.
+                }
+            }
+        }
+    }
+
+    /// Stops all effects belonging to `owner_id` (optionally filtered by `(bank, package_id, effect_id)`).
+    pub fn stop_effect(
+        &mut self,
+        owner_id: u32,
+        package_key: Option<(i16, i32)>,
+        effect_id: Option<u32>,
+        mode: i32,
+    ) {
+        for p in &mut self.particles {
+            if p.transform.owner_id == Some(owner_id)
+                && package_key.is_none_or(|k| p.package_key == k)
+                && effect_id.is_none_or(|id| p.effect_id == id)
+            {
+                p.transform.release_or_stop(mode);
+                if p.transform.stopped {
+                    p.stop();
+                }
+            }
+        }
+        for t in &mut self.traces {
+            if t.transform.owner_id == Some(owner_id)
+                && package_key.is_none_or(|k| t.package_key == k)
+                && effect_id.is_none_or(|id| t.effect_id == id)
+            {
+                t.transform.release_or_stop(mode);
+                if t.transform.stopped {
+                    t.stop();
+                }
+            }
+        }
+        for o in &mut self.objects {
+            if o.transform.owner_id == Some(owner_id)
+                && package_key.is_none_or(|k| o.package_key == k)
+                && effect_id.is_none_or(|id| o.effect_id == id)
+            {
+                o.transform.release_or_stop(mode);
+            }
+        }
+        if let Some(cf) = self.color_fades.get_mut(&owner_id) {
+            cf.stop(effect_id);
+        }
+    }
+
+    /// Advances all active VFX by `delta_frames` (1.0 = one 60fps tick).
+    pub fn update(
+        &mut self,
+        delta_frames: f32,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+    ) {
+        for p in &mut self.particles {
+            let owner = p.transform.owner_id.and_then(|id| owners.get(&id));
+            let step = p.transform.update(delta_frames, owner, camera);
+            p.update(step);
+        }
+        self.particles.retain(|p| !p.finished);
+
+        for t in &mut self.traces {
+            let owner = t.transform.owner_id.and_then(|id| owners.get(&id));
+            let step = t.transform.update(delta_frames, owner, camera);
+            t.update(step, owner, camera);
+        }
+        self.traces.retain(|t| !t.finished);
+
+        for o in &mut self.objects {
+            let owner = o.transform.owner_id.and_then(|id| owners.get(&id));
+            let step = o.transform.update(delta_frames, owner, camera);
+            o.update(step);
+        }
+        self.objects.retain(|o| !o.finished);
+
+        for cf in self.color_fades.values_mut() {
+            cf.update(delta_frames);
+        }
+    }
+
+    /// Active `#ECF` fade colors for a fighter (feeds `CharaGpu::update_game_constants_with_fade`).
+    pub fn fighter_fade(&self, fighter_id: u32) -> FadeColors {
+        self.color_fades
+            .get(&fighter_id)
+            .map(OwnerColorFades::evaluate)
+            .unwrap_or_default()
+    }
+
+    /// Builds dynamic vertex/index buffers and updates shader constant buffers for this frame.
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneView,
+        camera: &VfxCamera,
+        mut game_shaders: Option<&mut GameShaderCache>,
+    ) {
+        self.prepared.clear();
+        self.fallback_buffers.clear();
+        let mut vertices: Vec<VfxVertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        type DrawSlotKey = ((i16, i32), u8, usize, String, u16, u16);
+        let mut slot_counts: HashMap<DrawSlotKey, u16> = HashMap::new();
+        let mut alloc_key = |package_key: (i16, i32),
+                             pool: u8,
+                             resource_index: usize,
+                             material_name: String,
+                             tex0: u16,
+                             tex1: u16| {
+            let base = (
+                package_key,
+                pool,
+                resource_index,
+                material_name.clone(),
+                tex0,
+                tex1,
+            );
+            let slot = *slot_counts
+                .entry(base)
+                .and_modify(|c| *c = c.saturating_add(1))
+                .or_insert(0);
+            VfxDrawKey {
+                package_key,
+                pool,
+                resource_index,
+                material_name,
+                tex0,
+                tex1,
+                slot,
+            }
+        };
+
+        // 1. `#EMO` Objects
+        for obj in &self.objects {
+            let batches = obj.build_meshes();
+            let elapsed = obj.elapsed_normalized();
+            for b in batches {
+                let base_vertex = vertices.len() as i32;
+                let first_index = indices.len() as u32;
+                let index_count = b.indices.len() as u32;
+                vertices.extend_from_slice(&b.vertices);
+                indices.extend_from_slice(&b.indices);
+                let tex0 = b
+                    .tex_defs
+                    .first()
+                    .map_or(u16::MAX, |t| t.texture_index as u16);
+                let tex1 = b
+                    .tex_defs
+                    .get(1)
+                    .map_or(u16::MAX, |t| t.texture_index as u16);
+                let key = alloc_key(
+                    obj.package_key,
+                    0,
+                    obj.resource_index,
+                    b.material_name,
+                    tex0,
+                    tex1,
+                );
+                let tiles: Vec<[f32; 2]> =
+                    b.tex_defs.iter().map(|t| [t.tile_u, t.tile_v]).collect();
+                self.prepared.push(PreparedDraw {
+                    key,
+                    model: obj.transform.world_matrix,
+                    elapsed_time: elapsed,
+                    anim: b.anim,
+                    tiles,
+                    first_index,
+                    index_count,
+                    base_vertex,
+                });
+            }
+        }
+
+        // 2. `#ETR` Traces
+        for trc in &self.traces {
+            let batches = trc.build_batches();
+            let elapsed = trc.elapsed_normalized();
+            let emm = self
+                .packages
+                .get(&trc.package_key)
+                .and_then(|p| p.trace_emm.as_ref());
+            for b in batches {
+                let base_vertex = vertices.len() as i32;
+                let first_index = indices.len() as u32;
+                let index_count = b.indices.len() as u32;
+                vertices.extend_from_slice(&b.vertices);
+                indices.extend_from_slice(&b.indices);
+                let mat_name = emm
+                    .and_then(|e| {
+                        (b.material_index >= 0)
+                            .then(|| e.materials.get(b.material_index as usize))
+                            .flatten()
+                    })
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                let tex0 = b.texture_indices.first().map_or(u16::MAX, |&t| t as u16);
+                let tex1 = b.texture_indices.get(1).map_or(u16::MAX, |&t| t as u16);
+                let key = alloc_key(trc.package_key, 2, 0, mat_name, tex0, tex1);
+                self.prepared.push(PreparedDraw {
+                    key,
+                    model: trc.transform.world_matrix,
+                    elapsed_time: elapsed,
+                    anim: MaterialAnimOverrides::default(),
+                    tiles: Vec::new(),
+                    first_index,
+                    index_count,
+                    base_vertex,
+                });
+            }
+        }
+
+        // 3. `#EMP` Particles (vertices are already in world space)
+        for ptcl in &self.particles {
+            let batches = ptcl.build_batches(camera);
+            let emm = self
+                .packages
+                .get(&ptcl.package_key)
+                .and_then(|p| p.particle_emm.as_ref());
+            for b in batches {
+                let base_vertex = vertices.len() as i32;
+                let first_index = indices.len() as u32;
+                let index_count = b.indices.len() as u32;
+                vertices.extend_from_slice(&b.vertices);
+                indices.extend_from_slice(&b.indices);
+                let mat_name = emm
+                    .and_then(|e| {
+                        (b.material_index >= 0)
+                            .then(|| e.materials.get(b.material_index as usize))
+                            .flatten()
+                    })
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                let tex0 = b.texture_index.map_or(u16::MAX, u16::from);
+                let tex1 = b.texture_index2.map_or(u16::MAX, u16::from);
+                let key = alloc_key(ptcl.package_key, 1, 0, mat_name, tex0, tex1);
+                self.prepared.push(PreparedDraw {
+                    key,
+                    model: Mat4::IDENTITY,
+                    elapsed_time: 0.0,
+                    anim: MaterialAnimOverrides::default(),
+                    tiles: Vec::new(),
+                    first_index,
+                    index_count,
+                    base_vertex,
+                });
+            }
+        }
+
+        if vertices.is_empty() || indices.is_empty() {
+            return;
+        }
+
+        // Grow dynamic buffers if needed
+        if vertices.len() > self.vertex_cap {
+            self.vertex_cap = vertices.len().next_power_of_two();
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vfx-dynamic-vb"),
+                size: (self.vertex_cap * std::mem::size_of::<VfxVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if indices.len() > self.index_cap {
+            self.index_cap = indices.len().next_power_of_two();
+            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vfx-dynamic-ib"),
+                size: (self.index_cap * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
+
+        // Build/update shader draws
+        let view_proj = scene.projection * scene.view;
+        for draw in &self.prepared {
+            let key = &draw.key;
+            if !self.draw_cache.contains_key(key) {
+                let cached = build_cached_draw(
+                    device,
+                    &self.packages,
+                    key,
+                    &draw.tiles,
+                    &self.scene_textures,
+                    &self.scene_depth,
+                    &self.scene_color,
+                    &self.white_view,
+                    &self.linear_sampler,
+                    &self.clamp_sampler,
+                    game_shaders.as_deref_mut(),
+                );
+                self.draw_cache.insert(key.clone(), cached);
+            }
+            let cached = self.draw_cache.get_mut(key).unwrap();
+            let frame = FrameConstants {
+                view: scene.view,
+                projection: scene.projection,
+                model: draw.model,
+                eye: scene.eye,
+                shadow: &scene.shadow,
+                lighting: scene.lighting,
+                light: scene.lighting.stage_light,
+                hemisphere: scene.lighting.stage_hemisphere,
+                time: scene.time,
+                elapsed_time: draw.elapsed_time,
+                fade: FadeColors::default(),
+                screen: scene.screen,
+                skin: &[],
+                overrides: scene.overrides,
+            };
+            if let Some(g) = &mut cached.game {
+                g.set_anim_overrides(draw.anim);
+                cached.shared.update(queue, &frame);
+                g.update(queue, &frame);
+            } else {
+                let mvp = view_proj * draw.model;
+                let u = FallbackUniform {
+                    view_proj: mvp.to_cols_array_2d(),
+                    color_tint: draw.anim.colors[0].unwrap_or(cached.fallback_tint),
+                };
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("vfx-fb-u"),
+                    contents: bytemuck::bytes_of(&u),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let view = lookup_tex_view(&self.packages, key, cached.fallback_tex_idx)
+                    .unwrap_or(&self.white_view);
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vfx-fb-bg"),
+                    layout: &self.fallback.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                    ],
+                });
+                self.fallback_buffers.push((buf, bg));
+            }
+        }
+    }
+
+    /// Draws all prepared VFX into the active main scene render pass.
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if self.prepared.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+
+        let mut fb_idx = 0usize;
+        for draw in &self.prepared {
+            let Some(cached) = self.draw_cache.get(&draw.key) else {
+                continue;
+            };
+            let range = draw.first_index..draw.first_index + draw.index_count;
+            if let Some(g) = &cached.game {
+                pass.set_pipeline(&g.pipeline);
+                pass.set_bind_group(0, &g.bind_group, &[]);
+                pass.draw_indexed(range, draw.base_vertex, 0..1);
+            } else if let Some((_, bg)) = self.fallback_buffers.get(fb_idx) {
+                fb_idx += 1;
+                pass.set_pipeline(self.fallback.for_blend(cached.fallback_blend));
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw_indexed(range, draw.base_vertex, 0..1);
+            }
+        }
+    }
+
+    pub fn has_draws(&self) -> bool {
+        !self.prepared.is_empty()
+    }
+
+    /// Captures the rendered scene color so refractive VFX shaders can sample
+    /// `Texture_SamplerCurrentScene`.
+    pub fn capture_scene_color(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+    ) {
+        self.scene_color.capture(device, encoder, color);
+    }
+
+    pub fn active_counts(&self) -> (usize, usize, usize) {
+        (self.particles.len(), self.traces.len(), self.objects.len())
+    }
+}
+
+fn lookup_material<'a>(
+    packages: &'a HashMap<(i16, i32), PackageGpu>,
+    key: &VfxDrawKey,
+) -> Option<&'a EmmMaterial> {
+    let pkg = packages.get(&key.package_key)?;
+    let emm = match key.pool {
+        0 => pkg
+            .objects
+            .get(key.resource_index)?
+            .as_ref()?
+            .emm
+            .as_ref()?,
+        1 => pkg.particle_emm.as_ref()?,
+        2 => pkg.trace_emm.as_ref()?,
+        _ => return None,
+    };
+    emm.find(&key.material_name).or_else(|| {
+        (!key.material_name.is_empty())
+            .then(|| emm.materials.first())
+            .flatten()
+    })
+}
+
+fn lookup_tex_view<'a>(
+    packages: &'a HashMap<(i16, i32), PackageGpu>,
+    key: &VfxDrawKey,
+    idx: Option<usize>,
+) -> Option<&'a wgpu::TextureView> {
+    let idx = idx?;
+    let pkg = packages.get(&key.package_key)?;
+    match key.pool {
+        0 => pkg
+            .objects
+            .get(key.resource_index)?
+            .as_ref()?
+            .views
+            .get(idx),
+        1 => pkg.particle_views.get(idx),
+        2 => pkg.trace_views.get(idx),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cached_draw(
+    device: &wgpu::Device,
+    packages: &HashMap<(i16, i32), PackageGpu>,
+    key: &VfxDrawKey,
+    tiles: &[[f32; 2]],
+    scene: &SceneTextures,
+    scene_depth: &SceneDepth,
+    scene_color: &SceneColor,
+    white: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    clamp_sampler: &wgpu::Sampler,
+    game_shaders: Option<&mut GameShaderCache>,
+) -> CachedVfxDraw {
+    let emm = lookup_material(packages, key);
+    let state = MaterialState::from_emm(emm);
+    let fallback_blend = if emm.is_some() {
+        state.blend
+    } else {
+        Blend::Alpha
+    };
+    let fallback_tint = [
+        emm.and_then(|m| m.param("MatCol0R"))
+            .map_or(1.0, |p| p.as_f32()),
+        emm.and_then(|m| m.param("MatCol0G"))
+            .map_or(1.0, |p| p.as_f32()),
+        emm.and_then(|m| m.param("MatCol0B"))
+            .map_or(1.0, |p| p.as_f32()),
+        emm.and_then(|m| m.param("MatCol0A"))
+            .map_or(1.0, |p| p.as_f32()),
+    ];
+    let tex0 = (key.tex0 != u16::MAX).then_some(key.tex0 as usize);
+    let tex1 = (key.tex1 != u16::MAX).then_some(key.tex1 as usize);
+
+    let mut shared = SharedCbuffers::default();
+    let game = emm
+        .filter(|e| !e.shader.is_empty())
+        .and_then(|e| game_shaders?.technique(device, &e.shader, VertexSource::Vfx))
+        .and_then(|technique| {
+            let mat = DrawMaterial {
+                emm: emm.cloned(),
+                tiles: tiles.to_vec(),
+                mirrored: false,
+                anim: MaterialAnimOverrides::default(),
+            };
+            GameDraw::new(
+                device,
+                technique,
+                mat,
+                &mut shared,
+                scene,
+                |b| {
+                    let name = b.name.as_deref().unwrap_or("");
+                    if name.ends_with("SamplerAlphaDepth") {
+                        return Some(&scene_depth.view);
+                    }
+                    if name.ends_with("SamplerCurrentScene") {
+                        return Some(&scene_color.view);
+                    }
+                    if name.ends_with("SamplerProjectionMap") {
+                        return Some(&scene.empty);
+                    }
+                    let slot = name
+                        .split_once("ImageSampler")
+                        .and_then(|(_, n)| n.parse::<usize>().ok())
+                        .unwrap_or(b.register as usize);
+                    let wanted = match slot {
+                        0 => tex0,
+                        1 => tex1.or(tex0),
+                        _ => tex0,
+                    };
+                    Some(lookup_tex_view(packages, key, wanted).unwrap_or(white))
+                },
+                |b| {
+                    let name = b.name.as_deref().unwrap_or("");
+                    if name.ends_with("SamplerCurrentScene")
+                        || name.ends_with("SamplerAlphaDepth")
+                        || key.pool == 1
+                    {
+                        Some(clamp_sampler)
+                    } else {
+                        Some(sampler)
+                    }
+                },
+            )
+        });
+
+    CachedVfxDraw {
+        game,
+        fallback_blend,
+        fallback_tint,
+        fallback_tex_idx: tex0,
+        shared,
+    }
+}
+
+fn upload_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    img: &RgbaImage,
+) -> wgpu::Texture {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: img.width.max(1),
+            height: img.height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: img.mips.len().max(1) as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    write_mips(queue, &tex, 0, img);
+    tex
+}

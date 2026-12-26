@@ -109,6 +109,18 @@ pub mod damage_type {
     pub const NO_REACTION_1D: u16 = 0x1D;
 }
 
+/// One hit-effect slot inside a [`BdmSubEntry`] (`MobStatusEffects::Entry`,
+/// 8 bytes at `+0x10`, `+0x18`, `+0x20` of `BdmSubEntry::raw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BdmHitEffect {
+    /// Effect ID in `BTL_CMN.eepk` (or skill/chara bank), or `< 0` for none.
+    pub effect_id: i16,
+    /// Bone/place sub-selector (`m_bone02`).
+    pub bone: i16,
+    /// Effect bank/place (`m_place04`: `0` = `BTL_CMN`, `6` = skill, etc.).
+    pub place: i32,
+}
+
 /// One version of a hit (`BdmSubEntry`, 0x80 bytes).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BdmSubEntry {
@@ -248,6 +260,24 @@ impl BdmSubEntry {
     /// Slow-motion duration for the victim (`MobHitEntry::m_stop76`, `+0x76`), in frames.
     pub fn victim_slow_frames(&self) -> u16 {
         u16::from_le_bytes([self.raw[0x76], self.raw[0x77]])
+    }
+
+    /// Three hit-effect slots (`MobStatusEffects::m_entries10[0..3]` at `+0x10`,
+    /// `+0x18`, `+0x20`, read by `Mob::Func0E2620` / `Mob::Func0E1C30`).
+    pub fn hit_effects(&self) -> [BdmHitEffect; 3] {
+        std::array::from_fn(|i| {
+            let o = 0x10 + i * 8;
+            BdmHitEffect {
+                effect_id: i16::from_le_bytes([self.raw[o], self.raw[o + 1]]),
+                bone: i16::from_le_bytes([self.raw[o + 2], self.raw[o + 3]]),
+                place: i32::from_le_bytes([
+                    self.raw[o + 4],
+                    self.raw[o + 5],
+                    self.raw[o + 6],
+                    self.raw[o + 7],
+                ]),
+            }
+        })
     }
 
     /// Slow-motion speed scale for the attacker (`MobHitEntry::m_stop78`, `+0x78`).

@@ -16,8 +16,8 @@ use toki_sim::mob_action::anim_flags::pinned_axes;
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
-    Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, MaterialState, SceneTextures,
-    SharedCbuffers, TextureRole, VertexSource, texture_role, write_mips,
+    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, MaterialState,
+    SceneTextures, SharedCbuffers, TextureRole, VertexSource, texture_role, write_mips,
 };
 
 pub const MAX_BONES: usize = 192;
@@ -232,6 +232,7 @@ impl CharaPipeline {
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
+    bind_world: Vec<Mat4>,
     ean: Option<Arc<Ean>>,
     sequencer: Option<AnimationSequencer>,
     /// Borrowed attacker `#EAN` and sequencer while this character is grabbed
@@ -453,6 +454,7 @@ impl CharaGpu {
                         emm: d.emm.clone(),
                         tiles: m.tiles.to_vec(),
                         mirrored: false,
+                        anim: Default::default(),
                     };
                     GameDraw::new(
                         device,
@@ -547,9 +549,12 @@ impl CharaGpu {
             asset.idle_clip().map(|c| c.name.as_str())
         );
 
+        let bind_world: Vec<Mat4> = asset.inv_bind.iter().map(|m| m.inverse()).collect();
+
         Self {
             skeleton: asset.skeleton.clone(),
             inv_bind: asset.inv_bind.clone(),
+            bind_world,
             ean,
             sequencer,
             borrowed_ean: None,
@@ -588,6 +593,16 @@ impl CharaGpu {
     /// Refills the game shaders' constant buffers for this frame (after
     /// [`Self::update_pose`]).
     pub fn update_game_constants(&mut self, queue: &wgpu::Queue, view: &SceneView) {
+        self.update_game_constants_with_fade(queue, view, FadeColors::default());
+    }
+
+    /// Refills the game shaders' constant buffers with an active `#ECF` color fade.
+    pub fn update_game_constants_with_fade(
+        &mut self,
+        queue: &wgpu::Queue,
+        view: &SceneView,
+        fade: FadeColors,
+    ) {
         let frame = FrameConstants {
             view: view.view,
             projection: view.projection,
@@ -598,6 +613,8 @@ impl CharaGpu {
             light: view.lighting.chara_light_world(view.view),
             hemisphere: view.lighting.chara_hemisphere,
             time: view.time,
+            elapsed_time: 0.0,
+            fade,
             screen: view.screen,
             skin: &self.skin,
             overrides: view.overrides,
@@ -606,6 +623,49 @@ impl CharaGpu {
         for g in self.draws.iter_mut().filter_map(|d| d.game.as_mut()) {
             g.update(queue, &frame);
         }
+    }
+
+    /// World matrix of this fighter from the last [`Self::update_pose`].
+    pub fn world_matrix(&self) -> Mat4 {
+        self.model
+    }
+
+    /// World-space transform of a bone by exact or case-insensitive name.
+    pub fn bone_world_matrix(&self, name: &str) -> Option<Mat4> {
+        let idx = self
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))?;
+        let skin = self.skin.get(idx).copied().unwrap_or(Mat4::IDENTITY);
+        let bind = self.bind_world.get(idx).copied().unwrap_or(Mat4::IDENTITY);
+        Some(self.model * skin * bind)
+    }
+
+    /// Model-space local bind position of a bone (for `kOwnerScalesBone` / `kLowerByBone`).
+    pub fn bone_local_position(&self, name: &str) -> Option<glam::Vec3> {
+        let idx = self
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(name))?;
+        Some(glam::Vec3::from_slice(
+            &self.skeleton.bones[idx].relative.position[..3],
+        ))
+    }
+
+    /// All posed bone world matrices keyed by bone name (for `VfxOwnerState`).
+    pub fn bone_world_matrices(&self) -> Vec<(String, Mat4)> {
+        self.skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let skin = self.skin.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                let bind = self.bind_world.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                (b.name.clone(), self.model * skin * bind)
+            })
+            .collect()
     }
 
     /// Switches the active `#EAN` clip with an optional cross-fade duration in seconds.

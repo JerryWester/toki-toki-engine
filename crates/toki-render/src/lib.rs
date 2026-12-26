@@ -11,6 +11,7 @@ pub mod scene_depth;
 pub mod screen_reflection;
 pub mod shadow;
 pub mod stage;
+pub mod vfx;
 
 #[cfg(test)]
 mod shader_tests;
@@ -35,6 +36,9 @@ use crate::scene_depth::SceneDepth;
 use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::stage::StageGpu;
+use crate::vfx::battle::BattleVfxObserver;
+use crate::vfx::effect::{VfxCamera, VfxOwnerState};
+use crate::vfx::{VfxPackageAsset, VfxSystem};
 
 /// Cross-fade between two action clips. BAC animation items carry their own
 /// blend time, which is not read yet.
@@ -70,6 +74,8 @@ pub struct Renderer {
     environment_toon: Option<RgbaImage>,
     /// The game's own shaders, when the loader found them in `data.cpk`.
     game_shaders: Option<GameShaderCache>,
+    vfx: VfxSystem,
+    vfx_observer: BattleVfxObserver,
 }
 
 /// The wgpu instance settings that the app and the tools share.
@@ -194,17 +200,16 @@ impl Renderer {
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
         let screen_reflection = ScreenReflection::new(&device);
         let scene_depth = SceneDepth::new(&device);
-        let chara_pipeline = CharaPipeline::new(
-            &device,
-            &SceneTargets {
-                camera_bgl: &camera_bgl,
-                color_format: SCENE_FORMAT,
-                depth_format: DEPTH_FORMAT,
-                shadow: &shadow,
-                reflection: &reflection,
-                depth: &scene_depth,
-            },
-        );
+        let scene_targets = SceneTargets {
+            camera_bgl: &camera_bgl,
+            color_format: SCENE_FORMAT,
+            depth_format: DEPTH_FORMAT,
+            shadow: &shadow,
+            reflection: &reflection,
+            depth: &scene_depth,
+        };
+        let chara_pipeline = CharaPipeline::new(&device, &scene_targets);
+        let vfx = VfxSystem::new(&device, &queue, &scene_targets);
 
         Ok(Self {
             surface,
@@ -227,6 +232,8 @@ impl Renderer {
             lighting,
             environment_toon: None,
             game_shaders: None,
+            vfx,
+            vfx_observer: BattleVfxObserver::default(),
         })
     }
 
@@ -279,6 +286,35 @@ impl Renderer {
     /// Translations to save for the next run, if there are new ones.
     pub fn take_unsaved_shaders(&mut self) -> Option<Vec<u8>> {
         self.game_shaders.as_mut()?.wgsl_cache().take_unsaved()
+    }
+
+    /// Uploads a parsed `.eepk` VFX package to the GPU.
+    pub fn load_vfx_package(&mut self, asset: &VfxPackageAsset) {
+        self.vfx.load_package(&self.device, &self.queue, asset);
+    }
+
+    /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
+    pub fn set_aura_setting(&mut self, aur: toki_formats::aur::AurFile) {
+        self.vfx_observer.set_aur(aur);
+    }
+
+    /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
+    pub fn reset_vfx_for_stage(&mut self, stage_vfx_id: i32) {
+        self.vfx.clear_active();
+        self.vfx_observer.reset();
+        self.vfx_observer.set_stage_vfx_id(stage_vfx_id);
+    }
+
+    /// Associates a fighter ID with its CMS ID, costume, and character `.eepk` ID.
+    pub fn register_vfx_fighter(
+        &mut self,
+        fighter_id: u32,
+        chara_cms_id: u32,
+        costume: u32,
+        chara_vfx_id: i32,
+    ) {
+        self.vfx_observer
+            .register_fighter(fighter_id, chara_cms_id, costume, chara_vfx_id);
     }
 
     /// Uploads a skinned character model for the fighter with `fighter_id`.
@@ -384,6 +420,7 @@ impl Renderer {
 
             // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
             let anim_frame = world.elapsed_seconds() * 60.0;
+            let mut vfx_owners: HashMap<u32, VfxOwnerState> = HashMap::new();
             for fighter in &world.fighters {
                 let borrowed = fighter.grab_anim_owner().and_then(|owner_id| {
                     self.characters
@@ -399,12 +436,6 @@ impl Renderer {
                     let middle = Vec3::Y * FIGHTER_HALF_HEIGHT;
                     let model =
                         Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
-                    // Pose the clip the fighter's BAC action is playing, at
-                    // the sim's frame; without one, keep the idle loop.
-                    // The body has just taken over the last clip's turn, so
-                    // blending from the old pose would spin it. The game
-                    // drops the blend for any turn; a small one hardly
-                    // shows.
                     let blend = if fighter.root_turn().abs() > ROOT_TURN_NO_BLEND {
                         0.0
                     } else {
@@ -426,9 +457,45 @@ impl Renderer {
                         _ => anim_frame,
                     };
                     chara.update_pose(&self.queue, model, frame);
-                    chara.update_game_constants(&self.queue, &scene);
+                    vfx_owners.insert(
+                        fighter.id,
+                        VfxOwnerState {
+                            fighter_id: fighter.id,
+                            world_matrix: model,
+                            position: fighter.position,
+                            forward: fighter.facing.normalize_or(Vec3::NEG_Z),
+                            up: (turn * Vec3::Y).normalize_or(Vec3::Y),
+                            ground_height: fighter.position.y
+                                - FIGHTER_HALF_HEIGHT
+                                - fighter.altitude(),
+                            scale: Vec3::ONE,
+                            visible: !fighter.mob_action.is_hidden(),
+                            time_scale: fighter.mob_action.anim_speed().max(0.0),
+                            bones: chara.bone_world_matrices(),
+                        },
+                    );
                 }
             }
+
+            // Observe battle triggers & advance VFX before updating character shader constants
+            // so `#ECF` ColorFade effects apply on the very same frame.
+            let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
+            self.vfx_observer
+                .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
+
+            for fighter in &world.fighters {
+                if let Some(chara) = self.characters.get_mut(&fighter.id) {
+                    let fade = self.vfx.fighter_fade(fighter.id);
+                    chara.update_game_constants_with_fade(&self.queue, &scene, fade);
+                }
+            }
+            self.vfx.prepare(
+                &self.device,
+                &self.queue,
+                &scene,
+                &vfx_camera,
+                self.game_shaders.as_mut(),
+            );
 
             let mut pass = self
                 .shadow
@@ -477,14 +544,19 @@ impl Renderer {
                 }
             }
 
-            if stage.needs_scene_depth() {
+            if stage.needs_scene_depth() || self.vfx.has_draws() {
                 drop(pass);
                 self.scene_depth
                     .capture(&self.device, &mut encoder, &self.depth_view);
+                if self.vfx.has_draws() {
+                    self.vfx
+                        .capture_scene_color(&self.device, &mut encoder, color);
+                }
                 pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
             }
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
+            self.vfx.draw(&mut pass);
             drop(pass);
 
             self.post.draw(&mut encoder, &view);
