@@ -3,7 +3,7 @@
 //! Every tick, after the fighters have moved, the live hitbox items (BAC type
 //! 0x01) of each fighter's action become world-space shapes and are tested
 //! against the other fighters' bodies. What touches ends up in
-//! [`crate::BattleWorld::hits`]. Nothing reacts to a hit yet.
+//! [`crate::BattleWorld::hits`]. [`crate::damage`] works out what the hits do.
 //!
 //! From the decomp:
 //!
@@ -404,26 +404,30 @@ const FROM_BEHIND: f32 = 0.258_819;
 fn bdm_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> usize {
     let flat = Vec3::new(direction.x, 0.0, direction.z).normalize_or_zero();
     let from_behind = flat.dot(victim.facing) > FROM_BEHIND;
+    match victim.mob_action.active_invulnerability() {
+        Some(0x0D) => return state_index::GUARD,
+        Some(5 | 0x15) if !ignore_guard_status => return state_index::GUARD,
+        _ => {}
+    }
     match victim.state.id {
         MobStateId::Bound => state_index::BOUND,
         MobStateId::Down => state_index::DOWN,
-        MobStateId::Stun | MobStateId::GuardBreak => state_index::DISABLED,
-        MobStateId::BlowDown
+        // The states 0x27 to 0x2d, for which `Stun` stands in.
+        MobStateId::Stun if matches!(victim.damage.last_bdm_type, 0x0C | 0x0E..=0x11 | 0x1F) => {
+            state_index::DISABLED
+        }
+        state if state.is_stagger_state() => state_index::DISABLED,
+        MobStateId::DamageAir
+        | MobStateId::BlowDown
         | MobStateId::SpinDown
-        | MobStateId::FloatDown
-        | MobStateId::WallDown => {
+        | MobStateId::FloatDown => {
             if matches!(victim.damage.last_bdm_type, 6 | 0x15) {
                 state_index::KNOCKED_AWAY_TYPE_6
             } else {
                 state_index::KNOCKED_AWAY
             }
         }
-        MobStateId::DamageAir => state_index::KNOCKED_AWAY,
-        MobStateId::Guard | MobStateId::DamageGuard
-            if !from_behind && !ignore_guard_status && !victim.stats.is_stamina_broken() =>
-        {
-            state_index::GUARD
-        }
+        MobStateId::Guard | MobStateId::DamageGuard if !from_behind => state_index::GUARD,
         MobStateId::Skill => {
             if from_behind {
                 state_index::SKILL_FROM_BEHIND

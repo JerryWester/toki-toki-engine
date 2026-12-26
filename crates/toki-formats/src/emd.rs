@@ -77,7 +77,7 @@ pub enum TextureAddress {
 
 impl TextureAddress {
     /// `EmMeshGroup::updateSamplers`' address table.
-    fn from_nibble(mode: u8) -> Self {
+    pub(crate) fn from_nibble(mode: u8) -> Self {
         match mode {
             1 => Self::Mirror,
             2 => Self::Clamp,

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use toki_formats::chara::{CharaAsset, CharaTexture};
 use toki_formats::dds::RgbaImage;
 use toki_formats::ean::{
@@ -25,6 +25,10 @@ pub const MAX_BONES: usize = 192;
 use crate::camera::{SceneTargets, SceneView};
 use crate::shadow::ShadowMap;
 use crate::stage::address_mode;
+
+/// The bone a clip carries the body with, and the one the body tilts about.
+const ROOT_BONE: &str = "b_C_Base";
+const PELVIS_BONE: &str = "b_C_Pelvis";
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -227,6 +231,14 @@ impl CharaPipeline {
     }
 }
 
+/// How an action's clip takes over from the last one. Kept by the sim
+/// (`MobAction::blend_weight`, `MobAction::root_shift`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ActionBlend {
+    pub weight: f32,
+    pub root_shift: Vec3,
+}
+
 /// One uploaded skinned character with its own skeleton, full `#EAN` animation bank,
 /// `AnimationSequencer`, cross-fade blender, and GPU pose buffer.
 pub struct CharaGpu {
@@ -250,6 +262,7 @@ pub struct CharaGpu {
     /// and the axes it is held on.
     action_clip: Option<(i16, usize, Option<u32>)>,
     pin_axes: u32,
+    action_blend: ActionBlend,
     blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
     pose_bind_group: wgpu::BindGroup,
@@ -565,6 +578,7 @@ impl CharaGpu {
             active_bank: 5,
             action_clip: None,
             pin_axes: 0,
+            action_blend: ActionBlend::default(),
             blender,
             pose_buffer,
             pose_bind_group,
@@ -593,17 +607,17 @@ impl CharaGpu {
     /// Refills the game shaders' constant buffers for this frame (after
     /// [`Self::update_pose`]).
     pub fn update_game_constants(&mut self, queue: &wgpu::Queue, view: &SceneView) {
-        self.update_game_constants_with_fade(queue, view, FadeColors::default());
+        self.update_game_constants_with_fade(queue, view, |_| FadeColors::default());
     }
 
-    /// Refills the game shaders' constant buffers with an active `#ECF` color fade.
+    /// Refills the game shaders' constant buffers with the `#ECF` color fade of each material.
     pub fn update_game_constants_with_fade(
         &mut self,
         queue: &wgpu::Queue,
         view: &SceneView,
-        fade: FadeColors,
+        fade: impl Fn(&str) -> FadeColors,
     ) {
-        let frame = FrameConstants {
+        let mut frame = FrameConstants {
             view: view.view,
             projection: view.projection,
             model: self.model,
@@ -614,13 +628,14 @@ impl CharaGpu {
             hemisphere: view.lighting.chara_hemisphere,
             time: view.time,
             elapsed_time: 0.0,
-            fade,
+            fade: FadeColors::default(),
             screen: view.screen,
             skin: &self.skin,
             overrides: view.overrides,
         };
         self.shared_cbuffers.update(queue, &frame);
         for g in self.draws.iter_mut().filter_map(|d| d.game.as_mut()) {
+            frame.fade = fade(g.material_name());
             g.update(queue, &frame);
         }
     }
@@ -642,16 +657,21 @@ impl CharaGpu {
         Some(self.model * skin * bind)
     }
 
-    /// Model-space local bind position of a bone (for `kOwnerScalesBone` / `kLowerByBone`).
-    pub fn bone_local_position(&self, name: &str) -> Option<glam::Vec3> {
-        let idx = self
-            .skeleton
+    /// Where each posed bone is relative to its parent, in the order of
+    /// [`Self::bone_world_matrices`].
+    pub fn bone_offsets(&self, bones: &[(String, Mat4)]) -> Vec<glam::Vec3> {
+        self.skeleton
             .bones
             .iter()
-            .position(|b| b.name.eq_ignore_ascii_case(name))?;
-        Some(glam::Vec3::from_slice(
-            &self.skeleton.bones[idx].relative.position[..3],
-        ))
+            .zip(bones)
+            .map(|(b, (_, world))| {
+                let parent = b
+                    .parent
+                    .and_then(|p| bones.get(p))
+                    .map_or(self.model, |(_, m)| *m);
+                parent.inverse().transform_point3(world.w_axis.truncate())
+            })
+            .collect()
     }
 
     /// All posed bone world matrices keyed by bone name (for `VfxOwnerState`).
@@ -681,27 +701,17 @@ impl CharaGpu {
     /// Plays the clip a BAC animation item names: `ean_type` 0 is
     /// `CMN.ean`, 5 the character's own. The sim drives the frame (see
     /// [`Self::update_pose`]), so the clip never loops on its own. Changing
-    /// clips cross-fades over `blend_sec`. `flags` are the item's BAC flags:
+    /// clips cross-fades as `blend` says. `flags` are the item's BAC flags:
     /// on their `pinned_axes` the sim moves the body, or nothing does, so
-    /// the pose keeps `b_C_Base` at its bind position there. Returns false when that bank or clip is not loaded.
-    pub fn play_action_clip(
-        &mut self,
-        ean_type: i16,
-        clip_id: usize,
-        flags: u32,
-        blend_sec: f32,
-    ) -> bool {
-        self.play_action_clip_with_owner(ean_type, clip_id, flags, blend_sec, None)
-    }
-
-    /// Like [`Self::play_action_clip`], optionally borrowing another character's
+    /// the pose keeps `b_C_Base` at its bind position there. Returns false
+    /// when that bank or clip is not loaded. Can borrow another character's
     /// `#EAN` bank for `ean_type == 5` (used by grab victims in `LockSkillDamage`).
     pub fn play_action_clip_with_owner(
         &mut self,
         ean_type: i16,
         clip_id: usize,
         flags: u32,
-        blend_sec: f32,
+        blend: ActionBlend,
         borrowed: Option<(u32, Arc<Ean>)>,
     ) -> bool {
         let mut borrowed_owner = None;
@@ -730,6 +740,7 @@ impl CharaGpu {
             return false;
         }
         self.pin_axes = pinned_axes(flags);
+        self.action_blend = blend;
         let key = (ean_type, clip_id, borrowed_owner);
         if self.action_clip == Some(key) {
             self.use_borrowed = borrowed_owner.is_some();
@@ -737,7 +748,7 @@ impl CharaGpu {
             return true;
         }
         if self.action_clip.is_some() {
-            self.blender.start_transition(blend_sec);
+            self.blender.capture();
         }
         self.action_clip = Some(key);
         self.active_bank = ean_type;
@@ -750,7 +761,15 @@ impl CharaGpu {
 
     /// Evaluates the active animation pose at `frame` via `AnimationSequencer` +
     /// `SkeletonAnimator::Visit` and uploads its world & bone skinning matrices.
-    pub fn update_pose(&mut self, queue: &wgpu::Queue, model: Mat4, frame: f32) {
+    /// `stand` puts the body in the world; `pitch` tilts it about its pelvis
+    /// (`Chara::vf03`, 0x1402861b0). Returns the two together.
+    pub fn update_pose(
+        &mut self,
+        queue: &wgpu::Queue,
+        stand: Mat4,
+        pitch: f32,
+        frame: f32,
+    ) -> Mat4 {
         let (ean, seq): (Option<&Ean>, Option<&mut AnimationSequencer>) = if self.active_bank == 0 {
             (self.cmn_ean.as_ref(), self.cmn_sequencer.as_mut())
         } else if self.use_borrowed {
@@ -764,24 +783,32 @@ impl CharaGpu {
         let skin = if let (Some(ean), Some(seq)) = (ean, seq) {
             seq.set_frame(frame);
             if seq.calculate(ean) {
-                if self.pin_axes != 0
+                if self.action_clip.is_some()
                     && let (Some(ni), Some(bone)) = (
-                        seq.pose.find_node("b_C_Base"),
+                        seq.pose.find_node(ROOT_BONE),
                         self.skeleton
                             .bones
                             .iter()
-                            .find(|b| b.name.eq_ignore_ascii_case("b_C_Base")),
+                            .find(|b| b.name.eq_ignore_ascii_case(ROOT_BONE)),
                     )
                 {
                     let p = &mut seq.pose.transforms[ni].position;
                     let bind = bone.relative.position;
-                    for (axis, (v, b)) in p.iter_mut().zip(bind).take(3).enumerate() {
+                    let shift = self.action_blend.root_shift.to_array();
+                    for axis in 0..3 {
                         if self.pin_axes & (1 << axis) != 0 {
-                            *v = b;
+                            p[axis] = bind[axis];
+                        } else {
+                            p[axis] += shift[axis];
                         }
                     }
                 }
-                let blended = self.blender.evaluate(&seq.pose, 1.0 / 60.0);
+                let blended = if self.action_clip.is_some() {
+                    let blend = self.action_blend;
+                    self.blender.evaluate_at(&seq.pose, blend.weight, ROOT_BONE)
+                } else {
+                    self.blender.evaluate(&seq.pose, 1.0 / 60.0)
+                };
                 apply_pose_to_skeleton(
                     &self.skeleton,
                     &self.inv_bind,
@@ -794,6 +821,15 @@ impl CharaGpu {
         } else {
             vec![Mat4::IDENTITY; self.skeleton.bones.len()]
         };
+        let middle = self
+            .skeleton
+            .find_bone_index(PELVIS_BONE)
+            .and_then(|i| Some(*skin.get(i)? * *self.bind_world.get(i)?))
+            .map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+        let model = stand
+            * Mat4::from_translation(middle)
+            * Mat4::from_rotation_x(pitch)
+            * Mat4::from_translation(-middle);
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let mut pose = PoseUniform {
             model: model.to_cols_array_2d(),
@@ -805,6 +841,7 @@ impl CharaGpu {
         queue.write_buffer(&self.pose_buffer, 0, bytemuck::bytes_of(&pose));
         self.model = model;
         self.skin = skin;
+        model
     }
 
     /// Draws the fighter into the shadow map (after [`Self::update_pose`]).
