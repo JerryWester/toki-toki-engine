@@ -558,8 +558,6 @@ pub struct MobShareState {
     /// Jump `m_heldTime38`.
     held_time: f32,
     jump: JumpMotion,
-    /// Skill: the target was not behind when the attacks began.
-    attacks_front: bool,
     /// Grab follow-up actions `(attacker_action, victim_action)` from the
     /// active BCM entry's `aux_22[2..=3]` (absolute BAC action ids).
     pub(crate) skill_grab_actions: Option<(i32, i32)>,
@@ -629,7 +627,6 @@ impl Default for MobShareState {
             dash_ascend: false,
             held_time: 0.0,
             jump: JumpMotion::default(),
-            attacks_front: false,
             skill_grab_actions: None,
         }
     }
@@ -682,7 +679,6 @@ impl Checksum for MobShareState {
             dash_ascend,
             held_time,
             jump,
-            attacks_front,
             skill_grab_actions,
         } = self;
         id.checksum(h);
@@ -702,7 +698,6 @@ impl Checksum for MobShareState {
         dash_ascend.checksum(h);
         held_time.checksum(h);
         jump.checksum(h);
-        attacks_front.checksum(h);
         skill_grab_actions.is_some().checksum(h);
         if let Some((a, v)) = skill_grab_actions {
             a.checksum(h);
@@ -850,17 +845,10 @@ impl Fighter {
             .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1)
     }
 
-    /// `target_behind` for an attack's tracking. A stand-in: the
-    /// game's fighters block each other, but here an attack can carry the
-    /// body through a target it began in front of. One that close still
-    /// counts as ahead, so that a combo stays on it.
-    pub(crate) fn attack_target_behind(&self) -> bool {
-        let contact = self.mob_action.bac().params().contact;
-        let passed_through = self.state.attacks_front
-            && self
-                .to_target()
-                .is_some_and(|d| d.length_squared() <= contact * contact);
-        self.target_behind && !passed_through
+    /// Whether the attack carries a jump on (`Mob +0x1880`). Such an attack
+    /// turns to a target behind it, too.
+    pub(crate) fn attack_rides_jump(&self) -> bool {
+        self.state.id == MobStateId::Skill && self.state.jump.active
     }
 
     /// `Mob::DelayState` (0x1400e2980): with its back to the target, the
@@ -1213,9 +1201,6 @@ impl Fighter {
             Some((atk + base, vic + base))
         });
         self.start_action(action_id);
-        if prev != MobStateId::Skill {
-            self.state.attacks_front = !self.is_target_behind();
-        }
         let states = result.resolved.map_or(0, |e| e.bac_entry_id_1c);
         if states & FROM_JUMP != 0 && prev == MobStateId::Jump && action_id < FIRST_SKILL_ACTION {
             // The attack rides on the jump.
@@ -3665,20 +3650,68 @@ mod tests {
     }
 
     #[test]
-    fn taking_over_a_turn_keeps_the_target_behind_for_the_tick() {
+    fn an_attack_out_of_a_turn_has_the_target_in_front_for_the_tick() {
         let target = at(0.0, 20.0);
         let mut f = turning_fighter();
         f.set_bcm(demo_commands());
         tick(&mut f, 0, 0, target);
         tick(&mut f, 0, 127, target);
-        ticks_at(&mut f, 18, 0, target);
+        ticks_at(&mut f, 5, 0, target);
         assert!(f.target_behind);
         tick(&mut f, btn::LIGHT, 127, target);
         assert!(!f.is_turning_around());
-        assert!(!f.is_target_behind(), "the clip had turned the body");
-        assert!(f.target_behind);
-        tick(&mut f, 0, 0, target);
+        assert!(f.is_target_behind(), "the clip had only begun to turn");
         assert!(!f.target_behind);
+        tick(&mut f, 0, 0, target);
+        assert!(f.target_behind);
+    }
+
+    #[test]
+    fn follow_ups_go_the_way_an_attack_has_turned() {
+        use toki_formats::bac::{BacItemHeader, BacTracking, BacTypeItems};
+        /// The turning clip, as an attack such as a backhit.
+        const TURNING_ATTACK: i32 = TURN_AROUND - 1;
+
+        let mut f = turning_fighter();
+        let mut bac = Arc::clone(f.mob_action.bac());
+        let set = Arc::make_mut(&mut bac);
+        let cmn = set.slots[crate::mob_action::slot::CMN].as_mut().unwrap();
+        cmn.entries[TURNING_ATTACK as usize].types =
+            cmn.entries[TURN_AROUND as usize].types.clone();
+        // Every attack of the character turns to a target ahead.
+        let chara = set.slots[crate::mob_action::slot::CHARA].as_mut().unwrap();
+        for entry in &mut chara.entries {
+            entry.types.push(BacTypeItems::Tracking(vec![BacTracking {
+                hdr: BacItemHeader {
+                    start_time: 0,
+                    duration: 10,
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                rate: 1.0,
+                mode: 0,
+                flags: 0,
+                pad0e: 0,
+            }]));
+        }
+        f.set_bac(bac);
+        f.set_bcm(demo_commands());
+
+        // Both out of reach and close enough to touch.
+        for distance in [1.0, 6.0] {
+            let mut f = f.clone();
+            f.facing = Vec3::Z;
+            let target = at(0.0, distance);
+            tick(&mut f, 0, 0, target);
+            f.state.id = MobStateId::Skill;
+            f.play(TURNING_ATTACK);
+            ticks_at(&mut f, 26, 0, target);
+            tick(&mut f, btn::LIGHT, 0, target);
+            assert_ne!(f.cur_action(), TURNING_ATTACK);
+            ticks_at(&mut f, 5, 0, target);
+            assert_eq!(f.state.id, MobStateId::Skill);
+            assert!(f.facing.z < -0.9, "{distance} m: {}", f.facing);
+        }
     }
 
     fn demo_commands() -> Arc<crate::BcmSet> {

@@ -1796,7 +1796,7 @@ fn report_moves(
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
-                     target {:.2} clip {:4.0}{}{way}",
+                     target {:.2} frame {:5.2} clip {:4.0}{}{way}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -1807,6 +1807,7 @@ fn report_moves(
                     f.facing.z,
                     f.pitch,
                     to.length(),
+                    f.mob_action.frame() as f32 / 65536.0,
                     f.mob_action.root_yaw().to_degrees(),
                     if f.mob_action.is_hidden() {
                         " hidden"

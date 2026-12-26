@@ -1133,15 +1133,11 @@ impl MobAction {
         self.is_active() && self.prev_frame != -1
     }
 
-    /// Where the clip has turned the body's +Z (x and z), in the last pose
-    /// drawn (what the game reads, as this tick's pose is not made yet), or
-    /// at the clip's end once the action is over.
+    /// Where the clip has turned the body's +Z (x and z) at the action's
+    /// frame. `Mob::vf38` poses the body and reads the frame together, before
+    /// the next commands and the tracking.
     fn root_forward(&self) -> (f32, f32) {
-        let frame = if self.is_finished() {
-            self.frame()
-        } else {
-            self.prev_frame
-        };
+        let frame = self.frame();
         if !self.is_posed() {
             return (0.0, 1.0);
         }

@@ -513,14 +513,13 @@ impl Fighter {
             return;
         }
         let Some(d) = self.to_target() else { return };
-        let needed = if self.attack_target_behind() {
-            track_flags::FROM_BEHIND
+        let has = |flag| item.flags & flag != 0;
+        let blocked = if self.target_behind {
+            !has(track_flags::FROM_BEHIND) && !self.attack_rides_jump()
         } else {
-            0
+            has(track_flags::ONLY_BEHIND)
         };
-        if item.flags & needed != needed
-            || (needed == 0 && item.flags & track_flags::ONLY_BEHIND != 0)
-        {
+        if blocked {
             return;
         }
         // Right above or below the target (`MobAction::UpdateTracking`):

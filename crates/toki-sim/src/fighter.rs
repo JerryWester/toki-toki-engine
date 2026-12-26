@@ -503,7 +503,14 @@ impl Fighter {
         if result.is_valid()
             && let Some(id) = self.resolve_action(&result)
         {
+            let was_turning = self.is_turning_around();
             self.begin_skill(id, &result);
+            // `Mob::UpdateDelayedState` looks again after the commands, so
+            // the attack goes by the way the last clip left the body. One
+            // that cuts a turn-around short counts as facing the target for
+            // its first tick.
+            self.target_behind =
+                self.is_target_behind() && (!was_turning || self.is_turning_around());
         } else if !self.update_delayed_state() {
             self.update_charge();
             self.update_state(FIXED_DT);
