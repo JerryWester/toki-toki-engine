@@ -9,6 +9,7 @@ pub mod bcm;
 pub mod bcs;
 pub mod bdm;
 pub mod bin_util;
+pub mod bsa;
 pub mod camera;
 pub mod chara;
 pub mod chara_stats;

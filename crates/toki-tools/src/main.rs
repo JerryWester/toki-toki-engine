@@ -21,6 +21,7 @@
 //! toki-cpk bcs <CODE|path.bcs> [part_set]
 //! toki-cpk costumes <CODE>...
 //! toki-cpk bdm <path.bdm> [entry_id]
+//! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
@@ -646,6 +647,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Some("bsa") => match args.get(1) {
+            Some(path) => {
+                let wanted = args.get(2).map(|s| s.parse()).transpose()?;
+                print_bsa(&mut cpk, path, wanted)?;
+            }
+            None => check_bsa_files(&mut cpk)?,
+        },
         Some("hitboxes") => {
             for code in &args[1..] {
                 report_hitboxes(&mut cpk, code)?;
@@ -1406,6 +1414,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some(other) => return Err(format!("unknown command: {other}").into()),
+    }
+    Ok(())
+}
+
+/// Prints the entries of a `.bsa` file, or one of them with all its items.
+fn print_bsa(
+    cpk: &mut CpkReader<BufReader<File>>,
+    path: &str,
+    wanted: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bsa::{BsaFile, BsaItems, Timed};
+
+    fn show<T: std::fmt::Debug>(items: &[Timed<T>]) {
+        for i in items {
+            println!(
+                "      {:>4}..{:<4} {:?}",
+                i.frames.first, i.frames.last, i.item
+            );
+        }
+    }
+
+    let bsa = BsaFile::parse(&cpk.read(path)?)?;
+    let used = bsa.entries.iter().flatten().count();
+    println!("{path}: {used} entries, ids below {}", bsa.entries.len());
+    for (id, entry) in bsa.entries.iter().enumerate() {
+        let Some(e) = entry.as_ref().filter(|_| wanted.is_none_or(|w| w == id)) else {
+            continue;
+        };
+        println!(
+            "{id:>4} end={} loop={} flags={:#x} next={} (stage {}, hit {}, ground {}) offset={:?}",
+            e.end, e.loop_start, e.flags, e.next, e.next_stage, e.next_hit, e.next_ground, e.offset
+        );
+        if wanted.is_some() {
+            e.stage_effects.iter().for_each(|i| println!("    {i:?}"));
+            e.stage_sounds.iter().for_each(|i| println!("    {i:?}"));
+        }
+        for s in &e.sections {
+            println!("    type {} x{}", s.type_id(), s.len());
+            if wanted.is_none() {
+                continue;
+            }
+            match s {
+                BsaItems::Condition(v) => show(v),
+                BsaItems::Move(v) => show(v),
+                BsaItems::Motion(v) => show(v),
+                BsaItems::Hit(v) => show(v),
+                BsaItems::Clash(v) => show(v),
+                BsaItems::EffectStart(v) => show(v),
+                BsaItems::Sound(v) => show(v),
+                BsaItems::Screen(v) => show(v),
+                BsaItems::Hp(v) => show(v),
+                BsaItems::Level(v) => show(v),
+                BsaItems::EffectEnd(v) => show(v),
+                BsaItems::Time(v) => show(v),
+                BsaItems::Reflect(v) => show(v),
+                BsaItems::Special(v) => show(v),
+                BsaItems::Ignored { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses every `.bsa` file in the archive and reports what does not fit.
+fn check_bsa_files(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bsa::{BsaFile, BsaShape};
+
+    let paths: Vec<String> = (cpk.toc.with_prefix(""))
+        .filter(|e| e.path.to_ascii_lowercase().ends_with(".bsa"))
+        .map(|e| e.path.clone())
+        .collect();
+    let (mut entries, mut failed, mut odd) = (0, 0, 0);
+    let mut types: BTreeMap<i8, (usize, usize)> = BTreeMap::new();
+    for path in &paths {
+        let bytes = cpk.read(path)?;
+        let (bsa, (twice, unknown)) = match BsaFile::parse(&bytes)
+            .and_then(|bsa| Ok((bsa, BsaFile::unexplained_bytes(&bytes)?)))
+        {
+            Ok(read) => read,
+            Err(e) => {
+                println!("{path}: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        let mut notes = Vec::new();
+        if twice + unknown > 0 {
+            notes.push(format!("{twice} bytes used twice, {unknown} unknown"));
+        }
+        for (id, e) in bsa.entries.iter().enumerate() {
+            let Some(e) = e else { continue };
+            entries += 1;
+            let after = [e.next, e.next_stage, e.next_hit, e.next_ground];
+            let conditions = e.conditions().iter().map(|c| c.item);
+            let starts = conditions.filter(|c| c.flags & 1 == 0 || c.kind == 7);
+            for next in after.into_iter().chain(starts.map(|c| c.next)) {
+                if usize::try_from(next).is_ok_and(|n| bsa.entry(n).is_none()) {
+                    notes.push(format!("entry {id} leads to {next}, which is missing"));
+                }
+            }
+            let volumes = (e.hits().iter().map(|h| h.item.volume))
+                .chain(e.clashes().iter().map(|c| c.item.volume))
+                .chain(e.specials().iter().map(|s| s.item.volume));
+            for v in volumes {
+                if let BsaShape::Unknown(kind) = v.shape {
+                    notes.push(format!("entry {id} has a volume of kind {kind}"));
+                }
+            }
+            for kind in e.conditions().iter().map(|c| c.item.kind) {
+                if !(-1..=11).contains(&kind) {
+                    notes.push(format!("entry {id} has a condition of kind {kind}"));
+                }
+            }
+            for mode in e.moves().iter().map(|m| m.item.mode) {
+                if mode > 4 {
+                    notes.push(format!("entry {id} has a move of mode {mode}"));
+                }
+            }
+            for s in &e.sections {
+                let seen = types.entry(s.type_id()).or_default();
+                *seen = (seen.0 + 1, seen.1 + s.len());
+            }
+        }
+        odd += usize::from(!notes.is_empty());
+        for note in notes {
+            println!("{path}: {note}");
+        }
+    }
+    println!(
+        "{} files, {entries} entries: {failed} not read, {odd} with something odd",
+        paths.len()
+    );
+    for (type_id, (sections, items)) in types {
+        println!("  type {type_id:>2}: {items:>6} items in {sections} sections");
+    }
+    if failed > 0 {
+        return Err(format!("{failed} files not read").into());
     }
     Ok(())
 }
