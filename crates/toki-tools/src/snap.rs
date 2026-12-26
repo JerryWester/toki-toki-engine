@@ -136,6 +136,7 @@ fn main() -> Result<(), Error> {
     );
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
+    let mut glare = true;
     let mut shadows = true;
     let mut culling = true;
     let mut profile = 0usize;
@@ -155,6 +156,7 @@ fn main() -> Result<(), Error> {
             "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
+            "--no-glare" => glare = false,
             "--no-shadows" => shadows = false,
             "--no-culling" => culling = false,
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
@@ -466,13 +468,14 @@ fn main() -> Result<(), Error> {
 
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
-    let post = PostPass::new(&device, COLOR, w, h);
+    let mut post = PostPass::new(&device, COLOR, w, h);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
     } else {
         Mat4::IDENTITY
     };
     post.set_color_correction(&queue, correction);
+    post.set_glare(&queue, &lighting.glare, glare);
     let screen_reflection = ScreenReflection::new(&device);
     let sky = wgpu::Color {
         r: 0.735,
@@ -482,6 +485,7 @@ fn main() -> Result<(), Error> {
     };
     let stage = stage_gpu.as_ref();
     let scene_color = post.scene_view();
+    let scene_glare = post.glare_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
     let parts: [Part; 9] = [
@@ -500,7 +504,7 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("solid stage", &|e| {
-            let mut pass = begin_main_pass(e, scene_color, &depth_view, Some(sky));
+            let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, Some(sky));
             if let Some(s) = stage {
                 s.draw_opaque(&mut pass, &camera_bg);
             }
@@ -519,7 +523,7 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("fighter", &|e| {
-            let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+            let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
             gpu.draw(&mut pass, &pipeline, &camera_bg);
         }),
         ("depth copy", &|e| {
@@ -532,12 +536,12 @@ fn main() -> Result<(), Error> {
         }),
         ("water", &|e| {
             if let Some(s) = stage {
-                let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+                let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
                 s.draw_water(&mut pass, &camera_bg, eye);
             }
         }),
         ("blended stage", &|e| {
-            let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+            let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
             if let Some(s) = stage {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }

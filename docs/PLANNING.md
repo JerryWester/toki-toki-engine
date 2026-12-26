@@ -87,8 +87,9 @@ These touch code that most later items build on.
    - **44** (bloom), **43** (lights from effects) and **42** (vanish slicing)
      conflict with each other and with the 2D rework. Suggested order after the
      rework: 44 first, because it changes the render targets, then 43, then 42.
-   - The blur in 44 and the timing in 42 are guesses. Tune the blur against
-     footage; 42 needs `MobAction::vf33` (see the decomp list below).
+   - The bloom in 44 follows the middleware in `render_pass_x64.dll`
+     (`PLACEHOLDERS.md` 3.4); compare it with footage.
+   - The timing in 42 needs `MobAction::vf33` (see the decomp list below).
 
 ---
 

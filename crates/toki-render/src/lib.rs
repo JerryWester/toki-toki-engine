@@ -156,8 +156,9 @@ impl Renderer {
         let depth_view = create_depth_view(&device, width, height);
 
         let lighting = SceneLighting::default();
-        let post = PostPass::new(&device, config.format, width, height);
+        let mut post = PostPass::new(&device, config.format, width, height);
         post.set_color_correction(&queue, post::color_correction(&lighting.color_correction));
+        post.set_glare(&queue, &lighting.glare, true);
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera-uniform-buffer"),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -242,6 +243,7 @@ impl Renderer {
             &self.queue,
             post::color_correction(&self.lighting.color_correction),
         );
+        self.post.set_glare(&self.queue, &self.lighting.glare, true);
         self.environment_toon = stage.lighting.environment_toon.clone();
         self.stage = Some(StageGpu::new(
             &self.device,
@@ -517,7 +519,8 @@ impl Renderer {
                 a: 1.0,
             };
             let color = self.post.scene_view();
-            let mut pass = begin_main_pass(&mut encoder, color, &self.depth_view, Some(sky));
+            let glare = self.post.glare_view();
+            let mut pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, Some(sky));
 
             stage.draw_opaque(&mut pass, &self.camera_bind_group);
             if stage.needs_reflection() {
@@ -531,7 +534,7 @@ impl Renderer {
                     color,
                     &self.depth_view,
                 );
-                pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
 
             for fighter in &world.fighters {
@@ -550,7 +553,7 @@ impl Renderer {
                     self.vfx
                         .capture_scene_color(&self.device, &mut encoder, color);
                 }
-                pass = begin_main_pass(&mut encoder, color, &self.depth_view, None);
+                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
@@ -597,23 +600,38 @@ impl Renderer {
 }
 
 /// Starts drawing the scene: over `clear`, or on top of what is there.
+/// Attachment 0 is `Main Scene` and attachment 1 is `Mrt Scene` (cleared to black).
 pub fn begin_main_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     color: &wgpu::TextureView,
+    glare: &wgpu::TextureView,
     depth: &wgpu::TextureView,
     clear: Option<wgpu::Color>,
 ) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("battle-main-pass"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: color,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
-                store: wgpu::StoreOp::Store,
-            },
-            depth_slice: None,
-        })],
+        color_attachments: &[
+            Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            }),
+            Some(wgpu::RenderPassColorAttachment {
+                view: glare,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: clear.map_or(wgpu::LoadOp::Load, |_| {
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            }),
+        ],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth,
             depth_ops: Some(wgpu::Operations {
