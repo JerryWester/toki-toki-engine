@@ -318,8 +318,8 @@ nobody has compared the result with the running game yet.
 
 ## 7. Tests and tooling
 
-- **What the tests cover:** 302 tests, all passing on `2e8d190`. The combat tests use made-up actions, since no game file may be in the repository. They prove that the rules do what their author meant, not that this is what the game does.
-- **CI gap:** pull requests run tests and lints for `toki-sim` and `toki-net` only (`determinism.yml`). Nothing tests `toki-formats` or `toki-render`, and the web build is first tried after a merge, by the deploy.
+- **What the tests cover:** 379 tests, all passing on `07365e4`. The combat tests use made-up actions, since no game file may be in the repository. They prove that the rules do what their author meant, not that this is what the game does.
+- **CI:** pull requests test and lint the whole workspace, build the web bundle and check that the Windows build compiles (`checks.yml`), next to the `toki-sim` and `toki-net` determinism checks (`determinism.yml`). CI has no game files, so it can't catch a wrong picture.
 - **Checks with real files** need Jerry's PC: `toki-cpk moves`, `toki-cpk hitboxes`, `toki-cpk collision`, `toki-snap`.
 - **No record of a try:** online play between two machines with real game files. ARM is not in CI.
 - **Out-of-date source comments:** the header of `mob_action.rs` (which item types run), and the combo note in `camera_system.rs`.

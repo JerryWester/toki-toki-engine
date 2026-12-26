@@ -439,11 +439,10 @@ impl Esk {
 
             if (m.flags & 2) != 0 {
                 let w = m.weights[1];
-                let mut q = [0.0f32; 4];
                 for c in 0..4 {
-                    q[c] = (second.rotation[c] - first.rotation[c]) * w + first.rotation[c];
+                    out.rotation[c] =
+                        (second.rotation[c] - first.rotation[c]) * w + first.rotation[c];
                 }
-                out.rotation = q;
             } else {
                 let r = parent.rot_quat() * local[idx].rot_quat();
                 out.rotation = [r.x, r.y, r.z, r.w];

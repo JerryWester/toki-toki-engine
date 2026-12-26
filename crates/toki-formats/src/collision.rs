@@ -325,9 +325,9 @@ mod tests {
         }
         /// A 3x4 matrix that only translates.
         fn translation(&mut self, o: usize, t: [f32; 3]) {
-            for i in 0..3 {
+            for (i, v) in t.into_iter().enumerate() {
                 self.put_f(o + i * 16, 1.0);
-                self.put_f(o + 36 + i * 4, t[i]);
+                self.put_f(o + 36 + i * 4, v);
             }
         }
     }

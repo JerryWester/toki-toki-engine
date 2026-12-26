@@ -184,7 +184,7 @@ impl BcmFile {
 
         let resolve_idx = |off: u32| -> Option<usize> {
             let o = off as usize;
-            if o < base || (o - base) % BCM_ENTRY_SIZE != 0 {
+            if o < base || !(o - base).is_multiple_of(BCM_ENTRY_SIZE) {
                 return None;
             }
             let idx = (o - base) / BCM_ENTRY_SIZE;

@@ -528,34 +528,33 @@ pub fn build_character<'a>(
     // Parts without physics (scouters, caps) that follow one body bone whole.
     let mut rigid_parts: HashMap<String, u32> = HashMap::new();
     for part in &def.parts {
-        if let Some(scd_path) = &part.scd_esk {
-            if let Some(bytes) = files(scd_path) {
-                match Esk::parse(bytes) {
-                    Ok(scd_esk) => {
-                        if let Some(i) =
-                            rigid_attach_bone(&scd_esk, &main_bone_by_name, part.bone.as_deref())
-                        {
-                            let root = scd_esk
-                                .bones
-                                .iter()
-                                .position(|b| b.name == ROOT_BONE)
-                                .map_or(Mat4::IDENTITY, |r| scd_esk.bind_world_matrices()[r]);
-                            part_offsets
-                                .insert(part.name.clone(), main_bind_world[i] * root.inverse());
-                            rigid_parts.insert(part.name.clone(), i as u32);
-                            continue;
-                        }
-                        let offset = compute_scd_bind_offset(
-                            &scd_esk,
-                            &main_bone_by_name,
-                            &main_bind_world,
-                            part.bone.as_deref(),
-                        );
-                        part_offsets.insert(part.name.clone(), offset);
-                        skeleton.merge(&scd_esk);
+        if let Some(scd_path) = &part.scd_esk
+            && let Some(bytes) = files(scd_path)
+        {
+            match Esk::parse(bytes) {
+                Ok(scd_esk) => {
+                    if let Some(i) =
+                        rigid_attach_bone(&scd_esk, &main_bone_by_name, part.bone.as_deref())
+                    {
+                        let root = scd_esk
+                            .bones
+                            .iter()
+                            .position(|b| b.name == ROOT_BONE)
+                            .map_or(Mat4::IDENTITY, |r| scd_esk.bind_world_matrices()[r]);
+                        part_offsets.insert(part.name.clone(), main_bind_world[i] * root.inverse());
+                        rigid_parts.insert(part.name.clone(), i as u32);
+                        continue;
                     }
-                    Err(err) => warnings.push(format!("{scd_path}: {err}")),
+                    let offset = compute_scd_bind_offset(
+                        &scd_esk,
+                        &main_bone_by_name,
+                        &main_bind_world,
+                        part.bone.as_deref(),
+                    );
+                    part_offsets.insert(part.name.clone(), offset);
+                    skeleton.merge(&scd_esk);
                 }
+                Err(err) => warnings.push(format!("{scd_path}: {err}")),
             }
         }
     }
@@ -909,10 +908,10 @@ fn compute_scd_bind_offset(
 
     // Fallback: last shared non-root bone in the SCD skeleton.
     for (i, bone) in scd_esk.bones.iter().enumerate().rev() {
-        if bone.name != ROOT_BONE {
-            if let Some(&main_idx) = main_by_name.get(&bone.name) {
-                return main_bind_world[main_idx] * scd_bind_world[i].inverse();
-            }
+        if bone.name != ROOT_BONE
+            && let Some(&main_idx) = main_by_name.get(&bone.name)
+        {
+            return main_bind_world[main_idx] * scd_bind_world[i].inverse();
         }
     }
 
