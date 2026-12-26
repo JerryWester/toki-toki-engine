@@ -22,6 +22,7 @@
 //! toki-cpk costumes <CODE>...
 //! toki-cpk bdm <path.bdm> [entry_id]
 //! toki-cpk hitboxes <CODE>...
+//! toki-cpk stats [level] <CODE>...
 //! ```
 
 use std::collections::BTreeMap;
@@ -29,6 +30,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 
+use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, chara_model_spec};
+use toki_formats::chara_stats::{
+    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
+    costumes,
+};
 use toki_formats::cpk::CpkReader;
 
 const DEFAULT_CPK: &str = "orig/data.cpk";
@@ -662,6 +668,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_moves(&mut cpk, code, distance.parse()?, script)?;
             }
         }
+        Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("ers") => {
             use toki_formats::ers::ErsFile;
             let ers = ErsFile::parse(&cpk.read("data/vfx/vfx_spec.ers")?)?;
@@ -1497,13 +1504,17 @@ fn report_hitboxes(
         .map(|e| e.index as i32)
         .collect();
     let set = std::sync::Arc::new(set);
+    let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
+    let (stats, setting) = battle_stats(cpk, model.id)?;
     for gap in [1.0, 2.0, 4.0] {
         let mut whiffs = Vec::new();
+        let mut damage = Vec::new();
         let (mut hits, mut head) = (0, 0);
         for &action in &attacks {
             let mut world = BattleWorld::new_training_arena();
             for (i, f) in world.fighters.iter_mut().enumerate() {
                 f.set_bac(std::sync::Arc::clone(&set));
+                f.set_stats(&stats, &setting);
                 f.position = glam::Vec3::new(0.0, toki_sim::FIGHTER_HALF_HEIGHT, -gap * i as f32);
                 f.facing = if i == 0 {
                     glam::Vec3::NEG_Z
@@ -1521,6 +1532,10 @@ fn report_hitboxes(
             hits += landed;
             if landed == 0 {
                 whiffs.push(action);
+            } else {
+                let lost = (stats.health - world.fighters[1].health) * toki_sim::HEALTH_SHOWN;
+                // The game shows it without a fraction.
+                damage.push(format!("{action}: {:.0}", lost.floor()));
             }
         }
         println!(
@@ -1528,6 +1543,7 @@ fn report_hitboxes(
             attacks.len() - whiffs.len(),
             attacks.len()
         );
+        println!("    damage: {}", damage.join(", "));
     }
     Ok(())
 }
@@ -1655,6 +1671,40 @@ The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick.";
 
+/// The stats of a character's first costume, and the settings of a battle.
+fn battle_stats(
+    cpk: &mut CpkReader<BufReader<File>>,
+    chara: i32,
+) -> Result<(CharaStats, BattleSetting), Box<dyn std::error::Error>> {
+    let specs = cpk.read(CHARA_SPEC_PATH)?;
+    let levels = cpk.read(LEVEL_PARAM_PATH)?;
+    let stats = chara_stats(&specs, &levels, chara, 0, FIGHTER_LEVEL)?.ok_or("no stats")?;
+    let setting = BattleSetting::parse(&cpk.read(BATTLE_SETTING_PATH)?)?;
+    Ok((stats, setting))
+}
+
+/// Prints what every costume of some characters starts a battle with.
+fn report_stats(
+    cpk: &mut CpkReader<BufReader<File>>,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (level, codes) = match args.first().map(|a| a.parse::<u32>()) {
+        Some(Ok(level)) => (level, &args[1..]),
+        _ => (FIGHTER_LEVEL, args),
+    };
+    let models = cpk.read(CHARA_MODEL_PATH)?;
+    let specs = cpk.read(CHARA_SPEC_PATH)?;
+    let levels = cpk.read(LEVEL_PARAM_PATH)?;
+    for code in codes {
+        let model = chara_model_spec(&models, code)?.ok_or("no such character")?;
+        for costume in costumes(&specs, model.id)? {
+            let stats = chara_stats(&specs, &levels, model.id, costume, level)?;
+            println!("{code} costume {costume}, level {level}: {stats:#?}");
+        }
+    }
+    Ok(())
+}
+
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
 fn report_moves(
@@ -1666,10 +1716,7 @@ fn report_moves(
     use std::sync::Arc;
 
     use glam::Vec3;
-    use toki_formats::camera::{
-        CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, LEVEL_PARAM_PATH, camera_ids,
-        chara_model_spec, move_speeds,
-    };
+    use toki_formats::camera::{CAMERA_PATH, CameraTable, camera_ids};
     use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
     use toki_sim::mob_action::{AnimBank, slot};
     use toki_sim::{
@@ -1713,10 +1760,9 @@ fn report_moves(
 
     let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
     let spec = cpk.read(CHARA_SPEC_PATH)?;
-    let speeds = move_speeds(&spec, &cpk.read(LEVEL_PARAM_PATH)?, model.id, 0)?
-        .ok_or("no movement speeds")?;
+    let (stats, setting) = battle_stats(cpk, model.id)?;
     for f in &mut world.fighters {
-        f.stats.set_move_speeds(&speeds);
+        f.set_stats(&stats, &setting);
     }
 
     // The options the app reads from the environment work here too.

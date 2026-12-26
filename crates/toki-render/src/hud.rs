@@ -4,7 +4,7 @@
 //! black outline, drawn over the finished frame.
 
 use bytemuck::{Pod, Zeroable};
-use toki_sim::{BattleWorld, Fighter};
+use toki_sim::{BattleWorld, Fighter, HEALTH_SHOWN};
 
 /// Size of a character in dots, without its outline.
 const COLUMNS: f32 = 5.0;
@@ -75,10 +75,18 @@ fn fighter_lines(f: &Fighter) -> Vec<String> {
     vec![
         f.name.to_owned(),
         // Rounded up, so that only a fighter who is out shows 0.
-        format!("HP {:.0}/{:.0}", f.health.ceil(), f.max_health),
+        format!(
+            "HP {:.0}/{:.0}",
+            (f.health * HEALTH_SHOWN).ceil(),
+            f.max_health * HEALTH_SHOWN
+        ),
         // Rounded down, so that a cost never looks affordable too early.
-        format!("KI {:.0}/{:.0}", f.ki.floor(), f.max_ki),
-        format!("STAMINA {:.0}/{:.0}", f.stamina.floor(), f.max_stamina),
+        format!("KI {:.0}/{:.0}", f.ki.floor(), f.max_ki.floor()),
+        format!(
+            "STAMINA {:.0}/{:.0}",
+            f.stamina.floor(),
+            f.max_stamina.floor()
+        ),
     ]
 }
 
@@ -323,7 +331,7 @@ mod tests {
     #[test]
     fn target_numbers_show_only_while_there_is_a_target() {
         let mut world = BattleWorld::new_training_arena();
-        world.fighters[1].health = 0.4;
+        world.fighters[1].health = 0.04;
         world.fighters[1].ki = 99.9;
         let text = battle_text(&world, 0);
         assert_eq!(text.len(), 2);

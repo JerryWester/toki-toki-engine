@@ -1,0 +1,321 @@
+//! What a fighter starts a battle with: health, ki, stamina, attack, defence
+//! and speeds.
+//!
+//! `SpecParamSystem::SetupStats` (0x140295890) in the decomp works them out
+//! from two tables: `parameter_spec_char.psc` has the rates of each costume and
+//! `level_character_parameter.lcp` the values of each level.
+
+use crate::bin_util::*;
+use crate::{FormatError, Result};
+
+/// The values of each level.
+pub const LEVEL_PARAM_PATH: &str = "data/system/level_character_parameter.lcp";
+/// Values that are the same for every fighter.
+pub const BATTLE_SETTING_PATH: &str = "data/system/setting.stg";
+/// The most ki and stamina a fighter can have (`EventMobSpec::ApplyStats`).
+const GAUGE_LIMIT: f32 = 1500.0;
+/// Which of the two groups of the `.psc` a battle uses. The game takes 1 in some
+/// battle modes (9 to 16, 26, 28 and 29 in 0x140850b50) and 0 in the others.
+/// Which modes those are is not known, but the health and ki that its scouter
+/// shows for Goku and Vegeta at level 199 are those of group 1.
+const PSC_GROUP: usize = 1;
+/// The level of every fighter, until there is a way to choose one.
+pub const FIGHTER_LEVEL: u32 = 199;
+
+pub(crate) const PSC_ENTRY_SIZE: usize = 0x0C;
+pub(crate) const PSC_SPEC_SIZE: usize = 0xC8;
+const LCP_ENTRY_SIZE: usize = 8;
+/// One level in the `.lcp`: 32 floats (`Game::Common::LevelValue`).
+const LCP_LEVEL_SIZE: usize = 0x80;
+
+/// Four values of the attack or defence, one for each kind of hit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitRates {
+    pub basic_melee: f32,
+    pub basic_ki_blast: f32,
+    pub strike_super: f32,
+    pub ki_blast_super: f32,
+}
+
+impl HitRates {
+    pub const ONE: Self = Self {
+        basic_melee: 1.0,
+        basic_ki_blast: 1.0,
+        strike_super: 1.0,
+        ki_blast_super: 1.0,
+    };
+}
+
+/// The stats of a fighter at the start of a battle (`MobStatsB0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharaStats {
+    /// `+0x54`.
+    pub health: f32,
+    /// `+0x60`, 100 for each bar.
+    pub ki: f32,
+    /// `+0x74`: scales the ki a hit gives.
+    pub ki_gain: f32,
+    /// `+0xc0`, 100 for each bar.
+    pub stamina: f32,
+    /// `+0xc4`: stamina that comes back in a frame of 1/60 second.
+    pub stamina_recovery_move: f32,
+    /// `+0xc8`: the same while hovering in place.
+    pub stamina_recovery_air: f32,
+    /// `+0xcc`: the same while standing.
+    pub stamina_recovery_ground: f32,
+    /// `+0xd0`, `+0xd4`: scale the stamina a hit takes from the other, and
+    /// from this fighter.
+    pub stamina_attack: f32,
+    pub stamina_defence: f32,
+    /// `+0x88` to `+0x94`: scale the damage a hit does.
+    pub attack: HitRates,
+    /// `+0x98` to `+0xa4`: scale the damage a hit does to this fighter, so
+    /// less is better.
+    pub defence: HitRates,
+    /// `+0x128`, `+0x12c`: how fast the fighter moves on the ground and in the
+    /// air, as a share of the speed of its actions.
+    pub ground_speed: f32,
+    pub air_speed: f32,
+    /// `+0x13c`, `+0x140`: the boost dash, whose actions 13 to 20 have a speed
+    /// of their own.
+    pub boost_speed: f32,
+    pub boost_start_speed: f32,
+    /// `+0x2fc`: seconds that a stamina break lasts with 300 stamina.
+    pub stamina_break: f32,
+}
+
+/// The part of `setting.stg` that the engine uses (0x1402f5220 in the exe).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BattleSetting {
+    /// `+0x24`: the most stamina a fighter can have.
+    pub max_stamina: f32,
+    /// `+0xec`: how much longer a stamina break lasts with that much stamina
+    /// than with 300.
+    pub break_rate: f32,
+}
+
+impl BattleSetting {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        expect_magic(d, b"#STG")?;
+        if u16_at(d, 0x06)? != 6 {
+            return Err(FormatError::Unsupported("#STG version"));
+        }
+        Ok(Self {
+            max_stamina: f32_at(d, 0x24)?,
+            break_rate: f32_at(d, 0xEC)?,
+        })
+    }
+}
+
+/// Where the values of a character's costumes start in
+/// `parameter_spec_char.psc`.
+fn costume_specs(psc: &[u8], chara: i32) -> Result<impl Iterator<Item = usize> + Clone> {
+    expect_magic(psc, b"#PSC")?;
+    let start = u16_at(psc, 0x06)? as usize;
+    let count = u32_at(psc, 0x08)? as usize;
+    let groups = u32_at(psc, 0x10)? as usize;
+    let table_len = count.saturating_mul(groups).saturating_mul(PSC_ENTRY_SIZE);
+    check(psc, start, table_len)?;
+    // The specs of all entries follow the entry table in order.
+    let mut spec = start + table_len;
+    let mut found = 0;
+    let group = PSC_GROUP.min(groups.saturating_sub(1)) * count;
+    for i in 0..count * groups {
+        let entry = start + i * PSC_ENTRY_SIZE;
+        let specs = u32_at(psc, entry + 4)? as usize;
+        if i >= group && i32_at(psc, entry)? == chara {
+            check(psc, spec, specs.saturating_mul(PSC_SPEC_SIZE))?;
+            found = specs;
+            break;
+        }
+        spec = spec.saturating_add(specs.saturating_mul(PSC_SPEC_SIZE));
+    }
+    Ok((0..found).map(move |i| spec + i * PSC_SPEC_SIZE))
+}
+
+/// Where a costume's values start. A costume without an entry of its own gets
+/// the character's first one.
+pub(crate) fn costume_spec(psc: &[u8], chara: i32, costume: i32) -> Result<Option<usize>> {
+    let mut specs = costume_specs(psc, chara)?;
+    let own = |o: &usize| i32_at(psc, *o).is_ok_and(|c| c == costume);
+    Ok(specs.clone().find(own).or_else(|| specs.next()))
+}
+
+/// The costumes that have values of their own.
+pub fn costumes(psc: &[u8], chara: i32) -> Result<Vec<i32>> {
+    costume_specs(psc, chara)?.map(|o| i32_at(psc, o)).collect()
+}
+
+/// The 32 values of a level (0x1402c5cd0, 0x1402c5d70). The first level is 1,
+/// and 0 counts as 1. The game does not check for a level past the last; here
+/// it gets the last one's.
+fn level_values(lcp: &[u8], level: u32) -> Result<[f32; 32]> {
+    expect_magic(lcp, b"#LCP")?;
+    let start = u16_at(lcp, 0x06)? as usize;
+    let count = u32_at(lcp, 0x08)? as usize;
+    let last = count
+        .checked_sub(1)
+        .ok_or(FormatError::Unsupported("#LCP without levels"))?;
+    // The values follow an entry table with one entry to spare.
+    let values = start.saturating_add((count + 1).saturating_mul(LCP_ENTRY_SIZE));
+    let index = (level.max(1) - 1) as usize;
+    let o = values.saturating_add(index.min(last).saturating_mul(LCP_LEVEL_SIZE));
+    f32s_at(lcp, o)
+}
+
+/// The stats of a costume at a level. `None` if the character is not in the
+/// table. Attribute points (created fighters), equipment and Super Souls would
+/// add to the costume's rates, and are not counted.
+pub fn chara_stats(
+    psc: &[u8],
+    lcp: &[u8],
+    chara: i32,
+    costume: i32,
+    level: u32,
+) -> Result<Option<CharaStats>> {
+    let of_level = level_values(lcp, level)?;
+    let Some(spec) = costume_spec(psc, chara, costume)? else {
+        return Ok(None);
+    };
+    // The rates count from 0 in the file.
+    let stat = |rate: usize, value: usize| -> Result<f32> {
+        Ok((f32_at(psc, spec + rate)? + 1.0) * of_level[value])
+    };
+    // The file has it for each second.
+    let recovery = |rate: usize| Ok::<_, FormatError>(stat(rate, 4)? / 60.0);
+    let hits = |rate: usize, value: usize| {
+        Ok::<_, FormatError>(HitRates {
+            basic_melee: stat(rate, value)?,
+            basic_ki_blast: stat(rate + 4, value + 1)?,
+            strike_super: stat(rate + 8, value + 2)?,
+            ki_blast_super: stat(rate + 12, value + 3)?,
+        })
+    };
+    Ok(Some(CharaStats {
+        health: stat(0x18, 0)?,
+        ki: stat(0x20, 1)?.min(GAUGE_LIMIT),
+        ki_gain: stat(0x24, 2)?,
+        stamina: stat(0x34, 3)?.min(GAUGE_LIMIT),
+        stamina_recovery_move: recovery(0x38)?,
+        stamina_recovery_air: recovery(0x3C)?,
+        stamina_recovery_ground: recovery(0x40)?,
+        stamina_attack: stat(0x44, 5)?,
+        stamina_defence: stat(0x48, 6)?,
+        attack: hits(0x50, 7)?,
+        defence: hits(0x60, 11)?,
+        ground_speed: stat(0x70, 15)?,
+        air_speed: stat(0x74, 16)?,
+        boost_speed: stat(0x78, 17)?,
+        boost_start_speed: stat(0x7C, 18)?,
+        stamina_break: f32_at(psc, spec + 0xC4)?,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(d: &mut [u8], o: usize, v: [u8; 4]) {
+        d[o..o + 4].copy_from_slice(&v);
+    }
+
+    fn header(magic: &[u8; 4], start: u16, count: i32, len: usize) -> Vec<u8> {
+        let mut d = vec![0; len];
+        d[..4].copy_from_slice(magic);
+        d[6..8].copy_from_slice(&start.to_le_bytes());
+        put(&mut d, 8, count.to_le_bytes());
+        d
+    }
+
+    /// Character 5 with costumes 0 and 3 in the second group, where every rate of
+    /// the second costume is 0.5. The first group has one costume, 7.
+    fn psc() -> Vec<u8> {
+        let start = 20 + 2 * PSC_ENTRY_SIZE;
+        let mut d = header(b"#PSC", 20, 1, start + 3 * PSC_SPEC_SIZE);
+        put(&mut d, 0x10, 2i32.to_le_bytes());
+        for (entry, specs) in [(20, 1i32), (20 + PSC_ENTRY_SIZE, 2)] {
+            put(&mut d, entry, 5i32.to_le_bytes());
+            put(&mut d, entry + 4, specs.to_le_bytes());
+        }
+        put(&mut d, start, 7i32.to_le_bytes());
+        let second = start + 2 * PSC_SPEC_SIZE;
+        put(&mut d, second, 3i32.to_le_bytes());
+        for o in (0x18..0x80).step_by(4) {
+            put(&mut d, second + o, 0.5f32.to_le_bytes());
+        }
+        put(&mut d, second + 0xC4, 8.0f32.to_le_bytes());
+        d
+    }
+
+    /// Two levels; value `i` of level `n` is `100 * n + i`.
+    fn lcp() -> Vec<u8> {
+        let values = 16 + 3 * LCP_ENTRY_SIZE;
+        let mut d = header(b"#LCP", 16, 2, values + 2 * LCP_LEVEL_SIZE);
+        for i in 0..64 {
+            let v = (100 * (i / 32 + 1) + i % 32) as f32;
+            put(&mut d, values + i * 4, v.to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn stats_are_the_costumes_rates_times_the_levels_values() {
+        let s = chara_stats(&psc(), &lcp(), 5, 3, 2).unwrap().unwrap();
+        assert_eq!((s.health, s.ki, s.ki_gain), (300.0, 301.5, 303.0));
+        assert_eq!((s.stamina, s.stamina_recovery_move), (304.5, 306.0 / 60.0));
+        assert_eq!((s.stamina_attack, s.stamina_defence), (307.5, 309.0));
+        assert_eq!(
+            (s.attack.basic_melee, s.attack.ki_blast_super),
+            (310.5, 315.0)
+        );
+        assert_eq!(
+            (s.defence.basic_melee, s.defence.ki_blast_super),
+            (316.5, 321.0)
+        );
+        assert_eq!((s.ground_speed, s.boost_start_speed), (322.5, 327.0));
+        assert_eq!(s.stamina_break, 8.0);
+    }
+
+    #[test]
+    fn ki_and_stamina_have_a_limit() {
+        let mut lcp = lcp();
+        for value in [0, 1, 3] {
+            let o = 16 + 3 * LCP_ENTRY_SIZE + value * 4;
+            put(&mut lcp, o, 2000.0f32.to_le_bytes());
+        }
+        let s = chara_stats(&psc(), &lcp, 5, 0, 1).unwrap().unwrap();
+        assert_eq!((s.health, s.ki, s.stamina), (2000.0, 1500.0, 1500.0));
+    }
+
+    #[test]
+    fn levels_count_from_one_and_stop_at_the_last() {
+        let health = |level| {
+            chara_stats(&psc(), &lcp(), 5, 0, level)
+                .unwrap()
+                .unwrap()
+                .health
+        };
+        assert_eq!([0, 1, 2, 3].map(health), [100.0, 100.0, 200.0, 200.0]);
+    }
+
+    #[test]
+    fn another_costume_falls_back_to_the_first() {
+        let health = |chara, costume| {
+            chara_stats(&psc(), &lcp(), chara, costume, 1)
+                .unwrap()
+                .map(|s| s.health)
+        };
+        assert_eq!(health(5, 9), Some(100.0));
+        assert_eq!(health(6, 0), None);
+        assert_eq!(costumes(&psc(), 5).unwrap(), [0, 3]);
+    }
+
+    #[test]
+    fn broken_tables_are_errors() {
+        let (psc, lcp) = (psc(), lcp());
+        assert!(chara_stats(&psc[..psc.len() - 1], &lcp, 5, 3, 1).is_err());
+        assert!(chara_stats(&psc, &lcp[..lcp.len() - 1], 5, 3, 2).is_err());
+        assert!(chara_stats(&psc, &header(b"#LCP", 16, 0, 64), 5, 3, 1).is_err());
+        assert!(BattleSetting::parse(&header(b"#STG", 5, 0, 0x100)).is_err());
+    }
+}

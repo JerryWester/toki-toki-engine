@@ -13,7 +13,7 @@ with the game for this audit.
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > There are no skills, ki blasts, transformations, sound, HUD graphics, CPU opponent
-> or round flow, and every character has the same stand-in stats.
+> or round flow. Characters have their own stats, at level 199.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
 (3.3) were merged on December 25 and then compared with the decomp by reading
@@ -54,6 +54,14 @@ nobody has compared the result with the running game yet.
 - **Current state:** `Fighter` (`crates/toki-sim/src/fighter.rs`) runs `Mob`'s update order: advance the action, sample input, evaluate the BCM tree (a match enters the skill state), else run the current share state; then run the action's body items, ease the turn, and move. `mob_state.rs` ports `MobStateShareBase` and the Fw, Run, Jump, Rise, Fall, BoostDash (with the tap-to-step branch), Guard and Skill states from the decomp. `mob_move.rs` ports how the body moves: `Mob::ApplyMovement` (local, world, stick and warp movement), the homing path (`Mob::StartPath` and 0x1400e8ec0), warps (0x1400e2f80), target tracking, and the eased yaw and pitch. States play their actions from the character's `<CODE>_PLAYER.bac` (slot 0, ids from 0; `BacSet::share_base`).
   - **Ground vs. air:** a locked-on fighter flies around its target within 5 m and runs on the ground beyond that (`SelectMoveBac`).
   - **Speed:** movement items are scaled by the fighter's own speeds on the ground, in the air and in a boost dash: the costume's rate in the `.psc` plus one, times the factor of its level in `data/system/level_character_parameter.lcp` (`SpecParamSystem::SetupStats`, `Mob::ApplyMovement`). Not covered: what Super Souls add, and the linked attacks (`IsLinkedMove`, `0x140120d30`) that use these speeds outside a run.
+  - **Stats:** health, ki, stamina, their recovery, attack, defence and the stamina break are the game's (`SpecParamSystem::SetupStats`, `crates/toki-formats/src/chara_stats.rs`): the costume's rates in the `.psc` plus one, times the values of the level in the `.lcp`. How much longer a stamina break lasts with more stamina is in `data/system/setting.stg`. `toki-cpk stats` prints them, and `toki-cpk hitboxes` what each attack takes off. Every fighter is level 199 (`FIGHTER_LEVEL`), the last in the file. Health and damage are kept in the game's own units and shown times ten (`HEALTH_SHOWN`), as its HUD does, so a bar of 1000 reads as 10,000. Read from the exe: basic attack 100 and defence 0 for everyone before those rates. An attack that costs nothing gives a little ki when it starts (`Mob::ChangeState`). Stamina comes back fastest while standing still, slower while moving, slowest while hovering still, and not at all in attacks or while guarding (`Mob::Func0EA5A0`).
+    - The health and ki of Goku (49,950 and 1194) and Vegeta (44,100 and 1500) at level 199 are exactly what the game's scouter shows (Jerry, December 26). So is the damage of Goku's light string (221, 221, 443, 443, 665), and the stamina segments in a screenshot fit 1295 for Goku and 1130 for Vegeta.
+    - The `.psc` has two groups of values. The game picks one by the battle mode (0x140850b50), and only the second fits those numbers, so the engine always uses it (`PSC_GROUP`). Which modes use the first is not known.
+    - Ki and stamina stop at 1500 (`EventMobSpec::ApplyStats`).
+    - Fighters start without ki, because Jerry sees that in most of the game's battles. `SetupStats` fills it, and what empties it was not found, nor when it stays full.
+    - Left out: Super Souls (each costume has a default one, `.psc` `+0xb8`), and attribute points and equipment, which only created fighters have. Both add to the costume's rates.
+    - A costume that is not in the `.psc` gets the character's first one; the game gives it a rate of 1 for everything.
+    - Attacks of skills count as strike supers. Those with a kind of 1 or 10 are ki blast supers in the game (`Mob::vf28`); that needs 2B-1.
   - **Lean:** a running or dashing body leans into its turns, by up to 10 degrees in the air, 25 on the ground and 45 in a boost dash (`Mob +0x1cc0`).
   - **Jump:** the real jump actions (`_PLAYER.bac` 24..38: on the spot, forward, back), with the speeds and gravity from the BAC header. Held for 0.3 s it becomes a rise. Attacks started in a jump ride on it.
   - **Step vanish, burst dash, reverse burst dash:** ordinary BCM entries that need a step or an attack; their actions warp or home in on the target.
@@ -79,7 +87,6 @@ nobody has compared the result with the running game yet.
   - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage, escapes and wall avoidance, from `MobGrab` and `HitCheck`. Missing: the second hold, giants, lifting taller victims, throw techs.
 - **Needs reimplementation & accuracy check:**
   - Slot & team architecture (`Core::MainSystem` up to 14 battle slots, teams, lock-on target resolution, ally/enemy queries).
-  - Character stats: every fighter has 20,000 HP, 500 Ki, 500 stamina, attack 100 and defense 0 (`mob_stats.rs`). The regeneration speeds and the 4 second stamina break are stand-ins too. The movement speeds are real. The game fills all of them from `.psc` and Super Souls in `SpecParamSystem::SetupStats` (`0x140295890`), which the decomp has in full.
   - Dokabaki clashes (`MobShareStateDokabaki`), status-effect states (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop`), and full `Skill` state features.
   - Transformations / Awoken skills (part-set swaps, stat multipliers, aura/hair changes, drain rules).
 
@@ -127,7 +134,6 @@ nobody has compared the result with the running game yet.
   - Sensor items and items that need a grabbed victim are not run; BAC type `0x03` invulnerability and super armor are active in `mob_action.rs` / `damage.rs`.
 - **Needs reimplementation & accuracy check:**
   - Multi-hit intervals, attack-vs-attack clashes, Dokabaki and throw techs.
-  - Character stats (1.1).
   - Combo damage scaling curves and status-effect states (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop`).
 
 ### 1.5 Shot / Projectiles & Skills (`XG::Game::Battle::Shot::*`, `#BSA`)

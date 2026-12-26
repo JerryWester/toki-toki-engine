@@ -20,7 +20,8 @@ use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 use toki_render::Renderer;
 use toki_sim::{
     BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
-    CameraStick, CameraSystem, FIXED_DT, FreeCamInput, Homebrew, PlayerInput, SpawnTransform,
+    CameraStick, CameraSystem, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew, PlayerInput,
+    SpawnTransform,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -318,9 +319,9 @@ impl App {
                 }
                 None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
             }
-            match camera.and_then(|c| c.speeds(&chara.code, chara.costume)) {
-                Some(speeds) => fighter.stats.set_move_speeds(&speeds),
-                None => log::warn!("{}: no movement speeds; using full speed", fighter.name),
+            match camera.and_then(|c| Some((c.stats(&chara.code, chara.costume)?, c.setting))) {
+                Some((stats, setting)) => fighter.set_stats(&stats, &setting),
+                None => log::warn!("{}: no stats; using stand-ins", fighter.name),
             }
             match &chara.bcm {
                 Some(bcm) => {
@@ -596,9 +597,9 @@ impl App {
                 "{} -> {}: dmg={:.0} hp={:.0}/{:.0} stam={:.0}/{:.0} ki={:.0} guard={} jg={} break={} armor={} ko={} state={:?} combo={} ({:.0})",
                 name(hit.attacker),
                 victim.name,
-                hit.damage,
-                victim.health,
-                victim.max_health,
+                hit.damage * HEALTH_SHOWN,
+                victim.health * HEALTH_SHOWN,
+                victim.max_health * HEALTH_SHOWN,
                 victim.stamina,
                 victim.max_stamina,
                 victim.ki,
@@ -609,7 +610,7 @@ impl App {
                 hit.ko,
                 hit.next_state,
                 victim.stats.combo_count,
-                victim.stats.combo_damage,
+                victim.stats.combo_damage * HEALTH_SHOWN,
             );
         }
     }
@@ -653,8 +654,8 @@ impl App {
                 format!(
                     "\ntarget {}: HP {:.0}/{:.0} STAM {:.0}/{:.0}{} combo {} ({:.0})",
                     o.name,
-                    o.health,
-                    o.max_health,
+                    o.health * HEALTH_SHOWN,
+                    o.max_health * HEALTH_SHOWN,
                     o.stamina,
                     o.max_stamina,
                     if o.stats.is_stamina_broken() {
@@ -663,7 +664,7 @@ impl App {
                         ""
                     },
                     o.stats.combo_count,
-                    o.stats.combo_damage,
+                    o.stats.combo_damage * HEALTH_SHOWN,
                 )
             })
             .unwrap_or_default();
@@ -671,8 +672,8 @@ impl App {
             "mode: {} (Tab)\nBCM entries: {}\nnode: {node}\nlast command: {last}\naction: {action}\nHP {:.0}/{:.0} KI {:.0}/{:.0} STAM {:.0}/{:.0}{}\ncancel mask: {:#07x}\nbuttons: {:#010x} dir: {:#05x}\nflick assist: {:?}{opp_hp}",
             self.control_mode.label(),
             cmd.bcm().base.as_ref().map_or(0, |b| b.entries.len()),
-            f.health,
-            f.max_health,
+            f.health * HEALTH_SHOWN,
+            f.max_health * HEALTH_SHOWN,
             f.ki,
             f.max_ki,
             f.stamina,

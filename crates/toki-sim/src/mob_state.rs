@@ -1189,6 +1189,14 @@ impl Fighter {
             if hp_cost != 0 {
                 self.health = (self.health - f32::from(hp_cost)).max(1.0);
             }
+            // An attack that costs nothing gives some ki, hit or miss (`Mob::ChangeState`).
+            if action_id < FIRST_SKILL_ACTION
+                && !matches!(entry.receiver_type, 2..=4 | 11)
+                && ki_cost == 0
+                && entry.cost_44() <= 0.0
+            {
+                MobStats::add_ki(&mut self.ki, self.max_ki, self.stats.ki_gain_rate);
+            }
         }
         self.change_state(MobStateId::Skill);
         self.state.skill_grab_actions = result.resolved.and_then(|e| {

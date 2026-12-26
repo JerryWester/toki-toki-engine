@@ -63,8 +63,9 @@ The first plan's Tier 1 is done, apart from the leftovers named here.
 | 1E Costume assembly | Merged | Colours, body scales, accessories, see 1J |
 | 1F Stage collision | Merged | Destruction, see 3F |
 | 1G Rollback sessions | Merged for desktop | No record of a try between two machines; web on hold |
-| 2A Damage, reactions, grabs | Merged and corrected (PR 45), not playtested | See "Finish first", then 2F and 2G |
+| 2A Damage, reactions, grabs | Merged and corrected (PR 45), not playtested | See "Finish first", then 2G |
 | 2D Effects | Merged and reworked (PR 45), not playtested | See "Finish first"; leftovers in `PLACEHOLDERS.md` 3.3 |
+| 2F Character stats | Ported, level 199 only, matches the game for Goku and Vegeta (Jerry) | Super Souls, equipment, choosing a level |
 
 The decomp has moved too. The game code behind projectiles (2B), secondary
 physics (2E), character stats (2F), the CPU opponent (3B) and the battle intro
@@ -105,11 +106,10 @@ These touch code that most later items build on.
 - **Done when** a `toki-cpk` check reads every `.bsa` file in `data.cpk`.
 
 ### 2F. Character stats
-- Port `SpecParamSystem::SetupStats`: HP, Ki, stamina, attack, defense and
-  regeneration from the `.psc` file. Every fighter has the same made-up numbers today.
-- Super Souls and equipment can wait; keep a place for their modifiers.
-- **Done when** damage numbers and gauge lengths agree with the game for
-  Goku and Vegeta.
+- Done from the game's files, at level 199: gauges, recovery, attack, defence
+  (`PLACEHOLDERS.md` 1.1). Super Souls, equipment and a level to choose are left.
+- Health, ki, stamina and Goku's light string damage agree with the game
+  (Jerry, December 26).
 
 ### 1H. Movement and animation leftovers
 Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4.1.

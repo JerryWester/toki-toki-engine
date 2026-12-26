@@ -527,18 +527,18 @@ impl BattleWorld {
                     Some(a) if a < n => {
                         let s = &self.fighters[a].stats;
                         if dmg.kind == 2 {
-                            (s.attack_ki, s.ki_attack_scale)
+                            (s.attack_ki, s.attack_scale.basic_ki_blast)
                         } else {
-                            (s.attack_melee, s.melee_attack_scale)
+                            (s.attack_melee, s.attack_scale.basic_melee)
                         }
                     }
                     _ => (100.0, 1.0),
                 };
                 let f = &mut self.fighters[i];
                 let defense_scale = if dmg.kind == 2 {
-                    f.stats.ki_defense_scale
+                    f.stats.defense_scale.basic_ki_blast
                 } else {
-                    f.stats.melee_defense_scale
+                    f.stats.defense_scale.basic_melee
                 };
                 let base = calc_damage(attack_stat, dmg.amount, f.stats.defense);
                 let final_dmg = base * attack_scale * defense_scale;
