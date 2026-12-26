@@ -69,6 +69,18 @@ impl VfxOwnerState {
         self.world_matrix.w_axis.truncate()
     }
 
+    /// The scale of a bone, or of the whole owner without one.
+    pub fn bone_scale(&self, name: Option<&str>) -> Vec3 {
+        let m = name
+            .and_then(|n| self.find_bone_matrix(n))
+            .unwrap_or(self.world_matrix);
+        Vec3::new(
+            m.x_axis.truncate().length(),
+            m.y_axis.truncate().length(),
+            m.z_axis.truncate().length(),
+        )
+    }
+
     pub fn bone_rotation(&self, name: Option<&str>) -> Quat {
         let m = name
             .and_then(|n| self.find_bone_matrix(n))
@@ -151,6 +163,22 @@ impl VfxRng {
     }
 }
 
+/// The part of the scale that the owner gives a new effect (`ParticleContainer::vf00`; the
+/// containers of the objects do the same).
+fn spawn_scale(entry: &SpawnEntry, owner: Option<&VfxOwnerState>) -> f32 {
+    let mut scale = 1.0;
+    let Some(owner) = owner else {
+        return scale;
+    };
+    if (entry.flags24 & flags24::SPAWN_OWNER_SCALE) != 0 {
+        scale *= owner.scale.max_element();
+    }
+    if (entry.flags24 & flags24::SPAWN_BONE_SCALE) != 0 {
+        scale *= owner.bone_scale(entry.bone_name.as_deref()).max_element();
+    }
+    scale
+}
+
 /// Live transform & visibility controller matching `XG::Game::Vfx::Effect`.
 #[derive(Debug, Clone)]
 pub struct EffectTransform {
@@ -169,7 +197,11 @@ pub struct EffectTransform {
     pub ground_height: f32,
     pub delay_frames: f32,
     pub world_matrix: Mat4,
+    /// Particles scale their positions and sizes by this and leave the random scale of the
+    /// entry out of their matrix (`ParticleContainer::vf00`).
+    pub particle_scale: f32,
     pub visible: bool,
+    /// Of objects only: the game sets it for particles and traces too, but these ignore it.
     pub alpha: f32,
     pub released: bool,
     pub stopped: bool,
@@ -223,6 +255,7 @@ impl EffectTransform {
             1.0
         };
         let base_scale = Vec3::splat(if s > 0.0 { s } else { 1.0 });
+        let particle_scale = base_scale.x * spawn_scale(&entry, owner);
 
         let mut fx = Self {
             owner_id,
@@ -239,6 +272,7 @@ impl EffectTransform {
             ground_height,
             delay_frames: entry.delay_frames.max(0) as f32,
             world_matrix: Mat4::IDENTITY,
+            particle_scale,
             visible: true,
             alpha: 1.0,
             released: false,
@@ -253,6 +287,11 @@ impl EffectTransform {
         fx.update_visibility(owner, camera);
         fx.first_update = false;
         fx
+    }
+
+    /// The matrix without the random scale of the entry, for particles.
+    pub fn particle_matrix(&self) -> Mat4 {
+        self.world_matrix * Mat4::from_scale(self.base_scale.recip())
     }
 
     /// `Effect::vf04`: stop/release by mode (`-1` uses `entry.release_mode`).

@@ -29,7 +29,7 @@ pub struct EmoNode {
 }
 
 /// One draw call inside an [`EmoMeshGroup`] (`EMG_MESH`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EmoMesh {
     pub material_name: String,
     pub texture_group_index: u16,
@@ -40,7 +40,7 @@ pub struct EmoMesh {
 }
 
 /// Shared vertex buffer and texture sets inside an [`EmoModel`] (`EMG_MESH_GROUP`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EmoMeshGroup {
     pub vertex_flags: u32,
     pub vertices: Vec<EmdVertex>,
@@ -49,7 +49,7 @@ pub struct EmoMeshGroup {
 }
 
 /// One embedded `#EMG` model (`EMG_HEADER`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EmoModel {
     /// Skeleton node index this model is attached to (`-1` if none).
     pub node_index: i16,
@@ -205,7 +205,8 @@ impl EmoFile {
     }
 }
 
-fn parse_emg(d: &[u8], base: usize) -> Result<EmoModel> {
+/// One model (`EMG_HEADER`) at `base`; `#EMP` nodes have them too.
+pub(crate) fn parse_emg(d: &[u8], base: usize) -> Result<EmoModel> {
     let node_index = i16_at(d, base + 4)?;
     let mg_count = u16_at(d, base + 6)? as usize;
     let mut mesh_groups = Vec::with_capacity(mg_count);

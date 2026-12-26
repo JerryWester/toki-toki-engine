@@ -1248,18 +1248,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         })
                                         .collect();
                                     println!(
-                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} del={}+{} iv={}+{} max={} u32={:#x} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} seg={} mat={mat_info} tex={tex_info:?} ch={}",
+                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} start={}+{} iv={}+{} max={} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} seg={} mat={mat_info} tex={tex_info:?} ch={}",
                                         n.name,
                                         n.kind,
                                         n.node_flags,
                                         n.life,
                                         n.life_random,
-                                        n.delay,
-                                        n.delay_random,
+                                        n.start,
+                                        n.start_random,
                                         n.interval,
                                         n.interval_random,
-                                        n.max_particles,
-                                        n.unk32,
+                                        n.max_nodes,
                                         n.amount,
                                         n.amount_random,
                                         n.emit,
@@ -1282,10 +1281,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let pairs: Vec<_> =
                                             tr.keys.iter().zip(&tr.values).collect();
                                         println!(
-                                            "{pad}  tr p={} c={} hi={} rnd={} {:?}",
+                                            "{pad}  tr p={} c={} ip={:?} rnd={} {:?}",
                                             tr.parameter,
                                             tr.component,
-                                            tr.unk01_hi,
+                                            tr.interpolation,
                                             tr.random_range,
                                             pairs
                                         );
@@ -1296,8 +1295,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let pairs: Vec<_> =
                                                 tr.keys.iter().zip(&tr.values).collect();
                                             println!(
-                                                "{pad}    mtr p={} c={} hi={} {:?}",
-                                                tr.parameter, tr.component, tr.unk01_hi, pairs
+                                                "{pad}    mtr p={} c={} ip={:?} {:?}",
+                                                tr.parameter, tr.component, tr.interpolation, pairs
                                             );
                                         }
                                     }
