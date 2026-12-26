@@ -97,8 +97,6 @@ These touch code that most later items build on.
   `CharaParamFiles.h`: four supers, two ultimates, evasive, ki blast, awaken).
 - Load each skill's BCM, BAC, BDM, EAN and camera files into the empty
   slots of `BcmSet` and `BacSet`. Skill actions start at 1500 + 100 per slot.
-- Fix `patch_bcm_skill_offsets` first (`PLACEHOLDERS.md` 1.3): it shifts one of
-  the seven action ids the game shifts.
 - **Done when** Goku and Vegeta can use their melee supers and evasives in
   play, and `toki-cpk moves` runs them.
 
