@@ -242,10 +242,10 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
         .triangles
         .iter()
         .filter(|t| layer::is_solid(t.layer))
-        .map(|t| (t.vertices, layer::is_splattable(t.layer)));
+        .map(|t| (t.vertices, t.layer));
     let camera = StageMesh::new(asset.collision.on_layers(layer::stops_camera));
     let camera = CameraStage::new(&asset.code, camera);
-    if let Some(mesh) = StageMesh::new_with_splat(solid) {
+    if let Some(mesh) = StageMesh::new_with_layers(solid) {
         log::info!("Stage collision: {} triangles", mesh.triangle_count());
         // The map's own walls bound the arena; these only catch escapes.
         let (min, max) = mesh.bounds();

@@ -60,6 +60,23 @@ fn post_shader_matches_uniform() {
 }
 
 #[test]
+fn glare_shader_matches_uniform() {
+    let m = parse("glare.wgsl", include_str!("shaders/glare.wgsl"));
+    assert_eq!(
+        struct_size(&m, "GlarePassUniform") as usize,
+        std::mem::size_of::<crate::post::GlarePassUniform>()
+    );
+}
+
+#[test]
+fn vfx_fallback_shader_validates() {
+    parse(
+        "vfx_fallback.wgsl",
+        include_str!("shaders/vfx_fallback.wgsl"),
+    );
+}
+
+#[test]
 fn shadow_shader_matches_uniforms() {
     let m = parse("shadow.wgsl", include_str!("shaders/shadow.wgsl"));
     assert_eq!(
@@ -82,5 +99,14 @@ fn sub_buffer_merge_shader_validates() {
     parse(
         "sub_buffer_merge.wgsl",
         include_str!("shaders/sub_buffer_merge.wgsl"),
+    );
+}
+
+#[test]
+fn sspl_shader_matches_uniform() {
+    let m = parse("sspl.wgsl", include_str!("shaders/sspl.wgsl"));
+    assert_eq!(
+        struct_size(&m, "SsplUniform") as usize,
+        std::mem::size_of::<crate::sspl::SsplUniform>()
     );
 }

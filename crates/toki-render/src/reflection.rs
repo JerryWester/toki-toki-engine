@@ -30,6 +30,7 @@ pub struct ReflectionMap {
     pub(crate) camera_bind_group: wgpu::BindGroup,
     camera: wgpu::Buffer,
     depth: wgpu::TextureView,
+    has_stencil: bool,
 }
 
 impl ReflectionMap {
@@ -90,6 +91,7 @@ impl ReflectionMap {
                 }],
             }),
             camera,
+            has_stencil: depth_format.has_stencil_aspect(),
         }
     }
 
@@ -123,7 +125,10 @@ impl ReflectionMap {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
                 }),
-                stencil_ops: None,
+                stencil_ops: self.has_stencil.then_some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
             }),
             timestamp_writes: None,
             occlusion_query_set: None,

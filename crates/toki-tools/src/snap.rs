@@ -28,33 +28,35 @@ use toki_formats::bac::BacFile;
 use toki_formats::bcs::Bcs;
 use toki_formats::chara::{CharaDef, build_character};
 use toki_formats::cpk::{CpkEntry, CpkReader};
+use toki_formats::dds;
 use toki_formats::eepk::EepkFile;
+use toki_formats::emb::Emb;
 use toki_formats::fmp::Fmp;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
-use toki_formats::stage::{StageAsset, StageDef, build_stage, map_path};
+use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
-use toki_render::begin_main_pass;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
-use toki_render::lighting::SceneLighting;
+use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
 use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
+use toki_render::sspl::{SsplPass, has_stage_lights};
 use toki_render::stage::StageGpu;
 use toki_render::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
 use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_render::vfx::{PlayVfxParams, VfxSystem};
+use toki_render::{DEPTH_FORMAT as DEPTH, begin_main_pass};
 use toki_sim::CharaSubBuffer;
 use wgpu::util::DeviceExt;
 
 type Error = Box<dyn std::error::Error>;
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 fn vec3(s: &str) -> Result<Vec3, Error> {
     let v = s
@@ -139,6 +141,7 @@ fn main() -> Result<(), Error> {
     );
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
+    let mut glare = true;
     let mut shadows = true;
     let mut culling = true;
     let mut profile = 0usize;
@@ -159,6 +162,7 @@ fn main() -> Result<(), Error> {
             "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
+            "--no-glare" => glare = false,
             "--no-shadows" => shadows = false,
             "--no-culling" => culling = false,
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
@@ -364,6 +368,27 @@ fn main() -> Result<(), Error> {
     let environment_toon = stage
         .as_ref()
         .and_then(|s| s.lighting.environment_toon.as_ref());
+    let standalone_dyn_toon = if stage
+        .as_ref()
+        .and_then(|s| s.lighting.dyn_toon_light.as_ref())
+        .is_none()
+        && game.cpk.toc.find(DYN_TOON_LIGHT_PATH).is_some()
+    {
+        game.read(DYN_TOON_LIGHT_PATH)
+            .ok()
+            .and_then(|b| Emb::parse(&b).ok())
+            .and_then(|emb| {
+                emb.entries
+                    .first()
+                    .and_then(|e| dds::decode_dds(&e.data).ok())
+            })
+    } else {
+        None
+    };
+    let dyn_toon_light = stage
+        .as_ref()
+        .and_then(|s| s.lighting.dyn_toon_light.as_ref())
+        .or(standalone_dyn_toon.as_ref());
     let mut gpu = CharaGpu::new(
         &device,
         &queue,
@@ -371,6 +396,7 @@ fn main() -> Result<(), Error> {
         &asset,
         cache.as_mut(),
         environment_toon,
+        dyn_toon_light,
     );
     log::info!("uploaded in {:.2?}", started.elapsed());
     if let (Some(path), Some(blob)) = (
@@ -452,9 +478,10 @@ fn main() -> Result<(), Error> {
             vfx.update(1.0, &owners, &vfx_camera);
         }
         log::info!(
-            "VFX {}:{effect_id} after {ticks} ticks -> active (ptcl, trc, obj) = {:?}",
+            "VFX {}:{effect_id} after {ticks} ticks -> active (ptcl, trc, obj) = {:?}, lights = {}",
             eepk_path,
-            vfx.active_counts()
+            vfx.active_counts(),
+            vfx.active_lights().len()
         );
     }
 
@@ -488,12 +515,27 @@ fn main() -> Result<(), Error> {
     };
 
     // Twice, because the first frame also works out the material values.
+    let dyn_lights: Vec<DynamicPointLight> = vfx
+        .active_lights()
+        .iter()
+        .copied()
+        .map(DynamicPointLight::from)
+        .collect();
+    let base_chara_light = lighting.chara_light_world(view);
+    let (chara_light, dyn_toon) = assign_light_chara(
+        base_chara_light,
+        lighting.rim_color,
+        gpu.chest_position().unwrap_or(at + Vec3::Y * 0.9),
+        &dyn_lights,
+    );
     for frame in ["first", "next"] {
         let started = std::time::Instant::now();
         gpu.update_game_constants_with_effects(
             &queue,
             &scene,
             |m| vfx.fighter_fade(0, m),
+            chara_light,
+            dyn_toon,
             sub_buffer_params,
         );
         if let Some(s) = &mut stage_gpu {
@@ -513,7 +555,13 @@ fn main() -> Result<(), Error> {
 
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
-    let post = PostPass::new(&device, COLOR, w, h);
+    let depth_only_view = depth.create_view(&wgpu::TextureViewDescriptor {
+        aspect: wgpu::TextureAspect::DepthOnly,
+        ..Default::default()
+    });
+    let sspl = SsplPass::new(&device, SCENE_FORMAT, DEPTH, &scene_depth);
+    let sspl_active = has_stage_lights(&dyn_lights);
+    let mut post = PostPass::new(&device, COLOR, w, h);
     let sub_buffer_pass = CharaSubBufferPass::new(&device, w, h);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
@@ -521,6 +569,7 @@ fn main() -> Result<(), Error> {
         Mat4::IDENTITY
     };
     post.set_color_correction(&queue, correction);
+    post.set_glare(&queue, &lighting.glare, glare);
     let screen_reflection = ScreenReflection::new(&device);
     let sky = wgpu::Color {
         r: 0.735,
@@ -530,9 +579,10 @@ fn main() -> Result<(), Error> {
     };
     let stage = stage_gpu.as_ref();
     let scene_color = post.scene_view();
+    let scene_glare = post.glare_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
-    let parts: [Part; 9] = [
+    let parts: [Part; 10] = [
         ("shadows", &|e| {
             let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
             if shadows {
@@ -548,7 +598,7 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("solid stage", &|e| {
-            let mut pass = begin_main_pass(e, scene_color, &depth_view, Some(sky));
+            let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, Some(sky));
             if let Some(s) = stage {
                 s.draw_opaque(&mut pass, &camera_bg);
             }
@@ -562,7 +612,7 @@ fn main() -> Result<(), Error> {
                     &reflection,
                     &scene,
                     scene_color,
-                    &depth_view,
+                    &depth_only_view,
                 );
             }
         }),
@@ -573,16 +623,16 @@ fn main() -> Result<(), Error> {
                 gpu.draw(&mut sub_pass, &pipeline, &camera_bg);
                 drop(sub_pass);
                 if !sub_buffer_params.merges_last {
-                    sub_buffer_pass.merge(e, scene_color, false);
+                    sub_buffer_pass.merge(e, scene_color, scene_glare, false);
                 }
             } else {
-                let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+                let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
                 gpu.draw(&mut pass, &pipeline, &camera_bg);
             }
         }),
         ("depth copy", &|e| {
-            if stage.is_some_and(StageGpu::needs_scene_depth) || vfx.has_draws() {
-                scene_depth.capture(&device, e, &depth_view);
+            if stage.is_some_and(StageGpu::needs_scene_depth) || vfx.has_draws() || sspl_active {
+                scene_depth.capture(&device, e, &depth_only_view);
             }
             if vfx.has_draws() {
                 vfx.capture_scene_color(&device, e, scene_color);
@@ -590,19 +640,23 @@ fn main() -> Result<(), Error> {
         }),
         ("water", &|e| {
             if let Some(s) = stage {
-                let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+                let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
                 s.draw_water(&mut pass, &camera_bg, eye);
             }
         }),
         ("blended stage", &|e| {
-            let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
+            let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
             if let Some(s) = stage {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
             vfx.draw(&mut pass);
-            drop(pass);
+        }),
+        ("effect lights", &|e| {
+            if sspl_active {
+                sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
+            }
             if sub_buffer_params.merges_last {
-                sub_buffer_pass.merge(e, scene_color, true);
+                sub_buffer_pass.merge(e, scene_color, scene_glare, true);
             }
         }),
         ("post-processing", &|e| post.draw(e, &color_view)),

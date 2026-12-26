@@ -37,7 +37,7 @@ use toki_formats::emb::EmmMaterial;
 use toki_formats::shader_archive::ShaderArchive;
 use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
-use crate::lighting::{HemisphereLight, KeyLight, SceneLighting};
+use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::sub_buffer::CharaSubBufferParams;
 
@@ -132,6 +132,9 @@ pub struct MaterialState {
     pub depth_write: bool,
     /// Drawn by a mirrored camera, which turns front faces around.
     pub mirrored: bool,
+    /// A fighter's draw: its glow factors replace what is behind it even where
+    /// its colour blends (`CharaMaterialController`'s translucent callback).
+    pub fighter: bool,
 }
 
 impl MaterialState {
@@ -149,6 +152,7 @@ impl MaterialState {
             depth_test: !on("ZTestMask"),
             depth_write: !on("ZWriteMask"),
             mirrored: false,
+            fighter: false,
         }
     }
 
@@ -181,12 +185,26 @@ impl MaterialState {
     }
 }
 
+/// Which scene glare parameter set is active for this draw
+/// (`XG::Game::Common::Scene::GlareTarget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlareTarget {
+    /// MRT glare disabled (`GLARE_TARGET_NONE`, e.g. reflection pass).
+    #[default]
+    None,
+    /// Stage and character draws (`GLARE_TARGET_STAGE`, `sp.glare` + `sp.glare_chara`).
+    Stage,
+    /// Particle, trace and `#EMO` VFX draws (`GLARE_TARGET_VFX`, `sp.glare_vfx`).
+    Vfx,
+}
+
 /// A translated technique with its pipelines.
 pub struct GameTechnique {
     pub name: String,
     source: VertexSource,
     vs: Shader,
     ps: Shader,
+    has_target1: bool,
     translated: Translated,
     module: wgpu::ShaderModule,
     attributes: Vec<wgpu::VertexAttribute>,
@@ -208,6 +226,33 @@ impl GameTechnique {
     }
 
     fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
+        let target0 = wgpu::ColorTargetState {
+            format: self.color_format,
+            blend: Some(state.blend_state()),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let targets_single = [Some(target0.clone())];
+        // `EmMaterial::BeginContext` (`setBlendPair`) gives the scene and the
+        // glow factors the same blending, except on fighters. Shaders without
+        // `SV_Target1` leave the glow factors alone.
+        let glare_blend = if state.fighter {
+            wgpu::BlendState::REPLACE
+        } else {
+            state.blend_state()
+        };
+        let targets_mrt = [
+            Some(target0),
+            self.has_target1.then_some(wgpu::ColorTargetState {
+                format: self.color_format,
+                blend: Some(glare_blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let targets: &[Option<wgpu::ColorTargetState>] = if state.mirrored {
+            &targets_single
+        } else {
+            &targets_mrt
+        };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&self.name),
             layout: Some(&self.pipeline_layout),
@@ -224,11 +269,7 @@ impl GameTechnique {
             fragment: Some(wgpu::FragmentState {
                 module: &self.module,
                 entry_point: Some(self.translated.fragment_entry),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.color_format,
-                    blend: Some(state.blend_state()),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -250,7 +291,26 @@ impl GameTechnique {
                 } else {
                     wgpu::CompareFunction::Always
                 }),
-                stencil: wgpu::StencilState::default(),
+                stencil: if self.source == VertexSource::Skinned
+                    && self.depth_format.has_stencil_aspect()
+                {
+                    // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
+                    // tag fighter pixels with bit `0x80` so stage SSPL skips them.
+                    let face = wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::Always,
+                        fail_op: wgpu::StencilOperation::Keep,
+                        depth_fail_op: wgpu::StencilOperation::Keep,
+                        pass_op: wgpu::StencilOperation::Replace,
+                    };
+                    wgpu::StencilState {
+                        front: face,
+                        back: face,
+                        read_mask: crate::sspl::CHARA_STENCIL_BIT,
+                        write_mask: crate::sspl::CHARA_STENCIL_BIT,
+                    }
+                } else {
+                    wgpu::StencilState::default()
+                },
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
@@ -344,7 +404,7 @@ impl GameShaderCache {
             .technique_shaders(t)
             .map_err(|e| e.to_string())?;
         let opts = wgsl::Options {
-            color_targets: 1,
+            color_targets: 2,
             min_cbuffer_rows: vec![(PALETTE_CBUFFER.to_owned(), PALETTE_BONES * 3)],
             linearize_target0: self.color_format.remove_srgb_suffix() != self.color_format,
         };
@@ -410,11 +470,16 @@ impl GameShaderCache {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let has_target1 = ps.outputs.iter().any(|e| {
+            (e.system_value == 64 || e.semantic.eq_ignore_ascii_case("SV_Target"))
+                && e.semantic_index == 1
+        });
         Ok(GameTechnique {
             name,
             source,
             vs,
             ps,
+            has_target1,
             translated,
             module,
             attributes,
@@ -631,6 +696,8 @@ pub struct DrawMaterial {
     pub tiles: Vec<[f32; 2]>,
     /// See [`MaterialState::mirrored`].
     pub mirrored: bool,
+    /// See [`MaterialState::fighter`].
+    pub fighter: bool,
     /// Animated `.mat.ema` color/UV overrides.
     pub anim: MaterialAnimOverrides,
 }
@@ -693,7 +760,7 @@ impl CbufferSlot {
                 bytes
             }
         };
-        fill_frame_values(cb, &mut bytes, frame, material.is_some());
+        fill_frame_values(cb, &mut bytes, frame, material);
         if bytes != self.contents {
             queue.write_buffer(&self.buffer, 0, &bytes);
             self.contents = bytes;
@@ -815,6 +882,7 @@ impl GameDraw {
         });
         let state = MaterialState {
             mirrored: material.mirrored,
+            fighter: material.fighter,
             ..MaterialState::from_emm(material.emm.as_ref())
         };
         Some(Self {
@@ -872,6 +940,10 @@ pub struct FrameConstants<'a> {
     /// Active character sub-buffer / BAC Type `0x17` state (`g_mWV_VS_padding`,
     /// `g_vColor4_PS`, `g_vParam8_PS..10_PS`).
     pub sub_buffer: CharaSubBufferParams,
+    /// Per-character DynToon point light (`g_vColor0..2_PS`, `g_vParam3..5_PS`).
+    pub dyn_toon: CharaDynToonLight,
+    /// Which MRT glare parameters (`g_vTone_PS`) and enable gate apply.
+    pub glare_target: GlareTarget,
     pub screen: (u32, u32),
     /// Bone palette; empty for unskinned models.
     pub skin: &'a [Mat4],
@@ -959,6 +1031,7 @@ fn is_material_variable(name: &str) -> bool {
                 | "g_Gradient"
                 | "g_GlareCoeff"
                 | "g_ElapsedTime"
+                | "g_bOutputGlareMRT"
         )
 }
 
@@ -1104,7 +1177,15 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_SystemTime" => Some(vec![frame.time, 0.0, 0.0, 0.0]),
         "g_ElapsedTime" => Some(vec![frame.elapsed_time, 0.0, 0.0, 0.0]),
         "g_vScale" => Some(vec![1.0, 0.0, 0.0, 0.0]),
-        "g_vTone" => Some(vec![1.0, 1.0, 1.0, 0.0]),
+        // `EmShaderContext::SetMrtGlareEnable` writes PS c7 (`PS_MRT_GLARE`).
+        "g_vTone" => {
+            let param = match frame.glare_target {
+                GlareTarget::Stage => &lit.glare.stage,
+                GlareTarget::Vfx => &lit.glare.vfx,
+                GlareTarget::None => return Some(vec![0.0, 0.0, 0.0, 1.0]),
+            };
+            v4(SceneLighting::glare_tone_parameter(param))
+        }
         "g_vFog" => v4(lit.fog.parameter()),
         // Height fog off (`EmShaderContext`'s initial range); 1 everywhere.
         "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
@@ -1118,8 +1199,10 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vFadeRim" => v4(frame.fade.rim),
         "g_vFadeAdd" => v4(frame.fade.add),
         "g_vAltFadeMulti" => Some(vec![1.0; 4]),
-        // DynToon light: no colour without an added point light, base alpha 1.
-        "g_vColor0" | "g_vColor1" | "g_vColor2" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        // DynToon dynamic point light (`DynToonLightInterface::ApplyShaderConstants`).
+        "g_vColor0" => v4(frame.dyn_toon.diffuse),
+        "g_vColor1" => v4(frame.dyn_toon.rim),
+        "g_vColor2" => v4(frame.dyn_toon.specular),
         // Character sub-buffer / BAC Type 0x17 (`Scene::ApplyCharaSubBufferDrawParam`).
         "g_vColor4" if !frame.skin.is_empty() => v4(frame.sub_buffer.tint),
         // Water: how to read the scene depth, and the middle of the screen.
@@ -1128,8 +1211,20 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
             v4(crate::scene_depth::decode_parameter(frame.projection))
         }
         "g_vParam1" if frame.skin.is_empty() => Some(vec![0.5, 0.5, 0.0, 0.0]),
-        "g_vParam3" => Some(vec![1.0, 0.0, 0.0, 0.0]),
-        "g_vParam4" | "g_vParam5" => Some(vec![0.0; 4]),
+        "g_vParam3" => Some(vec![
+            frame.dyn_toon.base_alpha,
+            frame.dyn_toon.blend_alpha,
+            0.0,
+            0.0,
+        ]),
+        "g_vParam4" => Some(vec![
+            frame.dyn_toon.attenuation_start,
+            frame.dyn_toon.attenuation_end,
+            0.0,
+            0.0,
+        ]),
+        // `Chara::ApplyLight` hands the shaders the light in the character's model space.
+        "g_vParam5" => v4(frame.dyn_toon.object_position(frame.model)),
         // Automatic edge softness by distance (`DfdAaParam`, constant in the exe).
         "g_vParam7" => Some(vec![0.0, 20.0, 0.04, -0.1]),
         "g_vParam8" if !frame.skin.is_empty() => v4(frame.sub_buffer.fresnel),
@@ -1138,6 +1233,8 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         // Colour customisation off.
         "g_vColor7" => Some(vec![0.0; 4]),
         "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        // `Scene::PreRenderMain` uploads `sp.glare_chara` to PS c0x6a (`g_vColor12_PS`).
+        "g_vColor12" => v4(Vec3::from(lit.glare.chara).extend(0.0)),
         // Avoid dividing by zero where the shader quantises toon coordinates.
         "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         _ => None,
@@ -1145,10 +1242,16 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
 }
 
 /// Booleans the game sets in `cb_*_bool` buffers.
-fn bool_value(name: &str, frame: &FrameConstants) -> Option<bool> {
+fn bool_value(name: &str, frame: &FrameConstants, material: Option<&DrawMaterial>) -> Option<bool> {
     match name {
         "g_bSkinning_VS" => Some(!frame.skin.is_empty()),
-        "g_bOutputGlareMRT_PS" => Some(false),
+        // `EmMaterial::BeginContext`: enabled only when both the material has
+        // `FLAG_GLARE` (`Glare != 0`) and the pass has `m_mrt_glare_enable`.
+        "g_bOutputGlareMRT_PS" => Some(
+            frame.glare_target != GlareTarget::None
+                && material
+                    .is_some_and(|m| emm_param(m.emm.as_ref(), "Glare").unwrap_or(0.0) != 0.0),
+        ),
         "g_bFog_PS" => Some(frame.lighting.fog.enabled),
         _ => None,
     }
@@ -1205,20 +1308,22 @@ fn fill_material_values(
     }
 }
 
-/// Fills everything but the material values. With `only_used`, variables the
-/// shader never reads keep their default, so they cause no uploads; a shared
-/// buffer needs them all, because another shader may read them.
+/// Fills everything but the material values. When `material` is `Some`,
+/// variables the shader never reads keep their default, so they cause no
+/// uploads; a shared buffer (`None`) needs them all, because another shader
+/// may read them.
 fn fill_frame_values(
     cb: &ConstantBuffer,
     bytes: &mut [u8],
     frame: &FrameConstants,
-    only_used: bool,
+    material: Option<&DrawMaterial>,
 ) {
+    let only_used = material.is_some();
     for v in cb.variables.iter().filter(|v| v.used || !only_used) {
         let overridden = frame.overrides.iter().find(|(n, _)| *n == v.name);
         if let Some((_, values)) = overridden {
             put(bytes, v, values);
-        } else if let Some(b) = bool_value(&v.name, frame) {
+        } else if let Some(b) = bool_value(&v.name, frame, material) {
             if let Some(dst) = bytes.get_mut(v.offset as usize..v.offset as usize + 4) {
                 dst.copy_from_slice(&u32::from(b).to_le_bytes());
             }
@@ -1243,9 +1348,11 @@ pub enum TextureRole {
     /// keep their paint / line map in slot 1, and the hair shaders a mask in
     /// slot 2 that scales the light, rim and specular.
     Slot(usize),
-    /// The `.dyt.emb` toon ramp (`Texture_SamplerToon`, and the temp slot 14
-    /// that the toon shaders sample with the same layout).
+    /// The `.dyt.emb` toon ramp (`Texture_SamplerToon`, slot 4).
     Toon,
+    /// Slot 14: shared DynToon point-light toon ramp (`data/lighting/cmn_toon/cmn.emb`),
+    /// bound by `LightingInterface` (`Texture_ImageSamplerTemp14`).
+    DynToonLight,
     /// Slot 15: the stage's environment toon texture (`SceneEnvToonManager`),
     /// looked up by world normal and added to the toon colour.
     EnvironmentToon,
@@ -1260,7 +1367,9 @@ fn image_sampler_index(name: &str) -> Option<usize> {
 
 pub fn texture_role(name: Option<&str>, register: u32) -> TextureRole {
     let name = name.unwrap_or("");
-    if name.contains("SamplerToon") || register == 4 || register == 14 {
+    if name.ends_with("Temp14") || register == 14 {
+        TextureRole::DynToonLight
+    } else if name.contains("SamplerToon") || register == 4 {
         TextureRole::Toon
     } else if name.ends_with("Temp15") || register == 15 {
         TextureRole::EnvironmentToon
@@ -1349,6 +1458,7 @@ mod tests {
             }),
             tiles: Vec::new(),
             mirrored: false,
+            fighter: false,
             anim: MaterialAnimOverrides::default(),
         }
     }
@@ -1373,6 +1483,8 @@ mod tests {
             elapsed_time: 0.0,
             fade: FadeColors::default(),
             sub_buffer: CharaSubBufferParams::default(),
+            dyn_toon: CharaDynToonLight::OFF,
+            glare_target: GlareTarget::Stage,
             screen: (1280, 720),
             skin,
             overrides: &[],
@@ -1389,7 +1501,7 @@ mod tests {
         if let Some(m) = material {
             fill_material_values(cb, &mut bytes, frame, m);
         }
-        fill_frame_values(cb, &mut bytes, frame, material.is_some());
+        fill_frame_values(cb, &mut bytes, frame, material);
         bytes
     }
 
@@ -1462,6 +1574,21 @@ mod tests {
         assert_eq!(&f[0..4], &[3.0, 1.0, 1.0, 1.0]);
         assert_eq!(&f[4..8], &[1.0; 4]);
         assert_eq!(f[8], 0.0);
+
+        // `Glare = 1` enables `g_bOutputGlareMRT_PS` when a glare target is active.
+        let bytes = fill_cbuffer(
+            &cb,
+            48,
+            &frame(&lighting, &[]),
+            Some(&material(&[("Glare", 1.0)])),
+        );
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 1);
+
+        // Disabled when `glare_target` is `None` (e.g. reflection pass).
+        let mut no_glare = frame(&lighting, &[]);
+        no_glare.glare_target = GlareTarget::None;
+        let bytes = fill_cbuffer(&cb, 48, &no_glare, Some(&material(&[("Glare", 1.0)])));
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0);
     }
 
     #[test]
@@ -1574,7 +1701,10 @@ mod tests {
         // The mask of the hair shaders.
         assert_eq!(role("State_ImageSampler2", 2), TextureRole::Slot(2));
         assert_eq!(role("Texture_SamplerToon", 4), TextureRole::Toon);
-        assert_eq!(role("Texture_ImageSamplerTemp14", 14), TextureRole::Toon);
+        assert_eq!(
+            role("Texture_ImageSamplerTemp14", 14),
+            TextureRole::DynToonLight
+        );
         assert_eq!(
             role("Texture_ImageSamplerTemp15", 15),
             TextureRole::EnvironmentToon

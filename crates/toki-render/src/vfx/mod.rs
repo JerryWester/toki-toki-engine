@@ -9,6 +9,7 @@
 pub mod battle;
 pub mod color_fade;
 pub mod effect;
+pub mod light;
 pub mod loader;
 pub mod object;
 pub mod particle;
@@ -33,13 +34,14 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{SceneTargets, SceneView};
 use crate::game_shader::{
-    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache,
+    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
     MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource, write_mips,
 };
 use crate::scene_depth::{SceneColor, SceneDepth};
 use crate::stage::address_mode;
 use crate::vfx::color_fade::{ColorFadeInstance, OwnerColorFades};
 use crate::vfx::effect::{EffectTransform, VfxCamera, VfxOwnerState, VfxRng};
+use crate::vfx::light::{ActiveVfxLight, LightInstance};
 use crate::vfx::object::{EmoResource, ObjectInstance};
 use crate::vfx::particle::ParticleInstance;
 use crate::vfx::trace::TraceInstance;
@@ -85,6 +87,7 @@ pub struct VfxPackageAsset {
     pub trace_textures: Vec<RgbaImage>,
     pub objects: Vec<Option<VfxObjectAsset>>,
     pub color_fades: Vec<Option<Arc<EcfFile>>>,
+    pub lights: Vec<Option<Arc<EmaFile>>>,
 }
 
 /// Spawn parameters (`MobVfxParam` / `Vfx::Manager::Play`).
@@ -124,6 +127,7 @@ struct PackageGpu {
     trace_views: Vec<wgpu::TextureView>,
     objects: Vec<Option<ObjectGpuResources>>,
     color_fades: Vec<Option<Arc<EcfFile>>>,
+    lights: Vec<Option<Arc<EmaFile>>>,
 }
 
 #[repr(C)]
@@ -212,11 +216,18 @@ impl FallbackPipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -328,6 +339,8 @@ pub struct VfxSystem {
     traces: Vec<TraceInstance>,
     objects: Vec<ObjectInstance>,
     color_fades: HashMap<u32, OwnerColorFades>,
+    lights: Vec<LightInstance>,
+    active_lights: Vec<ActiveVfxLight>,
     rng: VfxRng,
     scene_textures: SceneTextures,
     scene_depth: SceneDepth,
@@ -376,6 +389,8 @@ impl VfxSystem {
             traces: Vec::new(),
             objects: Vec::new(),
             color_fades: HashMap::new(),
+            lights: Vec::new(),
+            active_lights: Vec::new(),
             rng: VfxRng(0x5EED_1234),
             scene_textures: SceneTextures::new(device, queue, targets.shadow),
             scene_depth: targets.depth.clone(),
@@ -445,7 +460,7 @@ impl VfxSystem {
             .collect();
 
         log::info!(
-            "VFX package {} {:?}: {} effects, {} ptcl ({} tex), {} trc ({} tex), {} obj, {} cf",
+            "VFX package {} {:?}: {} effects, {} ptcl ({} tex), {} trc ({} tex), {} obj, {} cf, {} light",
             asset.name,
             asset.key,
             asset.eepk.effects.iter().flatten().count(),
@@ -455,6 +470,7 @@ impl VfxSystem {
             trace_views.len(),
             objects.iter().flatten().count(),
             asset.color_fades.iter().flatten().count(),
+            asset.lights.iter().flatten().count(),
         );
 
         self.packages.insert(
@@ -471,6 +487,7 @@ impl VfxSystem {
                 trace_views,
                 objects,
                 color_fades: asset.color_fades.clone(),
+                lights: asset.lights.clone(),
             },
         );
     }
@@ -481,6 +498,8 @@ impl VfxSystem {
         self.traces.clear();
         self.objects.clear();
         self.color_fades.clear();
+        self.lights.clear();
+        self.active_lights.clear();
     }
 
     /// Spawns every `SpawnEntry` of `(bank, package_id, effect_id)`.
@@ -586,7 +605,14 @@ impl VfxSystem {
                     }
                 }
                 PoolKind::Light => {
-                    // Light motions (type 3) — dynamic point lights deferred.
+                    if let Some(Some(ema)) = pkg.lights.get(res_idx) {
+                        self.lights.push(LightInstance::new(
+                            params.effect_id,
+                            key,
+                            tf,
+                            Arc::clone(ema),
+                        ));
+                    }
                 }
             }
         }
@@ -628,6 +654,14 @@ impl VfxSystem {
                 && effect_id.is_none_or(|id| o.effect_id == id)
             {
                 o.transform.release_or_stop(mode);
+            }
+        }
+        for l in &mut self.lights {
+            if l.transform.owner_id == Some(owner_id)
+                && package_key.is_none_or(|k| l.package_key == k)
+                && effect_id.is_none_or(|id| l.effect_id == id)
+            {
+                l.transform.release_or_stop(mode);
             }
         }
         if let Some(cf) = self.color_fades.get_mut(&owner_id) {
@@ -704,6 +738,22 @@ impl VfxSystem {
                 None => cf.clear(),
             }
         }
+
+        self.active_lights.clear();
+        for l in &mut self.lights {
+            let owner = l.transform.owner_id.and_then(|id| owners.get(&id));
+            let step = l.transform.update(delta_frames, owner, camera);
+            l.update(step);
+            if let Some(active) = l.active_light() {
+                self.active_lights.push(active);
+            }
+        }
+        self.lights.retain(|l| !l.finished);
+    }
+
+    /// Active VFX dynamic point lights evaluated on the last [`Self::update`].
+    pub fn active_lights(&self) -> &[ActiveVfxLight] {
+        &self.active_lights
     }
 
     /// The `#ECF` fade colors that a material of a fighter has now (feeds
@@ -938,6 +988,8 @@ impl VfxSystem {
                 elapsed_time: draw.elapsed_time,
                 fade: FadeColors::default(),
                 sub_buffer: Default::default(),
+                dyn_toon: crate::lighting::CharaDynToonLight::OFF,
+                glare_target: GlareTarget::Vfx,
                 screen: scene.screen,
                 skin: &[],
                 overrides: scene.overrides,
@@ -1166,6 +1218,7 @@ fn build_cached_draw(
                 emm: emm.cloned(),
                 tiles: tiles.to_vec(),
                 mirrored: false,
+                fighter: false,
                 anim: MaterialAnimOverrides::default(),
             };
             GameDraw::new(

@@ -81,13 +81,12 @@ These touch code that most later items build on.
    now follows the decomp. Jerry's first look found one regression, fighters
    pushed out of range in combos, which is fixed.
    - **Done when** Jerry has seen it in play and what he finds is fixed.
-2. **The four open PRs.** Each needs the corrections from the review.
-   - **38** (ceiling hits and homing) stands alone, but touches the same sim
-     files as the corrections, so land it after them.
-   - **44** (bloom), **43** (lights from effects) and **42** (vanish slicing)
-     conflict with each other and with the 2D rework. Suggested order after the
-     rework: 44 first, because it changes the render targets, then 43, then 42.
-   - The blur in 44 is a guess. Tune it against footage.
+2. **Playtest 38, 44, 43 and 42** (ceiling hits and homing, bloom, lights from
+   effects, vanish slicing). All follow the decomp and the game's binaries, but
+   have only been checked with tests and still pictures.
+   - The bloom follows the middleware in `render_pass_x64.dll`
+     (`PLACEHOLDERS.md` 3.4); compare it with footage.
+   - **Done when** they have been seen in play and what turns up is fixed.
 
 ---
 

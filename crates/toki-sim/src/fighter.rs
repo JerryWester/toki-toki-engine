@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_formats::collision::layer;
 
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
@@ -114,6 +115,9 @@ pub struct Fighter {
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
+    /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the fighter,
+    /// refreshed each tick in [`Self::constrain`].
+    pub ceiling_height: f32,
     /// Spawn / anchor point (used by idle AI behaviors).
     pub home: Vec3,
     /// Input ring and BCM evaluator (`Mob +0x4e8`).
@@ -331,6 +335,7 @@ impl Fighter {
             preview_move: false,
             target: None,
             floor: 0.0,
+            ceiling_height: 200.0,
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
@@ -481,6 +486,17 @@ impl Fighter {
     /// state runs. Then the action's items turn the body, warp it or start
     /// a homing path. `target` is the lock-on target.
     pub fn update_command(&mut self, input: &PlayerInput, target: Option<LockTarget>) {
+        self.update_command_in(input, target, None);
+    }
+
+    /// [`Self::update_command`] with stage geometry for `Mob::StartPath`'s
+    /// initial body raycast (`MobBodyCastRay`).
+    pub(crate) fn update_command_in(
+        &mut self,
+        input: &PlayerInput,
+        target: Option<LockTarget>,
+        terrain: Option<&Terrain>,
+    ) {
         self.target = target;
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
@@ -519,7 +535,7 @@ impl Fighter {
             self.update_charge();
             self.update_state(FIXED_DT);
         }
-        self.run_body_items();
+        self.run_body_items(terrain);
         self.ease_facing();
     }
 
@@ -564,6 +580,37 @@ impl Fighter {
         right * local.x + Vec3::Y * local.y - fwd * local.z
     }
 
+    /// `BattleUtil::HitsCeiling` (`0x140279620`): whether the fighter's own
+    /// velocity takes it into a ceiling less than `reach` away. The ray starts
+    /// at the top of the body and aims at a point 200 along the velocity from
+    /// the feet. The level `ceiling` counts as an invisible wall on stages
+    /// without collision data.
+    fn hits_ceiling(&self, terrain: &Terrain, ceiling: f32, reach: f32) -> bool {
+        const RAY_LENGTH: f32 = 200.0;
+        const CEILING_NORMAL_Y: f32 = -0.9;
+        /// A body pressed against a ceiling must not start above it by
+        /// rounding.
+        const SLACK: f32 = 0.01;
+        let Some(way) = self.move_velocity.try_normalize() else {
+            return false;
+        };
+        let from = self.feet() + Vec3::Y * (self.body.height - SLACK);
+        let to = self.feet() + way * RAY_LENGTH;
+        match terrain {
+            Terrain::Mesh(mesh) => mesh.cast_ray(from, to).is_some_and(|hit| {
+                hit.point.distance(from) < reach
+                    && hit.normal.y <= CEILING_NORMAL_Y
+                    && layer::is_ceiling(hit.layer)
+            }),
+            Terrain::Heights(_) => {
+                to.y > from.y && {
+                    let share = ((ceiling - from.y) / (to.y - from.y)).max(0.0);
+                    from.distance(to) * share < reach
+                }
+            }
+        }
+    }
+
     /// Moves the body from `from` to its current position as far as the
     /// stage allows, and keeps it below the ceiling and inside the arena.
     pub fn constrain(&mut self, from: Vec3, terrain: &Terrain, arena_radius: f32, ceiling: f32) {
@@ -591,23 +638,22 @@ impl Fighter {
             self.position.y = ceiling;
             self.velocity.y = self.velocity.y.min(0.0);
         }
+        // `PhysChar::m_ceilingHeightb4` (`PhysChar.cpp:386..415`): ray from
+        // mid-body up to `feet.y + 200.0`.
+        let half = self.body.height * 0.5;
+        self.ceiling_height = terrain.ceiling_above(
+            self.feet() + Vec3::Y * half,
+            (200.0 - half).max(0.0),
+            ceiling,
+        );
         // Ceiling & wall contact detection for airborne knockback states
-        // (`MobCheckCeilingContact(2.0)` and `MobStateCheckWallCollision(0.5)`).
-        self.damage.ceiling_hit = false;
-        self.damage.hit_wall_normal = None;
-        if matches!(
+        // (`BattleUtil::HitsCeiling(mob, 2.0)` and
+        // `MobStateCheckWallCollision(0.5)`).
+        self.damage.ceiling_hit = matches!(
             self.state.id,
             MobStateId::BlowDown | MobStateId::SpinDown | MobStateId::FloatDown
-        ) {
-            if ceiling - self.position.y <= 2.0 {
-                self.damage.ceiling_hit = true;
-            } else if let Some(hit) =
-                terrain.cast_sphere(self.position, self.position + Vec3::Y * 2.0, 0.3)
-                && hit.normal.y < -0.5
-            {
-                self.damage.ceiling_hit = true;
-            }
-        }
+        ) && self.hits_ceiling(terrain, ceiling, 2.0);
+        self.damage.hit_wall_normal = None;
         if self.state.id == MobStateId::BlowDown {
             let horiz = Vec3::new(self.move_velocity.x, 0.0, self.move_velocity.z);
             if horiz.length_squared() > 1e-4 {
@@ -693,6 +739,7 @@ impl Checksum for Fighter {
             preview_move,
             target,
             floor,
+            ceiling_height,
             home,
             command,
             mob_action,
@@ -745,6 +792,7 @@ impl Checksum for Fighter {
         preview_move.checksum(h);
         target.checksum(h);
         floor.checksum(h);
+        ceiling_height.checksum(h);
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);

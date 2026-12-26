@@ -16,7 +16,9 @@
 //!   `FLAG_TRANSLUCENT`) into [`CharaSubBufferPass`], then alpha-composited over the scene so
 //!   internal overlapping limbs never double-blend. Mode 1 goes over the solid scene, before
 //!   water and effects (`Merge CharaSubBuffer Transparent`); mode 4 after the effects
-//!   (`MergeCharaSubBuffer Final`). Both fill the depth buffer before water and effects.
+//!   and their lights (`MergeCharaSubBuffer Final`). Both fill the depth buffer before water
+//!   and effects. The glow factors (`Mrt Scene`) take the same way, and are laid over with
+//!   their own alpha (`COPY_COLOR_DEPTH_R32F_MRT`, `COPY_COLOR_KD_R32F_MRT`).
 //!
 //! The values come from [`toki_sim::sub_buffer`], which runs the BAC items.
 
@@ -137,15 +139,23 @@ pub struct CharaSubBufferPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     /// One for each [`CharaSubBufferParams::merges_last`].
-    targets: [(wgpu::TextureView, wgpu::BindGroup); 2],
+    targets: [SubTarget; 2],
+}
+
+/// The pictures see-through fighters are drawn into.
+struct SubTarget {
+    color: wgpu::TextureView,
+    /// Glow factors, like `Mrt Scene`.
+    glare: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
 }
 
 impl CharaSubBufferPass {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chara-sub-buffer-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
+            entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -153,7 +163,7 @@ impl CharaSubBufferPass {
                     multisampled: false,
                 },
                 count: None,
-            }],
+            }),
         });
         let shader =
             device.create_shader_module(wgpu::include_wgsl!("shaders/sub_buffer_merge.wgsl"));
@@ -175,22 +185,25 @@ impl CharaSubBufferPass {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_FORMAT,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                // The task sets one blend for the scene and the glow factors.
+                targets: &[(); 2].map(|()| {
+                    Some(wgpu::ColorTargetState {
+                        format: SCENE_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })
+                }),
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
@@ -218,24 +231,31 @@ impl CharaSubBufferPass {
         depth: &wgpu::TextureView,
         merges_last: bool,
     ) -> wgpu::RenderPass<'e> {
+        let target = &self.targets[usize::from(merges_last)];
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("chara-sub-buffer-color"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets[usize::from(merges_last)].0,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
+            color_attachments: &[&target.color, &target.glare].map(|view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })
+            }),
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: None,
+                // Tags the fighter's pixels, so that stage lights skip them.
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -243,31 +263,34 @@ impl CharaSubBufferPass {
         })
     }
 
-    /// Alpha-composites the rendered sub-buffer over `scene_color`.
+    /// Alpha-composites the rendered sub-buffer over the scene and its glow factors.
     pub fn merge(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         scene_color: &wgpu::TextureView,
+        scene_glare: &wgpu::TextureView,
         merges_last: bool,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("chara-sub-buffer-merge-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene_color,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
+            color_attachments: &[scene_color, scene_glare].map(|view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })
+            }),
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.targets[usize::from(merges_last)].1, &[]);
+        pass.set_bind_group(0, &self.targets[usize::from(merges_last)].bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -277,33 +300,46 @@ fn create_sub_target(
     layout: &wgpu::BindGroupLayout,
     width: u32,
     height: u32,
-) -> (wgpu::TextureView, wgpu::BindGroup) {
-    let view = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("chara-sub-buffer-texture"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SCENE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default());
+) -> SubTarget {
+    let [color, glare] = ["chara-sub-buffer-color", "chara-sub-buffer-glare"].map(|label| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chara-sub-buffer-bg"),
         layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&view),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&color),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&glare),
+            },
+        ],
     });
-    (view, bind_group)
+    SubTarget {
+        color,
+        glare,
+        bind_group,
+    }
 }
 
 #[cfg(test)]

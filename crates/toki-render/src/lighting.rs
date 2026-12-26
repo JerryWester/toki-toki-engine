@@ -17,7 +17,9 @@
 //! Everything here is render-only and never feeds `toki-sim`.
 
 use glam::{Mat4, Vec3, Vec4};
-use toki_formats::spm::{Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmLight, SpmShadow};
+use toki_formats::spm::{
+    Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmGlare, SpmGlareParam, SpmLight, SpmShadow,
+};
 
 /// A directional light in the units of `Eva::EmShaderContext`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,6 +157,8 @@ pub struct SceneLighting {
     pub shadow: SpmShadow,
     /// Colour correction of the finished picture (see [`crate::post`]).
     pub color_correction: SpmColorCorrection,
+    /// MRT glare / bloom parameters (see [`crate::post`] and [`crate::game_shader`]).
+    pub glare: SpmGlare,
 }
 
 impl SceneLighting {
@@ -175,6 +179,7 @@ impl SceneLighting {
             fog: Fog::OFF,
             shadow: SpmShadow::default(),
             color_correction: SpmColorCorrection::default(),
+            glare: SpmGlare::default(),
         }
     }
 
@@ -190,7 +195,14 @@ impl SceneLighting {
             fog: e.fog.into(),
             shadow: e.shadow,
             color_correction: e.color_correction,
+            glare: e.glare,
         }
+    }
+
+    /// `EmShaderContext::SetMrtGlareEnable`: PS `c7` (`g_vTone_PS`) holds
+    /// `(color.rgb * scale, threshold)`.
+    pub fn glare_tone_parameter(param: &SpmGlareParam) -> Vec4 {
+        (Vec3::from(param.color) * param.scale).extend(param.threshold)
     }
 
     /// The fighters' light turned into world space for this frame's view
@@ -235,6 +247,173 @@ impl Default for SceneLighting {
     fn default() -> Self {
         Self::fallback()
     }
+}
+
+/// One active dynamic point light fed to [`assign_light_chara`] and stage SSPL
+/// (`Eva::EmLight` created by `LightingInterface::AddLight(2, ...)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicPointLight {
+    pub position: Vec3,
+    /// RGB plus intensity in `w`.
+    pub diffuse: Vec4,
+    /// RGB plus intensity in `w`.
+    pub specular: Vec4,
+    pub attenuation_start: f32,
+    pub attenuation_end: f32,
+    /// Bit 0 = character DynToon (`1`), bit 1 = stage SSPL (`2`), bit 2 = misc (`4`).
+    pub enable_mask: u32,
+}
+
+/// Per-character DynToon dynamic point light constants uploaded by
+/// `DynToonLightInterface::ApplyShaderConstants` (`g_vColor0..2_PS`, `g_vParam3..5_PS`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharaDynToonLight {
+    /// `g_vColor0_PS` (PS `c0x5e`): blended point-light diffuse RGB + intensity in `w`.
+    pub diffuse: Vec4,
+    /// `g_vColor1_PS` (PS `c0x5f`): scene rim color (`m_rim_color`).
+    pub rim: Vec4,
+    /// `g_vColor2_PS` (PS `c0x60`): blended point-light specular RGB + intensity in `w`.
+    pub specular: Vec4,
+    /// `g_vParam3_PS.x` (PS `c0x71`): base toon weight (`1.0`).
+    pub base_alpha: f32,
+    /// `g_vParam3_PS.y` (PS `c0x71`): dynamic toon blend weight `clamp(diffuse.w * 0.5, 0, 1)`.
+    pub blend_alpha: f32,
+    /// `g_vParam4_PS.x` (PS `c0x72`): blended attenuation start.
+    pub attenuation_start: f32,
+    /// `g_vParam4_PS.y` (PS `c0x72`): blended attenuation end.
+    pub attenuation_end: f32,
+    /// Blended world-space light position `(x, y, z, 1.0)`. `g_vParam5_PS` (PS `c0x73`)
+    /// gets it in model space, see [`Self::object_position`].
+    pub position: Vec4,
+}
+
+impl CharaDynToonLight {
+    /// Inactive DynToon light (`blend_alpha = 0.0`, `base_alpha = 1.0`).
+    pub const OFF: Self = Self {
+        diffuse: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        rim: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        specular: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        base_alpha: 1.0,
+        blend_alpha: 0.0,
+        attenuation_start: 0.0,
+        attenuation_end: 0.0,
+        position: Vec4::W,
+    };
+
+    /// The light position in the character's model space (`Chara::ApplyLight`, `0x140289850`).
+    pub fn object_position(&self, model: Mat4) -> Vec4 {
+        model
+            .inverse()
+            .transform_point3(self.position.truncate())
+            .extend(1.0)
+    }
+}
+
+impl Default for CharaDynToonLight {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+/// `LightingInterface.cpp::blendCharaColor`.
+fn blend_chara_color(dst: &mut Vec4, src: Vec4, atten: f32) {
+    let a = src.w * atten;
+    if a <= 0.0 {
+        return;
+    }
+    let w = a / (a + dst.w);
+    if w == 0.0 {
+        return;
+    }
+    let inv = 1.0 - w;
+    dst.x = (dst.x * inv + src.x * w).max(0.0);
+    dst.y = (dst.y * inv + src.y * w).max(0.0);
+    dst.z = (dst.z * inv + src.z * w).max(0.0);
+    dst.w = (dst.w * inv + a * w).max(0.0);
+}
+
+/// `LightingInterface::calcLuminance`.
+fn calc_light_luminance(light: &DynamicPointLight, target: Vec3) -> Option<(f32, f32)> {
+    let dist = (target - light.position).length() - 1.0;
+    let atten = if dist <= light.attenuation_start {
+        1.0
+    } else if dist >= light.attenuation_end {
+        0.0
+    } else {
+        1.0 - (dist - light.attenuation_start) / (light.attenuation_end - light.attenuation_start)
+    };
+    if atten <= 0.0 {
+        return None;
+    }
+    let d = light.diffuse;
+    let s = light.specular;
+    let d_lum = (d.x * 0.299 + d.y * 0.587 + d.z * 0.114) * d.w;
+    let s_lum = (s.x * 0.299 + s.y * 0.587 + s.z * 0.114) * s.w;
+    let lum = d_lum.max(s_lum) * atten;
+    Some((lum, atten))
+}
+
+/// Computes per-character DynToon point lighting and shifted key-light direction,
+/// translating `LightingInterface::assignLightChara` (`LightingInterface.cpp`). `target`
+/// is the character's chest bone (`Chara::vf66(.., 1)` = `b_C_Chest`).
+///
+/// The game also has a light filter: while the camera is divided between two fighters in
+/// a clash, each is lit only by the lights spawned for its own half (`Chara::vf36`, BAC
+/// effect flag `0x20`). The engine has no divided camera, so nothing is filtered.
+pub fn assign_light_chara(
+    mut main_light: KeyLight,
+    rim_color: Vec4,
+    target: Vec3,
+    lights: &[DynamicPointLight],
+) -> (KeyLight, CharaDynToonLight) {
+    let mut pos = Vec3::ZERO;
+    let mut diff = Vec4::ZERO;
+    let mut spec = Vec4::ZERO;
+    let mut att_start = 0.0f32;
+    let mut att_end = 0.0f32;
+    let mut max_lum = 0.0f32;
+
+    for light in lights {
+        if (light.enable_mask & 1) == 0 {
+            continue;
+        }
+        let Some((lum, atten)) = calc_light_luminance(light, target) else {
+            continue;
+        };
+        if lum <= f32::EPSILON {
+            continue;
+        }
+        let w = lum / (lum + max_lum);
+        pos += (light.position - pos) * w;
+        let inv = 1.0 - w;
+        att_start = inv * att_start + w * light.attenuation_start;
+        att_end = inv * att_end + w * light.attenuation_end;
+
+        blend_chara_color(&mut diff, light.diffuse, atten);
+        blend_chara_color(&mut spec, light.specular, atten);
+        if lum > max_lum {
+            max_lum = lum;
+        }
+    }
+
+    if max_lum > 0.2 {
+        let t = (max_lum - 0.2).min(1.0);
+        let to_target = (target - pos).normalize_or_zero();
+        let blended = main_light.direction + (to_target - main_light.direction) * t;
+        main_light.direction = blended.normalize_or_zero();
+    }
+
+    let dyn_toon = CharaDynToonLight {
+        diffuse: diff,
+        rim: rim_color,
+        specular: spec,
+        base_alpha: 1.0,
+        blend_alpha: (diff.w * 0.5).clamp(0.0, 1.0),
+        attenuation_start: att_start,
+        attenuation_end: att_end,
+        position: pos.extend(1.0),
+    };
+    (main_light, dyn_toon)
 }
 
 #[cfg(test)]
@@ -362,5 +541,88 @@ mod tests {
     fn light_color_scales_by_intensity() {
         let c = SceneLighting::light_color(Vec4::new(1.0, 0.5, 0.0, 0.5));
         assert!(close(c, Vec4::new(0.5, 0.25, 0.0, 1.0)));
+    }
+
+    #[test]
+    fn assign_light_chara_blends_and_shifts_direction() {
+        let main = KeyLight {
+            direction: Vec3::NEG_Y,
+            ..KeyLight::EVA_DEFAULT
+        };
+        let lights = [
+            DynamicPointLight {
+                position: Vec3::new(3.0, 1.0, 0.0),
+                diffuse: Vec4::new(0.2, 0.6, 1.0, 1.6),
+                specular: Vec4::ZERO,
+                attenuation_start: 1.0,
+                attenuation_end: 5.0,
+                enable_mask: 0x7,
+            },
+            // Stage-only light (bit 0 unset) must be ignored by character DynToon.
+            DynamicPointLight {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                diffuse: Vec4::new(1.0, 0.0, 0.0, 10.0),
+                specular: Vec4::ZERO,
+                attenuation_start: 0.0,
+                attenuation_end: 10.0,
+                enable_mask: 0x2,
+            },
+        ];
+        // Distance from (0, 1, 0) to (3, 1, 0) is 3.0; minus 1.0 = 2.0 -> atten = 0.75.
+        let (shifted, dyn_toon) =
+            assign_light_chara(main, Vec4::ONE, Vec3::new(0.0, 1.0, 0.0), &lights);
+        assert!(close(dyn_toon.position, Vec4::new(3.0, 1.0, 0.0, 1.0)));
+        assert!((dyn_toon.attenuation_start - 1.0).abs() < 1e-6);
+        assert!((dyn_toon.attenuation_end - 5.0).abs() < 1e-6);
+        // diff.a = 1.6 * 0.75 = 1.2 -> blend_alpha = clamp(0.6, 0, 1) = 0.6.
+        assert!((dyn_toon.diffuse.w - 1.2).abs() < 1e-5);
+        assert!((dyn_toon.blend_alpha - 0.6).abs() < 1e-5);
+        assert_eq!(dyn_toon.base_alpha, 1.0);
+        // Luminance = (0.2*0.299 + 0.6*0.587 + 1.0*0.114)*1.6*0.75 = 0.6312 > 0.2 -> shifted toward -X.
+        assert!(shifted.direction.x < -0.2);
+        assert!((shifted.direction.length() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dyn_toon_position_is_in_model_space() {
+        // A light 2 m in front of a turned and moved character is 2 m along its +Z.
+        let model =
+            Mat4::from_rotation_translation(Quat::from_rotation_y(1.1), Vec3::new(8.0, 2.0, -3.0));
+        let light = CharaDynToonLight {
+            position: model.transform_point3(Vec3::Z * 2.0).extend(1.0),
+            ..CharaDynToonLight::OFF
+        };
+        let p = light.object_position(model);
+        assert!((p - Vec4::new(0.0, 0.0, 2.0, 1.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn assign_light_chara_out_of_range_stays_inactive() {
+        let main = KeyLight::EVA_DEFAULT;
+        let far = [DynamicPointLight {
+            position: Vec3::new(20.0, 0.0, 0.0),
+            diffuse: Vec4::new(1.0, 1.0, 1.0, 2.0),
+            specular: Vec4::ZERO,
+            attenuation_start: 1.0,
+            attenuation_end: 5.0,
+            enable_mask: 0x7,
+        }];
+        let (shifted, dyn_toon) = assign_light_chara(main, Vec4::ONE, Vec3::ZERO, &far);
+        assert_eq!(shifted.direction, main.direction);
+        assert_eq!(dyn_toon.blend_alpha, 0.0);
+        assert_eq!(dyn_toon.diffuse, Vec4::ZERO);
+    }
+
+    #[test]
+    fn glare_tone_parameter_packs_scaled_color_and_threshold() {
+        let p = SpmGlareParam {
+            threshold: 0.512,
+            color: [1.0, 0.5, 0.25],
+            scale: 0.2,
+        };
+        assert!(close(
+            SceneLighting::glare_tone_parameter(&p),
+            Vec4::new(0.2, 0.1, 0.05, 0.512)
+        ));
     }
 }
