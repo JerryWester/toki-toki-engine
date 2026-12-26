@@ -1533,8 +1533,8 @@ fn report_hitboxes(
             if landed == 0 {
                 whiffs.push(action);
             } else {
-                let lost = stats.health - world.fighters[1].health;
-                damage.push(format!("{action}: {lost:.1}"));
+                let lost = (stats.health - world.fighters[1].health) * toki_sim::HEALTH_SHOWN;
+                damage.push(format!("{action}: {lost:.0}"));
             }
         }
         println!(

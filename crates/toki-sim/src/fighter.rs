@@ -293,12 +293,13 @@ impl CommandMob for FighterMobView<'_> {
 
 impl Fighter {
     /// Gives the fighter the stats of its character (`SpecParamSystem::SetupStats`),
-    /// with every gauge full.
+    /// with full health and stamina and no ki. `SetupStats` fills the ki too, but
+    /// battles in the game mostly start without any.
     pub fn set_stats(&mut self, stats: &CharaStats, setting: &BattleSetting) {
         self.max_health = stats.health;
         self.health = stats.health;
         self.max_ki = stats.ki;
-        self.ki = stats.ki;
+        self.ki = 0.0;
         self.max_stamina = stats.stamina;
         self.stamina = stats.stamina;
         self.stats.set_chara(stats, setting);

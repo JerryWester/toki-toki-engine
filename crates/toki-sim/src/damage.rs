@@ -1597,9 +1597,8 @@ mod tests {
         let mut w = combat_world(bdm, |_| {});
         w.fighters[0].set_stats(&chara(3.0, 1.0), &setting);
         w.fighters[1].set_stats(&chara(1.0, 0.5), &setting);
-        for f in &mut w.fighters {
-            assert_eq!((f.health, f.ki, f.stamina), (4500.0, 1000.0, 900.0));
-            f.ki = 0.0;
+        for f in &w.fighters {
+            assert_eq!((f.health, f.ki, f.stamina), (4500.0, 0.0, 900.0));
         }
         w.fighters[0].enter_skill(20, &Default::default());
         for _ in 0..40 {

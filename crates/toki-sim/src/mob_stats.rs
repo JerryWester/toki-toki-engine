@@ -16,9 +16,14 @@ use crate::checksum::{Checksum, StateHasher};
 /// One bar of Ki or Stamina in XV2 units (100 = 1 bar).
 pub const GAUGE_BAR: f32 = 100.0;
 
+/// Health and damage on screen are ten times the game's own values, so one bar
+/// (1000) reads as 10,000 (`HudCockpit` 0x1401b99cc, gauge 0x1401e8e60).
+pub const HEALTH_SHOWN: f32 = 10.0;
+
 // Stand-ins for a fighter whose stats are not loaded (`Fighter::set_stats`).
 
-/// Default maximum HP.
+/// Default maximum HP: far more than a real fighter has, so that long tests
+/// don't end in a KO.
 pub const DEFAULT_MAX_HEALTH: f32 = 20_000.0;
 
 /// Default maximum Ki (5 bars = 500).

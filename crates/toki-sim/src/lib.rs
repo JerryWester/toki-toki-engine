@@ -61,7 +61,7 @@ pub use input::{PlayerInput, buttons, pad as pad_buttons};
 pub use mob_action::{BacSet, MobAction};
 pub use mob_move::LockTarget;
 pub use mob_state::{Homebrew, MobShareState, MobStateId};
-pub use mob_stats::{MobStats, calc_damage};
+pub use mob_stats::{HEALTH_SHOWN, MobStats, calc_damage};
 pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
 pub use rng::EmRandom;
