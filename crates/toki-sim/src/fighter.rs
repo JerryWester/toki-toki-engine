@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_formats::collision::layer;
 
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
@@ -557,6 +558,37 @@ impl Fighter {
         right * local.x + Vec3::Y * local.y - fwd * local.z
     }
 
+    /// `BattleUtil::HitsCeiling` (`0x140279620`): whether the fighter's own
+    /// velocity takes it into a ceiling less than `reach` away. The ray starts
+    /// at the top of the body and aims at a point 200 along the velocity from
+    /// the feet. The level `ceiling` counts as an invisible wall on stages
+    /// without collision data.
+    fn hits_ceiling(&self, terrain: &Terrain, ceiling: f32, reach: f32) -> bool {
+        const RAY_LENGTH: f32 = 200.0;
+        const CEILING_NORMAL_Y: f32 = -0.9;
+        /// A body pressed against a ceiling must not start above it by
+        /// rounding.
+        const SLACK: f32 = 0.01;
+        let Some(way) = self.move_velocity.try_normalize() else {
+            return false;
+        };
+        let from = self.feet() + Vec3::Y * (self.body.height - SLACK);
+        let to = self.feet() + way * RAY_LENGTH;
+        match terrain {
+            Terrain::Mesh(mesh) => mesh.cast_ray(from, to).is_some_and(|hit| {
+                hit.point.distance(from) < reach
+                    && hit.normal.y <= CEILING_NORMAL_Y
+                    && layer::is_ceiling(hit.layer)
+            }),
+            Terrain::Heights(_) => {
+                to.y > from.y && {
+                    let share = ((ceiling - from.y) / (to.y - from.y)).max(0.0);
+                    from.distance(to) * share < reach
+                }
+            }
+        }
+    }
+
     /// Moves the body from `from` to its current position as far as the
     /// stage allows, and keeps it below the ceiling and inside the arena.
     pub fn constrain(&mut self, from: Vec3, terrain: &Terrain, arena_radius: f32, ceiling: f32) {
@@ -593,34 +625,13 @@ impl Fighter {
             ceiling,
         );
         // Ceiling & wall contact detection for airborne knockback states
-        // (`BattleUtil::HitsCeiling(mob, 2.0)` 0x140279620 and
+        // (`BattleUtil::HitsCeiling(mob, 2.0)` and
         // `MobStateCheckWallCollision(0.5)`).
-        self.damage.ceiling_hit = false;
-        self.damage.hit_wall_normal = None;
-        if matches!(
+        self.damage.ceiling_hit = matches!(
             self.state.id,
             MobStateId::BlowDown | MobStateId::SpinDown | MobStateId::FloatDown
-        ) && let Some(way) = self.move_velocity.try_normalize()
-        {
-            const CEILING_CHECK_DIST: f32 = 2.0;
-            let check_from = self.feet() + Vec3::Y * self.body.radius;
-            match terrain {
-                Terrain::Mesh(mesh) => {
-                    if let Some(hit) =
-                        mesh.cast_sphere(check_from, check_from + way * CEILING_CHECK_DIST, 0.05)
-                        && hit.normal.y <= -0.9
-                        && hit.center.distance(check_from) < CEILING_CHECK_DIST
-                    {
-                        self.damage.ceiling_hit = true;
-                    }
-                }
-                Terrain::Heights(_) => {
-                    if way.y > 0.0 && (ceiling - check_from.y) / way.y < CEILING_CHECK_DIST {
-                        self.damage.ceiling_hit = true;
-                    }
-                }
-            }
-        }
+        ) && self.hits_ceiling(terrain, ceiling, 2.0);
+        self.damage.hit_wall_normal = None;
         if self.state.id == MobStateId::BlowDown {
             let horiz = Vec3::new(self.move_velocity.x, 0.0, self.move_velocity.z);
             if horiz.length_squared() > 1e-4 {

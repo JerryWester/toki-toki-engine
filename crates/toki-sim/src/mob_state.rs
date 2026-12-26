@@ -522,6 +522,8 @@ pub struct MobShareState {
     pub id: MobStateId,
     /// `Mob +0x15c4`.
     pub prev_id: MobStateId,
+    /// `Mob +0x2730`: how often the state changed, also to the same one.
+    pub changes: u32,
     /// `m_stateTimer14`, seconds.
     pub timer: f32,
     /// `m_jumpHoldLatch24`.
@@ -605,6 +607,7 @@ impl Default for MobShareState {
         Self {
             id: MobStateId::Fw,
             prev_id: MobStateId::Fw,
+            changes: 0,
             timer: 0.0,
             jump_hold_latch: false,
             pending_end_bac: -1,
@@ -658,6 +661,7 @@ impl Checksum for MobShareState {
         let Self {
             id,
             prev_id,
+            changes,
             timer,
             jump_hold_latch,
             pending_end_bac,
@@ -678,6 +682,7 @@ impl Checksum for MobShareState {
         } = self;
         id.checksum(h);
         prev_id.checksum(h);
+        changes.checksum(h);
         timer.checksum(h);
         jump_hold_latch.checksum(h);
         pending_end_bac.checksum(h);
@@ -1205,6 +1210,7 @@ impl Fighter {
             return;
         }
         self.pending = None;
+        self.state.changes = self.state.changes.wrapping_add(1);
         if next != MobStateId::Skill {
             // `Mob::SetupState`: the BCM tree restarts from its root. After
             // a turn-around the game does it on the step from Fw to

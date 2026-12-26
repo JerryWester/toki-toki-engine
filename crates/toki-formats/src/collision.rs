@@ -53,6 +53,13 @@ pub mod layer {
         )
     }
 
+    /// Whether a downward-facing surface counts as a ceiling for a launched
+    /// fighter (`BattleUtil::HitsCeiling`, `0x140279620`): walls and invisible
+    /// walls only, not the underside of the ground or of an object.
+    pub fn is_ceiling(layer: u32) -> bool {
+        matches!(layer, WALL | INVISIBLE_WALL)
+    }
+
     /// Whether a solid surface can trigger a `WallDown` wall-splat on knockback.
     /// Excludes invisible arena boundary walls (`INVISIBLE_WALL`, `INVISIBLE_WALL_CAMERA`).
     pub fn is_splattable(layer: u32) -> bool {

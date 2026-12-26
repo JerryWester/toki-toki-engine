@@ -251,7 +251,7 @@ impl BattleWorld {
         // The player locks on to `lock_on_target`, which locks back on to
         // the player.
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
-            .map(|i| Some(LockTarget::from(&self.fighters[self.lock_target_of(i)?])))
+            .map(|i| Some(self.lock_target(self.lock_target_of(i)?, &ground_terrain)))
             .collect();
         let target_air_damages: Vec<bool> = (0..self.fighters.len())
             .map(|i| {
@@ -274,6 +274,21 @@ impl BattleWorld {
         self.update_hits();
         self.resolve_hits();
         self.update_lock_on();
+    }
+
+    /// What a fighter that aims at `index` knows of it.
+    fn lock_target(&self, index: usize, terrain: &Terrain) -> LockTarget {
+        let target = &self.fighters[index];
+        let mut seen = LockTarget::from(target);
+        if seen.move_velocity == Vec3::ZERO && target.damage.last_bdm_launch != Vec3::ZERO {
+            let attacker = target
+                .stats
+                .last_attacker
+                .and_then(|a| self.fighters.get(a));
+            let facing = attacker.map(|a| a.facing);
+            seen.throw_velocity = damage::calc_throw_velocity(target, facing, Some(terrain)).0;
+        }
+        seen
     }
 
     /// The player's lock-on button lets go of the target, or takes the first

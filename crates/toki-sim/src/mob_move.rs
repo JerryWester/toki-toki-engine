@@ -8,10 +8,8 @@
 //! Differences from the game:
 //! - Bone-to-bone paths (flag 0x8), quest goals (0x40) and warps to
 //!   partners or fixed places are not ported.
-//! - A path's control-point bend is not pulled in front of walls; `kind == 0`
-//!   still clamps its initial endpoint against stage collision (`MobBodyCastRay`)
-//!   and the target's ceiling (`PhysChar::m_ceilingHeightb4`), and the body
-//!   itself stops at walls.
+//! - `StartPath` sweeps the body's own shape to where the target will be;
+//!   this sweeps a sphere of the body's radius.
 
 use glam::Vec3;
 use toki_formats::bac::{
@@ -104,6 +102,11 @@ pub struct LockTarget {
     pub airborne: bool,
     /// Height of its feet above the floor.
     pub altitude: f32,
+    /// `MobStateUtil::CalcThrow`: the velocity its last hit throws it with.
+    /// Only set while `move_velocity` is zero.
+    pub throw_velocity: Vec3,
+    /// `Mob +0x2730`: see [`crate::mob_state::MobShareState::changes`].
+    pub state_changes: u32,
     /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the target.
     pub ceiling: f32,
 }
@@ -118,6 +121,8 @@ impl From<Vec3> for LockTarget {
             facing: Vec3::NEG_Z,
             airborne: false,
             altitude: 0.0,
+            throw_velocity: Vec3::ZERO,
+            state_changes: 0,
             ceiling: position.y + 200.0,
         }
     }
@@ -132,6 +137,8 @@ impl From<&Fighter> for LockTarget {
             facing: f.facing,
             airborne: f.in_air(),
             altitude: f.altitude(),
+            throw_velocity: Vec3::ZERO,
+            state_changes: f.state.changes,
             ceiling: f.ceiling_height,
         }
     }
@@ -146,6 +153,8 @@ impl Checksum for LockTarget {
             facing,
             airborne,
             altitude,
+            throw_velocity,
+            state_changes,
             ceiling,
         } = self;
         position.checksum(h);
@@ -154,6 +163,8 @@ impl Checksum for LockTarget {
         facing.checksum(h);
         airborne.checksum(h);
         altitude.checksum(h);
+        throw_velocity.checksum(h);
+        state_changes.checksum(h);
         ceiling.checksum(h);
     }
 }
@@ -192,6 +203,9 @@ pub struct HomingPath {
     /// `MobSub1BF0::m_velocity90`: target's state velocity, refreshed each tick
     /// while non-zero.
     velocity: Vec3,
+    /// `MobSub1BF0::m_warps5c`: the target's [`LockTarget::state_changes`]
+    /// when the path started.
+    target_changes: u32,
     time: f32,
     /// How many of the path's hundredths are behind.
     step: u32,
@@ -211,6 +225,7 @@ impl Checksum for HomingPath {
             control,
             way,
             velocity,
+            target_changes,
             time,
             step,
         } = self;
@@ -225,6 +240,7 @@ impl Checksum for HomingPath {
         control.checksum(h);
         way.checksum(h);
         velocity.checksum(h);
+        target_changes.checksum(h);
         time.checksum(h);
         step.checksum(h);
     }
@@ -615,36 +631,23 @@ impl Fighter {
         if speed <= 0.0 && frames <= 0.0 {
             return;
         }
-        // `StartPath` reads `target->m_velocity1a90` first, falling back to
-        // last-tick displacement when no state velocity is active.
+        // The velocity the target's state set, or else the one its last hit
+        // throws it with.
         let velocity = if t.move_velocity != Vec3::ZERO {
             t.move_velocity
         } else {
-            t.velocity
+            t.throw_velocity
         };
         let lead = item.unk10 as f32;
         let offset = Vec3::from(item.offset);
         let mut end = match kind {
             PathKind::Intercept => {
-                let left = lead.max(0.0);
-                let mut step = velocity * left;
-                let candidate = t.position + step;
-                if let Some(Terrain::Mesh(mesh)) = terrain
-                    && let Some(hit) = mesh.cast_sphere(start, candidate, self.body.radius)
-                {
-                    let dist = start.distance(candidate);
-                    let share = if dist > 1e-6 {
-                        (start.distance(hit.center) / dist).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    start + (candidate - start) * (share * 0.9)
-                } else {
-                    if step.y > 0.0 && t.position.y + step.y > t.ceiling {
-                        let scale = (t.ceiling - t.position.y).max(0.0) / step.y;
-                        step *= scale;
-                    }
-                    t.position + step
+                // Short of whatever is in the way. The target's ceiling only
+                // counts from the next tick on.
+                let end = t.position + velocity * lead.max(0.0);
+                match terrain.and_then(|s| s.cast_body(start, end, self.body)) {
+                    Some(share) => start + (end - start) * (share * 0.9),
+                    None => end,
                 }
             }
             PathKind::Follow | PathKind::Curve => t.position,
@@ -655,16 +658,25 @@ impl Fighter {
             } else {
                 velocity
             };
-            let way = raw_way.normalize_or_zero();
-            let dir = if way == Vec3::ZERO { t.facing } else { way };
-            end += along_way(offset, dir);
+            end += along_way(offset, raw_way.normalize_or(t.facing));
         }
         let way = end - start;
         let control = match kind {
-            PathKind::Intercept => start + rotate_y(way, math::asin(0.342_020_15)) * CONTROL_REACH,
+            PathKind::Intercept => {
+                // 20 degrees to one side, or to the other if the stage is in
+                // the way there.
+                let turn = math::asin(0.342_020_15);
+                let control = start + rotate_y(way, turn) * CONTROL_REACH;
+                if terrain.is_some_and(|s| s.blocks_ray(start, control)) {
+                    start + rotate_y(way, -turn) * CONTROL_REACH
+                } else {
+                    control
+                }
+            }
             PathKind::Follow => start + way * 0.5,
             PathKind::Curve => {
-                // 15 degrees up and to the side of where the body points.
+                // 15 degrees up and to the side of where the body points. The
+                // game tests this for walls too, but then takes it anyway.
                 let (s, c) = math::sin_cos(0.261_799_4);
                 let local = Vec3::new(-c * s, s, -c * c) * way.length();
                 start + self.body_to_world(local) * CONTROL_REACH
@@ -682,6 +694,7 @@ impl Fighter {
             control,
             way: (t.position - start).normalize_or(self.facing),
             velocity,
+            target_changes: t.state_changes,
             time: 0.0,
             step: 0,
         });
@@ -710,7 +723,10 @@ impl Fighter {
                 path.control = (path.start + end) * 0.5;
             }
             PathKind::Intercept => {
-                path.end = path.intercept_end(&t);
+                // Once the target changed state the path keeps its last end.
+                if path.target_changes == t.state_changes {
+                    path.end = path.intercept_end(&t);
+                }
                 if !constant && path.time >= path.frames && path.time >= path.lead {
                     return None;
                 }
@@ -839,12 +855,12 @@ impl HomingPath {
     }
 
     /// `Func0E8EC0` `case 0` (`Intercept`): projects `velocity * (lead - time)`
-    /// clamped proportionally in 3D against `t.ceiling`, then adds `offset`.
+    /// scaled down in 3D so that it ends at `t.ceiling`, then adds `offset`.
+    /// Past the lead time the projection points back, as in the game.
     fn intercept_end(&self, t: &LockTarget) -> Vec3 {
-        let mut step = self.velocity * (self.lead - self.time).max(0.0);
-        if step.y > 0.0 && t.position.y + step.y > t.ceiling {
-            let scale = (t.ceiling - t.position.y).max(0.0) / step.y;
-            step *= scale;
+        let mut step = self.velocity * (self.lead - self.time);
+        if t.position.y + step.y > t.ceiling && step.y != 0.0 {
+            step *= (t.ceiling - t.position.y) / step.y;
         }
         let mut end = t.position + step;
         if self.offset != Vec3::ZERO {
@@ -1208,5 +1224,70 @@ mod tests {
             f.position,
             target.position
         );
+    }
+
+    /// An `Intercept` path to 60 frames ahead of the target, over 60 frames.
+    fn intercept(offset: [f32; 3], flags: u16) -> BacTypeItems {
+        BacTypeItems::HomingMovement(vec![BacHomingMovement {
+            hdr: hdr(1, 100),
+            homing_type: 0,
+            flags,
+            speed: f32::from_bits(60),
+            unk10: 60,
+            offset,
+            unk20: 0,
+            unk24: 0,
+            pad28: [0; 8],
+        }])
+    }
+
+    #[test]
+    fn a_target_without_its_own_velocity_is_met_where_its_last_hit_throws_it() {
+        let mut target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        // How far it really moved does not count.
+        target.velocity = Vec3::X;
+        target.throw_velocity = Vec3::new(0.0, 0.0, 0.1);
+        let mut f = attacker(vec![intercept([0.0; 3], 0)]);
+        step(&mut f, target);
+        let end = f.path.as_ref().unwrap().end;
+        assert!(
+            (end - (target.position + Vec3::Z * 6.0)).length() < 0.001,
+            "{end}"
+        );
+    }
+
+    #[test]
+    fn a_path_keeps_its_end_once_the_target_changes_state() {
+        let mut target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        let mut f = attacker(vec![intercept([0.0; 3], 0)]);
+        step(&mut f, target);
+        target.position.x = 1.0;
+        step(&mut f, target);
+        let end = f.path.as_ref().unwrap().end;
+        assert!((end.x - 1.0).abs() < 0.001);
+        target.position.x = 5.0;
+        target.state_changes += 1;
+        step(&mut f, target);
+        assert_eq!(f.path.as_ref().unwrap().end, end);
+    }
+
+    #[test]
+    fn a_path_bends_to_the_other_side_of_a_wall() {
+        let wall = |x: f32| {
+            let corners = [(-0.5, 0.0), (20.0, 0.0), (20.0, 8.0), (-0.5, 8.0)];
+            let [a, b, c, d] = corners.map(|(z, y)| Vec3::new(x, y, z));
+            Terrain::Mesh(crate::stage_mesh::StageMesh::new([[a, b, c], [a, c, d]]).unwrap())
+        };
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        // The bend is 10 * 1.1 * sin(20) = 3.8 to the side.
+        for (x, side) in [(2.0, -1.0), (-2.0, 1.0), (5.0, 1.0)] {
+            let mut f = attacker(vec![intercept([0.0; 3], 0)]);
+            f.update_command_in(&PlayerInput::default(), Some(target), Some(&wall(x)));
+            let control = f.path.as_ref().unwrap().control;
+            assert!(
+                (control.x - side * 3.762).abs() < 0.01,
+                "wall {x}: {control}"
+            );
+        }
     }
 }

@@ -2374,4 +2374,38 @@ mod tests {
             "upward SpinDown launch into a flat ceiling must trigger ceiling clamp"
         );
     }
+
+    #[test]
+    fn only_walls_above_the_head_count_as_a_ceiling() {
+        use toki_formats::collision::layer;
+        let lid = |y: f32, layer: u32| {
+            let corners = [(-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)];
+            let [a, b, c, d] = corners.map(|(x, z)| Vec3::new(x, y, z));
+            let tris = [([a, b, c], layer), ([a, c, d], layer)];
+            Terrain::Mesh(crate::stage_mesh::StageMesh::new_with_layers(tris).unwrap())
+        };
+        let hits = |terrain: &Terrain, velocity: Vec3| {
+            let mut w = combat_world(build_bdm(0, |_, _, _| {}), |_| {});
+            let f = &mut w.fighters[1];
+            f.position = Vec3::Y * 10.0;
+            f.airborne = true;
+            f.change_state(MobStateId::SpinDown);
+            f.move_velocity = velocity;
+            f.constrain(f.position, terrain, 100.0, 100.0);
+            f.damage.ceiling_hit
+        };
+        let up = Vec3::Y * 0.1;
+        let head = 10.0 - FIGHTER_HALF_HEIGHT + 2.0;
+        assert!(hits(&lid(head + 1.9, layer::WALL), up));
+        assert!(hits(&lid(head + 1.9, layer::INVISIBLE_WALL), up));
+        assert!(!hits(&lid(head + 2.1, layer::WALL), up));
+        assert!(!hits(&lid(head + 1.9, layer::WALL), -up));
+        for other in [
+            layer::GROUND,
+            layer::BG_OBJECT,
+            layer::INVISIBLE_WALL_CAMERA,
+        ] {
+            assert!(!hits(&lid(head + 1.9, other), up));
+        }
+    }
 }
