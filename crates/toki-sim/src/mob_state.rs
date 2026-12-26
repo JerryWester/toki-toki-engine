@@ -19,8 +19,8 @@
 //! In the game, a fighter with a target idles in `ShootingFw` (0x0d) from
 //! the fifth frame on (`Mob +0x64 & 1`) and not in Fw. Here Fw covers both.
 //!
-//! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive, stamina drain
-//! and break, transformations, giant and replay modes.
+//! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive,
+//! transformations, giant and replay modes.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6};
 

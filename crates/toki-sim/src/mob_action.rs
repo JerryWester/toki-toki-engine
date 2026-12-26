@@ -1313,11 +1313,11 @@ impl MobAction {
     }
 }
 
-/// `MobBody::IsMainAnimLayer` is not decompiled: EAN types 9, 10 and 11
-/// (faces and tails) play on layers of their own, which `Mob::PlayAction`
-/// clears together, and never drive the body or the timeline.
+/// `Chara::vf105` (0x140281880): EAN types 9 to 11 (faces and tails), 21 and
+/// 22 play on layers of their own, which `Mob::PlayAction` clears together,
+/// and never drive the body or the timeline.
 fn is_main_layer(a: &BacAnimation) -> bool {
-    !matches!(a.ean_type, 9..=11)
+    !matches!(a.ean_type, 9..=11 | 21 | 22)
 }
 
 fn max_item_end(t: &BacTypeItems) -> i32 {

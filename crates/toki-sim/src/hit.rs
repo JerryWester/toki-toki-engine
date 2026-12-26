@@ -3,7 +3,7 @@
 //! Every tick, after the fighters have moved, the live hitbox items (BAC type
 //! 0x01) of each fighter's action become world-space shapes and are tested
 //! against the other fighters' bodies. What touches ends up in
-//! [`crate::BattleWorld::hits`]. Nothing reacts to a hit yet.
+//! [`crate::BattleWorld::hits`]. [`crate::damage`] works out what the hits do.
 //!
 //! From the decomp:
 //!
