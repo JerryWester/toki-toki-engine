@@ -224,6 +224,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `0x1400f5790` | Which skill actions `MobAction` treats specially (2B-1) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |
+| `0x1400cfe80`, `Mob::vf44` | Which flags hide the effects of a fighter. The engine follows the exe already |
 
 ---
 
