@@ -979,6 +979,12 @@ impl MobAction {
         })
     }
 
+    /// How many frames the current attack has been charged for, while its
+    /// button stays down.
+    pub fn charge_time(&self) -> Option<i32> {
+        self.charge.active.then_some(self.charge.elapsed >> 16)
+    }
+
     /// `Mob::ReplaceAction` (0x1400c4340): goes on with `action_id` from the
     /// frame the current action is at.
     pub(crate) fn replace_action(&mut self, action_id: i32) {

@@ -61,6 +61,11 @@ const SLOT_BONES: [&str; 35] = [
     "h_R_Pinky3",
 ];
 
+/// `MobCharge::Step`: the effect of a charged attack (`kChargeEffect`), and how many frames into
+/// the charge it shows (`kChargeEffectFrame`).
+const CHARGE_EFFECT: u32 = 8;
+const CHARGE_EFFECT_FRAME: i32 = 6;
+
 /// Boost dash loop BAC IDs (`MobShareStateBoostDash::IsDashLoopBac`: `0x08..=0x0D`
 /// in `BoostDash` state; Burst Dash `CMN.bac 213/214` triggers its own `Type 0x13` aura items).
 fn is_boost_aura_action(state: MobStateId, action_id: i32) -> bool {
@@ -80,6 +85,8 @@ struct WatchedFighter {
     action_id: i32,
     last_frame: i32,
     boost_aura_on: bool,
+    /// The effect of the current charge has been shown (`MobCharge::m_isEffectDue30`).
+    charge_shown: bool,
     aura_id: u32,
     chara_vfx_id: i32,
 }
@@ -90,6 +97,7 @@ impl Default for WatchedFighter {
             action_id: -1,
             last_frame: -1,
             boost_aura_on: false,
+            charge_shown: false,
             aura_id: 0,
             chara_vfx_id: -1,
         }
@@ -175,6 +183,7 @@ impl BattleVfxObserver {
             w.action_id = -1;
             w.last_frame = -1;
             w.boost_aura_on = false;
+            w.charge_shown = false;
         }
     }
 
@@ -290,6 +299,7 @@ impl BattleVfxObserver {
             let prev = if w.action_id != cur_action {
                 w.action_id = cur_action;
                 w.last_frame = -1;
+                w.charge_shown = false;
                 -1
             } else {
                 w.last_frame
@@ -369,6 +379,8 @@ impl BattleVfxObserver {
             }
         }
 
+        self.observe_charge(fighter, owners, camera, vfx);
+
         // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
         if cur_frame == prev_frame {
             return;
@@ -421,6 +433,48 @@ impl BattleVfxObserver {
                 _ => {}
             }
         }
+    }
+
+    /// `MobCharge::Step` (0x140105a40): one effect at a bone, once an attack has been held for a
+    /// moment. Attacks of skills do without it, but skills are not there yet.
+    fn observe_charge(
+        &mut self,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let watched = self.watched.entry(fighter.id).or_default();
+        if !charge_effect_due(&mut watched.charge_shown, fighter.mob_action.charge_time()) {
+            return;
+        }
+        let Some(owner) = owners.get(&fighter.id) else {
+            return;
+        };
+        let bone = fighter.mob_action.entry().and_then(|entry| {
+            entry.types.iter().find_map(|track| match track {
+                BacTypeItems::ChargeA(items) => items.first().map(|item| item.param),
+                _ => None,
+            })
+        });
+        let place = bone
+            .and_then(|bone| SLOT_BONES.get(usize::from(bone)))
+            .and_then(|name| owner.find_bone_matrix(name))
+            .unwrap_or(owner.world_matrix)
+            .w_axis
+            .truncate();
+        vfx.play(
+            &PlayVfxParams {
+                effect_id: CHARGE_EFFECT,
+                owner_id: Some(fighter.id),
+                place,
+                direction: Vec3::Y,
+                ground_height: owner.ground_height,
+                ..PlayVfxParams::default()
+            },
+            owners,
+            camera,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -669,6 +723,15 @@ impl BattleVfxObserver {
     }
 }
 
+/// Whether a charge that has lasted for `time` frames shows its effect now; once for each charge.
+fn charge_effect_due(shown: &mut bool, time: Option<i32>) -> bool {
+    let Some(time) = time else {
+        *shown = false;
+        return false;
+    };
+    time >= CHARGE_EFFECT_FRAME && !std::mem::replace(shown, true)
+}
+
 /// `Vfx::Manager::Play`: the package that a bank and an id stand for.
 fn package(stage_vfx_id: i32, bank: i32, id: i32, chara_vfx_id: i32) -> (i16, i32) {
     let id = match bank {
@@ -732,6 +795,21 @@ mod tests {
         assert_eq!(package(7, 11, -1, 3), (11, 7));
         assert_eq!(package(7, 2, -1, 3), (2, 3));
         assert_eq!(package(7, 2, 40, 3), (2, 40));
+    }
+
+    #[test]
+    fn a_charge_shows_its_effect_once() {
+        let mut shown = false;
+        let mut run = |times: &[Option<i32>]| {
+            times
+                .iter()
+                .filter(|&&time| charge_effect_due(&mut shown, time))
+                .count()
+        };
+        assert_eq!(run(&[None, Some(0), Some(5), None]), 0, "let go early");
+        // Frames that are not drawn may skip the exact one.
+        assert_eq!(run(&[Some(0), Some(5), Some(7), Some(8), Some(29)]), 1);
+        assert_eq!(run(&[None, Some(0), Some(6)]), 1, "the next charge");
     }
 
     #[test]
