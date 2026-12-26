@@ -399,7 +399,7 @@ fn main() -> Result<(), Error> {
         gpu.play_clip(cid, true, false, 0.0);
     }
     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), at);
-    gpu.update_pose(&queue, model, frame);
+    gpu.update_pose(&queue, model, 0.0, frame);
 
     let mut vfx = VfxSystem::new(&device, &queue, &targets);
     let vfx_camera = VfxCamera::from_view_proj(view, projection, eye);
@@ -421,8 +421,9 @@ fn main() -> Result<(), Error> {
         let mut cur_at = at - vfx_vel * (*ticks as f32);
         let make_owner = |pos: Vec3, gpu: &mut CharaGpu| {
             let m = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), pos);
-            gpu.update_pose(&queue, m, frame);
+            gpu.update_pose(&queue, m, 0.0, frame);
             let fwd = (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize();
+            let bones = gpu.bone_world_matrices();
             let mut map = HashMap::new();
             map.insert(
                 0u32,
@@ -434,9 +435,9 @@ fn main() -> Result<(), Error> {
                     up: Vec3::Y,
                     ground_height: 0.0,
                     scale: Vec3::ONE,
-                    visible: true,
                     time_scale: 1.0,
-                    bones: gpu.bone_world_matrices(),
+                    bone_offsets: gpu.bone_offsets(&bones),
+                    bones,
                 },
             );
             map
@@ -450,8 +451,8 @@ fn main() -> Result<(), Error> {
                 owner_id: Some(0),
                 place: cur_at + Vec3::Y * 1.0,
                 direction: (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize(),
-                extra_euler: Vec3::ZERO,
                 ground_height: 0.0,
+                ..Default::default()
             },
             &owners0,
             &vfx_camera,
@@ -470,7 +471,6 @@ fn main() -> Result<(), Error> {
     }
 
     // Twice, because the first frame also works out the material values.
-    let fade = vfx.fighter_fade(0);
     let dyn_lights: Vec<DynamicPointLight> = vfx
         .active_lights()
         .iter()
@@ -486,7 +486,7 @@ fn main() -> Result<(), Error> {
     );
     for frame in ["first", "next"] {
         let started = std::time::Instant::now();
-        gpu.update_game_constants_with_lighting(&queue, &scene, fade, chara_light, dyn_toon);
+        gpu.update_game_constants_with_lighting(&queue, &scene, |m| vfx.fighter_fade(0, m), chara_light, dyn_toon);
         if let Some(s) = &mut stage_gpu {
             s.update_game_constants(&queue, &scene);
         }

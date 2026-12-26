@@ -42,7 +42,7 @@ pub mod bac_type {
     pub const TRANSPARENCY_2: u16 = 0x17;
     pub const DUAL_SKILL: u16 = 0x18;
     pub const CHARGE_B: u16 = 0x19;
-    pub const EXT_1B: u16 = 0x1B;
+    pub const EFFECT_HOLD: u16 = 0x1B;
     pub const EXT_1C: u16 = 0x1C;
     pub const EXT_1D: u16 = 0x1D;
     pub const MOB_PARAM_1E: u16 = 0x1E;
@@ -184,11 +184,12 @@ pub struct BacBcmCallback {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacEffect {
     pub hdr: BacItemHeader,
-    /// `m_bank08`: `0` = `BTL_CMN` / common, `1` = character, `3` = running skill, `0xA` = common.
+    /// `m_bank08`, a group of `vfx_spec.ers`: 0 common, 1 the stage, 2 characters, 3 the running
+    /// skill.
     pub bank: i16,
     /// `m_bone0a`: body bone slot (`SLOT_BONES`).
     pub bone: u16,
-    /// `m_skillId0c`: skill ID (when `bank != 3`).
+    /// `m_skillId0c`: the package in the group (not for the banks 1 and 3).
     pub skill_id: i32,
     /// `m_effectId10`: effect entry ID inside the target `.eepk`.
     pub effect_id: i32,
@@ -196,9 +197,33 @@ pub struct BacEffect {
     pub pos: [f32; 3],
     /// `m_rotX20..Z28`: Euler rotation angles.
     pub rot: [f32; 3],
-    /// `m_flags2c`: `0x1` = off, `0x2` = tilted, `0x4` = at target, `0x8` = allow replay,
+    /// `m_flags2c`: `0x1` = stop it, `0x2` = tilted, `0x4` = at target, `0x8` = allow replay,
     /// `0x10` = only when shown, `0x20` = VS screen side, `0x40` = camera subject, `0x80` = local only.
     pub flags: u32,
+}
+
+/// Type `0x1B`: holds the effects of an earlier type `0x08` item (`0x18` bytes,
+/// `BacType1BStopEffect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacEffectHold {
+    pub hdr: BacItemHeader,
+    pub package_id: i16,
+    pub bank: i16,
+    pub effect_id: i16,
+    pub frames: u16,
+    /// `0x1` = hold at all, `0x4` = the place, `0x8` = the rotation, `0x10` = until the action
+    /// ends.
+    pub flags: u32,
+}
+
+impl BacEffectHold {
+    /// What `Effect::vf09` gets: its flags (1 the place, 2 the rotation) and for how long.
+    pub fn hold(&self) -> (u32, u16) {
+        if self.flags & 1 == 0 {
+            return (0, 0);
+        }
+        ((self.flags >> 2) & 7, self.frames)
+    }
 }
 
 /// Type `0x09`: Projectile / BSA Shot (`0x40` bytes, `BacType09Projectile`).
@@ -423,6 +448,7 @@ pub enum BacTypeItems {
     EyeMovement(Vec<BacEyeMovement>),
     ChargeB(Vec<BacCharge>),
     MobParam(Vec<BacMobParam>),
+    EffectHold(Vec<BacEffectHold>),
     Other(BacRawList),
 }
 
@@ -453,6 +479,7 @@ impl BacTypeItems {
             Self::EyeMovement(_) => bac_type::EYE_MOVEMENT,
             Self::ChargeB(_) => bac_type::CHARGE_B,
             Self::MobParam(_) => bac_type::MOB_PARAM_1E,
+            Self::EffectHold(_) => bac_type::EFFECT_HOLD,
             Self::Other(r) => r.type_id,
         }
     }
@@ -483,6 +510,7 @@ impl BacTypeItems {
             Self::EyeMovement(v) => v.len(),
             Self::ChargeB(v) => v.len(),
             Self::MobParam(v) => v.len(),
+            Self::EffectHold(v) => v.len(),
             Self::Other(r) => r.count as usize,
         }
     }
@@ -605,6 +633,7 @@ pub fn known_item_stride(type_id: u16) -> Option<usize> {
         bac_type::EYE_MOVEMENT => Some(0x20),
         bac_type::CHARGE_B => Some(0x10),
         bac_type::MOB_PARAM_1E => Some(0x30),
+        bac_type::EFFECT_HOLD => Some(0x18),
         _ => None,
     }
 }
@@ -1032,6 +1061,21 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
             }
             Ok(BacTypeItems::MobParam(out))
         }
+        bac_type::EFFECT_HOLD => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x18;
+                out.push(BacEffectHold {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    package_id: i16_at(d, o + 0x08)?,
+                    bank: i16_at(d, o + 0x0A)?,
+                    effect_id: i16_at(d, o + 0x0C)?,
+                    frames: u16_at(d, o + 0x0E)?,
+                    flags: u32_at(d, o + 0x10)?,
+                });
+            }
+            Ok(BacTypeItems::EffectHold(out))
+        }
         _ => {
             // Preserve extended/unknown BAC types without failing the whole file.
             Ok(BacTypeItems::Other(BacRawList {
@@ -1070,6 +1114,7 @@ fn empty_type_items(type_id: u16, count: u16, data_off: u64) -> BacTypeItems {
         bac_type::EYE_MOVEMENT => BacTypeItems::EyeMovement(Vec::new()),
         bac_type::CHARGE_B => BacTypeItems::ChargeB(Vec::new()),
         bac_type::MOB_PARAM_1E => BacTypeItems::MobParam(Vec::new()),
+        bac_type::EFFECT_HOLD => BacTypeItems::EffectHold(Vec::new()),
         _ => BacTypeItems::Other(BacRawList {
             type_id,
             count,

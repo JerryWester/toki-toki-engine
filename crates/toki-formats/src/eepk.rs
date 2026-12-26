@@ -66,6 +66,10 @@ pub mod flags24 {
     pub const LOOP: u32 = 0x0000_0001;
     pub const FADE_NEAR_FAR: u32 = 0x0001_0000;
     pub const NO_FRUSTUM_CULL: u32 = 0x0002_0000;
+    /// A new effect takes the largest scale of its owner (`ParticleContainer::vf00`).
+    pub const SPAWN_OWNER_SCALE: u32 = 0x0010_0000;
+    /// The same with the scale of the bone.
+    pub const SPAWN_BONE_SCALE: u32 = 0x0020_0000;
     pub const OWNER_ROTATION: u32 = 0x0040_0000;
     pub const OWNER_SCALES_BONE: u32 = 0x0800_0000;
     pub const OWNER_SCALE: u32 = 0x1000_0000;
@@ -107,7 +111,7 @@ pub struct PoolRecord {
 }
 
 /// One spawn instruction inside an [`EepkEffect`] (`SpawnEntry`, `0x64` bytes).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpawnEntry {
     /// Index into the pool selected by [`Self::pool_type`].
     pub resource_index: u16,
