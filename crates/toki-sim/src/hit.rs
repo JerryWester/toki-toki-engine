@@ -773,10 +773,6 @@ mod tests {
     fn every_shape_hits_once_per_swing() {
         for action in [20, 10, 12] {
             let mut w = duel(1.1, demo_bac_set());
-            // Only the hitboxes count here, not that the bodies push each other away.
-            for f in &mut w.fighters {
-                f.chara_collision = false;
-            }
             let hits = swing(&mut w, action);
             assert_eq!(hits.len(), 1, "action {action}: {hits:?}");
             let (tick, h) = &hits[0];

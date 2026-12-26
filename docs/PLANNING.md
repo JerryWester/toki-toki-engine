@@ -78,9 +78,8 @@ are not byte-exact yet.
 These touch code that most later items build on.
 
 1. **Playtest the corrected 2A and 2D** (PR 45). The damage and effects code
-   now follows the decomp, and touching fighters push each other apart. Nobody
-   has compared it with the running game yet. Look at the push first: when a
-   contact begins and ends is a guess, and it decides how far fighters drift.
+   now follows the decomp. Jerry's first look found one regression, fighters
+   pushed out of range in combos, which is fixed.
    - **Done when** Jerry has seen it in play and what he finds is fixed.
 2. **The four open PRs.** Each needs the corrections from the review.
    - **38** (ceiling hits and homing) stands alone, but touches the same sim

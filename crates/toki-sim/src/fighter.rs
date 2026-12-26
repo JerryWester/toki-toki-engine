@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
-use crate::chara_collision::{ContactPush, DEFAULT_PHYS_MASS};
+use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
@@ -52,8 +52,6 @@ pub struct Fighter {
     pub view_height: f32,
     /// The other size of the `.bcs` header (`+0x30`), which decides who leads in some grabs.
     pub reach: f32,
-    /// What is left of the push from touching another fighter.
-    pub contact: ContactPush,
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
     pub size_class: usize,
@@ -294,7 +292,6 @@ impl Fighter {
             phys_mass: DEFAULT_PHYS_MASS,
             view_height: 1.0,
             reach: 1.0,
-            contact: ContactPush::default(),
             size_class: 2,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
@@ -529,10 +526,6 @@ impl Fighter {
             } else {
                 self.action_move() + self.move_velocity + self.jump_move()
             };
-        // A path or a warp goes exactly where it leads.
-        let guided = warped || self.path.is_some();
-        let held = guided || self.state.id == MobStateId::LockSkillDamage;
-        let delta = self.contact.step(delta, held);
         // A warp is no speed: nothing should lead the target by it.
         self.velocity = if warped { Vec3::ZERO } else { delta / dt };
         self.position += delta;
@@ -650,7 +643,6 @@ impl Checksum for Fighter {
             phys_mass,
             view_height,
             reach,
-            contact,
             size_class,
             velocity,
             facing,
@@ -699,7 +691,6 @@ impl Checksum for Fighter {
         phys_mass.checksum(h);
         view_height.checksum(h);
         reach.checksum(h);
-        contact.checksum(h);
         size_class.checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
