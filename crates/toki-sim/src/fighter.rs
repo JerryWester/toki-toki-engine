@@ -526,6 +526,7 @@ impl Fighter {
         }
         self.tick_combat_timers();
         if self.mob_action.is_active() {
+            self.mob_action.set_in_air(self.in_air());
             self.mob_action.advance_by(self.damage.speed());
         }
         if self.state.id == MobStateId::Dead {

@@ -762,6 +762,7 @@ impl Fighter {
         }
         self.max_lean = self.state_max_lean();
         let turned = self.turn_to_root();
+        self.mob_action.set_in_air(self.in_air());
         self.mob_action.start_action(action_id);
         if turned {
             self.mob_action.skip_blend();

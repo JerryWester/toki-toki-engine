@@ -545,6 +545,9 @@ pub struct MobAction {
     /// The action's [`Self::hold_loop`] goes on (`m_unk10c`).
     hold_loop_on: bool,
     blend: ClipBlend,
+    /// The fighter is in the air (`Mob +0x54 & 0x30`), as
+    /// [`Self::set_in_air`] last said.
+    in_air: bool,
 }
 
 /// `Mob +0x9f0`: an attack held back while its button stays down. Set up by
@@ -581,6 +584,8 @@ struct ClipBlend {
     /// Still blending in: [`Self::shift`] follows the clip's root.
     holding: bool,
     shift: Vec3,
+    /// The fighter was in the air when the clip started.
+    in_air: bool,
 }
 
 /// See [`MobAction::charge_window`]; frames are 16.16.
@@ -657,6 +662,7 @@ impl MobAction {
             charge: Charge::default(),
             hold_loop_on: false,
             blend: ClipBlend::default(),
+            in_air: false,
         }
     }
 
@@ -1038,6 +1044,23 @@ impl MobAction {
         first
     }
 
+    /// Whether the fighter is in the air, for clips that start from now on.
+    pub(crate) fn set_in_air(&mut self, in_air: bool) {
+        self.in_air = in_air;
+    }
+
+    /// The flags that a main animation plays with. In the air, a clip that
+    /// moves the fighter along any axis also moves it up and down
+    /// (`MobAction::vf04`, 0x1400fa6d0).
+    fn play_flags(&self, index: usize, anim: &BacAnimation) -> u32 {
+        let started = self.blend.item == Some(index as u16) && self.blend.in_air;
+        if started && anim.flags & anim_flags::MOVE_MASK != 0 {
+            anim.flags | anim_flags::MOVE_Y
+        } else {
+            anim.flags
+        }
+    }
+
     /// Blends the playing clip in by `frames` more (the end of
     /// `CharaAnimation::Calculate`), after starting on a new item.
     fn update_blend(&mut self, frames: f32) {
@@ -1049,6 +1072,7 @@ impl MobAction {
             blend = ClipBlend {
                 item: Some(index as u16),
                 holding: true,
+                in_air: self.in_air,
                 ..ClipBlend::new(anim.blend_weight, anim.blend_time)
             };
         }
@@ -1316,7 +1340,7 @@ impl MobAction {
             own_bank(a.ean_type, self.active_skill_slot),
             a.ean_index,
             self.local_anim_frame(i, a, self.frame()),
-            a.flags,
+            self.play_flags(i, a),
         ))
     }
 
@@ -1402,7 +1426,7 @@ impl MobAction {
         let Some((index, anim)) = self.anim_at(cur) else {
             return Vec3::ZERO;
         };
-        let mask = anim.flags & anim_flags::MOVE_MASK;
+        let mask = self.play_flags(index, anim) & anim_flags::MOVE_MASK;
         if mask == 0 {
             return Vec3::ZERO;
         }
@@ -1624,6 +1648,7 @@ impl Checksum for MobAction {
             charge,
             hold_loop_on,
             blend,
+            in_air,
         } = self;
         let ClipBlend {
             item,
@@ -1631,7 +1656,10 @@ impl Checksum for MobAction {
             rate,
             holding,
             shift,
+            in_air: clip_in_air,
         } = blend;
+        in_air.checksum(h);
+        clip_in_air.checksum(h);
         item.checksum(h);
         weight.checksum(h);
         rate.checksum(h);
@@ -1883,6 +1911,32 @@ mod tests {
             a.advance();
         }
         assert_eq!(a.root_shift(), Vec3::ZERO);
+        let drawn = |a: &MobAction| anim_flags::pinned_axes(a.current_clip().unwrap().3);
+        assert_eq!(drawn(&a), 0b100);
+
+        // In the air it moves the fighter up and down as well, so that the
+        // pose doesn't drop by where the root is. Only if it began there.
+        for (starts, later, moves) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            let mut a = action(anim_flags::MOVE_Z);
+            a.set_in_air(starts);
+            assert!(a.start_action(30));
+            a.set_in_air(later);
+            a.advance();
+            a.advance();
+            let y = if moves { -0.01 } else { 0.0 };
+            assert!((a.root_motion().y - y).abs() < 1e-5);
+            assert_eq!(drawn(&a), if moves { 0b110 } else { 0b100 });
+        }
+        // Clips that move nobody stay as they are.
+        let mut a = action(0);
+        a.set_in_air(true);
+        assert!(a.start_action(30));
+        a.advance();
+        assert_eq!((a.root_motion(), drawn(&a)), (Vec3::ZERO, 0));
     }
 
     #[test]
