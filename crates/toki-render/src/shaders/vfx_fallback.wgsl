@@ -34,8 +34,14 @@ fn vs_main(i: VsIn) -> VsOut {
     return o;
 }
 
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) glare: vec4<f32>,
+};
+
 @fragment
-fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(i: VsOut) -> FsOut {
     let s = textureSample(tex0, samp0, i.uv0);
-    return s * i.color;
+    let c = s * i.color;
+    return FsOut(c, vec4<f32>(0.0, 0.0, 0.0, c.a));
 }

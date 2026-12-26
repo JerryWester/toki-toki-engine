@@ -34,7 +34,7 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{SceneTargets, SceneView};
 use crate::game_shader::{
-    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache,
+    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
     MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource, write_mips,
 };
 use crate::scene_depth::{SceneColor, SceneDepth};
@@ -216,11 +216,18 @@ impl FallbackPipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -981,6 +988,7 @@ impl VfxSystem {
                 elapsed_time: draw.elapsed_time,
                 fade: FadeColors::default(),
                 dyn_toon: crate::lighting::CharaDynToonLight::OFF,
+                glare_target: GlareTarget::Vfx,
                 screen: scene.screen,
                 skin: &[],
                 overrides: scene.overrides,
@@ -1209,6 +1217,7 @@ fn build_cached_draw(
                 emm: emm.cloned(),
                 tiles: tiles.to_vec(),
                 mirrored: false,
+                fighter: false,
                 anim: MaterialAnimOverrides::default(),
             };
             GameDraw::new(

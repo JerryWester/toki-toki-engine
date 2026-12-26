@@ -16,8 +16,9 @@ use toki_sim::mob_action::anim_flags::pinned_axes;
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
-    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, MaterialState,
-    SceneTextures, SharedCbuffers, TextureRole, VertexSource, texture_role, write_mips,
+    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
+    MaterialState, SceneTextures, SharedCbuffers, TextureRole, VertexSource, texture_role,
+    write_mips,
 };
 
 pub const MAX_BONES: usize = 192;
@@ -174,11 +175,18 @@ impl CharaPipeline {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: targets.color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: targets.color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: targets.color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -501,6 +509,7 @@ impl CharaGpu {
                         emm: d.emm.clone(),
                         tiles: m.tiles.to_vec(),
                         mirrored: false,
+                        fighter: true,
                         anim: Default::default(),
                     };
                     GameDraw::new(
@@ -684,6 +693,7 @@ impl CharaGpu {
             elapsed_time: 0.0,
             fade: FadeColors::default(),
             dyn_toon,
+            glare_target: GlareTarget::Stage,
             screen: view.screen,
             skin: &self.skin,
             overrides: view.overrides,

@@ -63,6 +63,35 @@ impl Terrain {
             Self::Mesh(m) => m.cast_sphere(from, to, radius),
         }
     }
+
+    /// Where a body moving from `from` to `to` (body centres) first touches
+    /// the stage, as a share of the way (`MobBodyCastRay`, `0x140143d10`).
+    /// The game sweeps the body's own shape; a sphere stands in for it.
+    pub fn cast_body(&self, from: Vec3, to: Vec3, body: Body) -> Option<f32> {
+        let hit = self.cast_sphere(from, to, body.radius)?;
+        let length = from.distance(to);
+        (length > 0.0).then(|| (from.distance(hit.center) / length).min(1.0))
+    }
+
+    /// Whether the stage is between two points (`MobSweepPoint`, `0x1401441a0`).
+    pub fn blocks_ray(&self, from: Vec3, to: Vec3) -> bool {
+        match self {
+            Self::Heights(_) => self.cast_sphere(from, to, 0.0).is_some(),
+            Self::Mesh(m) => m.cast_ray(from, to).is_some(),
+        }
+    }
+
+    /// Lowest overhead surface above `p` within `reach`, or `fallback_ceiling`
+    /// when no ceiling geometry is present (`PhysChar::m_ceilingHeightb4`).
+    pub fn ceiling_above(&self, p: Vec3, reach: f32, fallback_ceiling: f32) -> f32 {
+        match self {
+            Self::Heights(_) => fallback_ceiling,
+            Self::Mesh(m) => m
+                .ceiling_above(p, reach)
+                .unwrap_or(p.y + reach)
+                .min(fallback_ceiling),
+        }
+    }
 }
 
 impl From<Heightfield> for Terrain {

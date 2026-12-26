@@ -17,7 +17,9 @@
 //! Everything here is render-only and never feeds `toki-sim`.
 
 use glam::{Mat4, Vec3, Vec4};
-use toki_formats::spm::{Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmLight, SpmShadow};
+use toki_formats::spm::{
+    Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmGlare, SpmGlareParam, SpmLight, SpmShadow,
+};
 
 /// A directional light in the units of `Eva::EmShaderContext`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,6 +157,8 @@ pub struct SceneLighting {
     pub shadow: SpmShadow,
     /// Colour correction of the finished picture (see [`crate::post`]).
     pub color_correction: SpmColorCorrection,
+    /// MRT glare / bloom parameters (see [`crate::post`] and [`crate::game_shader`]).
+    pub glare: SpmGlare,
 }
 
 impl SceneLighting {
@@ -175,6 +179,7 @@ impl SceneLighting {
             fog: Fog::OFF,
             shadow: SpmShadow::default(),
             color_correction: SpmColorCorrection::default(),
+            glare: SpmGlare::default(),
         }
     }
 
@@ -190,7 +195,14 @@ impl SceneLighting {
             fog: e.fog.into(),
             shadow: e.shadow,
             color_correction: e.color_correction,
+            glare: e.glare,
         }
+    }
+
+    /// `EmShaderContext::SetMrtGlareEnable`: PS `c7` (`g_vTone_PS`) holds
+    /// `(color.rgb * scale, threshold)`.
+    pub fn glare_tone_parameter(param: &SpmGlareParam) -> Vec4 {
+        (Vec3::from(param.color) * param.scale).extend(param.threshold)
     }
 
     /// The fighters' light turned into world space for this frame's view
@@ -599,5 +611,18 @@ mod tests {
         assert_eq!(shifted.direction, main.direction);
         assert_eq!(dyn_toon.blend_alpha, 0.0);
         assert_eq!(dyn_toon.diffuse, Vec4::ZERO);
+    }
+
+    #[test]
+    fn glare_tone_parameter_packs_scaled_color_and_threshold() {
+        let p = SpmGlareParam {
+            threshold: 0.512,
+            color: [1.0, 0.5, 0.25],
+            scale: 0.2,
+        };
+        assert!(close(
+            SceneLighting::glare_tone_parameter(&p),
+            Vec4::new(0.2, 0.1, 0.05, 0.512)
+        ));
     }
 }

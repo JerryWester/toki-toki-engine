@@ -127,8 +127,13 @@ fn vs_main(v: VertexInput) -> VertexOutput {
     return out;
 }
 
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    @location(1) glare: vec4<f32>,
+};
+
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput) -> FragmentOutput {
     let flags = material.flags.x;
     let n = normalize(in.world_normal);
     let l = camera.light_dir.xyz;
@@ -139,7 +144,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     if ((flags & FLAG_EYE) != 0u) {
         let shade = 0.85 + 0.15 * half_lambert;
-        return vec4<f32>(linear_to_srgb(data.rgb * shade), 1.0);
+        return FragmentOutput(
+            vec4<f32>(linear_to_srgb(data.rgb * shade), 1.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
     }
 
     var color = vec3<f32>(0.85, 0.85, 0.85);
@@ -172,5 +180,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color *= mix(1.0, INK_DARKNESS, clamp(data.r, 0.0, 1.0));
     }
 
-    return vec4<f32>(linear_to_srgb(color), 1.0);
+    return FragmentOutput(
+        vec4<f32>(linear_to_srgb(color), 1.0),
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+    );
 }

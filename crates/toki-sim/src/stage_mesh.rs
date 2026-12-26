@@ -12,6 +12,7 @@
 use std::ops::Range;
 
 use glam::Vec3;
+use toki_formats::collision::layer;
 
 /// Steepest surface a fighter stands on: the character proxy's 60 degree
 /// maximum slope, as the smallest upward part of the surface normal.
@@ -74,7 +75,8 @@ pub struct Moved {
 struct Triangle {
     v: [Vec3; 3],
     normal: Vec3,
-    splattable: bool,
+    /// The collision [`layer`] it came from.
+    layer: u32,
 }
 
 /// Where [`StageMesh::cast_sphere`] stopped.
@@ -86,6 +88,16 @@ pub struct SphereHit {
     /// Whether this surface can trigger a `WallDown` wall-splat (false for
     /// invisible arena boundaries).
     pub splattable: bool,
+}
+
+/// Where [`StageMesh::cast_ray`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    pub point: Vec3,
+    /// The side of the surface that faces the ray.
+    pub normal: Vec3,
+    /// The collision [`layer`] of the surface.
+    pub layer: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -130,24 +142,33 @@ pub struct StageMesh {
 }
 
 impl StageMesh {
-    /// Builds the tree with every triangle marked splattable; `None` if no
+    /// Builds the tree with every triangle as a [`layer::WALL`]; `None` if no
     /// triangle has an area.
     pub fn new(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Option<Self> {
-        Self::new_with_splat(triangles.into_iter().map(|v| (v, true)))
+        Self::new_with_layers(triangles.into_iter().map(|v| (v, layer::WALL)))
     }
 
-    /// Builds the tree preserving per-triangle wall-splat eligibility; `None`
-    /// if no triangle has an area.
+    /// Builds the tree with walls that can trigger a wall-splat (`true`) and
+    /// invisible ones that can not; `None` if no triangle has an area.
     pub fn new_with_splat(triangles: impl IntoIterator<Item = ([Vec3; 3], bool)>) -> Option<Self> {
+        Self::new_with_layers(triangles.into_iter().map(|(v, splattable)| {
+            let layer = if splattable {
+                layer::WALL
+            } else {
+                layer::INVISIBLE_WALL
+            };
+            (v, layer)
+        }))
+    }
+
+    /// Builds the tree from triangles and their collision [`layer`]s; `None`
+    /// if no triangle has an area.
+    pub fn new_with_layers(triangles: impl IntoIterator<Item = ([Vec3; 3], u32)>) -> Option<Self> {
         let mut triangles: Vec<Triangle> = triangles
             .into_iter()
-            .filter_map(|(v, splattable)| {
+            .filter_map(|(v, layer)| {
                 let normal = (v[1] - v[0]).cross(v[2] - v[0]).try_normalize()?;
-                Some(Triangle {
-                    v,
-                    normal,
-                    splattable,
-                })
+                Some(Triangle { v, normal, layer })
             })
             .collect();
         if triangles.is_empty() {
@@ -254,7 +275,31 @@ impl StageMesh {
                 hit = Some(SphereHit {
                     center: from + dir * way,
                     normal,
-                    splattable: t.splattable,
+                    splattable: layer::is_splattable(t.layer),
+                });
+            }
+        });
+        hit
+    }
+
+    /// The first surface on the way from `from` to `to`.
+    pub fn cast_ray(&self, from: Vec3, to: Vec3) -> Option<RayHit> {
+        let way = to - from;
+        let mut nearest = 1.0;
+        let mut hit = None;
+        self.for_each_near(&Bounds::of([from, to]), |t| {
+            let toward = t.normal.dot(way);
+            if toward == 0.0 {
+                return;
+            }
+            let share = t.normal.dot(t.v[0] - from) / toward;
+            let point = from + way * share;
+            if (0.0..=nearest).contains(&share) && t.contains(point) {
+                nearest = share;
+                hit = Some(RayHit {
+                    point,
+                    normal: if toward < 0.0 { t.normal } else { -t.normal },
+                    layer: t.layer,
                 });
             }
         });
