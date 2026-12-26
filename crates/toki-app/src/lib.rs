@@ -708,7 +708,7 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(window) = &self.window {
-            // No text renderer yet: the title bar carries the summary.
+            // The title bar carries the summary.
             let mut lines = text.lines();
             let summary: Vec<_> = (&mut lines).skip(2).take(3).collect();
             let online = self
@@ -977,7 +977,7 @@ impl ApplicationHandler<AppEvent> for App {
 
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.render(&self.world, &self.camera, wall_elapsed);
+                    renderer.render(&self.world, &self.camera, self.local_player, wall_elapsed);
                 }
 
                 if let Some(window) = &self.window {

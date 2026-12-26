@@ -90,6 +90,15 @@ fn shadow_shader_matches_uniforms() {
 }
 
 #[test]
+fn hud_shader_matches_uniform() {
+    let m = parse("hud.wgsl", include_str!("shaders/hud.wgsl"));
+    assert_eq!(
+        struct_size(&m, "HudUniform") as usize,
+        std::mem::size_of::<crate::hud::HudUniform>()
+    );
+}
+
+#[test]
 fn loading_shader_validates() {
     parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
 }

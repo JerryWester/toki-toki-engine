@@ -12,7 +12,7 @@ with the game for this audit.
 > **Current state:** two characters can fight a 1v1 with their real melee
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
-> There are no skills, ki blasts, transformations, sound, battle HUD, CPU opponent
+> There are no skills, ki blasts, transformations, sound, HUD graphics, CPU opponent
 > or round flow, and every character has the same stand-in stats.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
@@ -41,7 +41,7 @@ nobody has compared the result with the running game yet.
 | Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair Physics, Face Poses | Not implemented (rigid rest pose) | — | `CharaAttachPhysics`, `XG::Secondary*` (`.scd`); `FpfFile` / `FpfOperator` |
 | VFX & Particles | **Partly ported (2D)** (`#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`, `#EMO`, `#EMA`, `#ECF` parsers; game-shader VFX runtime with live `SceneColor` refraction, `#ECF` character color fades, point lights on fighters and stage, and a rollback-safe battle observer for auras and the effects of moves, hits, Just Guard and guard breaks; no speed lines or skill effects) | `crates/toki-formats/src/{ers,aur,eepk,emp,etr,emo,ema,ecf}.rs`, `crates/toki-render/src/vfx/*` | `DBXV2/Game/Vfx/*`, `xgcore/Eva/EmParticle*`, `EmTrace*`, `EmObject*`, `IEmColorFadeEngine` |
-| Audio / HUD | Not implemented | — | `HudCockpit`, CRIWARE ADX2 |
+| Audio / HUD | HP, ki and stamina as text; no audio | `crates/toki-render/src/hud.rs` | `HudCockpit`, CRIWARE ADX2 |
 | Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. No WebRTC, matchmaking or menu; player 2 cannot change the lock-on | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
@@ -311,7 +311,7 @@ nobody has compared the result with the running game yet.
 
 - **Loading Screen:** Procedural fullscreen WebGPU spinner (`crates/toki-render/src/loading.rs`, `shaders/loading.wgsl`) plus a browser file-picker card (`web/index.html`) shown while awaiting CPK assets. Needs replacement with real loading UI / `DemoLoading` flow once UI asset parsing (`.iggy` / `.emb` portraits & tips) is implemented.
 - **Audio:** Not started. BAC sound items are parsed and ignored; the decomp has `MobSound` and `Sound::System` (CRIWARE `.acb` / `.awb` / HCA decoding for SFX, voices, and BGM).
-- **Battle HUD (`HudCockpit`):** Not started; the debug text shows HP, Ki, stamina and combo (HP/Ki/Stamina gauges, character portraits, lock-on target indicator, skill palette, combo/damage counter, timer, Ready/Go).
+- **Battle HUD (`HudCockpit`):** Plain text only (`toki-render/src/hud.rs`): the player's HP, ki and stamina in the top left, and the target's in the top right while locked on. The debug text also shows the combo. Not started: the game's look and the rest of its parts (HP/Ki/Stamina gauges, character portraits, lock-on target indicator, skill palette, combo/damage counter, timer, Ready/Go).
 - **Web & Native UX:** Loads a hardcoded matchup (`GOK_000` vs `VGT_000`) with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. A real stage select screen, character/costume selection and an input remapping screen are not implemented yet.
 
 ---

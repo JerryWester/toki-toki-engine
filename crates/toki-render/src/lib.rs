@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod chara;
 pub mod game_shader;
+pub mod hud;
 pub mod lighting;
 pub mod loading;
 pub mod post;
@@ -30,6 +31,7 @@ use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
+use crate::hud::HudPass;
 use crate::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use crate::loading::LoadingScreen;
 use crate::post::{PostPass, SCENE_FORMAT};
@@ -78,6 +80,7 @@ pub struct Renderer {
     vfx: VfxSystem,
     vfx_observer: BattleVfxObserver,
     sub_buffer: CharaSubBufferPass,
+    hud: HudPass,
 }
 
 /// The wgpu instance settings that the app and the tools share.
@@ -199,6 +202,7 @@ impl Renderer {
         });
 
         let loading_screen = LoadingScreen::new(&device, config.format);
+        let hud = HudPass::new(&device, config.format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
         let screen_reflection = ScreenReflection::new(&device);
@@ -243,6 +247,7 @@ impl Renderer {
             vfx,
             vfx_observer: BattleVfxObserver::default(),
             sub_buffer,
+            hud,
         })
     }
 
@@ -377,11 +382,12 @@ impl Renderer {
     }
 
     /// Renders either the placeholder loading screen (while awaiting CPK assets)
-    /// or the active battle scene.
+    /// or the active battle scene, with the HUD of the fighter `player`.
     pub fn render(
         &mut self,
         world: &BattleWorld,
         camera: &BattleCamera,
+        player: usize,
         wall_elapsed_seconds: f32,
     ) {
         let (frame, needs_reconfigure) = match self.surface.get_current_texture() {
@@ -645,6 +651,14 @@ impl Renderer {
             }
 
             self.post.draw(&mut encoder, &view);
+            self.hud.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &view,
+                (self.config.width, self.config.height),
+                &hud::battle_text(world, player),
+            );
         } else {
             self.loading_screen
                 .update(&self.queue, wall_elapsed_seconds, aspect);

@@ -1,0 +1,375 @@
+//! Battle HUD: the fighters' health, ki and stamina as plain text.
+//!
+//! A stand-in for the game's `HudCockpit`: white 5x7 dot characters with a
+//! black outline, drawn over the finished frame.
+
+use bytemuck::{Pod, Zeroable};
+use toki_sim::{BattleWorld, Fighter};
+
+/// Size of a character in dots, without its outline.
+const COLUMNS: f32 = 5.0;
+const ROWS: f32 = 7.0;
+/// Dots from one character, or line, to the next. The outlines of neighbours
+/// share the dot between them.
+const ADVANCE: f32 = COLUMNS + 1.0;
+const LINE_HEIGHT: f32 = ROWS + 3.0;
+/// Dots between the text and the edges of the screen.
+const MARGIN: f32 = 6.0;
+/// A dot is one pixel wide for every this many pixels of screen height.
+const SCREEN_ROWS_PER_DOT: u32 = 360;
+
+/// Room for this many characters at first; the buffer grows when needed.
+const INITIAL_GLYPHS: usize = 128;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct HudUniform {
+    screen: [f32; 4],
+}
+
+/// One character on the screen, as the vertex shader reads it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+struct Glyph {
+    /// Top-left corner in pixels, pixels per dot, unused.
+    place: [f32; 4],
+    /// The dots, as [`glyph_bits`] packs them.
+    bits: [u32; 2],
+}
+
+/// A corner of the screen that a block of text sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudCorner {
+    TopLeft,
+    TopRight,
+}
+
+/// Where the player's numbers go, and where the target's go.
+const PLAYER_CORNER: HudCorner = HudCorner::TopLeft;
+const TARGET_CORNER: HudCorner = HudCorner::TopRight;
+
+/// A block of lines in one corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudText {
+    pub corner: HudCorner,
+    pub lines: Vec<String>,
+}
+
+/// The numbers of the fighter `player`, and of its target while it has one.
+pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
+    let block = |index: usize, corner| {
+        let fighter = world.fighters.get(index)?;
+        Some(HudText {
+            corner,
+            lines: fighter_lines(fighter),
+        })
+    };
+    let target = world.lock_target_of(player);
+    block(player, PLAYER_CORNER)
+        .into_iter()
+        .chain(target.and_then(|t| block(t, TARGET_CORNER)))
+        .collect()
+}
+
+fn fighter_lines(f: &Fighter) -> Vec<String> {
+    vec![
+        f.name.to_owned(),
+        // Rounded up, so that only a fighter who is out shows 0.
+        format!("HP {:.0}/{:.0}", f.health.ceil(), f.max_health),
+        // Rounded down, so that a cost never looks affordable too early.
+        format!("KI {:.0}/{:.0}", f.ki.floor(), f.max_ki),
+        format!("STAMINA {:.0}/{:.0}", f.stamina.floor(), f.max_stamina),
+    ]
+}
+
+/// Lays the text out for a screen of this size. Lines on the right end at the
+/// margin.
+fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
+    // Whole pixels per dot keep the characters even.
+    let scale = (height / SCREEN_ROWS_PER_DOT).max(1) as f32;
+    let mut glyphs = Vec::new();
+    for block in text {
+        for (row, line) in block.lines.iter().enumerate() {
+            let y = MARGIN + row as f32 * LINE_HEIGHT;
+            let left = match block.corner {
+                HudCorner::TopLeft => MARGIN * scale,
+                HudCorner::TopRight => {
+                    let dots = line.chars().count() as f32 * ADVANCE - 1.0;
+                    width as f32 - (MARGIN + dots) * scale
+                }
+            };
+            for (column, c) in line.chars().enumerate() {
+                if c == ' ' {
+                    continue;
+                }
+                glyphs.push(Glyph {
+                    place: [
+                        left + column as f32 * ADVANCE * scale,
+                        y * scale,
+                        scale,
+                        0.0,
+                    ],
+                    bits: glyph_bits(c),
+                });
+            }
+        }
+    }
+    glyphs
+}
+
+/// Packs a character's rows from the top, 5 bits each: rows 0-3, then 4-6.
+fn glyph_bits(c: char) -> [u32; 2] {
+    let rows = glyph_rows(c.to_ascii_uppercase());
+    let pack = |rows: &[u8]| {
+        rows.iter()
+            .rev()
+            .fold(0, |bits, row| bits << 5 | u32::from(*row))
+    };
+    [pack(&rows[..4]), pack(&rows[4..])]
+}
+
+/// The dots of a character, a row per number with the left dot highest.
+/// Characters that are not here show as a box.
+#[rustfmt::skip]
+fn glyph_rows(c: char) -> [u8; 7] {
+    match c {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '/' => [0b00000, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
+
+/// Draws [`HudText`] over a finished frame.
+pub struct HudPass {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    glyphs: wgpu::Buffer,
+}
+
+impl HudPass {
+    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud-uniform-buffer"),
+            size: std::mem::size_of::<HudUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hud-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hud-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hud-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hud.wgsl").into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hud-pipeline-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hud-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Glyph>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x2],
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(color_format.into())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            uniform_buffer,
+            bind_group,
+            glyphs: glyph_buffer(device, INITIAL_GLYPHS),
+        }
+    }
+
+    /// Draws `text` on `target`, a view of `size` pixels.
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        text: &[HudText],
+    ) {
+        let (width, height) = size;
+        let glyphs = layout(text, width, height);
+        if glyphs.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&glyphs);
+        if self.glyphs.size() < bytes.len() as u64 {
+            self.glyphs = glyph_buffer(device, glyphs.len().next_power_of_two());
+        }
+        queue.write_buffer(&self.glyphs, 0, bytes);
+        let uniform = HudUniform {
+            screen: [width as f32, height as f32, 0.0, 0.0],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hud-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.glyphs.slice(..));
+        pass.draw(0..4, 0..glyphs.len() as u32);
+    }
+}
+
+fn glyph_buffer(device: &wgpu::Device, glyphs: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hud-glyph-buffer"),
+        size: (glyphs * std::mem::size_of::<Glyph>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_numbers_show_only_while_there_is_a_target() {
+        let mut world = BattleWorld::new_training_arena();
+        world.fighters[1].health = 0.4;
+        world.fighters[1].ki = 99.9;
+        let text = battle_text(&world, 0);
+        assert_eq!(text.len(), 2);
+        assert_eq!(text[0].corner, HudCorner::TopLeft);
+        assert_eq!(text[0].lines[0], "Goku");
+        assert_eq!(text[1].corner, HudCorner::TopRight);
+        assert_eq!(text[1].lines[0], "Vegeta");
+        assert!(text[1].lines[1].starts_with("HP 1/"));
+        assert!(text[1].lines[2].starts_with("KI 99/"));
+
+        // The other machine of an online battle sees it from its own side.
+        assert_eq!(battle_text(&world, 1)[0].lines[0], "Vegeta");
+
+        world.lock_on_target = None;
+        let text = battle_text(&world, 0);
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].lines[0], "Goku");
+    }
+
+    #[test]
+    fn text_keeps_to_its_corner_at_every_size() {
+        let text = battle_text(&BattleWorld::new_training_arena(), 0);
+        for (width, height) in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)] {
+            let glyphs = layout(&text, width, height);
+            let scale = glyphs[0].place[2];
+            let middle = width as f32 / 2.0;
+            let last = |g: &Glyph| g.place[0] + COLUMNS * scale;
+            assert!(glyphs.iter().all(|g| g.place[0] > 0.0));
+            // No character crosses the middle, so the blocks can't touch.
+            assert!(
+                glyphs
+                    .iter()
+                    .all(|g| last(g) < middle || g.place[0] > middle)
+            );
+            let right = glyphs.iter().map(last).fold(0.0, f32::max);
+            assert_eq!(right, width as f32 - MARGIN * scale);
+        }
+    }
+
+    #[test]
+    fn every_character_of_the_battle_text_has_a_glyph() {
+        let missing = glyph_rows('?');
+        for block in battle_text(&BattleWorld::new_training_arena(), 0) {
+            for c in block.lines.concat().chars().filter(|c| *c != ' ') {
+                assert_ne!(glyph_rows(c.to_ascii_uppercase()), missing, "{c}");
+            }
+        }
+    }
+}
