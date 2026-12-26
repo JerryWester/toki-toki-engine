@@ -77,6 +77,8 @@ pub struct CharaDef {
     pub costume: u32,
     /// Size the battle camera follows the character by, from the `.bcs`.
     pub view_height: f32,
+    /// See [`crate::bcs::Bcs::reach`].
+    pub reach: f32,
     /// Height and radius of the collision capsule from the `.bcs`, in metres;
     /// 0 when unset.
     pub body_height: f32,
@@ -136,6 +138,7 @@ impl CharaDef {
             code: code.to_owned(),
             costume,
             view_height: bcs.view_height,
+            reach: bcs.reach,
             body_height: bcs.body_height,
             body_radius: bcs.body_radius,
             esk,
@@ -207,12 +210,18 @@ fn resolve_part_set(set: &PartSet, exists: &dyn Fn(&str) -> bool) -> Vec<CharaPa
             .iter()
             .filter(|(other, p)| {
                 (*other != slot && p.hide_mats & slot.mask() != 0)
-                    || p.physics.iter().filter(worn).any(|x| x.hide_mats & slot.mask() != 0)
+                    || p.physics
+                        .iter()
+                        .filter(worn)
+                        .any(|x| x.hide_mats & slot.mask() != 0)
             })
             .fold(0, |mask, (other, _)| mask | other.mask());
         let hidden = set.iter().any(|(other, p)| {
             (other != slot && p.hide_parts & slot.mask() != 0)
-                || p.physics.iter().filter(worn).any(|x| x.hide_parts & slot.mask() != 0)
+                || p.physics
+                    .iter()
+                    .filter(worn)
+                    .any(|x| x.hide_parts & slot.mask() != 0)
         });
 
         let stems = PartStems::of_part(slot, part);
@@ -248,8 +257,7 @@ impl PartStems {
     fn of_part(slot: PartType, part: &BcsPart) -> Self {
         let code = &part.code;
         let numbered = |n: i16| {
-            (n >= 0)
-                .then(|| format!("{CHARA_ROOT}/{code}/{code}_{n:03}_{}", slot.file_suffix()))
+            (n >= 0).then(|| format!("{CHARA_ROOT}/{code}/{code}_{n:03}_{}", slot.file_suffix()))
         };
         let named = |f: &Option<String>| f.as_deref().map(|f| chara_file(code, f));
         let emd = named(&part.files.emd).or_else(|| numbered(part.model));
@@ -292,7 +300,9 @@ impl PartStems {
         exists: &dyn Fn(&str) -> bool,
     ) -> Option<CharaPartDef> {
         let file = |stem: &Option<String>, ext: &str| {
-            stem.as_ref().map(|s| format!("{s}.{ext}")).filter(|p| exists(p))
+            stem.as_ref()
+                .map(|s| format!("{s}.{ext}"))
+                .filter(|p| exists(p))
         };
         let emd = file(&self.emd, "emd")?;
         let name = emd.rsplit('/').next()?.trim_end_matches(".emd").to_owned();
@@ -454,6 +464,8 @@ pub struct CharaAsset {
     pub costume: u32,
     /// Size the battle camera follows the character by, from the `.bcs`.
     pub view_height: f32,
+    /// See [`crate::bcs::Bcs::reach`].
+    pub reach: f32,
     /// Height and radius of the collision capsule from the `.bcs`, in metres;
     /// 0 when unset.
     pub body_height: f32,
@@ -626,7 +638,10 @@ pub fn build_character<'a>(
         let part_normal_mat = glam::Mat3::from_mat4(part_offset).inverse().transpose();
 
         for (model, mesh, sub) in emd.submeshes() {
-            if [&model.name, &mesh.name, &sub.name].into_iter().any(|n| part.hides_mesh(n)) {
+            if [&model.name, &mesh.name, &sub.name]
+                .into_iter()
+                .any(|n| part.hides_mesh(n))
+            {
                 continue;
             }
             let mat = emm.as_ref().and_then(|e| e.find(&sub.name));
@@ -645,18 +660,20 @@ pub fn build_character<'a>(
             // Eye textures hold direct sRGB sclera/iris colors; body DATA maps hold linear masks.
             let emb_path = part.emb.as_deref().unwrap_or_default();
             let mut texture = |index: u8| {
-                *emb_cache.entry((emb_path, index, is_eye)).or_insert_with(|| {
-                    emb.as_ref()
-                        .and_then(|b| b.entries.get(index as usize))
-                        .and_then(|e| dds::decode_dds(&e.data).ok())
-                        .map(|image| {
-                            textures.push(CharaTexture {
-                                image,
-                                srgb: is_eye,
-                            });
-                            textures.len() - 1
-                        })
-                })
+                *emb_cache
+                    .entry((emb_path, index, is_eye))
+                    .or_insert_with(|| {
+                        emb.as_ref()
+                            .and_then(|b| b.entries.get(index as usize))
+                            .and_then(|e| dds::decode_dds(&e.data).ok())
+                            .map(|image| {
+                                textures.push(CharaTexture {
+                                    image,
+                                    srgb: is_eye,
+                                });
+                                textures.len() - 1
+                            })
+                    })
             };
             let slots = std::array::from_fn(|i| {
                 let def = sub.texture_defs.get(i)?;
@@ -823,6 +840,7 @@ pub fn build_character<'a>(
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,
+        reach: def.reach,
         body_height: def.body_height,
         body_radius: def.body_radius,
         skeleton,
@@ -967,7 +985,10 @@ mod tests {
             hide_parts: 0,
             hide_mats: 0,
             code: "ABC".into(),
-            files: crate::bcs::PartFiles { emd: Some(emd.into()), ..Default::default() },
+            files: crate::bcs::PartFiles {
+                emd: Some(emd.into()),
+                ..Default::default()
+            },
             bone: Some("b_C_Pelvis".into()),
             scd: None,
         }
@@ -991,10 +1012,22 @@ mod tests {
         assert_eq!(defs.len(), 2);
         let belt = &defs[1];
         assert_eq!(belt.name, "ABC_001_obi_scd");
-        assert_eq!(belt.emm.as_deref(), Some("data/chara/ABC/ABC_001_obi_scd.emm"));
-        assert_eq!(belt.emb.as_deref(), Some("data/chara/ABC/ABC_001_Pants.emb"));
-        assert_eq!(belt.dyt_emb.as_deref(), Some("data/chara/ABC/ABC_001_Pants.dyt.emb"));
-        assert_eq!(belt.scd_esk.as_deref(), Some("data/chara/ABC/ABC_001_obi_scd.esk"));
+        assert_eq!(
+            belt.emm.as_deref(),
+            Some("data/chara/ABC/ABC_001_obi_scd.emm")
+        );
+        assert_eq!(
+            belt.emb.as_deref(),
+            Some("data/chara/ABC/ABC_001_Pants.emb")
+        );
+        assert_eq!(
+            belt.dyt_emb.as_deref(),
+            Some("data/chara/ABC/ABC_001_Pants.dyt.emb")
+        );
+        assert_eq!(
+            belt.scd_esk.as_deref(),
+            Some("data/chara/ABC/ABC_001_obi_scd.esk")
+        );
     }
 
     #[test]
@@ -1015,7 +1048,8 @@ mod tests {
         let mut bust = part(0);
         bust.hide_parts = PartType::FaceEar.mask();
         bust.hide_mats = PartType::Pants.mask();
-        bust.physics.push(physics("ABC_900", physics_flags::ACCESSORY));
+        bust.physics
+            .push(physics("ABC_900", physics_flags::ACCESSORY));
         let defs = resolve_part_set(
             &set(vec![
                 (PartType::FaceEar, part(0)),
@@ -1065,7 +1099,13 @@ mod tests {
 
     #[test]
     fn file_names_may_leave_the_folder() {
-        assert_eq!(chara_file("NP1", "../HUM/HUM_000_Bust"), "data/chara/HUM/HUM_000_Bust");
-        assert_eq!(chara_file("NP1", "NP1_000_Bust"), "data/chara/NP1/NP1_000_Bust");
+        assert_eq!(
+            chara_file("NP1", "../HUM/HUM_000_Bust"),
+            "data/chara/HUM/HUM_000_Bust"
+        );
+        assert_eq!(
+            chara_file("NP1", "NP1_000_Bust"),
+            "data/chara/NP1/NP1_000_Bust"
+        );
     }
 }

@@ -27,7 +27,7 @@ use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
-use crate::chara::{CharaGpu, CharaPipeline};
+use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
@@ -41,13 +41,6 @@ use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
 use crate::vfx::battle::BattleVfxObserver;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
-
-/// Cross-fade between two action clips. BAC animation items carry their own
-/// blend time, which is not read yet.
-const ACTION_BLEND_SECONDS: f32 = 0.1;
-/// A clip that leaves the body turned by more than this (radians) is not blended
-/// into the next one.
-const ROOT_TURN_NO_BLEND: f32 = 0.2;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -304,6 +297,12 @@ impl Renderer {
     }
 
     /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
+    /// Takes down the hits of a simulation tick, so that the next frame shows their effects
+    /// even when it covers several ticks.
+    pub fn note_vfx_tick(&mut self, world: &BattleWorld) {
+        self.vfx_observer.note_tick(world);
+    }
+
     pub fn reset_vfx_for_stage(&mut self, stage_vfx_id: i32) {
         self.vfx.clear_active();
         self.vfx_observer.reset();
@@ -437,15 +436,12 @@ impl Renderer {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
-                    // The body tilts about its middle, not its feet.
-                    let turn = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(fighter.pitch);
-                    let middle = Vec3::Y * FIGHTER_HALF_HEIGHT;
-                    let model =
-                        Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
-                    let blend = if fighter.root_turn().abs() > ROOT_TURN_NO_BLEND {
-                        0.0
-                    } else {
-                        ACTION_BLEND_SECONDS
+                    let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);
+                    let turn = stand * Quat::from_rotation_x(fighter.pitch);
+                    let stand = Mat4::from_rotation_translation(stand, feet);
+                    let blend = ActionBlend {
+                        weight: fighter.mob_action.blend_weight(),
+                        root_shift: fighter.mob_action.root_shift(),
                     };
                     let frame = match fighter.mob_action.current_clip() {
                         Some((ean_type, index, frame, flags))
@@ -462,7 +458,8 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
-                    chara.update_pose(&self.queue, model, frame);
+                    let model = chara.update_pose(&self.queue, stand, fighter.pitch, frame);
+                    let bones = chara.bone_world_matrices();
                     vfx_owners.insert(
                         fighter.id,
                         VfxOwnerState {
@@ -475,9 +472,9 @@ impl Renderer {
                                 - FIGHTER_HALF_HEIGHT
                                 - fighter.altitude(),
                             scale: Vec3::ONE,
-                            visible: !fighter.mob_action.is_hidden(),
                             time_scale: fighter.mob_action.anim_speed().max(0.0),
-                            bones: chara.bone_world_matrices(),
+                            bone_offsets: chara.bone_offsets(&bones),
+                            bones,
                         },
                     );
                 }
@@ -491,9 +488,13 @@ impl Renderer {
 
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
-                    let fade = self.vfx.fighter_fade(fighter.id);
                     let sub_params = CharaSubBufferParams::from(&fighter.sub_buffer);
-                    chara.update_game_constants_with_effects(&self.queue, &scene, fade, sub_params);
+                    chara.update_game_constants_with_effects(
+                        &self.queue,
+                        &scene,
+                        |material| self.vfx.fighter_fade(fighter.id, material),
+                        sub_params,
+                    );
                 }
             }
             self.vfx.prepare(

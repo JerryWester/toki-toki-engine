@@ -85,6 +85,8 @@ const PATH_STEPS: u32 = 100;
 const CONTROL_REACH: f32 = 1.1;
 /// Default turn blend per frame (`GetElapsedTime` of most states).
 pub(crate) const TURN_RATE: f32 = 0.5;
+/// The share of the lean done per frame.
+const LEAN_RATE: f32 = 0.25;
 /// `g_mob_pitch_max` (`0x141487c80`): 80 degrees in radians (`Mob::SetPitch`).
 pub(crate) const MAX_PITCH: f32 = 1.396_263_4;
 
@@ -283,6 +285,12 @@ impl Fighter {
 
     /// One tick of the eased turn (`Mob +0x1cb0`).
     pub(crate) fn ease_facing(&mut self) {
+        // Leans into what is left of the turn.
+        let lean_to = self.turn.clamp(-self.max_lean, self.max_lean);
+        self.lean += (lean_to - self.lean) * LEAN_RATE;
+        if lean_to == 0.0 && self.lean.abs() < 1e-4 {
+            self.lean = 0.0;
+        }
         if self.turn != 0.0 {
             let turned = self.turn * self.turn_rate.min(1.0);
             self.facing = rotate_y(self.facing, turned).normalize_or(self.facing);
@@ -462,6 +470,7 @@ impl Fighter {
         const SET_HEAVY_MASS: u16 = 0x21;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
+        const IGNORE_HIT_CODE: u16 = 0x63;
         let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
             GRAB_DAMAGE if starting => {
@@ -485,6 +494,10 @@ impl Fighter {
             },
             ENABLE_CHARA_COLLISION => self.chara_collision = true,
             DISABLE_CHARA_COLLISION => self.chara_collision = false,
+            IGNORE_HIT_CODE if starting && item.params[0] > 0.0 => {
+                self.damage.ignored_code_frames = item.params[0];
+                self.damage.ignored_code = item.params[1] as i32;
+            }
             _ => {}
         }
     }
@@ -509,14 +522,13 @@ impl Fighter {
             return;
         }
         let Some(d) = self.to_target() else { return };
-        let needed = if self.attack_target_behind() {
-            track_flags::FROM_BEHIND
+        let has = |flag| item.flags & flag != 0;
+        let blocked = if self.target_behind {
+            !has(track_flags::FROM_BEHIND) && !self.attack_rides_jump()
         } else {
-            0
+            has(track_flags::ONLY_BEHIND)
         };
-        if item.flags & needed != needed
-            || (needed == 0 && item.flags & track_flags::ONLY_BEHIND != 0)
-        {
+        if blocked {
             return;
         }
         // Right above or below the target (`MobAction::UpdateTracking`):
@@ -693,13 +705,30 @@ impl Fighter {
         // `Mob::GetRootMotion` (0x1400e1a80): root bone displacement is
         // rotated by the full body orientation (pitch included).
         let mut delta = self.body_to_world(self.mob_action.root_motion());
-        for step in steps {
+        let speed = self.move_speed();
+        for mut step in steps {
+            step.vel *= speed;
             delta += self.movement_item(&step);
         }
         delta
     }
 
-    /// `Mob::ApplyMovement` for one item.
+    /// The fighter's own speed for the movement items of its action
+    /// (`Mob::ApplyMovement`, 0x1400d2470). Attacks move everyone alike.
+    fn move_speed(&self) -> f32 {
+        let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
+        match self.state.id {
+            MobStateId::Run if !self.in_air() => self.stats.ground_speed,
+            MobStateId::Run | MobStateId::Jump | MobStateId::Rise | MobStateId::Fall => {
+                self.stats.air_speed
+            }
+            MobStateId::BoostDash if (0xd..=0x14).contains(&action) => self.stats.boost_start_speed,
+            MobStateId::BoostDash => self.stats.boost_speed,
+            _ => 1.0,
+        }
+    }
+
+    /// `Mob::Move` for one item.
     fn movement_item(&mut self, step: &MovementStep) -> Vec3 {
         let flags = step.flags;
         if (flags & move_flags::ASCENDING != 0 && !self.state.is_ascending())

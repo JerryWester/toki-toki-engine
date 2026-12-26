@@ -614,7 +614,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .hit_effects()
                         .iter()
                         .filter(|e| e.effect_id >= 0)
-                        .map(|e| format!("{}:{}:{}", e.place, e.effect_id, e.bone))
+                        .map(|e| format!("{}:{}:{}", e.bank, e.package_id, e.effect_id))
                         .collect();
                     println!(
                         "{:>5}.{k} type={:#04x} added_damage={} push={}/{} launch={:?} accel_y={} invincible={} status={:#x} flags={:#010x} vfx=[{}]",
@@ -1237,7 +1237,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 })
                                                 .unwrap_or_default();
                                             format!(
-                                                "{}({:?} f={:#x} a={} mx={} my={} {stats})",
+                                                "{}({:?} f={:#x} a={:?} mx={} my={} {stats})",
                                                 t.texture_index,
                                                 t.mode,
                                                 t.flags,
@@ -1248,18 +1248,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         })
                                         .collect();
                                     println!(
-                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} del={}+{} iv={}+{} max={} u32={:#x} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} seg={} mat={mat_info} tex={tex_info:?} ch={}",
+                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} start={}+{} iv={}+{} max={} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} ring={:?} mat={mat_info} tex={tex_info:?} ch={}",
                                         n.name,
                                         n.kind,
                                         n.node_flags,
                                         n.life,
                                         n.life_random,
-                                        n.delay,
-                                        n.delay_random,
+                                        n.start,
+                                        n.start_random,
                                         n.interval,
                                         n.interval_random,
-                                        n.max_particles,
-                                        n.unk32,
+                                        n.max_nodes,
                                         n.amount,
                                         n.amount_random,
                                         n.emit,
@@ -1275,17 +1274,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         n.size_z_range,
                                         n.color,
                                         n.color2,
-                                        n.segment_count,
+                                        n.ring.as_ref().map(|r| (r.facing, r.corners.len())),
                                         n.children.len()
                                     );
                                     for tr in &n.animation.tracks {
                                         let pairs: Vec<_> =
                                             tr.keys.iter().zip(&tr.values).collect();
                                         println!(
-                                            "{pad}  tr p={} c={} hi={} rnd={} {:?}",
+                                            "{pad}  tr p={} c={} ip={:?} rnd={} {:?}",
                                             tr.parameter,
                                             tr.component,
-                                            tr.unk01_hi,
+                                            tr.interpolation,
                                             tr.random_range,
                                             pairs
                                         );
@@ -1296,8 +1295,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let pairs: Vec<_> =
                                                 tr.keys.iter().zip(&tr.values).collect();
                                             println!(
-                                                "{pad}    mtr p={} c={} hi={} {:?}",
-                                                tr.parameter, tr.component, tr.unk01_hi, pairs
+                                                "{pad}    mtr p={} c={} ip={:?} {:?}",
+                                                tr.parameter, tr.component, tr.interpolation, pairs
                                             );
                                         }
                                     }
@@ -1668,7 +1667,8 @@ fn report_moves(
 
     use glam::Vec3;
     use toki_formats::camera::{
-        CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+        CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, LEVEL_PARAM_PATH, camera_ids,
+        chara_model_spec, move_speeds,
     };
     use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
     use toki_sim::mob_action::{AnimBank, slot};
@@ -1711,6 +1711,14 @@ fn report_moves(
         world.fighters[1].position.y += 4.0;
     }
 
+    let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
+    let spec = cpk.read(CHARA_SPEC_PATH)?;
+    let speeds = move_speeds(&spec, &cpk.read(LEVEL_PARAM_PATH)?, model.id, 0)?
+        .ok_or("no movement speeds")?;
+    for f in &mut world.fighters {
+        f.stats.set_move_speeds(&speeds);
+    }
+
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
@@ -1720,10 +1728,7 @@ fn report_moves(
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
-        let model =
-            chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
-        let ids =
-            camera_ids(&cpk.read(CHARA_SPEC_PATH)?, model.id, 0)?.ok_or("no camera values")?;
+        let ids = camera_ids(&spec, model.id, 0)?.ok_or("no camera values")?;
         let table = CameraTable::parse(&cpk.read(CAMERA_PATH)?)?;
         let params = CameraParams::from_table(&table, ids).ok_or("no camera values")?;
         for f in &mut world.fighters {
@@ -1791,7 +1796,7 @@ fn report_moves(
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
-                     target {:.2} clip {:4.0}{}{way}",
+                     target {:.2} frame {:5.2} clip {:4.0}{}{way}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -1802,6 +1807,7 @@ fn report_moves(
                     f.facing.z,
                     f.pitch,
                     to.length(),
+                    f.mob_action.frame() as f32 / 65536.0,
                     f.mob_action.root_yaw().to_degrees(),
                     if f.mob_action.is_hidden() {
                         " hidden"

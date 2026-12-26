@@ -51,6 +51,8 @@ pub struct Fighter {
     pub phys_mass: f32,
     /// Size the battle camera follows the fighter by (`.bcs` header `+0x34`).
     pub view_height: f32,
+    /// The other size of the `.bcs` header (`+0x30`), which decides who leads in some grabs.
+    pub reach: f32,
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
     pub size_class: usize,
@@ -90,6 +92,11 @@ pub struct Fighter {
     /// The body's pitch, up positive, and the one it eases toward.
     pub pitch: f32,
     pub pitch_to: f32,
+    /// How far the body leans to its left into a turn (`Mob +0x1cc0`), in
+    /// radians, and the most the playing action allows (`+0x1cc8`). Only
+    /// the drawn body leans.
+    pub lean: f32,
+    pub(crate) max_lean: f32,
     /// `Mob +0x1a90`: velocity the states set in code, world units per frame.
     pub move_velocity: Vec3,
     /// This tick's stick in world space (camera yaw applied), for the
@@ -292,6 +299,7 @@ impl Fighter {
             chara_collision: true,
             phys_mass: DEFAULT_PHYS_MASS,
             view_height: 1.0,
+            reach: 1.0,
             size_class: 2,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
@@ -313,6 +321,8 @@ impl Fighter {
             turn_rate: TURN_RATE,
             pitch: 0.0,
             pitch_to: 0.0,
+            lean: 0.0,
+            max_lean: 0.0,
             move_velocity: Vec3::ZERO,
             stick_world: Vec3::ZERO,
             stick_raw: (0, 0),
@@ -474,7 +484,7 @@ impl Fighter {
         self.target = target;
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
-        self.tick_combat_timers();
+        self.tick_stamina();
         if self.tick_hitstop() {
             // Frozen in hitstop (`Mob::Func0EB1C0`): keep sampling the input
             // ring (which extends the buffer while `flags_54 & 0x2000` is set),
@@ -483,8 +493,9 @@ impl Fighter {
             command.update_input(input, &view);
             return;
         }
+        self.tick_combat_timers();
         if self.mob_action.is_active() {
-            self.mob_action.advance();
+            self.mob_action.advance_by(self.damage.speed());
         }
         if self.state.id == MobStateId::Dead {
             return;
@@ -496,7 +507,14 @@ impl Fighter {
         if result.is_valid()
             && let Some(id) = self.resolve_action(&result)
         {
+            let was_turning = self.is_turning_around();
             self.begin_skill(id, &result);
+            // `Mob::UpdateDelayedState` looks again after the commands, so
+            // the attack goes by the way the last clip left the body. One
+            // that cuts a turn-around short counts as facing the target for
+            // its first tick.
+            self.target_behind =
+                self.is_target_behind() && (!was_turning || self.is_turning_around());
         } else if !self.update_delayed_state() {
             self.update_charge();
             self.update_state(FIXED_DT);
@@ -643,6 +661,7 @@ impl Checksum for Fighter {
             chara_collision,
             phys_mass,
             view_height,
+            reach,
             size_class,
             velocity,
             facing,
@@ -664,6 +683,8 @@ impl Checksum for Fighter {
             turn_rate,
             pitch,
             pitch_to,
+            lean,
+            max_lean,
             move_velocity,
             stick_world,
             stick_raw,
@@ -691,6 +712,7 @@ impl Checksum for Fighter {
         chara_collision.checksum(h);
         phys_mass.checksum(h);
         view_height.checksum(h);
+        reach.checksum(h);
         size_class.checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
@@ -712,6 +734,8 @@ impl Checksum for Fighter {
         turn_rate.checksum(h);
         pitch.checksum(h);
         pitch_to.checksum(h);
+        lean.checksum(h);
+        max_lean.checksum(h);
         move_velocity.checksum(h);
         stick_world.checksum(h);
         stick_raw.0.checksum(h);
