@@ -14,13 +14,14 @@
 //!   `ToonFlags` bit 4 (`1 << 4`) enabling per-pixel scanline discard.
 //! - **Translucent sub-buffer (`flags = 1` / `4`)**: drawn with `ToonFlags` bit 3 (`1 << 3`,
 //!   `FLAG_TRANSLUCENT`) into [`CharaSubBufferPass`], then alpha-composited over the scene so
-//!   internal overlapping limbs never double-blend.
+//!   internal overlapping limbs never double-blend. Mode 1 goes over the solid scene, before
+//!   water and effects (`Merge CharaSubBuffer Transparent`); mode 4 after the effects
+//!   (`MergeCharaSubBuffer Final`). Both fill the depth buffer before water and effects.
+//!
+//! The values come from [`toki_sim::sub_buffer`], which runs the BAC items.
 
-use std::collections::HashMap;
-
-use glam::{Vec3, Vec4};
-use toki_formats::bac::BacTransparency2;
-use toki_sim::BattleWorld;
+use glam::Vec4;
+use toki_sim::CharaSubBuffer;
 
 use crate::post::SCENE_FORMAT;
 
@@ -59,6 +60,8 @@ pub struct CharaSubBufferParams {
     pub slice: Vec4,
     /// `g_vParam10_PS` (`[skew_x, skew_y, stripe_period, stripe_dim]`).
     pub skew_stripe: Vec4,
+    /// Goes over the scene after the effects, not before the water.
+    pub merges_last: bool,
 }
 
 impl Default for CharaSubBufferParams {
@@ -67,9 +70,11 @@ impl Default for CharaSubBufferParams {
             toon_flags: 0,
             tint: Vec4::ONE,
             fresnel: Vec4::new(0.0, 0.0, 1.0, 1.0),
-            // Non-zero period `(1, 1)` avoids integer division by zero in `TOON_UNIF_*`.
-            slice: Vec4::new(0.0, 0.0, 1.0, 1.0),
-            skew_stripe: Vec4::new(0.0, 1.0, 1.0, 1.0),
+            merges_last: false,
+            // `CharaSubBufferDrawParam`'s constructor, but for a stripe
+            // period of 1, not 0, so that no shader divides by zero.
+            slice: Vec4::ONE,
+            skew_stripe: Vec4::new(1.0, 0.0, 1.0, 1.0),
         }
     }
 }
@@ -96,225 +101,33 @@ impl CharaSubBufferParams {
     }
 }
 
-/// Interpolatable parameter payload of a BAC Type `0x17` item.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SubBufferValues {
-    pub slice: Vec4,
-    pub skew: [f32; 2],
-    pub tint: Vec4,
-    pub fresnel: Vec3,
-    pub unk30: f32,
-}
-
-impl Default for SubBufferValues {
-    fn default() -> Self {
-        Self {
-            slice: Vec4::new(0.0, 0.0, 1.0, 1.0),
-            skew: [0.0, 1.0],
-            tint: Vec4::ONE,
-            fresnel: Vec3::new(0.0, 0.0, 1.0),
-            unk30: 0.0,
-        }
-    }
-}
-
-impl SubBufferValues {
-    pub fn from_item(item: &BacTransparency2) -> Self {
-        Self {
-            slice: Vec4::new(
-                f32::from(item.hide_x),
-                f32::from(item.hide_y),
-                f32::from(item.show_x),
-                f32::from(item.show_y),
-            ),
-            skew: [f32::from(item.skew_x), f32::from(item.skew_y)],
-            tint: Vec4::from(item.tint),
-            fresnel: Vec3::from(item.fresnel),
-            unk30: item.unk30,
-        }
-    }
-
-    fn lerp_toward(self, target: Self, t: f32) -> Self {
-        Self {
-            slice: self.slice.lerp(target.slice, t),
-            // Skew is converted to integer in the shader (`vec2<u32>(g_vParam10_PS.xy)`),
-            // so adopt the target item's integer skew directly.
-            skew: target.skew,
-            tint: self.tint.lerp(target.tint, t),
-            fresnel: self.fresnel.lerp(target.fresnel, t),
-            unk30: self.unk30 + (target.unk30 - self.unk30) * t,
-        }
-    }
-}
-
-/// Evaluated BAC Type `0x17` state for one fighter at a given action frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct CharaSubBufferState {
-    pub mode: u8,
-    pub values: SubBufferValues,
-}
-
-impl CharaSubBufferState {
-    /// Converts this state to GPU shader constants, sanitizing periods and exponents
-    /// so `TOON_UNIF_*` never divides by zero or produces `NaN`.
-    pub fn to_params(self) -> CharaSubBufferParams {
-        let toon_flags = CharaSubBufferParams::toon_flags_for_mode(self.mode);
+impl From<&CharaSubBuffer> for CharaSubBufferParams {
+    /// `Scene::ApplyCharaSubBufferDrawParam`: each mode only uploads the
+    /// constants it reads. Periods and the rim's exponent are kept off zero,
+    /// where WGSL and the game's shaders could disagree.
+    fn from(s: &CharaSubBuffer) -> Self {
+        let toon_flags = Self::toon_flags_for_mode(s.mode);
+        let mut params = Self::default();
         if toon_flags == 0 {
-            return CharaSubBufferParams::default();
+            return params;
         }
-        let hide_x = self.values.slice.x.max(0.0);
-        let hide_y = self.values.slice.y.max(0.0);
-        let mut show_x = self.values.slice.z.max(0.0);
-        let mut show_y = self.values.slice.w.max(0.0);
-        if hide_x + show_x < 1.0 {
-            show_x = 1.0 - hide_x;
+        let v = &s.values;
+        params.toon_flags = toon_flags;
+        params.merges_last = s.mode == 4;
+        params.tint = Vec4::from(v.tint);
+        let [desaturation, rim_scale, rim_power] = v.fresnel;
+        params.fresnel = Vec4::new(desaturation, rim_scale, rim_power.max(0.001), 1.0);
+        if toon_flags & toon_flags::FLAG_SCANLINE_DISCARD != 0 {
+            let [hide_x, hide_y, show_x, show_y] = v.slice.map(|v| v.max(0.0));
+            params.slice = Vec4::new(
+                hide_x,
+                hide_y,
+                show_x.max(1.0 - hide_x),
+                show_y.max(1.0 - hide_y),
+            );
+            params.skew_stripe = Vec4::new(v.skew[0], v.skew[1], v.stripe[0].max(1.0), v.stripe[1]);
         }
-        if hide_y + show_y < 1.0 {
-            show_y = 1.0 - hide_y;
-        }
-        let stripe_period = if self.mode == 3 { 2.0 } else { 1.0 };
-        let stripe_dim = if self.mode == 3 {
-            self.values.unk30.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        CharaSubBufferParams {
-            toon_flags,
-            tint: self.values.tint,
-            // Clamp Fresnel exponent away from 0 (`log2(0) * 0 = NaN` in IEEE 754).
-            fresnel: Vec4::new(
-                self.values.fresnel.x,
-                self.values.fresnel.y,
-                self.values.fresnel.z.max(0.001),
-                1.0,
-            ),
-            slice: Vec4::new(hide_x, hide_y, show_x, show_y),
-            skew_stripe: Vec4::new(
-                self.values.skew[0].max(0.0),
-                self.values.skew[1].max(0.0),
-                stripe_period,
-                stripe_dim,
-            ),
-        }
-    }
-}
-
-/// Deterministically evaluates a BAC entry's Type `0x17` (`TRANSPARENCY_2`) track at `frame`.
-///
-/// Each item either sets baseline values & disables the sub-buffer (`flags == 0`) or
-/// activates `mode = item.flags` and linearly interpolates from the preceding state to the
-/// item's target values over `duration` frames (`t = (frame - start + 1) / duration`).
-pub fn evaluate_transparency2(
-    initial: Option<CharaSubBufferState>,
-    items: &[BacTransparency2],
-    frame: i32,
-) -> CharaSubBufferState {
-    let mut state = initial.unwrap_or_default();
-    for item in items {
-        let start = item.hdr.start_time as i32;
-        if frame < start {
-            continue;
-        }
-        let target = SubBufferValues::from_item(item);
-        if item.flags == 0 {
-            state.mode = 0;
-            state.values = target;
-            continue;
-        }
-        state.mode = item.flags;
-        let dur = item.hdr.duration as i32;
-        if dur <= 1 || frame >= item.hdr.end_time() {
-            state.values = target;
-        } else {
-            let t = ((frame - start + 1) as f32 / dur as f32).clamp(0.0, 1.0);
-            state.values = state.values.lerp_toward(target, t);
-        }
-    }
-    state
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WatchedChara {
-    action_id: i32,
-    last_frame: i32,
-    entry_initial: CharaSubBufferState,
-    current: CharaSubBufferState,
-}
-
-impl Default for WatchedChara {
-    fn default() -> Self {
-        Self {
-            action_id: -1,
-            last_frame: -1,
-            entry_initial: CharaSubBufferState::default(),
-            current: CharaSubBufferState::default(),
-        }
-    }
-}
-
-/// Rollback-safe render-side observer that evaluates active BAC Type `0x17` items
-/// for every fighter in [`BattleWorld`] without mutating simulation state.
-#[derive(Default)]
-pub struct CharaTransparencyObserver {
-    last_tick: Option<u64>,
-    watched: HashMap<u32, WatchedChara>,
-}
-
-impl CharaTransparencyObserver {
-    pub fn reset(&mut self) {
-        self.last_tick = None;
-        self.watched.clear();
-    }
-
-    pub fn observe(&mut self, world: &BattleWorld) {
-        let tick = world.tick;
-        let rolled_back = self.last_tick.is_some_and(|prev| tick < prev);
-        self.last_tick = Some(tick);
-
-        for fighter in &world.fighters {
-            let action_id = fighter.mob_action.action_id();
-            let frame = fighter.mob_action.raw_frame();
-            let items = fighter
-                .mob_action
-                .entry()
-                .map(|e| e.transparency2())
-                .unwrap_or(&[]);
-
-            let w = self.watched.entry(fighter.id).or_default();
-            if items.is_empty() {
-                // Entering an action with no Type 0x17 items clears sub-buffer state
-                // (`Mob::ChangeState` -> `m_body4d8->vf134()`).
-                w.action_id = action_id;
-                w.last_frame = frame;
-                w.entry_initial = CharaSubBufferState::default();
-                w.current = CharaSubBufferState::default();
-                continue;
-            }
-
-            if w.action_id != action_id {
-                // Carry over active state into follow-up vanish-cancel entries (e.g. CMN 710 -> 711)
-                // unless this transition came from a rollback.
-                w.entry_initial = if !rolled_back && w.current.mode != 0 {
-                    w.current
-                } else {
-                    CharaSubBufferState::default()
-                };
-                w.action_id = action_id;
-            } else if frame < w.last_frame && !rolled_back {
-                // Same action restarted cleanly from frame 0.
-                w.entry_initial = CharaSubBufferState::default();
-            }
-
-            w.current = evaluate_transparency2(Some(w.entry_initial), items, frame);
-            w.last_frame = frame;
-        }
-    }
-
-    pub fn params(&self, fighter_id: u32) -> CharaSubBufferParams {
-        self.watched
-            .get(&fighter_id)
-            .map(|w| w.current.to_params())
-            .unwrap_or_default()
+        params
     }
 }
 
@@ -323,8 +136,8 @@ impl CharaTransparencyObserver {
 pub struct CharaSubBufferPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    color_view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
+    /// One for each [`CharaSubBufferParams::merges_last`].
+    targets: [(wgpu::TextureView, wgpu::BindGroup); 2],
 }
 
 impl CharaSubBufferPass {
@@ -385,17 +198,16 @@ impl CharaSubBufferPass {
             multiview_mask: None,
             cache: None,
         });
-        let (color_view, bind_group) = create_sub_target(device, &layout, width, height);
+        let targets = [(); 2].map(|()| create_sub_target(device, &layout, width, height));
         Self {
             pipeline,
             layout,
-            color_view,
-            bind_group,
+            targets,
         }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        (self.color_view, self.bind_group) = create_sub_target(device, &self.layout, width, height);
+        self.targets = [(); 2].map(|()| create_sub_target(device, &self.layout, width, height));
     }
 
     /// Begins rendering translucent characters into the sub-buffer cleared to transparent black,
@@ -404,11 +216,12 @@ impl CharaSubBufferPass {
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,
+        merges_last: bool,
     ) -> wgpu::RenderPass<'e> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("chara-sub-buffer-color"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.color_view,
+                view: &self.targets[usize::from(merges_last)].0,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -431,7 +244,12 @@ impl CharaSubBufferPass {
     }
 
     /// Alpha-composites the rendered sub-buffer over `scene_color`.
-    pub fn merge(&self, encoder: &mut wgpu::CommandEncoder, scene_color: &wgpu::TextureView) {
+    pub fn merge(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_color: &wgpu::TextureView,
+        merges_last: bool,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("chara-sub-buffer-merge-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -449,7 +267,7 @@ impl CharaSubBufferPass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, &self.targets[usize::from(merges_last)].1, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -491,126 +309,39 @@ fn create_sub_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toki_formats::bac::BacItemHeader;
+    use toki_sim::sub_buffer::SubBufferValues;
 
-    fn item(
-        start: i16,
-        dur: i16,
-        flags: u8,
-        hide: (u8, u8),
-        show: (u8, u16),
-        skew: (u8, u8),
-        alpha: f32,
-    ) -> BacTransparency2 {
-        BacTransparency2 {
-            hdr: BacItemHeader {
-                start_time: start,
-                duration: dur,
-                unk04: 0,
-                cond_flags: 0,
-            },
-            flags,
-            hide_x: hide.0,
-            hide_y: hide.1,
-            show_x: show.0,
-            show_y: show.1,
-            skew_x: skew.0,
-            skew_y: skew.1,
-            unk10: 0,
-            tint: [1.0, 1.0, 1.0, alpha],
-            fresnel: [0.0, 0.0, 0.001],
-            unk30: 0.0,
-            unk34: [0.0; 3],
+    fn params(mode: u8) -> CharaSubBufferParams {
+        let values = SubBufferValues {
+            slice: [0.0, 10.0, 1.0, 4.0],
+            skew: [2.0, 1.0],
+            stripe: [3.0, 0.5],
+            tint: [1.0, 1.0, 1.0, 0.5],
+            fresnel: [0.0; 3],
+        };
+        CharaSubBufferParams::from(&CharaSubBuffer { mode, values })
+    }
+
+    #[test]
+    fn see_through_modes_leave_the_slices_alone() {
+        for mode in [1, 4] {
+            let p = params(mode);
+            assert!(p.is_translucent());
+            assert_eq!(p.merges_last, mode == 4);
+            assert_eq!(p.tint.w, 0.5);
+            assert_eq!(p.slice, CharaSubBufferParams::default().slice);
+            assert!(p.fresnel.z > 0.0);
         }
     }
 
     #[test]
-    fn step_vanish_cmn700_interpolates_horizontally() {
-        // Real CMN.bac entry 700 (Step Vanish) Type 0x17 track.
-        let items = [
-            item(0, 1, 0, (0, 2), (1, 30), (0, 1), 1.0),
-            item(1, 8, 2, (0, 10), (1, 4), (0, 1), 1.0),
-            item(35, 1, 2, (0, 10), (1, 4), (0, 1), 1.0),
-            item(36, 17, 2, (0, 0), (1, 30), (0, 1), 1.0),
-        ];
-
-        // Frame 0: baseline set with flags=0 (not active yet).
-        let s0 = evaluate_transparency2(None, &items, 0);
-        assert_eq!(s0.mode, 0);
-        assert!(!s0.to_params().is_active());
-
-        // Frame 4: halfway through 1+8 (t = 4/8 = 0.5) -> hide_y = 6.0, show_y = 17.0.
-        let s4 = evaluate_transparency2(None, &items, 4);
-        assert_eq!(s4.mode, 2);
-        let p4 = s4.to_params();
-        assert_eq!(p4.toon_flags, toon_flags::TYPE_SCANLINE);
-        assert!(!p4.is_translucent());
-        assert!((p4.slice - Vec4::new(0.0, 6.0, 1.0, 17.0)).length() < 1e-5);
-
-        // Frame 8: end of fade-out -> hide_y = 10.0, show_y = 4.0.
-        let p8 = evaluate_transparency2(None, &items, 8).to_params();
-        assert!((p8.slice - Vec4::new(0.0, 10.0, 1.0, 4.0)).length() < 1e-5);
-
-        // Frame 52: end of reappear (36+17) -> hide_y = 0.0, show_y = 30.0.
-        let p52 = evaluate_transparency2(None, &items, 52).to_params();
-        assert!((p52.slice - Vec4::new(0.0, 0.0, 1.0, 30.0)).length() < 1e-5);
-    }
-
-    #[test]
-    fn z_vanish_cmn701_snaps_dur1_and_fades_vertical_slices() {
-        // Real CMN.bac entry 701 (Z-Vanish).
-        let items = [
-            item(5, 1, 2, (2, 0), (4, 1), (0, 1), 1.0),
-            item(6, 7, 2, (0, 0), (4, 1), (0, 1), 1.0),
-        ];
-
-        assert!(
-            !evaluate_transparency2(None, &items, 4)
-                .to_params()
-                .is_active()
-        );
-        let p5 = evaluate_transparency2(None, &items, 5).to_params();
-        assert_eq!(p5.toon_flags, toon_flags::TYPE_SCANLINE);
-        assert!((p5.slice - Vec4::new(2.0, 0.0, 4.0, 1.0)).length() < 1e-5);
-
-        // Frame 12 (end of 6+7): back to solid (hide_x = 0).
-        let p12 = evaluate_transparency2(None, &items, 12).to_params();
-        assert!((p12.slice - Vec4::new(0.0, 0.0, 4.0, 1.0)).length() < 1e-5);
-    }
-
-    #[test]
-    fn evade_vanish_cmn260_turns_off_at_final_flags0() {
-        let items = [
-            item(0, 7, 0, (0, 4), (1, 2), (1, 1), 1.0),
-            item(7, 4, 2, (0, 4), (1, 2), (1, 1), 0.75),
-            item(11, 3, 2, (0, 1), (1, 2), (1, 1), 1.0),
-            item(14, 1, 0, (0, 0), (1, 1), (0, 1), 1.0),
-        ];
-
-        assert!(
-            !evaluate_transparency2(None, &items, 6)
-                .to_params()
-                .is_active()
-        );
-        let p8 = evaluate_transparency2(None, &items, 8).to_params();
-        assert!(p8.is_active());
-        assert_eq!(p8.skew_stripe.x, 1.0);
-        assert!(
-            !evaluate_transparency2(None, &items, 14)
-                .to_params()
-                .is_active()
-        );
-    }
-
-    #[test]
-    fn translucent_mode_sets_flag_translucent_and_guards_zero_period() {
-        let items = [item(0, 1, 1, (0, 0), (0, 0), (0, 0), 0.5)];
-        let p = evaluate_transparency2(None, &items, 0).to_params();
-        assert!(p.is_translucent());
-        assert_eq!(p.toon_flags, toon_flags::TYPE_TRANSLUCENT);
-        assert_eq!(p.tint.w, 0.5);
-        assert!(p.slice.x + p.slice.z >= 1.0);
-        assert!(p.slice.y + p.slice.w >= 1.0);
-        assert!(p.fresnel.z >= 0.001);
+    fn slicing_modes_upload_the_slices_and_draw_solid() {
+        for mode in [2, 3] {
+            let p = params(mode);
+            assert!(!p.is_translucent());
+            assert_eq!(p.slice, Vec4::new(0.0, 10.0, 1.0, 4.0));
+            assert_eq!(p.skew_stripe, Vec4::new(2.0, 1.0, 3.0, 0.5));
+        }
+        assert_eq!(params(0), CharaSubBufferParams::default());
     }
 }

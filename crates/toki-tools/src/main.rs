@@ -1951,15 +1951,17 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
         }),
         Transparency2(v) => v.iter().for_each(|i| {
             println!(
-                "    trans2   {} flags={:#x} hide=({},{}) show=({},{}) skew=({},{}) tint={:?} fresnel={:?} unk30={}",
+                "    trans2   {} mode={} hide=({},{}) show=({},{}) skew=({},{}) stripe=({},{}) tint={:?} fresnel={:?} unk30={:?}",
                 span(&i.hdr),
-                i.flags,
+                i.mode,
                 i.hide_x,
                 i.hide_y,
                 i.show_x,
                 i.show_y,
                 i.skew_x,
                 i.skew_y,
+                i.stripe_period,
+                i.stripe_dim,
                 i.tint,
                 i.fresnel,
                 i.unk30

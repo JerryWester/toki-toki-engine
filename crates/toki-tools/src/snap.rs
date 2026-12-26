@@ -44,10 +44,11 @@ use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
 use toki_render::stage::StageGpu;
-use toki_render::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass, evaluate_transparency2};
+use toki_render::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
 use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_render::vfx::{PlayVfxParams, VfxSystem};
+use toki_sim::CharaSubBuffer;
 use wgpu::util::DeviceExt;
 
 type Error = Box<dyn std::error::Error>;
@@ -462,7 +463,17 @@ fn main() -> Result<(), Error> {
             .entry(*entry_id)
             .map(|e| e.transparency2())
             .unwrap_or(&[]);
-        let params = evaluate_transparency2(None, items, *bac_frame).to_params();
+        // As a fight would get there: one update per frame.
+        let mut state = CharaSubBuffer::default();
+        for frame in 0..=*bac_frame {
+            for item in items {
+                let start = i32::from(item.hdr.start_time);
+                if (start..start + i32::from(item.hdr.duration)).contains(&frame) {
+                    state.run_item(item, frame as f32);
+                }
+            }
+        }
+        let params = CharaSubBufferParams::from(&state);
         log::info!(
             "BAC Type 0x17 {bac_path}[{entry_id}] @ frame {bac_frame} -> flags={:#x} slice={:?} skew={:?} tint={:?}",
             params.toon_flags,
@@ -552,10 +563,13 @@ fn main() -> Result<(), Error> {
         }),
         ("fighter", &|e| {
             if sub_buffer_params.is_translucent() {
-                let mut sub_pass = sub_buffer_pass.begin_capture(e, &depth_view);
+                let mut sub_pass =
+                    sub_buffer_pass.begin_capture(e, &depth_view, sub_buffer_params.merges_last);
                 gpu.draw(&mut sub_pass, &pipeline, &camera_bg);
                 drop(sub_pass);
-                sub_buffer_pass.merge(e, scene_color);
+                if !sub_buffer_params.merges_last {
+                    sub_buffer_pass.merge(e, scene_color, false);
+                }
             } else {
                 let mut pass = begin_main_pass(e, scene_color, &depth_view, None);
                 gpu.draw(&mut pass, &pipeline, &camera_bg);
@@ -581,6 +595,10 @@ fn main() -> Result<(), Error> {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
             vfx.draw(&mut pass);
+            drop(pass);
+            if sub_buffer_params.merges_last {
+                sub_buffer_pass.merge(e, scene_color, true);
+            }
         }),
         ("post-processing", &|e| post.draw(e, &color_view)),
     ];

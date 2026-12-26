@@ -21,6 +21,7 @@ use crate::mob_stats::{
 };
 use crate::pad::PadLayout;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
+use crate::sub_buffer::CharaSubBuffer;
 use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 use toki_formats::bcm::BcmEntry;
@@ -126,6 +127,8 @@ pub struct Fighter {
     pub homebrew: Homebrew,
     /// `{hit id, victim}` of every hit this action landed (`Mob +0x1d40`).
     pub hits_dealt: Vec<(u32, u32)>,
+    /// How BAC type `0x17` has the body drawn.
+    pub sub_buffer: CharaSubBuffer,
 }
 
 /// What the fighter tells its [`Command`].
@@ -326,6 +329,7 @@ impl Fighter {
             pending: None,
             homebrew: Homebrew::default(),
             hits_dealt: Vec::new(),
+            sub_buffer: CharaSubBuffer::default(),
         }
     }
 
@@ -676,6 +680,7 @@ impl Checksum for Fighter {
             pending,
             homebrew,
             hits_dealt,
+            sub_buffer,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -723,6 +728,7 @@ impl Checksum for Fighter {
         target_behind.checksum(h);
         pending.checksum(h);
         homebrew.checksum(h);
+        sub_buffer.checksum(h);
         hits_dealt.len().checksum(h);
         for (id, victim) in hits_dealt {
             id.checksum(h);

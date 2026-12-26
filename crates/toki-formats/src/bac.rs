@@ -381,6 +381,7 @@ pub struct BacEyeMovement {
 
 /// Type `0x17`: TransparencyEffect2 (`0x40` bytes, `BAC_TYPE_TRANSPARENCY_2`).
 ///
+/// The layout is `MobAction::vf33`'s (`0x140100b70`), read from the exe.
 /// Drives character sub-buffer rendering (`Chara::vf133` / `Scene::SetCharaSubBufferDraw`):
 /// screen-space scanline pixel slicing (`g_vParam9_PS`, `g_vParam10_PS`), tint & alpha
 /// (`g_vColor4_PS`), and desaturation / Fresnel rim glow (`g_vParam8_PS`).
@@ -389,7 +390,7 @@ pub struct BacTransparency2 {
     pub hdr: BacItemHeader,
     /// Sub-buffer mode (`Chara::SetSubBufferFlags` type: `0` = off/clear, `1` = translucent,
     /// `2` = scanline slice, `3` = scanline slice + stripe dim, `4` = final translucent, `5` = figure).
-    pub flags: u8,
+    pub mode: u8,
     /// Vertical cut gap width in pixels (`g_vParam9_PS.x`).
     pub hide_x: u8,
     /// Horizontal cut gap height in pixels (`g_vParam9_PS.y`).
@@ -397,18 +398,21 @@ pub struct BacTransparency2 {
     /// Visible column width in pixels (`g_vParam9_PS.z`).
     pub show_x: u8,
     /// Visible row height in pixels (`g_vParam9_PS.w`).
-    pub show_y: u16,
+    pub show_y: u8,
     /// Screen-space X skew per Y cell (`g_vParam10_PS.x`).
     pub skew_x: u8,
     /// Screen-space Y skew per X cell (`g_vParam10_PS.y`).
     pub skew_y: u8,
-    pub unk10: i32,
+    /// Rows from one dimmed stripe to the next (`g_vParam10_PS.z`).
+    pub stripe_period: u8,
+    /// Brightness of the dimmed stripes (`g_vParam10_PS.w`).
+    pub stripe_dim: f32,
     /// Tint color and alpha (`g_vColor4_PS`: `[R, G, B, A]`).
     pub tint: [f32; 4],
     /// Desaturation & Fresnel rim parameters (`g_vParam8_PS.xyz`: `[desat, rim_scale, rim_power]`).
     pub fresnel: [f32; 3],
-    pub unk30: f32,
-    pub unk34: [f32; 3],
+    /// Not read by `MobAction::vf33`.
+    pub unk30: [f32; 4],
 }
 
 /// Type `0x1E`: MobParam (`0x30` bytes, `BacType1EMobParam`).
@@ -1070,18 +1074,18 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
                 let o = base + i * 0x40;
                 out.push(BacTransparency2 {
                     hdr: BacItemHeader::parse(d, o)?,
-                    flags: u8_at(d, o + 0x08)?,
+                    mode: u8_at(d, o + 0x08)?,
                     hide_x: u8_at(d, o + 0x09)?,
                     hide_y: u8_at(d, o + 0x0A)?,
                     show_x: u8_at(d, o + 0x0B)?,
-                    show_y: u16_at(d, o + 0x0C)?,
-                    skew_x: u8_at(d, o + 0x0E)?,
-                    skew_y: u8_at(d, o + 0x0F)?,
-                    unk10: i32_at(d, o + 0x10)?,
+                    show_y: u8_at(d, o + 0x0C)?,
+                    skew_x: u8_at(d, o + 0x0D)?,
+                    skew_y: u8_at(d, o + 0x0E)?,
+                    stripe_period: u8_at(d, o + 0x0F)?,
+                    stripe_dim: f32_at(d, o + 0x10)?,
                     tint: f32s_at::<4>(d, o + 0x14)?,
                     fresnel: f32s_at::<3>(d, o + 0x24)?,
-                    unk30: f32_at(d, o + 0x30)?,
-                    unk34: f32s_at::<3>(d, o + 0x34)?,
+                    unk30: f32s_at::<4>(d, o + 0x30)?,
                 });
             }
             Ok(BacTypeItems::Transparency2(out))
@@ -1248,13 +1252,15 @@ mod tests {
         // Transparency2 at 0x80 (0x40 bytes)
         buf[0x80..0x82].copy_from_slice(&1i16.to_le_bytes()); // start_time
         buf[0x82..0x84].copy_from_slice(&8i16.to_le_bytes()); // duration
-        buf[0x88] = 2; // flags
+        buf[0x88] = 2; // mode
         buf[0x89] = 0; // hide_x
         buf[0x8A] = 10; // hide_y
         buf[0x8B] = 1; // show_x
-        buf[0x8C..0x8E].copy_from_slice(&30u16.to_le_bytes()); // show_y
-        buf[0x8E] = 1; // skew_x
-        buf[0x8F] = 1; // skew_y
+        buf[0x8C] = 30; // show_y
+        buf[0x8D] = 1; // skew_x
+        buf[0x8E] = 3; // skew_y
+        buf[0x8F] = 5; // stripe_period
+        buf[0x90..0x94].copy_from_slice(&0.6f32.to_le_bytes()); // stripe_dim
         buf[0x94..0x98].copy_from_slice(&1.0f32.to_le_bytes()); // tint.r
         buf[0x98..0x9C].copy_from_slice(&0.5f32.to_le_bytes()); // tint.g
         buf[0x9C..0xA0].copy_from_slice(&0.25f32.to_le_bytes()); // tint.b
@@ -1271,12 +1277,13 @@ mod tests {
         let t = items[0];
         assert_eq!(t.hdr.start_time, 1);
         assert_eq!(t.hdr.duration, 8);
-        assert_eq!(t.flags, 2);
+        assert_eq!(t.mode, 2);
         assert_eq!((t.hide_x, t.hide_y, t.show_x, t.show_y), (0, 10, 1, 30));
-        assert_eq!((t.skew_x, t.skew_y), (1, 1));
+        assert_eq!((t.skew_x, t.skew_y), (1, 3));
+        assert_eq!((t.stripe_period, t.stripe_dim), (5, 0.6));
         assert_eq!(t.tint, [1.0, 0.5, 0.25, 0.75]);
         assert_eq!(t.fresnel, [0.4, 2.5, 3.0]);
-        assert_eq!(t.unk30, 1.0);
+        assert_eq!(t.unk30, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(known_item_stride(bac_type::TRANSPARENCY_2), Some(0x40));
     }
 }

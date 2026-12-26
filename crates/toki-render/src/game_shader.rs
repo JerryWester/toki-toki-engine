@@ -1594,6 +1594,7 @@ mod tests {
             fresnel: Vec4::new(0.5, 2.0, 3.0, 1.0),
             slice: Vec4::new(0.0, 10.0, 1.0, 4.0),
             skew_stripe: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            merges_last: false,
         };
         let skinned = FrameConstants {
             sub_buffer,
