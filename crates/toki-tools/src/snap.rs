@@ -43,6 +43,7 @@ use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::hud::{self, HudPass};
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
+use toki_render::low_rez::{LowRezPass, SubScene};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
 use toki_render::scene_depth::SceneDepth;
@@ -569,6 +570,7 @@ fn main() -> Result<(), Error> {
     let sspl_active = has_stage_lights(&dyn_lights);
     let mut post = PostPass::new(&device, COLOR, w, h);
     let sub_buffer_pass = CharaSubBufferPass::new(&device, w, h);
+    let low_rez = LowRezPass::new(&device, w, h, &depth_only_view);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
     } else {
@@ -588,7 +590,7 @@ fn main() -> Result<(), Error> {
     let scene_glare = post.glare_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
-    let parts: [Part; 10] = [
+    let parts: [Part; 11] = [
         ("shadows", &|e| {
             let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
             if shadows {
@@ -655,11 +657,18 @@ fn main() -> Result<(), Error> {
             if let Some(s) = stage {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
-            vfx.draw(&mut pass);
+            vfx.draw(&mut pass, SubScene::Main);
         }),
         ("effect lights", &|e| {
             if sspl_active {
                 sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
+            }
+        }),
+        ("soft effects", &|e| {
+            if vfx.has_low_rez_draws() {
+                low_rez.draw(e, scene_color, scene_glare, |pass, sub_scene| {
+                    vfx.draw(pass, sub_scene);
+                });
             }
             if sub_buffer_params.merges_last {
                 sub_buffer_pass.merge(e, scene_color, scene_glare, true);

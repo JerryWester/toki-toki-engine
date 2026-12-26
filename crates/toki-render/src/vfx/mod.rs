@@ -37,6 +37,7 @@ use crate::game_shader::{
     Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
     MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource, write_mips,
 };
+use crate::low_rez::SubScene;
 use crate::scene_depth::{SceneColor, SceneDepth};
 use crate::stage::address_mode;
 use crate::vfx::color_fade::{ColorFadeInstance, OwnerColorFades};
@@ -150,6 +151,7 @@ impl FallbackPipelines {
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
+        low_rez: bool,
     ) -> Self {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vfx-fallback-bgl"),
@@ -191,7 +193,13 @@ impl FallbackPipelines {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let make = |label, blend: wgpu::BlendState, depth_write: bool| {
+        let make = |label, blend: Blend| {
+            let state = MaterialState {
+                blend,
+                low_rez,
+                ..MaterialState::from_emm(None)
+            };
+            let blend_state = state.blend_state();
             const ATTRIBS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
                 0 => Float32x3,
                 1 => Float32x3,
@@ -219,12 +227,12 @@ impl FallbackPipelines {
                     targets: &[
                         Some(wgpu::ColorTargetState {
                             format: color_format,
-                            blend: Some(blend),
+                            blend: Some(blend_state),
                             write_mask: wgpu::ColorWrites::ALL,
                         }),
                         Some(wgpu::ColorTargetState {
                             format: color_format,
-                            blend: Some(blend),
+                            blend: Some(blend_state),
                             write_mask: wgpu::ColorWrites::ALL,
                         }),
                     ],
@@ -237,7 +245,7 @@ impl FallbackPipelines {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: depth_format,
-                    depth_write_enabled: Some(depth_write),
+                    depth_write_enabled: Some(blend == Blend::Opaque),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -247,42 +255,12 @@ impl FallbackPipelines {
                 cache: None,
             })
         };
-        let blend = |dst, op| wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: dst,
-                operation: op,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
         Self {
+            opaque: make("vfx-fb-opaque", Blend::Opaque),
+            alpha: make("vfx-fb-alpha", Blend::Alpha),
+            additive: make("vfx-fb-add", Blend::Additive),
+            subtract: make("vfx-fb-sub", Blend::Subtract),
             bgl,
-            opaque: make("vfx-fb-opaque", wgpu::BlendState::REPLACE, true),
-            alpha: make(
-                "vfx-fb-alpha",
-                blend(
-                    wgpu::BlendFactor::OneMinusSrcAlpha,
-                    wgpu::BlendOperation::Add,
-                ),
-                false,
-            ),
-            additive: make(
-                "vfx-fb-add",
-                blend(wgpu::BlendFactor::One, wgpu::BlendOperation::Add),
-                false,
-            ),
-            subtract: make(
-                "vfx-fb-sub",
-                blend(
-                    wgpu::BlendFactor::One,
-                    wgpu::BlendOperation::ReverseSubtract,
-                ),
-                false,
-            ),
         }
     }
 
@@ -323,7 +301,7 @@ struct CachedVfxDraw {
 struct PreparedDraw {
     key: VfxDrawKey,
     /// [`draw_layer`] of the material.
-    layer: (u8, u8),
+    layer: (SubScene, u8),
     order: f32,
     model: Mat4,
     elapsed_time: f32,
@@ -351,6 +329,7 @@ pub struct VfxSystem {
     _white_tex: wgpu::Texture,
     samplers: Samplers,
     fallback: FallbackPipelines,
+    fallback_low_rez: FallbackPipelines,
     draw_cache: HashMap<VfxDrawKey, CachedVfxDraw>,
     fallback_buffers: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     vertex_buffer: wgpu::Buffer,
@@ -400,7 +379,18 @@ impl VfxSystem {
             white_view,
             _white_tex: white_tex,
             samplers: Samplers::new(device),
-            fallback: FallbackPipelines::new(device, targets.color_format, targets.depth_format),
+            fallback: FallbackPipelines::new(
+                device,
+                targets.color_format,
+                targets.depth_format,
+                false,
+            ),
+            fallback_low_rez: FallbackPipelines::new(
+                device,
+                targets.color_format,
+                targets.depth_format,
+                true,
+            ),
             draw_cache: HashMap::new(),
             fallback_buffers: Vec::new(),
             vertex_buffer,
@@ -839,7 +829,7 @@ impl VfxSystem {
                     b.tex_defs.iter().map(|t| [t.tile_u, t.tile_v]).collect();
                 self.prepared.push(PreparedDraw {
                     key,
-                    layer: (0, 0),
+                    layer: (SubScene::Main, 0),
                     order,
                     model: obj.transform.world_matrix,
                     elapsed_time: elapsed,
@@ -879,7 +869,7 @@ impl VfxSystem {
                 let key = alloc_key(trc.package_key, 2, 0, mat_name, textures);
                 self.prepared.push(PreparedDraw {
                     key,
-                    layer: (0, 0),
+                    layer: (SubScene::Main, 0),
                     order,
                     model: trc.matrix(),
                     elapsed_time: elapsed,
@@ -920,7 +910,7 @@ impl VfxSystem {
                 let key = alloc_key(ptcl.package_key, 1, 0, mat_name, b.textures);
                 self.prepared.push(PreparedDraw {
                     key,
-                    layer: (0, 0),
+                    layer: (SubScene::Main, 0),
                     order: f32::NEG_INFINITY,
                     model: Mat4::IDENTITY,
                     elapsed_time: 0.0,
@@ -1046,11 +1036,15 @@ impl VfxSystem {
         }
     }
 
-    /// Draws all prepared VFX into the active main scene render pass.
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+    /// Draws the prepared VFX of `sub_scene` into the render pass of its picture.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass, sub_scene: SubScene) {
         if self.prepared.is_empty() {
             return;
         }
+        let fallback = match sub_scene {
+            SubScene::Main => &self.fallback,
+            SubScene::LowRez | SubScene::LowRezSmoke => &self.fallback_low_rez,
+        };
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
 
@@ -1059,14 +1053,21 @@ impl VfxSystem {
             let Some(cached) = self.draw_cache.get(&draw.key) else {
                 continue;
             };
+            // Counted in every picture: there is one for each draw without a game shader.
+            let bind_group = cached.game.is_none().then(|| {
+                fb_idx += 1;
+                self.fallback_buffers.get(fb_idx - 1)
+            });
+            if draw.layer.0 != sub_scene {
+                continue;
+            }
             let range = draw.first_index..draw.first_index + draw.index_count;
             if let Some(g) = &cached.game {
                 pass.set_pipeline(&g.pipeline);
                 pass.set_bind_group(0, &g.bind_group, &[]);
                 pass.draw_indexed(range, draw.base_vertex, 0..1);
-            } else if let Some((_, bg)) = self.fallback_buffers.get(fb_idx) {
-                fb_idx += 1;
-                pass.set_pipeline(self.fallback.for_blend(cached.fallback_blend));
+            } else if let Some(Some((_, bg))) = bind_group {
+                pass.set_pipeline(fallback.for_blend(cached.fallback_blend));
                 pass.set_bind_group(0, bg, &[]);
                 pass.draw_indexed(range, draw.base_vertex, 0..1);
             }
@@ -1075,6 +1076,14 @@ impl VfxSystem {
 
     pub fn has_draws(&self) -> bool {
         !self.prepared.is_empty()
+    }
+
+    /// Whether anything is drawn into the smaller pictures.
+    pub fn has_low_rez_draws(&self) -> bool {
+        // Sorted by picture.
+        self.prepared
+            .last()
+            .is_some_and(|d| d.layer.0 != SubScene::Main)
     }
 
     /// Captures the rendered scene color so refractive VFX shaders can sample
@@ -1160,19 +1169,18 @@ fn lookup_material<'a>(
 
 /// When a material is drawn (`Eva::EmMaterial::setPriority`): the low resolution effects have
 /// sub scenes of their own that are put on the picture after the others (`taskProcLowRez`,
-/// `taskProcLowRezComposite`), and inside a sub scene the passes go by blend type. The engine
-/// draws them all at full resolution.
-fn draw_layer(emm: Option<&EmmMaterial>) -> (u8, u8) {
+/// `taskProcLowRezComposite`), and inside a sub scene the passes go by blend type.
+fn draw_layer(emm: Option<&EmmMaterial>) -> (SubScene, u8) {
     let on = |name| {
         emm.and_then(|m| m.param(name))
             .is_some_and(|p| p.as_f32() != 0.0)
     };
     let sub_scene = if on("LowRez") {
-        1
+        SubScene::LowRez
     } else if on("LowRezSmoke") {
-        2
+        SubScene::LowRezSmoke
     } else {
-        0
+        SubScene::Main
     };
     let pass = match MaterialState::from_emm(emm).blend {
         Blend::Opaque => 0,

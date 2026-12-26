@@ -6,6 +6,7 @@ pub mod game_shader;
 pub mod hud;
 pub mod lighting;
 pub mod loading;
+pub mod low_rez;
 pub mod post;
 pub mod reflection;
 pub mod scene_depth;
@@ -34,6 +35,7 @@ use crate::game_shader::GameShaderCache;
 use crate::hud::HudPass;
 use crate::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use crate::loading::LoadingScreen;
+use crate::low_rez::{LowRezPass, SubScene};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
@@ -81,6 +83,7 @@ pub struct Renderer {
     vfx: VfxSystem,
     vfx_observer: BattleVfxObserver,
     sub_buffer: CharaSubBufferPass,
+    low_rez: LowRezPass,
     hud: HudPass,
 }
 
@@ -239,6 +242,7 @@ impl Renderer {
         let chara_pipeline = CharaPipeline::new(&device, &scene_targets);
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
+        let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
 
         Ok(Self {
             surface,
@@ -267,6 +271,7 @@ impl Renderer {
             vfx,
             vfx_observer: BattleVfxObserver::default(),
             sub_buffer,
+            low_rez,
             hud,
         })
     }
@@ -400,6 +405,8 @@ impl Renderer {
         self.depth_only_view = depth_only_view;
         self.post.resize(&self.device, width, height);
         self.sub_buffer.resize(&self.device, width, height);
+        self.low_rez
+            .resize(&self.device, width, height, &self.depth_only_view);
     }
 
     fn configure_surface(&self) {
@@ -751,7 +758,7 @@ impl Renderer {
             }
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
-            self.vfx.draw(&mut pass);
+            self.vfx.draw(&mut pass, SubScene::Main);
             drop(pass);
             if sspl_active {
                 self.sspl.draw(
@@ -762,6 +769,12 @@ impl Renderer {
                     &scene,
                     &dyn_lights,
                 );
+            }
+            if self.vfx.has_low_rez_draws() {
+                self.low_rez
+                    .draw(&mut encoder, color, glare, |pass, sub_scene| {
+                        self.vfx.draw(pass, sub_scene);
+                    });
             }
             // After the effects and their lights (`MergeCharaSubBuffer Final`).
             if merges_at_the_end {
