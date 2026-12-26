@@ -104,8 +104,8 @@ These touch code that most later items build on.
 - **Done when** they have been seen in play.
 
 ### 2B-2. `#BSA` parser
-- The layout is in the decomp's `Battle/Shot/ShotVfxOwner.h`.
-- **Done when** a `toki-cpk` check reads every `.bsa` file in `data.cpk`.
+- Done: `toki-formats/src/bsa.rs`. `toki-cpk bsa` reads all 630 files in
+  `data.cpk` (`PLACEHOLDERS.md` 1.5). Nothing uses them until 2B-3.
 
 ### 2F. Character stats
 - Done from the game's files, at level 199: gauges, recovery, attack, defence
