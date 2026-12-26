@@ -968,7 +968,6 @@ mod tests {
             up: Vec3::Y,
             ground_height: 0.0,
             scale: Vec3::ONE,
-            visible: true,
             time_scale: 1.0,
             bones: vec![("b_C_Base".into(), matrix)],
             bone_offsets: vec![Vec3::ZERO],

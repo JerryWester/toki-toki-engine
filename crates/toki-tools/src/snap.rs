@@ -411,7 +411,6 @@ fn main() -> Result<(), Error> {
                     up: Vec3::Y,
                     ground_height: 0.0,
                     scale: Vec3::ONE,
-                    visible: true,
                     time_scale: 1.0,
                     bone_offsets: gpu.bone_offsets(&bones),
                     bones,

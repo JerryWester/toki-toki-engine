@@ -15,7 +15,6 @@ pub struct VfxOwnerState {
     pub up: Vec3,
     pub ground_height: f32,
     pub scale: Vec3,
-    pub visible: bool,
     pub time_scale: f32,
     pub bones: Vec<(String, Mat4)>,
     /// Where each of `bones` is relative to its parent bone.
@@ -277,7 +276,7 @@ impl EffectTransform {
         fx.update_rotation(owner, camera);
         fx.update_offset_and_scale(owner, camera);
         fx.compose_matrix(camera);
-        fx.update_visibility(owner, camera);
+        fx.update_visibility(camera);
         fx.first_update = false;
         fx
     }
@@ -373,7 +372,7 @@ impl EffectTransform {
         }
         self.update_offset_and_scale(owner, camera);
         self.compose_matrix(camera);
-        self.update_visibility(owner, camera);
+        self.update_visibility(camera);
         if self.delay_frames > 0.0 { 0.0 } else { step }
     }
 
@@ -593,14 +592,10 @@ impl EffectTransform {
         }
     }
 
-    fn update_visibility(&mut self, owner: Option<&VfxOwnerState>, camera: &VfxCamera) {
+    /// A fighter whose body is hidden, as in a step vanish (`Mob +0x74 & 1`), keeps its
+    /// effects: `MobVfxOwner::IsVisible` asks for other flags, which cutscene-like moves set.
+    fn update_visibility(&mut self, camera: &VfxCamera) {
         if self.delay_frames > 0.0 || self.released {
-            self.visible = false;
-            return;
-        }
-        if let Some(o) = owner
-            && !o.visible
-        {
             self.visible = false;
             return;
         }
@@ -718,7 +713,6 @@ mod tests {
             up: Vec3::Y,
             ground_height,
             scale: Vec3::ONE,
-            visible: true,
             time_scale: 1.0,
             bones: vec![("b_C_Base".into(), Mat4::from_translation(position))],
             bone_offsets: vec![Vec3::new(0.0, 0.25, 0.0)],

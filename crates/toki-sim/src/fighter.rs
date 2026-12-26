@@ -473,7 +473,7 @@ impl Fighter {
         self.target = target;
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
-        self.tick_combat_timers();
+        self.tick_stamina();
         if self.tick_hitstop() {
             // Frozen in hitstop (`Mob::Func0EB1C0`): keep sampling the input
             // ring (which extends the buffer while `flags_54 & 0x2000` is set),
@@ -482,6 +482,7 @@ impl Fighter {
             command.update_input(input, &view);
             return;
         }
+        self.tick_combat_timers();
         if self.mob_action.is_active() {
             self.mob_action.advance();
         }

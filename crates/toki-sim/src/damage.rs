@@ -779,8 +779,10 @@ impl Fighter {
         true
     }
 
-    /// Ticks per-frame invincibility, damage timers (`Timer1e38(0..3)`),
-    /// guard-start timer (`m_guardTime2f4`), and stamina regen / break fill.
+    /// Ticks per-frame invincibility, damage timers (`Timer1e38(0..4)`) and the
+    /// guard-start timer (`m_guardTime2f4`). `Mob::vf37` leaves them all alone
+    /// during hitstop: a launched victim hangs for as long as its hit says
+    /// after the freeze, not during it.
     pub(crate) fn tick_combat_timers(&mut self) {
         if self.damage.invincible_frames > 0.0 {
             self.damage.invincible_frames = (self.damage.invincible_frames - 1.0).max(0.0);
@@ -820,8 +822,12 @@ impl Fighter {
         if self.damage.cancel_locked && !self.mob_action.has_rate_override() {
             self.damage.cancel_locked = false;
         }
+    }
 
-        // Passive stamina regen or stamina-break recovery (`Mob::Func0EA5A0`).
+    /// Passive stamina regen or stamina-break recovery (`Mob::Func0EA5A0`),
+    /// which goes on during hitstop.
+    pub(crate) fn tick_stamina(&mut self) {
+        let share_act = self.mob_action.action_id() - self.mob_action.bac().share_base;
         let can_regen = self.can_regen_stamina();
         let airborne = self.in_air();
         let is_idle = matches!(share_act, 0x00 | 0x01 | 0xbe | 0xbf);
@@ -1757,6 +1763,42 @@ mod tests {
             saw_wall,
             "BlowDown colliding with stage wall must trigger WallDown"
         );
+    }
+
+    /// The later heavy attacks of Goku's string freeze both fighters for 30 frames
+    /// and hold the victim up for 32. If the freeze used up that time, the victim
+    /// would fall below the next attack.
+    #[test]
+    fn launched_victim_hangs_after_the_hitstop() {
+        const STOP: i16 = 30;
+        const HANG: u16 = 32;
+        let bdm = build_bdm(64, |_, _, raw| {
+            let launch = [0.0, 0.0, 0.05];
+            let kind = damage_type::BLOW_DOWN;
+            write_sub(raw, kind, 15, 0, 0.0, 0.0, STOP, STOP, launch, 0.0, 0x82);
+            raw[0x4E..0x50].copy_from_slice(&HANG.to_le_bytes());
+        });
+        let mut w = combat_world(bdm, |_| {});
+        for f in &mut w.fighters {
+            f.airborne = true;
+            f.position.y += 5.0;
+        }
+        w.fighters[0].enter_skill(20, &Default::default());
+        let mut height = 0.0;
+        let (mut frozen, mut hung) = (0, 0);
+        for _ in 0..120 {
+            w.step(&[PlayerInput::default(); 2]);
+            let victim = &w.fighters[1];
+            if victim.state.id != MobStateId::BlowDown {
+                height = victim.position.y;
+            } else if victim.damage.in_hitstop {
+                frozen += 1;
+            } else if victim.position.y > height - 1e-3 {
+                hung += 1;
+            }
+        }
+        assert_eq!(frozen, STOP as i32);
+        assert!((HANG as i32..HANG as i32 + 3).contains(&hung), "{hung}");
     }
 
     #[test]

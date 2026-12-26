@@ -476,7 +476,6 @@ impl Renderer {
                                 - FIGHTER_HALF_HEIGHT
                                 - fighter.altitude(),
                             scale: Vec3::ONE,
-                            visible: !fighter.mob_action.is_hidden(),
                             time_scale: fighter.mob_action.anim_speed().max(0.0),
                             bone_offsets: chara.bone_offsets(&bones),
                             bones,
