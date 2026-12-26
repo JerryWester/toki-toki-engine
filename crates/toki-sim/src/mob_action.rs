@@ -1369,6 +1369,19 @@ impl MobAction {
         self.active_bac().resolve(action_id).is_some()
     }
 
+    /// `HasType0EFlag2`: `action_id` picks its ground or air version without
+    /// looking at the target.
+    pub fn ignores_target_height(&self, action_id: i32) -> bool {
+        let bac = self.active_bac();
+        let Some(entry) = bac.resolve(action_id).and_then(|at| bac.entry(at)) else {
+            return false;
+        };
+        entry.types.iter().any(|t| match t {
+            BacTypeItems::MobStatusFlags(v) => v.iter().any(|i| i.flags & 2 != 0),
+            _ => false,
+        })
+    }
+
     /// `IsCurrentAnimFinished` (0x1400ef230): the last animation item is
     /// playing and its clip has run out. The game asks the animation
     /// sequencer, which never finishes a looping clip; here a last item

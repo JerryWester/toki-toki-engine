@@ -141,11 +141,35 @@ pub struct Fighter {
     pub sub_buffer: CharaSubBuffer,
 }
 
+/// What `Mob::IsAirborne(entry)` (0x1400cf600) knows before it looks at the
+/// entry.
+#[derive(Clone, Copy)]
+struct Heights {
+    /// This fighter is at least 0.5 m up.
+    up: bool,
+    /// Its target is in the air, at least 1 m up and not thrown there by a
+    /// hit.
+    target_up: bool,
+}
+
+impl Heights {
+    /// `Mob::IsAirborne(entry)`: whether the ground or the air version of a
+    /// move applies. `action` is the entry's ground action; one with status
+    /// flag 2 ignores the target.
+    ///
+    /// Flying just off the floor counts as the ground here, unlike in
+    /// [`Fighter::in_air`].
+    fn acts_in_air(self, action: i32, actions: &MobAction) -> bool {
+        self.up || (self.target_up && !actions.ignores_target_height(action))
+    }
+}
+
 /// What the fighter tells its [`Command`].
 pub(crate) struct FighterMobView<'a> {
     facing: Vec3,
     to_target: Option<Vec3>,
     airborne: bool,
+    heights: Heights,
     health: f32,
     max_health: f32,
     ki: f32,
@@ -192,7 +216,7 @@ impl CommandMob for FighterMobView<'_> {
     fn has_lock_target(&self) -> bool {
         self.to_target.is_some()
     }
-    fn check_bcm_resources(&self, _slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
+    fn check_bcm_resources(&self, slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
         // Entries for one character model: created characters (1) or the
         // models 0x64..=0x6b (2..=9), none of which the sim has.
         if resolved.model != 0 {
@@ -253,7 +277,9 @@ impl CommandMob for FighterMobView<'_> {
         }
         let params = self.action.bac().params();
         let ctx = ActivatorContext {
-            airborne: self.airborne,
+            airborne: self
+                .heights
+                .acts_in_air(resolved.bac_id as i32 + slot.action_base(), self.action),
             to_target: self.to_target,
             near: params.near,
             contact: params.contact,
@@ -409,6 +435,7 @@ impl Fighter {
             facing: self.facing,
             to_target: self.to_target(),
             airborne: self.in_air(),
+            heights: self.heights(),
             health: self.health,
             max_health: self.max_health,
             ki: self.ki,
@@ -433,6 +460,7 @@ impl Fighter {
             facing: self.facing,
             to_target: self.to_target(),
             airborne: self.in_air(),
+            heights: self.heights(),
             health: self.health,
             max_health: self.max_health,
             ki: self.ki,
@@ -471,7 +499,7 @@ impl Fighter {
         let base = result.action_base()?;
         let mut id = entry.bac_id as i32 + base;
         if let Some(air_id) = entry.air_bac_id() {
-            self.airborne = self.acts_in_air();
+            self.airborne = self.heights().acts_in_air(id, &self.mob_action);
             if self.airborne {
                 id = air_id as i32 + base;
             }
@@ -488,11 +516,12 @@ impl Fighter {
         Some(id)
     }
 
-    /// `Mob::IsAirborne(entry)`: whether an entry's air version applies,
-    /// because this fighter or its target is off the ground. (Actions that
-    /// ignore the target, by a type 0x0e item, are not told apart.)
-    fn acts_in_air(&self) -> bool {
-        self.altitude() >= 0.5 || self.target.is_some_and(|t| t.airborne && t.altitude >= 1.0)
+    fn heights(&self) -> Heights {
+        Heights {
+            up: self.altitude() >= 0.5,
+            target_up: !self.target_air_damage
+                && self.target.is_some_and(|t| t.airborne && t.altitude >= 1.0),
+        }
     }
 
     /// One tick of `Mob`'s update: advances the current action, samples

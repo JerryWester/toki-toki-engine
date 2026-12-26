@@ -1671,6 +1671,9 @@ fn probe_walls(world: &toki_sim::BattleWorld) {
     }
 }
 
+/// The body slot of `b_C_Pelvis`, whose height above the start is printed.
+const PELVIS_SLOT: u16 = 4;
+
 const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, jump, descend,
@@ -1841,13 +1844,14 @@ fn report_moves(
     let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
     let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&format!("{dir}_PLAYER.bac"))?)?);
     bac.slots[slot::CMN] = Some(BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?);
+    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&format!("{dir}_000.esk"))?)?);
     bac.cmn_anims = Some(AnimBank::from_ean(
         &Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?,
-        None,
+        Some(&rig),
     ));
     bac.chara_anims = Some(AnimBank::from_ean(
         &Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?,
-        None,
+        Some(&rig),
     ));
     // Without these and the rig nothing hits.
     let mut bdm = |path: &str| -> Result<_, Box<dyn std::error::Error>> {
@@ -1858,7 +1862,6 @@ fn report_moves(
     };
     bac.chara_bdm = bdm(&format!("{dir}_PLAYER.bdm"))?;
     bac.cmn_bdm = bdm("data/chara/CMN/CMN.bdm")?;
-    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&format!("{dir}_000.esk"))?)?);
     let mut bcm = BcmSet::with_base(bcm);
     for (slot, skill) in load_skills(cpk, code, 0)?.into_iter().enumerate() {
         if let Some(skill) = skill {
@@ -1990,7 +1993,7 @@ fn report_moves(
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
-                     target {:.2} frame {:5.2} clip {:4.0} \
+                     target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
                      ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{}{way}",
                     world.tick,
                     now.0.name(),
@@ -2004,6 +2007,9 @@ fn report_moves(
                     to.length(),
                     f.mob_action.frame() as f32 / 65536.0,
                     f.mob_action.root_yaw().to_degrees(),
+                    f.mob_action
+                        .slot_transform(PELVIS_SLOT)
+                        .map_or(0.0, |b| b.position[1] + (f.position - start).y),
                     f.ki,
                     f.stamina,
                     f.health * toki_sim::HEALTH_SHOWN,
