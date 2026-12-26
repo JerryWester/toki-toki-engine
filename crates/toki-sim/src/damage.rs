@@ -602,6 +602,13 @@ const THROW_ANGLES_DEG: [f32; 11] = [
     0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, -120.0, 120.0, -135.0, 135.0,
 ];
 
+/// The velocity that a hit throws `f` with, while it is being thrown. Its own hits throw
+/// their victims the same way.
+pub(crate) fn thrown_velocity(f: &Fighter) -> Option<Vec3> {
+    (f.state.id.is_air_damage_state() && f.damage.last_bdm_flags & hit_flags::THROWN_HITS != 0)
+        .then_some(f.move_velocity)
+}
+
 /// `MobStateUtil::CalcThrow` (`MobStateUtil.cpp:329`): computes world-space
 /// launch velocity (per frame) and gravity acceleration (per frame^2) from
 /// the victim's saved BDM hit snapshot, steering away from stage walls when
@@ -1131,9 +1138,7 @@ impl BattleWorld {
         let attacker_pos = self.fighters[attacker_idx].position;
         // `Mob +0x54 & 0x400`: an attacker that was thrown into the victim passes its way on.
         let a = &self.fighters[attacker_idx];
-        let attacker_thrown = (a.state.id.is_air_damage_state()
-            && a.damage.last_bdm_flags & hit_flags::THROWN_HITS != 0)
-            .then_some(a.move_velocity);
+        let attacker_thrown = thrown_velocity(a);
 
         // Snapshot of the hit (`Mob::Func0E6AA0`).
         {
@@ -2564,5 +2569,199 @@ mod tests {
             }
         }
         assert_eq!(test.frame(), 600);
+    }
+
+    fn lidded_stage(ceiling_y: f32) -> crate::stage_mesh::StageMesh {
+        let half = 40.0;
+        let floor = [
+            [
+                Vec3::new(-half, 0.0, -half),
+                Vec3::new(-half, 0.0, half),
+                Vec3::new(half, 0.0, half),
+            ],
+            [
+                Vec3::new(-half, 0.0, -half),
+                Vec3::new(half, 0.0, half),
+                Vec3::new(half, 0.0, -half),
+            ],
+        ];
+        // Downward-facing lid (`normal = -Y`).
+        let lid = [
+            [
+                Vec3::new(-half, ceiling_y, -half),
+                Vec3::new(half, ceiling_y, half),
+                Vec3::new(-half, ceiling_y, half),
+            ],
+            [
+                Vec3::new(-half, ceiling_y, -half),
+                Vec3::new(half, ceiling_y, -half),
+                Vec3::new(half, ceiling_y, half),
+            ],
+        ];
+        crate::stage_mesh::StageMesh::new(floor.into_iter().chain(lid)).unwrap()
+    }
+
+    #[test]
+    fn downward_spike_near_ceiling_is_not_clamped_by_ceiling_hit() {
+        // Goku HLLLL finisher (`GOK_PLAYER.bdm[12]`): BlowDown (`BLOW_C`) with
+        // steep downward spike (`launch = [0.0, -2.6, 0.18]`).
+        let spike_bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::BLOW_C,
+                200,
+                0,
+                0.01,
+                0.05,
+                4,
+                4,
+                [0.0, -2.6, 0.18],
+                0.0,
+                0x0040_0010,
+            );
+        });
+
+        for use_mesh in [true, false] {
+            let mut w = combat_world(spike_bdm.clone(), |_| {});
+            let ceiling_y = 12.0;
+            if use_mesh {
+                w.apply_stage(
+                    Terrain::Mesh(lidded_stage(ceiling_y)),
+                    40.0,
+                    ceiling_y,
+                    |_| None,
+                );
+            } else {
+                w.apply_stage(Terrain::flat(0.0), 40.0, ceiling_y, |_| None);
+            }
+            // Place both fighters right under the ceiling (`feet.y = 9.8`,
+            // well within 2.0m of the 12.0m ceiling).
+            let start_y = 10.65;
+            w.fighters[0].position = Vec3::new(0.0, start_y, 0.0);
+            w.fighters[1].position = Vec3::new(0.0, start_y, 1.0);
+            w.fighters[0].facing = Vec3::Z;
+            w.fighters[1].facing = Vec3::NEG_Z;
+            w.fighters[0].airborne = true;
+            w.fighters[1].airborne = true;
+            w.fighters[0].enter_skill(20, &Default::default());
+
+            let mut max_drop_per_tick = 0.0f32;
+            let mut saw_bound = false;
+            let mut prev_y = start_y;
+            for _ in 0..45 {
+                w.step(&[PlayerInput::default(); 2]);
+                let v = &w.fighters[1];
+                assert!(
+                    !v.damage.ceiling_hit,
+                    "use_mesh={use_mesh}: downward spike must not trigger ceiling_hit"
+                );
+                assert!(
+                    !v.damage.air_ceiling_clamped,
+                    "use_mesh={use_mesh}: downward spike must not ceiling-clamp move_velocity.y"
+                );
+                max_drop_per_tick = max_drop_per_tick.max(prev_y - v.position.y);
+                prev_y = v.position.y;
+                if v.state.id == MobStateId::Bound {
+                    saw_bound = true;
+                    break;
+                }
+            }
+            assert!(
+                max_drop_per_tick > 2.0,
+                "use_mesh={use_mesh}: expected initial -2.6 downward spike, max single-tick drop was {max_drop_per_tick}"
+            );
+            assert!(
+                saw_bound,
+                "use_mesh={use_mesh}: victim should spike straight to the ground into Bound"
+            );
+        }
+    }
+
+    #[test]
+    fn upward_launch_into_ceiling_still_clamps_rise() {
+        // Goku HLLL (`GOK_PLAYER.bdm[11]`): SpinDown upward launch into lid.
+        let up_bdm = build_bdm(64, |_, _, raw| {
+            write_sub(
+                raw,
+                damage_type::SPIN_DOWN,
+                150,
+                0,
+                0.2,
+                0.7,
+                2,
+                2,
+                [0.0, 0.19, 0.1],
+                0.0,
+                0x90,
+            );
+        });
+        let mut w = combat_world(up_bdm, |_| {});
+        let ceiling_y = 12.0;
+        w.apply_stage(
+            Terrain::Mesh(lidded_stage(ceiling_y)),
+            40.0,
+            ceiling_y,
+            |_| None,
+        );
+        let start_y = 10.4;
+        w.fighters[0].position = Vec3::new(0.0, start_y, 0.0);
+        w.fighters[1].position = Vec3::new(0.0, start_y, 1.0);
+        w.fighters[0].facing = Vec3::Z;
+        w.fighters[1].facing = Vec3::NEG_Z;
+        w.fighters[0].airborne = true;
+        w.fighters[1].airborne = true;
+        w.fighters[0].enter_skill(20, &Default::default());
+
+        let mut clamped = false;
+        for _ in 0..20 {
+            w.step(&[PlayerInput::default(); 2]);
+            let v = &w.fighters[1];
+            if v.state.id == MobStateId::SpinDown && v.damage.air_ceiling_clamped {
+                clamped = true;
+                assert_eq!(
+                    v.move_velocity.y, 0.0,
+                    "ceiling clamp must zero upward move_velocity.y"
+                );
+                break;
+            }
+        }
+        assert!(
+            clamped,
+            "upward SpinDown launch into a flat ceiling must trigger ceiling clamp"
+        );
+    }
+
+    #[test]
+    fn only_walls_above_the_head_count_as_a_ceiling() {
+        use toki_formats::collision::layer;
+        let lid = |y: f32, layer: u32| {
+            let corners = [(-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)];
+            let [a, b, c, d] = corners.map(|(x, z)| Vec3::new(x, y, z));
+            let tris = [([a, b, c], layer), ([a, c, d], layer)];
+            Terrain::Mesh(crate::stage_mesh::StageMesh::new_with_layers(tris).unwrap())
+        };
+        let hits = |terrain: &Terrain, velocity: Vec3| {
+            let mut w = combat_world(build_bdm(0, |_, _, _| {}), |_| {});
+            let f = &mut w.fighters[1];
+            f.position = Vec3::Y * 10.0;
+            f.airborne = true;
+            f.change_state(MobStateId::SpinDown);
+            f.move_velocity = velocity;
+            f.constrain(f.position, terrain, 100.0, 100.0);
+            f.damage.ceiling_hit
+        };
+        let up = Vec3::Y * 0.1;
+        let head = 10.0 - FIGHTER_HALF_HEIGHT + 2.0;
+        assert!(hits(&lid(head + 1.9, layer::WALL), up));
+        assert!(hits(&lid(head + 1.9, layer::INVISIBLE_WALL), up));
+        assert!(!hits(&lid(head + 2.1, layer::WALL), up));
+        assert!(!hits(&lid(head + 1.9, layer::WALL), -up));
+        for other in [
+            layer::GROUND,
+            layer::BG_OBJECT,
+            layer::INVISIBLE_WALL_CAMERA,
+        ] {
+            assert!(!hits(&lid(head + 1.9, other), up));
+        }
     }
 }
