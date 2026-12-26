@@ -479,7 +479,7 @@ impl Fighter {
 
 impl BattleWorld {
     /// The fighter that `index` is locked on to.
-    pub(crate) fn lock_target_of(&self, index: usize) -> Option<usize> {
+    pub fn lock_target_of(&self, index: usize) -> Option<usize> {
         let target = self.lock_on_target?;
         let other = if index == self.player_index {
             target

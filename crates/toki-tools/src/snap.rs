@@ -6,8 +6,10 @@
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
-//!           [--no-culling] [--profile FRAMES]
+//!           [--no-culling] [--profile FRAMES] [--hud]
 //! ```
+//!
+//! `--hud` adds the battle HUD, with the numbers of a new training battle.
 //!
 //! `--mod` names a folder of loose files that replace those under `data/`
 //! in the CPK, laid out the same way (`DIR/chara/GOK/...`).
@@ -38,6 +40,7 @@ use toki_formats::wgsl_cache::WgslCache;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
+use toki_render::hud::{self, HudPass};
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
@@ -51,7 +54,7 @@ use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_render::vfx::{PlayVfxParams, VfxSystem};
 use toki_render::{DEPTH_FORMAT as DEPTH, begin_main_pass};
-use toki_sim::CharaSubBuffer;
+use toki_sim::{BattleWorld, CharaSubBuffer};
 use wgpu::util::DeviceExt;
 
 type Error = Box<dyn std::error::Error>;
@@ -144,6 +147,7 @@ fn main() -> Result<(), Error> {
     let mut glare = true;
     let mut shadows = true;
     let mut culling = true;
+    let mut show_hud = false;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
     let mut vfx_spec: Option<(String, u32, u32)> = None;
@@ -165,6 +169,7 @@ fn main() -> Result<(), Error> {
             "--no-glare" => glare = false,
             "--no-shadows" => shadows = false,
             "--no-culling" => culling = false,
+            "--hud" => show_hud = true,
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
             "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
             "--vfx" => {
@@ -215,7 +220,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud]"
         );
         std::process::exit(2);
     };
@@ -685,6 +690,17 @@ fn main() -> Result<(), Error> {
         }
     }
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    if show_hud {
+        let text = hud::battle_text(&BattleWorld::new_training_arena(), 0);
+        HudPass::new(&device, COLOR).draw(
+            &device,
+            &queue,
+            &mut encoder,
+            &color_view,
+            (w, h),
+            &text,
+        );
+    }
     let row = (w * 4).div_ceil(256) * 256;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,

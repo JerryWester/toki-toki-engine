@@ -126,6 +126,7 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - **Done when** Goku's belt and hair move like the game's.
 
 ### 3C. Battle HUD
+- Started: `toki-render/src/hud.rs` draws HP, ki and stamina as plain text.
 - HP, Ki and stamina gauges, lock-on marker, combo counter; the skill palette
   after 2B-1. The numbers it needs are in the sim since 2A.
 - The game's HUD is in `.iggy` files, which need a proprietary player. Start

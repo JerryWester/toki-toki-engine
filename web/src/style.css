@@ -74,9 +74,12 @@ body {
   padding: 9px 18px;
 }
 
+/* Below the battle HUD, which the engine draws in the top corners. */
 #hud {
   position: fixed;
-  top: 16px;
+  bottom: 16px;
+  max-height: calc(100vh - 140px);
+  overflow-y: auto;
   left: 16px;
   width: 310px;
   padding: 14px 16px;
