@@ -305,6 +305,9 @@ impl App {
             if chara.view_height > 0.0 {
                 fighter.view_height = chara.view_height;
             }
+            if chara.reach > 0.0 {
+                fighter.reach = chara.reach;
+            }
             let camera = bundle.camera.as_ref();
             match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
                 Some((size, params)) => {

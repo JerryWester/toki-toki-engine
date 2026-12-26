@@ -156,7 +156,6 @@ impl MobStats {
     pub fn apply_damage(
         &mut self,
         health: &mut f32,
-        max_health: f32,
         amount: f32,
         recover_rate: f32,
         clear_recoverable: bool,
@@ -172,10 +171,7 @@ impl MobStats {
             self.ko = true;
             true
         } else {
-            if recover_rate > 0.0 {
-                self.recoverable_hp =
-                    (self.recoverable_hp + dmg * recover_rate).min(max_health - *health);
-            }
+            self.recoverable_hp += dmg * recover_rate;
             false
         }
     }

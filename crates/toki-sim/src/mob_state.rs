@@ -2112,16 +2112,23 @@ impl Fighter {
             adjust_damage_reaction_flags(&mut flags, self.facing, self.damage.hit_dir);
         let mut candidates = [0i32; 4];
         let mut count = 0usize;
+        // From the spin into the two of its own.
+        let spun = self.state.prev_id == MobStateId::SpinDown;
         if flags & 0x80 != 0 || allow_light {
-            candidates[count] = 0xa1;
+            candidates[count] = if spun { 0xa4 } else { 0xa1 };
             count += 1;
+            if spun {
+                candidates[count] = 0xa5;
+                count += 1;
+                flags &= !0x300;
+            }
         }
         if flags & 0x100 != 0 {
-            candidates[count] = 0xa2;
+            candidates[count] = if spun { 0xa4 } else { 0xa2 };
             count += 1;
         }
         if flags & 0x200 != 0 {
-            candidates[count] = 0xa3;
+            candidates[count] = if spun { 0xa5 } else { 0xa3 };
             count += 1;
         }
         let bac_id = if count > 0 {
@@ -2810,8 +2817,6 @@ impl Fighter {
             (false, false) => 0x54,
             (false, true) => 0xcb,
         };
-        // Brief wakeup invincibility so ground loops cannot hit immediately.
-        self.damage.set_invincible(15.0);
         self.play_or_finish(bac_id);
     }
 
@@ -2876,7 +2881,6 @@ impl Fighter {
 
         self.damage.launch_active = false;
         self.damage.push_active = false;
-        self.damage.set_invincible(15.0);
 
         if matches!(bac, cmn::RECOVER_AIR | cmn::RECOVER_AIR_FACE_DOWN) {
             self.set_airborne();
@@ -3081,16 +3085,10 @@ impl Fighter {
                 self.play_or_finish(loop_bac);
             }
         } else if cur == loop_bac {
-            // Mashing face buttons accelerates stun recovery.
-            let mash_bonus = if self.command.is_any_action_pressed_buffered() {
-                3.0 * dt
-            } else {
-                0.0
-            };
-            self.state.timer += dt + mash_bonus;
             if self.state.timer * TICK_RATE_HZ >= self.damage.stun_duration_frames {
                 self.play_or_finish(end_bac);
             }
+            self.state.timer += dt;
         } else if cur == end_bac {
             if self.mob_action.is_current_anim_finished() {
                 return Some(self.check_movement_or_idle());

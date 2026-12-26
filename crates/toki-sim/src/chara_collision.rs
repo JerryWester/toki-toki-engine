@@ -25,6 +25,7 @@
 
 use glam::Vec3;
 
+use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT};
@@ -42,6 +43,107 @@ pub const HEAVY_PHYS_MASS: f32 = 99_999.0;
 const MAX_SOLVER_ITERS: usize = 12;
 
 const EPSILON: f32 = 1e-4;
+
+/// Gap up to which two fighters still count as touching. A guess: in the game Havok says when a
+/// contact begins and ends.
+const TOUCH_GAP: f32 = 0.01;
+
+/// Length of the push per frame that a contact builds up to (`PhysChar::StartContact`).
+const CONTACT_PUSH: f32 = 0.5;
+
+/// Frames after which a contact no longer pushes.
+const CONTACT_FRAMES: f32 = 90.0;
+
+/// The soft push between fighters that touch (`Mob +0x1b20` to `+0x1b60`), on top of the bodies
+/// being solid.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ContactPush {
+    /// The push while touching, set as the contact begins.
+    push: Vec3,
+    /// The part of it that moves the fighter in this frame.
+    step: Vec3,
+    /// One bit for each fighter that touches this one.
+    touching: u32,
+    /// The ones among them that still push.
+    pushing: u32,
+    frames: f32,
+}
+
+impl ContactPush {
+    /// `PhysChar::StartContact`: `away` leads from the other fighter to this one.
+    fn start(&mut self, other: usize, away: Vec3) {
+        self.push = Vec3::new(away.x, 0.0, away.z).normalize_or_zero() * CONTACT_PUSH;
+        self.pushing |= 1 << other;
+        self.frames = CONTACT_FRAMES;
+    }
+
+    fn set_touching(&mut self, other: usize, touches: bool, away: Vec3) {
+        let bit = 1 << other;
+        if touches && self.touching & bit == 0 {
+            self.touching |= bit;
+            self.start(other, away);
+        } else if !touches {
+            self.touching &= !bit;
+            self.pushing &= !bit;
+        }
+    }
+
+    /// `Mob::Func0E04D0`: the way of a frame with the push in it. Moving against the push gets
+    /// slower, down to nothing when it is head-on. `held` fighters are not pushed.
+    pub(crate) fn step(&mut self, delta: Vec3, held: bool) -> Vec3 {
+        self.frames -= 1.0;
+        if self.frames < 0.0 {
+            self.frames = 0.0;
+            self.pushing = 0;
+        }
+        if held {
+            self.step = Vec3::ZERO;
+            return delta;
+        }
+        let push = if self.pushing != 0 {
+            self.push
+        } else {
+            Vec3::ZERO
+        };
+        self.step = self.step * 0.8 + push * 0.2;
+        if self.step.length_squared() < EPSILON * EPSILON {
+            self.step = Vec3::ZERO;
+            return delta;
+        }
+        let along = delta.normalize_or_zero().dot(self.step.normalize_or_zero());
+        self.step + delta * (1.0 + along.min(0.0))
+    }
+}
+
+impl Checksum for ContactPush {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            push,
+            step,
+            touching,
+            pushing,
+            frames,
+        } = self;
+        push.checksum(h);
+        step.checksum(h);
+        touching.checksum(h);
+        pushing.checksum(h);
+        frames.checksum(h);
+    }
+}
+
+/// Whether the bodies of two fighters touch.
+fn touches(a: &Fighter, b: &Fighter) -> bool {
+    if !a.chara_collision || !b.chara_collision {
+        return false;
+    }
+    let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
+    let (a_bot, a_top) = a.body.axis(a.position - to_feet);
+    let (b_bot, b_top) = b.body.axis(b.position - to_feet);
+    let dy = (b_bot.y - a_top.y).max(a_bot.y - b_top.y).max(0.0);
+    let reach = a.body.radius + b.body.radius + TOUCH_GAP;
+    Vec3::new(b_bot.x - a_bot.x, dy, b_bot.z - a_bot.z).length_squared() < reach * reach
+}
 
 /// Pairwise capsule push-out `(push_a, push_b)` for two fighters, or `None` if
 /// either has Part 0 disabled or their capsules do not overlap.
@@ -169,6 +271,14 @@ impl BattleWorld {
         let n = self.fighters.len();
         if n < 2 {
             return;
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let touch = touches(&self.fighters[i], &self.fighters[j]);
+                let away = self.fighters[j].position - self.fighters[i].position;
+                self.fighters[i].contact.set_touching(j, touch, -away);
+                self.fighters[j].contact.set_touching(i, touch, away);
+            }
         }
         let mut deltas = vec![Vec3::ZERO; n];
         let mut counts = vec![0u32; n];
@@ -319,6 +429,46 @@ mod tests {
             assert!((w.fighters[0].position.y - y).abs() < 1e-4);
             assert!((w.fighters[1].position.y - y).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn touching_fighters_drift_apart() {
+        let y = FIGHTER_HALF_HEIGHT;
+        let mut w = two_fighters(Vec3::new(0.0, y, 0.0), Vec3::new(1.3, y, 0.0), false);
+        let mut last = 0.0;
+        for tick in 0..40 {
+            w.step(&[PlayerInput::default(); 2]);
+            let gap = w.fighters[1].position.x - w.fighters[0].position.x;
+            assert!(gap >= last - 1e-4, "tick {tick}: {gap} after {last}");
+            last = gap;
+        }
+        // One frame of contact: 0.1 m, then four fifths of that and so on.
+        assert!((last - 2.3).abs() < 0.02, "{last}");
+        assert_eq!(w.fighters[0].contact.step, Vec3::ZERO);
+    }
+
+    #[test]
+    fn the_push_slows_movement_against_it() {
+        let mut contact = ContactPush::default();
+        contact.set_touching(1, true, Vec3::NEG_X);
+        // Head-on: only the push is left. Sideways: both. Along: both.
+        let mut c = contact;
+        assert!((c.step(Vec3::X * 0.3, false) - Vec3::X * -0.1).length() < 1e-6);
+        let mut c = contact;
+        assert!((c.step(Vec3::Z * 0.3, false) - Vec3::new(-0.1, 0.0, 0.3)).length() < 1e-6);
+        let mut c = contact;
+        assert!((c.step(Vec3::X * -0.3, false) - Vec3::X * -0.4).length() < 1e-6);
+        let mut c = contact;
+        assert_eq!(c.step(Vec3::X, true), Vec3::X);
+        // Contacts stop pushing after a while even if the fighters stay together.
+        for _ in 0..90 {
+            contact.step(Vec3::ZERO, false);
+        }
+        assert!((contact.step - Vec3::X * -0.5).length() < 1e-3);
+        for _ in 0..60 {
+            contact.step(Vec3::ZERO, false);
+        }
+        assert_eq!(contact.step, Vec3::ZERO);
     }
 
     #[test]

@@ -111,12 +111,14 @@ pub struct BattleVfxObserver {
 /// What the effects of a hit need, taken down in the tick of the hit.
 #[derive(Debug, Clone, Copy)]
 struct NotedHit {
+    attacker: u32,
     victim: u32,
     point: Vec3,
     direction: Vec3,
-    /// Guarded, which includes a Just Guard.
-    blocked: bool,
+    /// The victim's armour took the hit.
+    armored: bool,
     just_guarded: bool,
+    /// The guard of the victim broke or, after a Just Guard, that of the attacker.
     guard_broken: bool,
     /// Health of the victim in percent.
     health: f32,
@@ -202,14 +204,15 @@ impl BattleVfxObserver {
                 .mob_action
                 .active_bac()
                 .bdm(hit.bank, hit.skill_slot)
-                .and_then(|bdm| bdm.find(i32::from(hit.bdm_entry_id)))
+                .and_then(|bdm| bdm.find(resolved.bdm_entry_id))
                 .and_then(|e| e.sub_entries.get(usize::from(hit.bdm_state)))
                 .copied();
             self.hits.push(NotedHit {
+                attacker: attacker.id,
                 victim: victim.id,
                 point: hit.point,
                 direction: hit.direction,
-                blocked: resolved.guarded || resolved.just_guarded,
+                armored: resolved.super_armored,
                 just_guarded: resolved.just_guarded,
                 guard_broken: resolved.guard_broken,
                 health: if victim.max_health > 0.0 {
@@ -595,7 +598,7 @@ impl BattleVfxObserver {
                     };
                     let mut bank = slot.bank;
                     let mut package_id = i32::from(slot.package_id);
-                    if hit.blocked && data.damage_type != 0x22 {
+                    if hit.armored && data.damage_type != 0x22 {
                         (bank, package_id, effect_id) = (0, 0, 0x21);
                     }
                     let mut replace_near = true;
@@ -643,7 +646,24 @@ impl BattleVfxObserver {
             }
             if hit.guard_broken {
                 // `MobShareStateGuardBreak::OnEnter`; its camera effect 0x2a is not there yet.
-                play((0, 0), 0x22, owner.position, Vec3::ZERO, false);
+                let broken = if hit.just_guarded {
+                    hit.attacker
+                } else {
+                    hit.victim
+                };
+                if let Some(owner) = owners.get(&broken) {
+                    vfx.play(
+                        &PlayVfxParams {
+                            effect_id: 0x22,
+                            owner_id: Some(broken),
+                            place: owner.position,
+                            ground_height: owner.ground_height,
+                            ..PlayVfxParams::default()
+                        },
+                        owners,
+                        camera,
+                    );
+                }
             }
         }
     }

@@ -68,6 +68,8 @@ pub mod hit_flags {
     /// Of the entry's first version: keeps the guard version from applying
     /// just because of a guarding status (`Mob::vf74`'s `arg3`).
     pub const IGNORE_GUARD_STATUS: u32 = 1 << 27;
+    /// The same bit in the version that applies: armour does not hold it (`Mob::Func0DF7B0`).
+    pub const BREAKS_ARMOR: u32 = 1 << 27;
     /// Forces front-facing blowdown reaction even if hit from behind (`MobShareStateBlowDown`).
     pub const FORCE_FRONT: u32 = 1 << 28;
     /// Unblockable / cannot be Just-Guarded (`Mob::vf70`).
@@ -80,6 +82,8 @@ pub mod hit_flags {
     pub const CLEAR_LOCK: u32 = 1 << 18;
     /// Ignores walls when choosing throw direction (`MobStateUtil::CalcThrow`, `0x8000`).
     pub const THROW_IGNORE_WALLS: u32 = 1 << 15;
+    /// The victim hits others on its way (`Mob::vf70`).
+    pub const THROWN_HITS: u32 = 1 << 20;
     /// Steers knockback launch toward attacker's facing/velocity (`MobStateUtil::CalcThrow`, `0x200000`).
     pub const THROW_STEERED: u32 = 1 << 21;
 }
@@ -107,6 +111,7 @@ pub mod damage_type {
     pub const BLOW_C: u16 = 0x1B;
     pub const BLOW_D: u16 = 0x1C;
     pub const NO_REACTION_1D: u16 = 0x1D;
+    pub const REFLECT: u16 = 0x21;
 }
 
 /// One hit-effect slot inside a [`BdmSubEntry`] (`MobStatusEffects::Entry`,

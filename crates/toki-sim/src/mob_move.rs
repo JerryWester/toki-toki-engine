@@ -453,6 +453,7 @@ impl Fighter {
         const SET_HEAVY_MASS: u16 = 0x21;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
+        const IGNORE_HIT_CODE: u16 = 0x63;
         let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
             GRAB_DAMAGE if starting => {
@@ -476,6 +477,10 @@ impl Fighter {
             },
             ENABLE_CHARA_COLLISION => self.chara_collision = true,
             DISABLE_CHARA_COLLISION => self.chara_collision = false,
+            IGNORE_HIT_CODE if starting && item.params[0] > 0.0 => {
+                self.damage.ignored_code_frames = item.params[0];
+                self.damage.ignored_code = item.params[1] as i32;
+            }
             _ => {}
         }
     }
