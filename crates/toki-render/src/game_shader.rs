@@ -241,7 +241,7 @@ impl GameTechnique {
         };
         let targets_mrt = [
             Some(target0),
-            self.has_target1.then(|| wgpu::ColorTargetState {
+            self.has_target1.then_some(wgpu::ColorTargetState {
                 format: self.color_format,
                 blend: Some(glare_blend),
                 write_mask: wgpu::ColorWrites::ALL,
