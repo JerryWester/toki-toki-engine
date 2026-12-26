@@ -8,7 +8,7 @@ This project is primarily being developed by various AI agents. The decompilatio
 
 Additionally, this project requires that you supply data files from Xenoverse 2's PC release. As always, [please support the official release](https://store.steampowered.com/app/454650/).
 
-See [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md) for a living audit of placeholder subsystems and accuracy gaps relative to Xenoverse 2.
+See [docs/PLACEHOLDERS.md](docs/PLACEHOLDERS.md) for a living audit of placeholder subsystems and accuracy gaps relative to Xenoverse 2. [docs/PLANNING.md](docs/PLANNING.md) says what comes next.
 
 ## Workspace Layout
 
