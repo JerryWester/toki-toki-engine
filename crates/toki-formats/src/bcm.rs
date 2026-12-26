@@ -150,6 +150,12 @@ impl BcmEntry {
         (self.aux_3c[1] >> 16) as u16
     }
 
+    /// `+0x44` (`m_cost44`): another cost, not read yet. An entry that has it
+    /// gives no ki.
+    pub fn cost_44(&self) -> f32 {
+        f32::from_bits(self.aux_3c[2])
+    }
+
     /// `+0x50`: health threshold (`m_healthLimit50`; `> 0` minimum, `< 0` maximum).
     pub fn health_limit(&self) -> i16 {
         self.unk50 as i16

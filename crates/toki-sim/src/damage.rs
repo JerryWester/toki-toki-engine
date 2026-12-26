@@ -19,6 +19,7 @@
 
 use glam::Vec3;
 use toki_formats::bdm::{BdmSubEntry, damage_type, hit_flags, state_index};
+use toki_formats::chara_stats::HitRates;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
@@ -873,7 +874,10 @@ impl Fighter {
         let share_act = self.mob_action.action_id() - self.mob_action.bac().share_base;
         let can_regen = self.can_regen_stamina();
         let airborne = self.in_air();
-        let is_idle = matches!(share_act, 0x00 | 0x01 | 0xbe | 0xbf);
+        let is_idle = matches!(
+            share_act,
+            0x00 | 0x01 | 0xbe | 0xbf | 0xd3 | 0xd4 | 0xe0 | 0xe1 | 0x1c2 | 0x1c3
+        );
         self.stats.tick_stamina(
             &mut self.stamina,
             self.max_stamina,
@@ -1102,9 +1106,19 @@ impl BattleWorld {
         f32::from(bac_part) + f32::from(sub.damage_amount)
     }
 
-    fn compute_hit_damage(attacker: &Fighter, victim: &Fighter, raw: f32, _skill_slot: i32) -> f32 {
-        let base = calc_damage(attacker.stats.attack_melee, raw, victim.stats.defense);
-        base * attacker.stats.melee_attack_scale * victim.stats.melee_defense_scale
+    /// `Mob::vf28` for the attacker and `Mob::vf70` for the victim: which of
+    /// the attack and defence values count depends on what the hit belongs to.
+    /// Hitboxes are blows; projectiles have values of their own.
+    fn compute_hit_damage(attacker: &Fighter, victim: &Fighter, raw: f32, skill_slot: i32) -> f32 {
+        let scale = |rates: &HitRates| {
+            if skill_slot < 0 {
+                rates.basic_melee
+            } else {
+                rates.strike_super
+            }
+        };
+        let attack = attacker.stats.attack_melee * scale(&attacker.stats.attack_scale);
+        calc_damage(attack, raw, victim.stats.defense) * scale(&victim.stats.defense_scale)
     }
 
     fn apply_hit_to_victim(
@@ -1468,6 +1482,7 @@ mod tests {
 
     use super::*;
     use crate::FIGHTER_HALF_HEIGHT;
+    use crate::command::CommandResult;
     use crate::command::{BcmSet, FlickAssist};
     use crate::input::{PlayerInput, buttons as btn};
     use crate::mob_action::slot;
@@ -1475,6 +1490,7 @@ mod tests {
     use crate::rollback::SyncTest;
     use crate::scenario::{BcmSpec, ScriptedInputs, build_bcm, demo_bac, demo_bac_set, demo_stage};
     use crate::terrain::Terrain;
+    use toki_formats::chara_stats::{BattleSetting, CharaStats};
 
     /// Helper to build a synthetic BDM file where every entry's sub-entries
     /// can be customized via `fill(entry_id, sub_idx, raw_sub)`.
@@ -1544,6 +1560,81 @@ mod tests {
             f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         }
         w
+    }
+
+    #[test]
+    fn a_fighters_stats_scale_its_gauges_and_hits() {
+        let rates = |basic_melee| HitRates {
+            basic_melee,
+            ..HitRates::ONE
+        };
+        let chara = |attack, defence| CharaStats {
+            health: 4500.0,
+            ki: 1000.0,
+            ki_gain: 0.5,
+            stamina: 900.0,
+            stamina_recovery_move: 0.1,
+            stamina_recovery_air: 0.2,
+            stamina_recovery_ground: 0.3,
+            stamina_attack: 1.0,
+            stamina_defence: 1.0,
+            attack: rates(attack),
+            defence: rates(defence),
+            ground_speed: 1.0,
+            air_speed: 1.0,
+            boost_speed: 1.0,
+            boost_start_speed: 1.0,
+            stamina_break: 8.0,
+        };
+        let setting = BattleSetting {
+            max_stamina: 1500.0,
+            break_rate: 1.5,
+        };
+        let bdm = build_bdm(64, |_, _, raw| {
+            let normal = damage_type::NORMAL;
+            write_sub(raw, normal, 400, 0, 0.0, 0.0, 0, 0, [0.0; 3], 0.0, 0);
+        });
+        let mut w = combat_world(bdm, |_| {});
+        w.fighters[0].set_stats(&chara(3.0, 1.0), &setting);
+        w.fighters[1].set_stats(&chara(1.0, 0.5), &setting);
+        for f in &mut w.fighters {
+            assert_eq!((f.health, f.ki, f.stamina), (4500.0, 1000.0, 900.0));
+            f.ki = 0.0;
+        }
+        w.fighters[0].enter_skill(20, &Default::default());
+        for _ in 0..40 {
+            w.step(&[PlayerInput::default(); 2]);
+        }
+        assert_eq!(w.fighters[1].health, 4500.0 - 400.0 * 3.0 * 0.5);
+        // Ki goes by the hit's own amount, not by the damage it did.
+        assert_eq!((w.fighters[0].ki, w.fighters[1].ki), (25.0, 50.0));
+
+        // Halfway from 300 to the most stamina, a break lasts a quarter longer.
+        let f = &mut w.fighters[0];
+        f.stats.start_stamina_break(-1.0, &mut f.stamina, 900.0);
+        assert!((f.stats.stamina_break_frames - 8.0 * 1.25 * 60.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn free_attacks_give_ki() {
+        let enter = |receiver_type, ki_cost: u32| {
+            let mut w = combat_world(BdmFile::default(), |_| {});
+            let f = &mut w.fighters[0];
+            f.stats.ki_gain_rate = 4.0;
+            f.ki = 100.0;
+            let mut entry = crate::scenario::demo_bcm().entries[0];
+            entry.receiver_type = receiver_type;
+            entry.aux_3c = [0, ki_cost, 0, 0];
+            let result = CommandResult {
+                resolved: Some(entry),
+                ..Default::default()
+            };
+            f.enter_skill(20, &result);
+            f.ki
+        };
+        assert_eq!(enter(0, 0), 104.0);
+        assert_eq!(enter(3, 0), 100.0);
+        assert_eq!(enter(0, 10), 90.0);
     }
 
     #[test]

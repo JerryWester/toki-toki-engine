@@ -9,14 +9,16 @@
 //! - `Mob::StartStaminaBreak` (`0x1400d8f50`)
 //! - `Mob::Func0EA5A0` (`0x1400ea5a0`, per-frame Ki & stamina regen / break fill)
 
-use toki_formats::camera::MoveSpeeds;
+use toki_formats::chara_stats::{BattleSetting, CharaStats, HitRates};
 
 use crate::checksum::{Checksum, StateHasher};
 
 /// One bar of Ki or Stamina in XV2 units (100 = 1 bar).
 pub const GAUGE_BAR: f32 = 100.0;
 
-/// Default maximum HP (2 full XV2 health bars = 20,000).
+// Stand-ins for a fighter whose stats are not loaded (`Fighter::set_stats`).
+
+/// Default maximum HP.
 pub const DEFAULT_MAX_HEALTH: f32 = 20_000.0;
 
 /// Default maximum Ki (5 bars = 500).
@@ -30,8 +32,11 @@ pub const DEFAULT_MAX_STAMINA: f32 = 500.0;
 
 /// Baseline stamina used by `Mob::StartStaminaBreak` to scale break length.
 const BASE_STAMINA_FOR_BREAK: f32 = 300.0;
-const MAX_STAMINA_FOR_BREAK: f32 = 1000.0;
-const BREAK_SCALE_AT_MAX: f32 = 2.0;
+/// Stand-ins for `setting.stg`.
+const DEFAULT_BREAK_SETTING: BattleSetting = BattleSetting {
+    max_stamina: 1000.0,
+    break_rate: 2.0,
+};
 
 /// Default base stamina-break duration in seconds (`MobStatsB0::m_factor2fc`).
 pub const DEFAULT_BREAK_SECONDS: f32 = 4.0;
@@ -57,6 +62,8 @@ pub struct MobStats {
     pub stamina_break_total: f32,
     /// Base stamina-break duration in seconds (`m_factor2fc`).
     pub break_base_seconds: f32,
+    /// How much longer it lasts for a fighter with more stamina.
+    pub break_setting: BattleSetting,
     /// Passive stamina regen per frame while moving (`m_factor0c4`).
     pub stamina_regen_move: f32,
     /// Passive stamina regen per frame while hovering idle (`m_factor0c8`).
@@ -69,12 +76,10 @@ pub struct MobStats {
     pub attack_ki: f32,
     /// Flat defense subtracted in `CalcDamage` (`Mob::vf30`).
     pub defense: f32,
-    /// Outgoing damage multipliers (`m_factor088`..`094`).
-    pub melee_attack_scale: f32,
-    pub ki_attack_scale: f32,
-    /// Incoming damage multipliers (`m_factor098`..`0a4`).
-    pub melee_defense_scale: f32,
-    pub ki_defense_scale: f32,
+    /// Scale the damage of its hits (`m_factor088`..`094`) and of the hits it
+    /// takes (`m_factor098`..`0a4`).
+    pub attack_scale: HitRates,
+    pub defense_scale: HitRates,
     /// Outgoing/incoming stamina damage multipliers (`m_factor0d0` / `m_factor0d4`).
     pub stamina_attack_scale: f32,
     pub stamina_defense_scale: f32,
@@ -106,16 +111,15 @@ impl Default for MobStats {
             stamina_break_frames: 0.0,
             stamina_break_total: 0.0,
             break_base_seconds: DEFAULT_BREAK_SECONDS,
+            break_setting: DEFAULT_BREAK_SETTING,
             stamina_regen_move: DEFAULT_STAMINA_REGEN_MOVE,
             stamina_regen_air_idle: DEFAULT_STAMINA_REGEN_AIR_IDLE,
             stamina_regen_ground_idle: DEFAULT_STAMINA_REGEN_GROUND_IDLE,
             attack_melee: 100.0,
             attack_ki: 100.0,
             defense: 0.0,
-            melee_attack_scale: 1.0,
-            ki_attack_scale: 1.0,
-            melee_defense_scale: 1.0,
-            ki_defense_scale: 1.0,
+            attack_scale: HitRates::ONE,
+            defense_scale: HitRates::ONE,
             stamina_attack_scale: 1.0,
             stamina_defense_scale: 1.0,
             ki_gain_rate: 1.0,
@@ -139,12 +143,22 @@ pub fn calc_damage(attack: f32, amount: f32, defense: f32) -> f32 {
 }
 
 impl MobStats {
-    /// `SpecParamSystem::SetupStats` (0x140295890), the four speeds.
-    pub fn set_move_speeds(&mut self, speeds: &MoveSpeeds) {
-        self.ground_speed = speeds.ground;
-        self.air_speed = speeds.air;
-        self.boost_speed = speeds.boost;
-        self.boost_start_speed = speeds.boost_start;
+    /// `SpecParamSystem::SetupStats` (0x140295890), all but the gauges.
+    pub fn set_chara(&mut self, stats: &CharaStats, setting: &BattleSetting) {
+        self.break_setting = *setting;
+        self.break_base_seconds = stats.stamina_break;
+        self.stamina_regen_move = stats.stamina_recovery_move;
+        self.stamina_regen_air_idle = stats.stamina_recovery_air;
+        self.stamina_regen_ground_idle = stats.stamina_recovery_ground;
+        self.attack_scale = stats.attack;
+        self.defense_scale = stats.defence;
+        self.stamina_attack_scale = stats.stamina_attack;
+        self.stamina_defense_scale = stats.stamina_defence;
+        self.ki_gain_rate = stats.ki_gain;
+        self.ground_speed = stats.ground_speed;
+        self.air_speed = stats.air_speed;
+        self.boost_speed = stats.boost_speed;
+        self.boost_start_speed = stats.boost_start_speed;
     }
 
     /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
@@ -161,10 +175,10 @@ impl MobStats {
         } else {
             seconds
         };
-        let span = MAX_STAMINA_FOR_BREAK - BASE_STAMINA_FOR_BREAK;
+        let span = self.break_setting.max_stamina - BASE_STAMINA_FOR_BREAK;
         if span > 0.0 {
-            let slope = (secs * BREAK_SCALE_AT_MAX - secs) / span;
-            secs += (max_stamina - BASE_STAMINA_FOR_BREAK).max(0.0) * slope;
+            let slope = (secs * self.break_setting.break_rate - secs) / span;
+            secs += (max_stamina - BASE_STAMINA_FOR_BREAK) * slope;
         }
         let frames = (secs * 60.0).max(1.0);
         self.stamina_break_total = frames;
@@ -276,16 +290,15 @@ impl Checksum for MobStats {
             stamina_break_frames,
             stamina_break_total,
             break_base_seconds,
+            break_setting,
             stamina_regen_move,
             stamina_regen_air_idle,
             stamina_regen_ground_idle,
             attack_melee,
             attack_ki,
             defense,
-            melee_attack_scale,
-            ki_attack_scale,
-            melee_defense_scale,
-            ki_defense_scale,
+            attack_scale,
+            defense_scale,
             stamina_attack_scale,
             stamina_defense_scale,
             ki_gain_rate,
@@ -307,16 +320,30 @@ impl Checksum for MobStats {
         stamina_break_frames.checksum(h);
         stamina_break_total.checksum(h);
         break_base_seconds.checksum(h);
+        let BattleSetting {
+            max_stamina,
+            break_rate,
+        } = break_setting;
+        max_stamina.checksum(h);
+        break_rate.checksum(h);
         stamina_regen_move.checksum(h);
         stamina_regen_air_idle.checksum(h);
         stamina_regen_ground_idle.checksum(h);
         attack_melee.checksum(h);
         attack_ki.checksum(h);
         defense.checksum(h);
-        melee_attack_scale.checksum(h);
-        ki_attack_scale.checksum(h);
-        melee_defense_scale.checksum(h);
-        ki_defense_scale.checksum(h);
+        for scale in [attack_scale, defense_scale] {
+            let HitRates {
+                basic_melee,
+                basic_ki_blast,
+                strike_super,
+                ki_blast_super,
+            } = scale;
+            basic_melee.checksum(h);
+            basic_ki_blast.checksum(h);
+            strike_super.checksum(h);
+            ki_blast_super.checksum(h);
+        }
         stamina_attack_scale.checksum(h);
         stamina_defense_scale.checksum(h);
         ki_gain_rate.checksum(h);

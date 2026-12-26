@@ -6,6 +6,7 @@
 //! `char_model_spec.cms` each character its size class.
 
 use crate::bin_util::*;
+use crate::chara_stats::costume_spec;
 use crate::{FormatError, Result};
 
 pub const CAMERA_PATH: &str = "data/system/camera.cam";
@@ -21,8 +22,6 @@ const VERSION: u32 = 1;
 const RECORD_SIZE: usize = 0x194;
 const NEAR: usize = 0x04;
 const FAR: usize = 0x84;
-const PSC_ENTRY_SIZE: usize = 0x0C;
-const PSC_SPEC_SIZE: usize = 0xC8;
 const CMS_ENTRY_SIZE: usize = 0x54;
 
 /// `CameraViewKind`: framing for one size class of target.
@@ -154,32 +153,6 @@ pub struct CameraIds {
     pub huge: i32,
 }
 
-/// Where a costume's values start in `parameter_spec_char.psc`. A costume
-/// without an entry of its own gets the character's first one.
-fn costume_spec(psc: &[u8], chara: i32, costume: i32) -> Result<Option<usize>> {
-    expect_magic(psc, b"#PSC")?;
-    let start = u16_at(psc, 0x06)? as usize;
-    let count = u32_at(psc, 0x08)? as usize;
-    let groups = u32_at(psc, 0x10)? as usize;
-    let table_len = count.saturating_mul(groups).saturating_mul(PSC_ENTRY_SIZE);
-    check(psc, start, table_len)?;
-    // The specs of all entries follow the entry table in order.
-    let mut spec = start + table_len;
-    for i in 0..count {
-        let entry = start + i * PSC_ENTRY_SIZE;
-        let specs = u32_at(psc, entry + 4)? as usize;
-        if i32_at(psc, entry)? != chara {
-            spec = spec.saturating_add(specs.saturating_mul(PSC_SPEC_SIZE));
-            continue;
-        }
-        check(psc, spec, specs.saturating_mul(PSC_SPEC_SIZE))?;
-        let own = |o: &usize| i32_at(psc, *o).is_ok_and(|c| c == costume);
-        let mut all = (0..specs).map(|j| spec + j * PSC_SPEC_SIZE);
-        return Ok(all.clone().find(own).or_else(|| all.next()));
-    }
-    Ok(None)
-}
-
 /// Reads a costume's record ids from `parameter_spec_char.psc`.
 pub fn camera_ids(psc: &[u8], chara: i32, costume: i32) -> Result<Option<CameraIds>> {
     let Some(o) = costume_spec(psc, chara, costume)? else {
@@ -189,52 +162,6 @@ pub fn camera_ids(psc: &[u8], chara: i32, costume: i32) -> Result<Option<CameraI
         usual: i32_at(psc, o + 0x08)?,
         giant: i32_at(psc, o + 0x0C)?,
         huge: i32_at(psc, o + 0x14)?,
-    }))
-}
-
-/// `data/system/level_character_parameter.lcp`: the values of each level.
-pub const LEVEL_PARAM_PATH: &str = "data/system/level_character_parameter.lcp";
-/// One level in the `.lcp`: 32 floats (`Game::Common::LevelValue`).
-const LCP_LEVEL_SIZE: usize = 0x80;
-/// `LEVEL_SPEED_70`, the first of the four speeds.
-const LCP_SPEEDS: usize = 15 * 4;
-
-/// How fast a fighter moves with its actions, as a share of their own
-/// speed (`MobStatsB0 +0x128`, `+0x12c`, `+0x13c`, `+0x140`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MoveSpeeds {
-    pub ground: f32,
-    pub air: f32,
-    /// The boost dash, whose actions 13 to 20 have a speed of their own.
-    pub boost: f32,
-    pub boost_start: f32,
-}
-
-/// The speeds of a costume as `SpecParamSystem::SetupStats` (0x140295890)
-/// works them out: its own rates from the `.psc`, times the level's from the
-/// `.lcp`. Every level has the same speeds, so this reads the first.
-/// Equipment (Super Souls) is not counted.
-pub fn move_speeds(psc: &[u8], lcp: &[u8], chara: i32, costume: i32) -> Result<Option<MoveSpeeds>> {
-    expect_magic(lcp, b"#LCP")?;
-    let start = u16_at(lcp, 0x06)? as usize;
-    let count = u32_at(lcp, 0x08)? as usize;
-    // The levels follow an entry table with one entry to spare.
-    let level = start.saturating_add(count.saturating_add(1).saturating_mul(8));
-    if count == 0 {
-        return Ok(None);
-    }
-    check(lcp, level, LCP_LEVEL_SIZE)?;
-    let Some(o) = costume_spec(psc, chara, costume)? else {
-        return Ok(None);
-    };
-    let rates: [f32; 4] = f32s_at(psc, o + 0x70)?;
-    let of_level: [f32; 4] = f32s_at(lcp, level + LCP_SPEEDS)?;
-    let speed = |i: usize| (rates[i] + 1.0) * of_level[i];
-    Ok(Some(MoveSpeeds {
-        ground: speed(0),
-        air: speed(1),
-        boost: speed(2),
-        boost_start: speed(3),
     }))
 }
 
@@ -267,6 +194,7 @@ pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chara_stats::{PSC_ENTRY_SIZE, PSC_SPEC_SIZE};
 
     fn put(d: &mut [u8], o: usize, v: i32) {
         d[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -343,34 +271,5 @@ mod tests {
         let spec = chara_model_spec(&d, "ABC").unwrap();
         assert_eq!(spec, Some(CharaModelSpec { id: 9, size: 3 }));
         assert_eq!(chara_model_spec(&d, "XYZ").unwrap(), None);
-    }
-
-    #[test]
-    fn speeds_are_the_costumes_rates_times_the_levels() {
-        // One character with two costumes.
-        let start = 20 + PSC_ENTRY_SIZE;
-        let mut psc = header(b"#PSC", 20, 1, start + 2 * PSC_SPEC_SIZE);
-        put(&mut psc, 0x10, 1);
-        put(&mut psc, 20, 5);
-        put(&mut psc, 24, 2);
-        let second = start + PSC_SPEC_SIZE;
-        put(&mut psc, second, 3);
-        for (i, rate) in [0.5f32, -0.5, 0.0, 1.0].into_iter().enumerate() {
-            let o = second + 0x70 + i * 4;
-            psc[o..o + 4].copy_from_slice(&rate.to_le_bytes());
-        }
-        let level = 16 + 2 * 8;
-        let mut lcp = header(b"#LCP", 16, 1, level + LCP_LEVEL_SIZE);
-        for i in 0..4 {
-            let o = level + LCP_SPEEDS + i * 4;
-            lcp[o..o + 4].copy_from_slice(&0.8f32.to_le_bytes());
-        }
-        let own = move_speeds(&psc, &lcp, 5, 3).unwrap().unwrap();
-        assert_eq!((own.ground, own.air), (1.5 * 0.8, 0.5 * 0.8));
-        assert_eq!((own.boost, own.boost_start), (0.8, 2.0 * 0.8));
-        // Another costume falls back to the first one, as for the camera.
-        let other = move_speeds(&psc, &lcp, 5, 9).unwrap().unwrap();
-        assert_eq!(other.air, 0.8);
-        assert_eq!(move_speeds(&psc, &lcp, 6, 0).unwrap(), None);
     }
 }

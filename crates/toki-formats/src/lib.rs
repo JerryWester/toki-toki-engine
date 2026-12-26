@@ -11,6 +11,7 @@ pub mod bdm;
 pub mod bin_util;
 pub mod camera;
 pub mod chara;
+pub mod chara_stats;
 pub mod collision;
 pub mod cpk;
 pub mod crilayla;
