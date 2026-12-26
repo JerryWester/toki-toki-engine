@@ -24,8 +24,8 @@ pub mod button_bits {
     pub const SUPER4: u32 = 0x0000_0800;
     pub const ULT1: u32 = 0x0000_1000;
     pub const ULT2: u32 = 0x0000_2000;
-    pub const EVASIVE: u32 = 0x0000_4000;
-    pub const AWOKEN: u32 = 0x0000_8000;
+    pub const AWOKEN: u32 = 0x0000_4000;
+    pub const EVASIVE: u32 = 0x0000_8000;
     pub const ACTIVE_FACE: u32 = 0x0001_0000;
     pub const ACTIVE_SUPER: u32 = 0x0002_0000;
     pub const ACTIVE_ULT: u32 = 0x0004_0000;

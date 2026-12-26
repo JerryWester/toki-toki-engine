@@ -13,6 +13,7 @@ use toki_formats::ean::{
 use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
 use toki_sim::mob_action::anim_flags::pinned_axes;
+use toki_sim::mob_action::skill_bank_slot;
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
@@ -264,25 +265,51 @@ pub struct ActionBlend {
     pub root_shift: Vec3,
 }
 
+/// The animation banks of a character, each with its own player.
+struct AnimBanks {
+    ean: Option<Arc<Ean>>,
+    sequencer: Option<AnimationSequencer>,
+    /// Borrowed attacker `#EAN` and sequencer while this character is grabbed
+    /// (`LockSkillDamage` playing the attacker's throw-victim clip).
+    borrowed_ean: Option<(u32, i16, Arc<Ean>)>,
+    borrowed_sequencer: Option<AnimationSequencer>,
+    /// `CMN.ean` (BAC EAN type 0) and its own player.
+    cmn_ean: Option<Ean>,
+    cmn_sequencer: Option<AnimationSequencer>,
+    /// The skills' `.ean` files (BAC EAN types 12 to 20) and their players.
+    skills: [Option<(Arc<Ean>, AnimationSequencer)>; toki_formats::skill::SLOT_COUNT],
+}
+
+impl AnimBanks {
+    /// An animation bank and its player.
+    fn bank(&mut self, ean_type: i16, borrowed: bool) -> Option<(&Ean, &mut AnimationSequencer)> {
+        match ean_type {
+            0 => Some((self.cmn_ean.as_ref()?, self.cmn_sequencer.as_mut()?)),
+            _ if borrowed => {
+                let (_, _, ean) = self.borrowed_ean.as_ref()?;
+                Some((ean.as_ref(), self.borrowed_sequencer.as_mut()?))
+            }
+            5 => Some((self.ean.as_deref()?, self.sequencer.as_mut()?)),
+            _ => {
+                let (ean, sequencer) = self.skills[skill_bank_slot(ean_type)?].as_mut()?;
+                Some((&**ean, sequencer))
+            }
+        }
+    }
+}
+
 /// One uploaded skinned character with its own skeleton, full `#EAN` animation bank,
 /// `AnimationSequencer`, cross-fade blender, and GPU pose buffer.
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
     bind_world: Vec<Mat4>,
-    ean: Option<Arc<Ean>>,
-    sequencer: Option<AnimationSequencer>,
-    /// Borrowed attacker `#EAN` and sequencer while this character is grabbed
-    /// (`LockSkillDamage` playing the attacker's throw-victim clip).
-    borrowed_ean: Option<(u32, Arc<Ean>)>,
-    borrowed_sequencer: Option<AnimationSequencer>,
-    use_borrowed: bool,
-    /// `CMN.ean` (BAC EAN type 0) and its own player.
-    cmn_ean: Option<Ean>,
-    cmn_sequencer: Option<AnimationSequencer>,
+    banks: AnimBanks,
     /// The bank the last [`Self::play_action_clip`] picked: 0 = `CMN.ean`,
-    /// 5 = the character's `.ean` (or `borrowed_ean` when `use_borrowed`).
+    /// 5 = the character's `.ean`, 12 to 20 = a skill's (or `borrowed_ean`
+    /// when `use_borrowed`).
     active_bank: i16,
+    use_borrowed: bool,
     /// The clip the sim's action asked for `(bank, clip_id, borrowed_owner)`,
     /// and the axes it is held on.
     action_clip: Option<(i16, usize, Option<u32>)>,
@@ -594,6 +621,11 @@ impl CharaGpu {
         });
         let cmn_ean = asset.cmn_ean.clone();
         let cmn_sequencer = cmn_ean.as_ref().map(AnimationSequencer::new);
+        let skills = std::array::from_fn(|slot| {
+            let ean = asset.skills[slot].as_ref()?.ean.clone()?;
+            let sequencer = AnimationSequencer::new(&ean);
+            Some((Arc::new(ean), sequencer))
+        });
         let blender = AnimLayerBlender::new(&asset.skeleton);
 
         log::info!(
@@ -613,14 +645,17 @@ impl CharaGpu {
             skeleton: asset.skeleton.clone(),
             inv_bind: asset.inv_bind.clone(),
             bind_world,
-            ean,
-            sequencer,
-            borrowed_ean: None,
-            borrowed_sequencer: None,
-            use_borrowed: false,
-            cmn_ean,
-            cmn_sequencer,
+            banks: AnimBanks {
+                ean,
+                sequencer,
+                borrowed_ean: None,
+                borrowed_sequencer: None,
+                cmn_ean,
+                cmn_sequencer,
+                skills,
+            },
             active_bank: 5,
+            use_borrowed: false,
             action_clip: None,
             pin_axes: 0,
             action_blend: ActionBlend::default(),
@@ -638,10 +673,15 @@ impl CharaGpu {
         }
     }
 
-    /// Shared reference to this character's `#EAN` animation bank (borrowed by
-    /// grab victims while playing the attacker's throw-victim clips).
-    pub fn ean(&self) -> Option<Arc<Ean>> {
-        self.ean.clone()
+    /// Shared reference to one of this character's own `#EAN` animation banks
+    /// (borrowed by grab victims while playing the attacker's throw-victim
+    /// clips).
+    pub fn ean(&self, ean_type: i16) -> Option<Arc<Ean>> {
+        if ean_type == 5 {
+            return self.banks.ean.clone();
+        }
+        let (ean, _) = self.banks.skills[skill_bank_slot(ean_type)?].as_ref()?;
+        Some(Arc::clone(ean))
     }
 
     /// How many draws run with the game's own shaders.
@@ -773,7 +813,7 @@ impl CharaGpu {
 
     /// Switches the active `#EAN` clip with an optional cross-fade duration in seconds.
     pub fn play_clip(&mut self, clip_id: usize, looped: bool, mirrored: bool, blend_sec: f32) {
-        if let (Some(ean), Some(seq)) = (&self.ean, &mut self.sequencer) {
+        if let (Some(ean), Some(seq)) = (&self.banks.ean, &mut self.banks.sequencer) {
             self.blender.start_transition(blend_sec);
             seq.looped = looped;
             seq.mirrored = mirrored;
@@ -798,25 +838,24 @@ impl CharaGpu {
         borrowed: Option<(u32, Arc<Ean>)>,
     ) -> bool {
         let mut borrowed_owner = None;
-        if ean_type == 5
+        if ean_type != 0
             && let Some((owner_id, b_ean)) = borrowed
         {
-            if self.borrowed_ean.as_ref().map(|(id, _)| *id) != Some(owner_id) {
-                self.borrowed_sequencer = Some(AnimationSequencer::new(&b_ean));
-                self.borrowed_ean = Some((owner_id, b_ean));
+            let key = (owner_id, ean_type);
+            if self
+                .banks
+                .borrowed_ean
+                .as_ref()
+                .map(|(id, ty, _)| (*id, *ty))
+                != Some(key)
+            {
+                self.banks.borrowed_sequencer = Some(AnimationSequencer::new(&b_ean));
+                self.banks.borrowed_ean = Some((owner_id, ean_type, b_ean));
             }
             borrowed_owner = Some(owner_id);
         }
-        let (ean, seq): (Option<&Ean>, Option<&mut AnimationSequencer>) = match ean_type {
-            0 => (self.cmn_ean.as_ref(), self.cmn_sequencer.as_mut()),
-            5 if borrowed_owner.is_some() => (
-                self.borrowed_ean.as_ref().map(|(_, e)| e.as_ref()),
-                self.borrowed_sequencer.as_mut(),
-            ),
-            5 => (self.ean.as_deref(), self.sequencer.as_mut()),
-            _ => return false,
-        };
-        let (Some(ean), Some(seq)) = (ean, seq) else {
+        let is_borrowed = borrowed_owner.is_some();
+        let Some((ean, _)) = self.banks.bank(ean_type, is_borrowed) else {
             return false;
         };
         if ean.clip(clip_id).is_none() {
@@ -826,7 +865,7 @@ impl CharaGpu {
         self.action_blend = blend;
         let key = (ean_type, clip_id, borrowed_owner);
         if self.action_clip == Some(key) {
-            self.use_borrowed = borrowed_owner.is_some();
+            self.use_borrowed = is_borrowed;
             self.active_bank = ean_type;
             return true;
         }
@@ -835,10 +874,12 @@ impl CharaGpu {
         }
         self.action_clip = Some(key);
         self.active_bank = ean_type;
-        self.use_borrowed = borrowed_owner.is_some();
-        seq.looped = false;
-        seq.mirrored = false;
-        seq.set_id(ean, clip_id);
+        self.use_borrowed = is_borrowed;
+        if let Some((ean, seq)) = self.banks.bank(ean_type, is_borrowed) {
+            seq.looped = false;
+            seq.mirrored = false;
+            seq.set_id(ean, clip_id);
+        }
         true
     }
 
@@ -853,17 +894,7 @@ impl CharaGpu {
         pitch: f32,
         frame: f32,
     ) -> Mat4 {
-        let (ean, seq): (Option<&Ean>, Option<&mut AnimationSequencer>) = if self.active_bank == 0 {
-            (self.cmn_ean.as_ref(), self.cmn_sequencer.as_mut())
-        } else if self.use_borrowed {
-            (
-                self.borrowed_ean.as_ref().map(|(_, e)| e.as_ref()),
-                self.borrowed_sequencer.as_mut(),
-            )
-        } else {
-            (self.ean.as_deref(), self.sequencer.as_mut())
-        };
-        let skin = if let (Some(ean), Some(seq)) = (ean, seq) {
+        let skin = if let Some((ean, seq)) = self.banks.bank(self.active_bank, self.use_borrowed) {
             seq.set_frame(frame);
             if seq.calculate(ean) {
                 if self.action_clip.is_some()

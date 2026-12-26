@@ -1,9 +1,12 @@
-//! Battle HUD: the fighters' health, ki and stamina as plain text.
+//! Battle HUD: the fighters' health, ki and stamina, and the player's skills
+//! while the skill button is held, as plain text.
 //!
 //! A stand-in for the game's `HudCockpit`: white 5x7 dot characters with a
 //! black outline, drawn over the finished frame.
 
 use bytemuck::{Pod, Zeroable};
+use toki_sim::input::{buttons, pad};
+use toki_sim::pad::{Action, Press};
 use toki_sim::{BattleWorld, Fighter, HEALTH_SHOWN};
 
 /// Size of a character in dots, without its outline.
@@ -42,11 +45,23 @@ struct Glyph {
 pub enum HudCorner {
     TopLeft,
     TopRight,
+    BottomRight,
 }
 
 /// Where the player's numbers go, and where the target's go.
 const PLAYER_CORNER: HudCorner = HudCorner::TopLeft;
 const TARGET_CORNER: HudCorner = HudCorner::TopRight;
+/// Where the player's skills go.
+const SKILL_CORNER: HudCorner = HudCorner::BottomRight;
+
+/// The buttons of the skill menu from the top, with the skill slot each one
+/// uses, and the one it uses while the ultimate button is held too.
+const SKILL_BUTTONS: [(Action, usize, usize); 4] = [
+    (Action::Heavy, 1, 5),
+    (Action::Light, 0, 4),
+    (Action::KiBlast, 2, 8),
+    (Action::Jump, 3, 6),
+];
 
 /// A block of lines in one corner.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +70,8 @@ pub struct HudText {
     pub lines: Vec<String>,
 }
 
-/// The numbers of the fighter `player`, and of its target while it has one.
+/// The numbers of the fighter `player`, and of its target while it has one,
+/// and the skills `player` can pick from.
 pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
     let block = |index: usize, corner| {
         let fighter = world.fighters.get(index)?;
@@ -68,7 +84,50 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
     block(player, PLAYER_CORNER)
         .into_iter()
         .chain(target.and_then(|t| block(t, TARGET_CORNER)))
+        .chain(world.fighters.get(player).and_then(skill_menu))
         .collect()
+}
+
+/// The skill on each button, while the skill button is held.
+fn skill_menu(f: &Fighter) -> Option<HudText> {
+    let held = f.command.pad_output().buttons;
+    if held & buttons::SKILL_MOD == 0 {
+        return None;
+    }
+    let skills = &f.mob_action.bac().skill_info;
+    let lines = SKILL_BUTTONS.map(|(action, plain, with_ultimate)| {
+        let slot = if held & buttons::ULT_MOD != 0 {
+            with_ultimate
+        } else {
+            plain
+        };
+        let name = skills[slot].as_ref().map_or("", |s| s.name.as_str());
+        format!("{} - {name}", button_name(f, action))
+    });
+    Some(HudText {
+        corner: SKILL_CORNER,
+        lines: lines.to_vec(),
+    })
+}
+
+/// The pad button that a fighter's layout has an action on.
+fn button_name(f: &Fighter, action: Action) -> &'static str {
+    let layout = f.command.pad_layout();
+    let mut bound = layout.bindings().iter();
+    let pad = bound.find(|b| b.action == action && b.press == Press::Held);
+    match pad.map_or(0, |b| b.pad) {
+        pad::SOUTH => "A",
+        pad::EAST => "B",
+        pad::WEST => "X",
+        pad::NORTH => "Y",
+        pad::LB => "LB",
+        pad::RB => "RB",
+        pad::LT => "LT",
+        pad::RT => "RT",
+        pad::LS => "LS",
+        pad::RS => "RS",
+        _ => action.name(),
+    }
 }
 
 fn fighter_lines(f: &Fighter) -> Vec<String> {
@@ -90,21 +149,33 @@ fn fighter_lines(f: &Fighter) -> Vec<String> {
     ]
 }
 
-/// Lays the text out for a screen of this size. Lines on the right end at the
-/// margin.
+/// Lays the text out for a screen of this size. Lines at the top right end at
+/// the margin; those at the bottom right start below each other, and the
+/// longest one ends there.
 fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
     // Whole pixels per dot keep the characters even.
     let scale = (height / SCREEN_ROWS_PER_DOT).max(1) as f32;
     let mut glyphs = Vec::new();
+    let right = |characters: usize| {
+        let dots = characters as f32 * ADVANCE - 1.0;
+        width as f32 - (MARGIN + dots) * scale
+    };
+    let length = |line: &String| line.trim_end().chars().count();
     for block in text {
+        let longest = block.lines.iter().map(length).max().unwrap_or(0);
+        let top = match block.corner {
+            HudCorner::TopLeft | HudCorner::TopRight => MARGIN,
+            HudCorner::BottomRight => {
+                let below = (block.lines.len() as f32 - 1.0) * LINE_HEIGHT + ROWS;
+                height as f32 / scale - MARGIN - below
+            }
+        };
         for (row, line) in block.lines.iter().enumerate() {
-            let y = MARGIN + row as f32 * LINE_HEIGHT;
+            let y = top + row as f32 * LINE_HEIGHT;
             let left = match block.corner {
                 HudCorner::TopLeft => MARGIN * scale,
-                HudCorner::TopRight => {
-                    let dots = line.chars().count() as f32 * ADVANCE - 1.0;
-                    width as f32 - (MARGIN + dots) * scale
-                }
+                HudCorner::TopRight => right(length(line)),
+                HudCorner::BottomRight => right(longest),
             };
             for (column, c) in line.chars().enumerate() {
                 if c == ' ' {
@@ -181,6 +252,12 @@ fn glyph_rows(c: char) -> [u8; 7] {
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        ';' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b00100, 0b01000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        'é' => [0b00010, 0b00100, 0b11111, 0b10000, 0b11110, 0b10000, 0b11111],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
 }
@@ -326,6 +403,9 @@ fn glyph_buffer(device: &wgpu::Device, glyphs: usize) -> wgpu::Buffer {
 
 #[cfg(test)]
 mod tests {
+    use toki_sim::PlayerInput;
+    use toki_sim::mob_action::{BacSet, SkillInfo};
+
     use super::*;
 
     #[test]
@@ -351,9 +431,45 @@ mod tests {
         assert_eq!(text[0].lines[0], "Goku");
     }
 
+    /// A battle whose first player holds these buttons and has some skills.
+    fn skilled(held: u32) -> BattleWorld {
+        let mut world = BattleWorld::new_training_arena();
+        let f = &mut world.fighters[0];
+        let mut bac = BacSet::clone(f.mob_action.bac());
+        for (slot, name) in [(0, "First"), (1, "Second One"), (4, "Big"), (6, "Away")] {
+            bac.skill_info[slot] = Some(SkillInfo {
+                name: name.to_owned(),
+                is_ki_blast: false,
+            });
+        }
+        f.set_bac(bac.into());
+        let input = PlayerInput {
+            buttons: held,
+            ..Default::default()
+        };
+        world.step(&[input]);
+        world
+    }
+
+    #[test]
+    fn skills_show_while_their_button_is_held() {
+        let menu = |held| {
+            let text = battle_text(&skilled(held), 0).into_iter();
+            let mut blocks = text.filter(|b| b.corner == HudCorner::BottomRight);
+            blocks.next().map(|b| b.lines)
+        };
+        assert_eq!(menu(0), None);
+        assert_eq!(menu(pad::LT), None);
+        let supers = ["Y - Second One", "X - First", "B - ", "A - "];
+        assert_eq!(menu(pad::RT).unwrap(), supers);
+        let others = ["Y - ", "X - Big", "B - ", "A - Away"];
+        assert_eq!(menu(pad::RT | pad::LT).unwrap(), others);
+    }
+
     #[test]
     fn text_keeps_to_its_corner_at_every_size() {
-        let text = battle_text(&BattleWorld::new_training_arena(), 0);
+        let text = battle_text(&skilled(pad::RT), 0);
+        assert_eq!(text.len(), 3);
         for (width, height) in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)] {
             let glyphs = layout(&text, width, height);
             let scale = glyphs[0].place[2];
@@ -368,6 +484,9 @@ mod tests {
             );
             let right = glyphs.iter().map(last).fold(0.0, f32::max);
             assert_eq!(right, width as f32 - MARGIN * scale);
+            let bottom = |g: &Glyph| g.place[1] + ROWS * scale;
+            let low = glyphs.iter().map(bottom).fold(0.0, f32::max);
+            assert_eq!(low, height as f32 - MARGIN * scale);
         }
     }
 

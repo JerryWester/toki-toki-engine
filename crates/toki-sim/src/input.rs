@@ -67,8 +67,10 @@ pub mod buttons {
     pub const SUPER4: u32 = 0x0000_0800;
     pub const ULT1: u32 = 0x0000_1000;
     pub const ULT2: u32 = 0x0000_2000;
-    pub const EVASIVE: u32 = 0x0000_4000;
-    pub const AWOKEN: u32 = 0x0000_8000;
+    /// The decomp's `Command.h` has the names of these two the other way
+    /// around; `Command`'s slot table and `Mob::CanUseSkill` say otherwise.
+    pub const AWOKEN: u32 = 0x0000_4000;
+    pub const EVASIVE: u32 = 0x0000_8000;
     pub const LOCK_ON: u32 = 0x0008_0000;
     pub const SWITCH_TARGET: u32 = 0x0010_0000;
     pub const DESCEND: u32 = 0x0020_0000;

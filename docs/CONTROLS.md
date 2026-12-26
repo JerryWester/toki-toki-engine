@@ -16,6 +16,23 @@ Input goes through two layers:
    deterministic sim. A layout is part of match setup: online, both peers must
    use the same layouts.
 
+## Skills
+
+Hold RT and press a button. The skills on them are listed in the bottom right
+corner while RT is held, and change while LT is held too:
+
+| Button | RT | RT + LT |
+| --- | --- | --- |
+| Y (heavy) | Super 2 | Ultimate 2 |
+| X (light) | Super 1 | Ultimate 1 |
+| B (ki blast) | Super 3 | Awoken skill |
+| A (jump) | Super 4 | Evasive skill |
+
+On the keyboard RT is `U`, LT is left Shift, and Y, X, B and A are `K`, `J`, `L`
+and Space. Fighters start without ki, which most supers need: hold RT and A for
+Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
+being hit.
+
 ## Left trigger
 
 With the default `ButtonMap`:

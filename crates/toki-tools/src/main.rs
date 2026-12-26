@@ -22,20 +22,27 @@
 //! toki-cpk costumes <CODE>...
 //! toki-cpk bdm <path.bdm> [entry_id]
 //! toki-cpk hitboxes <CODE>...
+//! toki-cpk skills [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
 //! ```
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::BufReader;
 
-use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, chara_model_spec};
+use toki_formats::bcs::Bcs;
+use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, chara_model_code, chara_model_spec};
+use toki_formats::chara::CharaDef;
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
     costumes,
 };
 use toki_formats::cpk::CpkReader;
+use toki_formats::msg::MsgFile;
+use toki_formats::skill::{
+    CUSTOM_SKILL_PATH, CustomSkillFile, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
+};
 
 const DEFAULT_CPK: &str = "orig/data.cpk";
 
@@ -668,6 +675,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_moves(&mut cpk, code, distance.parse()?, script)?;
             }
         }
+        Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("ers") => {
             use toki_formats::ers::ErsFile;
@@ -1450,7 +1458,7 @@ fn report_hitboxes(
                     Some(b) => b
                         .as_ref()
                         .is_some_and(|b| b.find(item.bdm_entry_id as i32).is_some()),
-                    // Skill and later banks are not loaded here.
+                    // `moves` loads the skills' banks; this check doesn't.
                     None => true,
                 };
                 if !known {
@@ -1663,10 +1671,14 @@ fn probe_walls(world: &toki_sim::BattleWorld) {
     }
 }
 
+/// The body slot of `b_C_Pelvis`, whose height above the start is printed.
+const PELVIS_SLOT: u16 = 4;
+
 const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
-Held: up, down, left, right (up is toward the target), light, heavy, ki, jump, descend,
-boost, guard; \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
+Held: up, down, left, right (up is toward the target), light, heavy, jump, descend,
+boost, guard, super1 to super4, ult1, ult2, evasive, awoken; \"ki\" is the ki blast. \"foe\"
+gives the step's buttons to the target, \"full\" fills the ki bar first, \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick.";
@@ -1705,6 +1717,110 @@ fn report_stats(
     Ok(())
 }
 
+/// The skills of a character's costume, by slot.
+fn load_skills(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    costume: u32,
+) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
+    let mut skills = Default::default();
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
+    let Some(model) = chara_model_spec(&cms, code)? else {
+        return Ok(skills);
+    };
+    let owner = SkillOwner::new(model.id, code, costume, &bcs);
+    let defs = list.resolve(&cms, &owner, &|p| cpk.toc.find(p).is_some())?;
+    for (skill, def) in skills.iter_mut().zip(defs) {
+        let Some(def) = def else { continue };
+        let mut files = HashMap::new();
+        for p in def.paths() {
+            files.insert(p.as_str(), cpk.read(p)?);
+        }
+        let mut warnings = Vec::new();
+        *skill = Some(def.load(&|p| files.get(p).map(Vec::as_slice), &mut warnings));
+        for w in warnings {
+            println!("{code} {costume}: {w}");
+        }
+    }
+    Ok(skills)
+}
+
+/// Lists the skills of a character's costume with their files, or loads those
+/// of every costume in the game and reports what fails.
+fn report_skills(
+    cpk: &mut CpkReader<BufReader<File>>,
+    cpk_path: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The game's texts are in another archive.
+    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
+    let mut names = SkillNames::default();
+    if let Ok(file) = File::open(&texts) {
+        let mut cpk = CpkReader::open(BufReader::new(file))?;
+        let mut files = [const { None }; 4];
+        for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
+            *file = Some(MsgFile::parse(&cpk.read(path)?)?);
+        }
+        names = SkillNames::new(files);
+    }
+
+    if let Some(code) = args.first() {
+        let costume = args.get(1).map_or(Ok(0), |s| s.parse())?;
+        let slots = [
+            "super 1", "super 2", "super 3", "super 4", "ult 1", "ult 2", "evasive", "ki blast",
+            "awoken",
+        ];
+        for (slot, skill) in slots.iter().zip(load_skills(cpk, code, costume)?) {
+            let Some(skill) = skill else {
+                println!("{slot:9} none");
+                continue;
+            };
+            println!(
+                "{slot:9} {} ({:?}), kind {}, flags {:#x}",
+                skill.def.name,
+                names.get(&skill.def).unwrap_or("no name"),
+                skill.def.spec.kind,
+                skill.def.spec.flags
+            );
+            for path in skill.def.paths() {
+                println!("          {path}");
+            }
+        }
+        return Ok(());
+    }
+
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let (mut costumes, mut loaded, mut unnamed) = (0, 0, BTreeSet::new());
+    let mut signs = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for set in &list.sets {
+        let Some(code) = chara_model_code(&cms, set.chara)? else {
+            continue;
+        };
+        if !seen.insert((set.chara, set.costume))
+            || cpk.toc.find(&CharaDef::bcs_path(&code)).is_none()
+        {
+            continue;
+        }
+        let costume = u32::try_from(set.costume).unwrap_or(0);
+        costumes += 1;
+        for skill in load_skills(cpk, &code, costume)?.into_iter().flatten() {
+            loaded += 1;
+            match names.get(&skill.def) {
+                Some(name) => signs.extend(name.chars().filter(|c| !c.is_ascii_alphanumeric())),
+                None => _ = unnamed.insert(skill.def.name),
+            }
+        }
+    }
+    println!("{costumes} costumes, {loaded} skills loaded");
+    println!("without a name: {unnamed:?}");
+    println!("signs in names: {signs:?}");
+    Ok(())
+}
+
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
 fn report_moves(
@@ -1717,25 +1833,43 @@ fn report_moves(
 
     use glam::Vec3;
     use toki_formats::camera::{CAMERA_PATH, CameraTable, camera_ids};
-    use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
+    use toki_formats::{bac::BacFile, bcm::BcmFile, bdm::BdmFile, ean::Ean, esk::Esk};
     use toki_sim::mob_action::{AnimBank, slot};
     use toki_sim::{
         BacSet, BattleWorld, BcmSet, CameraOptions, CameraParams, CameraStage, CameraStick,
-        CameraSystem, FlickAssist, Homebrew, PadLayout, PlayerInput, buttons,
+        CameraSystem, FlickAssist, Homebrew, PadLayout, PlayerInput, Rig, buttons,
     };
 
     let dir = format!("data/chara/{code}/{code}");
     let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
     let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&format!("{dir}_PLAYER.bac"))?)?);
     bac.slots[slot::CMN] = Some(BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?);
+    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&format!("{dir}_000.esk"))?)?);
     bac.cmn_anims = Some(AnimBank::from_ean(
         &Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?,
-        None,
+        Some(&rig),
     ));
     bac.chara_anims = Some(AnimBank::from_ean(
         &Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?,
-        None,
+        Some(&rig),
     ));
+    // Without these and the rig nothing hits.
+    let mut bdm = |path: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(match cpk.toc.find(path) {
+            Some(_) => Some(BdmFile::parse(&cpk.read(path)?)?),
+            None => None,
+        })
+    };
+    bac.chara_bdm = bdm(&format!("{dir}_PLAYER.bdm"))?;
+    bac.cmn_bdm = bdm("data/chara/CMN/CMN.bdm")?;
+    let mut bcm = BcmSet::with_base(bcm);
+    for (slot, skill) in load_skills(cpk, code, 0)?.into_iter().enumerate() {
+        if let Some(skill) = skill {
+            bac.set_skill(slot, &skill, Some(&rig));
+            bcm.skills[slot] = skill.bcm;
+        }
+    }
+    bac.rig = Some(rig);
 
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None);
@@ -1743,7 +1877,7 @@ fn report_moves(
     if distance == 0.0 {
         world.lock_on_target = None;
     }
-    let (bcm, bac) = (Arc::new(BcmSet::with_base(bcm)), Arc::new(bac));
+    let (bcm, bac) = (Arc::new(bcm), Arc::new(bac));
     for f in &mut world.fighters {
         f.set_bcm(Arc::clone(&bcm));
         f.set_bac(Arc::clone(&bac));
@@ -1765,6 +1899,7 @@ fn report_moves(
         f.set_stats(&stats, &setting);
     }
 
+    const ULT: u32 = buttons::SKILL_MOD | buttons::ULT_MOD;
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
@@ -1788,6 +1923,7 @@ fn report_moves(
     for step in script.split_whitespace() {
         let (frames, held) = step.split_once(':').unwrap_or((step, ""));
         let mut input = PlayerInput::default();
+        let mut by_foe = false;
         for name in held.split('+').filter(|n| !n.is_empty()) {
             match name {
                 "up" => input.stick_y = 127,
@@ -1801,6 +1937,16 @@ fn report_moves(
                 "descend" => input.buttons |= buttons::DESCEND,
                 "boost" => input.buttons |= buttons::BOOST,
                 "guard" => input.buttons |= buttons::GUARD,
+                "super1" => input.buttons |= buttons::SKILL_MOD | buttons::LIGHT,
+                "super2" => input.buttons |= buttons::SKILL_MOD | buttons::HEAVY,
+                "super3" => input.buttons |= buttons::SKILL_MOD | buttons::KIBLAST,
+                "super4" => input.buttons |= buttons::SKILL_MOD | buttons::JUMP,
+                "ult1" => input.buttons |= ULT | buttons::LIGHT,
+                "ult2" => input.buttons |= ULT | buttons::HEAVY,
+                "evasive" => input.buttons |= ULT | buttons::JUMP,
+                "awoken" => input.buttons |= ULT | buttons::KIBLAST,
+                "foe" => by_foe = true,
+                "full" => world.fighters[0].ki = world.fighters[0].max_ki,
                 // Looks away from the target, as after flying off.
                 "away" => world.fighters[0].facing = Vec3::NEG_Z,
                 _ => return Err(format!("{name}?\n{MOVES_USAGE}").into()),
@@ -1821,7 +1967,11 @@ fn report_moves(
                 }
             }
             let from = world.fighters[0].position;
-            world.step(&[input]);
+            if by_foe {
+                world.step(&[PlayerInput::default(), input]);
+            } else {
+                world.step(&[input]);
+            }
             let mut way = String::new();
             if let Some(camera) = &mut camera {
                 let d = world.fighters[0].position - from;
@@ -1836,13 +1986,15 @@ fn report_moves(
                 }
             }
             let f = &world.fighters[0];
-            let now = (f.state.id, f.mob_action.action_id(), f.in_air());
+            let foe = world.fighters[1].state.id;
+            let now = (f.state.id, f.mob_action.action_id(), f.in_air(), foe);
             if last != Some(now) || every_tick {
                 last = Some(now);
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
-                     target {:.2} frame {:5.2} clip {:4.0}{}{way}",
+                     target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
+                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{}{way}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -1855,6 +2007,14 @@ fn report_moves(
                     to.length(),
                     f.mob_action.frame() as f32 / 65536.0,
                     f.mob_action.root_yaw().to_degrees(),
+                    f.mob_action
+                        .slot_transform(PELVIS_SLOT)
+                        .map_or(0.0, |b| b.position[1] + (f.position - start).y),
+                    f.ki,
+                    f.stamina,
+                    f.health * toki_sim::HEALTH_SHOWN,
+                    world.fighters[1].health * toki_sim::HEALTH_SHOWN,
+                    world.fighters[1].state.id.name(),
                     if f.mob_action.is_hidden() {
                         " hidden"
                     } else {
@@ -1866,10 +2026,12 @@ fn report_moves(
     }
     let f = &world.fighters[0];
     println!(
-        "  {:4} ends at {:.2}, {:.2} off the ground",
+        "  {:4} ends at {:.2}, {:.2} off the ground, ki {:.0}, foe hp {:.0}",
         world.tick,
         f.position - start,
-        f.altitude()
+        f.altitude(),
+        f.ki,
+        world.fighters[1].health * toki_sim::HEALTH_SHOWN
     );
     Ok(())
 }
@@ -1924,6 +2086,21 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
                 i.speed,
                 i.blend_weight,
                 i.blend_time
+            )
+        }),
+        Hitbox(v) => v.iter().for_each(|i| {
+            println!(
+                "    hitbox   {} bdm={}:{} damage={}/{}/{} shape={:#x} flags={:#x} bone={} {:?}",
+                span(&i.hdr),
+                i.bdm_bank,
+                i.bdm_entry_id,
+                i.damage(),
+                i.guard_damage(),
+                i.ki_damage(),
+                i.shape_flags,
+                i.hitbox_flags,
+                i.bone_index,
+                i.params
             )
         }),
         Movement(v) => v.iter().for_each(|i| {

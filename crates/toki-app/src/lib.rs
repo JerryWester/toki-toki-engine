@@ -331,7 +331,11 @@ impl App {
                         chara.code,
                         bcm.entries.len()
                     );
-                    fighter.set_bcm(Arc::new(BcmSet::with_base(bcm.clone())));
+                    let mut bcm = BcmSet::with_base(bcm.clone());
+                    for (slot, skill) in chara.skills.iter().enumerate() {
+                        bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+                    }
+                    fighter.set_bcm(Arc::new(bcm));
                 }
                 None => log::warn!(
                     "{}: no {}_PLAYER.bcm; commands disabled",
@@ -349,6 +353,11 @@ impl App {
             };
             bac.cmn_anims = bank(&chara.cmn_ean);
             bac.chara_anims = bank(&chara.ean);
+            for (slot, skill) in chara.skills.iter().enumerate() {
+                if let Some(skill) = skill {
+                    bac.set_skill(slot, skill, Some(&rig));
+                }
+            }
             bac.rig = Some(rig);
             let cameras = |ean: &Option<toki_formats::ean::Ean>| {
                 ean.as_ref().map(toki_sim::CameraBank::from_ean)

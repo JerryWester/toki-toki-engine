@@ -393,8 +393,10 @@ impl CameraSystem {
                     .filter(|_| item.flags & camera_flags::AT_TARGET != 0)
                     .unwrap_or(index);
                 self.walls_end |= item.kind != kind::MOTION_CMN;
-                let bac = world.fighters[index].mob_action.bac();
-                let clip = bac.camera_bank(item.kind);
+                let action = &world.fighters[index].mob_action;
+                let clip = action
+                    .bac()
+                    .camera_bank(item.kind, action.active_skill_slot());
                 if let Some(clip) = clip.and_then(|b| b.clip(item.ean_index)) {
                     let blend =
                         subject != world.player_index || item.flags & camera_flags::BLEND != 0;

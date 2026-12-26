@@ -94,12 +94,14 @@ These touch code that most later items build on.
 ## Tier 1: start now, all in parallel
 
 ### 2B-1. Load skills
-- Read which skills a costume has (`CustomSkillFile` in the decomp's
-  `CharaParamFiles.h`: four supers, two ultimates, evasive, ki blast, awaken).
-- Load each skill's BCM, BAC, BDM, EAN and camera files into the empty
-  slots of `BcmSet` and `BacSet`. Skill actions start at 1500 + 100 per slot.
-- **Done when** Goku and Vegeta can use their melee supers and evasives in
-  play, and `toki-cpk moves` runs them.
+- Written: every costume's skills are read and loaded into the slots of
+  `BcmSet` and `BacSet`, and the skill menu shows their names
+  (`PLACEHOLDERS.md` 1.5). `toki-cpk skills` lists and checks them, and
+  `toki-cpk moves` runs them: Goku's and Vegeta's melee supers hit and go on
+  into their follow-ups, and their evasives work out of a hit.
+- Projectiles, ki blasts and the skills' effects come with 2B-3, awoken skills
+  with 2H.
+- **Done when** they have been seen in play.
 
 ### 2B-2. `#BSA` parser
 - The layout is in the decomp's `Battle/Shot/ShotVfxOwner.h`.
@@ -126,9 +128,10 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - **Done when** Goku's belt and hair move like the game's.
 
 ### 3C. Battle HUD
-- Started: `toki-render/src/hud.rs` draws HP, ki and stamina as plain text.
-- HP, Ki and stamina gauges, lock-on marker, combo counter; the skill palette
-  after 2B-1. The numbers it needs are in the sim since 2A.
+- Started: `toki-render/src/hud.rs` draws HP, ki and stamina as plain text, and
+  the skills on each button while the skill button is held.
+- HP, Ki and stamina gauges, lock-on marker, combo counter and the look of the
+  skill palette. The numbers it needs are in the sim since 2A.
 - The game's HUD is in `.iggy` files, which need a proprietary player. Start
   with the engine's own drawing that copies the layout.
 
@@ -160,13 +163,14 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
   `SyncTest` passes with shots in flight.
 
 ### 2C. Skill and finisher cameras (needs 2B-1)
-- Recorded cameras of skills (kind 5), then camera scenes for finishers.
+- The recorded cameras of skills (kind 5) are loaded and run since 2B-1; compare
+  them with the game. Then camera scenes for finishers.
 
 ### 2G. Remaining reactions and clashes (needs the 2A corrections)
 - Two attacks meeting, Dokabaki, throw techs, and the missing states
   (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop` and the rest in
-  `PLACEHOLDERS.md` 1.1). The status effects can only be tried once 2B-1 gives
-  a skill that causes them.
+  `PLACEHOLDERS.md` 1.1). Skills that cause the status effects can be
+  used since 2B-1.
 
 ### 3A. Battle flow (Ready/Go and results need 3C)
 - `DemoBegining` (intro, Ready/Go), KO, round end, `DemoResult`, rematch. Today
@@ -218,7 +222,9 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `xgcore.dll`, ribbons (type 0x203): `Initialize` 0x18004fe10, `Finalize` 0x180050000, `Update` 0x180050010, short update 0x180050470, 0x180050820; `SetVertices` 0x180050910, 0x180050e40, 0x180051520, 0x180051e70, 0x1800526d0, 0x180053010; area 0x1800539c0, points 0x180053b40, 0x180053b80, 0x180053bf0, 0x180054410, normals 0x180054500 | Trails of particles (2D). `config/xgcore/symbols.txt` names many of these `EmRandom::vf...` by mistake |
 | `xgcore.dll`, rings (type 0x205): `SetVertices` 0x180055ed0, 0x1800560b0, 0x1800564c0, 0x1800569b0, 0x180056e30, 0x180057380; axes 0x180057940, 0x180057a70, 0x180057c60 | Rings, cones and tubes of particles (2D). Same wrong names in `symbols.txt` |
 | `0x140100b70`, `MobAction::vf33` | Vanish slicing (ported in `sub_buffer.rs` from the exe; the decomp still lacks it) |
-| `0x1400f5790` | Which skill actions `MobAction` treats specially (2B-1) |
+| `0x140262520`, `0x140261050`, `0x1402611b0`, `0x140261260`, `0x140260ba0`, `0x140261310`, `0x1402900c0` | How the files of skills are named. The engine follows the exe already (2B-1) |
+| `0x14016caf0`, `0x14016cd30` | Loading the files of skills (2B-1) |
+| `0x1400f5790` | Special case for some actions of the skills `HPE` and `HPC` (not in the engine) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |
 | `0x1400cfe80`, `Mob::vf44` | Which flags hide the effects of a fighter. The engine follows the exe already |

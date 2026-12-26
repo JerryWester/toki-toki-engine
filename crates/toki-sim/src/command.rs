@@ -75,7 +75,7 @@ const HOLD_TRACK_BUTTONS: [u32; 8] = [
 const SKILL_SLOT_PRIORITY: [i32; 9] = [4, 5, 6, 8, -1, 0, 1, 2, 3];
 
 /// `kSkillInputMasks` (0x140f89c58): virtual button per skill slot.
-/// Slots: 0-3 Super 1-4, 4-5 Ultimate 1-2, 6 Awoken, 7 Blast, 8 Evasive.
+/// Slots: 0-3 Super 1-4, 4-5 Ultimate 1-2, 6 Evasive, 7 Ki blast, 8 Awoken.
 pub const SKILL_INPUT_MASKS: [u32; 9] = [
     btn::SUPER1,
     btn::SUPER2,
@@ -83,9 +83,9 @@ pub const SKILL_INPUT_MASKS: [u32; 9] = [
     btn::SUPER4,
     btn::ULT1,
     btn::ULT2,
-    btn::AWOKEN,
-    btn::KIBLAST,
     btn::EVASIVE,
+    btn::KIBLAST,
+    btn::AWOKEN,
 ];
 
 /// Cancel categories `EvaluateBcm` asks `vf37` about, in order.
@@ -222,6 +222,16 @@ pub enum BcmSlot {
     Skill(u8),
 }
 
+impl BcmSlot {
+    /// See [`CommandResult::action_base`].
+    pub(crate) fn action_base(self) -> i32 {
+        match self {
+            Self::Base => SLOT_BASE_IDS[slot::CHARA],
+            Self::Skill(_) => 0,
+        }
+    }
+}
+
 /// A node in one of the fighter's BCM files (a `BcmEntry*` in the game).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeRef {
@@ -298,10 +308,7 @@ impl CommandResult {
     /// ([`patch_bcm_skill_offsets`]); those of the character's BCM are local
     /// to `_PLAYER.bac`.
     pub(crate) fn action_base(&self) -> Option<i32> {
-        Some(match self.node?.slot {
-            BcmSlot::Base => SLOT_BASE_IDS[slot::CHARA],
-            BcmSlot::Skill(_) => 0,
-        })
+        Some(self.node?.slot.action_base())
     }
 
     /// BAC action index to play (resolved entry's `bac_id`).
@@ -2041,8 +2048,8 @@ impl Command {
             && self.ult_modifier_held(idx, ignore_disabled)
             && ((mask & btn::ULT1 != 0 && check(btn::LIGHT))
                 || (mask & btn::ULT2 != 0 && check(btn::HEAVY))
-                || (mask & btn::EVASIVE != 0 && check(btn::KIBLAST))
-                || (mask & btn::AWOKEN != 0 && check(btn::JUMP) && jump_frame))
+                || (mask & btn::AWOKEN != 0 && check(btn::KIBLAST))
+                || (mask & btn::EVASIVE != 0 && check(btn::JUMP) && jump_frame))
         {
             return true;
         }
@@ -2244,7 +2251,7 @@ impl Command {
             btn::SUPER4 => 3,
             btn::ULT1 => 4,
             btn::ULT2 => 5,
-            btn::AWOKEN => 6,
+            btn::EVASIVE => 6,
             _ => self.cur_skill_slot,
         };
     }
@@ -2395,8 +2402,8 @@ impl Command {
         } else if mask & 0xf000 != 0 && self.ult_modifier_held(idx, ignore_disabled) {
             return (mask & btn::ULT1 != 0 && held(btn::LIGHT))
                 || (mask & btn::ULT2 != 0 && held(btn::HEAVY))
-                || (mask & btn::EVASIVE != 0 && held(btn::KIBLAST))
-                || (mask & btn::AWOKEN != 0 && held(btn::JUMP) && jump_frame);
+                || (mask & btn::AWOKEN != 0 && held(btn::KIBLAST))
+                || (mask & btn::EVASIVE != 0 && held(btn::JUMP) && jump_frame);
         }
         false
     }
@@ -3015,6 +3022,44 @@ mod tests {
         assert_eq!(play(aux(0, NONE), true, false), 0, "action 0 in the air");
         assert_eq!(play(aux(NONE, 0), false, true), 0, "action 0 locked on");
         assert_eq!(play(aux(NONE, NONE), true, true), 10, "no other actions");
+    }
+
+    /// Turn Retreat has a move for the ground and one for the air, each with
+    /// its own entry. Flying just off the floor takes the one for the ground.
+    #[test]
+    fn a_move_just_off_the_floor_is_the_one_for_the_ground() {
+        let play = |height: f32, target_height: f32| {
+            let entry = |bac, sibling| Spec {
+                receiver: 1,
+                bac,
+                sibling,
+                ..Default::default()
+            };
+            let mut tree = bcm(&[
+                Spec {
+                    child: Some(1),
+                    ..Default::default()
+                },
+                entry(10, Some(2)),
+                entry(12, None),
+            ]);
+            for (i, id) in [(1, 10), (2, 12)] {
+                tree.entries[i].cancel_flags = i as u32;
+                tree.entries[i].aux_22 = [0, 0, 0, 0, id, u16::MAX, 0];
+            }
+            let mut f = skill_fighter(SKILL, tree, demo_bac());
+            f.position.y += height;
+            f.airborne = true;
+            let mut target = crate::mob_move::LockTarget::from(Vec3::new(0.0, 0.0, 10.0));
+            target.airborne = true;
+            target.altitude = target_height;
+            f.update_command(&press(0), Some(target));
+            f.update_command(&press(skill_buttons(SKILL)), Some(target));
+            (f.mob_action.action_id() - SKILL_BASE, f.in_air())
+        };
+        assert_eq!(play(0.199, 0.199), (10, false), "both just off the floor");
+        assert_eq!(play(5.0, 0.199), (12, true), "high up");
+        assert_eq!(play(0.199, 5.0), (12, true), "the target is high up");
     }
 
     #[test]
