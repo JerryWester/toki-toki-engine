@@ -569,7 +569,7 @@ impl MobAction {
     }
 
     /// Temporarily overrides action playback speed (`Mob::Func0D9390` Just
-    /// Guard slowdown: `0.25x` for 30 frames, or hit slow-motion).
+    /// Guard slowdown: `0.25x` for 30 frames).
     pub fn set_rate_override(&mut self, rate: f32, frames: f32) {
         let fixed = (frames * 65536.0) as i32;
         if fixed <= 0 {
@@ -891,6 +891,11 @@ impl MobAction {
     /// `AdvanceFrame` (0x1400f6b10) on its sequencer-less path. Returns
     /// whether this was the action's first tick.
     pub fn advance(&mut self) -> bool {
+        self.advance_by(1.0)
+    }
+
+    /// [`Self::advance`] at a share of the normal speed (`Mob::vf38`).
+    pub fn advance_by(&mut self, speed: f32) -> bool {
         if !self.is_active() {
             return false;
         }
@@ -903,7 +908,7 @@ impl MobAction {
         }
         let charge = self.charge;
         let slowed = charge.active && !charge.full_speed;
-        let scale = self.time_scale() * self.anim_speed;
+        let scale = self.time_scale() * self.anim_speed * speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
         let base = if first {

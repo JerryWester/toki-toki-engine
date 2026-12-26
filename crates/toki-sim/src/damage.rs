@@ -125,6 +125,10 @@ pub struct DamageState {
     pub hitstop_frames: f32,
     /// `Mob +0x54 & 0x2000`: frozen in hitstop this tick (extends BCM buffer).
     pub in_hitstop: bool,
+    /// Slow motion after a hit: how long it lasts and the share of the speed
+    /// that is left (`Mob +0x1eac` and `+0x1eb0`). The next state ends it.
+    pub slow_frames: f32,
+    pub slow_rate: f32,
     /// Post-hit / Just Guard / wakeup invincibility frames remaining (`m_invincibleTime1e98`).
     pub invincible_frames: f32,
     /// Frames elapsed since entering guard start (`m_sub1fd0.m_guardTime2f4`).
@@ -219,6 +223,8 @@ impl DamageState {
         Self {
             hitstop_frames: 0.0,
             in_hitstop: false,
+            slow_frames: 0.0,
+            slow_rate: 0.0,
             invincible_frames: 0.0,
             guard_time: 0.0,
             hit_landed: false,
@@ -305,6 +311,28 @@ impl DamageState {
         }
     }
 
+    /// Slows the fighter down after a hit (`Mob::vf75`, `Mob::vf76`); the
+    /// longer time and the higher speed win over what is left of another hit.
+    pub fn raise_slow(&mut self, frames: f32, rate: f32) {
+        self.slow_frames = self.slow_frames.max(frames);
+        self.slow_rate = self.slow_rate.max(rate);
+    }
+
+    /// `Mob::ChangeState`: a new state starts at full speed.
+    pub fn clear_slow(&mut self) {
+        self.slow_frames = 0.0;
+        self.slow_rate = 0.0;
+    }
+
+    /// The share of its speed that the fighter moves at.
+    pub fn speed(&self) -> f32 {
+        if self.slow_frames > 0.0 && self.slow_rate > 0.0 {
+            self.slow_rate
+        } else {
+            1.0
+        }
+    }
+
     /// Hits pass for `frames` from now on, whatever was left before.
     pub fn set_invincible(&mut self, frames: f32) {
         self.invincible_frames = frames;
@@ -316,6 +344,8 @@ impl Checksum for DamageState {
         let Self {
             hitstop_frames,
             in_hitstop,
+            slow_frames,
+            slow_rate,
             invincible_frames,
             guard_time,
             hit_landed,
@@ -367,6 +397,8 @@ impl Checksum for DamageState {
         } = self;
         hitstop_frames.checksum(h);
         in_hitstop.checksum(h);
+        slow_frames.checksum(h);
+        slow_rate.checksum(h);
         invincible_frames.checksum(h);
         guard_time.checksum(h);
         hit_landed.checksum(h);
@@ -784,6 +816,10 @@ impl Fighter {
     /// during hitstop: a launched victim hangs for as long as its hit says
     /// after the freeze, not during it.
     pub(crate) fn tick_combat_timers(&mut self) {
+        // The slow motion of a hit does not count the start of an action.
+        if self.damage.slow_frames > 0.0 && self.mob_action.raw_frame() != -1 {
+            self.damage.slow_frames = (self.damage.slow_frames - 1.0).max(0.0);
+        }
         if self.damage.invincible_frames > 0.0 {
             self.damage.invincible_frames = (self.damage.invincible_frames - 1.0).max(0.0);
         }
@@ -889,7 +925,7 @@ impl Fighter {
 
         if self.damage.launch_active {
             // `mob_decomp.cpp:9554`: velocity += accel; clamp y >= -0.4
-            let step = self.move_velocity + self.damage.launch_accel * 0.5;
+            let step = self.move_velocity * self.damage.speed() + self.damage.launch_accel * 0.5;
             self.move_velocity += self.damage.launch_accel;
             if self.move_velocity.y < AIR_DAMAGE_MAX_FALL {
                 self.move_velocity.y = AIR_DAMAGE_MAX_FALL;
@@ -1235,17 +1271,10 @@ impl BattleWorld {
                 .damage
                 .raise_hitstop(f32::from(sub.remote_time));
         }
-        if sub.attacker_slow_frames() > 0 && sub.attacker_slow_rate() > 0.0 {
-            self.fighters[attacker_idx].mob_action.set_rate_override(
-                sub.attacker_slow_rate(),
-                f32::from(sub.attacker_slow_frames()),
-            );
-        }
-        if sub.victim_slow_frames() > 0 && sub.victim_slow_rate() > 0.0 {
-            self.fighters[victim_idx]
-                .mob_action
-                .set_rate_override(sub.victim_slow_rate(), f32::from(sub.victim_slow_frames()));
-        }
+        self.fighters[attacker_idx].damage.raise_slow(
+            f32::from(sub.attacker_slow_frames()),
+            sub.attacker_slow_rate(),
+        );
 
         // Clear lock-on target if flagged (`hit_flags::CLEAR_LOCK`).
         if sub.flags & hit_flags::CLEAR_LOCK != 0 && victim_idx == self.player_index {
@@ -1264,6 +1293,10 @@ impl BattleWorld {
                 terrain,
             );
         }
+        // After the change of state, which ends the slow motion of earlier hits.
+        self.fighters[victim_idx]
+            .damage
+            .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
 
         ResolvedHit {
             attacker: attacker_idx,
@@ -1799,6 +1832,55 @@ mod tests {
         }
         assert_eq!(frozen, STOP as i32);
         assert!((HANG as i32..HANG as i32 + 3).contains(&hung), "{hung}");
+    }
+
+    /// A fully charged heavy freezes its victim for a moment, then lets it fly off in slow
+    /// motion.
+    #[test]
+    fn launched_victim_flies_off_in_slow_motion() {
+        const SLOW: u16 = 20;
+        /// Frames the victim's action has played and how far it was thrown, `ticks` after the hit.
+        fn after(slow: u16, ticks: u32) -> (f32, f32) {
+            let bdm = build_bdm(64, |_, _, raw| {
+                let launch = [0.0, 0.0, 0.2];
+                let kind = damage_type::BLOW_DOWN;
+                write_sub(raw, kind, 15, 0, 0.0, 0.0, 4, 4, launch, 0.0, 0x82);
+                raw[0x76..0x78].copy_from_slice(&slow.to_le_bytes());
+                raw[0x7C..0x80].copy_from_slice(&0.25f32.to_le_bytes());
+            });
+            let mut w = combat_world(bdm, |_| {});
+            for f in &mut w.fighters {
+                f.airborne = true;
+                f.position.y += 5.0;
+            }
+            w.fighters[0].enter_skill(20, &Default::default());
+            let start = w.fighters[1].position;
+            let mut since = 0;
+            for _ in 0..200 {
+                if since == ticks {
+                    break;
+                }
+                w.step(&[PlayerInput::default(); 2]);
+                let victim = &w.fighters[1];
+                if victim.state.id == MobStateId::BlowDown && !victim.damage.in_hitstop {
+                    since += 1;
+                }
+            }
+            assert_eq!(since, ticks, "still flying");
+            let victim = &w.fighters[1];
+            let moved = victim.position - start;
+            (
+                victim.mob_action.raw_frame() as f32 / 65536.0,
+                math::hypot(moved.x, moved.z),
+            )
+        }
+        let (frames, way) = after(0, 12);
+        let (slow_frames, slow_way) = after(SLOW, 12);
+        assert!(slow_frames < frames * 0.4, "{slow_frames} of {frames}");
+        assert!(slow_way < way * 0.4, "{slow_way} of {way}");
+        // It ends on time.
+        let (a, b) = (after(SLOW, 24).0, after(SLOW, 34).0);
+        assert!((b - a - 10.0).abs() < 0.01, "{a} to {b}");
     }
 
     #[test]

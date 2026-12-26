@@ -1205,6 +1205,7 @@ impl Fighter {
             return;
         }
         self.pending = None;
+        self.damage.clear_slow();
         if next != MobStateId::Skill {
             // `Mob::SetupState`: the BCM tree restarts from its root. After
             // a turn-around the game does it on the step from Fw to
