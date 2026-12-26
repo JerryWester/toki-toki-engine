@@ -895,10 +895,7 @@ impl Fighter {
         }
         if matches!(
             self.state.id,
-            MobStateId::Skill
-                | MobStateId::Dead
-                | MobStateId::LockSkill
-                | MobStateId::LockSkillDamage
+            MobStateId::Skill | MobStateId::Dead | MobStateId::LockSkill
         ) {
             return false;
         }
@@ -906,7 +903,8 @@ impl Fighter {
             let act = self.mob_action.action_id() - self.mob_action.bac().share_base;
             return (0x0d..=0x14).contains(&act) || matches!(act, 0x2c4 | 0x2c7 | 0x2ca | 0x2cd);
         }
-        !self.state.id.is_damage_state()
+        // Also while it is being hit or thrown.
+        true
     }
 
     /// Integrates active knockback push, airborne launch, or pull displacement
@@ -1612,6 +1610,31 @@ mod tests {
         let f = &mut w.fighters[0];
         f.stats.start_stamina_break(-1.0, &mut f.stamina, 900.0);
         assert!((f.stats.stamina_break_frames - 8.0 * 1.25 * 60.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stamina_comes_back_by_what_the_fighter_does() {
+        let gain = |state, action, airborne| {
+            let mut w = combat_world(BdmFile::default(), |_| {});
+            let f = &mut w.fighters[0];
+            f.stats.stamina_regen_move = 1.0;
+            f.stats.stamina_regen_air_idle = 2.0;
+            f.stats.stamina_regen_ground_idle = 3.0;
+            f.stamina = 100.0;
+            f.play(action);
+            f.state.id = state;
+            f.airborne = airborne;
+            f.air_lock = false;
+            f.tick_stamina();
+            f.stamina - 100.0
+        };
+        assert_eq!(gain(MobStateId::Fw, 0, false), 3.0);
+        assert_eq!(gain(MobStateId::Fw, 1, true), 2.0);
+        assert_eq!(gain(MobStateId::Run, 2, false), 1.0);
+        assert_eq!(gain(MobStateId::Damage, 2, false), 1.0);
+        assert_eq!(gain(MobStateId::Skill, 2, false), 0.0);
+        assert_eq!(gain(MobStateId::Guard, 2, false), 0.0);
+        assert_eq!(gain(MobStateId::GuardBreak, 2, false), 0.0);
     }
 
     #[test]
