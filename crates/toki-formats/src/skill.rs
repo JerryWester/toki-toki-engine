@@ -12,6 +12,7 @@ use crate::bcm::BcmFile;
 use crate::bcs::Bcs;
 use crate::bdm::BdmFile;
 use crate::bin_util::{check, cstr_at, expect_magic, fixed_str_at, i16_at, i32_at, u16_at, u32_at};
+use crate::bsa::BsaFile;
 use crate::camera::chara_model_code;
 use crate::ean::Ean;
 use crate::msg::MsgFile;
@@ -46,6 +47,9 @@ mod flags {
     pub const EAN_FEMALE: u32 = 0x8000;
     pub const EAN_MAJIN: u32 = 0x1_0000;
     pub const CAMERA: u32 = 0x2_0000;
+    /// Effects of the action and its shots.
+    pub const EEPK: u32 = 0x4_0000;
+    pub const BSA: u32 = 0x8_0000;
     pub const BDM: u32 = 0x400_0000;
     /// Some characters have animations, or cameras, of their own.
     pub const EAN_PER_CHARA: u32 = 0x800_0000;
@@ -213,6 +217,12 @@ pub struct SkillDef {
     pub bdm: Option<String>,
     pub ean: Option<String>,
     pub cam_ean: Option<String>,
+    /// What its shots do, and the damage of these.
+    pub bsa: Option<String>,
+    pub shot_bdm: Option<String>,
+    /// Its effect package. [`Self::paths`] leaves it out, because only a
+    /// renderer needs it and it names more files.
+    pub eepk: Option<String>,
     /// Files that it should have and that the archive lacks.
     pub missing: Vec<String>,
 }
@@ -277,6 +287,8 @@ impl SkillDef {
                 .unwrap_or_else(|| format!("{stem}.cam.ean"))
         });
 
+        // Every shot also has a package of its own (flag 0x1000000, else the one of
+        // `CMN`) with a model that nothing draws; it only names the nodes.
         let mut missing = Vec::new();
         let mut found = |path: Option<String>| {
             let path = path?;
@@ -292,6 +304,12 @@ impl SkillDef {
             bdm: found(has(flags::BDM).then(|| format!("{stem}_PLAYER.bdm"))),
             ean: found(ean),
             cam_ean: found(cam_ean),
+            bsa: found(has(flags::BSA).then(|| format!("{stem}.bsa"))),
+            // No flag tells whether there is one.
+            shot_bdm: has(flags::BSA)
+                .then(|| format!("{stem}_PLAYER.shot.bdm"))
+                .filter(|path| exists(path)),
+            eepk: found(has(flags::EEPK).then(|| format!("{stem}.eepk"))),
             name,
             spec: spec.clone(),
             kind_index: kind,
@@ -300,9 +318,17 @@ impl SkillDef {
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &String> {
-        [&self.bcm, &self.bac, &self.bdm, &self.ean, &self.cam_ean]
-            .into_iter()
-            .flatten()
+        [
+            &self.bcm,
+            &self.bac,
+            &self.bdm,
+            &self.ean,
+            &self.cam_ean,
+            &self.bsa,
+            &self.shot_bdm,
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// Parses the files; problems go to `warnings`.
@@ -334,6 +360,8 @@ impl SkillDef {
             bdm: part(&self.bdm, files, BdmFile::parse, warnings),
             ean: part(&self.ean, files, Ean::parse, warnings),
             cam_ean: part(&self.cam_ean, files, Ean::parse, warnings),
+            bsa: part(&self.bsa, files, BsaFile::parse, warnings),
+            shot_bdm: part(&self.shot_bdm, files, BdmFile::parse, warnings),
             def: self.clone(),
         }
     }
@@ -352,6 +380,8 @@ pub struct SkillAsset {
     pub bdm: Option<BdmFile>,
     pub ean: Option<Ean>,
     pub cam_ean: Option<Ean>,
+    pub bsa: Option<BsaFile>,
+    pub shot_bdm: Option<BdmFile>,
 }
 
 impl SkillAsset {
@@ -502,6 +532,21 @@ mod tests {
         // Number 1001 belongs to a created character.
         let vegeta = SkillOwner { id: 1, ..GOKU };
         assert_eq!(first(&list(0, ""), &vegeta, &|_| true).name, "1001_CMN_TST");
+    }
+
+    #[test]
+    fn skills_that_shoot_have_more_files() {
+        let stem = "data/skill/SPA/000_GOK_KMH/000_GOK_KMH";
+        let shoots = list(flags::BSA | flags::EEPK, "");
+        let def = first(&shoots, &GOKU, &|_| true);
+        assert_eq!(def.eepk, Some(format!("{stem}.eepk")));
+        assert_eq!(
+            def.paths().cloned().collect::<Vec<_>>(),
+            [".bsa", "_PLAYER.shot.bdm"].map(|end| format!("{stem}{end}"))
+        );
+        // Shots that do no damage have no `.shot.bdm`, and that is no mistake.
+        let def = first(&shoots, &GOKU, &|p| !p.ends_with(".bdm"));
+        assert_eq!((def.shot_bdm, def.missing.len()), (None, 0));
     }
 
     #[test]

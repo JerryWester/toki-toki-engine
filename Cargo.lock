@@ -2166,7 +2166,6 @@ dependencies = [
  "env_logger",
  "glam",
  "log",
- "miniz_oxide",
  "naga",
  "pollster",
  "toki-formats",

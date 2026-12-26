@@ -31,8 +31,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use glam::Vec3;
-use toki_formats::bac::{BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacTypeItems};
+use toki_formats::bac::{
+    BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacProjectile, BacTypeItems,
+};
 use toki_formats::bdm::BdmFile;
+use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::skill::SkillAsset;
@@ -42,6 +45,7 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::hit::BdmBank;
 use crate::math;
 use crate::pose::Rig;
+use crate::shot::ShotBank;
 
 /// `m_bacSlots28` indices.
 ///
@@ -263,6 +267,10 @@ pub struct BacSet {
     pub skill_cameras: [Option<CameraBank>; 9],
     /// What else is known of the equipped skills.
     pub skill_info: [Option<SkillInfo>; 9],
+    /// The equipped skills' shots.
+    pub skill_shots: [Option<Arc<ShotBank>>; 9],
+    /// Everyone's shots, ki blasts mostly (`data/skill/CMN/CMN.bsa`).
+    pub common_shots: Option<Arc<ShotBank>>,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -286,6 +294,8 @@ impl Default for BacSet {
             skill_anims: Default::default(),
             skill_cameras: Default::default(),
             skill_info: Default::default(),
+            skill_shots: Default::default(),
+            common_shots: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
@@ -309,6 +319,36 @@ impl BacSet {
             name: skill.display_name().to_owned(),
             is_ki_blast: skill.is_ki_blast,
         });
+        self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
+            Arc::new(ShotBank {
+                category: BacProjectile::category_of(skill.def.kind_index),
+                number: i32::from(skill.def.spec.number),
+                skill_id: i32::from(skill.def.spec.id),
+                bsa: bsa.clone(),
+                bdm: skill.shot_bdm.clone(),
+            })
+        });
+    }
+
+    /// Everyone's shots.
+    pub fn set_common_shots(&mut self, bsa: BsaFile, bdm: Option<BdmFile>) {
+        self.common_shots = Some(Arc::new(ShotBank {
+            category: BacProjectile::COMMON,
+            number: 0,
+            skill_id: -1,
+            bsa,
+            bdm,
+        }));
+    }
+
+    /// The file that `item`'s shot is in. A few skills shoot those of another
+    /// skill, which is not loaded.
+    pub fn shot_bank(&self, item: &BacProjectile) -> Option<&Arc<ShotBank>> {
+        self.skill_shots
+            .iter()
+            .chain([&self.common_shots])
+            .flatten()
+            .find(|b| b.has(item))
     }
 
     /// `ResolveBacFile` (0x1400ee540) without its fallback: the slot and
@@ -381,7 +421,8 @@ impl BacSet {
         }
     }
 
-    /// `Hit::ResolveBdmFile` (0x140148f30), without the shots' bank.
+    /// `Hit::ResolveBdmFile` (0x140148f30). A shot has its own file, see
+    /// [`crate::BattleWorld::hit_entry`].
     pub fn bdm(&self, bank: BdmBank, skill_slot: i32) -> Option<&BdmFile> {
         match bank {
             BdmBank::Cmn => self.cmn_bdm.as_ref(),
@@ -390,6 +431,7 @@ impl BacSet {
                 .skill_bdm
                 .get(usize::try_from(skill_slot).ok()?)?
                 .as_ref(),
+            BdmBank::Shot => None,
         }
     }
 

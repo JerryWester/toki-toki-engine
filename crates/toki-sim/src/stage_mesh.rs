@@ -284,26 +284,29 @@ impl StageMesh {
 
     /// The first surface on the way from `from` to `to`.
     pub fn cast_ray(&self, from: Vec3, to: Vec3) -> Option<RayHit> {
-        let way = to - from;
         let mut nearest = 1.0;
         let mut hit = None;
         self.for_each_near(&Bounds::of([from, to]), |t| {
-            let toward = t.normal.dot(way);
-            if toward == 0.0 {
-                return;
-            }
-            let share = t.normal.dot(t.v[0] - from) / toward;
-            let point = from + way * share;
-            if (0.0..=nearest).contains(&share) && t.contains(point) {
+            if let Some((share, found)) = t.ray_hit(from, to)
+                && share <= nearest
+            {
                 nearest = share;
-                hit = Some(RayHit {
-                    point,
-                    normal: if toward < 0.0 { t.normal } else { -t.normal },
-                    layer: t.layer,
-                });
+                hit = Some(found);
             }
         });
         hit
+    }
+
+    /// Every surface on the way whose layer `meets` the ray, nearest first.
+    pub fn ray_hits(&self, from: Vec3, to: Vec3, meets: impl Fn(u32) -> bool) -> Vec<RayHit> {
+        let mut hits = Vec::new();
+        self.for_each_near(&Bounds::of([from, to]), |t| {
+            if meets(t.layer) {
+                hits.extend(t.ray_hit(from, to));
+            }
+        });
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        hits.into_iter().map(|(_, hit)| hit).collect()
     }
 
     /// Moves a body from `from` to `to` (feet positions), sliding along
@@ -480,6 +483,29 @@ impl Triangle {
         }
         let wanted = (radius * radius - away.y * away.y).max(0.0).sqrt();
         Some(flat * ((wanted - flat_dist) / flat_dist))
+    }
+
+    /// Where the way from `from` to `to` goes through, and after which share.
+    fn ray_hit(&self, from: Vec3, to: Vec3) -> Option<(f32, RayHit)> {
+        let way = to - from;
+        let toward = self.normal.dot(way);
+        if toward == 0.0 {
+            return None;
+        }
+        let share = self.normal.dot(self.v[0] - from) / toward;
+        let point = from + way * share;
+        ((0.0..=1.0).contains(&share) && self.contains(point)).then(|| {
+            let hit = RayHit {
+                point,
+                normal: if toward < 0.0 {
+                    self.normal
+                } else {
+                    -self.normal
+                },
+                layer: self.layer,
+            };
+            (share, hit)
+        })
     }
 
     /// How far a sphere at `from` can move along `dir` (at most `length`)

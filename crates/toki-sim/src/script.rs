@@ -1,0 +1,129 @@
+//! Button scripts: input for the tools that play a battle without a player.
+//!
+//! A script is a list of steps, each a number of frames and what is held
+//! during them: `"10:full 8:super1 200"` waits ten frames with a full ki bar,
+//! holds the buttons of the first super for eight, then lets go for 200.
+
+use crate::BattleWorld;
+use crate::input::{PlayerInput, buttons};
+use crate::math;
+
+/// One step of a script.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Step {
+    pub frames: u32,
+    pub input: PlayerInput,
+    /// The second fighter presses the buttons.
+    pub by_foe: bool,
+    /// The first fighter's ki bar fills up.
+    pub full: bool,
+    /// The first fighter looks away from the target, as after flying off.
+    pub away: bool,
+}
+
+impl Step {
+    /// What happens to the battle before the step.
+    pub fn begin(&self, world: &mut BattleWorld) {
+        let target = world.fighters[1].position;
+        let fighter = &mut world.fighters[0];
+        if self.full {
+            fighter.ki = fighter.max_ki;
+        }
+        if self.away {
+            let mut way = fighter.position - target;
+            way.y = 0.0;
+            fighter.facing = way.normalize_or(fighter.facing);
+        }
+    }
+
+    /// The input of a tick. The camera looks at the target, if there is one.
+    pub fn input(&self, world: &BattleWorld) -> PlayerInput {
+        let mut input = self.input;
+        if world.lock_on_target.is_some() {
+            let way = world.fighters[1].position - world.fighters[0].position;
+            if way.x != 0.0 || way.z != 0.0 {
+                input.camera_yaw = yaw_units(math::atan2(way.x, way.z));
+            }
+        }
+        input
+    }
+
+    /// Runs a tick of the battle with `input`.
+    pub fn tick(&self, world: &mut BattleWorld, input: PlayerInput) {
+        if self.by_foe {
+            world.step(&[PlayerInput::default(), input]);
+        } else {
+            world.step(&[input]);
+        }
+    }
+}
+
+/// An angle as [`PlayerInput::camera_yaw`] has it.
+pub fn yaw_units(angle: f32) -> u16 {
+    (angle / std::f32::consts::TAU * 65536.0) as i32 as u16
+}
+
+/// Reads a script; the error is the word that makes no sense.
+pub fn parse(script: &str) -> Result<Vec<Step>, String> {
+    script.split_whitespace().map(parse_step).collect()
+}
+
+fn parse_step(step: &str) -> Result<Step, String> {
+    const ULT: u32 = buttons::SKILL_MOD | buttons::ULT_MOD;
+    let (frames, held) = step.split_once(':').unwrap_or((step, ""));
+    let mut step = Step {
+        frames: frames.parse().map_err(|_| frames.to_owned())?,
+        input: PlayerInput::default(),
+        by_foe: false,
+        full: false,
+        away: false,
+    };
+    let input = &mut step.input;
+    for name in held.split('+').filter(|n| !n.is_empty()) {
+        match name {
+            "up" => input.stick_y = 127,
+            "down" => input.stick_y = -127,
+            "left" => input.stick_x = -127,
+            "right" => input.stick_x = 127,
+            "light" => input.buttons |= buttons::LIGHT,
+            "heavy" => input.buttons |= buttons::HEAVY,
+            "ki" => input.buttons |= buttons::KIBLAST,
+            "jump" => input.buttons |= buttons::JUMP | buttons::ASCEND,
+            "descend" => input.buttons |= buttons::DESCEND,
+            "boost" => input.buttons |= buttons::BOOST,
+            "guard" => input.buttons |= buttons::GUARD,
+            "super1" => input.buttons |= buttons::SKILL_MOD | buttons::LIGHT,
+            "super2" => input.buttons |= buttons::SKILL_MOD | buttons::HEAVY,
+            "super3" => input.buttons |= buttons::SKILL_MOD | buttons::KIBLAST,
+            "super4" => input.buttons |= buttons::SKILL_MOD | buttons::JUMP,
+            "ult1" => input.buttons |= ULT | buttons::LIGHT,
+            "ult2" => input.buttons |= ULT | buttons::HEAVY,
+            "evasive" => input.buttons |= ULT | buttons::JUMP,
+            "awoken" => input.buttons |= ULT | buttons::KIBLAST,
+            "foe" => step.by_foe = true,
+            "full" => step.full = true,
+            "away" => step.away = true,
+            _ => return Err(name.to_owned()),
+        }
+    }
+    Ok(step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_hold_buttons_for_frames() {
+        let steps = parse("10:full 8:up+super1 3:foe+guard 200").unwrap();
+        assert_eq!(steps.len(), 4);
+        assert!(steps[0].full && steps[0].input.buttons == 0);
+        assert_eq!((steps[1].frames, steps[1].input.stick_y), (8, 127));
+        assert_eq!(steps[1].input.buttons, buttons::SKILL_MOD | buttons::LIGHT);
+        assert!(steps[2].by_foe);
+        assert_eq!((steps[3].frames, steps[3].by_foe), (200, false));
+        assert_eq!(parse("8:light+jab"), Err("jab".to_owned()));
+        assert_eq!(parse("8:jab"), Err("jab".to_owned()));
+        assert_eq!(parse("light"), Err("light".to_owned()));
+    }
+}

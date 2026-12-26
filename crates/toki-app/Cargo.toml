@@ -12,6 +12,10 @@ crate-type = ["cdylib", "rlib"]
 name = "toki-desktop"
 path = "src/main.rs"
 
+[[bin]]
+name = "toki-battle-snap"
+path = "src/battle_snap.rs"
+
 [dependencies]
 glam.workspace = true
 log.workspace = true

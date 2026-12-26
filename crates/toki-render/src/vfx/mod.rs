@@ -322,6 +322,8 @@ struct CachedVfxDraw {
 
 struct PreparedDraw {
     key: VfxDrawKey,
+    /// [`draw_layer`] of the material.
+    layer: (u8, u8),
     order: f32,
     model: Mat4,
     elapsed_time: f32,
@@ -806,7 +808,8 @@ impl VfxSystem {
             }
         };
 
-        // The particles come first, then the objects and traces from the farthest to the nearest
+        // Inside a [`draw_layer`] the particles come first, then the objects and traces from the
+        // farthest to the nearest
         // (`ParticleContainer.cpp:616` with priority 0, `EmGeDeviceContext::SetPriorityUserDepth`).
         let depth = |matrix: &Mat4| scene.view.transform_point3(matrix.w_axis.truncate()).z;
 
@@ -836,6 +839,7 @@ impl VfxSystem {
                     b.tex_defs.iter().map(|t| [t.tile_u, t.tile_v]).collect();
                 self.prepared.push(PreparedDraw {
                     key,
+                    layer: (0, 0),
                     order,
                     model: obj.transform.world_matrix,
                     elapsed_time: elapsed,
@@ -875,6 +879,7 @@ impl VfxSystem {
                 let key = alloc_key(trc.package_key, 2, 0, mat_name, textures);
                 self.prepared.push(PreparedDraw {
                     key,
+                    layer: (0, 0),
                     order,
                     model: trc.matrix(),
                     elapsed_time: elapsed,
@@ -915,6 +920,7 @@ impl VfxSystem {
                 let key = alloc_key(ptcl.package_key, 1, 0, mat_name, b.textures);
                 self.prepared.push(PreparedDraw {
                     key,
+                    layer: (0, 0),
                     order: f32::NEG_INFINITY,
                     model: Mat4::IDENTITY,
                     elapsed_time: 0.0,
@@ -927,7 +933,11 @@ impl VfxSystem {
             }
         }
 
-        self.prepared.sort_by(|a, b| a.order.total_cmp(&b.order));
+        for draw in &mut self.prepared {
+            draw.layer = draw_layer(lookup_material(&self.packages, &draw.key));
+        }
+        self.prepared
+            .sort_by(|a, b| (a.layer.cmp(&b.layer)).then(a.order.total_cmp(&b.order)));
 
         if vertices.is_empty() || indices.is_empty() {
             return;
@@ -1148,6 +1158,31 @@ fn lookup_material<'a>(
     })
 }
 
+/// When a material is drawn (`Eva::EmMaterial::setPriority`): the low resolution effects have
+/// sub scenes of their own that are put on the picture after the others (`taskProcLowRez`,
+/// `taskProcLowRezComposite`), and inside a sub scene the passes go by blend type. The engine
+/// draws them all at full resolution.
+fn draw_layer(emm: Option<&EmmMaterial>) -> (u8, u8) {
+    let on = |name| {
+        emm.and_then(|m| m.param(name))
+            .is_some_and(|p| p.as_f32() != 0.0)
+    };
+    let sub_scene = if on("LowRez") {
+        1
+    } else if on("LowRezSmoke") {
+        2
+    } else {
+        0
+    };
+    let pass = match MaterialState::from_emm(emm).blend {
+        Blend::Opaque => 0,
+        Blend::Alpha => 1,
+        Blend::Additive => 2,
+        Blend::Subtract => 3,
+    };
+    (sub_scene, pass)
+}
+
 fn lookup_tex_view<'a>(
     packages: &'a HashMap<(i16, i32), PackageGpu>,
     key: &VfxDrawKey,
@@ -1285,4 +1320,38 @@ fn upload_rgba(
     });
     write_mips(queue, &tex, 0, img);
     tex
+}
+
+#[cfg(test)]
+mod tests {
+    use toki_formats::emb::EmmParam;
+
+    use super::*;
+
+    #[test]
+    fn low_resolution_effects_come_last_and_glowing_ones_after_plain_ones() {
+        let layer = |names: &[&str], blend_type: f32| {
+            let param = |name: &str, value: f32| EmmParam {
+                name: name.into(),
+                ty: 0,
+                raw: value.to_bits(),
+            };
+            let mut params: Vec<_> = names.iter().map(|n| param(n, 1.0)).collect();
+            params.push(param("AlphaBlendType", blend_type));
+            draw_layer(Some(&EmmMaterial {
+                name: String::new(),
+                shader: String::new(),
+                params,
+            }))
+        };
+        let order = [
+            layer(&["AlphaBlend"], 0.0),
+            layer(&["AlphaBlend"], 1.0),
+            layer(&["AlphaBlend"], 2.0),
+            layer(&["AlphaBlend", "LowRez"], 0.0),
+            layer(&["AlphaBlend", "LowRez"], 1.0),
+            layer(&["AlphaBlend", "LowRezSmoke"], 0.0),
+        ];
+        assert!(order.is_sorted_by(|a, b| a < b), "{order:?}");
+    }
 }

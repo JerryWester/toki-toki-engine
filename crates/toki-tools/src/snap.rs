@@ -34,6 +34,7 @@ use toki_formats::dds;
 use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
 use toki_formats::fmp::Fmp;
+use toki_formats::png;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
@@ -448,8 +449,8 @@ fn main() -> Result<(), Error> {
             map.insert(
                 0u32,
                 VfxOwnerState {
-                    fighter_id: 0,
                     world_matrix: m,
+                    rotation: Quat::from_rotation_y(yaw.to_radians()),
                     position: pos + Vec3::Y * 0.9,
                     forward: fwd,
                     up: Vec3::Y,
@@ -733,35 +734,7 @@ fn main() -> Result<(), Error> {
         let start = (y * row) as usize;
         rgba.extend_from_slice(&data[start..start + (w * 4) as usize]);
     }
-    std::fs::write(out_path, png(w, h, &rgba))?;
+    std::fs::write(out_path, png::encode(w, h, &rgba))?;
     log::info!("wrote {out_path}");
     Ok(())
-}
-
-/// A minimal RGBA8 PNG encoder.
-fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(rgba.len() + h as usize);
-    for line in rgba.chunks((w * 4) as usize) {
-        raw.push(0);
-        raw.extend_from_slice(line);
-    }
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |tag: &[u8; 4], body: &[u8]| {
-        out.extend((body.len() as u32).to_be_bytes());
-        let mut c = tag.to_vec();
-        c.extend_from_slice(body);
-        out.extend_from_slice(&c);
-        out.extend(toki_formats::emz::crc32(&c).to_be_bytes());
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend(w.to_be_bytes());
-    ihdr.extend(h.to_be_bytes());
-    ihdr.extend([8, 6, 0, 0, 0]);
-    chunk(b"IHDR", &ihdr);
-    chunk(
-        b"IDAT",
-        &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
-    );
-    chunk(b"IEND", &[]);
-    out
 }

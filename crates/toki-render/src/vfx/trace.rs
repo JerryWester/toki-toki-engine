@@ -961,8 +961,8 @@ mod tests {
     fn owner(x: f32) -> VfxOwnerState {
         let matrix = Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
         VfxOwnerState {
-            fighter_id: 1,
             world_matrix: matrix,
+            rotation: Quat::IDENTITY,
             position: Vec3::new(x, 0.0, 0.0),
             forward: Vec3::NEG_Z,
             up: Vec3::Y,

@@ -42,8 +42,8 @@ use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
 use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
-use crate::vfx::battle::BattleVfxObserver;
-use crate::vfx::effect::{VfxCamera, VfxOwnerState};
+use crate::vfx::battle::{BattleVfxObserver, shot_owners};
+use crate::vfx::effect::{VfxCamera, VfxOwnerState, quat_from_basis};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
@@ -51,7 +51,8 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusSt
 /// Main WebGPU renderer owning the swapchain surface, device, loading screen,
 /// stage geometry, and skinned character pipelines.
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    /// None when drawing to pictures.
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -83,6 +84,9 @@ pub struct Renderer {
     hud: HudPass,
 }
 
+/// What pictures are drawn in ([`Renderer::render_picture`]).
+const PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
 /// The wgpu instance settings that the app and the tools share.
 ///
 /// On Windows this leaves out OpenGL. wgpu starts every backend it is given,
@@ -110,18 +114,32 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let width = width.max(1);
-        let height = height.max(1);
-
         let instance = wgpu::Instance::new(instance_descriptor());
         let surface = instance
             .create_surface(target)
             .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+        Self::with_surface(&instance, Some(surface), width, height).await
+    }
+
+    /// Draws to pictures ([`Self::render_picture`]) instead of a window.
+    pub async fn offscreen(width: u32, height: u32) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(instance_descriptor());
+        Self::with_surface(&instance, None, width, height).await
+    }
+
+    async fn with_surface(
+        instance: &wgpu::Instance,
+        surface: Option<wgpu::Surface<'static>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let width = width.max(1);
+        let height = height.max(1);
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
+                compatible_surface: surface.as_ref(),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             })
@@ -144,13 +162,13 @@ impl Renderer {
             .await
             .map_err(|e| format!("failed to request WebGPU device: {e}"))?;
 
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.has_srgb_suffix())
-            .unwrap_or(caps.formats[0]);
+        let caps = surface.as_ref().map(|s| s.get_capabilities(&adapter));
+        let format = caps.as_ref().map_or(PICTURE_FORMAT, |caps| {
+            let mut formats = caps.formats.iter().copied();
+            formats
+                .find(|f| f.has_srgb_suffix())
+                .unwrap_or(caps.formats[0])
+        });
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -159,11 +177,13 @@ impl Renderer {
             width,
             height,
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode: caps.map_or(wgpu::CompositeAlphaMode::Auto, |c| c.alpha_modes[0]),
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &config);
+        if let Some(surface) = &surface {
+            surface.configure(&device, &config);
+        }
 
         let (depth_view, depth_only_view) = create_depth_views(&device, width, height);
 
@@ -314,13 +334,18 @@ impl Renderer {
         self.vfx_observer.set_aur(aur);
     }
 
-    /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
-    /// Takes down the hits of a simulation tick, so that the next frame shows their effects
+    /// Tells which effect package belongs to the skill with the id `skill_id`.
+    pub fn register_vfx_skill(&mut self, skill_id: i32, package: (i16, i32)) {
+        self.vfx_observer.register_skill(skill_id, package);
+    }
+
+    /// Takes down the hits and shots of a simulation tick, so that the next frame shows their effects
     /// even when it covers several ticks.
     pub fn note_vfx_tick(&mut self, world: &BattleWorld) {
         self.vfx_observer.note_tick(world);
     }
 
+    /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
     pub fn reset_vfx_for_stage(&mut self, stage_vfx_id: i32) {
         self.vfx.clear_active();
         self.vfx_observer.reset();
@@ -369,12 +394,18 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        self.configure_surface();
         let (depth_view, depth_only_view) = create_depth_views(&self.device, width, height);
         self.depth_view = depth_view;
         self.depth_only_view = depth_only_view;
         self.post.resize(&self.device, width, height);
         self.sub_buffer.resize(&self.device, width, height);
+    }
+
+    fn configure_surface(&self) {
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -390,12 +421,15 @@ impl Renderer {
         player: usize,
         wall_elapsed_seconds: f32,
     ) {
-        let (frame, needs_reconfigure) = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return;
+        };
+        let (frame, needs_reconfigure) = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure_surface();
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
@@ -407,6 +441,89 @@ impl Renderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        self.draw(&view, world, camera, player, wall_elapsed_seconds);
+        self.queue.present(frame);
+
+        if needs_reconfigure {
+            self.configure_surface();
+        }
+    }
+
+    /// Draws a frame of its own and reads it back as RGBA with 8 bits each, row by row.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_picture(
+        &mut self,
+        world: &BattleWorld,
+        camera: &BattleCamera,
+        player: usize,
+    ) -> Result<Vec<u8>, String> {
+        let (width, height) = self.size();
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let picture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("picture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = picture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.draw(&view, world, camera, player, world.elapsed_seconds());
+
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("picture-readback"),
+            size: u64::from(row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            picture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        let data = readback
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| e.to_string())?;
+        Ok(data
+            .chunks(row as usize)
+            .flat_map(|line| &line[..width as usize * 4])
+            .copied()
+            .collect())
+    }
+
+    /// Draws a frame to `view` and moves the effects on.
+    fn draw(
+        &mut self,
+        view: &wgpu::TextureView,
+        world: &BattleWorld,
+        camera: &BattleCamera,
+        player: usize,
+        wall_elapsed_seconds: f32,
+    ) {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
         let mut encoder = self
@@ -484,8 +601,8 @@ impl Renderer {
                     vfx_owners.insert(
                         fighter.id,
                         VfxOwnerState {
-                            fighter_id: fighter.id,
                             world_matrix: model,
+                            rotation: quat_from_basis(model),
                             position: fighter.position,
                             forward: fighter.facing.normalize_or(Vec3::NEG_Z),
                             up: (turn * Vec3::Y).normalize_or(Vec3::Y),
@@ -500,6 +617,8 @@ impl Renderer {
                     );
                 }
             }
+
+            vfx_owners.extend(shot_owners(world));
 
             // Observe battle triggers & advance VFX before updating character shader constants
             // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
@@ -649,12 +768,12 @@ impl Renderer {
                 self.sub_buffer.merge(&mut encoder, color, glare, true);
             }
 
-            self.post.draw(&mut encoder, &view);
+            self.post.draw(&mut encoder, view);
             self.hud.draw(
                 &self.device,
                 &self.queue,
                 &mut encoder,
-                &view,
+                view,
                 (self.config.width, self.config.height),
                 &hud::battle_text(world, player),
             );
@@ -665,7 +784,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("loading-screen-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -688,11 +807,6 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(frame);
-
-        if needs_reconfigure {
-            self.surface.configure(&self.device, &self.config);
-        }
     }
 }
 

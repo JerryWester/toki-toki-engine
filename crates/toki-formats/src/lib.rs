@@ -33,6 +33,7 @@ pub mod etr;
 pub mod fmp;
 pub mod havok;
 pub mod msg;
+pub mod png;
 pub mod sds;
 pub mod shader_archive;
 pub mod skill;

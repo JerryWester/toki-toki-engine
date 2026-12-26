@@ -99,13 +99,16 @@ These touch code that most later items build on.
   (`PLACEHOLDERS.md` 1.5). `toki-cpk skills` lists and checks them, and
   `toki-cpk moves` runs them: Goku's and Vegeta's melee supers hit and go on
   into their follow-ups, and their evasives work out of a hit.
-- Projectiles, ki blasts and the skills' effects come with 2B-3, awoken skills
-  with 2H.
+- Awoken skills come with 2H.
 - **Done when** they have been seen in play.
 
-### 2B-2. `#BSA` parser
-- Done: `toki-formats/src/bsa.rs`. `toki-cpk bsa` reads all 630 files in
-  `data.cpk` (`PLACEHOLDERS.md` 1.5). Nothing uses them until 2B-3.
+### 2B-3. Projectiles
+- Written: `toki-sim/src/shot.rs` ports the game's shots from the decomp: ki
+  blasts, homing, beams, multi-hit volumes, stage contact, clashes and
+  deflection, with the effect packages of skills. With the real files Goku's
+  and Vegeta's ki blasts, Goku's Kamehameha and Vegeta's Final Flash work, and
+  `SyncTest` passes with shots in flight. Gaps are in `PLACEHOLDERS.md` 1.5.
+- **Done when** they have been seen in play.
 
 ### 2F. Character stats
 - Done from the game's files, at level 199: gauges, recovery, attack, defence
@@ -153,14 +156,6 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ---
 
 ## Tier 2: after the items each one names
-
-### 2B-3. Projectiles (needs 2B-1 and 2B-2)
-- Port `Shot::Manager`, `Runtime`, `Actor` and `BsaRunner` as sim state:
-  spawning from bones, homing, beams, multi-hit volumes, stage contact,
-  clashes, deflection. Basic ki blasts come first, then beams.
-- Effect packages of skills come with it (2D).
-- **Done when** ki blasts and one beam super work for Goku and Vegeta, and
-  `SyncTest` passes with shots in flight.
 
 ### 2C. Skill and finisher cameras (needs 2B-1)
 - The recorded cameras of skills (kind 5) are loaded and run since 2B-1; compare
@@ -247,6 +242,10 @@ Only checks against the running game can settle these.
 - `toki-cpk` (`moves`, `hitboxes`, `collision`, `stages` and more), `toki-snap`
   (draws a stage or effect to an image) and `toki-shaders` (checks the shader
   translation) read `data.cpk` in place.
+- `toki-battle-snap` plays a button script with the real fighters, stage and
+  effects and saves pictures of the ticks you ask for, without a window:
+  `toki-battle-snap orig/data.cpk out.png --script "10:full 8:super1 200" --ticks 75 --distance 20`
+  is Goku's Kamehameha 30 frames after the beam appears.
 - Jerry's machine has no Rust in its VM and no GPU there. Build in the cloud
   container and run only static binaries there. The game data is at
   `$HOME/mnt/toki-toki-engine/orig/` in the VM, read-only.

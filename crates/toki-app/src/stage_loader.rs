@@ -2,7 +2,7 @@
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
 use toki_formats::aur::AurFile;
-use toki_formats::bac::BacTypeItems;
+use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
@@ -48,7 +48,7 @@ pub struct BattleBundle {
     pub shaders: Option<ShaderArchive>,
     /// Shader translations saved by an earlier run.
     pub saved_shaders: WgslCache,
-    /// Loaded `.eepk` VFX packages (`BTL_CMN`, `BTL_AURA`, stage, character).
+    /// Loaded `.eepk` VFX packages (`BTL_CMN`, `BTL_AURA`, stage, character, skills).
     pub vfx_packages: Vec<VfxPackageAsset>,
     /// `data/system/aura_setting.aur`.
     pub aura_setting: Option<AurFile>,
@@ -56,6 +56,8 @@ pub struct BattleBundle {
     pub stage_vfx_id: i32,
     /// `(fighter_id, cms_id, costume, chara_vfx_id)` for each loaded character.
     pub fighter_vfx: Vec<(u32, u32, u32, i32)>,
+    /// The effect package of each skill, by the skill's id.
+    pub skill_vfx: Vec<(i32, (i16, i32))>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -197,10 +199,20 @@ fn skill_names(cpk_path: &std::path::Path) -> SkillNames {
     }
 }
 
-type VfxTargets = (Vec<((i16, i32), String)>, i32, Vec<(u32, u32, u32, i32)>);
+/// What [`collect_vfx_targets`] finds.
+struct VfxTargets {
+    /// Bank and id of each package, and its `.eepk`.
+    packages: Vec<((i16, i32), String)>,
+    stage_vfx_id: i32,
+    /// [`BattleBundle::fighter_vfx`].
+    fighters: Vec<(u32, u32, u32, i32)>,
+    /// [`BattleBundle::skill_vfx`].
+    skills: Vec<(i32, (i16, i32))>,
+}
 
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
-/// active stage `BG_*`, and any character `.eepk` listed in `vfx_spec.ers`).
+/// active stage `BG_*`, any character `.eepk` listed in `vfx_spec.ers`, and those
+/// of the skills).
 fn collect_vfx_targets(
     ers: Option<&ErsFile>,
     stage_code: &str,
@@ -244,6 +256,23 @@ fn collect_vfx_targets(
         fighter_vfx.push((*fighter_id, cms_id, chara.costume, chara_vfx_id));
     }
 
+    // Skills bring their own.
+    let mut skill_vfx = Vec::new();
+    for skill in characters
+        .iter()
+        .flat_map(|(_, c)| c.skills.iter().flatten())
+    {
+        let Some(path) = &skill.def.eepk else {
+            continue;
+        };
+        let category = BacProjectile::category_of(skill.def.kind_index);
+        let key = (i16::from(category), i32::from(skill.def.spec.number));
+        skill_vfx.push((i32::from(skill.def.spec.id), key));
+        if !targets.iter().any(|(k, _)| *k == key) {
+            targets.push((key, path.clone()));
+        }
+    }
+
     // Other packages that the moves name.
     if let Some(ers) = ers {
         for (_, chara) in characters {
@@ -258,10 +287,15 @@ fn collect_vfx_targets(
         }
     }
 
-    (targets, stage_vfx_id, fighter_vfx)
+    VfxTargets {
+        packages: targets,
+        stage_vfx_id,
+        fighters: fighter_vfx,
+        skills: skill_vfx,
+    }
 }
 
-/// The packages that the effects of a character's moves and hits name by their id. The banks of
+/// The packages that the effects of a character's moves, shots and hits name by their id. The banks of
 /// the stage and of the skills go another way (`Vfx::Manager::Play`).
 fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
@@ -275,8 +309,16 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
             }
         }
     }
-    let bdms = [&chara.bdm, &chara.cmn_bdm].into_iter();
-    for bdm in bdms.chain(skills().map(|s| &s.bdm)).flatten() {
+    let bsas = std::iter::once(&chara.cmn_bsa).chain(skills().map(|s| &s.bsa));
+    for entry in bsas.flatten().flat_map(|bsa| bsa.entries.iter().flatten()) {
+        let starts = entry.effect_starts().iter();
+        found.extend(starts.map(|e| (i32::from(e.item.bank), i32::from(e.item.package_id))));
+        let stage = entry.stage_effects.iter();
+        found.extend(stage.map(|e| (i32::from(e.bank), i32::from(e.package_id))));
+    }
+    let bdms = [&chara.bdm, &chara.cmn_bdm, &chara.cmn_shot_bdm].into_iter();
+    let skill_bdms = skills().flat_map(|s| [&s.bdm, &s.shot_bdm]);
+    for bdm in bdms.chain(skill_bdms).flatten() {
         for data in bdm.entries.iter().flat_map(|e| &e.sub_entries) {
             for slot in data.hit_effects() {
                 if slot.effect_id >= 0 {
@@ -480,10 +522,9 @@ pub fn load_battle_from_cpk(
         .read(AURA_SETTING_PATH)
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
-    let (vfx_targets, stage_vfx_id, fighter_vfx) =
-        collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
-    for (key, eepk_path) in vfx_targets {
+    for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = cpk.read(&eepk_path) else {
             log::warn!("VFX package not found: {eepk_path}");
             continue;
@@ -514,8 +555,9 @@ pub fn load_battle_from_cpk(
         saved_shaders: crate::shader_store::load(),
         vfx_packages,
         aura_setting,
-        stage_vfx_id,
-        fighter_vfx,
+        stage_vfx_id: vfx.stage_vfx_id,
+        fighter_vfx: vfx.fighters,
+        skill_vfx: vfx.skills,
     })
 }
 
@@ -671,10 +713,9 @@ pub async fn load_battle_from_web_file(
         .await
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
-    let (vfx_targets, stage_vfx_id, fighter_vfx) =
-        collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
-    for (key, eepk_path) in vfx_targets {
+    for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = read_web_entry(file, &toc, &eepk_path).await else {
             log::warn!("VFX package not found: {eepk_path}");
             continue;
@@ -705,8 +746,9 @@ pub async fn load_battle_from_web_file(
         saved_shaders: crate::shader_store::load().await,
         vfx_packages,
         aura_setting,
-        stage_vfx_id,
-        fighter_vfx,
+        stage_vfx_id: vfx.stage_vfx_id,
+        fighter_vfx: vfx.fighters,
+        skill_vfx: vfx.skills,
     })
 }
 

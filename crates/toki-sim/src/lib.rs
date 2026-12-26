@@ -36,6 +36,8 @@ pub mod pose;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
+pub mod script;
+pub mod shot;
 pub mod stage_mesh;
 pub mod sub_buffer;
 pub mod terrain;
@@ -66,6 +68,7 @@ pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
+pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent};
 pub use stage_mesh::{Body, SphereHit, StageMesh};
 pub use sub_buffer::CharaSubBuffer;
 pub use terrain::{Heightfield, Terrain};
@@ -118,6 +121,11 @@ pub struct BattleWorld {
     pub resolved_hits: Vec<ResolvedHit>,
     /// Last id [`hit`] gave a hitbox.
     pub last_hit_id: u32,
+    /// Projectiles in flight, oldest first.
+    pub shots: Vec<Shot>,
+    /// What they show this tick.
+    pub shot_events: Vec<ShotEvent>,
+    pub last_shot_id: u32,
 }
 
 impl BattleWorld {
@@ -144,6 +152,9 @@ impl BattleWorld {
             hits: Vec::new(),
             resolved_hits: Vec::new(),
             last_hit_id: hit::FIRST_HIT_ID - 1,
+            shots: Vec::new(),
+            shot_events: Vec::new(),
+            last_shot_id: 0,
         }
     }
 
@@ -273,7 +284,8 @@ impl BattleWorld {
         }
         self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
-        self.update_hits();
+        let shot_volumes = self.update_shots();
+        self.update_hits(&shot_volumes);
         self.resolve_hits();
         self.update_lock_on();
     }
@@ -339,6 +351,9 @@ impl Checksum for BattleWorld {
             hits,
             resolved_hits,
             last_hit_id,
+            shots,
+            shot_events,
+            last_shot_id,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -350,6 +365,9 @@ impl Checksum for BattleWorld {
         hits.checksum(h);
         resolved_hits.checksum(h);
         last_hit_id.checksum(h);
+        shots.checksum(h);
+        shot_events.checksum(h);
+        last_shot_id.checksum(h);
     }
 }
 
