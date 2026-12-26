@@ -24,6 +24,7 @@ use crate::game_shader::{
 pub const MAX_BONES: usize = 192;
 
 use crate::camera::{SceneTargets, SceneView};
+use crate::lighting::{CharaDynToonLight, KeyLight};
 use crate::shadow::ShadowMap;
 use crate::stage::address_mode;
 
@@ -197,7 +198,22 @@ impl CharaPipeline {
                 format: targets.depth_format,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
+                stencil: if targets.depth_format.has_stencil_aspect() {
+                    let face = wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::Always,
+                        fail_op: wgpu::StencilOperation::Keep,
+                        depth_fail_op: wgpu::StencilOperation::Keep,
+                        pass_op: wgpu::StencilOperation::Replace,
+                    };
+                    wgpu::StencilState {
+                        front: face,
+                        back: face,
+                        read_mask: crate::sspl::CHARA_STENCIL_BIT,
+                        write_mask: crate::sspl::CHARA_STENCIL_BIT,
+                    }
+                } else {
+                    wgpu::StencilState::default()
+                },
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
@@ -292,6 +308,7 @@ impl CharaGpu {
         asset: &CharaAsset,
         mut game_shaders: Option<&mut GameShaderCache>,
         environment_toon: Option<&RgbaImage>,
+        dyn_toon_light: Option<&RgbaImage>,
     ) -> Self {
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
@@ -363,6 +380,23 @@ impl CharaGpu {
         );
         textures.push(environment);
         let environment_idx = textures.len() - 1;
+
+        // Shared DynToon dynamic point-light ramp (`data/lighting/cmn_toon/cmn.emb`);
+        // black adds nothing when missing.
+        let dyn_toon_tex = upload_chara_texture(
+            device,
+            queue,
+            &CharaTexture {
+                image: dyn_toon_light.cloned().unwrap_or_else(|| RgbaImage {
+                    width: 1,
+                    height: 1,
+                    mips: vec![vec![0, 0, 0, 255]],
+                }),
+                srgb: false,
+            },
+        );
+        textures.push(dyn_toon_tex);
+        let dyn_toon_idx = textures.len() - 1;
 
         let views: Vec<wgpu::TextureView> = textures
             .iter()
@@ -506,15 +540,16 @@ impl CharaGpu {
                                     &raw_views[slot.map_or(missing, |s| s.texture)]
                                 }
                                 TextureRole::Toon => &raw_views[m.dyt_tex.unwrap_or(white_dyt_idx)],
+                                TextureRole::DynToonLight => &raw_views[dyn_toon_idx],
                                 TextureRole::EnvironmentToon => &raw_views[environment_idx],
                                 TextureRole::White => &raw_views[white_dyt_idx],
                             })
                         },
                         |b| {
                             Some(match texture_role(b.name.as_deref(), b.register) {
-                                TextureRole::Toon | TextureRole::EnvironmentToon => {
-                                    &shared.dyt_sampler
-                                }
+                                TextureRole::Toon
+                                | TextureRole::DynToonLight
+                                | TextureRole::EnvironmentToon => &shared.dyt_sampler,
                                 TextureRole::Slot(i) => m
                                     .slots
                                     .get(i)
@@ -626,6 +661,25 @@ impl CharaGpu {
         view: &SceneView,
         fade: impl Fn(&str) -> FadeColors,
     ) {
+        self.update_game_constants_with_lighting(
+            queue,
+            view,
+            fade,
+            view.lighting.chara_light_world(view.view),
+            CharaDynToonLight::OFF,
+        );
+    }
+
+    /// Refills the game shaders' constant buffers with an active `#ECF` color fade
+    /// and per-character DynToon dynamic point lighting (`LightingInterface::assignLightChara`).
+    pub fn update_game_constants_with_lighting(
+        &mut self,
+        queue: &wgpu::Queue,
+        view: &SceneView,
+        fade: impl Fn(&str) -> FadeColors,
+        light: KeyLight,
+        dyn_toon: CharaDynToonLight,
+    ) {
         let mut frame = FrameConstants {
             view: view.view,
             projection: view.projection,
@@ -633,11 +687,12 @@ impl CharaGpu {
             eye: view.eye,
             shadow: &view.shadow,
             lighting: view.lighting,
-            light: view.lighting.chara_light_world(view.view),
+            light,
             hemisphere: view.lighting.chara_hemisphere,
             time: view.time,
             elapsed_time: 0.0,
             fade: FadeColors::default(),
+            dyn_toon,
             glare_target: GlareTarget::Stage,
             screen: view.screen,
             skin: &self.skin,
@@ -696,6 +751,18 @@ impl CharaGpu {
                 (b.name.clone(), self.model * skin * bind)
             })
             .collect()
+    }
+
+    /// World position of the chest bone, where the game measures the light that reaches a
+    /// character (`Chara::ApplyLight`, node slot 1).
+    pub fn chest_position(&self) -> Option<glam::Vec3> {
+        let i = self
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name == "b_C_Chest")?;
+        let local = *self.skin.get(i)? * *self.bind_world.get(i)?;
+        Some((self.model * local).w_axis.truncate())
     }
 
     /// Switches the active `#EAN` clip with an optional cross-fade duration in seconds.
@@ -876,6 +943,7 @@ impl CharaGpu {
         camera_bg: &'a wgpu::BindGroup,
     ) {
         pass.set_pipeline(&shared.pipeline);
+        pass.set_stencil_reference(crate::sspl::CHARA_STENCIL_BIT);
         pass.set_bind_group(0, camera_bg, &[]);
         pass.set_bind_group(1, &self.pose_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));

@@ -93,3 +93,12 @@ fn shadow_shader_matches_uniforms() {
 fn loading_shader_validates() {
     parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
 }
+
+#[test]
+fn sspl_shader_matches_uniform() {
+    let m = parse("sspl.wgsl", include_str!("shaders/sspl.wgsl"));
+    assert_eq!(
+        struct_size(&m, "SsplUniform") as usize,
+        std::mem::size_of::<crate::sspl::SsplUniform>()
+    );
+}

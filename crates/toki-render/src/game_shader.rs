@@ -37,7 +37,7 @@ use toki_formats::emb::EmmMaterial;
 use toki_formats::shader_archive::ShaderArchive;
 use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
-use crate::lighting::{HemisphereLight, KeyLight, SceneLighting};
+use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
 use crate::shadow::{ShadowFrame, ShadowMap};
 
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
@@ -290,7 +290,26 @@ impl GameTechnique {
                 } else {
                     wgpu::CompareFunction::Always
                 }),
-                stencil: wgpu::StencilState::default(),
+                stencil: if self.source == VertexSource::Skinned
+                    && self.depth_format.has_stencil_aspect()
+                {
+                    // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
+                    // tag fighter pixels with bit `0x80` so stage SSPL skips them.
+                    let face = wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::Always,
+                        fail_op: wgpu::StencilOperation::Keep,
+                        depth_fail_op: wgpu::StencilOperation::Keep,
+                        pass_op: wgpu::StencilOperation::Replace,
+                    };
+                    wgpu::StencilState {
+                        front: face,
+                        back: face,
+                        read_mask: crate::sspl::CHARA_STENCIL_BIT,
+                        write_mask: crate::sspl::CHARA_STENCIL_BIT,
+                    }
+                } else {
+                    wgpu::StencilState::default()
+                },
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
@@ -917,6 +936,8 @@ pub struct FrameConstants<'a> {
     pub elapsed_time: f32,
     /// Active `#ECF` color fade (`g_vFadeMulti/Rim/Add_PS`).
     pub fade: FadeColors,
+    /// Per-character DynToon point light (`g_vColor0..2_PS`, `g_vParam3..5_PS`).
+    pub dyn_toon: CharaDynToonLight,
     /// Which MRT glare parameters (`g_vTone_PS`) and enable gate apply.
     pub glare_target: GlareTarget,
     pub screen: (u32, u32),
@@ -1170,16 +1191,30 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vFadeRim" => v4(frame.fade.rim),
         "g_vFadeAdd" => v4(frame.fade.add),
         "g_vAltFadeMulti" => Some(vec![1.0; 4]),
-        // DynToon light: no colour without an added point light, base alpha 1.
-        "g_vColor0" | "g_vColor1" | "g_vColor2" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        // DynToon dynamic point light (`DynToonLightInterface::ApplyShaderConstants`).
+        "g_vColor0" => v4(frame.dyn_toon.diffuse),
+        "g_vColor1" => v4(frame.dyn_toon.rim),
+        "g_vColor2" => v4(frame.dyn_toon.specular),
         // Water: how to read the scene depth, and the middle of the screen.
         // Fighter shaders use these two for other things.
         "g_vParam0" if frame.skin.is_empty() => {
             v4(crate::scene_depth::decode_parameter(frame.projection))
         }
         "g_vParam1" if frame.skin.is_empty() => Some(vec![0.5, 0.5, 0.0, 0.0]),
-        "g_vParam3" => Some(vec![1.0, 0.0, 0.0, 0.0]),
-        "g_vParam4" | "g_vParam5" => Some(vec![0.0; 4]),
+        "g_vParam3" => Some(vec![
+            frame.dyn_toon.base_alpha,
+            frame.dyn_toon.blend_alpha,
+            0.0,
+            0.0,
+        ]),
+        "g_vParam4" => Some(vec![
+            frame.dyn_toon.attenuation_start,
+            frame.dyn_toon.attenuation_end,
+            0.0,
+            0.0,
+        ]),
+        // `Chara::ApplyLight` hands the shaders the light in the character's model space.
+        "g_vParam5" => v4(frame.dyn_toon.object_position(frame.model)),
         // Automatic edge softness by distance (`DfdAaParam`, constant in the exe).
         "g_vParam7" => Some(vec![0.0, 20.0, 0.04, -0.1]),
         // Colour customisation off.
@@ -1300,9 +1335,11 @@ pub enum TextureRole {
     /// keep their paint / line map in slot 1, and the hair shaders a mask in
     /// slot 2 that scales the light, rim and specular.
     Slot(usize),
-    /// The `.dyt.emb` toon ramp (`Texture_SamplerToon`, and the temp slot 14
-    /// that the toon shaders sample with the same layout).
+    /// The `.dyt.emb` toon ramp (`Texture_SamplerToon`, slot 4).
     Toon,
+    /// Slot 14: shared DynToon point-light toon ramp (`data/lighting/cmn_toon/cmn.emb`),
+    /// bound by `LightingInterface` (`Texture_ImageSamplerTemp14`).
+    DynToonLight,
     /// Slot 15: the stage's environment toon texture (`SceneEnvToonManager`),
     /// looked up by world normal and added to the toon colour.
     EnvironmentToon,
@@ -1317,7 +1354,9 @@ fn image_sampler_index(name: &str) -> Option<usize> {
 
 pub fn texture_role(name: Option<&str>, register: u32) -> TextureRole {
     let name = name.unwrap_or("");
-    if name.contains("SamplerToon") || register == 4 || register == 14 {
+    if name.ends_with("Temp14") || register == 14 {
+        TextureRole::DynToonLight
+    } else if name.contains("SamplerToon") || register == 4 {
         TextureRole::Toon
     } else if name.ends_with("Temp15") || register == 15 {
         TextureRole::EnvironmentToon
@@ -1430,6 +1469,7 @@ mod tests {
             time: 2.0,
             elapsed_time: 0.0,
             fade: FadeColors::default(),
+            dyn_toon: CharaDynToonLight::OFF,
             glare_target: GlareTarget::Stage,
             screen: (1280, 720),
             skin,
@@ -1647,7 +1687,10 @@ mod tests {
         // The mask of the hair shaders.
         assert_eq!(role("State_ImageSampler2", 2), TextureRole::Slot(2));
         assert_eq!(role("Texture_SamplerToon", 4), TextureRole::Toon);
-        assert_eq!(role("Texture_ImageSamplerTemp14", 14), TextureRole::Toon);
+        assert_eq!(
+            role("Texture_ImageSamplerTemp14", 14),
+            TextureRole::DynToonLight
+        );
         assert_eq!(
             role("Texture_ImageSamplerTemp15", 15),
             TextureRole::EnvironmentToon

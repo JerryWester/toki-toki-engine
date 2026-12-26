@@ -76,7 +76,7 @@ pub fn package_dependency_paths(eepk: &EepkFile, eepk_path: &str) -> Vec<String>
                     }
                 }
             }
-            PoolKind::ColorFade if pool.collection_file.is_none() => {
+            PoolKind::ColorFade | PoolKind::Light if pool.collection_file.is_none() => {
                 for el in &pool.elements {
                     for f in &el.files {
                         push(&f.name);
@@ -130,6 +130,7 @@ pub fn build_vfx_package<'a>(
     let mut trace_textures = Vec::new();
     let mut objects = Vec::new();
     let mut color_fades = Vec::new();
+    let mut lights = Vec::new();
 
     for pool in &eepk.pools {
         match pool.kind {
@@ -270,7 +271,28 @@ pub fn build_vfx_package<'a>(
                         .collect();
                 }
             }
-            PoolKind::Light => {}
+            PoolKind::Light => {
+                if let Some(cb) = pool.collection_file.as_deref().and_then(read) {
+                    if let Ok(emb) = Emb::parse(cb) {
+                        lights = emb
+                            .entries
+                            .iter()
+                            .map(|e| EmaFile::parse(&e.data).ok().map(Arc::new))
+                            .collect();
+                    }
+                } else {
+                    lights = pool
+                        .elements
+                        .iter()
+                        .map(|el| {
+                            el.files
+                                .iter()
+                                .find_map(|f| read(&f.name).and_then(|b| EmaFile::parse(b).ok()))
+                                .map(Arc::new)
+                        })
+                        .collect();
+                }
+            }
         }
     }
 
@@ -286,5 +308,6 @@ pub fn build_vfx_package<'a>(
         trace_textures,
         objects,
         color_fades,
+        lights,
     }
 }

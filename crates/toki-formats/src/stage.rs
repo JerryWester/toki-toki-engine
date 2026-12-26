@@ -54,6 +54,10 @@ pub fn environment_toon_paths(code: &str) -> [String; 2] {
     [format!("{DIR}/{code}.emb"), format!("{DIR}/cmn.emb")]
 }
 
+/// Shared DynToon dynamic point-light toon ramp (`LightingInterface::SetLightingResource`,
+/// bound to `ps_t14` / `Texture_ImageSamplerTemp14` on character shaders).
+pub const DYN_TOON_LIGHT_PATH: &str = "data/lighting/cmn_toon/cmn.emb";
+
 /// Named world-space spawn/event marker extracted from stage `#FMP` files.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpawnMarker {
@@ -251,6 +255,7 @@ impl StageDef {
             environment_cube_path(&self.code),
             toon,
             common_toon,
+            DYN_TOON_LIGHT_PATH.to_owned(),
         ]
     }
 }
@@ -326,6 +331,8 @@ pub struct StageLighting {
     pub scene: Option<SpmEntry>,
     /// Texture the toon shaders add to fighters (two rows, by world normal).
     pub environment_toon: Option<RgbaImage>,
+    /// Shared DynToon light ramp (`data/lighting/cmn_toon/cmn.emb`) bound to `ps_t14`.
+    pub dyn_toon_light: Option<RgbaImage>,
     /// Faces of the environment cubemap.
     pub environment_cube: Option<Vec<RgbaImage>>,
 }
@@ -615,6 +622,7 @@ fn build_lighting<'a>(
         .iter()
         .find_map(|p| files(p))
         .map(first_image);
+    let dyn_toon = files(DYN_TOON_LIGHT_PATH).map(first_image);
     let cube = files(&environment_cube_path(code)).map(|b| {
         let bank = Emb::parse(b)?;
         let entry = bank
@@ -630,6 +638,7 @@ fn build_lighting<'a>(
         scene: scene.and_then(|s| s.entries.into_iter().next()),
         environment_toon: toon
             .and_then(|r| r.map_err(|e| keep("environment toon texture", e)).ok()),
+        dyn_toon_light: dyn_toon.and_then(|r| r.map_err(|e| keep("DynToon light texture", e)).ok()),
         environment_cube: cube.and_then(|r| r.map_err(|e| keep("environment cubemap", e)).ok()),
     }
 }
