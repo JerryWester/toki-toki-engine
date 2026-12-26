@@ -1,11 +1,11 @@
-// Multi-scale bloom pyramid passes for the MRT glare buffer (`Mrt Scene`):
-// 4-tap bilinear downsample, 9-tap separable Gaussian blur (5 bilinear taps),
-// and 4-tap tent upsample accumulated back down to half resolution.
+// The blur of the bloom: halving, a separable Gaussian and adding the levels up.
+// The bright pass before it (`fs_bright`) and the last pass are in post.wgsl.
 
 struct GlarePassUniform {
-    // xy: step in UV space (half-texel for downsample/upsample, 1-texel axis for blur)
-    // z: output scale (per-mip energy weight on vertical blur, 1.0 elsewhere)
+    // xy: one step along the blur in texels, z: number of weights in use
     params: vec4<f32>,
+    // Weights of red, green and blue at 0, 1, 2... steps from the middle.
+    weights: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> glare: GlarePassUniform;
@@ -27,41 +27,24 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
     return out;
 }
 
-// 4-tap bilinear box filter (samples 4x4 texel neighborhood of the source).
+// Copies the source. At half its size, one tap averages 2x2 texels.
 @fragment
-fn fs_downsample(in: VsOut) -> @location(0) vec4<f32> {
-    let d = glare.params.xy;
-    let a = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-d.x, -d.y)).rgb;
-    let b = textureSample(src_tex, src_samp, in.uv + vec2<f32>(d.x, -d.y)).rgb;
-    let c = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-d.x, d.y)).rgb;
-    let e = textureSample(src_tex, src_samp, in.uv + vec2<f32>(d.x, d.y)).rgb;
-    return vec4<f32>((a + b + c + e) * 0.25, 1.0);
+fn fs_copy(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(src_tex, src_samp, in.uv).rgb, 1.0);
 }
 
-// 9-tap separable Gaussian blur using 5 linear-filtered taps.
+// One direction of the Gaussian. Source and target have the same size.
 @fragment
 fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
-    let step = glare.params.xy;
-    let w0 = 0.22702703;
-    let w1 = 0.31621622;
-    let w2 = 0.07027027;
-    let o1 = step * 1.3846154;
-    let o2 = step * 3.2307692;
-    var sum = textureSample(src_tex, src_samp, in.uv).rgb * w0;
-    sum += (textureSample(src_tex, src_samp, in.uv + o1).rgb
-        + textureSample(src_tex, src_samp, in.uv - o1).rgb) * w1;
-    sum += (textureSample(src_tex, src_samp, in.uv + o2).rgb
-        + textureSample(src_tex, src_samp, in.uv - o2).rgb) * w2;
-    return vec4<f32>(sum * glare.params.z, 1.0);
-}
-
-// 4-tap bilinear tent upsample, blended additively into the finer mip.
-@fragment
-fn fs_upsample(in: VsOut) -> @location(0) vec4<f32> {
-    let d = glare.params.xy;
-    let a = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-d.x, -d.y)).rgb;
-    let b = textureSample(src_tex, src_samp, in.uv + vec2<f32>(d.x, -d.y)).rgb;
-    let c = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-d.x, d.y)).rgb;
-    let e = textureSample(src_tex, src_samp, in.uv + vec2<f32>(d.x, d.y)).rgb;
-    return vec4<f32>((a + b + c + e) * (0.25 * glare.params.z), 1.0);
+    let last = vec2<i32>(textureDimensions(src_tex)) - 1;
+    let at = vec2<i32>(in.position.xy);
+    let step = vec2<i32>(glare.params.xy);
+    var sum = textureLoad(src_tex, at, 0).rgb * glare.weights[0].rgb;
+    for (var i = 1; i < i32(glare.params.z); i++) {
+        let a = clamp(at + step * i, vec2<i32>(0), last);
+        let b = clamp(at - step * i, vec2<i32>(0), last);
+        sum += (textureLoad(src_tex, a, 0).rgb + textureLoad(src_tex, b, 0).rgb)
+            * glare.weights[i].rgb;
+    }
+    return vec4<f32>(sum, 1.0);
 }

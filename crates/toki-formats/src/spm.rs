@@ -112,7 +112,7 @@ impl Default for SpmShadow {
     }
 }
 
-/// Per-target MRT glare extraction settings (`Game::Common::GlareParam`).
+/// How strongly materials glow (`Game::Common::GlareParam`).
 ///
 /// Uploaded to PS `c7` (`g_vTone_PS`) as `(color * scale, threshold)` by
 /// `EmShaderContext::SetMrtGlareEnable`.
@@ -141,10 +141,12 @@ impl Default for SpmGlareParam {
 /// at `+0x1bc`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpmGlare {
-    /// YEBIS glare parameters `m_postfx_u14[0..3]` (`PostFxState_Yebis::u14/u18/u1c`).
-    pub postfx_intensity: f32,
-    pub postfx_threshold: f32,
-    pub postfx_scale: f32,
+    /// Strength of the bloom (`PostFxState_Yebis::u14`; 2 or 3 in most stages).
+    pub intensity: f32,
+    /// Screen brightness below which nothing blooms (`u18`; 0 or 0.3).
+    pub threshold: f32,
+    /// YEBIS's "remap factor" (`u1c`). 1, which changes nothing, in every stage.
+    pub remap: f32,
     /// Stage / default MRT glare (`GLARE_TARGET_STAGE`).
     pub stage: SpmGlareParam,
     /// VFX MRT glare (`GLARE_TARGET_VFX`).
@@ -156,9 +158,9 @@ pub struct SpmGlare {
 impl Default for SpmGlare {
     fn default() -> Self {
         Self {
-            postfx_intensity: 3.0,
-            postfx_threshold: 0.0,
-            postfx_scale: 1.0,
+            intensity: 3.0,
+            threshold: 0.0,
+            remap: 1.0,
             stage: SpmGlareParam::default(),
             vfx: SpmGlareParam::default(),
             chara: [0.0; 3],
@@ -258,14 +260,14 @@ impl EntryReader<'_> {
 
     fn glare(&self) -> SpmGlare {
         let d = SpmGlare::default();
-        let [postfx_intensity, postfx_threshold, postfx_scale] = self.floats(
+        let [intensity, threshold, remap] = self.floats(
             0x17C,
-            [d.postfx_intensity, d.postfx_threshold, d.postfx_scale],
+            [d.intensity, d.threshold, d.remap],
         );
         SpmGlare {
-            postfx_intensity,
-            postfx_threshold,
-            postfx_scale,
+            intensity,
+            threshold,
+            remap,
             stage: self.glare_param(0x190),
             vfx: self.glare_param(0x1A8),
             chara: self.floats(0x1BC, d.chara),
@@ -410,9 +412,9 @@ mod tests {
         assert_eq!(
             e.glare,
             SpmGlare {
-                postfx_intensity: 2.5,
-                postfx_threshold: 0.3,
-                postfx_scale: 1.0,
+                intensity: 2.5,
+                threshold: 0.3,
+                remap: 1.0,
                 stage: SpmGlareParam {
                     threshold: 0.512,
                     color: [1.0, 0.9, 0.8],

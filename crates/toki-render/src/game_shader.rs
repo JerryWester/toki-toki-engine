@@ -131,6 +131,9 @@ pub struct MaterialState {
     pub depth_write: bool,
     /// Drawn by a mirrored camera, which turns front faces around.
     pub mirrored: bool,
+    /// A fighter's draw: its glow factors replace what is behind it even where
+    /// its colour blends (`CharaMaterialController`'s translucent callback).
+    pub fighter: bool,
 }
 
 impl MaterialState {
@@ -148,6 +151,7 @@ impl MaterialState {
             depth_test: !on("ZTestMask"),
             depth_write: !on("ZWriteMask"),
             mirrored: false,
+            fighter: false,
         }
     }
 
@@ -227,14 +231,19 @@ impl GameTechnique {
             write_mask: wgpu::ColorWrites::ALL,
         };
         let targets_single = [Some(target0.clone())];
-        // `EmMaterial::BeginContext` (`setBlendPair`) applies the same blend
-        // state to MRT 0 (Main Scene) and MRT 1 (Mrt Scene). Shaders without
-        // `SV_Target1` leave attachment 1 unbound (`None`).
+        // `EmMaterial::BeginContext` (`setBlendPair`) gives the scene and the
+        // glow factors the same blending, except on fighters. Shaders without
+        // `SV_Target1` leave the glow factors alone.
+        let glare_blend = if state.fighter {
+            wgpu::BlendState::REPLACE
+        } else {
+            state.blend_state()
+        };
         let targets_mrt = [
             Some(target0),
             self.has_target1.then(|| wgpu::ColorTargetState {
                 format: self.color_format,
-                blend: Some(state.blend_state()),
+                blend: Some(glare_blend),
                 write_mask: wgpu::ColorWrites::ALL,
             }),
         ];
@@ -667,6 +676,8 @@ pub struct DrawMaterial {
     pub tiles: Vec<[f32; 2]>,
     /// See [`MaterialState::mirrored`].
     pub mirrored: bool,
+    /// See [`MaterialState::fighter`].
+    pub fighter: bool,
     /// Animated `.mat.ema` color/UV overrides.
     pub anim: MaterialAnimOverrides,
 }
@@ -851,6 +862,7 @@ impl GameDraw {
         });
         let state = MaterialState {
             mirrored: material.mirrored,
+            fighter: material.fighter,
             ..MaterialState::from_emm(material.emm.as_ref())
         };
         Some(Self {
@@ -1389,6 +1401,7 @@ mod tests {
             }),
             tiles: Vec::new(),
             mirrored: false,
+            fighter: false,
             anim: MaterialAnimOverrides::default(),
         }
     }

@@ -1,12 +1,12 @@
-// The last pass of a battle frame: composite the blurred MRT glare pyramid
-// onto the scene image through YEBIS's premapped extended Reinhard tone curve
-// (exposure 1, white point 32), then apply the stage's colour correction matrix.
-// The scene image holds gamma-space colour like the game's.
+// Two passes of a battle frame's post-processing. `fs_bright` finds what glows,
+// glare.wgsl blurs it, and `fs_main` screens the result over the scene and
+// applies the stage's colour correction matrix. The scene image holds
+// gamma-space colour like the game's.
 
 struct PostUniform {
     color_correction: mat4x4<f32>,
-    // x: bloom intensity (from `.spm` `m_postfx_u14[0]`), y: 1/W^2 (W = 32),
-    // z: 1 when glare compositing is enabled
+    // x: factor of the summed blur levels, y: threshold of the bright pass,
+    // z: 1 / white point squared, w: 1 when there is bloom
     glare: vec4<f32>,
     // x: 1 when the output is an sRGB target, which encodes what it is given
     output: vec4<u32>,
@@ -14,8 +14,9 @@ struct PostUniform {
 
 @group(0) @binding(0) var<uniform> post: PostUniform;
 @group(0) @binding(1) var scene_tex: texture_2d<f32>;
+// `fs_bright`: the picture of glow factors. `fs_main`: the blurred bloom.
 @group(0) @binding(2) var glare_tex: texture_2d<f32>;
-@group(0) @binding(3) var glare_samp: sampler;
+@group(0) @binding(3) var samp: sampler;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -48,18 +49,34 @@ fn inv_reinhard(y: vec3<f32>, inv_w2: f32) -> vec3<f32> {
     return (2.0 * c) / (one_minus + sqrt(one_minus * one_minus + 4.0 * c * inv_w2));
 }
 
-fn reinhard(x: vec3<f32>, inv_w2: f32) -> vec3<f32> {
-    let v = max(x, vec3<f32>(0.0));
-    return (v * (1.0 + v * inv_w2)) / (1.0 + v);
+// The bloom's source, far smaller than the scene: each pixel averages a grid of
+// taps over the area it covers. The tone curve is undone before the threshold,
+// so a white pixel counts 32 times as much as a middle grey one.
+@fragment
+fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
+    let area = fwidth(in.uv);
+    var scene = vec3<f32>(0.0);
+    var glow = vec3<f32>(0.0);
+    for (var i = 0; i < 16; i++) {
+        let cell = (vec2<f32>(f32(i % 4), f32(i / 4)) - 1.5) / 4.0;
+        let uv = in.uv + cell * area;
+        scene += textureSampleLevel(scene_tex, samp, uv, 0.0).rgb;
+        glow += textureSampleLevel(glare_tex, samp, uv, 0.0).rgb;
+    }
+    let light = inv_reinhard(scene / 16.0, post.glare.z);
+    let level = dot(light, vec3<f32>(1.0 / 3.0));
+    let kept = max(level - post.glare.y, 0.0) / (level + 1e-6);
+    return vec4<f32>(light * kept * glow / 16.0, 1.0);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var scene = textureLoad(scene_tex, vec2<i32>(in.position.xy), 0).rgb;
-    if (post.glare.z > 0.5) {
-        let bloom = textureSample(glare_tex, glare_samp, in.uv).rgb * post.glare.x;
-        let inv_w2 = post.glare.y;
-        scene = reinhard(inv_reinhard(scene, inv_w2) + bloom, inv_w2);
+    if (post.glare.w > 0.5) {
+        let sum = textureSampleLevel(glare_tex, samp, in.uv, 0.0).rgb;
+        let bloom = clamp(sum * post.glare.x, vec3<f32>(0.0), vec3<f32>(1.0));
+        // Screen: bloom brightens towards white and never past it.
+        scene += (1.0 - scene) * bloom;
     }
     let corrected = (post.color_correction * vec4<f32>(scene, 1.0)).rgb;
     let color = clamp(corrected, vec3<f32>(0.0), vec3<f32>(1.0));

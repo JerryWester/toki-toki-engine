@@ -1075,6 +1075,7 @@ fn build_cached_draw(
                 emm: emm.cloned(),
                 tiles: tiles.to_vec(),
                 mirrored: false,
+                fighter: false,
                 anim: MaterialAnimOverrides::default(),
             };
             GameDraw::new(

@@ -462,6 +462,7 @@ impl CharaGpu {
                         emm: d.emm.clone(),
                         tiles: m.tiles.to_vec(),
                         mirrored: false,
+                        fighter: true,
                         anim: Default::default(),
                     };
                     GameDraw::new(
