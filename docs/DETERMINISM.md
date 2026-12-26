@@ -64,7 +64,8 @@ wall-clock time or frame-rate-dependent values into `BattleWorld::step`.
   20 seconds of scripted mashing for both fighters, in the open arena and
   in a walled stage with triangle collision.
 - `examples/sim_trace.rs` prints one checksum per frame for a scripted
-  60-second fight in each of the two. CI (`.github/workflows/determinism.yml`) runs it native and
+  60-second fight in each of the two, and in a small ring where hits keep
+  landing. CI (`.github/workflows/determinism.yml`) runs it native and
   on `wasm32-wasip1` under wasmtime, in debug and release, and fails on any
   difference.
 
@@ -82,9 +83,9 @@ diff native.txt wasm.txt
 
 ## Known limits
 
-- The sim is still the placeholder `Fighter` movement; the scripted scenario
-  exercises only movement, guard, boost and the lock-on facing. Coverage grows
-  as `Command`, `MobAction` and `Mob` are ported.
+- The scripted scenarios use made-up actions and commands (`scenario.rs`), so
+  code that only real game files reach (most damage reactions, for example) is
+  covered by unit tests but not by the native and wasm comparison.
 - x86-64 and wasm32 are the checked targets. ARM (Apple Silicon, phones) is
   expected to match under these rules but is not in CI yet.
 - `toki-net` runs sessions over this sim (`docs/NETCODE.md`). Only native

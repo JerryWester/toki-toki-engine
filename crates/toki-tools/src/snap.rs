@@ -481,7 +481,7 @@ fn main() -> Result<(), Error> {
     let (chara_light, dyn_toon) = assign_light_chara(
         base_chara_light,
         lighting.rim_color,
-        at + Vec3::Y * 0.9,
+        gpu.chest_position().unwrap_or(at + Vec3::Y * 0.9),
         &dyn_lights,
     );
     for frame in ["first", "next"] {
@@ -528,7 +528,7 @@ fn main() -> Result<(), Error> {
     let scene_color = post.scene_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
-    let parts: [Part; 9] = [
+    let parts: [Part; 10] = [
         ("shadows", &|e| {
             let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
             if shadows {
@@ -570,9 +570,6 @@ fn main() -> Result<(), Error> {
             if stage.is_some_and(StageGpu::needs_scene_depth) || vfx.has_draws() || sspl_active {
                 scene_depth.capture(&device, e, &depth_only_view);
             }
-            if sspl_active {
-                sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
-            }
             if vfx.has_draws() {
                 vfx.capture_scene_color(&device, e, scene_color);
             }
@@ -589,6 +586,11 @@ fn main() -> Result<(), Error> {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
             vfx.draw(&mut pass);
+        }),
+        ("effect lights", &|e| {
+            if sspl_active {
+                sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
+            }
         }),
         ("post-processing", &|e| post.draw(e, &color_view)),
     ];

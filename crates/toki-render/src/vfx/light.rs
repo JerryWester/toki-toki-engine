@@ -15,8 +15,9 @@ use toki_formats::ema::EmaFile;
 use crate::lighting::DynamicPointLight;
 use crate::vfx::effect::EffectTransform;
 
-/// Default `LightingInterface::getLightAttribute(2)` enable mask when `makeLightMask` is 0:
-/// affects character DynToon (`1`), stage SSPL (`2`), and misc (`4`).
+/// `LightingInterface::getLightAttribute(2)`, the mask used when `makeLightMask` is 0:
+/// character DynToon (`1`), stage SSPL (`2`), and misc (`4`). The table (0, 6, 7) is
+/// read from `render_pass_x64.dll` (`0x18005d210`).
 pub const DEFAULT_VFX_LIGHT_MASK: u32 = 0x7;
 
 /// Bit mask for character DynToon lighting (`(enable_mask & 1) != 0`).
@@ -86,7 +87,8 @@ pub struct LightInstance {
     specular: Vec4,
     attenuation_start: f32,
     attenuation_end: f32,
-    active_this_frame: bool,
+    /// Set once the light has been evaluated, that is once its delay is over.
+    lit: bool,
     pub finished: bool,
 }
 
@@ -120,34 +122,33 @@ impl LightInstance {
             specular: Vec4::ZERO,
             attenuation_start: 0.0,
             attenuation_end: 0.0,
-            active_this_frame: false,
+            lit: false,
             finished: false,
         };
-        // `Light::Create`: evaluate initial motion at frame 0 when not delayed.
+        // While an entry is delayed the game's light exists, but holds the last value of
+        // the motion object it shares with earlier plays (dark after a normal end, and
+        // out of range on the first play). That is not modelled: a delayed light is off.
         if inst.transform.delay_frames <= 0.0 {
             inst.evaluate_motion();
-            inst.active_this_frame = inst.transform.visible;
         }
         inst
     }
 
-    /// Advances the light motion by `step` frames (`0.0` while delayed or frozen).
+    /// `Light::Update`: advances the motion by `step` frames. A light that is only
+    /// hidden (owner invisible, or outside its distance range) keeps shining, because
+    /// `LightingInterface` never looks at the effect's visibility.
     pub fn update(&mut self, step: f32) {
         if self.transform.released {
-            self.active_this_frame = false;
             self.finished = true;
             return;
         }
+        // `Light::vf21` runs even while the motion waits.
+        self.position = self.transform.world_matrix.w_axis.truncate();
         if self.transform.delay_frames > 0.0 {
-            self.active_this_frame = false;
             return;
         }
 
-        // `Light::vf21`: set position from updated Effect world transform translation.
-        self.position = self.transform.world_matrix.w_axis.truncate();
-
         let Some(motion) = self.ema.motion(self.motion_index) else {
-            self.active_this_frame = false;
             self.finished = true;
             return;
         };
@@ -155,32 +156,25 @@ impl LightInstance {
         self.frame += step;
         let frame_count = motion.frame_count as f32;
 
-        if (self.transform.flags_24 & flags24::LOOP) != 0 && !self.transform.stopped {
-            let start = self.transform.entry.loop_start.max(0) as f32;
-            let mut end = self.transform.entry.loop_end.max(0) as f32;
-            if (start - end).abs() < f32::EPSILON {
-                end = (frame_count - 1.0).max(0.0);
+        if (self.transform.flags_24 & flags24::LOOP) != 0 {
+            let start = f32::from(self.transform.entry.loop_start);
+            let mut end = f32::from(self.transform.entry.loop_end);
+            if start == end {
+                end = frame_count - 1.0;
             }
-            if end > start && self.frame > end {
-                let span = end - start;
-                self.frame = start + (self.frame - start) % span;
-            } else if end <= start && self.frame > end {
-                self.frame = start;
+            if self.frame > end {
+                self.frame = self.frame - end + start;
             }
-        } else {
-            let max_frame = frame_count + 1.0;
-            if self.frame >= max_frame {
-                self.active_this_frame = false;
-                self.finished = true;
-                return;
-            }
+        } else if self.frame >= frame_count + 1.0 {
+            self.finished = true;
+            return;
         }
 
         self.evaluate_motion();
-        self.active_this_frame = self.transform.visible;
     }
 
     fn evaluate_motion(&mut self) {
+        self.lit = true;
         let Some(motion) = self.ema.motion(self.motion_index) else {
             return;
         };
@@ -233,9 +227,9 @@ impl LightInstance {
         self.attenuation_end = att_end;
     }
 
-    /// Returns the active point light for this frame, if visible and not finished/delayed.
+    /// Returns the active point light for this frame, unless it is finished or still delayed.
     pub fn active_light(&self) -> Option<ActiveVfxLight> {
-        if self.finished || !self.active_this_frame {
+        if self.finished || !self.lit {
             return None;
         }
         Some(ActiveVfxLight {
@@ -432,14 +426,41 @@ mod tests {
         let mut inst = LightInstance::new(12, (0, 0), tf, sample_light_ema(10));
         assert!(inst.active_light().is_none());
 
-        for _ in 0..3 {
+        for _ in 0..2 {
             let step = inst.transform.update(1.0, None, &cam);
             inst.update(step);
         }
         assert!(inst.active_light().is_none());
 
+        // `Effect::Update` counts the delay down first, so the third update already runs.
         let step = inst.transform.update(1.0, None, &cam);
         inst.update(step);
+        assert!(inst.active_light().is_some());
+    }
+
+    #[test]
+    fn hidden_light_keeps_shining() {
+        let cam = test_camera();
+        let mut rng = VfxRng(1);
+        let mut spawn = test_spawn(0, 0);
+        // The camera, 5 m away, is far outside this range.
+        spawn.fade_near = 100.0;
+        spawn.fade_far = 200.0;
+        let tf = EffectTransform::new(
+            spawn,
+            None,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            Vec3::ZERO,
+            0.0,
+            None,
+            &cam,
+            &mut rng,
+        );
+        let mut inst = LightInstance::new(13, (0, 0), tf, sample_light_ema(10));
+        let step = inst.transform.update(1.0, None, &cam);
+        inst.update(step);
+        assert!(!inst.transform.visible);
         assert!(inst.active_light().is_some());
     }
 }

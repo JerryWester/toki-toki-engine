@@ -270,7 +270,8 @@ pub struct CharaDynToonLight {
     pub attenuation_start: f32,
     /// `g_vParam4_PS.y` (PS `c0x72`): blended attenuation end.
     pub attenuation_end: f32,
-    /// `g_vParam5_PS` (PS `c0x73`): blended world-space light position `(x, y, z, 1.0)`.
+    /// Blended world-space light position `(x, y, z, 1.0)`. `g_vParam5_PS` (PS `c0x73`)
+    /// gets it in model space, see [`Self::object_position`].
     pub position: Vec4,
 }
 
@@ -284,8 +285,16 @@ impl CharaDynToonLight {
         blend_alpha: 0.0,
         attenuation_start: 0.0,
         attenuation_end: 0.0,
-        position: Vec4::ZERO,
+        position: Vec4::W,
     };
+
+    /// The light position in the character's model space (`Chara::ApplyLight`, `0x140289850`).
+    pub fn object_position(&self, model: Mat4) -> Vec4 {
+        model
+            .inverse()
+            .transform_point3(self.position.truncate())
+            .extend(1.0)
+    }
 }
 
 impl Default for CharaDynToonLight {
@@ -333,7 +342,12 @@ fn calc_light_luminance(light: &DynamicPointLight, target: Vec3) -> Option<(f32,
 }
 
 /// Computes per-character DynToon point lighting and shifted key-light direction,
-/// translating `LightingInterface::assignLightChara` (`LightingInterface.cpp:231-301`).
+/// translating `LightingInterface::assignLightChara` (`LightingInterface.cpp`). `target`
+/// is the character's chest bone (`Chara::vf66(.., 1)` = `b_C_Chest`).
+///
+/// The game also has a light filter: while the camera is divided between two fighters in
+/// a clash, each is lit only by the lights spawned for its own half (`Chara::vf36`, BAC
+/// effect flag `0x20`). The engine has no divided camera, so nothing is filtered.
 pub fn assign_light_chara(
     mut main_light: KeyLight,
     rim_color: Vec4,
@@ -555,6 +569,19 @@ mod tests {
         // Luminance = (0.2*0.299 + 0.6*0.587 + 1.0*0.114)*1.6*0.75 = 0.6312 > 0.2 -> shifted toward -X.
         assert!(shifted.direction.x < -0.2);
         assert!((shifted.direction.length() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dyn_toon_position_is_in_model_space() {
+        // A light 2 m in front of a turned and moved character is 2 m along its +Z.
+        let model =
+            Mat4::from_rotation_translation(Quat::from_rotation_y(1.1), Vec3::new(8.0, 2.0, -3.0));
+        let light = CharaDynToonLight {
+            position: model.transform_point3(Vec3::Z * 2.0).extend(1.0),
+            ..CharaDynToonLight::OFF
+        };
+        let p = light.object_position(model);
+        assert!((p - Vec4::new(0.0, 0.0, 2.0, 1.0)).length() < 1e-5);
     }
 
     #[test]

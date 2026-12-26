@@ -1148,7 +1148,8 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
             0.0,
             0.0,
         ]),
-        "g_vParam5" => v4(frame.dyn_toon.position),
+        // `Chara::ApplyLight` hands the shaders the light in the character's model space.
+        "g_vParam5" => v4(frame.dyn_toon.object_position(frame.model)),
         // Automatic edge softness by distance (`DfdAaParam`, constant in the exe).
         "g_vParam7" => Some(vec![0.0, 20.0, 0.04, -0.1]),
         // Colour customisation off.

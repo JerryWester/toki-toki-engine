@@ -511,7 +511,7 @@ impl Renderer {
                     let (light, dyn_toon) = assign_light_chara(
                         base_chara_light,
                         self.lighting.rim_color,
-                        fighter.position,
+                        chara.chest_position().unwrap_or(fighter.position),
                         &dyn_lights,
                     );
                     chara.update_game_constants_with_lighting(
@@ -583,16 +583,6 @@ impl Renderer {
                 drop(pass);
                 self.scene_depth
                     .capture(&self.device, &mut encoder, &self.depth_only_view);
-                if sspl_active {
-                    self.sspl.draw(
-                        &self.queue,
-                        &mut encoder,
-                        color,
-                        &self.depth_view,
-                        &scene,
-                        &dyn_lights,
-                    );
-                }
                 if self.vfx.has_draws() {
                     self.vfx
                         .capture_scene_color(&self.device, &mut encoder, color);
@@ -603,6 +593,16 @@ impl Renderer {
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
             self.vfx.draw(&mut pass);
             drop(pass);
+            if sspl_active {
+                self.sspl.draw(
+                    &self.queue,
+                    &mut encoder,
+                    color,
+                    &self.depth_view,
+                    &scene,
+                    &dyn_lights,
+                );
+            }
 
             self.post.draw(&mut encoder, &view);
         } else {

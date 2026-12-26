@@ -723,6 +723,18 @@ impl CharaGpu {
             .collect()
     }
 
+    /// World position of the chest bone, where the game measures the light that reaches a
+    /// character (`Chara::ApplyLight`, node slot 1).
+    pub fn chest_position(&self) -> Option<glam::Vec3> {
+        let i = self
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name == "b_C_Chest")?;
+        let local = *self.skin.get(i)? * *self.bind_world.get(i)?;
+        Some((self.model * local).w_axis.truncate())
+    }
+
     /// Switches the active `#EAN` clip with an optional cross-fade duration in seconds.
     pub fn play_clip(&mut self, clip_id: usize, looped: bool, mirrored: bool, blend_sec: f32) {
         if let (Some(ean), Some(seq)) = (&self.ean, &mut self.sequencer) {

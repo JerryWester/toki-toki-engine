@@ -48,10 +48,8 @@ impl SsplUniform {
             if (light.enable_mask & 2) == 0 {
                 continue;
             }
+            // A dark light still takes one of the 15 places, as in the game.
             let alpha = light.diffuse.w * SSPL_ALPHA_SCALE;
-            if alpha <= 0.0 || light.attenuation_end <= 0.0 {
-                continue;
-            }
             let span = light.attenuation_end - light.attenuation_start;
             let attn0 = if span > f32::EPSILON { 1.0 / span } else { 0.0 };
             let attn1 = light.attenuation_end;
@@ -258,7 +256,9 @@ impl SsplPass {
     }
 
     /// Uploads active SSPL lights and additively lights opaque stage pixels in `color`.
-    /// Call after [`SceneDepth::capture`] has captured the opaque scene depth.
+    /// Call after [`SceneDepth::capture`] has captured the opaque scene depth, and after the
+    /// water, the transparent stage and the effects: the game's pass runs at priority 52,
+    /// behind the effect passes (47 to 49). It adds light by the opaque depth alone.
     pub fn draw(
         &self,
         queue: &wgpu::Queue,
