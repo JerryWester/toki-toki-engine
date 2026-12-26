@@ -12,6 +12,7 @@ pub mod effect;
 pub mod loader;
 pub mod object;
 pub mod particle;
+mod ribbon;
 pub mod trace;
 
 use std::collections::HashMap;

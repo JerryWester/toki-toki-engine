@@ -34,6 +34,8 @@ pub mod node_flags {
     pub const OUTLINE: u32 = 0x0010_0000;
     /// Type `0x104`: against the normal of the vertex.
     pub const INWARD: u32 = 0x0010_0000;
+    /// Type `0x203`: its colors and textures do not move up while the line gets shorter.
+    pub const KEEP_LENGTH: u32 = 0x0020_0000;
     pub const RANDOM_AXIS: u32 = 0x0040_0000;
     /// Type `0x200`: stands upright and faces the effect instead of the viewer.
     pub const UPRIGHT: u32 = 0x0100_0000;
@@ -182,6 +184,34 @@ pub enum EmitShape {
     None,
 }
 
+/// What only type `0x203` has, in the place of `angle` to `angle_speed_range`. From
+/// `xgcore.dll` (0x18004fe10 and 0x180051520); the decomp does not have these functions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EmpRibbon {
+    /// Frames that a point of the line lives (`+0x110`), with a random part (`+0x112`).
+    pub point_life: i16,
+    pub point_life_random: i16,
+    /// Frames between two points (`+0x114`).
+    pub interval: i16,
+    /// How the first point finds its side (`+0x118`): `0` turned with the velocity, `1`
+    /// level, anything else along x.
+    pub side: i8,
+    /// For each step between two points the shares of the two places and of their two
+    /// tangents (`+0x11c`, one more than the count at `+0x116`).
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// What only type `0x205` has, in the place of `axis` (`xgcore.dll` 0x1800564c0).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EmpRing {
+    /// Which way the ring looks (`+0x122`): `0` to the viewer, `1` to the middle of the
+    /// effect, `2` along the rotation of the node.
+    pub facing: i8,
+    /// Shares of the y and the x axis at each corner, the last one closes the ring
+    /// (`+0x124`, one more than the count at `+0x120`).
+    pub corners: Vec<[f32; 2]>,
+}
+
 /// One node in a `#EMP` particle tree (`EMP_NODE`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmpNode {
@@ -236,10 +266,8 @@ pub struct EmpNode {
     pub angle_speed: f32,
     pub angle_speed_range: f32,
     pub axis: [f32; 4],
-    /// Type `0x205` only, in the place of `axis`.
-    pub segment_count: i16,
-    /// Type `0x203` only (`+0x116`): extra points between two points of the line.
-    pub division_count: i16,
+    pub ribbon: Option<EmpRibbon>,
+    pub ring: Option<EmpRing>,
     /// Type `0x204`; the game draws the first mesh of the first group.
     pub mesh: Option<EmoModel>,
     pub children: Vec<EmpNode>,
@@ -360,6 +388,20 @@ fn parse_emp_texture(d: &[u8], off: usize) -> Result<EmpTexture> {
     })
 }
 
+/// `count` rows of numbers at `rel` behind the node, none if it has no such table.
+fn parse_rows<const N: usize>(
+    d: &[u8],
+    node: usize,
+    rel: u32,
+    count: usize,
+) -> Result<Vec<[f32; N]>> {
+    let start = node + rel as usize;
+    if rel == 0 || start + count * N * 4 > d.len() {
+        return Ok(Vec::new());
+    }
+    (0..count).map(|i| f32s_at(d, start + i * N * 4)).collect()
+}
+
 fn parse_node_list(
     d: &[u8],
     first_off: usize,
@@ -428,8 +470,8 @@ fn parse_node_list(
         let mut angle_speed = 0.0f32;
         let mut angle_speed_range = 0.0f32;
         let mut axis = [0.0, 0.0, 1.0, 0.0];
-        let mut segment_count = 0i16;
-        let mut division_count = 0i16;
+        let mut ribbon = None;
+        let mut ring = None;
         let mut mesh = None;
 
         if is_textured && cur + 0x120 <= d.len() {
@@ -459,7 +501,14 @@ fn parse_node_list(
             color_range = f32s_at(d, cur + 0xE0)?;
             color2 = f32s_at(d, cur + 0xF0)?;
             if kind == node_kind::RIBBON_203 {
-                division_count = i16_at(d, cur + 0x116)?;
+                let count = i16_at(d, cur + 0x116)?.max(0) as usize + 1;
+                ribbon = Some(EmpRibbon {
+                    point_life: i16_at(d, cur + 0x110)?,
+                    point_life_random: i16_at(d, cur + 0x112)?,
+                    interval: i16_at(d, cur + 0x114)?,
+                    side: u8_at(d, cur + 0x118)? as i8,
+                    weights: parse_rows(d, cur, u32_at(d, cur + 0x11C)?, count)?,
+                });
             }
             angle = f32_at(d, cur + 0x110)?;
             angle_range = f32_at(d, cur + 0x114)?;
@@ -480,7 +529,13 @@ fn parse_node_list(
 
             if cur + 0x130 <= d.len() {
                 axis = f32s_at(d, cur + 0x120)?;
-                segment_count = i16_at(d, cur + 0x120)?;
+            }
+            if kind == node_kind::CONE && cur + 0x128 <= d.len() {
+                let count = i16_at(d, cur + 0x120)?.max(0) as usize + 1;
+                ring = Some(EmpRing {
+                    facing: u8_at(d, cur + 0x122)? as i8,
+                    corners: parse_rows(d, cur, u32_at(d, cur + 0x124)?, count)?,
+                });
             }
             if kind == node_kind::MESH && cur + 0x138 <= d.len() {
                 let mesh_rel = u32_at(d, cur + 0x134)? as usize;
@@ -558,8 +613,8 @@ fn parse_node_list(
             angle_speed,
             angle_speed_range,
             axis,
-            segment_count,
-            division_count,
+            ribbon,
+            ring,
             mesh,
             children,
         });

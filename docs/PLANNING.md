@@ -216,7 +216,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 
 | Function | Needed for |
 |---|---|
-| `0x180048c30` in `xgcore.dll`, `EmParticleAnimation::Apply` | Particle modifiers (2D), all guesses today |
+| `xgcore.dll`: `EmParticleAnimation::Apply` 0x180048c30, ribbons 0x18004fe10 to 0x180054670, rings 0x180055ed0 to 0x180057fc0, type 0 nodes 0x180049b10 to 0x18004a370 | Particles (2D). The engine follows the DLL already; writing them here lets others check it. The normals (0x180054500) are not read yet |
 | `0x140100b70`, `MobAction::vf33` | Timing of vanish slicing (PR 42) |
 | `0x1400f5790` | Which skill actions `MobAction` treats specially (2B-1) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |

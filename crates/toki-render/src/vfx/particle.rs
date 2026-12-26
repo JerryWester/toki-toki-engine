@@ -4,28 +4,28 @@
 //!
 //! A particle is a tree of emitters with one emitter for each `EMP_NODE`. An emitter holds
 //! the live nodes made from its data, and each of these makes nodes in the emitters below.
-//! Guesses, because the decomp does not have the code: what the modifiers do
-//! ([`apply_modifier`]), the shape of the types `0x203` and `0x205`, and the short methods of
-//! the type `0` nodes.
+//! Not in the decomp yet and read from `xgcore.dll` instead: what the modifiers do
+//! ([`apply_modifier`]), the types `0x203` ([`super::ribbon`]) and `0x205`, and the short
+//! methods of the type `0` nodes. The normals of the types `0x203` and `0x205` are guesses.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use toki_formats::emd::TextureAddress;
 use toki_formats::emp::{
-    EmitShape, EmpAnimation, EmpFile, EmpNode, EmpTexture, EmpTextureMode, node_flags, node_kind,
-    tex_flags,
+    EmitShape, EmpAnimation, EmpFile, EmpNode, EmpRibbon, EmpRing, EmpTexture, EmpTextureMode,
+    node_flags, node_kind, tex_flags,
 };
 
 use crate::vfx::VfxVertex;
 use crate::vfx::effect::{EffectTransform, VfxCamera, VfxRng};
+use crate::vfx::ribbon::Ribbon;
 
 const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
 const ONE: i32 = 0x1_0000;
 /// Stands in for the pools of the game, which all effects share.
 const MAX_PARTICLE_NODES: usize = 4096;
-/// Points of the line of a `0x203` node. A guess.
-const MAX_LINE_POINTS: usize = 16;
 
 /// Live UV state of one textured layer (`EmParticleTexture`).
 #[derive(Clone)]
@@ -220,6 +220,8 @@ fn animate(rows: &mut [Vec4], data: &EmpAnimation, time: i32) {
 struct Instance {
     matrix: Mat4,
     position: Vec3,
+    /// Only modifiers with [`MOVES_SPACE`] change it.
+    velocity: Vec3,
 }
 
 impl Instance {
@@ -227,6 +229,7 @@ impl Instance {
         Self {
             matrix,
             position: matrix.w_axis.truncate(),
+            velocity: Vec3::ZERO,
         }
     }
 
@@ -262,6 +265,22 @@ struct Context<'a> {
     rng: &'a mut VfxRng,
     /// How many more nodes the particle may have.
     room: usize,
+    /// For the next [`Node::id`].
+    next_id: &'a mut u32,
+    /// Of the particle.
+    scale: f32,
+    /// Where the effect is.
+    origin: Vec3,
+    /// Every node follows the effect, so lines are kept in its space.
+    follows: bool,
+}
+
+/// The nodes that may have made the ones below them, with those above.
+#[derive(Clone, Copy)]
+struct Sources<'a> {
+    data: &'a EmpNode,
+    nodes: &'a [Node],
+    above: Option<&'a Sources<'a>>,
 }
 
 impl Context<'_> {
@@ -295,6 +314,9 @@ const COLOR2: usize = 4;
 
 /// One live node (`EmParticleNode` and the classes of its types).
 struct Node {
+    id: u32,
+    /// The node that made it, while that one lives.
+    source: Option<u32>,
     state: NodeState,
     looped: bool,
     /// Time until the next node starts.
@@ -313,14 +335,14 @@ struct Node {
     offsets: [Vec4; 5],
     modifiers: Vec<Modifier>,
     /// Type `0x102`: where on the outline the last node started, from 0 to 1.
-    outline: f32,
+    outline: Cell<f32>,
     spin_angle: f32,
     spin_speed_offset: f32,
     spin_reverse: bool,
     axis: Vec3,
     textures: Vec<TextureState>,
-    /// Type `0x203`: recent places in the world.
-    line: Vec<Vec3>,
+    /// Type `0x203`.
+    ribbon: Option<Ribbon>,
 }
 
 fn is_textured(data: &EmpNode) -> bool {
@@ -336,7 +358,7 @@ impl Node {
     fn new(
         data: &EmpNode,
         create: &Create,
-        source: Option<&EmpNode>,
+        source: Option<&Sources>,
         instance: Instance,
         context: &mut Context,
     ) -> Option<Self> {
@@ -365,6 +387,7 @@ impl Node {
         let life = i32::from(life) << 16;
         // The game repairs one kind of node of its files this way.
         let repaired = source.is_some_and(|s| {
+            let s = s.data;
             s.kind == node_kind::EMITTER_0
                 && s.name == "directional"
                 && data.kind == node_kind::AXIS_QUAD
@@ -378,7 +401,10 @@ impl Node {
             ONE
         };
 
+        *context.next_id += 1;
         let mut node = Self {
+            id: *context.next_id,
+            source: source.and_then(|s| s.nodes.first()).map(|n| n.id),
             state,
             looped: (data.node_flags & node_flags::LOOP) != 0 || repaired,
             emit_time: 0.0,
@@ -392,13 +418,13 @@ impl Node {
             rows: [Vec4::ZERO; 5],
             offsets: [Vec4::ZERO; 5],
             modifiers,
-            outline: 0.0,
+            outline: Cell::new(0.0),
             spin_angle: 0.0,
             spin_speed_offset: 0.0,
             spin_reverse: false,
             axis: Vec3::ZERO,
             textures,
-            line: Vec::new(),
+            ribbon: None,
         };
         if is_shape(data) && data.interval == 0 {
             // The first nodes start at once.
@@ -514,6 +540,14 @@ impl Node {
             _ => Vec3::ZERO,
         };
         self.update_rotation();
+        if data.kind == node_kind::RIBBON_203 {
+            let line = data.ribbon.as_ref()?;
+            let random = context.random_int(line.point_life_random.into());
+            let mut ribbon = Ribbon::new(line, random, self.life, self.looped);
+            self.life_step = ribbon.life_step(self.life);
+            ribbon.place_head(line, self.line_position(context), self.velocity);
+            self.ribbon = Some(ribbon);
+        }
         Some(())
     }
 
@@ -571,11 +605,31 @@ impl Node {
         self.time >= speed && self.state == NodeState::Running
     }
 
-    fn update(&mut self, data: &EmpNode, context: &mut Context) {
+    fn update(&mut self, data: &EmpNode, sources: Option<&Sources>, context: &mut Context) {
         let short = (data.node_flags & node_flags::POSITION_ONLY) != 0;
-        if self.advance(context.speed) {
+        let mut runs = self.advance(context.speed);
+        let source = self
+            .find_source(sources)
+            .filter(|s| s.state != NodeState::Finished);
+        if source.is_none() {
+            self.source = None;
+        }
+        if let (Some(ribbon), Some(line)) = (&mut self.ribbon, &data.ribbon)
+            && self.time >= context.speed
+        {
+            ribbon.age(context.speed);
+            if self.state == NodeState::Running {
+                ribbon.add_point(line, self.time);
+            } else if self.state == NodeState::Finished && ribbon.len() > 1 {
+                // Lives on until the line is gone.
+                self.state = NodeState::Running;
+                ribbon.end();
+                runs = true;
+            }
+        }
+        if runs {
             let previous = self.rows[LOCAL_POSITION];
-            self.animate(data, context);
+            self.animate(data, source, context);
             if is_textured(data) {
                 if short || (data.node_flags & node_flags::SIZES) == 0 {
                     self.rows[SIZE] = Vec3::splat(self.rows[SIZE].x).extend(0.0);
@@ -589,11 +643,13 @@ impl Node {
             }
             self.position +=
                 (self.rows[LOCAL_POSITION] - previous).truncate() + self.velocity * context.step;
+            self.instance.position += self.instance.velocity * context.step;
             if !short && !is_textured(data) {
                 self.update_shape_rotation(data);
             }
-            if data.kind == node_kind::RIBBON_203 {
-                self.update_line();
+            if let Some(line) = &data.ribbon {
+                self.update_rotation();
+                self.update_line(line, context);
             }
         }
         if !short && is_textured(data) && self.state == NodeState::Running {
@@ -604,13 +660,18 @@ impl Node {
         }
     }
 
-    fn animate(&mut self, data: &EmpNode, context: &Context) {
+    fn find_source<'a>(&self, sources: Option<&Sources<'a>>) -> Option<&'a Node> {
+        let id = self.source?;
+        sources?.nodes.iter().find(|n| n.id == id)
+    }
+
+    fn animate(&mut self, data: &EmpNode, source: Option<&Node>, context: &mut Context) {
         let share = (i64::from(self.time) * i64::from(self.life_step)) >> 16;
         let time = ((share * i64::from(100 << 16)) >> 16) as i32;
         let mut modifiers = std::mem::take(&mut self.modifiers);
         for (modifier, data) in modifiers.iter_mut().zip(&data.modifiers) {
             animate(&mut modifier.values, data, time);
-            apply_modifier(self, data.kind, modifier, context);
+            apply_modifier(self, data, modifier, source, context);
         }
         self.modifiers = modifiers;
         animate(&mut self.rows, &data.animation, time);
@@ -624,18 +685,24 @@ impl Node {
                 .transform_vector3(self.position * scale)
     }
 
-    /// A stand-in: the code that adds the points of a `0x203` node is not decompiled.
-    fn update_line(&mut self) {
-        let place = self.world_position(1.0);
-        if self
-            .line
-            .last()
-            .is_none_or(|p| p.distance_squared(place) > 1e-6)
-        {
-            self.line.push(place);
-            if self.line.len() > MAX_LINE_POINTS {
-                self.line.remove(0);
+    fn line_position(&self, context: &Context) -> Vec3 {
+        if context.follows {
+            self.position
+        } else {
+            self.world_position(context.scale)
+        }
+    }
+
+    fn update_line(&mut self, data: &EmpRibbon, context: &Context) {
+        let position = self.line_position(context);
+        let scale = if context.follows { 1.0 } else { context.scale };
+        let size = (self.rows[SIZE] + self.offsets[SIZE]) * scale;
+        if let Some(ribbon) = &mut self.ribbon {
+            if !ribbon.ended() {
+                ribbon.place_head(data, position, self.velocity);
+                ribbon.turn_head(self.rotation);
             }
+            ribbon.set_edges(size.x, size.z);
         }
     }
 
@@ -664,8 +731,26 @@ impl Node {
         count
     }
 
-    /// Where a new node starts and how fast it is (`Place` of the types).
-    fn place(&mut self, data: &EmpNode, rng: &mut VfxRng) -> (Vec3, Vec3) {
+    /// Where a new node starts and how fast it is (`Place` of the types). Type `0` asks the
+    /// node that made it; without an answer the new node starts where its maker is.
+    fn place(
+        &self,
+        data: &EmpNode,
+        sources: Option<&Sources>,
+        rng: &mut VfxRng,
+    ) -> Option<(Vec3, Vec3)> {
+        if is_shape(data) {
+            return Some(self.place_on_shape(data, rng));
+        }
+        if is_textured(data) {
+            return None;
+        }
+        let sources = sources?;
+        self.find_source(Some(sources))?
+            .place(sources.data, sources.above, rng)
+    }
+
+    fn place_on_shape(&self, data: &EmpNode, rng: &mut VfxRng) -> (Vec3, Vec3) {
         let size = self.rows[SIZE];
         let ranges = self.offsets[SIZE];
         match data.kind {
@@ -742,26 +827,25 @@ impl Node {
         (size.x, size.y)
     }
 
-    fn place_on_outline(&mut self, data: &EmpNode, rng: &mut VfxRng) -> Vec3 {
+    fn place_on_outline(&self, data: &EmpNode, rng: &mut VfxRng) -> Vec3 {
         let (width, height) = self.shape_size();
         let in_order = (data.node_flags & node_flags::OUTLINE) != 0;
         if data.emit_shape != EmitShape::None && in_order {
-            self.outline += data.emit_step;
-            if self.outline >= 1.0 {
-                self.outline -= 1.0;
-            }
+            let part = self.outline.get() + data.emit_step;
+            self.outline
+                .set(if part >= 1.0 { part - 1.0 } else { part });
         }
         match data.emit_shape {
             EmitShape::Circle => {
                 let mut part = rng.next_f32();
                 if in_order {
-                    part = self.outline;
+                    part = self.outline.get();
                 }
                 let (sine, cosine) = (part * std::f32::consts::TAU).sin_cos();
                 Vec3::new(sine * width, 0.0, -cosine * width)
             }
             EmitShape::Rectangle if in_order => {
-                let part = self.outline;
+                let part = self.outline.get();
                 let outline = width * 4.0 + height * 4.0;
                 let distance = part * outline;
                 let x = if part < (width * 2.0 + height) / outline {
@@ -812,33 +896,102 @@ impl Node {
     }
 }
 
-/// What a modifier does to its node. `EmParticleAnimation::Apply` (`0x180048c30`) is not
-/// decompiled, so everything here is a guess from how the effects look.
-fn apply_modifier(node: &mut Node, kind: u8, modifier: &Modifier, context: &Context) {
+/// `EMP_ANIMATION::flags` of a modifier: it moves the space of the node, not the node in it.
+const MOVES_SPACE: u8 = 1;
+/// Its point lies relative to the node that made this one.
+const FROM_SOURCE: u8 = 2;
+
+/// `EmParticleAnimation::Apply` (`xgcore.dll` 0x180048c30; the decomp does not have it yet).
+/// The other kinds do nothing.
+fn apply_modifier(
+    node: &mut Node,
+    data: &EmpAnimation,
+    modifier: &Modifier,
+    source: Option<&Node>,
+    context: &mut Context,
+) {
     let step = context.step;
-    let [v0, v1, v2] = std::array::from_fn(|i| modifier.values[i] + modifier.random_offsets[i]);
-    match kind {
-        1 => node.position += v0.truncate() * step,
-        2 => node.velocity += v0.truncate() * step,
-        3 | 11 => node.velocity *= (1.0 - v0.x * step).clamp(0.0, 1.0),
-        4 => node.velocity.y -= v0.x * step,
-        5 => node.velocity += v0.truncate().normalize_or_zero() * (v1.x * step),
-        7 => {
-            let speed = node.velocity.length();
-            if speed > 1e-5 {
-                node.velocity *= (speed + v1.x * step).max(0.0) / speed;
-            }
-        }
+    let [a, b, c] = std::array::from_fn(|i| modifier.values[i] + modifier.random_offsets[i]);
+    let (point, strength) = (a.truncate(), b.x);
+    let source = source.filter(|_| (data.flags & FROM_SOURCE) != 0);
+    // Where the point is.
+    let middle = point + source.map_or(Vec3::ZERO, |s| s.position);
+    let from_point = node.position - middle;
+    let accelerate = |by: Vec3| (by * (0.5 * step * step), by * step);
+    let (moved, faster) = match data.kind {
+        4 => (point.normalize_or_zero() * (strength * step), Vec3::ZERO),
+        5 => accelerate(point.normalize_or_zero() * strength),
+        6 => (
+            from_point.normalize_or_zero() * (strength * step),
+            Vec3::ZERO,
+        ),
+        7 => accelerate(from_point.normalize_or_zero() * strength),
+        8 => accelerate(-from_point * strength),
         9 => {
-            let phase = node.time as f32 / ONE as f32 * 0.15 * v2.y.max(1.0);
-            let amplitude = v1.truncate() * (0.25 * step);
-            node.position += Vec3::new(
-                phase.sin() * amplitude.x,
-                (phase * 1.3).cos() * amplitude.y,
-                (phase * 0.7).sin() * amplitude.z,
-            );
+            if b == Vec4::ZERO {
+                return;
+            }
+            let axis = b.truncate().normalize_or_zero();
+            if axis == Vec3::ZERO {
+                return;
+            }
+            let turned = Quat::from_axis_angle(axis, c.y * step * DEG_TO_RAD) * from_point;
+            // The game forgets to add the place of the source again.
+            let way = turned - (node.position - point);
+            (way, way.normalize_or_zero() * (c.x * step))
         }
-        _ => node.position += v0.truncate().normalize_or_zero() * (v1.x * step),
+        10 => {
+            let mut part = || context.rng.next_f32() - 0.5;
+            let way = Vec3::new(part(), part(), part()) * point;
+            node.position += way * (strength * step);
+            return;
+        }
+        11 => {
+            let left = (1.0 - a.x * step).max(0.0);
+            node.velocity *= left;
+            node.instance.velocity *= left;
+            return;
+        }
+        12 => {
+            let remaining = (node.life - node.time) as f32 / ONE as f32;
+            if remaining < 1.0 {
+                node.velocity *= remaining.max(0.0);
+                node.instance.velocity *= remaining.max(0.0);
+                return;
+            }
+            if (data.flags & FROM_SOURCE) != 0 && source.is_none() {
+                return;
+            }
+            // Arrives at the point at the end of its life when the strength is 1.
+            let time = remaining * step;
+            let (position, velocity) = if (data.flags & MOVES_SPACE) != 0 {
+                let space = source.map_or(context.origin, |s| s.instance.position);
+                (node.instance.position - space, node.instance.velocity)
+            } else {
+                (node.position, node.velocity)
+            };
+            if time <= 0.0 {
+                return;
+            }
+            let way = middle - position - velocity * time;
+            let (moved, faster) = accelerate(way * strength / (0.5 * time * time));
+            if (data.flags & MOVES_SPACE) != 0 {
+                node.instance.position += moved;
+                node.instance.velocity += faster;
+            } else {
+                node.position += moved;
+                node.velocity += faster;
+            }
+            return;
+        }
+        _ => return,
+    };
+    if (data.flags & MOVES_SPACE) != 0 {
+        node.instance.position += moved * context.scale;
+        node.instance.velocity += faster * context.scale;
+    } else {
+        node.position += moved;
+        node.velocity += faster;
     }
 }
 
@@ -892,7 +1045,7 @@ impl Emitter {
         &mut self,
         data: &EmpNode,
         create: &Create,
-        source: Option<&EmpNode>,
+        source: Option<&Sources>,
         instance: Instance,
         context: &mut Context,
     ) -> bool {
@@ -907,7 +1060,7 @@ impl Emitter {
         let mut made = true;
         if is_shape(data) {
             if node.state == NodeState::Running {
-                self.emit_shape(data, &mut node, context);
+                self.emit_shape(data, &mut node, source, context);
             }
         } else if !is_textured(data) {
             for child in &mut self.children {
@@ -919,10 +1072,13 @@ impl Emitter {
                     position: node.position,
                     ..*create
                 };
-                if (data.node_flags & node_flags::NO_PLACE) == 0 {
-                    (next.position, next.velocity) = node.place(data, context.rng);
+                if (data.node_flags & node_flags::NO_PLACE) == 0
+                    && let Some(place) = node.place(data, source, context.rng)
+                {
+                    (next.position, next.velocity) = place;
                 }
-                if !child.create_node(child_data, &next, Some(data), node.instance, context) {
+                let above = made_by(data, &node, source);
+                if !child.create_node(child_data, &next, Some(&above), node.instance, context) {
                     made = false;
                     break;
                 }
@@ -932,25 +1088,30 @@ impl Emitter {
         made
     }
 
-    fn update(&mut self, data: &EmpNode, context: &mut Context) {
+    fn update(&mut self, data: &EmpNode, sources: Option<&Sources>, context: &mut Context) {
         let shape = is_shape(data);
         if self.stopped && (shape || (data.node_flags & node_flags::LOOP) != 0) {
             for mut node in std::mem::take(&mut self.nodes) {
                 if is_textured(data) {
-                    self.emit_last(data, &mut node, context);
+                    self.emit_last(data, &mut node, sources, context);
                 }
             }
         }
         for node in &mut self.nodes {
-            node.update(data, context);
+            node.update(data, sources, context);
         }
 
         if self.root {
             self.update_finished();
         }
         self.children.retain(|child| !child.finished);
+        let below = Sources {
+            data,
+            nodes: &self.nodes,
+            above: sources,
+        };
         for child in &mut self.children {
-            child.update(&data.children[child.index], context);
+            child.update(&data.children[child.index], Some(&below), context);
         }
 
         let mut nodes = std::mem::take(&mut self.nodes);
@@ -958,16 +1119,16 @@ impl Emitter {
             NodeState::Waiting => true,
             NodeState::Running => {
                 if shape {
-                    if !self.emit_shape(data, node, context) {
+                    if !self.emit_shape(data, node, sources, context) {
                         self.stop();
                     }
                 } else if !is_textured(data) {
-                    self.emit_null(data, node, context);
+                    self.emit_null(data, node, sources, context);
                 }
                 true
             }
             NodeState::Finished => {
-                self.emit_last(data, node, context);
+                self.emit_last(data, node, sources, context);
                 false
             }
         });
@@ -975,7 +1136,13 @@ impl Emitter {
     }
 
     /// `EmParticleNodeEmitter::Emit`.
-    fn emit_shape(&mut self, data: &EmpNode, node: &mut Node, context: &mut Context) -> bool {
+    fn emit_shape(
+        &mut self,
+        data: &EmpNode,
+        node: &mut Node,
+        sources: Option<&Sources>,
+        context: &mut Context,
+    ) -> bool {
         let count = node.emit_count(data, context);
         for child in &mut self.children {
             if node.time < child.start {
@@ -983,13 +1150,19 @@ impl Emitter {
             }
             let child_data = &data.children[child.index];
             for _ in 0..count.min(child.room(child_data)) {
-                let (position, velocity) = node.place(data, context.rng);
+                let (position, velocity) = node.place_on_shape(data, context.rng);
                 let create = Create {
                     position,
                     velocity,
                     wait: 0,
                 };
-                if !child.create_node(child_data, &create, Some(data), node.instance, context) {
+                if !child.create_node(
+                    child_data,
+                    &create,
+                    Some(&made_by(data, node, sources)),
+                    node.instance,
+                    context,
+                ) {
                     return false;
                 }
             }
@@ -998,22 +1171,40 @@ impl Emitter {
     }
 
     /// `EmParticleNullEmitter::Emit`: one node of each emitter whose time has come.
-    fn emit_null(&mut self, data: &EmpNode, node: &mut Node, context: &mut Context) {
+    fn emit_null(
+        &mut self,
+        data: &EmpNode,
+        node: &mut Node,
+        sources: Option<&Sources>,
+        context: &mut Context,
+    ) {
         let before = node.time - context.speed;
         for child in &mut self.children {
             let child_data = &data.children[child.index];
             if before >= child.start || node.time < child.start || child.room(child_data) == 0 {
                 continue;
             }
-            let create = null_create(data, node, 0, context);
-            if !child.create_node(child_data, &create, Some(data), node.instance, context) {
+            let create = null_create(data, node, 0, sources, context);
+            if !child.create_node(
+                child_data,
+                &create,
+                Some(&made_by(data, node, sources)),
+                node.instance,
+                context,
+            ) {
                 return;
             }
         }
     }
 
     /// The nodes that start when a node has finished before their time (`EmitLast`).
-    fn emit_last(&mut self, data: &EmpNode, node: &mut Node, context: &mut Context) {
+    fn emit_last(
+        &mut self,
+        data: &EmpNode,
+        node: &mut Node,
+        sources: Option<&Sources>,
+        context: &mut Context,
+    ) {
         let count = if is_shape(data) {
             let count = i32::from(data.amount) + context.random_int(data.amount_random.into());
             if count == 0 {
@@ -1053,19 +1244,25 @@ impl Emitter {
                         continue;
                     }
                     let wait = child.start - node.time;
-                    (Some(null_create(data, node, wait, context)), 1)
+                    (Some(null_create(data, node, wait, sources, context)), 1)
                 }
             };
             for _ in 0..amount {
                 let create = create.unwrap_or_else(|| {
-                    let (position, velocity) = node.place(data, context.rng);
+                    let (position, velocity) = node.place_on_shape(data, context.rng);
                     Create {
                         position,
                         velocity,
                         wait: (child.start - node.time).max(0),
                     }
                 });
-                if !child.create_node(child_data, &create, Some(data), node.instance, context) {
+                if !child.create_node(
+                    child_data,
+                    &create,
+                    Some(&made_by(data, node, sources)),
+                    node.instance,
+                    context,
+                ) {
                     break;
                 }
             }
@@ -1075,6 +1272,9 @@ impl Emitter {
     fn stop(&mut self) {
         self.stopped = true;
         for child in &mut self.children {
+            for node in &mut child.nodes {
+                node.source = None;
+            }
             child.stop();
         }
     }
@@ -1119,13 +1319,29 @@ impl Emitter {
     }
 }
 
+/// What the nodes that `node` makes see above them.
+fn made_by<'a>(data: &'a EmpNode, node: &'a Node, above: Option<&'a Sources<'a>>) -> Sources<'a> {
+    Sources {
+        data,
+        nodes: std::slice::from_ref(node),
+        above,
+    }
+}
+
 /// Where a node of type `0` starts one below it.
-fn null_create(data: &EmpNode, node: &mut Node, wait: i32, context: &mut Context) -> Create {
-    let (position, velocity) = if (data.node_flags & node_flags::NO_PLACE) != 0 {
-        (node.position, node.velocity)
+fn null_create(
+    data: &EmpNode,
+    node: &Node,
+    wait: i32,
+    sources: Option<&Sources>,
+    context: &mut Context,
+) -> Create {
+    let place = if (data.node_flags & node_flags::NO_PLACE) == 0 {
+        node.place(data, sources, context.rng)
     } else {
-        node.place(data, context.rng)
+        None
     };
+    let (position, velocity) = place.unwrap_or((node.position, node.velocity));
     Create {
         position,
         velocity,
@@ -1142,6 +1358,7 @@ pub struct ParticleInstance {
     pub emp: Arc<EmpFile>,
     emitters: Vec<Emitter>,
     rng: VfxRng,
+    next_id: u32,
     stopped: bool,
     /// Whether a new effect of the same kind close by ends this one.
     pub replaceable: bool,
@@ -1160,11 +1377,16 @@ impl ParticleInstance {
         seed: u32,
     ) -> Self {
         let mut rng = VfxRng(seed);
+        let mut next_id = 0;
         let mut context = Context {
             speed: ONE,
             step: 0.0,
             rng: &mut rng,
             room: MAX_PARTICLE_NODES,
+            next_id: &mut next_id,
+            scale: transform.particle_scale,
+            origin: transform.particle_matrix().w_axis.truncate(),
+            follows: (transform.flags_a4 & toki_formats::eepk::flags20::UPDATE_MATRIX) != 0,
         };
         // In the game the nodes that start with the particle get the place of the effect in
         // its first update; here they have it from the start.
@@ -1187,6 +1409,7 @@ impl ParticleInstance {
             emp,
             emitters,
             rng,
+            next_id,
             stopped: false,
             replaceable: false,
             time_left: None,
@@ -1227,10 +1450,14 @@ impl ParticleInstance {
             step: step / 60.0,
             rng: &mut self.rng,
             room: MAX_PARTICLE_NODES.saturating_sub(nodes),
+            next_id: &mut self.next_id,
+            scale: self.transform.particle_scale,
+            origin: matrix.w_axis.truncate(),
+            follows: with_children,
         };
         self.emitters.retain(|emitter| !emitter.finished);
         for emitter in &mut self.emitters {
-            emitter.update(&self.emp.roots[emitter.index], &mut context);
+            emitter.update(&self.emp.roots[emitter.index], None, &mut context);
         }
         self.finished = self.emitters.is_empty();
     }
@@ -1248,6 +1475,14 @@ impl ParticleInstance {
             camera,
             away,
             scale: self.transform.particle_scale,
+            line_space: if (self.transform.flags_a4 & toki_formats::eepk::flags20::UPDATE_MATRIX)
+                != 0
+            {
+                self.transform.particle_matrix()
+                    * Mat4::from_scale(Vec3::splat(self.transform.particle_scale))
+            } else {
+                Mat4::IDENTITY
+            },
         };
         for emitter in &self.emitters {
             view.draw_emitter(&self.emp.roots[emitter.index], emitter, &mut batches);
@@ -1302,6 +1537,8 @@ struct DrawView<'a> {
     camera: &'a VfxCamera,
     away: Vec3,
     scale: f32,
+    /// From the space of the lines of `0x203` nodes to the world.
+    line_space: Mat4,
 }
 
 impl DrawView<'_> {
@@ -1361,10 +1598,13 @@ impl DrawView<'_> {
                 );
                 push_quad(batch, &quad.bend_normals(to_viewer), &look);
             }
-            node_kind::RIBBON_203 if node.line.len() >= 2 => {
-                self.push_line(node, &look, size.x, batch);
+            node_kind::RIBBON_203 => self.push_line(data, node, &look, batch),
+            node_kind::CONE => {
+                if let Some(ring) = &data.ring {
+                    let axes = self.ring_axes(ring.facing, position, node);
+                    push_ring(ring, position, axes, &look, batch);
+                }
             }
-            node_kind::CONE => push_ring(data, position, rotated, size, &look, batch),
             node_kind::MESH => {
                 let world = Mat4::from_translation(position)
                     * Mat4::from_mat3(glam::Mat3::from_mat4(rotated))
@@ -1391,35 +1631,70 @@ impl DrawView<'_> {
         }
     }
 
-    /// Type `0x203`, a strip along the last places of the node. A stand-in: the game's code
-    /// is not decompiled.
-    fn push_line(&self, node: &Node, look: &Look, half_width: f32, batch: &mut ParticleDrawBatch) {
-        let points = &node.line;
+    /// Type `0x203`, a strip along the last places of the node (`xgcore.dll` 0x180051520).
+    fn push_line(&self, data: &EmpNode, node: &Node, look: &Look, batch: &mut ParticleDrawBatch) {
+        let (Some(line), Some(ribbon)) = (&data.ribbon, &node.ribbon) else {
+            return;
+        };
         let base = batch.vertices.len() as u32;
-        for (i, &point) in points.iter().enumerate() {
-            let part = i as f32 / (points.len() - 1) as f32;
-            let next = points[(i + 1).min(points.len() - 1)];
-            let direction =
-                (next - points[(i + 1).min(points.len() - 1) - 1]).normalize_or(Vec3::Y);
-            let view = (self.camera.position - point).normalize_or(Vec3::Z);
-            let side = direction.cross(view).normalize_or(self.camera.right) * half_width;
-            let color = Vec4::from(look.lower)
-                .lerp(Vec4::from(look.upper), part)
-                .to_array();
-            let row = |uv: &[[f32; 2]; 4]| uv[0][1] + (uv[2][1] - uv[0][1]) * (1.0 - part);
-            for (corner, side) in [(0, -side), (1, side)] {
+        let whole = (data.node_flags & node_flags::KEEP_LENGTH) != 0;
+        let shift = self.away * data.depth_shift;
+        ribbon.for_each_pair(line, whole, |edges, part| {
+            let color = Vec4::from(look.upper).lerp(Vec4::from(look.lower), part);
+            let edges = edges.map(|e| self.line_space.transform_point3(e) + shift);
+            let tangent = (edges[1] - edges[0]).normalize_or(Vec3::X);
+            for (side, edge) in edges.iter().enumerate() {
                 batch.vertices.push(VfxVertex {
-                    position: (point + side).to_array(),
-                    normal: view.to_array(),
-                    tangent: direction.to_array(),
-                    uv0: [look.uv0[corner][0], row(&look.uv0)],
-                    uv1: [look.uv1[corner][0], row(&look.uv1)],
-                    color,
+                    position: edge.to_array(),
+                    normal: (-self.camera.forward).to_array(),
+                    tangent: tangent.to_array(),
+                    uv0: mix(look.uv0[side], look.uv0[side + 2], part),
+                    uv1: mix(look.uv1[side], look.uv1[side + 2], part),
+                    color: color.to_array(),
                 });
             }
-        }
-        push_strip_indices(batch, base, points.len() as u32 - 1);
+        });
+        let pairs = (batch.vertices.len() as u32 - base) / 2;
+        push_strip_indices(batch, base, pairs.saturating_sub(1));
     }
+
+    /// x, y and z of a `0x205` node (`xgcore.dll` 0x180057940, 0x180057a70 and 0x180057c60).
+    fn ring_axes(&self, facing: i8, position: Vec3, node: &Node) -> [Vec3; 3] {
+        let axes = match facing {
+            0 => {
+                let y = self.camera.up;
+                let z = (position - self.camera.position).normalize_or_zero();
+                [y.cross(z), y, z]
+            }
+            1 => {
+                let middle = node.instance.matrix.w_axis.truncate();
+                let z = (middle - position).normalize_or_zero();
+                let x = Vec3::Y.cross(z).normalize_or_zero();
+                [x, z.cross(x), z]
+            }
+            _ => {
+                let matrix = node.instance.matrix;
+                let rows = [matrix.x_axis, matrix.y_axis, matrix.z_axis].map(Vec4::truncate);
+                let [i, j, k] = rows.map(Vec3::normalize_or_zero);
+                let turn = |v: Vec3| {
+                    let v = node.rotation * v;
+                    i * v.x + j * v.y + k * v.z
+                };
+                let (x, y) = (turn(Vec3::X), turn(Vec3::Y));
+                let z = x.cross(y);
+                [
+                    x * rows[0].length(),
+                    y * rows[1].length(),
+                    z * rows[2].length(),
+                ]
+            }
+        };
+        axes.map(|axis| axis * self.scale)
+    }
+}
+
+fn mix(a: [f32; 2], b: [f32; 2], part: f32) -> [f32; 2] {
+    [0, 1].map(|i| a[i] * (1.0 - part) + b[i] * part)
 }
 
 fn batch_for<'a>(
@@ -1473,46 +1748,37 @@ fn push_strip_indices(batch: &mut ParticleDrawBatch, base: u32, count: u32) {
     }
 }
 
-/// Type `0x205`, a ring around the z axis of the node with the radii `size.x` and `size.z`.
-/// A stand-in: of the game's code only the spin and the number of vertices are known.
+/// Type `0x205`: a ring, or the side of a cone or a tube (`xgcore.dll` 0x1800564c0). The
+/// upper edge has the radius `size.x` and lies `2 * size.y` in front of the lower one, whose
+/// radius is `size.z`.
 fn push_ring(
-    data: &EmpNode,
+    data: &EmpRing,
     position: Vec3,
-    matrix: Mat4,
-    size: Vec3,
+    [x, y, z]: [Vec3; 3],
     look: &Look,
     batch: &mut ParticleDrawBatch,
 ) {
-    let segments = data.segment_count.clamp(3, 64) as u32;
-    let axes = glam::Mat3::from_mat4(matrix);
-    let outer = size.x.abs();
-    let inner = if size.z < 0.0 {
-        (outer + size.z).max(0.0)
-    } else {
-        size.z
-    };
+    let segments = data.corners.len().saturating_sub(1);
     let base = batch.vertices.len() as u32;
-    for i in 0..=segments {
-        let part = i as f32 / segments as f32;
-        let (sine, cosine) = (part * std::f32::consts::TAU).sin_cos();
-        let radial = axes * Vec3::new(cosine, sine, 0.0);
-        let depth = axes.z_axis * size.y;
-        let column = |uv: &[[f32; 2]; 4]| uv[0][0] + (uv[1][0] - uv[0][0]) * part;
+    let height = z * (look.size.y * 2.0);
+    for (i, corner) in data.corners.iter().enumerate() {
+        let part = i as f32 / segments.max(1) as f32;
+        let radial = y * corner[0] + x * corner[1];
         for (row, place, color) in [
-            (0, radial * outer + depth, look.upper),
-            (2, radial * inner - depth, look.lower),
+            (0, radial * look.size.x + height, look.upper),
+            (2, radial * look.size.z, look.lower),
         ] {
             batch.vertices.push(VfxVertex {
                 position: (position + place).to_array(),
-                normal: axes.z_axis.normalize_or(Vec3::Z).to_array(),
+                normal: z.normalize_or(Vec3::Z).to_array(),
                 tangent: radial.normalize_or(Vec3::X).to_array(),
-                uv0: [column(&look.uv0), look.uv0[row][1]],
-                uv1: [column(&look.uv1), look.uv1[row][1]],
+                uv0: mix(look.uv0[row], look.uv0[row + 1], part),
+                uv1: mix(look.uv1[row], look.uv1[row + 1], part),
                 color,
             });
         }
     }
-    push_strip_indices(batch, base, segments);
+    push_strip_indices(batch, base, segments as u32);
 }
 
 /// Type `0x204`. The game gives its shader the colors and the parts of the textures as
@@ -1608,8 +1874,8 @@ mod tests {
             angle_speed: 0.0,
             angle_speed_range: 0.0,
             axis: [0.0, 0.0, 1.0, 0.0],
-            segment_count: 16,
-            division_count: 0,
+            ribbon: None,
+            ring: None,
             mesh: None,
             children: Vec::new(),
         }
@@ -1850,10 +2116,16 @@ mod tests {
             step: 0.0,
             rng: &mut rng,
             room: 1,
+            next_id: &mut 0,
+            scale: 1.0,
+            origin: Vec3::ZERO,
+            follows: false,
         };
         let instance = Instance::new(Mat4::IDENTITY);
-        let mut node = Node::new(data, &Create::default(), None, instance, &mut context).unwrap();
-        (0..count).map(|_| node.place(data, &mut rng)).collect()
+        let node = Node::new(data, &Create::default(), None, instance, &mut context).unwrap();
+        (0..count)
+            .map(|_| node.place_on_shape(data, &mut rng))
+            .collect()
     }
 
     #[test]
@@ -1899,6 +2171,135 @@ mod tests {
         for pair in points.windows(2) {
             assert!((pair[0].0.distance(pair[1].0) - 1.0).abs() < 1e-3);
         }
+    }
+
+    fn modifier(kind: u8, flags: u8, values: &[(u8, u8, f32)]) -> EmpAnimation {
+        let track = |&(parameter, component, value): &(u8, u8, f32)| EmpTrack {
+            parameter,
+            component,
+            interpolation: EmpInterpolation::Linear,
+            looped: false,
+            random_range: 0.0,
+            duration: 101,
+            keys: vec![0],
+            values: vec![value],
+        };
+        EmpAnimation {
+            kind,
+            flags,
+            tracks: values.iter().map(track).collect(),
+        }
+    }
+
+    /// Position and velocity of a node with this modifier after some frames.
+    fn modified(modifier: EmpAnimation, start: Vec3, frames: usize) -> (Vec3, Vec3) {
+        let mut root = dummy_node("plane", node_kind::BILLBOARD, 62, 0, 1);
+        root.position = start.extend(0.0).to_array();
+        root.modifiers.push(modifier);
+        let mut inst = particle(root);
+        for _ in 0..frames {
+            inst.update(1.0);
+        }
+        let node = &inst.emitters[0].nodes[0];
+        (node.position, node.velocity)
+    }
+
+    #[test]
+    fn modifiers_move_and_accelerate() {
+        // Only the direction of the first value counts.
+        let along_y = [(0, 1, 5.0), (1, 0, 6.0)];
+        let (position, velocity) = modified(modifier(4, 0, &along_y), Vec3::ZERO, 30);
+        assert!((position - Vec3::Y * 3.0).length() < 1e-3, "{position:?}");
+        assert_eq!(velocity, Vec3::ZERO);
+        let (position, velocity) = modified(modifier(5, 0, &along_y), Vec3::ZERO, 30);
+        assert!((velocity - Vec3::Y * 3.0).length() < 1e-3, "{velocity:?}");
+        // As in the game the new velocity counts at once: half a step ahead twice over.
+        assert!((position.y - 0.8).abs() < 1e-3, "{position:?}");
+    }
+
+    #[test]
+    fn swirl_goes_around_its_axis() {
+        let around_y = [(1, 1, 1.0), (2, 1, 90.0)];
+        let (position, _) = modified(modifier(9, 0, &around_y), Vec3::X * 2.0, 60);
+        assert!(
+            (position - Vec3::NEG_Z * 2.0).length() < 1e-2,
+            "{position:?}"
+        );
+    }
+
+    #[test]
+    fn homing_arrives_at_the_end_of_the_life() {
+        let to_point = [(0, 0, 1.0), (0, 1, 2.0), (1, 0, 1.0)];
+        let (position, _) = modified(modifier(12, 0, &to_point), Vec3::ZERO, 60);
+        assert!(
+            position.distance(Vec3::new(1.0, 2.0, 0.0)) < 0.2,
+            "{position:?}"
+        );
+    }
+
+    /// The nodes below a type `0` node start from the shape that made it.
+    #[test]
+    fn null_node_asks_its_maker_for_the_place() {
+        let mut root = dummy_node("cone", node_kind::EMITTER_0, 20, 5, 1);
+        root.emit = [(2.0, 0.0), (3.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let mut null = dummy_node("null", node_kind::EMPTY, 10, 0, 1);
+        null.position = [50.0, 0.0, 0.0, 0.0];
+        null.children
+            .push(dummy_node("child", node_kind::BILLBOARD, 20, 0, 1));
+        root.children.push(null);
+        let mut inst = particle(root);
+        inst.update(1.0);
+        let node = &inst.emitters[0].children[0].children[0].nodes[0];
+        assert!((node.position - Vec3::Y * 2.0).length() < 1e-4);
+        assert!((node.velocity - Vec3::Y * 3.0).length() < 1e-4);
+    }
+
+    #[test]
+    fn line_lives_on_until_its_points_are_gone() {
+        let mut root = dummy_node("line", node_kind::RIBBON_203, 5, 0, 1);
+        root.ribbon = Some(EmpRibbon {
+            point_life: 3,
+            point_life_random: 0,
+            interval: 1,
+            side: 0,
+            weights: vec![[1.0, 0.0, 0.0, 0.0]],
+        });
+        root.modifiers
+            .push(modifier(4, 0, &[(0, 1, 1.0), (1, 0, 6.0)]));
+        let mut inst = particle(root);
+        let pairs: Vec<_> = (0..8)
+            .map(|_| {
+                inst.update(1.0);
+                let batches = inst.build_batches(&camera());
+                batches.first().map_or(0, |b| b.vertices.len() / 2)
+            })
+            .collect();
+        // The first frame makes the second point; the fifth is the end of the life.
+        assert_eq!(pairs, [2, 3, 3, 3, 2, 0, 0, 0]);
+        assert!(inst.finished);
+    }
+
+    #[test]
+    fn ring_has_an_upper_and_a_lower_radius() {
+        let mut root = dummy_node("ring", node_kind::CONE, 50, 0, 1);
+        root.node_flags = node_flags::SIZES;
+        (root.size_x, root.size_y, root.size_z) = (3.0, 0.5, 1.0);
+        root.ring = Some(EmpRing {
+            facing: 2,
+            corners: vec![[0.0, 1.0], [1.0, 0.0], [0.0, -1.0]],
+        });
+        let mut inst = particle(root);
+        inst.update(1.0);
+        let batch = &inst.build_batches(&camera())[0];
+        assert_eq!((batch.vertices.len(), batch.indices.len()), (6, 12));
+        let places: Vec<_> = batch
+            .vertices
+            .iter()
+            .map(|v| Vec3::from(v.position))
+            .collect();
+        assert!((places[0] - Vec3::new(3.0, 0.0, 1.0)).length() < 1e-4);
+        assert!((places[1] - Vec3::X).length() < 1e-4);
+        assert!((places[2] - Vec3::new(0.0, 3.0, 1.0)).length() < 1e-4);
     }
 
     #[test]

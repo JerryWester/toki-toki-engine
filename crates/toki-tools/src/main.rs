@@ -1248,7 +1248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         })
                                         .collect();
                                     println!(
-                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} start={}+{} iv={}+{} max={} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} seg={} mat={mat_info} tex={tex_info:?} ch={}",
+                                        "{pad}node '{}' kind={:#x} nflags={:#x} life={}+{} start={}+{} iv={}+{} max={} amt={}+{} emit={:?} pos={:?}+{:?} rot={:?}+{:?} size=({},{},{})+({},{},{}) col={:?} col2={:?} ring={:?} mat={mat_info} tex={tex_info:?} ch={}",
                                         n.name,
                                         n.kind,
                                         n.node_flags,
@@ -1274,7 +1274,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         n.size_z_range,
                                         n.color,
                                         n.color2,
-                                        n.segment_count,
+                                        n.ring.as_ref().map(|r| (r.facing, r.corners.len())),
                                         n.children.len()
                                     );
                                     for tr in &n.animation.tracks {
