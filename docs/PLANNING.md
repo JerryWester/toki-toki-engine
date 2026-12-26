@@ -65,7 +65,7 @@ The first plan's Tier 1 is done, apart from the leftovers named here.
 | 1G Rollback sessions | Merged for desktop | No record of a try between two machines; web on hold |
 | 2A Damage, reactions, grabs | Merged and corrected (PR 45), not playtested | See "Finish first", then 2G |
 | 2D Effects | Merged and reworked (PR 45), not playtested | See "Finish first"; leftovers in `PLACEHOLDERS.md` 3.3 |
-| 2F Character stats | Ported, level 199 only, not compared with the running game | Super Souls, equipment, choosing a level |
+| 2F Character stats | Ported, level 199 only; health and ki match the game, damage and stamina not compared | Super Souls, equipment, choosing a level |
 
 The decomp has moved too. The game code behind projectiles (2B), secondary
 physics (2E), character stats (2F), the CPU opponent (3B) and the battle intro

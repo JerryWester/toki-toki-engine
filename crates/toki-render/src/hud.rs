@@ -81,8 +81,12 @@ fn fighter_lines(f: &Fighter) -> Vec<String> {
             f.max_health * HEALTH_SHOWN
         ),
         // Rounded down, so that a cost never looks affordable too early.
-        format!("KI {:.0}/{:.0}", f.ki.floor(), f.max_ki),
-        format!("STAMINA {:.0}/{:.0}", f.stamina.floor(), f.max_stamina),
+        format!("KI {:.0}/{:.0}", f.ki.floor(), f.max_ki.floor()),
+        format!(
+            "STAMINA {:.0}/{:.0}",
+            f.stamina.floor(),
+            f.max_stamina.floor()
+        ),
     ]
 }
 

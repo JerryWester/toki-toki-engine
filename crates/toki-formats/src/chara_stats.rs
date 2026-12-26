@@ -12,6 +12,13 @@ use crate::{FormatError, Result};
 pub const LEVEL_PARAM_PATH: &str = "data/system/level_character_parameter.lcp";
 /// Values that are the same for every fighter.
 pub const BATTLE_SETTING_PATH: &str = "data/system/setting.stg";
+/// The most ki and stamina a fighter can have (`EventMobSpec::ApplyStats`).
+const GAUGE_LIMIT: f32 = 1500.0;
+/// Which of the two groups of the `.psc` a battle uses. The game takes 1 in some
+/// battle modes (9 to 16, 26, 28 and 29 in 0x140850b50) and 0 in the others.
+/// Which modes those are is not known, but the health and ki that its scouter
+/// shows for Goku and Vegeta at level 199 are those of group 1.
+const PSC_GROUP: usize = 1;
 /// The level of every fighter, until there is a way to choose one.
 pub const FIGHTER_LEVEL: u32 = 199;
 
@@ -109,14 +116,14 @@ fn costume_specs(psc: &[u8], chara: i32) -> Result<impl Iterator<Item = usize> +
     let groups = u32_at(psc, 0x10)? as usize;
     let table_len = count.saturating_mul(groups).saturating_mul(PSC_ENTRY_SIZE);
     check(psc, start, table_len)?;
-    // The specs of all entries follow the entry table in order. This reads the
-    // first group, which is for battles offline.
+    // The specs of all entries follow the entry table in order.
     let mut spec = start + table_len;
     let mut found = 0;
-    for i in 0..count {
+    let group = PSC_GROUP.min(groups.saturating_sub(1)) * count;
+    for i in 0..count * groups {
         let entry = start + i * PSC_ENTRY_SIZE;
         let specs = u32_at(psc, entry + 4)? as usize;
-        if i32_at(psc, entry)? == chara {
+        if i >= group && i32_at(psc, entry)? == chara {
             check(psc, spec, specs.saturating_mul(PSC_SPEC_SIZE))?;
             found = specs;
             break;
@@ -186,9 +193,9 @@ pub fn chara_stats(
     };
     Ok(Some(CharaStats {
         health: stat(0x18, 0)?,
-        ki: stat(0x20, 1)?,
+        ki: stat(0x20, 1)?.min(GAUGE_LIMIT),
         ki_gain: stat(0x24, 2)?,
-        stamina: stat(0x34, 3)?,
+        stamina: stat(0x34, 3)?.min(GAUGE_LIMIT),
         stamina_recovery_move: recovery(0x38)?,
         stamina_recovery_air: recovery(0x3C)?,
         stamina_recovery_ground: recovery(0x40)?,
@@ -220,14 +227,18 @@ mod tests {
         d
     }
 
-    /// Character 5 with costumes 0 and 3. Every rate of the second is 0.5.
+    /// Character 5 with costumes 0 and 3 in the second group, where every rate of
+    /// the second costume is 0.5. The first group has one costume, 7.
     fn psc() -> Vec<u8> {
-        let start = 20 + PSC_ENTRY_SIZE;
-        let mut d = header(b"#PSC", 20, 1, start + 2 * PSC_SPEC_SIZE);
-        put(&mut d, 0x10, 1i32.to_le_bytes());
-        put(&mut d, 20, 5i32.to_le_bytes());
-        put(&mut d, 24, 2i32.to_le_bytes());
-        let second = start + PSC_SPEC_SIZE;
+        let start = 20 + 2 * PSC_ENTRY_SIZE;
+        let mut d = header(b"#PSC", 20, 1, start + 3 * PSC_SPEC_SIZE);
+        put(&mut d, 0x10, 2i32.to_le_bytes());
+        for (entry, specs) in [(20, 1i32), (20 + PSC_ENTRY_SIZE, 2)] {
+            put(&mut d, entry, 5i32.to_le_bytes());
+            put(&mut d, entry + 4, specs.to_le_bytes());
+        }
+        put(&mut d, start, 7i32.to_le_bytes());
+        let second = start + 2 * PSC_SPEC_SIZE;
         put(&mut d, second, 3i32.to_le_bytes());
         for o in (0x18..0x80).step_by(4) {
             put(&mut d, second + o, 0.5f32.to_le_bytes());
@@ -263,6 +274,17 @@ mod tests {
         );
         assert_eq!((s.ground_speed, s.boost_start_speed), (322.5, 327.0));
         assert_eq!(s.stamina_break, 8.0);
+    }
+
+    #[test]
+    fn ki_and_stamina_have_a_limit() {
+        let mut lcp = lcp();
+        for value in [0, 1, 3] {
+            let o = 16 + 3 * LCP_ENTRY_SIZE + value * 4;
+            put(&mut lcp, o, 2000.0f32.to_le_bytes());
+        }
+        let s = chara_stats(&psc(), &lcp, 5, 0, 1).unwrap().unwrap();
+        assert_eq!((s.health, s.ki, s.stamina), (2000.0, 1500.0, 1500.0));
     }
 
     #[test]

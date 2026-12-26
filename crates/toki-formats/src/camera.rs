@@ -235,6 +235,7 @@ mod tests {
     #[test]
     fn finds_the_camera_ids_of_a_costume() {
         // Two characters in two groups; the first has one spec, the other two.
+        // The second group counts.
         let specs = 0x14 + 4 * PSC_ENTRY_SIZE;
         let mut d = header(b"#PSC", 0x14, 2, specs + 6 * PSC_SPEC_SIZE);
         put(&mut d, 0x10, 2);
@@ -244,7 +245,7 @@ mod tests {
         }
         for i in 0..6 {
             let o = specs + i * PSC_SPEC_SIZE;
-            put(&mut d, o, if i == 2 { 4 } else { 0 });
+            put(&mut d, o, if i == 5 { 4 } else { 0 });
             put(&mut d, o + 0x08, 10 + i as i32);
             put(&mut d, o + 0x0C, 20);
             put(&mut d, o + 0x14, 30);
@@ -254,9 +255,9 @@ mod tests {
                 .unwrap()
                 .map(|ids| (ids.usual, ids.giant, ids.huge))
         };
-        assert_eq!(usual(3, 0), Some((10, 20, 30)));
-        assert_eq!(usual(5, 4), Some((12, 20, 30)));
-        assert_eq!(usual(5, 9), Some((11, 20, 30)));
+        assert_eq!(usual(3, 0), Some((13, 20, 30)));
+        assert_eq!(usual(5, 4), Some((15, 20, 30)));
+        assert_eq!(usual(5, 9), Some((14, 20, 30)));
         assert_eq!(usual(1, 0), None);
     }
 

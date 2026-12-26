@@ -1534,7 +1534,8 @@ fn report_hitboxes(
                 whiffs.push(action);
             } else {
                 let lost = (stats.health - world.fighters[1].health) * toki_sim::HEALTH_SHOWN;
-                damage.push(format!("{action}: {lost:.0}"));
+                // The game shows it without a fraction.
+                damage.push(format!("{action}: {:.0}", lost.floor()));
             }
         }
         println!(
