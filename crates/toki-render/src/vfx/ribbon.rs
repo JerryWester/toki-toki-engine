@@ -2,7 +2,7 @@
 //!
 //! The decomp has no code for this type yet; this follows `xgcore.dll` itself:
 //! 0x18004fe10 (start), 0x180050010 (update), 0x180053b80 (new points), 0x180053bf0 (the
-//! first point), 0x180054410 (ages) and 0x180051520 (vertices).
+//! first point), 0x180054410 (ages), 0x180054500 (normals) and 0x180053010 (vertices).
 
 use std::collections::VecDeque;
 
@@ -21,6 +21,20 @@ struct Point {
     /// Towards the older points and not of length 1.
     tangent: Vec3,
     edges: [Vec3; 2],
+    /// Of the two edges. They lean outwards, so that the line looks round.
+    normals: [Vec3; 2],
+}
+
+/// One end of a piece of the line, as wide as the line is there.
+#[derive(Debug, Clone, Copy)]
+pub struct Pair {
+    pub edges: [Vec3; 2],
+    /// Not of length 1 between two points.
+    pub normals: [Vec3; 2],
+    /// Along the line and not of length 1.
+    pub tangent: Vec3,
+    /// Place along the line from 0 to 1.
+    pub part: f32,
 }
 
 /// The places where a node has been, the newest one first.
@@ -45,6 +59,13 @@ fn shortest_arc(from: Vec3, to: Vec3) -> Quat {
         rotation.normalize()
     } else {
         Quat::IDENTITY
+    }
+}
+
+impl Point {
+    fn set_normals(&mut self) {
+        let up = self.tangent.cross(self.side);
+        self.normals = [up - self.side, up + self.side].map(Vec3::normalize_or_zero);
     }
 }
 
@@ -112,7 +133,8 @@ impl Ribbon {
         self.next_time = self.next_time.wrapping_add(data.interval);
     }
 
-    /// Puts the first point where the node is and bends the line there.
+    /// Puts the first point where the node is and bends the line there. Below three points
+    /// the game keeps the normals that were in its memory before; here they are the right ones.
     pub fn place_head(&mut self, data: &EmpRibbon, position: Vec3, velocity: Vec3) {
         let mut head = Point {
             position,
@@ -130,6 +152,7 @@ impl Ribbon {
                     _ => {}
                 }
             }
+            head.set_normals();
             self.points[0] = head;
             return;
         }
@@ -140,6 +163,7 @@ impl Ribbon {
             previous.tangent.normalize_or_zero(),
             head.tangent.normalize_or_zero(),
         ) * previous.side;
+        head.set_normals();
         self.points[0] = head;
 
         if self.points.len() > 2 {
@@ -158,13 +182,14 @@ impl Ribbon {
             );
             self.points[1].tangent = tangent;
             self.points[1].side = turn * previous.side;
+            self.points[1].set_normals();
             if self.points.len() == 3 {
                 self.points[2].tangent = turn.inverse() * self.points[2].tangent;
             }
         }
     }
 
-    /// The rotation of the node turns the line around.
+    /// The rotation of the node turns the line around, but not its normals.
     pub fn turn_head(&mut self, rotation: Quat) {
         self.points[0].side = rotation * self.points[0].side;
     }
@@ -179,14 +204,9 @@ impl Ribbon {
         }
     }
 
-    /// Calls `out` for each pair of vertices with its place along the line from 0 to 1.
+    /// Calls `out` for each pair of vertices.
     /// `whole`: the line keeps its look while it gets shorter at the end.
-    pub fn for_each_pair(
-        &self,
-        data: &EmpRibbon,
-        whole: bool,
-        mut out: impl FnMut([Vec3; 2], f32),
-    ) {
+    pub fn for_each_pair(&self, data: &EmpRibbon, whole: bool, mut out: impl FnMut(Pair)) {
         let count = self.points.len();
         if count < 2 {
             return;
@@ -194,13 +214,20 @@ impl Ribbon {
         let whole = whole && self.count_at_end > 1;
         let total = if whole { self.count_at_end } else { count };
         let step = 1.0 / (total - 1) as f32;
-        let substep = step / data.weights.len().max(1) as f32;
+        let share = 1.0 / data.weights.len().max(1) as f32;
         for i in 0..count - 1 {
             let (a, b) = (&self.points[i], &self.points[i + 1]);
             for (k, w) in data.weights.iter().enumerate() {
                 let bend = a.tangent * w[2] + b.tangent * w[3];
                 let edges = [0, 1].map(|e| a.edges[e] * w[0] + b.edges[e] * w[1] + bend);
-                out(edges, i as f32 * step + k as f32 * substep);
+                // Straight between the two points, unlike the edges.
+                let between = k as f32 * share;
+                out(Pair {
+                    edges,
+                    normals: [0, 1].map(|e| a.normals[e].lerp(b.normals[e], between)),
+                    tangent: a.tangent.lerp(b.tangent, between),
+                    part: (i as f32 + between) * step,
+                });
             }
         }
         let last = if whole {
@@ -208,7 +235,13 @@ impl Ribbon {
         } else {
             1.0
         };
-        out(self.points[count - 1].edges, last);
+        let end = &self.points[count - 1];
+        out(Pair {
+            edges: end.edges,
+            normals: end.normals,
+            tangent: end.tangent,
+            part: last,
+        });
     }
 }
 
@@ -249,10 +282,10 @@ mod tests {
         let places: Vec<_> = ribbon.points.iter().map(|p| p.position.x).collect();
         assert_eq!(places, [9.0, 8.0, 7.0]);
         let mut parts = Vec::new();
-        ribbon.for_each_pair(&data(), true, |_, part| parts.push(part));
+        ribbon.for_each_pair(&data(), true, |pair| parts.push(pair.part));
         assert!((parts[2] - 2.0 / 3.0).abs() < 1e-6, "{parts:?}");
         parts.clear();
-        ribbon.for_each_pair(&data(), false, |_, part| parts.push(part));
+        ribbon.for_each_pair(&data(), false, |pair| parts.push(pair.part));
         assert_eq!(parts, [0.0, 0.5, 1.0]);
     }
 
@@ -262,11 +295,36 @@ mod tests {
         let mut ribbon = Ribbon::new(&data(), 0, 20 * ONE, false);
         ribbon.place_head(&data(), Vec3::ZERO, Vec3::Z);
         run(&mut ribbon, 1..6, Vec3::Z);
-        ribbon.for_each_pair(&data(), false, |[left, right], _| {
+        ribbon.for_each_pair(&data(), false, |pair| {
+            let [left, right] = pair.edges;
             let across = right - left;
             assert!((across.length() - 1.0).abs() < 1e-4, "{across:?}");
             assert!(across.dot(Vec3::Z).abs() < 1e-4, "{across:?}");
         });
+    }
+
+    /// The two edges look away from each other and from the same face of the line.
+    #[test]
+    fn normals_lean_outwards() {
+        let mut ribbon = Ribbon::new(&data(), 0, 20 * ONE, false);
+        ribbon.place_head(&data(), Vec3::ZERO, Vec3::Z);
+        run(&mut ribbon, 1..6, Vec3::Z);
+        let mut data = data();
+        data.weights.push([0.5, 0.5, 0.0, 0.0]);
+        let mut pairs = 0;
+        ribbon.for_each_pair(&data, false, |pair| {
+            let across = pair.edges[1] - pair.edges[0];
+            let face = pair.tangent.cross(across);
+            let [left, right] = pair.normals;
+            assert!((left.dot(across) + 0.5f32.sqrt()).abs() < 1e-4, "{pair:?}");
+            assert!((right.dot(across) - 0.5f32.sqrt()).abs() < 1e-4, "{pair:?}");
+            assert!(left.dot(face) > 0.0 && right.dot(face) > 0.0, "{pair:?}");
+            assert!(left.dot(pair.tangent).abs() < 1e-4, "{pair:?}");
+            // The tangent goes back along the way of the node.
+            assert!((pair.tangent + Vec3::Z).length() < 1e-4, "{pair:?}");
+            pairs += 1;
+        });
+        assert_eq!(pairs, 7);
     }
 
     #[test]

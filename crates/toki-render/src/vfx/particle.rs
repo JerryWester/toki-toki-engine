@@ -6,7 +6,7 @@
 //! the live nodes made from its data, and each of these makes nodes in the emitters below.
 //! Not in the decomp yet and read from `xgcore.dll` instead: what the modifiers do
 //! ([`apply_modifier`]), the types `0x203` ([`super::ribbon`]) and `0x205`, and the short
-//! methods of the type `0` nodes. The normals of the types `0x203` and `0x205` are guesses.
+//! methods of the type `0` nodes.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -643,13 +643,17 @@ impl Node {
             }
             self.position +=
                 (self.rows[LOCAL_POSITION] - previous).truncate() + self.velocity * context.step;
-            self.instance.position += self.instance.velocity * context.step;
+            if !short {
+                self.instance.position += self.instance.velocity * context.step;
+            }
             if !short && !is_textured(data) {
                 self.update_shape_rotation(data);
             }
             if let Some(line) = &data.ribbon {
-                self.update_rotation();
-                self.update_line(line, context);
+                if !short {
+                    self.update_rotation();
+                }
+                self.update_line(line, short, context);
             }
         }
         if !short && is_textured(data) && self.state == NodeState::Running {
@@ -693,14 +697,16 @@ impl Node {
         }
     }
 
-    fn update_line(&mut self, data: &EmpRibbon, context: &Context) {
+    fn update_line(&mut self, data: &EmpRibbon, short: bool, context: &Context) {
         let position = self.line_position(context);
         let scale = if context.follows { 1.0 } else { context.scale };
         let size = (self.rows[SIZE] + self.offsets[SIZE]) * scale;
         if let Some(ribbon) = &mut self.ribbon {
             if !ribbon.ended() {
                 ribbon.place_head(data, position, self.velocity);
-                ribbon.turn_head(self.rotation);
+                if !short {
+                    ribbon.turn_head(self.rotation);
+                }
             }
             ribbon.set_edges(size.x, size.z);
         }
@@ -1631,7 +1637,7 @@ impl DrawView<'_> {
         }
     }
 
-    /// Type `0x203`, a strip along the last places of the node (`xgcore.dll` 0x180051520).
+    /// Type `0x203`, a strip along the last places of the node (`xgcore.dll` 0x180053010).
     fn push_line(&self, data: &EmpNode, node: &Node, look: &Look, batch: &mut ParticleDrawBatch) {
         let (Some(line), Some(ribbon)) = (&data.ribbon, &node.ribbon) else {
             return;
@@ -1639,14 +1645,18 @@ impl DrawView<'_> {
         let base = batch.vertices.len() as u32;
         let whole = (data.node_flags & node_flags::KEEP_LENGTH) != 0;
         let shift = self.away * data.depth_shift;
-        ribbon.for_each_pair(line, whole, |edges, part| {
+        ribbon.for_each_pair(line, whole, |pair| {
+            let part = pair.part;
             let color = Vec4::from(look.upper).lerp(Vec4::from(look.lower), part);
-            let edges = edges.map(|e| self.line_space.transform_point3(e) + shift);
-            let tangent = (edges[1] - edges[0]).normalize_or(Vec3::X);
+            let edges = pair
+                .edges
+                .map(|e| self.line_space.transform_point3(e) + shift);
+            let normals = pair.normals.map(|n| self.line_space.transform_vector3(n));
+            let tangent = self.line_space.transform_vector3(pair.tangent);
             for (side, edge) in edges.iter().enumerate() {
                 batch.vertices.push(VfxVertex {
                     position: edge.to_array(),
-                    normal: (-self.camera.forward).to_array(),
+                    normal: normals[side].to_array(),
                     tangent: tangent.to_array(),
                     uv0: mix(look.uv0[side], look.uv0[side + 2], part),
                     uv1: mix(look.uv1[side], look.uv1[side + 2], part),
@@ -1748,9 +1758,9 @@ fn push_strip_indices(batch: &mut ParticleDrawBatch, base: u32, count: u32) {
     }
 }
 
-/// Type `0x205`: a ring, or the side of a cone or a tube (`xgcore.dll` 0x1800564c0). The
+/// Type `0x205`: a ring, or the side of a cone or a tube (`xgcore.dll` 0x180057380). The
 /// upper edge has the radius `size.x` and lies `2 * size.y` in front of the lower one, whose
-/// radius is `size.z`.
+/// radius is `size.z`. The normals lean out at the upper edge and in at the lower one.
 fn push_ring(
     data: &EmpRing,
     position: Vec3,
@@ -1764,14 +1774,15 @@ fn push_ring(
     for (i, corner) in data.corners.iter().enumerate() {
         let part = i as f32 / segments.max(1) as f32;
         let radial = y * corner[0] + x * corner[1];
-        for (row, place, color) in [
-            (0, radial * look.size.x + height, look.upper),
-            (2, radial * look.size.z, look.lower),
+        let tangent = radial.cross(z);
+        for (row, place, normal, color) in [
+            (0, radial * look.size.x + height, z + radial, look.upper),
+            (2, radial * look.size.z, z - radial, look.lower),
         ] {
             batch.vertices.push(VfxVertex {
                 position: (position + place).to_array(),
-                normal: z.normalize_or(Vec3::Z).to_array(),
-                tangent: radial.normalize_or(Vec3::X).to_array(),
+                normal: (normal * 0.5).to_array(),
+                tangent: tangent.to_array(),
                 uv0: mix(look.uv0[row], look.uv0[row + 1], part),
                 uv1: mix(look.uv1[row], look.uv1[row + 1], part),
                 color,
@@ -2300,6 +2311,11 @@ mod tests {
         assert!((places[0] - Vec3::new(3.0, 0.0, 1.0)).length() < 1e-4);
         assert!((places[1] - Vec3::X).length() < 1e-4);
         assert!((places[2] - Vec3::new(0.0, 3.0, 1.0)).length() < 1e-4);
+        // Half way between outwards and up at the upper edge, inwards and up at the lower one.
+        let normals = [0, 1].map(|i| Vec3::from(batch.vertices[i].normal));
+        assert!((normals[0] - Vec3::new(0.5, 0.0, 0.5)).length() < 1e-4);
+        assert!((normals[1] - Vec3::new(-0.5, 0.0, 0.5)).length() < 1e-4);
+        assert!((Vec3::from(batch.vertices[0].tangent) + Vec3::Y).length() < 1e-4);
     }
 
     #[test]
