@@ -442,7 +442,7 @@ mod tests {
     fn hidden_light_keeps_shining() {
         let cam = test_camera();
         let mut rng = VfxRng(1);
-        let mut spawn = test_spawn(0, 0);
+        let mut spawn = test_spawn(flags24::FADE_NEAR_FAR, 0);
         // The camera, 5 m away, is far outside this range.
         spawn.fade_near = 100.0;
         spawn.fade_far = 200.0;
