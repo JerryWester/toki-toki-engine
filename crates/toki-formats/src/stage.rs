@@ -375,7 +375,7 @@ impl StageAsset {
                 && z >= d.bounds_min[2]
                 && z <= d.bounds_max[2]
         }) {
-            for tri in draw.indices.chunks_exact(3) {
+            for tri in draw.indices.as_chunks::<3>().0 {
                 let p = |i: u32| Vec3::from(draw.vertices[i as usize].position);
                 if let Some(t) = ray_down_triangle(origin, p(tri[0]), p(tri[1]), p(tri[2])) {
                     let y = y_max - t;
@@ -411,7 +411,7 @@ impl StageAsset {
             d.material.role == StageRole::Scenery
                 && matches!(d.material.blend, BlendMode::Opaque | BlendMode::AlphaTest)
         }) {
-            for tri in draw.indices.chunks_exact(3) {
+            for tri in draw.indices.as_chunks::<3>().0 {
                 let t = [0, 1, 2].map(|k| Vec3::from(draw.vertices[tri[k] as usize].position));
                 if t.iter().all(|p| p.y > y_max) {
                     continue;
@@ -755,11 +755,11 @@ fn build_draw(
     role: StageRole,
     cache: &mut TextureCache<'_>,
 ) -> Option<StageDraw> {
-    let in_range = |t: &&[u32]| t.iter().all(|&i| (i as usize) < sub.vertices.len());
+    let in_range = |t: &&[u32; 3]| t.iter().all(|&i| (i as usize) < sub.vertices.len());
     let triangles = || {
         sub.triangle_lists
             .iter()
-            .flat_map(|t| t.indices.chunks_exact(3))
+            .flat_map(|t| t.indices.as_chunks::<3>().0)
     };
     let indices: Vec<u32> = triangles().filter(in_range).flatten().copied().collect();
     let dropped = triangles().count() - indices.len() / 3;

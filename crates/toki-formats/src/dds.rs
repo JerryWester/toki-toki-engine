@@ -163,8 +163,13 @@ fn decode_level(format: DdsFormat, src: &[u8], w: u32, h: u32) -> Vec<u8> {
     match format {
         DdsFormat::Rgba8 => out.copy_from_slice(&src[..w * h * 4]),
         DdsFormat::Bgra8 => {
-            for (o, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                o.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            for (o, s) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *o = [s[2], s[1], s[0], s[3]];
             }
         }
         _ => {

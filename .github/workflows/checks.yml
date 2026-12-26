@@ -1,0 +1,79 @@
+name: Workspace checks
+
+# Everything determinism.yml doesn't cover: the file parsers, the renderer, the
+# app and the tools, plus the web bundle and the Windows build. CI has no game
+# files, so this can't tell whether a picture is right.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --no-deps --all-targets -- -D warnings
+
+      # Still run the tests when only the lint failed.
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace
+
+  # Keep these steps the same as the build job in pages.yml, which deploys main.
+  web:
+    name: Web build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build WASM + web bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build:wasm:release
+          npx tsc --noEmit
+          npx vite build --base="/${{ github.event.repository.name }}/"
+
+  windows:
+    name: Windows check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --workspace
