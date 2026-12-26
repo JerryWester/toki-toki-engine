@@ -26,7 +26,7 @@ use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
-use crate::chara::{CharaGpu, CharaPipeline};
+use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
 use crate::loading::LoadingScreen;
@@ -39,13 +39,6 @@ use crate::stage::StageGpu;
 use crate::vfx::battle::BattleVfxObserver;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
-
-/// Cross-fade between two action clips. BAC animation items carry their own
-/// blend time, which is not read yet.
-const ACTION_BLEND_SECONDS: f32 = 0.1;
-/// A clip that leaves the body turned by more than this (radians) is not blended
-/// into the next one.
-const ROOT_TURN_NO_BLEND: f32 = 0.2;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -437,15 +430,12 @@ impl Renderer {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
-                    // The body tilts about its middle, not its feet.
-                    let turn = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(fighter.pitch);
-                    let middle = Vec3::Y * FIGHTER_HALF_HEIGHT;
-                    let model =
-                        Mat4::from_rotation_translation(turn, feet + middle - turn * middle);
-                    let blend = if fighter.root_turn().abs() > ROOT_TURN_NO_BLEND {
-                        0.0
-                    } else {
-                        ACTION_BLEND_SECONDS
+                    let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);
+                    let turn = stand * Quat::from_rotation_x(fighter.pitch);
+                    let stand = Mat4::from_rotation_translation(stand, feet);
+                    let blend = ActionBlend {
+                        weight: fighter.mob_action.blend_weight(),
+                        root_shift: fighter.mob_action.root_shift(),
                     };
                     let frame = match fighter.mob_action.current_clip() {
                         Some((ean_type, index, frame, flags))
@@ -462,7 +452,7 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
-                    chara.update_pose(&self.queue, model, frame);
+                    let model = chara.update_pose(&self.queue, stand, fighter.pitch, frame);
                     let bones = chara.bone_world_matrices();
                     vfx_owners.insert(
                         fighter.id,

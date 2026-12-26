@@ -318,6 +318,10 @@ impl App {
                 }
                 None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
             }
+            match camera.and_then(|c| c.speeds(&chara.code, chara.costume)) {
+                Some(speeds) => fighter.stats.set_move_speeds(&speeds),
+                None => log::warn!("{}: no movement speeds; using full speed", fighter.name),
+            }
             match &chara.bcm {
                 Some(bcm) => {
                     log::info!(

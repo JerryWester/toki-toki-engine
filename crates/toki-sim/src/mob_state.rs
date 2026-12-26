@@ -233,6 +233,15 @@ const TURN_AROUND: i32 = 0xcc;
 /// frame (`Mob +0x5c & 4`).
 const TURN_SETTLED: f32 = 0.01;
 
+/// `MobShareStateRun::vf06` (0x140132130), 10 and 25 degrees.
+const RUN_LEAN_AIR: f32 = 0.174_532_92;
+const RUN_LEAN_GROUND: f32 = 0.436_332_32;
+/// `MobShareStateBoostDash::vf06`, 45 degrees.
+const BOOST_LEAN: f32 = FRAC_PI_4;
+/// `MobShareStateRun::StartMotionBlend`: how fast the clip of another
+/// direction blends in, per frame.
+const RUN_TURN_BLEND: f32 = 0.05;
+
 /// `g_mob_turn_min`: the smallest turn of a clip that turns the body.
 pub(crate) const ROOT_TURN_MIN: f32 = 0.000_174_533;
 
@@ -745,24 +754,42 @@ impl Fighter {
         }
         if !self.airborne {
             self.pitch_to = 0.0;
+            self.lean = 0.0;
         }
-        self.turn_to_root();
+        self.max_lean = self.state_max_lean();
+        let turned = self.turn_to_root();
         self.mob_action.start_action(action_id);
+        if turned {
+            self.mob_action.skip_blend();
+        }
+    }
+
+    /// `MobStateShareBase::vf06`: how far the body leans into a turn.
+    fn state_max_lean(&self) -> f32 {
+        match self.state.id {
+            MobStateId::Run if self.in_air() => RUN_LEAN_AIR,
+            MobStateId::Run => RUN_LEAN_GROUND,
+            MobStateId::BoostDash => BOOST_LEAN,
+            _ => 0.0,
+        }
     }
 
     /// `Mob::TurnToRoot` (0x1400c30d0): the body takes over the way the
     /// last action's clip left it facing. An action replaced in the tick it
     /// started was never posed: the turn before it still counts.
-    fn turn_to_root(&mut self) {
+    /// Whether there was a turn to take over.
+    fn turn_to_root(&mut self) -> bool {
         if !self.mob_action.is_posed() {
-            return;
+            return false;
         }
         self.root_turn = 0.0;
         let yaw = self.mob_action.root_yaw();
-        if yaw.abs() > ROOT_TURN_MIN {
+        let turned = yaw.abs() > ROOT_TURN_MIN;
+        if turned {
             self.facing = rotate_y(self.facing, yaw).normalize_or(self.facing);
             self.root_turn = yaw;
         }
+        turned
     }
 
     // ------------------------------------------------------------------
@@ -1513,8 +1540,13 @@ impl Fighter {
             }
         };
         if bac != self.cur_action() || self.mob_action.is_current_anim_finished() {
+            let another = bac != self.cur_action();
             self.state.timer = 0.0;
             self.play(bac);
+            let vertical = self.state.rising || self.state.falling;
+            if if entering { vertical } else { another } {
+                self.mob_action.restart_blend(RUN_TURN_BLEND);
+            }
             if self.state.free_run {
                 self.face_dir(dir, false);
             }
@@ -3210,6 +3242,87 @@ mod tests {
         assert!(f.facing.z > 0.8, "faces the target: {}", f.facing);
         let moved = f.position - start;
         assert!(moved.x > 0.8 && moved.z.abs() < 0.3, "moved {moved}");
+    }
+
+    #[test]
+    fn flight_around_a_target_has_the_fighters_own_speed_and_slow_blend() {
+        use toki_formats::bac::{BacItemHeader, BacMovement, BacTypeItems};
+        // The demo flies by root motion; the game by movement items.
+        let mut set = demo_bac_set();
+        let mut cmn = crate::scenario::demo_cmn_bac();
+        for (id, entry) in cmn.entries.iter_mut().enumerate() {
+            entry
+                .types
+                .retain(|t| !matches!(t, BacTypeItems::Movement(_)));
+            if cmn::STRAFE.contains(&(id as i32)) {
+                entry.types.push(BacTypeItems::Movement(vec![BacMovement {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: 255,
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    flags: 0x14,
+                    vel: [0.0, 0.0, -0.3],
+                    accel: [0.0; 3],
+                }]));
+            }
+        }
+        set.slots[crate::mob_action::slot::CMN] = Some(cmn);
+        set.cmn_anims = None;
+        let set = Arc::new(set);
+        let input = PlayerInput {
+            stick_x: 127,
+            ..Default::default()
+        };
+        let moved = |air_speed: f32| {
+            let mut f = fighter();
+            f.set_bac(Arc::clone(&set));
+            f.facing = Vec3::Z;
+            f.stats.air_speed = air_speed;
+            for _ in 0..10 {
+                step(&mut f, &input, at(0.0, 4.0));
+            }
+            let from = f.position;
+            step(&mut f, &input, at(0.0, 4.0));
+            assert!(f.in_air() && f.strafing);
+            (f.position - from).length()
+        };
+        assert!((moved(1.0) - 0.3).abs() < 1e-3);
+        assert!((moved(0.8) - 0.24).abs() < 1e-3);
+
+        // Another direction on the way blends in over 20 frames.
+        let mut f = fighter();
+        f.facing = Vec3::Z;
+        for _ in 0..20 {
+            step(&mut f, &input, at(0.0, 4.0));
+        }
+        let back = PlayerInput {
+            stick_x: -127,
+            ..Default::default()
+        };
+        let from = f.cur_action();
+        while f.cur_action() == from {
+            step(&mut f, &back, at(0.0, 4.0));
+        }
+        assert!(f.mob_action.blend_weight() <= 2.0 * RUN_TURN_BLEND);
+    }
+
+    #[test]
+    fn running_leans_into_a_turn() {
+        let mut f = fighter();
+        ticks(&mut f, 60, 0, 127);
+        assert_eq!(f.lean, 0.0);
+        let side = f.facing.cross(Vec3::Y);
+        f.face_dir(side, false);
+        let turn = f.turn;
+        f.ease_facing();
+        // A quarter of the way to the most that running allows.
+        assert!((f.lean - turn.signum() * RUN_LEAN_GROUND * 0.25).abs() < 1e-5);
+        for _ in 0..60 {
+            f.ease_facing();
+        }
+        assert!(f.lean.abs() < 1e-3);
     }
 
     #[test]

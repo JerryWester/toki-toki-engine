@@ -225,6 +225,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |
 | `0x1400cfe80`, `Mob::vf44` | Which flags hide the effects of a fighter. The engine follows the exe already |
+| `0x1400bdc80`, `0x1400bde60` | How a BAC animation item gives its clip a blend start and rate. The engine follows the exe already |
 
 ---
 

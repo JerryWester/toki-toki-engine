@@ -4,7 +4,8 @@
 use toki_formats::aur::AurFile;
 use toki_formats::bac::BacTypeItems;
 use toki_formats::camera::{
-    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, LEVEL_PARAM_PATH, MoveSpeeds,
+    camera_ids, chara_model_spec, move_speeds,
 };
 use toki_formats::chara::CharaAsset;
 use toki_formats::collision::layer;
@@ -75,24 +76,32 @@ fn shader_archive(files: Vec<(&str, Result<Vec<u8>, String>)>) -> Option<ShaderA
     }
 }
 
-/// Files that frame the battle camera for each character.
+/// Files that frame the battle camera for each character, and hold its
+/// movement speeds.
 pub struct CameraFiles {
     table: CameraTable,
     chara_spec: Vec<u8>,
     chara_model: Vec<u8>,
+    levels: Vec<u8>,
 }
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    const PATHS: [&str; 3] = [CAMERA_PATH, CHARA_SPEC_PATH, CHARA_MODEL_PATH];
+    const PATHS: [&str; 4] = [
+        CAMERA_PATH,
+        CHARA_SPEC_PATH,
+        CHARA_MODEL_PATH,
+        LEVEL_PARAM_PATH,
+    ];
 
-    fn new(files: [Result<Vec<u8>, String>; 3]) -> Option<Self> {
+    fn new(files: [Result<Vec<u8>, String>; 4]) -> Option<Self> {
         let load = || {
-            let [table, chara_spec, chara_model] = files;
+            let [table, chara_spec, chara_model, levels] = files;
             Ok::<_, String>(Self {
                 table: CameraTable::parse(&table?).map_err(|e| format!("{CAMERA_PATH}: {e}"))?,
                 chara_spec: chara_spec?,
                 chara_model: chara_model?,
+                levels: levels?,
             })
         };
         load()
@@ -105,6 +114,12 @@ impl CameraFiles {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
         Some((model.size, CameraParams::from_table(&self.table, ids)?))
+    }
+
+    /// How fast a character's costume moves.
+    pub fn speeds(&self, code: &str, costume: u32) -> Option<MoveSpeeds> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        move_speeds(&self.chara_spec, &self.levels, model.id, costume as i32).ok()?
     }
 
     /// Character CMS ID (`char_model_spec.cms`), used by `aura_setting.aur` and `vfx_spec.ers`.
@@ -546,11 +561,12 @@ pub async fn load_battle_from_web_file(
         }
     }
 
-    let [table, chara_spec, chara_model] = CameraFiles::PATHS;
+    let [table, chara_spec, chara_model, levels] = CameraFiles::PATHS;
     let camera = CameraFiles::new([
         read_web_entry(file, &toc, table).await,
         read_web_entry(file, &toc, chara_spec).await,
         read_web_entry(file, &toc, chara_model).await,
+        read_web_entry(file, &toc, levels).await,
     ]);
 
     let mut shader_files = Vec::new();

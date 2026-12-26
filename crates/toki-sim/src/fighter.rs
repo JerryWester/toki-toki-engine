@@ -91,6 +91,11 @@ pub struct Fighter {
     /// The body's pitch, up positive, and the one it eases toward.
     pub pitch: f32,
     pub pitch_to: f32,
+    /// How far the body leans to its left into a turn (`Mob +0x1cc0`), in
+    /// radians, and the most the playing action allows (`+0x1cc8`). Only
+    /// the drawn body leans.
+    pub lean: f32,
+    pub(crate) max_lean: f32,
     /// `Mob +0x1a90`: velocity the states set in code, world units per frame.
     pub move_velocity: Vec3,
     /// This tick's stick in world space (camera yaw applied), for the
@@ -313,6 +318,8 @@ impl Fighter {
             turn_rate: TURN_RATE,
             pitch: 0.0,
             pitch_to: 0.0,
+            lean: 0.0,
+            max_lean: 0.0,
             move_velocity: Vec3::ZERO,
             stick_world: Vec3::ZERO,
             stick_raw: (0, 0),
@@ -665,6 +672,8 @@ impl Checksum for Fighter {
             turn_rate,
             pitch,
             pitch_to,
+            lean,
+            max_lean,
             move_velocity,
             stick_world,
             stick_raw,
@@ -713,6 +722,8 @@ impl Checksum for Fighter {
         turn_rate.checksum(h);
         pitch.checksum(h);
         pitch_to.checksum(h);
+        lean.checksum(h);
+        max_lean.checksum(h);
         move_velocity.checksum(h);
         stick_world.checksum(h);
         stick_raw.0.checksum(h);

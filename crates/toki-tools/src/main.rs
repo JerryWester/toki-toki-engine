@@ -1667,7 +1667,8 @@ fn report_moves(
 
     use glam::Vec3;
     use toki_formats::camera::{
-        CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+        CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, LEVEL_PARAM_PATH, camera_ids,
+        chara_model_spec, move_speeds,
     };
     use toki_formats::{bac::BacFile, bcm::BcmFile, ean::Ean};
     use toki_sim::mob_action::{AnimBank, slot};
@@ -1710,6 +1711,14 @@ fn report_moves(
         world.fighters[1].position.y += 4.0;
     }
 
+    let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
+    let spec = cpk.read(CHARA_SPEC_PATH)?;
+    let speeds = move_speeds(&spec, &cpk.read(LEVEL_PARAM_PATH)?, model.id, 0)?
+        .ok_or("no movement speeds")?;
+    for f in &mut world.fighters {
+        f.stats.set_move_speeds(&speeds);
+    }
+
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
@@ -1719,10 +1728,7 @@ fn report_moves(
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
-        let model =
-            chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
-        let ids =
-            camera_ids(&cpk.read(CHARA_SPEC_PATH)?, model.id, 0)?.ok_or("no camera values")?;
+        let ids = camera_ids(&spec, model.id, 0)?.ok_or("no camera values")?;
         let table = CameraTable::parse(&cpk.read(CAMERA_PATH)?)?;
         let params = CameraParams::from_table(&table, ids).ok_or("no camera values")?;
         for f in &mut world.fighters {

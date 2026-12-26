@@ -198,10 +198,10 @@ pub mod anim_flags {
     pub const MOVE_Y: u32 = 0x2;
     pub const MOVE_Z: u32 = 0x4;
     pub const MOVE_MASK: u32 = MOVE_X | MOVE_Y | MOVE_Z;
-    /// `Chara::Update` (`0x14028b1ac`): zeroes the clip's `b_C_Base` offset so
-    /// sub-clips that start mid-animation (e.g. throw release `BAC[603]` at
-    /// frame 156) do not shift the character off its physics origin.
-    pub const PIN_ROOT: u32 = 0x20;
+    /// These hold the drawn body by its pelvis while the clip blends in,
+    /// instead of by `b_C_Base` as every other clip does (flag 0x20, which
+    /// `MobAction::vf03` adds to all of them). See [`super::ClipBlend`].
+    pub const HOLD_PELVIS: u32 = 0x10 | 0x40;
     /// `CharaAnimation::PLAY_FLAG_KEEP_FRAME` (`0x200`): continues playing
     /// from the previous animation's current frame instead of restarting at
     /// `frame_start` (used e.g. by stamina-break hit-confirm actions `460->462`
@@ -213,13 +213,12 @@ pub mod anim_flags {
     pub const HOLD_X: u32 = 0x400;
     pub const HOLD_Y: u32 = 0x800;
     pub const HOLD_Z: u32 = 0x1000;
+    /// Blends in even after a clip that turned the body.
+    pub const BLEND_TURNED: u32 = 0x4000;
 
     /// The axes (bits 0, 1, 2) on which the pose must not show `b_C_Base`'s
     /// travel: either the fighter itself moves by it, or it is dropped.
     pub const fn pinned_axes(flags: u32) -> u32 {
-        if flags & PIN_ROOT != 0 {
-            return MOVE_MASK;
-        }
         let held = (flags & (HOLD_X | HOLD_Y | HOLD_Z)) / HOLD_X;
         (flags & MOVE_MASK) | held
     }
@@ -484,6 +483,7 @@ pub struct MobAction {
     replay_start: i32,
     replay_end: i32,
     charge: Charge,
+    blend: ClipBlend,
 }
 
 /// `Mob +0x9f0`: an attack held back while its button stays down. Set up by
@@ -499,6 +499,27 @@ struct Charge {
     full_speed: bool,
     active: bool,
     elapsed: i32,
+}
+
+/// How the playing animation item takes over from the one before it
+/// (`CharaAnimation +0x7c`), and how the body is held meanwhile.
+///
+/// While a clip blends in, the game draws the body with `b_C_Base` on the
+/// fighter, wherever the clip has it (`Chara::CalcRootOffset`, 0x14028b040).
+/// Once the blend is over that shift stays as it is, and from then on the
+/// clip's own travel shows. So a clip whose root starts away from the origin,
+/// like Goku's flight around a target (0.65 m down), is not drawn there.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct ClipBlend {
+    /// The animation item, by its index in the entry.
+    item: Option<u16>,
+    /// The clip's share in the pose, 1 once it has taken over, and how much
+    /// it gains per frame.
+    weight: f32,
+    rate: f32,
+    /// Still blending in: [`Self::shift`] follows the clip's root.
+    holding: bool,
+    shift: Vec3,
 }
 
 /// See [`MobAction::charge_window`]; frames are 16.16.
@@ -519,6 +540,23 @@ pub struct MovementStep {
     /// How many action frames of the item this tick covers.
     pub frames: f32,
     pub trigger: Trigger,
+}
+
+impl ClipBlend {
+    /// `ComputeMotionBlendParams` (0x1400bdc80): the first frame counts at
+    /// once, and a rate of 1 needs no blend at all.
+    fn new(weight: f32, rate: f32) -> Self {
+        let (weight, rate) = if rate >= 1.0 {
+            (1.0, 1.0)
+        } else {
+            (weight + rate, rate)
+        };
+        Self {
+            weight,
+            rate,
+            ..Self::default()
+        }
+    }
 }
 
 impl MovementStep {
@@ -556,6 +594,7 @@ impl MobAction {
             replay_start: 0,
             replay_end: 0,
             charge: Charge::default(),
+            blend: ClipBlend::default(),
         }
     }
 
@@ -731,6 +770,7 @@ impl MobAction {
         self.replay_start = 0;
         self.replay_end = 0;
         self.charge = Charge::default();
+        self.blend = ClipBlend::default();
     }
 
     /// `StartAction` (0x1400f3da0). Returns `false` if no BAC holds the id
@@ -791,6 +831,8 @@ impl MobAction {
             self.fallback_frame = start;
         }
         self.build_cancel_windows();
+        // The item that starts at once is put on right away.
+        self.update_blend(0.0);
         true
     }
 
@@ -927,7 +969,79 @@ impl MobAction {
         };
         self.frame = base + step.max(0) as i32;
         self.wrap_loop();
+        self.update_blend(speed);
         first
+    }
+
+    /// Blends the playing clip in by `frames` more (the end of
+    /// `CharaAnimation::Calculate`), after starting on a new item.
+    fn update_blend(&mut self, frames: f32) {
+        let Some((index, anim)) = self.anim_at(self.frame()) else {
+            return;
+        };
+        let mut blend = self.blend;
+        if blend.item != Some(index as u16) {
+            blend = ClipBlend {
+                item: Some(index as u16),
+                holding: true,
+                ..ClipBlend::new(anim.blend_weight, anim.blend_time)
+            };
+        }
+        blend.weight = (blend.weight + blend.rate * frames).min(1.0);
+        if blend.holding {
+            blend.shift = if anim.flags & anim_flags::HOLD_PELVIS != 0 {
+                Vec3::ZERO
+            } else {
+                -self.clip_root(index, anim)
+            };
+            blend.holding = blend.weight < 1.0;
+        } else if anim.flags & anim_flags::MOVE_MASK != 0 {
+            // `Chara::vf59`: with root motion, the other axes let go.
+            blend.shift = Vec3::ZERO;
+        }
+        self.blend = blend;
+    }
+
+    /// Blends the playing clip in from the start, by `rate` per frame
+    /// (`MobShareStateRun::StartMotionBlend`).
+    pub(crate) fn restart_blend(&mut self, rate: f32) {
+        self.blend = ClipBlend {
+            weight: rate,
+            rate,
+            holding: true,
+            ..self.blend
+        };
+    }
+
+    /// The playing clip takes over at once: the last one left the body turned
+    /// (`Mob::PlayAction`), and the body has taken that turn over. Flag
+    /// 0x4000 still blends.
+    pub(crate) fn skip_blend(&mut self) {
+        let keeps = |(_, a): (usize, &BacAnimation)| a.flags & anim_flags::BLEND_TURNED != 0;
+        if !self.anim_at(self.frame()).is_some_and(keeps) {
+            self.blend.weight = 1.0;
+        }
+    }
+
+    /// The playing clip's share in the pose, from 0 to 1. The rest is what
+    /// was drawn before it.
+    pub fn blend_weight(&self) -> f32 {
+        self.blend.weight
+    }
+
+    /// How far the drawn body is moved from where the clip has it, in
+    /// character space. Axes in [`anim_flags::pinned_axes`] are not covered:
+    /// they do not show the clip's travel at all.
+    pub fn root_shift(&self) -> Vec3 {
+        self.blend.shift
+    }
+
+    /// Where the clip has `b_C_Base` now.
+    fn clip_root(&self, index: usize, anim: &BacAnimation) -> Vec3 {
+        let Some(clip) = self.active_bac().clip_of(anim) else {
+            return Vec3::ZERO;
+        };
+        clip.base_at(self.local_anim_frame(index, anim, self.frame()))
     }
 
     /// The charge frames set by the action's type 0x06 items, if any: from
@@ -1314,13 +1428,21 @@ impl MobAction {
             let clip = active.anim_bank(ty)?.clip(index)?;
             Some((clip, frame, anim_flags::pinned_axes(flags)))
         });
-        Some(match playing {
+        let mut out = match playing {
             Some((clip, frame, pinned)) if self.borrowed_bac.is_some() => {
                 rig.global_by_name(bone, &clip.bones, frame, pinned)
             }
             Some((clip, frame, pinned)) => rig.global(bone, &clip.bones, frame, pinned),
             None => rig.global(bone, &[], 0.0, 0),
-        })
+        };
+        if let Some((_, _, pinned)) = playing {
+            for (axis, shift) in self.root_shift().to_array().into_iter().enumerate() {
+                if pinned & (1 << axis) == 0 {
+                    out.position[axis] += shift;
+                }
+            }
+        }
+        Some(out)
     }
 }
 
@@ -1379,7 +1501,20 @@ impl Checksum for MobAction {
             replay_start,
             replay_end,
             charge,
+            blend,
         } = self;
+        let ClipBlend {
+            item,
+            weight,
+            rate,
+            holding,
+            shift,
+        } = blend;
+        item.checksum(h);
+        weight.checksum(h);
+        rate.checksum(h);
+        holding.checksum(h);
+        shift.checksum(h);
         borrowed_bac.is_some().checksum(h);
         action_id.checksum(h);
         prev_action_id.checksum(h);
@@ -1545,6 +1680,62 @@ mod tests {
             total += d;
         }
         assert!((total.z + 0.1 * len as f32).abs() < 1e-3, "total {total}");
+    }
+
+    #[test]
+    fn a_clip_is_held_by_its_root_until_it_has_blended_in() {
+        use crate::scenario::{DEMO_ACTION_LENGTH, demo_bac};
+        use toki_formats::bac::BacTypeItems;
+        // The root starts 0.65 down and sinks 0.01 per frame.
+        let len = DEMO_ACTION_LENGTH as u32;
+        let clip = ClipMotion {
+            frame_count: len + 1,
+            base: Some(KeyframeTrack {
+                frames: vec![0, len],
+                values: vec![
+                    [0.0, -0.65, 0.0, 1.0],
+                    [0.0, -0.65 - 0.01 * len as f32, 0.0, 1.0],
+                ],
+            }),
+            ..Default::default()
+        };
+        let action = |flags: u32| {
+            let mut bac = demo_bac();
+            for t in &mut bac.entries[30].types {
+                if let BacTypeItems::Animation(anims) = t {
+                    anims[0].flags = flags;
+                    (anims[0].blend_weight, anims[0].blend_time) = (0.0, 0.25);
+                }
+            }
+            let mut set = BacSet::with_chara(bac);
+            let mut clips = vec![None; 31];
+            clips[30] = Some(clip.clone());
+            set.chara_anims = Some(AnimBank { clips });
+            let mut a = MobAction::new(Arc::new(set));
+            assert!(a.start_action(30));
+            a
+        };
+        let near = |a: &MobAction, y: f32| (a.root_shift().y - y).abs() < 1e-4;
+
+        let mut a = action(0);
+        assert_eq!(a.blend_weight(), 0.25);
+        assert!(near(&a, 0.65), "{}", a.root_shift());
+        a.advance();
+        a.advance();
+        assert_eq!(a.blend_weight(), 0.75);
+        assert!(near(&a, 0.67), "{}", a.root_shift());
+        // Blended in on frame 3; from there the clip's own travel shows.
+        a.advance();
+        assert_eq!(a.blend_weight(), 1.0);
+        a.advance();
+        assert!(near(&a, 0.68), "{}", a.root_shift());
+
+        // With root motion on another axis, the hold ends with the blend.
+        let mut a = action(anim_flags::MOVE_Z);
+        for _ in 0..4 {
+            a.advance();
+        }
+        assert_eq!(a.root_shift(), Vec3::ZERO);
     }
 
     #[test]

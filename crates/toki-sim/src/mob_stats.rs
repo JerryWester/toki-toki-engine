@@ -9,6 +9,8 @@
 //! - `Mob::StartStaminaBreak` (`0x1400d8f50`)
 //! - `Mob::Func0EA5A0` (`0x1400ea5a0`, per-frame Ki & stamina regen / break fill)
 
+use toki_formats::camera::MoveSpeeds;
+
 use crate::checksum::{Checksum, StateHasher};
 
 /// One bar of Ki or Stamina in XV2 units (100 = 1 bar).
@@ -88,6 +90,13 @@ pub struct MobStats {
     pub last_attacker: Option<usize>,
     /// Whether this fighter has been KO'd (`Mob::vf62`, HP depleted).
     pub ko: bool,
+    /// The share of an action's own speed the fighter moves at on the ground
+    /// and in the air (`m_factor128`, `m_factor12c`), and in the boost dash
+    /// (`m_factor13c`, and `m_factor140` for its actions 13 to 20).
+    pub ground_speed: f32,
+    pub air_speed: f32,
+    pub boost_speed: f32,
+    pub boost_start_speed: f32,
 }
 
 impl Default for MobStats {
@@ -115,6 +124,10 @@ impl Default for MobStats {
             last_damage: 0.0,
             last_attacker: None,
             ko: false,
+            ground_speed: 1.0,
+            air_speed: 1.0,
+            boost_speed: 1.0,
+            boost_start_speed: 1.0,
         }
     }
 }
@@ -126,6 +139,14 @@ pub fn calc_damage(attack: f32, amount: f32, defense: f32) -> f32 {
 }
 
 impl MobStats {
+    /// `SpecParamSystem::SetupStats` (0x140295890), the four speeds.
+    pub fn set_move_speeds(&mut self, speeds: &MoveSpeeds) {
+        self.ground_speed = speeds.ground;
+        self.air_speed = speeds.air;
+        self.boost_speed = speeds.boost;
+        self.boost_start_speed = speeds.boost_start;
+    }
+
     /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
     pub fn is_stamina_broken(&self) -> bool {
         self.stamina_break_frames > 0.0
@@ -273,7 +294,15 @@ impl Checksum for MobStats {
             last_damage,
             last_attacker,
             ko,
+            ground_speed,
+            air_speed,
+            boost_speed,
+            boost_start_speed,
         } = self;
+        ground_speed.checksum(h);
+        air_speed.checksum(h);
+        boost_speed.checksum(h);
+        boost_start_speed.checksum(h);
         recoverable_hp.checksum(h);
         stamina_break_frames.checksum(h);
         stamina_break_total.checksum(h);
