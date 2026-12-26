@@ -27,6 +27,7 @@ use crate::camera::{SceneTargets, SceneView};
 use crate::lighting::{CharaDynToonLight, KeyLight};
 use crate::shadow::ShadowMap;
 use crate::stage::address_mode;
+use crate::sub_buffer::CharaSubBufferParams;
 
 /// The bone a clip carries the body with, and the one the body tilts about.
 const ROOT_BONE: &str = "b_C_Base";
@@ -661,24 +662,28 @@ impl CharaGpu {
         view: &SceneView,
         fade: impl Fn(&str) -> FadeColors,
     ) {
-        self.update_game_constants_with_lighting(
+        self.update_game_constants_with_effects(
             queue,
             view,
             fade,
             view.lighting.chara_light_world(view.view),
             CharaDynToonLight::OFF,
+            CharaSubBufferParams::default(),
         );
     }
 
-    /// Refills the game shaders' constant buffers with an active `#ECF` color fade
-    /// and per-character DynToon dynamic point lighting (`LightingInterface::assignLightChara`).
-    pub fn update_game_constants_with_lighting(
+    /// Refills the game shaders' constant buffers with an active `#ECF` color
+    /// fade, per-character DynToon point lighting
+    /// (`LightingInterface::assignLightChara`) and the BAC type `0x17`
+    /// character sub-buffer parameters.
+    pub fn update_game_constants_with_effects(
         &mut self,
         queue: &wgpu::Queue,
         view: &SceneView,
         fade: impl Fn(&str) -> FadeColors,
         light: KeyLight,
         dyn_toon: CharaDynToonLight,
+        sub_buffer: CharaSubBufferParams,
     ) {
         let mut frame = FrameConstants {
             view: view.view,
@@ -694,6 +699,7 @@ impl CharaGpu {
             fade: FadeColors::default(),
             dyn_toon,
             glare_target: GlareTarget::Stage,
+            sub_buffer,
             screen: view.screen,
             skin: &self.skin,
             overrides: view.overrides,

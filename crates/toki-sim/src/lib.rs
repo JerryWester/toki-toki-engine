@@ -37,6 +37,7 @@ pub mod rng;
 pub mod rollback;
 pub mod scenario;
 pub mod stage_mesh;
+pub mod sub_buffer;
 pub mod terrain;
 
 use std::sync::Arc;
@@ -66,6 +67,7 @@ pub use pose::Rig;
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
 pub use stage_mesh::{Body, SphereHit, StageMesh};
+pub use sub_buffer::CharaSubBuffer;
 pub use terrain::{Heightfield, Terrain};
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.

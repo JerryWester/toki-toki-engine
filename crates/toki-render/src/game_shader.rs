@@ -39,6 +39,7 @@ use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
 use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
 use crate::shadow::{ShadowFrame, ShadowMap};
+use crate::sub_buffer::CharaSubBufferParams;
 
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
 pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
@@ -936,6 +937,9 @@ pub struct FrameConstants<'a> {
     pub elapsed_time: f32,
     /// Active `#ECF` color fade (`g_vFadeMulti/Rim/Add_PS`).
     pub fade: FadeColors,
+    /// Active character sub-buffer / BAC Type `0x17` state (`g_mWV_VS_padding`,
+    /// `g_vColor4_PS`, `g_vParam8_PS..10_PS`).
+    pub sub_buffer: CharaSubBufferParams,
     /// Per-character DynToon point light (`g_vColor0..2_PS`, `g_vParam3..5_PS`).
     pub dyn_toon: CharaDynToonLight,
     /// Which MRT glare parameters (`g_vTone_PS`) and enable gate apply.
@@ -1143,6 +1147,10 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
     match base_name(name) {
         "g_mWVP" => Some(rows(frame.projection * frame.view * frame.model, 4)),
         "g_mWV" => Some(rows(frame.view * frame.model, 4)),
+        // `CharaMaterialController::PreProfileSettingMaterialCallback`: `ToonFlags` bitmask.
+        "g_mWV_VS_padding" if !frame.skin.is_empty() => {
+            Some(vec![frame.sub_buffer.toon_flags as f32, 0.0, 0.0, 0.0])
+        }
         "g_mW" => Some(rows(frame.model, 4)),
         "g_mVP" => Some(rows(frame.projection * frame.view, 4)),
         "g_mV" => Some(rows(frame.view, 4)),
@@ -1195,6 +1203,8 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vColor0" => v4(frame.dyn_toon.diffuse),
         "g_vColor1" => v4(frame.dyn_toon.rim),
         "g_vColor2" => v4(frame.dyn_toon.specular),
+        // Character sub-buffer / BAC Type 0x17 (`Scene::ApplyCharaSubBufferDrawParam`).
+        "g_vColor4" if !frame.skin.is_empty() => v4(frame.sub_buffer.tint),
         // Water: how to read the scene depth, and the middle of the screen.
         // Fighter shaders use these two for other things.
         "g_vParam0" if frame.skin.is_empty() => {
@@ -1217,6 +1227,9 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vParam5" => v4(frame.dyn_toon.object_position(frame.model)),
         // Automatic edge softness by distance (`DfdAaParam`, constant in the exe).
         "g_vParam7" => Some(vec![0.0, 20.0, 0.04, -0.1]),
+        "g_vParam8" if !frame.skin.is_empty() => v4(frame.sub_buffer.fresnel),
+        "g_vParam9" if !frame.skin.is_empty() => v4(frame.sub_buffer.slice),
+        "g_vParam10" if !frame.skin.is_empty() => v4(frame.sub_buffer.skew_stripe),
         // Colour customisation off.
         "g_vColor7" => Some(vec![0.0; 4]),
         "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
@@ -1469,6 +1482,7 @@ mod tests {
             time: 2.0,
             elapsed_time: 0.0,
             fade: FadeColors::default(),
+            sub_buffer: CharaSubBufferParams::default(),
             dyn_toon: CharaDynToonLight::OFF,
             glare_target: GlareTarget::Stage,
             screen: (1280, 720),
@@ -1696,5 +1710,44 @@ mod tests {
             TextureRole::EnvironmentToon
         );
         assert_eq!(role("Texture_SamplerReflect", 5), TextureRole::White);
+    }
+
+    #[test]
+    fn sub_buffer_constants_fill_for_skinned_models_only() {
+        let lighting = SceneLighting::default();
+        let skin = [Mat4::IDENTITY];
+        let cb = cbuffer(vec![
+            var("g_mWV_VS_padding", 0, 16),
+            var("g_vColor4_PS", 16, 16),
+            var("g_vParam8_PS", 32, 16),
+            var("g_vParam9_PS", 48, 16),
+            var("g_vParam10_PS", 64, 16),
+        ]);
+        let sub_buffer = CharaSubBufferParams {
+            toon_flags: crate::sub_buffer::toon_flags::TYPE_SCANLINE,
+            tint: Vec4::new(1.0, 0.8, 0.6, 0.75),
+            fresnel: Vec4::new(0.5, 2.0, 3.0, 1.0),
+            slice: Vec4::new(0.0, 10.0, 1.0, 4.0),
+            skew_stripe: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            merges_last: false,
+        };
+        let skinned = FrameConstants {
+            sub_buffer,
+            ..frame(&lighting, &skin)
+        };
+        let f = floats(&fill_cbuffer(&cb, 80, &skinned, None));
+        assert_eq!(&f[0..4], &[0x73 as f32, 0.0, 0.0, 0.0]);
+        assert_eq!(&f[4..8], &[1.0, 0.8, 0.6, 0.75]);
+        assert_eq!(&f[8..12], &[0.5, 2.0, 3.0, 1.0]);
+        assert_eq!(&f[12..16], &[0.0, 10.0, 1.0, 4.0]);
+        assert_eq!(&f[16..20], &[1.0, 1.0, 1.0, 1.0]);
+
+        // Unskinned (stage/VFX) draws leave those slots at default zero.
+        let unskinned = FrameConstants {
+            sub_buffer,
+            ..frame(&lighting, &[])
+        };
+        let g = floats(&fill_cbuffer(&cb, 80, &unskinned, None));
+        assert!(g.iter().all(|&x| x == 0.0));
     }
 }

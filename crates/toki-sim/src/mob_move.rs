@@ -384,7 +384,8 @@ impl Fighter {
     // BAC items that turn or lift the body, or start a path
     // ------------------------------------------------------------------
 
-    /// Runs this tick's ground/air, tracking, warp and homing items.
+    /// Runs this tick's ground/air, tracking, warp, homing and drawing
+    /// items.
     pub(crate) fn run_body_items(&mut self, terrain: Option<&Terrain>) {
         let bac = std::sync::Arc::clone(self.mob_action.active_bac());
         let Some(entry) = self.mob_action.entry_in(&bac) else {
@@ -446,6 +447,14 @@ impl Fighter {
                     for item in v {
                         if let Some(t) = active(self, &item.hdr) {
                             self.run_throw_handler(item, t);
+                        }
+                    }
+                }
+                BacTypeItems::Transparency2(v) => {
+                    let frame = self.mob_action.frame() as f32 / 65536.0;
+                    for item in v {
+                        if active(self, &item.hdr).is_some() {
+                            self.sub_buffer.run_item(item, frame);
                         }
                     }
                 }

@@ -987,6 +987,7 @@ impl VfxSystem {
                 time: scene.time,
                 elapsed_time: draw.elapsed_time,
                 fade: FadeColors::default(),
+                sub_buffer: Default::default(),
                 dyn_toon: crate::lighting::CharaDynToonLight::OFF,
                 glare_target: GlareTarget::Vfx,
                 screen: scene.screen,

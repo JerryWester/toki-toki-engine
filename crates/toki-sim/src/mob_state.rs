@@ -1222,6 +1222,7 @@ impl Fighter {
             return;
         }
         self.pending = None;
+        self.sub_buffer.clear();
         self.state.changes = self.state.changes.wrapping_add(1);
         self.damage.clear_slow();
         if next != MobStateId::Skill {

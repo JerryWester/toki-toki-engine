@@ -81,15 +81,12 @@ These touch code that most later items build on.
    now follows the decomp. Jerry's first look found one regression, fighters
    pushed out of range in combos, which is fixed.
    - **Done when** Jerry has seen it in play and what he finds is fixed.
-2. **The four open PRs.** Each needs the corrections from the review.
-   - **38** (ceiling hits and homing) stands alone, but touches the same sim
-     files as the corrections, so land it after them.
-   - **44** (bloom), **43** (lights from effects) and **42** (vanish slicing)
-     conflict with each other and with the 2D rework. Suggested order after the
-     rework: 44 first, because it changes the render targets, then 43, then 42.
-   - The bloom in 44 follows the middleware in `render_pass_x64.dll`
+2. **Playtest 38, 44, 43 and 42** (ceiling hits and homing, bloom, lights from
+   effects, vanish slicing). All follow the decomp and the game's binaries, but
+   have only been checked with tests and still pictures.
+   - The bloom follows the middleware in `render_pass_x64.dll`
      (`PLACEHOLDERS.md` 3.4); compare it with footage.
-   - The timing in 42 needs `MobAction::vf33` (see the decomp list below).
+   - **Done when** they have been seen in play and what turns up is fixed.
 
 ---
 
@@ -221,7 +218,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `xgcore.dll`, node type 0: `Initialize` 0x180049b10, `Update` 0x180049cb0, short update 0x180049f10, place 0x18004a070, `Reset` 0x18004a280 | Particles that draw nothing (2D) |
 | `xgcore.dll`, ribbons (type 0x203): `Initialize` 0x18004fe10, `Finalize` 0x180050000, `Update` 0x180050010, short update 0x180050470, 0x180050820; `SetVertices` 0x180050910, 0x180050e40, 0x180051520, 0x180051e70, 0x1800526d0, 0x180053010; area 0x1800539c0, points 0x180053b40, 0x180053b80, 0x180053bf0, 0x180054410, normals 0x180054500 | Trails of particles (2D). `config/xgcore/symbols.txt` names many of these `EmRandom::vf...` by mistake |
 | `xgcore.dll`, rings (type 0x205): `SetVertices` 0x180055ed0, 0x1800560b0, 0x1800564c0, 0x1800569b0, 0x180056e30, 0x180057380; axes 0x180057940, 0x180057a70, 0x180057c60 | Rings, cones and tubes of particles (2D). Same wrong names in `symbols.txt` |
-| `0x140100b70`, `MobAction::vf33` | Timing of vanish slicing (PR 42) |
+| `0x140100b70`, `MobAction::vf33` | Vanish slicing (ported in `sub_buffer.rs` from the exe; the decomp still lacks it) |
 | `0x1400f5790` | Which skill actions `MobAction` treats specially (2B-1) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |

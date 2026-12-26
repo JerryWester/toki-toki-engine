@@ -24,6 +24,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Quat, Vec3};
+use toki_formats::bac::BacFile;
 use toki_formats::bcs::Bcs;
 use toki_formats::chara::{CharaDef, build_character};
 use toki_formats::cpk::{CpkEntry, CpkReader};
@@ -45,10 +46,12 @@ use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
 use toki_render::sspl::{SsplPass, has_stage_lights};
 use toki_render::stage::StageGpu;
+use toki_render::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
 use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_render::vfx::{PlayVfxParams, VfxSystem};
 use toki_render::{DEPTH_FORMAT as DEPTH, begin_main_pass};
+use toki_sim::CharaSubBuffer;
 use wgpu::util::DeviceExt;
 
 type Error = Box<dyn std::error::Error>;
@@ -145,6 +148,7 @@ fn main() -> Result<(), Error> {
     let mut mod_dir: Option<String> = None;
     let mut vfx_spec: Option<(String, u32, u32)> = None;
     let mut vfx_vel = Vec3::ZERO;
+    let mut bac_trans2_spec: Option<(String, usize, i32)> = None;
     let mut clip: Option<usize> = None;
     let (mut eye, mut look, mut at, mut time) = (
         Vec3::new(0.0, 1.0, -3.2),
@@ -173,6 +177,15 @@ fn main() -> Result<(), Error> {
                 vfx_spec = Some((p, id, ticks));
             }
             "--vfx-vel" => vfx_vel = vec3(&args.next().ok_or("--vfx-vel")?)?,
+            "--bac-trans2" => {
+                // e.g. data/chara/CMN/CMN.bac:700:4
+                let s = args.next().ok_or("--bac-trans2 PATH:ENTRY:FRAME")?;
+                let mut parts = s.split(':');
+                let p = parts.next().ok_or("--bac-trans2 PATH")?.to_owned();
+                let entry: usize = parts.next().ok_or("--bac-trans2 ENTRY")?.parse()?;
+                let f: i32 = parts.next().ok_or("--bac-trans2 FRAME")?.parse()?;
+                bac_trans2_spec = Some((p, entry, f));
+            }
             "--clip" => clip = Some(args.next().ok_or("--clip")?.parse()?),
             "--stage" => stage_code = Some(args.next().ok_or("--stage")?),
             "--shader-cache" => shader_cache = Some(args.next().ok_or("--shader-cache")?),
@@ -472,6 +485,35 @@ fn main() -> Result<(), Error> {
         );
     }
 
+    let sub_buffer_params = if let Some((bac_path, entry_id, bac_frame)) = &bac_trans2_spec {
+        let bac = BacFile::parse(&game.read(bac_path)?)?;
+        let items = bac
+            .entry(*entry_id)
+            .map(|e| e.transparency2())
+            .unwrap_or(&[]);
+        // As a fight would get there: one update per frame.
+        let mut state = CharaSubBuffer::default();
+        for frame in 0..=*bac_frame {
+            for item in items {
+                let start = i32::from(item.hdr.start_time);
+                if (start..start + i32::from(item.hdr.duration)).contains(&frame) {
+                    state.run_item(item, frame as f32);
+                }
+            }
+        }
+        let params = CharaSubBufferParams::from(&state);
+        log::info!(
+            "BAC Type 0x17 {bac_path}[{entry_id}] @ frame {bac_frame} -> flags={:#x} slice={:?} skew={:?} tint={:?}",
+            params.toon_flags,
+            params.slice,
+            params.skew_stripe,
+            params.tint
+        );
+        params
+    } else {
+        CharaSubBufferParams::default()
+    };
+
     // Twice, because the first frame also works out the material values.
     let dyn_lights: Vec<DynamicPointLight> = vfx
         .active_lights()
@@ -488,12 +530,13 @@ fn main() -> Result<(), Error> {
     );
     for frame in ["first", "next"] {
         let started = std::time::Instant::now();
-        gpu.update_game_constants_with_lighting(
+        gpu.update_game_constants_with_effects(
             &queue,
             &scene,
             |m| vfx.fighter_fade(0, m),
             chara_light,
             dyn_toon,
+            sub_buffer_params,
         );
         if let Some(s) = &mut stage_gpu {
             s.update_game_constants(&queue, &scene);
@@ -519,6 +562,7 @@ fn main() -> Result<(), Error> {
     let sspl = SsplPass::new(&device, SCENE_FORMAT, DEPTH, &scene_depth);
     let sspl_active = has_stage_lights(&dyn_lights);
     let mut post = PostPass::new(&device, COLOR, w, h);
+    let sub_buffer_pass = CharaSubBufferPass::new(&device, w, h);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
     } else {
@@ -573,8 +617,18 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("fighter", &|e| {
-            let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
-            gpu.draw(&mut pass, &pipeline, &camera_bg);
+            if sub_buffer_params.is_translucent() {
+                let mut sub_pass =
+                    sub_buffer_pass.begin_capture(e, &depth_view, sub_buffer_params.merges_last);
+                gpu.draw(&mut sub_pass, &pipeline, &camera_bg);
+                drop(sub_pass);
+                if !sub_buffer_params.merges_last {
+                    sub_buffer_pass.merge(e, scene_color, scene_glare, false);
+                }
+            } else {
+                let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
+                gpu.draw(&mut pass, &pipeline, &camera_bg);
+            }
         }),
         ("depth copy", &|e| {
             if stage.is_some_and(StageGpu::needs_scene_depth) || vfx.has_draws() || sspl_active {
@@ -600,6 +654,9 @@ fn main() -> Result<(), Error> {
         ("effect lights", &|e| {
             if sspl_active {
                 sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
+            }
+            if sub_buffer_params.merges_last {
+                sub_buffer_pass.merge(e, scene_color, scene_glare, true);
             }
         }),
         ("post-processing", &|e| post.draw(e, &color_view)),

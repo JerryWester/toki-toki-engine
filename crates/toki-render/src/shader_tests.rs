@@ -95,6 +95,14 @@ fn loading_shader_validates() {
 }
 
 #[test]
+fn sub_buffer_merge_shader_validates() {
+    parse(
+        "sub_buffer_merge.wgsl",
+        include_str!("shaders/sub_buffer_merge.wgsl"),
+    );
+}
+
+#[test]
 fn sspl_shader_matches_uniform() {
     let m = parse("sspl.wgsl", include_str!("shaders/sspl.wgsl"));
     assert_eq!(

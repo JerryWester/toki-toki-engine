@@ -796,6 +796,7 @@ fn fill_constants(
         time: view.time,
         elapsed_time: 0.0,
         fade: Default::default(),
+        sub_buffer: Default::default(),
         dyn_toon: Default::default(),
         glare_target,
         screen: view.screen,

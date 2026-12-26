@@ -12,6 +12,7 @@ pub mod screen_reflection;
 pub mod shadow;
 pub mod sspl;
 pub mod stage;
+pub mod sub_buffer;
 pub mod vfx;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
+use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
 use crate::vfx::battle::BattleVfxObserver;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
@@ -75,6 +77,7 @@ pub struct Renderer {
     game_shaders: Option<GameShaderCache>,
     vfx: VfxSystem,
     vfx_observer: BattleVfxObserver,
+    sub_buffer: CharaSubBufferPass,
 }
 
 /// The wgpu instance settings that the app and the tools share.
@@ -211,6 +214,7 @@ impl Renderer {
         };
         let chara_pipeline = CharaPipeline::new(&device, &scene_targets);
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
+        let sub_buffer = CharaSubBufferPass::new(&device, width, height);
 
         Ok(Self {
             surface,
@@ -238,6 +242,7 @@ impl Renderer {
             game_shaders: None,
             vfx,
             vfx_observer: BattleVfxObserver::default(),
+            sub_buffer,
         })
     }
 
@@ -364,6 +369,7 @@ impl Renderer {
         self.depth_view = depth_view;
         self.depth_only_view = depth_only_view;
         self.post.resize(&self.device, width, height);
+        self.sub_buffer.resize(&self.device, width, height);
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -491,7 +497,7 @@ impl Renderer {
             }
 
             // Observe battle triggers & advance VFX before updating character shader constants
-            // so `#ECF` ColorFade effects apply on the very same frame.
+            // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
             let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
             self.vfx_observer
                 .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
@@ -512,12 +518,13 @@ impl Renderer {
                         chara.chest_position().unwrap_or(fighter.position),
                         &dyn_lights,
                     );
-                    chara.update_game_constants_with_lighting(
+                    chara.update_game_constants_with_effects(
                         &self.queue,
                         &scene,
                         |material| self.vfx.fighter_fade(fighter.id, material),
                         light,
                         dyn_toon,
+                        CharaSubBufferParams::from(&fighter.sub_buffer),
                     );
                 }
             }
@@ -569,12 +576,42 @@ impl Renderer {
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
 
-            for fighter in &world.fighters {
-                if let Some(chara) = self.characters.get(&fighter.id)
-                    && !fighter.mob_action.is_hidden()
-                {
-                    chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
+            let visible: Vec<_> = world
+                .fighters
+                .iter()
+                .filter(|f| !f.mob_action.is_hidden())
+                .filter_map(|f| {
+                    let chara = self.characters.get(&f.id)?;
+                    Some((chara, CharaSubBufferParams::from(&f.sub_buffer)))
+                })
+                .collect();
+            for (chara, _) in visible.iter().filter(|(_, p)| !p.is_translucent()) {
+                chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
+            }
+            // The see-through ones fill the depth buffer here too, so that
+            // water and effects know they are there.
+            let see_through = |last: bool| {
+                let wanted =
+                    move |p: &CharaSubBufferParams| p.is_translucent() && p.merges_last == last;
+                visible.iter().filter(move |(_, p)| wanted(p))
+            };
+            let merges_at_the_end = see_through(true).next().is_some();
+            for last in [false, true] {
+                if see_through(last).next().is_none() {
+                    continue;
                 }
+                drop(pass);
+                let mut sub_pass =
+                    self.sub_buffer
+                        .begin_capture(&mut encoder, &self.depth_view, last);
+                for (chara, _) in see_through(last) {
+                    chara.draw(&mut sub_pass, &self.chara_pipeline, &self.camera_bind_group);
+                }
+                drop(sub_pass);
+                if !last {
+                    self.sub_buffer.merge(&mut encoder, color, glare, last);
+                }
+                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
 
             let sspl_active = has_stage_lights(&dyn_lights);
@@ -601,6 +638,10 @@ impl Renderer {
                     &scene,
                     &dyn_lights,
                 );
+            }
+            // After the effects and their lights (`MergeCharaSubBuffer Final`).
+            if merges_at_the_end {
+                self.sub_buffer.merge(&mut encoder, color, glare, true);
             }
 
             self.post.draw(&mut encoder, &view);
