@@ -1105,15 +1105,18 @@ impl BattleWorld {
     }
 
     /// `Mob::vf28` for the attacker and `Mob::vf70` for the victim: which of
-    /// the attack and defence values count depends on what the hit belongs to.
-    /// Hitboxes are blows; projectiles have values of their own.
+    /// the attack and defence values count depends on what the hit belongs to:
+    /// a skill's kind, or a blow. Projectiles outside of skills have values of
+    /// their own.
     fn compute_hit_damage(attacker: &Fighter, victim: &Fighter, raw: f32, skill_slot: i32) -> f32 {
-        let scale = |rates: &HitRates| {
-            if skill_slot < 0 {
-                rates.basic_melee
-            } else {
-                rates.strike_super
-            }
+        let ki_blast = usize::try_from(skill_slot).is_ok_and(|slot| {
+            let bac = attacker.mob_action.active_bac();
+            matches!(bac.skill_info.get(slot), Some(Some(s)) if s.is_ki_blast)
+        });
+        let scale = |rates: &HitRates| match (skill_slot < 0, ki_blast) {
+            (true, _) => rates.basic_melee,
+            (_, false) => rates.strike_super,
+            (_, true) => rates.ki_blast_super,
         };
         let attack = attacker.stats.attack_melee * scale(&attacker.stats.attack_scale);
         calc_damage(attack, raw, victim.stats.defense) * scale(&victim.stats.defense_scale)
@@ -1475,7 +1478,9 @@ impl Fighter {
 mod tests {
     use std::sync::Arc;
 
-    use toki_formats::bac::{BacFile, BacInvulnerability, BacItemHeader, BacTypeItems};
+    use toki_formats::bac::{
+        BacFile, BacFunction, BacInvulnerability, BacItemHeader, BacTypeItems,
+    };
     use toki_formats::bdm::{BDM_ENTRY_SIZE, BDM_SUB_ENTRY_COUNT, BDM_SUB_ENTRY_SIZE, BdmFile};
 
     use super::*;
@@ -1483,7 +1488,7 @@ mod tests {
     use crate::command::CommandResult;
     use crate::command::{BcmSet, FlickAssist};
     use crate::input::{PlayerInput, buttons as btn};
-    use crate::mob_action::slot;
+    use crate::mob_action::{BacSet, SkillInfo, slot};
     use crate::pad::PadLayout;
     use crate::rollback::SyncTest;
     use crate::scenario::{BcmSpec, ScriptedInputs, build_bcm, demo_bac, demo_bac_set, demo_stage};
@@ -1610,6 +1615,112 @@ mod tests {
         let f = &mut w.fighters[0];
         f.stats.start_stamina_break(-1.0, &mut f.stamina, 900.0);
         assert!((f.stats.stamina_break_frames - 8.0 * 1.25 * 60.0).abs() < 1e-3);
+    }
+
+    /// Function items of an action: kind, first frame, length, value.
+    fn functions(items: &[(u16, i16, i16, f32)]) -> BacTypeItems {
+        let item = |&(func_type, start_time, duration, value)| BacFunction {
+            hdr: BacItemHeader {
+                start_time,
+                duration,
+                unk04: 0,
+                cond_flags: 0,
+            },
+            func_type,
+            unk0a: 0,
+            params: [value, 0.0, 0.0, 0.0, 0.0],
+        };
+        BacTypeItems::Function(items.iter().map(item).collect())
+    }
+
+    #[test]
+    fn a_skill_charges_ki_while_its_button_is_held() {
+        // Super 1's file: its first action gives a point of ki per frame in a
+        // loop that ends with the button, or once the bar is full.
+        let mut skill = build_bcm(&[
+            BcmSpec {
+                child: Some(1),
+                ..Default::default()
+            },
+            BcmSpec {
+                buttons: btn::SUPER1,
+                receiver: 5,
+                bac: 0,
+                ..Default::default()
+            },
+        ]);
+        skill.entries[1].loop_mode = 2;
+        skill.entries[1].cancel_flags = 0x4000;
+        let mut bac = demo_bac();
+        bac.entries[0]
+            .types
+            .push(functions(&[(0, 5, 10, 0.0), (4, 5, 10, -1.0)]));
+
+        let run = |held: usize, max_ki: f32| {
+            let mut w = combat_world(BdmFile::default(), |_| {});
+            let f = &mut w.fighters[0];
+            let mut set = BacSet::clone(f.mob_action.bac());
+            set.slots[slot::SKILL0] = Some(bac.clone());
+            f.set_bac(Arc::new(set));
+            let mut commands = BcmSet::with_base(build_bcm(&[BcmSpec::default()]));
+            commands.skills[0] = Some(skill.clone());
+            f.set_bcm(Arc::new(commands));
+            f.max_ki = max_ki;
+            f.ki = 0.0;
+            let (mut last, mut first) = (0, None);
+            for tick in 0..200 {
+                let buttons = match tick {
+                    0 => btn::SKILL_MOD,
+                    _ if tick < held => btn::SKILL_MOD | btn::LIGHT,
+                    _ => 0,
+                };
+                let input = PlayerInput {
+                    buttons,
+                    ..Default::default()
+                };
+                w.step(&[input, PlayerInput::default()]);
+                if w.fighters[0].mob_action.active_skill_slot() == 0 {
+                    first.get_or_insert(tick);
+                    last = tick;
+                }
+            }
+            let f = &w.fighters[0];
+            (f.ki, last - first.expect("the skill starts"))
+        };
+        let (tapped, short) = run(3, 1000.0);
+        assert_eq!(tapped, 10.0);
+        let (held, long) = run(100, 1000.0);
+        assert!((90.0..110.0).contains(&held), "{held}");
+        assert!(long > short + 70, "{long} after {short}");
+        // A full bar ends it even though the button is down.
+        let (full, ticks) = run(200, 30.0);
+        assert_eq!(full, 30.0);
+        assert!((short..long).contains(&ticks), "{ticks}");
+    }
+
+    #[test]
+    fn a_skills_kind_picks_its_damage_values() {
+        let mut w = combat_world(BdmFile::default(), |_| {});
+        let f = &mut w.fighters[0];
+        f.stats.attack_melee = 100.0;
+        f.stats.attack_scale = HitRates {
+            basic_melee: 1.0,
+            strike_super: 2.0,
+            ki_blast_super: 3.0,
+            ..HitRates::ONE
+        };
+        let mut set = BacSet::clone(f.mob_action.bac());
+        for (index, is_ki_blast) in [(0, false), (1, true)] {
+            set.skill_info[index] = Some(SkillInfo {
+                name: String::new(),
+                is_ki_blast,
+            });
+        }
+        f.set_bac(Arc::new(set));
+        let (a, b) = (&w.fighters[0], &w.fighters[1]);
+        let damage = |slot| BattleWorld::compute_hit_damage(a, b, 100.0, slot);
+        assert_eq!(damage(0), damage(-1) * 2.0);
+        assert_eq!(damage(1), damage(-1) * 3.0);
     }
 
     #[test]

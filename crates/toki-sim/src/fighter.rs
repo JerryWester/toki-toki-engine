@@ -149,6 +149,7 @@ pub(crate) struct FighterMobView<'a> {
     health: f32,
     max_health: f32,
     ki: f32,
+    max_ki: f32,
     stamina: f32,
     stamina_broken: bool,
     hit_landed: bool,
@@ -164,6 +165,14 @@ pub(crate) struct FighterMobView<'a> {
 }
 
 impl CommandMob for FighterMobView<'_> {
+    /// `Mob::IsOutOfKi`.
+    fn hold_loop_end_0cffc0(&self) -> bool {
+        self.ki <= 0.0
+    }
+    /// `Mob::GetStat304`: the ki bar is full.
+    fn hold_loop_end_0cffd0(&self) -> bool {
+        self.ki >= self.max_ki
+    }
     fn action_id(&self) -> i32 {
         self.action.action_id()
     }
@@ -403,6 +412,7 @@ impl Fighter {
             health: self.health,
             max_health: self.max_health,
             ki: self.ki,
+            max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
             hit_landed: self.damage.hit_landed,
@@ -426,6 +436,7 @@ impl Fighter {
             health: self.health,
             max_health: self.max_health,
             ki: self.ki,
+            max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
             hit_landed: self.damage.hit_landed,
@@ -536,6 +547,7 @@ impl Fighter {
             self.target_behind =
                 self.is_target_behind() && (!was_turning || self.is_turning_around());
         } else if !self.update_delayed_state() {
+            self.update_hold_loop();
             self.update_charge();
             self.update_state(FIXED_DT);
         }

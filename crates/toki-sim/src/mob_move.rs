@@ -24,6 +24,7 @@ use crate::grab::{PendingGrabDamage, hold_flags, step_flags};
 use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
+use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
@@ -505,6 +506,8 @@ impl Fighter {
     /// Type 0x0f functions (`MobAction::vf21` & `vf24`).
     fn run_physics_function(&mut self, item: &BacFunction, trigger: Trigger) {
         const GRAB_DAMAGE: u16 = 0x02;
+        /// Ki for every frame: spent, or given if negative.
+        const KI: u16 = 0x04;
         const TURN_AROUND: u16 = 0x07;
         const SET_GRAB_STUN: u16 = 0x0b;
         const SET_HEAVY_MASS: u16 = 0x21;
@@ -518,6 +521,10 @@ impl Fighter {
                     amount: item.params[0],
                     kind: item.params[2] as i32,
                 });
+            }
+            KI => {
+                let ki = self.mob_action.passed_frames(&item.hdr, trigger) * item.params[0];
+                MobStats::add_ki(&mut self.ki, self.max_ki, -ki);
             }
             TURN_AROUND if starting => {
                 let back = -self.facing;

@@ -75,7 +75,7 @@ const HOLD_TRACK_BUTTONS: [u32; 8] = [
 const SKILL_SLOT_PRIORITY: [i32; 9] = [4, 5, 6, 8, -1, 0, 1, 2, 3];
 
 /// `kSkillInputMasks` (0x140f89c58): virtual button per skill slot.
-/// Slots: 0-3 Super 1-4, 4-5 Ultimate 1-2, 6 Awoken, 7 Blast, 8 Evasive.
+/// Slots: 0-3 Super 1-4, 4-5 Ultimate 1-2, 6 Evasive, 7 Ki blast, 8 Awoken.
 pub const SKILL_INPUT_MASKS: [u32; 9] = [
     btn::SUPER1,
     btn::SUPER2,
@@ -83,9 +83,9 @@ pub const SKILL_INPUT_MASKS: [u32; 9] = [
     btn::SUPER4,
     btn::ULT1,
     btn::ULT2,
-    btn::AWOKEN,
-    btn::KIBLAST,
     btn::EVASIVE,
+    btn::KIBLAST,
+    btn::AWOKEN,
 ];
 
 /// Cancel categories `EvaluateBcm` asks `vf37` about, in order.
@@ -2041,8 +2041,8 @@ impl Command {
             && self.ult_modifier_held(idx, ignore_disabled)
             && ((mask & btn::ULT1 != 0 && check(btn::LIGHT))
                 || (mask & btn::ULT2 != 0 && check(btn::HEAVY))
-                || (mask & btn::EVASIVE != 0 && check(btn::KIBLAST))
-                || (mask & btn::AWOKEN != 0 && check(btn::JUMP) && jump_frame))
+                || (mask & btn::AWOKEN != 0 && check(btn::KIBLAST))
+                || (mask & btn::EVASIVE != 0 && check(btn::JUMP) && jump_frame))
         {
             return true;
         }
@@ -2244,7 +2244,7 @@ impl Command {
             btn::SUPER4 => 3,
             btn::ULT1 => 4,
             btn::ULT2 => 5,
-            btn::AWOKEN => 6,
+            btn::EVASIVE => 6,
             _ => self.cur_skill_slot,
         };
     }
@@ -2395,8 +2395,8 @@ impl Command {
         } else if mask & 0xf000 != 0 && self.ult_modifier_held(idx, ignore_disabled) {
             return (mask & btn::ULT1 != 0 && held(btn::LIGHT))
                 || (mask & btn::ULT2 != 0 && held(btn::HEAVY))
-                || (mask & btn::EVASIVE != 0 && held(btn::KIBLAST))
-                || (mask & btn::AWOKEN != 0 && held(btn::JUMP) && jump_frame);
+                || (mask & btn::AWOKEN != 0 && held(btn::KIBLAST))
+                || (mask & btn::EVASIVE != 0 && held(btn::JUMP) && jump_frame);
         }
         false
     }

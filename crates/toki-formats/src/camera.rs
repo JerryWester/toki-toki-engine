@@ -22,7 +22,7 @@ const VERSION: u32 = 1;
 const RECORD_SIZE: usize = 0x194;
 const NEAR: usize = 0x04;
 const FAR: usize = 0x84;
-const CMS_ENTRY_SIZE: usize = 0x54;
+pub(crate) const CMS_ENTRY_SIZE: usize = 0x54;
 
 /// `CameraViewKind`: framing for one size class of target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,6 +191,20 @@ pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>
     Ok(None)
 }
 
+/// The three-letter code of the character with this id.
+pub fn chara_model_code(cms: &[u8], id: i32) -> Result<Option<String>> {
+    expect_magic(cms, b"#CMS")?;
+    let count = u32_at(cms, 0x08)? as usize;
+    let start = u32_at(cms, 0x0C)? as usize;
+    for i in 0..count {
+        let o = start + i * CMS_ENTRY_SIZE;
+        if i32_at(cms, o)? == id {
+            return Ok(Some(fixed_str_at(cms, o + 4, 3)?));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +286,7 @@ mod tests {
         let spec = chara_model_spec(&d, "ABC").unwrap();
         assert_eq!(spec, Some(CharaModelSpec { id: 9, size: 3 }));
         assert_eq!(chara_model_spec(&d, "XYZ").unwrap(), None);
+        assert_eq!(chara_model_code(&d, 9).unwrap().as_deref(), Some("ABC"));
+        assert_eq!(chara_model_code(&d, 8).unwrap(), None);
     }
 }

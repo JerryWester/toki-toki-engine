@@ -388,8 +388,13 @@ pub(crate) struct ActivatorContext {
 /// hold. Evaluates ground/air (`0x1`/`0x2`), attack hit/blocked (`0x8`/`0x10`),
 /// target distance (`0x20`/`0x40`/`0x80000`), base vs transformed (`0x80`/`0x100`),
 /// target airborne damage (`0x100000`), lock target (`0x400000`), and not
-/// stamina-broken (`0x2000000`). Still-unmodeled bits (projectiles, linked
-/// skills, once-only skills) fail safely.
+/// stamina-broken (`0x2000000`). Still-unmodeled bits (projectiles,
+/// once-only skills) fail safely.
+///
+/// `0x40000000` narrows the hit conditions to hits of the skill being used.
+/// The game keeps a list of them (`Mob +0x1d40`) that it empties with the
+/// hit flags whenever an action starts, so as long as only strikes hit, the
+/// flags say the same. Projectiles that outlive their action will need the list.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
     const UNMODELED: u32 = 0x200
         | 0x1000
@@ -399,7 +404,6 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
         | 0x1000000
         | 0x1000_0000
         | 0x2000_0000
-        | 0x4000_0000
         | 0x8000_0000;
     if bits & UNMODELED != 0 {
         return false;
@@ -795,6 +799,21 @@ impl Fighter {
     // ------------------------------------------------------------------
     // Charged attacks
     // ------------------------------------------------------------------
+
+    /// Lets an action out of its hold loop once the
+    /// button is up, or the command's own condition ends it.
+    pub(crate) fn update_hold_loop(&mut self) {
+        if self.state.id != MobStateId::Skill {
+            return;
+        }
+        let Some(start) = self.mob_action.hold_loop_start() else {
+            return;
+        };
+        let (command, view) = self.command_and_view();
+        if !command.update_hold_loop(start, &view) {
+            self.mob_action.end_hold_loop();
+        }
+    }
 
     /// `MobCharge` (0x140105950): an attack whose button stays down is held
     /// back, and goes on as a stronger one: halfway through the charge as
@@ -3391,6 +3410,9 @@ mod tests {
         assert!(activator_conditions_allow(0x8, &hit_ctx));
         assert!(!activator_conditions_allow(0x10, &hit_ctx));
         assert!(activator_conditions_allow(0x18, &hit_ctx));
+        // Hits of the skill in use.
+        assert!(!activator_conditions_allow(0x4000_0018, &near));
+        assert!(activator_conditions_allow(0x4000_0018, &hit_ctx));
         let mut blk_ctx = at(3.0);
         blk_ctx.hit_guarded = true;
         assert!(!activator_conditions_allow(0x8, &blk_ctx));

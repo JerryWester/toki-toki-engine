@@ -13,12 +13,14 @@ use std::collections::HashMap;
 use glam::Mat4;
 
 use crate::bcs::{Bcs, BcsPart, PartSet, PartType, PhysicsPart, part_flags, physics_flags};
+use crate::camera::chara_model_spec;
 use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
 use crate::ean::{Ean, EanClip};
 use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
+use crate::skill::{CustomSkillFile, SkillAsset, SkillDef, SkillNames, SkillOwner};
 use crate::{FormatError, Result};
 
 const CHARA_ROOT: &str = "data/chara";
@@ -101,6 +103,9 @@ pub struct CharaDef {
     pub cam_ean: Option<String>,
     /// `CMN/CMN.cam.ean`: cameras every character's moves use.
     pub cmn_cam_ean: Option<String>,
+    /// The skills of the costume, by slot. [`Self::resolve`] leaves them empty;
+    /// [`crate::skill::CustomSkillFile::resolve`] lists them.
+    pub skills: [Option<SkillDef>; crate::skill::SLOT_COUNT],
     pub parts: Vec<CharaPartDef>,
 }
 
@@ -151,8 +156,25 @@ impl CharaDef {
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
             cam_ean: exists(&cam_ean).then_some(cam_ean),
             cmn_cam_ean: exists(&cmn_cam_ean).then_some(cmn_cam_ean),
+            skills: Default::default(),
             parts,
         })
+    }
+
+    /// Adds the files of the costume's skills. `cms` is
+    /// [`crate::camera::CHARA_MODEL_PATH`].
+    pub fn add_skills(
+        &mut self,
+        toc: &CpkToc,
+        list: &CustomSkillFile,
+        cms: &[u8],
+        bcs: &Bcs,
+    ) -> Result<()> {
+        if let Some(model) = chara_model_spec(cms, &self.code)? {
+            let owner = SkillOwner::new(model.id, &self.code, self.costume, bcs);
+            self.skills = list.resolve(cms, &owner, &|p| toc.find(p).is_some())?;
+        }
+        Ok(())
     }
 
     /// Unique archive paths to read from the CPK.
@@ -175,6 +197,11 @@ impl CharaDef {
         .flatten()
         {
             out.push(p.clone());
+        }
+        for p in self.skills.iter().flatten().flat_map(SkillDef::paths) {
+            if !out.contains(p) {
+                out.push(p.clone());
+            }
         }
         for p in &self.parts {
             for path in [
@@ -489,12 +516,21 @@ pub struct CharaAsset {
     /// Parsed `{code}.cam.ean` and `CMN.cam.ean` (cameras of moves).
     pub cam_ean: Option<Ean>,
     pub cmn_cam_ean: Option<Ean>,
+    /// The skills of the costume, by slot.
+    pub skills: [Option<SkillAsset>; crate::skill::SLOT_COUNT],
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
 }
 
 impl CharaAsset {
+    /// Gives the skills the names that the game shows.
+    pub fn name_skills(&mut self, names: &SkillNames) {
+        for skill in self.skills.iter_mut().flatten() {
+            skill.title = names.get(&skill.def).map(str::to_owned);
+        }
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.draws.iter().map(|d| d.indices.len() / 3).sum()
     }
@@ -834,6 +870,10 @@ pub fn build_character<'a>(
     let cmn_ean = parse_ean(def.cmn_ean.as_deref());
     let cam_ean = parse_ean(def.cam_ean.as_deref());
     let cmn_cam_ean = parse_ean(def.cmn_cam_ean.as_deref());
+    let skills = std::array::from_fn(|slot| {
+        let skill = def.skills[slot].as_ref()?;
+        Some(skill.load(files, &mut warnings))
+    });
 
     Ok(CharaAsset {
         code: def.code.clone(),
@@ -853,6 +893,7 @@ pub fn build_character<'a>(
         cmn_bdm,
         cam_ean,
         cmn_cam_ean,
+        skills,
         draws,
         textures,
         warnings,

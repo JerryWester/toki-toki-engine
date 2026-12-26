@@ -35,6 +35,7 @@ use toki_formats::bac::{BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeade
 use toki_formats::bdm::BdmFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
+use toki_formats::skill::SkillAsset;
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
@@ -224,6 +225,15 @@ pub mod anim_flags {
     }
 }
 
+/// An equipped skill, apart from its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillInfo {
+    /// The name to show for it.
+    pub name: String,
+    /// Its hits use the attack and defence values of ki blast supers.
+    pub is_ki_blast: bool,
+}
+
 /// A fighter's BAC files and the animation banks they play. Static data,
 /// shared between snapshots.
 #[derive(Debug, Clone)]
@@ -244,9 +254,15 @@ pub struct BacSet {
     pub cmn_bdm: Option<BdmFile>,
     /// The character's `_PLAYER.bdm` (`Mob +0x4f8`).
     pub chara_bdm: Option<BdmFile>,
-    /// The equipped skills' BDMs (`Mob +0x500`), by skill slot. Not loaded
-    /// yet.
+    /// The equipped skills' BDMs (`Mob +0x500`), by skill slot.
     pub skill_bdm: [Option<BdmFile>; 9],
+    /// The equipped skills' `.ean` files (BAC EAN types 12 to 20), by skill
+    /// slot.
+    pub skill_anims: [Option<AnimBank>; 9],
+    /// The equipped skills' `.cam.ean` files (camera item kind 5).
+    pub skill_cameras: [Option<CameraBank>; 9],
+    /// What else is known of the equipped skills.
+    pub skill_info: [Option<SkillInfo>; 9],
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -267,6 +283,9 @@ impl Default for BacSet {
             cmn_bdm: None,
             chara_bdm: None,
             skill_bdm: Default::default(),
+            skill_anims: Default::default(),
+            skill_cameras: Default::default(),
+            skill_info: Default::default(),
             share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
@@ -277,6 +296,19 @@ impl BacSet {
         let mut set = Self::default();
         set.slots[slot::CHARA] = Some(bac);
         set
+    }
+
+    /// Puts a skill's files into skill slot `index` (0 to 8). Its commands go
+    /// into [`crate::BcmSet::skills`].
+    pub fn set_skill(&mut self, index: usize, skill: &SkillAsset, rig: Option<&Rig>) {
+        self.slots[slot::SKILL0 + index] = skill.bac.clone();
+        self.skill_bdm[index] = skill.bdm.clone();
+        self.skill_anims[index] = skill.ean.as_ref().map(|e| AnimBank::from_ean(e, rig));
+        self.skill_cameras[index] = skill.cam_ean.as_ref().map(CameraBank::from_ean);
+        self.skill_info[index] = Some(SkillInfo {
+            name: skill.display_name().to_owned(),
+            is_ki_blast: skill.is_ki_blast,
+        });
     }
 
     /// `ResolveBacFile` (0x1400ee540) without its fallback: the slot and
@@ -292,9 +324,9 @@ impl BacSet {
             .find_map(|i| lookup(i, self.base_ids[i]))
             // Ids the character's file leaves empty come from `CMN.bac` under
             // the same number: the step-vanish follow-ups (700..717) that
-            // every BCM names exist only there. Slots 3 and 4 both have base
-            // 0 in the game, which would do exactly this; which file goes
-            // into which of them is inferred, not read from the exe.
+            // every BCM names exist only there. In the game `CMN.bac` is in
+            // slot 0 and the character's file in slot 4, both with base 0
+            // (`Mob::SetCharacterFiles`), which does exactly this.
             .or_else(|| lookup(slot::CMN, 0))
     }
 
@@ -322,21 +354,29 @@ impl BacSet {
     }
 
     /// `ResolveEanBank` for the banks the sim loads: type 0 is `CMN.ean`,
-    /// type 5 the character's. Face, tail and skill banks are not loaded.
+    /// type 5 the character's, and 12 to 20 are the skills'. Face and tail
+    /// banks are not loaded. [`own_bank`] makes type -2 one of these.
     pub fn anim_bank(&self, ean_type: i16) -> Option<&AnimBank> {
         match ean_type {
             0 => self.cmn_anims.as_ref(),
             5 => self.chara_anims.as_ref(),
-            _ => None,
+            _ => {
+                let index = skill_bank_slot(ean_type)?;
+                self.skill_anims[index].as_ref()
+            }
         }
     }
 
-    /// `Mob::GetSequencer` (0x1400c8460) for the banks that are loaded. The
-    /// skills' (kind 5) and those of kinds 9 and 16 are not.
-    pub fn camera_bank(&self, kind: u16) -> Option<&CameraBank> {
+    /// `Mob::GetSequencer` (0x1400c8460) for the banks that are loaded; those
+    /// of kinds 9 and 16 are not. Kind 5 is the camera of the skill in use.
+    pub fn camera_bank(&self, kind: u16, skill_slot: i32) -> Option<&CameraBank> {
         match kind {
             3 => self.cmn_cameras.as_ref(),
             4 => self.chara_cameras.as_ref(),
+            5 => self
+                .skill_cameras
+                .get(usize::try_from(skill_slot).ok()?)?
+                .as_ref(),
             _ => None,
         }
     }
@@ -353,8 +393,27 @@ impl BacSet {
         }
     }
 
-    fn clip_of(&self, anim: &BacAnimation) -> Option<&ClipMotion> {
-        self.anim_bank(anim.ean_type)?.clip(anim.ean_index)
+    fn clip_of(&self, anim: &BacAnimation, skill_slot: i32) -> Option<&ClipMotion> {
+        self.anim_bank(own_bank(anim.ean_type, skill_slot))?
+            .clip(anim.ean_index)
+    }
+}
+
+/// EAN type of the first skill slot's bank.
+const SKILL_BANK0: i16 = 12;
+
+/// The skill slot whose animations an EAN type (12 to 20) means.
+pub fn skill_bank_slot(ean_type: i16) -> Option<usize> {
+    let index = usize::try_from(ean_type.checked_sub(SKILL_BANK0)?).ok()?;
+    (index < 9).then_some(index)
+}
+
+/// Type -2 means the bank of the skill in use.
+fn own_bank(ean_type: i16, skill_slot: i32) -> i16 {
+    if ean_type == -2 && skill_slot >= 0 {
+        SKILL_BANK0 + skill_slot as i16
+    } else {
+        ean_type
     }
 }
 
@@ -483,6 +542,8 @@ pub struct MobAction {
     replay_start: i32,
     replay_end: i32,
     charge: Charge,
+    /// The action's [`Self::hold_loop`] goes on (`m_unk10c`).
+    hold_loop_on: bool,
     blend: ClipBlend,
 }
 
@@ -594,6 +655,7 @@ impl MobAction {
             replay_start: 0,
             replay_end: 0,
             charge: Charge::default(),
+            hold_loop_on: false,
             blend: ClipBlend::default(),
         }
     }
@@ -770,6 +832,7 @@ impl MobAction {
         self.replay_start = 0;
         self.replay_end = 0;
         self.charge = Charge::default();
+        self.hold_loop_on = false;
         self.blend = ClipBlend::default();
     }
 
@@ -831,6 +894,7 @@ impl MobAction {
             self.fallback_frame = start;
         }
         self.build_cancel_windows();
+        self.hold_loop_on = self.hold_loop().is_some();
         // The item that starts at once is put on right away.
         self.update_blend(0.0);
         true
@@ -854,7 +918,7 @@ impl MobAction {
         };
         let last_anim = &anims[last as usize];
         let end = if last_anim.frame_end < 0 {
-            match self.active_bac().clip_of(last_anim) {
+            match self.active_bac().clip_of(last_anim, self.active_skill_slot) {
                 Some(clip) => clip.frame_count as i32 - 1,
                 // No EAN loaded: the item's duration stands in.
                 None => {
@@ -968,6 +1032,7 @@ impl MobAction {
             (scale * 65536.0) as i64
         };
         self.frame = base + step.max(0) as i32;
+        self.wrap_hold_loop();
         self.wrap_loop();
         self.update_blend(speed);
         first
@@ -1038,7 +1103,7 @@ impl MobAction {
 
     /// Where the clip has `b_C_Base` now.
     fn clip_root(&self, index: usize, anim: &BacAnimation) -> Vec3 {
-        let Some(clip) = self.active_bac().clip_of(anim) else {
+        let Some(clip) = self.active_bac().clip_of(anim, self.active_skill_slot) else {
             return Vec3::ZERO;
         };
         clip.base_at(self.local_anim_frame(index, anim, self.frame()))
@@ -1143,7 +1208,7 @@ impl MobAction {
         }
         self.anim_at(frame)
             .and_then(|(index, anim)| {
-                let clip = self.active_bac().clip_of(anim)?;
+                let clip = self.active_bac().clip_of(anim, self.active_skill_slot)?;
                 Some(clip.base_forward_at(self.local_anim_frame(index, anim, frame)))
             })
             .unwrap_or((0.0, 1.0))
@@ -1187,12 +1252,57 @@ impl MobAction {
             return;
         }
         while self.frame > self.end_frame {
-            self.frame -= span;
-            self.prev_frame -= span;
-            self.replay_start = loop_fixed;
-            self.replay_end = self.end_frame;
-            self.replay_count += 1;
+            self.replay(loop_fixed, self.end_frame);
         }
+    }
+
+    /// Goes back from past `end` to `start` (16.16 frames).
+    fn replay(&mut self, start: i32, end: i32) {
+        self.frame -= end - start;
+        self.prev_frame -= end - start;
+        self.replay_start = start;
+        self.replay_end = end;
+        self.replay_count += 1;
+    }
+
+    /// The part of the action (16.16 frames) that repeats while the button
+    /// stays down: its type 0x0f function 0 (`MobAction::vf22`).
+    fn hold_loop(&self) -> Option<(i32, i32)> {
+        const HOLD_LOOP: u16 = 0;
+        let functions = self.entry()?.types.iter().find_map(|t| match t {
+            BacTypeItems::Function(items) => Some(items),
+            _ => None,
+        })?;
+        let item = functions
+            .iter()
+            .find(|i| i.func_type == HOLD_LOOP && i.hdr.duration != 0)?;
+        let start = i32::from(item.hdr.start_time);
+        let end = start + i32::from(item.hdr.duration);
+        Some((start << 16, end << 16))
+    }
+
+    fn wrap_hold_loop(&mut self) {
+        if !self.hold_loop_on {
+            return;
+        }
+        if let Some((start, end)) = self.hold_loop()
+            && end > start
+        {
+            while self.frame > end {
+                self.replay(start, end);
+            }
+        }
+    }
+
+    /// The first frame of the loop that is still on (16.16).
+    pub(crate) fn hold_loop_start(&self) -> Option<i32> {
+        let (start, _) = self.hold_loop().filter(|_| self.hold_loop_on)?;
+        Some(start)
+    }
+
+    /// The button is up: the action goes on past the loop.
+    pub(crate) fn end_hold_loop(&mut self) {
+        self.hold_loop_on = false;
     }
 
     /// The main animation playing now, for the renderer: its EAN type and
@@ -1203,11 +1313,26 @@ impl MobAction {
         }
         let (i, a) = self.anim_at(self.frame())?;
         Some((
-            a.ean_type,
+            own_bank(a.ean_type, self.active_skill_slot),
             a.ean_index,
             self.local_anim_frame(i, a, self.frame()),
             a.flags,
         ))
+    }
+
+    /// `GetPassedFrames`: how much of an item's window this tick covered.
+    pub(crate) fn passed_frames(&self, hdr: &BacItemHeader, trigger: Trigger) -> f32 {
+        let start = (hdr.start_time as u16 as i32) << 16;
+        let end = start.wrapping_add((hdr.duration as u16 as i32) << 16);
+        let start = start.max(self.fallback_frame);
+        let passed = match trigger {
+            Trigger::Inactive => 0,
+            Trigger::Enter => self.frame() - start,
+            Trigger::Stay => self.frame() - self.prev_frame,
+            Trigger::Exit => end - self.prev_frame,
+            Trigger::EnterAndExit => end - start,
+        };
+        passed as f32 / 65536.0
     }
 
     /// Whether the cursor has passed the end of the action.
@@ -1281,7 +1406,7 @@ impl MobAction {
         if mask == 0 {
             return Vec3::ZERO;
         }
-        let Some(clip) = self.active_bac().clip_of(anim) else {
+        let Some(clip) = self.active_bac().clip_of(anim, self.active_skill_slot) else {
             return Vec3::ZERO;
         };
         let end = if anim.frame_end >= 0 {
@@ -1497,6 +1622,7 @@ impl Checksum for MobAction {
             replay_start,
             replay_end,
             charge,
+            hold_loop_on,
             blend,
         } = self;
         let ClipBlend {
@@ -1537,6 +1663,7 @@ impl Checksum for MobAction {
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);
         starts.checksum(h);
+        hold_loop_on.checksum(h);
         replay_count.checksum(h);
         replay_start.checksum(h);
         replay_end.checksum(h);
@@ -1599,6 +1726,30 @@ mod tests {
             item_trigger(4 * F, 5 * F, &hdr(5, 0), end),
             Trigger::Inactive
         );
+    }
+
+    #[test]
+    fn skills_have_banks_of_their_own() {
+        let mut set = BacSet {
+            chara_anims: Some(AnimBank::default()),
+            ..Default::default()
+        };
+        set.skill_anims[6] = Some(AnimBank {
+            clips: vec![None; 3],
+        });
+        set.skill_cameras[6] = Some(CameraBank::default());
+        let clips = |ean_type, skill| Some(set.anim_bank(own_bank(ean_type, skill))?.clips.len());
+        assert_eq!(clips(5, 6), Some(0));
+        assert_eq!(clips(12 + 6, -1), Some(3));
+        // The skill in use.
+        assert_eq!(clips(-2, 6), Some(3));
+        assert_eq!(clips(-2, 5), None);
+        assert_eq!(clips(-2, -1), None);
+        assert_eq!(skill_bank_slot(20), Some(8));
+        assert_eq!((skill_bank_slot(11), skill_bank_slot(21)), (None, None));
+        assert!(set.camera_bank(5, 6).is_some());
+        assert!(set.camera_bank(5, -1).is_none());
+        assert!(set.camera_bank(5, 0).is_none());
     }
 
     #[test]

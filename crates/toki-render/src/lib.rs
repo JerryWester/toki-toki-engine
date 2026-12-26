@@ -449,11 +449,10 @@ impl Renderer {
             let anim_frame = world.elapsed_seconds() * 60.0;
             let mut vfx_owners: HashMap<u32, VfxOwnerState> = HashMap::new();
             for fighter in &world.fighters {
+                let clip = fighter.mob_action.current_clip();
                 let borrowed = fighter.grab_anim_owner().and_then(|owner_id| {
-                    self.characters
-                        .get(&owner_id)?
-                        .ean()
-                        .map(|ean| (owner_id, ean))
+                    let ean = self.characters.get(&owner_id)?.ean(clip?.0)?;
+                    Some((owner_id, ean))
                 });
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
@@ -465,7 +464,7 @@ impl Renderer {
                         weight: fighter.mob_action.blend_weight(),
                         root_shift: fighter.mob_action.root_shift(),
                     };
-                    let frame = match fighter.mob_action.current_clip() {
+                    let frame = match clip {
                         Some((ean_type, index, frame, flags))
                             if index >= 0
                                 && chara.play_action_clip_with_owner(

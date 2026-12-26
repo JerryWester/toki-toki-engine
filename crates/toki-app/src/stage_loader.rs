@@ -3,17 +3,22 @@
 
 use toki_formats::aur::AurFile;
 use toki_formats::bac::BacTypeItems;
+use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
 };
-use toki_formats::chara::CharaAsset;
+use toki_formats::chara::{CharaAsset, CharaDef};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
 };
 use toki_formats::collision::layer;
+use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
 use toki_formats::ers::ErsFile;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::skill::SkillNames;
+use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
@@ -142,6 +147,56 @@ impl CameraFiles {
     }
 }
 
+/// Which skills each costume has.
+struct SkillList {
+    list: CustomSkillFile,
+    chara_model: Vec<u8>,
+}
+
+impl SkillList {
+    fn new(list: Result<Vec<u8>, String>, chara_model: Result<Vec<u8>, String>) -> Option<Self> {
+        let load = || {
+            Ok::<_, String>(Self {
+                list: CustomSkillFile::parse(&list?)
+                    .map_err(|e| format!("{CUSTOM_SKILL_PATH}: {e}"))?,
+                chara_model: chara_model?,
+            })
+        };
+        load().inspect_err(|e| log::warn!("no skills: {e}")).ok()
+    }
+
+    fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs) {
+        if let Err(e) = chara.add_skills(toc, &self.list, &self.chara_model, bcs) {
+            log::warn!("{}: no skills: {e}", chara.code);
+        }
+    }
+}
+
+/// The skills' names. The game keeps its texts in `data1.cpk`, which lies
+/// beside `data.cpk`; without it, skills show the short names of their files.
+#[cfg(not(target_arch = "wasm32"))]
+fn skill_names(cpk_path: &std::path::Path) -> SkillNames {
+    use toki_formats::cpk::CpkReader;
+    use toki_formats::msg::MsgFile;
+
+    let path = cpk_path.with_file_name("data1.cpk");
+    let cpk = std::fs::File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| CpkReader::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()));
+    match cpk {
+        Ok(mut cpk) => SkillNames::new(SkillNames::PATHS.map(|p| {
+            cpk.read(p)
+                .and_then(|b| Ok(MsgFile::parse(&b)?))
+                .inspect_err(|e| log::warn!("{p}: {e}"))
+                .ok()
+        })),
+        Err(e) => {
+            log::warn!("no skill names: {}: {e}", path.display());
+            SkillNames::default()
+        }
+    }
+}
+
 type VfxTargets = (Vec<((i16, i32), String)>, i32, Vec<(u32, u32, u32, i32)>);
 
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
@@ -210,7 +265,9 @@ fn collect_vfx_targets(
 /// the stage and of the skills go another way (`Vfx::Manager::Play`).
 fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
-    for bac in [&chara.bac, &chara.cmn_bac].into_iter().flatten() {
+    let skills = || chara.skills.iter().flatten();
+    let bacs = [&chara.bac, &chara.cmn_bac].into_iter();
+    for bac in bacs.chain(skills().map(|s| &s.bac)).flatten() {
         let items = bac.entries.iter().flat_map(|e| &e.types);
         for item in items {
             if let BacTypeItems::Effect(effects) = item {
@@ -218,7 +275,8 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
             }
         }
     }
-    for bdm in [&chara.bdm, &chara.cmn_bdm].into_iter().flatten() {
+    let bdms = [&chara.bdm, &chara.cmn_bdm].into_iter();
+    for bdm in bdms.chain(skills().map(|s| &s.bdm)).flatten() {
         for data in bdm.entries.iter().flat_map(|e| &e.sub_entries) {
             for slot in data.hit_effects() {
                 if slot.effect_id >= 0 {
@@ -317,8 +375,7 @@ pub fn load_battle_from_cpk(
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
-    use toki_formats::bcs::Bcs;
-    use toki_formats::chara::{CharaDef, build_character};
+    use toki_formats::chara::build_character;
     use toki_formats::cpk::CpkReader;
     use toki_formats::fmp::Fmp;
     use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
@@ -361,6 +418,10 @@ pub fn load_battle_from_cpk(
     let stage_lookup = |p: &str| stage_files.get(p).map(Vec::as_slice);
     let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
 
+    let [list, models] =
+        [CUSTOM_SKILL_PATH, CHARA_MODEL_PATH].map(|p| cpk.read(p).map_err(|e| e.to_string()));
+    let skills = SkillList::new(list, models);
+    let names = skill_names(cpk_path);
     let mut characters = Vec::new();
     for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
         let bcs_path = CharaDef::bcs_path(chara_code);
@@ -371,10 +432,13 @@ pub fn load_battle_from_cpk(
                 continue;
             }
         };
-        let Some(cdef) = CharaDef::resolve(&cpk.toc, chara_code, costume, &bcs) else {
+        let Some(mut cdef) = CharaDef::resolve(&cpk.toc, chara_code, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };
+        if let Some(skills) = &skills {
+            skills.add_to(&mut cdef, &cpk.toc, &bcs);
+        }
         let mut cfiles = HashMap::new();
         for path in cdef.required_paths() {
             let bytes = cpk.read(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -382,7 +446,10 @@ pub fn load_battle_from_cpk(
         }
         let clookup = |p: &str| cfiles.get(p).map(Vec::as_slice);
         match build_character(&cdef, &clookup) {
-            Ok(asset) => characters.push((fighter_id, asset)),
+            Ok(mut asset) => {
+                asset.name_skills(&names);
+                characters.push((fighter_id, asset));
+            }
             Err(err) => log::warn!("Failed to build {chara_code}_{costume:03}: {err}"),
         }
     }
@@ -485,8 +552,7 @@ pub async fn load_battle_from_web_file(
     code: &str,
 ) -> Result<BattleBundle, String> {
     use std::collections::HashMap;
-    use toki_formats::bcs::Bcs;
-    use toki_formats::chara::{CharaDef, build_character};
+    use toki_formats::chara::build_character;
     use toki_formats::fmp::Fmp;
     use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
 
@@ -539,6 +605,11 @@ pub async fn load_battle_from_web_file(
     let stage_lookup = |p: &str| stage_files.get(p).map(Vec::as_slice);
     let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
 
+    // The names are in `data1.cpk`, which the page does not ask for.
+    let skills = SkillList::new(
+        read_web_entry(file, &toc, CUSTOM_SKILL_PATH).await,
+        read_web_entry(file, &toc, CHARA_MODEL_PATH).await,
+    );
     let mut characters = Vec::new();
     for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
         let bcs_path = CharaDef::bcs_path(chara_code);
@@ -554,10 +625,13 @@ pub async fn load_battle_from_web_file(
                 continue;
             }
         };
-        let Some(cdef) = CharaDef::resolve(&toc, chara_code, costume, &bcs) else {
+        let Some(mut cdef) = CharaDef::resolve(&toc, chara_code, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };
+        if let Some(skills) = &skills {
+            skills.add_to(&mut cdef, &toc, &bcs);
+        }
         let mut cfiles = HashMap::new();
         for path in cdef.required_paths() {
             let entry = toc

@@ -1,0 +1,541 @@
+//! Skills: which ones a costume has (`data/system/custom_skill.cus`), and the
+//! files each one is made of (`data/skill/<kind>/<name>/`).
+//!
+//! The list's layout is `CustomSkillFile` in the decomp's `CharaParamFiles.h`.
+//! How the game names the files is not in the decomp; it was read from
+//! `DBXV2.exe` (0x140262520 for the folder, 0x140260ba0 to 0x140261310 for the
+//! single files).
+
+use crate::Result;
+use crate::bac::BacFile;
+use crate::bcm::BcmFile;
+use crate::bcs::Bcs;
+use crate::bdm::BdmFile;
+use crate::bin_util::{check, cstr_at, expect_magic, fixed_str_at, i16_at, i32_at, u16_at, u32_at};
+use crate::camera::chara_model_code;
+use crate::ean::Ean;
+use crate::msg::MsgFile;
+
+pub const CUSTOM_SKILL_PATH: &str = "data/system/custom_skill.cus";
+
+/// Skill slots of a fighter: supers 0-3, ultimates 4-5, evasive, ki blast,
+/// awoken.
+pub const SLOT_COUNT: usize = 9;
+
+/// Which of the list's six tables a slot's skill is in.
+const SLOT_CATEGORY: [usize; SLOT_COUNT] = [0, 0, 0, 0, 1, 1, 2, 4, 5];
+const CATEGORY_COUNT: usize = 6;
+
+const SET_SIZE: usize = 0x20;
+const SPEC_SIZE: usize = 0x5C;
+
+/// Characters with these ids are created ones (0x1402900c0).
+const CREATED: std::ops::RangeInclusive<i32> = 100..=109;
+
+/// Folder per kind of skill (table 0x14148a148). `flags` hold its number.
+const KIND_FOLDERS: [&str; 6] = ["SPA", "ULT", "ESC", "ACT", "BLT", "MET"];
+/// The kind whose file names leave out the character.
+const KIND_ACT: usize = 3;
+
+/// [`SkillSpec::flags`]: which files a skill has.
+mod flags {
+    pub const BAC: u32 = 0x1000;
+    pub const BCM: u32 = 0x2000;
+    pub const EAN: u32 = 0x4000;
+    /// Animations of their own for female bodies, and for large Majins.
+    pub const EAN_FEMALE: u32 = 0x8000;
+    pub const EAN_MAJIN: u32 = 0x1_0000;
+    pub const CAMERA: u32 = 0x2_0000;
+    pub const BDM: u32 = 0x400_0000;
+    /// Some characters have animations, or cameras, of their own.
+    pub const EAN_PER_CHARA: u32 = 0x800_0000;
+    pub const CAMERA_PER_CHARA: u32 = 0x1000_0000;
+}
+
+/// One skill of `custom_skill.cus`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSpec {
+    /// Short name, part of the file names.
+    pub code: String,
+    /// What the costumes refer to it by.
+    pub id: i16,
+    /// The number in its file names.
+    pub number: i16,
+    pub flags: u32,
+    /// Another skill's animations or cameras, below `data/skill/`.
+    pub ean: Option<String>,
+    pub camera: Option<String>,
+    /// 1 and 10: its hits count as ki blasts, not as blows (`Mob::vf28`).
+    pub kind: u16,
+}
+
+/// The skills one costume starts a battle with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillSet {
+    pub chara: i32,
+    pub costume: i32,
+    /// Skill ids by slot, -1 for none.
+    pub skills: [i16; SLOT_COUNT],
+    pub preset: i16,
+}
+
+/// `data/system/custom_skill.cus`.
+#[derive(Debug, Clone, Default)]
+pub struct CustomSkillFile {
+    pub sets: Vec<SkillSet>,
+    pub skills: [Vec<SkillSpec>; CATEGORY_COUNT],
+}
+
+impl CustomSkillFile {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        expect_magic(data, b"#CUS")?;
+        let count = u32_at(data, 0x08)? as usize;
+        let start = u32_at(data, 0x0C)? as usize;
+        let mut file = Self::default();
+        for i in 0..count {
+            let o = start + i * SET_SIZE;
+            check(data, o, SET_SIZE)?;
+            let mut skills = [-1; SLOT_COUNT];
+            for (slot, id) in skills.iter_mut().enumerate() {
+                *id = i16_at(data, o + 0x08 + slot * 2)?;
+            }
+            file.sets.push(SkillSet {
+                chara: i32_at(data, o)?,
+                costume: i32_at(data, o + 0x04)?,
+                skills,
+                preset: i16_at(data, o + 0x1A)?,
+            });
+        }
+        for (category, skills) in file.skills.iter_mut().enumerate() {
+            let count = u32_at(data, 0x10 + category * 4)? as usize;
+            let start = u32_at(data, 0x28 + category * 4)? as usize;
+            for i in 0..count {
+                let o = start + i * SPEC_SIZE;
+                check(data, o, SPEC_SIZE)?;
+                let path = |at: usize| match u32_at(data, o + at)? as usize {
+                    0 => Ok(None),
+                    text => cstr_at(data, text).map(|s| (!s.is_empty()).then_some(s)),
+                };
+                skills.push(SkillSpec {
+                    code: fixed_str_at(data, o, 8)?,
+                    id: i16_at(data, o + 0x08)?,
+                    number: i16_at(data, o + 0x0A)?,
+                    flags: u32_at(data, o + 0x0C)?,
+                    ean: path(0x14)?,
+                    camera: path(0x18)?,
+                    kind: u16_at(data, o + 0x36)?,
+                });
+            }
+        }
+        Ok(file)
+    }
+
+    /// `FindCustomSkillSet`: a costume without skills of its own has the
+    /// character's last set that fits it or its first costume.
+    pub fn set(&self, chara: i32, costume: i32, preset: i16) -> Option<&SkillSet> {
+        let sets = || self.sets.iter().filter(|s| s.chara == chara);
+        sets()
+            .find(|s| s.costume == costume && s.preset == preset)
+            .or_else(|| sets().rfind(|s| s.costume == costume || s.costume == 0))
+    }
+
+    pub fn skill(&self, slot: usize, id: i16) -> Option<&SkillSpec> {
+        let skills = &self.skills[*SLOT_CATEGORY.get(slot)?];
+        skills.iter().find(|s| s.id == id)
+    }
+
+    /// The files of the skills that a character's costume has, by slot.
+    pub fn resolve(
+        &self,
+        cms: &[u8],
+        owner: &SkillOwner,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<[Option<SkillDef>; SLOT_COUNT]> {
+        let mut out: [Option<SkillDef>; SLOT_COUNT] = Default::default();
+        let Some(set) = self.set(owner.id, owner.costume as i32, 0) else {
+            return Ok(out);
+        };
+        for (slot, def) in out.iter_mut().enumerate() {
+            if let Some(spec) = self.skill(slot, set.skills[slot]) {
+                *def = Some(SkillDef::resolve(spec, cms, owner, exists)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whoever uses a skill: some skills have files for certain characters or
+/// bodies.
+#[derive(Debug, Clone, Copy)]
+pub struct SkillOwner<'a> {
+    /// `char_model_spec.cms` id.
+    pub id: i32,
+    pub code: &'a str,
+    pub costume: u32,
+    pub race: u8,
+    pub gender: u8,
+}
+
+impl<'a> SkillOwner<'a> {
+    pub fn new(id: i32, code: &'a str, costume: u32, bcs: &Bcs) -> Self {
+        Self {
+            id,
+            code,
+            costume,
+            race: bcs.race,
+            gender: bcs.gender,
+        }
+    }
+
+    fn is_female(&self) -> bool {
+        self.gender == 1
+    }
+
+    fn is_large_majin(&self) -> bool {
+        self.race == 4 && !self.is_female()
+    }
+
+    /// The code in the names of the files made for this character.
+    fn file_code(&self) -> &str {
+        if self.code == "JNG" { "JNB" } else { self.code }
+    }
+}
+
+/// Archive files of one skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDef {
+    /// Its name in the archive, such as `000_GOK_KMH`.
+    pub name: String,
+    pub spec: SkillSpec,
+    pub kind_index: usize,
+    pub bcm: Option<String>,
+    pub bac: Option<String>,
+    pub bdm: Option<String>,
+    pub ean: Option<String>,
+    pub cam_ean: Option<String>,
+    /// Files that it should have and that the archive lacks.
+    pub missing: Vec<String>,
+}
+
+impl SkillDef {
+    fn resolve(
+        spec: &SkillSpec,
+        cms: &[u8],
+        owner: &SkillOwner,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let kind = ((spec.flags >> 8) & 0xF).saturating_sub(1) as usize;
+        let kind = if kind < KIND_FOLDERS.len() { kind } else { 0 };
+        let name = if kind == KIND_ACT {
+            format!("{:03}_{}", spec.number, spec.code)
+        } else {
+            let from = i32::from(spec.number) / 10;
+            let code = if CREATED.contains(&from) {
+                None
+            } else {
+                chara_model_code(cms, from)?
+            };
+            let code = code.as_deref().unwrap_or("CMN");
+            format!("{:03}_{code}_{}", spec.number, spec.code)
+        };
+        let stem = format!("data/skill/{}/{name}/{name}", KIND_FOLDERS[kind]);
+        let has = |flag: u32| spec.flags & flag != 0;
+        let borrowed = |path: &Option<String>| {
+            path.as_ref().map_or_else(
+                || stem.clone(),
+                // Three costumes write `SPA//000_GOK_KMH`.
+                |p| format!("data/skill/{p}").replace("//", "/"),
+            )
+        };
+
+        let ean = has(flags::EAN).then(|| {
+            let stem = borrowed(&spec.ean);
+            let own = format!("{stem}_{}.ean", owner.file_code());
+            if has(flags::EAN_PER_CHARA) && !CREATED.contains(&owner.id) && exists(&own) {
+                return own;
+            }
+            let body = if owner.is_female() && has(flags::EAN_FEMALE) {
+                "_F"
+            } else if owner.is_large_majin() && has(flags::EAN_MAJIN) {
+                "_MAM"
+            } else {
+                ""
+            };
+            format!("{stem}{body}.ean")
+        });
+        let cam_ean = has(flags::CAMERA).then(|| {
+            let stem = borrowed(&spec.camera);
+            let mut own = Vec::new();
+            if has(flags::CAMERA_PER_CHARA) {
+                own.push(format!("{stem}_{}.cam.ean", owner.file_code()));
+                if owner.is_female() {
+                    own.push(format!("{stem}_F.cam.ean"));
+                }
+            }
+            own.into_iter()
+                .find(|p| exists(p))
+                .unwrap_or_else(|| format!("{stem}.cam.ean"))
+        });
+
+        let mut missing = Vec::new();
+        let mut found = |path: Option<String>| {
+            let path = path?;
+            if exists(&path) {
+                return Some(path);
+            }
+            missing.push(path);
+            None
+        };
+        Ok(Self {
+            bcm: found(has(flags::BCM).then(|| format!("{stem}_PLAYER.bcm"))),
+            bac: found(has(flags::BAC).then(|| format!("{stem}.bac"))),
+            bdm: found(has(flags::BDM).then(|| format!("{stem}_PLAYER.bdm"))),
+            ean: found(ean),
+            cam_ean: found(cam_ean),
+            name,
+            spec: spec.clone(),
+            kind_index: kind,
+            missing,
+        })
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        [&self.bcm, &self.bac, &self.bdm, &self.ean, &self.cam_ean]
+            .into_iter()
+            .flatten()
+    }
+
+    /// Parses the files; problems go to `warnings`.
+    pub fn load<'f>(
+        &self,
+        files: &dyn Fn(&str) -> Option<&'f [u8]>,
+        warnings: &mut Vec<String>,
+    ) -> SkillAsset {
+        fn part<'f, T>(
+            path: &Option<String>,
+            files: &dyn Fn(&str) -> Option<&'f [u8]>,
+            parse: fn(&[u8]) -> Result<T>,
+            warnings: &mut Vec<String>,
+        ) -> Option<T> {
+            let path = path.as_deref()?;
+            let parsed = files(path).map(parse)?;
+            parsed
+                .inspect_err(|e| warnings.push(format!("{path}: {e}")))
+                .ok()
+        }
+        for path in &self.missing {
+            warnings.push(format!("{path}: not in the archive"));
+        }
+        SkillAsset {
+            title: None,
+            is_ki_blast: matches!(self.spec.kind, 1 | 10),
+            bcm: part(&self.bcm, files, BcmFile::parse, warnings),
+            bac: part(&self.bac, files, BacFile::parse, warnings),
+            bdm: part(&self.bdm, files, BdmFile::parse, warnings),
+            ean: part(&self.ean, files, Ean::parse, warnings),
+            cam_ean: part(&self.cam_ean, files, Ean::parse, warnings),
+            def: self.clone(),
+        }
+    }
+}
+
+/// One skill, loaded.
+#[derive(Debug, Clone)]
+pub struct SkillAsset {
+    pub def: SkillDef,
+    /// What the game calls it, from [`SkillNames`].
+    pub title: Option<String>,
+    /// Its hits use the attack and defence values of ki blast supers.
+    pub is_ki_blast: bool,
+    pub bcm: Option<BcmFile>,
+    pub bac: Option<BacFile>,
+    pub bdm: Option<BdmFile>,
+    pub ean: Option<Ean>,
+    pub cam_ean: Option<Ean>,
+}
+
+impl SkillAsset {
+    /// The name to show: the game's, or the archive's without its number.
+    pub fn display_name(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.def.spec.code)
+    }
+}
+
+/// The names that the game shows for skills, in English.
+#[derive(Debug, Clone, Default)]
+pub struct SkillNames {
+    files: [Option<MsgFile>; 4],
+}
+
+impl SkillNames {
+    /// In the order [`SkillNames::new`] takes them. They are in `data1.cpk`.
+    pub const PATHS: [&str; 4] = [
+        "data/msg/proper_noun_skill_spa_name_en.msg",
+        "data/msg/proper_noun_skill_ult_name_en.msg",
+        "data/msg/proper_noun_skill_esc_name_en.msg",
+        "data/msg/proper_noun_skill_met_name_en.msg",
+    ];
+
+    pub fn new(files: [Option<MsgFile>; 4]) -> Self {
+        Self { files }
+    }
+
+    /// Ki blasts have no name.
+    pub fn get(&self, skill: &SkillDef) -> Option<&str> {
+        let (file, prefix) = match KIND_FOLDERS[skill.kind_index] {
+            "SPA" => (0, "spe_skill"),
+            "ULT" => (1, "ult"),
+            "ESC" => (2, "avoid_skill"),
+            "MET" => (3, "met_skill"),
+            _ => return None,
+        };
+        let name = format!("{prefix}_{:04}", skill.spec.number);
+        self.files[file].as_ref()?.get(&name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(d: &mut [u8], o: usize, v: &[u8]) {
+        d[o..o + v.len()].copy_from_slice(v);
+    }
+
+    /// Two costumes' sets, and supers 5 (`KMH`, number 0) and 7 (`TST`).
+    fn list(kmh_flags: u32, borrowed: &str) -> Vec<u8> {
+        let (sets, skills) = (0x40, 0x40 + 3 * SET_SIZE);
+        let text = skills + 2 * SPEC_SIZE;
+        let mut d = vec![0; text];
+        put(&mut d, 0, b"#CUS");
+        put(&mut d, 0x08, &3u32.to_le_bytes());
+        put(&mut d, 0x0C, &(sets as u32).to_le_bytes());
+        put(&mut d, 0x10, &2u32.to_le_bytes());
+        put(&mut d, 0x28, &(skills as u32).to_le_bytes());
+        for (i, (chara, costume, super1)) in [(0, 0, 5i16), (0, 2, 7), (1, 0, 7)].iter().enumerate()
+        {
+            let o = sets + i * SET_SIZE;
+            put(&mut d, o, &i32::to_le_bytes(*chara));
+            put(&mut d, o + 4, &i32::to_le_bytes(*costume));
+            d[o + 8..o + 0x1A].fill(0xFF);
+            put(&mut d, o + 8, &super1.to_le_bytes());
+        }
+        for (i, (code, id, number, flags)) in [("KMH", 5i16, 0i16, kmh_flags), ("TST", 7, 1001, 0)]
+            .iter()
+            .enumerate()
+        {
+            let o = skills + i * SPEC_SIZE;
+            put(&mut d, o, code.as_bytes());
+            put(&mut d, o + 0x08, &id.to_le_bytes());
+            put(&mut d, o + 0x0A, &number.to_le_bytes());
+            put(&mut d, o + 0x0C, &(flags | 0x100).to_le_bytes());
+            put(&mut d, o + 0x36, &1u16.to_le_bytes());
+        }
+        if !borrowed.is_empty() {
+            put(&mut d, skills + 0x14, &(text as u32).to_le_bytes());
+        }
+        d.extend_from_slice(borrowed.as_bytes());
+        d.push(0);
+        d
+    }
+
+    /// Goku (0) and Vegeta (1).
+    fn models() -> Vec<u8> {
+        const SIZE: usize = crate::camera::CMS_ENTRY_SIZE;
+        let mut d = vec![0; 0x10 + 2 * SIZE];
+        put(&mut d, 0, b"#CMS");
+        put(&mut d, 0x08, &2u32.to_le_bytes());
+        put(&mut d, 0x0C, &0x10u32.to_le_bytes());
+        for (i, code) in ["GOK", "VGT"].iter().enumerate() {
+            put(&mut d, 0x10 + i * SIZE, &(i as u32).to_le_bytes());
+            put(&mut d, 0x14 + i * SIZE, code.as_bytes());
+        }
+        d
+    }
+
+    const GOKU: SkillOwner = SkillOwner {
+        id: 0,
+        code: "GOK",
+        costume: 0,
+        race: 0,
+        gender: 0,
+    };
+
+    fn first(list: &[u8], owner: &SkillOwner, exists: &dyn Fn(&str) -> bool) -> SkillDef {
+        let file = CustomSkillFile::parse(list).unwrap();
+        let [skill, rest @ ..] = file.resolve(&models(), owner, exists).unwrap();
+        assert!(rest.iter().all(Option::is_none));
+        skill.unwrap()
+    }
+
+    #[test]
+    fn a_costume_without_a_set_has_the_first_ones() {
+        let file = CustomSkillFile::parse(&list(0, "")).unwrap();
+        let super1 = |chara, costume| file.set(chara, costume, 0).map(|s| s.skills[0]);
+        assert_eq!(super1(0, 0), Some(5));
+        assert_eq!(super1(0, 2), Some(7));
+        assert_eq!(super1(0, 9), Some(5));
+        assert_eq!(super1(1, 3), Some(7));
+        assert_eq!(super1(2, 0), None);
+        assert_eq!(file.skill(3, 7).unwrap().code, "TST");
+        assert_eq!(file.skill(4, 7), None);
+        assert!(CustomSkillFile::parse(&list(0, "")[..0x80]).is_err());
+    }
+
+    #[test]
+    fn files_are_named_after_the_skill() {
+        let all = flags::BAC | flags::BCM | flags::EAN | flags::CAMERA | flags::BDM;
+        let def = first(&list(all, ""), &GOKU, &|_| true);
+        let stem = "data/skill/SPA/000_GOK_KMH/000_GOK_KMH";
+        assert_eq!(def.name, "000_GOK_KMH");
+        assert_eq!(
+            def.paths().cloned().collect::<Vec<_>>(),
+            ["_PLAYER.bcm", ".bac", "_PLAYER.bdm", ".ean", ".cam.ean"]
+                .map(|end| format!("{stem}{end}"))
+        );
+        // Files that the archive lacks are told apart from ones it needn't have.
+        let def = first(&list(flags::BAC | flags::EAN, ""), &GOKU, &|p| {
+            p.ends_with(".bac")
+        });
+        assert_eq!(def.missing, [format!("{stem}.ean")]);
+        assert_eq!((def.paths().count(), def.bcm), (1, None));
+        // Number 1001 belongs to a created character.
+        let vegeta = SkillOwner { id: 1, ..GOKU };
+        assert_eq!(first(&list(0, ""), &vegeta, &|_| true).name, "1001_CMN_TST");
+    }
+
+    #[test]
+    fn some_users_have_animations_of_their_own() {
+        let every = flags::EAN | flags::EAN_FEMALE | flags::EAN_MAJIN | flags::EAN_PER_CHARA;
+        let ean = |flags, borrowed: &str, owner, own: bool| {
+            let exists = |p: &str| own || !p.ends_with("_GOK.ean");
+            let path = first(&list(flags, borrowed), &owner, &exists).ean.unwrap();
+            path.rsplit_once('/').unwrap().1.to_owned()
+        };
+        let woman = SkillOwner { gender: 1, ..GOKU };
+        let majin = SkillOwner { race: 4, ..GOKU };
+        assert_eq!(ean(every, "", GOKU, true), "000_GOK_KMH_GOK.ean");
+        assert_eq!(ean(every, "", GOKU, false), "000_GOK_KMH.ean");
+        assert_eq!(ean(every, "", woman, false), "000_GOK_KMH_F.ean");
+        assert_eq!(ean(every, "", majin, false), "000_GOK_KMH_MAM.ean");
+        assert_eq!(ean(flags::EAN, "", woman, true), "000_GOK_KMH.ean");
+
+        // Another skill's, one of them written with a slash too many.
+        let def = first(&list(flags::EAN, "SPA//A/A"), &GOKU, &|_| true);
+        assert_eq!(def.ean.unwrap(), "data/skill/SPA/A/A.ean");
+    }
+
+    #[test]
+    fn skills_show_the_games_name_or_their_code() {
+        let def = first(&list(0, ""), &GOKU, &|_| true);
+        let text = crate::msg::tests::msg(&[("spe_skill_0000", "Kamehameha")]);
+        let names = SkillNames::new([Some(MsgFile::parse(&text).unwrap()), None, None, None]);
+        assert_eq!(names.get(&def), Some("Kamehameha"));
+
+        let mut skill = def.load(&|_| None, &mut Vec::new());
+        assert!(skill.is_ki_blast);
+        assert_eq!(skill.display_name(), "KMH");
+        skill.title = Some("Kamehameha".into());
+        assert_eq!(skill.display_name(), "Kamehameha");
+    }
+}
