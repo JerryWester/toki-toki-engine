@@ -29,6 +29,8 @@
 //! toki-cpk functions <CODE>...
 //! toki-cpk sounds [bank]
 //! toki-cpk ems <path.ems> [node [frame]]
+//! toki-cpk effects <path.eepk> [effect_id]...
+//! toki-cpk craters [path_prefix]
 //! ```
 
 use std::collections::HashMap;
@@ -45,6 +47,9 @@ use toki_formats::chara_stats::{
     costumes,
 };
 use toki_formats::cpk::CpkReader;
+use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
+use toki_formats::emb::{Emb, Emm};
+use toki_formats::emo::EmoFile;
 use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::skill::{
@@ -710,6 +715,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let node = ems.find(name).ok_or("node not found")?;
                     let frame = args.get(3).map_or(Ok(0.0), |f| f.parse())?;
                     print_sprites(&ems, node, frame);
+                }
+            }
+        }
+        Some("effects") => {
+            let path = args.get(1).ok_or("usage: effects <path.eepk> [id]...")?;
+            let ids: Vec<u32> = args[2..].iter().filter_map(|a| a.parse().ok()).collect();
+            print_effects(&mut cpk, path, |effect, _| {
+                ids.is_empty() || ids.contains(&effect.id)
+            })?;
+        }
+        Some("craters") => {
+            use toki_formats::eepk::flags24;
+            let prefix = args.get(1).map_or("data/", String::as_str);
+            let paths: Vec<String> = (cpk.toc.with_prefix(prefix))
+                .filter(|e| e.path.ends_with(".eepk"))
+                .map(|e| e.path.clone())
+                .collect();
+            for path in paths {
+                let carves = |s: &SpawnEntry| s.flags24 & flags24::CARVE != 0;
+                if let Err(e) = print_effects(&mut cpk, &path, |_, spawn| carves(spawn)) {
+                    println!("{path}: {e}");
                 }
             }
         }
@@ -2767,4 +2793,132 @@ fn check_sounds(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std:
     );
     println!("{skipped} waves in large files not looked at");
     Ok(())
+}
+
+/// Prints the parts of the effects of a package that are `wanted`, with the models, materials
+/// and textures of objects.
+fn print_effects(
+    cpk: &mut CpkReader<BufReader<File>>,
+    path: &str,
+    wanted: impl Fn(&EepkEffect, &SpawnEntry) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let eepk = EepkFile::parse(&cpk.read(path)?)?;
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut objects = BTreeSet::new();
+    let mut named = false;
+    for effect in eepk.effects.iter().flatten() {
+        for s in effect.spawns.iter().filter(|s| wanted(effect, s)) {
+            if !std::mem::replace(&mut named, true) {
+                println!("{path}");
+            }
+            let kind = s.pool_kind();
+            println!(
+                "  effect {:<4} {:?} {:<3} attach={} turn={} axis={} release={} delay={} motion={} \
+                 flags={:#x} {:#x} offset={:?} rot={:?} {:?} {:?} scale={:?} near={} far={} \
+                 loop={}..{} bone={:?}",
+                effect.id,
+                kind,
+                s.resource_index,
+                s.attach_type,
+                s.turn_mode,
+                s.axis,
+                s.release_mode,
+                s.delay_frames,
+                s.motion_id,
+                s.flags20,
+                s.flags24,
+                s.offset,
+                s.rot_x,
+                s.rot_y,
+                s.rot_z,
+                s.scale,
+                s.fade_near,
+                s.fade_far,
+                s.loop_start,
+                s.loop_end,
+                s.bone_name,
+            );
+            if kind == Some(PoolKind::Object) {
+                objects.insert(usize::from(s.resource_index));
+            }
+        }
+    }
+    let pool = eepk.pools.iter().find(|p| p.kind == PoolKind::Object);
+    for (i, element) in pool.iter().flat_map(|p| p.elements.iter().enumerate()) {
+        if !objects.contains(&i) {
+            continue;
+        }
+        println!("  object {i}:");
+        for file in &element.files {
+            println!("    {}", file.name);
+            let Ok(data) = cpk.read(&format!("{dir}/{}", file.name)) else {
+                println!("      missing");
+                continue;
+            };
+            match file.kind {
+                0 => print_emo(&EmoFile::parse(&data)?),
+                1 => {
+                    for m in &Emm::parse(&data)?.materials {
+                        let params =
+                            (m.params.iter()).map(|p| format!("{}={}", p.name, p.as_f32()));
+                        let params: Vec<_> = params.collect();
+                        println!("      {} {}: {}", m.name, m.shader, params.join(" "));
+                    }
+                }
+                2 => println!("      {} textures", Emb::parse(&data)?.entries.len()),
+                _ => {
+                    let ema = toki_formats::ema::EmaFile::parse(&data)?;
+                    for m in ema.motions.iter().flatten() {
+                        println!(
+                            "      {}: {} frames, {} tracks",
+                            m.name,
+                            m.frame_count,
+                            m.tracks.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_emo(emo: &EmoFile) {
+    for node in &emo.nodes {
+        println!(
+            "      node {} parent {} at {}",
+            node.name, node.parent, node.local_matrix.w_axis
+        );
+    }
+    for group in &emo.model_groups {
+        for model in group.models.iter().flatten() {
+            for part in &model.mesh_groups {
+                for mesh in &part.meshes {
+                    let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+                    // How many triangles are clockwise from above and from below, and the sums of
+                    // their heights: for a crater, the hole and its lid.
+                    let mut sides = [(0, 0.0); 2];
+                    for t in mesh.indices.as_chunks::<3>().0 {
+                        let p = [t[0], t[1], t[2]].map(|i| part.vertices[i as usize].position);
+                        for q in p {
+                            for k in 0..3 {
+                                low[k] = low[k].min(q[k]);
+                                high[k] = high[k].max(q[k]);
+                            }
+                        }
+                        let [a, b, c] = p.map(glam::Vec3::from);
+                        let side = &mut sides[usize::from((b - a).cross(c - a).y < 0.0)];
+                        side.0 += 1;
+                        side.1 += (a.y + b.y + c.y) / 3.0;
+                    }
+                    let [above, below] =
+                        sides.map(|(n, sum)| format!("{n} at {:.3}", sum / n.max(1) as f32));
+                    println!(
+                        "      {} material {} from {low:?} to {high:?}: clockwise from above {above}, from below {below}",
+                        group.name, mesh.material_name,
+                    );
+                }
+            }
+        }
+    }
 }

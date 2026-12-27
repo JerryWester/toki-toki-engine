@@ -43,6 +43,7 @@ use crate::fighter::{Fighter, Team};
 use crate::hit::{BodyPart, HitShape, NO_TARGET, layer};
 use crate::mob_state::MobStateId;
 use crate::pose::SLOT_CHEST;
+use crate::stage_mesh::Surface;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIXED_DT, math};
 
@@ -231,7 +232,12 @@ pub enum ShotEvent {
         frames: i16,
     },
     /// Plays an effect in the stage: where the shot met it, or a clash.
-    Contact { shot: u32, effect: ShotEffect },
+    /// `surface` is the one it met, or nothing for the contact of a hit or a clash.
+    Contact {
+        shot: u32,
+        effect: ShotEffect,
+        surface: Option<Surface>,
+    },
     /// The shot is over; its effects end.
     Over { shot: u32 },
 }
@@ -936,7 +942,7 @@ impl Shot {
                 continue;
             }
             self.last_contact = hit.point;
-            ends |= self.on_stage_hit(scene, hit.point, hit.normal, hit.layer);
+            ends |= self.on_stage_hit(scene, hit.point, hit.normal, hit.surface());
         }
         ends
     }
@@ -947,7 +953,7 @@ impl Shot {
         scene: &mut Scene<'_>,
         point: Vec3,
         normal: Vec3,
-        layer: u32,
+        surface: Surface,
     ) -> bool {
         let shot = self.id;
         for e in self.data().map(|e| &*e.stage_effects).unwrap_or_default() {
@@ -960,6 +966,7 @@ impl Shot {
                     position: point,
                     direction: normal,
                 },
+                surface: Some(surface),
             });
         }
         if let Some(entry) = self.data() {
@@ -970,7 +977,7 @@ impl Shot {
                 }));
             }
         }
-        if layer == stage_layer::GROUND {
+        if surface.layer == stage_layer::GROUND {
             self.flags |= run::MET_GROUND;
             if self.entry_flags & entry_flags::END_ON_GROUND != 0 {
                 return true;
@@ -2041,7 +2048,11 @@ impl BattleWorld {
                 .filter(|e| e.effect_id >= 0)
             {
                 let effect = ShotEffect::from((e, point, way));
-                self.shot_events.push(ShotEvent::Contact { shot, effect });
+                self.shot_events.push(ShotEvent::Contact {
+                    shot,
+                    effect,
+                    surface: None,
+                });
             }
         }
         let kind = hit_layer & !1;
@@ -2078,6 +2089,7 @@ impl BattleWorld {
                     direction: way,
                     ..DEFLECT_EFFECT
                 },
+                surface: None,
             });
         }
         if kind == layer::COUNTER_SHOT {
@@ -2206,10 +2218,15 @@ impl Checksum for ShotEvent {
                 hold.checksum(h);
                 frames.checksum(h);
             }
-            Self::Contact { shot, effect } => {
+            Self::Contact {
+                shot,
+                effect,
+                surface,
+            } => {
                 2u8.checksum(h);
                 shot.checksum(h);
                 effect.checksum(h);
+                surface.checksum(h);
             }
             Self::Over { shot } => {
                 3u8.checksum(h);
