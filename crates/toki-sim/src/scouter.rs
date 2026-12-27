@@ -111,6 +111,43 @@ mod tests {
         assert_eq!(w.fighters[0].state.id, MobStateId::Guard);
     }
 
+    /// Jerry, from the game: only blocking closes it, and the button itself.
+    #[test]
+    fn no_other_button_closes_it() {
+        let buttons = [
+            pad::NORTH,
+            pad::WEST,
+            pad::SOUTH,
+            pad::EAST,
+            pad::LB,
+            pad::LT,
+            pad::RT,
+            pad::LT | pad::RT,
+            pad::RT | pad::WEST,
+            pad::LT | pad::RT | pad::NORTH,
+        ];
+        for button in buttons {
+            for stick in [0, 127] {
+                let mut w = BattleWorld::new_training_arena();
+                run(&mut w, 0, 5);
+                assert!(run(&mut w, pad::DPAD_LEFT, 1));
+                for held in [button, 0, button, 0] {
+                    let input = PlayerInput {
+                        buttons: held,
+                        stick_y: stick,
+                        ..PlayerInput::default()
+                    };
+                    for _ in 0..30 {
+                        w.step(&[input, PlayerInput::default()]);
+                        let f = &w.fighters[0];
+                        let state = f.state.id;
+                        assert!(f.scouter.is_open(), "{button:#x} {stick} {state:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn being_hit_closes_it() {
         let mut s = Scouter::default();

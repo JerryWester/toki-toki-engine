@@ -171,7 +171,7 @@ impl ScouterArt {
 }
 
 /// What the scouter has read of one fighter so far.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Reading {
     level: f32,
     health: f32,
@@ -181,8 +181,27 @@ struct Reading {
 }
 
 impl Reading {
-    /// One tick closer to the truth (0x1401e1240).
-    fn step(&mut self, f: &Fighter, is_far: bool, is_target: bool) {
+    /// The truth, with the arrows where they wait for a target.
+    fn of(f: &Fighter) -> Self {
+        Self {
+            level: FIGHTER_LEVEL as f32,
+            health: f.health * HEALTH_SHOWN,
+            ki: f.ki,
+            arrows: 0.0,
+        }
+    }
+
+    /// One tick closer to the truth (0x1401e1530). The game does this with the
+    /// scouter closed too, so the numbers are right as soon as it opens.
+    fn count(&mut self, f: &Fighter) {
+        let goal = Self::of(f);
+        count(&mut self.level, goal.level);
+        count(&mut self.health, goal.health);
+        count(&mut self.ki, goal.ki);
+    }
+
+    /// One tick of an open scouter.
+    fn look(&mut self, is_far: bool, is_target: bool) {
         self.arrows = match self.arrows {
             a if is_target && a >= ARROWS_LEAVE => 0.0,
             a if is_target => (a + 1.0).min(SLID_IN),
@@ -193,11 +212,7 @@ impl Reading {
         };
         if is_far {
             (self.level, self.health, self.ki) = (0.0, 0.0, 0.0);
-            return;
         }
-        count(&mut self.level, FIGHTER_LEVEL as f32);
-        count(&mut self.health, f.health * HEALTH_SHOWN);
-        count(&mut self.ki, f.ki);
     }
 }
 
@@ -251,35 +266,35 @@ impl ScouterHud {
         let gap = world.tick.abs_diff(self.tick);
         let ticks = if gap > LONGEST_GAP {
             self.open = None;
+            self.readings.clear();
             0
         } else {
             world.tick.saturating_sub(self.tick)
         };
         self.tick = world.tick;
+        let known = self.readings.len().min(world.fighters.len());
+        self.readings.truncate(known);
+        self.readings
+            .extend(world.fighters[known..].iter().map(Reading::of));
         let own = world.fighters.get(player);
-        let Some(own) = own.filter(|f| f.scouter.is_open()) else {
-            self.open = None;
-            return;
-        };
+        let own = own.filter(|f| f.scouter.is_open());
+        self.open = own.map(|_| self.open.unwrap_or(0));
         let target = world.lock_target_of(player);
-        if self.open.is_none() {
-            self.open = Some(0);
-            self.readings.clear();
-        }
         if self.target != target || !self.is_on() {
             self.target = target;
             self.skills = 0.0;
         }
-        self.readings
-            .resize(world.fighters.len(), Reading::default());
         for _ in 0..ticks {
             self.open = self.open.map(|t| t.saturating_add(1));
-            if !self.is_on() {
-                continue;
+            for (reading, f) in self.readings.iter_mut().zip(&world.fighters) {
+                reading.count(f);
             }
+            let Some(own) = own.filter(|_| self.is_on()) else {
+                continue;
+            };
             self.skills = (self.skills + 1.0).min(SLID_IN);
             for (i, (reading, f)) in self.readings.iter_mut().zip(&world.fighters).enumerate() {
-                reading.step(f, is_far(own, f), target == Some(i));
+                reading.look(is_far(own, f), target == Some(i));
             }
         }
     }
@@ -322,13 +337,13 @@ impl ScouterHud {
                 text: &mut text,
             };
             let (is_far, is_target) = (is_far(own, f), self.target == Some(i));
-            part.arrows(reading.arrows, is_enemy, is_far);
+            part.arrows(shown_frame(reading.arrows), is_enemy, is_far);
             if !is_far {
                 part.name(f.name, reading.level);
                 part.number(&art.health, reading.health, is_target);
                 part.number(&art.ki, reading.ki, is_target);
                 if is_target {
-                    part.skills(f, self.skills);
+                    part.skills(f, shown_frame(self.skills));
                 }
             }
         }
@@ -342,6 +357,11 @@ impl ScouterHud {
         sort_sprites(&mut sprites);
         (sprites, text)
     }
+}
+
+/// The game draws its sprites one frame behind their counter.
+fn shown_frame(counter: f32) -> f32 {
+    (counter - 1.0).max(0.0)
 }
 
 fn is_far(own: &Fighter, other: &Fighter) -> bool {
@@ -387,15 +407,21 @@ impl Part<'_> {
     }
 
     /// Draws a node's tree at `offset` from the fighter, `grow` times as large.
+    /// The node's own place does not grow: the small ki digits stay clear of
+    /// the health, and the arrows slide the whole way (`orig/scouter.mkv`).
     fn draw(&mut self, node: usize, pose: &Pose, offset: Vec2, grow: Vec2, degrees: f32) {
         let start = self.sprites.len();
-        self.art.ems.draw(node, pose, self.sizes, self.sprites);
+        let pose = Pose {
+            scale: grow.to_array(),
+            ..*pose
+        };
+        self.art.ems.draw(node, &pose, self.sizes, self.sprites);
         let turn = Vec2::from_angle(degrees.to_radians());
         for corner in self.sprites[start..]
             .iter_mut()
             .flat_map(|s| &mut s.corners)
         {
-            let place = offset + turn.rotate(Vec2::from(*corner) * grow);
+            let place = offset + turn.rotate(Vec2::from(*corner));
             *corner = (self.anchor.place + place * self.scale).to_array();
         }
     }
@@ -582,10 +608,7 @@ mod tests {
         assert!(!b.run(pad::DPAD_LEFT, OPENING - 1));
         assert!(b.lines().is_empty());
         assert!(b.run(0, 1));
-        let early = b.lines();
-        b.run(0, 150);
         let lines = b.lines();
-        assert_ne!(early, lines);
         let target = &b.world.fighters[1];
         assert_eq!(lines[0], "LV. 199");
         assert_eq!(lines[1], target.name);
@@ -596,6 +619,31 @@ mod tests {
 
         assert!(!b.run(pad::DPAD_LEFT, 1));
         assert!(b.lines().is_empty());
+    }
+
+    #[test]
+    fn numbers_run_down_after_a_hit_and_also_while_it_is_closed() {
+        let mut b = Battle::new();
+        b.run(0, 5);
+        b.run(pad::DPAD_LEFT, 1);
+        b.run(0, OPENING);
+        let health = |b: &Battle| b.lines()[2].clone();
+        let before = health(&b);
+        let target = &mut b.world.fighters[1];
+        target.health /= 2.0;
+        let after = format!("HP {:06.0}", (target.health * HEALTH_SHOWN).floor());
+        b.run(0, 1);
+        assert!(health(&b) != before && health(&b) != after);
+        b.run(0, 150);
+        assert_eq!(health(&b), after);
+
+        b.run(pad::DPAD_LEFT, 1);
+        b.world.fighters[1].health /= 2.0;
+        let after = b.world.fighters[1].health * HEALTH_SHOWN;
+        b.run(0, 150);
+        b.run(pad::DPAD_LEFT, 1);
+        b.run(0, OPENING);
+        assert_eq!(health(&b), format!("HP {:06.0}", after.floor()));
     }
 
     #[test]
@@ -634,10 +682,10 @@ mod tests {
     #[test]
     fn arrows_leave_a_fighter_who_is_no_longer_the_target() {
         let world = BattleWorld::new_training_arena();
-        let mut reading = Reading::default();
+        let mut reading = Reading::of(&world.fighters[1]);
         let mut run = |ticks: u32, is_target| {
             for _ in 0..ticks {
-                reading.step(&world.fighters[1], false, is_target);
+                reading.look(false, is_target);
             }
             reading.arrows
         };
