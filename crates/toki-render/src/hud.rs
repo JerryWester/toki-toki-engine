@@ -39,6 +39,8 @@ struct Glyph {
     place: [f32; 4],
     /// The dots, as [`glyph_bits`] packs them.
     bits: [u32; 2],
+    /// Linear colour and alpha.
+    color: [f32; 4],
 }
 
 /// The screen that the game's layouts are made for.
@@ -99,7 +101,7 @@ const SKILL_PLACE: HudPlace = HudPlace::BottomRight;
 
 /// The buttons of the skill menu from the top, with the skill slot each one
 /// uses, and the one it uses while the ultimate button is held too.
-const SKILL_BUTTONS: [(Action, usize, usize); 4] = [
+pub(crate) const SKILL_BUTTONS: [(Action, usize, usize); 4] = [
     (Action::Heavy, 1, 5),
     (Action::Light, 0, 4),
     (Action::KiBlast, 2, 8),
@@ -111,27 +113,31 @@ const SKILL_BUTTONS: [(Action, usize, usize); 4] = [
 pub struct HudText {
     pub place: HudPlace,
     pub lines: Vec<String>,
+    /// As the game writes its colours (sRGB), and alpha.
+    pub color: [f32; 4],
 }
 
-/// The numbers of the fighter `player`, and of its target while it has one,
-/// and the skills `player` can pick from.
+pub const WHITE: [f32; 4] = [1.0; 4];
+
+/// The numbers of the fighter `player`, and of its target while it has one.
 pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
     let block = |index: usize, place| {
         let fighter = world.fighters.get(index)?;
         Some(HudText {
             place,
             lines: fighter_lines(fighter),
+            color: WHITE,
         })
     };
     let target = world.lock_target_of(player);
     block(player, PLAYER_PLACE)
         .into_iter()
         .chain(target.and_then(|t| block(t, TARGET_PLACE)))
-        .chain(world.fighters.get(player).and_then(skill_menu))
         .collect()
 }
 
-/// The skill on each button, while the skill button is held.
+/// The skill on each button, while the skill button is held: what
+/// [`crate::skill_palette`] shows, for when its art is missing.
 pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     let held = f.command.pad_output().buttons;
     if held & buttons::SKILL_MOD == 0 {
@@ -150,15 +156,20 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     Some(HudText {
         place: SKILL_PLACE,
         lines: lines.to_vec(),
+        color: WHITE,
     })
 }
 
-/// The pad button that a fighter's layout has an action on.
-fn button_name(f: &Fighter, action: Action) -> &'static str {
+/// The pad button that a fighter's layout has an action on, 0 for none.
+pub(crate) fn pad_button(f: &Fighter, action: Action) -> u32 {
     let layout = f.command.pad_layout();
     let mut bound = layout.bindings().iter();
     let pad = bound.find(|b| b.action == action && b.press == Press::Held);
-    match pad.map_or(0, |b| b.pad) {
+    pad.map_or(0, |b| b.pad)
+}
+
+fn button_name(f: &Fighter, action: Action) -> &'static str {
+    match pad_button(f, action) {
         pad::SOUTH => "A",
         pad::EAST => "B",
         pad::WEST => "X",
@@ -207,6 +218,8 @@ fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
     };
     let length = |line: &String| line.trim_end().chars().count();
     for block in text {
+        let [r, g, b, alpha] = block.color;
+        let color = [linear(r), linear(g), linear(b), alpha];
         let longest = block.lines.iter().map(length).max().unwrap_or(0);
         let on_screen = |side, x, y| to_screen([x, y], side, (width, height));
         let top = match block.place {
@@ -247,11 +260,21 @@ fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
                         0.0,
                     ],
                     bits: glyph_bits(c),
+                    color,
                 });
             }
         }
     }
     glyphs
+}
+
+/// An sRGB value as the shader needs it.
+fn linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// Packs a character's rows from the top, 5 bits each: rows 0-3, then 4-6.
@@ -375,14 +398,18 @@ impl HudPass {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Glyph>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x2],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x2, 2 => Float32x4],
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(color_format.into())],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -512,9 +539,8 @@ mod tests {
     #[test]
     fn skills_show_while_their_button_is_held() {
         let menu = |held| {
-            let text = battle_text(&skilled(held), 0).into_iter();
-            let mut blocks = text.filter(|b| b.place == HudPlace::BottomRight);
-            blocks.next().map(|b| b.lines)
+            let world = skilled(held);
+            skill_menu(&world.fighters[0]).map(|b| b.lines)
         };
         assert_eq!(menu(0), None);
         assert_eq!(menu(pad::LT), None);
@@ -526,7 +552,9 @@ mod tests {
 
     #[test]
     fn text_keeps_to_its_corner_at_every_size() {
-        let text = battle_text(&skilled(pad::RT), 0);
+        let world = skilled(pad::RT);
+        let mut text = battle_text(&world, 0);
+        text.extend(skill_menu(&world.fighters[0]));
         assert_eq!(text.len(), 3);
         for (width, height) in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)] {
             let glyphs = layout(&text, width, height);
@@ -568,6 +596,7 @@ mod tests {
                 align,
             },
             lines: vec!["100".to_owned()],
+            color: WHITE,
         };
         let start = |align| layout(&[place(align)], 1280, 720)[0].place;
         // Three characters are 17 dots wide, and a dot is 2 pixels.

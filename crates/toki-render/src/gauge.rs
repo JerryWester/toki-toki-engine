@@ -608,6 +608,7 @@ impl Gauge {
                 align,
             },
             lines: vec![text],
+            color: hud::WHITE,
         };
 
         let mut text = Vec::new();

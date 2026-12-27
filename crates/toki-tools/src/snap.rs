@@ -7,13 +7,17 @@
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S]
-//!           [--lock-on X,Y,Z]
+//!           [--lock-on X,Y,Z] [--palette 1|2]
 //! ```
 //!
 //! `--hud` adds the battle HUD, with the numbers of a new training battle and
 //! the game's bars from the `data1.cpk` beside the CPK. `--hud-state 0.4,0.6,0.3`
 //! shows both fighters just after they dropped to these shares of their health,
 //! ki and stamina; without stamina they are in a stamina break.
+//!
+//! `--palette 1` adds the skill palette with the names of some supers, and
+//! `--palette 2` with skills behind the ultimate button. The last row is one
+//! that can't be used.
 //!
 //! `--mod` names a folder of loose files that replace those under `data/`
 //! in the CPK, laid out the same way (`DIR/chara/GOK/...`).
@@ -47,15 +51,16 @@ use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
-use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::hud::{self, HudPass};
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
+use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::low_rez::{LowRezPass, SubScene};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
 use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
+use toki_render::skill_palette::{Page, SkillPalette, SkillPaletteArt, SkillRow};
 use toki_render::sprite::SpritePass;
 use toki_render::sspl::{SsplPass, has_stage_lights};
 use toki_render::stage::StageGpu;
@@ -64,6 +69,7 @@ use toki_render::vfx::effect::{VfxCamera, VfxOwnerState};
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_render::vfx::{PlayVfxParams, VfxSystem};
 use toki_render::{DEPTH_FORMAT as DEPTH, begin_main_pass};
+use toki_sim::input::pad;
 use toki_sim::{BattleWorld, CharaSubBuffer};
 use wgpu::util::DeviceExt;
 
@@ -159,6 +165,32 @@ fn lock_cursor_art(cpk_path: &Path) -> Result<LockCursorArt, Error> {
     Ok(LockCursorArt::parse(&ems?, &emb?)?)
 }
 
+fn skill_palette_art(cpk_path: &Path) -> Result<SkillPaletteArt, Error> {
+    let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let [ems, emb] = SkillPaletteArt::PATHS.map(|p| cpk.read(p));
+    Ok(SkillPaletteArt::parse(&ems?, &emb?)?)
+}
+
+/// Rows to look at, as a battle would give them.
+fn sample_rows(page: Page) -> [SkillRow; 4] {
+    let names = match page {
+        Page::Supers => [
+            "Meteor Crash",
+            "Kamehameha",
+            "Dragon Fist",
+            "Instant Transmission",
+        ],
+        Page::Ultimates => ["Spirit Bomb", "Super Kamehameha", "Super Saiyan", "Evasive"],
+    };
+    let buttons = [pad::NORTH, pad::WEST, pad::EAST, pad::SOUTH];
+    std::array::from_fn(|i| SkillRow {
+        name: names[i].to_owned(),
+        is_usable: i != 3,
+        button: buttons[i],
+    })
+}
+
 /// Gives both fighters these shares of their health, ki and stamina.
 fn set_hud_state(world: &mut BattleWorld, state: Vec3) {
     for f in &mut world.fighters {
@@ -199,6 +231,7 @@ fn main() -> Result<(), Error> {
     let mut show_hud = false;
     let mut hud_state: Option<Vec3> = None;
     let mut lock_target: Option<Vec3> = None;
+    let mut palette_page: Option<Page> = None;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
     let mut vfx_spec: Option<(String, u32, u32)> = None;
@@ -227,6 +260,13 @@ fn main() -> Result<(), Error> {
             }
             "--lock-on" => {
                 lock_target = Some(vec3(&args.next().ok_or("--lock-on X,Y,Z")?)?);
+            }
+            "--palette" => {
+                palette_page = Some(match args.next().ok_or("--palette 1|2")?.as_str() {
+                    "1" => Page::Supers,
+                    "2" => Page::Ultimates,
+                    _ => return Err("--palette 1|2".into()),
+                });
             }
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
             "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
@@ -278,7 +318,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--lock-on X,Y,Z]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--lock-on X,Y,Z] [--palette 1|2]"
         );
         std::process::exit(2);
     };
@@ -806,6 +846,28 @@ fn main() -> Result<(), Error> {
                 hud::battle_text(&world, 0)
             }
         };
+        HudPass::new(&device, COLOR).draw(
+            &device,
+            &queue,
+            &mut encoder,
+            &color_view,
+            (w, h),
+            &text,
+        );
+    }
+    if let Some(page) = palette_page {
+        let art = skill_palette_art(Path::new(cpk_path))?;
+        let gamma = COLOR.remove_srgb_suffix();
+        let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+        let mut palette = SkillPalette::new(art);
+        palette.show(page, sample_rows(page));
+        let view = color.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gamma),
+            ..Default::default()
+        });
+        let sprites = palette.sprites((w, h));
+        pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+        let text = palette.text();
         HudPass::new(&device, COLOR).draw(
             &device,
             &queue,
