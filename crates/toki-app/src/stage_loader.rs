@@ -15,6 +15,8 @@ use toki_formats::collision::layer;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
 use toki_formats::ers::ErsFile;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::hci::CharaImages;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
@@ -224,6 +226,36 @@ struct VfxTargets {
     fighters: Vec<(u32, u32, u32, i32)>,
     /// [`BattleBundle::skill_vfx`].
     skills: Vec<(i32, (i16, i32))>,
+}
+
+/// Adds the pictures of the fighters to the bars.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_portraits(
+    art: &mut GaugeArt,
+    cpk: &mut UiCpk,
+    characters: &[(u32, CharaAsset)],
+    camera: Option<&CameraFiles>,
+) {
+    let mut images = CharaImages::default();
+    for path in CharaImages::paths() {
+        if let Err(e) = cpk.read(&path).and_then(|b| Ok(images.add(&b)?)) {
+            log::warn!("{path}: {e}");
+        }
+    }
+    for (fighter_id, chara) in characters {
+        let Some(cms_id) = camera.and_then(|c| c.cms_id(&chara.code)) else {
+            log::warn!("no portrait for {}: its number is unknown", chara.code);
+            continue;
+        };
+        let path = CharaImages::texture_path(&chara.code);
+        let added = cpk
+            .read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|emb| art.read_portrait(*fighter_id, &images, (cms_id, chara.costume), &emb));
+        if let Err(e) = added {
+            log::warn!("{path}: {e}");
+        }
+    }
 }
 
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
@@ -564,6 +596,12 @@ pub fn load_battle_from_cpk(
         }));
     }
 
+    let gauge_art = ui_cpk.as_mut().and_then(|cpk| {
+        let mut art = gauge_art(cpk)?;
+        add_portraits(&mut art, cpk, &characters, camera.as_ref());
+        Some(art)
+    });
+
     Ok(BattleBundle {
         stage,
         characters,
@@ -575,7 +613,7 @@ pub fn load_battle_from_cpk(
         stage_vfx_id: vfx.stage_vfx_id,
         fighter_vfx: vfx.fighters,
         skill_vfx: vfx.skills,
-        gauge_art: ui_cpk.as_mut().and_then(gauge_art),
+        gauge_art,
     })
 }
 

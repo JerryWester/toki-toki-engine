@@ -347,8 +347,10 @@ nobody has compared the result with the running game yet.
   - Added by Jerry's wish, not in the game: the exact numbers on and beside the bars.
   - Stand-ins: the engine's dot font for all text, and the skill list as text while the skill button is held.
   - Where the bars sit matches `orig/stamina.mkv` to about a pixel at 1080p, and so do their colours. Not compared with footage: the flash of a hit, and the sliding in and out. The stamina break and the recovery from it last as long as in `orig/stamina_break.mkv`, and Jerry finds both accurate. The red mark of lost health vanishes without an effect, as Jerry sees it in the game.
+  - Portrait: the player's picture is `<CODE>.emb` from `data1.cpk`, picked by the `chara_image*.hci` files and cut out with the gauge's mask. The game shows none for the locked-on target. It matches `orig/orbit_cell.mkv` and `orig/orbit_hyperbolic.mkv` (unmodded files). Not in yet: the pictures of transformations, and created characters (numbers 100 to 109), which the game renders live from the model.
+  - The whole HUD, not only the portrait, sits about half a pixel lower and further right than in those two videos at 1080p.
   - Approximated: screens that are not 16:9 (each side keeps to its edge).
-  - Not started: portraits, the player number, the shake of a hit gauge, status icons, bosses' and allies' gauges, the lock-on marker, the skill palette, the combo and damage counter, the timer, Ready/Go.
+  - Not started: the player number, the shake of a hit gauge, status icons, bosses' and allies' gauges, the lock-on marker, the skill palette, the combo and damage counter, the timer, Ready/Go.
 - **Web & Native UX:** Loads a hardcoded matchup (`GOK_000` vs `VGT_000`) with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. A real stage select screen, character/costume selection and an input remapping screen are not implemented yet.
 
 ---
