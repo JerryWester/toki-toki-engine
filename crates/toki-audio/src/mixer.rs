@@ -163,6 +163,7 @@ impl Player {
         }
     }
 
+    /// Sounds that already play only notice when they are moved.
     pub fn listen(&self, listener: Listener) {
         self.send(Command::Listen(listener));
     }
@@ -216,13 +217,22 @@ pub struct Mixer {
     limit: f32,
 }
 
+/// Where a sound is, and the ears that hear it. As in the game both stay as
+/// they were when it started, unless it is moved: a camera that leaves does
+/// not leave the sound behind.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    at: Vec3,
+    heard_by: Listener,
+}
+
 /// A cue that plays.
 struct Sound {
     /// None for one that another cue started.
     id: Option<u64>,
     bank: Arc<Bank>,
     cue: u32,
-    place: Option<Vec3>,
+    place: Option<Place>,
     source: u32,
     over: Arc<AtomicBool>,
     category: Option<u32>,
@@ -308,9 +318,11 @@ impl Mixer {
                 self.acf = acf;
             }
             Command::Play(r) => {
-                self.start(Some(r.id), r.bank, r.cue, r.place, r.source, r.over);
+                let place = r.place.map(|at| self.place(at));
+                self.start(Some(r.id), r.bank, r.cue, place, r.source, r.over);
             }
-            Command::Move(id, place) => {
+            Command::Move(id, at) => {
+                let place = self.place(at);
                 if let Some(s) = self.sounds.iter_mut().find(|s| s.id == Some(id)) {
                     s.place = Some(place);
                 }
@@ -330,12 +342,20 @@ impl Mixer {
         }
     }
 
+    /// A place as it is heard now.
+    fn place(&self, at: Vec3) -> Place {
+        Place {
+            at,
+            heard_by: self.listener,
+        }
+    }
+
     fn start(
         &mut self,
         id: Option<u64>,
         bank: Arc<Bank>,
         number: u32,
-        place: Option<Vec3>,
+        place: Option<Place>,
         source: u32,
         over: Arc<AtomicBool>,
     ) {
@@ -523,12 +543,12 @@ impl Mixer {
         let Some(place) = s.place else {
             return [volume; 2];
         };
-        let to = place - self.listener.position;
+        let to = place.at - place.heard_by.position;
         let far = (to.length() / RANGE).min(1.0);
         let faded: f32 = (s.curves.iter())
             .filter_map(|name| Some(self.acf.curve(name)?.at(far)))
             .product();
-        let side = to.normalize_or_zero().dot(self.listener.right);
+        let side = to.normalize_or_zero().dot(place.heard_by.right);
         let angle = (side.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
         let volume = volume * faded;
         [volume * angle.cos(), volume * angle.sin()]
@@ -942,6 +962,28 @@ pub(crate) mod tests {
         handle.move_to(Vec3::new(0.0, 0.0, 50.0));
         render(&mut mixer, 256);
         assert_eq!(loudness(&render(&mut mixer, SECOND / 10)), [0.0; 2]);
+    }
+
+    #[test]
+    fn a_sound_stays_as_it_was_heard_until_it_moves() {
+        let (player, mut mixer) = mixer(RATE);
+        let bank = bank("A", vec![cue(0, play())]);
+        let listen = |x| {
+            player.listen(Listener {
+                position: Vec3::new(x, 0.0, 0.0),
+                right: Vec3::X,
+            });
+        };
+        listen(0.0);
+        let handle = player.play(&bank, 0, Some(Vec3::X), 0);
+        // The camera passes it.
+        listen(10.0);
+        let [left, right] = loudness(&render(&mut mixer, SECOND / 10));
+        assert!(right > 100.0 * left, "{left} {right}");
+        handle.move_to(Vec3::X);
+        render(&mut mixer, 256);
+        let [left, right] = loudness(&render(&mut mixer, SECOND / 10));
+        assert!(left > 100.0 * right, "{left} {right}");
     }
 
     #[test]

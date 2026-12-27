@@ -33,7 +33,8 @@ mod cue {
     /// Of the aura (0x140f6d970): the start with the loop after it, and the end.
     pub const BOOST: u32 = 0x64;
     pub const BOOST_END: u32 = 0x65;
-    pub const LOCK_ON: u32 = 126;
+    /// Not 126: that one says that an enemy aims at the player.
+    pub const LOCK_ON: u32 = 125;
 }
 
 /// The wind, in the bank of every stage.
@@ -312,7 +313,9 @@ impl BattleSound {
         }
     }
 
-    /// `HudSub_02::SetCursor`: the lock-on cursor appears.
+    /// `HudSub_02::SetCursor`: the lock-on cursor appears. The sound of an enemy
+    /// that aims at the player (`SetMark`, cue 126) is left out: here opponents
+    /// only do so because the player does, and it would replace this one.
     fn note_target(&mut self, world: &BattleWorld) {
         let target = world.lock_on_target;
         if target == self.target {
