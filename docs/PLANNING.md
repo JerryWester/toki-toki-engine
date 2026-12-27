@@ -218,6 +218,10 @@ Jerry wants these eventually. Don't start them unasked.
   and control by pad and keyboard, on the desktop and in the browser.
 - First screens: stage, options and controls (also from the pause menu), then
   character and costume (3A) and online play (3E).
+- The options need a choice of which buttons the hints show. They stay with that
+  choice, unlike in the game, where they follow the last used device. Until then
+  they are the Xbox pad's (`Hint` in `menu.rs`). `COMMAND_en.emb` has the
+  pictures of every key, the mouse, and Xbox, PlayStation and other pads.
 - Menus stay out of `toki-sim`. What a player picks reaches the sim only when a
   battle is set up, and online both sides must get the same picks.
 - The game's own menus are `.iggy` movies with ActionScript in `data1.cpk`,

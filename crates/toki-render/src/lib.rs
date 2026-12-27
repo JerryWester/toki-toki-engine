@@ -1105,7 +1105,10 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("menu-encoder"),
         });
-        let text = (self.menu_pass).draw(device, queue, &mut encoder, &view, size, menu, seconds);
+        let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+        let hints = menu.place_hints(width);
+        let text =
+            (self.menu_pass).draw(device, queue, &mut encoder, &view, size, menu, &hints, seconds);
         (self.hud).draw(device, queue, &mut encoder, &view, size, &text);
         self.queue.submit([encoder.finish()]);
     }

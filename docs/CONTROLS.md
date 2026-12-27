@@ -60,6 +60,9 @@ still meanwhile; the music plays on.
   recorded or played back.
 - **Close Game** is only in the desktop build.
 
+The hints at the bottom right show the Xbox pad's buttons, whichever device you
+use.
+
 These keys and buttons are fixed. Start always opens the menu, so don't bind it
 to anything else. Online the battle goes on behind the menu, and your fighter
 stands still. In a browser, `Esc` first makes the browser let go of the mouse,

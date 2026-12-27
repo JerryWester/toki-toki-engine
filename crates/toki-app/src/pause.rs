@@ -1,7 +1,7 @@
 //! The pause menu: what is in it, and how keys, mouse and pads work it.
 //! [`toki_render::menu`] draws it.
 
-use toki_render::menu::{Menu, MenuItem};
+use toki_render::menu::{Hint, Menu, MenuItem};
 use toki_sim::input::pad;
 use winit::keyboard::KeyCode;
 
@@ -27,19 +27,11 @@ pub enum Choice {
     CloseGame,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Device {
-    Keyboard,
-    Pad,
-}
-
 /// The open menu.
 #[derive(Debug, Clone)]
 pub struct PauseMenu {
     items: Vec<(Choice, MenuItem)>,
     selected: usize,
-    /// The device used last, whose buttons the hint names.
-    device: Device,
 }
 
 impl PauseMenu {
@@ -54,11 +46,7 @@ impl PauseMenu {
         if cfg!(not(target_arch = "wasm32")) {
             items.push(item(Choice::CloseGame, "Close Game", true));
         }
-        Self {
-            items,
-            selected: 0,
-            device: Device::Keyboard,
-        }
+        Self { items, selected: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -78,16 +66,12 @@ impl PauseMenu {
         Menu {
             items: self.items.iter().map(|(_, item)| item.clone()).collect(),
             selected: self.selected,
-            hint: match self.device {
-                Device::Keyboard => "Enter: Confirm    Esc: Return",
-                Device::Pad => "A: Confirm    B: Return",
-            },
+            hints: vec![Hint::Confirm, Hint::Return],
         }
     }
 
     /// A key went down, or `repeat`s because it is held.
     pub fn press_key(&mut self, code: KeyCode, repeat: bool) -> Option<Choice> {
-        self.device = Device::Keyboard;
         match code {
             KeyCode::KeyW | KeyCode::ArrowUp => self.step(-1),
             KeyCode::KeyS | KeyCode::ArrowDown => self.step(1),
@@ -102,7 +86,6 @@ impl PauseMenu {
 
     /// The mouse moved onto an item, or off all of them.
     pub fn hover(&mut self, item: Option<usize>) {
-        self.device = Device::Keyboard;
         if let Some(item) = item {
             self.selected = item;
         }
@@ -118,7 +101,6 @@ impl PauseMenu {
         if input == PadInput::default() {
             return None;
         }
-        self.device = Device::Pad;
         self.step(input.steps);
         if input.pressed & (TOGGLE | BACK) != 0 {
             Some(Choice::Resume)

@@ -62,7 +62,7 @@ struct Placed {
 }
 
 /// The screen that the game's layouts are made for.
-const LAYOUT_WIDTH: f32 = 1280.0;
+pub const LAYOUT_WIDTH: f32 = 1280.0;
 const LAYOUT_HEIGHT: f32 = 720.0;
 
 /// The side of the screen that a part of the layout keeps to when the screen
@@ -237,6 +237,11 @@ pub fn gauge_text(value: f32, max: f32) -> String {
     format!("{:.0}/{:.0}", value.floor(), max.floor())
 }
 
+/// The height of letters that are `size` tall on the layout.
+fn text_pixels(size: f32, scale: f32) -> u32 {
+    (size * scale).round().max(1.0) as u32
+}
+
 /// Lays the text out for a screen of this size. Lines at the top right end at
 /// the margin; those at the bottom right start below each other, and the
 /// longest one ends there.
@@ -245,7 +250,7 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
     let margin = MARGIN * scale;
     let mut letters = Vec::new();
     for block in text {
-        let size = (block.size * scale).round().max(1.0) as u32;
+        let size = text_pixels(block.size, scale);
         let capitals = CAPITALS * size as f32;
         let line_height = LINE_HEIGHT * size as f32;
         let length = |line: &String| font.width(line.trim_end(), size);
@@ -476,6 +481,13 @@ impl HudPass {
     /// Draws with this font from now on.
     pub fn set_font(&mut self, font: HudFont) {
         self.font = font;
+    }
+
+    /// How wide a line of this size is on such a screen, both in pixels of the
+    /// game's layout.
+    pub fn text_width(&self, line: &str, size: f32, screen: (u32, u32)) -> f32 {
+        let scale = layout_scale(screen);
+        self.font.width(line, text_pixels(size, scale)) / scale
     }
 
     /// Draws `text` on `target`, a view of `size` pixels.

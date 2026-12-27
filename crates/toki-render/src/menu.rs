@@ -10,10 +10,11 @@
 use std::f32::consts::TAU;
 
 use toki_formats::dds::{RgbaImage, decode_dds};
+use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
 
-use crate::hud::{Align, HudPlace, HudText, Side, WHITE, layout_scale, to_screen};
+use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::sprite::SpritePass;
 
 /// In pixels of the game's layout.
@@ -71,6 +72,22 @@ const PULSE: [[f32; 4]; 2] = [
 ];
 const PULSE_SECONDS: f32 = 0.8;
 
+/// The middle of the line of hints (`BTNGUIDE.iggy`), where its last letter
+/// ends, and the gaps around the buttons (measured in footage).
+const HINTS_Y: f32 = 669.5;
+const HINTS_END: f32 = 1124.0;
+const BUTTON_TO_TEXT: f32 = 20.0;
+const TEXT_TO_BUTTON: f32 = 27.0;
+/// A button's picture, and how far its middle is from that of the button.
+const BUTTON_SIZE: f32 = 36.0;
+const BUTTON_OFFSET: f32 = 1.5;
+/// The strip behind the hints. The round end of its picture keeps its size, and
+/// the rest stretches to the edge of the screen.
+const STRIP_SIZE: [f32; 2] = [128.0, 64.0];
+const STRIP_END: f32 = 64.0;
+/// From the left of the strip's picture to the first button.
+const STRIP_TO_BUTTON: f32 = 89.5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
     pub label: &'static str,
@@ -84,14 +101,54 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub selected: usize,
     /// What the buttons do, at the bottom right.
-    pub hint: &'static str,
+    pub hints: Vec<Hint>,
+}
+
+/// What a button of the menu does. They show the Xbox pad's buttons, whichever
+/// device is used: Jerry wants players to choose the pictures later, not the
+/// last used device as in the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hint {
+    Confirm,
+    Return,
+}
+
+impl Hint {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Confirm => "Confirm",
+            Self::Return => "Return",
+        }
+    }
+
+    fn button(self) -> &'static str {
+        match self {
+            Self::Confirm => "A",
+            Self::Return => "B",
+        }
+    }
+
+    fn texture(self) -> usize {
+        match self {
+            Self::Confirm => BUTTON_A,
+            Self::Return => BUTTON_B,
+        }
+    }
+}
+
+/// A hint, and where the middle of its button and its text go on the layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedHint {
+    hint: Hint,
+    button: f32,
+    text: f32,
 }
 
 /// The game's pictures of a window with a list.
 #[derive(Debug, Clone)]
 pub struct MenuArt {
-    /// In the order of [`WINDOW`], [`PLATE`] and [`SELECTED_PLATE`].
-    textures: [RgbaImage; 3],
+    /// In the order of the constants from [`WINDOW`] to [`BUTTON_B`].
+    textures: [RgbaImage; 6],
 }
 
 const WINDOW: usize = 0;
@@ -99,27 +156,54 @@ const WINDOW: usize = 0;
 const PLATE: usize = 1;
 /// What is added to the plate of the selected item, without a colour.
 const SELECTED_PLATE: usize = 2;
+const STRIP: usize = 3;
+const BUTTON_A: usize = 4;
+const BUTTON_B: usize = 5;
 
 impl MenuArt {
-    /// The file in `data1.cpk`.
-    pub const PATH: &'static str = "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex";
-    /// `cmn_plt_window01_s`, `cmn_btn01` and `cmn_btn02` in that file.
-    const TEXTURES: [usize; 3] = [24, 2, 3];
+    /// The files in `data1.cpk`.
+    pub const PATHS: [&'static str; 3] = [
+        "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
+        "data/ui/iggy/BTNGUIDE.iggytex",
+        "data/ui/sprite/COMMAND_en.emb",
+    ];
+    /// `cmn_plt_window01_s`, `cmn_btn01` and `cmn_btn02` in the first file.
+    const MENU_TEXTURES: [usize; 3] = [24, 2, 3];
+    /// The Xbox pad's A and B in the last file.
+    const BUTTONS: [&'static str; 2] = ["kb_400_int.dds", "kb_401_int.dds"];
 
-    /// Reads the file of [`Self::PATH`].
-    pub fn parse(iggytex: &[u8]) -> Result<Self, String> {
-        let failed = |e: String| format!("{}: {e}", Self::PATH);
-        let files = iggytex_textures(iggytex).map_err(|e| failed(e.to_string()))?;
-        let texture = |index: usize| {
-            let file = (files.get(index)).ok_or_else(|| failed(format!("no texture {index}")))?;
-            let image = decode_dds(file).map_err(|e| failed(e.to_string()))?;
-            Ok(with_straight_alpha(image))
+    /// Reads the files of [`Self::PATHS`].
+    pub fn parse(menu: &[u8], guide: &[u8], command: &[u8]) -> Result<Self, String> {
+        let [window, plate, selected] = movie_textures(menu, Self::MENU_TEXTURES)
+            .map_err(|e| format!("{}: {e}", Self::PATHS[0]))?;
+        let [strip] = movie_textures(guide, [0]).map_err(|e| format!("{}: {e}", Self::PATHS[1]))?;
+        let failed = |e: String| format!("{}: {e}", Self::PATHS[2]);
+        let command = Emb::parse(command).map_err(|e| failed(e.to_string()))?;
+        let button = |name: &str| {
+            let entry = (command.entries.iter()).find(|entry| entry.name.as_deref() == Some(name));
+            let entry = entry.ok_or_else(|| failed(format!("no texture {name}")))?;
+            decode_dds(&entry.data).map_err(|e| failed(e.to_string()))
         };
-        let [window, plate, selected]: [Result<_, String>; 3] = Self::TEXTURES.map(texture);
+        let [a, b] = Self::BUTTONS.map(button);
         Ok(Self {
-            textures: [window?, plate?, selected?],
+            textures: [window, plate, selected, strip, a?, b?],
         })
     }
+}
+
+/// These textures of an `.iggytex` file.
+fn movie_textures<const N: usize>(
+    iggytex: &[u8],
+    indices: [usize; N],
+) -> Result<[RgbaImage; N], String> {
+    let files = iggytex_textures(iggytex).map_err(|e| e.to_string())?;
+    let textures = indices.map(|index| {
+        let file = files.get(index).ok_or(format!("no texture {index}"))?;
+        let image = decode_dds(file).map_err(|e| e.to_string())?;
+        Ok(with_straight_alpha(image))
+    });
+    let textures = textures.into_iter().collect::<Result<Vec<_>, String>>()?;
+    textures.try_into().map_err(|_| unreachable!())
 }
 
 /// The colours in the movies' textures are already multiplied by their alpha
@@ -226,6 +310,7 @@ fn picture(
     texture: usize,
     columns: &[(f32, f32)],
     rows: &[(f32, f32)],
+    side: Side,
     size: (u32, u32),
 ) -> Vec<Sprite> {
     let mut sprites = Vec::new();
@@ -234,13 +319,37 @@ fn picture(
         for column in columns.windows(2) {
             let [(left, u0), (right, u1)] = [column[0], column[1]];
             let corners = [[left, top], [right, top], [left, bottom], [right, bottom]];
-            let corners = corners.map(|c| to_screen(c, Side::Center, size));
+            let corners = corners.map(|c| to_screen(c, side, size));
             sprites.push(Sprite {
                 texture: Some(texture),
                 uv: [u0, v0, u1, v1],
                 ..quad(corners, [WHITE; 4])
             });
         }
+    }
+    sprites
+}
+
+/// The strip behind the hints, and their buttons.
+fn hint_sprites(hints: &[PlacedHint], size: (u32, u32)) -> Vec<Sprite> {
+    let Some(first) = hints.first() else {
+        return vec![];
+    };
+    let left = first.button - STRIP_TO_BUTTON;
+    let [width, height] = STRIP_SIZE;
+    // The picture's last pixels stay out, as they fade into its edge.
+    let columns = [
+        (left, 0.0),
+        (left + STRIP_END, STRIP_END / width),
+        (LAYOUT_WIDTH, 0.95),
+    ];
+    let row = |y: f32, height: f32| [(y - height / 2.0, 0.0), (y + height / 2.0, 1.0)];
+    let mut sprites = picture(STRIP, &columns, &row(HINTS_Y, height), Side::Right, size);
+    for placed in hints {
+        let column = row(placed.button + BUTTON_OFFSET, BUTTON_SIZE);
+        let row = row(HINTS_Y + BUTTON_OFFSET, BUTTON_SIZE);
+        let texture = placed.hint.texture();
+        sprites.extend(picture(texture, &column, &row, Side::Right, size));
     }
     sprites
 }
@@ -258,6 +367,20 @@ fn dim((width, height): (u32, u32)) -> Sprite {
 }
 
 impl Menu {
+    /// Where the hints go. `width` says how wide a line of a size is.
+    pub fn place_hints(&self, width: impl Fn(&str, f32) -> f32) -> Vec<PlacedHint> {
+        let mut end = HINTS_END;
+        let place = |&hint: &Hint| {
+            let text = end - width(hint.label(), TEXT_SIZE);
+            let button = text - BUTTON_TO_TEXT;
+            end = button - TEXT_TO_BUTTON;
+            PlacedHint { hint, button, text }
+        };
+        let mut hints: Vec<_> = self.hints.iter().rev().map(place).collect();
+        hints.reverse();
+        hints
+    }
+
     /// Drawn with [`MenuArt`], `seconds` after the item was selected.
     fn art_sprites(&self, size: (u32, u32), seconds: f32) -> Vec<Sprite> {
         let count = self.items.len();
@@ -265,7 +388,7 @@ impl Menu {
         let [columns, rows] = [(MIDDLE[0], WINDOW_WIDTH), (MIDDLE[1], height)]
             .map(|(middle, l)| stretched(middle - l / 2.0, l, WINDOW_SIZE, WINDOW_STRETCH));
         let mut sprites = vec![dim(size)];
-        sprites.extend(picture(WINDOW, &columns, &rows, size));
+        sprites.extend(picture(WINDOW, &columns, &rows, Side::Center, size));
 
         let left = MIDDLE[0] - PLATE_WIDTH / 2.0;
         let columns = stretched(left, PLATE_WIDTH, PLATE_SIZE, PLATE_STRETCH);
@@ -273,10 +396,11 @@ impl Menu {
             let [_, top, ..] = item_rect(index, count);
             let top = top + (ITEM_STEP - PLATE_SIZE) / 2.0;
             let rows = |end| [(top, 0.0), (top + PLATE_SIZE, end)];
-            sprites.extend(picture(PLATE, &columns, &rows(0.5), size));
+            let part = |texture, end| picture(texture, &columns, &rows(end), Side::Center, size);
+            sprites.extend(part(PLATE, 0.5));
             if index == self.selected {
                 let [r, g, b, a] = pulse(seconds);
-                let light = picture(SELECTED_PLATE, &columns, &rows(1.0), size);
+                let light = part(SELECTED_PLATE, 1.0);
                 sprites.extend(light.into_iter().map(|sprite| Sprite {
                     colors: [[1.0, 1.0, 1.0, a]; 4],
                     fade: [r, g, b, 1.0],
@@ -315,7 +439,7 @@ impl Menu {
         sprites
     }
 
-    fn text(&self) -> Vec<HudText> {
+    fn text(&self, hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
         let count = self.items.len();
         let items = self.items.iter().enumerate().map(|(index, item)| {
             let [_, top, _, bottom] = item_rect(index, count);
@@ -336,14 +460,31 @@ impl Menu {
                 has_outline: false,
             }
         });
-        let hint = HudText {
+        if has_art {
+            let hints = hints.iter().map(|placed| HudText {
+                place: HudPlace::Layout {
+                    side: Side::Right,
+                    x: placed.text,
+                    y: HINTS_Y,
+                    align: Align::Left,
+                },
+                lines: vec![placed.hint.label().to_owned()],
+                size: TEXT_SIZE,
+                color: WHITE,
+                has_outline: false,
+            });
+            return items.chain(hints).collect();
+        }
+        let hints = self.hints.iter();
+        let hints = hints.map(|hint| format!("{}: {}", hint.button(), hint.label()));
+        let hints = HudText {
             place: HudPlace::BottomRight,
-            lines: vec![self.hint.to_owned()],
+            lines: vec![hints.collect::<Vec<_>>().join("    ")],
             size: HINT_SIZE,
             color: WHITE,
             has_outline: true,
         };
-        items.chain([hint]).collect()
+        items.chain([hints]).collect()
     }
 }
 
@@ -371,7 +512,8 @@ impl MenuPass {
     }
 
     /// Draws everything but the text, which it returns. `seconds` is a clock
-    /// that also runs while the battle is paused.
+    /// that also runs while the battle is paused, and `hints` come from
+    /// [`Menu::place_hints`].
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -381,6 +523,7 @@ impl MenuPass {
         target: &wgpu::TextureView,
         size: (u32, u32),
         menu: &Menu,
+        hints: &[PlacedHint],
         seconds: f32,
     ) -> Vec<HudText> {
         let since = match self.selected {
@@ -389,12 +532,14 @@ impl MenuPass {
         };
         self.selected = Some((menu.selected, since));
         let sprites = if self.has_art {
-            menu.art_sprites(size, seconds - since)
+            let mut sprites = menu.art_sprites(size, seconds - since);
+            sprites.extend(hint_sprites(hints, size));
+            sprites
         } else {
             menu.plain_sprites(size)
         };
         (self.sprites).draw(device, queue, encoder, target, size, &sprites);
-        menu.text()
+        menu.text(hints, self.has_art)
     }
 }
 
@@ -435,7 +580,7 @@ mod tests {
         let menu = Menu {
             items: vec![item("One"), item("Two")],
             selected: 0,
-            hint: "",
+            hints: vec![],
         };
         for size in [(1280, 720), (3440, 1440), (1024, 1024)] {
             for sprites in [menu.plain_sprites(size), menu.art_sprites(size, 0.0)] {
@@ -456,6 +601,28 @@ mod tests {
         assert_eq!(parts[1], (292.0, 0.375));
         assert_eq!(parts[2], (382.0, 0.625));
         assert_eq!(parts[3], (574.0, 1.0));
+    }
+
+    #[test]
+    fn hints_end_at_the_same_place() {
+        let menu = Menu {
+            items: vec![],
+            selected: 0,
+            hints: vec![Hint::Confirm, Hint::Return],
+        };
+        let width = |line: &str, _| line.len() as f32 * 10.0;
+        let [confirm, back] = menu.place_hints(width).try_into().unwrap();
+        assert_eq!((confirm.hint, back.hint), (Hint::Confirm, Hint::Return));
+        assert_eq!(back.text + 60.0, HINTS_END);
+        assert_eq!(confirm.text + 70.0 + TEXT_TO_BUTTON, back.button);
+        assert!(confirm.button < confirm.text);
+
+        // The strip reaches the edge of the screen, and nothing is outside.
+        let size = (1280, 720);
+        let sprites = hint_sprites(&menu.place_hints(width), size);
+        let right = |s: &Sprite| s.corners.map(|c| c[0]).into_iter().fold(0.0, f32::max);
+        assert_eq!(sprites.iter().map(right).fold(0.0, f32::max), 1280.0);
+        assert!(hint_sprites(&[], size).is_empty());
     }
 
     #[test]

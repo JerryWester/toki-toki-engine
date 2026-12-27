@@ -325,10 +325,9 @@ fn combo_counter_art(cpk: &mut UiCpk) -> Option<ComboCounterArt> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn menu_art(cpk: &mut UiCpk) -> Option<MenuArt> {
-    let textures = (cpk.read(MenuArt::PATH))
-        .inspect_err(|e| log::warn!("{}: {e}", MenuArt::PATH))
-        .ok()?;
-    MenuArt::parse(&textures)
+    let [menu, guide, command] =
+        MenuArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    MenuArt::parse(&menu?, &guide?, &command?)
         .inspect_err(|e| log::warn!("the menu is drawn without the game's art: {e}"))
         .ok()
 }
