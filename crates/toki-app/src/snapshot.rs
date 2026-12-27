@@ -140,6 +140,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             step.tick(&mut world, input);
             cameras.update(&world, &CameraStick::default());
             camera.show(&cameras.pose());
+            camera.alone = cameras.alone(&world, world.player_index);
             if let Some((eye, look)) = o.view {
                 let place = |p: Vec3| feet + right * p.x + Vec3::Y * p.y + ahead * p.z;
                 camera.eye = place(eye);

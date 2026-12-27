@@ -114,6 +114,8 @@ pub struct LockTarget {
     pub state_changes: u32,
     /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the target.
     pub ceiling: f32,
+    /// Attacks do not turn after it ([`crate::mob_action::MobAction::is_untracked`]).
+    pub untracked: bool,
 }
 
 impl From<Vec3> for LockTarget {
@@ -130,6 +132,7 @@ impl From<Vec3> for LockTarget {
             throw_velocity: Vec3::ZERO,
             state_changes: 0,
             ceiling: position.y + 200.0,
+            untracked: false,
         }
     }
 }
@@ -147,6 +150,7 @@ impl From<&Fighter> for LockTarget {
             throw_velocity: Vec3::ZERO,
             state_changes: f.state.changes,
             ceiling: f.ceiling_height,
+            untracked: f.mob_action.is_untracked(),
         }
     }
 }
@@ -164,6 +168,7 @@ impl Checksum for LockTarget {
             throw_velocity,
             state_changes,
             ceiling,
+            untracked,
         } = self;
         position.checksum(h);
         center.checksum(h);
@@ -175,6 +180,7 @@ impl Checksum for LockTarget {
         throw_velocity.checksum(h);
         state_changes.checksum(h);
         ceiling.checksum(h);
+        untracked.checksum(h);
     }
 }
 
@@ -533,7 +539,13 @@ impl Fighter {
         const KI: u16 = 0x04;
         const TURN_AROUND: u16 = 0x07;
         const SET_GRAB_STUN: u16 = 0x0b;
+        /// Stamina for every frame: taken, or given if negative.
+        const STAMINA: u16 = 0x16;
         const SET_HEAVY_MASS: u16 = 0x21;
+        /// No hits until this many frames after the item's start.
+        const INVINCIBLE: u16 = 0x37;
+        /// Damage in percent of full health, or healing if negative.
+        const HEALTH_PERCENT: u16 = 0x44;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
         const IGNORE_HIT_CODE: u16 = 0x63;
@@ -556,6 +568,31 @@ impl Fighter {
             SET_GRAB_STUN if starting => {
                 self.grab.apply_stun = false;
                 self.grab.stun_frames = item.params[0];
+            }
+            STAMINA if !self.stats.is_stamina_broken() => {
+                let passed = self.mob_action.passed_frames(&item.hdr, trigger).max(0.0);
+                let taken = passed * item.params[0];
+                if taken > 0.0 {
+                    self.stats.drain_stamina(&mut self.stamina, taken);
+                } else if self.stats.stamina_regen_move > 0.0 {
+                    self.stamina = (self.stamina - taken).min(self.max_stamina);
+                }
+            }
+            INVINCIBLE if starting => {
+                let since = (self.mob_action.frame() >> 16) - i32::from(item.hdr.start_time);
+                let left = item.params[0] - since as f32;
+                if left > 0.0 {
+                    self.damage.set_invincible(left);
+                }
+            }
+            HEALTH_PERCENT if starting => {
+                let amount = self.max_health * item.params[0] * 0.01;
+                if amount < 0.0 {
+                    self.stats.heal(&mut self.health, self.max_health, -amount);
+                } else {
+                    self.stats
+                        .apply_damage(&mut self.health, amount, 0.0, false);
+                }
             }
             SET_HEAVY_MASS => match trigger {
                 Trigger::Enter | Trigger::Stay => self.phys_mass = HEAVY_PHYS_MASS,
@@ -589,6 +626,9 @@ impl Fighter {
     /// or its back for a backhit. What the clip has turned already counts.
     fn run_tracking(&mut self, item: &BacTracking) {
         if !matches!(self.state.id, MobStateId::Skill | MobStateId::LockSkill) {
+            return;
+        }
+        if self.target.is_some_and(|t| t.untracked) {
             return;
         }
         let Some(d) = self.to_target() else { return };
@@ -969,7 +1009,7 @@ mod tests {
     use crate::mob_action::{BacSet, slot};
     use crate::scenario::{demo_bac, demo_cmn_bac};
     use crate::terrain::Terrain;
-    use toki_formats::bac::{BacFile, BacMovement, BacTimeScale};
+    use toki_formats::bac::{BacFile, BacFunction, BacMovement, BacTimeScale, BacTracking};
 
     /// Demo action the tests put their items on.
     const ACTION: usize = 20;
@@ -1005,6 +1045,82 @@ mod tests {
         let from = f.position;
         f.apply_input(&input, FIXED_DT);
         f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
+    }
+
+    fn function(start: i16, duration: i16, func_type: u16, param: f32) -> BacFunction {
+        BacFunction {
+            hdr: hdr(start, duration),
+            func_type,
+            unk0a: 0,
+            params: [param, 0.0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn functions_take_and_give_stamina_and_health() {
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        let after = |func_type, param| {
+            let item = function(2, 3, func_type, param);
+            let mut f = attacker(vec![BacTypeItems::Function(vec![item])]);
+            (f.stamina, f.health) = (300.0, f.max_health * 0.5);
+            f.stats.stamina_regen_move = 1.0;
+            for _ in 0..8 {
+                step(&mut f, target);
+            }
+            (f.stamina - 300.0, f.health / f.max_health)
+        };
+        // An attack regenerates nothing by itself.
+        assert_eq!(after(0x16, 10.0), (-30.0, 0.5));
+        assert_eq!(after(0x16, -4.0), (12.0, 0.5));
+        assert_eq!(after(0x44, 30.0).0, 0.0);
+        assert!((after(0x44, 30.0).1 - 0.2).abs() < 1e-5);
+        assert!((after(0x44, -30.0).1 - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_function_makes_hits_pass_for_its_frames() {
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        let item = function(2, 1, 0x37, 5.0);
+        let mut f = attacker(vec![BacTypeItems::Function(vec![item])]);
+        let safe: Vec<bool> = (0..12)
+            .map(|_| {
+                step(&mut f, target);
+                f.damage.invincible_frames > 0.0
+            })
+            .collect();
+        assert_eq!(safe.iter().filter(|s| **s).count(), 5, "{safe:?}");
+    }
+
+    #[test]
+    fn attacks_do_not_follow_a_side_step() {
+        let turned = |untracked| {
+            let mut f = attacker(vec![BacTypeItems::Tracking(vec![BacTracking {
+                hdr: hdr(0, 20),
+                rate: 0.5,
+                flags: 0,
+                mode: 0,
+                pad0e: 0,
+            }])]);
+            let mut target = LockTarget::from(Vec3::new(5.0, FIGHTER_HALF_HEIGHT, 10.0));
+            target.untracked = untracked;
+            for _ in 0..5 {
+                step(&mut f, target);
+            }
+            f.facing != Vec3::Z
+        };
+        assert!(turned(false));
+        assert!(!turned(true));
+
+        let item = function(2, 3, crate::mob_action::functions::UNTRACKED, 0.0);
+        let mut f = attacker(vec![BacTypeItems::Function(vec![item])]);
+        let target = LockTarget::from(Vec3::Z);
+        let seen: Vec<bool> = (0..7)
+            .map(|_| {
+                step(&mut f, target);
+                LockTarget::from(&f).untracked
+            })
+            .collect();
+        assert_eq!(seen.iter().filter(|s| **s).count(), 3, "{seen:?}");
     }
 
     #[test]

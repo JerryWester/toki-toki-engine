@@ -649,7 +649,7 @@ fn main() -> Result<(), Error> {
             started.elapsed()
         );
     }
-    vfx.prepare(&device, &queue, &scene, &vfx_camera, cache.as_mut());
+    vfx.prepare(&device, &queue, &scene, &vfx_camera, &[], cache.as_mut());
 
     if let Some(s) = &stage_gpu {
         let (visible, all) = s.draws_in_view();

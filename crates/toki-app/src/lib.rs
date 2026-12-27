@@ -400,11 +400,13 @@ impl App {
     fn show_battle_camera(&mut self) {
         if self.control_mode != ControlMode::FreeCamera {
             self.camera.show(&self.battle_cameras.pose());
+            self.camera.alone = self.battle_cameras.alone(&self.world, self.local_player);
         }
     }
 
     fn change_control_mode(&mut self) {
         self.control_mode = self.control_mode.toggled();
+        self.camera.alone = None;
         match self.control_mode {
             ControlMode::SharedScreen => {
                 self.battle_cameras

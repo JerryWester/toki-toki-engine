@@ -727,11 +727,19 @@ impl Renderer {
                     );
                 }
             }
+            // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
+            // effects.
+            let hidden: Vec<u32> = (world.fighters.iter().enumerate())
+                .filter(|&(i, _)| camera.alone.is_some_and(|alone| alone != i))
+                .map(|(_, f)| f.id)
+                .collect();
+            let is_drawn = |f: &Fighter| !f.mob_action.is_hidden() && !hidden.contains(&f.id);
             self.vfx.prepare(
                 &self.device,
                 &self.queue,
                 &scene,
                 &vfx_camera,
+                &hidden,
                 self.game_shaders.as_mut(),
             );
 
@@ -741,7 +749,7 @@ impl Renderer {
             stage.draw_shadow(&mut pass);
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get(&fighter.id)
-                    && !fighter.mob_action.is_hidden()
+                    && is_drawn(fighter)
                 {
                     chara.draw_shadow(&mut pass, &self.chara_pipeline);
                 }
@@ -778,7 +786,7 @@ impl Renderer {
             let visible: Vec<_> = world
                 .fighters
                 .iter()
-                .filter(|f| !f.mob_action.is_hidden())
+                .filter(|f| is_drawn(f))
                 .filter_map(|f| {
                     let chara = self.characters.get(&f.id)?;
                     Some((chara, CharaSubBufferParams::from(&f.sub_buffer)))

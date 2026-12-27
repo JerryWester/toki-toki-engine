@@ -9,17 +9,19 @@
 //! choose facing, and decide the next state.
 //!
 //! Ported: `CheckMovementTransition`, `CheckCancelTransition`,
-//! `CheckMovementOrIdle`, the `CanEnter*` checks and the states Fw (idle),
+//! `CheckMovementOrIdle`, the `CanEnter*` checks and the states Fw and
+//! ShootingFw (idle),
 //! Run, Jump, Rise, Fall, BoostDash (with its tap-to-step), Guard and Skill
 //! (an action a BCM command started). Step vanish, burst dash and reverse
 //! burst dash are not states of their own: they are BCM entries that need a
 //! step or an attack (`activator_state_allows`), and their actions warp or
 //! home in on the target by themselves.
 //!
-//! In the game, a fighter with a target idles in `ShootingFw` (0x0d) from
-//! the fifth frame on (`Mob +0x64 & 1`) and not in Fw. Here Fw covers both.
+//! A fighter idles in ShootingFw once it is ready to shoot (`Mob +0x64 & 1`,
+//! from the fifth frame on), and passes through Fw only on the way there.
 //!
-//! Not modeled: guard deflects, guard dash/run modes, suite height, Limit Burst, Flash Revive,
+//! Not modeled: guard deflects, guard dash and guard run (only the running
+//! transformation of kind 11 has them), suite height, Limit Burst, Flash Revive,
 //! transformations, giant and replay modes.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6};
@@ -52,6 +54,7 @@ pub enum MobStateId {
     Fall = 0x06,
     BoostDash = 0x08,
     Guard = 0x09,
+    ShootingFw = 0x0d,
     Bound = 0x0e,
     Down = 0x0f,
     Wakeup = 0x10,
@@ -85,6 +88,7 @@ impl MobStateId {
             MobStateId::Fall => "Fall",
             MobStateId::BoostDash => "BoostDash",
             MobStateId::Guard => "Guard",
+            MobStateId::ShootingFw => "ShootingFw",
             MobStateId::Bound => "Bound",
             MobStateId::Down => "Down",
             MobStateId::Wakeup => "Wakeup",
@@ -107,6 +111,11 @@ impl MobStateId {
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
         }
+    }
+
+    /// Standing or hovering, free to do anything.
+    pub fn is_idle(self) -> bool {
+        matches!(self, Self::Fw | Self::ShootingFw)
     }
 
     /// `MobStateUtil::IsDamageState` (`MobStateUtil.cpp:1052`).
@@ -902,9 +911,7 @@ impl Fighter {
             PendingState::Skill(_, result) => {
                 /// Entry `+0x2e`: the attack turns by itself.
                 const NO_TURN: u16 = 2;
-                // Idle with a target is the game's `ShootingFw`, which waits
-                // for the turn like Run does.
-                matches!(self.state.id, MobStateId::Fw | MobStateId::Run)
+                matches!(self.state.id, MobStateId::ShootingFw | MobStateId::Run)
                     && result.resolved.is_none_or(|e| e.aux_22[6] != NO_TURN)
                     && !(input.buttons != 0 && toward_back)
             }
@@ -1108,7 +1115,11 @@ impl Fighter {
     /// `CheckMovementOrIdle` (0x14011b7b0).
     fn check_movement_or_idle(&self) -> MobStateId {
         self.check_movement_transition(false, false)
-            .unwrap_or(MobStateId::Fw)
+            .unwrap_or(if self.shooting.ready {
+                MobStateId::ShootingFw
+            } else {
+                MobStateId::Fw
+            })
     }
 
     /// `CheckCancelTransition` (0x14011b170): what the current action's
@@ -1302,6 +1313,7 @@ impl Fighter {
             MobStateId::Fall => self.fall_enter(),
             MobStateId::BoostDash => self.boost_dash_enter(),
             MobStateId::Guard => self.guard_enter(),
+            MobStateId::ShootingFw => self.shooting_fw_enter(),
             MobStateId::Bound => self.bound_enter(),
             MobStateId::Down => self.down_enter(),
             MobStateId::Wakeup => self.wakeup_enter(),
@@ -1337,6 +1349,7 @@ impl Fighter {
             MobStateId::Fall => self.fall_update(),
             MobStateId::BoostDash => self.boost_dash_update(),
             MobStateId::Guard => self.guard_update(),
+            MobStateId::ShootingFw => self.shooting_fw_update(),
             MobStateId::Bound => self.bound_update(),
             MobStateId::Down => self.down_update(dt),
             MobStateId::Wakeup => self.wakeup_update(),
@@ -1440,6 +1453,25 @@ impl Fighter {
         if let Some(next) = self.check_movement_transition(false, false) {
             return Some(next);
         }
+        if self.shooting.ready {
+            // The end of a guard is shown first.
+            let after_guard = matches!(
+                self.state.prev_id,
+                MobStateId::Guard | MobStateId::DamageGuard
+            );
+            let (_, _, end) = self.guard_ids();
+            if !after_guard || end != self.cur_action() || self.finished(end) {
+                return Some(MobStateId::ShootingFw);
+            }
+        }
+        self.idle_update_action();
+        self.fw_hover_tilt(dt);
+        None
+    }
+
+    /// What both idle states do about their action: a finished one makes way
+    /// for the idle, and the floor decides between ground and air.
+    fn idle_update_action(&mut self) {
         let finished = self.mob_action.is_current_anim_finished();
         if self.state.pending_end_bac >= 0 && self.state.pending_end_bac == self.cur_action() {
             if finished {
@@ -1463,7 +1495,50 @@ impl Fighter {
             self.set_airborne();
             self.play(cmn::IDLE_AIR);
         }
-        self.fw_hover_tilt(dt);
+    }
+
+    // ShootingFw (0x1401336c0 / 0x140133910) -----------------------------
+
+    fn shooting_fw_enter(&mut self) {
+        self.state.pending_end_bac = -1;
+        let mut bac = self.idle_id();
+        if matches!(
+            self.state.prev_id,
+            MobStateId::Guard | MobStateId::DamageGuard
+        ) {
+            let (_, _, end) = self.guard_ids();
+            if end != self.cur_action() && self.has_share_action(end) {
+                bac = end;
+                self.state.pending_end_bac = end;
+            }
+        }
+        if bac == cmn::IDLE_AIR {
+            // The pitch the body is on its way to: `Mob +0x1cbc`.
+            bac = self.hover_id(self.pitch_to);
+            self.set_airborne();
+        }
+        if bac != self.cur_action() {
+            self.play(bac);
+        }
+    }
+
+    /// Unlike Fw, this never tilts the body to a target above or below, and
+    /// a held jump button does not lift it: it takes a new press.
+    fn shooting_fw_update(&mut self) -> Option<MobStateId> {
+        if self.is_turning_around() {
+            return None;
+        }
+        if let Some(next) = self.check_movement_transition(false, false) {
+            let on_ground = self.on_ground();
+            match next {
+                MobStateId::Run if on_ground => self.set_grounded(),
+                MobStateId::Rise if !self.can_enter_jump_pressed() => return None,
+                MobStateId::Fall if self.super_chord_held() || on_ground => return None,
+                _ => {}
+            }
+            return Some(next);
+        }
+        self.idle_update_action();
         None
     }
 
@@ -3232,10 +3307,53 @@ mod tests {
     }
 
     #[test]
+    fn idles_ready_to_shoot_from_the_fifth_frame() {
+        let mut f = fighter();
+        f.facing = Vec3::Z;
+        ticks(&mut f, 3, 0, 0);
+        assert_eq!(f.state.id, MobStateId::Fw);
+        let starts = f.mob_action.starts();
+        ticks(&mut f, 4, 0, 0);
+        assert_eq!(f.state.id, MobStateId::ShootingFw);
+        assert_eq!(f.mob_action.starts(), starts, "the idle goes on");
+        // With a target it stays so, also after a run.
+        for _ in 0..12 {
+            tick(&mut f, 0, 0, at(0.0, 20.0));
+        }
+        ticks_at(&mut f, 10, 127, at(0.0, 20.0));
+        assert_eq!(f.state.id, MobStateId::Run);
+        ticks_at(&mut f, 1, 0, at(0.0, 20.0));
+        assert!(f.state.id.is_idle());
+        ticks_at(&mut f, 1, 0, at(0.0, 20.0));
+        assert_eq!(f.state.id, MobStateId::ShootingFw);
+    }
+
+    #[test]
+    fn idle_in_the_air_does_not_follow_the_targets_height() {
+        let mut f = fighter();
+        f.position.y += 10.0;
+        f.airborne = true;
+        f.facing = Vec3::Z;
+        for _ in 0..12 {
+            tick(&mut f, 0, 0, at(0.0, 20.0));
+        }
+        let mut above = at(0.0, 20.0);
+        if let Some(t) = &mut above {
+            t.position.y += 40.0;
+            t.center.y += 40.0;
+        }
+        for _ in 0..60 {
+            tick(&mut f, 0, 0, above);
+        }
+        assert_eq!(f.state.id, MobStateId::ShootingFw);
+        assert_eq!(f.pitch_to, 0.0);
+    }
+
+    #[test]
     fn idle_then_run_along_the_stick() {
         let mut f = fighter();
         ticks(&mut f, 2, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
         assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
         let start = f.position;
         ticks(&mut f, 30, 0, 127);
@@ -3246,7 +3364,7 @@ mod tests {
         assert!(f.facing.z > 0.9, "facing {}", f.facing);
         assert!(f.position.z - start.z > 2.0, "moved {}", f.position - start);
         ticks(&mut f, 2, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
     }
 
     #[test]
@@ -3465,7 +3583,7 @@ mod tests {
         )));
         f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         ticks(&mut f, 2, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
         assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
     }
 
@@ -3479,7 +3597,7 @@ mod tests {
         ticks(&mut f, 1, 0, 127);
         assert_eq!(f.cur_action(), cmn::STEP_FWD[1]);
         ticks(&mut f, 20, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
 
         let mut f = fighter();
         ticks(&mut f, 2, 0, 0);
@@ -3562,7 +3680,7 @@ mod tests {
         assert_eq!(f.state.id, MobStateId::Rise);
         assert!(f.altitude() > 1.0, "altitude {}", f.altitude());
         ticks(&mut f, 2, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
         assert!(f.airborne);
         assert_eq!(f.cur_action(), cmn::IDLE_AIR);
         let hover = f.position.y;
@@ -3573,7 +3691,7 @@ mod tests {
         ticks(&mut f, 200, btn::DESCEND, 0);
         assert!(!f.airborne);
         ticks(&mut f, 1, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
         assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
     }
 
@@ -3610,7 +3728,7 @@ mod tests {
         ticks(&mut f, 1, 0, 0);
         assert_eq!(f.cur_action(), cmn::GUARD_END[0]);
         ticks(&mut f, 30, 0, 0);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
     }
 
     #[test]
@@ -3665,6 +3783,8 @@ mod tests {
         let mut f = fighter();
         f.set_bac(Arc::new(set));
         f.facing = Vec3::NEG_Z;
+        f.state.id = MobStateId::ShootingFw;
+        f.shooting.ready = true;
         f
     }
 
@@ -3707,7 +3827,7 @@ mod tests {
         assert!(f.command.current_entry().is_some_and(|e| e.bac_id > 0));
         assert_eq!(f.pending, Some(PendingState::Run));
         ticks_at(&mut f, 40, 0, target);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
         tick(&mut f, btn::LIGHT, 0, target);
         assert_eq!(f.state.id, MobStateId::Skill);
     }
@@ -3824,7 +3944,7 @@ mod tests {
         let target = at(0.0, 20.0);
         let mut f = turning_fighter();
         ticks_at(&mut f, 10, 0, target);
-        assert_eq!(f.state.id, MobStateId::Fw);
+        assert!(f.state.id.is_idle());
         f.begin_skill(30, &CommandResult::default());
         assert!(f.is_turning_around());
         ticks_at(&mut f, 28, 0, target);

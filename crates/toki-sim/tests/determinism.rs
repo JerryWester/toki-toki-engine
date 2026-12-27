@@ -12,6 +12,8 @@ use toki_sim::{BattleWorld, FIGHTER_HALF_HEIGHT, Simulation, SyncTest};
 
 const FRAMES: usize = 1200; // 20 seconds at 60 Hz.
 const ROLLBACK_FRAMES: usize = 8;
+/// The inputs of the sync test. This seed's fights have many shots that hit.
+const SYNC_SEED: u32 = 8;
 
 fn world() -> BattleWorld {
     demo_world(false)
@@ -22,7 +24,7 @@ fn world() -> BattleWorld {
 #[test]
 fn sync_test_rolls_back_every_frame() {
     for world in [demo_world(false), demo_world(true), demo_brawl()] {
-        let mut inputs = ScriptedInputs::new(1, 2);
+        let mut inputs = ScriptedInputs::new(SYNC_SEED, 2);
         let mut test = SyncTest::new(world, ROLLBACK_FRAMES);
         for _ in 0..FRAMES {
             if let Err(desync) = test.advance(&inputs.next_tick()) {
@@ -148,7 +150,7 @@ fn scenario_commits_commands() {
 fn scenario_has_shots_in_flight() {
     let (mut flying, mut hits, mut beams) = (0, 0, 0);
     for mut w in [demo_world(false), demo_world(true), demo_brawl()] {
-        let mut inputs = ScriptedInputs::new(1, 2);
+        let mut inputs = ScriptedInputs::new(SYNC_SEED, 2);
         for _ in 0..FRAMES {
             w.advance(&inputs.next_tick());
             flying += w.shots.len();
