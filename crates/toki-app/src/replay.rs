@@ -1,13 +1,14 @@
 //! Replays in the app: `TOKI_REPLAY` names a file to record the battle to
 //! or, if the file is there already, to play back. See `docs/REPLAYS.md`.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use toki_net::Controls;
 use toki_net::replay::{Playback, Recorder, Replay, ReplaySetup, ReplayTick};
-use toki_sim::{BattleWorld, CameraSystem, TICK_RATE_HZ};
+use toki_net::{Controls, Session};
+use toki_sim::{BattleWorld, CameraStick, CameraSystem, TICK_RATE_HZ};
 
 use crate::controls::{ControlMode, ControlSettings};
 
@@ -25,7 +26,13 @@ pub struct View {
 pub enum ReplayMode {
     /// Will record once the battle has loaded.
     ToRecord(PathBuf),
-    Recording(PathBuf, Recorder<BufWriter<File>>),
+    Recording {
+        path: PathBuf,
+        recorder: Recorder<BufWriter<File>>,
+        /// Camera input, and whether the camera was reset, of the online
+        /// ticks that are not final yet.
+        looks: VecDeque<(CameraStick, bool)>,
+    },
     /// The recording could not go on.
     Failed,
     Playing(Box<Playback<View>>),
@@ -70,35 +77,80 @@ impl ReplayMode {
         }
     }
 
-    /// Call with the battle freshly loaded on `stage`.
+    /// The player whose view a playback shows.
+    pub fn player(&self) -> Option<usize> {
+        match self {
+            Self::Playing(playback) => Some(playback.setup().player),
+            _ => None,
+        }
+    }
+
+    /// Call with an offline battle freshly loaded on `stage`.
     pub fn begin(&mut self, stage: &str, controls: &ControlSettings, world: &mut BattleWorld) {
         match self {
             Self::Playing(playback) => playback.setup().apply(world),
-            Self::ToRecord(path) => {
+            Self::ToRecord(_) => {
                 let setup = ReplaySetup {
                     stage: stage.to_owned(),
                     seed: world.rng.seed(),
+                    player: 0,
                     controls: [controls.for_match(), Controls::default()],
                 };
                 setup.apply(world);
-                *self = match create(path, &setup) {
-                    Ok(recorder) => {
-                        log::info!("replay: recording to {}", path.display());
-                        Self::Recording(std::mem::take(path), recorder)
-                    }
-                    Err(e) => {
-                        log::error!("replay: cannot record to {}: {e}", path.display());
-                        Self::Failed
-                    }
-                };
+                self.start(&setup);
             }
-            Self::Recording(..) | Self::Failed => {}
+            Self::Recording { .. } | Self::Failed => {}
+        }
+    }
+
+    fn start(&mut self, setup: &ReplaySetup) {
+        let Self::ToRecord(path) = self else {
+            return;
+        };
+        *self = match create(path, setup) {
+            Ok(recorder) => {
+                log::info!("replay: recording to {}", path.display());
+                Self::Recording {
+                    path: std::mem::take(path),
+                    recorder,
+                    looks: VecDeque::new(),
+                }
+            }
+            Err(e) => {
+                log::error!("replay: cannot record to {}: {e}", path.display());
+                Self::Failed
+            }
+        };
+    }
+
+    /// Call after every [`Session::advance`]. `look` is the camera input, and
+    /// whether the camera was reset, if there was a new tick. Ticks are
+    /// recorded once no rollback can change them.
+    pub fn record_online(&mut self, session: &mut Session, look: Option<(CameraStick, bool)>) {
+        self.start(session.setup());
+        let Self::Recording { looks, .. } = self else {
+            return;
+        };
+        looks.extend(look);
+        let ticks: Vec<_> = (session.take_final_ticks().into_iter())
+            .map(|tick| {
+                let (look, camera_reset) = looks.pop_front().unwrap_or_default();
+                ReplayTick {
+                    inputs: tick.inputs,
+                    look,
+                    camera_reset,
+                    checksum: tick.checksum,
+                }
+            })
+            .collect();
+        for tick in ticks {
+            self.record(tick);
         }
     }
 
     /// Adds a tick to the recording, if there is one.
     pub fn record(&mut self, tick: ReplayTick) {
-        if let Self::Recording(path, recorder) = self
+        if let Self::Recording { path, recorder, .. } = self
             && let Err(e) = recorder.record(tick)
         {
             log::error!("replay: recording to {} stopped: {e}", path.display());
@@ -110,7 +162,7 @@ impl ReplayMode {
     pub fn status(&self) -> String {
         match self {
             Self::ToRecord(_) => "about to record".to_owned(),
-            Self::Recording(_, recorder) => format!("recording {}", clock(recorder.len())),
+            Self::Recording { recorder, .. } => format!("recording {}", clock(recorder.len())),
             Self::Failed => "recording failed".to_owned(),
             Self::Playing(playback) => {
                 let differs = playback.differs_at().map_or_else(String::new, |tick| {

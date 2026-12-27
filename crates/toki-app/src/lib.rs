@@ -238,7 +238,11 @@ impl App {
         #[cfg(target_arch = "wasm32")]
         let local_player = 0;
         #[cfg(not(target_arch = "wasm32"))]
-        let local_player = online_settings.map_or(0, |o| o.player);
+        let local_player = match (&online_settings, &replay) {
+            (Some(online), _) => online.player,
+            (None, Some(replay)) => replay.player().unwrap_or(0),
+            (None, None) => 0,
+        };
         let controls = load_control_settings();
         let world = new_world(&controls);
         Self {
@@ -398,7 +402,9 @@ impl App {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(replay) = &mut self.replay {
+        if self.online_settings.is_none()
+            && let Some(replay) = &mut self.replay
+        {
             replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
         }
 
@@ -685,7 +691,11 @@ impl App {
     fn step_world(&mut self, input: PlayerInput, look: CameraStick, camera_reset: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &mut self.online {
-            if online.advance(&mut self.world, input) {
+            let stepped = online.advance(&mut self.world, input);
+            if let (Some(replay), Some(session)) = (&mut self.replay, online.session()) {
+                replay.record_online(session, stepped.then_some((look, camera_reset)));
+            }
+            if stepped {
                 self.log_hits();
                 self.note_vfx_tick();
             }
@@ -1149,8 +1159,9 @@ pub fn run_native() {
         log::error!("replay: {e}; not recording");
         None
     });
-    if online.is_some() && replay.take().is_some() {
-        log::warn!("replay: online battles cannot be recorded yet; ignoring TOKI_REPLAY");
+    if online.is_some() && matches!(replay, Some(ReplayMode::Playing(_))) {
+        log::error!("replay: the file exists already, so this online battle is not recorded");
+        replay = None;
     }
     let stage_code = match replay.as_ref().and_then(ReplayMode::stage) {
         Some(stage) => stage.to_owned(),

@@ -13,8 +13,8 @@
 //!    replaces `BattleWorld::step`. It saves, rolls back and re-simulates the
 //!    world as late inputs come in.
 //!
-//! [`replay`] records offline battles and plays them back. It is here because
-//! a replay needs the same setup as a match.
+//! [`replay`] records battles and plays them back. It is here because a
+//! replay needs the same setup as a match.
 //!
 //! Nothing here is rolled-back state, so wall clocks are fine in this crate.
 //! See `docs/NETCODE.md`.
@@ -27,7 +27,7 @@ mod setup;
 mod transport;
 
 pub use lobby::Lobby;
-pub use session::{Event, Progress, Session, SessionConfig, SessionError, Stats};
+pub use session::{Event, FinalTick, Progress, Session, SessionConfig, SessionError, Stats};
 pub use setup::{Controls, MatchSetup, SetupError};
 pub use transport::Transport;
 #[cfg(not(target_arch = "wasm32"))]

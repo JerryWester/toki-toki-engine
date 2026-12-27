@@ -18,7 +18,7 @@ use crate::setup::{Controls, WireControls, sim_fingerprint};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 /// Magic, version and the setup's length.
 const PREFIX_SIZE: usize = MAGIC.len() + 2 + 4;
 /// Inputs, camera stick and mouse, camera reset, checksum.
@@ -36,6 +36,8 @@ const REWIND_AGAIN_TICKS: usize = TICKS_PER_SECOND;
 pub struct ReplaySetup {
     pub stage: String,
     pub seed: u32,
+    /// The player at the recording machine, whose view a playback shows.
+    pub player: usize,
     pub controls: [Controls; PLAYERS],
 }
 
@@ -44,6 +46,7 @@ struct WireReplaySetup {
     sim: u64,
     stage: String,
     seed: u32,
+    player: u8,
     controls: [WireControls; PLAYERS],
 }
 
@@ -144,6 +147,7 @@ impl<W: Write> Recorder<W> {
             sim: sim_fingerprint(),
             stage: setup.stage.clone(),
             seed: setup.seed,
+            player: setup.player as u8,
             controls: setup.controls.each_ref().map(Controls::to_wire),
         };
         let body = bincode::serialize(&wire).expect("a setup always serializes");
@@ -205,6 +209,10 @@ impl Replay {
             .ok_or(ReplayError::NotAReplay)?;
         let wire: WireReplaySetup =
             bincode::deserialize(setup).map_err(|_| ReplayError::NotAReplay)?;
+        let player = usize::from(wire.player);
+        if player >= PLAYERS {
+            return Err(ReplayError::NotAReplay);
+        }
         let [Some(p1), Some(p2)] = wire.controls.each_ref().map(Controls::from_wire) else {
             return Err(ReplayError::NotAReplay);
         };
@@ -213,6 +221,7 @@ impl Replay {
             setup: ReplaySetup {
                 stage: wire.stage,
                 seed: wire.seed,
+                player,
                 controls: [p1, p2],
             },
             ticks: records.iter().map(ReplayTick::from_bytes).collect(),

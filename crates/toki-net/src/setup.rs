@@ -6,7 +6,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use toki_sim::pad::{Action, Binding, PadLayout, Press};
 use toki_sim::scenario::{ScriptedInputs, demo_world};
-use toki_sim::{BattleWorld, Fighter, FlickAssist, Homebrew, Simulation};
+use toki_sim::{Fighter, FlickAssist, Homebrew, Simulation};
+
+use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
 const PROTOCOL: u16 = 2;
@@ -239,20 +241,20 @@ impl MatchSetup {
         Ok(())
     }
 
-    /// Applies both halves to a freshly loaded battle. The result is the same
-    /// on both machines.
-    pub(crate) fn apply(&self, theirs: &Self, world: &mut BattleWorld) {
-        for setup in [self, theirs] {
-            if let Some(fighter) = world.fighters.get_mut(setup.player) {
-                setup.controls.apply(fighter);
-            }
-        }
+    /// What the battle starts from, the same on both machines but for the
+    /// player.
+    pub(crate) fn agree(&self, theirs: &Self) -> ReplaySetup {
         let (first, second) = if self.player < theirs.player {
             (self, theirs)
         } else {
             (theirs, self)
         };
-        world.reseed(first.seed_share ^ second.seed_share.rotate_left(16));
+        ReplaySetup {
+            stage: self.stage.clone(),
+            seed: first.seed_share ^ second.seed_share.rotate_left(16),
+            player: self.player,
+            controls: [first.controls.clone(), second.controls.clone()],
+        }
     }
 }
 
@@ -335,8 +337,8 @@ mod tests {
         let (mut a, b) = (setup(0), setup(1));
         a.controls.flick_assist = FlickAssist::Lenient;
         let mut worlds = [demo_world(false), demo_world(false)];
-        a.apply(&b, &mut worlds[0]);
-        b.apply(&a, &mut worlds[1]);
+        a.agree(&b).apply(&mut worlds[0]);
+        b.agree(&a).apply(&mut worlds[1]);
         assert_eq!(worlds[0].checksum(), worlds[1].checksum());
         assert_ne!(worlds[0].checksum(), demo_world(false).checksum());
     }

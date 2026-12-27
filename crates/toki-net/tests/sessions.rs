@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use toki_net::{
-    Controls, Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, Transport,
-    UdpTransport,
+    Controls, Event, FinalTick, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError,
+    Transport, UdpTransport,
 };
 use toki_sim::pad::{Action, Binding, PadLayout};
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
@@ -125,10 +125,20 @@ fn play(
     worlds: &mut [BattleWorld; 2],
     scripts: &[Vec<PlayerInput>; 2],
 ) -> [Vec<PlayerInput>; 2] {
+    play_and_record(sessions, worlds, scripts).0
+}
+
+/// [`play`], and the final ticks each session gave.
+fn play_and_record(
+    sessions: &mut [Session; 2],
+    worlds: &mut [BattleWorld; 2],
+    scripts: &[Vec<PlayerInput>; 2],
+) -> ([Vec<PlayerInput>; 2], [Vec<FinalTick>; 2]) {
     let frames = scripts[0].len();
     // Longer than the input delay plus the deepest rollback.
     let total = frames + 60;
     let mut used = [Vec::new(), Vec::new()];
+    let mut finals = [Vec::new(), Vec::new()];
     let deadline = Instant::now() + Duration::from_secs(60);
     while used.iter().any(|u| u.len() < total) {
         assert!(Instant::now() < deadline, "the match got stuck");
@@ -142,10 +152,11 @@ fn play(
             if sessions[p].advance(&mut worlds[p], input) == Progress::Stepped {
                 used[p].push(input);
             }
+            finals[p].extend(sessions[p].take_final_ticks());
         }
         std::thread::sleep(Duration::from_micros(500));
     }
-    used
+    (used, finals)
 }
 
 /// What a battle comes to when nobody is ever late: every input lands
@@ -204,11 +215,19 @@ fn assert_plays_like_offline(world: BattleWorld, net: Net, delay: usize, seed: u
         &mut worlds,
         config,
     );
-    let used = play(&mut sessions, &mut worlds, &scripts(seed, 900));
-    let expected = offline(start, &used, delay);
+    let (used, finals) = play_and_record(&mut sessions, &mut worlds, &scripts(seed, 900));
+    let expected = offline(start.clone(), &used, delay);
     for (p, world) in worlds.iter().enumerate() {
         assert_eq!(world.tick, expected.tick, "player {}", p + 1);
         assert_eq!(world.checksum(), expected.checksum(), "player {}", p + 1);
+        // What a recording gets is the whole match but for the last ticks.
+        assert_eq!(finals[p].len(), used[p].len() - config.max_rollback);
+        let mut again = start.clone();
+        for (i, tick) in finals[p].iter().enumerate() {
+            again.advance(&tick.inputs);
+            assert_eq!(again.checksum(), tick.checksum, "tick {i}");
+        }
+        assert_eq!(sessions[p].setup().player, p);
         let stats = sessions[p].stats();
         assert!(stats.deepest <= config.max_rollback as u64, "{stats:?}");
         let events = sessions[p].take_events();

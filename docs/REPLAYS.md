@@ -21,13 +21,20 @@ The window title shows which of the two is happening, and the time.
 | Right arrow (hold) | Three times the speed: two ticks are only simulated, the third is also shown |
 | Tab | Changes the camera as usual. The free camera can fly around the replay (WASD, mouse) |
 
+Online battles can be recorded too ([NETCODE.md](NETCODE.md)). Each player sets
+`TOKI_REPLAY` on their own machine, and the recording starts when both are
+connected. To play it back, leave `TOKI_PLAYER` unset; it shows the view of the
+player who recorded it. With `TOKI_PLAYER` set, a file that exists is neither
+played back nor written over, and the battle is not recorded. Two windows on
+one machine need two file names.
+
 The stage comes from the file, so `TOKI_STAGE` only matters for recording.
 PageUp and PageDown do nothing while `TOKI_REPLAY` is set.
 
 ## How it works
 
 The sim is deterministic ([DETERMINISM.md](DETERMINISM.md)), so a replay is the
-match setup (stage, random seed, both players' `toki_net::Controls`) and each
+match setup (stage, random seed, whose view it is, both players' `toki_net::Controls`) and each
 tick's inputs. Playing it back runs the battle again. That is 41 bytes a tick,
 about 9 MB an hour, in `toki_net::replay`. Each tick has:
 
@@ -45,12 +52,14 @@ changed since. A replay by a build with another sim also gets a warning at the
 start, but is still played. This makes a recording a test for changes that
 should not affect the sim.
 
+Online, a tick is written down once no rollback can change it
+(`Session::take_final_ticks`), 8 ticks after it was played. So the last 8 ticks
+before the game closes are not recorded.
+
 A crash loses at most the last second of a recording.
 
 ## Missing
 
-- Online battles are not recorded. The session would have to hand out each
-  tick's inputs once no rollback can change them any more.
 - The web build has no replays.
 - Jumping forward past what has been played. That needs the snapshots in the
   file, and so a way to save `BattleWorld`.

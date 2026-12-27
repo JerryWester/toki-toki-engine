@@ -76,8 +76,9 @@ impl Lobby {
         let Some((bytes, theirs)) = self.theirs.take() else {
             return Err(SessionError::NoPeer);
         };
-        self.ours.apply(&theirs, world);
+        let setup = self.ours.agree(&theirs);
+        setup.apply(world);
         self.link.accept(bytes);
-        Session::new(self.link, self.ours.player, config)
+        Session::new(self.link, setup, config)
     }
 }
