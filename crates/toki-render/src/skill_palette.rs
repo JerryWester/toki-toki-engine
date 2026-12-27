@@ -24,8 +24,14 @@ const CLOSE_END: f32 = 105.0;
 /// More ticks than this since the last picture, and the palette starts closed.
 const LONGEST_GAP: u64 = 120;
 
-/// Half the width of a button's picture. A name ends this far before its middle.
+/// Half the width of a button's picture. A name's node ends this far before it.
 const HALF_ICON: f32 = 21.0;
+/// From the corner of a name's node to where its letters end, and from the
+/// middle of the node to theirs, as measured in `orig/skill_palette.mkv`.
+const NAME_OFFSET: [f32; 2] = [-6.0, 1.0];
+
+/// What a row without a skill says.
+const NO_SKILL: &str = "---";
 
 /// Names in grey belong to skills that can't start now.
 const USABLE: [f32; 3] = [1.0; 3];
@@ -150,7 +156,7 @@ fn rows(f: &Fighter, page: Page) -> [SkillRow; 4] {
             f.can_use_skill(slot)
         };
         SkillRow {
-            name: skill.as_ref().map_or_else(String::new, |s| s.name.clone()),
+            name: skill.as_ref().map_or(NO_SKILL, |s| &s.name).to_owned(),
             is_usable: skill.is_some() && can_use,
             button: hud::pad_button(f, action),
         }
@@ -292,8 +298,8 @@ impl SkillPalette {
             Some(HudText {
                 place: HudPlace::Layout {
                     side: Side::Right,
-                    x: base[0] + right - HALF_ICON,
-                    y: base[1] + (top + bottom) / 2.0,
+                    x: base[0] + right - HALF_ICON + NAME_OFFSET[0],
+                    y: base[1] + (top + bottom) / 2.0 + NAME_OFFSET[1],
                     align: Align::Right,
                 },
                 lines: vec![row.name.clone()],
@@ -389,9 +395,9 @@ mod tests {
         };
         let face = [pad::NORTH, pad::WEST, pad::EAST, pad::SOUTH];
         assert_eq!(names(pad::LT), None);
-        let supers = ["Second One", "", "", ""].map(str::to_owned);
+        let supers = ["Second One", "---", "---", "---"].map(str::to_owned);
         assert_eq!(names(pad::RT), Some((Page::Supers, face, supers)));
-        let others = ["", "", "Awoken", ""].map(str::to_owned);
+        let others = ["---", "---", "Awoken", "---"].map(str::to_owned);
         let ultimates = Some((Page::Ultimates, face, others));
         assert_eq!(names(pad::RT | pad::LT), ultimates);
     }
