@@ -19,6 +19,7 @@ pub mod camera_motion;
 pub mod camera_system;
 pub mod chara_collision;
 pub mod checksum;
+mod clash;
 pub mod command;
 pub mod damage;
 pub mod default_camera;
@@ -126,6 +127,8 @@ pub struct BattleWorld {
     /// What they show this tick.
     pub shot_events: Vec<ShotEvent>,
     pub last_shot_id: u32,
+    /// Ticks until the effect of a clash of shots can show again.
+    clash_pause: u8,
 }
 
 impl BattleWorld {
@@ -155,6 +158,7 @@ impl BattleWorld {
             shots: Vec::new(),
             shot_events: Vec::new(),
             last_shot_id: 0,
+            clash_pause: 0,
         }
     }
 
@@ -284,9 +288,10 @@ impl BattleWorld {
         }
         self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
-        let shot_volumes = self.update_shots();
+        let (shot_volumes, lost_shots) = self.update_shots();
         self.update_hits(&shot_volumes);
         self.resolve_hits();
+        self.update_clashes(&lost_shots);
         self.update_lock_on();
     }
 
@@ -354,6 +359,7 @@ impl Checksum for BattleWorld {
             shots,
             shot_events,
             last_shot_id,
+            clash_pause,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -368,6 +374,7 @@ impl Checksum for BattleWorld {
         shots.checksum(h);
         shot_events.checksum(h);
         last_shot_id.checksum(h);
+        clash_pause.checksum(h);
     }
 }
 

@@ -147,6 +147,7 @@ nobody has compared the result with the running game yet.
   - Stage contact follows the filter table in the `#FMP` files, so shots pass the invisible walls.
   - Shots meet each other by strength and wear each other down; attacks and guards erase, absorb, throw off or send them back (hitbox layers 0x2a to 0x33).
   - Damage uses the ki attack and the ki blast rates of the fighter's stats (`Mob::vf29`).
+  - Two shots of the same strength, 100 or more, that lose to each other in the same tick and within 0.5 m make a clash (`crates/toki-sim/src/clash.rs`): effect 98 of the common effects, and a blast that throws back everyone within 7.5 m and takes 50 HP (500 as shown) without a KO. Read from the exe (`0x140171480`, `0x140171540`), since the decomp has no code for it.
   - Shots are part of the snapshot and the checksum; `tests/determinism.rs` runs GGRS' `SyncTest` with shots in flight.
 - **Checked on real files** with `toki-cpk moves` (which prints shots and what they hit; `TOKI_MOVES_SHOTS=1` follows them each tick) and `toki-cpk shots`: Goku's and Vegeta's ki blasts, Goku's Kamehameha, Vegeta's supers and his Final Flash come out, fly and hit. Not compared with the running game.
 - **`#BSA` files:** `toki-formats/src/bsa.rs` reads every field that the decomp names. `toki-cpk bsa` checks all 630 files in `data.cpk`: no byte is left over, and only two files, in an older layout, disagree with it (the game reads them wrongly too). `toki-cpk bsa <path> [entry]` prints one.
@@ -157,6 +158,7 @@ nobody has compared the result with the running game yet.
   - The engine's own list keeps one swing from hitting the same target twice; the game relies on the invincible time after a hit.
   - The aim up and down (type 0x0e) turns the shot, but the drawn upper body does not bend with it.
   - A box that something else hits counts as a capsule. Hardly any file has one.
+  - Clashes depend on the exact tick and place, so not every pair of equal beams makes one. By these rules two Kamehamehas do at some distances, and a Kamehameha and a Galick Gun do not, because they lose five ticks apart. Not compared with the running game, and the order in which Havok reports several contacts of one tick is not known.
   - Not modeled: sounds, screen effects, skill levels, the effect volumes (item type 14), skills that counter or reflect shots with an answer of their own, and the water surface, which the stage mesh leaves out.
 
 ### 1.6 Battle Flow & AI

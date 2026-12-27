@@ -38,6 +38,7 @@ use toki_formats::collision::layer as stage_layer;
 use toki_formats::ean::quat_from_euler;
 
 use crate::checksum::{Checksum, StateHasher};
+use crate::clash::{self, LostShot};
 use crate::fighter::{Fighter, Team};
 use crate::hit::{BodyPart, HitShape, NO_TARGET, layer};
 use crate::mob_action::Trigger;
@@ -359,6 +360,8 @@ pub struct Shot {
     pub attack: f32,
     deflected: bool,
     absorbed: bool,
+    /// Strength of the hit that last lost to another shot, and where.
+    lost_to_shot: Option<(i16, Vec3)>,
 }
 
 /// What a shot asks of the others.
@@ -380,6 +383,7 @@ struct Scene<'a> {
     listed: Vec<(usize, i32)>,
     volumes: Vec<ShotVolume>,
     times: Vec<TimeChange>,
+    lost: Vec<LostShot>,
 }
 
 /// The bone of a `node`, if it names one.
@@ -502,6 +506,7 @@ impl Shot {
             attack: fighter.shot_attack(),
             deflected: false,
             absorbed: false,
+            lost_to_shot: None,
         };
         shot.start_entry(entry);
         shot
@@ -863,6 +868,17 @@ impl Shot {
         if used_up && self.attributes.iter().any(|a| a.max != -1) {
             self.flags = (self.flags & !run::HOMING) | run::USED_UP;
             if self.flags & run::LOST != 0 || ends_on_hit {
+                if self.flags & run::LOST != 0
+                    && let Some((power, point)) = self.lost_to_shot
+                    && power >= clash::MIN_POWER
+                {
+                    scene.lost.push(LostShot {
+                        shot: self.id,
+                        owner: self.owner,
+                        power,
+                        point,
+                    });
+                }
                 self.flags &= !run::LOOKING;
                 return true;
             }
@@ -1676,8 +1692,13 @@ impl Shot {
         if item.power > other.power
             || (item.power == other.power && (self.deflected || other_deflected))
         {
+            self.lost_to_shot = None;
             return;
         }
+        // The strongest ones leave no clash with a weaker shot.
+        const NO_CLASH: i16 = 1500;
+        let swept_away = item.power < other.power && other.power >= NO_CLASH;
+        self.lost_to_shot = (!swept_away).then_some((item.power, point));
         self.flags |= run::LOST;
         self.mark_attribute(item);
     }
@@ -1849,8 +1870,8 @@ impl Fighter {
 
 impl BattleWorld {
     /// `Shot::Manager`: starts the shots that the actions asked for, runs all
-    /// of them and returns their volumes.
-    pub(crate) fn update_shots(&mut self) -> Vec<ShotVolume> {
+    /// of them and returns their volumes, and those that lost to another shot.
+    pub(crate) fn update_shots(&mut self) -> (Vec<ShotVolume>, Vec<LostShot>) {
         self.shot_events.clear();
         for owner in 0..self.fighters.len() {
             for request in std::mem::take(&mut self.fighters[owner].shooting.requests) {
@@ -1870,6 +1891,7 @@ impl BattleWorld {
             listed,
             volumes: Vec::new(),
             times: Vec::new(),
+            lost: Vec::new(),
         };
         // The ones that went away in the last tick.
         let events = &mut scene.world.shot_events;
@@ -1885,7 +1907,7 @@ impl BattleWorld {
                 change.apply(&mut shots);
             }
         }
-        let volumes = scene.volumes;
+        let (volumes, lost) = (scene.volumes, scene.lost);
         self.shots = shots;
         for (i, f) in self.fighters.iter_mut().enumerate() {
             let listed = |s: &&Shot| s.owner == i && s.in_list && !s.is_over();
@@ -1897,7 +1919,7 @@ impl BattleWorld {
                     .map(|s| (s.skill_slot, s.entry)),
             );
         }
-        volumes
+        (volumes, lost)
     }
 
     /// The item part of `MobAction::vf15`.
@@ -2268,6 +2290,7 @@ impl Checksum for Shot {
             attack,
             deflected,
             absorbed,
+            lost_to_shot,
         } = self;
         id.checksum(h);
         bank.checksum(h);
@@ -2321,6 +2344,11 @@ impl Checksum for Shot {
         attack.checksum(h);
         deflected.checksum(h);
         absorbed.checksum(h);
+        lost_to_shot.is_some().checksum(h);
+        if let Some((power, point)) = lost_to_shot {
+            power.checksum(h);
+            point.checksum(h);
+        }
     }
 }
 
@@ -2489,6 +2517,84 @@ mod tests {
                 .map(|s| s.owner)
                 .collect();
             assert_eq!(balls, left);
+        }
+    }
+
+    /// Balls of this strength shot at each other, up to where they meet.
+    fn balls_meet(gap: f32, power: i16) -> BattleWorld {
+        let set = || {
+            let mut set = demo_bac_set();
+            let mut bsa = demo_bsa();
+            edit_ball(&mut bsa, |hit| hit.power = power);
+            set.set_common_shots(bsa, set.common_shots.as_ref().unwrap().bdm.clone());
+            set
+        };
+        let mut w = duel(gap, [set(), set()]);
+        act(&mut w, 0, BALL);
+        act(&mut w, 1, BALL);
+        until(&mut w, |w| w.shots.len() == 2);
+        until(&mut w, |w| {
+            w.shots.iter().any(|s| s.entry == demo_shot::BLAST)
+        });
+        w
+    }
+
+    fn clash_effects(w: &BattleWorld) -> usize {
+        w.shot_events
+            .iter()
+            .filter(|e| matches!(e, ShotEvent::Contact { effect, .. } if effect.effect_id == 98))
+            .count()
+    }
+
+    #[test]
+    fn strong_shots_that_end_each_other_throw_back_who_is_near() {
+        let w = balls_meet(12.4, 100);
+        assert_eq!(clash_effects(&w), 1);
+        for (f, away) in w.fighters.iter().zip([1.0, -1.0]) {
+            assert_eq!(f.health, f.max_health - 50.0);
+            assert_eq!(f.stats.recoverable_hp, 50.0);
+            assert_eq!(f.state.id, MobStateId::BlowDown);
+            assert!(f.move_velocity.z * away > 0.1, "{}", f.move_velocity);
+        }
+        // Out of reach there is only the effect.
+        let w = balls_meet(20.0, 100);
+        assert_eq!(clash_effects(&w), 1);
+        assert!(w.fighters.iter().all(|f| f.health == f.max_health));
+        // Weak ones just end.
+        let w = balls_meet(12.4, 99);
+        assert_eq!(clash_effects(&w), 0);
+        assert!(w.fighters.iter().all(|f| f.health == f.max_health));
+    }
+
+    #[test]
+    fn the_blast_of_a_clash_finishes_nobody_and_minds_armour() {
+        let lost = [0, 1].map(|owner| LostShot {
+            shot: owner as u32,
+            owner,
+            power: 100,
+            point: Vec3::new(3.0, FIGHTER_HALF_HEIGHT, -7.0),
+        });
+        let mut w = duel(6.0, [demo_bac_set(), demo_bac_set()]);
+        w.fighters[0].health = 20.0;
+        w.fighters[1].damage.invincible_frames = 10.0;
+        w.update_clashes(&lost);
+        assert!(w.fighters[0].health > 0.0 && w.fighters[0].health < 1.0);
+        assert!(!w.fighters[0].stats.ko);
+        assert_eq!(w.fighters[1].health, w.fighters[1].max_health);
+        assert_ne!(w.fighters[1].state.id, MobStateId::BlowDown);
+        // The effect waits, the blast does not.
+        w.fighters[1].damage.invincible_frames = 0.0;
+        w.update_clashes(&lost);
+        assert_eq!(clash_effects(&w), 1);
+        assert_eq!(w.fighters[1].health, w.fighters[1].max_health - 50.0);
+        // Not near each other, or not equally strong.
+        for (apart, power) in [(1.0, 100), (0.0, 150)] {
+            let mut w = duel(6.0, [demo_bac_set(), demo_bac_set()]);
+            let mut lost = lost;
+            lost[1].point.x += apart;
+            lost[1].power = power;
+            w.update_clashes(&lost);
+            assert_eq!(clash_effects(&w), 0);
         }
     }
 

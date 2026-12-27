@@ -281,6 +281,50 @@ impl HitShape {
         }
     }
 
+    /// Where the game says that two shots of any shape met, seen from this one
+    /// (0x140149390). For long shapes it is a rough guess: the ends of a
+    /// capsule are measured from its centre, which for a beam is its head.
+    pub(crate) fn met_at(&self, other: &Self) -> Vec3 {
+        let center = self.center();
+        let dist = other.center() - center;
+        match *self {
+            Self::Capsule { a, b, radius, .. } if a == b => {
+                center + dist.normalize_or_zero() * radius
+            }
+            Self::Capsule { a, b, radius, .. } => {
+                let axis = a - b;
+                match *other {
+                    Self::Capsule { a: oa, b: ob, .. } if oa == ob => {
+                        let half = axis.length() * 0.5;
+                        let way = axis.normalize_or_zero();
+                        let on_axis = center + way * way.dot(dist).clamp(-half, half);
+                        on_axis + (oa - on_axis).normalize_or_zero() * radius
+                    }
+                    Self::Capsule { a: oa, b: ob, .. } => {
+                        let other_axis = oa - ob;
+                        let normal = axis.cross(other_axis);
+                        if normal == Vec3::ZERO {
+                            return center;
+                        }
+                        // Where the two lines are closest.
+                        let t = dist.cross(other_axis).dot(normal) / normal.length_squared();
+                        let length = axis.length();
+                        let (low, high) = (-dist.length() / length, (a - center).length() / length);
+                        center + axis * if t < low { low } else { t.min(high) }
+                    }
+                    Self::Box { .. } => {
+                        let way = axis.normalize_or_zero();
+                        (center + way * way.dot(dist) + other.center()) * 0.5
+                    }
+                }
+            }
+            Self::Box { half, axes, .. } => {
+                let extent = (axes * half).abs();
+                center + dist.clamp(-extent, extent)
+            }
+        }
+    }
+
     /// The point the shape is built around.
     pub fn center(&self) -> Vec3 {
         match *self {
@@ -770,12 +814,10 @@ impl BattleWorld {
         {
             return;
         }
-        let (Some(on_a), Some(on_b)) = (
-            shape_b.touches(&shape_a.as_part()),
-            shape_a.touches(&shape_b.as_part()),
-        ) else {
+        if shape_a.touches(&shape_b.as_part()).is_none() {
             return;
-        };
+        }
+        let (on_a, on_b) = (shape_a.met_at(&shape_b), shape_b.met_at(&shape_a));
         let (was_a, was_b) = (&self.shots[a.shot], &self.shots[b.shot]);
         if was_a.is_over() || was_b.is_over() {
             return;
