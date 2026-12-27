@@ -1,6 +1,7 @@
 //! Battle asset loading: reads the stage and fighter models straight out of a CPK
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
+use toki_audio::plan::BattleBanks;
 use toki_formats::aur::AurFile;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
@@ -34,6 +35,8 @@ use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
+
+use crate::sound_loader::{self, voice_language};
 
 const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
 const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
@@ -78,6 +81,8 @@ pub struct BattleBundle {
     pub common_lighting: Option<Spm>,
     /// The user's own font for the HUD, from beside `data.cpk`.
     pub hud_font: Option<HudFont>,
+    /// Voices are in `data0.cpk`, everything else in `data.cpk`.
+    pub sounds: BattleBanks,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -199,12 +204,68 @@ impl SkillList {
 /// plain text.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<UiCpk> {
-    let path = cpk_path.with_file_name("data1.cpk");
+    open_beside(cpk_path, "data1.cpk", "skill names or HUD art")
+}
+
+/// Another of the game's archives, beside the first. `what` is missing
+/// without it.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_beside(cpk_path: &std::path::Path, name: &str, what: &str) -> Option<UiCpk> {
+    let path = cpk_path.with_file_name(name);
     std::fs::File::open(&path)
         .map_err(|e| e.to_string())
         .and_then(|f| UiCpk::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()))
-        .inspect_err(|e| log::warn!("no skill names or HUD art: {}: {e}", path.display()))
+        .inspect_err(|e| log::warn!("no {what}: {}: {e}", path.display()))
         .ok()
+}
+
+/// The archives that sounds are read from.
+#[cfg(not(target_arch = "wasm32"))]
+struct Archives(Vec<UiCpk>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Archives {
+    fn with(&mut self, path: &str) -> Option<&mut UiCpk> {
+        self.0.iter_mut().find(|cpk| cpk.toc.find(path).is_some())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl sound_loader::Source for Archives {
+    async fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        (self.with(path)?.read(path))
+            .inspect_err(|e| log::warn!("{path}: {e}"))
+            .ok()
+    }
+
+    async fn read_part(&mut self, path: &str, part: std::ops::Range<u64>) -> Option<Vec<u8>> {
+        (self.with(path)?.read_part(path, part))
+            .inspect_err(|e| log::warn!("{path}: {e}"))
+            .ok()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebArchive<'a> {
+    file: &'a web_sys::File,
+    toc: &'a CpkToc,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl sound_loader::Source for WebArchive<'_> {
+    async fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.toc.find(path)?;
+        (read_web_entry(self.file, self.toc, path).await)
+            .inspect_err(|e| log::warn!("{e}"))
+            .ok()
+    }
+
+    async fn read_part(&mut self, path: &str, part: std::ops::Range<u64>) -> Option<Vec<u8>> {
+        let (offset, len) = self.toc.find(path)?.part(part).ok()?;
+        (read_blob_range(self.file, offset, len).await)
+            .inspect_err(|e| log::warn!("{path}: {e}"))
+            .ok()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -453,10 +514,10 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
         .triangles
         .iter()
         .filter(|t| layer::is_solid(t.layer))
-        .map(|t| (t.vertices, t.layer));
+        .map(|t| (t.vertices, t.layer, t.material));
     let camera = StageMesh::new(asset.collision.on_layers(layer::stops_camera));
     let camera = CameraStage::new(&asset.code, camera);
-    if let Some(mesh) = StageMesh::new_with_layers(solid) {
+    if let Some(mesh) = StageMesh::with_materials(solid) {
         log::info!("Stage collision: {} triangles", mesh.triangle_count());
         // The map's own walls bound the arena; these only catch escapes.
         let (min, max) = mesh.bounds();
@@ -656,6 +717,18 @@ pub fn load_battle_from_cpk(
         Some(art)
     });
 
+    let mut archives = Archives(vec![cpk]);
+    archives
+        .0
+        .extend(open_beside(cpk_path, "data0.cpk", "voices"));
+    let sounds = pollster::block_on(sound_loader::load(
+        &mut archives,
+        code,
+        &characters,
+        camera.as_ref(),
+        voice_language(),
+    ));
+
     Ok(BattleBundle {
         stage,
         characters,
@@ -674,6 +747,7 @@ pub fn load_battle_from_cpk(
         scouter_art: ui_cpk.as_mut().and_then(scouter_art),
         common_lighting,
         hud_font: toki_render::hud_font::own_font(cpk_path),
+        sounds,
     })
 }
 
@@ -858,6 +932,16 @@ pub async fn load_battle_from_web_file(
         }));
     }
 
+    // The page has no voices: they are in another file.
+    let sounds = sound_loader::load(
+        &mut WebArchive { file, toc: &toc },
+        code,
+        &characters,
+        camera.as_ref(),
+        voice_language(),
+    )
+    .await;
+
     Ok(BattleBundle {
         stage,
         characters,
@@ -877,6 +961,7 @@ pub async fn load_battle_from_web_file(
         scouter_art: None,
         common_lighting,
         hud_font: None,
+        sounds,
     })
 }
 

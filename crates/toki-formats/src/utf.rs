@@ -139,7 +139,8 @@ impl UtfTable {
         let body = &bytes[8..8 + table_size];
         need(body, 24)?;
 
-        let rows_offset = BigEndian::read_u32(&body[0..4]) as usize;
+        // The first half is a version: 0 in archives, 1 in sound files.
+        let rows_offset = BigEndian::read_u16(&body[2..4]) as usize;
         let strings_offset = BigEndian::read_u32(&body[4..8]) as usize;
         let data_offset = BigEndian::read_u32(&body[8..12]) as usize;
         let name_offset = BigEndian::read_u32(&body[12..16]) as usize;
@@ -147,7 +148,9 @@ impl UtfTable {
         let row_length = BigEndian::read_u16(&body[18..20]) as usize;
         let num_rows = BigEndian::read_u32(&body[20..24]) as usize;
 
-        let strings = body.get(strings_offset..data_offset.max(strings_offset)).unwrap_or(&[]);
+        let strings = body
+            .get(strings_offset..data_offset.max(strings_offset))
+            .unwrap_or(&[]);
         let data_pool = body.get(data_offset..).unwrap_or(&[]);
         let name = read_cstr(strings, name_offset);
 
@@ -160,7 +163,8 @@ impl UtfTable {
             cursor += 5;
             let mut constant = None;
             if flags & STORAGE_MASK == STORAGE_CONSTANT {
-                let (value, size) = read_value(body, cursor, flags & TYPE_MASK, strings, data_pool)?;
+                let (value, size) =
+                    read_value(body, cursor, flags & TYPE_MASK, strings, data_pool)?;
                 constant = Some(value);
                 cursor += size;
             }
@@ -214,6 +218,18 @@ impl UtfTable {
 
     pub fn get_str(&self, row: usize, column: &str) -> Option<&str> {
         self.get(row, column)?.as_str()
+    }
+
+    pub fn get_bytes(&self, row: usize, column: &str) -> Option<&[u8]> {
+        self.get(row, column)?.as_bytes()
+    }
+
+    /// A table inside a cell; `None` if the cell is empty.
+    pub fn get_table(&self, row: usize, column: &str) -> Result<Option<UtfTable>> {
+        match self.get_bytes(row, column) {
+            None | Some([]) => Ok(None),
+            Some(bytes) => UtfTable::parse(bytes).map(Some),
+        }
     }
 }
 

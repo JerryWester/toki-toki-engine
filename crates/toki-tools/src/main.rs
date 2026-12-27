@@ -27,6 +27,7 @@
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
 //! toki-cpk functions <CODE>...
+//! toki-cpk sounds [bank]
 //! toki-cpk ems <path.ems> [node [frame]]
 //! ```
 
@@ -688,6 +689,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_moves(&mut cpk, code, distance.parse()?, script)?;
             }
         }
+        Some("sounds") => match args.get(1) {
+            Some(bank) => print_bank(&mut cpk, bank)?,
+            None => check_sounds(&mut cpk)?,
+        },
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
@@ -1752,15 +1757,17 @@ fn report_collision(
     let fmp = Fmp::parse(&map)?;
     let mut def = StageDef::from_fmp(code, &fmp);
     let mut layers = BTreeMap::new();
+    let mut materials = BTreeMap::new();
     for t in &def.collision.triangles {
         *layers.entry(t.layer).or_insert(0) += 1;
+        *materials.entry(t.material).or_insert(0) += 1;
     }
     let mesh = StageMesh::new(
         def.collision
             .on_layers(toki_formats::collision::layer::is_solid),
     );
     println!(
-        "{code}: triangles by layer {layers:?}, loaded in {:?}",
+        "{code}: triangles by layer {layers:?}, by material {materials:?}, loaded in {:?}",
         start.elapsed()
     );
     for w in &def.collision.warnings {
@@ -2464,10 +2471,16 @@ fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
     )
 }
 
-/// One line per item that moves, turns or animates the fighter; a count for the rest.
+/// One line per item that moves, turns, animates or is heard; a count for the rest.
 fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
     use toki_formats::bac::BacTypeItems::*;
-    let span = |h: &toki_formats::bac::BacItemHeader| format!("{}+{}", h.start_time, h.duration);
+    let span = |h: &toki_formats::bac::BacItemHeader| {
+        let only = match h.cond_flags {
+            0 => String::new(),
+            flags => format!(" only={flags:#x}"),
+        };
+        format!("{}+{}{only}", h.start_time, h.duration)
+    };
     match t {
         Animation(v) => v.iter().for_each(|i| {
             println!(
@@ -2506,6 +2519,15 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
                 i.flags,
                 i.vel,
                 i.accel
+            )
+        }),
+        Sound(v) => v.iter().for_each(|i| {
+            println!(
+                "    sound    {} kind={} cue={} flags={:#x}",
+                span(&i.hdr),
+                i.acb_type,
+                i.cue_id,
+                i.flags
             )
         }),
         Tracking(v) => v.iter().for_each(|i| {
@@ -2644,4 +2666,102 @@ fn print_sprites(ems: &Ems, node: usize, frame: f32) {
             s.z, s.texture, s.uv, s.blend, s.corners, s.colors[0], s.fade
         );
     }
+}
+
+/// Lists the cues of a bank, such as `SE/Battle/Common/CAR_BTL_CMN`.
+fn print_bank(
+    cpk: &mut CpkReader<BufReader<File>>,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::acb::TrackStep;
+
+    let [acb, awb] = toki_formats::sound_files::paths(name);
+    let waves = match cpk.toc.find(&awb) {
+        Some(_) => Some(cpk.read(&awb)?),
+        None => None,
+    };
+    let bank = toki_audio::bank::Bank::with_streams(&cpk.read(&acb)?, waves.as_deref())?;
+    let (read, listed) = bank.wave_count();
+    println!(
+        "{}: {} cues, {read} of {listed} waves",
+        bank.sheet.name,
+        bank.sheet.cues.len()
+    );
+    for cue in &bank.sheet.cues {
+        let s = &cue.sequence;
+        println!(
+            "{:>5} {:<36} {:?} silent={}% category={:?} volume={} {:?} limit={:?} {}",
+            cue.id,
+            cue.name,
+            s.order,
+            s.silence,
+            s.params.category,
+            s.params.volume,
+            s.params.sends,
+            s.params.limit,
+            s.curves.join(" "),
+        );
+        for track in &s.tracks {
+            let steps = track.steps.iter().map(|step| match step {
+                TrackStep::Play(synth) => {
+                    let wave = bank.sheet.synths.get(*synth).and_then(|s| s.wave);
+                    let seconds = wave.and_then(|w| bank.wave(w)).map(|h| h.seconds());
+                    let looped = wave.is_some_and(|w| bank.sheet.waves[w].looped.is_some());
+                    match seconds {
+                        Some(s) => format!("wave {s:.2} s{}", if looped { ", loops" } else { "" }),
+                        None => "no wave".to_owned(),
+                    }
+                }
+                other => format!("{other:?}"),
+            });
+            println!("        {}", steps.collect::<Vec<_>>().join("; "));
+        }
+        for a in &s.actions {
+            let verb = if a.plays { "plays" } else { "stops" };
+            println!("        {verb} {} {} after {} ms", a.sheet, a.cue, a.wait);
+        }
+    }
+    Ok(())
+}
+
+/// Reads every sound bank of the archive and reports what cannot be played.
+fn check_sounds(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_audio::bank::Bank;
+
+    // Music and the voices of cutscenes are large; their headers say enough.
+    const LARGE: u64 = 64 << 20;
+    let sheets: Vec<String> = (cpk.toc.with_prefix("data/sound/"))
+        .filter(|e| e.path.to_ascii_lowercase().ends_with(".acb"))
+        .map(|e| e.path.clone())
+        .collect();
+    let (mut banks, mut cues, mut waves, mut skipped) = (0, 0, 0, 0);
+    for acb in &sheets {
+        let sheet = cpk.read(acb)?;
+        let awb = format!("{}.awb", &acb[..acb.len() - 4]);
+        let size = cpk.toc.find(&awb).map(|e| e.extract_size);
+        let streams = match size {
+            Some(size) if size <= LARGE => Some(cpk.read(&awb)?),
+            _ => None,
+        };
+        match Bank::with_streams(&sheet, streams.as_deref()) {
+            Err(e) => println!("{acb}: {e}"),
+            Ok(bank) => {
+                let (read, listed) = bank.wave_count();
+                if size.is_some_and(|size| size > LARGE) {
+                    skipped += listed - read;
+                } else if read < listed {
+                    println!("{acb}: {} of {listed} waves are missing", listed - read);
+                }
+                banks += 1;
+                cues += bank.sheet.cues.len();
+                waves += read;
+            }
+        }
+    }
+    println!(
+        "{banks} of {} banks, {cues} cues, {waves} waves read",
+        sheets.len()
+    );
+    println!("{skipped} waves in large files not looked at");
+    Ok(())
 }

@@ -18,7 +18,7 @@
 //! The layers a shot meets in the stage come from the filter table in the
 //! `#FMP` files (row `CheckWaterSurface`): not the invisible walls.
 //!
-//! Not modeled: shots of skills the fighter does not have equipped, sounds,
+//! Not modeled: shots of skills the fighter does not have equipped,
 //! screen effects, skill levels, skills that reflect or counter shots, the
 //! effect volumes (item type 14), water, and the smaller or larger range
 //! of some modes. See `docs/PLACEHOLDERS.md`.
@@ -234,6 +234,26 @@ pub enum ShotEvent {
     Contact { shot: u32, effect: ShotEffect },
     /// The shot is over; its effects end.
     Over { shot: u32 },
+}
+
+/// A sound that a shot asks its fighter for (`MobSound`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShotSound {
+    pub shot: u32,
+    /// Index of the fighter in [`BattleWorld::fighters`].
+    pub owner: usize,
+    pub skill_slot: i32,
+    pub cue: SoundCue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCue {
+    /// `BsaRunner::RunSound`; `flags` as in [`toki_formats::bsa::BsaSound`].
+    Item { bank: u16, cue: i32, flags: u16 },
+    /// The shot met the stage (`BsaRunner::OnStageHit`).
+    Stage { bank: u16, cue: i32 },
+    /// The shot is over: the sounds of its skill stop.
+    Over,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -942,6 +962,14 @@ impl Shot {
                 },
             });
         }
+        if let Some(entry) = self.data() {
+            for sound in (0..).map_while(|i| entry.stage_sound(i)) {
+                scene.world.shot_sounds.push(self.sound(SoundCue::Stage {
+                    bank: sound.bank,
+                    cue: sound.cue,
+                }));
+            }
+        }
         if layer == stage_layer::GROUND {
             self.flags |= run::MET_GROUND;
             if self.entry_flags & entry_flags::END_ON_GROUND != 0 {
@@ -1350,6 +1378,15 @@ impl Shot {
         self.axes * euler(x, y, 0.0) * Vec3::NEG_Z
     }
 
+    fn sound(&self, cue: SoundCue) -> ShotSound {
+        ShotSound {
+            shot: self.id,
+            owner: self.owner,
+            skill_slot: self.skill_slot,
+            cue,
+        }
+    }
+
     /// The items of `PostTick` that hit nothing.
     fn run_effects(&mut self, scene: &mut Scene<'_>) {
         let bank = Arc::clone(&self.bank);
@@ -1383,6 +1420,18 @@ impl Shot {
                             flags: e.flags,
                             on_fighter: e.flags & ON_FIGHTER != 0,
                         });
+                    }
+                }
+                BsaItems::Sound(items) if first_run => {
+                    for e in items
+                        .iter()
+                        .filter(|e| self.is_due(e.frames.first, e.frames.last, true))
+                    {
+                        scene.world.shot_sounds.push(self.sound(SoundCue::Item {
+                            bank: e.item.bank,
+                            cue: e.item.cue,
+                            flags: e.item.flags,
+                        }));
                     }
                 }
                 BsaItems::EffectHold(items) => {
@@ -1824,6 +1873,7 @@ impl BattleWorld {
     /// of them and returns their volumes, and those that lost to another shot.
     pub(crate) fn update_shots(&mut self) -> (Vec<ShotVolume>, Vec<LostShot>) {
         self.shot_events.clear();
+        self.shot_sounds.clear();
         for owner in 0..self.fighters.len() {
             for request in std::mem::take(&mut self.fighters[owner].shooting.requests) {
                 self.start_shots(owner, &request);
@@ -1846,9 +1896,11 @@ impl BattleWorld {
         };
         // The ones that went away in the last tick.
         let events = &mut scene.world.shot_events;
+        let sounds = &mut scene.world.shot_sounds;
         shots.retain(|s| {
             if s.is_over() {
                 events.push(ShotEvent::Over { shot: s.id });
+                sounds.push(s.sound(SoundCue::Over));
             }
             !s.is_over()
         });

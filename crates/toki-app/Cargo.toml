@@ -19,15 +19,18 @@ path = "src/battle_snap.rs"
 [dependencies]
 glam.workspace = true
 log.workspace = true
+toki-audio.workspace = true
 toki-formats.workspace = true
 toki-render.workspace = true
 toki-sim.workspace = true
 web-time.workspace = true
 winit.workspace = true
 
-# Gamepads everywhere except Linux desktop, where gilrs needs libudev.
+# Gamepads and sound everywhere except Linux desktop, where gilrs needs libudev
+# and cpal needs ALSA.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gilrs = "0.11"
+cpal = { version = "0.18", features = ["wasm-bindgen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 env_logger.workspace = true

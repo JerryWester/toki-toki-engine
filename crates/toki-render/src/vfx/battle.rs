@@ -18,7 +18,6 @@ use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_sim::mob_action::{Trigger, item_trigger};
-use toki_sim::mob_state::MobStateId;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent};
 
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng};
@@ -79,20 +78,6 @@ const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NUL
 
 /// How far a rollback goes back at most, in ticks, with room to spare.
 const ROLLBACK_TICKS: u64 = 16;
-
-/// Boost dash loop BAC IDs (`MobShareStateBoostDash::IsDashLoopBac`: `0x08..=0x0D`
-/// in `BoostDash` state; Burst Dash `CMN.bac 213/214` triggers its own `Type 0x13` aura items).
-fn is_boost_aura_action(state: MobStateId, action_id: i32) -> bool {
-    if state == MobStateId::BoostDash {
-        let local = if (1000..1100).contains(&action_id) {
-            action_id - 1000
-        } else {
-            action_id
-        };
-        return matches!(local, 8..=13);
-    }
-    false
-}
 
 #[derive(Debug, Clone)]
 struct WatchedFighter {
@@ -472,7 +457,7 @@ impl BattleVfxObserver {
         };
 
         // --- Boost Dash / Burst Dash Aura (`MobShareStateBoostDash`) ---
-        let want_boost_aura = is_boost_aura_action(fighter.state.id, cur_action);
+        let want_boost_aura = fighter.has_boost_aura();
         if want_boost_aura != prev_boost_aura {
             if let Some(w) = self.watched.get_mut(&fighter.id) {
                 w.boost_aura_on = want_boost_aura;
@@ -1044,6 +1029,7 @@ fn hit_effect_place(point: Vec3, ground: f32, camera: &VfxCamera, rng: &mut VfxR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toki_sim::mob_state::MobStateId;
 
     #[test]
     fn banks_choose_their_package() {

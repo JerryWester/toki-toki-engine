@@ -132,6 +132,17 @@ impl CpkEntry {
         self.stored_size != self.extract_size
     }
 
+    /// Where the archive has a part of this file, cut to its size, and how
+    /// long that is. Only for files that are not compressed.
+    pub fn part(&self, part: std::ops::Range<u64>) -> Result<(u64, u64)> {
+        if self.is_compressed() {
+            return Err(FormatError::Unsupported("part of a compressed file"));
+        }
+        let start = part.start.min(self.stored_size);
+        let end = part.end.clamp(start, self.stored_size);
+        Ok((self.offset + start, end - start))
+    }
+
     /// Decodes the raw stored bytes of this entry (decompressing CRILAYLA when needed).
     pub fn decode(&self, raw: Vec<u8>) -> Result<Vec<u8>> {
         if crilayla::is_crilayla(&raw) {
@@ -240,7 +251,11 @@ impl<R: std::io::Read + std::io::Seek> CpkReader<R> {
         let mut header = CpkHeader::parse(&probe)?;
         if header.toc_offset.is_none() {
             // Header packet larger than the probe; re-read the full packet.
-            let full = read_range(&mut source, 0, CHUNK_HEADER_LEN as u64 + header.header_packet_size)?;
+            let full = read_range(
+                &mut source,
+                0,
+                CHUNK_HEADER_LEN as u64 + header.header_packet_size,
+            )?;
             header = CpkHeader::parse(&full)?;
         }
         let (toc_off, toc_len) = header
@@ -271,6 +286,20 @@ impl<R: std::io::Read + std::io::Seek> CpkReader<R> {
     ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
         let raw = read_range(&mut self.source, entry.offset, entry.stored_size)?;
         Ok(entry.decode(raw)?)
+    }
+
+    /// Reads a part of a file that is not compressed.
+    pub fn read_part(
+        &mut self,
+        path: &str,
+        part: std::ops::Range<u64>,
+    ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let entry = self
+            .toc
+            .find(path)
+            .ok_or_else(|| format!("file not found in CPK: {path}"))?;
+        let (offset, len) = entry.part(part)?;
+        Ok(read_range(&mut self.source, offset, len)?)
     }
 }
 

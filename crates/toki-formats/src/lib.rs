@@ -3,6 +3,8 @@
 //! This crate intentionally has no GPU or windowing dependencies so it can be
 //! reused across native CLI tools, automated tests, and the WASM browser runtime.
 
+pub mod acb;
+pub mod acf;
 pub mod aur;
 pub mod bac;
 pub mod bcm;
@@ -12,6 +14,7 @@ pub mod bin_util;
 pub mod bsa;
 pub mod camera;
 pub mod chara;
+pub mod chara_sound;
 pub mod chara_stats;
 pub mod collision;
 pub mod cpk;
@@ -39,6 +42,7 @@ pub mod png;
 pub mod sds;
 pub mod shader_archive;
 pub mod skill;
+pub mod sound_files;
 pub mod spm;
 pub mod stage;
 pub mod stage_list;

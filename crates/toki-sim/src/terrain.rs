@@ -95,6 +95,7 @@ impl Terrain {
                     point: hit.center,
                     normal: hit.normal,
                     layer: layer::GROUND,
+                    material: 0,
                 })
                 .into_iter()
                 .collect()
