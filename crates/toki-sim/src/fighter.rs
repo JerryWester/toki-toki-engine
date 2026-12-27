@@ -628,6 +628,11 @@ impl Fighter {
         self.target = target;
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
+        // `Mob::vf37`: whatever holds the body without a damage state, such as
+        // armour, ends the combo.
+        if !self.state.id.is_damage_state() {
+            self.stats.combo_count = 0;
+        }
         self.tick_stamina();
         self.shooting.count_ready(self.target.is_some());
         if self.tick_hitstop() {

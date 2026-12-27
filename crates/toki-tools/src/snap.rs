@@ -7,13 +7,15 @@
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S]
-//!           [--lock-on X,Y,Z] [--palette 1|2]
+//!           [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]
 //! ```
 //!
 //! `--hud` adds the battle HUD, with the numbers of a new training battle and
 //! the game's bars from the `data1.cpk` beside the CPK. `--hud-state 0.4,0.6,0.3`
 //! shows both fighters just after they dropped to these shares of their health,
 //! ki and stamina; without stamina they are in a stamina break.
+//!
+//! `--combo 12` adds the hits of a combo next to the cursor of `--lock-on`.
 //!
 //! `--palette 1` adds the skill palette with the names of some supers, and
 //! `--palette 2` with skills behind the ultimate button. The last row is one
@@ -49,6 +51,7 @@ use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
+use toki_render::combo_counter::{ComboCounter, ComboCounterArt};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
 use toki_render::hud::{self, HudPass};
@@ -165,6 +168,13 @@ fn lock_cursor_art(cpk_path: &Path) -> Result<LockCursorArt, Error> {
     Ok(LockCursorArt::parse(&ems?, &emb?)?)
 }
 
+fn combo_counter_art(cpk_path: &Path) -> Result<ComboCounterArt, Error> {
+    let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let [ems, emb] = ComboCounterArt::PATHS.map(|p| cpk.read(p));
+    Ok(ComboCounterArt::parse(&ems?, &emb?)?)
+}
+
 fn skill_palette_art(cpk_path: &Path) -> Result<SkillPaletteArt, Error> {
     let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
     let mut cpk = CpkReader::open(BufReader::new(file))?;
@@ -231,6 +241,7 @@ fn main() -> Result<(), Error> {
     let mut show_hud = false;
     let mut hud_state: Option<Vec3> = None;
     let mut lock_target: Option<Vec3> = None;
+    let mut combo = 0;
     let mut palette_page: Option<Page> = None;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
@@ -261,6 +272,7 @@ fn main() -> Result<(), Error> {
             "--lock-on" => {
                 lock_target = Some(vec3(&args.next().ok_or("--lock-on X,Y,Z")?)?);
             }
+            "--combo" => combo = args.next().ok_or("--combo HITS")?.parse()?,
             "--palette" => {
                 palette_page = Some(match args.next().ok_or("--palette 1|2")?.as_str() {
                     "1" => Page::Supers,
@@ -318,7 +330,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--lock-on X,Y,Z] [--palette 1|2]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]"
         );
         std::process::exit(2);
     };
@@ -814,6 +826,18 @@ fn main() -> Result<(), Error> {
         });
         let sprites = cursor.sprites((w, h));
         pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+        if let Some(place) = cursor.place().filter(|_| combo > 0) {
+            let art = combo_counter_art(Path::new(cpk_path))?;
+            let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+            let mut counter = ComboCounter::new(art);
+            world.fighters[1].stats.combo_count = combo;
+            for ticks in [0, 60] {
+                world.tick += ticks;
+                counter.update(&world, 0);
+            }
+            let sprites = counter.sprites(place, (w, h));
+            pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+        }
     }
     if show_hud {
         let mut world = BattleWorld::new_training_arena();

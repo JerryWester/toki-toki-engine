@@ -897,6 +897,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     if let Some(art) = &bundle.lock_cursor_art {
         renderer.set_lock_cursor_art(art.clone());
     }
+    if let Some(art) = &bundle.combo_counter_art {
+        renderer.set_combo_counter_art(art.clone());
+    }
     if let Some(art) = &bundle.skill_palette_art {
         renderer.set_skill_palette_art(art.clone());
     }
