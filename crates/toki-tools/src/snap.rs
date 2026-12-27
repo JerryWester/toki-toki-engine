@@ -37,6 +37,7 @@ use toki_formats::dds;
 use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
 use toki_formats::fmp::Fmp;
+use toki_formats::hci::CharaImages;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
@@ -136,7 +137,15 @@ fn gauge_art(cpk_path: &Path) -> Result<GaugeArt, Error> {
     let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
     let mut cpk = CpkReader::open(BufReader::new(file))?;
     let [ems, emb] = GaugeArt::PATHS.map(|p| cpk.read(p));
-    Ok(GaugeArt::parse(&ems?, &emb?)?)
+    let mut art = GaugeArt::parse(&ems?, &emb?)?;
+    let mut images = CharaImages::default();
+    for path in CharaImages::paths() {
+        images.add(&cpk.read(&path)?)?;
+    }
+    // The player is Goku in his first costume.
+    let emb = cpk.read(&CharaImages::texture_path("GOK"))?;
+    art.read_portrait(0, &images, (0, 0), &emb)?;
+    Ok(art)
 }
 
 /// Gives both fighters these shares of their health, ki and stamina.

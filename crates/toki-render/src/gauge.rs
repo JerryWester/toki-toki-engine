@@ -1,4 +1,4 @@
-//! The fighters' health, ki and stamina bars, drawn with the game's own art.
+//! The fighters' health, ki and stamina bars and the portrait, drawn with the game's own art.
 //!
 //! `GAUGE.ems` holds the bars as sprite trees whose frame is the length of the
 //! bar. This picks the frames the way the game does and adds the exact numbers
@@ -7,11 +7,15 @@
 //!
 //! The rules are read from `DBXV2.exe`, because the decomp does not have them:
 //! the health gauge (0x1401e8e60, 0x1401e7590) and the ki and stamina gauge
-//! (0x1401e6c00 to 0x1401e86d0).
+//! (0x1401e6c00 to 0x1401e86d0), and the portrait (0x1401bc3e0, 0x1401e6400,
+//! 0x1401e40d0).
+
+use std::collections::HashMap;
 
 use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
-use toki_formats::ems::{Ems, Pose, Sprite, sort_sprites};
+use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
+use toki_formats::hci::CharaImages;
 use toki_sim::{BattleWorld, Fighter};
 
 use crate::hud::{self, Align, HudPlace, HudText, Side};
@@ -39,6 +43,10 @@ const INOUT_OUT: f32 = 50.0;
 
 /// More ticks than this since the last picture, and the bars start afresh.
 const LONGEST_GAP: u64 = 120;
+/// The texture whose red is the portrait's shape, and the portrait's width.
+const PORTRAIT_MASK: usize = 2;
+const PORTRAIT_WIDTH: f32 = 256.0;
+
 /// Pixels between a bar and the number beside it.
 const NUMBER_GAP: f32 = 6.0;
 
@@ -47,6 +55,8 @@ const NUMBER_GAP: f32 = 6.0;
 pub struct GaugeArt {
     pub ems: Ems,
     pub textures: Vec<RgbaImage>,
+    /// The texture with the portrait of a fighter, by the fighter's id.
+    portraits: HashMap<u32, usize>,
     sides: [Nodes; 2],
     flash: usize,
 }
@@ -63,6 +73,9 @@ struct Nodes {
     trail: usize,
     /// Glow around the plate; the target has none.
     pinch: Option<usize>,
+    /// Two nodes whose places add up to the middle of the portrait. The game
+    /// shows none for the target.
+    portrait: Option<[usize; 2]>,
     ko: usize,
     inout: usize,
     ki: SegmentNodes,
@@ -123,6 +136,7 @@ impl GaugeArt {
                 health_below: node("HP_GRAY")?,
                 trail: node("DM_BACK")?,
                 pinch: node("PINCH").ok(),
+                portrait: node("BASE").and_then(|n| Ok([n, node("MASK")?])).ok(),
                 ko: node("KO")?,
                 inout: find(inout)?,
                 ki: segments(side, "MP")?,
@@ -140,7 +154,51 @@ impl GaugeArt {
             flash: find("HP_FLASH")?,
             ems,
             textures,
+            portraits: HashMap::new(),
         })
+    }
+
+    /// Adds the picture of a fighter in the shape that the game gives it.
+    ///
+    /// The game multiplies the picture's alpha with the shape while it draws
+    /// (`CARROT_T2_MUV_C_PT_SRT`). Both have the same size, so doing it
+    /// beforehand looks the same.
+    pub fn set_portrait(&mut self, fighter: u32, mut image: RgbaImage) {
+        let Some(mask) = self.textures.get(PORTRAIT_MASK) else {
+            return;
+        };
+        image.mips.truncate(1);
+        let (pixels, _) = image.mips[0].as_chunks_mut::<4>();
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % image.width, i as u32 / image.width);
+            let x = x * mask.width / image.width;
+            let y = y * mask.height / image.height;
+            let shape = mask.mips[0][((y * mask.width + x) * 4) as usize];
+            pixel[3] = (f32::from(pixel[3]) * f32::from(shape) / 255.0).round() as u8;
+        }
+        self.portraits.insert(fighter, self.textures.len());
+        self.textures.push(image);
+    }
+
+    /// Reads the picture of a fighter from its character's `.emb` and adds it.
+    ///
+    /// Created characters have no picture: the game renders them instead.
+    pub fn read_portrait(
+        &mut self,
+        fighter: u32,
+        images: &CharaImages,
+        (chara, costume): (u32, u32),
+        emb: &[u8],
+    ) -> Result<(), String> {
+        let failed = |e: toki_formats::FormatError| e.to_string();
+        let entries = Emb::parse(emb).map_err(failed)?.entries;
+        // Transformations are not in the engine yet.
+        let image = images.image(chara, costume, -1);
+        let entry = entries
+            .get(image)
+            .ok_or_else(|| format!("no picture {image}"))?;
+        self.set_portrait(fighter, decode_dds(&entry.data).map_err(failed)?);
+        Ok(())
     }
 
     pub fn texture_sizes(&self) -> Vec<[u32; 2]> {
@@ -151,6 +209,7 @@ impl GaugeArt {
 /// What the bars show of a fighter.
 #[derive(Debug, Clone, PartialEq)]
 struct Values {
+    fighter: u32,
     name: String,
     health: f32,
     max_health: f32,
@@ -164,6 +223,7 @@ struct Values {
 impl Values {
     fn of(f: &Fighter) -> Self {
         Self {
+            fighter: f.id,
             name: f.name.to_owned(),
             health: f.health.max(0.0),
             max_health: f.max_health.max(0.0),
@@ -472,7 +532,32 @@ impl Gauge {
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
         }
+        out.extend(self.portrait(art, sizes));
         out
+    }
+
+    /// The fighter's picture, over everything else.
+    fn portrait(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<Sprite> {
+        let nodes = art.sides[self.side as usize].portrait?;
+        let texture = *art.portraits.get(&self.values.fighter)?;
+        let [width, height] = sizes[texture].map(|v| v as f32);
+        let half = [PORTRAIT_WIDTH / 2.0, PORTRAIT_WIDTH / 2.0 * height / width];
+        let places = nodes.map(|node| art.ems.place(node, 0.0).0);
+        let slide = self.slide(art, Pose::default());
+        let [x, y] = [0, 1].map(|i| places[0][i] + places[1][i] + slide.offset[i]);
+        let ([left, right], [top, bottom]) =
+            ([x - half[0], x + half[0]], [y - half[1], y + half[1]]);
+        Some(Sprite {
+            corners: [[left, top], [right, top], [left, bottom], [right, bottom]],
+            z: f32::NEG_INFINITY,
+            texture: Some(texture),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            clamp: [true; 2],
+            point: false,
+            colors: [[1.0, 1.0, 1.0, slide.alpha]; 4],
+            fade: [0.0; 4],
+            blend: Blend::Alpha,
+        })
     }
 
     /// Frame of the mark for lost health: the whole bar when it reaches into
@@ -739,7 +824,7 @@ mod tests {
             })
             .collect();
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
-                      OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT";
+                      OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -796,6 +881,32 @@ mod tests {
         world.tick += 1;
         gauges.update(&world, 0);
         assert_eq!(fighters(&gauges), [0]);
+    }
+
+    #[test]
+    fn only_the_player_has_a_portrait_and_it_is_on_top() {
+        let image = |rgba: [u8; 4]| RgbaImage {
+            width: 2,
+            height: 1,
+            mips: vec![[[0, 0, 0, 255], rgba].concat()],
+        };
+        let mut art = empty_art();
+        // Red gives the shape.
+        art.textures = vec![image([128, 255, 255, 255]); 3];
+        art.set_portrait(0, image([9, 8, 7, 200]));
+        art.set_portrait(1, image([9, 8, 7, 200]));
+        assert_eq!(art.textures[3].mips[0], [0, 0, 0, 0, 9, 8, 7, 100]);
+
+        let world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(art);
+        for (player, texture) in [(0, 3), (1, 4)] {
+            gauges.update(&world, player);
+            let shown = gauges.sprites((1280, 720));
+            let portraits: Vec<_> = shown.iter().filter_map(|s| s.texture).collect();
+            assert_eq!(portraits, [texture]);
+            let [a, _, _, d] = shown.last().unwrap().corners;
+            assert_eq!([d[0] - a[0], d[1] - a[1]], [256.0, 128.0]);
+        }
     }
 
     #[test]
