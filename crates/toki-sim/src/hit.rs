@@ -9,8 +9,6 @@
 //!
 //! - which items are live, and their ids, layers and shapes:
 //!   `MobAction::vf05` (0x1400f7110) and `BuildHitShape` (0x1400f6510);
-//! - one hit per swing and target: the attacker's list of `{hit id, target}`
-//!   (`Mob +0x1d40`), emptied when an action starts;
 //! - of several body parts touched by one hitbox, the one with the highest
 //!   priority counts: `Hit::QueueHitResult` (0x140146350);
 //! - which version of the BDM entry applies: `Mob::vf74` (0x1400c8bf0).
@@ -25,6 +23,10 @@
 //!
 //! Stand-ins:
 //!
+//! - **One hit per swing and target.** The fighter's list of `{hit id, target}`
+//!   is the engine's own. The game keeps repeated contacts apart by the
+//!   invincible time after a hit, which is also what spaces out the hits of
+//!   shots here.
 //! - **The overlap test** is Havok's in the game. Here the shapes are
 //!   intersected directly.
 //! - **The body's own shape** is the collision capsule; the game takes the
@@ -32,20 +34,27 @@
 //! - **Special bodies.** A few characters have other spheres (`Mob::vf16`),
 //!   and a table scales the spheres of some more. Neither is applied.
 //!
-//! Not modeled: sensor items, items that need a grabbed victim, projectiles,
-//! invincibility, and per-character hitbox scales (0x14085c850).
+//! Projectiles ([`crate::shot`]) bring volumes of their own: one kind hits
+//! fighters and other shots, the other is what attacks and guards meet.
+//!
+//! Not modeled: sensor items, items that need a grabbed victim, and
+//! per-character hitbox scales (0x14085c850).
+
+use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec3};
 use toki_formats::bac::BacHitbox;
-use toki_formats::bdm::{BdmEntry, BdmSubEntry, state_index};
+use toki_formats::bdm::{BdmEntry, BdmFile, BdmSubEntry, state_index};
 use toki_formats::ean::quat_from_euler;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::{Fighter, Team};
 use crate::mob_state::MobStateId;
+use crate::mob_stats::MobStats;
 use crate::pose::SLOT_BASE;
+use crate::shot::{ShotBank, ShotVolume, VolumeKind};
 use crate::stage_mesh::closest_between_segments;
-use crate::{BattleWorld, FIGHTER_HALF_HEIGHT};
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
 
 /// `BacHitbox::hitbox_flags`.
 pub mod item_flags {
@@ -90,15 +99,39 @@ pub mod layer {
     pub const REFLECT_SHOT: u8 = 0x2e;
     pub const BOUNCE_SHOT: u8 = 0x30;
     pub const COUNTER_SHOT: u8 = 0x32;
+    /// `FriendShotAtari`: a shot that hits. Beta's (`RivalShotAtari`) is 2 up.
+    pub const SHOT_ALPHA: u8 = 0x26;
+    pub const SHOT_BETA: u8 = 0x28;
+    /// `FriendShotKurai`: the body of a shot. Beta's is 2 up.
+    pub const SHOT_BODY_ALPHA: u8 = 0x27;
+    pub const SHOT_BODY_BETA: u8 = 0x29;
 }
 
 /// The body layer an attack layer meets.
 fn body_layer_hit_by(attack: u8) -> Option<u8> {
     match attack {
-        layer::ATTACK_ALPHA => Some(layer::BODY_BETA),
-        layer::ATTACK_BETA => Some(layer::BODY_ALPHA),
+        layer::ATTACK_ALPHA | layer::SHOT_ALPHA => Some(layer::BODY_BETA),
+        layer::ATTACK_BETA | layer::SHOT_BETA => Some(layer::BODY_ALPHA),
         _ => None,
     }
+}
+
+/// Of the layers of shots, the one a fighter's attack or special volume meets.
+/// The rows of the stages' filter table are the same for each kind.
+fn shot_layer_met_by(attack: u8) -> Option<u8> {
+    use layer::*;
+    let (alpha, beta) = match attack & !1 {
+        ERASE_SHOT | ABSORB_SHOT => (SHOT_BETA, SHOT_ALPHA),
+        REFLECT_SHOT | BOUNCE_SHOT | COUNTER_SHOT => (SHOT_BODY_BETA, SHOT_BODY_ALPHA),
+        _ => {
+            return match attack {
+                ATTACK_ALPHA => Some(SHOT_BODY_BETA),
+                ATTACK_BETA => Some(SHOT_BODY_ALPHA),
+                _ => None,
+            };
+        }
+    };
+    Some(if attack & 1 == 0 { alpha } else { beta })
 }
 
 /// `Hit::GetAttackLayer`.
@@ -147,6 +180,8 @@ pub enum BdmBank {
     Cmn = 0,
     Chara = 1,
     Skill = 2,
+    /// The file of the shot that hit ([`HitResult::shot`]).
+    Shot = 3,
 }
 
 impl BdmBank {
@@ -246,6 +281,50 @@ impl HitShape {
         }
     }
 
+    /// Where the game says that two shots of any shape met, seen from this one
+    /// (0x140149390). For long shapes it is a rough guess: the ends of a
+    /// capsule are measured from its centre, which for a beam is its head.
+    pub(crate) fn met_at(&self, other: &Self) -> Vec3 {
+        let center = self.center();
+        let dist = other.center() - center;
+        match *self {
+            Self::Capsule { a, b, radius, .. } if a == b => {
+                center + dist.normalize_or_zero() * radius
+            }
+            Self::Capsule { a, b, radius, .. } => {
+                let axis = a - b;
+                match *other {
+                    Self::Capsule { a: oa, b: ob, .. } if oa == ob => {
+                        let half = axis.length() * 0.5;
+                        let way = axis.normalize_or_zero();
+                        let on_axis = center + way * way.dot(dist).clamp(-half, half);
+                        on_axis + (oa - on_axis).normalize_or_zero() * radius
+                    }
+                    Self::Capsule { a: oa, b: ob, .. } => {
+                        let other_axis = oa - ob;
+                        let normal = axis.cross(other_axis);
+                        if normal == Vec3::ZERO {
+                            return center;
+                        }
+                        // Where the two lines are closest.
+                        let t = dist.cross(other_axis).dot(normal) / normal.length_squared();
+                        let length = axis.length();
+                        let (low, high) = (-dist.length() / length, (a - center).length() / length);
+                        center + axis * if t < low { low } else { t.min(high) }
+                    }
+                    Self::Box { .. } => {
+                        let way = axis.normalize_or_zero();
+                        (center + way * way.dot(dist) + other.center()) * 0.5
+                    }
+                }
+            }
+            Self::Box { half, axes, .. } => {
+                let extent = (axes * half).abs();
+                center + dist.clamp(-extent, extent)
+            }
+        }
+    }
+
     /// The point the shape is built around.
     pub fn center(&self) -> Vec3 {
         match *self {
@@ -312,10 +391,12 @@ pub struct AttackVolume {
     pub damage_bac: u16,
     pub guard_damage_bac: u16,
     pub ki_bac: u16,
+    /// Shots up to this strength are erased or absorbed.
+    pub power: i16,
 }
 
 /// `m_targetMobSlotDA` for a tracking item that started without a target.
-const NO_TARGET: i16 = 0xe;
+pub(crate) const NO_TARGET: i16 = 0xe;
 
 /// One fighter hit by one hitbox this tick (`HitResultEntry`).
 #[derive(Debug, Clone, PartialEq)]
@@ -324,19 +405,20 @@ pub struct HitResult {
     pub attacker: usize,
     pub victim: usize,
     pub hit_id: u32,
-    /// Index of the hitbox item in the attacker's BAC entry.
+    /// Index of the hitbox item in the attacker's BAC entry, or of the hit in
+    /// the shot's entry.
     pub item: u16,
     /// Of the body part hit: 1 for the head, 0 for the rest.
     pub priority: i32,
     pub attacker_layer: u8,
     pub victim_layer: u8,
-    /// `BacHitbox::hitbox_flags`.
+    /// `BacHitbox::hitbox_flags`; 0 for a shot.
     pub flags: u16,
     /// Where the two touch.
     pub point: Vec3,
     /// Unit direction from the attacker to the victim.
     pub direction: Vec3,
-    /// Centre of the hitbox.
+    /// Centre of the hitbox (`HitResultEntry::m_attackPos20`): what its capsule is measured from.
     pub origin: Vec3,
     pub bank: BdmBank,
     pub bdm_entry_id: u16,
@@ -350,6 +432,17 @@ pub struct HitResult {
     pub guard_damage_bac: u16,
     /// `BacHitbox::ki_damage()` (`MobHitRecord::m_ki8c`).
     pub ki_bac: u16,
+    /// The shot that hit, if one did.
+    pub shot: Option<ShotHit>,
+}
+
+/// What a hit needs to know of its shot, which may be gone by then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShotHit {
+    pub id: u32,
+    pub bank: Arc<ShotBank>,
+    /// Attack value of its fighter when it started.
+    pub attack: f32,
 }
 
 /// One volume of a fighter's body: a capsule, or a sphere if `a == b`.
@@ -393,6 +486,24 @@ fn body_parts(f: &Fighter) -> Vec<BodyPart> {
         }
     }
     parts
+}
+
+/// Of the parts that a shape touches, the priority and contact point of the one
+/// that counts. `Hit::QueueHitResult` keeps the first of equal priorities.
+fn touched_part(shape: &HitShape, f: &Fighter) -> Option<(i32, Vec3)> {
+    let mut found: Option<(i32, Vec3)> = None;
+    for part in body_parts(f) {
+        if found.is_none_or(|(best, _)| best < part.priority)
+            && let Some(point) = shape.touches(&part)
+        {
+            found = Some((part.priority, point));
+        }
+    }
+    found
+}
+
+fn ignores_guard(entry: &BdmEntry) -> bool {
+    entry.sub_entries[0].flags & toki_formats::bdm::hit_flags::IGNORE_GUARD_STATUS != 0
 }
 
 /// Cosine past which a hit comes from behind (0x14148a26c, 105 degrees off
@@ -461,18 +572,21 @@ impl Fighter {
     }
 
     /// World position and axes of the bone in `slot`; the fighter's own if
-    /// there is no such bone.
+    /// there is no such bone. The body stands on its feet, turned and leaning,
+    /// and tilts about its pelvis, as it is drawn.
     pub(crate) fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
-        let body = self.orientation();
-        match self.mob_action.slot_transform(slot) {
+        match self.mob_action.tilted_slot_transform(slot, self.pitch) {
             Some(t) => {
+                let right = self.facing.cross(Vec3::Y);
+                let stand = Mat3::from_cols(right, Vec3::Y, -self.facing)
+                    * Mat3::from_quat(math::axis_angle(Vec3::Z, self.lean));
                 let bone = Mat3::from_quat(t.rot_quat().normalize());
                 (
-                    self.feet() + body * t.pos_vec3(),
-                    body * bone * Mat3::from_diagonal(t.scale_vec3()),
+                    self.feet() + stand * t.pos_vec3(),
+                    stand * bone * Mat3::from_diagonal(t.scale_vec3()),
                 )
             }
-            None => (self.feet(), body),
+            None => (self.feet(), self.orientation()),
         }
     }
 }
@@ -492,7 +606,7 @@ impl BattleWorld {
     }
 
     /// `Hit::AllocHitId` (0x140147230).
-    fn alloc_hit_id(last: &mut u32) -> u32 {
+    pub(crate) fn alloc_hit_id(last: &mut u32) -> u32 {
         *last = last.wrapping_add(1);
         if *last == u32::MAX {
             *last = FIRST_HIT_ID;
@@ -569,13 +683,14 @@ impl BattleWorld {
                 damage_bac: item.damage(),
                 guard_damage_bac: item.guard_damage(),
                 ki_bac: item.ki_damage(),
+                power: item.unk14 as i16,
             });
         }
         out
     }
 
     /// Finds this tick's hits, from the fighters' positions after they moved.
-    pub(crate) fn update_hits(&mut self) {
+    pub(crate) fn update_hits(&mut self, shot_volumes: &[ShotVolume]) {
         self.hits.clear();
         let volumes: Vec<AttackVolume> = (0..self.fighters.len())
             .flat_map(|i| self.attack_volumes(i))
@@ -591,6 +706,173 @@ impl BattleWorld {
                 }
             }
         }
+        for v in shot_volumes {
+            self.shot_meets_bodies(v);
+        }
+        for (i, a) in shot_volumes.iter().enumerate() {
+            for b in &shot_volumes[i + 1..] {
+                self.shots_meet(a, b);
+            }
+        }
+        for v in &volumes {
+            for s in shot_volumes {
+                self.action_meets_shot(v, s);
+            }
+        }
+    }
+
+    /// The hits of a shot's volume on fighters, and what they do to the shot.
+    fn shot_meets_bodies(&mut self, v: &ShotVolume) {
+        for victim in 0..self.fighters.len() {
+            let f = &self.fighters[victim];
+            if victim == v.owner || body_layer_hit_by(v.layer) != Some(body_layer(f.team)) {
+                continue;
+            }
+            let (item, touched, invincible) = match v.kind {
+                VolumeKind::HitAll(item) => (item, Some((-1, f.position)), false),
+                VolumeKind::Hit {
+                    item,
+                    shape,
+                    only_target,
+                } if only_target.is_none_or(|t| t as usize == victim) => {
+                    (item, touched_part(&shape, f), f.is_invincible())
+                }
+                _ => continue,
+            };
+            let Some((priority, point)) = touched else {
+                continue;
+            };
+            let shot = &self.shots[v.shot];
+            let direction = (f.position - self.fighters[v.owner].position).normalize_or_zero();
+            let id = shot.damage_id(&item);
+            let entry = shot.bank.bdm.as_ref().and_then(|b| b.find(id));
+            if let Some(entry) = entry
+                && !invincible
+            {
+                self.hits.push(HitResult {
+                    attacker: v.owner,
+                    victim,
+                    hit_id: v.hit_id,
+                    item: v.item as u16,
+                    priority,
+                    attacker_layer: v.layer,
+                    victim_layer: body_layer(f.team),
+                    flags: 0,
+                    point,
+                    direction,
+                    origin: match v.kind {
+                        VolumeKind::Hit { shape, .. } => shape.center(),
+                        _ => shot.position,
+                    },
+                    bank: BdmBank::Shot,
+                    bdm_entry_id: id as u16,
+                    skill_slot: shot.skill_slot,
+                    bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
+                    damage_bac: 0,
+                    guard_damage_bac: 0,
+                    ki_bac: 0,
+                    shot: Some(ShotHit {
+                        id: shot.id,
+                        bank: Arc::clone(&shot.bank),
+                        attack: shot.attack,
+                    }),
+                });
+            }
+            let shot = &mut self.shots[v.shot];
+            if matches!(v.kind, VolumeKind::HitAll(_)) {
+                shot.mark_attribute(&item);
+            } else {
+                let side = bdm_state(f, direction, false);
+                shot.on_body(&item, f, side, point);
+            }
+        }
+    }
+
+    /// Two shots of different sides that touch.
+    fn shots_meet(&mut self, a: &ShotVolume, b: &ShotVolume) {
+        let (
+            VolumeKind::Hit {
+                item: item_a,
+                shape: shape_a,
+                only_target: target_a,
+            },
+            VolumeKind::Hit {
+                item: item_b,
+                shape: shape_b,
+                only_target: target_b,
+            },
+        ) = (a.kind, b.kind)
+        else {
+            return;
+        };
+        let sides = (a.layer, b.layer);
+        let can_hit =
+            |target: Option<i16>, owner: usize| target.is_none_or(|t| t as usize == owner);
+        if !matches!(
+            sides,
+            (layer::SHOT_ALPHA, layer::SHOT_BETA) | (layer::SHOT_BETA, layer::SHOT_ALPHA)
+        ) || a.owner == b.owner
+            || !can_hit(target_a, b.owner)
+            || !can_hit(target_b, a.owner)
+        {
+            return;
+        }
+        if shape_a.touches(&shape_b.as_part()).is_none() {
+            return;
+        }
+        let (on_a, on_b) = (shape_a.met_at(&shape_b), shape_b.met_at(&shape_a));
+        let (was_a, was_b) = (&self.shots[a.shot], &self.shots[b.shot]);
+        if was_a.is_over() || was_b.is_over() {
+            return;
+        }
+        let (from_a, from_b) = (was_a.clash_damage(&item_a), was_b.clash_damage(&item_b));
+        let deflected = was_a.is_deflected() || was_b.is_deflected();
+        self.shots[a.shot].on_shot(&item_a, &item_b, deflected, from_b, on_a);
+        self.shots[b.shot].on_shot(&item_b, &item_a, deflected, from_a, on_b);
+    }
+
+    /// An attack, guard or other volume of an action that touches a shot.
+    fn action_meets_shot(&mut self, v: &AttackVolume, s: &ShotVolume) {
+        if v.owner == s.owner
+            || shot_layer_met_by(v.layer) != Some(s.layer)
+            || self.shots[s.shot].is_over()
+        {
+            return;
+        }
+        let shape = match s.kind {
+            VolumeKind::Hit { shape, .. } | VolumeKind::Clash { shape, .. } => shape,
+            VolumeKind::HitAll(_) => return,
+        };
+        let Some(point) = v.shape.touches(&shape.as_part()) else {
+            return;
+        };
+        match s.kind {
+            VolumeKind::Clash { item, .. } => {
+                let damage = self.damage_to_shot(v);
+                self.clash_with_action(s.shot, &item, v.owner, v.layer, damage, point);
+            }
+            VolumeKind::Hit { item, .. } => {
+                let shot = &mut self.shots[s.shot];
+                if v.layer & !1 == layer::ERASE_SHOT {
+                    shot.on_eraser(&item, v.power);
+                } else if let Some(ki) = shot.on_absorber(&item, v.power) {
+                    let f = &mut self.fighters[v.owner];
+                    MobStats::add_ki(&mut f.ki, f.max_ki, ki);
+                }
+            }
+            VolumeKind::HitAll(_) => {}
+        }
+    }
+
+    /// What an attack takes from the strength of a shot (`Shot::Actor::vf25`).
+    fn damage_to_shot(&self, v: &AttackVolume) -> f32 {
+        let f = &self.fighters[v.owner];
+        let bdm = f.mob_action.active_bac().bdm(v.bank, v.skill_slot);
+        bdm.and_then(|b| b.find(i32::from(v.bdm_entry_id)))
+            .map_or(0.0, |e| {
+                let raw = f32::from(e.sub_entries[0].damage_amount) + f32::from(v.damage_bac);
+                raw * f.blow_attack(v.skill_slot) * 0.01
+            })
     }
 
     fn test(&self, v: &AttackVolume, victim: usize) -> Option<HitResult> {
@@ -607,21 +889,10 @@ impl BattleWorld {
         {
             return None;
         }
-        // `Hit::QueueHitResult` keeps the first of equal priorities.
-        let mut found: Option<(i32, Vec3)> = None;
-        for part in body_parts(f) {
-            if found.is_none_or(|(best, _)| best < part.priority)
-                && let Some(point) = v.shape.touches(&part)
-            {
-                found = Some((part.priority, point));
-            }
-        }
-        let (priority, point) = found?;
+        let (priority, point) = touched_part(&v.shape, f)?;
         // An id the file does not have is no hit (`Mob::vf73`).
         let bdm = attacker.mob_action.bac().bdm(v.bank, v.skill_slot)?;
         let entry = bdm.find(v.bdm_entry_id as i32)?;
-        let ignore_guard =
-            entry.sub_entries[0].flags & toki_formats::bdm::hit_flags::IGNORE_GUARD_STATUS != 0;
         let direction = (f.position - attacker.position).normalize_or_zero();
         Some(HitResult {
             attacker: v.owner,
@@ -638,25 +909,35 @@ impl BattleWorld {
             bank: v.bank,
             bdm_entry_id: v.bdm_entry_id,
             skill_slot: v.skill_slot,
-            bdm_state: bdm_state(f, direction, ignore_guard) as u8,
+            bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
             damage_bac: v.damage_bac,
             guard_damage_bac: v.guard_damage_bac,
             ki_bac: v.ki_bac,
+            shot: None,
         })
     }
 
+    /// The BDM file of a hit (`Hit::ResolveBdmFile`), from the files that the
+    /// attacker's action uses.
+    pub fn hit_bdm<'a>(&'a self, hit: &'a HitResult) -> Option<&'a BdmFile> {
+        match &hit.shot {
+            Some(shot) => shot.bank.bdm.as_ref(),
+            None => self
+                .fighters
+                .get(hit.attacker)?
+                .mob_action
+                .active_bac()
+                .bdm(hit.bank, hit.skill_slot),
+        }
+    }
+
     /// The BDM entry behind a hit, while the attacker keeps its files.
-    pub fn hit_entry(&self, hit: &HitResult) -> Option<&BdmEntry> {
-        self.fighters
-            .get(hit.attacker)?
-            .mob_action
-            .bac()
-            .bdm(hit.bank, hit.skill_slot)?
-            .find(hit.bdm_entry_id as i32)
+    pub fn hit_entry<'a>(&'a self, hit: &'a HitResult) -> Option<&'a BdmEntry> {
+        self.hit_bdm(hit)?.find(hit.bdm_entry_id as i32)
     }
 
     /// The version of the BDM entry that applies to the victim.
-    pub fn hit_damage(&self, hit: &HitResult) -> Option<&BdmSubEntry> {
+    pub fn hit_damage<'a>(&'a self, hit: &'a HitResult) -> Option<&'a BdmSubEntry> {
         self.hit_entry(hit)?.sub_entries.get(hit.bdm_state as usize)
     }
 }
@@ -694,6 +975,7 @@ impl Checksum for HitResult {
             damage_bac,
             guard_damage_bac,
             ki_bac,
+            shot,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -713,6 +995,16 @@ impl Checksum for HitResult {
         damage_bac.checksum(h);
         guard_damage_bac.checksum(h);
         ki_bac.checksum(h);
+        shot.as_ref().map(|s| s.id).checksum(h);
+        if let Some(ShotHit {
+            id: _,
+            bank,
+            attack,
+        }) = shot
+        {
+            bank.checksum(h);
+            attack.checksum(h);
+        }
     }
 }
 
@@ -956,7 +1248,7 @@ mod tests {
         w.fighters[0].mob_action.start_action(20);
         w.fighters[0].mob_action.advance();
         w.fighters[0].pitch = 0.0;
-        w.update_hits();
+        w.update_hits(&[]);
         assert!(w.hits.is_empty(), "level hitbox must miss overhead target");
 
         // Pitched +45° up: the same forward hitbox tilts upward and connects.
@@ -964,7 +1256,7 @@ mod tests {
         w.fighters[0].mob_action.start_action(20);
         w.fighters[0].mob_action.advance();
         w.fighters[0].pitch = std::f32::consts::FRAC_PI_4;
-        w.update_hits();
+        w.update_hits(&[]);
         assert_eq!(w.hits.len(), 1, "pitched hitbox must connect overhead");
     }
 

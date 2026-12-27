@@ -143,6 +143,25 @@ fn scenario_commits_commands() {
     }
 }
 
+/// Shots must fly and hit, or the sync test does not cover them.
+#[test]
+fn scenario_has_shots_in_flight() {
+    let (mut flying, mut hits, mut beams) = (0, 0, 0);
+    for mut w in [demo_world(false), demo_world(true), demo_brawl()] {
+        let mut inputs = ScriptedInputs::new(1, 2);
+        for _ in 0..FRAMES {
+            w.advance(&inputs.next_tick());
+            flying += w.shots.len();
+            beams += w.shots.iter().filter(|s| s.is_beam()).count();
+            hits += w.hits.iter().filter(|h| h.shot.is_some()).count();
+        }
+    }
+    assert!(
+        flying > 500 && hits > 10 && beams > 50,
+        "{flying} ticks of shots, {beams} of beams, {hits} hits"
+    );
+}
+
 /// The brawl must land hits with every hitbox shape, or the sync test does
 /// not cover hit detection.
 #[test]

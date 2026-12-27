@@ -30,9 +30,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use glam::Vec3;
-use toki_formats::bac::{BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacTypeItems};
+use glam::{Quat, Vec3};
+use toki_formats::bac::{
+    BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacProjectile, BacTypeItems,
+};
 use toki_formats::bdm::BdmFile;
+use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::skill::SkillAsset;
@@ -41,7 +44,8 @@ use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
 use crate::hit::BdmBank;
 use crate::math;
-use crate::pose::Rig;
+use crate::pose::{Rig, SLOT_CHEST, SLOT_PELVIS};
+use crate::shot::ShotBank;
 
 /// `m_bacSlots28` indices.
 ///
@@ -263,6 +267,10 @@ pub struct BacSet {
     pub skill_cameras: [Option<CameraBank>; 9],
     /// What else is known of the equipped skills.
     pub skill_info: [Option<SkillInfo>; 9],
+    /// The equipped skills' shots.
+    pub skill_shots: [Option<Arc<ShotBank>>; 9],
+    /// Everyone's shots, ki blasts mostly (`data/skill/CMN/CMN.bsa`).
+    pub common_shots: Option<Arc<ShotBank>>,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -286,6 +294,8 @@ impl Default for BacSet {
             skill_anims: Default::default(),
             skill_cameras: Default::default(),
             skill_info: Default::default(),
+            skill_shots: Default::default(),
+            common_shots: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
@@ -309,6 +319,36 @@ impl BacSet {
             name: skill.display_name().to_owned(),
             is_ki_blast: skill.is_ki_blast,
         });
+        self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
+            Arc::new(ShotBank {
+                category: BacProjectile::category_of(skill.def.kind_index),
+                number: i32::from(skill.def.spec.number),
+                skill_id: i32::from(skill.def.spec.id),
+                bsa: bsa.clone(),
+                bdm: skill.shot_bdm.clone(),
+            })
+        });
+    }
+
+    /// Everyone's shots.
+    pub fn set_common_shots(&mut self, bsa: BsaFile, bdm: Option<BdmFile>) {
+        self.common_shots = Some(Arc::new(ShotBank {
+            category: BacProjectile::COMMON,
+            number: 0,
+            skill_id: -1,
+            bsa,
+            bdm,
+        }));
+    }
+
+    /// The file that `item`'s shot is in. A few skills shoot those of another
+    /// skill, which is not loaded.
+    pub fn shot_bank(&self, item: &BacProjectile) -> Option<&Arc<ShotBank>> {
+        self.skill_shots
+            .iter()
+            .chain([&self.common_shots])
+            .flatten()
+            .find(|b| b.has(item))
     }
 
     /// `ResolveBacFile` (0x1400ee540) without its fallback: the slot and
@@ -381,7 +421,8 @@ impl BacSet {
         }
     }
 
-    /// `Hit::ResolveBdmFile` (0x140148f30), without the shots' bank.
+    /// `Hit::ResolveBdmFile` (0x140148f30). A shot has its own file, see
+    /// [`crate::BattleWorld::hit_entry`].
     pub fn bdm(&self, bank: BdmBank, skill_slot: i32) -> Option<&BdmFile> {
         match bank {
             BdmBank::Cmn => self.cmn_bdm.as_ref(),
@@ -390,6 +431,7 @@ impl BacSet {
                 .skill_bdm
                 .get(usize::try_from(skill_slot).ok()?)?
                 .as_ref(),
+            BdmBank::Shot => None,
         }
     }
 
@@ -521,6 +563,9 @@ pub struct MobAction {
     end_frame: i32,                        // m_endFrameF4
     cancel_windows: [Vec<(i32, i32)>; 20], // m_cancelWindows180
     active_skill_slot: i32,                // m_activeSkillSlot364
+    /// How the chest is turned to what the fighter aims at, on top of the clip
+    /// (`Chara::LookWithBody`). Set when all have moved, gone in the next tick.
+    pub(crate) chest_bend: Quat,
     /// `MobSetAnimSpeed`: the animation sequencer's speed, which the frame
     /// follows. The boost dash raises it toward its target.
     anim_speed: f32,
@@ -649,6 +694,7 @@ impl MobAction {
             end_frame: 0,
             cancel_windows: Default::default(),
             active_skill_slot: -1,
+            chest_bend: Quat::IDENTITY,
             anim_speed: 1.0,
             rate_override_frames: 0,
             rate_after: 1.0,
@@ -1576,22 +1622,76 @@ impl MobAction {
         self.hitbox_has_hit.insert(item);
     }
 
+    /// How the chest is turned to the target, in its own axes and on top of
+    /// the clip.
+    pub fn chest_bend(&self) -> Quat {
+        self.chest_bend
+    }
+
     /// Where the bone in body slot `slot` is in the playing clip, relative
     /// to the fighter's feet and facing. `None` if the rig has no such bone.
     pub fn slot_transform(&self, slot: u16) -> Option<BoneTransform> {
+        self.slot_pose(slot, self.chest_bend)
+    }
+
+    /// [`Self::slot_transform`] of a body that tilts up by `pitch`: the game
+    /// turns the pelvis (`Chara::vf03`), so all that hangs on it goes round.
+    pub(crate) fn tilted_slot_transform(&self, slot: u16, pitch: f32) -> Option<BoneTransform> {
+        self.slot_transform(slot)
+            .map(|t| self.tilted(slot, t, pitch))
+    }
+
+    /// The chest as the clip and the tilt have it, before it bends: its
+    /// rotation in character space, and relative to its parent.
+    pub(crate) fn chest_turn(&self, pitch: f32) -> Option<(Quat, Quat)> {
+        let whole = self.slot_pose(SLOT_CHEST, Quat::IDENTITY)?;
+        let whole = self.tilted(SLOT_CHEST, whole, pitch);
+        let rig = self.bac.rig.as_ref()?;
+        let bone = rig.slot(SLOT_CHEST)?;
+        let by_name = self.borrowed_bac.is_some();
+        let own = match self.playing_clip() {
+            Some((clip, frame, pinned)) => rig.local(bone, &clip.bones, frame, pinned, by_name),
+            None => rig.local(bone, &[], 0.0, 0, false),
+        };
+        Some((whole.rot_quat().normalize(), own.rot_quat().normalize()))
+    }
+
+    /// The clip, its frame and the axes on which it moves the fighter.
+    fn playing_clip(&self) -> Option<(&ClipMotion, f32, u32)> {
+        let (ty, index, frame, flags) = self.current_clip()?;
+        let clip = self.active_bac().anim_bank(ty)?.clip(index)?;
+        Some((clip, frame, anim_flags::pinned_axes(flags)))
+    }
+
+    fn tilted(&self, slot: u16, mut t: BoneTransform, pitch: f32) -> BoneTransform {
+        let Some(rig) = self.bac.rig.as_ref().filter(|_| pitch != 0.0) else {
+            return t;
+        };
+        let (Some(bone), Some(pelvis)) = (rig.slot(slot), rig.slot(SLOT_PELVIS)) else {
+            return t;
+        };
+        if rig.hangs_on(bone, pelvis)
+            && let Some(middle) = self.slot_transform(SLOT_PELVIS)
+        {
+            let middle = middle.pos_vec3();
+            let turn = math::axis_angle(Vec3::X, pitch);
+            let at = middle + turn * (t.pos_vec3() - middle);
+            t.position[..3].copy_from_slice(&at.to_array());
+            t.rotation = (turn * t.rot_quat()).to_array();
+        }
+        t
+    }
+
+    fn slot_pose(&self, slot: u16, bend: Quat) -> Option<BoneTransform> {
         let rig = self.bac.rig.as_ref()?;
         let bone = rig.slot(slot)?;
-        let active = self.active_bac();
-        let playing = self.current_clip().and_then(|(ty, index, frame, flags)| {
-            let clip = active.anim_bank(ty)?.clip(index)?;
-            Some((clip, frame, anim_flags::pinned_axes(flags)))
-        });
+        let playing = self.playing_clip();
         let mut out = match playing {
             Some((clip, frame, pinned)) if self.borrowed_bac.is_some() => {
-                rig.global_by_name(bone, &clip.bones, frame, pinned)
+                rig.global_by_name(bone, &clip.bones, frame, pinned, bend)
             }
-            Some((clip, frame, pinned)) => rig.global(bone, &clip.bones, frame, pinned),
-            None => rig.global(bone, &[], 0.0, 0),
+            Some((clip, frame, pinned)) => rig.global(bone, &clip.bones, frame, pinned, bend),
+            None => rig.global(bone, &[], 0.0, 0, bend),
         };
         if let Some((_, _, pinned)) = playing {
             for (axis, shift) in self.root_shift().to_array().into_iter().enumerate() {
@@ -1662,7 +1762,11 @@ impl Checksum for MobAction {
             hold_loop_on,
             blend,
             in_air,
+            chest_bend,
         } = self;
+        for v in chest_bend.to_array() {
+            v.checksum(h);
+        }
         let ClipBlend {
             item,
             weight,

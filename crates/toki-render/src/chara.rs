@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use toki_formats::chara::{CharaAsset, CharaTexture};
 use toki_formats::dds::RgbaImage;
 use toki_formats::ean::{
@@ -33,6 +33,7 @@ use crate::sub_buffer::CharaSubBufferParams;
 /// The bone a clip carries the body with, and the one the body tilts about.
 const ROOT_BONE: &str = "b_C_Base";
 const PELVIS_BONE: &str = "b_C_Pelvis";
+const CHEST_BONE: &str = "b_C_Chest";
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -736,6 +737,7 @@ impl CharaGpu {
             hemisphere: view.lighting.chara_hemisphere,
             time: view.time,
             elapsed_time: 0.0,
+            object_color: Vec4::ONE,
             fade: FadeColors::default(),
             dyn_toon,
             glare_target: GlareTarget::Stage,
@@ -886,14 +888,17 @@ impl CharaGpu {
     /// Evaluates the active animation pose at `frame` via `AnimationSequencer` +
     /// `SkeletonAnimator::Visit` and uploads its world & bone skinning matrices.
     /// `stand` puts the body in the world; `pitch` tilts it about its pelvis
-    /// (`Chara::vf03`, 0x1402861b0). Returns the two together.
+    /// (`Chara::vf03`, 0x1402861b0), and `bend` turns the chest on top of the
+    /// clip (`MobAction::chest_bend`). Returns the first two together.
     pub fn update_pose(
         &mut self,
         queue: &wgpu::Queue,
         stand: Mat4,
         pitch: f32,
+        bend: Quat,
         frame: f32,
     ) -> Mat4 {
+        let chest = self.skeleton.find_bone_index(CHEST_BONE);
         let skin = if let Some((ean, seq)) = self.banks.bank(self.active_bank, self.use_borrowed) {
             seq.set_frame(frame);
             if seq.calculate(ean) {
@@ -928,6 +933,7 @@ impl CharaGpu {
                     &self.inv_bind,
                     blended,
                     EanComposition::Direct,
+                    chest.map(|i| (i, bend)),
                 )
             } else {
                 vec![Mat4::IDENTITY; self.skeleton.bones.len()]

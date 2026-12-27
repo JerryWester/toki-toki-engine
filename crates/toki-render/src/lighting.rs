@@ -75,6 +75,13 @@ impl HemisphereLight {
         middle: Vec4::ONE,
         lower: Vec4::ONE,
     };
+    /// The one of effects (light group 2), the same in every stage: `Scene::Initialize`
+    /// sets it and no `.spm` changes it.
+    pub const VFX: Self = Self {
+        upper: Vec4::new(0.5, 0.65, 0.75, 0.6),
+        middle: Vec4::new(0.826, 0.697, 0.573, 0.6),
+        lower: Vec4::new(1.0, 0.789, 0.642, 1.2),
+    };
 
     /// `getHemiSphereCoeffA/B/C`: ambient as a quadratic in the normal's
     /// height; the shader combines them. `w = 1`.

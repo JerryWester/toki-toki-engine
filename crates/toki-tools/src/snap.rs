@@ -43,6 +43,7 @@ use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
 use toki_formats::fmp::Fmp;
 use toki_formats::hci::CharaImages;
+use toki_formats::png;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
@@ -53,6 +54,7 @@ use toki_render::gauge::{GaugeArt, Gauges};
 use toki_render::hud::{self, HudPass};
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use toki_render::lock_cursor::{LockCursor, LockCursorArt};
+use toki_render::low_rez::{LowRezPass, SubScene};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
 use toki_render::scene_depth::SceneDepth;
@@ -515,7 +517,7 @@ fn main() -> Result<(), Error> {
         gpu.play_clip(cid, true, false, 0.0);
     }
     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), at);
-    gpu.update_pose(&queue, model, 0.0, frame);
+    gpu.update_pose(&queue, model, 0.0, glam::Quat::IDENTITY, frame);
 
     let mut vfx = VfxSystem::new(&device, &queue, &targets);
     let vfx_camera = VfxCamera::from_view_proj(view, projection, eye);
@@ -537,15 +539,15 @@ fn main() -> Result<(), Error> {
         let mut cur_at = at - vfx_vel * (*ticks as f32);
         let make_owner = |pos: Vec3, gpu: &mut CharaGpu| {
             let m = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), pos);
-            gpu.update_pose(&queue, m, 0.0, frame);
+            gpu.update_pose(&queue, m, 0.0, glam::Quat::IDENTITY, frame);
             let fwd = (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize();
             let bones = gpu.bone_world_matrices();
             let mut map = HashMap::new();
             map.insert(
                 0u32,
                 VfxOwnerState {
-                    fighter_id: 0,
                     world_matrix: m,
+                    rotation: Quat::from_rotation_y(yaw.to_radians()),
                     position: pos + Vec3::Y * 0.9,
                     forward: fwd,
                     up: Vec3::Y,
@@ -664,6 +666,7 @@ fn main() -> Result<(), Error> {
     let sspl_active = has_stage_lights(&dyn_lights);
     let mut post = PostPass::new(&device, COLOR, w, h);
     let sub_buffer_pass = CharaSubBufferPass::new(&device, w, h);
+    let low_rez = LowRezPass::new(&device, w, h, &depth_only_view);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
     } else {
@@ -683,7 +686,7 @@ fn main() -> Result<(), Error> {
     let scene_glare = post.glare_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
-    let parts: [Part; 10] = [
+    let parts: [Part; 11] = [
         ("shadows", &|e| {
             let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
             if shadows {
@@ -750,11 +753,18 @@ fn main() -> Result<(), Error> {
             if let Some(s) = stage {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
-            vfx.draw(&mut pass);
+            vfx.draw(&mut pass, SubScene::Main);
         }),
         ("effect lights", &|e| {
             if sspl_active {
                 sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
+            }
+        }),
+        ("soft effects", &|e| {
+            if vfx.has_low_rez_draws() {
+                low_rez.draw(e, scene_color, scene_glare, |pass, sub_scene| {
+                    vfx.draw(pass, sub_scene);
+                });
             }
             if sub_buffer_params.merges_last {
                 sub_buffer_pass.merge(e, scene_color, scene_glare, true);
@@ -899,35 +909,7 @@ fn main() -> Result<(), Error> {
         let start = (y * row) as usize;
         rgba.extend_from_slice(&data[start..start + (w * 4) as usize]);
     }
-    std::fs::write(out_path, png(w, h, &rgba))?;
+    std::fs::write(out_path, png::encode(w, h, &rgba))?;
     log::info!("wrote {out_path}");
     Ok(())
-}
-
-/// A minimal RGBA8 PNG encoder.
-fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(rgba.len() + h as usize);
-    for line in rgba.chunks((w * 4) as usize) {
-        raw.push(0);
-        raw.extend_from_slice(line);
-    }
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |tag: &[u8; 4], body: &[u8]| {
-        out.extend((body.len() as u32).to_be_bytes());
-        let mut c = tag.to_vec();
-        c.extend_from_slice(body);
-        out.extend_from_slice(&c);
-        out.extend(toki_formats::emz::crc32(&c).to_be_bytes());
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend(w.to_be_bytes());
-    ihdr.extend(h.to_be_bytes());
-    ihdr.extend([8, 6, 0, 0, 0]);
-    chunk(b"IHDR", &ihdr);
-    chunk(
-        b"IDAT",
-        &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
-    );
-    chunk(b"IEND", &[]);
-    out
 }

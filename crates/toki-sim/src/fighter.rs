@@ -4,6 +4,7 @@ use glam::Vec3;
 use toki_formats::chara_stats::{BattleSetting, CharaStats};
 use toki_formats::collision::layer;
 
+use crate::aim::Aim;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{
@@ -22,6 +23,7 @@ use crate::mob_stats::{
     DEFAULT_MAX_HEALTH, DEFAULT_MAX_KI, DEFAULT_MAX_STAMINA, DEFAULT_START_KI, MobStats,
 };
 use crate::pad::PadLayout;
+use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::terrain::Terrain;
@@ -139,6 +141,10 @@ pub struct Fighter {
     pub homebrew: Homebrew,
     /// `{hit id, victim}` of every hit this action landed (`Mob +0x1d40`).
     pub hits_dealt: Vec<(u32, u32)>,
+    /// What it keeps about its projectiles.
+    pub(crate) shooting: Shooting,
+    /// How the upper body follows the target.
+    pub(crate) aim: Aim,
     /// How BAC type `0x17` has the body drawn.
     pub sub_buffer: CharaSubBuffer,
 }
@@ -188,6 +194,7 @@ pub(crate) struct FighterMobView<'a> {
     /// The playing action as a share-state id (see `BacSet::share_base`).
     share_action: i32,
     action: &'a MobAction,
+    shooting: &'a Shooting,
 }
 
 impl CommandMob for FighterMobView<'_> {
@@ -277,6 +284,15 @@ impl CommandMob for FighterMobView<'_> {
         if resolved.receiver_type == 7 && self.vanish_lock > 0.0 {
             return false;
         }
+        let skill_slot = slot.skill_index().map_or(-1, |i| i as i32);
+        // Another ki blast has to wait until the last one of its size is gone.
+        const ONE_OF_A_SIZE: u16 = 3;
+        if resolved.cancel_flags & 0x100_0000 == 0
+            && resolved.aux_22[6] == ONE_OF_A_SIZE
+            && self.shooting.has_live_like(resolved.bac_id)
+        {
+            return false;
+        }
         let params = self.action.bac().params();
         let ctx = ActivatorContext {
             airborne: self
@@ -290,6 +306,11 @@ impl CommandMob for FighterMobView<'_> {
             hit_guarded: self.hit_guarded,
             target_air_damage: self.target_air_damage,
             stamina_broken: self.stamina_broken,
+            hit_by_skill: self.shooting.links.contains(&skill_slot),
+            shot_near: self.shooting.near,
+            shot_caught: self.shooting.caught,
+            shot_live: self.shooting.has_live(skill_slot),
+            ki_blast_ready: self.shooting.ready,
         };
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
@@ -393,6 +414,8 @@ impl Fighter {
             pending: None,
             homebrew: Homebrew::default(),
             hits_dealt: Vec::new(),
+            shooting: Shooting::default(),
+            aim: Aim::default(),
             sub_buffer: CharaSubBuffer::default(),
         }
     }
@@ -453,6 +476,7 @@ impl Fighter {
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
+            shooting: &self.shooting,
         }
     }
 
@@ -535,6 +559,7 @@ impl Fighter {
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
+            shooting: &self.shooting,
         };
         (&mut self.command, view)
     }
@@ -604,6 +629,7 @@ impl Fighter {
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
         self.tick_stamina();
+        self.shooting.count_ready(self.target.is_some());
         if self.tick_hitstop() {
             // Frozen in hitstop (`Mob::Func0EB1C0`): keep sampling the input
             // ring (which extends the buffer while `flags_54 & 0x2000` is set),
@@ -853,6 +879,8 @@ impl Checksum for Fighter {
             pending,
             homebrew,
             hits_dealt,
+            shooting,
+            aim,
             sub_buffer,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
@@ -906,6 +934,8 @@ impl Checksum for Fighter {
         pending.checksum(h);
         homebrew.checksum(h);
         sub_buffer.checksum(h);
+        shooting.checksum(h);
+        aim.checksum(h);
         hits_dealt.len().checksum(h);
         for (id, victim) in hits_dealt {
             id.checksum(h);

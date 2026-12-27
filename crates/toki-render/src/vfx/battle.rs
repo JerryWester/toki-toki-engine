@@ -3,21 +3,23 @@
 //!
 //! Watches [`BattleWorld`] read-only each rendered frame without ever mutating
 //! simulation state, translating BAC Type `0x08` effects, BAC Type `0x13` &
-//! boost-dash auras (`aura_setting.aur` + `BTL_AURA.eepk`), and `#BDM` hit /
-//! guard / stamina-break effects into [`VfxSystem`] calls.
+//! boost-dash auras (`aura_setting.aur` + `BTL_AURA.eepk`), `#BDM` hit /
+//! guard / stamina-break effects, and the effects of shots (`Shot::BsaRunner`) into
+//! [`VfxSystem`] calls.
 //!
-//! Left out: the effects of skills (bank 3), the effects that go on while a status lasts
-//! (`Mob::m_hitEffects28d0`), and the hits of giants.
+//! Left out: the effects that go on while a status lasts (`Mob::m_hitEffects28d0`), and the
+//! hits of giants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use toki_formats::aur::{AurFile, aura_type};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
+use toki_formats::collision::layer;
 use toki_sim::mob_action::{Trigger, item_trigger};
 use toki_sim::mob_state::MobStateId;
-use toki_sim::{BattleWorld, Fighter};
+use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent};
 
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng};
 use crate::vfx::{PlayVfxParams, VfxSystem};
@@ -65,6 +67,18 @@ const SLOT_BONES: [&str; 35] = [
 /// the charge it shows (`kChargeEffectFrame`).
 const CHARGE_EFFECT: u32 = 8;
 const CHARGE_EFFECT_FRAME: i32 = 6;
+
+/// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
+const SKILL_BANK: i16 = 3;
+
+/// Shots own effects under their own ids, away from those of the fighters.
+const SHOT_OWNER: u32 = 0x8000_0000;
+
+/// The nodes of a shot (`Shot::Actor::GetBoneNodeIndex`). All of them are where the shot is.
+const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NULL_3"];
+
+/// How far a rollback goes back at most, in ticks, with room to spare.
+const ROLLBACK_TICKS: u64 = 16;
 
 /// Boost dash loop BAC IDs (`MobShareStateBoostDash::IsDashLoopBac`: `0x08..=0x0D`
 /// in `BoostDash` state; Burst Dash `CMN.bac 213/214` triggers its own `Type 0x13` aura items).
@@ -114,6 +128,80 @@ pub struct BattleVfxObserver {
     /// The last tick whose hits are in `hits`.
     noted_tick: Option<u64>,
     hits: Vec<NotedHit>,
+    shots: Vec<NotedShotEvent>,
+    /// The shot events of the last ticks, by tick.
+    shown_shots: VecDeque<(u64, ShotEventKey)>,
+    /// The packages that ids of skills stand for.
+    skill_packages: HashMap<i32, (i16, i32)>,
+}
+
+/// What a shot did, taken down in its tick.
+#[derive(Debug, Clone)]
+struct NotedShotEvent {
+    event: ShotEvent,
+    /// Where the shot was. Several ticks can pass before the next frame is drawn, and effects
+    /// that do not move along stay where they started.
+    shot: Option<VfxOwnerState>,
+    /// The fighter that shot.
+    fighter: Option<u32>,
+    ground: f32,
+}
+
+/// Tells the events of a tick that a rollback runs again from those that are new: the shot, the
+/// kind of event, and the effect.
+type ShotEventKey = (u32, u8, (i16, i16, i16));
+
+fn shot_event_key(event: &ShotEvent) -> ShotEventKey {
+    let key = |e: &ShotEffect| (e.bank, e.package_id, e.effect_id);
+    match event {
+        ShotEvent::EffectStart { shot, effect, .. } => (*shot, 0, key(effect)),
+        ShotEvent::EffectHold {
+            shot,
+            bank,
+            package_id,
+            effect_id,
+            ..
+        } => (*shot, 1, (*bank, *package_id, *effect_id)),
+        ShotEvent::Contact { shot, effect } => (*shot, 2, key(effect)),
+        ShotEvent::Over { shot } => (*shot, 3, (0, 0, 0)),
+    }
+}
+
+/// What the effects of the shots follow (`Shot::ShotVfxOwner`).
+pub fn shot_owners(world: &BattleWorld) -> impl Iterator<Item = (u32, VfxOwnerState)> {
+    world.shots.iter().map(|shot| {
+        let owner = shot_owner(shot, ground_below(world, shot.position));
+        (SHOT_OWNER | shot.id, owner)
+    })
+}
+
+fn shot_owner(shot: &Shot, ground_height: f32) -> VfxOwnerState {
+    // The nodes are at the head of a beam, everything else is at its start.
+    let node = Mat4::from_mat3_translation(shot.axes, shot.position);
+    VfxOwnerState {
+        world_matrix: Mat4::from_mat3_translation(shot.axes, shot.base),
+        // `ShotVfxOwner` leaves this one as `IVfxOwner` has it.
+        rotation: Quat::IDENTITY,
+        position: shot.position,
+        forward: shot.prev_direction,
+        up: Vec3::NEG_Y,
+        ground_height,
+        scale: Vec3::new(1.0, 1.0, shot.reach()),
+        time_scale: shot.step(),
+        bones: SHOT_NODES.map(|name| (name.to_owned(), node)).into(),
+        bone_offsets: vec![Vec3::ZERO; SHOT_NODES.len()],
+    }
+}
+
+/// The ground that an effect finds (`EffectCastRay`): up to two metres above or below, or else
+/// too far down for effects on the ground.
+fn ground_below(world: &BattleWorld, place: Vec3) -> f32 {
+    let reach = Vec3::Y * 2.0;
+    world
+        .terrain
+        .ray_hits(place + reach, place - reach, |l| l == layer::GROUND)
+        .first()
+        .map_or(place.y - 3.0, |hit| hit.point.y)
 }
 
 /// What the effects of a hit need, taken down in the tick of the hit.
@@ -143,6 +231,9 @@ impl Default for BattleVfxObserver {
             rng: VfxRng(0xBADC_0FFE),
             noted_tick: None,
             hits: Vec::new(),
+            shots: Vec::new(),
+            shown_shots: VecDeque::new(),
+            skill_packages: HashMap::new(),
         }
     }
 }
@@ -175,10 +266,17 @@ impl BattleVfxObserver {
         entry.chara_vfx_id = chara_vfx_id;
     }
 
+    /// Tells which package belongs to the skill with the id `skill_id`.
+    pub fn register_skill(&mut self, skill_id: i32, package: (i16, i32)) {
+        self.skill_packages.insert(skill_id, package);
+    }
+
     pub fn reset(&mut self) {
         self.last_tick = None;
         self.noted_tick = None;
         self.hits.clear();
+        self.shots.clear();
+        self.shown_shots.clear();
         for w in self.watched.values_mut() {
             w.action_id = -1;
             w.last_frame = -1;
@@ -187,9 +285,10 @@ impl BattleVfxObserver {
         }
     }
 
-    /// Takes down the hits of a tick for the next frame that is drawn. Without it, only the
-    /// hits of the last tick before each frame show their effects.
+    /// Takes down the hits and shots of a tick for the next frame that is drawn. Without it, only
+    /// those of the last tick before each frame show their effects.
     pub fn note_tick(&mut self, world: &BattleWorld) {
+        self.note_shots(world);
         // A tick that a rollback runs again has shown its hits already.
         if self.noted_tick.is_some_and(|noted| world.tick <= noted) {
             return;
@@ -209,10 +308,8 @@ impl BattleVfxObserver {
             ) else {
                 continue;
             };
-            let data = attacker
-                .mob_action
-                .active_bac()
-                .bdm(hit.bank, hit.skill_slot)
+            let data = world
+                .hit_bdm(hit)
                 .and_then(|bdm| bdm.find(resolved.bdm_entry_id))
                 .and_then(|e| e.sub_entries.get(usize::from(hit.bdm_state)))
                 .copied();
@@ -234,7 +331,44 @@ impl BattleVfxObserver {
         }
     }
 
-    /// Observes the latest simulation tick and advances `vfx`.
+    /// Takes down what the shots did. In a tick that a rollback runs again, only what has not
+    /// been shown yet counts: a shot lasts, so one that the prediction missed must still get its
+    /// effects.
+    fn note_shots(&mut self, world: &BattleWorld) {
+        let tick = world.tick;
+        let again = self.noted_tick.is_some_and(|noted| tick <= noted);
+        while (self.shown_shots.front()).is_some_and(|(t, _)| t + ROLLBACK_TICKS < tick) {
+            self.shown_shots.pop_front();
+        }
+        for event in &world.shot_events {
+            let key = shot_event_key(event);
+            if again && self.shown_shots.iter().any(|(_, shown)| *shown == key) {
+                continue;
+            }
+            self.shown_shots.push_back((tick, key));
+            let (ShotEvent::EffectStart { shot, .. }
+            | ShotEvent::EffectHold { shot, .. }
+            | ShotEvent::Contact { shot, .. }
+            | ShotEvent::Over { shot }) = event;
+            let shot = world.shots.iter().find(|s| s.id == *shot);
+            let fighter = shot.and_then(|s| world.fighters.get(s.owner));
+            let ground = match event {
+                ShotEvent::EffectStart { effect, .. } | ShotEvent::Contact { effect, .. } => {
+                    ground_below(world, effect.position)
+                }
+                _ => 0.0,
+            };
+            self.shots.push(NotedShotEvent {
+                event: *event,
+                shot: shot.map(|s| shot_owner(s, ground_below(world, s.position))),
+                fighter: fighter.map(|f| f.id),
+                ground,
+            });
+        }
+    }
+
+    /// Observes the latest simulation tick and advances `vfx`. `owners` has the fighters and the
+    /// [`shot_owners`].
     pub fn observe_and_update(
         &mut self,
         world: &BattleWorld,
@@ -273,6 +407,7 @@ impl BattleVfxObserver {
 
             // 2. Observe hit sparks, guard flashes, and stamina breaks (`Mob::Func0E2620` / `0E1C30`)
             self.play_hits(owners, camera, vfx);
+            self.play_shots(owners, camera, vfx);
 
             // 3. Advance all active particles, traces, objects, and color fades
             for _ in 0..delta_ticks {
@@ -417,7 +552,7 @@ impl BattleVfxObserver {
                     for item in items {
                         let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
                         if matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
-                            self.trigger_bac_hold(fighter, item, vfx);
+                            self.trigger_bac_hold(world, fighter, item, vfx);
                         }
                     }
                 }
@@ -436,7 +571,7 @@ impl BattleVfxObserver {
     }
 
     /// `MobCharge::Step` (0x140105a40): one effect at a bone, once an attack has been held for a
-    /// moment. Attacks of skills do without it, but skills are not there yet.
+    /// moment. Attacks of skills do without it.
     fn observe_charge(
         &mut self,
         fighter: &Fighter,
@@ -444,6 +579,9 @@ impl BattleVfxObserver {
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
     ) {
+        if fighter.mob_action.active_skill_slot() >= 0 {
+            return;
+        }
         let watched = self.watched.entry(fighter.id).or_default();
         if !charge_effect_due(&mut watched.charge_shown, fighter.mob_action.charge_time()) {
             return;
@@ -524,12 +662,8 @@ impl BattleVfxObserver {
             .transform_vector3(Vec3::NEG_Z)
             .normalize_or(owner.forward);
 
-        let (bank, package_id) = package(
-            self.stage_vfx_id,
-            i32::from(item.bank),
-            item.skill_id,
-            owner_chara_vfx_id,
-        );
+        let (bank, package_id) =
+            self.package(i32::from(item.bank), item.skill_id, owner_chara_vfx_id);
         let effect_id = u32::try_from(item.effect_id).ok();
         // With the flag 1 `Vfx::Manager::Play` stops the effect instead; no id means all of them.
         if (item.flags & 1) != 0 {
@@ -555,26 +689,40 @@ impl BattleVfxObserver {
         );
     }
 
-    /// `MobAction::vf36` (BAC type 0x1b): holds effects in place for a while.
-    fn trigger_bac_hold(&self, fighter: &Fighter, item: &BacEffectHold, vfx: &mut VfxSystem) {
+    /// `MobAction::vf36` (BAC type 0x1b): holds effects in place for a while, those of the
+    /// skill's shots too.
+    fn trigger_bac_hold(
+        &self,
+        world: &BattleWorld,
+        fighter: &Fighter,
+        item: &BacEffectHold,
+        vfx: &mut VfxSystem,
+    ) {
         if item.hdr.duration == 0 {
             return;
         }
         let chara = self.watched.get(&fighter.id).map_or(-1, |w| w.chara_vfx_id);
-        let package = package(
-            self.stage_vfx_id,
-            i32::from(item.bank),
-            i32::from(item.package_id),
-            chara,
-        );
+        let bank = i32::from(item.bank);
+        let package = self.package(bank, i32::from(item.package_id), chara);
         let (hold, frames) = item.hold();
-        vfx.hold_effect(
-            fighter.id,
-            package,
-            u32::try_from(item.effect_id).ok(),
-            hold,
-            f32::from(frames),
-        );
+        let shots = world.shots.iter().filter(|shot| {
+            let owner = world.fighters.get(shot.owner);
+            owner.is_some_and(|f| f.id == fighter.id)
+                && i32::from(shot.bank.category) == bank
+                && shot.bank.number == i32::from(item.package_id)
+        });
+        for owner in shots
+            .map(|s| SHOT_OWNER | s.id)
+            .chain(std::iter::once(fighter.id))
+        {
+            vfx.hold_effect(
+                owner,
+                package,
+                u32::try_from(item.effect_id).ok(),
+                hold,
+                f32::from(frames),
+            );
+        }
     }
 
     fn trigger_bac_aura(
@@ -612,6 +760,91 @@ impl BattleVfxObserver {
             owners,
             camera,
         );
+    }
+
+    fn package(&self, bank: i32, id: i32, chara_vfx_id: i32) -> (i16, i32) {
+        if bank == i32::from(SKILL_BANK)
+            && let Some(&package) = self.skill_packages.get(&id)
+        {
+            return package;
+        }
+        package(self.stage_vfx_id, bank, id, chara_vfx_id)
+    }
+
+    /// `BsaRunner::RunEffectStart`, `RunEffectEnd` and `Finish`, and the effects where shots meet
+    /// the stage or each other.
+    fn play_shots(
+        &mut self,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        for noted in std::mem::take(&mut self.shots) {
+            let chara_vfx_id = noted
+                .fighter
+                .and_then(|id| self.watched.get(&id))
+                .map_or(-1, |w| w.chara_vfx_id);
+            let package =
+                |bank: i16, id: i16| self.package(i32::from(bank), i32::from(id), chara_vfx_id);
+            let mut play = |effect: &ShotEffect, owner_id, owners: &HashMap<_, _>| {
+                let Ok(effect_id) = u32::try_from(effect.effect_id) else {
+                    return;
+                };
+                let (bank, package_id) = package(effect.bank, effect.package_id);
+                vfx.play(
+                    &PlayVfxParams {
+                        bank,
+                        package_id,
+                        effect_id,
+                        owner_id,
+                        place: effect.position,
+                        direction: effect.direction,
+                        ground_height: noted.ground,
+                        ..PlayVfxParams::default()
+                    },
+                    owners,
+                    camera,
+                );
+            };
+            match noted.event {
+                ShotEvent::EffectStart {
+                    shot,
+                    effect,
+                    flags,
+                    on_fighter,
+                } => {
+                    let (owner, at_start) = match noted.fighter {
+                        Some(fighter) if on_fighter => (fighter, None),
+                        _ => (SHOT_OWNER | shot, noted.shot),
+                    };
+                    // As for the effects of actions, the flag 1 stops it instead.
+                    if flags & 1 != 0 {
+                        let package = package(effect.bank, effect.package_id);
+                        let id = u32::try_from(effect.effect_id).ok();
+                        vfx.stop_effect(owner, Some(package), id, -1);
+                    } else {
+                        let at_start = at_start.map(|state| HashMap::from([(owner, state)]));
+                        play(&effect, Some(owner), at_start.as_ref().unwrap_or(owners));
+                    }
+                }
+                ShotEvent::EffectHold {
+                    shot,
+                    bank,
+                    package_id,
+                    effect_id,
+                    hold,
+                    frames,
+                } => vfx.hold_effect(
+                    SHOT_OWNER | shot,
+                    package(bank, package_id),
+                    u32::try_from(effect_id).ok(),
+                    hold,
+                    f32::from(frames),
+                ),
+                ShotEvent::Contact { effect, .. } => play(&effect, None, owners),
+                ShotEvent::Over { shot } => vfx.stop_effect(SHOT_OWNER | shot, None, None, -1),
+            }
+        }
     }
 
     fn play_hits(
@@ -672,12 +905,11 @@ impl BattleVfxObserver {
                     match data.damage_type {
                         // Only the effects that go on with the status.
                         0x0E..=0x11 | 0x1F => {}
-                        // 0x33 when a skill answers the hit (`Mob::IsAnswered`); skills are not
-                        // there yet.
+                        // 0x33 when a skill answers the hit (`Mob::IsAnswered`); none does yet.
                         0x20 => play((0, 6), 0x32, place, hit.direction, replace_near),
                         0x21 => play((0, 6), 0x46, place, hit.direction, replace_near),
                         _ => play(
-                            package(self.stage_vfx_id, bank, package_id, chara_vfx_id),
+                            self.package(bank, package_id, chara_vfx_id),
                             effect_id,
                             place,
                             hit.direction,
@@ -823,5 +1055,82 @@ mod tests {
             assert!(place.x.abs() < 0.3);
             assert!(place.z < -0.45 && place.z > -0.51);
         }
+    }
+
+    /// The demo fighter has just shot `action` of the demo moves at the other one.
+    fn shooting(action: i32) -> BattleWorld {
+        let mut world = BattleWorld::new_training_arena();
+        world.fighters[0].mob_action.start_action(action);
+        world.fighters[0].state.id = MobStateId::Skill;
+        while world.shots.is_empty() {
+            assert!(world.tick < 60, "nothing came out");
+            world.step(&[Default::default(); 2]);
+        }
+        world
+    }
+
+    #[test]
+    fn a_beam_is_as_long_as_its_way() {
+        let mut world = shooting(60);
+        for _ in 0..4 {
+            world.step(&[Default::default(); 2]);
+        }
+        let shot = &world.shots[0];
+        let (id, owner) = shot_owners(&world).next().unwrap();
+        assert_eq!(id, SHOT_OWNER | shot.id);
+        let length = shot.position.distance(shot.base);
+        // The game measures up to where the shot was a tick ago.
+        let step = shot.velocity.length() * toki_sim::FIXED_DT;
+        assert!(owner.scale.z > 1.0 && step > 0.1);
+        assert!((owner.scale.z + step - length).abs() < 1e-3, "{shot:?}");
+        let at = |m: Mat4| m.w_axis.truncate();
+        assert_eq!(at(owner.world_matrix), shot.base);
+        assert_eq!(at(owner.find_bone_matrix("TRS").unwrap()), shot.position);
+    }
+
+    #[test]
+    fn ticks_that_run_again_show_only_the_shots_that_are_new() {
+        let world = shooting(50);
+        let mut seen = BattleVfxObserver::default();
+        seen.note_tick(&world);
+        assert_eq!(seen.shots.len(), 1);
+        seen.note_tick(&world);
+        assert_eq!(seen.shots.len(), 1, "shown before the rollback");
+
+        // The prediction had no shot in this tick.
+        let mut late = BattleVfxObserver::default();
+        let mut predicted = world.clone();
+        predicted.shots.clear();
+        predicted.shot_events.clear();
+        late.note_tick(&predicted);
+        assert_eq!(late.shots.len(), 0);
+        late.note_tick(&world);
+        assert_eq!(late.shots.len(), 1);
+    }
+
+    #[test]
+    fn effects_start_where_the_shot_was_in_its_tick() {
+        let mut world = shooting(60);
+        let start = world.shots[0].position;
+        let mut seen = BattleVfxObserver::default();
+        seen.note_tick(&world);
+        // No frame is drawn during the next ticks, as in a stutter.
+        for _ in 0..4 {
+            world.step(&[Default::default(); 2]);
+            seen.note_tick(&world);
+        }
+        assert!(world.shots[0].position.distance(start) > 0.5);
+        let node = seen.shots[0].shot.as_ref().unwrap().find_bone_matrix("TRS");
+        assert_eq!(node.unwrap().w_axis.truncate(), start);
+    }
+
+    #[test]
+    fn skills_find_their_package_by_id() {
+        let mut observer = BattleVfxObserver::default();
+        let skill = i32::from(SKILL_BANK);
+        observer.register_skill(5, (7, 12));
+        assert_eq!(observer.package(skill, 5, 0), (7, 12));
+        assert_ne!(observer.package(skill, 6, 0), (7, 12));
+        assert_eq!(observer.package(0, 5, 0), (0, 5));
     }
 }
