@@ -33,8 +33,6 @@ const PINCH: f32 = 0.25;
 const TRAIL_TICKS: f32 = 120.0;
 /// Less than this is not worth marking.
 const TRAIL_MINIMUM: f32 = 1.0;
-/// A lost span narrower than this breaks off with the short effect.
-const SHORT_DROP: f32 = 11.0;
 /// The frames between which a gauge stays, once it has slid in.
 const INOUT_IN: f32 = 5.0;
 const INOUT_OUT: f32 = 50.0;
@@ -51,8 +49,6 @@ pub struct GaugeArt {
     pub textures: Vec<RgbaImage>,
     sides: [Nodes; 2],
     flash: usize,
-    drop_short: usize,
-    drop_long: usize,
 }
 
 /// The trees of one fighter's gauges.
@@ -142,8 +138,6 @@ impl GaugeArt {
                 side("TAR", "BASE_R_INOUT", "REV")?,
             ],
             flash: find("HP_FLASH")?,
-            drop_short: find("DAMAGE_1")?,
-            drop_long: find("DAMAGE_3")?,
             ems,
             textures,
         })
@@ -227,9 +221,6 @@ struct Gauge {
     trail_ticks: f32,
     /// The bar turns white for a moment when hit.
     flash: Effect,
-    /// The mark breaking off, from this health down to that.
-    drop: Effect,
-    drop_span: [f32; 2],
     ki: Segments,
     stamina: Segments,
     break_in: Effect,
@@ -323,8 +314,6 @@ impl Gauge {
             trail: values.health,
             trail_ticks: 0.0,
             flash: None,
-            drop: None,
-            drop_span: [0.0; 2],
             ki: Segments::new(values.ki),
             stamina: Segments::new(values.stamina),
             break_in: None,
@@ -347,7 +336,6 @@ impl Gauge {
             (self.inout + ticks).min(INOUT_IN)
         };
         advance(&mut self.flash, ticks, frames(art.flash));
-        advance(&mut self.drop, ticks, frames(art.drop_long));
         advance(&mut self.ki.gain, ticks, frames(nodes.ki.gain));
         advance(&mut self.stamina.gain, ticks, frames(nodes.stamina.gain));
         advance(&mut self.break_in, ticks, frames(nodes.break_in));
@@ -359,11 +347,10 @@ impl Gauge {
         } else {
             self.trail_ticks -= ticks;
         }
-        if self.trail - new.health <= TRAIL_MINIMUM {
-            self.trail = new.health;
-        } else if self.trail_ticks < 0.0 {
-            self.drop = Some(0.0);
-            self.drop_span = [new.health, self.trail];
+        // The mark just goes. The exe also places the sprites `DAMAGE_1` to
+        // `DAMAGE_3` over the lost span, but its drawing (0x1401e4cf0) leaves
+        // them out.
+        if self.trail - new.health <= TRAIL_MINIMUM || self.trail_ticks < 0.0 {
             self.trail = new.health;
         }
         self.ko = if new.health > 0.0 {
@@ -485,38 +472,13 @@ impl Gauge {
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
         }
-        if let Some(t) = self.drop {
-            let edge = |frame| self.edge(art, sizes, nodes.trail, Pose::at(frame));
-            let [now, before] = self.drop_span;
-            let from = edge(health_bar(now, v.max_health).frame);
-            let to = edge(self.trail_frame_at(before, now));
-            let width = (to - from).abs();
-            let node = if width < SHORT_DROP {
-                art.drop_short
-            } else {
-                art.drop_long
-            };
-            let own = span(art, sizes, node, Pose::default());
-            let (_, y) = self.bar_middle(art, sizes);
-            draw(
-                node,
-                Pose {
-                    offset: [(from + to) / 2.0, y],
-                    scale: [width / (own[1] - own[0]).max(1.0), 1.0],
-                    ..Pose::at(t)
-                },
-            );
-        }
         out
     }
 
     /// Frame of the mark for lost health: the whole bar when it reaches into
     /// one of the bars before.
     fn trail_frame(&self, trail: f32) -> f32 {
-        self.trail_frame_at(trail, self.values.health)
-    }
-
-    fn trail_frame_at(&self, trail: f32, health: f32) -> f32 {
+        let health = self.values.health;
         let max = self.values.max_health;
         let (old, new) = (health_bar(trail, max), health_bar(health, max));
         if old.below > new.below {
@@ -776,8 +738,8 @@ mod tests {
                 parts.map(move |part| format!("{side}_{part}"))
             })
             .collect();
-        let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH DAMAGE_1 \
-                      DAMAGE_3 OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT";
+        let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
+                      OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
