@@ -4,12 +4,13 @@
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use toki_formats::eepk::{PoolKind, SpawnEntry, attach_type, flags20, flags24, turn_mode};
 
-/// Read-only snapshot of a fighter's render state used by VFX placement.
+/// Read-only snapshot of a fighter or shot for the placement of its effects (`IVfxOwner`).
 /// Never mutates `BattleWorld`.
 #[derive(Debug, Clone)]
 pub struct VfxOwnerState {
-    pub fighter_id: u32,
     pub world_matrix: Mat4,
+    /// What [`flags24::OWNER_ROTATION`] takes (`IVfxOwner::vf12`).
+    pub rotation: Quat,
     pub position: Vec3,
     pub forward: Vec3,
     pub up: Vec3,
@@ -418,7 +419,7 @@ impl EffectTransform {
             turn_mode::DIRECTION => {
                 if (self.flags_24 & flags24::OWNER_ROTATION) != 0 {
                     if let Some(o) = owner {
-                        self.base_rot = quat_from_basis(o.world_matrix);
+                        self.base_rot = o.rotation;
                     } else {
                         self.base_rot = Quat::from_rotation_arc(Vec3::Y, Vec3::NEG_Z);
                     }
@@ -577,16 +578,15 @@ impl EffectTransform {
 
     /// Whether a new effect is outside the distances of its entry and does not fade by them.
     ///
-    /// A guess: `Effect::vf26` never hides such an effect for its distance, yet `BTL_CMN` has
-    /// near and far versions of one spark (0 to 30 m and 30 to 100 m) that would otherwise
-    /// play on top of each other. The choice is likely in `ManagerEntry::Dispatch`, which is
-    /// not decompiled.
+    /// `ManagerEntry::Dispatch` (`DBXV2.exe` 0x1409693b0; the decomp only declares it) leaves
+    /// such an effect out, so that near and far versions of one spark (0 to 30 m and 30 to
+    /// 100 m) do not play on top of each other. Two equal distances set no limit.
     pub fn is_outside_lod_range(&self, camera: &VfxCamera) -> bool {
         let near = self.entry.fade_near;
         let far = self.entry.fade_far;
         if near < far && (self.flags_24 & flags24::FADE_NEAR_FAR) == 0 {
             let dist = (self.world_matrix.w_axis.truncate() - camera.position).length();
-            dist < near || dist > far
+            dist < near || dist >= far
         } else {
             false
         }
@@ -706,8 +706,8 @@ mod tests {
 
     fn owner(position: Vec3, ground_height: f32) -> VfxOwnerState {
         VfxOwnerState {
-            fighter_id: 1,
             world_matrix: Mat4::from_translation(position),
+            rotation: Quat::IDENTITY,
             position,
             forward: Vec3::NEG_Z,
             up: Vec3::Y,

@@ -2,7 +2,7 @@
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
 use toki_formats::aur::AurFile;
-use toki_formats::bac::BacTypeItems;
+use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
@@ -15,6 +15,8 @@ use toki_formats::collision::layer;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
 use toki_formats::ers::ErsFile;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::hci::CharaImages;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
@@ -22,6 +24,8 @@ use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
+use toki_render::gauge::GaugeArt;
+use toki_render::lock_cursor::LockCursorArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
@@ -48,7 +52,7 @@ pub struct BattleBundle {
     pub shaders: Option<ShaderArchive>,
     /// Shader translations saved by an earlier run.
     pub saved_shaders: WgslCache,
-    /// Loaded `.eepk` VFX packages (`BTL_CMN`, `BTL_AURA`, stage, character).
+    /// Loaded `.eepk` VFX packages (`BTL_CMN`, `BTL_AURA`, stage, character, skills).
     pub vfx_packages: Vec<VfxPackageAsset>,
     /// `data/system/aura_setting.aur`.
     pub aura_setting: Option<AurFile>,
@@ -56,6 +60,12 @@ pub struct BattleBundle {
     pub stage_vfx_id: i32,
     /// `(fighter_id, cms_id, costume, chara_vfx_id)` for each loaded character.
     pub fighter_vfx: Vec<(u32, u32, u32, i32)>,
+    /// The effect package of each skill, by the skill's id.
+    pub skill_vfx: Vec<(i32, (i16, i32))>,
+    /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
+    /// the numbers alone.
+    pub gauge_art: Option<GaugeArt>,
+    pub lock_cursor_art: Option<LockCursorArt>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -172,35 +182,96 @@ impl SkillList {
     }
 }
 
-/// The skills' names. The game keeps its texts in `data1.cpk`, which lies
-/// beside `data.cpk`; without it, skills show the short names of their files.
+/// Opens `data1.cpk`, which lies beside `data.cpk` and has the game's texts and
+/// UI. Without it, skills show the short names of their files and the HUD is
+/// plain text.
 #[cfg(not(target_arch = "wasm32"))]
-fn skill_names(cpk_path: &std::path::Path) -> SkillNames {
-    use toki_formats::cpk::CpkReader;
+fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<UiCpk> {
+    let path = cpk_path.with_file_name("data1.cpk");
+    std::fs::File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| UiCpk::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()))
+        .inspect_err(|e| log::warn!("no skill names or HUD art: {}: {e}", path.display()))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type UiCpk = toki_formats::cpk::CpkReader<std::io::BufReader<std::fs::File>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn skill_names(cpk: &mut UiCpk) -> SkillNames {
     use toki_formats::msg::MsgFile;
 
-    let path = cpk_path.with_file_name("data1.cpk");
-    let cpk = std::fs::File::open(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|f| CpkReader::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()));
-    match cpk {
-        Ok(mut cpk) => SkillNames::new(SkillNames::PATHS.map(|p| {
-            cpk.read(p)
-                .and_then(|b| Ok(MsgFile::parse(&b)?))
-                .inspect_err(|e| log::warn!("{p}: {e}"))
-                .ok()
-        })),
-        Err(e) => {
-            log::warn!("no skill names: {}: {e}", path.display());
-            SkillNames::default()
+    SkillNames::new(SkillNames::PATHS.map(|p| {
+        cpk.read(p)
+            .and_then(|b| Ok(MsgFile::parse(&b)?))
+            .inspect_err(|e| log::warn!("{p}: {e}"))
+            .ok()
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gauge_art(cpk: &mut UiCpk) -> Option<GaugeArt> {
+    let [ems, emb] =
+        GaugeArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    GaugeArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("no HUD art: {e}"))
+        .ok()
+}
+
+/// What [`collect_vfx_targets`] finds.
+struct VfxTargets {
+    /// Bank and id of each package, and its `.eepk`.
+    packages: Vec<((i16, i32), String)>,
+    stage_vfx_id: i32,
+    /// [`BattleBundle::fighter_vfx`].
+    fighters: Vec<(u32, u32, u32, i32)>,
+    /// [`BattleBundle::skill_vfx`].
+    skills: Vec<(i32, (i16, i32))>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_cursor_art(cpk: &mut UiCpk) -> Option<LockCursorArt> {
+    let [ems, emb] =
+        LockCursorArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    LockCursorArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("no lock-on cursor: {e}"))
+        .ok()
+}
+
+/// Adds the pictures of the fighters to the bars.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_portraits(
+    art: &mut GaugeArt,
+    cpk: &mut UiCpk,
+    characters: &[(u32, CharaAsset)],
+    camera: Option<&CameraFiles>,
+) {
+    let mut images = CharaImages::default();
+    for path in CharaImages::paths() {
+        if let Err(e) = cpk.read(&path).and_then(|b| Ok(images.add(&b)?)) {
+            log::warn!("{path}: {e}");
+        }
+    }
+    for (fighter_id, chara) in characters {
+        let Some(cms_id) = camera.and_then(|c| c.cms_id(&chara.code)) else {
+            log::warn!("no portrait for {}: its number is unknown", chara.code);
+            continue;
+        };
+        let path = CharaImages::texture_path(&chara.code);
+        let added = cpk
+            .read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|emb| art.read_portrait(*fighter_id, &images, (cms_id, chara.costume), &emb));
+        if let Err(e) = added {
+            log::warn!("{path}: {e}");
         }
     }
 }
 
-type VfxTargets = (Vec<((i16, i32), String)>, i32, Vec<(u32, u32, u32, i32)>);
-
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
-/// active stage `BG_*`, and any character `.eepk` listed in `vfx_spec.ers`).
+/// active stage `BG_*`, any character `.eepk` listed in `vfx_spec.ers`, and those
+/// of the skills).
 fn collect_vfx_targets(
     ers: Option<&ErsFile>,
     stage_code: &str,
@@ -244,6 +315,23 @@ fn collect_vfx_targets(
         fighter_vfx.push((*fighter_id, cms_id, chara.costume, chara_vfx_id));
     }
 
+    // Skills bring their own.
+    let mut skill_vfx = Vec::new();
+    for skill in characters
+        .iter()
+        .flat_map(|(_, c)| c.skills.iter().flatten())
+    {
+        let Some(path) = &skill.def.eepk else {
+            continue;
+        };
+        let category = BacProjectile::category_of(skill.def.kind_index);
+        let key = (i16::from(category), i32::from(skill.def.spec.number));
+        skill_vfx.push((i32::from(skill.def.spec.id), key));
+        if !targets.iter().any(|(k, _)| *k == key) {
+            targets.push((key, path.clone()));
+        }
+    }
+
     // Other packages that the moves name.
     if let Some(ers) = ers {
         for (_, chara) in characters {
@@ -258,10 +346,15 @@ fn collect_vfx_targets(
         }
     }
 
-    (targets, stage_vfx_id, fighter_vfx)
+    VfxTargets {
+        packages: targets,
+        stage_vfx_id,
+        fighters: fighter_vfx,
+        skills: skill_vfx,
+    }
 }
 
-/// The packages that the effects of a character's moves and hits name by their id. The banks of
+/// The packages that the effects of a character's moves, shots and hits name by their id. The banks of
 /// the stage and of the skills go another way (`Vfx::Manager::Play`).
 fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
@@ -275,8 +368,16 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
             }
         }
     }
-    let bdms = [&chara.bdm, &chara.cmn_bdm].into_iter();
-    for bdm in bdms.chain(skills().map(|s| &s.bdm)).flatten() {
+    let bsas = std::iter::once(&chara.cmn_bsa).chain(skills().map(|s| &s.bsa));
+    for entry in bsas.flatten().flat_map(|bsa| bsa.entries.iter().flatten()) {
+        let starts = entry.effect_starts().iter();
+        found.extend(starts.map(|e| (i32::from(e.item.bank), i32::from(e.item.package_id))));
+        let stage = entry.stage_effects.iter();
+        found.extend(stage.map(|e| (i32::from(e.bank), i32::from(e.package_id))));
+    }
+    let bdms = [&chara.bdm, &chara.cmn_bdm, &chara.cmn_shot_bdm].into_iter();
+    let skill_bdms = skills().flat_map(|s| [&s.bdm, &s.shot_bdm]);
+    for bdm in bdms.chain(skill_bdms).flatten() {
         for data in bdm.entries.iter().flat_map(|e| &e.sub_entries) {
             for slot in data.hit_effects() {
                 if slot.effect_id >= 0 {
@@ -421,7 +522,8 @@ pub fn load_battle_from_cpk(
     let [list, models] =
         [CUSTOM_SKILL_PATH, CHARA_MODEL_PATH].map(|p| cpk.read(p).map_err(|e| e.to_string()));
     let skills = SkillList::new(list, models);
-    let names = skill_names(cpk_path);
+    let mut ui_cpk = open_ui_cpk(cpk_path);
+    let names = ui_cpk.as_mut().map(skill_names).unwrap_or_default();
     let mut characters = Vec::new();
     for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
         let bcs_path = CharaDef::bcs_path(chara_code);
@@ -480,10 +582,9 @@ pub fn load_battle_from_cpk(
         .read(AURA_SETTING_PATH)
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
-    let (vfx_targets, stage_vfx_id, fighter_vfx) =
-        collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
-    for (key, eepk_path) in vfx_targets {
+    for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = cpk.read(&eepk_path) else {
             log::warn!("VFX package not found: {eepk_path}");
             continue;
@@ -506,6 +607,12 @@ pub fn load_battle_from_cpk(
         }));
     }
 
+    let gauge_art = ui_cpk.as_mut().and_then(|cpk| {
+        let mut art = gauge_art(cpk)?;
+        add_portraits(&mut art, cpk, &characters, camera.as_ref());
+        Some(art)
+    });
+
     Ok(BattleBundle {
         stage,
         characters,
@@ -514,8 +621,11 @@ pub fn load_battle_from_cpk(
         saved_shaders: crate::shader_store::load(),
         vfx_packages,
         aura_setting,
-        stage_vfx_id,
-        fighter_vfx,
+        stage_vfx_id: vfx.stage_vfx_id,
+        fighter_vfx: vfx.fighters,
+        skill_vfx: vfx.skills,
+        gauge_art,
+        lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
     })
 }
 
@@ -671,10 +781,9 @@ pub async fn load_battle_from_web_file(
         .await
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
-    let (vfx_targets, stage_vfx_id, fighter_vfx) =
-        collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
-    for (key, eepk_path) in vfx_targets {
+    for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = read_web_entry(file, &toc, &eepk_path).await else {
             log::warn!("VFX package not found: {eepk_path}");
             continue;
@@ -705,8 +814,12 @@ pub async fn load_battle_from_web_file(
         saved_shaders: crate::shader_store::load().await,
         vfx_packages,
         aura_setting,
-        stage_vfx_id,
-        fighter_vfx,
+        stage_vfx_id: vfx.stage_vfx_id,
+        fighter_vfx: vfx.fighters,
+        skill_vfx: vfx.skills,
+        // The page only has `data.cpk`, which lacks the UI.
+        gauge_art: None,
+        lock_cursor_art: None,
     })
 }
 

@@ -290,7 +290,7 @@ pub struct BsaEffectStart {
     pub package_id: i16,
     pub effect_id: i16,
     pub node: i16,
-    /// Bit 8: belongs to the fighter.
+    /// Bit 0: stops the effect instead. Bit 8: belongs to the fighter.
     pub flags: u32,
     pub offset: [f32; 3],
 }
@@ -332,15 +332,27 @@ pub struct BsaLevel {
     pub unk07: u8,
 }
 
-/// Type 11: sends an effect of the shot into its end (`BsaRunner::RunEffectEnd`).
+/// Type 11: keeps an effect of the shot from following it (`BsaRunner::RunEffectEnd`), as
+/// [`crate::bac::BacEffectHold`] does for those of a fighter.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BsaEffectEnd {
+pub struct BsaEffectHold {
     pub package_id: i16,
     pub bank: i16,
+    /// -1 for all of the package.
     pub effect_id: i16,
-    pub node: i16,
+    pub frames: i16,
     pub flags: u32,
     pub unk0c: u32,
+}
+
+impl BsaEffectHold {
+    /// What `Effect::vf09` gets: its flags (1 the place, 2 the rotation) and for how long.
+    pub fn hold(&self) -> (u32, i16) {
+        if self.flags & 1 == 0 {
+            return (0, 0);
+        }
+        ((self.flags >> 2) & 7, self.frames)
+    }
 }
 
 /// Type 12: slows other shots of the fighter down (`BsaRunner::RunTime`).
@@ -403,7 +415,7 @@ pub enum BsaItems {
     Screen(Vec<Timed<BsaScreen>>),
     Hp(Vec<Timed<BsaHp>>),
     Level(Vec<Timed<BsaLevel>>),
-    EffectEnd(Vec<Timed<BsaEffectEnd>>),
+    EffectHold(Vec<Timed<BsaEffectHold>>),
     Time(Vec<Timed<BsaTime>>),
     Reflect(Vec<Timed<BsaReflect>>),
     Special(Vec<Timed<BsaSpecial>>),
@@ -428,7 +440,7 @@ impl BsaItems {
             Self::Screen(_) => 8,
             Self::Hp(_) => 9,
             Self::Level(_) => 10,
-            Self::EffectEnd(_) => 11,
+            Self::EffectHold(_) => 11,
             Self::Time(_) => 12,
             Self::Reflect(_) => 13,
             Self::Special(_) => 14,
@@ -448,7 +460,7 @@ impl BsaItems {
             Self::Screen(v) => v.len(),
             Self::Hp(v) => v.len(),
             Self::Level(v) => v.len(),
-            Self::EffectEnd(v) => v.len(),
+            Self::EffectHold(v) => v.len(),
             Self::Time(v) => v.len(),
             Self::Reflect(v) => v.len(),
             Self::Special(v) => v.len(),
@@ -537,7 +549,7 @@ impl BsaEntry {
         screens: Screen(BsaScreen);
         hps: Hp(BsaHp);
         levels: Level(BsaLevel);
-        effect_ends: EffectEnd(BsaEffectEnd);
+        effect_holds: EffectHold(BsaEffectHold);
         times: Time(BsaTime);
         reflects: Reflect(BsaReflect);
         specials: Special(BsaSpecial);
@@ -831,11 +843,11 @@ fn parse_section(d: &[u8], o: usize) -> Result<BsaItems> {
             clear: u8_at(d, o + 6)?,
             unk07: u8_at(d, o + 7)?,
         })),
-        11 => items!(EffectEnd, |d, o| Ok(BsaEffectEnd {
+        11 => items!(EffectHold, |d, o| Ok(BsaEffectHold {
             package_id: i16_at(d, o)?,
             bank: i16_at(d, o + 2)?,
             effect_id: i16_at(d, o + 4)?,
-            node: i16_at(d, o + 6)?,
+            frames: i16_at(d, o + 6)?,
             flags: u32_at(d, o + 8)?,
             unk0c: u32_at(d, o + 0x0C)?,
         })),

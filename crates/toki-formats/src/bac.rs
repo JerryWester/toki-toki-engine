@@ -226,19 +226,73 @@ impl BacEffectHold {
     }
 }
 
-/// Type `0x09`: Projectile / BSA Shot (`0x40` bytes, `BacType09Projectile`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Type `0x09`: starts a shot (`0x40` bytes, `ShotNetSpawnPacket` in the
+/// decomp's `Shot/Actor.h`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BacProjectile {
     pub hdr: BacItemHeader,
-    pub bsa_entry_id: i32,
-    pub raw_0c_2b: [u8; 0x20],
-    pub shot_bank: i8,
-    pub unk2d: u8,
-    pub spawn_flags: u8,
-    pub unk2f: u8,
-    pub raw_30_33: [u8; 4],
+    /// The skill whose `.bsa` file has the entry: its id with [`Self::SKILL`],
+    /// -1 with [`Self::COMMON`], else its number among those of its kind.
+    pub skill_id: i32,
+    /// Entry of the `.bsa` file.
+    pub bsa_entry: i32,
+    /// Body slot the shot starts at.
+    pub bone: u16,
+    /// Where the shot starts: 0, 2 and 3 at the fighter's bone, 1 at the
+    /// target's, 4 where the target will be, 5 and 6 like 0 and 4 with the
+    /// offset turned to the way there.
+    pub position_mode: u8,
+    /// 0 the way of the bone, 1 at the target, 3 the way of the fighter turned
+    /// by [`Self::angles`].
+    pub direction_mode: u8,
+    pub offset: [f32; 3],
+    /// Radians.
+    pub angles: [f32; 3],
+    /// [`Self::COMMON`], [`Self::SKILL`] or [`Self::category_of`] a kind of skill.
+    pub category: i8,
+    /// How many of the fighter's shots of the file there can be; 0 for 36.
+    pub max_per_owner: u8,
+    /// See [`projectile_flags`].
+    pub flags: u16,
+    /// Strength of a shot with [`projectile_flags::HAS_HP`]. For the position
+    /// modes 4 and 6 how many frames ahead of the target it starts.
+    pub hp_or_lead: f32,
+    /// With [`projectile_flags::IN_SLOT`]: only from this many shots on.
     pub max_active: u8,
-    pub raw_35_3f: [u8; 0x0B],
+    pub unk35: [u8; 0x0B],
+}
+
+impl BacProjectile {
+    /// The file `data/skill/CMN/CMN.bsa`.
+    pub const COMMON: i8 = 0;
+    /// Any skill, by its id.
+    pub const SKILL: i8 = 3;
+
+    /// The category of the skills in one of the folders under `data/skill`
+    /// ([`crate::skill::SkillDef::kind_index`]): 5 super, 6 ultimate, 7 evasive,
+    /// 8 ki blast, 9 awoken, 12 extra.
+    pub fn category_of(kind_index: usize) -> i8 {
+        match kind_index {
+            5 => 12,
+            kind => 5 + kind as i8,
+        }
+    }
+}
+
+/// [`BacProjectile::flags`].
+pub mod projectile_flags {
+    /// The shot counts as one of the skill in use.
+    pub const IN_SLOT: u16 = 0x01;
+    pub const HAS_HP: u16 = 0x02;
+    /// Also when the frames play again.
+    pub const ON_REPLAY: u16 = 0x08;
+    /// One for every other fighter.
+    pub const FOR_EACH: u16 = 0x10;
+    pub const REFLECTABLE: u16 = 0x20;
+    /// Leaves out the scale of the bone.
+    pub const UNSCALED: u16 = 0x40;
+    /// Keeps its place in front of the fighter while it follows.
+    pub const KEEPS_PLACE: u16 = 0x80;
 }
 
 /// Type `0x0A`: Camera (`0x4C` bytes).
@@ -899,23 +953,30 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let o = base + i * 0x40;
-                let mut raw_0c_2b = [0u8; 0x20];
-                raw_0c_2b.copy_from_slice(slice_at(d, o + 0x0C, 0x20)?);
-                let mut raw_30_33 = [0u8; 4];
-                raw_30_33.copy_from_slice(slice_at(d, o + 0x30, 4)?);
-                let mut raw_35_3f = [0u8; 0x0B];
-                raw_35_3f.copy_from_slice(slice_at(d, o + 0x35, 0x0B)?);
+                let floats = |at: usize| -> Result<[f32; 3]> {
+                    Ok([
+                        f32_at(d, o + at)?,
+                        f32_at(d, o + at + 4)?,
+                        f32_at(d, o + at + 8)?,
+                    ])
+                };
+                let mut unk35 = [0u8; 0x0B];
+                unk35.copy_from_slice(slice_at(d, o + 0x35, 0x0B)?);
                 out.push(BacProjectile {
                     hdr: BacItemHeader::parse(d, o)?,
-                    bsa_entry_id: i32_at(d, o + 0x08)?,
-                    raw_0c_2b,
-                    shot_bank: u8_at(d, o + 0x2C)? as i8,
-                    unk2d: u8_at(d, o + 0x2D)?,
-                    spawn_flags: u8_at(d, o + 0x2E)?,
-                    unk2f: u8_at(d, o + 0x2F)?,
-                    raw_30_33,
+                    skill_id: i32_at(d, o + 0x08)?,
+                    bsa_entry: i32_at(d, o + 0x0C)?,
+                    bone: u16_at(d, o + 0x10)?,
+                    position_mode: u8_at(d, o + 0x12)?,
+                    direction_mode: u8_at(d, o + 0x13)?,
+                    offset: floats(0x14)?,
+                    angles: floats(0x20)?,
+                    category: u8_at(d, o + 0x2C)? as i8,
+                    max_per_owner: u8_at(d, o + 0x2D)?,
+                    flags: u16_at(d, o + 0x2E)?,
+                    hp_or_lead: f32_at(d, o + 0x30)?,
                     max_active: u8_at(d, o + 0x34)?,
-                    raw_35_3f,
+                    unk35,
                 });
             }
             Ok(BacTypeItems::Projectile(out))

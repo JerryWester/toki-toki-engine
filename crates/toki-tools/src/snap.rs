@@ -6,10 +6,14 @@
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
-//!           [--no-culling] [--profile FRAMES] [--hud]
+//!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S]
+//!           [--lock-on X,Y,Z]
 //! ```
 //!
-//! `--hud` adds the battle HUD, with the numbers of a new training battle.
+//! `--hud` adds the battle HUD, with the numbers of a new training battle and
+//! the game's bars from the `data1.cpk` beside the CPK. `--hud-state 0.4,0.6,0.3`
+//! shows both fighters just after they dropped to these shares of their health,
+//! ki and stamina; without stamina they are in a stamina break.
 //!
 //! `--mod` names a folder of loose files that replace those under `data/`
 //! in the CPK, laid out the same way (`DIR/chara/GOK/...`).
@@ -34,19 +38,25 @@ use toki_formats::dds;
 use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
 use toki_formats::fmp::Fmp;
+use toki_formats::hci::CharaImages;
+use toki_formats::png;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage, map_path};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
+use toki_render::gauge::{GaugeArt, Gauges};
+use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::hud::{self, HudPass};
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
+use toki_render::low_rez::{LowRezPass, SubScene};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
 use toki_render::reflection::ReflectionMap;
 use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
+use toki_render::sprite::SpritePass;
 use toki_render::sspl::{SsplPass, has_stage_lights};
 use toki_render::stage::StageGpu;
 use toki_render::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
@@ -126,6 +136,45 @@ fn load_stage(game: &mut GameFiles, code: &str) -> Result<StageAsset, Error> {
     Ok(stage)
 }
 
+/// The game's bars, from the `data1.cpk` beside `data.cpk`.
+fn gauge_art(cpk_path: &Path) -> Result<GaugeArt, Error> {
+    let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let [ems, emb] = GaugeArt::PATHS.map(|p| cpk.read(p));
+    let mut art = GaugeArt::parse(&ems?, &emb?)?;
+    let mut images = CharaImages::default();
+    for path in CharaImages::paths() {
+        images.add(&cpk.read(&path)?)?;
+    }
+    // The player is Goku in his first costume.
+    let emb = cpk.read(&CharaImages::texture_path("GOK"))?;
+    art.read_portrait(0, &images, (0, 0), &emb)?;
+    Ok(art)
+}
+
+fn lock_cursor_art(cpk_path: &Path) -> Result<LockCursorArt, Error> {
+    let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let [ems, emb] = LockCursorArt::PATHS.map(|p| cpk.read(p));
+    Ok(LockCursorArt::parse(&ems?, &emb?)?)
+}
+
+/// Gives both fighters these shares of their health, ki and stamina.
+fn set_hud_state(world: &mut BattleWorld, state: Vec3) {
+    for f in &mut world.fighters {
+        // Goku's at level 199.
+        (f.max_health, f.max_ki, f.max_stamina) = (4995.0, 1194.0, 1295.0);
+        f.health = f.max_health * state.x;
+        f.ki = f.max_ki * state.y;
+        f.stamina = f.max_stamina * state.z;
+        if f.stamina <= 0.0 {
+            f.stats
+                .start_stamina_break(0.0, &mut f.stamina, f.max_stamina);
+            f.stamina = f.max_stamina * 0.5;
+        }
+    }
+}
+
 fn main() -> Result<(), Error> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
@@ -148,6 +197,8 @@ fn main() -> Result<(), Error> {
     let mut shadows = true;
     let mut culling = true;
     let mut show_hud = false;
+    let mut hud_state: Option<Vec3> = None;
+    let mut lock_target: Option<Vec3> = None;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
     let mut vfx_spec: Option<(String, u32, u32)> = None;
@@ -170,6 +221,13 @@ fn main() -> Result<(), Error> {
             "--no-shadows" => shadows = false,
             "--no-culling" => culling = false,
             "--hud" => show_hud = true,
+            "--hud-state" => {
+                show_hud = true;
+                hud_state = Some(vec3(&args.next().ok_or("--hud-state H,K,S")?)?);
+            }
+            "--lock-on" => {
+                lock_target = Some(vec3(&args.next().ok_or("--lock-on X,Y,Z")?)?);
+            }
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
             "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
             "--vfx" => {
@@ -220,7 +278,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--lock-on X,Y,Z]"
         );
         std::process::exit(2);
     };
@@ -281,7 +339,7 @@ fn main() -> Result<(), Error> {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: &[],
+            view_formats: &[format.remove_srgb_suffix()],
             texture_binding_view_dimension: None,
         })
     };
@@ -419,7 +477,7 @@ fn main() -> Result<(), Error> {
         gpu.play_clip(cid, true, false, 0.0);
     }
     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), at);
-    gpu.update_pose(&queue, model, 0.0, frame);
+    gpu.update_pose(&queue, model, 0.0, glam::Quat::IDENTITY, frame);
 
     let mut vfx = VfxSystem::new(&device, &queue, &targets);
     let vfx_camera = VfxCamera::from_view_proj(view, projection, eye);
@@ -441,15 +499,15 @@ fn main() -> Result<(), Error> {
         let mut cur_at = at - vfx_vel * (*ticks as f32);
         let make_owner = |pos: Vec3, gpu: &mut CharaGpu| {
             let m = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), pos);
-            gpu.update_pose(&queue, m, 0.0, frame);
+            gpu.update_pose(&queue, m, 0.0, glam::Quat::IDENTITY, frame);
             let fwd = (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize();
             let bones = gpu.bone_world_matrices();
             let mut map = HashMap::new();
             map.insert(
                 0u32,
                 VfxOwnerState {
-                    fighter_id: 0,
                     world_matrix: m,
+                    rotation: Quat::from_rotation_y(yaw.to_radians()),
                     position: pos + Vec3::Y * 0.9,
                     forward: fwd,
                     up: Vec3::Y,
@@ -568,6 +626,7 @@ fn main() -> Result<(), Error> {
     let sspl_active = has_stage_lights(&dyn_lights);
     let mut post = PostPass::new(&device, COLOR, w, h);
     let sub_buffer_pass = CharaSubBufferPass::new(&device, w, h);
+    let low_rez = LowRezPass::new(&device, w, h, &depth_only_view);
     let correction = if color_correction {
         post::color_correction(&lighting.color_correction)
     } else {
@@ -587,7 +646,7 @@ fn main() -> Result<(), Error> {
     let scene_glare = post.glare_view();
     // The frame of `Renderer::render`, cut into parts that can be timed.
     type Part<'a> = (&'a str, &'a dyn Fn(&mut wgpu::CommandEncoder));
-    let parts: [Part; 10] = [
+    let parts: [Part; 11] = [
         ("shadows", &|e| {
             let mut pass = shadow_map.begin(&queue, e, &scene.shadow, time);
             if shadows {
@@ -654,11 +713,18 @@ fn main() -> Result<(), Error> {
             if let Some(s) = stage {
                 s.draw_transparent(&mut pass, &camera_bg, eye);
             }
-            vfx.draw(&mut pass);
+            vfx.draw(&mut pass, SubScene::Main);
         }),
         ("effect lights", &|e| {
             if sspl_active {
                 sspl.draw(&queue, e, scene_color, &depth_view, &scene, &dyn_lights);
+            }
+        }),
+        ("soft effects", &|e| {
+            if vfx.has_low_rez_draws() {
+                low_rez.draw(e, scene_color, scene_glare, |pass, sub_scene| {
+                    vfx.draw(pass, sub_scene);
+                });
             }
             if sub_buffer_params.merges_last {
                 sub_buffer_pass.merge(e, scene_color, scene_glare, true);
@@ -690,8 +756,56 @@ fn main() -> Result<(), Error> {
         }
     }
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    if let Some(target) = lock_target {
+        // The character aims at a point, and has done so for a while.
+        let art = lock_cursor_art(Path::new(cpk_path))?;
+        let gamma = COLOR.remove_srgb_suffix();
+        let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+        let mut cursor = LockCursor::new(art);
+        let mut world = BattleWorld::new_training_arena();
+        let own = gpu.chest_position().unwrap_or(at + Vec3::Y * 0.9);
+        for ticks in [0, 120] {
+            world.tick += ticks;
+            cursor.update(&world, 0, &[own, target], projection * view, (w, h));
+        }
+        let view = color.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gamma),
+            ..Default::default()
+        });
+        let sprites = cursor.sprites((w, h));
+        pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+    }
     if show_hud {
-        let text = hud::battle_text(&BattleWorld::new_training_arena(), 0);
+        let mut world = BattleWorld::new_training_arena();
+        let text = match gauge_art(Path::new(cpk_path)) {
+            Ok(art) => {
+                let gamma = COLOR.remove_srgb_suffix();
+                let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+                let mut gauges = Gauges::new(art);
+                let mut wait = |world: &mut BattleWorld, ticks| {
+                    world.tick += ticks;
+                    gauges.update(world, 0);
+                };
+                wait(&mut world, 0);
+                wait(&mut world, 60);
+                if let Some(state) = hud_state {
+                    set_hud_state(&mut world, state);
+                    wait(&mut world, 1);
+                    wait(&mut world, 12);
+                }
+                let view = color.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(gamma),
+                    ..Default::default()
+                });
+                let sprites = gauges.sprites((w, h));
+                pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+                gauges.text()
+            }
+            Err(e) => {
+                log::warn!("no HUD art: {e}");
+                hud::battle_text(&world, 0)
+            }
+        };
         HudPass::new(&device, COLOR).draw(
             &device,
             &queue,
@@ -733,35 +847,7 @@ fn main() -> Result<(), Error> {
         let start = (y * row) as usize;
         rgba.extend_from_slice(&data[start..start + (w * 4) as usize]);
     }
-    std::fs::write(out_path, png(w, h, &rgba))?;
+    std::fs::write(out_path, png::encode(w, h, &rgba))?;
     log::info!("wrote {out_path}");
     Ok(())
-}
-
-/// A minimal RGBA8 PNG encoder.
-fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(rgba.len() + h as usize);
-    for line in rgba.chunks((w * 4) as usize) {
-        raw.push(0);
-        raw.extend_from_slice(line);
-    }
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |tag: &[u8; 4], body: &[u8]| {
-        out.extend((body.len() as u32).to_be_bytes());
-        let mut c = tag.to_vec();
-        c.extend_from_slice(body);
-        out.extend_from_slice(&c);
-        out.extend(toki_formats::emz::crc32(&c).to_be_bytes());
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend(w.to_be_bytes());
-    ihdr.extend(h.to_be_bytes());
-    ihdr.extend([8, 6, 0, 0, 0]);
-    chunk(b"IHDR", &ihdr);
-    chunk(
-        b"IDAT",
-        &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
-    );
-    chunk(b"IEND", &[]);
-    out
 }

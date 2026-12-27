@@ -305,6 +305,20 @@ impl DamageState {
         self.push_active = true;
     }
 
+    /// Whether hits of this kind do nothing for now (`Mob +0x1e9c`). Any other
+    /// kind ends that.
+    pub(crate) fn ignores(&mut self, code: u16) -> bool {
+        if self.ignored_code_frames <= 0.0 {
+            return false;
+        }
+        if self.ignored_code == i32::from(code) {
+            return true;
+        }
+        self.ignored_code = -1;
+        self.ignored_code_frames = 0.0;
+        false
+    }
+
     /// Raises `hitstop_frames` if `frames` is greater (`MobRaise`).
     pub fn raise_hitstop(&mut self, frames: f32) {
         if frames > self.hitstop_frames {
@@ -807,6 +821,19 @@ impl Fighter {
             || self.mob_action.active_invulnerability() == Some(invuln_type::FULL)
     }
 
+    /// Whether a hit of this kind without damage or flags gets past the armour.
+    pub(crate) fn reacts_to(&self, code: u16) -> bool {
+        let mut hit = TakenHit {
+            code,
+            damage: 0.0,
+            recover_rate: 0.0,
+            armored: false,
+            clears_recoverable: true,
+        };
+        apply_armor(self, 0, &mut hit);
+        !hit.armored
+    }
+
     /// `Mob::Func0EB1C0`: ticks down hitstop and sets `damage.in_hitstop`.
     /// Returns `true` when this tick is frozen by hitstop.
     pub(crate) fn tick_hitstop(&mut self) -> bool {
@@ -995,12 +1022,8 @@ impl BattleWorld {
                 if !victim.in_air() && victim.stats.ko && sub.damage_type <= damage_type::NORMAL {
                     continue;
                 }
-                if victim.damage.ignored_code_frames > 0.0 {
-                    if victim.damage.ignored_code == i32::from(sub.damage_type) {
-                        continue;
-                    }
-                    victim.damage.ignored_code = -1;
-                    victim.damage.ignored_code_frames = 0.0;
+                if victim.damage.ignores(sub.damage_type) {
+                    continue;
                 }
                 let mut taken = TakenHit {
                     code: sub.damage_type,
@@ -1026,17 +1049,18 @@ impl BattleWorld {
             };
             taken.clears_recoverable = clears_recoverable;
             let resolved = self.apply_hit_to_victim(hit, sub, taken);
+            if let Some(hit) = &hit.shot
+                && let Some(shot) = self.shots.iter_mut().find(|s| s.id == hit.id)
+            {
+                shot.on_hit_reaction(resolved.guarded || resolved.super_armored);
+            }
             self.resolved_hits.push(resolved);
         }
     }
 
     /// The hit's own version of its BDM entry, before the tables for special cases.
     fn first_sub_entry(&self, hit: &HitResult) -> Option<BdmSubEntry> {
-        self.fighters
-            .get(hit.attacker)?
-            .mob_action
-            .active_bac()
-            .bdm(hit.bank, hit.skill_slot)?
+        self.hit_bdm(hit)?
             .find(hit.bdm_entry_id as i32)?
             .sub_entries
             .get(hit.bdm_state as usize)
@@ -1052,6 +1076,7 @@ impl BattleWorld {
             self.fighters.get(victim_idx)?,
             raw,
             hit.skill_slot,
+            hit.shot.as_ref().map(|s| s.attack),
         ))
     }
 
@@ -1062,10 +1087,7 @@ impl BattleWorld {
         hit: &HitResult,
         victim_idx: usize,
     ) -> Option<BdmSubEntry> {
-        self.fighters[hit.attacker]
-            .mob_action
-            .active_bac()
-            .bdm(hit.bank, hit.skill_slot)?
+        self.hit_bdm(hit)?
             .find(self.counting_entry(hit, victim_idx)?)?
             .sub_entries
             .get(hit.bdm_state as usize)
@@ -1083,10 +1105,7 @@ impl BattleWorld {
             (sub.break_table() >= 0 && victim.stats.is_stamina_broken()).then(|| sub.break_table())
         };
         // A table that the file does not have leaves the first entry.
-        let bdm = self.fighters[hit.attacker]
-            .mob_action
-            .active_bac()
-            .bdm(hit.bank, hit.skill_slot)?;
+        let bdm = self.hit_bdm(hit)?;
         Some(
             table
                 .map(i32::from)
@@ -1106,20 +1125,26 @@ impl BattleWorld {
 
     /// `Mob::vf28` for the attacker and `Mob::vf70` for the victim: which of
     /// the attack and defence values count depends on what the hit belongs to:
-    /// a skill's kind, or a blow. Projectiles outside of skills have values of
-    /// their own.
-    fn compute_hit_damage(attacker: &Fighter, victim: &Fighter, raw: f32, skill_slot: i32) -> f32 {
-        let ki_blast = usize::try_from(skill_slot).is_ok_and(|slot| {
-            let bac = attacker.mob_action.active_bac();
-            matches!(bac.skill_info.get(slot), Some(Some(s)) if s.is_ki_blast)
-        });
-        let scale = |rates: &HitRates| match (skill_slot < 0, ki_blast) {
-            (true, _) => rates.basic_melee,
-            (_, false) => rates.strike_super,
-            (_, true) => rates.ki_blast_super,
+    /// a skill's kind, or a blow. A shot brings its attack value along
+    /// (`shot_attack`); outside of skills it meets a defence of its own.
+    fn compute_hit_damage(
+        attacker: &Fighter,
+        victim: &Fighter,
+        raw: f32,
+        skill_slot: i32,
+        shot_attack: Option<f32>,
+    ) -> f32 {
+        const KI_BLAST_SLOT: i32 = 7;
+        let rates = &victim.stats.defense_scale;
+        let skill_rate = attacker.rate_for(rates, skill_slot);
+        let (value, rate) = match shot_attack {
+            Some(value) if matches!(skill_slot, -1 | KI_BLAST_SLOT) => {
+                (value, rates.basic_ki_blast)
+            }
+            Some(value) => (value, skill_rate),
+            None => (attacker.blow_attack(skill_slot), skill_rate),
         };
-        let attack = attacker.stats.attack_melee * scale(&attacker.stats.attack_scale);
-        calc_damage(attack, raw, victim.stats.defense) * scale(&victim.stats.defense_scale)
+        calc_damage(value, raw, victim.stats.defense) * rate
     }
 
     fn apply_hit_to_victim(
@@ -1227,8 +1252,14 @@ impl BattleWorld {
         }
 
         // Attacker Ki gain (`Mob::vf75` line 8459: normal attacks only, skill_slot < 0).
-        if hit.skill_slot < 0 {
-            let a = &mut self.fighters[attacker_idx];
+        // Shots: unless their fighter is in a super or ultimate by now.
+        let a = &mut self.fighters[attacker_idx];
+        a.shooting.links.push(hit.skill_slot);
+        let gains = match hit.shot {
+            Some(_) => !(0..=5).contains(&a.mob_action.active_skill_slot()),
+            None => hit.skill_slot < 0,
+        };
+        if gains {
             let gain = raw * a.stats.ki_gain_rate * 0.125;
             crate::mob_stats::MobStats::add_ki(&mut a.ki, a.max_ki, gain);
         }
@@ -1396,6 +1427,37 @@ impl BattleWorld {
 }
 
 impl Fighter {
+    /// Whichever of `rates` counts for blows of this fighter's skill in `slot`,
+    /// or outside of skills (-1).
+    fn rate_for(&self, rates: &HitRates, slot: i32) -> f32 {
+        if slot < 0 {
+            return rates.basic_melee;
+        }
+        let bac = self.mob_action.active_bac();
+        match bac.skill_info.get(slot as usize) {
+            Some(Some(skill)) if skill.is_ki_blast => rates.ki_blast_super,
+            _ => rates.strike_super,
+        }
+    }
+
+    /// `Mob::vf28`: the attack value of a blow.
+    pub(crate) fn blow_attack(&self, skill_slot: i32) -> f32 {
+        self.stats.attack_melee * self.rate_for(&self.stats.attack_scale, skill_slot)
+    }
+
+    /// `Mob::vf29`: the attack value of a shot that starts now.
+    pub(crate) fn shot_attack(&self) -> f32 {
+        const KI_BLAST_SLOT: i32 = 7;
+        let (value, rates) = (self.stats.attack_ki, &self.stats.attack_scale);
+        if !matches!(self.state.id, MobStateId::Skill | MobStateId::LockSkill) {
+            return value;
+        }
+        match self.mob_action.active_skill_slot() {
+            -1 | KI_BLAST_SLOT => value * rates.basic_ki_blast,
+            slot => value * self.rate_for(rates, slot),
+        }
+    }
+
     /// Transitions into `target_state` and sets up push / launch / pull physics
     /// from `sub`.
     pub(crate) fn enter_damage_state(
@@ -1718,7 +1780,7 @@ mod tests {
         }
         f.set_bac(Arc::new(set));
         let (a, b) = (&w.fighters[0], &w.fighters[1]);
-        let damage = |slot| BattleWorld::compute_hit_damage(a, b, 100.0, slot);
+        let damage = |slot| BattleWorld::compute_hit_damage(a, b, 100.0, slot, None);
         assert_eq!(damage(0), damage(-1) * 2.0);
         assert_eq!(damage(1), damage(-1) * 3.0);
     }

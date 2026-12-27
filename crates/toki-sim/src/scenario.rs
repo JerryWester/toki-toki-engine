@@ -8,10 +8,14 @@ use std::sync::Arc;
 use glam::Vec3;
 use toki_formats::bac::{
     BacAnimation, BacBcmCallback, BacEntry, BacFile, BacHitbox, BacItemHeader, BacMovement,
-    BacTypeItems,
+    BacProjectile, BacTypeItems, projectile_flags,
 };
 use toki_formats::bcm::BcmFile;
 use toki_formats::bdm::{BDM_ENTRY_SIZE, BDM_SUB_ENTRY_COUNT, BDM_SUB_ENTRY_SIZE, BdmFile};
+use toki_formats::bsa::{
+    BsaClash, BsaEffectStart, BsaEntry, BsaFile, BsaFrames, BsaHit, BsaItems, BsaMove, BsaShape,
+    BsaVolume, Timed, entry_flags, move_flags, volume_flags,
+};
 use toki_formats::ean::{EanNode, KeyframeTrack};
 use toki_formats::esk::{Bone, BoneTransform, Esk};
 
@@ -263,6 +267,17 @@ pub fn demo_bac() -> BacFile {
                     accel: [0.0, 0.0, 0.03],
                 }]));
             }
+            if let Some(entry) = demo_shot::entry_of(i) {
+                types.push(BacTypeItems::Projectile(vec![BacProjectile {
+                    hdr: hdr(8, 1),
+                    skill_id: -1,
+                    bsa_entry: entry,
+                    direction_mode: 3,
+                    offset: [0.0, 1.0, -0.5],
+                    flags: projectile_flags::IN_SLOT,
+                    ..Default::default()
+                }]));
+            }
             BacEntry {
                 index: i,
                 flags: 0,
@@ -274,6 +289,144 @@ pub fn demo_bac() -> BacFile {
     BacFile {
         header_floats: DEMO_PARAMS,
         entries,
+    }
+}
+
+/// Entries of [`demo_bsa`].
+pub mod demo_shot {
+    pub const BALL: usize = 0;
+    pub const BEAM: usize = 1;
+    pub const BLAST: usize = 2;
+
+    /// What action `action` of [`super::demo_bac`] shoots.
+    pub fn entry_of(action: usize) -> Option<i32> {
+        match action {
+            50 => Some(BALL as i32),
+            60 => Some(BEAM as i32),
+            _ => None,
+        }
+    }
+}
+
+/// A `CMN.bsa` stand-in with one of each: a ball that homes in and blows up on
+/// contact, a beam that hits several times, and the explosion. Made up.
+pub fn demo_bsa() -> BsaFile {
+    fn at<T>(first: i16, last: i16, item: T) -> Vec<Timed<T>> {
+        let frames = BsaFrames { first, last };
+        vec![Timed { frames, item }]
+    }
+    let volume = |shape, flags| BsaVolume {
+        shape,
+        unk02: 0,
+        flags,
+        offset: [0.0; 3],
+    };
+    let hit = |shape, flags, hits, power| BsaHit {
+        volume: volume(shape, flags),
+        hits,
+        attribute: 0,
+        power,
+        target_flags: 0,
+        unk35: [0; 5],
+        damage: 50,
+        next_damage: 51,
+        last_damage: 52,
+    };
+    let go = |flags, speed, rate| BsaMove {
+        mode: 0,
+        node: 0,
+        flags,
+        speed,
+        dir: [0.0; 3],
+        turn_rate: [rate; 3],
+        far_distance: 0.0,
+        near_distance: 0.0,
+        max_angle: 0.0,
+        min_angle: 0.0,
+    };
+    let entry = |flags, end, next_contact, sections| {
+        Some(BsaEntry {
+            unk00: 0,
+            flags,
+            unk14: 0,
+            end,
+            loop_start: 0,
+            next: -1,
+            next_stage: next_contact,
+            next_hit: next_contact,
+            next_ground: next_contact,
+            offset: [0.0; 3],
+            stage_effects: Vec::new(),
+            stage_sounds: Vec::new(),
+            sections,
+        })
+    };
+    let shows = |effect_id| {
+        let effect = BsaEffectStart {
+            bank: 0,
+            package_id: 0,
+            effect_id,
+            node: -1,
+            flags: 0,
+            offset: [0.0; 3],
+        };
+        BsaItems::EffectStart(at(0, 0, effect))
+    };
+    let ball = BsaShape::Sphere { radius: 0.4 };
+    let beam = BsaShape::Capsule {
+        radius: 0.5,
+        from: [0.0; 3],
+        to: [0.0; 3],
+    };
+    let blast = BsaShape::Sphere { radius: 1.5 };
+    let blast_entry = demo_shot::BLAST as i16;
+    let mut ball_moves = at(0, 0, go(move_flags::SPREAD, 25.0, 0.0));
+    ball_moves[0].item.max_angle = 5.0;
+    ball_moves.extend(at(4, 0, go(move_flags::HOMING_START, 60.0, 0.1)));
+    BsaFile {
+        entries: vec![
+            entry(
+                entry_flags::END_ON_HIT | entry_flags::END_ON_STAGE,
+                60,
+                blast_entry,
+                vec![
+                    BsaItems::Move(ball_moves),
+                    BsaItems::Hit(at(0, 60, hit(ball, 0, 1, 50))),
+                    BsaItems::Clash(at(
+                        0,
+                        60,
+                        BsaClash {
+                            volume: volume(ball, 0),
+                            unk30: 0,
+                            power: 50,
+                            damage: 50,
+                            unk36: 0,
+                        },
+                    )),
+                    shows(0),
+                ],
+            ),
+            entry(
+                entry_flags::END_ON_STAGE,
+                50,
+                blast_entry,
+                vec![
+                    BsaItems::Move(at(0, 0, go(0, 40.0, 0.0))),
+                    BsaItems::Hit(at(0, 50, hit(beam, volume_flags::FROM_START, 4, 100))),
+                    shows(1),
+                ],
+            ),
+            entry(
+                0,
+                12,
+                -1,
+                vec![
+                    BsaItems::Move(at(0, 0, go(0, 0.0, 0.0))),
+                    BsaItems::Hit(at(1, 6, hit(blast, 0, 1, 0))),
+                    shows(2),
+                ],
+            ),
+        ],
     }
 }
 
@@ -514,6 +667,7 @@ pub fn demo_bac_set() -> BacSet {
     set.chara_anims = Some(demo_chara_anims(&rig));
     set.rig = Some(rig);
     set.chara_bdm = Some(demo_bdm());
+    set.set_common_shots(demo_bsa(), Some(demo_bdm()));
     // The demo keeps its movement actions in the CMN slot.
     set.share_base = crate::mob_action::SLOT_BASE_IDS[slot::CMN];
     set

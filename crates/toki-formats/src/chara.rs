@@ -23,6 +23,10 @@ use crate::esk::Esk;
 use crate::skill::{CustomSkillFile, SkillAsset, SkillDef, SkillNames, SkillOwner};
 use crate::{FormatError, Result};
 
+/// The shots that every character has, and their damage.
+pub const CMN_BSA_PATH: &str = "data/skill/CMN/CMN.bsa";
+pub const CMN_SHOT_BDM_PATH: &str = "data/skill/CMN/CMN_PLAYER.shot.bdm";
+
 const CHARA_ROOT: &str = "data/chara";
 /// The root every character and part skeleton has.
 const ROOT_BONE: &str = "b_C_Base";
@@ -99,6 +103,9 @@ pub struct CharaDef {
     pub bdm: Option<String>,
     /// `CMN/CMN.bdm`: the same for shared hitboxes (BDM bank 0).
     pub cmn_bdm: Option<String>,
+    /// The shots that every character has, ki blasts mostly, and their damage.
+    pub cmn_bsa: Option<String>,
+    pub cmn_shot_bdm: Option<String>,
     /// `{code}.cam.ean`: the cameras of the character's own moves.
     pub cam_ean: Option<String>,
     /// `CMN/CMN.cam.ean`: cameras every character's moves use.
@@ -154,6 +161,8 @@ impl CharaDef {
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
             bdm: exists(&bdm).then_some(bdm),
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
+            cmn_bsa: exists(CMN_BSA_PATH).then(|| CMN_BSA_PATH.to_owned()),
+            cmn_shot_bdm: exists(CMN_SHOT_BDM_PATH).then(|| CMN_SHOT_BDM_PATH.to_owned()),
             cam_ean: exists(&cam_ean).then_some(cam_ean),
             cmn_cam_ean: exists(&cmn_cam_ean).then_some(cmn_cam_ean),
             skills: Default::default(),
@@ -190,6 +199,8 @@ impl CharaDef {
             &self.cmn_ean,
             &self.bdm,
             &self.cmn_bdm,
+            &self.cmn_bsa,
+            &self.cmn_shot_bdm,
             &self.cam_ean,
             &self.cmn_cam_ean,
         ]
@@ -513,6 +524,9 @@ pub struct CharaAsset {
     pub bdm: Option<crate::bdm::BdmFile>,
     /// Parsed `CMN.bdm`.
     pub cmn_bdm: Option<crate::bdm::BdmFile>,
+    /// The parsed shots that every character has, and their damage.
+    pub cmn_bsa: Option<crate::bsa::BsaFile>,
+    pub cmn_shot_bdm: Option<crate::bdm::BdmFile>,
     /// Parsed `{code}.cam.ean` and `CMN.cam.ean` (cameras of moves).
     pub cam_ean: Option<Ean>,
     pub cmn_cam_ean: Option<Ean>,
@@ -856,6 +870,12 @@ pub fn build_character<'a>(
     };
     let bdm = parse_bdm(def.bdm.as_deref());
     let cmn_bdm = parse_bdm(def.cmn_bdm.as_deref());
+    let cmn_shot_bdm = parse_bdm(def.cmn_shot_bdm.as_deref());
+    let cmn_bsa = def.cmn_bsa.as_deref().and_then(|path| {
+        crate::bsa::BsaFile::parse(files(path)?)
+            .inspect_err(|err| warnings.push(format!("{path}: {err}")))
+            .ok()
+    });
     let mut parse_ean = |path: Option<&str>| {
         let path = path?;
         let bytes = files(path)?;
@@ -891,6 +911,8 @@ pub fn build_character<'a>(
         cmn_ean,
         bdm,
         cmn_bdm,
+        cmn_bsa,
+        cmn_shot_bdm,
         cam_ean,
         cmn_cam_ean,
         skills,

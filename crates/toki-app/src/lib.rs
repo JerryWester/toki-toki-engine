@@ -6,6 +6,8 @@ mod online;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
 mod shader_store;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
 mod stage_loader;
 
 use std::collections::HashSet;
@@ -28,8 +30,8 @@ use toki_render::Renderer;
 use toki_sim::Simulation;
 use toki_sim::{
     BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
-    CameraStick, CameraSystem, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew, PlayerInput,
-    SpawnTransform,
+    CameraStage, CameraStick, CameraSystem, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew,
+    PlayerInput, SpawnTransform,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -301,105 +303,8 @@ impl App {
 
         // A stage change starts the battle over.
         self.world = new_world(&self.controls);
-        let setup = stage_loader::prepare(&bundle.stage);
-        let mut camera_params = CameraParams::STAND_IN;
-        self.world
-            .apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
-                bundle.stage.markers.get(name).map(|m| SpawnTransform {
-                    position: Vec3::from(m.position),
-                    forward: Vec3::from(m.forward),
-                })
-            });
-        let player_id = self.world.fighters[self.local_player].id;
-        for (fighter_id, chara) in &bundle.characters {
-            let Some(fighter) = self.world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
-                continue;
-            };
-            if chara.body_height > 0.0 && chara.body_radius > 0.0 {
-                fighter.body = toki_sim::Body {
-                    height: chara.body_height,
-                    radius: chara.body_radius,
-                };
-            }
-            if chara.view_height > 0.0 {
-                fighter.view_height = chara.view_height;
-            }
-            if chara.reach > 0.0 {
-                fighter.reach = chara.reach;
-            }
-            let camera = bundle.camera.as_ref();
-            match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
-                Some((size, params)) => {
-                    fighter.size_class = size;
-                    if *fighter_id == player_id {
-                        camera_params = params;
-                    }
-                }
-                None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
-            }
-            match camera.and_then(|c| Some((c.stats(&chara.code, chara.costume)?, c.setting))) {
-                Some((stats, setting)) => fighter.set_stats(&stats, &setting),
-                None => log::warn!("{}: no stats; using stand-ins", fighter.name),
-            }
-            match &chara.bcm {
-                Some(bcm) => {
-                    log::info!(
-                        "{}: {}_PLAYER.bcm with {} command entries",
-                        fighter.name,
-                        chara.code,
-                        bcm.entries.len()
-                    );
-                    let mut bcm = BcmSet::with_base(bcm.clone());
-                    for (slot, skill) in chara.skills.iter().enumerate() {
-                        bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
-                    }
-                    fighter.set_bcm(Arc::new(bcm));
-                }
-                None => log::warn!(
-                    "{}: no {}_PLAYER.bcm; commands disabled",
-                    fighter.name,
-                    chara.code
-                ),
-            }
-            let mut bac = BacSet::default();
-            bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
-            bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
-            let rig = toki_sim::Rig::from_esk(&chara.skeleton);
-            let bank = |ean: &Option<toki_formats::ean::Ean>| {
-                ean.as_ref()
-                    .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
-            };
-            bac.cmn_anims = bank(&chara.cmn_ean);
-            bac.chara_anims = bank(&chara.ean);
-            for (slot, skill) in chara.skills.iter().enumerate() {
-                if let Some(skill) = skill {
-                    bac.set_skill(slot, skill, Some(&rig));
-                }
-            }
-            bac.rig = Some(rig);
-            let cameras = |ean: &Option<toki_formats::ean::Ean>| {
-                ean.as_ref().map(toki_sim::CameraBank::from_ean)
-            };
-            bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
-            bac.chara_cameras = cameras(&chara.cam_ean);
-            bac.cmn_bdm = chara.cmn_bdm.clone();
-            bac.chara_bdm = chara.bdm.clone();
-            if bac.chara_bdm.is_none() {
-                log::warn!(
-                    "{}: no {}_PLAYER.bdm; its own hitboxes do nothing",
-                    fighter.name,
-                    chara.code
-                );
-            }
-            if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
-                log::warn!(
-                    "{}: no {}_PLAYER.bac; commands start no actions",
-                    fighter.name,
-                    chara.code
-                );
-            }
-            fighter.set_bac(Arc::new(bac));
-        }
+        let (camera_params, camera_stage) =
+            set_up_battle(&mut self.world, &bundle, self.local_player);
 
         #[cfg(not(target_arch = "wasm32"))]
         if self.online_settings.is_none()
@@ -413,7 +318,7 @@ impl App {
         self.camera
             .snap_to_world(&view.fighters, view.player_index, view.lock_on_target);
         self.battle_cameras
-            .set_stage(camera_params, Arc::new(setup.camera));
+            .set_stage(camera_params, Arc::new(camera_stage));
         self.battle_cameras.reset(&view);
         self.show_battle_camera();
         for fighter in &self.world.fighters {
@@ -862,6 +767,116 @@ impl App {
     }
 }
 
+/// Gives the fighters of a new battle their files and puts them on the stage. Returns what the
+/// camera of the fighter `local_player` needs.
+fn set_up_battle(
+    world: &mut BattleWorld,
+    bundle: &BattleBundle,
+    local_player: usize,
+) -> (CameraParams, CameraStage) {
+    let setup = stage_loader::prepare(&bundle.stage);
+    let mut camera_params = CameraParams::STAND_IN;
+    world.apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
+        bundle.stage.markers.get(name).map(|m| SpawnTransform {
+            position: Vec3::from(m.position),
+            forward: Vec3::from(m.forward),
+        })
+    });
+    let player_id = world.fighters[local_player].id;
+    for (fighter_id, chara) in &bundle.characters {
+        let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
+            continue;
+        };
+        if chara.body_height > 0.0 && chara.body_radius > 0.0 {
+            fighter.body = toki_sim::Body {
+                height: chara.body_height,
+                radius: chara.body_radius,
+            };
+        }
+        if chara.view_height > 0.0 {
+            fighter.view_height = chara.view_height;
+        }
+        if chara.reach > 0.0 {
+            fighter.reach = chara.reach;
+        }
+        let camera = bundle.camera.as_ref();
+        match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
+            Some((size, params)) => {
+                fighter.size_class = size;
+                if *fighter_id == player_id {
+                    camera_params = params;
+                }
+            }
+            None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
+        }
+        match camera.and_then(|c| Some((c.stats(&chara.code, chara.costume)?, c.setting))) {
+            Some((stats, setting)) => fighter.set_stats(&stats, &setting),
+            None => log::warn!("{}: no stats; using stand-ins", fighter.name),
+        }
+        match &chara.bcm {
+            Some(bcm) => {
+                log::info!(
+                    "{}: {}_PLAYER.bcm with {} command entries",
+                    fighter.name,
+                    chara.code,
+                    bcm.entries.len()
+                );
+                let mut bcm = BcmSet::with_base(bcm.clone());
+                for (slot, skill) in chara.skills.iter().enumerate() {
+                    bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+                }
+                fighter.set_bcm(Arc::new(bcm));
+            }
+            None => log::warn!(
+                "{}: no {}_PLAYER.bcm; commands disabled",
+                fighter.name,
+                chara.code
+            ),
+        }
+        let mut bac = BacSet::default();
+        bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
+        bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
+        let rig = toki_sim::Rig::from_esk(&chara.skeleton);
+        let bank = |ean: &Option<toki_formats::ean::Ean>| {
+            ean.as_ref()
+                .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
+        };
+        bac.cmn_anims = bank(&chara.cmn_ean);
+        bac.chara_anims = bank(&chara.ean);
+        for (slot, skill) in chara.skills.iter().enumerate() {
+            if let Some(skill) = skill {
+                bac.set_skill(slot, skill, Some(&rig));
+            }
+        }
+        if let Some(bsa) = &chara.cmn_bsa {
+            bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
+        }
+        bac.rig = Some(rig);
+        let cameras =
+            |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
+        bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
+        bac.chara_cameras = cameras(&chara.cam_ean);
+        bac.cmn_bdm = chara.cmn_bdm.clone();
+        bac.chara_bdm = chara.bdm.clone();
+        if bac.chara_bdm.is_none() {
+            log::warn!(
+                "{}: no {}_PLAYER.bdm; its own hitboxes do nothing",
+                fighter.name,
+                chara.code
+            );
+        }
+        if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
+            log::warn!(
+                "{}: no {}_PLAYER.bac; commands start no actions",
+                fighter.name,
+                chara.code
+            );
+        }
+        fighter.set_bac(Arc::new(bac));
+    }
+    (camera_params, setup.camera)
+}
+
 fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     if let Some(shaders) = &bundle.shaders {
         renderer.set_game_shaders(shaders.clone(), bundle.saved_shaders.clone());
@@ -871,11 +886,20 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
         renderer.set_character(*fighter_id, chara);
     }
     renderer.reset_vfx_for_stage(bundle.stage_vfx_id);
+    if let Some(art) = &bundle.gauge_art {
+        renderer.set_gauge_art(art.clone());
+    }
+    if let Some(art) = &bundle.lock_cursor_art {
+        renderer.set_lock_cursor_art(art.clone());
+    }
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
     }
     for &(fighter_id, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
         renderer.register_vfx_fighter(fighter_id, cms_id, costume, chara_vfx_id);
+    }
+    for &(skill_id, package) in &bundle.skill_vfx {
+        renderer.register_vfx_skill(skill_id, package);
     }
     for pkg in &bundle.vfx_packages {
         renderer.load_vfx_package(pkg);
