@@ -2474,7 +2474,13 @@ fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
 /// One line per item that moves, turns, animates or is heard; a count for the rest.
 fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
     use toki_formats::bac::BacTypeItems::*;
-    let span = |h: &toki_formats::bac::BacItemHeader| format!("{}+{}", h.start_time, h.duration);
+    let span = |h: &toki_formats::bac::BacItemHeader| {
+        let only = match h.cond_flags {
+            0 => String::new(),
+            flags => format!(" only={flags:#x}"),
+        };
+        format!("{}+{}{only}", h.start_time, h.duration)
+    };
     match t {
         Animation(v) => v.iter().for_each(|i| {
             println!(

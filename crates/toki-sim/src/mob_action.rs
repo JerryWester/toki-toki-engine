@@ -33,6 +33,7 @@ use std::sync::Arc;
 use glam::{Quat, Vec3};
 use toki_formats::bac::{
     BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacProjectile, BacTypeItems,
+    cond_flags,
 };
 use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
@@ -514,7 +515,13 @@ impl Trigger {
 /// action's first tick) falls against the item's `[start, start + duration)`
 /// window. A window that reaches the action's end (`end`) never reports an
 /// exit. All comparisons are unsigned, as in the game.
+///
+/// Items for created characters only (`CheckBacEntryCondition`, 0x1400ee660)
+/// are never active, since no fighter is one yet.
 pub fn item_trigger(prev: i32, cur: i32, hdr: &BacItemHeader, end: i32) -> Trigger {
+    if hdr.cond_flags & cond_flags::SELF_FLAG_B0_SET != 0 {
+        return Trigger::Inactive;
+    }
     let dur = hdr.duration as u16 as u32;
     if dur == 0 {
         return Trigger::Inactive;
@@ -1055,9 +1062,8 @@ impl MobAction {
             .any(|&(s, e)| s < e && frame >= s && frame < e)
     }
 
-    /// `CheckBacEntryCondition` (0x1400ee660) for this tick. The mob
-    /// condition flags (`m_flagsB0`, throw partner, camera focus) are not
-    /// modeled yet and pass.
+    /// `CheckBacEntryCondition` (0x1400ee660) for this tick. The conditions on
+    /// the throw partner and the camera's focus are not modeled yet and pass.
     pub fn trigger(&self, hdr: &BacItemHeader) -> Trigger {
         item_trigger(self.prev_frame, self.frame(), hdr, self.end_frame)
     }
@@ -1907,6 +1913,11 @@ mod tests {
         let end = 40 * F;
         assert_eq!(item_trigger(3 * F, 4 * F, &h, end), Trigger::Inactive);
         assert_eq!(item_trigger(4 * F, 5 * F, &h, end), Trigger::Enter);
+        let only = |cond_flags| BacItemHeader { cond_flags, ..h };
+        let created = only(cond_flags::SELF_FLAG_B0_SET);
+        assert_eq!(item_trigger(4 * F, 5 * F, &created, end), Trigger::Inactive);
+        let others = only(cond_flags::SELF_FLAG_B0_CLEAR);
+        assert_eq!(item_trigger(4 * F, 5 * F, &others, end), Trigger::Enter);
         assert_eq!(item_trigger(5 * F, 6 * F, &h, end), Trigger::Stay);
         assert_eq!(item_trigger(7 * F, 8 * F, &h, end), Trigger::Exit);
         assert_eq!(item_trigger(8 * F, 9 * F, &h, end), Trigger::Inactive);

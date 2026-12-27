@@ -7,7 +7,9 @@ use crate::bin_util::*;
 
 /// Entry condition flags (`BacItemHeader::cond_flags`, `MobAction.h::BacConditionFlag`).
 pub mod cond_flags {
+    /// Only for created characters, which have bit 0 of `Mob +0xb0` set.
     pub const SELF_FLAG_B0_SET: u16 = 0x0001;
+    /// Only for everyone else.
     pub const SELF_FLAG_B0_CLEAR: u16 = 0x0002;
     pub const LOCAL_OR_CAM_FOCUS: u16 = 0x0004;
     pub const TARGET_FLAG_B0_SET: u16 = 0x0008;
