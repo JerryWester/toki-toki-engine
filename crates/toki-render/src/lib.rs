@@ -603,7 +603,13 @@ impl Renderer {
                         }
                         _ => anim_frame,
                     };
-                    let model = chara.update_pose(&self.queue, stand, fighter.pitch, frame);
+                    let model = chara.update_pose(
+                        &self.queue,
+                        stand,
+                        fighter.pitch,
+                        fighter.mob_action.chest_bend(),
+                        frame,
+                    );
                     let bones = chara.bone_world_matrices();
                     vfx_owners.insert(
                         fighter.id,

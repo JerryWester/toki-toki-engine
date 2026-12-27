@@ -54,7 +54,7 @@ use crate::mob_stats::MobStats;
 use crate::pose::SLOT_BASE;
 use crate::shot::{ShotBank, ShotVolume, VolumeKind};
 use crate::stage_mesh::closest_between_segments;
-use crate::{BattleWorld, FIGHTER_HALF_HEIGHT};
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
 
 /// `BacHitbox::hitbox_flags`.
 pub mod item_flags {
@@ -572,18 +572,21 @@ impl Fighter {
     }
 
     /// World position and axes of the bone in `slot`; the fighter's own if
-    /// there is no such bone.
+    /// there is no such bone. The body stands on its feet, turned and leaning,
+    /// and tilts about its pelvis, as it is drawn.
     pub(crate) fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
-        let body = self.orientation();
-        match self.mob_action.slot_transform(slot) {
+        match self.mob_action.tilted_slot_transform(slot, self.pitch) {
             Some(t) => {
+                let right = self.facing.cross(Vec3::Y);
+                let stand = Mat3::from_cols(right, Vec3::Y, -self.facing)
+                    * Mat3::from_quat(math::axis_angle(Vec3::Z, self.lean));
                 let bone = Mat3::from_quat(t.rot_quat().normalize());
                 (
-                    self.feet() + body * t.pos_vec3(),
-                    body * bone * Mat3::from_diagonal(t.scale_vec3()),
+                    self.feet() + stand * t.pos_vec3(),
+                    stand * bone * Mat3::from_diagonal(t.scale_vec3()),
                 )
             }
-            None => (self.feet(), body),
+            None => (self.feet(), self.orientation()),
         }
     }
 }

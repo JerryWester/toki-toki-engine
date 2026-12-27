@@ -421,7 +421,7 @@ fn main() -> Result<(), Error> {
         gpu.play_clip(cid, true, false, 0.0);
     }
     let model = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), at);
-    gpu.update_pose(&queue, model, 0.0, frame);
+    gpu.update_pose(&queue, model, 0.0, glam::Quat::IDENTITY, frame);
 
     let mut vfx = VfxSystem::new(&device, &queue, &targets);
     let vfx_camera = VfxCamera::from_view_proj(view, projection, eye);
@@ -443,7 +443,7 @@ fn main() -> Result<(), Error> {
         let mut cur_at = at - vfx_vel * (*ticks as f32);
         let make_owner = |pos: Vec3, gpu: &mut CharaGpu| {
             let m = Mat4::from_rotation_translation(Quat::from_rotation_y(yaw.to_radians()), pos);
-            gpu.update_pose(&queue, m, 0.0, frame);
+            gpu.update_pose(&queue, m, 0.0, glam::Quat::IDENTITY, frame);
             let fwd = (Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z).normalize();
             let bones = gpu.bone_world_matrices();
             let mut map = HashMap::new();

@@ -753,6 +753,7 @@ impl Fighter {
     fn start_action(&mut self, action_id: i32) {
         self.hits_dealt.clear();
         self.shooting.start_action();
+        self.aim.start_action();
         self.damage.hit_landed = false;
         self.damage.hit_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;

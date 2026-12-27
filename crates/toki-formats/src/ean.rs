@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::bin_util::*;
 use crate::esk::{BoneTransform, Esk, EskMirror};
@@ -1137,6 +1137,8 @@ impl AnimLayerBlender {
 ///   when `pose_mode` is `Direct`; for relative/additive clips (`EanComposition::RelativeBind`),
 ///   `position` adds onto `bind.position`, `rotation` multiplies `bind.rotation * q`,
 ///   and `scale` multiplies `bind.scale * s`.
+///
+/// `bend` turns one more bone, in its own axes, on top of the pose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EanComposition {
     /// Direct channel replacement matching `XG::Eva::SkeletonAnimator::Visit`
@@ -1151,6 +1153,7 @@ pub fn apply_pose_to_skeleton(
     inv_bind: &[Mat4],
     pose: &AnimationPose,
     composition: EanComposition,
+    bend: Option<(usize, Quat)>,
 ) -> Vec<Mat4> {
     let mut local = Vec::with_capacity(esk.bones.len());
     for bone in &esk.bones {
@@ -1195,6 +1198,11 @@ pub fn apply_pose_to_skeleton(
             }
         }
         local.push(t);
+    }
+    if let Some((bone, turn)) = bend
+        && let Some(t) = local.get_mut(bone)
+    {
+        t.rotation = (t.rot_quat() * turn).to_array();
     }
 
     let globals = esk.compute_global_transforms(&local);

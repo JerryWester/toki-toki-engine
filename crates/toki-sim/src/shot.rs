@@ -24,11 +24,11 @@
 //! of some modes. See `docs/PLACEHOLDERS.md`.
 
 use std::collections::BTreeMap;
-use std::f32::consts::{FRAC_PI_4, FRAC_PI_6, PI};
+use std::f32::consts::PI;
 use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec3};
-use toki_formats::bac::{BacMobStatusFlags, BacProjectile, projectile_flags};
+use toki_formats::bac::{BacProjectile, projectile_flags};
 use toki_formats::bdm::{BdmFile, BdmHitEffect};
 use toki_formats::bsa::{
     BsaClash, BsaCondition, BsaEntry, BsaFile, BsaHit, BsaHp, BsaItems, BsaMove, BsaShape,
@@ -41,8 +41,8 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::clash::{self, LostShot};
 use crate::fighter::{Fighter, Team};
 use crate::hit::{BodyPart, HitShape, NO_TARGET, layer};
-use crate::mob_action::Trigger;
 use crate::mob_state::MobStateId;
+use crate::pose::SLOT_CHEST;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIXED_DT, math};
 
@@ -54,8 +54,6 @@ const RANGE: f32 = 200.0;
 const DEFAULT_MAX: usize = 36;
 /// Counters of hits per shot.
 const ATTRIBUTES: usize = 8;
-/// Body slot of the chest, the middle of a fighter.
-const SLOT_CHEST: u16 = 1;
 /// Largest body slot; a larger `node` means none.
 const LAST_SLOT: u8 = 0x22;
 /// From this strength on nothing deflects a shot.
@@ -157,11 +155,6 @@ pub(crate) struct Shooting {
     /// `Mob +0x64 & 1`: ki blasts can be fired.
     pub ready: bool,
     ready_count: i32,
-    /// [`BacMobStatusFlags`] of the action, as `Mob +0x54` has them.
-    aim_flags: u16,
-    aim_point: Option<Vec3>,
-    /// How far the upper body bends up or down to the target (`Mob +0x22d8`).
-    pub aim_pitch: f32,
 }
 
 impl Shooting {
@@ -170,7 +163,6 @@ impl Shooting {
         self.links.clear();
         self.near = false;
         self.caught = false;
-        self.aim_flags = 0;
     }
 
     /// The counter `m_sub1fd0 +0x2f0`: ki blasts have to wait at first.
@@ -418,7 +410,7 @@ fn turn_between(from: Vec3, to: Vec3) -> Quat {
     Quat::from_xyzw(axis.x, axis.y, axis.z, from.dot(half))
 }
 
-fn slerp(from: Quat, to: Quat, rate: f32) -> Quat {
+pub(crate) fn slerp(from: Quat, to: Quat, rate: f32) -> Quat {
     if rate <= 0.0 {
         return from;
     }
@@ -712,7 +704,7 @@ impl Shot {
                 3 => {
                     let [x, y, z] = item.angles;
                     let mut way = euler(x, y, z) * owner.orientation() * Vec3::NEG_Z;
-                    way.y += owner.shooting.aim_pitch;
+                    way.y += owner.aim.pitch;
                     Some(way)
                 }
                 _ => None,
@@ -1812,47 +1804,6 @@ impl Fighter {
         });
     }
 
-    /// BAC type 0x0E: how the upper body follows the target.
-    pub(crate) fn run_status_flags(&mut self, item: &BacMobStatusFlags, trigger: Trigger) {
-        let flags = &mut self.shooting.aim_flags;
-        match trigger {
-            Trigger::Enter | Trigger::Stay => *flags |= item.flags as u16,
-            _ => *flags &= !(item.flags as u16),
-        }
-    }
-
-    /// `Chara::vf92`: bends the upper body up or down to the target. Only the
-    /// shots know of it here; the drawn body does not bend.
-    pub(crate) fn update_aim(&mut self) {
-        const FOLLOWS: u16 = 0x2;
-        const FIXED: u16 = 0x10;
-        const ON_GROUND: u16 = 0x1f;
-        const IN_AIR: u16 = 0x1d;
-        /// 30 degrees down, 45 up.
-        const LIMITS: (f32, f32) = (-FRAC_PI_6, FRAC_PI_4);
-        /// Share of the way to the target per frame.
-        const EASE: f32 = 0.4;
-        let mask = if self.in_air() { IN_AIR } else { ON_GROUND };
-        let flags = self.shooting.aim_flags & mask;
-        let Some(target) = self.target else {
-            self.shooting.aim_point = None;
-            self.shooting.aim_pitch = 0.0;
-            return;
-        };
-        if flags & FIXED != 0 {
-            return;
-        }
-        let old = self.shooting.aim_point.unwrap_or(target.center);
-        let point = target.center * EASE + old * (1.0 - EASE);
-        self.shooting.aim_point = Some(point);
-        self.shooting.aim_pitch = if flags & FOLLOWS != 0 {
-            let way = (point - self.center()).normalize_or_zero();
-            math::asin(way.y.clamp(-1.0, 1.0)).clamp(LIMITS.0, LIMITS.1)
-        } else {
-            0.0
-        };
-    }
-
     /// `Mob::GetCenterPos`: the chest.
     pub fn center(&self) -> Vec3 {
         if self.mob_action.slot_transform(SLOT_CHEST).is_some() {
@@ -2137,9 +2088,6 @@ impl Checksum for Shooting {
             caught,
             ready,
             ready_count,
-            aim_flags,
-            aim_point,
-            aim_pitch,
         } = self;
         for r in requests {
             hash_spawn(&Some(r.item), h);
@@ -2155,9 +2103,6 @@ impl Checksum for Shooting {
         caught.checksum(h);
         ready.checksum(h);
         ready_count.checksum(h);
-        aim_flags.checksum(h);
-        aim_point.checksum(h);
-        aim_pitch.checksum(h);
     }
 }
 

@@ -9,6 +9,7 @@
 //! clip), layered face or upper-body clips, and the helper-bone solvers,
 //! which only move twist bones.
 
+use glam::Quat;
 use toki_formats::ean::EanNode;
 use toki_formats::esk::{BoneTransform, Esk};
 
@@ -54,6 +55,10 @@ const SLOT_BONES: [&str; 35] = [
 
 /// Slot of `b_C_Base`, the bone that stands at the fighter's feet.
 pub const SLOT_BASE: u16 = 0;
+/// Slot of `b_C_Chest`, which bends to what the fighter aims at.
+pub const SLOT_CHEST: u16 = 1;
+/// Slot of `b_C_Pelvis`, about which the body tilts.
+pub const SLOT_PELVIS: u16 = 4;
 
 #[derive(Debug, Clone)]
 struct RigBone {
@@ -122,21 +127,17 @@ impl Rig {
     /// `bone`'s transform in character space with `tracks` (by rig bone) at
     /// `frame`. A channel without a track keeps its bind value
     /// (`SkeletonAnimator::Visit`). `pinned` holds the axes (bits 0, 1, 2)
-    /// on which `b_C_Base` moves the fighter instead of the pose.
+    /// on which `b_C_Base` moves the fighter instead of the pose. `bend`
+    /// turns the chest and all that hangs on it.
     pub fn global(
         &self,
         bone: usize,
         tracks: &[(usize, EanNode)],
         frame: f32,
         pinned: u32,
+        bend: Quat,
     ) -> BoneTransform {
-        let mut out = self.local(bone, tracks, frame, pinned, false);
-        let mut at = self.bones[bone].parent;
-        while let Some(i) = at {
-            out = self.local(i, tracks, frame, pinned, false).compose(&out);
-            at = self.bones[i].parent;
-        }
-        out
+        self.compose(bone, bend, |i| self.local(i, tracks, frame, pinned, false))
     }
 
     /// Like [`Self::global`], but matches tracks by bone name (case-insensitive)
@@ -148,17 +149,49 @@ impl Rig {
         tracks: &[(usize, EanNode)],
         frame: f32,
         pinned: u32,
+        bend: Quat,
     ) -> BoneTransform {
-        let mut out = self.local(bone, tracks, frame, pinned, true);
+        self.compose(bone, bend, |i| self.local(i, tracks, frame, pinned, true))
+    }
+
+    /// `bone` in character space, from the transforms relative to the parents.
+    fn compose(
+        &self,
+        bone: usize,
+        bend: Quat,
+        local: impl Fn(usize) -> BoneTransform,
+    ) -> BoneTransform {
+        let chest = self.slot(SLOT_CHEST);
+        let bent = |i: usize| {
+            let mut t = local(i);
+            if chest == Some(i) && bend != Quat::IDENTITY {
+                t.rotation = (t.rot_quat() * bend).to_array();
+            }
+            t
+        };
+        let mut out = bent(bone);
         let mut at = self.bones[bone].parent;
         while let Some(i) = at {
-            out = self.local(i, tracks, frame, pinned, true).compose(&out);
+            out = bent(i).compose(&out);
             at = self.bones[i].parent;
         }
         out
     }
 
-    fn local(
+    /// Whether `bone` is `ancestor` or hangs on it.
+    pub fn hangs_on(&self, bone: usize, ancestor: usize) -> bool {
+        let mut at = Some(bone);
+        while let Some(i) = at {
+            if i == ancestor {
+                return true;
+            }
+            at = self.bones[i].parent;
+        }
+        false
+    }
+
+    /// `bone` relative to its parent.
+    pub(crate) fn local(
         &self,
         bone: usize,
         tracks: &[(usize, EanNode)],
@@ -208,7 +241,7 @@ impl Rig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{Quat, Vec3};
+    use glam::Vec3;
     use toki_formats::ean::KeyframeTrack;
     use toki_formats::esk::Bone;
 
@@ -280,7 +313,10 @@ mod tests {
         let esk = esk();
         let rig = Rig::from_esk(&esk);
         let hand = rig.slot(7).unwrap();
-        let at = |tracks: &[_], frame, pinned| rig.global(hand, tracks, frame, pinned).pos_vec3();
+        let at = |tracks: &[_], frame, pinned| {
+            rig.global(hand, tracks, frame, pinned, Quat::IDENTITY)
+                .pos_vec3()
+        };
         assert_eq!(at(&[], 0.0, 0), Vec3::new(0.75, 1.5, 0.0));
         let tracks = spin(&rig);
         let close = |a: Vec3, b: Vec3| assert!(a.distance(b) < 1e-5, "{a} {b}");
