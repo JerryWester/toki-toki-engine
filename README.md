@@ -72,16 +72,20 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 
 | Input | Action |
 | --- | --- |
-| `W` `A` `S` `D` | Move relative to battle camera |
-| `Space` / `C` (`Ctrl`) | Ascend / Descend |
-| `Left Shift` | Tap: step. Hold: boost dash. With `U` held: ultimate menu |
-| `J` / `K` / `L` | Light / Heavy / Ki blast |
-| `Q` | Guard |
-| `U` | Super menu |
-| `H` / `Y` | Stamina break (heavy / light) in one press |
-| `F` | Lock on / release |
-| Mouse drag, arrows, right stick | Turn the camera (without a lock-on) |
-| `R` | Put the camera back behind player 1 |
+| `W` `A` `S` `D` / left stick | Move relative to battle camera |
+| Left / right mouse button, X / Y | Light / Heavy |
+| `Q` / B | Ki blast |
+| `Space` / A | Jump, ascend |
+| `Left Alt` / left stick click | Descend |
+| `Left Shift` / LT | Tap: step. Hold: boost dash |
+| `E` / LB | Guard |
+| Middle mouse button / RB | Lock on / release |
+| `F` / RT | Super menu |
+| `R` / RT + LT | Ultimate menu |
+| `1` / D-pad left | Scouter |
+| `Y` / `H` | Stamina break (light / heavy) in one press (not in the game) |
+| Mouse, arrows, right stick | Turn the camera (without a lock-on) |
+| `Home` | Put the camera back behind player 1 |
 | `Tab` | Switch between the battle camera, the camera for two players on one screen, and the debug free camera |
 | `Alt`+`Enter` or `F11` | Switch between windowed and borderless fullscreen (native) |
 | `Esc` | Quit (native) |

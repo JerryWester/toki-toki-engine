@@ -29,8 +29,8 @@ pub mod button_bits {
     pub const ACTIVE_FACE: u32 = 0x0001_0000;
     pub const ACTIVE_SUPER: u32 = 0x0002_0000;
     pub const ACTIVE_ULT: u32 = 0x0004_0000;
-    pub const LOCK_ON: u32 = 0x0008_0000;
-    pub const SWITCH_TARGET: u32 = 0x0010_0000;
+    pub const SWITCH_TARGET: u32 = 0x0008_0000;
+    pub const LOCK_ON: u32 = 0x0010_0000;
     pub const DESCEND: u32 = 0x0020_0000;
     pub const RADAR: u32 = 0x0040_0000;
     pub const ASCEND: u32 = 0x0080_0000;

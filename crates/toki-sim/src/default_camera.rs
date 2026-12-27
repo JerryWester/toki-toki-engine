@@ -1262,7 +1262,7 @@ pub(crate) mod tests {
     fn lock_on_button_releases_and_takes_the_target() {
         let mut w = BattleWorld::new_training_arena();
         let press = PlayerInput {
-            buttons: pad_buttons::RS,
+            buttons: pad_buttons::RB,
             ..Default::default()
         };
         for expected in [None, Some(1)] {

@@ -39,12 +39,14 @@ use toki_sim::{
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 #[cfg(not(target_arch = "wasm32"))]
 use winit::window::Fullscreen;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
@@ -97,6 +99,10 @@ struct App {
     /// Last text shown in the command debug overlay.
     command_debug: String,
     pressed_keys: HashSet<KeyCode>,
+    pressed_mouse: HashSet<MouseButton>,
+    /// The cursor is hidden and held, and moving the mouse turns the camera.
+    /// Without this, dragging does.
+    cursor_captured: bool,
     mouse_dragging: bool,
     last_cursor_pos: Option<PhysicalPosition<f64>>,
     pending_mouse_delta: (f32, f32),
@@ -277,6 +283,8 @@ impl App {
             stages,
             command_debug: String::new(),
             pressed_keys: HashSet::new(),
+            pressed_mouse: HashSet::new(),
+            cursor_captured: false,
             mouse_dragging: false,
             last_cursor_pos: None,
             pending_mouse_delta: (0.0, 0.0),
@@ -368,6 +376,9 @@ impl App {
         } else {
             self.pending_bundle = Some(bundle);
         }
+        // A browser wants a click first.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.update_cursor_capture();
     }
 
     fn take_camera_input(&mut self) -> FreeCamInput {
@@ -447,7 +458,43 @@ impl App {
         self.camera.alone = None;
         self.camera.inside = None;
         self.use_mode_camera(BLEND_FRAMES);
+        self.update_cursor_capture();
         log::info!("control mode: {}", self.control_mode.label());
+    }
+
+    /// Whether the mouse belongs to the fighter: its buttons attack, so it
+    /// turns the camera without one held.
+    fn wants_cursor(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.replay, Some(ReplayMode::Playing(_))) {
+            return false;
+        }
+        self.battle_ready && self.control_mode != ControlMode::FreeCamera
+    }
+
+    /// Takes the cursor for the camera, or gives it back. A browser only gives
+    /// it after a click, so each click asks again.
+    fn update_cursor_capture(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let is_wanted = self.wants_cursor() && window.has_focus();
+        if !is_wanted && !self.cursor_captured {
+            return;
+        }
+        let result = if is_wanted {
+            window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+        } else {
+            window.set_cursor_grab(CursorGrabMode::None)
+        };
+        if let Err(e) = &result {
+            log::warn!("mouse: {e}; hold a button to turn the camera");
+        }
+        self.cursor_captured = is_wanted && result.is_ok();
+        window.set_cursor_visible(!self.cursor_captured);
+        self.last_cursor_pos = None;
     }
 
     /// Changes to the battle camera of the control mode, within `frames` if
@@ -507,8 +554,12 @@ impl App {
                 pad
             };
             if self.control_mode != ControlMode::FreeCamera {
-                let state =
-                    controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
+                let state = controls::keyboard_state(
+                    &self.pressed_keys,
+                    &self.pressed_mouse,
+                    &self.controls.keys,
+                )
+                .merge(pad);
                 let input = state.to_player_input(self.camera.yaw);
                 let look = CameraStick {
                     stick: state.look,
@@ -1019,6 +1070,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     self.renderer = Some(renderer);
                     window.request_redraw();
+                    self.update_cursor_capture();
                 }
                 Err(err) => {
                     log::error!("WebGPU initialization failed: {err}");
@@ -1092,6 +1144,15 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (x, y) } = event
+            && self.cursor_captured
+        {
+            self.pending_mouse_delta.0 += x as f32;
+            self.pending_mouse_delta.1 += y as f32;
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -1100,19 +1161,24 @@ impl ApplicationHandler<AppEvent> for App {
                     renderer.resize(new_size.width, new_size.height);
                 }
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left | MouseButton::Right,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
                 self.sound.wake();
-                self.mouse_dragging = state == ElementState::Pressed;
-                if !self.mouse_dragging {
-                    self.last_cursor_pos = None;
+                let is_down = state == ElementState::Pressed;
+                if is_down {
+                    self.pressed_mouse.insert(button);
+                    self.update_cursor_capture();
+                } else {
+                    self.pressed_mouse.remove(&button);
+                }
+                if matches!(button, MouseButton::Left | MouseButton::Right) {
+                    self.mouse_dragging = is_down;
+                    if !is_down {
+                        self.last_cursor_pos = None;
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.mouse_dragging {
+                if self.mouse_dragging && !self.cursor_captured {
                     if let Some(prev) = self.last_cursor_pos {
                         self.pending_mouse_delta.0 += (position.x - prev.x) as f32;
                         self.pending_mouse_delta.1 += (position.y - prev.y) as f32;
@@ -1134,6 +1200,9 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     self.focused = true;
                 }
+                // A browser wants a click first.
+                #[cfg(not(target_arch = "wasm32"))]
+                self.update_cursor_capture();
             }
             WindowEvent::Focused(false) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1141,6 +1210,8 @@ impl ApplicationHandler<AppEvent> for App {
                     self.focused = false;
                 }
                 self.pressed_keys.clear();
+                self.pressed_mouse.clear();
+                self.update_cursor_capture();
                 self.mouse_dragging = false;
                 self.last_cursor_pos = None;
             }
@@ -1168,7 +1239,7 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     self.pressed_keys.insert(code);
-                    if code == KeyCode::KeyR {
+                    if code == KeyCode::Home {
                         self.pending_camera_reset = true;
                     }
                     self.sound.wake();

@@ -519,9 +519,6 @@ pub const FLICK_BUTTON_FRAMES: u16 = 6;
 #[derive(Debug, Clone)]
 pub struct Command {
     pub timing: CommandTiming,
-    /// `g_141568158->GetControlType()`: 2 makes the Ultimate modifier work
-    /// without the Super modifier. A per-player option both peers must agree on.
-    pub control_type: i32,
     bcm: Arc<BcmSet>,
 
     /// Tick counter standing in for `Timer::GetTotalTime()`.
@@ -581,7 +578,6 @@ impl Command {
     pub fn new(bcm: Arc<BcmSet>) -> Self {
         let mut cmd = Self {
             timing: CommandTiming::DEFAULT,
-            control_type: 0,
             bcm,
             clock: 0,
             enabled: false,
@@ -1334,31 +1330,31 @@ impl Command {
     }
 
     /// `vf24` (0x1401f7350), decomp `IsStepAndSwitchTargetHeld`.
-    pub fn is_guard_and_switch_target_held(&self) -> bool {
+    pub fn is_guard_and_lock_on_held(&self) -> bool {
         self.held(self.ring_head, btn::GUARD, false)
-            && self.held(self.ring_head, btn::SWITCH_TARGET, false)
+            && self.held(self.ring_head, btn::LOCK_ON, false)
     }
 
-    /// `vf25` (0x1401f71f0) IsLockOnTriggered.
-    pub fn is_lock_on_triggered(&self) -> bool {
-        !self.held(self.ring_head, btn::SWITCH_TARGET, false)
-            && self.stand_edge(self.ring_head, btn::LOCK_ON, false)
-    }
-
-    /// `vf26` (0x1401f72a0) IsSwitchTargetTriggered.
+    /// `vf25` (0x1401f71f0), decomp `IsLockOnTriggered`.
     pub fn is_switch_target_triggered(&self) -> bool {
         !self.held(self.ring_head, btn::LOCK_ON, false)
             && self.stand_edge(self.ring_head, btn::SWITCH_TARGET, false)
     }
 
-    /// `vf27` (0x1401f7270) IsLockOnHeld.
-    pub fn is_lock_on_held(&self) -> bool {
-        self.held(self.ring_head, btn::LOCK_ON, false)
+    /// `vf26` (0x1401f72a0), decomp `IsSwitchTargetTriggered`.
+    pub fn is_lock_on_triggered(&self) -> bool {
+        !self.held(self.ring_head, btn::SWITCH_TARGET, false)
+            && self.stand_edge(self.ring_head, btn::LOCK_ON, false)
     }
 
-    /// `vf28` (0x1401f7320) IsSwitchTargetHeld.
+    /// `vf27` (0x1401f7270), decomp `IsLockOnHeld`.
     pub fn is_switch_target_held(&self) -> bool {
         self.held(self.ring_head, btn::SWITCH_TARGET, false)
+    }
+
+    /// `vf28` (0x1401f7320), decomp `IsSwitchTargetHeld`.
+    pub fn is_lock_on_held(&self) -> bool {
+        self.held(self.ring_head, btn::LOCK_ON, false)
     }
 
     /// `vf29` (0x1401f6d50) IsStickTilted (threshold on the squared tilt).
@@ -2085,13 +2081,12 @@ impl Command {
         edge.test_bits(cur_eff, prev, mask)
     }
 
-    /// Ultimate modifier test shared by `CheckEdge` and `IsButtonHeld`.
+    /// Ultimate modifier test shared by `CheckEdge` and `IsButtonHeld`. The
+    /// game also wants the Super modifier on a pad and not on a keyboard
+    /// (`GetControlType()`). Here [`crate::pad::ButtonMap::layout`] sees to
+    /// that, so the sim need not know the device.
     fn ult_modifier_held(&self, idx: usize, ignore_disabled: bool) -> bool {
-        if self.control_type != 2 {
-            self.is_button_held(idx, btn::ULT_MOD | btn::SKILL_MOD, ignore_disabled, -1)
-        } else {
-            self.is_button_held(idx, btn::ULT_MOD, ignore_disabled, -1)
-        }
+        self.is_button_held(idx, btn::ULT_MOD, ignore_disabled, -1)
     }
 
     /// `CheckBcmDirection` (0x1401f9a60).
@@ -2505,7 +2500,6 @@ impl Checksum for Command {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             timing,
-            control_type,
             bcm: _, // static data
             clock,
             enabled,
@@ -2554,7 +2548,6 @@ impl Checksum for Command {
             flick_button_frames,
         } = self;
         timing.checksum(h);
-        control_type.checksum(h);
         clock.checksum(h);
         enabled.checksum(h);
         mode_14.checksum(h);

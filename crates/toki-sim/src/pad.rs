@@ -10,6 +10,9 @@
 //! - LT held while RT (the super menu) is held: ultimate menu (`ULT_MOD`);
 //! - LT held without RT: boost (`BOOST`).
 //!
+//! A keyboard has a key of its own for each of the two, so there the ultimate
+//! menu needs no second key and boost is only boost.
+//!
 //! Boost dash versus step is not a pad rule: `MobShareStateBoostDash`
 //! starts the dash on boost + stick and turns it into a step if boost is
 //! let go during the start animation (see [`crate::mob_state`]).
@@ -53,13 +56,13 @@ pub enum Action {
     Descend,
     /// Slot 7 (bit `0x40`).
     Guard,
-    /// Slot 9.
-    LockOn,
     /// Slot 10.
+    LockOn,
+    /// Slot 9.
     SwitchTarget,
     /// Slot 21.
     Ascend,
-    /// Slot 22: ultimate attack menu (together with [`Action::SkillMod`]).
+    /// Slot 22: ultimate attack menu.
     UltMod,
     /// Not in the game: counts as a flick of the stick toward the character's
     /// facing (the stamina-break input) for a few frames. See
@@ -234,6 +237,10 @@ pub struct ButtonMap {
     /// Boost (LT): boost dash when held with the stick, step when tapped,
     /// ultimate menu with `skill_menu`.
     pub boost_step: u32,
+    /// Boost alone, whatever `skill_menu` does: the keyboard's boost key.
+    pub boost: u32,
+    /// Ultimate menu alone: the keyboard's key for it.
+    pub ultimate_menu: u32,
     pub descend: u32,
     pub lock_on: u32,
     pub switch_target: u32,
@@ -248,26 +255,28 @@ pub struct ButtonMap {
 }
 
 impl Default for ButtonMap {
-    /// XV2's default controller layout, as far as it is known: X light, Y
-    /// heavy, B ki blast, A jump/ascend, RB guard, RT super menu, LT boost
-    /// dash / step / (with RT) ultimate menu, LB descend, right stick click
-    /// lock on, D-pad left scouter (`InputMgr::ConvertToRemap`). Switch
-    /// target on D-pad up is a placeholder. Tap versus hold
-    /// on LT is not decided here: the boost dash state turns into a step if
-    /// boost is let go during its start animation. The extra buttons carry
-    /// the stamina-break assists.
+    /// XV2's default controller layout, from the exe (first preset of the
+    /// table at 0x140f8a4b0): X light, Y heavy, B ki blast, A jump/ascend,
+    /// LB guard, RT super menu, LT boost dash / step / (with RT) ultimate
+    /// menu, left stick click descend, RB lock on, D-pad left scouter. No
+    /// button switches the target. Tap versus hold on LT is not decided here:
+    /// the boost dash state turns into a step if boost is let go during its
+    /// start animation. The extra buttons are for the keyboard: the
+    /// stamina-break assists and what the pad has on LT.
     fn default() -> Self {
         Self {
             light: pad::WEST,
             heavy: pad::NORTH,
             ki_blast: pad::EAST,
             jump: pad::SOUTH,
-            guard: pad::RB,
+            guard: pad::LB,
             skill_menu: pad::RT,
             boost_step: pad::LT,
-            descend: pad::LB,
-            lock_on: pad::RS,
-            switch_target: pad::DPAD_UP,
+            boost: pad::EXTRA4,
+            ultimate_menu: pad::EXTRA3,
+            descend: pad::LS,
+            lock_on: pad::RB,
+            switch_target: 0,
             scouter: pad::DPAD_LEFT,
             stamina_break_light: pad::EXTRA1,
             stamina_break_heavy: pad::EXTRA2,
@@ -300,6 +309,8 @@ impl ButtonMap {
                 without: self.skill_menu,
                 ..held(Action::Boost, self.boost_step)
             },
+            held(Action::UltMod, self.ultimate_menu),
+            held(Action::Boost, self.boost),
             held(Action::FlickForward, self.flick_forward),
             held(Action::FlickForward, self.stamina_break_light),
             held(Action::Light, self.stamina_break_light),
@@ -435,15 +446,26 @@ mod tests {
     }
 
     #[test]
-    fn lt_is_boost_and_lb_is_descend() {
+    fn default_buttons_are_the_games() {
         let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
         assert!(
             run(&mut p, pad::LT, 30)
                 .iter()
                 .all(|o| o.buttons == btn::BOOST)
         );
-        assert_eq!(p.update(pad::LB).buttons, btn::DESCEND);
-        assert_eq!(p.update(pad::RB).buttons, btn::GUARD);
+        assert_eq!(p.update(pad::LB).buttons, btn::GUARD);
+        assert_eq!(p.update(pad::RB).buttons, btn::LOCK_ON);
+        assert_eq!(p.update(pad::LS).buttons, btn::DESCEND);
+    }
+
+    #[test]
+    fn keyboard_has_a_key_each_for_boost_and_the_ultimate_menu() {
+        let mut p = CommandPad::new(Arc::new(PadLayout::xv2_default()));
+        assert_eq!(p.update(pad::EXTRA3).buttons, btn::ULT_MOD);
+        assert_eq!(
+            p.update(pad::EXTRA4 | pad::RT).buttons,
+            btn::BOOST | btn::SKILL_MOD
+        );
     }
 
     #[test]
@@ -466,6 +488,7 @@ mod tests {
         let map = ButtonMap {
             boost_step: pad::LB,
             descend: pad::LT,
+            guard: pad::LS,
             ..Default::default()
         };
         let mut p = CommandPad::new(Arc::new(map.layout()));
