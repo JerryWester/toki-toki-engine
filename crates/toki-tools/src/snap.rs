@@ -7,6 +7,7 @@
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S]
+//!           [--lock-on X,Y,Z]
 //! ```
 //!
 //! `--hud` adds the battle HUD, with the numbers of a new training battle and
@@ -45,6 +46,7 @@ use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
+use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::hud::{self, HudPass};
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
@@ -148,6 +150,13 @@ fn gauge_art(cpk_path: &Path) -> Result<GaugeArt, Error> {
     Ok(art)
 }
 
+fn lock_cursor_art(cpk_path: &Path) -> Result<LockCursorArt, Error> {
+    let file = File::open(cpk_path.with_file_name("data1.cpk"))?;
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let [ems, emb] = LockCursorArt::PATHS.map(|p| cpk.read(p));
+    Ok(LockCursorArt::parse(&ems?, &emb?)?)
+}
+
 /// Gives both fighters these shares of their health, ki and stamina.
 fn set_hud_state(world: &mut BattleWorld, state: Vec3) {
     for f in &mut world.fighters {
@@ -187,6 +196,7 @@ fn main() -> Result<(), Error> {
     let mut culling = true;
     let mut show_hud = false;
     let mut hud_state: Option<Vec3> = None;
+    let mut lock_target: Option<Vec3> = None;
     let mut profile = 0usize;
     let mut mod_dir: Option<String> = None;
     let mut vfx_spec: Option<(String, u32, u32)> = None;
@@ -212,6 +222,9 @@ fn main() -> Result<(), Error> {
             "--hud-state" => {
                 show_hud = true;
                 hud_state = Some(vec3(&args.next().ok_or("--hud-state H,K,S")?)?);
+            }
+            "--lock-on" => {
+                lock_target = Some(vec3(&args.next().ok_or("--lock-on X,Y,Z")?)?);
             }
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
             "--mod" => mod_dir = Some(args.next().ok_or("--mod")?),
@@ -263,7 +276,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--lock-on X,Y,Z]"
         );
         std::process::exit(2);
     };
@@ -733,6 +746,25 @@ fn main() -> Result<(), Error> {
         }
     }
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    if let Some(target) = lock_target {
+        // The character aims at a point, and has done so for a while.
+        let art = lock_cursor_art(Path::new(cpk_path))?;
+        let gamma = COLOR.remove_srgb_suffix();
+        let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+        let mut cursor = LockCursor::new(art);
+        let mut world = BattleWorld::new_training_arena();
+        let own = gpu.chest_position().unwrap_or(at + Vec3::Y * 0.9);
+        for ticks in [0, 120] {
+            world.tick += ticks;
+            cursor.update(&world, 0, &[own, target], projection * view, (w, h));
+        }
+        let view = color.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gamma),
+            ..Default::default()
+        });
+        let sprites = cursor.sprites((w, h));
+        pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+    }
     if show_hud {
         let mut world = BattleWorld::new_training_arena();
         let text = match gauge_art(Path::new(cpk_path)) {
