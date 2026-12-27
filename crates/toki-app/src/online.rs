@@ -7,9 +7,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use toki_net::{
-    Controls, Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, UdpTransport,
+    Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, UdpTransport,
 };
-use toki_sim::{BattleWorld, Homebrew, PlayerInput};
+use toki_sim::{BattleWorld, PlayerInput};
 
 use crate::controls::ControlSettings;
 
@@ -107,11 +107,7 @@ impl Online {
         let setup = MatchSetup {
             player: settings.player,
             stage: stage.to_owned(),
-            controls: Controls {
-                layout: (*controls.layout()).clone(),
-                flick_assist: controls.flick_assist,
-                homebrew: Homebrew::from_env(|name| std::env::var(name).ok()),
-            },
+            controls: controls.for_match(),
             seed_share,
         };
         Ok(Self {
@@ -173,6 +169,14 @@ impl Online {
         }
     }
 
+    /// The match, once it is on.
+    pub fn session(&mut self) -> Option<&mut Session> {
+        match &mut self.phase {
+            Phase::Match(session) => Some(session),
+            _ => None,
+        }
+    }
+
     /// How much longer than usual the next tick should take.
     pub fn tick_scale(&self) -> f32 {
         match &self.phase {
@@ -217,9 +221,12 @@ mod tests {
         assert!(one.peer.ip().is_loopback());
     }
 
-    /// Both windows' halves in one process, without the windows.
+    /// Both windows' halves in one process, without the windows. Both record
+    /// the match.
     #[test]
     fn two_windows_fight() {
+        use crate::replay::ReplayMode;
+        use toki_net::replay::{Playback, Replay};
         use toki_sim::Simulation;
         use toki_sim::scenario::{ScriptedInputs, demo_world};
 
@@ -239,6 +246,10 @@ mod tests {
             (online.expect("the port is free"), demo_world(false))
         });
         assert_eq!(sides[0].0.status(), "waiting for player 2");
+        let dir = std::env::temp_dir().join(format!("toki-online-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["p1", "p2"].map(|name| dir.join(name));
+        let mut recordings = files.clone().map(ReplayMode::ToRecord);
 
         // Mash for 400 ticks, then let go until every prediction is settled.
         let mut script = ScriptedInputs::new(1, 2);
@@ -247,8 +258,12 @@ mod tests {
         for _ in 0..20_000 {
             for (p, (online, world)) in sides.iter_mut().enumerate() {
                 let input = mashing.get(ticks[p]).map(|t| t[p]).unwrap_or_default();
-                if ticks[p] < 460 && online.advance(world, input) {
-                    ticks[p] += 1;
+                if ticks[p] < 460 {
+                    let stepped = online.advance(world, input);
+                    ticks[p] += usize::from(stepped);
+                    if let Some(session) = online.session() {
+                        recordings[p].record_online(session, stepped.then(Default::default));
+                    }
                 }
             }
             if ticks == [460, 460] {
@@ -262,6 +277,23 @@ mod tests {
         for (now, start) in sides[0].1.fighters.iter().zip(demo_world(false).fighters) {
             assert_ne!(now.position, start.position, "{}", now.name);
         }
+
+        drop(recordings);
+        for (p, file) in files.iter().enumerate() {
+            let replay = Replay::decode(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(replay.setup.player, p);
+            // The last ticks could still have changed.
+            assert_eq!(
+                replay.ticks.len(),
+                460 - SessionConfig::default().max_rollback
+            );
+            let mut world = demo_world(false);
+            replay.setup.apply(&mut world);
+            let mut playback = Playback::new(replay);
+            while playback.advance(&mut world, || ()).is_some() {}
+            assert_eq!(playback.differs_at(), None);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

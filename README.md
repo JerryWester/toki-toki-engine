@@ -39,6 +39,8 @@ Automatically loads the **Cell Games Arena (`BFcel`)** directly from `orig/data.
 cargo run -p toki-app --bin toki-desktop
 ```
 
+Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
+
 ### Build WASM and start the Vite web dev server
 Click **Select orig/data.cpk** and pick the file, then choose a stage from the **Stage** dropdown in the HUD — only the required byte slices are read in memory via `File.slice()`.
 ```bash

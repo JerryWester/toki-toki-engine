@@ -1,5 +1,6 @@
 //! A running match.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use toki_sim::{BattleWorld, PlayerInput, Simulation, TICK_RATE_HZ};
 
 use crate::PLAYERS;
 use crate::link::{Link, Peer};
+use crate::replay::ReplaySetup;
 
 /// [`PlayerInput`] in its wire format, which is what GGRS sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,10 +120,23 @@ pub struct Stats {
     pub deepest: u64,
 }
 
+/// A tick that no late input can change any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalTick {
+    /// What each fighter did, with the input delay counted in.
+    pub inputs: [PlayerInput; PLAYERS],
+    /// The world's checksum after the tick.
+    pub checksum: u64,
+}
+
 /// One player's end of an online match.
 pub struct Session {
     ggrs: ggrs::P2PSession<Config>,
-    local: usize,
+    setup: ReplaySetup,
+    max_rollback: usize,
+    /// The last ticks as simulated so far, oldest first. The checksum of the
+    /// newest one comes with the next save.
+    recent: VecDeque<FinalTick>,
     events: Vec<Event>,
     desynced: bool,
     stats: Stats,
@@ -130,9 +145,10 @@ pub struct Session {
 impl Session {
     pub(crate) fn new(
         link: Link,
-        local: usize,
+        setup: ReplaySetup,
         config: SessionConfig,
     ) -> Result<Self, SessionError> {
+        let local = setup.player;
         let ggrs = SessionBuilder::<Config>::new()
             .with_num_players(PLAYERS)?
             .with_fps(TICK_RATE_HZ as usize)?
@@ -148,7 +164,9 @@ impl Session {
             .start_p2p_session(link)?;
         Ok(Self {
             ggrs,
-            local,
+            setup,
+            max_rollback: config.max_rollback,
+            recent: VecDeque::new(),
             events: Vec::new(),
             desynced: false,
             stats: Stats::default(),
@@ -157,7 +175,22 @@ impl Session {
 
     /// The fighter this player drives.
     pub fn local_player(&self) -> usize {
-        self.local
+        self.setup.player
+    }
+
+    /// What the battle started from.
+    pub fn setup(&self) -> &ReplaySetup {
+        &self.setup
+    }
+
+    /// The ticks that became final since the last call, in order, starting
+    /// with the first of the match. Call it after every [`Self::advance`]:
+    /// the next one drops what was not taken.
+    pub fn take_final_ticks(&mut self) -> Vec<FinalTick> {
+        // The newest tick has no checksum yet, even without rollbacks.
+        let open = self.max_rollback.max(1);
+        let ready = self.recent.len().saturating_sub(open);
+        self.recent.drain(..ready).collect()
     }
 
     /// Runs one 60 Hz tick with this player's input, first correcting `world`
@@ -166,8 +199,9 @@ impl Session {
     /// Always pass the world the session was started with, and change it
     /// nowhere else.
     pub fn advance(&mut self, world: &mut BattleWorld, input: PlayerInput) -> Progress {
+        self.take_final_ticks();
         self.ggrs
-            .add_local_input(self.local, WireInput(settled(input).to_bytes()))
+            .add_local_input(self.setup.player, WireInput(settled(input).to_bytes()))
             .expect("the local player is registered");
         let frame = self.ggrs.current_frame();
         let result = self.ggrs.advance_frame();
@@ -197,22 +231,29 @@ impl Session {
     ) {
         let mut rolled_back = false;
         let mut steps = 0u64;
+        // The ticks before the ones in `recent`.
+        let taken = world.tick - self.recent.len() as u64;
         for request in requests {
             match request {
                 GgrsRequest::SaveGameState { cell, frame } => {
                     let checksum = world.checksum();
+                    if let Some(last) = self.recent.back_mut() {
+                        last.checksum = checksum;
+                    }
                     cell.save(frame, Some(world.clone()), Some(checksum.into()));
                 }
                 GgrsRequest::LoadGameState { cell, .. } => {
                     *world = cell.load().expect("every saved tick has its world");
+                    self.recent.truncate((world.tick - taken) as usize);
                     rolled_back = true;
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
-                    let inputs: Vec<_> = inputs
-                        .iter()
-                        .map(|(input, _)| PlayerInput::from_bytes(input.0))
-                        .collect();
+                    let inputs = std::array::from_fn(|p| PlayerInput::from_bytes(inputs[p].0.0));
                     world.advance(&inputs);
+                    self.recent.push_back(FinalTick {
+                        inputs,
+                        checksum: 0,
+                    });
                     steps += 1;
                 }
             }
@@ -275,7 +316,10 @@ impl Session {
 
     /// Round trip to the other player; `None` for the first second.
     pub fn ping(&self) -> Option<Duration> {
-        let stats = self.ggrs.network_stats(PLAYERS - 1 - self.local).ok()?;
+        let stats = self
+            .ggrs
+            .network_stats(PLAYERS - 1 - self.setup.player)
+            .ok()?;
         Some(Duration::from_millis(stats.ping as u64))
     }
 
