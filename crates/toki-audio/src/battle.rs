@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use glam::Vec3;
+use toki_formats::aur::aura_type;
 use toki_formats::bac::{BacSound, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
@@ -29,6 +30,9 @@ mod cue {
     pub const STRAFE_TURN: i32 = 0x5a;
     pub const LAND: i32 = 0x5b;
     pub const BOOST_TRAIL: u32 = 0x5f;
+    /// Of the aura (0x140f6d970): the start with the loop after it, and the end.
+    pub const BOOST: u32 = 0x64;
+    pub const BOOST_END: u32 = 0x65;
     pub const LOCK_ON: u32 = 126;
 }
 
@@ -74,6 +78,11 @@ struct Watched {
     strafe: Option<Handle>,
     trails: Vec<Handle>,
     trail_timer: i32,
+    /// Whether the boost dash has its aura, the sounds of the aura that go on
+    /// until they are stopped, and those that end by themselves.
+    boosting: bool,
+    boosts: Vec<Handle>,
+    boost_ends: Vec<Handle>,
     action: i32,
 }
 
@@ -382,12 +391,16 @@ impl Watched {
             strafe: None,
             trails: Vec::new(),
             trail_timer: 0,
+            boosting: false,
+            boosts: Vec::new(),
+            boost_ends: Vec::new(),
             action: -1,
         }
     }
 
     fn silence(&self) {
         let handles = self.strafe.iter().chain(&self.trails);
+        let handles = handles.chain(&self.boosts).chain(&self.boost_ends);
         handles.for_each(|h| h.stop(RELEASE));
         self.sound.silence();
     }
@@ -430,6 +443,10 @@ impl Watched {
                     }
                 }
                 _ => {}
+            }
+            if id != BoostDash {
+                // Also for the aura of a move that was cut short.
+                self.stop_boosts();
             }
             match id {
                 JustGuard => self.play(cue::JUST_GUARD, 0, scene),
@@ -482,7 +499,9 @@ impl Watched {
             self.sound.stop_all_08();
         }
         self.movement(fighter, is_new, scene);
+        self.boost(fighter, scene);
         if action.is_active() {
+            self.run_aura(action, from, scene);
             self.run_items(action, from, scene, random);
         }
     }
@@ -533,6 +552,74 @@ impl Watched {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `MobShareStateBoostDash::OnUpdate`: the aura is there during the loop.
+    fn boost(&mut self, fighter: &Fighter, scene: &Scene) {
+        /// `IsDashLoopBac`: the dash, and that of a guarding form.
+        const LOOPS: [i32; 2] = [toki_sim::mob_state::cmn::BOOST_LOOP, 0x0b];
+        let boosting = fighter.state.id == MobStateId::BoostDash
+            && LOOPS.contains(&fighter.mob_action.action_id());
+        if boosting != std::mem::replace(&mut self.boosting, boosting) {
+            if boosting {
+                self.start_boost(scene);
+            } else {
+                self.end_boost(scene);
+            }
+        }
+    }
+
+    /// 0x140103e40, for the boost and for its end.
+    fn play_aura(&self, cue: u32, scene: &Scene) -> Option<Handle> {
+        let bank = scene.common.battle.as_ref()?;
+        let place = Some(scene.place);
+        Some((scene.player).play(bank, cue, place, self.sound.source()))
+    }
+
+    fn start_boost(&mut self, scene: &Scene) {
+        let sound = self.play_aura(cue::BOOST, scene);
+        self.boosts.extend(sound);
+    }
+
+    fn end_boost(&mut self, scene: &Scene) {
+        self.stop_boosts();
+        let sound = self.play_aura(cue::BOOST_END, scene);
+        self.boost_ends.extend(sound);
+    }
+
+    fn stop_boosts(&mut self) {
+        for sound in self.boosts.drain(..) {
+            sound.stop(RELEASE);
+        }
+    }
+
+    /// `MobAction::vf29` and 0x140102af0: the aura of a move, such as a burst
+    /// dash.
+    fn run_aura(&mut self, action: &MobAction, from: i32, scene: &Scene) {
+        const STOPS: u16 = 1;
+        const EACH_REPLAY: u16 = 8;
+        let Some(entry) = action.entry() else {
+            return;
+        };
+        let items = entry.types.iter().filter_map(|t| match t {
+            BacTypeItems::AuraEffect(items) => Some(items),
+            _ => None,
+        });
+        for item in items.flatten() {
+            let trigger = item_trigger(from, action.frame(), &item.hdr, action.end_frame());
+            if !matches!(trigger, Trigger::Enter | Trigger::EnterAndExit)
+                || from == action.frame()
+                || (action.replay_count() > 0 && item.flags & EACH_REPLAY == 0)
+            {
+                continue;
+            }
+            match usize::from(item.aura_type) {
+                aura_type::BOOST_START => self.start_boost(scene),
+                aura_type::BOOST_LOOP if item.flags & STOPS != 0 => self.stop_boosts(),
+                aura_type::BOOST_END => self.end_boost(scene),
+                _ => {}
+            }
         }
     }
 
@@ -596,7 +683,9 @@ impl Watched {
         let place = fighter.center();
         self.sound.update(place);
         self.trails.retain(|t| !t.is_over());
-        for sound in self.strafe.iter().chain(&self.trails) {
+        self.boost_ends.retain(|t| !t.is_over());
+        let sounds = self.strafe.iter().chain(&self.trails);
+        for sound in sounds.chain(&self.boosts).chain(&self.boost_ends) {
             sound.move_to(place);
         }
     }
@@ -638,7 +727,10 @@ mod tests {
         };
         let bac = BacFile {
             header_floats: [0.0; 12],
-            entries: vec![action(0, 3, 1), action(1, 0, 2)],
+            entries: [action(0, 3, 1), action(1, 0, 2)]
+                .into_iter()
+                .chain((2..10).map(|i| action(i, 0, 3)))
+                .collect(),
         };
         let mut set = BacSet::default();
         set.slots[slot::CHARA] = Some(bac);
@@ -741,6 +833,30 @@ mod tests {
         world.tick = 0;
         sound.note_tick(&world, false);
         assert_eq!(playing(&mut mixer), 2, "short sounds end by themselves");
+    }
+
+    #[test]
+    fn a_boost_dash_sounds_until_it_ends() {
+        let (mut world, mut sound, mut mixer) = battle();
+        let mut tick = |world: &mut BattleWorld, id, action| {
+            world.tick += 1;
+            let fighter = &mut world.fighters[0];
+            fighter.state.changes += u32::from(fighter.state.id != id);
+            fighter.state.id = id;
+            fighter.mob_action.start_action(action);
+            sound.note_tick(world, false);
+            let boosts = &sound.fighters[&world.fighters[0].id];
+            (boosts.boosts.len(), boosts.boost_ends.len())
+        };
+        const LOOP: i32 = toki_sim::mob_state::cmn::BOOST_LOOP;
+        const STOP: i32 = toki_sim::mob_state::cmn::BOOST_STOP;
+        assert_eq!(tick(&mut world, MobStateId::BoostDash, 0), (0, 0));
+        assert_eq!(tick(&mut world, MobStateId::BoostDash, LOOP), (1, 0));
+        assert_eq!(tick(&mut world, MobStateId::BoostDash, STOP), (0, 1));
+        // A hit cuts it short.
+        tick(&mut world, MobStateId::BoostDash, LOOP);
+        assert_eq!(tick(&mut world, MobStateId::Damage, 0).0, 0);
+        assert!(playing(&mut mixer) > 0);
     }
 
     #[test]

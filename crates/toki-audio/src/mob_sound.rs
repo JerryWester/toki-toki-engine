@@ -159,6 +159,11 @@ impl MobSound {
         }
     }
 
+    /// Who makes the sounds.
+    pub fn source(&self) -> u32 {
+        self.source
+    }
+
     /// `GetBank` (0x140117a60). Banks 0x140, 0x13f and 0x1a2 (kinds 6 to 8)
     /// and those of kind 12 are not loaded.
     fn bank<'a>(&'a self, kind: i32, scene: &Scene<'a>) -> Option<&'a Arc<Bank>> {

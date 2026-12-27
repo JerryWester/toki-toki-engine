@@ -147,8 +147,8 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - Done: the sounds, voices and music of a battle (`toki-audio`). A rollback
   plays nothing twice. What is missing: `PLACEHOLDERS.md` 6.
 - Next: Jerry compares it with the game, because all recordings in `orig/` are
-  silent. Then the reverb and the compressor of the game's mixer, if the
-  difference can be heard, and a menu for the volumes (3G).
+  silent. Then the reverb of the music, if the difference can be heard, and a
+  menu for the volumes (3G).
 - Voices need `data0.cpk` beside `data.cpk`. The browser version has none.
 - `toki-cpk sounds` checks every sound file, `toki-cpk sounds BANK` lists a bank,
   and `toki-cpk bac` shows when a move plays which cue.

@@ -45,14 +45,34 @@ pub struct Wave {
     pub looped: Option<(u32, u32)>,
 }
 
+/// How much of a cue goes to each bus of the game's mixer ([`crate::acf::Acf`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sends {
+    /// Straight to the output.
+    pub main: f32,
+    /// `BUS1`: most sounds of a battle.
+    pub battle: f32,
+    /// `BUS6`: hits. Goes on to `BUS1`.
+    pub hits: f32,
+}
+
+impl Default for Sends {
+    fn default() -> Self {
+        Self {
+            main: 1.0,
+            battle: 0.0,
+            hits: 0.0,
+        }
+    }
+}
+
 /// What a list of commands sets for a sequence, a track or a wave.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
     pub volume: f32,
     pub category: Option<u32>,
-    /// Share that reaches the output. Some battle sounds go through a bus with
-    /// a compressor instead, which counts the same here.
-    pub send: f32,
+    /// Only counts for a sequence: tracks and waves have all of them at 1.
+    pub sends: Sends,
     /// Fade in, and fade out after a stop, in milliseconds.
     pub attack: Option<u32>,
     pub release: Option<u32>,
@@ -65,7 +85,7 @@ impl Default for Params {
         Self {
             volume: 1.0,
             category: None,
-            send: 1.0,
+            sends: Sends::default(),
             attack: None,
             release: None,
             limit: None,
@@ -130,6 +150,9 @@ pub struct Sequence {
     pub tracks: Vec<Track>,
     /// How often [`Order::Random`] and [`Order::Shuffle`] take each track.
     pub weights: Vec<u16>,
+    /// How often they take none, on the same scale: most fighters stay silent
+    /// at about two of three light hits.
+    pub silence: u16,
     /// Curves of [`crate::acf::Acf`] that change it with the distance.
     pub curves: Vec<String>,
     pub actions: Vec<Action>,
@@ -200,7 +223,6 @@ impl Tables {
 
     fn params(&self, list: &[(u16, &[u8])]) -> Params {
         let mut params = Params::default();
-        let (mut master, mut compressed) = (1.0, 0.0);
         for (number, data) in list {
             match *number {
                 op::VOLUME => {
@@ -220,8 +242,11 @@ impl Tables {
                         .and_then(|t| t.get_str(usize::from(bus), "StringValue"));
                     let level = f32::from(level) / 10_000.0;
                     match name {
-                        Some("MasterOut") => master = level,
-                        Some("BUS1") => compressed = level,
+                        Some("MasterOut") => params.sends.main = level,
+                        Some("BUS1") => params.sends.battle = level,
+                        Some("BUS6") => params.sends.hits = level,
+                        // BUS2 is silent and BUS4 a reverb. The others have
+                        // no effects, and no sound of a battle uses them.
                         _ => {}
                     }
                 }
@@ -230,7 +255,6 @@ impl Tables {
                 _ => {}
             }
         }
-        params.send = master + compressed;
         params
     }
 
@@ -299,6 +323,13 @@ impl Tables {
             .take(number("NumTracks"))
             .map(|i| self.track(usize::from(i)))
             .collect();
+        let mut weights: Vec<u16> =
+            be16s(table.get_bytes(row, "TrackValues").unwrap_or_default()).collect();
+        // One more than there are tracks: with the others it adds up to 100.
+        let silence = match weights.len().checked_sub(number("NumTracks")) {
+            Some(1) => weights.pop().unwrap_or(0),
+            _ => 0,
+        };
         let curves = range("GlobalAisacStartIndex", "GlobalAisacNumRefs")
             .filter_map(|i| Some(self.curves.as_ref()?.get_str(i, "Name")?.to_owned()))
             .collect();
@@ -306,7 +337,8 @@ impl Tables {
             params: self.params(&self.commands(Some(table), row, "CommandIndex")),
             order,
             tracks,
-            weights: be16s(table.get_bytes(row, "TrackValues").unwrap_or_default()).collect(),
+            weights,
+            silence,
             curves,
             actions: range("ActionTrackStartIndex", "NumActionTracks")
                 .filter_map(|i| self.action(i))
@@ -508,7 +540,7 @@ mod tests {
         assert_eq!(params.volume, 1.4);
         assert_eq!(params.category, Some(5));
         assert_eq!(params.release, Some(303));
-        assert_eq!(params.send, 1.0);
+        assert_eq!(params.sends, Sends::default());
     }
 
     #[test]

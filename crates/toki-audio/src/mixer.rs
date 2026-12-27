@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use glam::Vec3;
-use toki_formats::acb::{Order, Params, Track, TrackStep, Wave};
+use toki_formats::acb::{Order, Params, Sends, Track, TrackStep, Wave};
 use toki_formats::acf::{Acf, Ducking};
 
 use crate::bank::Bank;
+use crate::compressor::Chain;
 use crate::hca::Reader;
 
 /// Categories of `CARROT_SOUND.acf`.
@@ -202,6 +203,9 @@ pub struct Mixer {
     acf: Arc<Acf>,
     /// Current volume of each of [`Acf::ducking`].
     ducking: Vec<f32>,
+    /// Effects of the buses.
+    battle: Chain,
+    hits: Chain,
     listener: Listener,
     volumes: Volumes,
     sounds: Vec<Sound>,
@@ -223,6 +227,7 @@ struct Sound {
     over: Arc<AtomicBool>,
     category: Option<u32>,
     volume: f32,
+    sends: Sends,
     curves: Vec<String>,
     tracks: Vec<TrackRun>,
     /// Index of an action of the cue and samples until it happens.
@@ -267,6 +272,8 @@ impl Mixer {
             commands,
             acf: Arc::default(),
             ducking: Vec::new(),
+            battle: Chain::default(),
+            hits: Chain::default(),
             listener: Listener::default(),
             volumes: Volumes::default(),
             sounds: Vec::new(),
@@ -296,6 +303,8 @@ impl Mixer {
         match command {
             Command::Setup(acf) => {
                 self.ducking = vec![1.0; acf.ducking.len()];
+                self.battle = Chain::new(&acf.battle, self.rate);
+                self.hits = Chain::new(&acf.hits, self.rate);
                 self.acf = acf;
             }
             Command::Play(r) => {
@@ -335,6 +344,31 @@ impl Mixer {
             return;
         };
         let sequence = &cue.sequence;
+        let count = sequence.tracks.len();
+        let picked = match sequence.order {
+            _ if count == 0 => 0..0,
+            Order::Together => 0..count,
+            order => {
+                let all = sequence.weights.iter().map(|w| u32::from(*w)).sum::<u32>();
+                let silence = u32::from(sequence.silence);
+                if silence > 0 && self.random() % (all + silence) < silence {
+                    over.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let key = (bank.sheet.name.clone(), number);
+                let last = self.turns.get(&key).copied();
+                let track = match order {
+                    Order::InTurn => last.map_or(0, |l| (l + 1) % count),
+                    _ => {
+                        let but = last.filter(|_| order == Order::Shuffle && count > 1);
+                        let random = self.random();
+                        pick(&sequence.weights, count, but, random)
+                    }
+                };
+                self.turns.insert(key, track);
+                track..track + 1
+            }
+        };
         if let Some(limit) = sequence.params.limit.filter(|l| *l > 0) {
             // The oldest makes room.
             let same = |s: &&mut Sound| {
@@ -346,24 +380,6 @@ impl Mixer {
                 s.stop(0.0, self.rate);
             }
         }
-        let count = sequence.tracks.len();
-        let picked = match sequence.order {
-            _ if count == 0 => 0..0,
-            Order::Together => 0..count,
-            order => {
-                let key = (bank.sheet.name.clone(), number);
-                let last = self.turns.get(&key).copied();
-                let track = match order {
-                    Order::InTurn => last.map_or(0, |l| (l + 1) % count),
-                    _ => {
-                        let but = last.filter(|_| order == Order::Shuffle && count > 1);
-                        pick(&sequence.weights, count, but, &mut self.random)
-                    }
-                };
-                self.turns.insert(key, track);
-                track..track + 1
-            }
-        };
         let samples = |ms: u32| f64::from(ms) * f64::from(self.rate) / 1000.0;
         let params = &sequence.params;
         self.sounds.push(Sound {
@@ -373,7 +389,8 @@ impl Mixer {
             source,
             over,
             category: params.category,
-            volume: bank.sheet.volume * params.volume * params.send,
+            volume: bank.sheet.volume * params.volume,
+            sends: params.sends,
             curves: sequence.curves.clone(),
             tracks: picked
                 .map(|index| TrackRun {
@@ -394,14 +411,41 @@ impl Mixer {
         });
     }
 
+    fn random(&mut self) -> u32 {
+        // xorshift64
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        (self.random >> 32) as u32
+    }
+
     fn block(&mut self, out: &mut [f32]) {
         let len = out.len() / 2;
         self.act(len);
         self.duck(len);
+        let (mut battle, mut hits) = ([0.0; 2 * BLOCK], [0.0; 2 * BLOCK]);
         for i in 0..self.sounds.len() {
             let target = self.gains(&self.sounds[i]);
-            self.sounds[i].render(out, target, self.rate);
+            let sends = self.sounds[i].sends;
+            let mut one = [0.0; 2 * BLOCK];
+            let one = &mut one[..2 * len];
+            self.sounds[i].render(one, target, self.rate);
+            for (bus, send) in [
+                (&mut *out, sends.main),
+                (&mut battle[..], sends.battle),
+                (&mut hits[..], sends.hits),
+            ] {
+                if send > 0.0 {
+                    add(bus, one, send);
+                }
+            }
         }
+        self.hits.run(&mut hits[..2 * len]);
+        add(&mut battle, &hits[..2 * len], 1.0);
+        self.battle.run(&mut battle[..2 * len]);
+        add(out, &battle[..2 * len], 1.0);
+        // After the buses, or their effects would undo part of it.
+        out.iter_mut().for_each(|s| *s *= self.volumes.all);
         self.sounds.retain(|s| {
             let over = s.is_over();
             if over {
@@ -475,7 +519,7 @@ impl Mixer {
             Some(c) if category::is_voice(c) => self.volumes.voices,
             _ => 1.0,
         };
-        let volume = s.volume * ducked * chosen * self.volumes.all;
+        let volume = s.volume * ducked * chosen;
         let Some(place) = s.place else {
             return [volume; 2];
         };
@@ -508,19 +552,21 @@ impl Mixer {
     }
 }
 
+fn add(bus: &mut [f32], from: &[f32], share: f32) {
+    for (to, from) in bus.iter_mut().zip(from) {
+        *to += from * share;
+    }
+}
+
 /// A track at random, by weight, but not `but`.
-fn pick(weights: &[u16], count: usize, but: Option<usize>, random: &mut u64) -> usize {
+fn pick(weights: &[u16], count: usize, but: Option<usize>, random: u32) -> usize {
     let weight = |i: usize| match weights.get(i) {
         _ if Some(i) == but => 0,
         Some(w) => u64::from(*w),
         None => 1,
     };
     let total: u64 = (0..count).map(weight).sum();
-    // xorshift64
-    *random ^= *random << 13;
-    *random ^= *random >> 7;
-    *random ^= *random << 17;
-    let mut left = (*random >> 16) % total.max(1);
+    let mut left = u64::from(random) % total.max(1);
     for i in 0..count {
         match left.checked_sub(weight(i)) {
             Some(rest) => left = rest,
@@ -655,10 +701,7 @@ impl Voice {
             looped: looped
                 .map(|(start, stop)| (start as usize, (stop as usize).min(end)))
                 .filter(|(start, stop)| start < stop),
-            volume: track.params.volume
-                * track.params.send
-                * synth.params.volume
-                * synth.params.send,
+            volume: track.params.volume * synth.params.volume,
             delay: delay as usize,
             next: 0,
             around: [[0.0; 2]; 4],
@@ -713,7 +756,7 @@ impl Voice {
 #[cfg(test)]
 pub(crate) mod tests {
     use toki_formats::acb::{Action, Cue, CueSheet, Sequence, Synth};
-    use toki_formats::acf::Curve;
+    use toki_formats::acf::{Compressor, Curve};
 
     use super::*;
     use crate::hca::{Hca, tone};
@@ -734,6 +777,7 @@ pub(crate) mod tests {
                     steps,
                 }],
                 weights: Vec::new(),
+                silence: 0,
                 curves: Vec::new(),
                 actions: Vec::new(),
             },
@@ -942,15 +986,58 @@ pub(crate) mod tests {
 
     #[test]
     fn picks_by_weight() {
-        let mut random = 77;
         let mut count = [0; 3];
-        for _ in 0..3000 {
-            count[pick(&[1, 0, 3], 3, None, &mut random)] += 1;
+        for i in 0..400 {
+            count[pick(&[1, 0, 3], 3, None, i)] += 1;
         }
-        assert_eq!(count[1], 0);
-        assert!((600..900).contains(&count[0]), "{count:?}");
-        for _ in 0..50 {
-            assert_ne!(pick(&[1, 1], 2, Some(1), &mut random), 1);
+        assert_eq!(count, [100, 0, 300]);
+        for i in 0..50 {
+            assert_ne!(pick(&[1, 1], 2, Some(1), i), 1);
         }
+    }
+
+    #[test]
+    fn a_cue_can_stay_silent() {
+        let (player, mut mixer) = mixer(RATE);
+        let mut hurt = cue(0, play());
+        hurt.sequence.order = Order::Shuffle;
+        hurt.sequence.weights = vec![35];
+        hurt.sequence.silence = 65;
+        let bank = bank("A", vec![hurt]);
+        for _ in 0..1000 {
+            player.play(&bank, 0, None, 0);
+        }
+        render(&mut mixer, 2);
+        let heard = mixer.playing();
+        assert!((290..410).contains(&heard), "{heard}");
+    }
+
+    #[test]
+    fn battle_sounds_go_through_their_bus() {
+        let (player, mut mixer) = mixer(RATE);
+        let mut acf = Acf::default();
+        acf.battle.push(Compressor {
+            threshold: 1.0,
+            ratio: 2.0,
+            attack: 10.0,
+            release: 10.0,
+            gain: 3.0,
+            by_peak: false,
+        });
+        player.setup(Arc::new(acf));
+        let mut other = cue(1, play());
+        other.sequence.params.sends = Sends {
+            main: 0.0,
+            battle: 0.5,
+            hits: 0.5,
+        };
+        let bank = bank("A", vec![cue(0, play()), other]);
+        let handle = player.play(&bank, 0, None, 0);
+        let plain = loudness(&render(&mut mixer, SECOND / 10))[0];
+        handle.stop(0.0);
+        render(&mut mixer, SECOND / 10);
+        player.play(&bank, 1, None, 0);
+        let bus = loudness(&render(&mut mixer, SECOND / 10))[0];
+        assert!((bus / plain - 3.0).abs() < 0.1, "{plain} {bus}");
     }
 }

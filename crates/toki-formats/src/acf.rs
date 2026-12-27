@@ -50,10 +50,29 @@ pub struct Ducking {
     pub up: u32,
 }
 
+/// An effect of a bus that turns loud sounds down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Compressor {
+    /// Level from which on it does so.
+    pub threshold: f32,
+    /// What is above the threshold gets this many times less.
+    pub ratio: f32,
+    /// Milliseconds to turn down, and back up.
+    pub attack: f32,
+    pub release: f32,
+    /// Volume of what comes out.
+    pub gain: f32,
+    /// Goes by the peak and not by the mean level.
+    pub by_peak: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Acf {
     curves: HashMap<String, Curve>,
     pub ducking: Vec<Ducking>,
+    /// Effects of `BUS1` and `BUS6`, in order (see [`crate::acb::Sends`]).
+    pub battle: Vec<Compressor>,
+    pub hits: Vec<Compressor>,
 }
 
 impl Acf {
@@ -100,6 +119,24 @@ impl Acf {
                 });
             }
         }
+        if let (Some(buses), Some(names), Some(effects)) = (
+            table("BusTable")?,
+            table("BusNameTable")?,
+            table("DspFxTable")?,
+        ) {
+            for row in 0..buses.rows.len() {
+                let number = |column| buses.get_u64(row, column).unwrap_or(0) as usize;
+                let first = number("StartFxIndex");
+                let chain = (first..first + number("NumFxs"))
+                    .filter_map(|i| compressor(&effects, i))
+                    .collect();
+                match names.get_str(number("BusNameIndex"), "StringValue") {
+                    Some("BUS1") => acf.battle = chain,
+                    Some("BUS6") => acf.hits = chain,
+                    _ => {}
+                }
+            }
+        }
         Ok(acf)
     }
 
@@ -114,6 +151,40 @@ impl Acf {
     pub fn curve_count(&self) -> usize {
         self.curves.len()
     }
+}
+
+/// The parameters as the library reads them (0x1409aac0f, 0x1409ab6f8).
+/// Levels are in decibels.
+fn compressor(effects: &UtfTable, row: usize) -> Option<Compressor> {
+    const COMPRESSOR: u64 = 5;
+    const LIMITER: u64 = 16;
+    let bytes = effects.get_bytes(row, "Parameters")?;
+    let limits = match effects.get_u64(row, "FxType")? {
+        COMPRESSOR => false,
+        LIMITER => true,
+        _ => return None,
+    };
+    let (by_peak, bytes) = if limits {
+        let (mode, rest) = bytes.split_first()?;
+        (*mode == 0, rest)
+    } else {
+        (false, bytes)
+    };
+    let numbers = bytes.as_chunks().0.iter().map(|b| f32::from_be_bytes(*b));
+    let mut numbers = numbers.collect::<Vec<_>>().into_iter();
+    let level = |db: f32| 10f32.powf(db / 20.0);
+    Some(Compressor {
+        threshold: level(numbers.next()?).min(1.0),
+        ratio: if limits {
+            f32::INFINITY
+        } else {
+            numbers.next()?
+        },
+        attack: numbers.next()?,
+        release: numbers.next()?,
+        gain: level(numbers.next()?),
+        by_peak,
+    })
 }
 
 fn volume_curve(graphs: &UtfTable, row: usize) -> Option<Curve> {

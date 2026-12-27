@@ -2684,12 +2684,14 @@ fn print_bank(
     for cue in &bank.sheet.cues {
         let s = &cue.sequence;
         println!(
-            "{:>5} {:<36} {:?} category={:?} volume={} limit={:?} {}",
+            "{:>5} {:<36} {:?} silent={}% category={:?} volume={} {:?} limit={:?} {}",
             cue.id,
             cue.name,
             s.order,
+            s.silence,
             s.params.category,
-            s.params.volume * s.params.send,
+            s.params.volume,
+            s.params.sends,
             s.params.limit,
             s.curves.join(" "),
         );
