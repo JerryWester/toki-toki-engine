@@ -304,6 +304,11 @@ impl Spm {
         Ok(Self { entries })
     }
 
+    /// The entry with this name.
+    pub fn find(&self, name: &str) -> Option<&SpmEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
     fn parse_entry(data: &[u8]) -> Result<SpmEntry> {
         let r = EntryReader { data };
         let [rim_front, rim_back] = r.floats(0xE0, [0.0, 1.0]);

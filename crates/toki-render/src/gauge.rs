@@ -610,6 +610,7 @@ impl Gauge {
             lines: vec![text],
             size: hud::NUMBER_SIZE,
             color: hud::WHITE,
+            has_outline: true,
         };
 
         let mut text = Vec::new();

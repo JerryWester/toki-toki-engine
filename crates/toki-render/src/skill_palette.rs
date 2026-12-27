@@ -305,6 +305,7 @@ impl SkillPalette {
                 lines: vec![row.name.clone()],
                 size: hud::NAME_SIZE,
                 color: [r, g, b, alpha],
+                has_outline: true,
             })
         };
         self.rows

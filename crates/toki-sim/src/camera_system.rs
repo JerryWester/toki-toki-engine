@@ -1,7 +1,7 @@
 //! The battle cameras of one screen and the change from one to another.
 //!
 //! Ported from the decomp's `CameraSystem` (`src/DBXV2/Game/Battle/
-//! CameraSystem.cpp`), with the three of its ten cameras that exist here. Only
+//! CameraSystem.cpp`), with the four of its ten cameras that exist here. Only
 //! the camera in use is updated; the one before keeps its last view, from
 //! which the picture blends over. Like the cameras it is presentation only.
 //!
@@ -19,13 +19,15 @@ use toki_formats::bac::{BacCamera, camera_flags};
 use crate::camera_effects::{CameraTracks, Origin, Struck, kind};
 use crate::camera_motion::MotionCamera;
 use crate::default_camera::{
-    CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera,
+    CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 use crate::mob_action::{Trigger, item_trigger};
 use crate::{BattleWorld, FIXED_DT};
 
 /// Frames the game usually takes to go from one camera to another.
 pub const BLEND_FRAMES: u32 = 15;
+/// Frames into and out of the scouter's view (`Mob::Func0D7030`).
+const SCOUTER_FRAMES: u32 = 7;
 
 /// `GetInputRateIndex` counts these steps of the camera speed option.
 const STICK_RATES: [f32; 10] = [0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.8, 2.0, 2.2];
@@ -55,6 +57,8 @@ impl Default for CameraOptions {
 pub enum CameraIndex {
     /// `CameraDefault`.
     Default,
+    /// `CameraScouter`: the player looks through the scouter.
+    Scouter,
     /// `CameraLocal`: two players on one screen.
     Local,
     /// `CameraMotion`: the recorded camera of a move.
@@ -104,6 +108,7 @@ impl Default for Watched {
 #[derive(Debug, Clone)]
 pub struct CameraSystem {
     default: DefaultCamera,
+    scouter: ScouterCamera,
     local: LocalCamera,
     motion: MotionCamera,
     current: CameraIndex,
@@ -112,6 +117,8 @@ pub struct CameraSystem {
     /// Share of the last camera, 16.16 fixed point.
     blend: i32,
     blend_step: i32,
+    /// The share of the last camera in the view.
+    last_share: f32,
     /// The view shown.
     view: CameraPose,
     watched: Vec<Watched>,
@@ -132,6 +139,7 @@ impl CameraSystem {
         default.stick_rate = (sign(options.invert_x), sign(options.invert_y));
         Self {
             view: default.pose(),
+            scouter: ScouterCamera::new(default.stick_rate),
             default,
             local: LocalCamera::new(CameraParams::STAND_IN),
             current: CameraIndex::Default,
@@ -139,6 +147,7 @@ impl CameraSystem {
             motion: MotionCamera::default(),
             blend: 0,
             blend_step: 0,
+            last_share: 0.0,
             watched: Vec::new(),
             cut_once: false,
             walls_end: false,
@@ -171,14 +180,26 @@ impl CameraSystem {
         (wants && self.current == CameraIndex::Motion).then_some(player)
     }
 
+    /// `player`, the one the camera follows, while the view is in their head:
+    /// the body is not shown from half way into the scouter's view to half way
+    /// out of it (`Mob::IsVisible`).
+    pub fn inside(&self, player: usize) -> Option<usize> {
+        let into = self.current == CameraIndex::Scouter && self.last_share < 0.5;
+        let out_of = self.current == CameraIndex::Default
+            && self.last == CameraIndex::Scouter
+            && self.last_share > 0.5;
+        (into || out_of).then_some(player)
+    }
+
     /// Puts the cameras back behind the player at once.
     pub fn reset(&mut self, world: &BattleWorld) {
         self.default.reset(world);
         self.local.reset(world);
         self.motion.stop();
-        if self.current == CameraIndex::Motion {
+        if matches!(self.current, CameraIndex::Motion | CameraIndex::Scouter) {
             self.current = CameraIndex::Default;
         }
+        self.last_share = 0.0;
         self.watched = Vec::new();
         for f in &world.fighters {
             // What runs already does not start again.
@@ -211,7 +232,7 @@ impl CameraSystem {
                 self.default.effects.stop_all();
                 self.default.tracks.reset();
             }
-            CameraIndex::Local => {}
+            CameraIndex::Local | CameraIndex::Scouter => {}
             CameraIndex::Motion => {
                 self.motion.stop();
                 self.walls_end = false;
@@ -219,16 +240,20 @@ impl CameraSystem {
         }
         self.last = self.current;
         self.current = camera;
+        let from = self.camera_pose(self.last);
+        if camera == CameraIndex::Scouter {
+            self.scouter.look_from(&from);
+        }
         if frames == 0 {
             self.blend = 0;
             return;
         }
         self.blend = 0x10000;
         self.blend_step = 0x10000 / frames as i32;
-        let from = self.camera_pose(self.last);
         match camera {
             CameraIndex::Default => self.default.look_from(&from),
             CameraIndex::Local => self.local.look_from(&from),
+            CameraIndex::Scouter => {}
             // Its recording says where it goes.
             CameraIndex::Motion => {}
         }
@@ -238,6 +263,7 @@ impl CameraSystem {
     pub fn update(&mut self, world: &BattleWorld, stick: &CameraStick) {
         self.watch_actions(world);
         self.watch_hits(world);
+        self.watch_scouter(world);
         let blending = self.blend != 0;
         match self.current {
             CameraIndex::Default => {
@@ -248,6 +274,14 @@ impl CameraSystem {
                 };
                 self.default.set_blending(blending);
                 self.default.update(world, &stick);
+            }
+            CameraIndex::Scouter => {
+                let stick = if blending {
+                    CameraStick::default()
+                } else {
+                    *stick
+                };
+                self.scouter.update(world, &stick);
             }
             CameraIndex::Local => {
                 self.local.set_blending(blending);
@@ -264,6 +298,7 @@ impl CameraSystem {
             }
         }
         let share = self.blend as f32 / 65536.0;
+        self.last_share = share;
         self.view = interpolate(
             &self.camera_pose(self.current),
             &self.camera_pose(self.last),
@@ -271,6 +306,22 @@ impl CameraSystem {
         );
         self.blend = (self.blend - self.blend_step).max(0);
         self.held_frames = self.held_frames.saturating_sub(1);
+    }
+
+    /// Changes to the scouter's view and back (`Mob::Func0D7030` and
+    /// `Func0D6F70`). A recorded camera ends first.
+    fn watch_scouter(&mut self, world: &BattleWorld) {
+        let player = world.fighters.get(world.player_index);
+        let is_open = player.is_some_and(|f| f.scouter.is_open());
+        match self.current {
+            CameraIndex::Default if is_open => {
+                self.set_camera(CameraIndex::Scouter, SCOUTER_FRAMES);
+            }
+            CameraIndex::Scouter if !is_open => {
+                self.set_camera(CameraIndex::Default, SCOUTER_FRAMES);
+            }
+            _ => {}
+        }
     }
 
     /// Starts and stops the camera items of the fighters' actions.
@@ -492,20 +543,25 @@ impl CameraSystem {
     fn tracks(&mut self) -> &mut CameraTracks {
         match self.current {
             CameraIndex::Motion => &mut self.motion.tracks,
-            CameraIndex::Default | CameraIndex::Local => &mut self.default.tracks,
+            CameraIndex::Default | CameraIndex::Local | CameraIndex::Scouter => {
+                &mut self.default.tracks
+            }
         }
     }
 
     fn reset_tracks(&mut self) {
         match self.current {
             CameraIndex::Motion => self.motion.tracks.reset(),
-            CameraIndex::Default | CameraIndex::Local => self.default.reset_tracks(),
+            CameraIndex::Default | CameraIndex::Local | CameraIndex::Scouter => {
+                self.default.reset_tracks();
+            }
         }
     }
 
     fn camera_pose(&self, camera: CameraIndex) -> CameraPose {
         match camera {
             CameraIndex::Default => self.default.pose(),
+            CameraIndex::Scouter => self.scouter.pose(),
             CameraIndex::Local => self.local.pose(),
             CameraIndex::Motion => self.motion.pose(),
         }
@@ -587,6 +643,33 @@ mod tests {
             run(&mut c, &w, &NONE, 1);
             assert_eq!(c.pose(), c.camera_pose(camera));
         }
+    }
+
+    #[test]
+    fn the_scouter_takes_the_view_into_the_head_and_back() {
+        use crate::input::pad;
+        let mut w = world();
+        let mut c = started(&w);
+        let mut run = |buttons, frames| {
+            for _ in 0..frames {
+                let input = PlayerInput {
+                    buttons,
+                    ..PlayerInput::default()
+                };
+                w.step(&[input, PlayerInput::default()]);
+                c.update(&w, &NONE);
+            }
+            (c.current, c.inside(0), c.pose())
+        };
+        assert_eq!(run(0, 5).1, None);
+        assert_eq!(run(pad::DPAD_LEFT, 4).1, None);
+        assert_eq!(run(0, 1).1, Some(0));
+        let (camera, inside, pose) = run(0, 20);
+        assert_eq!((camera, inside), (CameraIndex::Scouter, Some(0)));
+        assert!((pose.fov_y.to_degrees() - 30.0).abs() < 1e-3);
+        let (camera, inside, _) = run(pad::DPAD_LEFT, 1);
+        assert_eq!((camera, inside), (CameraIndex::Default, Some(0)));
+        assert_eq!(run(0, 20).1, None);
     }
 
     #[test]

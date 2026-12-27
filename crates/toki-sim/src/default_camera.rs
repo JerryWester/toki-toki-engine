@@ -16,6 +16,7 @@
 //! ([`toki_formats::camera`]).
 
 mod local;
+mod scouter;
 
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use toki_formats::camera::{
 };
 
 pub use local::LocalCamera;
+pub use scouter::ScouterCamera;
 
 use crate::camera_effects::{CameraEffects, CameraTracks, EffectView};
 use crate::math;

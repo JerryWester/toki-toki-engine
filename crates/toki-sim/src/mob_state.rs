@@ -1047,7 +1047,10 @@ impl Fighter {
 
     /// `CanEnterBoostDash` (0x140118640).
     fn can_enter_boost_dash(&self) -> bool {
-        !self.held(btn::SKILL_MOD) && self.command.is_boost_held() && self.stick_tilted(RUN_TILT)
+        !self.held(btn::SKILL_MOD)
+            && !self.scouter.is_open()
+            && self.command.is_boost_held()
+            && self.stick_tilted(RUN_TILT)
     }
 
     /// `CanEnterFall` (0x140118760).
@@ -1167,7 +1170,7 @@ impl Fighter {
             if !matches!(st, Jump | Rise | Fall) && self.can_enter_boost_dash() {
                 return Some(BoostDash);
             }
-            if !self.held(btn::SKILL_MOD) {
+            if !self.held(btn::SKILL_MOD) && !self.scouter.is_open() {
                 let triggered = if self.command.is_boost_pressed_buffered() {
                     self.stick_tilted(RUN_TILT)
                 } else if self.command.is_boost_held() {

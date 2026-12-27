@@ -2600,6 +2600,7 @@ impl Checksum for Command {
         pad.checksum(h);
         pad_out.buttons.checksum(h);
         pad_out.flick_forward.checksum(h);
+        pad_out.scouter.checksum(h);
         (*flick_assist as u8).checksum(h);
         flick_button_frames.checksum(h);
     }

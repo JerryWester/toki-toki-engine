@@ -79,6 +79,9 @@ pub mod buttons {
     pub const ASCEND: u32 = 0x0080_0000;
     pub const ULT_MOD: u32 = 0x0100_0000;
 
+    /// Not a BCM bit: the scouter's button in [`crate::PadLayout::passthrough`].
+    pub const SCOUTER: u32 = 0x0200_0000;
+
     /// Virtual: face button of the active skill slot (`BCM_BTN_ACTIVE_FACE`).
     /// Never set in raw input; only appears in BCM entry masks.
     pub const ACTIVE_FACE: u32 = 0x0001_0000;

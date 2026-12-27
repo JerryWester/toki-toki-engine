@@ -209,7 +209,8 @@ nobody has compared the result with the running game yet.
   - The lock-on button takes the first opponent (1.7).
 - Kind 5, the recorded cameras of skills, runs but has not been compared with the game.
 - **Not ported:** kinds 9, 11, 16, 20 and 24-31, flags 0x100 and 0x1000, the recorded cameras' adjustments for unusual body sizes, camera scenes (`CameraScene`), records 1000 and 1001 and the `+0x10` one for giant transformations, other look-at objects, `IsAnyCommandKind7`, hiding fighters near the camera (`HideNearMobs`), fog and shadows below the ground.
-- **Other cameras:** Ssp attacks (`CameraSsp`), one set of cameras per screen (`CameraManager`), events (`CameraEvent`) and scouter (`CameraScouter`).
+- **Scouter view (`CameraScouter`):** ported (`default_camera/scouter.rs`), and what goes with it: the rules to open it (`toki-sim/src/scouter.rs`), the readings (`toki-render/src/scouter.rs`), the outline (`hud_edge.rs`), and the fog and colours of `Common.spm`. Places, sizes and colours match two pictures of the game. The opening, the running numbers and the arrows' way in are from `DBXV2.exe` and have not been compared with footage. Missing: the frame and the colours of a worn scouter (4.2), its sounds, the notices of quests, and a view for each of two players on one screen, so the button does nothing with the shared camera.
+- **Other cameras:** Ssp attacks (`CameraSsp`), one set of cameras per screen (`CameraManager`) and events (`CameraEvent`).
 
 ---
 

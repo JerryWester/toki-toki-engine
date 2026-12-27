@@ -38,6 +38,7 @@ pub mod pose;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
+pub mod scouter;
 pub mod script;
 pub mod shot;
 pub mod stage_mesh;
@@ -56,7 +57,7 @@ pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
 pub use damage::{DamageState, ResolvedHit};
 pub use default_camera::{
-    CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera,
+    CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 pub use fighter::{Fighter, Team};
 pub use grab::{GrabHold, GrabState};
@@ -295,6 +296,10 @@ impl BattleWorld {
         self.update_hits(&shot_volumes);
         self.resolve_hits();
         self.update_clashes(&lost_shots);
+        for f in &mut self.fighters {
+            let held = f.command.pad_output().scouter;
+            f.scouter.update(held, f.state.id);
+        }
         self.update_lock_on();
     }
 

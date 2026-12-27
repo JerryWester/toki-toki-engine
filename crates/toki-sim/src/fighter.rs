@@ -23,6 +23,7 @@ use crate::mob_stats::{
     DEFAULT_MAX_HEALTH, DEFAULT_MAX_KI, DEFAULT_MAX_STAMINA, DEFAULT_START_KI, MobStats,
 };
 use crate::pad::PadLayout;
+use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::sub_buffer::CharaSubBuffer;
@@ -147,6 +148,8 @@ pub struct Fighter {
     pub(crate) aim: Aim,
     /// How BAC type `0x17` has the body drawn.
     pub sub_buffer: CharaSubBuffer,
+    /// Whether the fighter looks through the scouter.
+    pub scouter: Scouter,
 }
 
 /// What `Mob::IsAirborne(entry)` (0x1400cf600) knows before it looks at the
@@ -195,6 +198,7 @@ pub(crate) struct FighterMobView<'a> {
     share_action: i32,
     action: &'a MobAction,
     shooting: &'a Shooting,
+    scouter: bool,
 }
 
 impl CommandMob for FighterMobView<'_> {
@@ -208,6 +212,9 @@ impl CommandMob for FighterMobView<'_> {
     }
     fn action_id(&self) -> i32 {
         self.action.action_id()
+    }
+    fn flags_78(&self) -> u32 {
+        if self.scouter { scouter::FLAGS_78 } else { 0 }
     }
     fn action_frame(&self) -> u32 {
         if self.action.is_active() {
@@ -417,6 +424,7 @@ impl Fighter {
             shooting: Shooting::default(),
             aim: Aim::default(),
             sub_buffer: CharaSubBuffer::default(),
+            scouter: Scouter::default(),
         }
     }
 
@@ -477,6 +485,7 @@ impl Fighter {
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
             shooting: &self.shooting,
+            scouter: self.scouter.is_open(),
         }
     }
 
@@ -560,6 +569,7 @@ impl Fighter {
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
             shooting: &self.shooting,
+            scouter: self.scouter.is_open(),
         };
         (&mut self.command, view)
     }
@@ -887,6 +897,7 @@ impl Checksum for Fighter {
             shooting,
             aim,
             sub_buffer,
+            scouter,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -939,6 +950,7 @@ impl Checksum for Fighter {
         pending.checksum(h);
         homebrew.checksum(h);
         sub_buffer.checksum(h);
+        scouter.checksum(h);
         shooting.checksum(h);
         aim.checksum(h);
         hits_dealt.len().checksum(h);

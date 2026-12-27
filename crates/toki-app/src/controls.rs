@@ -53,19 +53,20 @@ impl ControlMode {
 /// Default keyboard keys, each standing in for one pad button. Placeholders,
 /// not XV2's PC defaults.
 pub const DEFAULT_KEYS: &[(KeyCode, u32)] = &[
-    (KeyCode::KeyJ, pad::WEST),      // light
-    (KeyCode::KeyK, pad::NORTH),     // heavy
-    (KeyCode::KeyL, pad::EAST),      // ki blast
-    (KeyCode::Space, pad::SOUTH),    // jump / ascend
-    (KeyCode::KeyQ, pad::RB),        // guard
-    (KeyCode::KeyU, pad::RT),        // super menu
-    (KeyCode::ShiftLeft, pad::LT),   // boost (hold) / step (tap) / ult menu (with RT)
-    (KeyCode::KeyC, pad::LB),        // descend
-    (KeyCode::ControlLeft, pad::LB), // descend
-    (KeyCode::KeyF, pad::RS),        // lock on
-    (KeyCode::KeyG, pad::DPAD_UP),   // switch target
-    (KeyCode::KeyH, pad::EXTRA2),    // stamina break (heavy)
-    (KeyCode::KeyY, pad::EXTRA1),    // stamina break (light)
+    (KeyCode::KeyJ, pad::WEST),        // light
+    (KeyCode::KeyK, pad::NORTH),       // heavy
+    (KeyCode::KeyL, pad::EAST),        // ki blast
+    (KeyCode::Space, pad::SOUTH),      // jump / ascend
+    (KeyCode::KeyQ, pad::RB),          // guard
+    (KeyCode::KeyU, pad::RT),          // super menu
+    (KeyCode::ShiftLeft, pad::LT),     // boost (hold) / step (tap) / ult menu (with RT)
+    (KeyCode::KeyC, pad::LB),          // descend
+    (KeyCode::ControlLeft, pad::LB),   // descend
+    (KeyCode::KeyF, pad::RS),          // lock on
+    (KeyCode::KeyG, pad::DPAD_UP),     // switch target
+    (KeyCode::KeyH, pad::EXTRA2),      // stamina break (heavy)
+    (KeyCode::KeyY, pad::EXTRA1),      // stamina break (light)
+    (KeyCode::Digit1, pad::DPAD_LEFT), // scouter
 ];
 
 /// Everything a player can change about their controls.
@@ -204,6 +205,7 @@ impl ControlSettings {
             "stamina_break_light" => &mut b.stamina_break_light,
             "stamina_break_heavy" => &mut b.stamina_break_heavy,
             "flick_forward" => &mut b.flick_forward,
+            "scouter" => &mut b.scouter,
             _ => return Err(format!("unknown setting `{name}`")),
         };
         *slot = pad_from_name(value).ok_or_else(|| format!("unknown pad button `{value}`"))?;
