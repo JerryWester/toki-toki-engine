@@ -178,7 +178,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ### 3A. Battle flow (Ready/Go and results need 3C)
 - `DemoBegining` (intro, Ready/Go), KO, round end, `DemoResult`, rematch. Today
   a KO ends nothing.
-- A character and costume select can come with it; the matchup is fixed.
+- A character and costume select can come with it; the matchup is fixed. Its
+  screens belong to the menu system (3G).
 
 ### 3F. Stage destruction (needs the 2A corrections)
 - `NeStageBreak`, breakable objects and the debris chunks (`PLACEHOLDERS.md`
@@ -199,6 +200,40 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
   two real machines early, since that needs nothing new. Then rematches,
   comparing both sides' game files in the lobby, and player 2's lock-on (on
   hold, below).
+
+---
+
+## Later, in this order
+
+Jerry wants these eventually. Don't start them unasked.
+
+### 3G. In-engine menu system
+- There are no menus today. The stage, online play and the homebrew options are
+  set with environment variables, and the controls in `controls.cfg`.
+- Needed: screens with lists, buttons, values and text entry, a way to go back,
+  and control by pad and keyboard, on the desktop and in the browser.
+- First screens: stage, options and controls, then character and costume (3A)
+  and online play (3E).
+- Menus stay out of `toki-sim`. What a player picks reaches the sim only when a
+  battle is set up, and online both sides must get the same picks.
+- Open: copy the game's own menus or give the engine its own look. The game's
+  are `.iggy` movies with ActionScript in `data1.cpk`, which the engine can't
+  play.
+- **Done when** a battle can be set up and started without environment variables.
+
+### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)
+- Make created characters (CaCs) and use them in battle. The engine has none yet.
+- Looks: race, body type, colours, and costume parts and accessories chosen
+  piece by piece. The part sets come from `.bcs` files (1E).
+- Fighting: a choice of skills (today they come from the costume, 2B-1), and
+  attribute points, equipment and Super Souls, which 2F leaves out.
+- HUD portrait: the game draws a CaC's portrait live from the model
+  (`0x1402900c0` picks out character numbers 100 to 109). The rest of the roster
+  uses pictures from the game's files.
+- Online, a CaC has to be sent to the other side before the battle.
+- Open: whether it should also read CaCs from the game's save file.
+- **Done when** a CaC made in the engine can fight a battle with its own look,
+  skills and stats.
 
 ---
 
