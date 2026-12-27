@@ -7,9 +7,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use toki_net::{
-    Controls, Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, UdpTransport,
+    Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, UdpTransport,
 };
-use toki_sim::{BattleWorld, Homebrew, PlayerInput};
+use toki_sim::{BattleWorld, PlayerInput};
 
 use crate::controls::ControlSettings;
 
@@ -107,11 +107,7 @@ impl Online {
         let setup = MatchSetup {
             player: settings.player,
             stage: stage.to_owned(),
-            controls: Controls {
-                layout: (*controls.layout()).clone(),
-                flick_assist: controls.flick_assist,
-                homebrew: Homebrew::from_env(|name| std::env::var(name).ok()),
-            },
+            controls: controls.for_match(),
             seed_share,
         };
         Ok(Self {

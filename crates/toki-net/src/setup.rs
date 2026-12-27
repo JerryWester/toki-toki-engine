@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use toki_sim::pad::{Action, Binding, PadLayout, Press};
 use toki_sim::scenario::{ScriptedInputs, demo_world};
-use toki_sim::{BattleWorld, FlickAssist, Homebrew, Simulation};
+use toki_sim::{BattleWorld, Fighter, FlickAssist, Homebrew, Simulation};
 
 /// Bump when the packets or the setup change shape.
 const PROTOCOL: u16 = 2;
@@ -83,6 +83,12 @@ struct WireSetup {
     player: u8,
     stage: String,
     seed_share: u32,
+    controls: WireControls,
+}
+
+/// [`Controls`] as they are sent and saved.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WireControls {
     lenient_flick: bool,
     no_turn_around: bool,
     keep_strafing: bool,
@@ -106,14 +112,13 @@ enum WirePress {
     Tap(u16),
 }
 
-impl MatchSetup {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+impl Controls {
+    pub(crate) fn to_wire(&self) -> WireControls {
         let Homebrew {
             no_turn_around,
             keep_strafing,
-        } = self.controls.homebrew;
+        } = self.homebrew;
         let bindings = self
-            .controls
             .layout
             .bindings()
             .iter()
@@ -132,15 +137,61 @@ impl MatchSetup {
                 },
             })
             .collect();
+        WireControls {
+            lenient_flick: self.flick_assist == FlickAssist::Lenient,
+            no_turn_around,
+            keep_strafing,
+            bindings,
+        }
+    }
+
+    /// `None` if an action does not exist.
+    pub(crate) fn from_wire(wire: &WireControls) -> Option<Self> {
+        let bindings = wire
+            .bindings
+            .iter()
+            .map(|b| {
+                Some(Binding {
+                    action: *Action::ALL.get(b.action as usize)?,
+                    pad: b.pad,
+                    with: b.with,
+                    without: b.without,
+                    press: match b.press {
+                        WirePress::Held => Press::Held,
+                        WirePress::HeldFor(n) => Press::HeldFor(n),
+                        WirePress::Tap(n) => Press::Tap(n),
+                    },
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            layout: PadLayout::new(bindings),
+            flick_assist: if wire.lenient_flick {
+                FlickAssist::Lenient
+            } else {
+                FlickAssist::Original
+            },
+            homebrew: Homebrew {
+                no_turn_around: wire.no_turn_around,
+                keep_strafing: wire.keep_strafing,
+            },
+        })
+    }
+
+    pub(crate) fn apply(&self, fighter: &mut Fighter) {
+        fighter.set_controls(Arc::new(self.layout.clone()), self.flick_assist);
+        fighter.homebrew = self.homebrew;
+    }
+}
+
+impl MatchSetup {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let wire = WireSetup {
             sim: sim_fingerprint(),
             player: self.player as u8,
             stage: self.stage.clone(),
             seed_share: self.seed_share,
-            lenient_flick: self.controls.flick_assist == FlickAssist::Lenient,
-            no_turn_around,
-            keep_strafing,
-            bindings,
+            controls: self.controls.to_wire(),
         };
         let mut out = MAGIC.to_vec();
         out.extend(PROTOCOL.to_le_bytes());
@@ -166,38 +217,10 @@ impl MatchSetup {
         if wire.player as usize >= crate::PLAYERS {
             return None;
         }
-        let bindings = wire
-            .bindings
-            .iter()
-            .map(|b| {
-                Some(Binding {
-                    action: *Action::ALL.get(b.action as usize)?,
-                    pad: b.pad,
-                    with: b.with,
-                    without: b.without,
-                    press: match b.press {
-                        WirePress::Held => Press::Held,
-                        WirePress::HeldFor(n) => Press::HeldFor(n),
-                        WirePress::Tap(n) => Press::Tap(n),
-                    },
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
         Some(Ok(Self {
             player: wire.player as usize,
             stage: wire.stage,
-            controls: Controls {
-                layout: PadLayout::new(bindings),
-                flick_assist: if wire.lenient_flick {
-                    FlickAssist::Lenient
-                } else {
-                    FlickAssist::Original
-                },
-                homebrew: Homebrew {
-                    no_turn_around: wire.no_turn_around,
-                    keep_strafing: wire.keep_strafing,
-                },
-            },
+            controls: Controls::from_wire(&wire.controls)?,
             seed_share: wire.seed_share,
         }))
     }
@@ -221,11 +244,7 @@ impl MatchSetup {
     pub(crate) fn apply(&self, theirs: &Self, world: &mut BattleWorld) {
         for setup in [self, theirs] {
             if let Some(fighter) = world.fighters.get_mut(setup.player) {
-                fighter.set_controls(
-                    Arc::new(setup.controls.layout.clone()),
-                    setup.controls.flick_assist,
-                );
-                fighter.homebrew = setup.controls.homebrew;
+                setup.controls.apply(fighter);
             }
         }
         let (first, second) = if self.player < theirs.player {
@@ -239,7 +258,7 @@ impl MatchSetup {
 
 /// A checksum of what this build's sim makes of two seconds of scripted
 /// fighting. Builds that disagree here would desync.
-fn sim_fingerprint() -> u64 {
+pub(crate) fn sim_fingerprint() -> u64 {
     static FINGERPRINT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FINGERPRINT.get_or_init(|| {
         let mut world = demo_world(true);

@@ -13,11 +13,15 @@
 //!    replaces `BattleWorld::step`. It saves, rolls back and re-simulates the
 //!    world as late inputs come in.
 //!
+//! [`replay`] records offline battles and plays them back. It is here because
+//! a replay needs the same setup as a match.
+//!
 //! Nothing here is rolled-back state, so wall clocks are fine in this crate.
 //! See `docs/NETCODE.md`.
 
 mod link;
 mod lobby;
+pub mod replay;
 mod session;
 mod setup;
 mod transport;

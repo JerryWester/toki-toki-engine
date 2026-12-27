@@ -1,0 +1,302 @@
+//! Recording battles to a file and playing them back.
+//!
+//! The sim is deterministic, so a replay holds only the setup and each tick's
+//! inputs; playing it back runs the battle again. See `docs/REPLAYS.md`.
+//!
+//! A file is a magic number, a version and the length of the setup, then the
+//! setup, then one record of [`RECORD_SIZE`] bytes per tick until the end of
+//! the file. A recording that was cut off is a shorter replay.
+
+use std::fmt;
+use std::io::{self, Write};
+
+use serde::{Deserialize, Serialize};
+use toki_sim::{BattleWorld, CameraStick, PlayerInput, Simulation};
+
+use crate::PLAYERS;
+use crate::setup::{Controls, WireControls, sim_fingerprint};
+
+const MAGIC: [u8; 8] = *b"TOKIPLAY";
+/// Bump when the setup or the records change shape.
+const VERSION: u16 = 1;
+/// Magic, version and the setup's length.
+const PREFIX_SIZE: usize = MAGIC.len() + 2 + 4;
+/// Inputs, camera stick and mouse, camera reset, checksum.
+const RECORD_SIZE: usize = PLAYERS * PlayerInput::WIRE_SIZE + 16 + 1 + 8;
+
+const TICKS_PER_SECOND: usize = toki_sim::TICK_RATE_HZ as usize;
+/// Ticks between two snapshots of a playback.
+pub const SNAPSHOT_TICKS: usize = 30 * TICKS_PER_SECOND;
+/// Rewinding this soon after a snapshot goes to the one before it.
+const REWIND_AGAIN_TICKS: usize = TICKS_PER_SECOND;
+
+/// Everything but the inputs that the battle depends on, apart from the game
+/// files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySetup {
+    pub stage: String,
+    pub seed: u32,
+    pub controls: [Controls; PLAYERS],
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireReplaySetup {
+    sim: u64,
+    stage: String,
+    seed: u32,
+    controls: [WireControls; PLAYERS],
+}
+
+impl ReplaySetup {
+    /// Applies the setup to a battle freshly loaded on its stage, both before
+    /// recording and before playing back.
+    pub fn apply(&self, world: &mut BattleWorld) {
+        for (fighter, controls) in world.fighters.iter_mut().zip(&self.controls) {
+            controls.apply(fighter);
+        }
+        world.reseed(self.seed);
+    }
+}
+
+/// One tick of a replay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayTick {
+    pub inputs: [PlayerInput; PLAYERS],
+    /// How the player turned the camera, so that a playback shows the same
+    /// view.
+    pub look: CameraStick,
+    /// The player put the camera back behind the fighter.
+    pub camera_reset: bool,
+    /// The world's checksum after the tick.
+    pub checksum: u64,
+}
+
+impl ReplayTick {
+    fn to_bytes(self) -> [u8; RECORD_SIZE] {
+        let mut out = Vec::with_capacity(RECORD_SIZE);
+        for input in self.inputs {
+            out.extend(input.to_bytes());
+        }
+        let CameraStick { stick, mouse } = self.look;
+        for v in [stick.0, stick.1, mouse.0, mouse.1] {
+            out.extend(v.to_le_bytes());
+        }
+        out.push(u8::from(self.camera_reset));
+        out.extend(self.checksum.to_le_bytes());
+        out.try_into().expect("a record has a fixed size")
+    }
+
+    fn from_bytes(bytes: &[u8; RECORD_SIZE]) -> Self {
+        let mut rest = &bytes[..];
+        let inputs = std::array::from_fn(|_| PlayerInput::from_bytes(take(&mut rest)));
+        let mut float = || f32::from_le_bytes(take(&mut rest));
+        let look = CameraStick {
+            stick: (float(), float()),
+            mouse: (float(), float()),
+        };
+        let [reset] = take(&mut rest);
+        Self {
+            inputs,
+            look,
+            camera_reset: reset != 0,
+            checksum: u64::from_le_bytes(take(&mut rest)),
+        }
+    }
+}
+
+/// The next `N` bytes of a record, whose size is known to be right.
+fn take<const N: usize>(bytes: &mut &[u8]) -> [u8; N] {
+    let (first, rest) = bytes.split_first_chunk().expect("a record has every field");
+    *bytes = rest;
+    *first
+}
+
+/// Why a file cannot be played back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayError {
+    NotAReplay,
+    Version(u16),
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAReplay => write!(f, "not a replay, or cut off before the battle began"),
+            Self::Version(v) => write!(
+                f,
+                "the replay has format version {v}, this build reads {VERSION}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+/// Writes a battle down while it is played.
+pub struct Recorder<W: Write> {
+    out: W,
+    ticks: usize,
+}
+
+impl<W: Write> Recorder<W> {
+    pub fn new(mut out: W, setup: &ReplaySetup) -> io::Result<Self> {
+        let wire = WireReplaySetup {
+            sim: sim_fingerprint(),
+            stage: setup.stage.clone(),
+            seed: setup.seed,
+            controls: setup.controls.each_ref().map(Controls::to_wire),
+        };
+        let body = bincode::serialize(&wire).expect("a setup always serializes");
+        out.write_all(&MAGIC)?;
+        out.write_all(&VERSION.to_le_bytes())?;
+        out.write_all(&(body.len() as u32).to_le_bytes())?;
+        out.write_all(&body)?;
+        out.flush()?;
+        Ok(Self { out, ticks: 0 })
+    }
+
+    /// Adds a tick. Once a second everything so far is handed to the system,
+    /// so a crash loses little.
+    pub fn record(&mut self, tick: ReplayTick) -> io::Result<()> {
+        self.out.write_all(&tick.to_bytes())?;
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(TICKS_PER_SECOND) {
+            self.out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Ticks recorded so far.
+    pub fn len(&self) -> usize {
+        self.ticks
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ticks == 0
+    }
+}
+
+/// A recorded battle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replay {
+    pub setup: ReplaySetup,
+    pub ticks: Vec<ReplayTick>,
+    /// Whether this build's sim behaves like the one that recorded it. If
+    /// not, the battle will probably go another way.
+    pub same_sim: bool,
+}
+
+impl Replay {
+    pub fn decode(bytes: &[u8]) -> Result<Self, ReplayError> {
+        let prefix = bytes
+            .first_chunk::<PREFIX_SIZE>()
+            .ok_or(ReplayError::NotAReplay)?;
+        let mut rest = &prefix[..];
+        if take(&mut rest) != MAGIC {
+            return Err(ReplayError::NotAReplay);
+        }
+        let version = u16::from_le_bytes(take(&mut rest));
+        if version != VERSION {
+            return Err(ReplayError::Version(version));
+        }
+        let setup_size = u32::from_le_bytes(take(&mut rest)) as usize;
+        let (setup, records) = bytes[PREFIX_SIZE..]
+            .split_at_checked(setup_size)
+            .ok_or(ReplayError::NotAReplay)?;
+        let wire: WireReplaySetup =
+            bincode::deserialize(setup).map_err(|_| ReplayError::NotAReplay)?;
+        let [Some(p1), Some(p2)] = wire.controls.each_ref().map(Controls::from_wire) else {
+            return Err(ReplayError::NotAReplay);
+        };
+        let (records, _cut_off) = records.as_chunks::<RECORD_SIZE>();
+        Ok(Self {
+            setup: ReplaySetup {
+                stage: wire.stage,
+                seed: wire.seed,
+                controls: [p1, p2],
+            },
+            ticks: records.iter().map(ReplayTick::from_bytes).collect(),
+            same_sim: wire.sim == sim_fingerprint(),
+        })
+    }
+}
+
+/// A replay being played. `V` is what the caller needs back after a rewind
+/// besides the world, such as its cameras.
+pub struct Playback<V> {
+    replay: Replay,
+    /// Ticks played.
+    at: usize,
+    /// The battle at every multiple of [`SNAPSHOT_TICKS`] reached so far.
+    snapshots: Vec<(BattleWorld, V)>,
+    /// The first tick, counted from 0, that did not go as recorded.
+    differs_at: Option<usize>,
+}
+
+impl<V: Clone> Playback<V> {
+    pub fn new(replay: Replay) -> Self {
+        Self {
+            replay,
+            at: 0,
+            snapshots: Vec::new(),
+            differs_at: None,
+        }
+    }
+
+    pub fn setup(&self) -> &ReplaySetup {
+        &self.replay.setup
+    }
+
+    /// Runs the next tick on `world` and returns it, or `None` at the end.
+    /// `world` starts as a loaded battle with the [`Self::setup`] applied.
+    /// `view` gives the caller's part of a snapshot when one is due.
+    pub fn advance(
+        &mut self,
+        world: &mut BattleWorld,
+        view: impl FnOnce() -> V,
+    ) -> Option<ReplayTick> {
+        let tick = *self.replay.ticks.get(self.at)?;
+        if self.at == self.snapshots.len() * SNAPSHOT_TICKS {
+            self.snapshots.push((world.clone(), view()));
+        }
+        world.advance(&tick.inputs);
+        if self.differs_at.is_none() && world.checksum() != tick.checksum {
+            self.differs_at = Some(self.at);
+        }
+        self.at += 1;
+        Some(tick)
+    }
+
+    /// Goes back to the last snapshot, or to the one before it within a
+    /// second of the last. `None` if nothing has been played yet.
+    pub fn rewind(&mut self, world: &mut BattleWorld) -> Option<V> {
+        let mut index = self.at / SNAPSHOT_TICKS;
+        if self.at % SNAPSHOT_TICKS < REWIND_AGAIN_TICKS {
+            index = index.saturating_sub(1);
+        }
+        let (snapshot, view) = self.snapshots.get(index)?;
+        *world = snapshot.clone();
+        self.at = index * SNAPSHOT_TICKS;
+        Some(view.clone())
+    }
+
+    /// Ticks played.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    /// Ticks in the replay.
+    pub fn len(&self) -> usize {
+        self.replay.ticks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.replay.ticks.is_empty()
+    }
+
+    /// The first tick, counted from 0, after which the battle was not the
+    /// recorded one.
+    pub fn differs_at(&self) -> Option<usize> {
+        self.differs_at
+    }
+}

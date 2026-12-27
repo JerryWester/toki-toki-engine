@@ -93,6 +93,17 @@ impl ControlSettings {
         Arc::new(self.buttons.layout())
     }
 
+    /// What the sim needs of these settings and the environment, for setups
+    /// that have to be the same elsewhere or later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_match(&self) -> toki_net::Controls {
+        toki_net::Controls {
+            layout: (*self.layout()).clone(),
+            flick_assist: self.flick_assist,
+            homebrew: toki_sim::Homebrew::from_env(|name| std::env::var(name).ok()),
+        }
+    }
+
     /// Applies a `controls.cfg` on top of these settings. Each line is
     /// `key <KeyName> = <pad>`, `<function> = <pad>` or an option such as
     /// `flick_assist = original|lenient`; `#` starts a comment. Returns one

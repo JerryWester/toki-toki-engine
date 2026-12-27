@@ -3,6 +3,8 @@
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod online;
+#[cfg(not(target_arch = "wasm32"))]
+mod replay;
 mod shader_store;
 mod stage_loader;
 
@@ -13,11 +15,17 @@ use controls::{ControlMode, ControlSettings, Gamepads};
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
+#[cfg(not(target_arch = "wasm32"))]
+use replay::{FAST_FORWARD, ReplayMode, View, clock};
 use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_net::replay::ReplayTick;
 use toki_render::Renderer;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_sim::Simulation;
 use toki_sim::{
     BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
     CameraStick, CameraSystem, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew, PlayerInput,
@@ -65,6 +73,9 @@ struct App {
     online_settings: Option<OnlineSettings>,
     #[cfg(not(target_arch = "wasm32"))]
     online: Option<Online>,
+    /// Records the battle, or plays a recorded one back.
+    #[cfg(not(target_arch = "wasm32"))]
+    replay: Option<ReplayMode>,
     /// Whether the window has the keyboard.
     #[cfg(not(target_arch = "wasm32"))]
     focused: bool,
@@ -221,6 +232,7 @@ impl App {
         #[cfg(target_arch = "wasm32")] canvas_id: String,
         #[cfg(not(target_arch = "wasm32"))] stages: StageCycler,
         #[cfg(not(target_arch = "wasm32"))] online_settings: Option<OnlineSettings>,
+        #[cfg(not(target_arch = "wasm32"))] replay: Option<ReplayMode>,
     ) -> Self {
         let now = Instant::now();
         #[cfg(target_arch = "wasm32")]
@@ -242,6 +254,8 @@ impl App {
             online_settings,
             #[cfg(not(target_arch = "wasm32"))]
             online: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            replay,
             #[cfg(not(target_arch = "wasm32"))]
             focused: true,
             camera: BattleCamera::default(),
@@ -383,6 +397,11 @@ impl App {
             fighter.set_bac(Arc::new(bac));
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(replay) = &mut self.replay {
+            replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
+        }
+
         self.camera = BattleCamera::default();
         let view = self.world.seen_by(self.local_player);
         self.camera
@@ -469,10 +488,15 @@ impl App {
         }
 
         const KEY_LOOK_SPEED: f32 = 1.8;
-        if self.pressed_keys.contains(&KeyCode::ArrowRight) {
+        // In a playback, left and right move through the replay.
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_turn = !matches!(self.replay, Some(ReplayMode::Playing(_)));
+        #[cfg(target_arch = "wasm32")]
+        let can_turn = true;
+        if can_turn && self.pressed_keys.contains(&KeyCode::ArrowRight) {
             input.yaw_delta += KEY_LOOK_SPEED * FIXED_DT;
         }
-        if self.pressed_keys.contains(&KeyCode::ArrowLeft) {
+        if can_turn && self.pressed_keys.contains(&KeyCode::ArrowLeft) {
             input.yaw_delta -= KEY_LOOK_SPEED * FIXED_DT;
         }
         if self.pressed_keys.contains(&KeyCode::ArrowUp) {
@@ -500,17 +524,22 @@ impl App {
 
     fn change_control_mode(&mut self) {
         self.control_mode = self.control_mode.toggled();
+        self.use_mode_camera(BLEND_FRAMES);
+        log::info!("control mode: {}", self.control_mode.label());
+    }
+
+    /// Changes to the battle camera of the control mode, within `frames` if
+    /// that can be seen.
+    fn use_mode_camera(&mut self, frames: u32) {
         match self.control_mode {
             ControlMode::SharedScreen => {
-                self.battle_cameras
-                    .set_camera(CameraIndex::Local, BLEND_FRAMES);
+                self.battle_cameras.set_camera(CameraIndex::Local, frames);
             }
             // The free camera hides the change back.
             ControlMode::FreeCamera | ControlMode::Fighter => {
                 self.battle_cameras.set_camera(CameraIndex::Default, 0);
             }
         }
-        log::info!("control mode: {}", self.control_mode.label());
     }
 
     fn step_simulation(&mut self) {
@@ -524,6 +553,12 @@ impl App {
             if self.accumulator < tick_dt {
                 break;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(self.replay, Some(ReplayMode::Playing(_))) {
+                self.play_replay();
+                self.accumulator -= tick_dt;
+                continue;
+            }
             let pad = self.gamepads.poll();
             // Two windows on one machine share its gamepad; the one in front
             // gets it.
@@ -536,14 +571,16 @@ impl App {
             if self.control_mode != ControlMode::FreeCamera {
                 let state =
                     controls::keyboard_state(&self.pressed_keys, &self.controls.keys).merge(pad);
-                self.step_world(state.to_player_input(self.camera.yaw));
-                let view = self.world.seen_by(self.local_player);
+                let input = state.to_player_input(self.camera.yaw);
                 let look = CameraStick {
                     stick: state.look,
                     mouse: std::mem::take(&mut self.pending_mouse_delta),
                 };
+                let reset = std::mem::take(&mut self.pending_camera_reset);
+                self.step_world(input, look, reset);
+                let view = self.world.seen_by(self.local_player);
                 self.pending_scroll_delta = 0.0;
-                if std::mem::take(&mut self.pending_camera_reset) {
+                if reset {
                     self.battle_cameras.reset(&view);
                 }
                 self.battle_cameras.update(&view, &look);
@@ -554,13 +591,81 @@ impl App {
                 let cam_input = self.take_camera_input();
                 let input = pad.to_player_input(self.camera.yaw);
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
-                self.step_world(input);
+                self.step_world(input, CameraStick::default(), false);
                 let view = self.world.seen_by(self.local_player);
                 self.battle_cameras.update(&view, &CameraStick::default());
             }
             self.accumulator -= tick_dt;
         }
         self.update_command_debug();
+    }
+
+    /// Shows the next tick of the replay, or the third from here while the
+    /// right arrow is held. The battle stands still at the end.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn play_replay(&mut self) {
+        let free = self.control_mode == ControlMode::FreeCamera;
+        if free {
+            let cam_input = self.take_camera_input();
+            self.camera.apply_free_input(&cam_input, FIXED_DT);
+        } else {
+            // The recording turns the camera.
+            self.pending_mouse_delta = (0.0, 0.0);
+            self.pending_scroll_delta = 0.0;
+            self.pending_camera_reset = false;
+        }
+        let ticks = if self.pressed_keys.contains(&KeyCode::ArrowRight) {
+            FAST_FORWARD
+        } else {
+            1
+        };
+        for _ in 0..ticks {
+            let Some(ReplayMode::Playing(playback)) = &mut self.replay else {
+                return;
+            };
+            let before = playback.differs_at();
+            let view = || View {
+                cameras: self.battle_cameras.clone(),
+                mode: self.control_mode,
+            };
+            let Some(tick) = playback.advance(&mut self.world, view) else {
+                return;
+            };
+            if let (None, Some(at)) = (before, playback.differs_at()) {
+                log::warn!(
+                    "replay: the battle is not the recorded one from {} (tick {at}) on; \
+                     was it recorded with another build or another data.cpk?",
+                    clock(at)
+                );
+            }
+            self.log_hits();
+            self.note_vfx_tick();
+            let view = self.world.seen_by(self.local_player);
+            if tick.camera_reset {
+                self.battle_cameras.reset(&view);
+            }
+            self.battle_cameras.update(&view, &tick.look);
+            self.show_battle_camera();
+        }
+    }
+
+    /// Jumps back to the last snapshot of the replay, or to the one before.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rewind_replay(&mut self) {
+        let Some(ReplayMode::Playing(playback)) = &mut self.replay else {
+            return;
+        };
+        let Some(view) = playback.rewind(&mut self.world) else {
+            return;
+        };
+        self.battle_cameras = view.cameras;
+        if view.mode != self.control_mode {
+            self.use_mode_camera(0);
+        }
+        self.show_battle_camera();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.restart_vfx();
+        }
     }
 
     /// Seconds the next tick stands for: 1/60, or a little more while this
@@ -574,8 +679,10 @@ impl App {
     }
 
     /// Runs one tick with this machine's input. Online, the battle stands
-    /// still while it waits for the other player.
-    fn step_world(&mut self, input: PlayerInput) {
+    /// still while it waits for the other player. The camera's input is only
+    /// for the recording.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    fn step_world(&mut self, input: PlayerInput, look: CameraStick, camera_reset: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &mut self.online {
             if online.advance(&mut self.world, input) {
@@ -587,6 +694,15 @@ impl App {
         let mut inputs = [PlayerInput::default(); 2];
         inputs[self.local_player] = input;
         self.world.step(&inputs);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(replay) = &mut self.replay {
+            replay.record(ReplayTick {
+                inputs,
+                look,
+                camera_reset,
+                checksum: self.world.checksum(),
+            });
+        }
         self.log_hits();
         self.note_vfx_tick();
     }
@@ -706,6 +822,10 @@ impl App {
         if let Some(online) = &self.online {
             text.push_str(&format!("\nonline: {}", online.status()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(replay) = &self.replay {
+            text.push_str(&format!("\n{}", replay.status()));
+        }
         if text == self.command_debug {
             return;
         }
@@ -721,14 +841,12 @@ impl App {
             // The title bar carries the summary.
             let mut lines = text.lines();
             let summary: Vec<_> = (&mut lines).skip(2).take(3).collect();
-            let online = self
-                .online
-                .as_ref()
-                .map_or_else(String::new, |o| format!(" | {}", o.status()));
-            window.set_title(&format!(
-                "Toki-Toki Engine{online} | {}",
-                summary.join(" | ")
-            ));
+            let online = self.online.as_ref().map(Online::status);
+            let replay = self.replay.as_ref().map(ReplayMode::status);
+            let mode: String = (online.iter().chain(&replay))
+                .map(|status| format!(" | {status}"))
+                .collect();
+            window.set_title(&format!("Toki-Toki Engine{mode} | {}", summary.join(" | ")));
         }
         self.command_debug = text;
     }
@@ -969,7 +1087,16 @@ impl ApplicationHandler<AppEvent> for App {
                         && self.online_settings.is_none()
                         && matches!(code, KeyCode::PageUp | KeyCode::PageDown)
                     {
-                        self.stages.step(code == KeyCode::PageDown);
+                        // A replay is one battle on one stage.
+                        if self.replay.is_some() {
+                            log::warn!("replay: set TOKI_STAGE to record on another stage");
+                        } else {
+                            self.stages.step(code == KeyCode::PageDown);
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if code == KeyCode::ArrowLeft && !repeat {
+                        self.rewind_replay();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if code == KeyCode::Escape {
@@ -1014,7 +1141,21 @@ pub fn run_native() {
     let cpk_path = std::path::PathBuf::from(
         std::env::var("TOKI_CPK").unwrap_or_else(|_| "orig/data.cpk".to_owned()),
     );
-    let stage_code = std::env::var("TOKI_STAGE").unwrap_or_else(|_| DEFAULT_STAGE.to_owned());
+    let online = OnlineSettings::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|e| {
+        log::error!("{e}; playing offline");
+        None
+    });
+    let mut replay = ReplayMode::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|e| {
+        log::error!("replay: {e}; not recording");
+        None
+    });
+    if online.is_some() && replay.take().is_some() {
+        log::warn!("replay: online battles cannot be recorded yet; ignoring TOKI_REPLAY");
+    }
+    let stage_code = match replay.as_ref().and_then(ReplayMode::stage) {
+        Some(stage) => stage.to_owned(),
+        None => std::env::var("TOKI_STAGE").unwrap_or_else(|_| DEFAULT_STAGE.to_owned()),
+    };
 
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
     if cpk_path.exists() {
@@ -1026,11 +1167,7 @@ pub fn run_native() {
         );
     }
 
-    let online = OnlineSettings::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|e| {
-        log::error!("{e}; playing offline");
-        None
-    });
-    let mut app = App::new(stages, online);
+    let mut app = App::new(stages, online, replay);
     event_loop.run_app(&mut app).expect("event loop error");
 }
 

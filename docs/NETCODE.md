@@ -64,7 +64,8 @@ characters.
 
 - A per-player option that changes the sim (like the flick assist) goes into
   `toki_net::Controls` and its wire format in `setup.rs`. Raise `PROTOCOL`
-  there. An option that is left out works offline and desyncs online.
+  there, and `VERSION` in `replay.rs`, which saves the same controls. An option
+  that is left out works offline and desyncs online.
 - `BattleWorld::player_index` is part of the synced state, so it is 0 on both
   machines. Code that asks "which fighter is mine" for drawing uses
   `BattleWorld::seen_by`.

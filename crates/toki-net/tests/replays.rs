@@ -1,0 +1,151 @@
+//! Scripted fights recorded and played back.
+
+use toki_net::Controls;
+use toki_net::replay::{
+    Playback, Recorder, Replay, ReplayError, ReplaySetup, ReplayTick, SNAPSHOT_TICKS,
+};
+use toki_sim::scenario::{ScriptedInputs, demo_brawl};
+use toki_sim::{BattleWorld, CameraStick, FlickAssist, PlayerInput, Simulation};
+
+const SECOND: usize = 60;
+
+fn setup() -> ReplaySetup {
+    let mut controls = [Controls::default(), Controls::default()];
+    controls[0].flick_assist = FlickAssist::Lenient;
+    controls[1].homebrew.keep_strafing = true;
+    ReplaySetup {
+        stage: "BFcel".to_owned(),
+        seed: 99,
+        controls,
+    }
+}
+
+fn start(setup: &ReplaySetup) -> BattleWorld {
+    let mut world = demo_brawl();
+    setup.apply(&mut world);
+    world
+}
+
+/// A recorded fight, and the checksum before the first tick and after each.
+fn record(ticks: usize) -> (Vec<u8>, Vec<u64>) {
+    let setup = setup();
+    let mut world = start(&setup);
+    let mut script = ScriptedInputs::new(5, 2);
+    let mut file = Vec::new();
+    let mut recorder = Recorder::new(&mut file, &setup).unwrap();
+    let mut checksums = vec![world.checksum()];
+    for i in 0..ticks {
+        let inputs: [PlayerInput; 2] = script.next_tick().try_into().unwrap();
+        world.advance(&inputs);
+        checksums.push(world.checksum());
+        recorder
+            .record(ReplayTick {
+                inputs,
+                look: CameraStick {
+                    stick: (0.25, -1.0),
+                    mouse: (i as f32, 0.5),
+                },
+                camera_reset: i % 7 == 0,
+                checksum: world.checksum(),
+            })
+            .unwrap();
+    }
+    assert_eq!(recorder.len(), ticks);
+    (file, checksums)
+}
+
+/// Plays `ticks` more. The view of a snapshot is the tick it was taken at.
+fn play(playback: &mut Playback<usize>, world: &mut BattleWorld, ticks: usize) {
+    for _ in 0..ticks {
+        let at = playback.position();
+        assert!(playback.advance(world, || at).is_some());
+    }
+}
+
+#[test]
+fn a_playback_is_the_recorded_fight() {
+    let (file, checksums) = record(20 * SECOND);
+    let replay = Replay::decode(&file).unwrap();
+    assert!(replay.same_sim);
+    assert_eq!(replay.setup, setup());
+    assert_eq!(replay.ticks[3].look.mouse, (3.0, 0.5));
+    assert_eq!(replay.ticks[3].look.stick, (0.25, -1.0));
+    assert!(replay.ticks[7].camera_reset && !replay.ticks[8].camera_reset);
+
+    let mut world = start(&replay.setup);
+    let mut playback = Playback::new(replay);
+    for expected in &checksums[1..] {
+        play(&mut playback, &mut world, 1);
+        assert_eq!(world.checksum(), *expected);
+    }
+    assert_eq!(playback.differs_at(), None);
+    // The end stays the end.
+    assert_eq!(playback.advance(&mut world, || 0), None);
+    assert_eq!(world.checksum(), *checksums.last().unwrap());
+}
+
+#[test]
+fn rewinding_goes_to_snapshots() {
+    let (file, checksums) = record(2 * SNAPSHOT_TICKS + 2 * SECOND);
+    let replay = Replay::decode(&file).unwrap();
+    let mut world = start(&replay.setup);
+    let mut playback = Playback::new(replay);
+    assert_eq!(playback.rewind(&mut world), None, "nothing to go back to");
+
+    // (Ticks to play on, where a rewind then goes to.)
+    for (ticks, to) in [
+        // Within the first second there is no earlier snapshot.
+        (30, 0),
+        (SNAPSHOT_TICKS - 1, 0),
+        // Just as the second part begins, and just before its first second
+        // is over.
+        (SNAPSHOT_TICKS, 0),
+        (SNAPSHOT_TICKS + SECOND - 1, 0),
+        (SNAPSHOT_TICKS + SECOND, SNAPSHOT_TICKS),
+        (SNAPSHOT_TICKS + 2 * SECOND, 2 * SNAPSHOT_TICKS),
+        // Pressing again right away.
+        (0, SNAPSHOT_TICKS),
+        (0, 0),
+        (0, 0),
+    ] {
+        play(&mut playback, &mut world, ticks);
+        assert_eq!(playback.rewind(&mut world), Some(to));
+        assert_eq!(playback.position(), to);
+        assert_eq!(world.checksum(), checksums[to]);
+    }
+    // Played on from a snapshot, it is still the same fight.
+    let rest = playback.len();
+    play(&mut playback, &mut world, rest);
+    assert_eq!(playback.differs_at(), None);
+    assert_eq!(world.checksum(), *checksums.last().unwrap());
+}
+
+#[test]
+fn a_fight_that_goes_another_way_is_noticed() {
+    let (file, _) = record(100);
+    let mut replay = Replay::decode(&file).unwrap();
+    replay.ticks[40].inputs[0].buttons ^= u32::MAX;
+    let mut world = start(&replay.setup);
+    let mut playback = Playback::new(replay);
+    play(&mut playback, &mut world, 100);
+    assert_eq!(playback.differs_at(), Some(40));
+}
+
+#[test]
+fn cut_off_and_foreign_files() {
+    let (file, _) = record(10);
+    let whole = Replay::decode(&file).unwrap();
+    let cut = Replay::decode(&file[..file.len() - 1]).unwrap();
+    assert_eq!(cut.ticks, whole.ticks[..9]);
+
+    let record_size = (file.len() - record(0).0.len()) / 10;
+    for len in 0..file.len() - 10 * record_size {
+        assert_eq!(Replay::decode(&file[..len]), Err(ReplayError::NotAReplay));
+    }
+    let mut newer = file.clone();
+    newer[8] += 1;
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(2)));
+    let mut other_sim = file;
+    other_sim[14] ^= 1;
+    assert!(!Replay::decode(&other_sim).unwrap().same_sim);
+}

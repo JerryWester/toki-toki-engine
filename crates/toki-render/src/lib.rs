@@ -327,6 +327,13 @@ impl Renderer {
         self.vfx_observer.set_stage_vfx_id(stage_vfx_id);
     }
 
+    /// Drops every effect on screen, for a battle that jumps to another
+    /// time. The next tick starts those of the actions under way.
+    pub fn restart_vfx(&mut self) {
+        self.vfx.clear_active();
+        self.vfx_observer.reset();
+    }
+
     /// Associates a fighter ID with its CMS ID, costume, and character `.eepk` ID.
     pub fn register_vfx_fighter(
         &mut self,
