@@ -111,6 +111,26 @@ pub struct StageInstanceDef {
     pub role: StageRole,
 }
 
+/// Archive path of the blades of grass that blow through a stage
+/// (`MassiveParticlesInterface::Initialize`).
+const GRASS_PATH: &str = "data/vfx/cmn/grass_tile.emb";
+
+/// Small particles that fill a stage: snow, confetti, embers or grass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageParticlesDef {
+    /// Name of the preset in `XG::MassPtcl`, like `Snowfall`.
+    pub preset: String,
+    pub position: Vec3,
+}
+
+/// [`StageParticlesDef`] with its picture.
+#[derive(Debug, Clone)]
+pub struct StageParticlesAsset {
+    pub def: StageParticlesDef,
+    /// Four blades of grass; only `GrassFlow` has a picture.
+    pub texture: Option<RgbaImage>,
+}
+
 /// Resolved list of placed instances and archive paths required to build a stage.
 #[derive(Debug, Clone)]
 pub struct StageDef {
@@ -120,6 +140,7 @@ pub struct StageDef {
     pub markers: HashMap<String, SpawnMarker>,
     /// Solid surfaces from the `.map`; empty when the stage has none.
     pub collision: Arc<CollisionMesh>,
+    pub particles: Option<StageParticlesDef>,
 }
 
 impl StageDef {
@@ -164,6 +185,13 @@ impl StageDef {
             instances,
             markers: HashMap::new(),
             collision: Arc::clone(&fmp.collision),
+            // The game has one set of these particles at a time.
+            particles: fmp.objects.iter().find_map(|o| {
+                Some(StageParticlesDef {
+                    preset: o.particle_preset.clone()?,
+                    position: o.position(),
+                })
+            }),
         };
         def.add_markers_from_fmp(fmp);
         def
@@ -227,6 +255,7 @@ impl StageDef {
             instances,
             markers: HashMap::new(),
             collision: Arc::default(),
+            particles: None,
         })
     }
 
@@ -246,17 +275,27 @@ impl StageDef {
         out
     }
 
-    /// Lighting files to read when the archive has them; a stage without
-    /// them still loads.
+    /// Lighting and particle files to read when the archive has them; a stage
+    /// without them still loads.
     pub fn optional_paths(&self) -> Vec<String> {
         let [toon, common_toon] = environment_toon_paths(&self.code);
-        vec![
+        let mut paths = vec![
             stage_spm_path(&self.code),
             environment_cube_path(&self.code),
             toon,
             common_toon,
             DYN_TOON_LIGHT_PATH.to_owned(),
-        ]
+        ];
+        if self.has_grass() {
+            paths.push(GRASS_PATH.to_owned());
+        }
+        paths
+    }
+
+    fn has_grass(&self) -> bool {
+        self.particles
+            .as_ref()
+            .is_some_and(|p| p.preset == "GrassFlow")
     }
 }
 
@@ -359,6 +398,7 @@ pub struct StageAsset {
     pub markers: HashMap<String, SpawnMarker>,
     pub lighting: StageLighting,
     pub collision: Arc<CollisionMesh>,
+    pub particles: Option<StageParticlesAsset>,
     pub warnings: Vec<String>,
 }
 
@@ -731,6 +771,15 @@ pub fn build_stage<'a>(
 
     let mut warnings = cache.warnings;
     let lighting = build_lighting(&def.code, files, &mut warnings);
+    let grass = def.has_grass().then(|| match files(GRASS_PATH) {
+        Some(bytes) => first_image(bytes)
+            .map_err(|e| warnings.push(format!("{GRASS_PATH}: {e}")))
+            .ok(),
+        None => {
+            warnings.push(format!("no {GRASS_PATH}"));
+            None
+        }
+    });
     Ok(StageAsset {
         code: def.code.clone(),
         draws,
@@ -738,6 +787,10 @@ pub fn build_stage<'a>(
         markers: def.markers.clone(),
         lighting,
         collision: Arc::clone(&def.collision),
+        particles: def.particles.clone().map(|def| StageParticlesAsset {
+            def,
+            texture: grass.flatten(),
+        }),
         warnings,
     })
 }
@@ -951,6 +1004,7 @@ mod tests {
                 },
                 transform: Mat4::IDENTITY,
             }],
+            particle_preset: None,
         };
         let fmp = Fmp {
             objects: [

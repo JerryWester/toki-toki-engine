@@ -133,3 +133,23 @@ fn sspl_shader_matches_uniform() {
 fn low_rez_shader_is_valid() {
     parse("low_rez.wgsl", include_str!("shaders/low_rez.wgsl"));
 }
+
+#[test]
+fn stage_particle_shaders_match_uniforms() {
+    let sim = parse(
+        "stage_particles_sim.wgsl",
+        include_str!("shaders/stage_particles_sim.wgsl"),
+    );
+    assert_eq!(
+        struct_size(&sim, "Step") as usize,
+        std::mem::size_of::<crate::stage_particles::GpuStep>()
+    );
+    let draw = parse(
+        "stage_particles.wgsl",
+        include_str!("shaders/stage_particles.wgsl"),
+    );
+    assert_eq!(
+        struct_size(&draw, "Look") as usize,
+        std::mem::size_of::<crate::stage_particles::GpuLook>()
+    );
+}

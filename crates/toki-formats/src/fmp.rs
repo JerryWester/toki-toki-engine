@@ -41,6 +41,9 @@ pub struct FmpObject {
     pub flags: u32,
     pub transform: Mat4,
     pub entities: Vec<FmpEntity>,
+    /// The preset of its action "Play Massive Particles": the confetti, snow,
+    /// embers or grass that fill the stage from this object on.
+    pub particle_preset: Option<String>,
 }
 
 impl FmpObject {
@@ -120,6 +123,32 @@ fn read_string_table(d: &[u8], count_off: usize, table_off: usize) -> Result<Vec
     Ok(out)
 }
 
+/// The "Preset Name" of the action "Play Massive Particles" in the action list
+/// at `list`, if it has one. An action is its name, two more values, and a
+/// count and offset of parameters: name, type and value. Type 6 is a string.
+fn particle_preset(d: &[u8], list: usize) -> Result<Option<String>> {
+    const ACTION_STRIDE: usize = 0x10;
+    const PARAMETER_STRIDE: usize = 0x0C;
+    const STRING: u32 = 6;
+
+    let offset_at = |at: usize| u32_at(d, at).map(|v| v as usize);
+    for i in 0..offset_at(list + 0x08)? {
+        let action = offset_at(list + 0x0C)? + i * ACTION_STRIDE;
+        if cstr_at(d, offset_at(action)?)? != "Play Massive Particles" {
+            continue;
+        }
+        for j in 0..offset_at(action + 0x08)? {
+            let parameter = offset_at(action + 0x0C)? + j * PARAMETER_STRIDE;
+            if u32_at(d, parameter + 0x04)? == STRING
+                && cstr_at(d, offset_at(parameter)?)? == "Preset Name"
+            {
+                return cstr_at(d, offset_at(parameter + 0x08)?).map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_opt(table: &[String], idx: i32) -> Option<String> {
     usize::try_from(idx).ok().and_then(|i| table.get(i).cloned())
 }
@@ -141,6 +170,7 @@ impl Fmp {
             let base = obj_offset + i * OBJECT_STRIDE;
             let name = cstr_at(d, u32_at(d, base)? as usize)?;
             let flags = u32_at(d, base + 0x04)?;
+            let actions = u32_at(d, base + 0x10)? as usize;
             let entity_count = u32_at(d, base + 0x14)? as usize;
             let entity_offset = u32_at(d, base + 0x18)? as usize;
             let transform = read_mat3x4(d, base + 0x24)?;
@@ -185,6 +215,11 @@ impl Fmp {
                 flags,
                 transform,
                 entities,
+                // Lists that read otherwise belong to objects without particles.
+                particle_preset: match actions {
+                    0 => None,
+                    list => particle_preset(d, list).ok().flatten(),
+                },
             });
         }
 
@@ -212,5 +247,50 @@ impl Fmp {
 
     pub fn find_object(&self, name: &str) -> Option<&FmpObject> {
         self.objects.iter().find(|o| o.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An action list with one action, "Play Massive Particles", and its strings.
+    fn action_list(preset: &str) -> Vec<u8> {
+        let names = ["Play Massive Particles", "Category ID", "Preset Name", preset];
+        let mut strings = Vec::new();
+        let at = names.map(|name| {
+            let offset = 0x38 + strings.len() as u32;
+            strings.extend(name.bytes().chain([0]));
+            offset
+        });
+        let words = [
+            // The list: one action at 0x10.
+            [0, 0x4002, 1, 0x10],
+            // The action: two parameters at 0x20.
+            [at[0], 0x0075_0004, 2, 0x20],
+            // A number, then the preset.
+            [at[1], 1, 0, at[2]],
+            [6, at[3], 0, 0],
+        ];
+        let mut d: Vec<u8> = words.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+        d.truncate(0x38);
+        d.extend(strings);
+        d
+    }
+
+    #[test]
+    fn finds_the_particle_preset_of_an_object() {
+        let d = action_list("Snowfall");
+        assert_eq!(particle_preset(&d, 0).unwrap().as_deref(), Some("Snowfall"));
+        // A list that points outside the file is an error, not a panic.
+        assert!(particle_preset(&d[..0x30], 0).is_err());
+    }
+
+    #[test]
+    fn other_actions_have_no_preset() {
+        let mut d = action_list("Snowfall");
+        // "Xlay Massive Particles"
+        d[0x38] = b'X';
+        assert_eq!(particle_preset(&d, 0).unwrap(), None);
     }
 }

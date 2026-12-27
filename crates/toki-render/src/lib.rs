@@ -22,6 +22,7 @@ pub mod skill_palette;
 pub mod sprite;
 pub mod sspl;
 pub mod stage;
+pub mod stage_particles;
 pub mod sub_buffer;
 pub mod vfx;
 
@@ -700,6 +701,7 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
             stage.update_game_constants(&self.queue, &scene);
+            stage.update_particles(&self.queue, &mut encoder, &scene, world.tick);
 
             // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
             let anim_frame = world.elapsed_seconds() * 60.0;
@@ -927,6 +929,7 @@ impl Renderer {
             }
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
+            stage.draw_particles(&mut pass);
             self.vfx.draw(&mut pass, SubScene::Main);
             drop(pass);
             if sspl_active {
