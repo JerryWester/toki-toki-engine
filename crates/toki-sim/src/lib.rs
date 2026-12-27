@@ -107,7 +107,6 @@ pub struct BattleWorld {
     pub tick: u64,
     pub fighters: Vec<Fighter>,
     pub player_index: usize,
-    pub lock_on_target: Option<usize>,
     /// Battle-wide random source (`XG::Eva::EmRandom`).
     pub rng: EmRandom,
     /// The ground and walls around the fighters. Static stage data, shared between
@@ -144,6 +143,8 @@ impl BattleWorld {
         let bac = Arc::new(scenario::demo_bac_set());
         player.set_bac(Arc::clone(&bac));
         rival.set_bac(bac);
+        player.lock_on = Some(1);
+        rival.lock_on = Some(0);
         player.ceiling_height = 30.0;
         rival.ceiling_height = 30.0;
 
@@ -151,7 +152,6 @@ impl BattleWorld {
             tick: 0,
             fighters: vec![player, rival],
             player_index: 0,
-            lock_on_target: Some(1),
             rng: EmRandom::new(DEFAULT_SEED),
             terrain: Arc::new(Terrain::flat(0.0)),
             arena_radius: ARENA_RADIUS,
@@ -270,8 +270,6 @@ impl BattleWorld {
         self.tick += 1;
 
         let ground_terrain = Arc::clone(&self.terrain);
-        // The player locks on to `lock_on_target`, which locks back on to
-        // the player.
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
             .map(|i| Some(self.lock_target(self.lock_target_of(i)?, &ground_terrain)))
             .collect();
@@ -284,6 +282,7 @@ impl BattleWorld {
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
+            fighter.is_played |= input.is_touched();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
@@ -323,26 +322,43 @@ impl BattleWorld {
         seen
     }
 
-    /// The player's lock-on button lets go of the target, or takes the first
-    /// opponent. A stand-in: the game's target search is in `Mob`.
+    /// Each fighter's lock-on button lets go of its target, or takes the
+    /// nearest enemy (`MobTarget::UpdateButton`, `Select`). A stand-in for the
+    /// rest of the game's search: see `PLACEHOLDERS.md` 1.7.
     fn update_lock_on(&mut self) {
-        let Some(player) = self.fighters.get(self.player_index) else {
-            return;
-        };
-        if !player.command.is_lock_on_triggered() {
-            return;
+        for i in 0..self.fighters.len() {
+            let fighter = &self.fighters[i];
+            let pressed = fighter.command.is_lock_on_triggered();
+            // Stand-in for `BattleAI`: a fighter that nobody controls takes a
+            // new target once it has recovered from the hit that cost it the
+            // last one.
+            let by_itself = i != self.player_index
+                && !fighter.is_played
+                && fighter.lock_on.is_none()
+                && !fighter.state.id.is_damage_state();
+            if pressed || by_itself {
+                self.fighters[i].lock_on = match fighter.lock_on {
+                    Some(_) => None,
+                    None => self.nearest_enemy(i),
+                };
+            }
         }
-        self.lock_on_target = match self.lock_on_target {
-            Some(_) => None,
-            None => self.fighters.iter().position(|f| f.team != player.team),
-        };
+    }
+
+    /// The enemy that is closest to the fighter `index`.
+    fn nearest_enemy(&self, index: usize) -> Option<usize> {
+        let fighter = &self.fighters[index];
+        let distance = |f: &Fighter| f.center().distance_squared(fighter.center());
+        (self.fighters.iter().enumerate())
+            .filter(|(_, f)| f.team != fighter.team)
+            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+            .map(|(i, _)| i)
     }
 
     /// This world with `player` as the one the camera follows. For drawing
     /// only: online, both machines must simulate the same `player_index`.
     pub fn seen_by(&self, player: usize) -> Self {
         let mut view = self.clone();
-        view.lock_on_target = self.lock_target_of(player);
         view.player_index = player;
         view
     }
@@ -358,7 +374,6 @@ impl Checksum for BattleWorld {
             tick,
             fighters,
             player_index,
-            lock_on_target,
             rng,
             // Static stage data that both peers load from the same files.
             terrain: _,
@@ -378,7 +393,6 @@ impl Checksum for BattleWorld {
         tick.checksum(h);
         fighters.checksum(h);
         player_index.checksum(h);
-        lock_on_target.checksum(h);
         rng.checksum(h);
         arena_radius.checksum(h);
         ceiling.checksum(h);
@@ -434,9 +448,59 @@ mod tests {
         let hash = checksum::checksum_of::<BattleWorld>;
         assert_eq!(hash(&world.seen_by(0)), hash(&world));
         let p2 = world.seen_by(1);
-        assert_eq!((p2.player_index, p2.lock_on_target), (1, Some(0)));
-        // The view's own look-ups still lead both ways.
+        assert_eq!((p2.player_index, p2.player_target()), (1, Some(0)));
         assert_eq!(p2.lock_target_of(0), Some(1));
+    }
+
+    #[test]
+    fn each_player_locks_on_with_their_own_button() {
+        let mut world = BattleWorld::new_training_arena();
+        let press = PlayerInput {
+            buttons: pad_buttons::RB,
+            ..Default::default()
+        };
+        let none = PlayerInput::default();
+        let mut tap = |inputs: [PlayerInput; 2]| {
+            world.step(&inputs);
+            world.step(&[none; 2]);
+            [0, 1].map(|i| world.lock_target_of(i))
+        };
+        assert_eq!(tap([none; 2]), [Some(1), Some(0)]);
+        assert_eq!(tap([press, none]), [None, Some(0)]);
+        assert_eq!(tap([none, press]), [None, None]);
+        assert_eq!(tap([press, none]), [Some(1), None]);
+        assert_eq!(tap([press, press]), [None, Some(0)]);
+    }
+
+    #[test]
+    fn a_fighter_without_a_player_locks_on_by_itself() {
+        let mut world = BattleWorld::new_training_arena();
+        for f in &mut world.fighters {
+            f.lock_on = None;
+        }
+        world.fighters[1].state.id = MobStateId::Down;
+        world.update_lock_on();
+        assert_eq!(world.lock_target_of(1), None, "not while it is down");
+        world.fighters[1].state.id = MobStateId::Fw;
+        world.update_lock_on();
+        assert_eq!(world.lock_target_of(1), Some(0));
+        assert_eq!(world.lock_target_of(0), None, "player 1 has a player");
+        world.fighters[1].lock_on = None;
+        world.fighters[1].is_played = true;
+        world.update_lock_on();
+        assert_eq!(world.lock_target_of(1), None);
+    }
+
+    #[test]
+    fn locks_on_to_the_nearest_enemy() {
+        let mut world = BattleWorld::new_training_arena();
+        let mut near = world.fighters[1].clone();
+        near.position.z = 0.0;
+        let mut friend = world.fighters[0].clone();
+        friend.position.z = 5.0;
+        world.fighters.extend([near, friend]);
+        assert_eq!(world.nearest_enemy(0), Some(2));
+        assert_eq!(world.nearest_enemy(1), Some(3));
     }
 
     #[test]

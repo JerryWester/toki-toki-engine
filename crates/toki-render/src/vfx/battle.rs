@@ -537,18 +537,7 @@ impl BattleVfxObserver {
             return;
         };
 
-        let target_id = if fighter_idx == world.player_index {
-            world
-                .lock_on_target
-                .and_then(|ti| world.fighters.get(ti))
-                .map(|f| f.id)
-        } else {
-            world
-                .fighters
-                .iter()
-                .find(|other| other.id != fighter.id && other.team != fighter.team)
-                .map(|f| f.id)
-        };
+        let target_id = (world.lock_target_of(fighter_idx)).map(|t| world.fighters[t].id);
 
         for track in &entry.types {
             match track {

@@ -2267,7 +2267,10 @@ fn report_moves(
     world.init_positions(false, |_| None);
     world.arena_radius = 1000.0;
     if distance == 0.0 {
-        world.lock_on_target = None;
+        for f in &mut world.fighters {
+            // The second one would lock on again by itself.
+            (f.lock_on, f.is_played) = (None, true);
+        }
     }
     let (bcm, bac) = (Arc::new(bcm), Arc::new(bac));
     for f in &mut world.fighters {

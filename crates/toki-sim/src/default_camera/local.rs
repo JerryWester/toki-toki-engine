@@ -292,7 +292,7 @@ mod tests {
         for locked in [Some(1), None] {
             for (distance, height) in [(3.0, 0.0), (12.0, 4.0), (25.0, -15.0), (60.0, 15.0)] {
                 let mut w = world();
-                w.lock_on_target = locked;
+                w.fighters[0].lock_on = locked;
                 let air = Vec3::Y * 40.0;
                 place(&mut w, air, air + Vec3::new(0.0, height, distance));
                 let mut c = started(&w);

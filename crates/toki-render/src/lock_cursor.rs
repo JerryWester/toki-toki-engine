@@ -342,7 +342,7 @@ mod tests {
         let chests = [Vec3::new(0.0, 1.0, 6.0), Vec3::new(0.0, 1.0, -9.0)];
         let mut after = |ticks, lock| {
             world.tick += ticks;
-            world.lock_on_target = lock;
+            world.fighters[0].lock_on = lock;
             cursor.update(&world, 0, &chests, view_proj(), SIZE);
             (cursor.is_shown, cursor.frame, cursor.alpha)
         };

@@ -131,6 +131,11 @@ impl PlayerInput {
         self.buttons & bits != 0
     }
 
+    /// Whether a button is held or the stick is tilted.
+    pub fn is_touched(&self) -> bool {
+        self.buttons != 0 || (self.stick_x, self.stick_y) != (0, 0)
+    }
+
     /// Stick in pad space as `(x, z)` in `[-1, 1]` (`CommandPad::m_stick100`).
     pub fn pad_stick(&self) -> (f32, f32) {
         (self.stick_x as f32 / 127.0, self.stick_y as f32 / 127.0)
