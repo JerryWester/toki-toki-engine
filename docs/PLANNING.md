@@ -131,12 +131,15 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - **Done when** Goku's belt and hair move like the game's.
 
 ### 3C. Battle HUD
-- Started: `toki-render/src/hud.rs` draws HP, ki and stamina as plain text, and
-  the skills on each button while the skill button is held.
-- HP, Ki and stamina gauges, lock-on marker, combo counter and the look of the
-  skill palette. The numbers it needs are in the sim since 2A.
-- The game's HUD is in `.iggy` files, which need a proprietary player. Start
-  with the engine's own drawing that copies the layout.
+- Done: the health, ki and stamina bars with the game's art, and the exact
+  numbers (`toki-render/src/gauge.rs`). The skills on each button are plain text
+  while the skill button is held.
+- Next, one at a time: portraits, lock-on marker, skill palette, combo counter.
+  The numbers they need are in the sim since 2A.
+- The game draws most of its battle HUD from `.ems` sprite layouts and `.emb`
+  textures in `data1.cpk`, which `toki-formats/src/ems.rs` reads. `.iggy` files
+  are for menus, the result screen, cut-ins and fonts. `toki-cpk ems PATH` lists
+  a layout (with `TOKI_CPK` set to `data1.cpk`).
 
 ### 3D. Audio
 - Decode CRIWARE `.acb` / `.awb` / HCA, then play BAC sound items, voices and
@@ -175,6 +178,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ### 3F. Stage destruction (needs the 2A corrections)
 - `NeStageBreak`, breakable objects and the debris chunks (`PLACEHOLDERS.md`
   section 5). What is broken has to be sim state.
+- The movable props too: Hell's floating beans and the asteroids in the space
+  stages ([STAGE_PROPS.md](STAGE_PROPS.md)). Jerry chose to keep them for this item.
 - The code that throws the debris is not decompiled.
 
 ---
@@ -221,6 +226,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `0x14016caf0`, `0x14016cd30` | Loading the files of skills (2B-1) |
 | `0x1400f5790` | Special case for some actions of the skills `HPE` and `HPC` (not in the engine) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
+| `0x140268590`, `0x140267030`, `0x14026ce10`, `0x14026ceb0`, `0x14026c850`, `0x14026c9a0`, `0x14026ae80`, `0x14026d850` | Movable props and what happens when an object breaks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |
 | `0x1400cfe80`, `Mob::vf44` | Which flags hide the effects of a fighter. The engine follows the exe already |
 | `0x1400bdc80`, `0x1400bde60` | How a BAC animation item gives its clip a blend start and rate. The engine follows the exe already |

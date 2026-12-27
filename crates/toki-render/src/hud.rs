@@ -1,8 +1,9 @@
 //! Battle HUD: the fighters' health, ki and stamina, and the player's skills
 //! while the skill button is held, as plain text.
 //!
-//! A stand-in for the game's `HudCockpit`: white 5x7 dot characters with a
-//! black outline, drawn over the finished frame.
+//! A stand-in for the text of the game's `HudCockpit`: white 5x7 dot characters
+//! with a black outline, drawn over the finished frame. With the game's art the
+//! numbers sit on the bars of [`crate::gauge`]; without it they stand alone.
 
 use bytemuck::{Pod, Zeroable};
 use toki_sim::input::{buttons, pad};
@@ -40,19 +41,57 @@ struct Glyph {
     bits: [u32; 2],
 }
 
-/// A corner of the screen that a block of text sits in.
+/// The screen that the game's layouts are made for.
+const LAYOUT_WIDTH: f32 = 1280.0;
+const LAYOUT_HEIGHT: f32 = 720.0;
+
+/// The side of the screen that a part of the layout keeps to when the screen
+/// is wider than the layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HudCorner {
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Which end of a line its place is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Where a block of text sits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HudPlace {
     TopLeft,
     TopRight,
     BottomRight,
+    /// Pixels of the game's layout. `y` is the middle of the first line.
+    Layout {
+        side: Side,
+        x: f32,
+        y: f32,
+        align: Align,
+    },
+}
+
+/// A place in the game's layout, on a screen of this size.
+pub fn to_screen([x, y]: [f32; 2], side: Side, (width, height): (u32, u32)) -> [f32; 2] {
+    let (width, height) = (width as f32, height as f32);
+    let scale = (width / LAYOUT_WIDTH).min(height / LAYOUT_HEIGHT);
+    let left = match side {
+        Side::Left => 0.0,
+        Side::Right => width - LAYOUT_WIDTH * scale,
+    };
+    [left + x * scale, y * scale]
 }
 
 /// Where the player's numbers go, and where the target's go.
-const PLAYER_CORNER: HudCorner = HudCorner::TopLeft;
-const TARGET_CORNER: HudCorner = HudCorner::TopRight;
+const PLAYER_PLACE: HudPlace = HudPlace::TopLeft;
+const TARGET_PLACE: HudPlace = HudPlace::TopRight;
 /// Where the player's skills go.
-const SKILL_CORNER: HudCorner = HudCorner::BottomRight;
+const SKILL_PLACE: HudPlace = HudPlace::BottomRight;
 
 /// The buttons of the skill menu from the top, with the skill slot each one
 /// uses, and the one it uses while the ultimate button is held too.
@@ -63,33 +102,33 @@ const SKILL_BUTTONS: [(Action, usize, usize); 4] = [
     (Action::Jump, 3, 6),
 ];
 
-/// A block of lines in one corner.
+/// A block of lines in one place.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudText {
-    pub corner: HudCorner,
+    pub place: HudPlace,
     pub lines: Vec<String>,
 }
 
 /// The numbers of the fighter `player`, and of its target while it has one,
 /// and the skills `player` can pick from.
 pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
-    let block = |index: usize, corner| {
+    let block = |index: usize, place| {
         let fighter = world.fighters.get(index)?;
         Some(HudText {
-            corner,
+            place,
             lines: fighter_lines(fighter),
         })
     };
     let target = world.lock_target_of(player);
-    block(player, PLAYER_CORNER)
+    block(player, PLAYER_PLACE)
         .into_iter()
-        .chain(target.and_then(|t| block(t, TARGET_CORNER)))
+        .chain(target.and_then(|t| block(t, TARGET_PLACE)))
         .chain(world.fighters.get(player).and_then(skill_menu))
         .collect()
 }
 
 /// The skill on each button, while the skill button is held.
-fn skill_menu(f: &Fighter) -> Option<HudText> {
+pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     let held = f.command.pad_output().buttons;
     if held & buttons::SKILL_MOD == 0 {
         return None;
@@ -105,7 +144,7 @@ fn skill_menu(f: &Fighter) -> Option<HudText> {
         format!("{} - {name}", button_name(f, action))
     });
     Some(HudText {
-        corner: SKILL_CORNER,
+        place: SKILL_PLACE,
         lines: lines.to_vec(),
     })
 }
@@ -133,20 +172,22 @@ fn button_name(f: &Fighter, action: Action) -> &'static str {
 fn fighter_lines(f: &Fighter) -> Vec<String> {
     vec![
         f.name.to_owned(),
-        // Rounded up, so that only a fighter who is out shows 0.
-        format!(
-            "HP {:.0}/{:.0}",
-            (f.health * HEALTH_SHOWN).ceil(),
-            f.max_health * HEALTH_SHOWN
-        ),
-        // Rounded down, so that a cost never looks affordable too early.
-        format!("KI {:.0}/{:.0}", f.ki.floor(), f.max_ki.floor()),
-        format!(
-            "STAMINA {:.0}/{:.0}",
-            f.stamina.floor(),
-            f.max_stamina.floor()
-        ),
+        format!("HP {}", health_text(f.health, f.max_health)),
+        format!("KI {}", gauge_text(f.ki, f.max_ki)),
+        format!("STAMINA {}", gauge_text(f.stamina, f.max_stamina)),
     ]
+}
+
+/// Health as the game shows it, rounded up, so that only a fighter who is out
+/// shows 0.
+pub fn health_text(health: f32, max: f32) -> String {
+    let shown = |v: f32| v * HEALTH_SHOWN;
+    format!("{:.0}/{:.0}", shown(health).ceil(), shown(max))
+}
+
+/// Ki or stamina, rounded down, so that a cost never looks affordable too early.
+pub fn gauge_text(value: f32, max: f32) -> String {
+    format!("{:.0}/{:.0}", value.floor(), max.floor())
 }
 
 /// Lays the text out for a screen of this size. Lines at the top right end at
@@ -163,19 +204,32 @@ fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
     let length = |line: &String| line.trim_end().chars().count();
     for block in text {
         let longest = block.lines.iter().map(length).max().unwrap_or(0);
-        let top = match block.corner {
-            HudCorner::TopLeft | HudCorner::TopRight => MARGIN,
-            HudCorner::BottomRight => {
+        let on_screen = |side, x, y| to_screen([x, y], side, (width, height));
+        let top = match block.place {
+            HudPlace::TopLeft | HudPlace::TopRight => MARGIN,
+            HudPlace::Layout { side, x, y, .. } => {
+                (on_screen(side, x, y)[1] / scale - ROWS / 2.0).max(1.0)
+            }
+            HudPlace::BottomRight => {
                 let below = (block.lines.len() as f32 - 1.0) * LINE_HEIGHT + ROWS;
                 height as f32 / scale - MARGIN - below
             }
         };
         for (row, line) in block.lines.iter().enumerate() {
             let y = top + row as f32 * LINE_HEIGHT;
-            let left = match block.corner {
-                HudCorner::TopLeft => MARGIN * scale,
-                HudCorner::TopRight => right(length(line)),
-                HudCorner::BottomRight => right(longest),
+            let left = match block.place {
+                HudPlace::TopLeft => MARGIN * scale,
+                HudPlace::TopRight => right(length(line)),
+                HudPlace::BottomRight => right(longest),
+                HudPlace::Layout { side, x, y, align } => {
+                    let dots = length(line) as f32 * ADVANCE - 1.0;
+                    let before = match align {
+                        Align::Left => 0.0,
+                        Align::Center => dots / 2.0,
+                        Align::Right => dots,
+                    };
+                    (on_screen(side, x, y)[0] - before * scale).round()
+                }
             };
             for (column, c) in line.chars().enumerate() {
                 if c == ' ' {
@@ -184,7 +238,7 @@ fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
                 glyphs.push(Glyph {
                     place: [
                         left + column as f32 * ADVANCE * scale,
-                        y * scale,
+                        (y * scale).round(),
                         scale,
                         0.0,
                     ],
@@ -415,9 +469,9 @@ mod tests {
         world.fighters[1].ki = 99.9;
         let text = battle_text(&world, 0);
         assert_eq!(text.len(), 2);
-        assert_eq!(text[0].corner, HudCorner::TopLeft);
+        assert_eq!(text[0].place, HudPlace::TopLeft);
         assert_eq!(text[0].lines[0], "Goku");
-        assert_eq!(text[1].corner, HudCorner::TopRight);
+        assert_eq!(text[1].place, HudPlace::TopRight);
         assert_eq!(text[1].lines[0], "Vegeta");
         assert!(text[1].lines[1].starts_with("HP 1/"));
         assert!(text[1].lines[2].starts_with("KI 99/"));
@@ -455,7 +509,7 @@ mod tests {
     fn skills_show_while_their_button_is_held() {
         let menu = |held| {
             let text = battle_text(&skilled(held), 0).into_iter();
-            let mut blocks = text.filter(|b| b.corner == HudCorner::BottomRight);
+            let mut blocks = text.filter(|b| b.place == HudPlace::BottomRight);
             blocks.next().map(|b| b.lines)
         };
         assert_eq!(menu(0), None);
@@ -488,6 +542,34 @@ mod tests {
             let low = glyphs.iter().map(bottom).fold(0.0, f32::max);
             assert_eq!(low, height as f32 - MARGIN * scale);
         }
+    }
+
+    #[test]
+    fn layout_places_scale_and_keep_to_their_side() {
+        let own = |size| to_screen([100.0, 50.0], Side::Left, size);
+        let target = |size| to_screen([1180.0, 50.0], Side::Right, size);
+        assert_eq!(own((1920, 1080)), [150.0, 75.0]);
+        assert_eq!(target((1920, 1080)), [1770.0, 75.0]);
+        // A wider screen leaves the room in the middle.
+        assert_eq!(own((1720, 720)), [100.0, 50.0]);
+        assert_eq!(target((1720, 720)), [1620.0, 50.0]);
+        // A narrower one shrinks the layout.
+        assert_eq!(target((640, 720)), [590.0, 25.0]);
+
+        let place = |align| HudText {
+            place: HudPlace::Layout {
+                side: Side::Left,
+                x: 640.0,
+                y: 360.0,
+                align,
+            },
+            lines: vec!["100".to_owned()],
+        };
+        let start = |align| layout(&[place(align)], 1280, 720)[0].place;
+        // Three characters are 17 dots wide, and a dot is 2 pixels.
+        assert_eq!(start(Align::Left), [640.0, 353.0, 2.0, 0.0]);
+        assert_eq!(start(Align::Center)[0], 623.0);
+        assert_eq!(start(Align::Right)[0], 606.0);
     }
 
     #[test]

@@ -26,6 +26,7 @@
 //! toki-cpk skills [CODE [costume]]
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
+//! toki-cpk ems <path.ems> [node [frame]]
 //! ```
 
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use toki_formats::chara_stats::{
     costumes,
 };
 use toki_formats::cpk::CpkReader;
+use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::skill::{
     CUSTOM_SKILL_PATH, CustomSkillFile, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
@@ -688,6 +690,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
+        Some("ems") => {
+            let path = args.get(1).ok_or("usage: ems <path.ems> [node [frame]]")?;
+            let ems = Ems::parse(&cpk.read(path)?)?;
+            match args.get(2) {
+                None => {
+                    for root in ems.roots() {
+                        print_sprite_tree(&ems, root, 0);
+                    }
+                }
+                Some(name) => {
+                    let node = ems.find(name).ok_or("node not found")?;
+                    let frame = args.get(3).map_or(Ok(0.0), |f| f.parse())?;
+                    print_sprites(&ems, node, frame);
+                }
+            }
+        }
         Some("ers") => {
             use toki_formats::ers::ErsFile;
             let ers = ErsFile::parse(&cpk.read("data/vfx/vfx_spec.ers")?)?;
@@ -2528,5 +2546,27 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
             )
         }),
         other => println!("    type {:#04x} x{}", other.type_id(), other.len()),
+    }
+}
+
+fn print_sprite_tree(ems: &Ems, node: usize, depth: usize) {
+    let n = &ems.nodes[node];
+    let frames = ems.frame_count(node);
+    println!("{:depth$}{node} {} ({frames} frames)", "", n.name);
+    for &child in &n.children {
+        print_sprite_tree(ems, child, depth + 2);
+    }
+}
+
+/// What a sprite tree draws at a frame. The texture sizes are not known here,
+/// so the cells are in pixels.
+fn print_sprites(ems: &Ems, node: usize, frame: f32) {
+    let mut sprites = Vec::new();
+    ems.draw(node, &Pose::at(frame), &[[1, 1]; 256], &mut sprites);
+    for s in sprites {
+        println!(
+            "z {:<5} texture {:?} cell {:?} {:?} corners {:.1?} color {:.2?} fade {:.2?}",
+            s.z, s.texture, s.uv, s.blend, s.corners, s.colors[0], s.fade
+        );
     }
 }
