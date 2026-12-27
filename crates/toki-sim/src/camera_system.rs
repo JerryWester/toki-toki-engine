@@ -160,6 +160,17 @@ impl CameraSystem {
         self.view
     }
 
+    /// `player`, the one the camera follows, if their move hides the other
+    /// fighters: its type 0x0f function 0x28 does so while the recorded
+    /// camera is on.
+    pub fn alone(&self, world: &BattleWorld, player: usize) -> Option<usize> {
+        let wants = world
+            .fighters
+            .get(player)
+            .is_some_and(|f| f.mob_action.wants_to_be_alone());
+        (wants && self.current == CameraIndex::Motion).then_some(player)
+    }
+
     /// Puts the cameras back behind the player at once.
     pub fn reset(&mut self, world: &BattleWorld) {
         self.default.reset(world);
@@ -684,6 +695,35 @@ mod tests {
         step(&mut c, &mut w, 60);
         assert_eq!((c.blend, c.current), (0, CameraIndex::Default));
         assert!(c.pose().roll.abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_move_hides_the_others_while_its_camera_runs() {
+        use toki_formats::bac::BacFunction;
+        let mut w = world_with(vec![item(kind::MOTION_CMN)]);
+        let mut set = crate::BacSet::clone(w.fighters[0].mob_action.bac());
+        let chara = set.slots[slot::CHARA].as_mut().unwrap();
+        let mut hdr = item(kind::MOTION_CMN).hdr;
+        hdr.duration = 60;
+        chara.entries[40]
+            .types
+            .push(BacTypeItems::Function(vec![BacFunction {
+                hdr,
+                func_type: crate::mob_action::functions::ALONE,
+                unk0a: 0,
+                params: [0.0; 5],
+            }]));
+        w.fighters[0].set_bac(Arc::new(set));
+        let mut c = started(&w);
+        assert_eq!(c.alone(&w, 0), None);
+        w.fighters[0].enter_skill(40, &Default::default());
+        step(&mut c, &mut w, 3);
+        assert_eq!(c.alone(&w, 0), Some(0));
+        assert_eq!(c.alone(&w, 1), None);
+        // The function goes on for longer than the camera.
+        step(&mut c, &mut w, 20);
+        assert!(w.fighters[0].mob_action.wants_to_be_alone());
+        assert_eq!(c.alone(&w, 0), None);
     }
 
     #[test]

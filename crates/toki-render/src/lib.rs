@@ -14,6 +14,7 @@ pub mod reflection;
 pub mod scene_depth;
 pub mod screen_reflection;
 pub mod shadow;
+pub mod skill_palette;
 pub mod sprite;
 pub mod sspl;
 pub mod stage;
@@ -46,6 +47,7 @@ use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
+use crate::skill_palette::{SkillPalette, SkillPaletteArt};
 use crate::sprite::SpritePass;
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
@@ -94,6 +96,7 @@ pub struct Renderer {
     /// The bars and the pass that draws them, once the game's art is loaded.
     gauges: Option<(Gauges, SpritePass)>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
+    skill_palette: Option<(SkillPalette, SpritePass)>,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
 }
@@ -307,6 +310,7 @@ impl Renderer {
             hud,
             gauges: None,
             lock_cursor: None,
+            skill_palette: None,
             gamma_format,
         })
     }
@@ -387,6 +391,12 @@ impl Renderer {
     pub fn set_lock_cursor_art(&mut self, art: LockCursorArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.lock_cursor = Some((LockCursor::new(art), pass));
+    }
+
+    /// Draws the player's skills with the game's art from now on.
+    pub fn set_skill_palette_art(&mut self, art: SkillPaletteArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.skill_palette = Some((SkillPalette::new(art), pass));
     }
 
     /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
@@ -730,11 +740,19 @@ impl Renderer {
                     );
                 }
             }
+            // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
+            // effects.
+            let hidden: Vec<u32> = (world.fighters.iter().enumerate())
+                .filter(|&(i, _)| camera.alone.is_some_and(|alone| alone != i))
+                .map(|(_, f)| f.id)
+                .collect();
+            let is_drawn = |f: &Fighter| !f.mob_action.is_hidden() && !hidden.contains(&f.id);
             self.vfx.prepare(
                 &self.device,
                 &self.queue,
                 &scene,
                 &vfx_camera,
+                &hidden,
                 self.game_shaders.as_mut(),
             );
 
@@ -744,7 +762,7 @@ impl Renderer {
             stage.draw_shadow(&mut pass);
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get(&fighter.id)
-                    && !fighter.mob_action.is_hidden()
+                    && is_drawn(fighter)
                 {
                     chara.draw_shadow(&mut pass, &self.chara_pipeline);
                 }
@@ -781,7 +799,7 @@ impl Renderer {
             let visible: Vec<_> = world
                 .fighters
                 .iter()
-                .filter(|f| !f.mob_action.is_hidden())
+                .filter(|f| is_drawn(f))
                 .filter_map(|f| {
                     let chara = self.characters.get(&f.id)?;
                     Some((chara, CharaSubBufferParams::from(&f.sub_buffer)))
@@ -875,7 +893,7 @@ impl Renderer {
                     &cursor.sprites(size),
                 );
             }
-            let text = if let Some((gauges, pass)) = &mut self.gauges {
+            let mut text = if let Some((gauges, pass)) = &mut self.gauges {
                 gauges.update(world, player);
                 let sprites = gauges.sprites(size);
                 pass.draw(
@@ -886,11 +904,24 @@ impl Renderer {
                     size,
                     &sprites,
                 );
-                let menu = world.fighters.get(player).and_then(hud::skill_menu);
-                gauges.text().into_iter().chain(menu).collect()
+                gauges.text()
             } else {
                 hud::battle_text(world, player)
             };
+            if let Some((palette, pass)) = &mut self.skill_palette {
+                palette.update(world, player);
+                pass.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &gamma_view,
+                    size,
+                    &palette.sprites(size),
+                );
+                text.extend(palette.text());
+            } else {
+                text.extend(world.fighters.get(player).and_then(hud::skill_menu));
+            }
             self.hud
                 .draw(&self.device, &self.queue, &mut encoder, view, size, &text);
         } else {

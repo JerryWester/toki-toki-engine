@@ -430,11 +430,13 @@ impl App {
     fn show_battle_camera(&mut self) {
         if self.control_mode != ControlMode::FreeCamera {
             self.camera.show(&self.battle_cameras.pose());
+            self.camera.alone = self.battle_cameras.alone(&self.world, self.local_player);
         }
     }
 
     fn change_control_mode(&mut self) {
         self.control_mode = self.control_mode.toggled();
+        self.camera.alone = None;
         self.use_mode_camera(BLEND_FRAMES);
         log::info!("control mode: {}", self.control_mode.label());
     }
@@ -894,6 +896,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     }
     if let Some(art) = &bundle.lock_cursor_art {
         renderer.set_lock_cursor_art(art.clone());
+    }
+    if let Some(art) = &bundle.skill_palette_art {
+        renderer.set_skill_palette_art(art.clone());
     }
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
