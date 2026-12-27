@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod chara;
 pub mod game_shader;
+pub mod gauge;
 pub mod hud;
 pub mod lighting;
 pub mod loading;
@@ -11,6 +12,7 @@ pub mod reflection;
 pub mod scene_depth;
 pub mod screen_reflection;
 pub mod shadow;
+pub mod sprite;
 pub mod sspl;
 pub mod stage;
 pub mod sub_buffer;
@@ -31,6 +33,7 @@ use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::game_shader::GameShaderCache;
+use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
 use crate::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use crate::loading::LoadingScreen;
@@ -39,6 +42,7 @@ use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
+use crate::sprite::SpritePass;
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
 use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
@@ -81,6 +85,10 @@ pub struct Renderer {
     vfx_observer: BattleVfxObserver,
     sub_buffer: CharaSubBufferPass,
     hud: HudPass,
+    /// The bars and the pass that draws them, once the game's art is loaded.
+    gauges: Option<(Gauges, SpritePass)>,
+    /// The format of the views that the bars are drawn on.
+    gamma_format: wgpu::TextureFormat,
 }
 
 /// The wgpu instance settings that the app and the tools share.
@@ -152,6 +160,15 @@ impl Renderer {
             .find(|f| f.has_srgb_suffix())
             .unwrap_or(caps.formats[0]);
 
+        // The game blends its HUD in gamma space, which takes a view without
+        // sRGB encoding.
+        let flags = adapter.get_downlevel_capabilities().flags;
+        let gamma_format = if flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS) {
+            format.remove_srgb_suffix()
+        } else {
+            format
+        };
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -160,7 +177,11 @@ impl Renderer {
             height,
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
+            view_formats: if gamma_format == format {
+                vec![]
+            } else {
+                vec![gamma_format]
+            },
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
@@ -248,6 +269,8 @@ impl Renderer {
             vfx_observer: BattleVfxObserver::default(),
             sub_buffer,
             hud,
+            gauges: None,
+            gamma_format,
         })
     }
 
@@ -307,6 +330,12 @@ impl Renderer {
     /// Uploads a parsed `.eepk` VFX package to the GPU.
     pub fn load_vfx_package(&mut self, asset: &VfxPackageAsset) {
         self.vfx.load_package(&self.device, &self.queue, asset);
+    }
+
+    /// Draws the health, ki and stamina bars with the game's art from now on.
+    pub fn set_gauge_art(&mut self, art: GaugeArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.gauges = Some((Gauges::new(art), pass));
     }
 
     /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
@@ -650,13 +679,34 @@ impl Renderer {
             }
 
             self.post.draw(&mut encoder, &view);
+            let size = (self.config.width, self.config.height);
+            let text = if let Some((gauges, pass)) = &mut self.gauges {
+                gauges.update(world, player);
+                let gamma_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(self.gamma_format),
+                    ..Default::default()
+                });
+                let sprites = gauges.sprites(size);
+                pass.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &gamma_view,
+                    size,
+                    &sprites,
+                );
+                let menu = world.fighters.get(player).and_then(hud::skill_menu);
+                gauges.text().into_iter().chain(menu).collect()
+            } else {
+                hud::battle_text(world, player)
+            };
             self.hud.draw(
                 &self.device,
                 &self.queue,
                 &mut encoder,
                 &view,
-                (self.config.width, self.config.height),
-                &hud::battle_text(world, player),
+                size,
+                &text,
             );
         } else {
             self.loading_screen

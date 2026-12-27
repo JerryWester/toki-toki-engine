@@ -128,12 +128,15 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - **Done when** Goku's belt and hair move like the game's.
 
 ### 3C. Battle HUD
-- Started: `toki-render/src/hud.rs` draws HP, ki and stamina as plain text, and
-  the skills on each button while the skill button is held.
-- HP, Ki and stamina gauges, lock-on marker, combo counter and the look of the
-  skill palette. The numbers it needs are in the sim since 2A.
-- The game's HUD is in `.iggy` files, which need a proprietary player. Start
-  with the engine's own drawing that copies the layout.
+- Done: the health, ki and stamina bars with the game's art, and the exact
+  numbers (`toki-render/src/gauge.rs`). The skills on each button are plain text
+  while the skill button is held.
+- Next, one at a time: portraits, lock-on marker, skill palette, combo counter.
+  The numbers they need are in the sim since 2A.
+- The game draws most of its battle HUD from `.ems` sprite layouts and `.emb`
+  textures in `data1.cpk`, which `toki-formats/src/ems.rs` reads. `.iggy` files
+  are for menus, the result screen, cut-ins and fonts. `toki-cpk ems PATH` lists
+  a layout (with `TOKI_CPK` set to `data1.cpk`).
 
 ### 3D. Audio
 - Decode CRIWARE `.acb` / `.awb` / HCA, then play BAC sound items, voices and

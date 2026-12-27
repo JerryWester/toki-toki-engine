@@ -22,6 +22,7 @@ use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
+use toki_render::gauge::GaugeArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
@@ -56,6 +57,9 @@ pub struct BattleBundle {
     pub stage_vfx_id: i32,
     /// `(fighter_id, cms_id, costume, chara_vfx_id)` for each loaded character.
     pub fighter_vfx: Vec<(u32, u32, u32, i32)>,
+    /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
+    /// the numbers alone.
+    pub gauge_art: Option<GaugeArt>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -172,29 +176,41 @@ impl SkillList {
     }
 }
 
-/// The skills' names. The game keeps its texts in `data1.cpk`, which lies
-/// beside `data.cpk`; without it, skills show the short names of their files.
+/// Opens `data1.cpk`, which lies beside `data.cpk` and has the game's texts and
+/// UI. Without it, skills show the short names of their files and the HUD is
+/// plain text.
 #[cfg(not(target_arch = "wasm32"))]
-fn skill_names(cpk_path: &std::path::Path) -> SkillNames {
-    use toki_formats::cpk::CpkReader;
+fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<UiCpk> {
+    let path = cpk_path.with_file_name("data1.cpk");
+    std::fs::File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| UiCpk::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()))
+        .inspect_err(|e| log::warn!("no skill names or HUD art: {}: {e}", path.display()))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type UiCpk = toki_formats::cpk::CpkReader<std::io::BufReader<std::fs::File>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn skill_names(cpk: &mut UiCpk) -> SkillNames {
     use toki_formats::msg::MsgFile;
 
-    let path = cpk_path.with_file_name("data1.cpk");
-    let cpk = std::fs::File::open(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|f| CpkReader::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()));
-    match cpk {
-        Ok(mut cpk) => SkillNames::new(SkillNames::PATHS.map(|p| {
-            cpk.read(p)
-                .and_then(|b| Ok(MsgFile::parse(&b)?))
-                .inspect_err(|e| log::warn!("{p}: {e}"))
-                .ok()
-        })),
-        Err(e) => {
-            log::warn!("no skill names: {}: {e}", path.display());
-            SkillNames::default()
-        }
-    }
+    SkillNames::new(SkillNames::PATHS.map(|p| {
+        cpk.read(p)
+            .and_then(|b| Ok(MsgFile::parse(&b)?))
+            .inspect_err(|e| log::warn!("{p}: {e}"))
+            .ok()
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gauge_art(cpk: &mut UiCpk) -> Option<GaugeArt> {
+    let [ems, emb] =
+        GaugeArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    GaugeArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("no HUD art: {e}"))
+        .ok()
 }
 
 type VfxTargets = (Vec<((i16, i32), String)>, i32, Vec<(u32, u32, u32, i32)>);
@@ -421,7 +437,8 @@ pub fn load_battle_from_cpk(
     let [list, models] =
         [CUSTOM_SKILL_PATH, CHARA_MODEL_PATH].map(|p| cpk.read(p).map_err(|e| e.to_string()));
     let skills = SkillList::new(list, models);
-    let names = skill_names(cpk_path);
+    let mut ui_cpk = open_ui_cpk(cpk_path);
+    let names = ui_cpk.as_mut().map(skill_names).unwrap_or_default();
     let mut characters = Vec::new();
     for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
         let bcs_path = CharaDef::bcs_path(chara_code);
@@ -516,6 +533,7 @@ pub fn load_battle_from_cpk(
         aura_setting,
         stage_vfx_id,
         fighter_vfx,
+        gauge_art: ui_cpk.as_mut().and_then(gauge_art),
     })
 }
 
@@ -707,6 +725,8 @@ pub async fn load_battle_from_web_file(
         aura_setting,
         stage_vfx_id,
         fighter_vfx,
+        // The page only has `data.cpk`, which lacks the UI.
+        gauge_art: None,
     })
 }
 

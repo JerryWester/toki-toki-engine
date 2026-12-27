@@ -26,6 +26,7 @@ pub mod emb;
 pub mod emd;
 pub mod emo;
 pub mod emp;
+pub mod ems;
 pub mod emz;
 pub mod ers;
 pub mod esk;

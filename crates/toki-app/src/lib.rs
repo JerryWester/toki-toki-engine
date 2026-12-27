@@ -743,6 +743,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
         renderer.set_character(*fighter_id, chara);
     }
     renderer.reset_vfx_for_stage(bundle.stage_vfx_id);
+    if let Some(art) = &bundle.gauge_art {
+        renderer.set_gauge_art(art.clone());
+    }
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
     }

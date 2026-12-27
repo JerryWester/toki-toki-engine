@@ -99,6 +99,15 @@ fn hud_shader_matches_uniform() {
 }
 
 #[test]
+fn sprite_shader_matches_uniform() {
+    let m = parse("sprite.wgsl", include_str!("shaders/sprite.wgsl"));
+    assert_eq!(
+        struct_size(&m, "SpriteUniform") as usize,
+        std::mem::size_of::<crate::sprite::SpriteUniform>()
+    );
+}
+
+#[test]
 fn loading_shader_validates() {
     parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
 }
