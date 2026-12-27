@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use toki_formats::chara::{CharaAsset, CharaTexture};
 use toki_formats::dds::RgbaImage;
 use toki_formats::ean::{
@@ -737,6 +737,7 @@ impl CharaGpu {
             hemisphere: view.lighting.chara_hemisphere,
             time: view.time,
             elapsed_time: 0.0,
+            object_color: Vec4::ONE,
             fade: FadeColors::default(),
             dyn_toon,
             glare_target: GlareTarget::Stage,

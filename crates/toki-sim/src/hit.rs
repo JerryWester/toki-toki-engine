@@ -418,7 +418,7 @@ pub struct HitResult {
     pub point: Vec3,
     /// Unit direction from the attacker to the victim.
     pub direction: Vec3,
-    /// Centre of the hitbox.
+    /// Centre of the hitbox (`HitResultEntry::m_attackPos20`): what its capsule is measured from.
     pub origin: Vec3,
     pub bank: BdmBank,
     pub bdm_entry_id: u16,

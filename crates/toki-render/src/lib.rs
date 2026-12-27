@@ -369,6 +369,14 @@ impl Renderer {
         self.vfx.load_package(&self.device, &self.queue, asset);
     }
 
+    /// Gets the shaders of all loaded effects ready. For the start of a battle, after the last
+    /// [`Self::load_vfx_package`].
+    pub fn warm_up_vfx(&mut self) {
+        if let Some(shaders) = &mut self.game_shaders {
+            self.vfx.warm_up(&self.device, shaders);
+        }
+    }
+
     /// Draws the health, ki and stamina bars with the game's art from now on.
     pub fn set_gauge_art(&mut self, art: GaugeArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
