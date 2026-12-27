@@ -63,7 +63,8 @@ A crash loses at most the last second of a recording.
 - The web build has no replays.
 - Jumping forward past what has been played. That needs the snapshots in the
   file, and so a way to save `BattleWorld`.
-- After a jump, only the effects of the actions under way start again. Others
+- After a jump, only the effects of the actions under way and of the shots in
+  flight start again, from their beginning. Others
   that were on screen are missing until they would have ended.
 - The control mode (Tab) of the recording is not saved. A playback starts with
   the normal battle camera.

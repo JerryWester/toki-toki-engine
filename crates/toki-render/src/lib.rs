@@ -50,7 +50,7 @@ use crate::sprite::SpritePass;
 use crate::sspl::{SsplPass, has_stage_lights};
 use crate::stage::StageGpu;
 use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
-use crate::vfx::battle::{BattleVfxObserver, shot_owners};
+use crate::vfx::battle::{BattleVfxObserver, ShotEffects, shot_owners};
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, quat_from_basis};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
 
@@ -405,10 +405,16 @@ impl Renderer {
     }
 
     /// Drops every effect on screen, for a battle that jumps to another
-    /// time. The next tick starts those of the actions under way.
-    pub fn restart_vfx(&mut self) {
+    /// time. The next tick starts those of the actions under way, and
+    /// `shots`, the [`Self::shot_effects`] of that time.
+    pub fn restart_vfx(&mut self, shots: ShotEffects) {
         self.vfx.clear_active();
-        self.vfx_observer.reset();
+        self.vfx_observer.jump(shots);
+    }
+
+    /// The effects of the shots in flight.
+    pub fn shot_effects(&self) -> &ShotEffects {
+        self.vfx_observer.shot_effects()
     }
 
     /// Associates a fighter ID with its CMS ID, costume, and character `.eepk` ID.

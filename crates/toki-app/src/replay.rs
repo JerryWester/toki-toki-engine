@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use toki_net::replay::{Playback, Recorder, Replay, ReplaySetup, ReplayTick};
 use toki_net::{Controls, Session};
+use toki_render::vfx::battle::ShotEffects;
 use toki_sim::{BattleWorld, CameraStick, CameraSystem, TICK_RATE_HZ};
 
 use crate::controls::{ControlMode, ControlSettings};
@@ -21,6 +22,7 @@ pub struct View {
     pub cameras: CameraSystem,
     /// The mode the cameras were in.
     pub mode: ControlMode,
+    pub shot_effects: ShotEffects,
 }
 
 pub enum ReplayMode {
@@ -235,6 +237,7 @@ mod tests {
         let view = || View {
             cameras: CameraSystem::new(Default::default()),
             mode: ControlMode::Fighter,
+            shot_effects: ShotEffects::default(),
         };
         while playback.advance(&mut again, view).is_some() {}
         assert_eq!(again.checksum(), world.checksum());

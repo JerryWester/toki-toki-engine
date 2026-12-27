@@ -538,6 +538,9 @@ impl App {
             let view = || View {
                 cameras: self.battle_cameras.clone(),
                 mode: self.control_mode,
+                shot_effects: (self.renderer.as_ref())
+                    .map(|r| r.shot_effects().clone())
+                    .unwrap_or_default(),
             };
             let Some(tick) = playback.advance(&mut self.world, view) else {
                 return;
@@ -575,7 +578,7 @@ impl App {
         }
         self.show_battle_camera();
         if let Some(renderer) = &mut self.renderer {
-            renderer.restart_vfx();
+            renderer.restart_vfx(view.shot_effects);
         }
     }
 

@@ -4,7 +4,7 @@ use toki_net::Controls;
 use toki_net::replay::{
     Playback, Recorder, Replay, ReplayError, ReplaySetup, ReplayTick, SNAPSHOT_TICKS,
 };
-use toki_sim::scenario::{ScriptedInputs, demo_brawl};
+use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
 use toki_sim::{BattleWorld, CameraStick, FlickAssist, PlayerInput, Simulation};
 
 const SECOND: usize = 60;
@@ -30,10 +30,18 @@ fn start(setup: &ReplaySetup) -> BattleWorld {
 /// A recorded fight, and the checksum before the first tick and after each.
 fn record(ticks: usize) -> (Vec<u8>, Vec<u64>) {
     let setup = setup();
-    let mut world = start(&setup);
-    let mut script = ScriptedInputs::new(5, 2);
+    record_fight(start(&setup), &setup, 5, ticks)
+}
+
+fn record_fight(
+    mut world: BattleWorld,
+    setup: &ReplaySetup,
+    script: u32,
+    ticks: usize,
+) -> (Vec<u8>, Vec<u64>) {
+    let mut script = ScriptedInputs::new(script, 2);
     let mut file = Vec::new();
-    let mut recorder = Recorder::new(&mut file, &setup).unwrap();
+    let mut recorder = Recorder::new(&mut file, setup).unwrap();
     let mut checksums = vec![world.checksum()];
     for i in 0..ticks {
         let inputs: [PlayerInput; 2] = script.next_tick().try_into().unwrap();
@@ -119,6 +127,24 @@ fn rewinding_goes_to_snapshots() {
     play(&mut playback, &mut world, rest);
     assert_eq!(playback.differs_at(), None);
     assert_eq!(world.checksum(), *checksums.last().unwrap());
+}
+
+/// Going back to a time with projectiles in the air.
+#[test]
+fn a_snapshot_has_the_shots_in_flight() {
+    let setup = setup();
+    let mut world = demo_world(false);
+    setup.apply(&mut world);
+    // This script has a shot in flight at the second snapshot.
+    let (file, checksums) = record_fight(world.clone(), &setup, 2, SNAPSHOT_TICKS + 5 * SECOND);
+    let mut playback = Playback::new(Replay::decode(&file).unwrap());
+    let end = playback.len();
+    play(&mut playback, &mut world, end);
+    assert_eq!(playback.rewind(&mut world), Some(SNAPSHOT_TICKS));
+    assert!(!world.shots.is_empty(), "the script no longer shoots then");
+    play(&mut playback, &mut world, end - SNAPSHOT_TICKS);
+    assert_eq!(playback.differs_at(), None);
+    assert_eq!(world.checksum(), checksums[end]);
 }
 
 #[test]

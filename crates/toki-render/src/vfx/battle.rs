@@ -129,11 +129,17 @@ pub struct BattleVfxObserver {
     noted_tick: Option<u64>,
     hits: Vec<NotedHit>,
     shots: Vec<NotedShotEvent>,
+    in_flight: ShotEffects,
     /// The shot events of the last ticks, by tick.
     shown_shots: VecDeque<(u64, ShotEventKey)>,
     /// The packages that ids of skills stand for.
     skill_packages: HashMap<i32, (i16, i32)>,
 }
+
+/// The effects that the shots in flight have started, to start them again after a jump to that
+/// time.
+#[derive(Debug, Clone, Default)]
+pub struct ShotEffects(Vec<NotedShotEvent>);
 
 /// What a shot did, taken down in its tick.
 #[derive(Debug, Clone, Copy)]
@@ -229,6 +235,7 @@ impl Default for BattleVfxObserver {
             noted_tick: None,
             hits: Vec::new(),
             shots: Vec::new(),
+            in_flight: ShotEffects::default(),
             shown_shots: VecDeque::new(),
             skill_packages: HashMap::new(),
         }
@@ -273,6 +280,7 @@ impl BattleVfxObserver {
         self.noted_tick = None;
         self.hits.clear();
         self.shots.clear();
+        self.in_flight.0.clear();
         self.shown_shots.clear();
         for w in self.watched.values_mut() {
             w.action_id = -1;
@@ -280,6 +288,18 @@ impl BattleVfxObserver {
             w.boost_aura_on = false;
             w.charge_shown = false;
         }
+    }
+
+    pub fn shot_effects(&self) -> &ShotEffects {
+        &self.in_flight
+    }
+
+    /// [`Self::reset`] for a jump to a time that had these [`Self::shot_effects`]. They start
+    /// again with the next tick.
+    pub fn jump(&mut self, shots: ShotEffects) {
+        self.reset();
+        self.shots.clone_from(&shots.0);
+        self.in_flight = shots;
     }
 
     /// Takes down the hits and shots of a tick for the next frame that is drawn. Without it, only
@@ -337,6 +357,9 @@ impl BattleVfxObserver {
         while (self.shown_shots.front()).is_some_and(|(t, _)| t + ROLLBACK_TICKS < tick) {
             self.shown_shots.pop_front();
         }
+        let flies = |id: u32| world.shots.iter().any(|s| s.id == id);
+        (self.in_flight.0)
+            .retain(|e| matches!(e.event, ShotEvent::EffectStart { shot, .. } if flies(shot)));
         for event in &world.shot_events {
             let key = shot_event_key(event);
             if again && self.shown_shots.iter().any(|(_, shown)| *shown == key) {
@@ -358,11 +381,16 @@ impl BattleVfxObserver {
                 }
                 _ => 0.0,
             };
-            self.shots.push(NotedShotEvent {
+            let noted = NotedShotEvent {
                 event: *event,
                 fighter: fighter.map(|f| f.id),
                 ground,
-            });
+            };
+            self.shots.push(noted);
+            if matches!(event, ShotEvent::EffectStart { shot, on_fighter: false, .. } if flies(*shot))
+            {
+                self.in_flight.0.push(noted);
+            }
         }
     }
 
@@ -1104,6 +1132,34 @@ mod tests {
         assert_eq!(late.shots.len(), 0);
         late.note_tick(&world);
         assert_eq!(late.shots.len(), 1);
+    }
+
+    #[test]
+    fn shots_in_flight_get_their_effects_back_after_a_jump() {
+        let mut world = shooting(50);
+        let mut seen = BattleVfxObserver::default();
+        seen.note_tick(&world);
+        world.step(&[Default::default(); 2]);
+        seen.note_tick(&world);
+        let then = seen.shot_effects().clone();
+        assert_eq!(then.0.len(), 1);
+
+        while !world.shots.is_empty() {
+            assert!(world.tick < 1000, "it never ends");
+            world.step(&[Default::default(); 2]);
+            seen.note_tick(&world);
+        }
+        assert!(seen.shot_effects().0.is_empty());
+        seen.jump(then);
+        assert!(matches!(
+            seen.shots[..],
+            [NotedShotEvent {
+                event: ShotEvent::EffectStart { .. },
+                ..
+            }]
+        ));
+        // They are still there for the next jump.
+        assert_eq!(seen.shot_effects().0.len(), 1);
     }
 
     #[test]
