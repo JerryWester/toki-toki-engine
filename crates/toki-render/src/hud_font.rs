@@ -2,7 +2,8 @@
 //!
 //! The font is Zen Kaku Gothic New (SIL Open Font License), which looks much
 //! like the game's own. That one is a commercial font that the game keeps
-//! encrypted, so the engine does not read it.
+//! encrypted, so the engine does not read it. Who owns that font, or likes
+//! another one better, can put its file beside `data.cpk` ([`own_font`]).
 
 use std::collections::HashMap;
 
@@ -13,7 +14,8 @@ const FONT: &[u8] = include_bytes!("../assets/ZenKakuGothicNew-Bold-Latin.ttf");
 
 /// The game's letters are this much wider than those of the font.
 const STRETCH: f32 = 1.06;
-/// The height of a capital letter for a font size of 1.
+/// The height of a capital letter for a font size of 1. Other fonts are made
+/// larger or smaller to have the same.
 pub const CAPITALS: f32 = 0.7;
 
 /// The width and height of the texture.
@@ -33,10 +35,38 @@ pub struct Letter {
     pub size: [f32; 2],
 }
 
+/// The files that [`own_font`] looks for beside `data.cpk`.
+pub const OWN_FONTS: [&str; 2] = ["hud_font.otf", "hud_font.ttf"];
+
+/// The user's own font from the folder of `data.cpk`, if there is one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn own_font(cpk_path: &std::path::Path) -> Option<HudFont> {
+    let path = OWN_FONTS
+        .map(|name| cpk_path.with_file_name(name))
+        .into_iter()
+        .find(|path| path.exists())?;
+    std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| HudFont::with_own(&bytes).map_err(str::to_owned))
+        .inspect(|_| log::info!("HUD font: {}", path.display()))
+        .inspect_err(|e| log::warn!("{}: {e}", path.display()))
+        .ok()
+}
+
+/// A font, and how its letters are resized.
+#[derive(Clone)]
+struct Face {
+    font: Font,
+    stretch: f32,
+    scale: f32,
+}
+
 /// The letters drawn so far. Each texel has how much of it a letter covers,
 /// and how dark the halo around the letter is.
+#[derive(Clone)]
 pub struct HudFont {
-    font: Font,
+    /// The first one that has a letter draws it.
+    faces: Vec<Face>,
     letters: HashMap<(char, u32), Letter>,
     pub texels: Vec<[u8; 2]>,
     /// Whether the texels changed since they were last uploaded.
@@ -56,7 +86,11 @@ impl HudFont {
     pub fn new() -> Self {
         let font = Font::from_bytes(FONT, FontSettings::default());
         Self {
-            font: font.expect("the built-in font is readable"),
+            faces: vec![Face {
+                font: font.expect("the built-in font is readable"),
+                stretch: STRETCH,
+                scale: 1.0,
+            }],
             letters: HashMap::new(),
             texels: vec![[0; 2]; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             is_dirty: true,
@@ -65,9 +99,38 @@ impl HudFont {
         }
     }
 
+    /// Draws with the font in this file (`.otf` or `.ttf`). The built-in one
+    /// has the letters that it lacks.
+    pub fn with_own(file: &[u8]) -> Result<Self, &'static str> {
+        const SIZE: f32 = 100.0;
+        let font = Font::from_bytes(file, FontSettings::default())?;
+        let capitals = font.metrics('H', SIZE).bounds.height / SIZE;
+        if !font.has_glyph('H') || capitals <= 0.0 {
+            return Err("the font has no Latin letters");
+        }
+        let mut fonts = Self::new();
+        fonts.faces.insert(
+            0,
+            Face {
+                font,
+                stretch: 1.0,
+                scale: CAPITALS / capitals,
+            },
+        );
+        Ok(fonts)
+    }
+
+    fn face(&self, c: char) -> &Face {
+        let has_letter = |face: &&Face| face.font.has_glyph(c);
+        let mut faces = self.faces.iter();
+        faces.find(has_letter).unwrap_or(&self.faces[0])
+    }
+
     /// From one letter to the next.
     pub fn advance(&self, c: char, size: u32) -> f32 {
-        self.font.metrics(c, size as f32).advance_width * STRETCH
+        let face = self.face(c);
+        let metrics = face.font.metrics(c, size as f32 * face.scale);
+        metrics.advance_width * face.stretch
     }
 
     pub fn width(&self, line: &str, size: u32) -> f32 {
@@ -79,7 +142,9 @@ impl HudFont {
         if let Some(letter) = self.letters.get(&(c, size)) {
             return Some(*letter);
         }
-        let (metrics, coverage) = self.font.rasterize(c, size as f32);
+        let face = self.face(c);
+        let stretch = face.stretch;
+        let (metrics, coverage) = face.font.rasterize(c, size as f32 * face.scale);
         let mut letter = Letter {
             cell: [0; 4],
             offset: [0.0; 2],
@@ -106,10 +171,10 @@ impl HudFont {
             letter = Letter {
                 cell: [x, y, width as u32, height as u32],
                 offset: [
-                    (metrics.xmin as f32 - reach) * STRETCH,
+                    (metrics.xmin as f32 - reach) * stretch,
                     -(metrics.ymin as f32 + metrics.height as f32 + reach),
                 ],
-                size: [width as f32 * STRETCH, height as f32],
+                size: [width as f32 * stretch, height as f32],
             };
         }
         self.letters.insert((c, size), letter);
@@ -212,7 +277,18 @@ mod tests {
     fn letters_of_skill_names_are_there() {
         let font = HudFont::new();
         for c in "Kamehameha x10 -!?&'.:;/()éü★".chars() {
-            assert_ne!(font.font.lookup_glyph_index(c), 0, "{c}");
+            assert!(font.faces[0].font.has_glyph(c), "{c}");
         }
+    }
+
+    #[test]
+    fn an_own_font_draws_its_letters() {
+        let own = HudFont::with_own(FONT).unwrap();
+        let built_in = HudFont::new();
+        // The same font, but without the stretching.
+        let widths = (own.width("Kame", 100), built_in.width("Kame", 100));
+        assert!((widths.0 * STRETCH / widths.1 - 1.0).abs() < 0.01);
+        assert_eq!(own.faces.len(), 2);
+        assert!(HudFont::with_own(b"not a font").is_err());
     }
 }

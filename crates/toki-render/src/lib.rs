@@ -392,6 +392,11 @@ impl Renderer {
         self.gauges = Some((Gauges::new(art), pass));
     }
 
+    /// Draws the HUD's text with this font from now on.
+    pub fn set_hud_font(&mut self, font: hud_font::HudFont) {
+        self.hud.set_font(font);
+    }
+
     /// Draws the lock-on cursor from now on.
     pub fn set_lock_cursor_art(&mut self, art: LockCursorArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);

@@ -459,6 +459,11 @@ impl HudPass {
         }
     }
 
+    /// Draws with this font from now on.
+    pub fn set_font(&mut self, font: HudFont) {
+        self.font = font;
+    }
+
     /// Draws `text` on `target`, a view of `size` pixels.
     pub fn draw(
         &mut self,

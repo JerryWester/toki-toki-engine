@@ -55,6 +55,7 @@ use toki_render::combo_counter::{ComboCounter, ComboCounterArt};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
 use toki_render::hud::{self, HudPass};
+use toki_render::hud_font::own_font;
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::low_rez::{LowRezPass, SubScene};
@@ -870,7 +871,11 @@ fn main() -> Result<(), Error> {
                 hud::battle_text(&world, 0)
             }
         };
-        HudPass::new(&device, gamma).draw(
+        let mut pass = HudPass::new(&device, gamma);
+        if let Some(font) = own_font(Path::new(cpk_path)) {
+            pass.set_font(font);
+        }
+        pass.draw(
             &device,
             &queue,
             &mut encoder,
@@ -892,7 +897,11 @@ fn main() -> Result<(), Error> {
         let sprites = palette.sprites((w, h));
         pass.draw(&device, &queue, &mut encoder, &gamma_view, (w, h), &sprites);
         let text = palette.text();
-        HudPass::new(&device, gamma).draw(
+        let mut pass = HudPass::new(&device, gamma);
+        if let Some(font) = own_font(Path::new(cpk_path)) {
+            pass.set_font(font);
+        }
+        pass.draw(
             &device,
             &queue,
             &mut encoder,
