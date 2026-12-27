@@ -71,8 +71,11 @@ pub mod buttons {
     /// around; `Command`'s slot table and `Mob::CanUseSkill` say otherwise.
     pub const AWOKEN: u32 = 0x0000_4000;
     pub const EVASIVE: u32 = 0x0000_8000;
-    pub const LOCK_ON: u32 = 0x0008_0000;
-    pub const SWITCH_TARGET: u32 = 0x0010_0000;
+    /// The decomp's `Command.h` has the names of these two the other way
+    /// around too: the exe gives slot 9 the key "Cycle Target" and slot 10
+    /// "Lock On" (0x1401fb260).
+    pub const SWITCH_TARGET: u32 = 0x0008_0000;
+    pub const LOCK_ON: u32 = 0x0010_0000;
     pub const DESCEND: u32 = 0x0020_0000;
     /// XV2-Tools: `DragonRadar`.
     pub const RADAR: u32 = 0x0040_0000;

@@ -35,14 +35,14 @@ use crate::{BattleWorld, BcmSet, SpawnTransform};
 /// share states or the demo BCM read.
 const SCENARIO_BUTTONS: [u32; 10] = [
     pad::LT,
-    pad::RB,
-    pad::SOUTH,
     pad::LB,
+    pad::SOUTH,
+    pad::LS,
     pad::WEST,
     pad::NORTH,
     pad::EAST,
     pad::RT,
-    pad::RS,
+    pad::RB,
     pad::EXTRA2,
 ];
 
