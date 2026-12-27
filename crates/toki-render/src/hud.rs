@@ -1,8 +1,8 @@
 //! Battle HUD: the fighters' health, ki and stamina, and the player's skills
 //! while the skill button is held, as plain text.
 //!
-//! A stand-in for the text of the game's `HudCockpit`: white 5x7 dot characters
-//! with a black outline, drawn over the finished frame. With the game's art the
+//! A stand-in for the text of the game's `HudCockpit`, drawn over the finished
+//! frame with the letters of [`crate::hud_font`]. With the game's art the
 //! numbers sit on the bars of [`crate::gauge`]; without it they stand alone.
 
 use bytemuck::{Pod, Zeroable};
@@ -10,20 +10,25 @@ use toki_sim::input::{buttons, pad};
 use toki_sim::pad::{Action, Press};
 use toki_sim::{BattleWorld, Fighter, HEALTH_SHOWN};
 
-/// Size of a character in dots, without its outline.
-const COLUMNS: f32 = 5.0;
-const ROWS: f32 = 7.0;
-/// Dots from one character, or line, to the next. The outlines of neighbours
-/// share the dot between them.
-const ADVANCE: f32 = COLUMNS + 1.0;
-const LINE_HEIGHT: f32 = ROWS + 3.0;
-/// Dots between the text and the edges of the screen.
-const MARGIN: f32 = 6.0;
-/// A dot is one pixel wide for every this many pixels of screen height.
-const SCREEN_ROWS_PER_DOT: u32 = 360;
+use crate::hud_font::{ATLAS_SIZE, CAPITALS, HudFont};
+
+/// The font size of the skills' names, in pixels of the game's layout.
+pub const NAME_SIZE: f32 = 20.3;
+/// The font size of the numbers, which the game does not show.
+pub const NUMBER_SIZE: f32 = 16.0;
+/// From one line to the next, for a font size of 1.
+const LINE_HEIGHT: f32 = 1.2;
+/// Pixels of the layout between the text and the edges of the screen.
+const MARGIN: f32 = 12.0;
 
 /// Room for this many characters at first; the buffer grows when needed.
-const INITIAL_GLYPHS: usize = 128;
+const INITIAL_GLYPHS: usize = 256;
+
+const ATLAS_EXTENT: wgpu::Extent3d = wgpu::Extent3d {
+    width: ATLAS_SIZE,
+    height: ATLAS_SIZE,
+    depth_or_array_layers: 1,
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -31,15 +36,27 @@ pub struct HudUniform {
     screen: [f32; 4],
 }
 
-/// One character on the screen, as the vertex shader reads it.
+/// One letter, or its halo, as the vertex shader reads it.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct Glyph {
-    /// Top-left corner in pixels, pixels per dot, unused.
+    /// Left, top, width and height in pixels of the screen.
     place: [f32; 4],
-    /// The dots, as [`glyph_bits`] packs them.
-    bits: [u32; 2],
-    /// Linear colour and alpha.
+    /// The same in the texture.
+    cell: [f32; 4],
+    color: [f32; 4],
+    /// Which channel of the texture has the shape: letters, then halos.
+    channel: [f32; 2],
+}
+
+/// A letter to draw. Its place is on the line that it stands on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Placed {
+    c: char,
+    /// The font size in pixels.
+    size: u32,
+    x: f32,
+    y: f32,
     color: [f32; 4],
 }
 
@@ -113,6 +130,8 @@ pub(crate) const SKILL_BUTTONS: [(Action, usize, usize); 4] = [
 pub struct HudText {
     pub place: HudPlace,
     pub lines: Vec<String>,
+    /// The font size, in pixels of the game's layout.
+    pub size: f32,
     /// As the game writes its colours (sRGB), and alpha.
     pub color: [f32; 4],
 }
@@ -126,6 +145,7 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
         Some(HudText {
             place,
             lines: fighter_lines(fighter),
+            size: NUMBER_SIZE,
             color: WHITE,
         })
     };
@@ -156,6 +176,7 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     Some(HudText {
         place: SKILL_PLACE,
         lines: lines.to_vec(),
+        size: NAME_SIZE,
         color: WHITE,
     })
 }
@@ -208,64 +229,85 @@ pub fn gauge_text(value: f32, max: f32) -> String {
 /// Lays the text out for a screen of this size. Lines at the top right end at
 /// the margin; those at the bottom right start below each other, and the
 /// longest one ends there.
-fn layout(text: &[HudText], width: u32, height: u32) -> Vec<Glyph> {
-    // Whole pixels per dot keep the characters even.
-    let scale = (height / SCREEN_ROWS_PER_DOT).max(1) as f32;
-    let mut glyphs = Vec::new();
-    let right = |characters: usize| {
-        let dots = characters as f32 * ADVANCE - 1.0;
-        width as f32 - (MARGIN + dots) * scale
-    };
-    let length = |line: &String| line.trim_end().chars().count();
+fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Placed> {
+    let scale = layout_scale((width, height));
+    let margin = MARGIN * scale;
+    let mut letters = Vec::new();
     for block in text {
-        let [r, g, b, alpha] = block.color;
-        let color = [linear(r), linear(g), linear(b), alpha];
-        let longest = block.lines.iter().map(length).max().unwrap_or(0);
+        let size = (block.size * scale).round().max(1.0) as u32;
+        let capitals = CAPITALS * size as f32;
+        let line_height = LINE_HEIGHT * size as f32;
+        let length = |line: &String| font.width(line.trim_end(), size);
+        let longest = block.lines.iter().map(length).fold(0.0, f32::max);
         let on_screen = |side, x, y| to_screen([x, y], side, (width, height));
-        let top = match block.place {
-            HudPlace::TopLeft | HudPlace::TopRight => MARGIN,
-            HudPlace::Layout { side, x, y, .. } => {
-                (on_screen(side, x, y)[1] / scale - ROWS / 2.0).max(1.0)
-            }
+        // The line that the first letters stand on.
+        let first = match block.place {
+            HudPlace::TopLeft | HudPlace::TopRight => margin + capitals,
+            HudPlace::Layout { side, x, y, .. } => on_screen(side, x, y)[1] + capitals / 2.0,
             HudPlace::BottomRight => {
-                let below = (block.lines.len() as f32 - 1.0) * LINE_HEIGHT + ROWS;
-                height as f32 / scale - MARGIN - below
+                height as f32 - margin - (block.lines.len() as f32 - 1.0) * line_height
             }
         };
         for (row, line) in block.lines.iter().enumerate() {
-            let y = top + row as f32 * LINE_HEIGHT;
-            let left = match block.place {
-                HudPlace::TopLeft => MARGIN * scale,
-                HudPlace::TopRight => right(length(line)),
-                HudPlace::BottomRight => right(longest),
+            let y = (first + row as f32 * line_height).round();
+            let mut x = match block.place {
+                HudPlace::TopLeft => margin,
+                HudPlace::TopRight => width as f32 - margin - length(line),
+                HudPlace::BottomRight => width as f32 - margin - longest,
                 HudPlace::Layout { side, x, y, align } => {
-                    let dots = length(line) as f32 * ADVANCE - 1.0;
                     let before = match align {
                         Align::Left => 0.0,
-                        Align::Center => dots / 2.0,
-                        Align::Right => dots,
+                        Align::Center => length(line) / 2.0,
+                        Align::Right => length(line),
                     };
-                    (on_screen(side, x, y)[0] - before * scale).round()
+                    on_screen(side, x, y)[0] - before
                 }
             };
-            for (column, c) in line.chars().enumerate() {
-                if c == ' ' {
-                    continue;
-                }
-                glyphs.push(Glyph {
-                    place: [
-                        left + column as f32 * ADVANCE * scale,
-                        (y * scale).round(),
-                        scale,
-                        0.0,
-                    ],
-                    bits: glyph_bits(c),
+            for c in line.chars() {
+                let color = block.color;
+                letters.push(Placed {
+                    c,
+                    size,
+                    x,
+                    y,
                     color,
                 });
+                x += font.advance(c, size);
             }
         }
     }
-    glyphs
+    letters
+}
+
+/// The letters over their halos. `None` when the font's texture is full.
+fn glyphs(letters: &[Placed], font: &mut HudFont) -> Option<Vec<Glyph>> {
+    let mut halos = Vec::with_capacity(2 * letters.len());
+    let mut shapes = Vec::with_capacity(letters.len());
+    for placed in letters {
+        let letter = font.letter(placed.c, placed.size)?;
+        if letter.cell[2] == 0 {
+            continue;
+        }
+        let shape = Glyph {
+            place: [
+                placed.x + letter.offset[0],
+                placed.y + letter.offset[1],
+                letter.size[0],
+                letter.size[1],
+            ],
+            cell: letter.cell.map(|v| v as f32),
+            color: placed.color,
+            channel: [1.0, 0.0],
+        };
+        halos.push(Glyph {
+            color: [0.0, 0.0, 0.0, placed.color[3]],
+            channel: [0.0, 1.0],
+            ..shape
+        });
+        shapes.push(shape);
+    }
+    halos.extend(shapes);
+    Some(halos)
 }
 
 /// An sRGB value as the shader needs it.
@@ -277,78 +319,16 @@ fn linear(v: f32) -> f32 {
     }
 }
 
-/// Packs a character's rows from the top, 5 bits each: rows 0-3, then 4-6.
-fn glyph_bits(c: char) -> [u32; 2] {
-    let rows = glyph_rows(c.to_ascii_uppercase());
-    let pack = |rows: &[u8]| {
-        rows.iter()
-            .rev()
-            .fold(0, |bits, row| bits << 5 | u32::from(*row))
-    };
-    [pack(&rows[..4]), pack(&rows[4..])]
-}
-
-/// The dots of a character, a row per number with the left dot highest.
-/// Characters that are not here show as a box.
-#[rustfmt::skip]
-fn glyph_rows(c: char) -> [u8; 7] {
-    match c {
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-        '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '/' => [0b00000, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b00000],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
-        ';' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b00100, 0b01000],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
-        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        'é' => [0b00010, 0b00100, 0b11111, 0b10000, 0b11110, 0b10000, 0b11111],
-        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
-    }
-}
-
 /// Draws [`HudText`] over a finished frame.
 pub struct HudPass {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     glyphs: wgpu::Buffer,
+    font: HudFont,
+    texture: wgpu::Texture,
+    /// Whether the target turns linear colours into sRGB by itself.
+    is_linear: bool,
 }
 
 impl HudPass {
@@ -361,24 +341,71 @@ impl HudPass {
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hud-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud-letters"),
+            size: ATLAS_EXTENT,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hud-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hud-bg"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hud-shader"),
@@ -398,7 +425,7 @@ impl HudPass {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Glyph>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x2, 2 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x2],
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
@@ -426,6 +453,9 @@ impl HudPass {
             uniform_buffer,
             bind_group,
             glyphs: glyph_buffer(device, INITIAL_GLYPHS),
+            font: HudFont::new(),
+            texture,
+            is_linear: color_format != color_format.remove_srgb_suffix(),
         }
     }
 
@@ -440,9 +470,31 @@ impl HudPass {
         text: &[HudText],
     ) {
         let (width, height) = size;
-        let glyphs = layout(text, width, height);
+        let mut letters = layout(text, width, height, &self.font);
+        if self.is_linear {
+            for [r, g, b, _] in letters.iter_mut().map(|l| &mut l.color) {
+                [*r, *g, *b] = [*r, *g, *b].map(linear);
+            }
+        }
+        let glyphs = glyphs(&letters, &mut self.font).or_else(|| {
+            self.font.clear();
+            glyphs(&letters, &mut self.font)
+        });
+        let glyphs = glyphs.unwrap_or_default();
         if glyphs.is_empty() {
             return;
+        }
+        if std::mem::take(&mut self.font.is_dirty) {
+            queue.write_texture(
+                self.texture.as_image_copy(),
+                bytemuck::cast_slice(&self.font.texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ATLAS_SIZE * 2),
+                    rows_per_image: None,
+                },
+                ATLAS_EXTENT,
+            );
         }
         let bytes: &[u8] = bytemuck::cast_slice(&glyphs);
         if self.glyphs.size() < bytes.len() as u64 {
@@ -556,23 +608,19 @@ mod tests {
         let mut text = battle_text(&world, 0);
         text.extend(skill_menu(&world.fighters[0]));
         assert_eq!(text.len(), 3);
+        let font = HudFont::new();
         for (width, height) in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)] {
-            let glyphs = layout(&text, width, height);
-            let scale = glyphs[0].place[2];
+            let letters = layout(&text, width, height, &font);
+            let margin = MARGIN * layout_scale((width, height));
             let middle = width as f32 / 2.0;
-            let last = |g: &Glyph| g.place[0] + COLUMNS * scale;
-            assert!(glyphs.iter().all(|g| g.place[0] > 0.0));
-            // No character crosses the middle, so the blocks can't touch.
-            assert!(
-                glyphs
-                    .iter()
-                    .all(|g| last(g) < middle || g.place[0] > middle)
-            );
-            let right = glyphs.iter().map(last).fold(0.0, f32::max);
-            assert_eq!(right, width as f32 - MARGIN * scale);
-            let bottom = |g: &Glyph| g.place[1] + ROWS * scale;
-            let low = glyphs.iter().map(bottom).fold(0.0, f32::max);
-            assert_eq!(low, height as f32 - MARGIN * scale);
+            let last = |l: &Placed| l.x + font.advance(l.c, l.size);
+            assert!(letters.iter().all(|l| l.x >= margin));
+            // No letter crosses the middle, so the blocks can't touch.
+            assert!(letters.iter().all(|l| last(l) < middle || l.x > middle));
+            let right = letters.iter().map(last).fold(0.0, f32::max);
+            assert!((right - (width as f32 - margin)).abs() < 0.1 * margin);
+            let low = letters.iter().map(|l| l.y).fold(0.0, f32::max);
+            assert!((low - (height as f32 - margin)).abs() <= 0.5);
         }
     }
 
@@ -596,22 +644,14 @@ mod tests {
                 align,
             },
             lines: vec!["100".to_owned()],
+            size: 20.0,
             color: WHITE,
         };
-        let start = |align| layout(&[place(align)], 1280, 720)[0].place;
-        // Three characters are 17 dots wide, and a dot is 2 pixels.
-        assert_eq!(start(Align::Left), [640.0, 353.0, 2.0, 0.0]);
-        assert_eq!(start(Align::Center)[0], 623.0);
-        assert_eq!(start(Align::Right)[0], 606.0);
-    }
-
-    #[test]
-    fn every_character_of_the_battle_text_has_a_glyph() {
-        let missing = glyph_rows('?');
-        for block in battle_text(&BattleWorld::new_training_arena(), 0) {
-            for c in block.lines.concat().chars().filter(|c| *c != ' ') {
-                assert_ne!(glyph_rows(c.to_ascii_uppercase()), missing, "{c}");
-            }
-        }
+        let font = HudFont::new();
+        let start = |align| layout(&[place(align)], 1280, 720, &font)[0];
+        let width = font.width("100", 20);
+        assert_eq!((start(Align::Left).x, start(Align::Left).y), (640.0, 367.0));
+        assert_eq!(start(Align::Center).x, 640.0 - width / 2.0);
+        assert_eq!(start(Align::Right).x, 640.0 - width);
     }
 }

@@ -6,6 +6,7 @@ pub mod combo_counter;
 pub mod game_shader;
 pub mod gauge;
 pub mod hud;
+pub mod hud_font;
 pub mod lighting;
 pub mod loading;
 pub mod lock_cursor;
@@ -263,7 +264,7 @@ impl Renderer {
         });
 
         let loading_screen = LoadingScreen::new(&device, config.format);
-        let hud = HudPass::new(&device, config.format);
+        let hud = HudPass::new(&device, gamma_format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
         let screen_reflection = ScreenReflection::new(&device);
@@ -945,8 +946,14 @@ impl Renderer {
             } else {
                 text.extend(world.fighters.get(player).and_then(hud::skill_menu));
             }
-            self.hud
-                .draw(&self.device, &self.queue, &mut encoder, view, size, &text);
+            self.hud.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &gamma_view,
+                size,
+                &text,
+            );
         } else {
             self.loading_screen
                 .update(&self.queue, wall_elapsed_seconds, aspect);

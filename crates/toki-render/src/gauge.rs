@@ -608,6 +608,7 @@ impl Gauge {
                 align,
             },
             lines: vec![text],
+            size: hud::NUMBER_SIZE,
             color: hud::WHITE,
         };
 
