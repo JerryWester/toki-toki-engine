@@ -26,6 +26,7 @@ use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::gauge::GaugeArt;
 use toki_render::lock_cursor::LockCursorArt;
+use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
@@ -64,6 +65,7 @@ pub struct BattleBundle {
     /// the numbers alone.
     pub gauge_art: Option<GaugeArt>,
     pub lock_cursor_art: Option<LockCursorArt>,
+    pub skill_palette_art: Option<SkillPaletteArt>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -223,6 +225,15 @@ fn lock_cursor_art(cpk: &mut UiCpk) -> Option<LockCursorArt> {
         LockCursorArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     LockCursorArt::parse(&ems?, &emb?)
         .inspect_err(|e| log::warn!("no lock-on cursor: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn skill_palette_art(cpk: &mut UiCpk) -> Option<SkillPaletteArt> {
+    let [ems, emb] =
+        SkillPaletteArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    SkillPaletteArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("no skill palette: {e}"))
         .ok()
 }
 
@@ -584,6 +595,7 @@ pub fn load_battle_from_cpk(
         fighter_vfx,
         gauge_art,
         lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
+        skill_palette_art: ui_cpk.as_mut().and_then(skill_palette_art),
     })
 }
 
@@ -778,6 +790,7 @@ pub async fn load_battle_from_web_file(
         // The page only has `data.cpk`, which lacks the UI.
         gauge_art: None,
         lock_cursor_art: None,
+        skill_palette_art: None,
     })
 }
 

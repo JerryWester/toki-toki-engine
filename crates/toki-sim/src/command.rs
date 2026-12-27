@@ -3006,6 +3006,33 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_is_usable_with_enough_ki_and_outside_other_skills() {
+        let mut tree = bcm(&[
+            Spec {
+                child: Some(1),
+                ..Default::default()
+            },
+            Spec {
+                receiver: 2,
+                bac: 10,
+                ..Default::default()
+            },
+        ]);
+        tree.entries[1].aux_3c[1] = 100;
+        let mut f = skill_fighter(SKILL, tree, demo_bac());
+        f.update_command(&press(0), None);
+        let slot = SKILL as usize;
+        f.ki = 99.0;
+        assert!(!f.can_use_skill(slot));
+        f.ki = 100.0;
+        assert!(f.can_use_skill(slot));
+        assert!(!f.can_use_skill(slot + 1), "no skill in that slot");
+        f.update_command(&press(skill_buttons(SKILL)), None);
+        assert!(f.is_in_skill());
+        assert!(!f.can_follow_with_awoken());
+    }
+
+    #[test]
     fn a_skill_plays_the_actions_of_its_own_file() {
         const NONE: u16 = u16::MAX;
         // One action for the air (12) and one for a locked-on target (13).

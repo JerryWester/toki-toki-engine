@@ -6,7 +6,9 @@ use toki_formats::collision::layer;
 
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
-use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
+use crate::command::{
+    BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
+};
 use crate::damage::DamageState;
 use crate::grab::GrabState;
 use crate::input::PlayerInput;
@@ -452,6 +454,63 @@ impl Fighter {
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
         }
+    }
+
+    /// `Mob::CanUseSkill` (0x1400d04e0) for the skill in `slot` (0 to 8):
+    /// whether it could start now, by the current action, its costs and its
+    /// conditions. The HUD shows it.
+    ///
+    /// Left out, because the sim has none of it: skills that a mission or a
+    /// transformation forbids (`Mob +0x58`), sealed ones, and those that need
+    /// a partner.
+    pub fn can_use_skill(&self, slot: usize) -> bool {
+        let same_file = self.waits_for_skill(slot);
+        let cancels = match slot {
+            0..=3 => self.can_cancel_any(0x201) || (self.can_cancel_any(0x1_0000) && !same_file),
+            4 | 5 => self.can_cancel_any(0x401) || (self.can_cancel_any(0x2_0000) && !same_file),
+            6 => self.can_cancel_any(0x1401),
+            7 => true,
+            8 => self.can_cancel_any(0x20_0401),
+            _ => false,
+        };
+        cancels && self.meets_skill_conditions(slot)
+    }
+
+    /// The same for the awoken skill while another skill plays.
+    pub fn can_follow_with_awoken(&self) -> bool {
+        self.can_cancel_any(0x20_0000) && self.meets_skill_conditions(8)
+    }
+
+    /// Whether the current action belongs to a skill (`Mob::GetSkillType`).
+    pub fn is_in_skill(&self) -> bool {
+        self.mob_action.action_id() >= SKILL_BAC_BASE[0]
+    }
+
+    /// Whether the last command came from the skill in `slot`.
+    fn waits_for_skill(&self, slot: usize) -> bool {
+        let last = self.command.buffered_result().node;
+        last.is_some_and(|n| n.slot == BcmSlot::Skill(slot as u8))
+    }
+
+    /// Whether the current action can be cancelled into one of these categories.
+    fn can_cancel_any(&self, mask: u32) -> bool {
+        let mob = self.mob_view();
+        let mut bits = (0..u32::BITS).map(|i| 1 << i).filter(|b| mask & b != 0);
+        bits.any(|b| self.command.can_cancel_category(b, false, &mob))
+    }
+
+    /// Whether one of the skill's commands may start in this state, and the
+    /// fighter can pay for it.
+    fn meets_skill_conditions(&self, slot: usize) -> bool {
+        let slot = BcmSlot::Skill(slot as u8);
+        let mob = self.mob_view();
+        self.command.bcm().file(slot).is_some_and(|file| {
+            file.children_of(0).any(|e| {
+                e.bac_id >= 0
+                    && mob.check_bcm_bac_entry(e.bac_entry_id_1c, e)
+                    && mob.check_bcm_resources(slot, e, false)
+            })
+        })
     }
 
     /// The command to change, with what the fighter tells it.

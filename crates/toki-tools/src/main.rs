@@ -2150,14 +2150,23 @@ fn report_moves(
             }
             let f = &world.fighters[0];
             let foe = world.fighters[1].state.id;
-            let now = (f.state.id, f.mob_action.action_id(), f.in_air(), foe);
+            // What the skill palette of the HUD shows as usable.
+            let usable = std::array::from_fn::<_, 9, _>(|slot| {
+                if f.is_in_skill() {
+                    slot == 8 && f.can_follow_with_awoken()
+                } else {
+                    f.can_use_skill(slot)
+                }
+            });
+            let action = f.mob_action.action_id();
+            let now = (f.state.id, action, f.in_air(), foe, usable);
             if last != Some(now) || every_tick {
                 last = Some(now);
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
-                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{}{way}",
+                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{way}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -2183,6 +2192,10 @@ fn report_moves(
                     } else {
                         ""
                     },
+                    usable
+                        .map(|u| if u { '+' } else { '-' })
+                        .iter()
+                        .collect::<String>(),
                 );
             }
         }
