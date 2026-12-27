@@ -67,6 +67,10 @@ const SLOT_BONES: [&str; 35] = [
 const CHARGE_EFFECT: u32 = 8;
 const CHARGE_EFFECT_FRAME: i32 = 6;
 
+/// `Mob`'s update: the effect while the button of a ki blast is held, and its package.
+const HOLD_EFFECT: u32 = 0x11;
+const HOLD_PACKAGE: (i16, i32) = (0, 2);
+
 /// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
 const SKILL_BANK: i16 = 3;
 
@@ -86,6 +90,8 @@ struct WatchedFighter {
     boost_aura_on: bool,
     /// The effect of the current charge has been shown (`MobCharge::m_isEffectDue30`).
     charge_shown: bool,
+    /// The effect of a held ki blast button is on (`Mob +0x1a50`).
+    hold_effect_on: bool,
     aura_id: u32,
     chara_vfx_id: i32,
 }
@@ -97,6 +103,7 @@ impl Default for WatchedFighter {
             last_frame: -1,
             boost_aura_on: false,
             charge_shown: false,
+            hold_effect_on: false,
             aura_id: 0,
             chara_vfx_id: -1,
         }
@@ -275,6 +282,7 @@ impl BattleVfxObserver {
             w.last_frame = -1;
             w.boost_aura_on = false;
             w.charge_shown = false;
+            w.hold_effect_on = false;
         }
     }
 
@@ -527,6 +535,7 @@ impl BattleVfxObserver {
             }
         }
 
+        self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
 
         // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
@@ -581,6 +590,41 @@ impl BattleVfxObserver {
                 _ => {}
             }
         }
+    }
+
+    /// The effect of a ki blast button that is held, from the update of `Mob`.
+    fn observe_ki_blast_hold(
+        &mut self,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let on = fighter.shows_ki_blast_hold();
+        let watched = self.watched.entry(fighter.id).or_default();
+        if on == watched.hold_effect_on {
+            return;
+        }
+        watched.hold_effect_on = on;
+        if !on {
+            vfx.stop_effect(fighter.id, Some(HOLD_PACKAGE), Some(HOLD_EFFECT), -1);
+            return;
+        }
+        let owner = owners.get(&fighter.id);
+        vfx.play(
+            &PlayVfxParams {
+                bank: HOLD_PACKAGE.0,
+                package_id: HOLD_PACKAGE.1,
+                effect_id: HOLD_EFFECT,
+                owner_id: Some(fighter.id),
+                place: owner.map_or(fighter.position, |o| o.position),
+                direction: owner.map_or(fighter.facing, |o| o.forward),
+                ground_height: owner.map_or(0.0, |o| o.ground_height),
+                ..PlayVfxParams::default()
+            },
+            owners,
+            camera,
+        );
     }
 
     /// `MobCharge::Step` (0x140105a40): one effect at a bone, once an attack has been held for a

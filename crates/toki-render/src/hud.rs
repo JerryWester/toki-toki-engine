@@ -590,6 +590,7 @@ mod tests {
             bac.skill_info[slot] = Some(SkillInfo {
                 name: name.to_owned(),
                 is_ki_blast: false,
+                has_hold_effect: false,
             });
         }
         f.set_bac(bac.into());
