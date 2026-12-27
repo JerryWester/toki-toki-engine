@@ -144,9 +144,14 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
   a layout (with `TOKI_CPK` set to `data1.cpk`).
 
 ### 3D. Audio
-- Decode CRIWARE `.acb` / `.awb` / HCA, then play BAC sound items, voices and
-  music. Nothing else waits for it, but a silent game is hard to judge.
-- A rollback must not play a sound twice.
+- Done: the sounds, voices and music of a battle (`toki-audio`). A rollback
+  plays nothing twice. What is missing: `PLACEHOLDERS.md` 6.
+- Next: Jerry compares it with the game, because all recordings in `orig/` are
+  silent. Then the reverb and the compressor of the game's mixer, if the
+  difference can be heard, and a menu for the volumes (3G).
+- Voices need `data0.cpk` beside `data.cpk`. The browser version has none.
+- `toki-cpk sounds` checks every sound file, `toki-cpk sounds BANK` lists a bank,
+  and `toki-cpk bac` shows when a move plays which cue.
 
 ### 1I. Test every crate before merging
 - Pull requests only test `toki-sim` and `toki-net` today. Add `toki-formats`,
@@ -289,7 +294,9 @@ Only checks against the running game can settle these.
 - `toki-battle-snap` plays a button script with the real fighters, stage and
   effects and saves pictures of the ticks you ask for, without a window:
   `toki-battle-snap orig/data.cpk out.png --script "10:full 8:super1 200" --ticks 75 --distance 20`
-  is Goku's Kamehameha 30 frames after the beam appears.
+  is Goku's Kamehameha 30 frames after the beam appears. With `out.wav` it saves
+  what the battle sounds like up to the last tick; `RUST_LOG=toki_audio=debug`
+  names every cue.
 - Jerry's machine has no Rust in its VM and no GPU there. Build in the cloud
   container and run only static binaries there. The game data is at
   `$HOME/mnt/toki-toki-engine/orig/` in the VM, read-only.

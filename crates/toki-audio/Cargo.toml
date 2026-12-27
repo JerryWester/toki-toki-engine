@@ -1,0 +1,12 @@
+[package]
+name = "toki-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sound decoding, mixing and battle sounds for toki-toki-engine"
+
+[dependencies]
+glam.workspace = true
+log.workspace = true
+toki-formats.workspace = true
+toki-sim.workspace = true

@@ -70,7 +70,8 @@ characters.
   machines. Code that asks "which fighter is mine" for drawing uses
   `BattleWorld::seen_by`.
 - After a rollback, things that already happened can turn out not to have.
-  Sound, effects and hit messages must allow for that.
+  Sound, effects and hit messages must allow for that. `toki-audio`'s
+  `BattleSound` remembers how far the sounds of the last actions have played.
 
 ## Tests
 

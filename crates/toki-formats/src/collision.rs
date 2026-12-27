@@ -76,6 +76,8 @@ pub struct CollisionTriangle {
     pub vertices: [Vec3; 3],
     /// A [`layer`] that stops fighters, the camera or both.
     pub layer: u32,
+    /// What the surface is made of; steps sound different on each.
+    pub material: u32,
 }
 
 /// A stage's solid surfaces in world space, and those only the camera hits.
@@ -214,6 +216,7 @@ impl ColliderTree<'_> {
         transform: Mat4,
     ) -> Result<()> {
         let d = self.d;
+        let material = u32_at(d, part)?;
         match read_part(d, part) {
             Ok(s) => {
                 let v: Vec<Vec3> = s
@@ -226,6 +229,7 @@ impl ColliderTree<'_> {
                     .extend(s.triangles.iter().map(|t| CollisionTriangle {
                         vertices: t.map(|i| v[i as usize]),
                         layer,
+                        material,
                     }));
             }
             Err(e) => {

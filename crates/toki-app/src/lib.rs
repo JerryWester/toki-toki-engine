@@ -8,6 +8,8 @@ mod replay;
 mod shader_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
+mod sound;
+mod sound_loader;
 mod stage_loader;
 
 use std::collections::HashSet;
@@ -19,6 +21,7 @@ use glam::Vec3;
 use online::{Online, OnlineSettings};
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, View, clock};
+use sound::{GameSound, volumes_from_env};
 use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
@@ -99,6 +102,7 @@ struct App {
     pending_mouse_delta: (f32, f32),
     pending_scroll_delta: f32,
     pending_camera_reset: bool,
+    sound: GameSound,
     started_at: Instant,
     last_frame: Instant,
     accumulator: f32,
@@ -278,6 +282,7 @@ impl App {
             pending_mouse_delta: (0.0, 0.0),
             pending_scroll_delta: 0.0,
             pending_camera_reset: false,
+            sound: GameSound::new(volumes_from_env(|name| std::env::var(name).ok())),
             started_at: now,
             last_frame: now,
             accumulator: 0.0,
@@ -321,6 +326,8 @@ impl App {
             .set_stage(camera_params, Arc::new(camera_stage));
         self.battle_cameras.reset(&view);
         self.show_battle_camera();
+        self.sound.wake();
+        self.sound.battle.begin(bundle.sounds.clone());
         for fighter in &self.world.fighters {
             log::info!(
                 "Spawned {} ({:?}) at ({:.2}, {:.2}, {:.2}) facing ({:.2}, {:.2}, {:.2})",
@@ -575,7 +582,7 @@ impl App {
                 );
             }
             self.log_hits();
-            self.note_vfx_tick();
+            self.note_tick();
             let view = self.world.seen_by(self.local_player);
             if tick.camera_reset {
                 self.battle_cameras.reset(&view);
@@ -599,6 +606,7 @@ impl App {
             self.use_mode_camera(0);
         }
         self.show_battle_camera();
+        self.sound.battle.jump();
         if let Some(renderer) = &mut self.renderer {
             renderer.restart_vfx(view.shot_effects);
         }
@@ -627,7 +635,7 @@ impl App {
             }
             if stepped {
                 self.log_hits();
-                self.note_vfx_tick();
+                self.note_tick();
             }
             return;
         }
@@ -644,10 +652,16 @@ impl App {
             });
         }
         self.log_hits();
-        self.note_vfx_tick();
+        self.note_tick();
     }
 
-    fn note_vfx_tick(&mut self) {
+    /// Shows the effects of a tick that has run, and plays its sounds.
+    fn note_tick(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        let online = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let online = self.online.is_some();
+        self.sound.battle.note_tick(&self.world, online);
         if let Some(renderer) = &mut self.renderer {
             renderer.note_vfx_tick(&self.world);
         }
@@ -1091,6 +1105,7 @@ impl ApplicationHandler<AppEvent> for App {
                 button: MouseButton::Left | MouseButton::Right,
                 ..
             } => {
+                self.sound.wake();
                 self.mouse_dragging = state == ElementState::Pressed;
                 if !self.mouse_dragging {
                     self.last_cursor_pos = None;
@@ -1156,6 +1171,10 @@ impl ApplicationHandler<AppEvent> for App {
                     if code == KeyCode::KeyR {
                         self.pending_camera_reset = true;
                     }
+                    self.sound.wake();
+                    if code == KeyCode::KeyM && !repeat {
+                        self.sound.toggle_mute();
+                    }
                     if code == KeyCode::Tab && !repeat {
                         self.change_control_mode();
                     }
@@ -1187,6 +1206,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::RedrawRequested => {
                 if self.battle_ready {
                     self.step_simulation();
+                    (self.sound.battle).listen(self.camera.eye, self.camera.target);
                 }
 
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();

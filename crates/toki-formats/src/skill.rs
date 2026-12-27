@@ -50,6 +50,9 @@ mod flags {
     /// Effects of the action and its shots.
     pub const EEPK: u32 = 0x4_0000;
     pub const BSA: u32 = 0x8_0000;
+    /// Banks of sounds and of voice lines.
+    pub const SOUND: u32 = 0x10_0000;
+    pub const VOICE: u32 = 0x20_0000;
     pub const BDM: u32 = 0x400_0000;
     /// Some characters have animations, or cameras, of their own.
     pub const EAN_PER_CHARA: u32 = 0x800_0000;
@@ -69,8 +72,26 @@ pub struct SkillSpec {
     /// Another skill's animations or cameras, below `data/skill/`.
     pub ean: Option<String>,
     pub camera: Option<String>,
+    /// Another skill's sounds and voice lines, by the names of their banks.
+    pub sound: Option<String>,
+    pub voice: Option<String>,
     /// 1 and 10: its hits count as ki blasts, not as blows (`Mob::vf28`).
     pub kind: u16,
+}
+
+impl SkillSpec {
+    pub fn has_sound(&self) -> bool {
+        self.flags & flags::SOUND != 0
+    }
+
+    pub fn has_voice(&self) -> bool {
+        self.flags & flags::VOICE != 0
+    }
+}
+
+/// Whether a `char_model_spec.cms` id is that of a created character.
+pub fn is_created(chara: i32) -> bool {
+    CREATED.contains(&chara)
 }
 
 /// The skills one costume starts a battle with.
@@ -127,6 +148,8 @@ impl CustomSkillFile {
                     flags: u32_at(data, o + 0x0C)?,
                     ean: path(0x14)?,
                     camera: path(0x18)?,
+                    sound: path(0x20)?,
+                    voice: path(0x24)?,
                     kind: u16_at(data, o + 0x36)?,
                 });
             }
@@ -228,6 +251,11 @@ pub struct SkillDef {
 }
 
 impl SkillDef {
+    /// The folder of its kind, such as `SPA`.
+    pub fn kind_folder(&self) -> &'static str {
+        KIND_FOLDERS[self.kind_index]
+    }
+
     fn resolve(
         spec: &SkillSpec,
         cms: &[u8],

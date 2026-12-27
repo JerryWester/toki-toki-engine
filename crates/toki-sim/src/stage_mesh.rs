@@ -77,6 +77,7 @@ struct Triangle {
     normal: Vec3,
     /// The collision [`layer`] it came from.
     layer: u32,
+    material: u32,
 }
 
 /// Where [`StageMesh::cast_sphere`] stopped.
@@ -98,6 +99,8 @@ pub struct RayHit {
     pub normal: Vec3,
     /// The collision [`layer`] of the surface.
     pub layer: u32,
+    /// What it is made of, 0 if that is not known.
+    pub material: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,11 +167,24 @@ impl StageMesh {
     /// Builds the tree from triangles and their collision [`layer`]s; `None`
     /// if no triangle has an area.
     pub fn new_with_layers(triangles: impl IntoIterator<Item = ([Vec3; 3], u32)>) -> Option<Self> {
+        Self::with_materials(triangles.into_iter().map(|(v, layer)| (v, layer, 0)))
+    }
+
+    /// [`Self::new_with_layers`] with the material of each triangle, which
+    /// only the sound of steps depends on.
+    pub fn with_materials(
+        triangles: impl IntoIterator<Item = ([Vec3; 3], u32, u32)>,
+    ) -> Option<Self> {
         let mut triangles: Vec<Triangle> = triangles
             .into_iter()
-            .filter_map(|(v, layer)| {
+            .filter_map(|(v, layer, material)| {
                 let normal = (v[1] - v[0]).cross(v[2] - v[0]).try_normalize()?;
-                Some(Triangle { v, normal, layer })
+                Some(Triangle {
+                    v,
+                    normal,
+                    layer,
+                    material,
+                })
             })
             .collect();
         if triangles.is_empty() {
@@ -503,6 +519,7 @@ impl Triangle {
                     -self.normal
                 },
                 layer: self.layer,
+                material: self.material,
             };
             (share, hit)
         })

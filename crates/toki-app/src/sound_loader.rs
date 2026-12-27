@@ -1,0 +1,113 @@
+//! Reads the sounds of a battle out of the CPKs.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use toki_audio::bank::{AWB_HEADER, Bank};
+use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
+use toki_formats::acf::{ACF_PATH, Acf};
+use toki_formats::chara::CharaAsset;
+use toki_formats::chara_sound::{CHARA_SOUND_PATH, CharaSoundFile};
+use toki_formats::sound_files::{self, VoiceLanguage};
+
+use crate::stage_loader::CameraFiles;
+
+/// The archives to read from. The browser can only read with a wait.
+pub trait Source {
+    /// None if there is no such file.
+    async fn read(&mut self, path: &str) -> Option<Vec<u8>>;
+    async fn read_part(&mut self, path: &str, part: Range<u64>) -> Option<Vec<u8>>;
+}
+
+/// The language of the voices: the game's English one, or Japanese with
+/// `TOKI_VOICES=ja`.
+pub fn voice_language() -> VoiceLanguage {
+    match std::env::var("TOKI_VOICES").as_deref() {
+        Ok("ja") => VoiceLanguage::Japanese,
+        Ok("en") | Err(_) => VoiceLanguage::English,
+        Ok(other) => {
+            log::warn!("TOKI_VOICES={other}: it can be en or ja");
+            VoiceLanguage::English
+        }
+    }
+}
+
+pub async fn load(
+    source: &mut impl Source,
+    stage: &str,
+    characters: &[(u32, CharaAsset)],
+    camera: Option<&CameraFiles>,
+    language: VoiceLanguage,
+) -> BattleBanks {
+    let start = web_time::Instant::now();
+    let names = source.read(CHARA_SOUND_PATH).await.and_then(|b| {
+        CharaSoundFile::parse(&b)
+            .inspect_err(|e| log::warn!("{CHARA_SOUND_PATH}: {e}"))
+            .ok()
+    });
+    let fighters: Vec<Contestant> = (characters.iter())
+        .map(|(id, c)| Contestant {
+            id: *id,
+            chara: camera
+                .and_then(|f| f.cms_id(&c.code))
+                .map_or(-1, |id| id as i32),
+            code: &c.code,
+            costume: c.costume as i32,
+            skills: std::array::from_fn(|i| {
+                let def = &c.skills[i].as_ref()?.def;
+                Some((&def.spec, def.kind_folder()))
+            }),
+        })
+        .collect();
+    let plan = SoundPlan::new(stage, &fighters, names.as_ref(), language);
+
+    let mut banks = HashMap::new();
+    for name in plan.banks() {
+        if let Some(bank) = read_bank(source, name).await {
+            banks.insert(name.to_owned(), Arc::new(bank));
+        }
+    }
+    let music = read_cue(source, sound_files::MUSIC, plan.music).await;
+    let acf = source.read(ACF_PATH).await.and_then(|b| {
+        Acf::parse(&b)
+            .inspect_err(|e| log::warn!("{ACF_PATH}: {e}"))
+            .ok()
+    });
+    log::info!(
+        "Loaded {} of {} sound banks in {:.1?}",
+        banks.len(),
+        plan.banks().len(),
+        start.elapsed()
+    );
+    plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
+}
+
+/// Many skills have no voice in some language, so a missing bank is no error.
+async fn read_bank(source: &mut impl Source, name: &str) -> Option<Bank> {
+    let [acb, awb] = sound_files::paths(name);
+    let Some(sheet) = source.read(&acb).await else {
+        log::debug!("{acb}: not there");
+        return None;
+    };
+    let waves = source.read(&awb).await;
+    Bank::with_streams(&sheet, waves.as_deref())
+        .inspect_err(|e| log::warn!("{name}: {e}"))
+        .ok()
+}
+
+/// A bank with nothing but the waves of one cue.
+async fn read_cue(source: &mut impl Source, name: &str, cue: u32) -> Option<Bank> {
+    let [acb, awb] = sound_files::paths(name);
+    let sheet = source.read(&acb).await?;
+    let header = source.read_part(&awb, 0..AWB_HEADER as u64).await?;
+    let read = Bank::parse(&sheet).and_then(|bank| Ok((bank.streams(&header, Some(cue))?, bank)));
+    let (streams, mut bank) = read.inspect_err(|e| log::warn!("{name}: {e}")).ok()?;
+    for (index, place) in streams {
+        let place = place.start as u64..place.end as u64;
+        if let Some(data) = source.read_part(&awb, place).await {
+            bank.add(index, &data);
+        }
+    }
+    Some(bank)
+}

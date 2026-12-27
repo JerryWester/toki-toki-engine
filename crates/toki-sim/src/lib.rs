@@ -71,7 +71,7 @@ pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
-pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent};
+pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
 pub use stage_mesh::{Body, SphereHit, StageMesh};
 pub use sub_buffer::CharaSubBuffer;
 pub use terrain::{Heightfield, Terrain};
@@ -128,6 +128,8 @@ pub struct BattleWorld {
     pub shots: Vec<Shot>,
     /// What they show this tick.
     pub shot_events: Vec<ShotEvent>,
+    /// What they sound like this tick.
+    pub shot_sounds: Vec<ShotSound>,
     pub last_shot_id: u32,
     /// Ticks until the effect of a clash of shots can show again.
     clash_pause: u8,
@@ -159,6 +161,7 @@ impl BattleWorld {
             last_hit_id: hit::FIRST_HIT_ID - 1,
             shots: Vec::new(),
             shot_events: Vec::new(),
+            shot_sounds: Vec::new(),
             last_shot_id: 0,
             clash_pause: 0,
         }
@@ -366,6 +369,9 @@ impl Checksum for BattleWorld {
             last_hit_id,
             shots,
             shot_events,
+            // Nothing in the battle depends on them, and recordings made
+            // before they existed still match.
+            shot_sounds: _,
             last_shot_id,
             clash_pause,
         } = self;

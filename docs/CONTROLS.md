@@ -42,6 +42,20 @@ walk, fly and jump meanwhile, but not attack or boost dash. Guarding or being
 hit closes it. Without a lock-on the mouse or the right stick turns the view. It
 only opens in the control mode with the fighter's own camera.
 
+## Sound
+
+`M` turns the sound off and on. These environment variables set it up before
+the start:
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `TOKI_VOLUME` | Everything, 0 to 100 | 100 |
+| `TOKI_MUSIC` | Music, 0 to 100 | 100 |
+| `TOKI_VOICE_VOLUME` | Voices, 0 to 100 | 100 |
+| `TOKI_VOICES` | `en` or `ja` | `en` |
+
+Voices are read from `data0.cpk` beside `data.cpk`.
+
 ## Left trigger
 
 With the default `ButtonMap`:

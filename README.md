@@ -19,6 +19,7 @@ toki-toki-engine/
 │   ├── toki-sim/       # Deterministic 60Hz battle simulation (rollback-ready; see docs/DETERMINISM.md)
 │   ├── toki-net/       # Rollback sessions for online 1v1, on GGRS (see docs/NETCODE.md)
 │   ├── toki-render/    # Cross-platform WebGPU (wgpu) cel-shaded & stage renderer
+│   ├── toki-audio/     # Sound decoding, mixing and the sounds of a battle
 │   ├── toki-app/       # Native desktop binary + wasm-bindgen browser library
 │   └── toki-tools/     # Read-only CPK inspector (`toki-cpk`, never extracts files)
 ├── web/                # Vite + TypeScript web shell & in-place `data.cpk` loader
@@ -38,6 +39,8 @@ Automatically loads the **Cell Games Arena (`BFcel`)** directly from `orig/data.
 ```bash
 cargo run -p toki-app --bin toki-desktop
 ```
+
+The battle has sound; voices need the game's `data0.cpk` beside `data.cpk`. `M` mutes it, and [docs/CONTROLS.md](docs/CONTROLS.md#sound) has the volumes.
 
 Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
 

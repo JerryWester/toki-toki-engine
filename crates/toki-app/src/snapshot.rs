@@ -3,6 +3,9 @@
 //! software Vulkan (lavapipe).
 //!
 //! Every tick is drawn as the game window draws it, because the effects move on with the frames.
+//!
+//! With a name that ends in `.wav` it saves what the battle sounds like instead, faster than it
+//! would play.
 
 use std::sync::Arc;
 
@@ -21,7 +24,8 @@ type Error = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
     [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z]
-Several ticks save out_N.png each. --distance puts the target that far ahead,
+       toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
+Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films.";
@@ -98,6 +102,73 @@ fn place_target(world: &mut BattleWorld, distance: f32) {
     target.facing = -ahead;
 }
 
+/// Samples per second of the sound it saves.
+const SOUND_RATE: u32 = 48_000;
+
+/// Saves the sound of the battle up to the last of the ticks.
+fn record(
+    o: &Options,
+    bundle: &stage_loader::BattleBundle,
+    mut world: BattleWorld,
+    mut cameras: CameraSystem,
+) -> Result<(), Error> {
+    let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
+    player.set_volumes(crate::sound::volumes_from_env(|name| {
+        std::env::var(name).ok()
+    }));
+    let mut sound = toki_audio::battle::BattleSound::new(player);
+    sound.begin(bundle.sounds.clone());
+    let last = o.ticks.iter().copied().max().unwrap_or(0);
+    let mut samples = Vec::new();
+    let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
+    let steps = o
+        .script
+        .iter()
+        .flat_map(|s| (0..s.frames).map(move |i| (s, i == 0)));
+    for (step, first) in steps {
+        if world.tick >= last {
+            break;
+        }
+        if first {
+            step.begin(&mut world);
+        }
+        let input = step.input(&world);
+        step.tick(&mut world, input);
+        cameras.update(&world, &CameraStick::default());
+        let mut camera = BattleCamera::default();
+        camera.show(&cameras.pose());
+        log::debug!("tick {}", world.tick);
+        sound.note_tick(&world, false);
+        sound.listen(camera.eye, camera.target);
+        mixer.render(&mut tick_samples);
+        samples.extend(tick_samples.iter().map(|s| (s * 32767.0) as i16));
+    }
+    std::fs::write(&o.out, wav(&samples))?;
+    log::info!("wrote {}: {} ticks", o.out, world.tick);
+    Ok(())
+}
+
+/// A stereo file with 16 bits per sample.
+fn wav(samples: &[i16]) -> Vec<u8> {
+    let len = samples.len() as u32 * 2;
+    let mut file = Vec::with_capacity(44 + len as usize);
+    file.extend(b"RIFF");
+    file.extend((36 + len).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16u32.to_le_bytes());
+    // Plain samples, two channels.
+    file.extend(1u16.to_le_bytes());
+    file.extend(2u16.to_le_bytes());
+    file.extend(SOUND_RATE.to_le_bytes());
+    file.extend((SOUND_RATE * 4).to_le_bytes());
+    file.extend(4u16.to_le_bytes());
+    file.extend(16u16.to_le_bytes());
+    file.extend(b"data");
+    file.extend(len.to_le_bytes());
+    file.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    file
+}
+
 pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
@@ -120,6 +191,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut cameras = CameraSystem::new(CameraOptions::default());
     cameras.set_stage(camera_params, Arc::new(camera_stage));
     cameras.reset(&world);
+
+    if o.out.ends_with(".wav") {
+        return record(&o, &bundle, world, cameras);
+    }
 
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;

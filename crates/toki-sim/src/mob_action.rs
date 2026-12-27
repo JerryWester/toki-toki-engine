@@ -836,7 +836,9 @@ impl MobAction {
         if self.is_active() { self.action_id } else { -1 }
     }
 
-    pub(crate) fn starts(&self) -> u32 {
+    /// Counts the actions that have started, to tell a new one from the last
+    /// even if it is the same.
+    pub fn starts(&self) -> u32 {
         self.starts
     }
 
