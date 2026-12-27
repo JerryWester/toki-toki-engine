@@ -318,6 +318,7 @@ nobody has compared the result with the running game yet.
     - At stage load the exe collects the groups (`0x1402775e0`). To spawn, it picks random members of one group and throws copies out as Havok bodies (`0x140275b10`, `0x140274e80`, class `FieldFragment`), then removes them later (`0x140277850`). Fighters hitting the ground use it too (`MobShareStateBound::SpawnGroundImpact`, `0x1401249f0`), so it is not only for breaking objects.
     - Breakable floor tiles, such as the Cell Games Arena's 36 `hn41_tile*`, are separate and carry their own fractured model (entity `0`).
     - Not traced: how the game hides the originals, and the spawn counts and speeds.
+  - Movable props: Hell's floating beans, the asteroids of the two space stages and a jar in the Hyperbolic Time Chamber can be knocked about in the game. Here they are solid, unmoving scenery. They use the records of destructible objects; what is known is in [STAGE_PROPS.md](STAGE_PROPS.md).
 
 ---
 
