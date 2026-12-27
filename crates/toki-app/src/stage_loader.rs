@@ -25,6 +25,7 @@ use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::gauge::GaugeArt;
+use toki_render::lock_cursor::LockCursorArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
@@ -64,6 +65,7 @@ pub struct BattleBundle {
     /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
     /// the numbers alone.
     pub gauge_art: Option<GaugeArt>,
+    pub lock_cursor_art: Option<LockCursorArt>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -226,6 +228,15 @@ struct VfxTargets {
     fighters: Vec<(u32, u32, u32, i32)>,
     /// [`BattleBundle::skill_vfx`].
     skills: Vec<(i32, (i16, i32))>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_cursor_art(cpk: &mut UiCpk) -> Option<LockCursorArt> {
+    let [ems, emb] =
+        LockCursorArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    LockCursorArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("no lock-on cursor: {e}"))
+        .ok()
 }
 
 /// Adds the pictures of the fighters to the bars.
@@ -614,6 +625,7 @@ pub fn load_battle_from_cpk(
         fighter_vfx: vfx.fighters,
         skill_vfx: vfx.skills,
         gauge_art,
+        lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
     })
 }
 
@@ -807,6 +819,7 @@ pub async fn load_battle_from_web_file(
         skill_vfx: vfx.skills,
         // The page only has `data.cpk`, which lacks the UI.
         gauge_art: None,
+        lock_cursor_art: None,
     })
 }
 
