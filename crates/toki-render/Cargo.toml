@@ -7,6 +7,7 @@ description = "WebGPU (wgpu) cel-shaded renderer for toki-toki-engine"
 
 [dependencies]
 bytemuck.workspace = true
+fontdue = "0.9.3"
 glam.workspace = true
 log.workspace = true
 # Validates WGSL translated from the game's shaders before wgpu sees it.

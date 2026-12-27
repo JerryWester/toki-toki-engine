@@ -55,6 +55,7 @@ use toki_render::combo_counter::{ComboCounter, ComboCounterArt};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
 use toki_render::hud::{self, HudPass};
+use toki_render::hud_font::own_font;
 use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::low_rez::{LowRezPass, SubScene};
@@ -840,10 +841,14 @@ fn main() -> Result<(), Error> {
         }
     }
     if show_hud {
+        let gamma = COLOR.remove_srgb_suffix();
+        let gamma_view = color.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gamma),
+            ..Default::default()
+        });
         let mut world = BattleWorld::new_training_arena();
         let text = match gauge_art(Path::new(cpk_path)) {
             Ok(art) => {
-                let gamma = COLOR.remove_srgb_suffix();
                 let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
                 let mut gauges = Gauges::new(art);
                 let mut wait = |world: &mut BattleWorld, ticks| {
@@ -857,12 +862,8 @@ fn main() -> Result<(), Error> {
                     wait(&mut world, 1);
                     wait(&mut world, 12);
                 }
-                let view = color.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(gamma),
-                    ..Default::default()
-                });
                 let sprites = gauges.sprites((w, h));
-                pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+                pass.draw(&device, &queue, &mut encoder, &gamma_view, (w, h), &sprites);
                 gauges.text()
             }
             Err(e) => {
@@ -870,33 +871,41 @@ fn main() -> Result<(), Error> {
                 hud::battle_text(&world, 0)
             }
         };
-        HudPass::new(&device, COLOR).draw(
+        let mut pass = HudPass::new(&device, gamma);
+        if let Some(font) = own_font(Path::new(cpk_path)) {
+            pass.set_font(font);
+        }
+        pass.draw(
             &device,
             &queue,
             &mut encoder,
-            &color_view,
+            &gamma_view,
             (w, h),
             &text,
         );
     }
     if let Some(page) = palette_page {
-        let art = skill_palette_art(Path::new(cpk_path))?;
         let gamma = COLOR.remove_srgb_suffix();
-        let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
-        let mut palette = SkillPalette::new(art);
-        palette.show(page, sample_rows(page));
-        let view = color.create_view(&wgpu::TextureViewDescriptor {
+        let gamma_view = color.create_view(&wgpu::TextureViewDescriptor {
             format: Some(gamma),
             ..Default::default()
         });
+        let art = skill_palette_art(Path::new(cpk_path))?;
+        let mut pass = SpritePass::new(&device, &queue, gamma, &art.textures);
+        let mut palette = SkillPalette::new(art);
+        palette.show(page, sample_rows(page));
         let sprites = palette.sprites((w, h));
-        pass.draw(&device, &queue, &mut encoder, &view, (w, h), &sprites);
+        pass.draw(&device, &queue, &mut encoder, &gamma_view, (w, h), &sprites);
         let text = palette.text();
-        HudPass::new(&device, COLOR).draw(
+        let mut pass = HudPass::new(&device, gamma);
+        if let Some(font) = own_font(Path::new(cpk_path)) {
+            pass.set_font(font);
+        }
+        pass.draw(
             &device,
             &queue,
             &mut encoder,
-            &color_view,
+            &gamma_view,
             (w, h),
             &text,
         );

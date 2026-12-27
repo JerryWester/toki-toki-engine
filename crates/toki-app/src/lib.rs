@@ -903,6 +903,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     if let Some(art) = &bundle.skill_palette_art {
         renderer.set_skill_palette_art(art.clone());
     }
+    if let Some(font) = &bundle.hud_font {
+        renderer.set_hud_font(font.clone());
+    }
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
     }

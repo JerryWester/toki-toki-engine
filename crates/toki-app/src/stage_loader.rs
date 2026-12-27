@@ -26,6 +26,7 @@ use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
 use toki_render::gauge::GaugeArt;
+use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
 use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
@@ -70,6 +71,8 @@ pub struct BattleBundle {
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
     pub skill_palette_art: Option<SkillPaletteArt>,
+    /// The user's own font for the HUD, from beside `data.cpk`.
+    pub hud_font: Option<HudFont>,
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -650,6 +653,7 @@ pub fn load_battle_from_cpk(
         lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
         combo_counter_art: ui_cpk.as_mut().and_then(combo_counter_art),
         skill_palette_art: ui_cpk.as_mut().and_then(skill_palette_art),
+        hud_font: toki_render::hud_font::own_font(cpk_path),
     })
 }
 
@@ -846,6 +850,7 @@ pub async fn load_battle_from_web_file(
         lock_cursor_art: None,
         combo_counter_art: None,
         skill_palette_art: None,
+        hud_font: None,
     })
 }
 
