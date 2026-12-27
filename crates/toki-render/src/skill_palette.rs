@@ -166,12 +166,12 @@ fn rows(f: &Fighter, page: Page) -> [SkillRow; 4] {
 /// The page `f` holds the buttons for.
 fn held_page(f: &Fighter) -> Option<Page> {
     let held = f.command.pad_output().buttons;
-    if held & buttons::SKILL_MOD == 0 {
-        None
-    } else if held & buttons::ULT_MOD != 0 {
+    if held & buttons::ULT_MOD != 0 {
         Some(Page::Ultimates)
-    } else {
+    } else if held & buttons::SKILL_MOD != 0 {
         Some(Page::Supers)
+    } else {
+        None
     }
 }
 
@@ -402,5 +402,6 @@ mod tests {
         let others = ["---", "---", "Awoken", "---"].map(str::to_owned);
         let ultimates = Some((Page::Ultimates, face, others));
         assert_eq!(names(pad::RT | pad::LT), ultimates);
+        assert_eq!(names(pad::EXTRA3), ultimates);
     }
 }

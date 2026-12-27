@@ -16,10 +16,39 @@ Input goes through two layers:
    deterministic sim. A layout is part of match setup: online, both peers must
    use the same layouts.
 
+## Defaults
+
+The game's own, read from the exe: the pad from the first preset of the table
+at 0x140f8a4b0, the keys from `s_default_scan_keys` in the decomp's
+`InputMgr.cpp`.
+
+| Action | Pad | Keyboard and mouse |
+| --- | --- | --- |
+| Light / heavy | X / Y | Left / right mouse button |
+| Ki blast | B | `Q` |
+| Jump, ascend | A | `Space` |
+| Descend | Left stick click | `Left Alt` |
+| Boost, step | LT | `Left Shift` |
+| Guard | LB | `E` |
+| Lock on | RB | Middle mouse button |
+| Super menu | RT | `F` |
+| Ultimate menu | RT + LT | `R` |
+| Scouter | D-pad left | `1` |
+| Stamina break, light / heavy | none | `Y` / `H` (not in the game) |
+
+The game also has keys for what the engine lacks: mouse wheel (next target),
+`Z` or right stick click (Dragon Radar), `2` or D-pad up (quest info), `Tab` or
+D-pad right (battle items) and `Left Ctrl` or D-pad down (chat). In the engine
+`Tab` changes the camera.
+
+In a battle the window holds the mouse and moving it turns the camera. `Tab` to
+the free camera or another window lets it go.
+
 ## Skills
 
 Hold RT and press a button. The skills on them are listed in the bottom right
-corner while RT is held, and change while LT is held too:
+corner while RT is held, and change while LT is held too. On the keyboard hold
+`F` or, for the second column, only `R`:
 
 | Button | RT | RT + LT |
 | --- | --- | --- |
@@ -28,9 +57,8 @@ corner while RT is held, and change while LT is held too:
 | B (ki blast) | Super 3 | Awoken skill |
 | A (jump) | Super 4 | Evasive skill |
 
-On the keyboard RT is `U`, LT is left Shift, and Y, X, B and A are `K`, `J`, `L`
-and Space. Fighters start without ki, which most supers need: hold RT and A for
-Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
+Fighters start without ki, which most supers need: hold RT and A (`F` and
+`Space`) for Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
 being hit.
 
 ## Scouter
@@ -61,6 +89,9 @@ not a setting.
 
 Rebinding `boost_step` moves both rules to the new button, and the ultimate
 menu follows `skill_menu`.
+
+The keyboard has a key for each, as in the game: `boost` (left Shift) is only
+ever boost and `ultimate_menu` (`R`) works without `skill_menu`.
 
 ## Stamina break
 
@@ -110,12 +141,14 @@ light = x
 heavy = y
 ki_blast = b
 jump = a
-guard = rb
+guard = lb
 skill_menu = rt
 boost_step = lt
-descend = lb
-lock_on = rs
-switch_target = dpad_up
+boost = extra4
+ultimate_menu = extra3
+descend = ls
+lock_on = rb
+switch_target = none
 stamina_break_light = extra1
 stamina_break_heavy = extra2
 flick_forward = none
@@ -130,19 +163,20 @@ camera_speed = 5
 camera_invert_x = no
 camera_invert_y = no
 
-# Keyboard keys to pad buttons (winit KeyCode names). The first `key` line
+# Keys to pad buttons (winit KeyCode names, or MouseLeft, MouseRight,
+# MouseMiddle, MouseBack, MouseForward). The first `key` line
 # replaces the whole default keyboard map.
-key KeyJ = x
-key KeyK = y
-key KeyL = b
+key MouseLeft = x
+key MouseRight = y
+key KeyQ = b
 key Space = a
-key KeyQ = rb
-key KeyU = rt
-key ShiftLeft = lt
-key KeyC = lb
-key KeyF = rs
-key KeyG = dpad_up
-key KeyH = extra2
-key KeyY = extra1
+key KeyE = lb
+key AltLeft = ls
+key ShiftLeft = extra4
+key MouseMiddle = rb
+key KeyF = rt
+key KeyR = extra3
 key Digit1 = dpad_left
+key KeyY = extra1
+key KeyH = extra2
 ```

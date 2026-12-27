@@ -18,6 +18,7 @@ use std::sync::Arc;
 use toki_sim::input::pad;
 use toki_sim::math::radians_to_bam16;
 use toki_sim::{ButtonMap, CameraOptions, FlickAssist, PadLayout, PlayerInput};
+use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 /// What the keyboard drives.
@@ -50,29 +51,36 @@ impl ControlMode {
     }
 }
 
-/// Default keyboard keys, each standing in for one pad button. Placeholders,
-/// not XV2's PC defaults.
-pub const DEFAULT_KEYS: &[(KeyCode, u32)] = &[
-    (KeyCode::KeyJ, pad::WEST),        // light
-    (KeyCode::KeyK, pad::NORTH),       // heavy
-    (KeyCode::KeyL, pad::EAST),        // ki blast
-    (KeyCode::Space, pad::SOUTH),      // jump / ascend
-    (KeyCode::KeyQ, pad::RB),          // guard
-    (KeyCode::KeyU, pad::RT),          // super menu
-    (KeyCode::ShiftLeft, pad::LT),     // boost (hold) / step (tap) / ult menu (with RT)
-    (KeyCode::KeyC, pad::LB),          // descend
-    (KeyCode::ControlLeft, pad::LB),   // descend
-    (KeyCode::KeyF, pad::RS),          // lock on
-    (KeyCode::KeyG, pad::DPAD_UP),     // switch target
-    (KeyCode::KeyH, pad::EXTRA2),      // stamina break (heavy)
-    (KeyCode::KeyY, pad::EXTRA1),      // stamina break (light)
-    (KeyCode::Digit1, pad::DPAD_LEFT), // scouter
+/// A key of the keyboard or a button of the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    Board(KeyCode),
+    Mouse(MouseButton),
+}
+
+/// Default keys, each standing in for one pad button: XV2's own
+/// (`s_default_scan_keys` in the decomp's `InputMgr.cpp`), except for the
+/// stamina breaks. The game also has the mouse wheel for changing the target.
+pub const DEFAULT_KEYS: &[(Key, u32)] = &[
+    (Key::Mouse(MouseButton::Left), pad::WEST),    // light
+    (Key::Mouse(MouseButton::Right), pad::NORTH),  // heavy
+    (Key::Board(KeyCode::KeyQ), pad::EAST),        // ki blast
+    (Key::Board(KeyCode::Space), pad::SOUTH),      // jump / ascend
+    (Key::Board(KeyCode::KeyE), pad::LB),          // guard
+    (Key::Board(KeyCode::AltLeft), pad::LS),       // descend
+    (Key::Board(KeyCode::ShiftLeft), pad::EXTRA4), // boost (hold) / step (tap)
+    (Key::Mouse(MouseButton::Middle), pad::RB),    // lock on
+    (Key::Board(KeyCode::KeyF), pad::RT),          // super menu
+    (Key::Board(KeyCode::KeyR), pad::EXTRA3),      // ultimate menu
+    (Key::Board(KeyCode::Digit1), pad::DPAD_LEFT), // scouter
+    (Key::Board(KeyCode::KeyY), pad::EXTRA1),      // stamina break (light)
+    (Key::Board(KeyCode::KeyH), pad::EXTRA2),      // stamina break (heavy)
 ];
 
 /// Everything a player can change about their controls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlSettings {
-    pub keys: Vec<(KeyCode, u32)>,
+    pub keys: Vec<(Key, u32)>,
     pub buttons: ButtonMap,
     pub flick_assist: FlickAssist,
     pub camera: CameraOptions,
@@ -199,6 +207,8 @@ impl ControlSettings {
             "guard" => &mut b.guard,
             "skill_menu" => &mut b.skill_menu,
             "boost_step" => &mut b.boost_step,
+            "boost" => &mut b.boost,
+            "ultimate_menu" => &mut b.ultimate_menu,
             "descend" => &mut b.descend,
             "lock_on" => &mut b.lock_on,
             "switch_target" => &mut b.switch_target,
@@ -246,9 +256,23 @@ fn pad_from_name(name: &str) -> Option<u32> {
     PAD_NAMES.iter().find(|(n, _)| *n == name).map(|&(_, b)| b)
 }
 
+/// `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward`, or a
+/// name that [`key_code_from_name`] knows.
+fn key_from_name(name: &str) -> Option<Key> {
+    let button = match name {
+        "MouseLeft" => MouseButton::Left,
+        "MouseRight" => MouseButton::Right,
+        "MouseMiddle" => MouseButton::Middle,
+        "MouseBack" => MouseButton::Back,
+        "MouseForward" => MouseButton::Forward,
+        _ => return key_code_from_name(name).map(Key::Board),
+    };
+    Some(Key::Mouse(button))
+}
+
 /// Key names as winit's `KeyCode` spells them, for the keys a fighter is
 /// likely to use: `KeyA`..`KeyZ`, `Digit0`..`Digit9`, and a few others.
-fn key_from_name(name: &str) -> Option<KeyCode> {
+fn key_code_from_name(name: &str) -> Option<KeyCode> {
     use KeyCode::*;
     const LETTERS: [KeyCode; 26] = [
         KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
@@ -325,10 +349,18 @@ impl DeviceState {
     }
 }
 
-pub fn keyboard_state(keys: &HashSet<KeyCode>, bindings: &[(KeyCode, u32)]) -> DeviceState {
+pub fn keyboard_state(
+    keys: &HashSet<KeyCode>,
+    mouse: &HashSet<MouseButton>,
+    bindings: &[(Key, u32)],
+) -> DeviceState {
     let mut s = DeviceState::default();
-    for &(key, bits) in bindings {
-        if keys.contains(&key) {
+    for (key, bits) in bindings {
+        let is_down = match key {
+            Key::Board(code) => keys.contains(code),
+            Key::Mouse(button) => mouse.contains(button),
+        };
+        if is_down {
             s.buttons |= bits;
         }
     }
@@ -484,6 +516,9 @@ fn misnumbered_right_stick(pad: &gilrs::Gamepad) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
+    use toki_sim::input::buttons;
+    use toki_sim::pad::CommandPad;
+
     use super::*;
 
     #[test]
@@ -500,6 +535,7 @@ mod tests {
              camera_invert_y = yes\n\
              key KeyJ = x\n\
              key ShiftLeft = lb  # now boost/step\n\
+             key MouseBack = extra2\n\
              bogus = a\n",
         );
         assert_eq!(errors.len(), 3, "{errors:?}");
@@ -509,7 +545,37 @@ mod tests {
         assert_eq!((s.camera.speed, s.camera.invert_x, s.camera.invert_y), (8, false, true));
         assert_eq!(
             s.keys,
-            vec![(KeyCode::KeyJ, pad::WEST), (KeyCode::ShiftLeft, pad::LB)]
+            vec![
+                (Key::Board(KeyCode::KeyJ), pad::WEST),
+                (Key::Board(KeyCode::ShiftLeft), pad::LB),
+                (Key::Mouse(MouseButton::Back), pad::EXTRA2),
+            ]
         );
+    }
+
+    /// The BCM buttons that the default keys give.
+    fn pressed(keys: &[KeyCode], mouse: &[MouseButton]) -> u32 {
+        let s = ControlSettings::default();
+        let (keys, mouse) = (keys.iter().copied(), mouse.iter().copied());
+        let state = keyboard_state(&keys.collect(), &mouse.collect(), &s.keys);
+        CommandPad::new(s.layout()).update(state.buttons).buttons
+    }
+
+    #[test]
+    fn default_keys_are_the_games() {
+        use KeyCode::*;
+        assert_eq!(pressed(&[], &[MouseButton::Left]), buttons::LIGHT);
+        assert_eq!(pressed(&[], &[MouseButton::Right]), buttons::HEAVY);
+        assert_eq!(pressed(&[], &[MouseButton::Middle]), buttons::LOCK_ON);
+        assert_eq!(pressed(&[KeyQ], &[]), buttons::KIBLAST);
+        assert_eq!(pressed(&[Space], &[]), buttons::JUMP | buttons::ASCEND);
+        assert_eq!(pressed(&[KeyE], &[]), buttons::GUARD);
+        assert_eq!(pressed(&[AltLeft], &[]), buttons::DESCEND);
+        assert_eq!(pressed(&[ShiftLeft], &[]), buttons::BOOST);
+        assert_eq!(pressed(&[KeyF], &[]), buttons::SKILL_MOD);
+        assert_eq!(pressed(&[KeyR], &[]), buttons::ULT_MOD);
+        // Boosting into a super must not turn it into an ultimate.
+        let boosting = buttons::BOOST | buttons::SKILL_MOD;
+        assert_eq!(pressed(&[ShiftLeft, KeyF], &[]), boosting);
     }
 }

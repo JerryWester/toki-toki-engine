@@ -160,11 +160,11 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
         .collect()
 }
 
-/// The skill on each button, while the skill button is held: what
+/// The skill on each button, while a skill button is held: what
 /// [`crate::skill_palette`] shows, for when its art is missing.
 pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     let held = f.command.pad_output().buttons;
-    if held & buttons::SKILL_MOD == 0 {
+    if held & (buttons::SKILL_MOD | buttons::ULT_MOD) == 0 {
         return None;
     }
     let skills = &f.mob_action.bac().skill_info;
@@ -613,6 +613,7 @@ mod tests {
         assert_eq!(menu(pad::RT).unwrap(), supers);
         let others = ["Y - ", "X - Big", "B - ", "A - Away"];
         assert_eq!(menu(pad::RT | pad::LT).unwrap(), others);
+        assert_eq!(menu(pad::EXTRA3).unwrap(), others);
     }
 
     #[test]

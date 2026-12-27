@@ -107,7 +107,7 @@ mod tests {
         assert!(run(&mut w, pad::DPAD_LEFT, 1));
         assert!(run(&mut w, pad::WEST, 5));
         assert!(w.fighters[0].state.id.is_idle());
-        assert!(!run(&mut w, pad::RB, 5));
+        assert!(!run(&mut w, pad::LB, 5));
         assert_eq!(w.fighters[0].state.id, MobStateId::Guard);
     }
 
@@ -119,7 +119,7 @@ mod tests {
             pad::WEST,
             pad::SOUTH,
             pad::EAST,
-            pad::LB,
+            pad::LS,
             pad::LT,
             pad::RT,
             pad::LT | pad::RT,
