@@ -142,9 +142,12 @@ pub struct BattleVfxObserver {
 pub struct ShotEffects(Vec<NotedShotEvent>);
 
 /// What a shot did, taken down in its tick.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct NotedShotEvent {
     event: ShotEvent,
+    /// Where the shot was. Several ticks can pass before the next frame is drawn, and effects
+    /// that do not move along stay where they started.
+    shot: Option<VfxOwnerState>,
     /// The fighter that shot.
     fighter: Option<u32>,
     ground: f32,
@@ -370,11 +373,8 @@ impl BattleVfxObserver {
             | ShotEvent::EffectHold { shot, .. }
             | ShotEvent::Contact { shot, .. }
             | ShotEvent::Over { shot }) = event;
-            let fighter = world
-                .shots
-                .iter()
-                .find(|s| s.id == *shot)
-                .and_then(|s| world.fighters.get(s.owner));
+            let shot = world.shots.iter().find(|s| s.id == *shot);
+            let fighter = shot.and_then(|s| world.fighters.get(s.owner));
             let ground = match event {
                 ShotEvent::EffectStart { effect, .. } | ShotEvent::Contact { effect, .. } => {
                     ground_below(world, effect.position)
@@ -383,10 +383,11 @@ impl BattleVfxObserver {
             };
             let noted = NotedShotEvent {
                 event: *event,
+                shot: shot.map(|s| shot_owner(s, ground_below(world, s.position))),
                 fighter: fighter.map(|f| f.id),
                 ground,
             };
-            self.shots.push(noted);
+            self.shots.push(noted.clone());
             if matches!(event, ShotEvent::EffectStart { shot, on_fighter: false, .. } if flies(*shot))
             {
                 self.in_flight.0.push(noted);
@@ -813,7 +814,7 @@ impl BattleVfxObserver {
                 .map_or(-1, |w| w.chara_vfx_id);
             let package =
                 |bank: i16, id: i16| self.package(i32::from(bank), i32::from(id), chara_vfx_id);
-            let mut play = |effect: &ShotEffect, owner_id| {
+            let mut play = |effect: &ShotEffect, owner_id, owners: &HashMap<_, _>| {
                 let Ok(effect_id) = u32::try_from(effect.effect_id) else {
                     return;
                 };
@@ -840,9 +841,9 @@ impl BattleVfxObserver {
                     flags,
                     on_fighter,
                 } => {
-                    let owner = match noted.fighter {
-                        Some(fighter) if on_fighter => fighter,
-                        _ => SHOT_OWNER | shot,
+                    let (owner, at_start) = match noted.fighter {
+                        Some(fighter) if on_fighter => (fighter, None),
+                        _ => (SHOT_OWNER | shot, noted.shot),
                     };
                     // As for the effects of actions, the flag 1 stops it instead.
                     if flags & 1 != 0 {
@@ -850,7 +851,8 @@ impl BattleVfxObserver {
                         let id = u32::try_from(effect.effect_id).ok();
                         vfx.stop_effect(owner, Some(package), id, -1);
                     } else {
-                        play(&effect, Some(owner));
+                        let at_start = at_start.map(|state| HashMap::from([(owner, state)]));
+                        play(&effect, Some(owner), at_start.as_ref().unwrap_or(owners));
                     }
                 }
                 ShotEvent::EffectHold {
@@ -867,7 +869,7 @@ impl BattleVfxObserver {
                     hold,
                     f32::from(frames),
                 ),
-                ShotEvent::Contact { effect, .. } => play(&effect, None),
+                ShotEvent::Contact { effect, .. } => play(&effect, None, owners),
                 ShotEvent::Over { shot } => vfx.stop_effect(SHOT_OWNER | shot, None, None, -1),
             }
         }
@@ -1160,6 +1162,22 @@ mod tests {
         ));
         // They are still there for the next jump.
         assert_eq!(seen.shot_effects().0.len(), 1);
+    }
+
+    #[test]
+    fn effects_start_where_the_shot_was_in_its_tick() {
+        let mut world = shooting(60);
+        let start = world.shots[0].position;
+        let mut seen = BattleVfxObserver::default();
+        seen.note_tick(&world);
+        // No frame is drawn during the next ticks, as in a stutter.
+        for _ in 0..4 {
+            world.step(&[Default::default(); 2]);
+            seen.note_tick(&world);
+        }
+        assert!(world.shots[0].position.distance(start) > 0.5);
+        let node = seen.shots[0].shot.as_ref().unwrap().find_bone_matrix("TRS");
+        assert_eq!(node.unwrap().w_axis.truncate(), start);
     }
 
     #[test]

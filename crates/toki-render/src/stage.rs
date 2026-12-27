@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use toki_formats::dds::RgbaImage;
 use toki_formats::dxbc::wgsl::ResourceKind;
 use toki_formats::emd::TextureAddress;
@@ -795,6 +795,7 @@ fn fill_constants(
         hemisphere: view.lighting.stage_hemisphere,
         time: view.time,
         elapsed_time: 0.0,
+        object_color: Vec4::ONE,
         fade: Default::default(),
         sub_buffer: Default::default(),
         dyn_toon: Default::default(),

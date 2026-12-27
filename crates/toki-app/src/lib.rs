@@ -907,6 +907,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     for pkg in &bundle.vfx_packages {
         renderer.load_vfx_package(pkg);
     }
+    let start = Instant::now();
+    renderer.warm_up_vfx();
+    log::info!("Effect shaders ready after {:.1?}", start.elapsed());
     if let Some(blob) = renderer.take_unsaved_shaders() {
         shader_store::save(blob);
     }
