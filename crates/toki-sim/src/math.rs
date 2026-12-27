@@ -12,6 +12,8 @@
 //! the same bits everywhere. `crates/toki-sim/clippy.toml` bans the `std`
 //! versions.
 
+use glam::{Quat, Vec3};
+
 #[inline]
 pub fn sin(x: f32) -> f32 {
     libm::sinf(x)
@@ -96,6 +98,13 @@ pub fn powi(mut base: f32, exp: i32) -> f32 {
         n >>= 1;
     }
     if exp < 0 { 1.0 / acc } else { acc }
+}
+
+/// The turn by `angle` about the unit vector `axis`.
+#[inline]
+pub fn axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let (s, c) = sin_cos(angle * 0.5);
+    Quat::from_xyzw(axis.x * s, axis.y * s, axis.z * s, c)
 }
 
 #[inline]

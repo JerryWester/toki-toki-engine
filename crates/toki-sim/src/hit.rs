@@ -54,7 +54,7 @@ use crate::mob_stats::MobStats;
 use crate::pose::SLOT_BASE;
 use crate::shot::{ShotBank, ShotVolume, VolumeKind};
 use crate::stage_mesh::closest_between_segments;
-use crate::{BattleWorld, FIGHTER_HALF_HEIGHT};
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
 
 /// `BacHitbox::hitbox_flags`.
 pub mod item_flags {
@@ -277,6 +277,50 @@ impl HitShape {
                 let middle = (p.a + p.b) * 0.5;
                 let axis = (p.b - p.a).normalize_or_zero();
                 (middle + axis * axis.dot(center - middle) + center) * 0.5
+            }
+        }
+    }
+
+    /// Where the game says that two shots of any shape met, seen from this one
+    /// (0x140149390). For long shapes it is a rough guess: the ends of a
+    /// capsule are measured from its centre, which for a beam is its head.
+    pub(crate) fn met_at(&self, other: &Self) -> Vec3 {
+        let center = self.center();
+        let dist = other.center() - center;
+        match *self {
+            Self::Capsule { a, b, radius, .. } if a == b => {
+                center + dist.normalize_or_zero() * radius
+            }
+            Self::Capsule { a, b, radius, .. } => {
+                let axis = a - b;
+                match *other {
+                    Self::Capsule { a: oa, b: ob, .. } if oa == ob => {
+                        let half = axis.length() * 0.5;
+                        let way = axis.normalize_or_zero();
+                        let on_axis = center + way * way.dot(dist).clamp(-half, half);
+                        on_axis + (oa - on_axis).normalize_or_zero() * radius
+                    }
+                    Self::Capsule { a: oa, b: ob, .. } => {
+                        let other_axis = oa - ob;
+                        let normal = axis.cross(other_axis);
+                        if normal == Vec3::ZERO {
+                            return center;
+                        }
+                        // Where the two lines are closest.
+                        let t = dist.cross(other_axis).dot(normal) / normal.length_squared();
+                        let length = axis.length();
+                        let (low, high) = (-dist.length() / length, (a - center).length() / length);
+                        center + axis * if t < low { low } else { t.min(high) }
+                    }
+                    Self::Box { .. } => {
+                        let way = axis.normalize_or_zero();
+                        (center + way * way.dot(dist) + other.center()) * 0.5
+                    }
+                }
+            }
+            Self::Box { half, axes, .. } => {
+                let extent = (axes * half).abs();
+                center + dist.clamp(-extent, extent)
             }
         }
     }
@@ -528,18 +572,21 @@ impl Fighter {
     }
 
     /// World position and axes of the bone in `slot`; the fighter's own if
-    /// there is no such bone.
+    /// there is no such bone. The body stands on its feet, turned and leaning,
+    /// and tilts about its pelvis, as it is drawn.
     pub(crate) fn slot_world(&self, slot: u16) -> (Vec3, Mat3) {
-        let body = self.orientation();
-        match self.mob_action.slot_transform(slot) {
+        match self.mob_action.tilted_slot_transform(slot, self.pitch) {
             Some(t) => {
+                let right = self.facing.cross(Vec3::Y);
+                let stand = Mat3::from_cols(right, Vec3::Y, -self.facing)
+                    * Mat3::from_quat(math::axis_angle(Vec3::Z, self.lean));
                 let bone = Mat3::from_quat(t.rot_quat().normalize());
                 (
-                    self.feet() + body * t.pos_vec3(),
-                    body * bone * Mat3::from_diagonal(t.scale_vec3()),
+                    self.feet() + stand * t.pos_vec3(),
+                    stand * bone * Mat3::from_diagonal(t.scale_vec3()),
                 )
             }
-            None => (self.feet(), body),
+            None => (self.feet(), self.orientation()),
         }
     }
 }
@@ -770,12 +817,10 @@ impl BattleWorld {
         {
             return;
         }
-        let (Some(on_a), Some(on_b)) = (
-            shape_b.touches(&shape_a.as_part()),
-            shape_a.touches(&shape_b.as_part()),
-        ) else {
+        if shape_a.touches(&shape_b.as_part()).is_none() {
             return;
-        };
+        }
+        let (on_a, on_b) = (shape_a.met_at(&shape_b), shape_b.met_at(&shape_a));
         let (was_a, was_b) = (&self.shots[a.shot], &self.shots[b.shot]);
         if was_a.is_over() || was_b.is_over() {
             return;

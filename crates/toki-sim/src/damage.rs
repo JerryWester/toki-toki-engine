@@ -305,6 +305,20 @@ impl DamageState {
         self.push_active = true;
     }
 
+    /// Whether hits of this kind do nothing for now (`Mob +0x1e9c`). Any other
+    /// kind ends that.
+    pub(crate) fn ignores(&mut self, code: u16) -> bool {
+        if self.ignored_code_frames <= 0.0 {
+            return false;
+        }
+        if self.ignored_code == i32::from(code) {
+            return true;
+        }
+        self.ignored_code = -1;
+        self.ignored_code_frames = 0.0;
+        false
+    }
+
     /// Raises `hitstop_frames` if `frames` is greater (`MobRaise`).
     pub fn raise_hitstop(&mut self, frames: f32) {
         if frames > self.hitstop_frames {
@@ -807,6 +821,19 @@ impl Fighter {
             || self.mob_action.active_invulnerability() == Some(invuln_type::FULL)
     }
 
+    /// Whether a hit of this kind without damage or flags gets past the armour.
+    pub(crate) fn reacts_to(&self, code: u16) -> bool {
+        let mut hit = TakenHit {
+            code,
+            damage: 0.0,
+            recover_rate: 0.0,
+            armored: false,
+            clears_recoverable: true,
+        };
+        apply_armor(self, 0, &mut hit);
+        !hit.armored
+    }
+
     /// `Mob::Func0EB1C0`: ticks down hitstop and sets `damage.in_hitstop`.
     /// Returns `true` when this tick is frozen by hitstop.
     pub(crate) fn tick_hitstop(&mut self) -> bool {
@@ -995,12 +1022,8 @@ impl BattleWorld {
                 if !victim.in_air() && victim.stats.ko && sub.damage_type <= damage_type::NORMAL {
                     continue;
                 }
-                if victim.damage.ignored_code_frames > 0.0 {
-                    if victim.damage.ignored_code == i32::from(sub.damage_type) {
-                        continue;
-                    }
-                    victim.damage.ignored_code = -1;
-                    victim.damage.ignored_code_frames = 0.0;
+                if victim.damage.ignores(sub.damage_type) {
+                    continue;
                 }
                 let mut taken = TakenHit {
                     code: sub.damage_type,

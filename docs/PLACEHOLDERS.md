@@ -13,7 +13,7 @@ with the game for this audit.
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > Skills are loaded, and their blows, ki blasts and beams work, with their
-> effects. There are no transformations, sound, HUD graphics, CPU opponent or round flow. Characters have their own stats, at level 199.
+> effects. There are no transformations, sound, CPU opponent or round flow. Characters have their own stats, at level 199.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
 (3.3) were merged on December 25 and then compared with the decomp by reading
@@ -41,7 +41,7 @@ nobody has compared the result with the running game yet.
 | Stage Collision & Destruction | Collision from the `#FMP` map (fighters only); no destruction | `crates/toki-formats/src/{collision,havok}.rs`, `crates/toki-sim/src/stage_mesh.rs` | `#FMP` collision section, `NeStageBreak` |
 | Cloth / Hair Physics, Face Poses | Not implemented (rigid rest pose) | — | `CharaAttachPhysics`, `XG::Secondary*` (`.scd`); `FpfFile` / `FpfOperator` |
 | VFX & Particles | **Partly ported (2D)** (`#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`, `#EMO`, `#EMA`, `#ECF` parsers; game-shader VFX runtime with live `SceneColor` refraction, `#ECF` character color fades, point lights on fighters and stage, and a rollback-safe battle observer for auras and the effects of moves, skills, shots, hits, Just Guard and guard breaks; no speed lines) | `crates/toki-formats/src/{ers,aur,eepk,emp,etr,emo,ema,ecf}.rs`, `crates/toki-render/src/vfx/*` | `DBXV2/Game/Vfx/*`, `xgcore/Eva/EmParticle*`, `EmTrace*`, `EmObject*`, `IEmColorFadeEngine` |
-| Audio / HUD | HP, ki and stamina as text; no audio | `crates/toki-render/src/hud.rs` | `HudCockpit`, CRIWARE ADX2 |
+| Audio / HUD | Health, ki and stamina bars with the game's art and exact numbers; the rest of the HUD is text or missing; no audio | `crates/toki-formats/src/ems.rs`, `crates/toki-render/src/{gauge,sprite,hud}.rs` | `HudCockpit`, `xgcore/Eva/IEmSprite*`, CRIWARE ADX2 |
 | Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. No WebRTC, matchmaking or menu; player 2 cannot change the lock-on | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
@@ -81,7 +81,6 @@ nobody has compared the result with the running game yet.
   - Fighters push each other via team-agnostic Part 0 (`Chara`) capsule collision (`crates/toki-sim/src/chara_collision.rs`), with inverse-mass weighting (`70.0` default vs `99999.0` while BAC `0x0F` function `0x21` is active) and Part 0 toggling via BAC `0x0F` functions `0x48`/`0x49` (`PhysChar::SetFirstPart`). Not ported: giant/boss `PhysVarChar` parts (`0x2C`/`0x2D`/`0x2E`). The game also has a soft push (`PhysChar::StartContact`, `Mob::Func0E04D0`), but the exe registers it only for the extra bone bodies a character's `.bcs` lists (`PhysVarChar::MakeBody`, `PhysBoneChar`), never for the main capsule. Of the 177 `.bcs` files only `NMC`, `TG3` and `ZMD` list any. For everyone else touching is just two solid capsules, so the push is left out until those bodies are ported.
   - `CMN.bac` answers for ids the character's file leaves empty (700..717, the step-vanish follow-ups). The game's slots 3 and 4 both start at id 0, which fits, but which file goes in which slot is inferred.
   - Homing: bone-to-bone paths, quest goals and paths of kind 3 are not ported. `StartPath`'s body cast to where the target will be sweeps a sphere of the body's radius instead of the body's own shape, and `CalcThrow` (used when the target has no velocity of its own) lacks its last step, which changes the climb near water and ceilings.
-  - Pitch tilts the drawn body about its middle; the hit detection pose does not tilt.
   - **Idle:** from the fifth frame on (`Mob +0x64 & 1`) a fighter idles in `ShootingFw` (0x0d), and passes through Fw only on the way there. Unlike Fw, it does not lean the body toward a target above or below, nor turn to it, and a held jump button does not lift it.
   - Guard dash and guard run (states 0x0b, 0x0c) are not ported: every way in asks for the running transformation of kind 11 (`0x1400c8bb0`), so they belong with transformations.
   - Guard deflects, suite height, Limit Burst, Flash Revive, transformations and remote/replay modes are not modeled.
@@ -150,16 +149,18 @@ nobody has compared the result with the running game yet.
   - Stage contact follows the filter table in the `#FMP` files, so shots pass the invisible walls.
   - Shots meet each other by strength and wear each other down; attacks and guards erase, absorb, throw off or send them back (hitbox layers 0x2a to 0x33).
   - Damage uses the ki attack and the ki blast rates of the fighter's stats (`Mob::vf29`).
+  - Two shots of the same strength, 100 or more, that lose to each other in the same tick and within 0.5 m make a clash (`crates/toki-sim/src/clash.rs`): effect 98 of the common effects, and a blast that throws back everyone within 7.5 m and takes 50 HP (500 as shown) without a KO. Read from the exe (`0x140171480`, `0x140171540`), since the decomp has no code for it.
   - Shots are part of the snapshot and the checksum; `tests/determinism.rs` runs GGRS' `SyncTest` with shots in flight.
-- **Checked on real files** with `toki-cpk moves` (which prints shots and what they hit; `TOKI_MOVES_SHOTS=1` follows them each tick) and `toki-cpk shots`: Goku's and Vegeta's ki blasts, Goku's Kamehameha, Vegeta's supers and his Final Flash come out, fly and hit. Not compared with the running game.
+- **Checked on real files** with `toki-cpk moves` (which prints shots and what they hit; `TOKI_MOVES_SHOTS=1` follows them each tick) and `toki-cpk shots`: Goku's and Vegeta's ki blasts, Goku's Kamehameha, Vegeta's supers and his Final Flash come out, fly and hit. Of these only the look of the Kamehameha was compared with a video of the game (3.3).
 - **`#BSA` files:** `toki-formats/src/bsa.rs` reads every field that the decomp names. `toki-cpk bsa` checks all 630 files in `data.cpk`: no byte is left over, and only two files, in an older layout, disagree with it (the game reads them wrongly too). `toki-cpk bsa <path> [entry]` prints one.
   - Items of type 5 (nothing) and 9 (strength of the shot) are in no file, so the size of type 9 comes from the decomp alone.
   - Eight files name a next entry that they do not have. Such a change of entry is ignored, as in `Shot::Actor::vf06`.
 - **Stand-ins and gaps:**
   - 64 of the 5041 shots in 656 skills are in the file of another skill. It is not loaded, so nothing comes out.
   - The engine's own list keeps one swing from hitting the same target twice; the game relies on the invincible time after a hit.
-  - The aim up and down (type 0x0e) turns the shot, but the drawn upper body does not bend with it.
+  - Type 0x0e items turn the chest to the target (`crates/toki-sim/src/aim.rs`, from `Chara::LookWithBody`), and with it the arms and what starts at the hands. The neck and the head (`Chara::LookWithHead`) do not follow the target yet.
   - A box that something else hits counts as a capsule. Hardly any file has one.
+  - Clashes depend on the exact tick and place, so not every pair of equal beams makes one. By these rules two Kamehamehas do at some distances, and a Kamehameha and a Galick Gun do not, because they lose five ticks apart. Not compared with the running game, and the order in which Havok reports several contacts of one tick is not known.
   - Not modeled: sounds, screen effects, skill levels, the effect volumes (item type 14), skills that counter or reflect shots with an answer of their own, and the water surface, which the stage mesh leaves out.
 
 ### 1.6 Battle Flow & AI
@@ -268,6 +269,7 @@ nobody has compared the result with the running game yet.
 - **Low-resolution pictures (`crates/toki-render/src/low_rez.rs`):** materials with `LowRez` are drawn at half the screen's size and those with `LowRezSmoke` at a quarter, which is then blurred. Both are added over the scene after the other effects and their lights, for the colour and the glow factors alike ("Low Rez" to "LowRezComposite" in `GameRenderPassTasks.cpp`, techniques `NineConeFilter` and `AGE_MERGE_AddLowRez_AddMrt`, blend states of `EmMaterial::BeginContext`).
   - Guess: the pictures start at black with alpha 1. The task that clears them is not traced, but the composite needs it.
   - Left out: the edge lines around effects ("Low Rez Vfx Edge"), and lights at low resolution.
+- **Known difference, cause not found:** the thin lines behind the ball of Goku's Kamehameha (`Kmh_LineAll.emp`: `stripe`, `line_add*`, `ring*`, `sprite*`) cover more of the screen than in the game and reach further. Measured in one beam of a video of the game from about the same camera: two to five times as much away from the ball, and leaving the effect out comes closer to the video than drawing it. The rays around the ball agree. It is not the distance limit of the effect (`ManagerEntry::Dispatch`, `DBXV2.exe` 0x1409693b0) nor the node limit of its file (1024).
 - **Read from `xgcore.dll`**, because the decomp does not have the functions yet: the particle modifiers (`EmParticleAnimation::Apply`, 0x180048c30), the ribbons of particle type 0x203 (0x18004fe10 to 0x180054670) and the rings and cones of type 0x205 (0x180055ed0 to 0x180057fc0), both with their normals and tangents, and the short methods of type 0 (0x180049b10 to 0x18004a370).
 - **Guesses:** the first matrix of children of the root (the game gives them none until the effect moves them), the distance check as an effect starts, and the wrap modes of `#EMP` textures (from XV2-Tools). `EmTraceEngine::animate` is not exact in the decomp yet; its odd extrapolation of looping linear curves is not copied.
 - **Not checked** against the running game. The tests use made-up files.
@@ -336,6 +338,7 @@ nobody has compared the result with the running game yet.
     - At stage load the exe collects the groups (`0x1402775e0`). To spawn, it picks random members of one group and throws copies out as Havok bodies (`0x140275b10`, `0x140274e80`, class `FieldFragment`), then removes them later (`0x140277850`). Fighters hitting the ground use it too (`MobShareStateBound::SpawnGroundImpact`, `0x1401249f0`), so it is not only for breaking objects.
     - Breakable floor tiles, such as the Cell Games Arena's 36 `hn41_tile*`, are separate and carry their own fractured model (entity `0`).
     - Not traced: how the game hides the originals, and the spawn counts and speeds.
+  - Movable props: Hell's floating beans, the asteroids of the two space stages and a jar in the Hyperbolic Time Chamber can be knocked about in the game. Here they are solid, unmoving scenery. They use the records of destructible objects; what is known is in [STAGE_PROPS.md](STAGE_PROPS.md).
 
 ---
 
@@ -343,7 +346,16 @@ nobody has compared the result with the running game yet.
 
 - **Loading Screen:** Procedural fullscreen WebGPU spinner (`crates/toki-render/src/loading.rs`, `shaders/loading.wgsl`) plus a browser file-picker card (`web/index.html`) shown while awaiting CPK assets. Needs replacement with real loading UI / `DemoLoading` flow once UI asset parsing (`.iggy` / `.emb` portraits & tips) is implemented.
 - **Audio:** Not started. BAC sound items are parsed and ignored; the decomp has `MobSound` and `Sound::System` (CRIWARE `.acb` / `.awb` / HCA decoding for SFX, voices, and BGM).
-- **Battle HUD (`HudCockpit`):** Plain text only (`toki-render/src/hud.rs`): the player's HP, ki and stamina in the top left, and the target's in the top right while locked on. While the skill button is held, the bottom right shows the skill on each button. The debug text also shows the combo. Not started: the game's look and the rest of its parts (HP/Ki/Stamina gauges, character portraits, lock-on target indicator, skill palette, combo/damage counter, timer, Ready/Go).
+- **Battle HUD (`HudCockpit`):** The health, ki and stamina bars of the player and of the locked-on target use the game's own art: `data/ui/sprite/GAUGE.ems` and `GAUGE_en.emb` from the `data1.cpk` beside `data.cpk` (`toki-render/src/gauge.rs`, drawn by `sprite.rs`). Their rules are read from `DBXV2.exe`, as the decomp lacks the gauge classes. The browser version only has `data.cpk` and shows the same numbers as plain text (`hud.rs`), like the desktop version without `data1.cpk`.
+  - Added by Jerry's wish, not in the game: the exact numbers on and beside the bars.
+  - Stand-ins: the engine's dot font for all text, and the skill list as text while the skill button is held.
+  - Where the bars sit matches `orig/stamina.mkv` to about a pixel at 1080p, and so do their colours. Not compared with footage: the flash of a hit, and the sliding in and out. The stamina break and the recovery from it last as long as in `orig/stamina_break.mkv`, and Jerry finds both accurate. The red mark of lost health vanishes without an effect, as Jerry sees it in the game.
+  - Portrait: the player's picture is `<CODE>.emb` from `data1.cpk`, picked by the `chara_image*.hci` files and cut out with the gauge's mask. The game shows none for the locked-on target. It matches `orig/orbit_cell.mkv` and `orig/orbit_hyperbolic.mkv` (unmodded files). Not in yet: the pictures of transformations, and created characters (numbers 100 to 109), which the game renders live from the model.
+  - The whole HUD, not only the portrait, sits about half a pixel lower and further right than in those two videos at 1080p.
+  - Lock-on cursor and the arrows between the fighters (`toki-render/src/lock_cursor.rs`, art from `CURSOR.ems` and `CURSOR.emb`): the frames and the fading follow the decomp's `HudSub_02`, the places `DBXV2.exe`. The turning, the opacity and the arrows match `orig/holding_forward.mkv` and `orig/various_VFXs.mkv`; the fading close to the target is not compared with footage. Not in: its sounds (cues 125 and 126), the cursors for allies, giants, gates and a target that a skill hides, and the count of fighters with the same target.
+  - The red arrow of an enemy that aims at the player only shows while the player is locked on, because the simulation has one lock for both.
+  - Approximated: screens that are not 16:9 (each side keeps to its edge).
+  - Not started: the player number, the shake of a hit gauge, status icons, bosses' and allies' gauges, the skill palette, the combo and damage counter, the timer, Ready/Go.
 - **Web & Native UX:** Loads a hardcoded matchup (`GOK_000` vs `VGT_000`) with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. A real stage select screen, character/costume selection and an input remapping screen are not implemented yet.
 
 ---

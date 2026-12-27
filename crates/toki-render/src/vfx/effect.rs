@@ -578,16 +578,15 @@ impl EffectTransform {
 
     /// Whether a new effect is outside the distances of its entry and does not fade by them.
     ///
-    /// A guess: `Effect::vf26` never hides such an effect for its distance, yet `BTL_CMN` has
-    /// near and far versions of one spark (0 to 30 m and 30 to 100 m) that would otherwise
-    /// play on top of each other. The choice is likely in `ManagerEntry::Dispatch`, which is
-    /// not decompiled.
+    /// `ManagerEntry::Dispatch` (`DBXV2.exe` 0x1409693b0; the decomp only declares it) leaves
+    /// such an effect out, so that near and far versions of one spark (0 to 30 m and 30 to
+    /// 100 m) do not play on top of each other. Two equal distances set no limit.
     pub fn is_outside_lod_range(&self, camera: &VfxCamera) -> bool {
         let near = self.entry.fade_near;
         let far = self.entry.fade_far;
         if near < far && (self.flags_24 & flags24::FADE_NEAR_FAR) == 0 {
             let dist = (self.world_matrix.w_axis.truncate() - camera.position).length();
-            dist < near || dist > far
+            dist < near || dist >= far
         } else {
             false
         }

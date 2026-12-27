@@ -133,12 +133,15 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - **Done when** Goku's belt and hair move like the game's.
 
 ### 3C. Battle HUD
-- Started: `toki-render/src/hud.rs` draws HP, ki and stamina as plain text, and
-  the skills on each button while the skill button is held.
-- HP, Ki and stamina gauges, lock-on marker, combo counter and the look of the
-  skill palette. The numbers it needs are in the sim since 2A.
-- The game's HUD is in `.iggy` files, which need a proprietary player. Start
-  with the engine's own drawing that copies the layout.
+- Done: the health, ki and stamina bars with the game's art, and the exact
+  numbers (`toki-render/src/gauge.rs`). The skills on each button are plain text
+  while the skill button is held.
+- Next, one at a time: skill palette, combo counter.
+  The numbers they need are in the sim since 2A.
+- The game draws most of its battle HUD from `.ems` sprite layouts and `.emb`
+  textures in `data1.cpk`, which `toki-formats/src/ems.rs` reads. `.iggy` files
+  are for menus, the result screen, cut-ins and fonts. `toki-cpk ems PATH` lists
+  a layout (with `TOKI_CPK` set to `data1.cpk`).
 
 ### 3D. Audio
 - Decode CRIWARE `.acb` / `.awb` / HCA, then play BAC sound items, voices and
@@ -172,11 +175,14 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ### 3A. Battle flow (Ready/Go and results need 3C)
 - `DemoBegining` (intro, Ready/Go), KO, round end, `DemoResult`, rematch. Today
   a KO ends nothing.
-- A character and costume select can come with it; the matchup is fixed.
+- A character and costume select can come with it; the matchup is fixed. Its
+  screens belong to the menu system (3G).
 
 ### 3F. Stage destruction (needs the 2A corrections)
 - `NeStageBreak`, breakable objects and the debris chunks (`PLACEHOLDERS.md`
   section 5). What is broken has to be sim state.
+- The movable props too: Hell's floating beans and the asteroids in the space
+  stages ([STAGE_PROPS.md](STAGE_PROPS.md)). Jerry chose to keep them for this item.
 - The code that throws the debris is not decompiled.
 
 ---
@@ -192,6 +198,40 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
   two real machines early, since that needs nothing new. Then rematches,
   comparing both sides' game files in the lobby, and player 2's lock-on (on
   hold, below).
+
+---
+
+## Later, in this order
+
+Jerry wants these eventually. Don't start them unasked.
+
+### 3G. In-engine menu system
+- There are no menus today. The stage, online play and the homebrew options are
+  set with environment variables, and the controls in `controls.cfg`.
+- Needed: screens with lists, buttons, values and text entry, a way to go back,
+  and control by pad and keyboard, on the desktop and in the browser.
+- First screens: stage, options and controls, then character and costume (3A)
+  and online play (3E).
+- Menus stay out of `toki-sim`. What a player picks reaches the sim only when a
+  battle is set up, and online both sides must get the same picks.
+- Open: copy the game's own menus or give the engine its own look. The game's
+  are `.iggy` movies with ActionScript in `data1.cpk`, which the engine can't
+  play.
+- **Done when** a battle can be set up and started without environment variables.
+
+### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)
+- Make created characters (CaCs) and use them in battle. The engine has none yet.
+- Looks: race, body type, colours, and costume parts and accessories chosen
+  piece by piece. The part sets come from `.bcs` files (1E).
+- Fighting: a choice of skills (today they come from the costume, 2B-1), and
+  attribute points, equipment and Super Souls, which 2F leaves out.
+- HUD portrait: the game draws a CaC's portrait live from the model
+  (`0x1402900c0` picks out character numbers 100 to 109). The rest of the roster
+  uses pictures from the game's files.
+- Online, a CaC has to be sent to the other side before the battle.
+- Open: whether it should also read CaCs from the game's save file.
+- **Done when** a CaC made in the engine can fight a battle with its own look,
+  skills and stats.
 
 ---
 
@@ -224,6 +264,7 @@ in `DBXV2.exe` unless noted. Search the claims before starting.
 | `0x14016caf0`, `0x14016cd30` | Loading the files of skills (2B-1) |
 | `0x1400f5790` | Special case for some actions of the skills `HPE` and `HPC` (not in the engine) |
 | `0x1402775e0`, `0x140275b10`, `0x140274e80`, `0x140277850` | Debris chunks (3F) |
+| `0x140268590`, `0x140267030`, `0x14026ce10`, `0x14026ceb0`, `0x14026c850`, `0x14026c9a0`, `0x14026ae80`, `0x14026d850` | Movable props and what happens when an object breaks (3F) |
 | `0x140268640`, `0x1402680c0` | When map objects are drawn, such as the mirror scenery |
 | `0x1400cfe80`, `Mob::vf44` | Which flags hide the effects of a fighter. The engine follows the exe already |
 | `0x1400bdc80`, `0x1400bde60` | How a BAC animation item gives its clip a blend start and rate. The engine follows the exe already |

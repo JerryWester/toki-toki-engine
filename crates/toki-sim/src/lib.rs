@@ -13,12 +13,14 @@
 //! and every function that advances it must be bit-for-bit deterministic. The
 //! rules are in `docs/DETERMINISM.md`; [`rollback::SyncTest`] enforces them.
 
+mod aim;
 pub mod camera;
 pub mod camera_effects;
 pub mod camera_motion;
 pub mod camera_system;
 pub mod chara_collision;
 pub mod checksum;
+mod clash;
 pub mod command;
 pub mod damage;
 pub mod default_camera;
@@ -44,7 +46,7 @@ pub mod terrain;
 
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 pub use camera::{BattleCamera, FreeCamInput};
 pub use camera_motion::{CameraBank, CameraClip};
@@ -126,6 +128,8 @@ pub struct BattleWorld {
     /// What they show this tick.
     pub shot_events: Vec<ShotEvent>,
     pub last_shot_id: u32,
+    /// Ticks until the effect of a clash of shots can show again.
+    clash_pause: u8,
 }
 
 impl BattleWorld {
@@ -155,6 +159,7 @@ impl BattleWorld {
             shots: Vec::new(),
             shot_events: Vec::new(),
             last_shot_id: 0,
+            clash_pause: 0,
         }
     }
 
@@ -276,6 +281,7 @@ impl BattleWorld {
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.target_air_damage = target_air_damages[i];
+            fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
             let from = fighter.position;
             from_positions.push(from);
@@ -284,9 +290,11 @@ impl BattleWorld {
         }
         self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
-        let shot_volumes = self.update_shots();
+        self.update_aims();
+        let (shot_volumes, lost_shots) = self.update_shots();
         self.update_hits(&shot_volumes);
         self.resolve_hits();
+        self.update_clashes(&lost_shots);
         self.update_lock_on();
     }
 
@@ -354,6 +362,7 @@ impl Checksum for BattleWorld {
             shots,
             shot_events,
             last_shot_id,
+            clash_pause,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -368,6 +377,7 @@ impl Checksum for BattleWorld {
         shots.checksum(h);
         shot_events.checksum(h);
         last_shot_id.checksum(h);
+        clash_pause.checksum(h);
     }
 }
 

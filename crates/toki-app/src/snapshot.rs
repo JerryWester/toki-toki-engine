@@ -20,8 +20,9 @@ use crate::{set_up_battle, stage_loader, upload_bundle};
 type Error = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--distance M] [--eye X,Y,Z --look X,Y,Z]
-Several ticks save out_N.png each. --distance puts the target that far ahead. --eye and --look
+    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z]
+Several ticks save out_N.png each. --distance puts the target that far ahead,
+--height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films.";
 
@@ -33,6 +34,7 @@ struct Options {
     stage: String,
     size: (u32, u32),
     distance: Option<f32>,
+    height: Option<f32>,
     view: Option<(Vec3, Vec3)>,
 }
 
@@ -53,6 +55,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         stage: DEFAULT_STAGE.to_owned(),
         size: (1280, 720),
         distance: None,
+        height: None,
         view: None,
     };
     while let Some(arg) = args.next() {
@@ -70,6 +73,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 o.size = (w.parse()?, h.parse()?);
             }
             "--distance" => o.distance = Some(value.parse()?),
+            "--height" => o.height = Some(value.parse()?),
             "--eye" => eye = Some(vec3(&value)?),
             "--look" => look = Some(vec3(&value)?),
             _ => return Err(USAGE.into()),
@@ -107,6 +111,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     world.fighters[0].set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
     if let Some(distance) = o.distance {
         place_target(&mut world, distance);
+    }
+    if let Some(height) = o.height {
+        let fighter = &mut world.fighters[0];
+        fighter.airborne = true;
+        fighter.position.y += height;
     }
     let mut cameras = CameraSystem::new(CameraOptions::default());
     cameras.set_stage(camera_params, Arc::new(camera_stage));

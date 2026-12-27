@@ -1,0 +1,925 @@
+//! The fighters' health, ki and stamina bars and the portrait, drawn with the game's own art.
+//!
+//! `GAUGE.ems` holds the bars as sprite trees whose frame is the length of the
+//! bar. This picks the frames the way the game does and adds the exact numbers
+//! as text. Nothing here is part of the simulation: it follows the battle's
+//! ticks and only remembers what an effect needs to play.
+//!
+//! The rules are read from `DBXV2.exe`, because the decomp does not have them:
+//! the health gauge (0x1401e8e60, 0x1401e7590) and the ki and stamina gauge
+//! (0x1401e6c00 to 0x1401e86d0), and the portrait (0x1401bc3e0, 0x1401e6400,
+//! 0x1401e40d0).
+
+use std::collections::HashMap;
+
+use toki_formats::dds::{RgbaImage, decode_dds};
+use toki_formats::emb::Emb;
+use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
+use toki_formats::hci::CharaImages;
+use toki_sim::{BattleWorld, Fighter};
+
+use crate::hud::{self, Align, HudPlace, HudText, Side};
+
+/// Health in one bar; a fighter with more has bars behind the first.
+const HEALTH_PER_BAR: f32 = 1000.0;
+/// The bars' colours: 0 for full health, then these in turn.
+const BAR_COLORS: i32 = 9;
+/// The longest a health bar, and a ki or stamina bar, gets.
+const FULL_LENGTH: f32 = 100.0;
+const FULL_SEGMENTS: f32 = 150.0;
+/// Ki or stamina in one segment, and the frames it takes up.
+const SEGMENT: f32 = 100.0;
+const SEGMENT_LENGTH: f32 = 10.0;
+/// The bar flashes red up to this share of the health.
+const PINCH: f32 = 0.25;
+
+/// Ticks that lost health stays marked after the last hit.
+const TRAIL_TICKS: f32 = 120.0;
+/// Less than this is not worth marking.
+const TRAIL_MINIMUM: f32 = 1.0;
+/// The frames between which a gauge stays, once it has slid in.
+const INOUT_IN: f32 = 5.0;
+const INOUT_OUT: f32 = 50.0;
+
+/// More ticks than this since the last picture, and the bars start afresh.
+const LONGEST_GAP: u64 = 120;
+/// The texture whose red is the portrait's shape, and the portrait's width.
+const PORTRAIT_MASK: usize = 2;
+const PORTRAIT_WIDTH: f32 = 256.0;
+
+/// Pixels between a bar and the number beside it.
+const NUMBER_GAP: f32 = 6.0;
+
+/// The gauges' layout and textures from the game's files.
+#[derive(Debug, Clone)]
+pub struct GaugeArt {
+    pub ems: Ems,
+    pub textures: Vec<RgbaImage>,
+    /// The texture with the portrait of a fighter, by the fighter's id.
+    portraits: HashMap<u32, usize>,
+    sides: [Nodes; 2],
+    flash: usize,
+}
+
+/// The trees of one fighter's gauges.
+#[derive(Debug, Clone)]
+struct Nodes {
+    plate: usize,
+    name: usize,
+    health: usize,
+    /// The next bar, dimmed, behind the first one.
+    health_below: usize,
+    /// Health lost to the last hits.
+    trail: usize,
+    /// Glow around the plate; the target has none.
+    pinch: Option<usize>,
+    /// Two nodes whose places add up to the middle of the portrait. The game
+    /// shows none for the target.
+    portrait: Option<[usize; 2]>,
+    ko: usize,
+    inout: usize,
+    ki: SegmentNodes,
+    stamina: SegmentNodes,
+    broken: usize,
+    break_in: usize,
+    break_out: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SegmentNodes {
+    plate: usize,
+    /// All of it, dimmed, and the full segments over it.
+    dim: usize,
+    full: usize,
+    /// Plays where a segment fills up; `gain_place` has the places.
+    gain: usize,
+    gain_place: usize,
+}
+
+impl GaugeArt {
+    /// The files in `data1.cpk`. The first `.emb` lacks textures that the
+    /// layout uses; those with a language have all.
+    pub const PATHS: [&'static str; 2] =
+        ["data/ui/sprite/GAUGE.ems", "data/ui/sprite/GAUGE_en.emb"];
+
+    /// Reads the files of [`Self::PATHS`].
+    pub fn parse(ems: &[u8], emb: &[u8]) -> Result<Self, String> {
+        let ems = Ems::parse(ems).map_err(|e| format!("{}: {e}", Self::PATHS[0]))?;
+        let failed = |e: toki_formats::FormatError| format!("{}: {e}", Self::PATHS[1]);
+        let textures = Emb::parse(emb).map_err(failed)?.entries;
+        let textures = textures.iter().map(|t| decode_dds(&t.data));
+        let textures = textures.collect::<Result<_, _>>().map_err(failed)?;
+        Self::new(ems, textures)
+    }
+
+    pub fn new(ems: Ems, textures: Vec<RgbaImage>) -> Result<Self, String> {
+        let find = |name: &str| {
+            ems.find(name)
+                .ok_or_else(|| format!("{}: no node {name}", Self::PATHS[0]))
+        };
+        let segments = |side: &str, kind: &str| {
+            let node = |end: &str| find(&format!("{side}_{kind}{end}"));
+            Ok::<_, String>(SegmentNodes {
+                plate: node("_PLT")?,
+                dim: node("2")?,
+                full: node("")?,
+                gain: node("_MAX")?,
+                gain_place: find(&format!("{side}_BASE_{kind}_MAX"))?,
+            })
+        };
+        let side = |side: &str, inout: &str, breaks: &str| {
+            let node = |end: &str| find(&format!("{side}_{end}"));
+            Ok::<_, String>(Nodes {
+                plate: node("PLT")?,
+                name: find(&format!("SYS_{side}_NAME"))?,
+                health: node("HP")?,
+                health_below: node("HP_GRAY")?,
+                trail: node("DM_BACK")?,
+                pinch: node("PINCH").ok(),
+                portrait: node("BASE").and_then(|n| Ok([n, node("MASK")?])).ok(),
+                ko: node("KO")?,
+                inout: find(inout)?,
+                ki: segments(side, "MP")?,
+                stamina: segments(side, "GP")?,
+                broken: node("GP_BREAK")?,
+                break_in: find(&format!("{breaks}_BREAK_IN"))?,
+                break_out: find(&format!("{breaks}_BREAK_OUT"))?,
+            })
+        };
+        Ok(Self {
+            sides: [
+                side("OWN", "BASE_L_INOUT", "OWN")?,
+                side("TAR", "BASE_R_INOUT", "REV")?,
+            ],
+            flash: find("HP_FLASH")?,
+            ems,
+            textures,
+            portraits: HashMap::new(),
+        })
+    }
+
+    /// Adds the picture of a fighter in the shape that the game gives it.
+    ///
+    /// The game multiplies the picture's alpha with the shape while it draws
+    /// (`CARROT_T2_MUV_C_PT_SRT`). Both have the same size, so doing it
+    /// beforehand looks the same.
+    pub fn set_portrait(&mut self, fighter: u32, mut image: RgbaImage) {
+        let Some(mask) = self.textures.get(PORTRAIT_MASK) else {
+            return;
+        };
+        image.mips.truncate(1);
+        let (pixels, _) = image.mips[0].as_chunks_mut::<4>();
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % image.width, i as u32 / image.width);
+            let x = x * mask.width / image.width;
+            let y = y * mask.height / image.height;
+            let shape = mask.mips[0][((y * mask.width + x) * 4) as usize];
+            pixel[3] = (f32::from(pixel[3]) * f32::from(shape) / 255.0).round() as u8;
+        }
+        self.portraits.insert(fighter, self.textures.len());
+        self.textures.push(image);
+    }
+
+    /// Reads the picture of a fighter from its character's `.emb` and adds it.
+    ///
+    /// Created characters have no picture: the game renders them instead.
+    pub fn read_portrait(
+        &mut self,
+        fighter: u32,
+        images: &CharaImages,
+        (chara, costume): (u32, u32),
+        emb: &[u8],
+    ) -> Result<(), String> {
+        let failed = |e: toki_formats::FormatError| e.to_string();
+        let entries = Emb::parse(emb).map_err(failed)?.entries;
+        // Transformations are not in the engine yet.
+        let image = images.image(chara, costume, -1);
+        let entry = entries
+            .get(image)
+            .ok_or_else(|| format!("no picture {image}"))?;
+        self.set_portrait(fighter, decode_dds(&entry.data).map_err(failed)?);
+        Ok(())
+    }
+
+    pub fn texture_sizes(&self) -> Vec<[u32; 2]> {
+        self.textures.iter().map(|t| [t.width, t.height]).collect()
+    }
+}
+
+/// What the bars show of a fighter.
+#[derive(Debug, Clone, PartialEq)]
+struct Values {
+    fighter: u32,
+    name: String,
+    health: f32,
+    max_health: f32,
+    ki: f32,
+    max_ki: f32,
+    stamina: f32,
+    max_stamina: f32,
+    broken: bool,
+}
+
+impl Values {
+    fn of(f: &Fighter) -> Self {
+        Self {
+            fighter: f.id,
+            name: f.name.to_owned(),
+            health: f.health.max(0.0),
+            max_health: f.max_health.max(0.0),
+            ki: f.ki,
+            max_ki: f.max_ki,
+            stamina: f.stamina,
+            max_stamina: f.max_stamina,
+            broken: f.stats.is_stamina_broken(),
+        }
+    }
+}
+
+/// An effect that plays once: the ticks since it began.
+type Effect = Option<f32>;
+
+/// Moves an effect on, and drops it after its last frame.
+fn advance(effect: &mut Effect, ticks: f32, frames: i32) {
+    *effect = effect.map(|t| t + ticks).filter(|t| *t < frames as f32);
+}
+
+/// The full segments of a ki or stamina bar, and the effect of a new one.
+#[derive(Debug, Clone, Default)]
+struct Segments {
+    full: i32,
+    gain: Effect,
+}
+
+impl Segments {
+    fn new(value: f32) -> Self {
+        Self {
+            full: full_segments(value),
+            gain: None,
+        }
+    }
+
+    fn update(&mut self, value: f32, quiet: bool) {
+        let full = full_segments(value);
+        if full > self.full && !quiet {
+            self.gain = Some(0.0);
+        } else if full < self.full {
+            self.gain = None;
+        }
+        self.full = full;
+    }
+}
+
+/// One fighter's gauges on the screen.
+#[derive(Debug, Clone)]
+struct Gauge {
+    side: Side,
+    fighter: usize,
+    values: Values,
+    /// Health before the last hits, and the ticks until the mark goes.
+    trail: f32,
+    trail_ticks: f32,
+    /// The bar turns white for a moment when hit.
+    flash: Effect,
+    ki: Segments,
+    stamina: Segments,
+    break_in: Effect,
+    break_out: Effect,
+    /// Ticks since the fighter was knocked out.
+    ko: f32,
+    /// Frame of the sliding in and out.
+    inout: f32,
+    leaving: bool,
+    clock: f32,
+}
+
+/// The frames of a health bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HealthBar {
+    /// Frame of the first bar, 0 to the whole length.
+    frame: f32,
+    /// Bars behind the first one.
+    below: i32,
+    color: i32,
+}
+
+/// Rounds like the game: half up.
+fn round(v: f32) -> f32 {
+    (v + 0.5).floor()
+}
+
+/// The length of a health bar. Up to one bar of health it depends on how much.
+fn health_length(max: f32) -> f32 {
+    if max >= HEALTH_PER_BAR {
+        return FULL_LENGTH;
+    }
+    let share = (max - 200.0) / (HEALTH_PER_BAR - 200.0);
+    100.0 / 3.0 + round((share * 200.0 / 3.0).clamp(0.0, 200.0 / 3.0))
+}
+
+fn health_bar(health: f32, max: f32) -> HealthBar {
+    let length = health_length(max);
+    let mut below = (health / HEALTH_PER_BAR).floor() as i32;
+    let mut rest = health % HEALTH_PER_BAR;
+    if rest == 0.0 && health > 0.0 {
+        rest = HEALTH_PER_BAR.min(max);
+        below -= 1;
+    }
+    let frame = if health <= 0.0 {
+        0.0
+    } else {
+        let share = rest / HEALTH_PER_BAR.min(max.max(1.0));
+        round((share * length).clamp(1.0, length))
+    };
+    HealthBar {
+        frame,
+        below: below.max(0),
+        color: if health >= max {
+            0
+        } else {
+            bar_color(below.max(0))
+        },
+    }
+}
+
+fn bar_color(below: i32) -> i32 {
+    below % BAR_COLORS + 1
+}
+
+/// The colour of the bar behind one with `below` bars behind it.
+fn color_below(below: i32) -> i32 {
+    bar_color(below - 1 + BAR_COLORS)
+}
+
+/// Frame of a ki or stamina bar (0x1401e3fc0); `None` for a bar without any.
+fn segment_frame(value: f32, max: f32, longest: f32) -> Option<f32> {
+    if max <= 0.0 {
+        return None;
+    }
+    if value <= 0.0 {
+        return Some(0.0);
+    }
+    Some(round(value.max(1.0).min(longest)))
+}
+
+fn full_segments(value: f32) -> i32 {
+    (value / SEGMENT).floor().max(0.0) as i32
+}
+
+impl Gauge {
+    fn new(side: Side, fighter: usize, values: Values) -> Self {
+        Self {
+            side,
+            fighter,
+            trail: values.health,
+            trail_ticks: 0.0,
+            flash: None,
+            ki: Segments::new(values.ki),
+            stamina: Segments::new(values.stamina),
+            break_in: None,
+            break_out: None,
+            ko: 0.0,
+            inout: 0.0,
+            leaving: false,
+            clock: 0.0,
+            values,
+        }
+    }
+
+    fn update(&mut self, art: &GaugeArt, ticks: f32, new: Values) {
+        let frames = |node| art.ems.frame_count(node);
+        let nodes = &art.sides[self.side as usize];
+        self.clock += ticks;
+        self.inout = if self.leaving {
+            self.inout.max(INOUT_OUT) + ticks
+        } else {
+            (self.inout + ticks).min(INOUT_IN)
+        };
+        advance(&mut self.flash, ticks, frames(art.flash));
+        advance(&mut self.ki.gain, ticks, frames(nodes.ki.gain));
+        advance(&mut self.stamina.gain, ticks, frames(nodes.stamina.gain));
+        advance(&mut self.break_in, ticks, frames(nodes.break_in));
+        advance(&mut self.break_out, ticks, frames(nodes.break_out));
+
+        if new.health < self.values.health {
+            self.flash = Some(0.0);
+            self.trail_ticks = TRAIL_TICKS;
+        } else {
+            self.trail_ticks -= ticks;
+        }
+        // The mark just goes. The exe also places the sprites `DAMAGE_1` to
+        // `DAMAGE_3` over the lost span, but its drawing (0x1401e4cf0) leaves
+        // them out.
+        if self.trail - new.health <= TRAIL_MINIMUM || self.trail_ticks < 0.0 {
+            self.trail = new.health;
+        }
+        self.ko = if new.health > 0.0 {
+            0.0
+        } else {
+            self.ko + ticks
+        };
+
+        self.ki.update(new.ki, false);
+        self.stamina.update(new.stamina, new.broken);
+        if new.broken != self.values.broken {
+            let began = Some(0.0);
+            (self.break_in, self.break_out) = if new.broken {
+                (began, None)
+            } else {
+                (None, began)
+            };
+        }
+        self.values = new;
+    }
+
+    fn has_left(&self, art: &GaugeArt) -> bool {
+        let inout = art.sides[self.side as usize].inout;
+        self.inout >= art.ems.frame_count(inout) as f32
+    }
+
+    /// `pose` with the sliding in and out.
+    fn slide(&self, art: &GaugeArt, pose: Pose) -> Pose {
+        let inout = art.sides[self.side as usize].inout;
+        let (place, alpha) = art.ems.place(inout, self.inout);
+        Pose {
+            offset: [pose.offset[0] + place[0], pose.offset[1] + place[1]],
+            alpha: pose.alpha * alpha,
+            ..pose
+        }
+    }
+
+    /// The sprites, in no order and in the layout's pixels.
+    fn sprites(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Vec<Sprite> {
+        let nodes = &art.sides[self.side as usize];
+        let v = &self.values;
+        let mut out = Vec::new();
+        let mut draw = |node: usize, pose: Pose| {
+            art.ems.draw(node, &self.slide(art, pose), sizes, &mut out);
+        };
+
+        let length = health_length(v.max_health);
+        draw(nodes.plate, Pose::at(length));
+        let bar = health_bar(v.health, v.max_health);
+        let fade = self.flash.map_or([0.0; 4], |t| art.ems.fade(art.flash, t));
+        let colored = |frame: f32, color: i32| Pose {
+            cell_frame: Some(color as f32),
+            fade,
+            ..Pose::at(frame)
+        };
+        if bar.below > 0 {
+            draw(nodes.health_below, colored(length, color_below(bar.below)));
+        }
+        if self.trail > v.health {
+            draw(nodes.trail, Pose::at(self.trail_frame(self.trail)));
+        }
+        draw(nodes.health, colored(bar.frame, bar.color));
+        if let Some(pinch) = nodes.pinch
+            && v.health > 0.0
+            && v.health <= v.max_health * PINCH
+        {
+            draw(
+                pinch,
+                Pose {
+                    material_frame: Some(self.clock),
+                    ..Pose::at(length)
+                },
+            );
+        }
+        if v.health <= 0.0 {
+            draw(nodes.ko, Pose::at(self.ko));
+        }
+
+        for (nodes, segments, value, max) in [
+            (&nodes.ki, &self.ki, v.ki, v.max_ki),
+            (&nodes.stamina, &self.stamina, v.stamina, v.max_stamina),
+        ] {
+            let is_broken = v.broken && std::ptr::eq(segments, &self.stamina);
+            let per_frame = SEGMENT / SEGMENT_LENGTH;
+            let Some(plate) = segment_frame(max / per_frame, max, FULL_SEGMENTS) else {
+                continue;
+            };
+            draw(nodes.plate, Pose::at(plate));
+            let filled = |value: f32| segment_frame(value / per_frame, max, plate).map(Pose::at);
+            let all = if is_broken {
+                art.sides[self.side as usize].broken
+            } else {
+                nodes.dim
+            };
+            if let Some(pose) = filled(value) {
+                draw(all, pose);
+            }
+            if is_broken {
+                continue;
+            }
+            if let Some(pose) = filled(segments.full as f32 * SEGMENT) {
+                draw(nodes.full, pose);
+            }
+            if let Some(t) = segments.gain {
+                let at = (segments.full - 1) as f32;
+                let (place, _) = art.ems.place(nodes.gain_place, at);
+                draw(
+                    nodes.gain,
+                    Pose {
+                        offset: [place[0], place[1]],
+                        ..Pose::at(t)
+                    },
+                );
+            }
+        }
+        if let Some(t) = self.break_in {
+            draw(nodes.break_in, Pose::at(t));
+        }
+        if let Some(t) = self.break_out {
+            draw(nodes.break_out, Pose::at(t));
+        }
+        out.extend(self.portrait(art, sizes));
+        out
+    }
+
+    /// The fighter's picture, over everything else.
+    fn portrait(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<Sprite> {
+        let nodes = art.sides[self.side as usize].portrait?;
+        let texture = *art.portraits.get(&self.values.fighter)?;
+        let [width, height] = sizes[texture].map(|v| v as f32);
+        let half = [PORTRAIT_WIDTH / 2.0, PORTRAIT_WIDTH / 2.0 * height / width];
+        let places = nodes.map(|node| art.ems.place(node, 0.0).0);
+        let slide = self.slide(art, Pose::default());
+        let [x, y] = [0, 1].map(|i| places[0][i] + places[1][i] + slide.offset[i]);
+        let ([left, right], [top, bottom]) =
+            ([x - half[0], x + half[0]], [y - half[1], y + half[1]]);
+        Some(Sprite {
+            corners: [[left, top], [right, top], [left, bottom], [right, bottom]],
+            z: f32::NEG_INFINITY,
+            texture: Some(texture),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            clamp: [true; 2],
+            point: false,
+            colors: [[1.0, 1.0, 1.0, slide.alpha]; 4],
+            fade: [0.0; 4],
+            blend: Blend::Alpha,
+        })
+    }
+
+    /// Frame of the mark for lost health: the whole bar when it reaches into
+    /// one of the bars before.
+    fn trail_frame(&self, trail: f32) -> f32 {
+        let health = self.values.health;
+        let max = self.values.max_health;
+        let (old, new) = (health_bar(trail, max), health_bar(health, max));
+        if old.below > new.below {
+            health_length(max)
+        } else {
+            old.frame
+        }
+    }
+
+    /// How far a bar reaches from its fighter's side of the screen.
+    fn edge(&self, art: &GaugeArt, sizes: &[[u32; 2]], node: usize, pose: Pose) -> f32 {
+        let [left, right] = span(art, sizes, node, pose);
+        match self.side {
+            Side::Left => right,
+            Side::Right => left,
+        }
+    }
+
+    /// The middle of the whole health bar.
+    fn bar_middle(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> (f32, f32) {
+        let nodes = &art.sides[self.side as usize];
+        let pose = Pose::at(health_length(self.values.max_health));
+        let [left, right] = span(art, sizes, nodes.health, pose);
+        let y = middle_y(art, sizes, nodes.health, pose);
+        ((left + right) / 2.0, y)
+    }
+
+    /// The name and the exact numbers: health on its bar, the others beside.
+    fn text(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Vec<HudText> {
+        let nodes = &art.sides[self.side as usize];
+        let v = &self.values;
+        let shift = self.slide(art, Pose::default()).offset[0];
+        let outwards = match self.side {
+            Side::Left => Align::Left,
+            Side::Right => Align::Right,
+        };
+        let line = |x: f32, y: f32, align: Align, text: String| HudText {
+            place: HudPlace::Layout {
+                side: self.side,
+                x: x + shift,
+                y,
+                align,
+            },
+            lines: vec![text],
+        };
+
+        let mut text = Vec::new();
+        let name = Pose::default();
+        let mut sprites = Vec::new();
+        art.ems.draw(nodes.name, &name, sizes, &mut sprites);
+        if let Some(s) = sprites.first() {
+            let start = match self.side {
+                Side::Left => s.corners[0][0],
+                Side::Right => s.corners[1][0],
+            };
+            let middle = (s.corners[0][1] + s.corners[2][1]) / 2.0;
+            text.push(line(start, middle, outwards, v.name.clone()));
+        }
+        let (x, y) = self.bar_middle(art, sizes);
+        text.push(line(
+            x,
+            y,
+            Align::Center,
+            hud::health_text(v.health, v.max_health),
+        ));
+        for (nodes, value, max) in [
+            (&nodes.ki, v.ki, v.max_ki),
+            (&nodes.stamina, v.stamina, v.max_stamina),
+        ] {
+            let frame = max / SEGMENT * SEGMENT_LENGTH;
+            let Some(frame) = segment_frame(frame, max, FULL_SEGMENTS) else {
+                continue;
+            };
+            let end = self.edge(art, sizes, nodes.dim, Pose::at(frame));
+            let gap = match self.side {
+                Side::Left => NUMBER_GAP,
+                Side::Right => -NUMBER_GAP,
+            };
+            let y = middle_y(art, sizes, nodes.dim, Pose::at(frame));
+            text.push(line(end + gap, y, outwards, hud::gauge_text(value, max)));
+        }
+        text
+    }
+}
+
+/// The sprites of a tree that show: not those without a picture, or squeezed
+/// to nothing.
+fn pictures(art: &GaugeArt, sizes: &[[u32; 2]], node: usize, pose: Pose) -> Vec<Sprite> {
+    let mut sprites = Vec::new();
+    art.ems.draw(node, &pose, sizes, &mut sprites);
+    let is_flat = |s: &Sprite, axis: usize| {
+        let [low, high] = extent(std::slice::from_ref(s), axis);
+        high - low < 0.5
+    };
+    sprites.retain(|s| s.uv != [0.0; 4] && !is_flat(s, 0) && !is_flat(s, 1));
+    sprites
+}
+
+/// The leftmost and rightmost pixel of a tree.
+fn span(art: &GaugeArt, sizes: &[[u32; 2]], node: usize, pose: Pose) -> [f32; 2] {
+    extent(&pictures(art, sizes, node, pose), 0)
+}
+
+fn middle_y(art: &GaugeArt, sizes: &[[u32; 2]], node: usize, pose: Pose) -> f32 {
+    let [top, bottom] = extent(&pictures(art, sizes, node, pose), 1);
+    (top + bottom) / 2.0
+}
+
+fn extent(sprites: &[Sprite], axis: usize) -> [f32; 2] {
+    let values = sprites.iter().flat_map(|s| s.corners).map(|c| c[axis]);
+    let [low, high] = values.fold([f32::MAX, f32::MIN], |[low, high], v| {
+        [low.min(v), high.max(v)]
+    });
+    if low > high { [0.0; 2] } else { [low, high] }
+}
+
+/// The bars of the player and of its target.
+pub struct Gauges {
+    art: GaugeArt,
+    sizes: Vec<[u32; 2]>,
+    tick: u64,
+    player: Option<Gauge>,
+    target: Option<Gauge>,
+}
+
+impl Gauges {
+    pub fn new(art: GaugeArt) -> Self {
+        Self {
+            sizes: art.texture_sizes(),
+            art,
+            tick: 0,
+            player: None,
+            target: None,
+        }
+    }
+
+    /// Brings the bars to the battle as it is now. `player` is the fighter
+    /// that this screen belongs to.
+    pub fn update(&mut self, world: &BattleWorld, player: usize) {
+        // A rollback can step back a little; the bars wait until it caught up.
+        if world.tick.abs_diff(self.tick) > LONGEST_GAP {
+            (self.player, self.target) = (None, None);
+        }
+        let ticks = world.tick.saturating_sub(self.tick) as f32;
+        self.tick = world.tick;
+
+        let art = &self.art;
+        let target = world.lock_target_of(player);
+        for (gauge, side, wanted) in [
+            (&mut self.player, Side::Left, Some(player)),
+            (&mut self.target, Side::Right, target),
+        ] {
+            let now = wanted.and_then(|i| Some((i, Values::of(world.fighters.get(i)?))));
+            match (gauge.as_mut(), now) {
+                (Some(g), Some((fighter, values))) if g.fighter == fighter => {
+                    if g.leaving {
+                        (g.leaving, g.inout) = (false, 0.0);
+                    }
+                    g.update(art, ticks, values);
+                }
+                (_, Some((fighter, values))) => {
+                    *gauge = Some(Gauge::new(side, fighter, values));
+                }
+                (Some(g), None) => {
+                    g.leaving = true;
+                    let last = world.fighters.get(g.fighter).map(Values::of);
+                    let values = last.unwrap_or_else(|| g.values.clone());
+                    g.update(art, ticks, values);
+                    if g.has_left(art) {
+                        *gauge = None;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    fn shown(&self) -> impl Iterator<Item = &Gauge> {
+        self.player.iter().chain(&self.target)
+    }
+
+    /// The sprites in drawing order, in pixels of a screen of this size.
+    pub fn sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
+        let mut all = Vec::new();
+        for gauge in self.shown() {
+            let mut sprites = gauge.sprites(&self.art, &self.sizes);
+            for corner in sprites.iter_mut().flat_map(|s| &mut s.corners) {
+                *corner = hud::to_screen(*corner, gauge.side, size);
+            }
+            all.append(&mut sprites);
+        }
+        sort_sprites(&mut all);
+        all
+    }
+
+    /// The names and the exact numbers.
+    pub fn text(&self) -> Vec<HudText> {
+        let gauges = self.shown().filter(|g| !g.leaving);
+        gauges
+            .flat_map(|g| g.text(&self.art, &self.sizes))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_is_split_into_bars() {
+        let bar = |health| {
+            let b = health_bar(health, 4995.0);
+            (b.frame, b.below, b.color)
+        };
+        // Full health has its own colour.
+        assert_eq!(bar(4995.0), (100.0, 4, 0));
+        assert_eq!(bar(4500.0), (50.0, 4, 5));
+        // A whole number of bars shows the last of them full.
+        assert_eq!(bar(4000.0), (100.0, 3, 4));
+        assert_eq!(bar(999.0), (100.0, 0, 1));
+        // Anything left shows.
+        assert_eq!(bar(0.5), (1.0, 0, 1));
+        assert_eq!(bar(0.0), (0.0, 0, 1));
+        // Behind the bar with colour 5 lies the one with colour 4; the
+        // colours start over after 9.
+        assert_eq!(color_below(4), 4);
+        assert_eq!(color_below(9), 9);
+    }
+
+    #[test]
+    fn little_health_makes_a_short_bar() {
+        assert_eq!(health_length(4000.0), 100.0);
+        assert_eq!(health_length(1000.0), 100.0);
+        assert!((health_length(600.0) - 66.33).abs() < 0.01);
+        assert!((health_length(50.0) - 33.33).abs() < 0.01);
+        assert_eq!(health_bar(300.0, 600.0).frame, 33.0);
+    }
+
+    #[test]
+    fn segments_fill_ten_frames_each() {
+        assert_eq!(segment_frame(119.4, 1194.0, 150.0), Some(119.0));
+        assert_eq!(segment_frame(0.2, 1194.0, 119.0), Some(1.0));
+        assert_eq!(segment_frame(0.0, 1194.0, 119.0), Some(0.0));
+        assert_eq!(segment_frame(200.0, 1500.0, 150.0), Some(150.0));
+        assert_eq!(segment_frame(5.0, 0.0, 150.0), None);
+        assert_eq!(full_segments(299.9), 2);
+    }
+
+    /// Art with all the nodes and nothing on them.
+    fn empty_art() -> GaugeArt {
+        let mut names: Vec<String> = ["OWN", "TAR"]
+            .iter()
+            .flat_map(|side| {
+                let parts = "PLT HP HP_GRAY DM_BACK KO GP_BREAK MP_PLT MP2 MP MP_MAX \
+                             BASE_MP_MAX GP_PLT GP2 GP GP_MAX BASE_GP_MAX";
+                let parts = parts.split_whitespace();
+                parts.map(move |part| format!("{side}_{part}"))
+            })
+            .collect();
+        let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
+                      OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT";
+        names.extend(others.split_whitespace().map(str::to_owned));
+
+        let mut file = vec![0u8; 0x20];
+        file[..4].copy_from_slice(b"#EMS");
+        file[0xC] = names.len() as u8;
+        file[0x14] = 0x20;
+        let nodes = 0x20 + names.len() * 4;
+        for i in 0..names.len() {
+            file.extend(((nodes + i * 0x40) as u32).to_le_bytes());
+        }
+        for name in &names {
+            let mut node = [0u8; 0x40];
+            node[0x20..][..name.len()].copy_from_slice(name.as_bytes());
+            file.extend(node);
+        }
+        GaugeArt::new(Ems::parse(&file).unwrap(), Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn lost_health_stays_marked_until_two_seconds_after_the_last_hit() {
+        let mut world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(empty_art());
+        let mut after = |ticks, damage: f32| {
+            world.tick += ticks;
+            world.fighters[0].health -= damage;
+            gauges.update(&world, 0);
+            let gauge = gauges.player.as_ref().unwrap();
+            gauge.trail - gauge.values.health
+        };
+        assert_eq!(after(0, 0.0), 0.0);
+        assert_eq!(after(1, 50.0), 50.0);
+        assert_eq!(after(100, 30.0), 80.0);
+        assert_eq!(after(119, 0.0), 80.0);
+        assert_eq!(after(2, 0.0), 0.0);
+        // Healing moves the mark along at once.
+        assert_eq!(after(1, -40.0), 0.0);
+        // The same tick again, or one that a rollback went back to, changes
+        // nothing.
+        assert_eq!(after(1, 50.0), 50.0);
+        assert_eq!(after(0, 0.0), 50.0);
+    }
+
+    #[test]
+    fn the_target_shows_only_while_there_is_one() {
+        let mut world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(empty_art());
+        gauges.update(&world, 1);
+        let fighters = |g: &Gauges| g.shown().map(|g| g.fighter).collect::<Vec<_>>();
+        // The other machine of an online battle sees it from its own side.
+        assert_eq!(fighters(&gauges), [1, 0]);
+        gauges.update(&world, 0);
+        assert_eq!(fighters(&gauges), [0, 1]);
+        world.lock_on_target = None;
+        world.tick += 1;
+        gauges.update(&world, 0);
+        assert_eq!(fighters(&gauges), [0]);
+    }
+
+    #[test]
+    fn only_the_player_has_a_portrait_and_it_is_on_top() {
+        let image = |rgba: [u8; 4]| RgbaImage {
+            width: 2,
+            height: 1,
+            mips: vec![[[0, 0, 0, 255], rgba].concat()],
+        };
+        let mut art = empty_art();
+        // Red gives the shape.
+        art.textures = vec![image([128, 255, 255, 255]); 3];
+        art.set_portrait(0, image([9, 8, 7, 200]));
+        art.set_portrait(1, image([9, 8, 7, 200]));
+        assert_eq!(art.textures[3].mips[0], [0, 0, 0, 0, 9, 8, 7, 100]);
+
+        let world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(art);
+        for (player, texture) in [(0, 3), (1, 4)] {
+            gauges.update(&world, player);
+            let shown = gauges.sprites((1280, 720));
+            let portraits: Vec<_> = shown.iter().filter_map(|s| s.texture).collect();
+            assert_eq!(portraits, [texture]);
+            let [a, _, _, d] = shown.last().unwrap().corners;
+            assert_eq!([d[0] - a[0], d[1] - a[1]], [256.0, 128.0]);
+        }
+    }
+
+    #[test]
+    fn a_new_segment_plays_its_effect() {
+        let mut s = Segments::new(150.0);
+        s.update(199.0, false);
+        assert_eq!(s.gain, None);
+        s.update(200.0, false);
+        assert_eq!((s.full, s.gain), (2, Some(0.0)));
+        s.update(100.0, false);
+        assert_eq!((s.full, s.gain), (1, None));
+        // Stamina that comes back after a break does not count.
+        s.update(500.0, true);
+        assert_eq!((s.full, s.gain), (5, None));
+    }
+}

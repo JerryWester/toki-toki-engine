@@ -24,11 +24,11 @@
 //! of some modes. See `docs/PLACEHOLDERS.md`.
 
 use std::collections::BTreeMap;
-use std::f32::consts::{FRAC_PI_4, FRAC_PI_6, PI};
+use std::f32::consts::PI;
 use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec3};
-use toki_formats::bac::{BacMobStatusFlags, BacProjectile, projectile_flags};
+use toki_formats::bac::{BacProjectile, projectile_flags};
 use toki_formats::bdm::{BdmFile, BdmHitEffect};
 use toki_formats::bsa::{
     BsaClash, BsaCondition, BsaEntry, BsaFile, BsaHit, BsaHp, BsaItems, BsaMove, BsaShape,
@@ -38,10 +38,11 @@ use toki_formats::collision::layer as stage_layer;
 use toki_formats::ean::quat_from_euler;
 
 use crate::checksum::{Checksum, StateHasher};
+use crate::clash::{self, LostShot};
 use crate::fighter::{Fighter, Team};
 use crate::hit::{BodyPart, HitShape, NO_TARGET, layer};
-use crate::mob_action::Trigger;
 use crate::mob_state::MobStateId;
+use crate::pose::SLOT_CHEST;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIXED_DT, math};
 
@@ -53,8 +54,6 @@ const RANGE: f32 = 200.0;
 const DEFAULT_MAX: usize = 36;
 /// Counters of hits per shot.
 const ATTRIBUTES: usize = 8;
-/// Body slot of the chest, the middle of a fighter.
-const SLOT_CHEST: u16 = 1;
 /// Largest body slot; a larger `node` means none.
 const LAST_SLOT: u8 = 0x22;
 /// From this strength on nothing deflects a shot.
@@ -156,11 +155,6 @@ pub(crate) struct Shooting {
     /// `Mob +0x64 & 1`: ki blasts can be fired.
     pub ready: bool,
     ready_count: i32,
-    /// [`BacMobStatusFlags`] of the action, as `Mob +0x54` has them.
-    aim_flags: u16,
-    aim_point: Option<Vec3>,
-    /// How far the upper body bends up or down to the target (`Mob +0x22d8`).
-    pub aim_pitch: f32,
 }
 
 impl Shooting {
@@ -169,7 +163,6 @@ impl Shooting {
         self.links.clear();
         self.near = false;
         self.caught = false;
-        self.aim_flags = 0;
     }
 
     /// The counter `m_sub1fd0 +0x2f0`: ki blasts have to wait at first.
@@ -359,6 +352,8 @@ pub struct Shot {
     pub attack: f32,
     deflected: bool,
     absorbed: bool,
+    /// Strength of the hit that last lost to another shot, and where.
+    lost_to_shot: Option<(i16, Vec3)>,
 }
 
 /// What a shot asks of the others.
@@ -380,6 +375,7 @@ struct Scene<'a> {
     listed: Vec<(usize, i32)>,
     volumes: Vec<ShotVolume>,
     times: Vec<TimeChange>,
+    lost: Vec<LostShot>,
 }
 
 /// The bone of a `node`, if it names one.
@@ -414,7 +410,7 @@ fn turn_between(from: Vec3, to: Vec3) -> Quat {
     Quat::from_xyzw(axis.x, axis.y, axis.z, from.dot(half))
 }
 
-fn slerp(from: Quat, to: Quat, rate: f32) -> Quat {
+pub(crate) fn slerp(from: Quat, to: Quat, rate: f32) -> Quat {
     if rate <= 0.0 {
         return from;
     }
@@ -502,6 +498,7 @@ impl Shot {
             attack: fighter.shot_attack(),
             deflected: false,
             absorbed: false,
+            lost_to_shot: None,
         };
         shot.start_entry(entry);
         shot
@@ -707,7 +704,7 @@ impl Shot {
                 3 => {
                     let [x, y, z] = item.angles;
                     let mut way = euler(x, y, z) * owner.orientation() * Vec3::NEG_Z;
-                    way.y += owner.shooting.aim_pitch;
+                    way.y += owner.aim.pitch;
                     Some(way)
                 }
                 _ => None,
@@ -863,6 +860,17 @@ impl Shot {
         if used_up && self.attributes.iter().any(|a| a.max != -1) {
             self.flags = (self.flags & !run::HOMING) | run::USED_UP;
             if self.flags & run::LOST != 0 || ends_on_hit {
+                if self.flags & run::LOST != 0
+                    && let Some((power, point)) = self.lost_to_shot
+                    && power >= clash::MIN_POWER
+                {
+                    scene.lost.push(LostShot {
+                        shot: self.id,
+                        owner: self.owner,
+                        power,
+                        point,
+                    });
+                }
                 self.flags &= !run::LOOKING;
                 return true;
             }
@@ -1676,8 +1684,13 @@ impl Shot {
         if item.power > other.power
             || (item.power == other.power && (self.deflected || other_deflected))
         {
+            self.lost_to_shot = None;
             return;
         }
+        // The strongest ones leave no clash with a weaker shot.
+        const NO_CLASH: i16 = 1500;
+        let swept_away = item.power < other.power && other.power >= NO_CLASH;
+        self.lost_to_shot = (!swept_away).then_some((item.power, point));
         self.flags |= run::LOST;
         self.mark_attribute(item);
     }
@@ -1791,47 +1804,6 @@ impl Fighter {
         });
     }
 
-    /// BAC type 0x0E: how the upper body follows the target.
-    pub(crate) fn run_status_flags(&mut self, item: &BacMobStatusFlags, trigger: Trigger) {
-        let flags = &mut self.shooting.aim_flags;
-        match trigger {
-            Trigger::Enter | Trigger::Stay => *flags |= item.flags as u16,
-            _ => *flags &= !(item.flags as u16),
-        }
-    }
-
-    /// `Chara::vf92`: bends the upper body up or down to the target. Only the
-    /// shots know of it here; the drawn body does not bend.
-    pub(crate) fn update_aim(&mut self) {
-        const FOLLOWS: u16 = 0x2;
-        const FIXED: u16 = 0x10;
-        const ON_GROUND: u16 = 0x1f;
-        const IN_AIR: u16 = 0x1d;
-        /// 30 degrees down, 45 up.
-        const LIMITS: (f32, f32) = (-FRAC_PI_6, FRAC_PI_4);
-        /// Share of the way to the target per frame.
-        const EASE: f32 = 0.4;
-        let mask = if self.in_air() { IN_AIR } else { ON_GROUND };
-        let flags = self.shooting.aim_flags & mask;
-        let Some(target) = self.target else {
-            self.shooting.aim_point = None;
-            self.shooting.aim_pitch = 0.0;
-            return;
-        };
-        if flags & FIXED != 0 {
-            return;
-        }
-        let old = self.shooting.aim_point.unwrap_or(target.center);
-        let point = target.center * EASE + old * (1.0 - EASE);
-        self.shooting.aim_point = Some(point);
-        self.shooting.aim_pitch = if flags & FOLLOWS != 0 {
-            let way = (point - self.center()).normalize_or_zero();
-            math::asin(way.y.clamp(-1.0, 1.0)).clamp(LIMITS.0, LIMITS.1)
-        } else {
-            0.0
-        };
-    }
-
     /// `Mob::GetCenterPos`: the chest.
     pub fn center(&self) -> Vec3 {
         if self.mob_action.slot_transform(SLOT_CHEST).is_some() {
@@ -1849,8 +1821,8 @@ impl Fighter {
 
 impl BattleWorld {
     /// `Shot::Manager`: starts the shots that the actions asked for, runs all
-    /// of them and returns their volumes.
-    pub(crate) fn update_shots(&mut self) -> Vec<ShotVolume> {
+    /// of them and returns their volumes, and those that lost to another shot.
+    pub(crate) fn update_shots(&mut self) -> (Vec<ShotVolume>, Vec<LostShot>) {
         self.shot_events.clear();
         for owner in 0..self.fighters.len() {
             for request in std::mem::take(&mut self.fighters[owner].shooting.requests) {
@@ -1870,6 +1842,7 @@ impl BattleWorld {
             listed,
             volumes: Vec::new(),
             times: Vec::new(),
+            lost: Vec::new(),
         };
         // The ones that went away in the last tick.
         let events = &mut scene.world.shot_events;
@@ -1885,7 +1858,7 @@ impl BattleWorld {
                 change.apply(&mut shots);
             }
         }
-        let volumes = scene.volumes;
+        let (volumes, lost) = (scene.volumes, scene.lost);
         self.shots = shots;
         for (i, f) in self.fighters.iter_mut().enumerate() {
             let listed = |s: &&Shot| s.owner == i && s.in_list && !s.is_over();
@@ -1897,7 +1870,7 @@ impl BattleWorld {
                     .map(|s| (s.skill_slot, s.entry)),
             );
         }
-        volumes
+        (volumes, lost)
     }
 
     /// The item part of `MobAction::vf15`.
@@ -2115,9 +2088,6 @@ impl Checksum for Shooting {
             caught,
             ready,
             ready_count,
-            aim_flags,
-            aim_point,
-            aim_pitch,
         } = self;
         for r in requests {
             hash_spawn(&Some(r.item), h);
@@ -2133,9 +2103,6 @@ impl Checksum for Shooting {
         caught.checksum(h);
         ready.checksum(h);
         ready_count.checksum(h);
-        aim_flags.checksum(h);
-        aim_point.checksum(h);
-        aim_pitch.checksum(h);
     }
 }
 
@@ -2268,6 +2235,7 @@ impl Checksum for Shot {
             attack,
             deflected,
             absorbed,
+            lost_to_shot,
         } = self;
         id.checksum(h);
         bank.checksum(h);
@@ -2321,6 +2289,11 @@ impl Checksum for Shot {
         attack.checksum(h);
         deflected.checksum(h);
         absorbed.checksum(h);
+        lost_to_shot.is_some().checksum(h);
+        if let Some((power, point)) = lost_to_shot {
+            power.checksum(h);
+            point.checksum(h);
+        }
     }
 }
 
@@ -2489,6 +2462,84 @@ mod tests {
                 .map(|s| s.owner)
                 .collect();
             assert_eq!(balls, left);
+        }
+    }
+
+    /// Balls of this strength shot at each other, up to where they meet.
+    fn balls_meet(gap: f32, power: i16) -> BattleWorld {
+        let set = || {
+            let mut set = demo_bac_set();
+            let mut bsa = demo_bsa();
+            edit_ball(&mut bsa, |hit| hit.power = power);
+            set.set_common_shots(bsa, set.common_shots.as_ref().unwrap().bdm.clone());
+            set
+        };
+        let mut w = duel(gap, [set(), set()]);
+        act(&mut w, 0, BALL);
+        act(&mut w, 1, BALL);
+        until(&mut w, |w| w.shots.len() == 2);
+        until(&mut w, |w| {
+            w.shots.iter().any(|s| s.entry == demo_shot::BLAST)
+        });
+        w
+    }
+
+    fn clash_effects(w: &BattleWorld) -> usize {
+        w.shot_events
+            .iter()
+            .filter(|e| matches!(e, ShotEvent::Contact { effect, .. } if effect.effect_id == 98))
+            .count()
+    }
+
+    #[test]
+    fn strong_shots_that_end_each_other_throw_back_who_is_near() {
+        let w = balls_meet(12.4, 100);
+        assert_eq!(clash_effects(&w), 1);
+        for (f, away) in w.fighters.iter().zip([1.0, -1.0]) {
+            assert_eq!(f.health, f.max_health - 50.0);
+            assert_eq!(f.stats.recoverable_hp, 50.0);
+            assert_eq!(f.state.id, MobStateId::BlowDown);
+            assert!(f.move_velocity.z * away > 0.1, "{}", f.move_velocity);
+        }
+        // Out of reach there is only the effect.
+        let w = balls_meet(20.0, 100);
+        assert_eq!(clash_effects(&w), 1);
+        assert!(w.fighters.iter().all(|f| f.health == f.max_health));
+        // Weak ones just end.
+        let w = balls_meet(12.4, 99);
+        assert_eq!(clash_effects(&w), 0);
+        assert!(w.fighters.iter().all(|f| f.health == f.max_health));
+    }
+
+    #[test]
+    fn the_blast_of_a_clash_finishes_nobody_and_minds_armour() {
+        let lost = [0, 1].map(|owner| LostShot {
+            shot: owner as u32,
+            owner,
+            power: 100,
+            point: Vec3::new(3.0, FIGHTER_HALF_HEIGHT, -7.0),
+        });
+        let mut w = duel(6.0, [demo_bac_set(), demo_bac_set()]);
+        w.fighters[0].health = 20.0;
+        w.fighters[1].damage.invincible_frames = 10.0;
+        w.update_clashes(&lost);
+        assert!(w.fighters[0].health > 0.0 && w.fighters[0].health < 1.0);
+        assert!(!w.fighters[0].stats.ko);
+        assert_eq!(w.fighters[1].health, w.fighters[1].max_health);
+        assert_ne!(w.fighters[1].state.id, MobStateId::BlowDown);
+        // The effect waits, the blast does not.
+        w.fighters[1].damage.invincible_frames = 0.0;
+        w.update_clashes(&lost);
+        assert_eq!(clash_effects(&w), 1);
+        assert_eq!(w.fighters[1].health, w.fighters[1].max_health - 50.0);
+        // Not near each other, or not equally strong.
+        for (apart, power) in [(1.0, 100), (0.0, 150)] {
+            let mut w = duel(6.0, [demo_bac_set(), demo_bac_set()]);
+            let mut lost = lost;
+            lost[1].point.x += apart;
+            lost[1].power = power;
+            w.update_clashes(&lost);
+            assert_eq!(clash_effects(&w), 0);
         }
     }
 

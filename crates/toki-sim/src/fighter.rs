@@ -4,6 +4,7 @@ use glam::Vec3;
 use toki_formats::chara_stats::{BattleSetting, CharaStats};
 use toki_formats::collision::layer;
 
+use crate::aim::Aim;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist};
@@ -140,6 +141,8 @@ pub struct Fighter {
     pub hits_dealt: Vec<(u32, u32)>,
     /// What it keeps about its projectiles.
     pub(crate) shooting: Shooting,
+    /// How the upper body follows the target.
+    pub(crate) aim: Aim,
     /// How BAC type `0x17` has the body drawn.
     pub sub_buffer: CharaSubBuffer,
 }
@@ -410,6 +413,7 @@ impl Fighter {
             homebrew: Homebrew::default(),
             hits_dealt: Vec::new(),
             shooting: Shooting::default(),
+            aim: Aim::default(),
             sub_buffer: CharaSubBuffer::default(),
         }
     }
@@ -604,7 +608,6 @@ impl Fighter {
             self.update_state(FIXED_DT);
         }
         self.run_body_items(terrain);
-        self.update_aim();
         self.ease_facing();
     }
 
@@ -818,6 +821,7 @@ impl Checksum for Fighter {
             homebrew,
             hits_dealt,
             shooting,
+            aim,
             sub_buffer,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
@@ -872,6 +876,7 @@ impl Checksum for Fighter {
         homebrew.checksum(h);
         sub_buffer.checksum(h);
         shooting.checksum(h);
+        aim.checksum(h);
         hits_dealt.len().checksum(h);
         for (id, victim) in hits_dealt {
             id.checksum(h);
