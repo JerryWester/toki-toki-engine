@@ -1,6 +1,6 @@
-// Two passes of a battle frame's post-processing. `fs_bright` finds what glows,
-// glare.wgsl blurs it, and `fs_main` screens the result over the scene and
-// applies the stage's colour correction matrix. The scene image holds
+// Three passes of a battle frame's post-processing. `fs_fxaa` smooths edges,
+// `fs_bright` finds what glows, glare.wgsl blurs it, and `fs_main` screens the
+// result over the smoothed scene and applies the stage's colour correction matrix. The scene image holds
 // gamma-space colour like the game's.
 
 struct PostUniform {
@@ -13,6 +13,7 @@ struct PostUniform {
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniform;
+// `fs_main`: the scene after `fs_fxaa`.
 @group(0) @binding(1) var scene_tex: texture_2d<f32>;
 // `fs_bright`: the picture of glow factors. `fs_main`: the blurred bloom.
 @group(0) @binding(2) var glare_tex: texture_2d<f32>;
@@ -67,6 +68,46 @@ fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
     let level = dot(light, vec3<f32>(1.0 / 3.0));
     let kept = max(level - post.glare.y, 0.0) / (level + 1e-6);
     return vec4<f32>(light * kept * glow / 16.0, 1.0);
+}
+
+// Brightness as the game's edge smoothing weighs it.
+fn brightness(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.298912, 0.586611, 0.114478));
+}
+
+// FXAA II: blurs along an edge, not across it. Written after the published
+// algorithm with the numbers of `ps_Fxaa2` in render_pass_x64.dll. Where the
+// four corners are read (vertex shader constants there) is the published
+// default.
+@fragment
+fn fs_fxaa(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(scene_tex));
+    let near = in.uv - 0.75 * texel;
+    let far = in.uv + 0.25 * texel;
+    let nw = brightness(textureSampleLevel(scene_tex, samp, near, 0.0).rgb);
+    let ne = brightness(textureSampleLevel(scene_tex, samp, vec2<f32>(far.x, near.y), 0.0).rgb);
+    let sw = brightness(textureSampleLevel(scene_tex, samp, vec2<f32>(near.x, far.y), 0.0).rgb);
+    let se = brightness(textureSampleLevel(scene_tex, samp, far, 0.0).rgb);
+    let middle = textureSampleLevel(scene_tex, samp, in.uv, 0.0);
+    let m = brightness(middle.rgb);
+
+    let across = vec2<f32>((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+    let calm = max((nw + ne + sw + se) / 32.0, 1.0 / 128.0);
+    let scale = 1.0 / (min(abs(across.x), abs(across.y)) + calm);
+    let along = clamp(across * scale, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
+
+    let inner = 0.5 * (textureSampleLevel(scene_tex, samp, in.uv - along / 6.0, 0.0).rgb
+        + textureSampleLevel(scene_tex, samp, in.uv + along / 6.0, 0.0).rgb);
+    let outer = 0.5 * (textureSampleLevel(scene_tex, samp, in.uv - along * 0.5, 0.0).rgb
+        + textureSampleLevel(scene_tex, samp, in.uv + along * 0.5, 0.0).rgb);
+    let wide = 0.5 * (inner + outer);
+
+    // The wide blur has left the edge when it finds something brighter or
+    // darker than everything around the pixel.
+    let level = brightness(wide);
+    let low = min(m, min(min(nw, ne), min(sw, se)));
+    let high = max(m, max(max(nw, ne), max(sw, se)));
+    return vec4<f32>(select(wide, inner, level < low || level > high), middle.a);
 }
 
 @fragment

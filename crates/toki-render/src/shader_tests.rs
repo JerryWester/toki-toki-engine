@@ -128,3 +128,8 @@ fn sspl_shader_matches_uniform() {
         std::mem::size_of::<crate::sspl::SsplUniform>()
     );
 }
+
+#[test]
+fn low_rez_shader_is_valid() {
+    parse("low_rez.wgsl", include_str!("shaders/low_rez.wgsl"));
+}

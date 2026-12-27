@@ -24,6 +24,7 @@
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume]]
+//! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
 //! toki-cpk ems <path.ems> [node [frame]]
 //! ```
@@ -34,8 +35,9 @@ use std::fs::File;
 use std::io::BufReader;
 
 use toki_formats::bcs::Bcs;
+use toki_formats::bsa::BsaFile;
 use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, chara_model_code, chara_model_spec};
-use toki_formats::chara::CharaDef;
+use toki_formats::chara::{CMN_BSA_PATH, CMN_SHOT_BDM_PATH, CharaDef};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
     costumes,
@@ -686,6 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
+        Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("ems") => {
             let path = args.get(1).ok_or("usage: ems <path.ems> [node [frame]]")?;
@@ -1384,6 +1387,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         e.node.animation.tracks.len(),
                                         e.node.elements.len()
                                     );
+                                    for t in &e.node.animation.tracks {
+                                        println!(
+                                            "        tr clock={} row={} c={} keys={:?}",
+                                            t.clock,
+                                            t.row,
+                                            t.component(),
+                                            t.times.iter().zip(&t.values).collect::<Vec<_>>()
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1442,7 +1454,7 @@ fn print_bsa(
     path: &str,
     wanted: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use toki_formats::bsa::{BsaFile, BsaItems, Timed};
+    use toki_formats::bsa::{BsaItems, Timed};
 
     fn show<T: std::fmt::Debug>(items: &[Timed<T>]) {
         for i in items {
@@ -1484,7 +1496,7 @@ fn print_bsa(
                 BsaItems::Screen(v) => show(v),
                 BsaItems::Hp(v) => show(v),
                 BsaItems::Level(v) => show(v),
-                BsaItems::EffectEnd(v) => show(v),
+                BsaItems::EffectHold(v) => show(v),
                 BsaItems::Time(v) => show(v),
                 BsaItems::Reflect(v) => show(v),
                 BsaItems::Special(v) => show(v),
@@ -1497,7 +1509,7 @@ fn print_bsa(
 
 /// Parses every `.bsa` file in the archive and reports what does not fit.
 fn check_bsa_files(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
-    use toki_formats::bsa::{BsaFile, BsaShape};
+    use toki_formats::bsa::BsaShape;
 
     let paths: Vec<String> = (cpk.toc.with_prefix(""))
         .filter(|e| e.path.to_ascii_lowercase().ends_with(".bsa"))
@@ -1984,6 +1996,152 @@ fn report_skills(
     Ok(())
 }
 
+/// The effects that a skill's files name, by bank and package.
+fn skill_effects(skill: &SkillAsset) -> BTreeMap<(i32, i32), BTreeSet<i32>> {
+    use toki_formats::bac::BacTypeItems;
+
+    let mut found = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut add = |bank: i32, package: i32, effect: i32| {
+        found.entry((bank, package)).or_default().insert(effect);
+    };
+    for items in (skill.bac.iter().flat_map(|b| &b.entries)).flat_map(|e| &e.types) {
+        if let BacTypeItems::Effect(items) = items {
+            for i in items {
+                add(i32::from(i.bank), i.skill_id, i.effect_id);
+            }
+        }
+    }
+    for entry in (skill.bsa.iter().flat_map(|b| &b.entries)).flatten() {
+        for i in entry.effect_starts() {
+            let i = &i.item;
+            add(i.bank.into(), i.package_id.into(), i.effect_id.into());
+        }
+        for i in &entry.stage_effects {
+            add(i.bank.into(), i.package_id.into(), i.effect_id.into());
+        }
+    }
+    for bdm in [&skill.bdm, &skill.shot_bdm].into_iter().flatten() {
+        for data in bdm.entries.iter().flat_map(|e| &e.sub_entries) {
+            for e in data.hit_effects().iter().filter(|e| e.effect_id >= 0) {
+                add(e.bank, e.package_id.into(), e.effect_id.into());
+            }
+        }
+    }
+    found
+}
+
+/// Lists the shots that a costume's skills start, or checks those of every
+/// costume in the game: whose `.bsa` file they name and whether that has the
+/// entry.
+fn report_shots(
+    cpk: &mut CpkReader<BufReader<File>>,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bac::{BacProjectile, BacTypeItems};
+    use toki_sim::ShotBank;
+
+    if let Some(code) = args.first() {
+        let costume = args.get(1).map_or(Ok(0), |s| s.parse())?;
+        for skill in load_skills(cpk, code, costume)?.into_iter().flatten() {
+            println!(
+                "{} id {}, shots {:?}, damage {:?}, effects {:?}",
+                skill.def.name,
+                skill.def.spec.id,
+                skill.def.bsa,
+                skill.def.shot_bdm,
+                skill.def.eepk
+            );
+            for ((bank, package), effects) in skill_effects(&skill) {
+                println!("  effects of bank {bank} package {package}: {effects:?}");
+            }
+            for entry in skill.bac.iter().flat_map(|bac| &bac.entries) {
+                for items in &entry.types {
+                    if let BacTypeItems::Projectile(_) = items {
+                        println!("  entry {}", entry.index);
+                        print_bac_items(items);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let common = ShotBank {
+        category: BacProjectile::COMMON,
+        number: 0,
+        skill_id: -1,
+        bsa: BsaFile::parse(&cpk.read(CMN_BSA_PATH)?)?,
+        bdm: None,
+    };
+    let mut seen = BTreeSet::new();
+    let (mut shots, mut odd) = (0, 0);
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for set in &list.sets {
+        let Some(code) = chara_model_code(&cms, set.chara)? else {
+            continue;
+        };
+        if cpk.toc.find(&CharaDef::bcs_path(&code)).is_none() {
+            continue;
+        }
+        let costume = u32::try_from(set.costume).unwrap_or(0);
+        for skill in load_skills(cpk, &code, costume)?.into_iter().flatten() {
+            if !seen.insert(skill.def.name.clone()) {
+                continue;
+            }
+            let own = ShotBank {
+                category: BacProjectile::category_of(skill.def.kind_index),
+                number: i32::from(skill.def.spec.number),
+                skill_id: i32::from(skill.def.spec.id),
+                bsa: skill.bsa.clone().unwrap_or_default(),
+                bdm: None,
+            };
+            for entry in skill.bac.iter().flat_map(|bac| &bac.entries) {
+                for items in &entry.types {
+                    let BacTypeItems::Projectile(items) = items else {
+                        continue;
+                    };
+                    for i in items {
+                        shots += 1;
+                        let bank = [&own, &common].into_iter().find(|b| b.has(i));
+                        let key = format!(
+                            "category {} {}, place {}, way {}, flags {:#x}",
+                            i.category,
+                            if bank.is_some() {
+                                "found"
+                            } else {
+                                "other skill"
+                            },
+                            i.position_mode,
+                            i.direction_mode,
+                            i.flags
+                        );
+                        *kinds.entry(key).or_default() += 1;
+                        let has = usize::try_from(i.bsa_entry)
+                            .is_ok_and(|id| bank.is_some_and(|b| b.bsa.entry(id).is_some()));
+                        if !has {
+                            odd += 1;
+                            println!(
+                                "{} action {}: category {} skill {} entry {}",
+                                skill.def.name, entry.index, i.category, i.skill_id, i.bsa_entry
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "{shots} shots in {} skills, {odd} neither in the skill's file nor in the common one",
+        seen.len()
+    );
+    for (kind, count) in kinds {
+        println!("{count:5} {kind}");
+    }
+    Ok(())
+}
+
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
 fn report_moves(
@@ -2000,7 +2158,7 @@ fn report_moves(
     use toki_sim::mob_action::{AnimBank, slot};
     use toki_sim::{
         BacSet, BattleWorld, BcmSet, CameraOptions, CameraParams, CameraStage, CameraStick,
-        CameraSystem, FlickAssist, Homebrew, PadLayout, PlayerInput, Rig, buttons,
+        CameraSystem, FlickAssist, Homebrew, PadLayout, Rig, script,
     };
 
     let dir = format!("data/chara/{code}/{code}");
@@ -2025,6 +2183,8 @@ fn report_moves(
     };
     bac.chara_bdm = bdm(&format!("{dir}_PLAYER.bdm"))?;
     bac.cmn_bdm = bdm("data/chara/CMN/CMN.bdm")?;
+    let shot_bdm = bdm(CMN_SHOT_BDM_PATH)?;
+    bac.set_common_shots(BsaFile::parse(&cpk.read(CMN_BSA_PATH)?)?, shot_bdm);
     let mut bcm = BcmSet::with_base(bcm);
     for (slot, skill) in load_skills(cpk, code, 0)?.into_iter().enumerate() {
         if let Some(skill) = skill {
@@ -2062,7 +2222,6 @@ fn report_moves(
         f.set_stats(&stats, &setting);
     }
 
-    const ULT: u32 = buttons::SKILL_MOD | buttons::ULT_MOD;
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
@@ -2083,58 +2242,20 @@ fn report_moves(
         c.reset(&world);
         camera = Some(c);
     }
-    for step in script.split_whitespace() {
-        let (frames, held) = step.split_once(':').unwrap_or((step, ""));
-        let mut input = PlayerInput::default();
-        let mut by_foe = false;
-        for name in held.split('+').filter(|n| !n.is_empty()) {
-            match name {
-                "up" => input.stick_y = 127,
-                "down" => input.stick_y = -127,
-                "left" => input.stick_x = -127,
-                "right" => input.stick_x = 127,
-                "light" => input.buttons |= buttons::LIGHT,
-                "heavy" => input.buttons |= buttons::HEAVY,
-                "ki" => input.buttons |= buttons::KIBLAST,
-                "jump" => input.buttons |= buttons::JUMP | buttons::ASCEND,
-                "descend" => input.buttons |= buttons::DESCEND,
-                "boost" => input.buttons |= buttons::BOOST,
-                "guard" => input.buttons |= buttons::GUARD,
-                "super1" => input.buttons |= buttons::SKILL_MOD | buttons::LIGHT,
-                "super2" => input.buttons |= buttons::SKILL_MOD | buttons::HEAVY,
-                "super3" => input.buttons |= buttons::SKILL_MOD | buttons::KIBLAST,
-                "super4" => input.buttons |= buttons::SKILL_MOD | buttons::JUMP,
-                "ult1" => input.buttons |= ULT | buttons::LIGHT,
-                "ult2" => input.buttons |= ULT | buttons::HEAVY,
-                "evasive" => input.buttons |= ULT | buttons::JUMP,
-                "awoken" => input.buttons |= ULT | buttons::KIBLAST,
-                "foe" => by_foe = true,
-                "full" => world.fighters[0].ki = world.fighters[0].max_ki,
-                // Looks away from the target, as after flying off.
-                "away" => world.fighters[0].facing = Vec3::NEG_Z,
-                _ => return Err(format!("{name}?\n{MOVES_USAGE}").into()),
-            }
-        }
-        for _ in 0..frames.parse::<u32>()? {
+    let steps = script::parse(script).map_err(|word| format!("{word}?\n{MOVES_USAGE}"))?;
+    for step in steps {
+        step.begin(&mut world);
+        for _ in 0..step.frames {
             let mut yaw = 0.0;
+            let mut input = step.input(&world);
             if let Some(camera) = &camera {
                 let pose = camera.pose();
                 let d = pose.interest - pose.position;
                 yaw = d.x.atan2(d.z);
-                input.camera_yaw = (yaw / std::f32::consts::TAU * 65536.0) as i32 as u16;
-            } else if world.lock_on_target.is_some() {
-                let d = world.fighters[1].position - world.fighters[0].position;
-                if d.x != 0.0 || d.z != 0.0 {
-                    let turns = d.x.atan2(d.z) / std::f32::consts::TAU;
-                    input.camera_yaw = (turns * 65536.0) as i32 as u16;
-                }
+                input.camera_yaw = script::yaw_units(yaw);
             }
             let from = world.fighters[0].position;
-            if by_foe {
-                world.step(&[PlayerInput::default(), input]);
-            } else {
-                world.step(&[input]);
-            }
+            step.tick(&mut world, input);
             let mut way = String::new();
             if let Some(camera) = &mut camera {
                 let d = world.fighters[0].position - from;
@@ -2148,6 +2269,7 @@ fn report_moves(
                     );
                 }
             }
+            print_shots(&world, start);
             let f = &world.fighters[0];
             let foe = world.fighters[1].state.id;
             let now = (f.state.id, f.mob_action.action_id(), f.in_air(), foe);
@@ -2197,6 +2319,42 @@ fn report_moves(
         world.fighters[1].health * toki_sim::HEALTH_SHOWN
     );
     Ok(())
+}
+
+/// What the shots did in the last tick: their hits and effects, and with
+/// `TOKI_MOVES_SHOTS` where each of them is.
+fn print_shots(world: &toki_sim::BattleWorld, start: glam::Vec3) {
+    let tick = world.tick;
+    if std::env::var_os("TOKI_MOVES_SHOTS").is_some() {
+        for s in &world.shots {
+            println!(
+                "  {tick:4} shot {} of {} entry {} frame {:.1} at {:.2} way {:.2} speed {:.1} reach {:.1}{}",
+                s.id,
+                world.fighters[s.owner].name,
+                s.entry,
+                s.frame(),
+                s.position - start,
+                s.direction,
+                s.velocity.length(),
+                s.reach(),
+                if s.is_beam() { " beam" } else { "" },
+            );
+        }
+    }
+    for event in &world.shot_events {
+        println!("  {tick:4} {event:?}");
+    }
+    for hit in &world.hits {
+        let Some(shot) = &hit.shot else { continue };
+        let done = world.resolved_hits.iter().find(|r| r.hit_id == hit.hit_id);
+        println!(
+            "  {tick:4} shot {} hits {}: damage entry {}, {:.0}",
+            shot.id,
+            world.fighters[hit.victim].name,
+            hit.bdm_entry_id,
+            done.map_or(0.0, |r| r.damage * toki_sim::HEALTH_SHOWN),
+        );
+    }
 }
 
 fn parse_num(s: &str) -> Option<usize> {
@@ -2367,6 +2525,24 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
                 i.mode,
                 i.param,
                 i.loop_frame
+            )
+        }),
+        Projectile(v) => v.iter().for_each(|i| {
+            println!(
+                "    shot     {} skill={} category={} entry={} bone={} place={} way={} offset={:?} angles={:?} flags={:#x} hp/lead={} most={} active={}",
+                span(&i.hdr),
+                i.skill_id,
+                i.category,
+                i.bsa_entry,
+                i.bone,
+                i.position_mode,
+                i.direction_mode,
+                i.offset,
+                i.angles,
+                i.flags,
+                i.hp_or_lead,
+                i.max_per_owner,
+                i.max_active
             )
         }),
         other => println!("    type {:#04x} x{}", other.type_id(), other.len()),

@@ -1,6 +1,8 @@
 use glam::Vec3;
 
-use crate::stage_mesh::{Body, Moved, SphereHit, StageMesh};
+use toki_formats::collision::layer;
+
+use crate::stage_mesh::{Body, Moved, RayHit, SphereHit, StageMesh};
 
 /// What fighters stand on and bump into. Static stage data.
 #[derive(Debug, Clone)]
@@ -78,6 +80,26 @@ impl Terrain {
         match self {
             Self::Heights(_) => self.cast_sphere(from, to, 0.0).is_some(),
             Self::Mesh(m) => m.cast_ray(from, to).is_some(),
+        }
+    }
+
+    /// Every surface between two points whose layer `meets` the ray, nearest
+    /// first.
+    pub fn ray_hits(&self, from: Vec3, to: Vec3, meets: impl Fn(u32) -> bool) -> Vec<RayHit> {
+        match self {
+            Self::Heights(_) => {
+                let hit = meets(layer::GROUND)
+                    .then(|| self.cast_sphere(from, to, 0.0))
+                    .flatten();
+                hit.map(|hit| RayHit {
+                    point: hit.center,
+                    normal: hit.normal,
+                    layer: layer::GROUND,
+                })
+                .into_iter()
+                .collect()
+            }
+            Self::Mesh(m) => m.ray_hits(from, to, meets),
         }
     }
 

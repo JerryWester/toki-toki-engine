@@ -97,6 +97,8 @@ pub(crate) const MAX_PITCH: f32 = 1.396_263_4;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LockTarget {
     pub position: Vec3,
+    /// Its chest ([`Fighter::center`]).
+    pub center: Vec3,
     /// Movement over the last tick.
     pub velocity: Vec3,
     /// `Mob +0x1a90`: velocity the target's state set in code (world units/frame).
@@ -119,6 +121,7 @@ impl From<Vec3> for LockTarget {
     fn from(position: Vec3) -> Self {
         Self {
             position,
+            center: position,
             velocity: Vec3::ZERO,
             move_velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
@@ -135,6 +138,7 @@ impl From<&Fighter> for LockTarget {
     fn from(f: &Fighter) -> Self {
         Self {
             position: f.position,
+            center: f.center(),
             velocity: f.velocity * FIXED_DT,
             move_velocity: f.move_velocity,
             facing: f.facing,
@@ -151,6 +155,7 @@ impl Checksum for LockTarget {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             position,
+            center,
             velocity,
             move_velocity,
             facing,
@@ -161,6 +166,7 @@ impl Checksum for LockTarget {
             ceiling,
         } = self;
         position.checksum(h);
+        center.checksum(h);
         velocity.checksum(h);
         move_velocity.checksum(h);
         facing.checksum(h);
@@ -441,6 +447,23 @@ impl Fighter {
                     for item in v {
                         if let Some(t) = active(self, &item.hdr) {
                             self.run_physics_function(item, t);
+                        }
+                    }
+                }
+                BacTypeItems::Projectile(v) => {
+                    for item in v {
+                        if matches!(
+                            active(self, &item.hdr),
+                            Some(Trigger::Enter | Trigger::EnterAndExit)
+                        ) {
+                            self.request_shot(item);
+                        }
+                    }
+                }
+                BacTypeItems::MobStatusFlags(v) => {
+                    for item in v {
+                        if let Some(t) = active(self, &item.hdr) {
+                            self.run_status_flags(item, t);
                         }
                     }
                 }

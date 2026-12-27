@@ -1,4 +1,5 @@
-//! The post-processing passes: bloom ("glare") and stage colour correction.
+//! The post-processing passes: edge smoothing, bloom ("glare") and stage colour
+//! correction.
 //!
 //! The game hands its scene picture and a second picture of glow factors, which
 //! the materials write, to the middleware YEBIS
@@ -24,6 +25,11 @@
 //!   after it is redone, so the curve only shows in the bright pass.
 //! - **Gamma**: 1.0, that is none. The scene image is gamma-space colour from
 //!   the shaders to the screen, and blending happens in gamma space too.
+//!
+//! Before step 4 the scene goes through **FXAA**: the graphics option of that
+//! name, on by default, turns on YEBIS's own (`SetAntialiasEnable`, 0x1800aa530,
+//! shader `ps_Fxaa2`). That it runs before the bloom is added, and that the
+//! bright pass reads the scene from before it, are guesses.
 //!
 //! Not covered: a slight extra blur while YEBIS enlarges the bloom
 //! (0x180105b10), the remap factor (1 in every stage), depth of field, motion
@@ -216,9 +222,12 @@ struct BloomLevel {
 struct Targets {
     scene_view: wgpu::TextureView,
     glare_view: wgpu::TextureView,
+    /// The scene after FXAA.
+    smooth_view: wgpu::TextureView,
     bright_view: wgpu::TextureView,
     sum_view: wgpu::TextureView,
-    bright_bg: wgpu::BindGroup,
+    /// The scene and its glow factors.
+    scene_bg: wgpu::BindGroup,
     levels: Vec<BloomLevel>,
     post_bg: wgpu::BindGroup,
 }
@@ -235,6 +244,7 @@ struct Layouts {
 /// the finished frame.
 pub struct PostPass {
     post_pipeline: wgpu::RenderPipeline,
+    fxaa_pipeline: wgpu::RenderPipeline,
     bright_pipeline: wgpu::RenderPipeline,
     copy_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
@@ -356,6 +366,14 @@ impl PostPass {
             output_format,
             None,
         );
+        let fxaa_pipeline = pipeline(
+            "post-fxaa",
+            &post_layout,
+            &post_shader,
+            "fs_fxaa",
+            SCENE_FORMAT,
+            None,
+        );
         let bright_pipeline = pipeline(
             "glare-bright",
             &post_layout,
@@ -383,6 +401,7 @@ impl PostPass {
         let glare = SpmGlare::default();
         Self {
             post_pipeline,
+            fxaa_pipeline,
             bright_pipeline,
             copy_pipeline,
             blur_pipeline,
@@ -442,12 +461,17 @@ impl PostPass {
         queue.write_buffer(&self.layouts.uniform, 0, bytemuck::bytes_of(&data));
     }
 
-    /// Makes the bloom, if there is any, and draws the finished frame over the
+    /// Smooths the edges, makes the bloom, if there is any, and draws the finished frame over the
     /// whole of `output`.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
         if self.glare_enabled {
             self.draw_bloom(encoder);
         }
+        draw_screen(
+            &mut begin_pass(encoder, "post-fxaa", &self.targets.smooth_view),
+            &self.fxaa_pipeline,
+            &self.targets.scene_bg,
+        );
         let mut pass = begin_pass(encoder, "post-pass", output);
         draw_screen(&mut pass, &self.post_pipeline, &self.targets.post_bg);
     }
@@ -465,7 +489,7 @@ impl PostPass {
             "glare-bright",
             &t.bright_view,
             &self.bright_pipeline,
-            &t.bright_bg,
+            &t.scene_bg,
         );
         for level in &t.levels {
             if let Some(shrink) = &level.shrink {
@@ -598,6 +622,7 @@ fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u
     };
 
     let scene_view = picture("scene-texture", SCENE_FORMAT, (width, height));
+    let smooth_view = picture("scene-smooth-texture", SCENE_FORMAT, (width, height));
     let glare_view = picture("mrt-glare-texture", SCENE_FORMAT, (width, height));
     let sizes = bloom_sizes(width, height);
     let bright_view = picture("glare-bright-texture", BLOOM_FORMAT, sizes[0]);
@@ -626,9 +651,10 @@ fn build_targets(device: &wgpu::Device, layouts: &Layouts, width: u32, height: u
     }
 
     Targets {
-        bright_bg: post_bg("glare-bright", &glare_view, &scene_view),
-        post_bg: post_bg("post-bind-group", &sum_view, &scene_view),
+        scene_bg: post_bg("scene-bind-group", &glare_view, &scene_view),
+        post_bg: post_bg("post-bind-group", &sum_view, &smooth_view),
         scene_view,
+        smooth_view,
         glare_view,
         bright_view,
         sum_view,

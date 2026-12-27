@@ -381,6 +381,16 @@ pub(crate) struct ActivatorContext {
     pub target_air_damage: bool,
     /// Fighter is currently stamina-broken (`Mob::Func0CFFE0`, bit `0x2000000`).
     pub stamina_broken: bool,
+    /// The skill's hits landed or were held off in this action (`Mob +0x1d40`).
+    pub hit_by_skill: bool,
+    /// One of the fighter's shots got as near as its file asks.
+    pub shot_near: bool,
+    /// The action has caught a shot.
+    pub shot_caught: bool,
+    /// The skill has shots under way.
+    pub shot_live: bool,
+    /// `Mob +0x64 & 1`.
+    pub ki_blast_ready: bool,
 }
 
 /// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
@@ -388,23 +398,13 @@ pub(crate) struct ActivatorContext {
 /// hold. Evaluates ground/air (`0x1`/`0x2`), attack hit/blocked (`0x8`/`0x10`),
 /// target distance (`0x20`/`0x40`/`0x80000`), base vs transformed (`0x80`/`0x100`),
 /// target airborne damage (`0x100000`), lock target (`0x400000`), and not
-/// stamina-broken (`0x2000000`). Still-unmodeled bits (projectiles,
-/// once-only skills) fail safely.
+/// stamina-broken (`0x2000000`). Of projectiles: ki blasts ready (`0x200`), a
+/// shot caught (`0x20000`), and shots of the skill under way (`0x1000000`).
+/// Still-unmodeled bits (once-only skills) fail safely.
 ///
-/// `0x40000000` narrows the hit conditions to hits of the skill being used.
-/// The game keeps a list of them (`Mob +0x1d40`) that it empties with the
-/// hit flags whenever an action starts, so as long as only strikes hit, the
-/// flags say the same. Projectiles that outlive their action will need the list.
+/// `0x40000000` narrows the hit conditions to hits of the skill of the entry.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x200
-        | 0x1000
-        | 0x10000
-        | 0x20000
-        | 0x200000
-        | 0x1000000
-        | 0x1000_0000
-        | 0x2000_0000
-        | 0x8000_0000;
+    const UNMODELED: u32 = 0x1000 | 0x10000 | 0x200000 | 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
     if bits & UNMODELED != 0 {
         return false;
     }
@@ -416,14 +416,23 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
     }
     // `Mob::vf57` lines 14079..14089: hit (`0x8`), guarded (`0x10`), or either (`0x18`).
     if bits & 0x18 == 0x18 {
-        if !ctx.hit_landed && !ctx.hit_guarded {
+        if !ctx.hit_landed && !ctx.hit_guarded && !ctx.shot_near {
             return false;
         }
     } else if bits & 0x8 != 0 {
-        if !ctx.hit_landed {
+        if !ctx.hit_landed && !ctx.shot_near {
             return false;
         }
     } else if bits & 0x10 != 0 && !ctx.hit_guarded {
+        return false;
+    }
+    if bits & 0x4000_0000 != 0 && bits & 0x18 != 0 && !ctx.hit_by_skill {
+        return false;
+    }
+    if (bits & 0x200 != 0 && !ctx.ki_blast_ready)
+        || (bits & 0x20000 != 0 && !ctx.shot_caught)
+        || (bits & 0x1000000 != 0 && !ctx.shot_live)
+    {
         return false;
     }
     if bits & 0x100000 != 0 && !ctx.target_air_damage {
@@ -743,6 +752,8 @@ impl Fighter {
     /// everyone again.
     fn start_action(&mut self, action_id: i32) {
         self.hits_dealt.clear();
+        self.shooting.start_action();
+        self.aim.start_action();
         self.damage.hit_landed = false;
         self.damage.hit_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
@@ -3389,6 +3400,11 @@ mod tests {
             hit_guarded: false,
             target_air_damage: false,
             stamina_broken: false,
+            hit_by_skill: false,
+            shot_near: false,
+            shot_caught: false,
+            shot_live: false,
+            ki_blast_ready: false,
         };
         let (touching, near, far) = (at(1.0), at(3.0), at(30.0));
         assert!(activator_conditions_allow(0, &far));
@@ -3413,7 +3429,21 @@ mod tests {
         assert!(activator_conditions_allow(0x18, &hit_ctx));
         // Hits of the skill in use.
         assert!(!activator_conditions_allow(0x4000_0018, &near));
+        assert!(!activator_conditions_allow(0x4000_0018, &hit_ctx));
+        hit_ctx.hit_by_skill = true;
         assert!(activator_conditions_allow(0x4000_0018, &hit_ctx));
+        // Projectiles.
+        let mut shot_ctx = at(3.0);
+        for bit in [0x200, 0x20000, 0x1000000, 0x8] {
+            assert!(!activator_conditions_allow(bit, &shot_ctx));
+        }
+        shot_ctx.ki_blast_ready = true;
+        shot_ctx.shot_caught = true;
+        shot_ctx.shot_live = true;
+        shot_ctx.shot_near = true;
+        for bit in [0x200, 0x20000, 0x1000000, 0x8] {
+            assert!(activator_conditions_allow(bit, &shot_ctx));
+        }
         let mut blk_ctx = at(3.0);
         blk_ctx.hit_guarded = true;
         assert!(!activator_conditions_allow(0x8, &blk_ctx));

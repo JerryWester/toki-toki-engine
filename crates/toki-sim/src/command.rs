@@ -230,6 +230,14 @@ impl BcmSlot {
             Self::Skill(_) => 0,
         }
     }
+
+    /// The skill slot whose file it is.
+    pub(crate) fn skill_index(self) -> Option<usize> {
+        match self {
+            Self::Base => None,
+            Self::Skill(index) => Some(usize::from(index)),
+        }
+    }
 }
 
 /// A node in one of the fighter's BCM files (a `BcmEntry*` in the game).

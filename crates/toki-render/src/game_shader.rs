@@ -135,6 +135,9 @@ pub struct MaterialState {
     /// A fighter's draw: its glow factors replace what is behind it even where
     /// its colour blends (`CharaMaterialController`'s translucent callback).
     pub fighter: bool,
+    /// Drawn into one of the pictures of [`crate::low_rez`], whose alpha is how
+    /// much of the scene shows through.
+    pub low_rez: bool,
 }
 
 impl MaterialState {
@@ -153,22 +156,32 @@ impl MaterialState {
             depth_write: !on("ZWriteMask"),
             mirrored: false,
             fighter: false,
+            low_rez: false,
         }
     }
 
-    fn blend_state(self) -> wgpu::BlendState {
-        let color = |dst_factor, operation| wgpu::BlendState {
-            color: wgpu::BlendComponent {
+    pub(crate) fn blend_state(self) -> wgpu::BlendState {
+        let color = |dst_factor, operation| {
+            let color = wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::SrcAlpha,
                 dst_factor,
                 operation,
-            },
-            // Leave the target's alpha alone.
-            alpha: wgpu::BlendComponent {
+            };
+            let kept = wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Zero,
                 dst_factor: wgpu::BlendFactor::One,
                 operation: wgpu::BlendOperation::Add,
-            },
+            };
+            let alpha = match self.blend {
+                // Leave the target's alpha alone.
+                _ if !self.low_rez => kept,
+                // The states 0x6210625, 0x2210225 and 0x2650265 of
+                // `EmMaterial::BeginContext`.
+                Blend::Alpha => wgpu::BlendComponent { dst_factor, ..kept },
+                Blend::Subtract => color,
+                _ => kept,
+            };
+            wgpu::BlendState { color, alpha }
         };
         match self.blend {
             Blend::Opaque => wgpu::BlendState::REPLACE,
@@ -883,6 +896,10 @@ impl GameDraw {
         let state = MaterialState {
             mirrored: material.mirrored,
             fighter: material.fighter,
+            low_rez: technique.source == VertexSource::Vfx
+                && ["LowRez", "LowRezSmoke"]
+                    .iter()
+                    .any(|name| emm_param(material.emm.as_ref(), name).unwrap_or(0.0) != 0.0),
             ..MaterialState::from_emm(material.emm.as_ref())
         };
         Some(Self {
@@ -1418,6 +1435,25 @@ pub fn stage_texture_role(name: Option<&str>) -> Option<StageTextureRole> {
 mod tests {
     use super::*;
     use toki_formats::emb::EmmParam;
+
+    #[test]
+    fn low_resolution_pictures_keep_how_much_of_the_scene_shows() {
+        use wgpu::BlendFactor::{One, OneMinusSrcAlpha, Zero};
+        let alpha = |blend, low_rez| {
+            let state = MaterialState {
+                blend,
+                low_rez,
+                ..MaterialState::from_emm(None)
+            };
+            let alpha = state.blend_state().alpha;
+            (alpha.src_factor, alpha.dst_factor)
+        };
+        assert_eq!(alpha(Blend::Alpha, true), (Zero, OneMinusSrcAlpha));
+        assert_eq!(alpha(Blend::Additive, true), (Zero, One));
+        for blend in [Blend::Alpha, Blend::Additive, Blend::Subtract] {
+            assert_eq!(alpha(blend, false), (Zero, One));
+        }
+    }
 
     fn var(name: &str, offset: u32, size: u32) -> CbVariable {
         CbVariable {
