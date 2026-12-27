@@ -220,9 +220,11 @@ Jerry wants these eventually. Don't start them unasked.
   character and costume (3A) and online play (3E).
 - Menus stay out of `toki-sim`. What a player picks reaches the sim only when a
   battle is set up, and online both sides must get the same picks.
-- The engine draws its own look, with the places and colours of the game's
-  training pause menu. The game's own menus are `.iggy` movies with ActionScript
-  in `data1.cpk`, which the engine can't play.
+- The game's own menus are `.iggy` movies with ActionScript in `data1.cpk`,
+  which the engine can't play. It draws the menus itself, with the pictures of
+  those movies (`CMN_MENU_BATTLE_en.iggytex`: window, lists, buttons, arrows,
+  scroll bar) and the places and tints read from them. The browser version has
+  no `data1.cpk`, so every menu also needs plain boxes.
 - **Done when** a battle can be set up and started without environment variables.
 
 ### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)

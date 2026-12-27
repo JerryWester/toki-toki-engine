@@ -51,7 +51,7 @@ use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara}
 use crate::loading::LoadingScreen;
 use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
-use crate::menu::{Menu, MenuPass};
+use crate::menu::{Menu, MenuArt, MenuPass};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
@@ -281,7 +281,7 @@ impl Renderer {
 
         let loading_screen = LoadingScreen::new(&device, config.format);
         let hud = HudPass::new(&device, gamma_format);
-        let menu_pass = MenuPass::new(&device, &queue, gamma_format);
+        let menu_pass = MenuPass::new(&device, &queue, gamma_format, None);
         let hud_edge = HudEdgePass::new(&device, gamma_format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
@@ -425,6 +425,11 @@ impl Renderer {
     pub fn set_lock_cursor_art(&mut self, art: LockCursorArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.lock_cursor = Some((LockCursor::new(art), pass));
+    }
+
+    /// Draws menus with the game's art from now on.
+    pub fn set_menu_art(&mut self, art: &MenuArt) {
+        self.menu_pass = MenuPass::new(&self.device, &self.queue, self.gamma_format, Some(art));
     }
 
     /// Draws the hits of a combo next to the lock-on cursor from now on.
@@ -1082,12 +1087,12 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.draw_menu(target);
+        self.draw_menu(target, wall_elapsed_seconds);
     }
 
     /// Draws the open menu. After the frame was submitted, because the text of
     /// the HUD and that of the menu use the same buffer.
-    fn draw_menu(&mut self, target: &wgpu::Texture) {
+    fn draw_menu(&mut self, target: &wgpu::Texture, seconds: f32) {
         let Some(menu) = &self.menu else {
             return;
         };
@@ -1100,7 +1105,7 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("menu-encoder"),
         });
-        let text = (self.menu_pass).draw(device, queue, &mut encoder, &view, size, menu);
+        let text = (self.menu_pass).draw(device, queue, &mut encoder, &view, size, menu, seconds);
         (self.hud).draw(device, queue, &mut encoder, &view, size, &text);
         self.queue.submit([encoder.finish()]);
     }

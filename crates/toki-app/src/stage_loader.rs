@@ -27,6 +27,7 @@ use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
+use toki_render::menu::MenuArt;
 use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
@@ -75,6 +76,7 @@ pub struct BattleBundle {
     pub gauge_art: Option<GaugeArt>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
+    pub menu_art: Option<MenuArt>,
     pub skill_palette_art: Option<SkillPaletteArt>,
     pub scouter_art: Option<ScouterArt>,
     /// The lighting that all stages share, with the look through the scouter.
@@ -318,6 +320,16 @@ fn combo_counter_art(cpk: &mut UiCpk) -> Option<ComboCounterArt> {
         ComboCounterArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     ComboCounterArt::parse(&ems?, &emb?)
         .inspect_err(|e| log::warn!("no combo counter: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn menu_art(cpk: &mut UiCpk) -> Option<MenuArt> {
+    let textures = (cpk.read(MenuArt::PATH))
+        .inspect_err(|e| log::warn!("{}: {e}", MenuArt::PATH))
+        .ok()?;
+    MenuArt::parse(&textures)
+        .inspect_err(|e| log::warn!("the menu is drawn without the game's art: {e}"))
         .ok()
 }
 
@@ -743,6 +755,7 @@ pub fn load_battle_from_cpk(
         gauge_art,
         lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
         combo_counter_art: ui_cpk.as_mut().and_then(combo_counter_art),
+        menu_art: ui_cpk.as_mut().and_then(menu_art),
         skill_palette_art: ui_cpk.as_mut().and_then(skill_palette_art),
         scouter_art: ui_cpk.as_mut().and_then(scouter_art),
         common_lighting,
@@ -957,6 +970,7 @@ pub async fn load_battle_from_web_file(
         gauge_art: None,
         lock_cursor_art: None,
         combo_counter_art: None,
+        menu_art: None,
         skill_palette_art: None,
         scouter_art: None,
         common_lighting,

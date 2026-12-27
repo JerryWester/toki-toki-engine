@@ -1,11 +1,17 @@
 //! A menu over the finished frame: a panel with a list of items, one of them
 //! selected.
 //!
-//! The engine's own drawing. The game's menus are `.iggy` movies, which it
-//! can't play; the places, sizes and colours follow the pause menu of the
-//! game's training mode.
+//! Drawn with the game's own art ([`MenuArt`]). The game's menus are `.iggy`
+//! movies, which the engine can't play; the places, sizes and tints were read
+//! from the movie of its pause menu (`POPUP_PAUSE.iggy`), and the parts of the
+//! pictures that stretch from `CMN_MENU_BATTLE.iggy`. Without the art, the
+//! engine draws plain boxes with about the same places and colours.
 
+use std::f32::consts::TAU;
+
+use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::ems::{Blend, Sprite};
+use toki_formats::iggytex::iggytex_textures;
 
 use crate::hud::{Align, HudPlace, HudText, Side, WHITE, layout_scale, to_screen};
 use crate::sprite::SpritePass;
@@ -31,7 +37,7 @@ const MIDDLE: [f32; 2] = [640.0, 360.0];
 
 /// Colours from top to bottom, as the game writes them (sRGB).
 type Gradient = [[f32; 4]; 2];
-const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.35];
+const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.28];
 const BORDER_COLOR: [f32; 4] = [0.94, 0.95, 0.86, 1.0];
 const GLOW_COLOR: [f32; 4] = [0.75, 0.9, 1.0, 0.18];
 const PANEL: Gradient = [[0.25, 0.33, 0.58, 1.0], [0.48, 0.68, 0.92, 1.0]];
@@ -39,7 +45,31 @@ const ITEM: Gradient = [[0.16, 0.27, 0.43, 1.0], [0.25, 0.41, 0.6, 1.0]];
 const SELECTED: Gradient = [[0.95, 0.82, 0.52, 1.0], [0.88, 0.7, 0.38, 1.0]];
 const SELECTED_TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The text of an item that can't be used now.
-const OFF_TEXT: [f32; 4] = [0.55, 0.62, 0.7, 1.0];
+const OFF_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
+
+/// The window's picture is this wide and tall. Only its middle, between these
+/// two places, stretches.
+const WINDOW_SIZE: f32 = 512.0;
+const WINDOW_STRETCH: [f32; 2] = [192.0, 320.0];
+/// The size of the window: its width, its height without items, and what each
+/// item adds.
+const WINDOW_WIDTH: f32 = 474.0;
+const WINDOW_HEIGHT: f32 = 350.0;
+
+/// The pictures of the items are this wide and tall, and only the middle
+/// stretches sideways.
+const PLATE_SIZE: f32 = 64.0;
+const PLATE_STRETCH: [f32; 2] = [16.0, 48.0];
+/// With the empty edges of the picture.
+const PLATE_WIDTH: f32 = 360.0;
+
+/// What is added to the selected item goes from the first of these to the
+/// second and back in this many seconds.
+const PULSE: [[f32; 4]; 2] = [
+    [1.0, 143.0 / 255.0, 0.0, 0.8],
+    [1.0, 162.0 / 255.0, 0.0, 0.99],
+];
+const PULSE_SECONDS: f32 = 0.8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
@@ -55,6 +85,56 @@ pub struct Menu {
     pub selected: usize,
     /// What the buttons do, at the bottom right.
     pub hint: &'static str,
+}
+
+/// The game's pictures of a window with a list.
+#[derive(Debug, Clone)]
+pub struct MenuArt {
+    /// In the order of [`WINDOW`], [`PLATE`] and [`SELECTED_PLATE`].
+    textures: [RgbaImage; 3],
+}
+
+const WINDOW: usize = 0;
+/// The upper half is an item's plate.
+const PLATE: usize = 1;
+/// What is added to the plate of the selected item, without a colour.
+const SELECTED_PLATE: usize = 2;
+
+impl MenuArt {
+    /// The file in `data1.cpk`.
+    pub const PATH: &'static str = "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex";
+    /// `cmn_plt_window01_s`, `cmn_btn01` and `cmn_btn02` in that file.
+    const TEXTURES: [usize; 3] = [24, 2, 3];
+
+    /// Reads the file of [`Self::PATH`].
+    pub fn parse(iggytex: &[u8]) -> Result<Self, String> {
+        let failed = |e: String| format!("{}: {e}", Self::PATH);
+        let files = iggytex_textures(iggytex).map_err(|e| failed(e.to_string()))?;
+        let texture = |index: usize| {
+            let file = (files.get(index)).ok_or_else(|| failed(format!("no texture {index}")))?;
+            let image = decode_dds(file).map_err(|e| failed(e.to_string()))?;
+            Ok(with_straight_alpha(image))
+        };
+        let [window, plate, selected]: [Result<_, String>; 3] = Self::TEXTURES.map(texture);
+        Ok(Self {
+            textures: [window?, plate?, selected?],
+        })
+    }
+}
+
+/// The colours in the movies' textures are already multiplied by their alpha
+/// (found by comparing the window with footage), and [`SpritePass`] does that
+/// itself.
+fn with_straight_alpha(mut image: RgbaImage) -> RgbaImage {
+    for mip in &mut image.mips {
+        for [r, g, b, alpha] in mip.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(*alpha).max(1);
+            for channel in [r, g, b] {
+                *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
+            }
+        }
+    }
+    image
 }
 
 /// Left, top, right and bottom.
@@ -129,17 +209,94 @@ fn cut_box(rect: Rect, cut: f32, [from, to]: Gradient, size: (u32, u32)) -> [Spr
     ]
 }
 
+/// Where the parts of a stretched picture begin and end along one axis: places
+/// on the layout and shares of the picture. The ends keep their size.
+fn stretched(from: f32, length: f32, picture: f32, [a, b]: [f32; 2]) -> [(f32, f32); 4] {
+    let to = from + length;
+    [
+        (from, 0.0),
+        (from + a, a / picture),
+        (to - (picture - b), b / picture),
+        (to, 1.0),
+    ]
+}
+
+/// A picture whose columns and rows are at these places ([`stretched`]).
+fn picture(
+    texture: usize,
+    columns: &[(f32, f32)],
+    rows: &[(f32, f32)],
+    size: (u32, u32),
+) -> Vec<Sprite> {
+    let mut sprites = Vec::new();
+    for row in rows.windows(2) {
+        let [(top, v0), (bottom, v1)] = [row[0], row[1]];
+        for column in columns.windows(2) {
+            let [(left, u0), (right, u1)] = [column[0], column[1]];
+            let corners = [[left, top], [right, top], [left, bottom], [right, bottom]];
+            let corners = corners.map(|c| to_screen(c, Side::Center, size));
+            sprites.push(Sprite {
+                texture: Some(texture),
+                uv: [u0, v0, u1, v1],
+                ..quad(corners, [WHITE; 4])
+            });
+        }
+    }
+    sprites
+}
+
+/// What is added to the selected item this long after it was selected.
+fn pulse(seconds: f32) -> [f32; 4] {
+    let share = 0.5 - 0.5 * (seconds / PULSE_SECONDS * TAU).cos();
+    std::array::from_fn(|i| PULSE[0][i] + (PULSE[1][i] - PULSE[0][i]) * share)
+}
+
+fn dim((width, height): (u32, u32)) -> Sprite {
+    let (width, height) = (width as f32, height as f32);
+    let screen = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]];
+    quad(screen, [DIM; 4])
+}
+
 impl Menu {
-    fn sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
-        let (width, height) = (size.0 as f32, size.1 as f32);
+    /// Drawn with [`MenuArt`], `seconds` after the item was selected.
+    fn art_sprites(&self, size: (u32, u32), seconds: f32) -> Vec<Sprite> {
+        let count = self.items.len();
+        let height = WINDOW_HEIGHT + count as f32 * ITEM_STEP;
+        let [columns, rows] = [(MIDDLE[0], WINDOW_WIDTH), (MIDDLE[1], height)]
+            .map(|(middle, l)| stretched(middle - l / 2.0, l, WINDOW_SIZE, WINDOW_STRETCH));
+        let mut sprites = vec![dim(size)];
+        sprites.extend(picture(WINDOW, &columns, &rows, size));
+
+        let left = MIDDLE[0] - PLATE_WIDTH / 2.0;
+        let columns = stretched(left, PLATE_WIDTH, PLATE_SIZE, PLATE_STRETCH);
+        for index in 0..count {
+            let [_, top, ..] = item_rect(index, count);
+            let top = top + (ITEM_STEP - PLATE_SIZE) / 2.0;
+            let rows = |end| [(top, 0.0), (top + PLATE_SIZE, end)];
+            sprites.extend(picture(PLATE, &columns, &rows(0.5), size));
+            if index == self.selected {
+                let [r, g, b, a] = pulse(seconds);
+                let light = picture(SELECTED_PLATE, &columns, &rows(1.0), size);
+                sprites.extend(light.into_iter().map(|sprite| Sprite {
+                    colors: [[1.0, 1.0, 1.0, a]; 4],
+                    fade: [r, g, b, 1.0],
+                    blend: Blend::Add,
+                    ..sprite
+                }));
+            }
+        }
+        sprites
+    }
+
+    /// Drawn without the game's art.
+    fn plain_sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
         let count = self.items.len();
         let [left, top, ..] = item_rect(0, count);
         let [_, _, right, bottom] = item_rect(count.saturating_sub(1), count);
         let panel = grown([left, top, right, bottom], PADDING);
         let border = grown(panel, [BORDER; 2]);
 
-        let screen = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]];
-        let mut sprites = vec![quad(screen, [DIM; 4])];
+        let mut sprites = vec![dim(size)];
         for step in (1..=GLOW_STEPS).rev() {
             let reach = GLOW * f32::from(step) / f32::from(GLOW_STEPS);
             let glow = grown(border, [reach; 2]);
@@ -191,14 +348,31 @@ impl Menu {
 }
 
 /// Draws a [`Menu`] over a finished frame.
-pub struct MenuPass(SpritePass);
+pub struct MenuPass {
+    sprites: SpritePass,
+    has_art: bool,
+    /// The selected item, and when it was first drawn as that.
+    selected: Option<(usize, f32)>,
+}
 
 impl MenuPass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        Self(SpritePass::new(device, queue, format, &[]))
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        art: Option<&MenuArt>,
+    ) -> Self {
+        let textures = art.map_or(&[][..], |art| &art.textures);
+        Self {
+            sprites: SpritePass::new(device, queue, format, textures),
+            has_art: art.is_some(),
+            selected: None,
+        }
     }
 
-    /// Draws everything but the text, which it returns.
+    /// Draws everything but the text, which it returns. `seconds` is a clock
+    /// that also runs while the battle is paused.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -207,9 +381,19 @@ impl MenuPass {
         target: &wgpu::TextureView,
         size: (u32, u32),
         menu: &Menu,
+        seconds: f32,
     ) -> Vec<HudText> {
-        let sprites = menu.sprites(size);
-        self.0.draw(device, queue, encoder, target, size, &sprites);
+        let since = match self.selected {
+            Some((item, since)) if item == menu.selected => since,
+            _ => seconds,
+        };
+        self.selected = Some((menu.selected, since));
+        let sprites = if self.has_art {
+            menu.art_sprites(size, seconds - since)
+        } else {
+            menu.plain_sprites(size)
+        };
+        (self.sprites).draw(device, queue, encoder, target, size, &sprites);
         menu.text()
     }
 }
@@ -254,14 +438,42 @@ mod tests {
             hint: "",
         };
         for size in [(1280, 720), (3440, 1440), (1024, 1024)] {
-            // The first one covers the screen.
-            for (i, middle) in [size.0, size.1].into_iter().enumerate() {
-                let sprites = &menu.sprites(size)[1..];
-                let all = sprites.iter().flat_map(|s| s.corners).map(|c| c[i]);
-                let low = all.clone().fold(f32::MAX, f32::min);
-                let high = all.fold(f32::MIN, f32::max);
-                assert!((low + high - middle as f32).abs() < 3.0, "{size:?}");
+            for sprites in [menu.plain_sprites(size), menu.art_sprites(size, 0.0)] {
+                for (i, middle) in [size.0, size.1].into_iter().enumerate() {
+                    // The first one covers the screen.
+                    let all = sprites[1..].iter().flat_map(|s| s.corners).map(|c| c[i]);
+                    let low = all.clone().fold(f32::MAX, f32::min);
+                    let high = all.fold(f32::MIN, f32::max);
+                    assert!((low + high - middle as f32).abs() < 3.0, "{size:?}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn only_the_middle_of_a_picture_stretches() {
+        let parts = stretched(100.0, 474.0, WINDOW_SIZE, WINDOW_STRETCH);
+        assert_eq!(parts[1], (292.0, 0.375));
+        assert_eq!(parts[2], (382.0, 0.625));
+        assert_eq!(parts[3], (574.0, 1.0));
+    }
+
+    #[test]
+    fn colours_lose_their_alpha() {
+        let image = RgbaImage {
+            width: 2,
+            height: 1,
+            mips: vec![vec![40, 80, 128, 128, 0, 0, 0, 0]],
+        };
+        let texels = &with_straight_alpha(image).mips[0];
+        assert_eq!(texels[..], [79, 159, 255, 128, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_selected_item_pulses() {
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(near(pulse(0.0), PULSE[0]));
+        assert!(near(pulse(PULSE_SECONDS / 2.0), PULSE[1]));
+        assert!(near(pulse(PULSE_SECONDS), PULSE[0]));
     }
 }
