@@ -76,13 +76,17 @@ pub enum HudPlace {
     },
 }
 
+/// Pixels of a screen of this size for one of the game's layout.
+pub fn layout_scale((width, height): (u32, u32)) -> f32 {
+    (width as f32 / LAYOUT_WIDTH).min(height as f32 / LAYOUT_HEIGHT)
+}
+
 /// A place in the game's layout, on a screen of this size.
-pub fn to_screen([x, y]: [f32; 2], side: Side, (width, height): (u32, u32)) -> [f32; 2] {
-    let (width, height) = (width as f32, height as f32);
-    let scale = (width / LAYOUT_WIDTH).min(height / LAYOUT_HEIGHT);
+pub fn to_screen([x, y]: [f32; 2], side: Side, size: (u32, u32)) -> [f32; 2] {
+    let scale = layout_scale(size);
     let left = match side {
         Side::Left => 0.0,
-        Side::Right => width - LAYOUT_WIDTH * scale,
+        Side::Right => size.0 as f32 - LAYOUT_WIDTH * scale,
     };
     [left + x * scale, y * scale]
 }

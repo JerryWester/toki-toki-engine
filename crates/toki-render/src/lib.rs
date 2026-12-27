@@ -7,6 +7,7 @@ pub mod gauge;
 pub mod hud;
 pub mod lighting;
 pub mod loading;
+pub mod lock_cursor;
 pub mod post;
 pub mod reflection;
 pub mod scene_depth;
@@ -28,7 +29,7 @@ use toki_formats::chara::CharaAsset;
 use toki_formats::dds::RgbaImage;
 use toki_formats::stage::StageAsset;
 use toki_formats::wgsl_cache::WgslCache;
-use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT};
+use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter};
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
@@ -37,6 +38,7 @@ use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
 use crate::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
 use crate::loading::LoadingScreen;
+use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
@@ -87,6 +89,7 @@ pub struct Renderer {
     hud: HudPass,
     /// The bars and the pass that draws them, once the game's art is loaded.
     gauges: Option<(Gauges, SpritePass)>,
+    lock_cursor: Option<(LockCursor, SpritePass)>,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
 }
@@ -270,6 +273,7 @@ impl Renderer {
             sub_buffer,
             hud,
             gauges: None,
+            lock_cursor: None,
             gamma_format,
         })
     }
@@ -336,6 +340,12 @@ impl Renderer {
     pub fn set_gauge_art(&mut self, art: GaugeArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.gauges = Some((Gauges::new(art), pass));
+    }
+
+    /// Draws the lock-on cursor from now on.
+    pub fn set_lock_cursor_art(&mut self, art: LockCursorArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.lock_cursor = Some((LockCursor::new(art), pass));
     }
 
     /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
@@ -680,12 +690,29 @@ impl Renderer {
 
             self.post.draw(&mut encoder, &view);
             let size = (self.config.width, self.config.height);
+            let gamma_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.gamma_format),
+                ..Default::default()
+            });
+            // The first layer of the game's HUD, below the bars.
+            if let Some((cursor, pass)) = &mut self.lock_cursor {
+                let chest = |f: &Fighter| {
+                    let chara = self.characters.get(&f.id);
+                    chara.and_then(|c| c.chest_position()).unwrap_or(f.position)
+                };
+                let chests: Vec<_> = world.fighters.iter().map(chest).collect();
+                cursor.update(world, player, &chests, projection * view_matrix, size);
+                pass.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &gamma_view,
+                    size,
+                    &cursor.sprites(size),
+                );
+            }
             let text = if let Some((gauges, pass)) = &mut self.gauges {
                 gauges.update(world, player);
-                let gamma_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(self.gamma_format),
-                    ..Default::default()
-                });
                 let sprites = gauges.sprites(size);
                 pass.draw(
                     &self.device,
