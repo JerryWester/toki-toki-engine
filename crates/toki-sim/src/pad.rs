@@ -65,10 +65,12 @@ pub enum Action {
     /// facing (the stamina-break input) for a few frames. See
     /// [`crate::command::FlickAssist`].
     FlickForward,
+    /// Slot 12, a button that `Command` does not read ([`crate::scouter`]).
+    Scouter,
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 14] = [
         Action::Light,
         Action::Heavy,
         Action::KiBlast,
@@ -82,9 +84,10 @@ impl Action {
         Action::Ascend,
         Action::UltMod,
         Action::FlickForward,
+        Action::Scouter,
     ];
 
-    /// The BCM button bit this action sets, or 0 for an assist.
+    /// The BCM button bit this action sets, or 0 if it has none.
     pub fn bcm_bit(self) -> u32 {
         match self {
             Action::Light => btn::LIGHT,
@@ -99,7 +102,7 @@ impl Action {
             Action::SwitchTarget => btn::SWITCH_TARGET,
             Action::Ascend => btn::ASCEND,
             Action::UltMod => btn::ULT_MOD,
-            Action::FlickForward => 0,
+            Action::FlickForward | Action::Scouter => 0,
         }
     }
 
@@ -118,6 +121,7 @@ impl Action {
             Action::Ascend => "ascend",
             Action::UltMod => "ultimate menu",
             Action::FlickForward => "flick forward",
+            Action::Scouter => "scouter",
         }
     }
 }
@@ -202,7 +206,8 @@ impl PadLayout {
             Action::ALL
                 .into_iter()
                 .filter(|a| a.bcm_bit() != 0)
-                .map(|a| Binding::held(a, a.bcm_bit())),
+                .map(|a| Binding::held(a, a.bcm_bit()))
+                .chain([Binding::held(Action::Scouter, btn::SCOUTER)]),
         )
     }
 }
@@ -232,6 +237,8 @@ pub struct ButtonMap {
     pub descend: u32,
     pub lock_on: u32,
     pub switch_target: u32,
+    /// Opens and closes the scouter.
+    pub scouter: u32,
     /// Optional assist buttons (0 = unbound): each one counts as a forward
     /// flick plus the attack, so a stamina break is one press.
     pub stamina_break_light: u32,
@@ -244,7 +251,8 @@ impl Default for ButtonMap {
     /// XV2's default controller layout, as far as it is known: X light, Y
     /// heavy, B ki blast, A jump/ascend, RB guard, RT super menu, LT boost
     /// dash / step / (with RT) ultimate menu, LB descend, right stick click
-    /// lock on. Switch target on D-pad up is a placeholder. Tap versus hold
+    /// lock on, D-pad left scouter (`InputMgr::ConvertToRemap`). Switch
+    /// target on D-pad up is a placeholder. Tap versus hold
     /// on LT is not decided here: the boost dash state turns into a step if
     /// boost is let go during its start animation. The extra buttons carry
     /// the stamina-break assists.
@@ -260,6 +268,7 @@ impl Default for ButtonMap {
             descend: pad::LB,
             lock_on: pad::RS,
             switch_target: pad::DPAD_UP,
+            scouter: pad::DPAD_LEFT,
             stamina_break_light: pad::EXTRA1,
             stamina_break_heavy: pad::EXTRA2,
             flick_forward: 0,
@@ -282,6 +291,7 @@ impl ButtonMap {
             held(Action::Descend, self.descend),
             held(Action::LockOn, self.lock_on),
             held(Action::SwitchTarget, self.switch_target),
+            held(Action::Scouter, self.scouter),
             Binding {
                 with: self.skill_menu,
                 ..held(Action::UltMod, self.boost_step)
@@ -308,6 +318,8 @@ pub struct PadOutput {
     pub buttons: u32,
     /// [`Action::FlickForward`] is active.
     pub flick_forward: bool,
+    /// [`Action::Scouter`] is active.
+    pub scouter: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -375,6 +387,7 @@ impl CommandPad {
             if active {
                 out.buttons |= b.action.bcm_bit();
                 out.flick_forward |= b.action == Action::FlickForward;
+                out.scouter |= b.action == Action::Scouter;
             }
         }
         out

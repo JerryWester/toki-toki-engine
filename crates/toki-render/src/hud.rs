@@ -58,6 +58,7 @@ struct Placed {
     x: f32,
     y: f32,
     color: [f32; 4],
+    has_outline: bool,
 }
 
 /// The screen that the game's layouts are made for.
@@ -134,6 +135,8 @@ pub struct HudText {
     pub size: f32,
     /// As the game writes its colours (sRGB), and alpha.
     pub color: [f32; 4],
+    /// Black, around the letters.
+    pub has_outline: bool,
 }
 
 pub const WHITE: [f32; 4] = [1.0; 4];
@@ -147,6 +150,7 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
             lines: fighter_lines(fighter),
             size: NUMBER_SIZE,
             color: WHITE,
+            has_outline: true,
         })
     };
     let target = world.lock_target_of(player);
@@ -178,6 +182,7 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
         lines: lines.to_vec(),
         size: NAME_SIZE,
         color: WHITE,
+        has_outline: true,
     })
 }
 
@@ -271,6 +276,7 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
                     x,
                     y,
                     color,
+                    has_outline: block.has_outline,
                 });
                 x += font.advance(c, size);
             }
@@ -299,11 +305,13 @@ fn glyphs(letters: &[Placed], font: &mut HudFont) -> Option<Vec<Glyph>> {
             color: placed.color,
             channel: [1.0, 0.0],
         };
-        halos.push(Glyph {
-            color: [0.0, 0.0, 0.0, placed.color[3]],
-            channel: [0.0, 1.0],
-            ..shape
-        });
+        if placed.has_outline {
+            halos.push(Glyph {
+                color: [0.0, 0.0, 0.0, placed.color[3]],
+                channel: [0.0, 1.0],
+                ..shape
+            });
+        }
         shapes.push(shape);
     }
     halos.extend(shapes);
@@ -651,6 +659,7 @@ mod tests {
             lines: vec!["100".to_owned()],
             size: 20.0,
             color: WHITE,
+            has_outline: true,
         };
         let font = HudFont::new();
         let start = |align| layout(&[place(align)], 1280, 720, &font)[0];

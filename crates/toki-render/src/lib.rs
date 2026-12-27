@@ -6,6 +6,7 @@ pub mod combo_counter;
 pub mod game_shader;
 pub mod gauge;
 pub mod hud;
+pub mod hud_edge;
 pub mod hud_font;
 pub mod lighting;
 pub mod loading;
@@ -14,6 +15,7 @@ pub mod low_rez;
 pub mod post;
 pub mod reflection;
 pub mod scene_depth;
+pub mod scouter;
 pub mod screen_reflection;
 pub mod shadow;
 pub mod skill_palette;
@@ -31,6 +33,8 @@ use std::collections::HashMap;
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::RgbaImage;
+use toki_formats::ems::Sprite;
+use toki_formats::spm::{Spm, SpmColorCorrection};
 use toki_formats::stage::StageAsset;
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter};
@@ -41,13 +45,15 @@ use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
-use crate::lighting::{DynamicPointLight, SceneLighting, assign_light_chara};
+use crate::hud_edge::HudEdgePass;
+use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara};
 use crate::loading::LoadingScreen;
 use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
+use crate::scouter::{ScouterArt, ScouterHud};
 use crate::screen_reflection::ScreenReflection;
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
@@ -101,6 +107,11 @@ pub struct Renderer {
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
     skill_palette: Option<(SkillPalette, SpritePass)>,
+    scouter: ScouterHud,
+    scouter_pass: Option<SpritePass>,
+    /// The fog and the colour correction seen through the scouter.
+    scouter_filter: Option<(Fog, SpmColorCorrection)>,
+    hud_edge: HudEdgePass,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
 }
@@ -265,6 +276,7 @@ impl Renderer {
 
         let loading_screen = LoadingScreen::new(&device, config.format);
         let hud = HudPass::new(&device, gamma_format);
+        let hud_edge = HudEdgePass::new(&device, gamma_format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
         let screen_reflection = ScreenReflection::new(&device);
@@ -316,6 +328,10 @@ impl Renderer {
             lock_cursor: None,
             combo_counter: None,
             skill_palette: None,
+            scouter: ScouterHud::default(),
+            scouter_pass: None,
+            scouter_filter: None,
+            hud_edge,
             gamma_format,
         })
     }
@@ -413,6 +429,20 @@ impl Renderer {
     pub fn set_skill_palette_art(&mut self, art: SkillPaletteArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.skill_palette = Some((SkillPalette::new(art), pass));
+    }
+
+    /// Draws the scouter's readings with the game's art from now on.
+    pub fn set_scouter_art(&mut self, art: ScouterArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.scouter_pass = Some(pass);
+        self.scouter.set_art(art);
+    }
+
+    /// Takes the look of the scene through the scouter from the game's common
+    /// `.spm` ([`scouter::FILTER_PATH`]).
+    pub fn set_scouter_filter(&mut self, common: &Spm) {
+        let filter = common.find(scouter::FILTER);
+        self.scouter_filter = filter.map(|e| (e.fog.into(), e.color_correction));
     }
 
     /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
@@ -630,7 +660,18 @@ impl Renderer {
                 label: Some("toki-render-encoder"),
             });
 
+        self.scouter.update(world, player);
+        let through_scouter = self.scouter.is_on();
+        let mut lighting = self.lighting;
+        if let Some((fog, colors)) = self.scouter_filter.filter(|_| through_scouter) {
+            (lighting.fog, lighting.color_correction) = (fog, colors);
+        }
+
         if let Some(stage) = &mut self.stage {
+            self.post.set_color_correction(
+                &self.queue,
+                post::color_correction(&lighting.color_correction),
+            );
             let view_matrix = camera.view();
             let projection = glam::camera::lh::proj::directx::perspective(
                 camera.fov_y_radians,
@@ -643,14 +684,14 @@ impl Renderer {
                 projection,
                 eye: camera.eye,
                 shadow: ShadowFrame::new(
-                    &self.lighting.shadow,
-                    self.lighting.stage_light.direction,
+                    &lighting.shadow,
+                    lighting.stage_light.direction,
                     view_matrix,
                     projection,
                     camera.eye,
                     camera.target,
                 ),
-                lighting: &self.lighting,
+                lighting: &lighting,
                 time: world.elapsed_seconds(),
                 screen: (self.config.width, self.config.height),
                 overrides: &[],
@@ -737,12 +778,12 @@ impl Renderer {
                 .copied()
                 .map(DynamicPointLight::from)
                 .collect();
-            let base_chara_light = self.lighting.chara_light_world(view_matrix);
+            let base_chara_light = lighting.chara_light_world(view_matrix);
             for fighter in &world.fighters {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     let (light, dyn_toon) = assign_light_chara(
                         base_chara_light,
-                        self.lighting.rim_color,
+                        lighting.rim_color,
                         chara.chest_position().unwrap_or(fighter.position),
                         &dyn_lights,
                     );
@@ -757,9 +798,11 @@ impl Renderer {
                 }
             }
             // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
-            // effects.
+            // effects. The scouter's view is from inside the player's head.
             let hidden: Vec<u32> = (world.fighters.iter().enumerate())
-                .filter(|&(i, _)| camera.alone.is_some_and(|alone| alone != i))
+                .filter(|&(i, _)| {
+                    camera.alone.is_some_and(|alone| alone != i) || camera.inside == Some(i)
+                })
                 .map(|(_, f)| f.id)
                 .collect();
             let is_drawn = |f: &Fighter| !f.mob_action.is_hidden() && !hidden.contains(&f.id);
@@ -821,6 +864,16 @@ impl Renderer {
                     Some((chara, CharaSubBufferParams::from(&f.sub_buffer)))
                 })
                 .collect();
+            if through_scouter {
+                drop(pass);
+                self.hud_edge.before_fighters(
+                    &self.device,
+                    &mut encoder,
+                    &self.depth_only_view,
+                    (self.config.width, self.config.height),
+                );
+                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+            }
             for (chara, _) in visible.iter().filter(|(_, p)| !p.is_translucent()) {
                 chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
             }
@@ -847,6 +900,17 @@ impl Renderer {
                 if !last {
                     self.sub_buffer.merge(&mut encoder, color, glare, last);
                 }
+                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+            }
+
+            if through_scouter {
+                drop(pass);
+                self.hud_edge.after_fighters(
+                    &self.device,
+                    &mut encoder,
+                    &self.depth_only_view,
+                    (camera.near, camera.far),
+                );
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
 
@@ -893,38 +957,52 @@ impl Renderer {
                 ..Default::default()
             });
             // The first layer of the game's HUD, below the bars.
+            let chest = |f: &Fighter| {
+                let chara = self.characters.get(&f.id);
+                chara.and_then(|c| c.chest_position()).unwrap_or(f.position)
+            };
+            let chests: Vec<_> = world.fighters.iter().map(chest).collect();
+            let view_proj = projection * view_matrix;
+            if through_scouter {
+                self.hud_edge.merge(&self.device, &mut encoder, &gamma_view);
+            }
+            // The sprites from the back to the front.
+            let mut layers: Vec<(&mut SpritePass, Vec<Sprite>)> = Vec::new();
+            // The first layer of the game's HUD, below the bars.
             if let Some((cursor, pass)) = &mut self.lock_cursor {
-                let chest = |f: &Fighter| {
-                    let chara = self.characters.get(&f.id);
-                    chara.and_then(|c| c.chest_position()).unwrap_or(f.position)
-                };
-                let chests: Vec<_> = world.fighters.iter().map(chest).collect();
-                cursor.update(world, player, &chests, projection * view_matrix, size);
-                pass.draw(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    &gamma_view,
-                    size,
-                    &cursor.sprites(size),
-                );
+                cursor.update(world, player, &chests, view_proj, size);
+                layers.push((pass, cursor.sprites(size)));
                 if let Some((counter, pass)) = &mut self.combo_counter {
                     counter.update(world, player);
                     if let Some(place) = cursor.place() {
-                        pass.draw(
-                            &self.device,
-                            &self.queue,
-                            &mut encoder,
-                            &gamma_view,
-                            size,
-                            &counter.sprites(place, size),
-                        );
+                        layers.push((pass, counter.sprites(place, size)));
                     }
                 }
             }
             let mut text = if let Some((gauges, pass)) = &mut self.gauges {
                 gauges.update(world, player);
-                let sprites = gauges.sprites(size);
+                layers.push((pass, gauges.sprites(size)));
+                gauges.text()
+            } else {
+                hud::battle_text(world, player)
+            };
+            if let Some((palette, pass)) = &mut self.skill_palette {
+                palette.update(world, player);
+                layers.push((pass, palette.sprites(size)));
+                text.extend(palette.text());
+            } else {
+                text.extend(world.fighters.get(player).and_then(hud::skill_menu));
+            }
+            // The scouter's readings take the place of all that, which still
+            // keeps up with the battle.
+            if through_scouter {
+                let (sprites, readings) =
+                    (self.scouter).draw(world, player, &chests, view_proj, size);
+                layers.clear();
+                layers.extend(self.scouter_pass.as_mut().map(|pass| (pass, sprites)));
+                text = readings;
+            }
+            for (pass, sprites) in layers {
                 pass.draw(
                     &self.device,
                     &self.queue,
@@ -933,23 +1011,6 @@ impl Renderer {
                     size,
                     &sprites,
                 );
-                gauges.text()
-            } else {
-                hud::battle_text(world, player)
-            };
-            if let Some((palette, pass)) = &mut self.skill_palette {
-                palette.update(world, player);
-                pass.draw(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    &gamma_view,
-                    size,
-                    &palette.sprites(size),
-                );
-                text.extend(palette.text());
-            } else {
-                text.extend(world.fighters.get(player).and_then(hud::skill_menu));
             }
             self.hud.draw(
                 &self.device,

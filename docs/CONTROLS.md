@@ -33,6 +33,15 @@ and Space. Fighters start without ki, which most supers need: hold RT and A for
 Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
 being hit.
 
+## Scouter
+
+D-pad left, or `1` on the keyboard, looks through the scouter: the view goes
+into your fighter's head and shows the level, health and ki of the others, and
+the skills of the one you are locked on to. Press it again to go back. You can
+walk, fly and jump meanwhile, but not attack or boost dash. Guarding or being
+hit closes it. Without a lock-on the mouse or the right stick turns the view. It
+only opens in the control mode with the fighter's own camera.
+
 ## Left trigger
 
 With the default `ButtonMap`:
@@ -110,6 +119,7 @@ switch_target = dpad_up
 stamina_break_light = extra1
 stamina_break_heavy = extra2
 flick_forward = none
+scouter = dpad_left
 
 # original | lenient
 flick_assist = original
@@ -134,4 +144,5 @@ key KeyF = rs
 key KeyG = dpad_up
 key KeyH = extra2
 key KeyY = extra1
+key Digit1 = dpad_left
 ```

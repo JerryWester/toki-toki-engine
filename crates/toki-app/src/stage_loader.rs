@@ -21,6 +21,7 @@ use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
+use toki_formats::spm::Spm;
 use toki_formats::stage::StageAsset;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
@@ -28,6 +29,7 @@ use toki_render::combo_counter::ComboCounterArt;
 use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
+use toki_render::scouter::{self, ScouterArt};
 use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
@@ -71,6 +73,9 @@ pub struct BattleBundle {
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
     pub skill_palette_art: Option<SkillPaletteArt>,
+    pub scouter_art: Option<ScouterArt>,
+    /// The lighting that all stages share, with the look through the scouter.
+    pub common_lighting: Option<Spm>,
     /// The user's own font for the HUD, from beside `data.cpk`.
     pub hud_font: Option<HudFont>,
 }
@@ -261,6 +266,15 @@ fn skill_palette_art(cpk: &mut UiCpk) -> Option<SkillPaletteArt> {
         SkillPaletteArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     SkillPaletteArt::parse(&ems?, &emb?)
         .inspect_err(|e| log::warn!("no skill palette: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scouter_art(cpk: &mut UiCpk) -> Option<ScouterArt> {
+    let [ems, emb] =
+        ScouterArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    ScouterArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("no scouter art: {e}"))
         .ok()
 }
 
@@ -607,6 +621,10 @@ pub fn load_battle_from_cpk(
         .read(AURA_SETTING_PATH)
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
+    let common_lighting = cpk
+        .read(scouter::FILTER_PATH)
+        .ok()
+        .and_then(|b| Spm::parse(&b).ok());
     let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
     for (key, eepk_path) in vfx.packages {
@@ -653,6 +671,8 @@ pub fn load_battle_from_cpk(
         lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
         combo_counter_art: ui_cpk.as_mut().and_then(combo_counter_art),
         skill_palette_art: ui_cpk.as_mut().and_then(skill_palette_art),
+        scouter_art: ui_cpk.as_mut().and_then(scouter_art),
+        common_lighting,
         hud_font: toki_render::hud_font::own_font(cpk_path),
     })
 }
@@ -809,6 +829,10 @@ pub async fn load_battle_from_web_file(
         .await
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
+    let common_lighting = read_web_entry(file, &toc, scouter::FILTER_PATH)
+        .await
+        .ok()
+        .and_then(|b| Spm::parse(&b).ok());
     let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
     for (key, eepk_path) in vfx.packages {
@@ -850,6 +874,8 @@ pub async fn load_battle_from_web_file(
         lock_cursor_art: None,
         combo_counter_art: None,
         skill_palette_art: None,
+        scouter_art: None,
+        common_lighting,
         hud_font: None,
     })
 }

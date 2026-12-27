@@ -489,6 +489,14 @@ impl Ems {
         })
     }
 
+    /// How much a node grows itself at this frame, and its turn: clockwise, in
+    /// degrees.
+    pub fn motion(&self, node: usize, frame: f32) -> ([f32; 2], f32) {
+        let action = self.nodes[node].action.map(|a| &self.actions[a]);
+        let motion = action.map_or(Motion::DEFAULT, |a| a.base.motion(frame));
+        (motion.scale, motion.rotate)
+    }
+
     /// The fade colour a node gives at this frame.
     pub fn fade(&self, node: usize, frame: f32) -> [f32; 4] {
         let action = self.nodes[node].action.map(|a| &self.actions[a]);

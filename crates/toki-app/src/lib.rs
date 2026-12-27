@@ -431,12 +431,14 @@ impl App {
         if self.control_mode != ControlMode::FreeCamera {
             self.camera.show(&self.battle_cameras.pose());
             self.camera.alone = self.battle_cameras.alone(&self.world, self.local_player);
+            self.camera.inside = self.battle_cameras.inside(self.local_player);
         }
     }
 
     fn change_control_mode(&mut self) {
         self.control_mode = self.control_mode.toggled();
         self.camera.alone = None;
+        self.camera.inside = None;
         self.use_mode_camera(BLEND_FRAMES);
         log::info!("control mode: {}", self.control_mode.label());
     }
@@ -453,6 +455,22 @@ impl App {
                 self.battle_cameras.set_camera(CameraIndex::Default, 0);
             }
         }
+    }
+
+    /// Only the fighter's own camera can look through the scouter. The other
+    /// control modes keep it closed.
+    fn without_scouter(&self, mut input: PlayerInput) -> PlayerInput {
+        let button = self.controls.buttons.scouter;
+        if self.control_mode != ControlMode::Fighter {
+            input.buttons &= !button;
+            let own = self.world.fighters.get(self.local_player);
+            let is_open = own.is_some_and(|f| f.scouter.is_open());
+            // Pressed again and again, because each press toggles it.
+            if is_open && self.world.tick.is_multiple_of(2) {
+                input.buttons |= button;
+            }
+        }
+        input
     }
 
     fn step_simulation(&mut self) {
@@ -490,6 +508,7 @@ impl App {
                     mouse: std::mem::take(&mut self.pending_mouse_delta),
                 };
                 let reset = std::mem::take(&mut self.pending_camera_reset);
+                let input = self.without_scouter(input);
                 self.step_world(input, look, reset);
                 let view = self.world.seen_by(self.local_player);
                 self.pending_scroll_delta = 0.0;
@@ -504,6 +523,7 @@ impl App {
                 let cam_input = self.take_camera_input();
                 let input = pad.to_player_input(self.camera.yaw);
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
+                let input = self.without_scouter(input);
                 self.step_world(input, CameraStick::default(), false);
                 let view = self.world.seen_by(self.local_player);
                 self.battle_cameras.update(&view, &CameraStick::default());
@@ -902,6 +922,12 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     }
     if let Some(art) = &bundle.skill_palette_art {
         renderer.set_skill_palette_art(art.clone());
+    }
+    if let Some(art) = &bundle.scouter_art {
+        renderer.set_scouter_art(art.clone());
+    }
+    if let Some(common) = &bundle.common_lighting {
+        renderer.set_scouter_filter(common);
     }
     if let Some(font) = &bundle.hud_font {
         renderer.set_hud_font(font.clone());

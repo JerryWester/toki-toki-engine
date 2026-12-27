@@ -52,6 +52,9 @@ pub struct BattleCamera {
     /// Hides every other fighter, by index in `BattleWorld::fighters`
     /// ([`crate::camera_system::CameraSystem::alone`]).
     pub alone: Option<usize>,
+    /// Hides this fighter, whose head the view is in
+    /// ([`crate::camera_system::CameraSystem::inside`]).
+    pub inside: Option<usize>,
     /// Horizontal yaw in radians (`0` = `+Z`, `+π/2` = `+X` right).
     pub yaw: f32,
     /// Vertical pitch in radians (`0` = level, positive = looking up).
@@ -73,6 +76,7 @@ impl Default for BattleCamera {
             near: 0.25,
             far: 6000.0,
             alone: None,
+            inside: None,
             yaw: 0.0,
             pitch: 0.0,
             home_eye: Vec3::new(0.0, 4.5, 13.5),
