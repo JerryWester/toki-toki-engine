@@ -758,16 +758,19 @@ impl VfxSystem {
     }
 
     /// Builds dynamic vertex/index buffers and updates shader constant buffers for this frame.
+    /// The effects of the `hidden` owners are left out (`MobVfxOwner::IsVisible`).
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &SceneView,
         camera: &VfxCamera,
+        hidden: &[u32],
         mut game_shaders: Option<&mut GameShaderCache>,
     ) {
         self.prepared.clear();
         self.fallback_buffers.clear();
+        let is_shown = |owner: Option<u32>| owner.is_none_or(|id| !hidden.contains(&id));
         let mut vertices: Vec<VfxVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         type DrawSlotKey = ((i16, i32), u8, usize, String, [Option<DrawTexture>; 2]);
@@ -804,7 +807,7 @@ impl VfxSystem {
         let depth = |matrix: &Mat4| scene.view.transform_point3(matrix.w_axis.truncate()).z;
 
         // 1. `#EMO` Objects
-        for obj in &self.objects {
+        for obj in (self.objects.iter()).filter(|o| is_shown(o.transform.owner_id)) {
             let order = -depth(&obj.transform.world_matrix);
             let batches = obj.build_meshes();
             let elapsed = obj.elapsed_normalized();
@@ -843,7 +846,7 @@ impl VfxSystem {
         }
 
         // 2. `#ETR` Traces
-        for trc in &self.traces {
+        for trc in (self.traces.iter()).filter(|t| is_shown(t.transform.owner_id)) {
             let order = -depth(&trc.transform.world_matrix);
             let batches = trc.build_batches();
             let elapsed = trc.elapsed_normalized();
@@ -883,7 +886,9 @@ impl VfxSystem {
         }
 
         // 3. `#EMP` Particles (vertices are already in world space)
-        let mut particles: Vec<&ParticleInstance> = self.particles.iter().collect();
+        let mut particles: Vec<&ParticleInstance> = (self.particles.iter())
+            .filter(|p| is_shown(p.transform.owner_id))
+            .collect();
         particles.sort_by(|a, b| {
             depth(&b.transform.world_matrix).total_cmp(&depth(&a.transform.world_matrix))
         });

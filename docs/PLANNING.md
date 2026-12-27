@@ -56,7 +56,7 @@ The first plan's Tier 1 is done, apart from the leftovers named here.
 
 | Item | State | What is left |
 |---|---|---|
-| 1A Movement | Merged, playtested once ("very accurate") | Compare with the reference videos; see 1H |
+| 1A Movement | Merged, playtested once ("very accurate") | Compare with the reference videos; see 1H for small leftovers |
 | 1B Hit detection | Merged | Attack-against-attack hits, see 2G |
 | 1C Battle camera | Merged, Jerry: "can't tell any difference from in-game" | Skill and scene cameras, see 2C |
 | 1D Stage lighting and look | Merged | See 1J |
@@ -118,11 +118,13 @@ These touch code that most later items build on.
 
 ### 1H. Movement and animation leftovers
 Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4.1.
-- Use the blend times that BAC animation items carry, not a fixed 0.1 s.
-- Take EAN types 21 and 22 off the main layer.
-- Check the root motion flags against the decomp's `Chara.cpp`.
-- Idle in `ShootingFw` with a target, guard dash and run, and the remaining
-  type 0x0f functions, starting with those that Goku and Vegeta use.
+- Done: blend times, EAN types 21 and 22, the root motion flags, the
+  `ShootingFw` idle, and the type 0x0f functions that Goku and Vegeta use in a
+  1v1, apart from three.
+- Left: darkening the stage (functions 0x23 and 0x24) and the time scale of
+  shots (0x26).
+- Guard dash and guard run turned out to belong to one transformation: see 2H.
+- **Done when** Jerry has seen idling in the air and side steps in play.
 
 ### 2E. Secondary physics
 - `.scd` hair, belts, skirts and capes. Drawing only, so it need not be
@@ -182,7 +184,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ## Tier 3: needs most of Tier 2
 
 - **2H. Transformations** (needs 2B-1 and 2F): awoken skills, part swaps, stat
-  changes, auras.
+  changes, auras, and guard dash and guard run (states 0x0b and 0x0c), which
+  only the running transformation of kind 11 has.
 - **3B. CPU opponent** (needs 2B-3): `BattleAI` and the `AIBehavior` classes,
   with the `.bai` and `.amk` files.
 - **3E. Online 1v1, full battles** (needs 2B-3 and 3A): try it between

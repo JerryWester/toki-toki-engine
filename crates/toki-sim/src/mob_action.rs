@@ -203,10 +203,14 @@ pub mod anim_flags {
     pub const MOVE_Y: u32 = 0x2;
     pub const MOVE_Z: u32 = 0x4;
     pub const MOVE_MASK: u32 = MOVE_X | MOVE_Y | MOVE_Z;
-    /// These hold the drawn body by its pelvis while the clip blends in,
-    /// instead of by `b_C_Base` as every other clip does (flag 0x20, which
-    /// `MobAction::vf03` adds to all of them). See [`super::ClipBlend`].
-    pub const HOLD_PELVIS: u32 = 0x10 | 0x40;
+    /// Holds the drawn body by its pelvis while the clip blends in, instead
+    /// of by `b_C_Base` as every other clip does (flag 0x20, which
+    /// `MobAction::vf03` adds to all of them). Such a clip neither moves the
+    /// fighter nor pins an axis. See [`super::ClipBlend`].
+    pub const HOLD_PELVIS: u32 = 0x10;
+    /// Never moves the fighter up or down, not even in the air, and draws
+    /// the clip's own height. Most step vanishes have it.
+    pub const KEEP_HEIGHT: u32 = 0x40;
     /// `CharaAnimation::PLAY_FLAG_KEEP_FRAME` (`0x200`): continues playing
     /// from the previous animation's current frame instead of restarting at
     /// `frame_start` (used e.g. by stamina-break hit-confirm actions `460->462`
@@ -221,12 +225,38 @@ pub mod anim_flags {
     /// Blends in even after a clip that turned the body.
     pub const BLEND_TURNED: u32 = 0x4000;
 
+    /// What `CharaAnimation::Play` (CharaAnimation.cpp) leaves of a main
+    /// clip's flags.
+    pub const fn as_played(flags: u32) -> u32 {
+        if flags & HOLD_PELVIS != 0 {
+            flags & !(MOVE_MASK | HOLD_X | HOLD_Y | HOLD_Z)
+        } else if flags & KEEP_HEIGHT != 0 {
+            flags & !(MOVE_Y | HOLD_Y)
+        } else {
+            flags
+        }
+    }
+
     /// The axes (bits 0, 1, 2) on which the pose must not show `b_C_Base`'s
     /// travel: either the fighter itself moves by it, or it is dropped.
     pub const fn pinned_axes(flags: u32) -> u32 {
         let held = (flags & (HOLD_X | HOLD_Y | HOLD_Z)) / HOLD_X;
         (flags & MOVE_MASK) | held
     }
+}
+
+/// Type 0x0f functions that are asked for from outside the action.
+pub mod functions {
+    /// Repeats its part of the action while the button stays down.
+    pub const HOLD_LOOP: u16 = 0x00;
+    /// Hides the body, as a vanish does.
+    pub const HIDE: u16 = 0x06;
+    /// Attacks do not turn after the fighter.
+    pub const UNTRACKED: u16 = 0x17;
+    /// `MobAction::vf22` takes it for [`HOLD_LOOP`].
+    pub const HOLD_LOOP_2: u16 = 0x22;
+    /// Hides the other fighters while the recorded camera runs.
+    pub const ALONE: u16 = 0x28;
 }
 
 /// An equipped skill, apart from its files.
@@ -1093,40 +1123,44 @@ impl MobAction {
 
     /// The flags that a main animation plays with. In the air, a clip that
     /// moves the fighter along any axis also moves it up and down
-    /// (`MobAction::vf04`, 0x1400fa6d0).
+    /// (`MobAction::vf04`, 0x1400fa6d0), unless its flags say otherwise.
     fn play_flags(&self, index: usize, anim: &BacAnimation) -> u32 {
         let started = self.blend.item == Some(index as u16) && self.blend.in_air;
-        if started && anim.flags & anim_flags::MOVE_MASK != 0 {
+        let flags = if started && anim.flags & anim_flags::MOVE_MASK != 0 {
             anim.flags | anim_flags::MOVE_Y
         } else {
             anim.flags
-        }
+        };
+        anim_flags::as_played(flags)
     }
 
     /// Blends the playing clip in by `frames` more (the end of
     /// `CharaAnimation::Calculate`), after starting on a new item.
     fn update_blend(&mut self, frames: f32) {
-        let Some((index, anim)) = self.anim_at(self.frame()) else {
+        let Some((index, &anim)) = self.anim_at(self.frame()) else {
             return;
         };
-        let mut blend = self.blend;
-        if blend.item != Some(index as u16) {
-            blend = ClipBlend {
+        if self.blend.item != Some(index as u16) {
+            self.blend = ClipBlend {
                 item: Some(index as u16),
                 holding: true,
                 in_air: self.in_air,
                 ..ClipBlend::new(anim.blend_weight, anim.blend_time)
             };
         }
+        let flags = self.play_flags(index, &anim);
+        let mut blend = self.blend;
         blend.weight = (blend.weight + blend.rate * frames).min(1.0);
         if blend.holding {
-            blend.shift = if anim.flags & anim_flags::HOLD_PELVIS != 0 {
+            // Clips held by the pelvis are not: only a few actions of four
+            // characters have them.
+            blend.shift = if flags & anim_flags::HOLD_PELVIS != 0 {
                 Vec3::ZERO
             } else {
-                -self.clip_root(index, anim)
+                -self.clip_root(index, &anim)
             };
             blend.holding = blend.weight < 1.0;
-        } else if anim.flags & anim_flags::MOVE_MASK != 0 {
+        } else if flags & anim_flags::MOVE_MASK != 0 {
             // `Chara::vf59`: with root motion, the other axes let go.
             blend.shift = Vec3::ZERO;
         }
@@ -1247,14 +1281,27 @@ impl MobAction {
     /// The type 0x0f items of function 6 hide the body (`Mob +0x74 & 1`),
     /// as a vanish does.
     pub fn is_hidden(&self) -> bool {
-        const HIDE: u16 = 6;
+        self.runs_function(functions::HIDE)
+    }
+
+    /// `Mob +0x54 & 0x10000000`: attacks do not turn after the fighter, as
+    /// during side steps and vanishes.
+    pub fn is_untracked(&self) -> bool {
+        self.runs_function(functions::UNTRACKED)
+    }
+
+    /// Whether the action hides the other fighters once a recorded camera
+    /// shows it.
+    pub fn wants_to_be_alone(&self) -> bool {
+        self.runs_function(functions::ALONE)
+    }
+
+    /// Whether the action is inside a type 0x0f item of this function.
+    fn runs_function(&self, func_type: u16) -> bool {
         self.entry().is_some_and(|e| {
-            e.types.iter().any(|t| match t {
-                BacTypeItems::Function(items) => items.iter().any(|i| {
-                    i.func_type == HIDE
-                        && matches!(self.trigger(&i.hdr), Trigger::Enter | Trigger::Stay)
-                }),
-                _ => false,
+            e.functions().iter().any(|i| {
+                i.func_type == func_type
+                    && matches!(self.trigger(&i.hdr), Trigger::Enter | Trigger::Stay)
             })
         })
     }
@@ -1332,16 +1379,13 @@ impl MobAction {
     }
 
     /// The part of the action (16.16 frames) that repeats while the button
-    /// stays down: its type 0x0f function 0 (`MobAction::vf22`).
+    /// stays down: its first type 0x0f function 0x00 or 0x22
+    /// (`MobAction::vf22`).
     fn hold_loop(&self) -> Option<(i32, i32)> {
-        const HOLD_LOOP: u16 = 0;
-        let functions = self.entry()?.types.iter().find_map(|t| match t {
-            BacTypeItems::Function(items) => Some(items),
-            _ => None,
+        let item = self.entry()?.functions().iter().find(|i| {
+            matches!(i.func_type, functions::HOLD_LOOP | functions::HOLD_LOOP_2)
+                && i.hdr.duration != 0
         })?;
-        let item = functions
-            .iter()
-            .find(|i| i.func_type == HOLD_LOOP && i.hdr.duration != 0)?;
         let start = i32::from(item.hdr.start_time);
         let end = start + i32::from(item.hdr.duration);
         Some((start << 16, end << 16))
@@ -1471,8 +1515,9 @@ impl MobAction {
     /// This tick's root motion in character space (XV2 axes: `-Z` is the
     /// character's forward): how far `b_C_Base` moved between the previous
     /// and the current frame, on the axes the animation's `MOVE_*` flags
-    /// allow. The `Mob` / `MobBody` code that applies root motion is not
-    /// decompiled; the flag rules follow XV2-Tools' XenoKit.
+    /// allow (`Mob::GetRootMotion`, 0x1400e1a80). Its flag 0x8000, which
+    /// turns the motion round for some throws of large characters, is not
+    /// ported.
     pub fn root_motion(&self) -> Vec3 {
         if !self.is_active() {
             return Vec3::ZERO;
@@ -1990,6 +2035,21 @@ mod tests {
         let mut a = action(0);
         a.set_in_air(true);
         assert!(a.start_action(30));
+        a.advance();
+        assert_eq!((a.root_motion(), drawn(&a)), (Vec3::ZERO, 0));
+
+        // Step vanishes keep the height, in the air too, and are held by
+        // the root like any other clip.
+        let mut a = action(anim_flags::MOVE_Z | anim_flags::KEEP_HEIGHT);
+        a.set_in_air(true);
+        assert!(a.start_action(30));
+        assert!(near(&a, 0.65), "{}", a.root_shift());
+        a.advance();
+        a.advance();
+        assert_eq!((a.root_motion().y, drawn(&a)), (0.0, 0b100));
+        // One held by the pelvis moves nobody at all.
+        let mut a = action(anim_flags::MOVE_MASK | anim_flags::HOLD_PELVIS);
+        a.advance();
         a.advance();
         assert_eq!((a.root_motion(), drawn(&a)), (Vec3::ZERO, 0));
     }

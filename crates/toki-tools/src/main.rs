@@ -26,6 +26,7 @@
 //! toki-cpk skills [CODE [costume]]
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
+//! toki-cpk functions <CODE>...
 //! ```
 
 use std::collections::HashMap;
@@ -688,6 +689,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
+        Some("functions") => report_functions(&mut cpk, &args[1..])?,
         Some("ers") => {
             use toki_formats::ers::ErsFile;
             let ers = ErsFile::parse(&cpk.read("data/vfx/vfx_spec.ers")?)?;
@@ -1902,6 +1904,66 @@ fn load_skills(
         }
     }
     Ok(skills)
+}
+
+/// Which type 0x0f functions and animation flags the actions of these
+/// characters use, with the actions that use them: those everyone has, their
+/// own, and those of the skills of their first costume.
+fn report_functions(
+    cpk: &mut CpkReader<BufReader<File>>,
+    codes: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bac::{BacFile, BacTypeItems};
+
+    let mut files = vec![(
+        "CMN".to_owned(),
+        BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?,
+    )];
+    for code in codes {
+        let path = format!("data/chara/{code}/{code}_PLAYER.bac");
+        files.push((code.clone(), BacFile::parse(&cpk.read(&path)?)?));
+        for skill in load_skills(cpk, code, 0)?.into_iter().flatten() {
+            let name = format!("{code} {}", skill.display_name());
+            files.extend(skill.bac.map(|bac| (name, bac)));
+        }
+    }
+    let mut functions: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+    let mut flags: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for (name, bac) in &files {
+        for e in &bac.entries {
+            for t in &e.types {
+                match t {
+                    BacTypeItems::Function(items) => {
+                        for i in items.iter().filter(|i| i.hdr.duration != 0) {
+                            let (start, length) = (i.hdr.start_time, i.hdr.duration);
+                            functions.entry(i.func_type).or_default().push(format!(
+                                "{name} {}: frame {start} for {length}, {:?}",
+                                e.index, i.params
+                            ));
+                        }
+                    }
+                    BacTypeItems::Animation(items) => {
+                        for a in items {
+                            for bit in (0..32).filter(|b| a.flags >> b & 1 != 0) {
+                                let id = format!("{name} {} (bank {})", e.index, a.ean_type);
+                                flags.entry(1 << bit).or_default().insert(id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (function, uses) in functions {
+        println!("function {function:#04x}, {} times", uses.len());
+        uses.iter().for_each(|u| println!("  {u}"));
+    }
+    for (flag, uses) in flags {
+        println!("animation flag {flag:#x}, {} actions", uses.len());
+        uses.iter().take(12).for_each(|u| println!("  {u}"));
+    }
+    Ok(())
 }
 
 /// Lists the skills of a character's costume with their files, or loads those

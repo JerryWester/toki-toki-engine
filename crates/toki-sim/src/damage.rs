@@ -1852,7 +1852,7 @@ mod tests {
         // Victim was pushed backward along -Z.
         assert!(w.fighters[1].position.z < -1.1);
         // After hitstun finishes, victim returns to neutral and combo resets.
-        assert_eq!(w.fighters[1].state.id, MobStateId::Fw);
+        assert!(w.fighters[1].state.id.is_idle());
         assert_eq!(w.fighters[1].stats.combo_count, 0);
         assert_eq!(w.fighters[1].stats.combo_damage, 0.0);
     }
@@ -1998,7 +1998,7 @@ mod tests {
         assert!(visited.contains(&MobStateId::Bound), "states: {visited:?}");
         assert!(visited.contains(&MobStateId::Down), "states: {visited:?}");
         assert!(visited.contains(&MobStateId::Wakeup), "states: {visited:?}");
-        assert_eq!(w.fighters[1].state.id, MobStateId::Fw);
+        assert!(w.fighters[1].state.id.is_idle());
 
         // Path B: press ukemi (LIGHT) during BlowDown -> DownRecovery -> Fw.
         let mut w = combat_world(bdm, |_| {});
@@ -2022,7 +2022,7 @@ mod tests {
             saw_recovery,
             "pressing action during BlowDown should ukemi into DownRecovery"
         );
-        assert_eq!(w.fighters[1].state.id, MobStateId::Fw);
+        assert!(w.fighters[1].state.id.is_idle());
     }
 
     #[test]
@@ -2783,7 +2783,7 @@ mod tests {
             saw_recovery,
             "pressing action during SpinDown should ukemi into DownRecovery"
         );
-        assert_eq!(w.fighters[1].state.id, MobStateId::Fw);
+        assert!(w.fighters[1].state.id.is_idle());
     }
 
     #[test]
