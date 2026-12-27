@@ -1905,6 +1905,16 @@ impl Fighter {
         }
     }
 
+    /// Whether the boost dash has its aura now. It does from the start of the
+    /// loop until the stop begins (`MobShareStateBoostDash::IsDashLoopBac`).
+    pub fn has_boost_aura(&self) -> bool {
+        /// The loops of two forms that dash while they guard.
+        const FORM_LOOPS: [i32; 2] = [0x0b, 0x1c7];
+        let action = self.cur_action();
+        self.state.id == MobStateId::BoostDash
+            && (action == cmn::BOOST_LOOP || FORM_LOOPS.contains(&action))
+    }
+
     fn boost_dash_enter(&mut self) {
         let from = self.cur_action();
         self.state.entry_action = from;
@@ -3606,8 +3616,10 @@ mod tests {
         ticks(&mut f, 2, 0, 0);
         ticks(&mut f, 20, btn::BOOST, 127);
         assert_eq!(f.cur_action(), cmn::BOOST_LOOP);
+        assert!(f.has_boost_aura());
         ticks(&mut f, 1, btn::BOOST, 0);
         assert_eq!(f.cur_action(), cmn::BOOST_STOP);
+        assert!(!f.has_boost_aura(), "it ends as the stop begins");
     }
 
     #[test]

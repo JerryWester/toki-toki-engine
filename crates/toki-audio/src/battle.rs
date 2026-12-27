@@ -557,10 +557,7 @@ impl Watched {
 
     /// `MobShareStateBoostDash::OnUpdate`: the aura is there during the loop.
     fn boost(&mut self, fighter: &Fighter, scene: &Scene) {
-        /// `IsDashLoopBac`: the dash, and that of a guarding form.
-        const LOOPS: [i32; 2] = [toki_sim::mob_state::cmn::BOOST_LOOP, 0x0b];
-        let boosting = fighter.state.id == MobStateId::BoostDash
-            && LOOPS.contains(&fighter.mob_action.action_id());
+        let boosting = fighter.has_boost_aura();
         if boosting != std::mem::replace(&mut self.boosting, boosting) {
             if boosting {
                 self.start_boost(scene);
