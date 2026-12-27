@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod chara;
+pub mod combo_counter;
 pub mod game_shader;
 pub mod gauge;
 pub mod hud;
@@ -35,6 +36,7 @@ use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter};
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
+use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
@@ -96,6 +98,7 @@ pub struct Renderer {
     /// The bars and the pass that draws them, once the game's art is loaded.
     gauges: Option<(Gauges, SpritePass)>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
+    combo_counter: Option<(ComboCounter, SpritePass)>,
     skill_palette: Option<(SkillPalette, SpritePass)>,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
@@ -310,6 +313,7 @@ impl Renderer {
             hud,
             gauges: None,
             lock_cursor: None,
+            combo_counter: None,
             skill_palette: None,
             gamma_format,
         })
@@ -391,6 +395,12 @@ impl Renderer {
     pub fn set_lock_cursor_art(&mut self, art: LockCursorArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.lock_cursor = Some((LockCursor::new(art), pass));
+    }
+
+    /// Draws the hits of a combo next to the lock-on cursor from now on.
+    pub fn set_combo_counter_art(&mut self, art: ComboCounterArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.combo_counter = Some((ComboCounter::new(art), pass));
     }
 
     /// Draws the player's skills with the game's art from now on.
@@ -892,6 +902,19 @@ impl Renderer {
                     size,
                     &cursor.sprites(size),
                 );
+                if let Some((counter, pass)) = &mut self.combo_counter {
+                    counter.update(world, player);
+                    if let Some(place) = cursor.place() {
+                        pass.draw(
+                            &self.device,
+                            &self.queue,
+                            &mut encoder,
+                            &gamma_view,
+                            size,
+                            &counter.sprites(place, size),
+                        );
+                    }
+                }
             }
             let mut text = if let Some((gauges, pass)) = &mut self.gauges {
                 gauges.update(world, player);

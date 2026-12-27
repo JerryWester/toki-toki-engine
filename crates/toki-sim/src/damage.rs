@@ -1908,6 +1908,19 @@ mod tests {
     }
 
     #[test]
+    fn a_combo_ends_without_a_damage_state() {
+        let mut w = BattleWorld::new_training_arena();
+        w.fighters[1].stats.combo_count = 3;
+        w.step(&[]);
+        assert_eq!(w.fighters[1].stats.combo_count, 0);
+        w.fighters[1].state.id = MobStateId::Damage;
+        w.fighters[1].stats.combo_count = 3;
+        w.fighters[1].damage.raise_hitstop(5.0);
+        w.step(&[]);
+        assert_eq!(w.fighters[1].stats.combo_count, 3);
+    }
+
+    #[test]
     fn guard_stamina_drain_leads_to_guard_break_and_recovery() {
         let bdm = build_bdm(64, |_, k, raw| {
             let dt = if k == state_index::GUARD {

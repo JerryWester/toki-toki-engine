@@ -181,6 +181,11 @@ impl LockCursor {
         }
     }
 
+    /// The middle of the cursor, or where it was last. `None` behind the camera.
+    pub fn place(&self) -> Option<Vec2> {
+        (!self.is_behind).then_some(self.place)
+    }
+
     /// One tick of `HudSub_02::SetCursor` and `Update`.
     fn step(&mut self) {
         if self.target.is_some() {

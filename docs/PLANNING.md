@@ -135,9 +135,9 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 ### 3C. Battle HUD
 - Done: the health, ki and stamina bars with the game's art, and the exact
   numbers (`toki-render/src/gauge.rs`), the player's portrait, the lock-on
-  cursor (`lock_cursor.rs`) and the skill palette (`skill_palette.rs`).
-- Next: the combo counter.
-  The numbers they need are in the sim since 2A.
+  cursor (`lock_cursor.rs`), the skill palette (`skill_palette.rs`) and the
+  combo counter (`combo_counter.rs`).
+- Next: the battle timer and Ready/Go, which need the rules of a match first.
 - The game draws most of its battle HUD from `.ems` sprite layouts and `.emb`
   textures in `data1.cpk`, which `toki-formats/src/ems.rs` reads. `.iggy` files
   are for menus, the result screen, cut-ins and fonts. `toki-cpk ems PATH` lists
