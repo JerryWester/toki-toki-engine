@@ -42,7 +42,28 @@ D-pad right (battle items) and `Left Ctrl` or D-pad down (chat). In the engine
 `Tab` changes the camera.
 
 In a battle the window holds the mouse and moving it turns the camera. `Tab` to
-the free camera or another window lets it go.
+the free camera, the pause menu or another window lets it go.
+
+## Pause menu
+
+`Esc` or Start opens it, and closes it again. The battle and its sounds stand
+still meanwhile; the music plays on.
+
+| | Move | Confirm | Return |
+| --- | --- | --- | --- |
+| Mouse | Point at an item | Left click | |
+| Keyboard | `W` / `S`, up / down arrows | `Enter`, `Space` | `Esc`, `Backspace` |
+| Pad | D-pad, left stick | A | B, Start |
+
+- **Restart** puts the fighters back to where they started, with the health, ki
+  and stamina they started with. It is grey online and while a replay is
+  recorded or played back.
+- **Close Game** is only in the desktop build.
+
+These keys and buttons are fixed. Start always opens the menu, so don't bind it
+to anything else. Online the battle goes on behind the menu, and your fighter
+stands still. In a browser, `Esc` first makes the browser let go of the mouse,
+which opens the menu.
 
 ## Skills
 

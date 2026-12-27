@@ -66,11 +66,12 @@ const LAYOUT_WIDTH: f32 = 1280.0;
 const LAYOUT_HEIGHT: f32 = 720.0;
 
 /// The side of the screen that a part of the layout keeps to when the screen
-/// is wider than the layout.
+/// is wider than the layout. `Center` keeps to the middle of taller ones too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
+    Center,
 }
 
 /// Which end of a line its place is.
@@ -104,11 +105,16 @@ pub fn layout_scale((width, height): (u32, u32)) -> f32 {
 /// A place in the game's layout, on a screen of this size.
 pub fn to_screen([x, y]: [f32; 2], side: Side, size: (u32, u32)) -> [f32; 2] {
     let scale = layout_scale(size);
-    let left = match side {
-        Side::Left => 0.0,
-        Side::Right => size.0 as f32 - LAYOUT_WIDTH * scale,
+    let spare = [
+        size.0 as f32 - LAYOUT_WIDTH * scale,
+        size.1 as f32 - LAYOUT_HEIGHT * scale,
+    ];
+    let [left, top] = match side {
+        Side::Left => [0.0, 0.0],
+        Side::Right => [spare[0], 0.0],
+        Side::Center => spare.map(|s| s / 2.0),
     };
-    [left + x * scale, y * scale]
+    [left + x * scale, top + y * scale]
 }
 
 /// Where the player's numbers go, and where the target's go.

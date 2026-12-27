@@ -12,6 +12,7 @@ pub mod lighting;
 pub mod loading;
 pub mod lock_cursor;
 pub mod low_rez;
+pub mod menu;
 pub mod post;
 pub mod reflection;
 pub mod scene_depth;
@@ -50,6 +51,7 @@ use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara}
 use crate::loading::LoadingScreen;
 use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
+use crate::menu::{Menu, MenuPass};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
@@ -102,6 +104,9 @@ pub struct Renderer {
     sub_buffer: CharaSubBufferPass,
     low_rez: LowRezPass,
     hud: HudPass,
+    menu_pass: MenuPass,
+    /// The menu that is open.
+    menu: Option<Menu>,
     /// The bars and the pass that draws them, once the game's art is loaded.
     gauges: Option<(Gauges, SpritePass)>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
@@ -276,6 +281,7 @@ impl Renderer {
 
         let loading_screen = LoadingScreen::new(&device, config.format);
         let hud = HudPass::new(&device, gamma_format);
+        let menu_pass = MenuPass::new(&device, &queue, gamma_format);
         let hud_edge = HudEdgePass::new(&device, gamma_format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
@@ -324,6 +330,8 @@ impl Renderer {
             sub_buffer,
             low_rez,
             hud,
+            menu_pass,
+            menu: None,
             gauges: None,
             lock_cursor: None,
             combo_counter: None,
@@ -474,6 +482,30 @@ impl Renderer {
     pub fn restart_vfx(&mut self, shots: ShotEffects) {
         self.vfx.clear_active();
         self.vfx_observer.jump(shots);
+    }
+
+    /// The battle starts over: drops every effect on screen, and the HUD
+    /// forgets what it showed.
+    pub fn restart_battle(&mut self) {
+        self.restart_vfx(ShotEffects::default());
+        self.scouter.restart();
+        if let Some((gauges, _)) = &mut self.gauges {
+            gauges.restart();
+        }
+        if let Some((cursor, _)) = &mut self.lock_cursor {
+            cursor.restart();
+        }
+        if let Some((counter, _)) = &mut self.combo_counter {
+            counter.restart();
+        }
+        if let Some((palette, _)) = &mut self.skill_palette {
+            palette.restart();
+        }
+    }
+
+    /// Shows this menu over the battle from now on, or none.
+    pub fn set_menu(&mut self, menu: Option<Menu>) {
+        self.menu = menu;
     }
 
     /// The effects of the shots in flight.
@@ -1050,6 +1082,27 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        self.draw_menu(target);
+    }
+
+    /// Draws the open menu. After the frame was submitted, because the text of
+    /// the HUD and that of the menu use the same buffer.
+    fn draw_menu(&mut self, target: &wgpu::Texture) {
+        let Some(menu) = &self.menu else {
+            return;
+        };
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.gamma_format),
+            ..Default::default()
+        });
+        let size = (self.config.width, self.config.height);
+        let (device, queue) = (&self.device, &self.queue);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("menu-encoder"),
+        });
+        let text = (self.menu_pass).draw(device, queue, &mut encoder, &view, size, menu);
+        (self.hud).draw(device, queue, &mut encoder, &view, size, &text);
+        self.queue.submit([encoder.finish()]);
     }
 }
 

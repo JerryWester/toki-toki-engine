@@ -84,6 +84,8 @@ enum Command {
     StopAll(f32),
     Listen(Listener),
     Volumes(Volumes),
+    /// Whether all but the music stands still.
+    Hold(bool),
 }
 
 #[derive(Debug)]
@@ -172,6 +174,11 @@ impl Player {
         self.send(Command::Volumes(volumes));
     }
 
+    /// Stops all sounds but the music where they are, or lets them go on.
+    pub fn hold(&self, held: bool) {
+        self.send(Command::Hold(held));
+    }
+
     pub fn stop_all(&self, fade: f32) {
         self.send(Command::StopAll(fade));
     }
@@ -209,6 +216,10 @@ pub struct Mixer {
     hits: Chain,
     listener: Listener,
     volumes: Volumes,
+    /// Whether all but the music stands still.
+    is_held: bool,
+    /// Sounds that stand still.
+    held: Vec<Sound>,
     sounds: Vec<Sound>,
     /// By bank and cue, for the cues whose tracks take turns: the last one.
     turns: HashMap<(String, u32), usize>,
@@ -286,6 +297,8 @@ impl Mixer {
             hits: Chain::default(),
             listener: Listener::default(),
             volumes: Volumes::default(),
+            is_held: false,
+            held: Vec::new(),
             sounds: Vec::new(),
             turns: HashMap::new(),
             random: 0x9e37_79b9_7f4a_7c15,
@@ -295,13 +308,21 @@ impl Mixer {
 
     /// Number of cues that play.
     pub fn playing(&self) -> usize {
-        self.sounds.len()
+        self.sounds.len() + self.held.len()
     }
 
     /// Fills `out` with samples, left and right in turn.
     pub fn render(&mut self, out: &mut [f32]) {
+        self.sounds.append(&mut self.held);
         while let Ok(command) = self.commands.try_recv() {
             self.run(command);
+        }
+        // Set aside, sounds neither play nor move on. The ones that something
+        // stops meanwhile still have to fade out.
+        if self.is_held {
+            let stands_still =
+                |s: &mut Sound| s.category != Some(category::MUSIC) && s.fade.is_none();
+            self.held = self.sounds.extract_if(.., stands_still).collect();
         }
         out.fill(0.0);
         for block in out.chunks_mut(2 * BLOCK) {
@@ -339,6 +360,7 @@ impl Mixer {
             }
             Command::Listen(listener) => self.listener = listener,
             Command::Volumes(volumes) => self.volumes = volumes,
+            Command::Hold(held) => self.is_held = held,
         }
     }
 
@@ -984,6 +1006,40 @@ pub(crate) mod tests {
         render(&mut mixer, 256);
         let [left, right] = loudness(&render(&mut mixer, SECOND / 10));
         assert!(left > 100.0 * right, "{left} {right}");
+    }
+
+    #[test]
+    fn a_pause_holds_all_but_the_music() {
+        let (player, mut mixer) = mixer(RATE);
+        let mut music = cue(0, play());
+        music.sequence.params.category = Some(category::MUSIC);
+        let bank = bank("A", vec![music, cue(1, play())]);
+        let silent = |out: &[f32]| out.iter().all(|s| *s == 0.0);
+
+        let hit = player.play(&bank, 1, None, 0);
+        assert!(!silent(&render(&mut mixer, SECOND / 2)));
+        player.hold(true);
+        // Longer than the rest of the sound.
+        assert!(silent(&render(&mut mixer, SECOND)));
+        assert!(!hit.is_over());
+        player.play(&bank, 0, None, 0);
+        assert!(!silent(&render(&mut mixer, SECOND / 2)));
+        render(&mut mixer, 2 * SECOND);
+        assert_eq!(mixer.playing(), 1);
+
+        player.hold(false);
+        assert!(!silent(&render(&mut mixer, SECOND / 4)));
+        render(&mut mixer, SECOND);
+        assert!(hit.is_over());
+
+        // One that is stopped meanwhile does not come back.
+        let hit = player.play(&bank, 1, None, 0);
+        render(&mut mixer, SECOND / 4);
+        player.hold(true);
+        render(&mut mixer, SECOND / 4);
+        hit.stop(10.0);
+        render(&mut mixer, SECOND / 4);
+        assert!(hit.is_over());
     }
 
     #[test]

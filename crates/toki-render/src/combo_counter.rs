@@ -135,6 +135,12 @@ impl ComboCounter {
         }
     }
 
+    /// The battle starts over: the next update shows nothing of the last one.
+    pub fn restart(&mut self) {
+        // Far from every tick, which update takes for another battle.
+        self.tick = u64::MAX;
+    }
+
     /// Brings the counter to the battle as it is now. `player` is the fighter
     /// that this screen belongs to.
     pub fn update(&mut self, world: &BattleWorld, player: usize) {

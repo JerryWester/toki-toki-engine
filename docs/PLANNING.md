@@ -210,17 +210,19 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 Jerry wants these eventually. Don't start them unasked.
 
 ### 3G. In-engine menu system
-- There are no menus today. The stage, online play and the homebrew options are
-  set with environment variables, and the controls in `controls.cfg`.
+- There is only the pause menu (`toki-app/src/pause.rs`, drawn by
+  `toki-render/src/menu.rs`): resume, restart and close. The stage, online play
+  and the homebrew options are set with environment variables, and the controls
+  in `controls.cfg`.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.
-- First screens: stage, options and controls, then character and costume (3A)
-  and online play (3E).
+- First screens: stage, options and controls (also from the pause menu), then
+  character and costume (3A) and online play (3E).
 - Menus stay out of `toki-sim`. What a player picks reaches the sim only when a
   battle is set up, and online both sides must get the same picks.
-- Open: copy the game's own menus or give the engine its own look. The game's
-  are `.iggy` movies with ActionScript in `data1.cpk`, which the engine can't
-  play.
+- The engine draws its own look, with the places and colours of the game's
+  training pause menu. The game's own menus are `.iggy` movies with ActionScript
+  in `data1.cpk`, which the engine can't play.
 - **Done when** a battle can be set up and started without environment variables.
 
 ### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)

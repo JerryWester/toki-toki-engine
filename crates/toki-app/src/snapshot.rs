@@ -18,17 +18,18 @@ use toki_sim::{
     FlickAssist, PadLayout, script,
 };
 
+use crate::pause::PauseMenu;
 use crate::{set_up_battle, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z]
+    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--menu ITEM]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
 Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
-battle camera films.";
+battle camera films. --menu shows the pause menu with that item selected, counted from 0.";
 
 struct Options {
     cpk: String,
@@ -40,6 +41,7 @@ struct Options {
     distance: Option<f32>,
     height: Option<f32>,
     view: Option<(Vec3, Vec3)>,
+    menu: Option<usize>,
 }
 
 fn vec3(text: &str) -> Result<Vec3, Error> {
@@ -61,6 +63,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         distance: None,
         height: None,
         view: None,
+        menu: None,
     };
     while let Some(arg) = args.next() {
         if !arg.starts_with("--") {
@@ -78,6 +81,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
+            "--menu" => o.menu = Some(value.parse()?),
             "--eye" => eye = Some(vec3(&value)?),
             "--look" => look = Some(vec3(&value)?),
             _ => return Err(USAGE.into()),
@@ -202,6 +206,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle);
+    if let Some(item) = o.menu {
+        let mut menu = PauseMenu::new(true);
+        menu.hover(Some(item).filter(|item| *item < menu.len()));
+        renderer.set_menu(Some(menu.view()));
+    }
 
     let feet = world.fighters[0].position - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
