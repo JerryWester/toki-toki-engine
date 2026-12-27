@@ -329,7 +329,7 @@ impl App {
         self.camera = BattleCamera::default();
         let view = self.world.seen_by(self.local_player);
         self.camera
-            .snap_to_world(&view.fighters, view.player_index, view.lock_on_target);
+            .snap_to_world(&view.fighters, view.player_index, view.player_target());
         self.battle_cameras
             .set_stage(camera_params, Arc::new(camera_stage));
         self.battle_cameras.reset(&view);
@@ -712,7 +712,9 @@ impl App {
         let online = false;
         #[cfg(not(target_arch = "wasm32"))]
         let online = self.online.is_some();
-        self.sound.battle.note_tick(&self.world, online);
+        self.sound
+            .battle
+            .note_tick(&self.world, self.local_player, online);
         if let Some(renderer) = &mut self.renderer {
             renderer.note_vfx_tick(&self.world);
         }

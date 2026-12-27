@@ -138,7 +138,7 @@ fn record(
         let mut camera = BattleCamera::default();
         camera.show(&cameras.pose());
         log::debug!("tick {}", world.tick);
-        sound.note_tick(&world, false);
+        sound.note_tick(&world, world.player_index, false);
         sound.listen(camera.eye, camera.target);
         mixer.render(&mut tick_samples);
         samples.extend(tick_samples.iter().map(|s| (s * 32767.0) as i16));
@@ -179,7 +179,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
 
     let mut world = BattleWorld::new_training_arena();
     let (camera_params, camera_stage) = set_up_battle(&mut world, &bundle, 0);
-    world.fighters[0].set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+    // Scripts name the game's buttons, for both fighters.
+    for fighter in &mut world.fighters {
+        fighter.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+    }
     if let Some(distance) = o.distance {
         place_target(&mut world, distance);
     }

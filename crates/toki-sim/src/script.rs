@@ -39,7 +39,7 @@ impl Step {
     /// The input of a tick. The camera looks at the target, if there is one.
     pub fn input(&self, world: &BattleWorld) -> PlayerInput {
         let mut input = self.input;
-        if world.lock_on_target.is_some() {
+        if world.lock_target_of(0).is_some() {
             let way = world.fighters[1].position - world.fighters[0].position;
             if way.x != 0.0 || way.z != 0.0 {
                 input.camera_yaw = yaw_units(math::atan2(way.x, way.z));

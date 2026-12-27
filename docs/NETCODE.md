@@ -85,6 +85,4 @@ bit-identical to the same inputs played offline.
   signaling server where the two players find each other.
 - **Different game files.** Two players with different (modded) `data.cpk`
   files connect and then desync; the lobby does not compare the files.
-- **Player 2's lock-on button.** The sim has one lock-on, which player 1
-  controls. It needs a target per fighter (`PLACEHOLDERS.md` 1.7).
 - Menus, matchmaking, rematches, rejoining after a disconnect, spectators.

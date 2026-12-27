@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn the_stick_turns_it_without_a_target() {
         let mut w = world();
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         let mut c = started(&w);
         let look = |c: &ScouterCamera| (c.pose().interest - c.pose().position).normalize();
         let mut run = |stick, frames| {
@@ -169,9 +169,15 @@ mod tests {
         let right = run((1.0, 0.0), 22);
         assert!(right.x > 0.9, "{right}");
         let up = run((0.0, 1.0), 60);
-        assert!((up.y - crate::math::cos(30f32.to_radians())).abs() < 1e-3, "{up}");
+        assert!(
+            (up.y - crate::math::cos(30f32.to_radians())).abs() < 1e-3,
+            "{up}"
+        );
         let down = run((0.0, -1.0), 60);
-        assert!((down.y + crate::math::cos(30f32.to_radians())).abs() < 1e-3, "{down}");
+        assert!(
+            (down.y + crate::math::cos(30f32.to_radians())).abs() < 1e-3,
+            "{down}"
+        );
         assert!(down.x > 0.4);
     }
 }

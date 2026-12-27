@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn stick_does_nothing_during_a_blend() {
         let mut w = world();
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         let right = CameraStick {
             stick: (1.0, 0.0),
             ..NONE

@@ -331,7 +331,7 @@ mod tests {
     fn it_leaves_when_the_target_is_let_go() {
         let mut b = Battle::new();
         b.after(1, 5);
-        b.world.lock_on_target = None;
+        b.world.fighters[0].lock_on = None;
         assert_eq!(b.after(1, 5), [Some(101.0), Some(101.0), None]);
     }
 

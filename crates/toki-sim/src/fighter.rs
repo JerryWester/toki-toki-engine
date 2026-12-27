@@ -115,7 +115,12 @@ pub struct Fighter {
     pub(crate) warp_offset: Option<Vec3>,
     /// The action that just started moves the body one frame at once.
     pub(crate) preview_move: bool,
-    /// The lock-on target this tick (`Mob +0x2020`), if any.
+    /// The index of the fighter this one is locked on to (`Mob +0x2020`).
+    pub lock_on: Option<usize>,
+    /// Someone has touched this fighter's controls. Until then it stands in
+    /// for a CPU opponent, which locks on by itself.
+    pub is_played: bool,
+    /// What it knows of the lock-on target this tick, if there is one.
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
@@ -410,6 +415,8 @@ impl Fighter {
             path: None,
             warp_offset: None,
             preview_move: false,
+            lock_on: None,
+            is_played: false,
             target: None,
             floor: 0.0,
             ceiling_height: 200.0,
@@ -883,6 +890,8 @@ impl Checksum for Fighter {
             path,
             warp_offset,
             preview_move,
+            lock_on,
+            is_played,
             target,
             floor,
             ceiling_height,
@@ -939,6 +948,8 @@ impl Checksum for Fighter {
         path.checksum(h);
         warp_offset.checksum(h);
         preview_move.checksum(h);
+        lock_on.checksum(h);
+        is_played.checksum(h);
         target.checksum(h);
         floor.checksum(h);
         ceiling_height.checksum(h);

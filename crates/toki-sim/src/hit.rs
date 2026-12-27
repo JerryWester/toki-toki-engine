@@ -594,15 +594,13 @@ impl Fighter {
 impl BattleWorld {
     /// The fighter that `index` is locked on to.
     pub fn lock_target_of(&self, index: usize) -> Option<usize> {
-        let target = self.lock_on_target?;
-        let other = if index == self.player_index {
-            target
-        } else if index == target {
-            self.player_index
-        } else {
-            return None;
-        };
-        (other < self.fighters.len()).then_some(other)
+        let target = self.fighters.get(index)?.lock_on?;
+        (target < self.fighters.len()).then_some(target)
+    }
+
+    /// The fighter that the one at `player_index` is locked on to.
+    pub fn player_target(&self) -> Option<usize> {
+        self.lock_target_of(self.player_index)
     }
 
     /// `Hit::AllocHitId` (0x140147230).
@@ -1100,7 +1098,7 @@ mod tests {
         }
         let mut w = duel(1.1, demo_bac_set());
         w.fighters[1].position.z = w.fighters[0].position.z + 1.4;
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         assert!(swing(&mut w, 20).is_empty());
     }
 
@@ -1135,7 +1133,7 @@ mod tests {
         let set = set_with(|b| hitbox(b, 20).shape_flags |= TRACKS_TARGET);
         assert_eq!(swing(&mut duel(1.1, set.clone()), 20).len(), 1);
         let mut w = duel(1.1, set);
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         assert!(swing(&mut w, 20).is_empty());
     }
 
@@ -1152,7 +1150,7 @@ mod tests {
     #[test]
     fn hits_from_behind_use_their_own_version() {
         let mut w = duel(1.1, demo_bac_set());
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         w.fighters[1].facing = Vec3::NEG_Z;
         let hits = swing(&mut w, 20);
         assert_eq!(hits[0].1.bdm_state as usize, state_index::FROM_BEHIND);

@@ -35,8 +35,8 @@ Rewritten December 26, 2026, after an audit of engine `2e8d190` and decomp
   targeting, damage and lock-on code asks "is this fighter an enemy of that
   one?", not "who is the other fighter?". Two-team battles must still match the
   game. This is a rule for new code, not a task. What assumes two today: `Team`,
-  the hit layers in `hit.rs`, the spawn markers in `init_positions`, the single
-  `lock_on_target`, and `toki_net::PLAYERS`.
+  the hit layers in `hit.rs`, the spawn markers in `init_positions`, and
+  `toki_net::PLAYERS`.
 - **No game data in the repo.** Each contributor supplies their own copy.
   Jerry's exe, `data.cpk` and reference videos are in his local `orig/` folder.
   Read them only on his machine, never copy them out, and report derived values
@@ -200,9 +200,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 - **3B. CPU opponent** (needs 2B-3): `BattleAI` and the `AIBehavior` classes,
   with the `.bai` and `.amk` files.
 - **3E. Online 1v1, full battles** (needs 2B-3 and 3A): try it between
-  two real machines early, since that needs nothing new. Then rematches,
-  comparing both sides' game files in the lobby, and player 2's lock-on (on
-  hold, below).
+  two real machines early, since that needs nothing new. Then rematches
+  and comparing both sides' game files in the lobby.
 
 ---
 
@@ -244,8 +243,6 @@ Jerry wants these eventually. Don't start them unasked.
 
 Jerry put these aside. Don't start them unasked.
 
-- **Lock-on per fighter** (`MobTarget`, `PLACEHOLDERS.md` 1.7). Until then,
-  player 2's lock-on button does nothing online.
 - **Online play in the browser**, and a server for invite codes and
   matchmaking.
 - **A camera step per drawn frame.** The game does this; the engine stays at 60

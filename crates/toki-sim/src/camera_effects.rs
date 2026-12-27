@@ -324,7 +324,7 @@ impl CameraEffects {
             kind::HIT => {
                 self.hit_time = time;
                 self.hit_spring = Spring::push(self.random_vec());
-                self.hit_victim = struck.map(|s| s.victim).or(world.lock_on_target);
+                self.hit_victim = struck.map(|s| s.victim).or(world.player_target());
             }
             kind::FIXED => {
                 self.fixed_time = time;
@@ -633,7 +633,7 @@ impl CameraEffects {
 
 /// The fighter the player is locked on to.
 fn target(world: &BattleWorld) -> Option<&Fighter> {
-    world.fighters.get(world.lock_on_target?)
+    world.fighters.get(world.player_target()?)
 }
 
 fn is_left_of(mob: &Fighter, camera: &CameraPose) -> bool {

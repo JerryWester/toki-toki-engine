@@ -638,7 +638,9 @@ impl DefaultCamera {
 
     /// `GetAngleLimit`, in radians.
     fn angle_limit_at(&self, t: f32) -> f32 {
-        self.blend(|s| s.kinds[self.size].angle, t).to_radians().max(0.0)
+        self.blend(|s| s.kinds[self.size].angle, t)
+            .to_radians()
+            .max(0.0)
     }
 
     /// Share of the way the direction turns per frame.
@@ -983,7 +985,7 @@ impl DefaultCamera {
 fn subjects(world: &BattleWorld) -> Option<(Subject, Option<(usize, Subject)>)> {
     let player = world.fighters.get(world.player_index)?;
     let target = world
-        .lock_on_target
+        .player_target()
         .and_then(|i| Some((i, Subject::of(world.fighters.get(i)?))));
     Some((Subject::of(player), target))
 }
@@ -1158,7 +1160,7 @@ pub(crate) mod tests {
         run(&mut c, &w, &right, 30);
         assert!((c.yaw() - yaw).abs() < 1e-3);
 
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         run(&mut c, &w, &CameraStick::default(), 120);
         let yaw = c.yaw();
         run(&mut c, &w, &right, 20);
@@ -1189,7 +1191,7 @@ pub(crate) mod tests {
             let mesh = StageMesh::new(floor.into_iter().chain(wall)).unwrap();
             w.terrain = std::sync::Arc::new(Terrain::Mesh(mesh));
             if !locked {
-                w.lock_on_target = None;
+                w.fighters[0].lock_on = None;
             }
             let mut c = started(&w);
             for frame in 0..300 {
@@ -1216,7 +1218,7 @@ pub(crate) mod tests {
     fn camera_has_its_own_walls() {
         // A wall behind the player that only the camera's mesh has.
         let mut w = world();
-        w.lock_on_target = None;
+        w.fighters[0].lock_on = None;
         let wall = quad(Vec3::new(-50.0, 0.0, -1.5), Vec3::X * 100.0, Vec3::Y * 30.0);
         let mut c = DefaultCamera::new(CameraParams::STAND_IN);
         c.stage = Arc::new(CameraStage::new("BFtst", StageMesh::new(wall)));
@@ -1269,11 +1271,11 @@ pub(crate) mod tests {
             for _ in 0..5 {
                 w.step(&[press]);
             }
-            assert_eq!(w.lock_on_target, expected);
+            assert_eq!(w.player_target(), expected);
             for _ in 0..5 {
                 w.step(&[PlayerInput::default()]);
             }
-            assert_eq!(w.lock_on_target, expected);
+            assert_eq!(w.player_target(), expected);
         }
     }
 }

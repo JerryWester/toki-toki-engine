@@ -880,7 +880,7 @@ mod tests {
         assert_eq!(fighters(&gauges), [1, 0]);
         gauges.update(&world, 0);
         assert_eq!(fighters(&gauges), [0, 1]);
-        world.lock_on_target = None;
+        world.fighters[0].lock_on = None;
         world.tick += 1;
         gauges.update(&world, 0);
         assert_eq!(fighters(&gauges), [0]);
