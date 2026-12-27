@@ -1175,7 +1175,6 @@ impl BattleWorld {
         let stamina_cost = (f32::from(sub.damage_special) + f32::from(hit.ki_bac)) * stamina_rate;
 
         let attacker_facing = self.fighters[attacker_idx].facing;
-        let attacker_pos = self.fighters[attacker_idx].position;
         // `Mob +0x54 & 0x400`: an attacker that was thrown into the victim passes its way on.
         let a = &self.fighters[attacker_idx];
         let attacker_thrown = thrown_velocity(a);
@@ -1338,7 +1337,7 @@ impl BattleWorld {
             self.fighters[victim_idx].enter_damage_state(
                 target_state,
                 &sub,
-                attacker_pos,
+                hit.origin,
                 attacker_facing,
                 attacker_thrown,
                 terrain,
@@ -1459,12 +1458,12 @@ impl Fighter {
     }
 
     /// Transitions into `target_state` and sets up push / launch / pull physics
-    /// from `sub`.
+    /// from `sub`. `hit_origin` is [`HitResult::origin`].
     pub(crate) fn enter_damage_state(
         &mut self,
         target_state: MobStateId,
         sub: &BdmSubEntry,
-        attacker_pos: Vec3,
+        hit_origin: Vec3,
         attacker_facing: Vec3,
         attacker_thrown: Option<Vec3>,
         terrain: &Terrain,
@@ -1475,20 +1474,22 @@ impl Fighter {
         self.damage.hit_wall_normal = None;
         self.damage.ceiling_hit = false;
 
-        // Pull flag (`hit_flags::PULL`, `Mob::ChangeState`).
-        if sub.flags & hit_flags::PULL != 0 && sub.pull_time > 0 {
+        self.change_state(target_state);
+
+        // `Mob::ChangeState`: some hits pull the victim to where the hitbox was, for a beam to
+        // its head. The game stores how long that takes and never looks at it.
+        if matches!(
+            target_state,
+            MobStateId::Damage | MobStateId::DamageAir | MobStateId::DamageGuard
+        ) && sub.flags & hit_flags::PULL != 0
+            && sub.push_speed != 0.0
+        {
             self.damage.pull_active = true;
-            self.damage.pull_target = attacker_pos;
-            self.damage.pull_speed = sub.push_speed.max(0.05);
-            self.damage.pull_decay = if sub.push_decay > 0.0 {
-                sub.push_decay
-            } else {
-                0.85
-            };
+            self.damage.pull_target = hit_origin;
+            self.damage.pull_speed = sub.push_speed;
+            self.damage.pull_decay = sub.push_decay;
             self.damage.pull_in_air = self.in_air();
         }
-
-        self.change_state(target_state);
 
         // Standing damage / guard / stagger / guard break: horizontal push slide.
         if matches!(
@@ -1677,6 +1678,32 @@ mod tests {
         let f = &mut w.fighters[0];
         f.stats.start_stamina_break(-1.0, &mut f.stamina, 900.0);
         assert!((f.stats.stamina_break_frames - 8.0 * 1.25 * 60.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_pull_goes_to_the_hitbox_not_to_the_attacker() {
+        let bdm = build_bdm(64, |_, _, raw| {
+            let (normal, pull) = (damage_type::NORMAL, hit_flags::PULL);
+            write_sub(raw, normal, 9, 0, 0.2, 0.9, 0, 0, [0.0; 3], 0.0, pull);
+        });
+        let mut w = combat_world(bdm, |_| {});
+        w.fighters[0].enter_skill(20, &Default::default());
+        while w.hits.is_empty() {
+            assert!(w.tick < 40, "no hit");
+            w.step(&[PlayerInput::default(); 2]);
+        }
+        let origin = w.hits[0].origin;
+        let damage = &w.fighters[1].damage;
+        assert!(damage.pull_active);
+        assert_eq!(damage.pull_target, origin);
+        // As far as a beam reaches: a fifth of what is left each tick, and not past it.
+        w.fighters[0].position.z += 20.0;
+        w.fighters[1].position = Vec3::new(origin.x, FIGHTER_HALF_HEIGHT, origin.z - 1.0);
+        for i in 1..=5 {
+            w.step(&[PlayerInput::default(); 2]);
+            let left = origin.z - w.fighters[1].position.z;
+            assert!((left - math::powf(0.8, i as f32)).abs() < 1e-3, "{left}");
+        }
     }
 
     /// Function items of an action: kind, first frame, length, value.

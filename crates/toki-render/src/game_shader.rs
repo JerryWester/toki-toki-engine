@@ -27,8 +27,9 @@
 //! Anything else keeps the default stored in the shader, or zero.
 //! - Shadow map lookups: [`crate::shadow`].
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use glam::{Mat4, Vec3, Vec4};
 use toki_formats::dxbc::wgsl::{self, ResourceKind, TextureDim, TextureSample, Translated};
@@ -229,13 +230,27 @@ pub struct GameTechnique {
 }
 
 impl GameTechnique {
+    fn lock_pipelines(&self) -> MutexGuard<'_, HashMap<MaterialState, wgpu::RenderPipeline>> {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The pipeline for a material's state, built on first use.
     fn pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        pipelines
+        self.lock_pipelines()
             .entry(state)
             .or_insert_with(|| self.build_pipeline(device, state))
             .clone()
+    }
+
+    /// The render state of a material that is neither mirrored nor on a fighter.
+    fn material_state(&self, emm: Option<&EmmMaterial>) -> MaterialState {
+        MaterialState {
+            low_rez: self.source == VertexSource::Vfx
+                && ["LowRez", "LowRezSmoke"]
+                    .iter()
+                    .any(|name| emm_param(emm, name).unwrap_or(0.0) != 0.0),
+            ..MaterialState::from_emm(emm)
+        }
     }
 
     fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
@@ -403,6 +418,44 @@ impl GameShaderCache {
         };
         self.techniques.insert(key, built.clone());
         built
+    }
+
+    /// Gets everything ready that drawing `materials` takes, which is slow the first time.
+    pub fn warm_up<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        materials: impl Iterator<Item = &'a EmmMaterial>,
+        source: VertexSource,
+    ) {
+        let mut seen = HashSet::new();
+        let mut wanted = Vec::new();
+        for material in materials {
+            let Some(technique) = self.technique(device, &material.shader, source) else {
+                continue;
+            };
+            let state = technique.material_state(Some(material));
+            if seen.insert((Arc::as_ptr(&technique), state)) {
+                wanted.push((technique, state));
+            }
+        }
+        // The graphics driver compiles here, so this takes the longest.
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some((technique, state)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let pipeline = technique.build_pipeline(device, *state);
+                let mut pipelines = technique.lock_pipelines();
+                pipelines.entry(*state).or_insert(pipeline);
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        work();
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|scope| {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            for _ in 0..threads.min(wanted.len()) {
+                scope.spawn(work);
+            }
+        });
     }
 
     fn build(
@@ -896,11 +949,7 @@ impl GameDraw {
         let state = MaterialState {
             mirrored: material.mirrored,
             fighter: material.fighter,
-            low_rez: technique.source == VertexSource::Vfx
-                && ["LowRez", "LowRezSmoke"]
-                    .iter()
-                    .any(|name| emm_param(material.emm.as_ref(), name).unwrap_or(0.0) != 0.0),
-            ..MaterialState::from_emm(material.emm.as_ref())
+            ..technique.material_state(material.emm.as_ref())
         };
         Some(Self {
             pipeline: technique.pipeline(device, state),
@@ -952,6 +1001,8 @@ pub struct FrameConstants<'a> {
     pub time: f32,
     /// Effect elapsed time (`g_ElapsedTime_VS/PS`, set by `Trace::vf02` and VFX `Object`).
     pub elapsed_time: f32,
+    /// Colour of an effect object (`g_vColor13_PS`, PS `c0x6b`, `Vfx::Object::vf02`).
+    pub object_color: Vec4,
     /// Active `#ECF` color fade (`g_vFadeMulti/Rim/Add_PS`).
     pub fade: FadeColors,
     /// Active character sub-buffer / BAC Type `0x17` state (`g_mWV_VS_padding`,
@@ -1252,6 +1303,7 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         // `Scene::PreRenderMain` uploads `sp.glare_chara` to PS c0x6a (`g_vColor12_PS`).
         "g_vColor12" => v4(Vec3::from(lit.glare.chara).extend(0.0)),
+        "g_vColor13" => v4(frame.object_color),
         // Avoid dividing by zero where the shader quantises toon coordinates.
         "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         _ => None,
@@ -1517,6 +1569,7 @@ mod tests {
             hemisphere: lighting.stage_hemisphere,
             time: 2.0,
             elapsed_time: 0.0,
+            object_color: Vec4::ONE,
             fade: FadeColors::default(),
             sub_buffer: CharaSubBufferParams::default(),
             dyn_toon: CharaDynToonLight::OFF,

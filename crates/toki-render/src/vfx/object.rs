@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use toki_formats::eepk::flags24;
 use toki_formats::ema::EmaFile;
 use toki_formats::emo::EmoFile;
@@ -327,6 +327,14 @@ impl ObjectInstance {
         ov
     }
 
+    /// `VfxObjectMaterialColorMCbFunctor`: white with the alpha of the distance. The callback is
+    /// only there with the flag; what the game has in the register without it is not known, so
+    /// such objects are taken as opaque.
+    pub fn color(&self) -> Vec4 {
+        let fades = (self.transform.flags_24 & flags24::FADE_NEAR_FAR) != 0;
+        Vec3::ONE.extend(if fades { self.transform.alpha } else { 1.0 })
+    }
+
     /// Builds world-space `VfxVertex` geometry per mesh draw call.
     pub fn build_meshes(&self) -> Vec<ObjectDrawBatch> {
         if !self.transform.visible || self.finished {
@@ -345,12 +353,6 @@ impl ObjectInstance {
             })
             .collect();
 
-        // The colour callback that carries the alpha is only there with this flag.
-        let alpha = if (self.transform.flags_24 & flags24::FADE_NEAR_FAR) != 0 {
-            self.transform.alpha
-        } else {
-            1.0
-        };
         let mut out = Vec::new();
 
         for group in &emo.model_groups {
@@ -412,7 +414,7 @@ impl ObjectInstance {
                                 v.color[0] as f32 / 255.0,
                                 v.color[1] as f32 / 255.0,
                                 v.color[2] as f32 / 255.0,
-                                (v.color[3] as f32 / 255.0) * alpha,
+                                v.color[3] as f32 / 255.0,
                             ],
                         });
                     }

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use toki_formats::dds::RgbaImage;
 use toki_formats::ecf::EcfFile;
 use toki_formats::eepk::{EepkFile, PoolKind};
@@ -129,6 +129,18 @@ struct PackageGpu {
     objects: Vec<Option<ObjectGpuResources>>,
     color_fades: Vec<Option<Arc<EcfFile>>>,
     lights: Vec<Option<Arc<EmaFile>>>,
+}
+
+impl PackageGpu {
+    /// The materials of all particles, traces and objects.
+    fn materials(&self) -> impl Iterator<Item = &EmmMaterial> {
+        let objects = self.objects.iter().flatten();
+        let lists = objects.map(|o| o.resource.emm.as_ref());
+        lists
+            .chain([self.particle_emm.as_ref(), self.trace_emm.as_ref()])
+            .flatten()
+            .flat_map(|emm| &emm.materials)
+    }
 }
 
 #[repr(C)]
@@ -305,6 +317,8 @@ struct PreparedDraw {
     order: f32,
     model: Mat4,
     elapsed_time: f32,
+    /// [`FrameConstants::object_color`].
+    color: Vec4,
     anim: MaterialAnimOverrides,
     tiles: Vec<[f32; 2]>,
     first_index: u32,
@@ -492,6 +506,14 @@ impl VfxSystem {
         self.color_fades.clear();
         self.lights.clear();
         self.active_lights.clear();
+    }
+
+    /// Gets the shaders of every effect that is loaded ready, so that the first time one shows
+    /// does not hold up the battle.
+    pub fn warm_up(&self, device: &wgpu::Device, shaders: &mut GameShaderCache) {
+        let materials = self.packages.values().flat_map(PackageGpu::materials);
+        let materials = materials.filter(|m| !m.shader.is_empty());
+        shaders.warm_up(device, materials, VertexSource::Vfx);
     }
 
     /// Spawns every `SpawnEntry` of `(bank, package_id, effect_id)`.
@@ -833,6 +855,7 @@ impl VfxSystem {
                     order,
                     model: obj.transform.world_matrix,
                     elapsed_time: elapsed,
+                    color: obj.color(),
                     anim: b.anim,
                     tiles,
                     first_index,
@@ -873,6 +896,7 @@ impl VfxSystem {
                     order,
                     model: trc.matrix(),
                     elapsed_time: elapsed,
+                    color: Vec4::ONE,
                     anim: MaterialAnimOverrides::default(),
                     tiles: Vec::new(),
                     first_index,
@@ -914,6 +938,7 @@ impl VfxSystem {
                     order: f32::NEG_INFINITY,
                     model: Mat4::IDENTITY,
                     elapsed_time: 0.0,
+                    color: Vec4::ONE,
                     anim: MaterialAnimOverrides::default(),
                     tiles: Vec::new(),
                     first_index,
@@ -983,9 +1008,10 @@ impl VfxSystem {
                 shadow: &scene.shadow,
                 lighting: scene.lighting,
                 light: scene.lighting.stage_light,
-                hemisphere: scene.lighting.stage_hemisphere,
+                hemisphere: crate::lighting::HemisphereLight::VFX,
                 time: scene.time,
                 elapsed_time: draw.elapsed_time,
+                object_color: draw.color,
                 fade: FadeColors::default(),
                 sub_buffer: Default::default(),
                 dyn_toon: crate::lighting::CharaDynToonLight::OFF,
