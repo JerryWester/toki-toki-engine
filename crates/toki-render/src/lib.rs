@@ -1,5 +1,6 @@
 //! WebGPU (`wgpu`) renderer targeting both native GPUs and browser WebGPU.
 
+mod builtin_shader;
 pub mod camera;
 pub mod chara;
 pub mod combo_counter;
