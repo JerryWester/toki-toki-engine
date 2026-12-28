@@ -7,13 +7,17 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_formats::lips::LipFile;
 use toki_formats::skill::SLOT_COUNT;
 
 use crate::bank::Bank;
+use crate::lips::Lips;
 use crate::mixer::{Handle, Player};
 
 /// `MobSound::Play` flags.
 pub mod flag {
+    /// Moves the mouth with a voice.
+    pub const SPEAK: u32 = 0x1;
     /// Moves with the fighter, and stops with the action.
     pub const FOLLOW: u32 = 0x2;
     pub const ONCE_08: u32 = 0x8;
@@ -34,6 +38,7 @@ pub mod kind {
     pub const SYSTEM: i32 = 5;
     pub const SKILL: i32 = 10;
     pub const SKILL_VOICE: i32 = 11;
+    pub const ULTIMATE_VOICE: i32 = 12;
 }
 
 /// Milliseconds a sound takes to fade out when it is stopped.
@@ -55,6 +60,8 @@ pub struct FighterBanks {
     pub voice: Option<Arc<Bank>>,
     /// Sound and voice of each equipped skill.
     pub skills: [[Option<Arc<Bank>>; 2]; SLOT_COUNT],
+    /// How the mouth moves with each cue of the voice.
+    pub lips: Option<Arc<LipFile>>,
 }
 
 /// One place of a list.
@@ -109,6 +116,7 @@ pub struct MobSound {
     once_800: List,
     holds: List,
     skills: List,
+    pub lips: Lips,
 }
 
 /// What [`MobSound::play`] needs to know of the moment.
@@ -147,6 +155,7 @@ fn is_hold_end_cue(cue: u32) -> bool {
 impl MobSound {
     pub fn new(source: u32, banks: FighterBanks) -> Self {
         Self {
+            lips: Lips::new(banks.lips.clone()),
             banks,
             source,
             following: List::default(),
@@ -220,6 +229,10 @@ impl MobSound {
             None
         };
         let Some(list) = once else {
+            let speaks = matches!(kind, kind::VOICE | kind::SKILL_VOICE | kind::ULTIMATE_VOICE);
+            if speaks && flags & flag::SPEAK != 0 {
+                self.lips.speak(cue);
+            }
             self.start(kind, cue, scene);
             return;
         };

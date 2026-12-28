@@ -244,6 +244,8 @@ pub struct SkillDef {
     pub bac: Option<String>,
     pub bdm: Option<String>,
     pub ean: Option<String>,
+    /// [`Self::ean`] was made for this character alone, and moves the face too.
+    pub own_ean: bool,
     pub cam_ean: Option<String>,
     /// What its shots do, and the damage of these.
     pub bsa: Option<String>,
@@ -291,10 +293,12 @@ impl SkillDef {
             )
         };
 
+        let mut own_ean = false;
         let ean = has(flags::EAN).then(|| {
             let stem = borrowed(&spec.ean);
             let own = format!("{stem}_{}.ean", owner.file_code());
             if has(flags::EAN_PER_CHARA) && !CREATED.contains(&owner.id) && exists(&own) {
+                own_ean = true;
                 return own;
             }
             let body = if owner.is_female() && has(flags::EAN_FEMALE) {
@@ -336,6 +340,7 @@ impl SkillDef {
             bac: found(has(flags::BAC).then(|| format!("{stem}.bac"))),
             bdm: found(has(flags::BDM).then(|| format!("{stem}_PLAYER.bdm"))),
             ean: found(ean),
+            own_ean,
             cam_ean: found(cam_ean),
             bsa: found(has(flags::BSA).then(|| format!("{stem}.bsa"))),
             // No flag tells whether there is one.

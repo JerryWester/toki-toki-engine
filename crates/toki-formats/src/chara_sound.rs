@@ -14,6 +14,8 @@ pub struct CharaSound {
     pub costume: i32,
     pub sound: String,
     pub voice: String,
+    /// For [`crate::lips::lip_path`].
+    pub lips: String,
     /// In the names of the voices of skills, for those that do not go by the
     /// code of the character.
     pub skill_voice: String,
@@ -41,6 +43,7 @@ impl CharaSoundFile {
                 costume: i32_at(d, o + 0x04)?,
                 sound: text(0x08)?,
                 voice: text(0x0C)?,
+                lips: text(0x10)?,
                 skill_voice: text(0x14)?,
             });
         }

@@ -418,6 +418,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle, &mut || None);
+    // Nobody hears it, but the voices move the mouths.
+    let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
+    let mut sound = toki_audio::battle::BattleSound::new(player);
+    sound.begin(bundle.sounds.clone());
+    let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
     let mut menus: Vec<_> = o.menus.iter().map(Some).collect();
     if menus.is_empty() {
         menus.push(None);
@@ -437,6 +442,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             }
             let input = step.input(&world);
             step.tick(&mut world, input);
+            sound.note_tick(&world, world.player_index, false);
+            mixer.render(&mut tick_samples);
+            let mouths = sound.mouths();
+            log::debug!("tick {}: mouths {mouths:?}", world.tick);
+            renderer.set_mouths(&mouths);
             cameras.update(&world, &CameraStick::default());
             camera.show(&cameras.pose());
             camera.alone = cameras.alone(&world, world.player_index);
