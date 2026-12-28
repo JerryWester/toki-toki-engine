@@ -283,7 +283,7 @@ impl App {
             (None, None) => 0,
         };
         let mut controls = load_control_settings();
-        let mut volumes = Volumes::default();
+        let mut volumes = Settings::default().volumes(Volumes::default());
         for e in saved_settings::load().apply(&mut controls, &mut volumes) {
             log::warn!("saved options: {e}");
         }

@@ -593,6 +593,10 @@ mod tests {
         assert_eq!(menu.take_sounds(), [Move, Voice]);
         tap(&mut menu, KeyCode::KeyX);
         assert_eq!(menu.take_sounds(), [Confirm]);
+        for _ in 0..5 {
+            tap(&mut menu, KeyCode::KeyD);
+            assert_eq!(menu.take_sounds(), [Move, Voice]);
+        }
         // It is full already.
         tap(&mut menu, KeyCode::KeyD);
         assert_eq!(menu.take_sounds(), []);
