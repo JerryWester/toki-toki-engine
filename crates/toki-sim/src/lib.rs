@@ -72,7 +72,7 @@ pub use pose::Rig;
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
 pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
-pub use stage_mesh::{Body, SphereHit, StageMesh};
+pub use stage_mesh::{Body, SphereHit, StageMesh, Surface};
 pub use sub_buffer::CharaSubBuffer;
 pub use terrain::{Heightfield, Terrain};
 

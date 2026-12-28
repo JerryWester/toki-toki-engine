@@ -19,6 +19,7 @@ use crate::game_shader::{
     write_mips,
 };
 use crate::reflection::{self, ReflectionMap};
+use crate::stage_particles::StageParticles;
 
 const FLAG_ALPHA_TEST: u32 = 2;
 const FLAG_VERTEX_COLOR: u32 = 4;
@@ -151,6 +152,8 @@ pub struct StageGpu {
     /// `REF*` objects, drawn only into the floor reflection.
     reflected: Vec<DrawCall>,
     has_water: bool,
+    /// Snow, embers, confetti or grass.
+    particles: Option<StageParticles>,
     /// Skips draws that are out of view. Only off to measure what it saves.
     pub cull: bool,
     shared_cbuffers: SharedCbuffers,
@@ -558,6 +561,10 @@ impl StageGpu {
                 .draws
                 .iter()
                 .any(|d| d.material.role == StageRole::Water),
+            particles: stage
+                .particles
+                .as_ref()
+                .and_then(|p| StageParticles::new(device, queue, targets, p)),
             shared_cbuffers,
             reflected_cbuffers,
             _textures: textures,
@@ -771,6 +778,27 @@ impl StageGpu {
         self.draw_sorted(pass, camera_bg, &self.draws, Layer::MainBlend, eye, true);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainAdditive, true);
         self.draw_layer(pass, camera_bg, &self.draws, Layer::MainSubtract, true);
+    }
+
+    /// Moves the stage's particles on to `tick` of the battle.
+    pub fn update_particles(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &SceneView,
+        tick: u64,
+    ) {
+        if let Some(particles) = &mut self.particles {
+            particles.update(queue, encoder, view, tick);
+        }
+    }
+
+    /// Draws the stage's particles. The game does so after everything else of
+    /// the stage and before the effects.
+    pub fn draw_particles(&self, pass: &mut wgpu::RenderPass) {
+        if let Some(particles) = &self.particles {
+            particles.draw(pass);
+        }
     }
 }
 

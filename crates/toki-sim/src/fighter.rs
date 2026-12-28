@@ -526,6 +526,17 @@ impl Fighter {
         self.mob_action.action_id() >= SKILL_BAC_BASE[0]
     }
 
+    /// Whether the effect of a held ki blast button shows (`Mob +0x1a50`, set
+    /// by the update of `Mob`): until the button is let go or a skill starts,
+    /// the ki blast itself included. Only for ki blasts that ask for it.
+    pub fn shows_ki_blast_hold(&self) -> bool {
+        const KI_BLAST: usize = 7;
+        let info = &self.mob_action.bac().skill_info[KI_BLAST];
+        info.as_ref().is_some_and(|skill| skill.has_hold_effect)
+            && self.command.is_ki_blast_held()
+            && self.command.buffered_result().skill_slot().is_none()
+    }
+
     /// Whether the last command came from the skill in `slot`.
     fn waits_for_skill(&self, slot: usize) -> bool {
         let last = self.command.buffered_result().node;

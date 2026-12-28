@@ -292,6 +292,36 @@ fn unwritten_pixel_input_reads_zero() {
 }
 
 #[test]
+fn unwritten_pixel_input_reads_the_value_it_is_given() {
+    let mut ps = pixel_shader();
+    ps.inputs[1].semantic = "COLOR".into();
+    let index = ps.inputs[1].semantic_index;
+    let opts = Options {
+        unwritten: vec![("COLOR".into(), index, [1.0, 0.5, 0.0, 0.0])],
+        ..Options::default()
+    };
+    let t = translate_pair(&vertex_shader(), &ps, &opts).unwrap();
+    validate(&t);
+    assert!(!t.source.contains("o.l1 = vec2<f32>();"));
+    assert!(t.source.contains("o.l1 = vec2<f32>("));
+}
+
+#[test]
+fn pixel_input_may_sit_in_other_lanes_than_the_vertex_output() {
+    let (mut vs, mut ps) = (vertex_shader(), pixel_shader());
+    let input = &mut ps.inputs[1];
+    let output = (vs.outputs.iter_mut())
+        .find(|o| o.semantic == input.semantic && o.semantic_index == input.semantic_index)
+        .unwrap();
+    (output.mask, input.mask) = (0b0001, 0b0100);
+    let register = input.register;
+    let t = translate_pair(&vs, &ps, &Options::default()).unwrap();
+    validate(&t);
+    let set = |lane: &str| t.source.contains(&format!("ps_v{register}.{lane} = bitcast<u32>(i.l"));
+    assert!(set("z") && !set("x"), "{}", t.source);
+}
+
+#[test]
 fn float_literals_are_exact() {
     for v in [0.0f32, -0.0, 1.0, 0.5, 1e-30, 3.4e38, f32::MIN_POSITIVE] {
         let s = float_literal(v.to_bits());

@@ -57,6 +57,8 @@ mod flags {
     /// Some characters have animations, or cameras, of their own.
     pub const EAN_PER_CHARA: u32 = 0x800_0000;
     pub const CAMERA_PER_CHARA: u32 = 0x1000_0000;
+    /// A ki blast whose button shows an effect while it is held.
+    pub const HOLD_EFFECT: u32 = 0x8000_0000;
 }
 
 /// One skill of `custom_skill.cus`.
@@ -383,6 +385,7 @@ impl SkillDef {
         SkillAsset {
             title: None,
             is_ki_blast: matches!(self.spec.kind, 1 | 10),
+            has_hold_effect: self.spec.flags & flags::HOLD_EFFECT != 0,
             bcm: part(&self.bcm, files, BcmFile::parse, warnings),
             bac: part(&self.bac, files, BacFile::parse, warnings),
             bdm: part(&self.bdm, files, BdmFile::parse, warnings),
@@ -403,6 +406,8 @@ pub struct SkillAsset {
     pub title: Option<String>,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
+    /// A ki blast that shows an effect while its button is held.
+    pub has_hold_effect: bool,
     pub bcm: Option<BcmFile>,
     pub bac: Option<BacFile>,
     pub bdm: Option<BdmFile>,

@@ -132,6 +132,7 @@ impl BattleWorld {
                         position: center,
                         direction: Vec3::Y,
                     },
+                    surface: None,
                 });
             }
             let mut hit = false;

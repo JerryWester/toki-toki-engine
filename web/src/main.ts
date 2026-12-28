@@ -40,9 +40,6 @@ async function boot(): Promise<void> {
 
   try {
     await init();
-    syncCanvasSize();
-    window.addEventListener("resize", syncCanvasSize);
-
     start(CANVAS_ID);
     if (gpuStatus) {
       gpuStatus.textContent = "WebGPU Active • 60Hz";
@@ -127,14 +124,6 @@ async function boot(): Promise<void> {
     // Give the keyboard back to the game.
     document.getElementById(CANVAS_ID)?.focus();
   });
-}
-
-function syncCanvasSize(): void {
-  const canvas = document.getElementById(CANVAS_ID) as HTMLCanvasElement | null;
-  if (!canvas) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
-  canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
 }
 
 void boot();

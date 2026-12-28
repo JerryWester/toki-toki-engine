@@ -40,7 +40,7 @@ type Result<T> = std::result::Result<T, TranslateError>;
 
 /// Raise this whenever the generated WGSL or its bindings change, so saved
 /// translations ([`crate::wgsl_cache`]) are redone.
-pub const TRANSLATOR_VERSION: u32 = 1;
+pub const TRANSLATOR_VERSION: u32 = 3;
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(TranslateError(msg.into()))
@@ -58,6 +58,9 @@ pub struct Options {
     /// The shaders work on gamma-encoded colour; decode `SV_Target0`'s RGB
     /// from sRGB so the result is right on an sRGB render target.
     pub linearize_target0: bool,
+    /// Values of pixel shader inputs, by semantic, that the vertex shader
+    /// does not write. Others read zero.
+    pub unwritten: Vec<(String, u32, [f32; 4])>,
 }
 
 impl Default for Options {
@@ -66,6 +69,7 @@ impl Default for Options {
             color_targets: 1,
             min_cbuffer_rows: Vec::new(),
             linearize_target0: false,
+            unwritten: Vec::new(),
         }
     }
 }
@@ -147,7 +151,7 @@ pub fn translate_pair(vs: &Shader, ps: &Shader, opts: &Options) -> Result<Transl
     let vs_t = StageWriter::new(vs, "vs_", opts)?.write(&mut out, &mut bindings)?;
     let ps_t = StageWriter::new(ps, "ps_", opts)?.write(&mut out, &mut bindings)?;
 
-    let vertex_inputs = write_vertex_entry(&mut out, vs, &vs_t, &varyings)?;
+    let vertex_inputs = write_vertex_entry(&mut out, vs, &vs_t, &varyings, opts)?;
     write_pixel_entry(&mut out, ps, &ps_t, &varyings, opts)?;
     Ok(Translated {
         source: out,
@@ -169,7 +173,7 @@ pub fn translate_single(shader: &Shader, opts: &Options) -> Result<Translated> {
             let interp = BTreeMap::new();
             let varyings = Varyings::build(&shader.outputs, &[], &interp)?;
             let t = StageWriter::new(shader, "vs_", opts)?.write(&mut out, &mut bindings)?;
-            let vertex_inputs = write_vertex_entry(&mut out, shader, &t, &varyings)?;
+            let vertex_inputs = write_vertex_entry(&mut out, shader, &t, &varyings, opts)?;
             Ok(Translated {
                 source: out,
                 vertex_entry: "vs_main",
@@ -223,7 +227,7 @@ struct Varying {
     component_type: u32,
     interpolation: String,
     /// Read by the pixel shader but not written by the vertex shader; D3D
-    /// leaves it undefined, the vertex entry writes zero.
+    /// leaves it undefined, the vertex entry writes [`Options::unwritten`].
     unwritten: bool,
 }
 
@@ -367,6 +371,7 @@ fn write_vertex_entry(
     vs: &Shader,
     t: &StageInfo,
     varyings: &Varyings,
+    opts: &Options,
 ) -> Result<Vec<VertexInput>> {
     let mut inputs = Vec::new();
     out.push_str("struct VsIn {\n");
@@ -387,7 +392,8 @@ fn write_vertex_entry(
     out.push_str("    @builtin(instance_index) instance_index: u32,\n");
     out.push_str("};\n\n");
 
-    out.push_str("struct Varyings {\n    @builtin(position) position: vec4<f32>,\n");
+    // Craters are drawn again at exactly the depth of an earlier pass.
+    out.push_str("struct Varyings {\n    @invariant @builtin(position) position: vec4<f32>,\n");
     for v in &varyings.list {
         let _ = writeln!(
             out,
@@ -434,7 +440,16 @@ fn write_vertex_entry(
         }
     }
     for v in varyings.list.iter().filter(|v| v.unwritten) {
-        let _ = writeln!(out, "    o.l{} = {}();", v.location, v.ty);
+        let given = opts
+            .unwritten
+            .iter()
+            .find(|(semantic, index, _)| *semantic == v.semantic && *index == v.index)
+            .filter(|_| v.component_type == 3);
+        let value = given.map_or_else(String::new, |(_, _, value)| {
+            let parts = &value[v.first as usize..(v.first + v.count) as usize];
+            parts.iter().map(|x| float_literal(x.to_bits())).collect::<Vec<_>>().join(", ")
+        });
+        let _ = writeln!(out, "    o.l{} = {}({value});", v.location, v.ty);
     }
     if !wrote_position {
         return err("vertex shader writes no SV_Position");
@@ -498,7 +513,11 @@ fn write_pixel_entry(
         match e.system_value {
             0 if !is_system_value(e) => {
                 let v = varyings.find(e).unwrap();
-                copy_into_register(out, &reg, &format!("i.l{}", v.location), v.first, v.count, v.component_type);
+                // The same semantic can sit in other lanes of the register than
+                // where the vertex shader writes it.
+                let (first, count) = mask_span(e.mask);
+                let first = if count == v.count { first } else { v.first };
+                copy_into_register(out, &reg, &format!("i.l{}", v.location), first, v.count, v.component_type);
             }
             // SV_Position: D3D's w is clip w, WGSL's is its reciprocal.
             1 => {

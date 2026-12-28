@@ -141,6 +141,7 @@ impl ReflectionMap {
 pub(crate) fn lighting(lighting: &SceneLighting) -> SceneLighting {
     let mut l = *lighting;
     l.fog.enabled = false;
+    l.height_fog.enabled = false;
     l
 }
 

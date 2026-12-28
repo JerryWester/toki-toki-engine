@@ -137,6 +137,17 @@ impl MobStateId {
         )
     }
 
+    /// Whether the fighter's effects end when this state follows `prev`
+    /// (`Mob::SetupState`).
+    pub fn ends_effects(self, prev: Self) -> bool {
+        let is_hurt = |s: Self| s.is_damage_state() || s == Self::LockSkillDamage;
+        is_hurt(self) && !is_hurt(prev)
+            || matches!(
+                self,
+                Self::Jump | Self::Guard | Self::DamageGuard | Self::JustGuard
+            )
+    }
+
     /// `MobStateUtil::IsAirDamageState` (`MobStateUtil.cpp:1241`).
     pub fn is_air_damage_state(self) -> bool {
         matches!(

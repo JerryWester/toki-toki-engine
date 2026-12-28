@@ -38,12 +38,19 @@ use toki_formats::emb::EmmMaterial;
 use toki_formats::shader_archive::ShaderArchive;
 use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
+use crate::builtin_shader;
 use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::sub_buffer::CharaSubBufferParams;
 
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
 pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
+
+/// How much of its first and second texture `T2_C_Blend_NoFog_PS` shows. The
+/// skies of five stages (`BFice`, `BFvol`, `BFhel`, `BFlnc` and `BFnmb`) pair it
+/// with a vertex shader that does not write these weights. A screenshot of the
+/// game's `BFice` shows the first texture in full and not the second.
+const SKY_LAYER_WEIGHTS: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
 
 /// The cbuffer holding the bone palette, resized to [`PALETTE_BONES`].
 const PALETTE_CBUFFER: &str = "vs_mtxplt_cb";
@@ -122,6 +129,93 @@ pub enum Blend {
     Subtract,
 }
 
+/// The steps in which `Common::DecalManager` draws a crater: a closed shape around a hole. The
+/// first three find where the scene is inside of it and move the depth of the scene back to the
+/// bottom there, the last one paints it. Fighters are left out by [`crate::sspl::CHARA_STENCIL_BIT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarveStep {
+    /// Counts the faces of the hole up that are in front of the scene.
+    CountUp,
+    /// Counts those of the lid down.
+    CountDown,
+    /// Moves the depth back where the counts differ, and evens them out.
+    Deepen,
+    /// Paints what [`Self::Deepen`] left.
+    Paint,
+}
+
+impl CarveStep {
+    pub const ALL: [Self; 4] = [Self::CountUp, Self::CountDown, Self::Deepen, Self::Paint];
+
+    /// The bits that count faces.
+    const COUNT_BITS: u32 = 0x7f;
+
+    /// The stencil reference to draw with.
+    pub fn stencil_reference(self) -> u32 {
+        match self {
+            Self::Deepen => 0,
+            _ => crate::sspl::CHARA_STENCIL_BIT,
+        }
+    }
+
+    fn state(self, material: MaterialState) -> (wgpu::StencilState, wgpu::CompareFunction, bool) {
+        let (pass_op, depth_compare, depth_write) = match self {
+            Self::CountUp => (
+                wgpu::StencilOperation::IncrementWrap,
+                wgpu::CompareFunction::LessEqual,
+                false,
+            ),
+            Self::CountDown => (
+                wgpu::StencilOperation::DecrementWrap,
+                wgpu::CompareFunction::LessEqual,
+                false,
+            ),
+            Self::Deepen => (
+                wgpu::StencilOperation::IncrementWrap,
+                wgpu::CompareFunction::GreaterEqual,
+                true,
+            ),
+            // `DecalZTestFuncSettingMCbFunctor`.
+            Self::Paint => (
+                wgpu::StencilOperation::Keep,
+                if material.depth_test {
+                    wgpu::CompareFunction::Equal
+                } else {
+                    wgpu::CompareFunction::Always
+                },
+                material.depth_write,
+            ),
+        };
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::NotEqual,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op,
+        };
+        let stencil = wgpu::StencilState {
+            front: face,
+            back: face,
+            read_mask: match self {
+                Self::Deepen => Self::COUNT_BITS,
+                _ => crate::sspl::CHARA_STENCIL_BIT,
+            },
+            write_mask: match self {
+                Self::Paint => 0,
+                _ => Self::COUNT_BITS,
+            },
+        };
+        (stencil, depth_compare, depth_write)
+    }
+
+    fn cull_mode(self, material: MaterialState) -> Option<wgpu::Face> {
+        match self {
+            Self::CountUp | Self::Deepen => Some(wgpu::Face::Back),
+            Self::CountDown => Some(wgpu::Face::Front),
+            Self::Paint => material.cull_back.then_some(wgpu::Face::Back),
+        }
+    }
+}
+
 /// The pipeline state an `.emm` material asks for
 /// (`Eva::EmMaterial::BeginContext`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +230,8 @@ pub struct MaterialState {
     /// A fighter's draw: its glow factors replace what is behind it even where
     /// its colour blends (`CharaMaterialController`'s translucent callback).
     pub fighter: bool,
+    /// A crater, which is cut into the scene in steps.
+    pub carve: Option<CarveStep>,
     /// Drawn into one of the pictures of [`crate::low_rez`], whose alpha is how
     /// much of the scene shows through.
     pub low_rez: bool,
@@ -157,6 +253,7 @@ impl MaterialState {
             depth_write: !on("ZWriteMask"),
             mirrored: false,
             fighter: false,
+            carve: None,
             low_rez: false,
         }
     }
@@ -254,10 +351,14 @@ impl GameTechnique {
     }
 
     fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
+        let write_mask = match state.carve {
+            None | Some(CarveStep::Paint) => wgpu::ColorWrites::ALL,
+            Some(_) => wgpu::ColorWrites::empty(),
+        };
         let target0 = wgpu::ColorTargetState {
             format: self.color_format,
             blend: Some(state.blend_state()),
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask,
         };
         let targets_single = [Some(target0.clone())];
         // `EmMaterial::BeginContext` (`setBlendPair`) gives the scene and the
@@ -273,13 +374,25 @@ impl GameTechnique {
             self.has_target1.then_some(wgpu::ColorTargetState {
                 format: self.color_format,
                 blend: Some(glare_blend),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             }),
         ];
         let targets: &[Option<wgpu::ColorTargetState>] = if state.mirrored {
             &targets_single
         } else {
             &targets_mrt
+        };
+        let (stencil, depth_compare, depth_write) = match state.carve {
+            Some(step) => step.state(state),
+            None => (
+                self.stencil_state(),
+                if state.depth_test {
+                    wgpu::CompareFunction::LessEqual
+                } else {
+                    wgpu::CompareFunction::Always
+                },
+                state.depth_write,
+            ),
         };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&self.name),
@@ -308,43 +421,43 @@ impl GameTechnique {
                 } else {
                     wgpu::FrontFace::Cw
                 },
-                cull_mode: state.cull_back.then_some(wgpu::Face::Back),
+                cull_mode: match state.carve {
+                    Some(step) => step.cull_mode(state),
+                    None => state.cull_back.then_some(wgpu::Face::Back),
+                },
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: self.depth_format,
-                depth_write_enabled: Some(state.depth_write),
-                depth_compare: Some(if state.depth_test {
-                    wgpu::CompareFunction::LessEqual
-                } else {
-                    wgpu::CompareFunction::Always
-                }),
-                stencil: if self.source == VertexSource::Skinned
-                    && self.depth_format.has_stencil_aspect()
-                {
-                    // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
-                    // tag fighter pixels with bit `0x80` so stage SSPL skips them.
-                    let face = wgpu::StencilFaceState {
-                        compare: wgpu::CompareFunction::Always,
-                        fail_op: wgpu::StencilOperation::Keep,
-                        depth_fail_op: wgpu::StencilOperation::Keep,
-                        pass_op: wgpu::StencilOperation::Replace,
-                    };
-                    wgpu::StencilState {
-                        front: face,
-                        back: face,
-                        read_mask: crate::sspl::CHARA_STENCIL_BIT,
-                        write_mask: crate::sspl::CHARA_STENCIL_BIT,
-                    }
-                } else {
-                    wgpu::StencilState::default()
-                },
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(depth_compare),
+                stencil,
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
+    }
+
+    fn stencil_state(&self) -> wgpu::StencilState {
+        if self.source != VertexSource::Skinned || !self.depth_format.has_stencil_aspect() {
+            return wgpu::StencilState::default();
+        }
+        // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
+        // tag fighter pixels with bit `0x80` so stage SSPL skips them.
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        wgpu::StencilState {
+            front: face,
+            back: face,
+            read_mask: crate::sspl::CHARA_STENCIL_BIT,
+            write_mask: crate::sspl::CHARA_STENCIL_BIT,
+        }
     }
 
     pub fn bindings(&self) -> &[wgsl::ResourceBinding] {
@@ -360,6 +473,15 @@ impl GameTechnique {
         };
         shader.cbuffer_at_slot(b.register)
     }
+}
+
+/// A technique before anything is made of it on the graphics card.
+pub(crate) struct LoadedTechnique {
+    pub name: String,
+    /// What the shaders say about themselves; their code is in `translated`.
+    pub vs: Shader,
+    pub ps: Shader,
+    pub translated: Translated,
 }
 
 /// The game's shader library plus every technique translated so far.
@@ -420,22 +542,29 @@ impl GameShaderCache {
         built
     }
 
-    /// Gets everything ready that drawing `materials` takes, which is slow the first time.
+    /// Gets everything ready that drawing `materials` takes, which is slow the first time. The
+    /// ones with `true` are also those of craters. Calls `meanwhile` over and over.
     pub fn warm_up<'a>(
         &mut self,
         device: &wgpu::Device,
-        materials: impl Iterator<Item = &'a EmmMaterial>,
+        materials: impl Iterator<Item = (&'a EmmMaterial, bool)>,
         source: VertexSource,
+        meanwhile: &mut dyn FnMut(),
     ) {
         let mut seen = HashSet::new();
         let mut wanted = Vec::new();
-        for material in materials {
+        for (material, carves) in materials {
+            meanwhile();
             let Some(technique) = self.technique(device, &material.shader, source) else {
                 continue;
             };
             let state = technique.material_state(Some(material));
-            if seen.insert((Arc::as_ptr(&technique), state)) {
-                wanted.push((technique, state));
+            let steps = CarveStep::ALL.into_iter().filter(|_| carves);
+            for carve in std::iter::once(None).chain(steps.map(Some)) {
+                let state = MaterialState { carve, ..state };
+                if seen.insert((Arc::as_ptr(&technique), state)) {
+                    wanted.push((technique.clone(), state));
+                }
             }
         }
         // The graphics driver compiles here, so this takes the longest.
@@ -452,19 +581,21 @@ impl GameShaderCache {
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|scope| {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            for _ in 0..threads.min(wanted.len()) {
-                scope.spawn(work);
+            let workers: Vec<_> = (0..threads.min(wanted.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            while workers.iter().any(|w| !w.is_finished()) {
+                meanwhile();
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
     }
 
-    fn build(
-        &mut self,
-        device: &wgpu::Device,
-        name: &str,
-        source: VertexSource,
-    ) -> Result<GameTechnique, String> {
-        let t = self.archive.technique(name).ok_or("no such technique")?;
+    /// A technique of `data.cpk`, or else one that the game has built in.
+    fn load(&mut self, name: &str) -> Result<LoadedTechnique, String> {
+        let Some(t) = self.archive.technique(name) else {
+            return builtin_shader::technique(name).ok_or_else(|| "no such technique".into());
+        };
         let (vs, ps) = self
             .archive
             .technique_shaders(t)
@@ -473,6 +604,7 @@ impl GameShaderCache {
             color_targets: 2,
             min_cbuffer_rows: vec![(PALETTE_CBUFFER.to_owned(), PALETTE_BONES * 3)],
             linearize_target0: self.color_format.remove_srgb_suffix() != self.color_format,
+            unwritten: vec![("TEXCOORD".to_owned(), 2, SKY_LAYER_WEIGHTS)],
         };
         let bytecode = |name, ext| self.archive.bytecode(name, ext).unwrap_or_default();
         let key = WgslKey::new(
@@ -486,6 +618,26 @@ impl GameShaderCache {
             validate(&translated.source)?;
             Ok(translated)
         })?;
+        Ok(LoadedTechnique {
+            name,
+            vs,
+            ps,
+            translated,
+        })
+    }
+
+    fn build(
+        &mut self,
+        device: &wgpu::Device,
+        name: &str,
+        source: VertexSource,
+    ) -> Result<GameTechnique, String> {
+        let LoadedTechnique {
+            name,
+            vs,
+            ps,
+            translated,
+        } = self.load(name)?;
 
         // Vertex layout: every input must come from the engine's vertex.
         let mut attributes = Vec::new();
@@ -960,6 +1112,15 @@ impl GameDraw {
         })
     }
 
+    /// The pipelines that draw this as a crater, in the order of [`CarveStep::ALL`].
+    pub fn carve_pipelines(&self, device: &wgpu::Device) -> [wgpu::RenderPipeline; 4] {
+        let state = self.technique.material_state(self.material.emm.as_ref());
+        CarveStep::ALL.map(|step| {
+            let carve = Some(step);
+            (self.technique).pipeline(device, MaterialState { carve, ..state })
+        })
+    }
+
     /// The name of the material, or nothing without one.
     pub fn material_name(&self) -> &str {
         self.material.emm.as_ref().map_or("", |m| &m.name)
@@ -1255,8 +1416,7 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
             v4(SceneLighting::glare_tone_parameter(param))
         }
         "g_vFog" => v4(lit.fog.parameter()),
-        // Height fog off (`EmShaderContext`'s initial range); 1 everywhere.
-        "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
+        "g_vHeightFog" => v4(lit.height_fog.parameter(frame.eye.y)),
         "g_vFogMultiColor" => v4(lit.fog.multiply),
         "g_vFogAddColor" => v4(lit.fog.add),
         "g_mWLPB_SM" => Some(rows(frame.shadow.lookup(frame.model), 4)),
@@ -1304,6 +1464,10 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         // `Scene::PreRenderMain` uploads `sp.glare_chara` to PS c0x6a (`g_vColor12_PS`).
         "g_vColor12" => v4(Vec3::from(lit.glare.chara).extend(0.0)),
         "g_vColor13" => v4(frame.object_color),
+        // `Scene::PreRenderMain` uploads the height fog's own colour to PS c0x6c.
+        // Only the `*_MF` techniques read it.
+        "g_vColor14" => v4(lit.height_fog.multiply),
+        "g_vColor15" => v4(lit.height_fog.add),
         // Avoid dividing by zero where the shader quantises toon coordinates.
         "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         _ => None,

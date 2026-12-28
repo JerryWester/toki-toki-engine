@@ -13,8 +13,7 @@
 //! 0 in every stage), a gamma the game leaves switched off (0x14c), depth of
 //! field (0x160), a second shadow colour the game copies but never uses
 //! (0x290), the box a few stages fit their shadows to (0x16c, 0x368 to 0x380),
-//! HUD edges (0x320), grass (0x390) and the height fog parameters (0x22c,
-//! 0x2c0, 0x420), whose consumer is not known yet.
+//! HUD edges (0x320) and grass (0x390).
 
 use crate::bin_util::*;
 use crate::{FormatError, Result};
@@ -50,6 +49,27 @@ pub struct SpmFog {
     pub add: [f32; 4],
     pub start: f32,
     pub end: f32,
+}
+
+/// Fog that depends on the height of a point as well as its distance. It adds
+/// to [`SpmFog`] and is only seen where that is on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpmHeightFog {
+    pub enabled: bool,
+    /// The heights are counted from the camera instead of from 0.
+    pub from_camera: bool,
+    /// The height without fog, and the one with all of it. Either can be the
+    /// higher one.
+    pub clear_height: f32,
+    pub fogged_height: f32,
+    /// The distance without fog, and the one where only the height counts.
+    /// Either can be the longer one.
+    pub clear_distance: f32,
+    pub fogged_distance: f32,
+    /// A colour of its own, `colour * multiply + add`, that only a few
+    /// materials read; the others take that of [`SpmFog`].
+    pub multiply: [f32; 4],
+    pub add: [f32; 4],
 }
 
 /// Colour correction of the finished picture, applied by the game's
@@ -184,6 +204,7 @@ pub struct SpmEntry {
     pub stage_light: SpmLight,
     pub stage_hemisphere: Hemisphere,
     pub fog: SpmFog,
+    pub height_fog: SpmHeightFog,
     pub shadow: SpmShadow,
     pub color_correction: SpmColorCorrection,
     pub glare: SpmGlare,
@@ -213,6 +234,22 @@ impl EntryReader<'_> {
             direction: self.floats(direction, [0.0, -1.0, 0.0]),
             diffuse: self.floats(diffuse, [1.0; 4]),
             specular: self.floats(specular, [1.0; 4]),
+        }
+    }
+
+    fn height_fog(&self) -> SpmHeightFog {
+        // The defaults of `Game::Common::HeightFogParam`.
+        let [clear_height, fogged_height, clear_distance, fogged_distance] =
+            self.floats(0x2C0, [-999.0, -1000.0, 10.0, 1000.0]);
+        SpmHeightFog {
+            enabled: self.flag(0x22C),
+            from_camera: self.flag(0x22E),
+            clear_height,
+            fogged_height,
+            clear_distance,
+            fogged_distance,
+            multiply: self.floats(0x420, [1.0; 4]),
+            add: self.floats(0x430, [0.0; 4]),
         }
     }
 
@@ -329,6 +366,7 @@ impl Spm {
                 start,
                 end,
             },
+            height_fog: r.height_fog(),
             shadow: r.shadow(),
             color_correction: r.color_correction(),
             glare: r.glare(),
@@ -381,6 +419,11 @@ mod tests {
             put(e, 0x1BC, &[0.1, 0.2, 0.3]);
             put(e, 0x290, &[9.0; 4]);
             put(e, 0x2A0, &[0.5, 0.6, 0.7, 1.0]);
+            e[0x22C] = 1;
+            e[0x22E] = 1;
+            put(e, 0x2C0, &[30.0, -5.0, 0.1, 300.0]);
+            put(e, 0x420, &[0.2, 0.3, 0.4, 1.0]);
+            put(e, 0x430, &[0.5, 0.6, 0.7, 0.0]);
         });
         let spm = Spm::parse(&d).unwrap();
         let e = &spm.entries[0];
@@ -390,6 +433,19 @@ mod tests {
         assert!(e.fog.enabled);
         assert_eq!((e.fog.start, e.fog.end), (30.0, 500.0));
         assert_eq!(e.fog.multiply, [0.5, 0.6, 0.7, 1.0]);
+        assert_eq!(
+            e.height_fog,
+            SpmHeightFog {
+                enabled: true,
+                from_camera: true,
+                clear_height: 30.0,
+                fogged_height: -5.0,
+                clear_distance: 0.1,
+                fogged_distance: 300.0,
+                multiply: [0.2, 0.3, 0.4, 1.0],
+                add: [0.5, 0.6, 0.7, 0.0],
+            }
+        );
         assert_eq!(e.stage_hemisphere.middle, [0.1, 0.2, 0.3, 2.0]);
         assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.5]);
         assert_eq!(
@@ -439,7 +495,7 @@ mod tests {
     fn short_entries_keep_defaults() {
         let spm = Spm::parse(&file(0x200, |_| {})).unwrap();
         let e = &spm.entries[0];
-        assert!(!e.fog.enabled);
+        assert!(!e.fog.enabled && !e.height_fog.enabled);
         assert_eq!(e.stage_light.direction, [0.0, -1.0, 0.0]);
         assert_eq!(e.stage_hemisphere.upper, [1.0; 4]);
         assert_eq!(e.shadow.color, SpmShadow::default().color);

@@ -26,6 +26,8 @@ struct CameraUniform {
     fog_add: vec4<f32>,
     // z + w * depth is 1 before the fog starts and 0 where it ends
     fog_range: vec4<f32>,
+    // clear = clamp(x + y * height) + clamp(z + w * depth), at most 1
+    height_fog: vec4<f32>,
 };
 
 struct PoseUniform {

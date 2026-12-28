@@ -257,7 +257,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
 
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
-    upload_bundle(&mut renderer, &bundle);
+    upload_bundle(&mut renderer, &bundle, &mut || None);
     let mut menus: Vec<_> = o.menus.iter().map(Some).collect();
     if menus.is_empty() {
         menus.push(None);

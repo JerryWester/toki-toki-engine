@@ -17,11 +17,12 @@ use toki_formats::aur::{AurFile, aura_type};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
+use toki_formats::stage::StageEffectDef;
 use toki_sim::mob_action::{Trigger, item_trigger};
-use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent};
+use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
-use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng};
-use crate::vfx::{PlayVfxParams, VfxSystem};
+use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
+use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
 
 /// Body bone slots (`Chara::m_node_slot4e0`, matching `toki-sim/src/pose.rs`).
 const SLOT_BONES: [&str; 35] = [
@@ -67,11 +68,21 @@ const SLOT_BONES: [&str; 35] = [
 const CHARGE_EFFECT: u32 = 8;
 const CHARGE_EFFECT_FRAME: i32 = 6;
 
+/// `Mob`'s update: the effect while the button of a ki blast is held, and its package.
+const HOLD_EFFECT: u32 = 0x11;
+const HOLD_PACKAGE: (i16, i32) = (0, 2);
+
 /// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
 const SKILL_BANK: i16 = 3;
 
 /// Shots own effects under their own ids, away from those of the fighters.
 const SHOT_OWNER: u32 = 0x8000_0000;
+
+/// Owner ids of the objects of the stage: this and their place in the list.
+const STAGE_OWNER: u32 = 0x4000_0000;
+
+/// The bank of the effects that the objects of a stage show.
+pub const STAGE_OBJECT_BANK: i16 = 11;
 
 /// The nodes of a shot (`Shot::Actor::GetBoneNodeIndex`). All of them are where the shot is.
 const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NULL_3"];
@@ -86,6 +97,14 @@ struct WatchedFighter {
     boost_aura_on: bool,
     /// The effect of the current charge has been shown (`MobCharge::m_isEffectDue30`).
     charge_shown: bool,
+    /// The effect of a held ki blast button is on (`Mob +0x1a50`).
+    hold_effect_on: bool,
+    /// How often the state had changed (`MobShareState::changes`), for the last ticks.
+    state_changes: VecDeque<(u64, u32)>,
+    /// The last ticks whose new state ended all effects.
+    ended_ticks: VecDeque<u64>,
+    /// The effects end with the next frame that is drawn.
+    effects_end: bool,
     aura_id: u32,
     chara_vfx_id: i32,
 }
@@ -97,6 +116,10 @@ impl Default for WatchedFighter {
             last_frame: -1,
             boost_aura_on: false,
             charge_shown: false,
+            hold_effect_on: false,
+            state_changes: VecDeque::new(),
+            ended_ticks: VecDeque::new(),
+            effects_end: false,
             aura_id: 0,
             chara_vfx_id: -1,
         }
@@ -107,6 +130,11 @@ impl Default for WatchedFighter {
 pub struct BattleVfxObserver {
     aur: Option<AurFile>,
     stage_vfx_id: i32,
+    stage_effects: Vec<StageEffectDef>,
+    /// `stage_effects` have yet to start.
+    stage_effects_due: bool,
+    /// The kind of ground that counts as none here ([`plain_ground`]).
+    plain_ground: Option<u32>,
     last_tick: Option<u64>,
     watched: HashMap<u32, WatchedFighter>,
     rng: VfxRng,
@@ -136,6 +164,7 @@ struct NotedShotEvent {
     /// The fighter that shot.
     fighter: Option<u32>,
     ground: f32,
+    surface: Option<EffectGround>,
 }
 
 /// Tells the events of a tick that a rollback runs again from those that are new: the shot, the
@@ -153,7 +182,7 @@ fn shot_event_key(event: &ShotEvent) -> ShotEventKey {
             effect_id,
             ..
         } => (*shot, 1, (*bank, *package_id, *effect_id)),
-        ShotEvent::Contact { shot, effect } => (*shot, 2, key(effect)),
+        ShotEvent::Contact { shot, effect, .. } => (*shot, 2, key(effect)),
         ShotEvent::Over { shot } => (*shot, 3, (0, 0, 0)),
     }
 }
@@ -184,6 +213,22 @@ fn shot_owner(shot: &Shot, ground_height: f32) -> VfxOwnerState {
     }
 }
 
+fn stage_owner(transform: Mat4) -> VfxOwnerState {
+    let place = transform.w_axis.truncate();
+    VfxOwnerState {
+        world_matrix: transform,
+        rotation: quat_from_basis(transform),
+        position: place,
+        forward: transform.z_axis.truncate().normalize_or(Vec3::Z),
+        up: Vec3::Y,
+        ground_height: place.y,
+        scale: Vec3::ONE,
+        time_scale: 1.0,
+        bones: Vec::new(),
+        bone_offsets: Vec::new(),
+    }
+}
+
 /// The ground that an effect finds (`EffectCastRay`): up to two metres above or below, or else
 /// too far down for effects on the ground.
 fn ground_below(world: &BattleWorld, place: Vec3) -> f32 {
@@ -193,6 +238,38 @@ fn ground_below(world: &BattleWorld, place: Vec3) -> f32 {
         .ray_hits(place + reach, place - reach, |l| l == layer::GROUND)
         .first()
         .map_or(place.y - 3.0, |hit| hit.point.y)
+}
+
+/// The kind of ground that a stage's effects take for the first one (exe 0x140969653). The kinds
+/// of the effects there would otherwise run into the next ones.
+fn plain_ground(stage_code: &str) -> Option<u32> {
+    match stage_code {
+        "BFrck" | "BFrcn" | "BFceb" | "BFund" => Some(10),
+        "BFcel" => Some(13),
+        _ => None,
+    }
+}
+
+/// The surface at `height` as the effects of the stage see it (`Vfx::ManagerEntry::Dispatch`).
+fn effect_ground(surface: Surface, height: f32, plain: Option<u32>) -> EffectGround {
+    let is_ground = surface.layer == layer::GROUND;
+    let kind = if is_ground && plain == Some(surface.material) {
+        0
+    } else {
+        surface.material
+    };
+    EffectGround {
+        height: (is_ground || surface.layer == layer::WATER).then_some(height),
+        kind,
+    }
+}
+
+/// The first surface up to two metres above or below a place.
+fn ground_near(world: &BattleWorld, place: Vec3, plain: Option<u32>) -> Option<EffectGround> {
+    let reach = Vec3::Y * 2.0;
+    let hits = (world.terrain).ray_hits(place + reach, place - reach, layer::stops_effects);
+    let hit = hits.first()?;
+    Some(effect_ground(hit.surface(), hit.point.y, plain))
 }
 
 /// What the effects of a hit need, taken down in the tick of the hit.
@@ -209,6 +286,8 @@ struct NotedHit {
     guard_broken: bool,
     /// Health of the victim in percent.
     health: f32,
+    /// What is under the point of the hit, and under the victim.
+    ground: [Option<EffectGround>; 2],
     data: Option<BdmSubEntry>,
 }
 
@@ -217,6 +296,9 @@ impl Default for BattleVfxObserver {
         Self {
             aur: None,
             stage_vfx_id: -1,
+            stage_effects: Vec::new(),
+            stage_effects_due: false,
+            plain_ground: None,
             last_tick: None,
             watched: HashMap::new(),
             rng: VfxRng(0xBADC_0FFE),
@@ -235,8 +317,51 @@ impl BattleVfxObserver {
         self.aur = Some(aur);
     }
 
-    pub fn set_stage_vfx_id(&mut self, id: i32) {
-        self.stage_vfx_id = id;
+    pub fn set_stage(&mut self, code: &str, vfx_id: i32) {
+        self.stage_vfx_id = vfx_id;
+        self.plain_ground = plain_ground(code);
+    }
+
+    /// The effects that the objects of the stage show. They start with the next tick, and again
+    /// after each [`Self::reset`].
+    pub fn set_stage_effects(&mut self, effects: Vec<StageEffectDef>) {
+        self.stage_effects = effects;
+        self.stage_effects_due = true;
+    }
+
+    /// The objects of the stage, for their effects (`StageVfxOwner`).
+    pub fn stage_owners(&self) -> impl Iterator<Item = (u32, VfxOwnerState)> {
+        (STAGE_OWNER..)
+            .zip(&self.stage_effects)
+            .map(|(id, e)| (id, stage_owner(e.transform)))
+    }
+
+    fn play_stage_effects(
+        &mut self,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        if !std::mem::take(&mut self.stage_effects_due) {
+            return;
+        }
+        for (owner_id, stage) in (STAGE_OWNER..).zip(&self.stage_effects) {
+            let place = stage.transform.w_axis.truncate();
+            let package = stage.effect.package.map_or(self.stage_vfx_id, i32::from);
+            let params = PlayVfxParams {
+                bank: STAGE_OBJECT_BANK,
+                package_id: package,
+                effect_id: stage.effect.effect_id,
+                owner_id: Some(owner_id),
+                place,
+                direction: stage.transform.z_axis.truncate(),
+                extra_euler: Vec3::ZERO,
+                ground_height: place.y,
+                ground: None,
+                replace_near: false,
+            };
+            vfx.play(&params, owners, camera);
+        }
     }
 
     /// Configures a fighter's aura preset (looked up via `aura_setting.aur`) and
@@ -264,6 +389,7 @@ impl BattleVfxObserver {
     }
 
     pub fn reset(&mut self) {
+        self.stage_effects_due = true;
         self.last_tick = None;
         self.noted_tick = None;
         self.hits.clear();
@@ -275,6 +401,10 @@ impl BattleVfxObserver {
             w.last_frame = -1;
             w.boost_aura_on = false;
             w.charge_shown = false;
+            w.hold_effect_on = false;
+            w.state_changes.clear();
+            w.ended_ticks.clear();
+            w.effects_end = false;
         }
     }
 
@@ -294,6 +424,7 @@ impl BattleVfxObserver {
     /// those of the last tick before each frame show their effects.
     pub fn note_tick(&mut self, world: &BattleWorld) {
         self.note_shots(world);
+        self.note_states(world);
         // A tick that a rollback runs again has shown its hits already.
         if self.noted_tick.is_some_and(|noted| world.tick <= noted) {
             return;
@@ -331,8 +462,29 @@ impl BattleVfxObserver {
                 } else {
                     0.0
                 },
+                ground: [hit.point, victim.position]
+                    .map(|place| ground_near(world, place, self.plain_ground)),
                 data,
             });
+        }
+    }
+
+    /// Takes down which fighters lose their effects because of a new state (`Mob::SetupState`).
+    /// A tick that a rollback runs again does so only if it did not before.
+    fn note_states(&mut self, world: &BattleWorld) {
+        let tick = world.tick;
+        for fighter in &world.fighters {
+            let state = &fighter.state;
+            let w = self.watched.entry(fighter.id).or_default();
+            w.state_changes
+                .retain(|&(t, _)| t < tick && t + ROLLBACK_TICKS >= tick);
+            w.ended_ticks.retain(|t| t + ROLLBACK_TICKS >= tick);
+            let changed = (w.state_changes.back()).is_some_and(|&(_, n)| n != state.changes);
+            w.state_changes.push_back((tick, state.changes));
+            if changed && state.id.ends_effects(state.prev_id) && !w.ended_ticks.contains(&tick) {
+                w.ended_ticks.push_back(tick);
+                w.effects_end = true;
+            }
         }
     }
 
@@ -366,11 +518,30 @@ impl BattleVfxObserver {
                 }
                 _ => 0.0,
             };
+            let surface = match event {
+                ShotEvent::EffectStart { effect, .. }
+                | ShotEvent::Contact {
+                    effect,
+                    surface: None,
+                    ..
+                } => ground_near(world, effect.position, self.plain_ground),
+                ShotEvent::Contact {
+                    effect,
+                    surface: Some(surface),
+                    ..
+                } => Some(effect_ground(
+                    *surface,
+                    effect.position.y,
+                    self.plain_ground,
+                )),
+                _ => None,
+            };
             let noted = NotedShotEvent {
                 event: *event,
                 shot: shot.map(|s| shot_owner(s, ground_below(world, s.position))),
                 fighter: fighter.map(|f| f.id),
                 ground,
+                surface,
             };
             self.shots.push(noted.clone());
             if matches!(event, ShotEvent::EffectStart { shot, on_fighter: false, .. } if flies(*shot))
@@ -413,6 +584,8 @@ impl BattleVfxObserver {
         };
 
         if delta_ticks > 0 {
+            self.play_stage_effects(owners, camera, vfx);
+
             // 1. Observe per-fighter BAC effects & auras
             for (idx, fighter) in world.fighters.iter().enumerate() {
                 self.observe_fighter(world, idx, fighter, owners, camera, vfx);
@@ -455,6 +628,13 @@ impl BattleVfxObserver {
             w.last_frame = cur_frame;
             (prev, w.aura_id, w.boost_aura_on)
         };
+
+        if let Some(w) = self.watched.get_mut(&fighter.id)
+            && std::mem::take(&mut w.effects_end)
+        {
+            w.hold_effect_on = false;
+            vfx.stop_effect(fighter.id, None, None, -1);
+        }
 
         // --- Boost Dash / Burst Dash Aura (`MobShareStateBoostDash`) ---
         let want_boost_aura = fighter.has_boost_aura();
@@ -527,6 +707,7 @@ impl BattleVfxObserver {
             }
         }
 
+        self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
 
         // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
@@ -547,7 +728,9 @@ impl BattleVfxObserver {
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }
-                        self.trigger_bac_effect(fighter, item, target_id, owners, camera, vfx);
+                        self.trigger_bac_effect(
+                            world, fighter, item, target_id, owners, camera, vfx,
+                        );
                     }
                 }
                 BacTypeItems::EffectHold(items) => {
@@ -570,6 +753,41 @@ impl BattleVfxObserver {
                 _ => {}
             }
         }
+    }
+
+    /// The effect of a ki blast button that is held, from the update of `Mob`.
+    fn observe_ki_blast_hold(
+        &mut self,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let on = fighter.shows_ki_blast_hold();
+        let watched = self.watched.entry(fighter.id).or_default();
+        if on == watched.hold_effect_on {
+            return;
+        }
+        watched.hold_effect_on = on;
+        if !on {
+            vfx.stop_effect(fighter.id, Some(HOLD_PACKAGE), Some(HOLD_EFFECT), -1);
+            return;
+        }
+        let owner = owners.get(&fighter.id);
+        vfx.play(
+            &PlayVfxParams {
+                bank: HOLD_PACKAGE.0,
+                package_id: HOLD_PACKAGE.1,
+                effect_id: HOLD_EFFECT,
+                owner_id: Some(fighter.id),
+                place: owner.map_or(fighter.position, |o| o.position),
+                direction: owner.map_or(fighter.facing, |o| o.forward),
+                ground_height: owner.map_or(0.0, |o| o.ground_height),
+                ..PlayVfxParams::default()
+            },
+            owners,
+            camera,
+        );
     }
 
     /// `MobCharge::Step` (0x140105a40): one effect at a bone, once an attack has been held for a
@@ -620,6 +838,7 @@ impl BattleVfxObserver {
     #[allow(clippy::too_many_arguments)]
     fn trigger_bac_effect(
         &self,
+        world: &BattleWorld,
         fighter: &Fighter,
         item: &BacEffect,
         target_id: Option<u32>,
@@ -684,6 +903,7 @@ impl BattleVfxObserver {
                 place,
                 direction,
                 ground_height: owner.ground_height,
+                ground: ground_near(world, place, self.plain_ground),
                 ..PlayVfxParams::default()
             },
             owners,
@@ -802,6 +1022,7 @@ impl BattleVfxObserver {
                         place: effect.position,
                         direction: effect.direction,
                         ground_height: noted.ground,
+                        ground: noted.surface,
                         ..PlayVfxParams::default()
                     },
                     owners,
@@ -860,23 +1081,26 @@ impl BattleVfxObserver {
                 continue;
             };
             let chara_vfx_id = self.watched.get(&hit.victim).map_or(-1, |w| w.chara_vfx_id);
-            let mut play = |(bank, package_id), effect_id, place, direction, replace_near| {
-                vfx.play(
-                    &PlayVfxParams {
-                        bank,
-                        package_id,
-                        effect_id,
-                        owner_id: Some(hit.victim),
-                        place,
-                        direction,
-                        ground_height: owner.ground_height,
-                        replace_near,
-                        ..PlayVfxParams::default()
-                    },
-                    owners,
-                    camera,
-                );
-            };
+            let [at_point, at_feet] = hit.ground;
+            let mut play =
+                |(bank, package_id), effect_id, place, direction, ground, replace_near| {
+                    vfx.play(
+                        &PlayVfxParams {
+                            bank,
+                            package_id,
+                            effect_id,
+                            owner_id: Some(hit.victim),
+                            place,
+                            direction,
+                            ground_height: owner.ground_height,
+                            ground,
+                            replace_near,
+                            ..PlayVfxParams::default()
+                        },
+                        owners,
+                        camera,
+                    );
+                };
 
             // `Mob::Func0E2620` and `Mob::Func0E1C30`.
             if let Some(data) = hit.data {
@@ -908,13 +1132,14 @@ impl BattleVfxObserver {
                         // Only the effects that go on with the status.
                         0x0E..=0x11 | 0x1F => {}
                         // 0x33 when a skill answers the hit (`Mob::IsAnswered`); none does yet.
-                        0x20 => play((0, 6), 0x32, place, hit.direction, replace_near),
-                        0x21 => play((0, 6), 0x46, place, hit.direction, replace_near),
+                        0x20 => play((0, 6), 0x32, place, hit.direction, at_point, replace_near),
+                        0x21 => play((0, 6), 0x46, place, hit.direction, at_point, replace_near),
                         _ => play(
                             self.package(bank, package_id, chara_vfx_id),
                             effect_id,
                             place,
                             hit.direction,
+                            at_point,
                             replace_near,
                         ),
                     }
@@ -923,12 +1148,13 @@ impl BattleVfxObserver {
 
             if hit.just_guarded {
                 // `MobShareStateJustGuard::OnEnter`.
-                play((0, 0), 0x20, owner.position, Vec3::ZERO, false);
+                play((0, 0), 0x20, owner.position, Vec3::ZERO, at_feet, false);
                 play(
                     (1, self.stage_vfx_id),
                     0x244,
                     owner.position,
                     Vec3::ZERO,
+                    at_feet,
                     false,
                 );
             }
@@ -1033,6 +1259,22 @@ mod tests {
     }
 
     #[test]
+    fn stage_effects_go_by_the_kind_of_ground() {
+        let at = |layer, material, stage| {
+            effect_ground(Surface { layer, material }, 1.5, plain_ground(stage))
+        };
+        let ground = |height, kind| EffectGround { height, kind };
+        assert_eq!(at(layer::GROUND, 3, "BFcel"), ground(Some(1.5), 3));
+        assert_eq!(at(layer::WATER, 7, "BFcel"), ground(Some(1.5), 7));
+        assert_eq!(at(layer::WALL, 3, "BFcel"), ground(None, 3));
+        // Only on the ground, and each of these stages has one such kind.
+        assert_eq!(at(layer::GROUND, 13, "BFcel").kind, 0);
+        assert_eq!(at(layer::WALL, 13, "BFcel").kind, 13);
+        assert_eq!(at(layer::GROUND, 10, "BFcel").kind, 10);
+        assert_eq!(at(layer::GROUND, 10, "BFund").kind, 0);
+    }
+
+    #[test]
     fn a_charge_shows_its_effect_once() {
         let mut shown = false;
         let mut run = |times: &[Option<i32>]| {
@@ -1045,6 +1287,40 @@ mod tests {
         // Frames that are not drawn may skip the exact one.
         assert_eq!(run(&[Some(0), Some(5), Some(7), Some(8), Some(29)]), 1);
         assert_eq!(run(&[None, Some(0), Some(6)]), 1, "the next charge");
+    }
+
+    #[test]
+    fn a_hit_ends_the_effects_of_the_fighter_once() {
+        let mut world = BattleWorld::new_training_arena();
+        let id = world.fighters[0].id;
+        let mut seen = BattleVfxObserver::default();
+        let mut note = |world: &BattleWorld| {
+            seen.note_tick(world);
+            std::mem::take(&mut seen.watched.get_mut(&id).unwrap().effects_end)
+        };
+        // The next tick, in which the state changes to `state`.
+        let mut enter = |state: Option<MobStateId>, world: &mut BattleWorld| {
+            world.tick += 1;
+            if let Some(state) = state {
+                let s = &mut world.fighters[0].state;
+                s.prev_id = std::mem::replace(&mut s.id, state);
+                s.changes += 1;
+            }
+            note(world)
+        };
+        assert!(!enter(Some(MobStateId::Skill), &mut world));
+        assert!(!enter(Some(MobStateId::Skill), &mut world));
+        let before = world.clone();
+        assert!(enter(Some(MobStateId::Damage), &mut world));
+        // Knocked down by the same hit: the effects of the hit itself stay.
+        assert!(!enter(Some(MobStateId::BlowDown), &mut world));
+        // A rollback to the tick of the hit.
+        world = before.clone();
+        assert!(!enter(Some(MobStateId::Damage), &mut world));
+        // The hit came a tick later than predicted.
+        world = before;
+        assert!(!enter(None, &mut world));
+        assert!(enter(Some(MobStateId::Damage), &mut world));
     }
 
     #[test]
@@ -1070,6 +1346,33 @@ mod tests {
             world.step(&[Default::default(); 2]);
         }
         world
+    }
+
+    #[test]
+    fn stage_objects_are_the_owners_of_their_effects() {
+        let turned = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(1.0, 2.0, 3.0),
+        );
+        let effect = toki_formats::fmp::FmpEffect {
+            effect_id: 20,
+            package: None,
+        };
+        let mut seen = BattleVfxObserver::default();
+        seen.set_stage_effects(vec![StageEffectDef {
+            effect,
+            transform: turned,
+        }]);
+        let owners: Vec<_> = seen.stage_owners().collect();
+        assert_eq!(owners.len(), 1);
+        let (id, owner) = &owners[0];
+        assert_eq!(*id, STAGE_OWNER);
+        assert_eq!(owner.position, Vec3::new(1.0, 2.0, 3.0));
+        assert!(owner.forward.abs_diff_eq(Vec3::X, 1e-5));
+        assert!(seen.stage_effects_due);
+        seen.stage_effects_due = false;
+        seen.reset();
+        assert!(seen.stage_effects_due, "they start again after a jump");
     }
 
     #[test]
