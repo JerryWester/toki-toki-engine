@@ -18,7 +18,7 @@ use crate::setup::{Controls, WireControls, sim_fingerprint};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 /// Magic, version and the setup's length.
 const PREFIX_SIZE: usize = MAGIC.len() + 2 + 4;
 /// Inputs, camera stick and mouse, camera reset, checksum.

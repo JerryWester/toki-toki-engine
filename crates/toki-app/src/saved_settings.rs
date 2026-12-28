@@ -155,8 +155,8 @@ mod store {
 
 #[cfg(test)]
 mod tests {
-    use toki_sim::CameraOptions;
     use toki_sim::input::pad;
+    use toki_sim::{CameraOptions, FlickAssist};
     use winit::keyboard::KeyCode;
 
     use super::*;
@@ -185,6 +185,7 @@ mod tests {
             music: 0,
             effects: 2,
             voices: 3,
+            flick_assist: FlickAssist::Off,
             bindings,
         };
         let mut saved = SavedSettings::default();

@@ -9,10 +9,10 @@ use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
-use toki_sim::CameraOptions;
 use toki_sim::input::pad;
+use toki_sim::{CameraOptions, FlickAssist};
 
-use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES};
+use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
 
 /// Steps of a volume and of the camera's speed.
@@ -26,6 +26,7 @@ pub struct Settings {
     pub music: u8,
     pub effects: u8,
     pub voices: u8,
+    pub flick_assist: FlickAssist,
     pub bindings: Bindings,
 }
 
@@ -35,6 +36,7 @@ impl Settings {
         Self {
             camera: controls.camera,
             bindings: controls.bindings.clone(),
+            flick_assist: controls.flick_assist,
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
@@ -63,6 +65,7 @@ impl Settings {
                 ("music_volume", s.music.to_string()),
                 ("sfx_volume", s.effects.to_string()),
                 ("voice_volume", s.voices.to_string()),
+                ("flick_assist", flick_name(s.flick_assist).to_owned()),
             ]
         };
         let options = all(self).into_iter().zip(all(before));
@@ -85,6 +88,7 @@ impl Default for Settings {
             music: VOLUME_STEPS,
             effects: VOLUME_STEPS,
             voices: VOLUME_STEPS,
+            flick_assist: FlickAssist::default(),
             bindings: Bindings::default(),
         }
     }
@@ -140,6 +144,7 @@ impl Page {
 enum Setting {
     /// One of two: the names of off and on.
     Switch(fn(&mut Settings) -> &mut bool, [&'static str; 2]),
+    Flick(fn(&mut Settings) -> &mut FlickAssist),
     /// A bar from the first number to the second.
     Level(fn(&mut Settings) -> &mut u8, u8, u8),
 }
@@ -178,7 +183,7 @@ const CAMERA: [Line; 3] = [
     ),
 ];
 
-const GAME: [Line; 3] = [
+const GAME: [Line; 4] = [
     line(
         "Music Volume",
         "Adjust the volume of the background music that plays during the game.",
@@ -194,7 +199,21 @@ const GAME: [Line; 3] = [
         "Adjust the volume of character voices heard during the game.",
         Setting::Level(|s| &mut s.voices, 0, VOLUME_STEPS),
     ),
+    line(
+        "Stamina Break Flick",
+        "Set timing of the stick flick for Stamina Breaks. When off, only their buttons work.",
+        Setting::Flick(|s| &mut s.flick_assist),
+    ),
 ];
+
+/// The game has no such row, and no words for these.
+fn flick_label(flick: FlickAssist) -> &'static str {
+    match flick {
+        FlickAssist::Original => "Default",
+        FlickAssist::Lenient => "Lenient",
+        FlickAssist::Off => "OFF",
+    }
+}
 
 struct Control {
     label: &'static str,
@@ -229,7 +248,13 @@ const HEAVY_BREAK: Control = control(
     Function::StaminaBreakHeavy,
 );
 
-const KEYBOARD: [Control; 13] = [
+const BREAK_MODIFIER: Control = control(
+    "Stamina Break Modifier",
+    "Hold to use Stamina Breaks instead of weak and strong attacks",
+    Function::StaminaBreakModifier,
+);
+
+const KEYBOARD: [Control; 14] = [
     LIGHT,
     HEAVY,
     KI_BLAST,
@@ -251,9 +276,10 @@ const KEYBOARD: [Control; 13] = [
     SCOUTER,
     LIGHT_BREAK,
     HEAVY_BREAK,
+    BREAK_MODIFIER,
 ];
 
-const CONTROLLER: [Control; 12] = [
+const CONTROLLER: [Control; 13] = [
     LIGHT,
     HEAVY,
     KI_BLAST,
@@ -274,6 +300,7 @@ const CONTROLLER: [Control; 12] = [
     SCOUTER,
     LIGHT_BREAK,
     HEAVY_BREAK,
+    BREAK_MODIFIER,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +470,7 @@ impl OptionsMenu {
                         Setting::Switch(of, names) => {
                             Value::Choice(names[usize::from(*of(&mut settings))])
                         }
+                        Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings))),
                         Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
                     };
                     row(line.label, value)
@@ -581,6 +609,7 @@ impl OptionsMenu {
         for line in self.lines() {
             match line.setting {
                 Setting::Switch(of, _) => *of(settings) = *of(&mut default.clone()),
+                Setting::Flick(of) => *of(settings) = *of(&mut default.clone()),
                 Setting::Level(of, ..) => *of(settings) = *of(&mut default.clone()),
             }
         }
@@ -716,6 +745,12 @@ impl OptionsMenu {
                     let value = of(settings);
                     *value = !*value;
                 }
+                Setting::Flick(of) => {
+                    let value = of(settings);
+                    let all = FlickAssist::ALL;
+                    let at = all.iter().position(|a| a == value).unwrap_or(0) as i32;
+                    *value = all[(at + by).rem_euclid(all.len() as i32) as usize];
+                }
                 Setting::Level(of, least, most) => {
                     let value = of(settings);
                     let before = *value;
@@ -747,7 +782,7 @@ impl OptionsMenu {
             Page::Controls => return self.change(1, settings),
             Page::Camera | Page::Game => {
                 return match self.lines().get(self.selected)?.setting {
-                    Setting::Switch(..) => self.change(1, settings),
+                    Setting::Switch(..) | Setting::Flick(_) => self.change(1, settings),
                     Setting::Level(..) => None,
                 };
             }
@@ -833,6 +868,22 @@ mod tests {
     }
 
     #[test]
+    fn the_flick_goes_round_its_three_kinds() {
+        let (mut menu, mut settings) = open(Page::Game);
+        menu.press(Press::Up, &mut settings);
+        let mut seen = Vec::new();
+        for press in [Press::Right, Press::Confirm, Press::Right, Press::Left] {
+            menu.press(press, &mut settings);
+            seen.push(settings.flick_assist);
+        }
+        use FlickAssist::{Lenient, Off, Original};
+        assert_eq!(seen, [Lenient, Off, Original, Off]);
+        assert_eq!(menu.view(&settings).rows[3].value, Value::Choice("OFF"));
+        menu.press(Press::Default, &mut settings);
+        assert_eq!(settings.flick_assist, Original);
+    }
+
+    #[test]
     fn long_lists_scroll() {
         let (mut menu, mut settings) = open(Page::Controls);
         let last = KEYBOARD.len();
@@ -865,12 +916,13 @@ mod tests {
     }
 
     #[test]
-    fn by_default_only_the_stamina_breaks_of_a_pad_are_free() {
+    fn by_default_only_stamina_breaks_are_free() {
         for device in [Device::Keyboard, Device::Controller] {
             for control in device.controls() {
                 let value = device.value(control.function, &Bindings::default());
                 match value {
                     Value::Button(picture, _) => assert_ne!(picture, 0, "{}", control.label),
+                    _ if control.function == Function::StaminaBreakModifier => {}
                     _ => {
                         assert_eq!(device, Device::Controller);
                         assert!(control.label.ends_with("Stamina Break"));

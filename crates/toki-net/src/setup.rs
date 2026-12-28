@@ -11,7 +11,7 @@ use toki_sim::{Fighter, FlickAssist, Homebrew, Simulation};
 use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
-const PROTOCOL: u16 = 2;
+const PROTOCOL: u16 = 3;
 const MAGIC: [u8; 4] = *b"TOKI";
 
 /// One player's settings that the sim reads.
@@ -91,7 +91,8 @@ struct WireSetup {
 /// [`Controls`] as they are sent and saved.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WireControls {
-    lenient_flick: bool,
+    /// Index into [`FlickAssist::ALL`].
+    flick_assist: u8,
     no_turn_around: bool,
     keep_strafing: bool,
     bindings: Vec<WireBinding>,
@@ -140,14 +141,17 @@ impl Controls {
             })
             .collect();
         WireControls {
-            lenient_flick: self.flick_assist == FlickAssist::Lenient,
+            flick_assist: FlickAssist::ALL
+                .iter()
+                .position(|a| *a == self.flick_assist)
+                .expect("FlickAssist::ALL lists every kind") as u8,
             no_turn_around,
             keep_strafing,
             bindings,
         }
     }
 
-    /// `None` if an action does not exist.
+    /// `None` if an action or a kind of flick does not exist.
     pub(crate) fn from_wire(wire: &WireControls) -> Option<Self> {
         let bindings = wire
             .bindings
@@ -168,11 +172,7 @@ impl Controls {
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             layout: PadLayout::new(bindings),
-            flick_assist: if wire.lenient_flick {
-                FlickAssist::Lenient
-            } else {
-                FlickAssist::Original
-            },
+            flick_assist: *FlickAssist::ALL.get(usize::from(wire.flick_assist))?,
             homebrew: Homebrew {
                 no_turn_around: wire.no_turn_around,
                 keep_strafing: wire.keep_strafing,
@@ -288,7 +288,6 @@ mod tests {
     #[test]
     fn setup_survives_the_wire() {
         let mut s = setup(1);
-        s.controls.flick_assist = FlickAssist::Lenient;
         s.controls.homebrew.keep_strafing = true;
         s.controls.layout = PadLayout::new([
             Binding::held(Action::Light, 1),
@@ -303,7 +302,10 @@ mod tests {
                 ..Binding::held(Action::UltMod, 16)
             },
         ]);
-        assert_eq!(MatchSetup::decode(&s.encode()), Some(Ok(s)));
+        for flick_assist in FlickAssist::ALL {
+            s.controls.flick_assist = flick_assist;
+            assert_eq!(MatchSetup::decode(&s.encode()), Some(Ok(s.clone())));
+        }
     }
 
     #[test]

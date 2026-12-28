@@ -57,6 +57,8 @@ pub mod dir {
     pub const CAM_DOWN: u32 = 0x0040;
     pub const CAM_LEFT: u32 = 0x0080;
     pub const CAM_RIGHT: u32 = 0x0100;
+    /// Not in the game: the flick comes from a button. No BCM entry asks for it.
+    pub const BUTTON_FLICK: u32 = 0x8000_0000;
 }
 
 /// `kHoldTrackButtons` (0x140f89c10): buttons whose hold time is tracked.
@@ -505,6 +507,13 @@ pub enum FlickAssist {
     /// leaves neutral and needs only [`LENIENT_FLICK_NEUTRAL`] neutral frames
     /// before it.
     Lenient,
+    /// Flicks of the stick are no stamina breaks, so a forward flick with an
+    /// attack is the attack. The buttons for them still work.
+    Off,
+}
+
+impl FlickAssist {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Lenient, Self::Off];
 }
 
 /// [`FlickAssist::Lenient`]'s frames a flick stays live (game: 3).
@@ -677,7 +686,9 @@ impl Command {
         // The game's pad objects update on their own, before Command reads
         // them; the timers run whether or not Command samples this tick.
         self.pad_out = self.pad.update(input.buttons);
-        self.flick_button_frames = if self.pad_out.flick_forward {
+        self.flick_button_frames = if self.pad_out.flick_started {
+            1
+        } else if self.pad_out.flick_forward {
             self.flick_button_frames.saturating_add(1)
         } else {
             0
@@ -1062,7 +1073,9 @@ impl Command {
             }
 
             let (flick_scan, flick_neutral) = match self.flick_assist {
-                FlickAssist::Original => (self.timing.flick_scan, self.timing.flick_neutral),
+                FlickAssist::Original | FlickAssist::Off => {
+                    (self.timing.flick_scan, self.timing.flick_neutral)
+                }
                 FlickAssist::Lenient => (LENIENT_FLICK_SCAN, LENIENT_FLICK_NEUTRAL),
             };
             if dir_flags & 0x0f != 0 {
@@ -1089,7 +1102,7 @@ impl Command {
         // Not in the game: the flick-forward button replaces the stick's
         // character-relative direction with a forward flick.
         if (1..=FLICK_BUTTON_FRAMES).contains(&self.flick_button_frames) {
-            dir_flags = (dir_flags & !0x0f) | dir::CHARA_FWD | dir::FLICK;
+            dir_flags = (dir_flags & !0x0f) | dir::CHARA_FWD | dir::FLICK | dir::BUTTON_FLICK;
         }
 
         let hitstop = (mob.flags_54() >> 13) & 1 != 0 || mob.action_id() == 0xcc;
@@ -2099,6 +2112,15 @@ impl Command {
             return false;
         }
         let d = self.ring[ring_idx].dir;
+        // Not in the game. Only the stamina breaks want a flick forward; one
+        // skill wants flicks relative to the camera, which stay.
+        if self.flick_assist == FlickAssist::Off
+            && cond & dir::FLICK != 0
+            && cond & dir::CHARA_FWD != 0
+            && d & dir::BUTTON_FLICK == 0
+        {
+            return false;
+        }
         if cond & dir::FLICK != 0 {
             return d & dir::FLICK != 0 && d & (cond ^ dir::FLICK) != 0;
         }
@@ -2593,6 +2615,7 @@ impl Checksum for Command {
         pad.checksum(h);
         pad_out.buttons.checksum(h);
         pad_out.flick_forward.checksum(h);
+        pad_out.flick_started.checksum(h);
         pad_out.scouter.checksum(h);
         (*flick_assist as u8).checksum(h);
         flick_button_frames.checksum(h);
@@ -2795,6 +2818,45 @@ mod tests {
     fn lenient_flick_assist_widens_the_window() {
         assert_ne!(late_flick_heavy(FlickAssist::Original), Some(30));
         assert_eq!(late_flick_heavy(FlickAssist::Lenient), Some(30));
+    }
+
+    /// Heavy pressed along with a flick of the stick.
+    fn flick_heavy(assist: FlickAssist) -> Option<i16> {
+        let mut f = fighter(crate::scenario::demo_bcm());
+        f.command.set_flick_assist(assist);
+        for _ in 0..8 {
+            tick(&mut f, press(0));
+        }
+        let input = PlayerInput {
+            stick_y: 127,
+            ..press(btn::HEAVY)
+        };
+        tick(&mut f, input)
+    }
+
+    #[test]
+    fn a_flick_that_is_off_leaves_the_attack() {
+        assert_eq!(flick_heavy(FlickAssist::Original), Some(30));
+        let attack = flick_heavy(FlickAssist::Off);
+        assert!(attack.is_some() && attack != Some(30), "{attack:?}");
+    }
+
+    #[test]
+    fn stamina_break_modifier_works_with_the_flick_off() {
+        use crate::input::pad;
+        let map = crate::pad::ButtonMap {
+            stamina_break_modifier: pad::RS,
+            ..Default::default()
+        };
+        for (held, is_break) in [(pad::RS, true), (0, false)] {
+            let mut f = fighter(crate::scenario::demo_bcm());
+            f.set_controls(Arc::new(map.layout()), FlickAssist::Off);
+            for _ in 0..20 {
+                tick(&mut f, press(held));
+            }
+            let action = tick(&mut f, press(held | pad::NORTH));
+            assert_eq!(action == Some(30), is_break, "{action:?}");
+        }
     }
 
     #[test]
