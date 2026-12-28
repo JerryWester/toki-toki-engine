@@ -1256,6 +1256,24 @@ impl Command {
         self.stand_edge(self.ring_head, btn::ASCEND, false)
     }
 
+    /// Whether one of the vanishes that follow the current command may start
+    /// (order 98 of `AIBehaviorAttack`).
+    pub(crate) fn can_vanish(&self, mob: &dyn CommandMob) -> bool {
+        const VANISHES: [i16; 4] = [0x19a, 0x19f, 0x1a5, 0x1aa];
+        let Some(node) = self.cur_node else {
+            return false;
+        };
+        let Some(file) = self.bcm.file(node.slot) else {
+            return false;
+        };
+        !self.is_ascend_pressed()
+            && file.children_of(node.index).any(|e| {
+                VANISHES.contains(&e.bac_id)
+                    && mob.check_bcm_bac_entry(e.bac_entry_id_1c, e)
+                    && mob.check_bcm_resources(node.slot, e, true)
+            })
+    }
+
     /// `vf15` (0x1401f6cd0) IsAscendHeld.
     pub fn is_ascend_held(&self) -> bool {
         self.held(self.ring_head, btn::ASCEND, true)

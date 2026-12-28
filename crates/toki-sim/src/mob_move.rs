@@ -559,7 +559,9 @@ impl Fighter {
             }
             KI => {
                 let ki = self.mob_action.passed_frames(&item.hdr, trigger) * item.params[0];
-                MobStats::add_ki(&mut self.ki, self.max_ki, -ki);
+                if ki < 0.0 || !self.perks.free_ki {
+                    MobStats::add_ki(&mut self.ki, self.max_ki, -ki);
+                }
             }
             TURN_AROUND if starting => {
                 let back = -self.facing;

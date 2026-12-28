@@ -1235,7 +1235,7 @@ impl Fighter {
         // Deduct BCM resource costs (`ki_cost`, `stamina_cost`, `health_cost`).
         if let Some(entry) = result.resolved {
             let ki_cost = entry.ki_cost();
-            if ki_cost != 0 {
+            if ki_cost != 0 && !self.perks.free_ki {
                 self.ki = (self.ki - f32::from(ki_cost)).max(0.0);
             }
             if entry.stamina_cost != 0 {

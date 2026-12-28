@@ -12,7 +12,7 @@ use crate::command::{
 };
 use crate::damage::DamageState;
 use crate::grab::GrabState;
-use crate::input::PlayerInput;
+use crate::input::{PlayerInput, buttons};
 use crate::mob_action::{BacSet, MobAction};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
 use crate::mob_state::{
@@ -28,6 +28,7 @@ use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::terrain::Terrain;
+use crate::training::Perks;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 use toki_formats::bcm::BcmEntry;
 
@@ -155,6 +156,8 @@ pub struct Fighter {
     pub sub_buffer: CharaSubBuffer,
     /// Whether the fighter looks through the scouter.
     pub scouter: Scouter,
+    /// What training mode gives it.
+    pub(crate) perks: Perks,
 }
 
 /// What `Mob::IsAirborne(entry)` (0x1400cf600) knows before it looks at the
@@ -204,6 +207,7 @@ pub(crate) struct FighterMobView<'a> {
     action: &'a MobAction,
     shooting: &'a Shooting,
     scouter: bool,
+    perks: Perks,
 }
 
 impl CommandMob for FighterMobView<'_> {
@@ -248,11 +252,16 @@ impl CommandMob for FighterMobView<'_> {
             return false;
         }
         // Ki cost & threshold (`Mob::vf57`, lines 13970..13995).
+        let is_awoken = match slot.skill_index() {
+            Some(index) => index == 8,
+            None => resolved.button_mask & buttons::AWOKEN != 0,
+        };
+        let pays_ki = !self.perks.free_ki || is_awoken;
         let ki_cost = resolved.ki_cost();
-        if ki_cost != 0 && f32::from(ki_cost) > self.ki {
+        if pays_ki && ki_cost != 0 && f32::from(ki_cost) > self.ki {
             return false;
         }
-        if resolved.ki_limit != 0 {
+        if pays_ki && resolved.ki_limit != 0 {
             if resolved.ki_limit > 0 {
                 if self.ki < f32::from(resolved.ki_limit) {
                     return false;
@@ -262,13 +271,16 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Health cost & threshold (`Mob::vf57`, lines 14003..14027).
+        let pays_health = !self.perks.free_health;
         let health_cost = resolved.health_cost();
-        if health_cost != 0 && f32::from(health_cost) >= self.health {
+        if pays_health && health_cost != 0 && f32::from(health_cost) >= self.health {
             return false;
         }
         let health_limit = resolved.health_limit();
         let health_rate = resolved.health_rate();
-        if health_limit != 0 {
+        if !pays_health {
+            // Neither counts.
+        } else if health_limit != 0 {
             if health_limit > 0 {
                 if f32::from(health_limit) > self.health {
                     return false;
@@ -287,7 +299,8 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Stamina cost (`Mob::vf57`, lines 14030..14045).
-        if resolved.stamina_cost > 0
+        if !self.perks.free_stamina
+            && resolved.stamina_cost > 0
             && (resolved.stamina_cost as f32 > self.stamina || self.stamina_broken)
         {
             return false;
@@ -432,6 +445,7 @@ impl Fighter {
             aim: Aim::default(),
             sub_buffer: CharaSubBuffer::default(),
             scouter: Scouter::default(),
+            perks: Perks::default(),
         }
     }
 
@@ -493,6 +507,7 @@ impl Fighter {
             action: &self.mob_action,
             shooting: &self.shooting,
             scouter: self.scouter.is_open(),
+            perks: self.perks,
         }
     }
 
@@ -588,6 +603,7 @@ impl Fighter {
             action: &self.mob_action,
             shooting: &self.shooting,
             scouter: self.scouter.is_open(),
+            perks: self.perks,
         };
         (&mut self.command, view)
     }
@@ -918,6 +934,7 @@ impl Checksum for Fighter {
             aim,
             sub_buffer,
             scouter,
+            perks,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -973,6 +990,10 @@ impl Checksum for Fighter {
         homebrew.checksum(h);
         sub_buffer.checksum(h);
         scouter.checksum(h);
+        // Recordings made before training mode existed still match.
+        if *perks != Perks::default() {
+            perks.checksum(h);
+        }
         shooting.checksum(h);
         aim.checksum(h);
         hits_dealt.len().checksum(h);

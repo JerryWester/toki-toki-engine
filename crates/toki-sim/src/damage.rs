@@ -1203,11 +1203,12 @@ impl BattleWorld {
         // Just Guard: a guard hit in the first twelve frames of putting the guard up.
         let v = &self.fighters[victim_idx];
         let share_act = v.mob_action.action_id() - v.mob_action.bac().share_base;
-        let just_guards = sub.flags & hit_flags::UNBLOCKABLE == 0
-            && matches!(code, damage_type::GUARD | damage_type::GUARD_BREAK)
-            && matches!(share_act, 0x36 | 0x39)
+        let in_time = matches!(share_act, 0x36 | 0x39)
             && v.damage.guard_time > 0.0
             && v.damage.guard_time <= JUST_GUARD_WINDOW_FRAMES;
+        let just_guards = sub.flags & hit_flags::UNBLOCKABLE == 0
+            && matches!(code, damage_type::GUARD | damage_type::GUARD_BREAK)
+            && (in_time || v.just_guards_by_itself(kind == state_index::GUARD));
 
         let mut ko = false;
         if !just_guards {
@@ -1538,7 +1539,7 @@ impl Fighter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use toki_formats::bac::{
@@ -1560,7 +1561,7 @@ mod tests {
 
     /// Helper to build a synthetic BDM file where every entry's sub-entries
     /// can be customized via `fill(entry_id, sub_idx, raw_sub)`.
-    fn build_bdm(count: usize, mut fill: impl FnMut(usize, usize, &mut [u8])) -> BdmFile {
+    pub(crate) fn build_bdm(count: usize, mut fill: impl FnMut(usize, usize, &mut [u8])) -> BdmFile {
         let mut b = vec![0u8; 0x10 + count * BDM_ENTRY_SIZE];
         b[0..4].copy_from_slice(b"#BDM");
         b[8..12].copy_from_slice(&(count as u32).to_le_bytes());
@@ -1583,7 +1584,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_sub(
+    pub(crate) fn write_sub(
         raw: &mut [u8],
         dmg_type: u16,
         damage: u16,
@@ -1610,7 +1611,7 @@ mod tests {
         raw[0x64..0x68].copy_from_slice(&flags.to_le_bytes());
     }
 
-    fn combat_world(bdm: BdmFile, edit_bac: impl FnOnce(&mut BacFile)) -> BattleWorld {
+    pub(crate) fn combat_world(bdm: BdmFile, edit_bac: impl FnOnce(&mut BacFile)) -> BattleWorld {
         let mut set = demo_bac_set();
         let mut bac = demo_bac();
         edit_bac(&mut bac);

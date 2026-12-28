@@ -44,6 +44,7 @@ pub mod shot;
 pub mod stage_mesh;
 pub mod sub_buffer;
 pub mod terrain;
+pub mod training;
 
 use std::sync::Arc;
 
@@ -75,6 +76,7 @@ pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
 pub use stage_mesh::{Body, SphereHit, StageMesh, Surface};
 pub use sub_buffer::CharaSubBuffer;
 pub use terrain::{Heightfield, Terrain};
+pub use training::{CpuStatus, HealthRule, Refill, Training, TrainingSettings};
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.
 pub const TICK_RATE_HZ: f32 = 60.0;
@@ -132,6 +134,8 @@ pub struct BattleWorld {
     pub last_shot_id: u32,
     /// Ticks until the effect of a clash of shots can show again.
     clash_pause: u8,
+    /// Training mode, with its settings. Online battles have none.
+    pub training: Option<Training>,
 }
 
 impl BattleWorld {
@@ -164,6 +168,7 @@ impl BattleWorld {
             shot_sounds: Vec::new(),
             last_shot_id: 0,
             clash_pause: 0,
+            training: None,
         }
     }
 
@@ -268,6 +273,14 @@ impl BattleWorld {
     /// `inputs[i]` drives `fighters[i]`; missing slots get neutral input.
     pub fn step(&mut self, inputs: &[PlayerInput]) {
         self.tick += 1;
+        let trained;
+        let inputs = match self.training {
+            Some(_) => {
+                trained = self.update_training(inputs);
+                &trained
+            }
+            None => inputs,
+        };
 
         let ground_terrain = Arc::clone(&self.terrain);
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
@@ -389,6 +402,7 @@ impl Checksum for BattleWorld {
             shot_sounds: _,
             last_shot_id,
             clash_pause,
+            training,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -403,6 +417,10 @@ impl Checksum for BattleWorld {
         shot_events.checksum(h);
         last_shot_id.checksum(h);
         clash_pause.checksum(h);
+        // Recordings made before it existed still match.
+        if let Some(training) = training {
+            training.checksum(h);
+        }
     }
 }
 
