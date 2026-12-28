@@ -61,6 +61,15 @@ pub fn select_voice_bank(language: VoiceLanguage) -> String {
     format!("VOX/Sys/{}CRT_CS_vox", language.folder())
 }
 
+/// What fighters say to each other. The cues of the second bank follow those of
+/// the first: with 100 cues in the first, 100 is cue 0 of the second.
+pub fn dialogue_banks(language: VoiceLanguage) -> [String; 2] {
+    ["ALL", "ADD"].map(|part| {
+        let folder = language.folder();
+        format!("VOX/Quest/Dialogue/{folder}CAQD_{part}_VOX")
+    })
+}
+
 /// What the names of a skill's banks have in common: `CAR_BTL_S000_KMH_`.
 fn skill_stem(skill: &SkillSpec, kind: &str) -> String {
     let kind = &kind[..1];

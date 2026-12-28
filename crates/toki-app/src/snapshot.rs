@@ -16,16 +16,16 @@ use toki_render::Renderer;
 use toki_render::menu::Page;
 use toki_render::select::SelectView;
 use toki_sim::{
-    BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, FIGHTER_HALF_HEIGHT,
-    FlickAssist, PadLayout, script,
+    BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
+    FIGHTER_HALF_HEIGHT, FlickAssist, PadLayout, interpolate, script,
 };
 
 use crate::modes::ModeMenu;
 use crate::options::Settings;
-use crate::pause::{PauseMenu, Press};
+use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::select::{self, Fighter, SelectMenu};
-use crate::{set_up_battle, stage_loader, upload_bundle};
+use crate::{set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
 
@@ -45,7 +45,8 @@ after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --modes shows the mode select, with presses as in --menu.
---fighters CODE:COSTUME,CODE:COSTUME picks who fights.";
+--fighters CODE:COSTUME,CODE:COSTUME picks who fights. --match HEALTH gives the battle its beginning and end,
+and the target that share of its health. The ticks then also count while time stands still after a KO.";
 
 struct Options {
     cpk: String,
@@ -57,6 +58,8 @@ struct Options {
     size: (u32, u32),
     distance: Option<f32>,
     height: Option<f32>,
+    /// A match, with this share of the target's health left.
+    health: Option<f32>,
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
@@ -219,7 +222,12 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
 
 /// Shows the menu after these presses, so many frames after the last one.
 fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &mut f32) {
-    let mut menu = PauseMenu::new(true, false, false, &Settings::default());
+    let offer = Offer {
+        can_restart: true,
+        is_training: true,
+        ..Default::default()
+    };
+    let mut menu = PauseMenu::new(offer, &Settings::default());
     let mut run = |page: Option<Page>, frames: u32| {
         for _ in 0..=frames {
             renderer.set_menu(page.clone(), *seconds);
@@ -251,6 +259,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         size: (1280, 720),
         distance: None,
         height: None,
+        health: None,
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
@@ -272,6 +281,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
+            "--match" => o.health = Some(value.parse()?),
             "--fighters" => {
                 o.fighters = value.split(',').map(fighter).collect::<Result<_, _>>()?;
             }
@@ -330,21 +340,26 @@ fn record(
     sound.begin(bundle.sounds.clone());
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut samples = Vec::new();
+    let mut ticks = 0;
     let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
     let steps = o
         .script
         .iter()
         .flat_map(|s| (0..s.frames).map(move |i| (s, i == 0)));
     for (step, first) in steps {
-        if world.tick >= last {
+        if ticks >= last {
             break;
         }
+        ticks += 1;
+        let before = world.tick;
         if first {
             step.begin(&mut world);
         }
         let input = step.input(&world);
         step.tick(&mut world, input);
-        cameras.update(&world, &CameraStick::default());
+        if world.tick != before {
+            cameras.update(&world, &CameraStick::default());
+        }
         let mut camera = BattleCamera::default();
         camera.show(&cameras.pose());
         log::debug!("tick {}", world.tick);
@@ -354,7 +369,7 @@ fn record(
         samples.extend(tick_samples.iter().map(|s| (s * 32767.0) as i16));
     }
     std::fs::write(&o.out, wav(&samples))?;
-    log::info!("wrote {}: {} ticks", o.out, world.tick);
+    log::info!("wrote {}: {ticks} ticks", o.out);
     Ok(())
 }
 
@@ -407,6 +422,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         fighter.airborne = true;
         fighter.position.y += height;
     }
+    if let Some(health) = o.health {
+        world.fighters[1].health *= health;
+        world.begin_demo(Ending::Full);
+    }
     let mut cameras = CameraSystem::new(CameraOptions::default());
     cameras.set_stage(camera_params, Arc::new(camera_stage));
     cameras.reset(&world);
@@ -429,16 +448,30 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let right = Vec3::Y.cross(ahead);
     let mut camera = BattleCamera::default();
     let last = o.ticks.iter().copied().max().unwrap_or(0);
+    let mut ticks = 0;
+    let mut slow_from = None;
     for step in &o.script {
         step.begin(&mut world);
         for _ in 0..step.frames {
-            if world.tick >= last {
+            if ticks >= last {
                 return Ok(());
             }
             let input = step.input(&world);
+            let (before, from) = (world.tick, slow_motion_from(&world, &cameras));
+            ticks += 1;
             step.tick(&mut world, input);
-            cameras.update(&world, &CameraStick::default());
+            if world.tick != before {
+                cameras.update(&world, &CameraStick::default());
+                slow_from = from;
+            }
             camera.show(&cameras.pose());
+            let slowed = slow_from.as_deref().and_then(|(before, pose)| {
+                let shown = world.in_slow_motion(before)?;
+                let share = 1.0 - shown.ticks_behind();
+                camera.show(&interpolate(pose, &cameras.pose(), share));
+                Some(shown)
+            });
+            let shown = slowed.as_ref().unwrap_or(&world);
             camera.alone = cameras.alone(&world, world.player_index);
             camera.inside = cameras.inside(world.player_index);
             if let Some((eye, look)) = o.view {
@@ -448,24 +481,29 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 camera.up = Vec3::Y;
                 camera.roll = 0.0;
             }
-            // The frames in between only move the effects on.
-            let wanted = o.ticks.contains(&world.tick);
+            // The frames in between only move the effects on. Those can catch up
+            // on four ticks at once.
+            let wanted = o.ticks.contains(&ticks);
+            if !wanted && ticks % 4 != 0 {
+                renderer.note_vfx_tick(&world);
+                continue;
+            }
             let shrink = if wanted { 1 } else { 16 };
             renderer.resize(width.div_ceil(shrink), height.div_ceil(shrink));
             if !wanted {
-                renderer.render_picture(&world, &camera, 0)?;
+                renderer.render_picture(shown, &camera, 0)?;
                 continue;
             }
             let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
             let tick = match o.ticks[..] {
                 [_] => String::new(),
-                _ => format!("_{}", world.tick),
+                _ => format!("_{ticks}"),
             };
             for (i, menu) in menus.iter().enumerate() {
                 if let Some((presses, frames)) = menu {
                     show_menu(&mut renderer, presses, *frames, &mut menu_seconds);
                 }
-                let picture = renderer.render_picture(&world, &camera, 0)?;
+                let picture = renderer.render_picture(shown, &camera, 0)?;
                 let menu = match menus[..] {
                     [_] => String::new(),
                     _ => format!("_menu_{i}"),
@@ -474,7 +512,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 std::fs::write(&path, png::encode(width, height, &picture))?;
                 log::info!("wrote {path}");
             }
-            log::info!("tick {}: {} shots", world.tick, world.shots.len());
+            log::info!("tick {ticks}: {} shots", world.shots.len());
         }
     }
     Err(format!("the script ends before tick {last}").into())

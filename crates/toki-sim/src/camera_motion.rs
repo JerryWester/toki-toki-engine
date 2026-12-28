@@ -110,6 +110,12 @@ impl MotionCamera {
         self.camera
     }
 
+    /// Shows this place instead of the recording's, for this frame.
+    pub fn move_to(&mut self, position: Vec3, interest: Vec3) {
+        self.camera.position = position;
+        self.camera.interest = interest;
+    }
+
     /// `vf25`.
     pub fn is_playing(&self) -> bool {
         self.playing.is_some()

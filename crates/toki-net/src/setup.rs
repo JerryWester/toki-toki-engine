@@ -6,12 +6,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use toki_sim::pad::{Action, Binding, PadLayout, Press};
 use toki_sim::scenario::{ScriptedInputs, demo_world};
-use toki_sim::{Fighter, FlickAssist, Homebrew, Simulation};
+use toki_sim::{Ending, Fighter, FlickAssist, Homebrew, Simulation};
 
 use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
-const PROTOCOL: u16 = 3;
+const PROTOCOL: u16 = 4;
 const MAGIC: [u8; 4] = *b"TOKI";
 
 /// One player's settings that the sim reads.
@@ -254,6 +254,7 @@ impl MatchSetup {
             seed: first.seed_share ^ second.seed_share.rotate_left(16),
             player: self.player,
             controls: [first.controls.clone(), second.controls.clone()],
+            ending: Some(Ending::Online),
         }
     }
 }

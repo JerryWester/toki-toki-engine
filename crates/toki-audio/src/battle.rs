@@ -18,6 +18,7 @@ use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
 use crate::plan::BattleBanks;
+use crate::talk::Talker;
 
 /// Cues of the battle bank that the engine's code asks for (`MobShareState*`).
 mod cue {
@@ -140,10 +141,6 @@ pub enum MenuSound {
 }
 
 pub const VOICE_SAMPLE: u32 = 1;
-/// Measured in two recordings, one of the options and one of the character
-/// select: next to the menu's other sounds, the game plays the voices of its
-/// menus this much quieter than they are stored.
-const MENU_VOICE_VOLUME: f32 = 0.1;
 
 /// Plays the sounds of a battle.
 #[derive(Debug)]
@@ -159,6 +156,7 @@ pub struct BattleSound {
     /// Hits that were heard, by hit and victim, and shots' sounds.
     hits: VecDeque<(u64, u32, usize)>,
     shots: VecDeque<(u64, ShotSound)>,
+    talker: Talker,
     random: u32,
 }
 
@@ -174,6 +172,7 @@ impl BattleSound {
             last_tick: None,
             hits: VecDeque::new(),
             shots: VecDeque::new(),
+            talker: Talker::default(),
             random: 0x2545_f491,
         }
     }
@@ -213,6 +212,7 @@ impl BattleSound {
             .collect();
         self.hits.clear();
         self.shots.clear();
+        self.talker.stop();
         self.last_tick = None;
         self.locks = None;
     }
@@ -226,16 +226,12 @@ impl BattleSound {
                 last.stop(0.0);
             }
             let how = MenuCue {
-                volume: MENU_VOICE_VOLUME,
                 category: Some(category::STORY_VOICE),
             };
             let bank = self.banks.voice_sample.as_ref();
             self.voice_sample = bank.map(|bank| self.player.play_in_menu(bank, VOICE_SAMPLE, how));
         } else if let Some(bank) = &self.banks.common.system {
-            let how = MenuCue {
-                volume: 1.0,
-                category: None,
-            };
+            let how = MenuCue { category: None };
             self.player.play_in_menu(bank, sound as u32, how);
         }
     }
@@ -243,10 +239,7 @@ impl BattleSound {
     /// A character says this cue of [`BattleBanks::select_voices`].
     pub fn play_select_voice(&mut self, cue: u32) {
         if let Some(bank) = &self.banks.select_voices {
-            let how = MenuCue {
-                volume: MENU_VOICE_VOLUME,
-                category: None,
-            };
+            let how = MenuCue { category: None };
             self.player.play_in_menu(bank, cue, how);
         }
     }
@@ -291,6 +284,11 @@ impl BattleSound {
             }
         }
         self.note_locks(world, listener);
+        if world.demo.as_ref().is_some_and(|d| d.clears_the_stage()) {
+            self.fighters.values().for_each(Watched::silence);
+        }
+        self.talker
+            .note_tick(world, listener, &self.banks, &self.player);
     }
 
     /// `Mob::Func0E2620`: the sound of each hit that landed.

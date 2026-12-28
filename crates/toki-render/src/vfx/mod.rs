@@ -551,6 +551,16 @@ impl VfxSystem {
         self.active_lights.clear();
     }
 
+    /// Ends every effect at once, but for those whose owner is to `stay`.
+    pub fn end_all_but(&mut self, stay: impl Fn(u32) -> bool) {
+        let stays = |t: &EffectTransform| t.owner_id.is_some_and(&stay);
+        self.particles.retain(|p| stays(&p.transform));
+        self.traces.retain(|t| stays(&t.transform));
+        self.objects.retain(|o| stays(&o.transform));
+        self.lights.retain(|l| stays(&l.transform));
+        self.color_fades.retain(|owner, _| stay(*owner));
+    }
+
     /// Gets the shaders of every effect that is loaded ready, so that the first time one shows
     /// does not hold up the battle.
     pub fn warm_up(

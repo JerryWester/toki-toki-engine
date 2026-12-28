@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use toki_net::replay::{Playback, Recorder, Replay, ReplaySetup, ReplayTick};
 use toki_net::{Controls, Session};
 use toki_render::vfx::battle::ShotEffects;
-use toki_sim::{BattleWorld, CameraStick, CameraSystem, TICK_RATE_HZ};
+use toki_sim::{BattleWorld, CameraStick, CameraSystem, Ending, TICK_RATE_HZ};
 
 use crate::controls::{ControlMode, ControlSettings};
 
@@ -32,8 +32,8 @@ pub enum ReplayMode {
         path: PathBuf,
         recorder: Recorder<BufWriter<File>>,
         /// Camera input, and whether the camera was reset, of the online
-        /// ticks that are not final yet.
-        looks: VecDeque<(CameraStick, bool)>,
+        /// ticks that are not final yet. None for a tick that is left out.
+        looks: VecDeque<Option<(CameraStick, bool)>>,
     },
     /// The recording could not go on.
     Failed,
@@ -97,6 +97,7 @@ impl ReplayMode {
                     seed: world.rng.seed(),
                     player: 0,
                     controls: [controls.for_match(), Controls::default()],
+                    ending: Some(Ending::Full),
                 };
                 setup.apply(world);
                 self.start(&setup);
@@ -128,21 +129,26 @@ impl ReplayMode {
     /// Call after every [`Session::advance`]. `look` is the camera input, and
     /// whether the camera was reset, if there was a new tick. Ticks are
     /// recorded once no rollback can change them.
-    pub fn record_online(&mut self, session: &mut Session, look: Option<(CameraStick, bool)>) {
+    pub fn record_online(
+        &mut self,
+        session: &mut Session,
+        world: &BattleWorld,
+        look: Option<(CameraStick, bool)>,
+    ) {
         self.start(session.setup());
         let Self::Recording { looks, .. } = self else {
             return;
         };
-        looks.extend(look);
+        looks.extend(look.map(|look| counts(world).then_some(look)));
         let ticks: Vec<_> = (session.take_final_ticks().into_iter())
-            .map(|tick| {
-                let (look, camera_reset) = looks.pop_front().unwrap_or_default();
-                ReplayTick {
+            .filter_map(|tick| {
+                let (look, camera_reset) = looks.pop_front()??;
+                Some(ReplayTick {
                     inputs: tick.inputs,
                     look,
                     camera_reset,
                     checksum: tick.checksum,
-                }
+                })
             })
             .collect();
         for tick in ticks {
@@ -180,6 +186,12 @@ impl ReplayMode {
     }
 }
 
+/// Whether the last tick of this battle belongs in a recording: from the first
+/// one whose inputs count until there is nothing left to see.
+pub fn counts(world: &BattleWorld) -> bool {
+    !world.is_in_intro() && !world.is_over()
+}
+
 /// Never writes over a file.
 fn create(path: &Path, setup: &ReplaySetup) -> std::io::Result<Recorder<BufWriter<File>>> {
     Recorder::new(BufWriter::new(File::create_new(path)?), setup)
@@ -194,6 +206,7 @@ pub fn clock(ticks: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toki_sim::demo::INTRO_TICKS;
     use toki_sim::scenario::{ScriptedInputs, demo_brawl};
     use toki_sim::{CameraStick, Simulation};
 
@@ -213,9 +226,12 @@ mod tests {
         let mut world = demo_brawl();
         mode.begin("BFkoh", &ControlSettings::default(), &mut world);
         let mut script = ScriptedInputs::new(3, 2);
-        for _ in 0..150 {
+        for _ in 0..INTRO_TICKS + 150 {
             let inputs: [_; 2] = script.next_tick().try_into().unwrap();
             world.step(&inputs);
+            if !counts(&world) {
+                continue;
+            }
             mode.record(ReplayTick {
                 inputs,
                 look: CameraStick::default(),

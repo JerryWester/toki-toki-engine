@@ -770,7 +770,7 @@ impl Fighter {
     /// `MobPlayAction` (0x1400c3be0) with an absolute action id. Whatever
     /// the last action did to the body ends here, and its hitboxes may hit
     /// everyone again.
-    fn start_action(&mut self, action_id: i32) {
+    pub(crate) fn start_action(&mut self, action_id: i32) {
         self.hits_dealt.clear();
         self.shooting.start_action();
         self.aim.start_action();
@@ -2182,7 +2182,7 @@ impl Fighter {
     /// Plays `action_id` if the character's share BAC has it; otherwise stops
     /// the current action so finite reaction states still terminate cleanly
     /// even with minimal synthetic BACs.
-    fn play_or_finish(&mut self, action_id: i32) {
+    pub(crate) fn play_or_finish(&mut self, action_id: i32) {
         if self.has_share_action(action_id) {
             self.play(action_id);
         } else {

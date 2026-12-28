@@ -10,6 +10,7 @@ use toki_formats::sound_files::{self as files, VoiceLanguage};
 
 use crate::bank::Bank;
 use crate::mob_sound::{CommonBanks, FighterBanks};
+use crate::talk::Talks;
 
 /// Who fights.
 #[derive(Debug, Clone)]
@@ -53,6 +54,8 @@ pub struct BattleBanks {
     pub voice_sample: Option<Arc<Bank>>,
     /// What characters say when they are chosen.
     pub select_voices: Option<Arc<Bank>>,
+    /// What the fighters say to each other before and after the fight.
+    pub talks: Option<Arc<Talks>>,
     pub fighters: HashMap<u32, FighterBanks>,
 }
 
@@ -127,6 +130,7 @@ impl SoundPlan {
             music: music.map(|bank| (bank, self.music)),
             voice_sample: None,
             select_voices: None,
+            talks: None,
             fighters: (self.fighters.iter())
                 .map(|f| {
                     let banks = FighterBanks {

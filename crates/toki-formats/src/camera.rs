@@ -22,6 +22,8 @@ const VERSION: u32 = 1;
 const RECORD_SIZE: usize = 0x194;
 const NEAR: usize = 0x04;
 const FAR: usize = 0x84;
+const CLOSE: usize = 0x128;
+const CLOSE_SIZE: usize = 0x24;
 pub(crate) const CMS_ENTRY_SIZE: usize = 0x54;
 
 /// `CameraViewKind`: framing for one size class of target.
@@ -66,11 +68,24 @@ pub struct ViewSet {
     pub kinds: [ViewKind; SIZE_COUNT],
 }
 
+/// `CameraSkillEntry`: a view fixed to a fighter's body, in character space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloseView {
+    /// 0 the head, 1 or -1 the hips, 2 the ground below.
+    pub bone: i32,
+    /// Both from the bone.
+    pub position: [f32; 3],
+    pub interest: [f32; 3],
+}
+
 /// `CameraSkillData`: a near and a far [`ViewSet`], blended by distance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewData {
     pub near: ViewSet,
     pub far: ViewSet,
+    /// Shows the fighter after a fight: standing, on the back and on the
+    /// front (`m_steps128`).
+    pub close: [CloseView; 3],
 }
 
 /// The records of `camera.cam`.
@@ -94,6 +109,11 @@ impl CameraTable {
                 let data = ViewData {
                     near: read_view_set(d, o + NEAR)?,
                     far: read_view_set(d, o + FAR)?,
+                    close: [
+                        read_close_view(d, o + CLOSE)?,
+                        read_close_view(d, o + CLOSE + CLOSE_SIZE)?,
+                        read_close_view(d, o + CLOSE + 2 * CLOSE_SIZE)?,
+                    ],
                 };
                 Ok((i32_at(d, o)?, data))
             })
@@ -109,6 +129,15 @@ impl CameraTable {
     pub fn get_or_default(&self, id: i32) -> Option<&ViewData> {
         self.get(id).or_else(|| self.get(0))
     }
+}
+
+fn read_close_view(d: &[u8], o: usize) -> Result<CloseView> {
+    let [px, py, pz, _, ix, iy, iz] = f32s_at::<7>(d, o + 0x04)?;
+    Ok(CloseView {
+        bone: i32_at(d, o)?,
+        position: [px, py, pz],
+        interest: [ix, iy, iz],
+    })
 }
 
 fn read_view_set(d: &[u8], o: usize) -> Result<ViewSet> {

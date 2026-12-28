@@ -24,6 +24,7 @@ mod clash;
 pub mod command;
 pub mod damage;
 pub mod default_camera;
+pub mod demo;
 pub mod fighter;
 pub mod grab;
 pub mod hit;
@@ -52,7 +53,7 @@ use glam::{Quat, Vec3};
 
 pub use camera::{BattleCamera, FreeCamInput};
 pub use camera_motion::{CameraBank, CameraClip};
-pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem};
+pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem, interpolate};
 pub use chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 pub use checksum::{Checksum, StateHasher};
 pub use command::{BcmSet, BcmSlot, Command, CommandResult, FlickAssist, NodeRef};
@@ -60,6 +61,7 @@ pub use damage::{DamageState, ResolvedHit};
 pub use default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
+pub use demo::{Demo, Ending, Verdict};
 pub use fighter::{Fighter, Team};
 pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
@@ -136,6 +138,8 @@ pub struct BattleWorld {
     clash_pause: u8,
     /// Training mode, with its settings. Online battles have none.
     pub training: Option<Training>,
+    /// What comes before and after the fight, if anything does.
+    pub demo: Option<Demo>,
 }
 
 impl BattleWorld {
@@ -169,6 +173,7 @@ impl BattleWorld {
             last_shot_id: 0,
             clash_pause: 0,
             training: None,
+            demo: None,
         }
     }
 
@@ -271,7 +276,18 @@ impl BattleWorld {
     /// Advances the battle simulation by exactly one fixed 60Hz tick.
     ///
     /// `inputs[i]` drives `fighters[i]`; missing slots get neutral input.
+    /// While the fight is frozen by its [`Demo`], [`Self::tick`] stands still.
     pub fn step(&mut self, inputs: &[PlayerInput]) {
+        let (moves, has_controls) = self.update_demo();
+        if !moves {
+            // Nothing happens twice.
+            self.hits.clear();
+            self.resolved_hits.clear();
+            self.shot_events.clear();
+            self.shot_sounds.clear();
+            return;
+        }
+        let inputs = if has_controls { inputs } else { &[] };
         self.tick += 1;
         let trained;
         let inputs = match self.training {
@@ -316,6 +332,7 @@ impl BattleWorld {
             f.scouter.update(held, f.state.id);
         }
         self.update_lock_on();
+        self.watch_for_ko();
     }
 
     /// What a fighter that aims at `index` knows of it.
@@ -376,8 +393,16 @@ impl BattleWorld {
         view
     }
 
+    /// How far the picture is behind the last tick, in ticks. Only slow motion
+    /// has that.
+    pub fn ticks_behind(&self) -> f32 {
+        let share = self.demo.as_ref().and_then(Demo::slow_share);
+        1.0 - share.unwrap_or(1.0)
+    }
+
+    /// The time that the picture shows.
     pub fn elapsed_seconds(&self) -> f32 {
-        self.tick as f32 * FIXED_DT
+        (self.tick as f32 - self.ticks_behind()) * FIXED_DT
     }
 }
 
@@ -403,6 +428,7 @@ impl Checksum for BattleWorld {
             last_shot_id,
             clash_pause,
             training,
+            demo,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -420,6 +446,9 @@ impl Checksum for BattleWorld {
         // Recordings made before it existed still match.
         if let Some(training) = training {
             training.checksum(h);
+        }
+        if let Some(demo) = demo {
+            demo.checksum(h);
         }
     }
 }
