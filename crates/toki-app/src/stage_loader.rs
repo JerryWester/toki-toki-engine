@@ -15,7 +15,7 @@ use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul, super_soul_text};
+use toki_formats::chara_stats::{SUPER_SOUL_PATH, stat_chart, super_soul, super_soul_text};
 use toki_formats::collision::layer;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
@@ -48,7 +48,7 @@ use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
 
 use crate::select::Fighter;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::select::{Roster, SelectNames};
+use crate::select::{Details, Roster, SelectNames};
 use crate::sound_loader::{self, voice_language};
 
 const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
@@ -862,10 +862,15 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
         .inspect_err(|e| log::warn!("{CUSTOM_SKILL_PATH}: {e}"))
         .unwrap_or_default();
     let models = read(&mut cpk, CHARA_MODEL_PATH)?;
-    let super_souls = [CHARA_SPEC_PATH, SUPER_SOUL_PATH]
-        .map(|path| read(&mut cpk, path).inspect_err(|e| log::warn!("{e}")))
-        .map(Result::unwrap_or_default);
-    let skills_of = |c: &SelectCostume| {
+    let [specs, levels, setting, super_souls] = [
+        CHARA_SPEC_PATH,
+        LEVEL_PARAM_PATH,
+        BATTLE_SETTING_PATH,
+        SUPER_SOUL_PATH,
+    ]
+    .map(|path| read(&mut cpk, path).inspect_err(|e| log::warn!("{e}")))
+    .map(Result::unwrap_or_default);
+    let details = |c: &SelectCostume| {
         let model = chara_model_spec(&models, &c.code).ok().flatten();
         let set = model.and_then(|m| skills.set(m.id, c.costume as i32, c.preset as i16));
         let name = |&slot: &usize| {
@@ -873,15 +878,19 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
             Some(skill_names.of_slot(slot, spec)?.to_owned())
         };
         let super_soul = || {
-            let [specs, items] = &super_souls;
-            let item = super_soul(specs, model?.id, c.costume as i32).ok()??;
-            names.super_soul(super_soul_text(items, item).ok()??)
+            let item = super_soul(&specs, model?.id, c.costume as i32).ok()??;
+            names.super_soul(super_soul_text(&super_souls, item).ok()??)
         };
         let shown = SKILL_ROWS.iter().map(name).chain([super_soul()]);
-        shown.map(|n| n.unwrap_or_else(|| "---".into())).collect()
+        let files = [&specs[..], &levels, &setting, &super_souls];
+        let chart = |id| stat_chart(files, id, c.costume as i32, FIGHTER_LEVEL).ok()?;
+        Details {
+            skills: shown.map(|n| n.unwrap_or_else(|| "---".into())).collect(),
+            chart: model.and_then(|m| chart(m.id)),
+        }
     };
     let stages = select_stages(&cpk.toc);
-    let roster = Roster::new(&table, stages, &names, skills_of)
+    let roster = Roster::new(&table, stages, &names, details)
         .ok_or("no characters or stages to choose from")?;
 
     let mut files = Vec::new();

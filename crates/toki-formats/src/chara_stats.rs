@@ -152,19 +152,64 @@ pub fn super_soul(psc: &[u8], chara: i32, costume: i32) -> Result<Option<u16>> {
 /// `talisman_item.idb`, which lists the Super Souls.
 pub const SUPER_SOUL_PATH: &str = "data/system/item/talisman_item.idb";
 
-/// The number in the name of a Super Soul's text (`talisman_NNN`).
-pub fn super_soul_text(idb: &[u8], item: u16) -> Result<Option<u16>> {
+/// Where a Super Soul is in `talisman_item.idb`.
+fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
     const ITEM_SIZE: usize = 0x310;
     expect_magic(idb, b"#IDB")?;
     let count = u32_at(idb, 0x08)? as usize;
     let start = u32_at(idb, 0x0C)? as usize;
     check(idb, start, count.saturating_mul(ITEM_SIZE))?;
-    for at in (0..count).map(|i| start + i * ITEM_SIZE) {
-        if u16_at(idb, at)? == item {
-            return u16_at(idb, at + 4).map(Some);
-        }
+    let mut items = (0..count).map(|i| start + i * ITEM_SIZE);
+    Ok(items.find(|&at| u16_at(idb, at).is_ok_and(|number| number == item)))
+}
+
+/// The number in the name of a Super Soul's text (`talisman_NNN`).
+pub fn super_soul_text(idb: &[u8], item: u16) -> Result<Option<u16>> {
+    let found = find_super_soul(idb, item)?;
+    found.map(|at| u16_at(idb, at + 4)).transpose()
+}
+
+/// The six values of the chart on the character screen: health, ki, stamina,
+/// basic attacks, strikes and ki blasts, where the end of the chart is 200.
+/// `SpecParamSystem::GetStatSheet` (0x140295180) and 0x1405b3230 in the exe,
+/// for fighters that are not created ones. `None` if the character is not in
+/// the table.
+pub fn stat_chart(
+    [psc, lcp, setting, super_souls]: [&[u8]; 4],
+    chara: i32,
+    costume: i32,
+    level: u32,
+) -> Result<Option<[i32; 6]>> {
+    /// How much of the ki and stamina is left out: every fighter has it.
+    const LEFT_OUT: [f32; 6] = [0.0, 200.0, 200.0, 0.0, 0.0, 0.0];
+    const END: f32 = 200.0;
+    /// Where the rate is in the costume's values and in the Super Soul, and
+    /// the number of the level's value.
+    const PARTS: [(usize, usize, usize); 6] = [
+        (0x18, 0xB0, 0),
+        (0x20, 0xB4, 1),
+        (0x34, 0xBC, 3),
+        (0x50, 0xDC, 7),
+        (0x58, 0xE4, 9),
+        (0x5C, 0xE8, 10),
+    ];
+    let of_level = level_values(lcp, level)?;
+    BattleSetting::parse(setting)?;
+    let ends: [f32; 6] = f32s_at(setting, 0x20)?;
+    let Some(spec) = costume_spec(psc, chara, costume)? else {
+        return Ok(None);
+    };
+    let soul = match u16::try_from(i32_at(psc, spec + 0xB8)?) {
+        Ok(item) => find_super_soul(super_souls, item)?,
+        Err(_) => None,
+    };
+    let mut values = [0; 6];
+    for (i, (rate, bonus, value)) in PARTS.into_iter().enumerate() {
+        let bonus = soul.map_or(Ok(0.0), |at| f32_at(super_souls, at + bonus))?;
+        let sum = (f32_at(psc, spec + rate)? + 1.0 + bonus) * of_level[value];
+        values[i] = ((sum - LEFT_OUT[i]) / (ends[i] - LEFT_OUT[i]) * END) as i32;
     }
-    Ok(None)
+    Ok(Some(values))
 }
 
 /// The costumes that have values of their own.
@@ -355,6 +400,33 @@ mod tests {
         assert_eq!(super_soul_text(&idb, 7).unwrap(), Some(33));
         assert_eq!(super_soul_text(&idb, 8).unwrap(), None);
         assert!(super_soul_text(&idb[..0x400], 7).is_err());
+    }
+
+    #[test]
+    fn the_chart_counts_from_what_every_fighter_has() {
+        let mut psc = psc();
+        let spec = costume_spec(&psc, 5, 3).unwrap().unwrap();
+        put(&mut psc, spec + 0xB8, 7i32.to_le_bytes());
+        let mut idb = vec![0; 16 + 0x310];
+        put(&mut idb, 0, *b"#IDB");
+        put(&mut idb, 8, 1u32.to_le_bytes());
+        put(&mut idb, 12, 16u32.to_le_bytes());
+        put(&mut idb, 16, [7, 0, 0, 0]);
+        put(&mut idb, 16 + 0xE8, 0.5f32.to_le_bytes());
+        let mut stg = header(b"#STG", 6, 0, 0x100);
+        for (i, end) in [600.0f32, 400.0, 400.0, 621.0, 627.0, 840.0]
+            .iter()
+            .enumerate()
+        {
+            put(&mut stg, 0x20 + 4 * i, end.to_le_bytes());
+        }
+        let chart = stat_chart([&psc, &lcp(), &stg, &idb], 5, 3, 2).unwrap();
+        // 1.5 times 200, 201, 203, 207 and 209, and twice 210.
+        assert_eq!(chart, Some([100, 101, 104, 100, 100, 100]));
+        assert_eq!(
+            stat_chart([&psc, &lcp(), &stg, &idb], 6, 3, 2).unwrap(),
+            None
+        );
     }
 
     #[test]

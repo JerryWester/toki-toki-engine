@@ -13,6 +13,7 @@ use toki_render::menu::Hint;
 use toki_render::select::{
     CHARACTER_COLUMNS, CharacterView, Face, ROWS, STAGE_COLUMNS, SelectView, StageView, Target,
 };
+use toki_render::stat_chart::ChartValues;
 use toki_sim::input::pad;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
@@ -158,7 +159,16 @@ struct Costume {
     fighter: Fighter,
     name: String,
     costume_name: String,
-    skills: Vec<String>,
+    details: Details,
+}
+
+/// More to show of a costume.
+#[derive(Debug, Clone, Default)]
+pub struct Details {
+    /// The names of the skills and of the Super Soul, in the order of the
+    /// screen.
+    pub skills: Vec<String>,
+    pub chart: Option<ChartValues>,
 }
 
 /// Everything there is to choose from.
@@ -171,14 +181,12 @@ pub struct Roster {
 }
 
 impl Roster {
-    /// `skills` names those of a costume and its Super Soul, in the order of
-    /// the screen. `None`
-    /// if there is nothing to choose from.
+    /// `None` if there is nothing to choose from.
     pub fn new(
         table: &SelectTable,
         stages: Vec<(&'static str, usize)>,
         names: &SelectNames,
-        skills: impl Fn(&SelectCostume) -> Vec<String>,
+        details: impl Fn(&SelectCostume) -> Details,
     ) -> Option<Self> {
         let costume = |(i, c): (usize, &SelectCostume)| Costume {
             fighter: Fighter {
@@ -188,7 +196,7 @@ impl Roster {
             },
             name: names.character(&c.code, c.costume),
             costume_name: names.costume(c, i + 1),
-            skills: skills(c),
+            details: details(c),
         };
         let slots: Vec<Vec<_>> = (table.slots.iter())
             .map(|slot| slot.costumes.iter().enumerate().map(costume).collect())
@@ -365,7 +373,8 @@ impl SelectMenu {
             costume,
             side,
             chosen: [is_done(0), is_done(1)],
-            skills: self.shows_skills.then(|| chosen.skills.clone()),
+            skills: self.shows_skills.then(|| chosen.details.skills.clone()),
+            chart: chosen.details.chart,
         })
     }
 
@@ -566,7 +575,9 @@ mod tests {
             slots: slots.collect(),
         };
         let stages = vec![("BFten", 23), ("BFsei", 15), ("BFkoh", 12), ("BFpln", 1)];
-        let roster = Roster::new(&table, stages, &SelectNames::default(), |_| vec![]);
+        let roster = Roster::new(&table, stages, &SelectNames::default(), |_| {
+            Details::default()
+        });
         SelectMenu::new(Arc::new(roster.unwrap()))
     }
 

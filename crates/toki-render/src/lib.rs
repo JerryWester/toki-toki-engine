@@ -31,6 +31,7 @@ pub mod sprite;
 pub mod sspl;
 pub mod stage;
 pub mod stage_particles;
+pub mod stat_chart;
 pub mod sub_buffer;
 pub mod vfx;
 

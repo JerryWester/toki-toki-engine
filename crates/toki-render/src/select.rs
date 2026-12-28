@@ -18,6 +18,7 @@ use crate::hud::{Side, to_screen};
 use crate::menu::{Hint, with_straight_alpha};
 use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED, moved};
 use crate::sprite::SpritePass;
+use crate::stat_chart::{ChartValues, StatChart};
 
 pub const ROWS: usize = 3;
 /// Columns in the middle of each screen. One more on each side peeks out.
@@ -75,6 +76,7 @@ pub struct SelectArt {
     title: Arc<MovieArt>,
     characters: Arc<MovieArt>,
     stages: Arc<MovieArt>,
+    chart: Arc<MovieArt>,
     background: Layout,
     panel: Layout,
     /// By the names of the files, without their endings.
@@ -137,13 +139,15 @@ fn pictures(emb: &[u8]) -> Result<Vec<(String, RgbaImage)>, String> {
 impl SelectArt {
     /// The files in `data1.cpk`: movies with their textures, layouts with
     /// theirs, and the pictures of characters and stages.
-    pub const PATHS: [&'static str; 12] = [
+    pub const PATHS: [&'static str; 14] = [
         "data/ui/iggy/CMNTITLE.iggy",
         "data/ui/iggy/CMNTITLE_en.iggytex",
         "data/ui/iggy/CHARASELE.iggy",
         "data/ui/iggy/CHARASELE_en.iggytex",
         "data/ui/iggy/STAGESELE.iggy",
         "data/ui/iggy/STAGESELE.iggytex",
+        "data/ui/iggy/CMN_CHART.iggy",
+        "data/ui/iggy/CMN_CHART_en.iggytex",
         "data/ui/sprite/CMNBG.ems",
         "data/ui/sprite/CMNBG.emb",
         "data/ui/sprite/CHARASELE_BG.ems",
@@ -153,7 +157,7 @@ impl SelectArt {
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 12]) -> Result<Self, String> {
+    pub fn parse(files: [&[u8]; 14]) -> Result<Self, String> {
         let mut images = Vec::new();
         let failed = |i: usize| move |e: String| format!("{}: {e}", Self::PATHS[i]);
         let mut movie = |i: usize| {
@@ -173,10 +177,10 @@ impl SelectArt {
             };
             read(&mut images).map_err(failed(i))
         };
-        let (title, characters, stages) = (movie(0)?, movie(2)?, movie(4)?);
+        let [title, characters, stages, chart] = [movie(0)?, movie(2)?, movie(4)?, movie(6)?];
         let mut layout =
             |i: usize| Layout::parse(files[i], files[i + 1], &mut images).map_err(failed(i));
-        let (background, panel) = (layout(6)?, layout(8)?);
+        let (background, panel) = (layout(8)?, layout(10)?);
         let mut named = |i: usize| {
             let mut numbers = HashMap::new();
             for (name, image) in pictures(files[i]).map_err(failed(i))? {
@@ -185,12 +189,13 @@ impl SelectArt {
             }
             Ok::<_, String>(numbers)
         };
-        let (faces, stage_pictures) = (named(10)?, named(11)?);
+        let (faces, stage_pictures) = (named(12)?, named(13)?);
         Ok(Self {
             images,
             title,
             characters,
             stages,
+            chart,
             background,
             panel,
             faces,
@@ -273,6 +278,8 @@ pub struct CharacterView {
     pub chosen: [Option<Face>; 2],
     /// The names of the skills and of the Super Soul while they are shown.
     pub skills: Option<Vec<String>>,
+    /// The stats, if they are known.
+    pub chart: Option<ChartValues>,
 }
 
 /// What the stage screen shows.
@@ -332,6 +339,7 @@ pub(crate) struct ShownButton {
 /// One of the two screens while it is there.
 struct Screen {
     player: Player,
+    chart: Option<StatChart>,
     view: SelectView,
     /// Frames since it came.
     age: u32,
@@ -390,6 +398,12 @@ impl Screen {
         };
         let mut screen = Self {
             player: Player::new(movie.clone()),
+            chart: match &view {
+                SelectView::Characters(view) => {
+                    view.chart.map(|v| StatChart::new(art.chart.clone(), v))
+                }
+                SelectView::Stages(_) => None,
+            },
             shown_column: view.grid().1,
             view,
             age: 0,
@@ -516,6 +530,12 @@ impl Screen {
         let before = std::mem::replace(&mut self.view, view.clone());
         match (&before, &self.view) {
             (SelectView::Characters(before), SelectView::Characters(view)) => {
+                match (&mut self.chart, view.chart) {
+                    (Some(chart), Some(values)) => chart.change(values),
+                    (chart, values) => {
+                        *chart = values.map(|v| StatChart::new(art.chart.clone(), v));
+                    }
+                }
                 let player = &mut self.player;
                 if before.side != view.side {
                     let part = if view.side > before.side {
@@ -563,6 +583,9 @@ impl Screen {
 
     fn leave(&mut self) {
         self.is_leaving = true;
+        if let Some(chart) = &mut self.chart {
+            chart.leave();
+        }
         let parts: &[&str] = match &self.view {
             SelectView::Characters(view) => {
                 if view.skills.is_some() {
@@ -589,6 +612,9 @@ impl Screen {
     /// One 60th of a second.
     fn step(&mut self, art: &SelectArt) {
         self.player.step();
+        if let Some(chart) = &mut self.chart {
+            chart.step();
+        }
         self.age += 1;
         if self.is_leaving {
             self.left += 1;
@@ -888,6 +914,9 @@ impl SelectPass {
         let Some(screen) = &self.screen else {
             return picture;
         };
+        if let Some(chart) = &screen.chart {
+            chart.draw(size, &mut picture.drawing);
+        }
         let player = &screen.player;
         player.draw(UNMOVED, Tint::NONE, size, &mut picture.drawing);
         if let SelectView::Characters(view) = &screen.view {
