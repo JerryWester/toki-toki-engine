@@ -15,14 +15,16 @@ use toki_sim::{CameraOptions, FlickAssist};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
 
-/// Steps of a volume and of the camera's speed.
-pub const VOLUME_STEPS: u8 = 5;
+/// Steps of a volume. The game has 5, and starts at the loudest.
+const VOLUME_STEPS: u8 = 10;
+const DEFAULT_VOLUME: u8 = 5;
+/// Steps of the camera's speed.
 const SPEED_STEPS: u8 = 10;
 /// What the options change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub camera: CameraOptions,
-    /// Volumes in fifths.
+    /// Volumes, in steps up to [`VOLUME_STEPS`].
     pub music: u8,
     pub effects: u8,
     pub voices: u8,
@@ -57,14 +59,15 @@ impl Settings {
     /// What differs from `before`, by the names it is saved under.
     pub fn changes_since(&self, before: &Self) -> Vec<(String, String)> {
         let yes_no = |yes| if yes { "yes" } else { "no" }.to_owned();
+        let percent = |steps| format!("{}%", u32::from(steps) * 100 / u32::from(VOLUME_STEPS));
         let all = |s: &Self| {
             [
                 ("camera_speed", s.camera.speed.to_string()),
                 ("camera_invert_x", yes_no(s.camera.invert_x)),
                 ("camera_invert_y", yes_no(s.camera.invert_y)),
-                ("music_volume", s.music.to_string()),
-                ("sfx_volume", s.effects.to_string()),
-                ("voice_volume", s.voices.to_string()),
+                ("music_volume", percent(s.music)),
+                ("sfx_volume", percent(s.effects)),
+                ("voice_volume", percent(s.voices)),
                 ("flick_assist", flick_name(s.flick_assist).to_owned()),
             ]
         };
@@ -85,9 +88,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             camera: CameraOptions::default(),
-            music: VOLUME_STEPS,
-            effects: VOLUME_STEPS,
-            voices: VOLUME_STEPS,
+            music: DEFAULT_VOLUME,
+            effects: DEFAULT_VOLUME,
+            voices: DEFAULT_VOLUME,
             flick_assist: FlickAssist::default(),
             bindings: Bindings::default(),
         }
@@ -859,12 +862,18 @@ mod tests {
         let volumes = settings.volumes(all);
         assert_eq!(
             (volumes.all, volumes.music, volumes.effects),
-            (0.5, 0.2, 1.0)
+            (0.5, 0.1, 0.5)
         );
         assert_eq!(Settings::new(&ControlSettings::default(), volumes).music, 1);
         menu.press(Press::Left, &mut settings);
         menu.press(Press::Left, &mut settings);
         assert_eq!(settings.volumes(all).music, 0.0);
+        for _ in 0..12 {
+            menu.press(Press::Right, &mut settings);
+        }
+        assert_eq!(settings.volumes(all).music, 1.0);
+        menu.press(Press::Default, &mut settings);
+        assert_eq!(settings.volumes(all).music, 0.5);
     }
 
     #[test]
