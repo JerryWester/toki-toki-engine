@@ -4,9 +4,10 @@
 use toki_audio::battle::MenuSound;
 use toki_render::menu::{self, Hint, Menu, MenuItem, Page};
 use toki_sim::input::pad;
+use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::controls::{ControlSettings, DeviceState};
+use crate::controls::{DeviceState, Input, Key};
 use crate::options::{OptionsMenu, Outcome, Settings};
 
 /// How far a stick has to tilt to move the selection.
@@ -19,10 +20,11 @@ const REPEAT: f32 = 0.1;
 /// The button of the pad that opens and closes the menu.
 const TOGGLE: u32 = pad::START;
 /// What the other buttons do in it.
-const PRESSES: [(u32, Press); 3] = [
+const PRESSES: [(u32, Press); 4] = [
     (pad::SOUTH, Press::Confirm),
     (pad::EAST, Press::Back),
     (pad::WEST, Press::Default),
+    (pad::NORTH, Press::Clear),
 ];
 
 /// What keys and buttons do in a menu.
@@ -36,6 +38,8 @@ pub enum Press {
     Back,
     /// Sets the values of a page back.
     Default,
+    /// Takes the key or button from a function.
+    Clear,
 }
 
 impl Press {
@@ -51,6 +55,7 @@ impl Press {
             KeyCode::Escape | KeyCode::Backspace => Self::Back,
             // As the hint calls it.
             KeyCode::KeyX => Self::Default,
+            KeyCode::Delete => Self::Clear,
             _ => return None,
         })
     }
@@ -58,8 +63,9 @@ impl Press {
     fn of_hint(hint: Hint) -> Self {
         match hint {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
-            Hint::Return => Self::Back,
+            Hint::Return | Hint::Cancel => Self::Back,
             Hint::Default => Self::Default,
+            Hint::Clear => Self::Clear,
         }
     }
 }
@@ -78,7 +84,6 @@ pub enum Choice {
 pub struct PauseMenu {
     items: Vec<(Choice, MenuItem)>,
     selected: usize,
-    controls: ControlSettings,
     /// What the options change.
     pub settings: Settings,
     options: Option<OptionsMenu>,
@@ -88,7 +93,7 @@ pub struct PauseMenu {
 
 impl PauseMenu {
     /// `can_restart` says whether there is a battle that can start over.
-    pub fn new(can_restart: bool, controls: &ControlSettings, settings: &Settings) -> Self {
+    pub fn new(can_restart: bool, settings: &Settings) -> Self {
         let item = |choice, label, is_on| (choice, MenuItem { label, is_on });
         let mut items = vec![
             item(Choice::Resume, "Resume", true),
@@ -102,7 +107,6 @@ impl PauseMenu {
         Self {
             items,
             selected: 0,
-            controls: controls.clone(),
             settings: settings.clone(),
             options: None,
             sounds: vec![MenuSound::Confirm],
@@ -140,7 +144,31 @@ impl PauseMenu {
 
     /// A key went down, or `repeat`s because it is held.
     pub fn press_key(&mut self, code: KeyCode, repeat: bool) -> Option<Choice> {
+        if let Some(options) = &mut self.options
+            && options.waits_for_key()
+            && code != KeyCode::Escape
+        {
+            if !repeat {
+                let key = Input::Key(Key::Board(code));
+                (self.sounds).extend(options.take(key, &mut self.settings));
+            }
+            return None;
+        }
         self.press(Press::of_key(code, repeat)?)
+    }
+
+    /// A button of the mouse went down while the menu waits for a key. Says
+    /// whether it did.
+    pub fn take_mouse(&mut self, button: MouseButton) -> bool {
+        let Some(options) = &mut self.options else {
+            return false;
+        };
+        let is_waiting = options.waits_for_key();
+        if is_waiting {
+            let key = Input::Key(Key::Mouse(button));
+            (self.sounds).extend(options.take(key, &mut self.settings));
+        }
+        is_waiting
     }
 
     pub fn press(&mut self, press: Press) -> Option<Choice> {
@@ -161,7 +189,7 @@ impl PauseMenu {
             Press::Down => self.step(1),
             Press::Confirm => return self.confirm(),
             Press::Back => return Some(self.resume()),
-            Press::Left | Press::Right | Press::Default => {}
+            Press::Left | Press::Right | Press::Default | Press::Clear => {}
         }
         None
     }
@@ -231,7 +259,35 @@ impl PauseMenu {
         Choice::Resume
     }
 
+    /// As if the button of a pad that does this went down and up.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn tap_pad(&mut self, press: Press) -> Option<Choice> {
+        let (pressed, direction) = match press {
+            Press::Up => (pad::DPAD_UP, Some(press)),
+            Press::Down => (pad::DPAD_DOWN, Some(press)),
+            Press::Left => (pad::DPAD_LEFT, Some(press)),
+            Press::Right => (pad::DPAD_RIGHT, Some(press)),
+            _ => {
+                let button = PRESSES.iter().find(|(_, p)| *p == press);
+                (button.map_or(0, |(button, _)| *button), None)
+            }
+        };
+        self.press_pad(PadInput { pressed, direction })
+    }
+
     fn press_pad(&mut self, input: PadInput) -> Option<Choice> {
+        if let Some(options) = &mut self.options
+            && options.waits_for_button()
+        {
+            if input.pressed & TOGGLE != 0 {
+                self.sounds.push(options.cancel());
+            } else if input.pressed != 0 {
+                // Of two at once, one.
+                let button = Input::Pad(1 << input.pressed.trailing_zeros());
+                (self.sounds).extend(options.take(button, &mut self.settings));
+            }
+            return None;
+        }
         if input.pressed & TOGGLE != 0 {
             return Some(self.resume());
         }
@@ -261,7 +317,7 @@ impl PauseMenu {
         }
         self.sounds.push(MenuSound::Confirm);
         if *choice == Choice::Options {
-            self.options = Some(OptionsMenu::new(&self.controls));
+            self.options = Some(OptionsMenu::new());
             return None;
         }
         Some(*choice)
@@ -367,11 +423,7 @@ mod tests {
     use super::*;
 
     fn pause_menu(can_restart: bool) -> PauseMenu {
-        PauseMenu::new(
-            can_restart,
-            &ControlSettings::default(),
-            &Settings::default(),
-        )
+        PauseMenu::new(can_restart, &Settings::default())
     }
 
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {
@@ -557,6 +609,78 @@ mod tests {
             watch.work(&holding(pad::START), 0.016, Some(&mut menu)),
             PadResult::Chose(Choice::Resume)
         );
+    }
+
+    /// The menu waits for a jump on this device.
+    fn waiting(is_pad: bool) -> PauseMenu {
+        let mut menu = pause_menu(true);
+        menu.hover(Some(2));
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::Enter);
+        if is_pad {
+            tap(&mut menu, KeyCode::KeyD);
+        }
+        for _ in 0..4 {
+            tap(&mut menu, KeyCode::KeyS);
+        }
+        tap(&mut menu, KeyCode::Enter);
+        menu.take_sounds();
+        menu
+    }
+
+    fn is_asking(menu: &PauseMenu) -> bool {
+        matches!(menu.view(), Page::Options(page) if page.dialog.is_some())
+    }
+
+    #[test]
+    fn a_waiting_menu_takes_keys_and_the_mouse() {
+        use crate::controls::Function;
+        let mut menu = waiting(false);
+        // Still held from the row, and a pad has no say.
+        menu.press_key(KeyCode::Enter, true);
+        let mut watch = PadWatch::default();
+        watch.work(&holding(pad::WEST), 0.016, Some(&mut menu));
+        assert!(is_asking(&menu) && menu.take_sounds().is_empty());
+        tap(&mut menu, KeyCode::KeyX);
+        assert!(!is_asking(&menu));
+        let jump = |menu: &PauseMenu| menu.settings.bindings.key(Function::Jump);
+        assert_eq!(jump(&menu), Some(Key::Board(KeyCode::KeyX)));
+        assert!(!menu.take_mouse(MouseButton::Back));
+
+        tap(&mut menu, KeyCode::Enter);
+        assert!(menu.take_mouse(MouseButton::Back));
+        assert_eq!(jump(&menu), Some(Key::Mouse(MouseButton::Back)));
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::Escape);
+        assert!(!is_asking(&menu) && menu.options.is_some());
+        tap(&mut menu, KeyCode::Delete);
+        assert_eq!(jump(&menu), None);
+    }
+
+    #[test]
+    fn a_waiting_menu_takes_buttons_but_start() {
+        use crate::controls::Function;
+        let mut menu = waiting(true);
+        let mut watch = PadWatch::default();
+        let mut press = |menu: &mut PauseMenu, button| {
+            watch.work(&holding(0), 0.016, Some(menu));
+            watch.work(&holding(button), 0.016, Some(menu))
+        };
+        assert_eq!(press(&mut menu, pad::START), PadResult::Nothing);
+        assert!(!is_asking(&menu));
+        press(&mut menu, pad::SOUTH);
+        press(&mut menu, pad::DPAD_DOWN);
+        assert!(!is_asking(&menu));
+        let jump = menu.settings.bindings.button(Function::Jump);
+        assert_eq!(jump, Some(pad::DPAD_DOWN));
+        // B is on the ki blast, and then says no.
+        press(&mut menu, pad::SOUTH);
+        press(&mut menu, pad::EAST);
+        assert!(is_asking(&menu));
+        press(&mut menu, pad::EAST);
+        assert!(!is_asking(&menu));
+        press(&mut menu, pad::NORTH);
+        assert_eq!(menu.settings.bindings.button(Function::Jump), None);
     }
 
     #[test]

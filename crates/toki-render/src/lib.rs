@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod chara;
 pub mod combo_counter;
+mod dialog;
 pub mod game_shader;
 pub mod gauge;
 pub mod hud;
@@ -40,7 +41,7 @@ use toki_formats::ems::Sprite;
 use toki_formats::spm::{Spm, SpmColorCorrection};
 use toki_formats::stage::StageAsset;
 use toki_formats::wgsl_cache::WgslCache;
-use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter};
+use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter};
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
@@ -116,6 +117,8 @@ pub struct Renderer {
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
     skill_palette: Option<(SkillPalette, SpritePass)>,
+    /// The buttons of the player at this screen.
+    pad_buttons: Option<ButtonMap>,
     scouter: ScouterHud,
     scouter_pass: Option<SpritePass>,
     /// The fog and the colour correction seen through the scouter.
@@ -341,6 +344,7 @@ impl Renderer {
             lock_cursor: None,
             combo_counter: None,
             skill_palette: None,
+            pad_buttons: None,
             scouter: ScouterHud::default(),
             scouter_pass: None,
             scouter_filter: None,
@@ -444,6 +448,12 @@ impl Renderer {
     }
 
     /// Draws the player's skills with the game's art from now on.
+    /// What the player at this screen has the functions on, for the button
+    /// pictures. Without it they follow the fighter's layout.
+    pub fn set_pad_buttons(&mut self, buttons: ButtonMap) {
+        self.pad_buttons = Some(buttons);
+    }
+
     pub fn set_skill_palette_art(&mut self, art: SkillPaletteArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.skill_palette = Some((SkillPalette::new(art), pass));
@@ -1038,11 +1048,13 @@ impl Renderer {
                 hud::battle_text(world, player)
             };
             if let Some((palette, pass)) = &mut self.skill_palette {
-                palette.update(world, player);
+                palette.update(world, player, self.pad_buttons.as_ref());
                 layers.push((pass, palette.sprites(size)));
                 text.extend(palette.text());
             } else {
-                text.extend(world.fighters.get(player).and_then(hud::skill_menu));
+                let fighter = world.fighters.get(player);
+                let own = self.pad_buttons.as_ref();
+                text.extend(fighter.and_then(|f| hud::skill_menu(f, own)));
             }
             // The scouter's readings take the place of all that, which still
             // keeps up with the battle.
@@ -1120,12 +1132,14 @@ impl Renderer {
             ..Default::default()
         });
         let (device, queue) = (&self.device, &self.queue);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("menu-encoder"),
-        });
-        let text = (self.menu_pass).draw(device, queue, &mut encoder, &view, size, width);
-        (self.hud).draw(device, queue, &mut encoder, &view, size, &text);
-        self.queue.submit([encoder.finish()]);
+        for layer in self.menu_pass.layers(size, width) {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("menu-encoder"),
+            });
+            (self.menu_pass).draw(device, queue, &mut encoder, &view, size, &layer);
+            (self.hud).draw(device, queue, &mut encoder, &view, size, &layer.text);
+            queue.submit([encoder.finish()]);
+        }
     }
 }
 

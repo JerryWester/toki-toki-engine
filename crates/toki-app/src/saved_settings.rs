@@ -85,7 +85,7 @@ pub fn load() -> SavedSettings {
 
 /// Saves these settings and leaves the others as they are, also those that
 /// another running copy of the engine saved meanwhile.
-pub fn save(changes: &[(&str, String)]) {
+pub fn save(changes: &[(String, String)]) {
     let result = store::read().and_then(|text| {
         let mut saved = SavedSettings::parse(&text.unwrap_or_default());
         for (name, value) in changes {
@@ -156,18 +156,26 @@ mod store {
 #[cfg(test)]
 mod tests {
     use toki_sim::CameraOptions;
+    use toki_sim::input::pad;
+    use winit::keyboard::KeyCode;
 
     use super::*;
+    use crate::controls::{Bindings, Function, Input, Key};
     use crate::options::Settings;
 
     fn read(text: &str) -> (Settings, Vec<String>) {
         let (mut controls, mut volumes) = (ControlSettings::default(), Volumes::default());
         let errors = SavedSettings::parse(text).apply(&mut controls, &mut volumes);
-        (Settings::new(controls.camera, volumes), errors)
+        (Settings::new(&controls, volumes), errors)
     }
 
     #[test]
     fn what_was_changed_comes_back() {
+        let mut bindings = Bindings::default();
+        let shift = Input::Key(Key::Board(KeyCode::ShiftLeft));
+        bindings.bind(shift, Function::Jump);
+        bindings.bind(Input::Pad(pad::RS), Function::StaminaBreakLight);
+        bindings.clear_button(Function::Scouter);
         let changed = Settings {
             camera: CameraOptions {
                 speed: 8,
@@ -177,18 +185,23 @@ mod tests {
             music: 0,
             effects: 2,
             voices: 3,
+            bindings,
         };
         let mut saved = SavedSettings::default();
         for (name, value) in changed.changes_since(&Settings::default()) {
-            saved.set(name, &value);
+            saved.set(&name, &value);
         }
-        assert_eq!(read(&saved.to_text()), (changed.clone(), vec![]));
+        // The keys may come back in another order.
+        let (back, errors) = read(&saved.to_text());
+        assert_eq!((back.changes_since(&changed), errors), (vec![], vec![]));
 
         // Back to where it was, which is a change too.
         for (name, value) in Settings::default().changes_since(&changed) {
-            saved.set(name, &value);
+            saved.set(&name, &value);
         }
-        assert_eq!(read(&saved.to_text()), (Settings::default(), vec![]));
+        let (back, errors) = read(&saved.to_text());
+        let left = back.changes_since(&Settings::default());
+        assert_eq!((left, errors), (vec![], vec![]));
     }
 
     #[test]
@@ -201,7 +214,7 @@ mod tests {
         };
         assert_eq!(
             now.changes_since(&before),
-            [("music_volume", "4".to_owned())]
+            [("music_volume".to_owned(), "4".to_owned())]
         );
     }
 

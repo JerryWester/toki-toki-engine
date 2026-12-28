@@ -285,7 +285,7 @@ impl App {
         let world = new_world(&controls);
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
-            settings: Settings::new(controls.camera, sound.volumes()),
+            settings: Settings::new(&controls, sound.volumes()),
             menu_scroll: 0.0,
             #[cfg(target_arch = "wasm32")]
             proxy,
@@ -457,7 +457,7 @@ impl App {
     }
 
     fn open_pause_menu(&mut self) {
-        let mut menu = PauseMenu::new(self.can_restart(), &self.controls, &self.settings);
+        let mut menu = PauseMenu::new(self.can_restart(), &self.settings);
         self.sound.play_menu(menu.take_sounds());
         if let Some(window) = &self.window {
             let size = window.inner_size();
@@ -524,6 +524,10 @@ impl App {
             self.controls.camera = now.camera;
             self.battle_cameras.set_options(now.camera);
         }
+        self.controls.bindings.clone_from(&now.bindings);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_pad_buttons(now.bindings.buttons);
+        }
         if !now.has_same_volumes(&before) {
             let volumes = now.volumes(self.sound.volumes());
             self.sound.set_volumes(volumes);
@@ -554,6 +558,7 @@ impl App {
             return;
         };
         let choice = match (button, cursor) {
+            _ if hint.is_none() && menu.take_mouse(button) => None,
             (MouseButton::Left, Some((place, size))) => menu.click_at(place, size, hint),
             (MouseButton::Right, _) => menu.press(Press::Back),
             _ => None,
@@ -733,7 +738,7 @@ impl App {
     /// Only the fighter's own camera can look through the scouter. The other
     /// control modes keep it closed.
     fn without_scouter(&self, mut input: PlayerInput) -> PlayerInput {
-        let button = self.controls.buttons.scouter;
+        let button = controls::sim_buttons().scouter;
         if self.control_mode != ControlMode::Fighter {
             input.buttons &= !button;
             let own = self.world.fighters.get(self.local_player);
@@ -752,6 +757,7 @@ impl App {
             return;
         }
         self.accumulator += frame_dt;
+        let pad = self.controls.bindings.pad_state(pad);
 
         loop {
             let tick_dt = self.tick_dt();
@@ -774,7 +780,7 @@ impl App {
                 let mut state = controls::keyboard_state(
                     &self.pressed_keys,
                     &self.pressed_mouse,
-                    &self.controls.keys,
+                    &self.controls.bindings.keys,
                 )
                 .merge(pad);
                 state.buttons = self.held_back.filter(state.buttons);
@@ -1293,6 +1299,7 @@ impl ApplicationHandler<AppEvent> for App {
                             stage_label(&bundle.stage.code)
                         ));
                     }
+                    renderer.set_pad_buttons(self.controls.bindings.buttons);
                     self.renderer = Some(renderer);
                     window.request_redraw();
                     self.update_cursor_capture();
@@ -1337,6 +1344,9 @@ impl ApplicationHandler<AppEvent> for App {
                     window.request_redraw();
                 }
                 self.renderer = Some(*renderer);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_pad_buttons(self.controls.bindings.buttons);
+                }
             }
             AppEvent::RendererError(err) => {
                 log::error!("WebGPU initialization failed: {err}");

@@ -257,6 +257,23 @@ pub struct Options {
     pub hints: Vec<Hint>,
     /// The arrow that was pushed last.
     pub pushed: Option<Pushed>,
+    /// A window over the page, which has the controls then.
+    pub dialog: Option<Dialog>,
+}
+
+/// A window with a few lines of text and, for a question, its answers. Without
+/// them it waits for something else ([`crate::dialog`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dialog {
+    pub text: &'static str,
+    /// The selected one.
+    pub answer: Option<Answer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
 }
 
 /// An arrow beside a value was pushed.
@@ -278,6 +295,8 @@ pub enum Target {
     After(usize),
     /// This many parts of a row's bar, up to the mouse.
     Parts(usize, u8),
+    /// In the window over the page.
+    Answer(Answer),
 }
 
 /// A picture whose ends keep their size: its left end and width.
@@ -377,6 +396,13 @@ impl Options {
         }
     }
 
+    /// Whether the arrows of a row with a choice show: those of the device only
+    /// while it is selected.
+    fn has_arrows(&self, index: usize, row: &Row) -> bool {
+        let is_shown = index >= self.kind.above() || index == self.selected;
+        row.is_on && is_shown
+    }
+
     /// The middles of the arrows beside a row's value.
     fn arrows(&self, row: usize) -> [f32; 2] {
         match row < self.kind.above() {
@@ -410,6 +436,9 @@ impl Options {
             let [right, bottom] = to_screen([right, bottom], SIDE, size);
             (left..right).contains(&x) && (top..bottom).contains(&y)
         };
+        if let Some(dialog) = &self.dialog {
+            return dialog.answer_at([x, y], size).map(Target::Answer);
+        }
         let Some(form) = self.kind.form() else {
             let [left, right] = PAGE_EDGES;
             let half = PAGE_STEP / 2.0;
@@ -588,7 +617,7 @@ impl Options {
             draw(VALUE, &columns, &around(y, VALUE_SIZE[1]));
         }
         match row.value {
-            Value::Choice(_) if row.is_on => {
+            Value::Choice(_) if self.has_arrows(index, row) => {
                 let rows = around(y, ARROW_SIZE);
                 for (is_after, x) in [false, true].into_iter().zip(self.arrows(index)) {
                     let (shift, fade) = moves.arrow(index, is_after);
@@ -738,7 +767,7 @@ impl Options {
             match &row.value {
                 Value::Choice(name) => {
                     value(name, middle, on_plate);
-                    if !has_art && row.is_on {
+                    if !has_art && self.has_arrows(index, row) {
                         let [before, after] = self.arrows(index);
                         value("<", before, color);
                         value(">", after, color);
@@ -859,6 +888,7 @@ mod tests {
             description: "",
             hints: vec![],
             pushed: None,
+            dialog: None,
         }
     }
 

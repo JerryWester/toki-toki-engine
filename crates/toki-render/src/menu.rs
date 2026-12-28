@@ -16,6 +16,7 @@ use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
 
+use crate::dialog;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
 use crate::options::{self, Options};
@@ -117,16 +118,29 @@ pub struct Menu {
 pub enum Hint {
     Confirm,
     Rebind,
+    Clear,
     Return,
+    /// Returns too, while B can be one of the buttons to choose from.
+    Cancel,
     Default,
 }
 
 impl Hint {
+    const ALL: [Self; 6] = [
+        Self::Confirm,
+        Self::Rebind,
+        Self::Clear,
+        Self::Return,
+        Self::Cancel,
+        Self::Default,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::Confirm => "Confirm",
             Self::Rebind => "Rebind action",
-            Self::Return => "Return",
+            Self::Clear => "Clear",
+            Self::Return | Self::Cancel => "Return",
             Self::Default => "Default",
         }
     }
@@ -134,7 +148,9 @@ impl Hint {
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
+            Self::Clear => "Y",
             Self::Return => "B",
+            Self::Cancel => "Start",
             Self::Default => "X",
         }
     }
@@ -143,7 +159,9 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
+            Self::Clear => 403,
             Self::Return => 401,
+            Self::Cancel => 407,
             Self::Default => 402,
         }
     }
@@ -174,7 +192,7 @@ pub fn hint_at(hints: &[PlacedHint], [x, y]: [f32; 2], size: (u32, u32)) -> Opti
 /// The game's pictures of its menus.
 #[derive(Debug, Clone)]
 pub struct MenuArt {
-    /// In the order of the constants from [`WINDOW`] to [`CHECK`], then the
+    /// In the order of the constants from [`WINDOW`] to [`WAIT_RING`], then the
     /// buttons.
     textures: Vec<RgbaImage>,
     /// The textures of the pictures of buttons and keys, by their number.
@@ -223,30 +241,37 @@ pub(crate) const TITLE: usize = 19;
 pub(crate) const GUIDE: usize = 20;
 /// The mark of what is chosen in a list.
 pub(crate) const CHECK: usize = 21;
+/// `cmn_plt_cmnwin`: the window of a question.
+pub(crate) const DIALOG: usize = 22;
+/// The ring of light of a window that waits: the ring, its shadow and its
+/// outline below each other.
+pub(crate) const WAIT_RING: usize = 23;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
-    pub const PATHS: [&'static str; 7] = [
+    pub const PATHS: [&'static str; 8] = [
         "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
         "data/ui/iggy/BTNGUIDE.iggytex",
         "data/ui/iggy/OPTION.iggytex",
         "data/ui/iggy/CMNTITLE_BATTLE_en.iggytex",
         "data/ui/iggy/GUIDEWINDOW.iggytex",
         "data/ui/iggy/OPTION_LIST.iggytex",
+        "data/ui/iggy/CMNWIN.iggytex",
         "data/ui/sprite/COMMAND_en.emb",
     ];
     /// The textures of the movies' files, in the order of the constants.
-    const MOVIE_TEXTURES: [&'static [usize]; 6] = [
+    const MOVIE_TEXTURES: [&'static [usize]; 7] = [
         &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21],
         &[0],
         &[12],
         &[7, 5, 6, 8, 3, 9],
         &[0],
         &[0],
+        &[0, 1],
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 7]) -> Result<Self, String> {
+    pub fn parse(files: [&[u8]; 8]) -> Result<Self, String> {
         let [movies @ .., command] = files;
         let mut textures = Vec::new();
         for ((file, indices), path) in movies.iter().zip(Self::MOVIE_TEXTURES).zip(Self::PATHS) {
@@ -254,7 +279,7 @@ impl MenuArt {
             textures.extend(part);
         }
         let mut buttons = HashMap::new();
-        let failed = |e: String| format!("{}: {e}", Self::PATHS[6]);
+        let failed = |e: String| format!("{}: {e}", Self::PATHS[7]);
         let command = Emb::parse(command).map_err(|e| failed(e.to_string()))?;
         for entry in &command.entries {
             if let Some(number) = entry.name.as_deref().and_then(button_number) {
@@ -263,7 +288,7 @@ impl MenuArt {
                 textures.push(image);
             }
         }
-        for hint in [Hint::Confirm, Hint::Return, Hint::Default] {
+        for hint in Hint::ALL {
             if !buttons.contains_key(&hint.picture()) {
                 return Err(failed(format!("no picture of {}", hint.button())));
             }
@@ -468,9 +493,15 @@ fn hint_sprites(hints: &[PlacedHint], buttons: &Buttons, size: (u32, u32)) -> Ve
     sprites
 }
 
+/// How far the light of what is selected is on its way from its first look to
+/// its second and back.
+pub(crate) fn pulse_share(seconds: f32) -> f32 {
+    0.5 - 0.5 * (seconds / PULSE_SECONDS * TAU).cos()
+}
+
 /// What is added to the selected item this long after it was selected.
 fn pulse(seconds: f32) -> [f32; 4] {
-    let share = 0.5 - 0.5 * (seconds / PULSE_SECONDS * TAU).cos();
+    let share = pulse_share(seconds);
     std::array::from_fn(|i| PULSE[0][i] + (PULSE[1][i] - PULSE[0][i]) * share)
 }
 
@@ -694,8 +725,14 @@ impl MenuPass {
         self.motion.page().is_none()
     }
 
-    /// Draws everything but the text, which it returns. `width` says how wide
-    /// a line of a size is.
+    /// The menu's layers from back to front. `width` says how wide a line of a
+    /// size is.
+    pub fn layers(&self, size: (u32, u32), width: impl Fn(&str, f32) -> f32) -> Vec<MenuLayer> {
+        layers(&self.motion, self.buttons.as_ref(), size, width)
+    }
+
+    /// Draws the pictures of one layer. The next one needs another submission,
+    /// because it uses the same buffer.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -703,55 +740,70 @@ impl MenuPass {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
-        width: impl Fn(&str, f32) -> f32,
-    ) -> Vec<HudText> {
-        let (sprites, text) = drawing(&self.motion, self.buttons.as_ref(), size, width);
-        (self.sprites).draw(device, queue, encoder, target, size, &sprites);
-        text
+        layer: &MenuLayer,
+    ) {
+        (self.sprites).draw(device, queue, encoder, target, size, &layer.sprites);
     }
 }
 
-/// The pictures of the menu from back to front, and its text.
-fn drawing(
+/// Pictures from back to front, and the text over them.
+#[derive(Default)]
+pub struct MenuLayer {
+    sprites: Vec<Sprite>,
+    pub text: Vec<HudText>,
+}
+
+/// The menu, and over it the window of a question and the hints.
+fn layers(
     motion: &MenuMotion,
     buttons: Option<&Buttons>,
     size: (u32, u32),
     width: impl Fn(&str, f32) -> f32,
-) -> (Vec<Sprite>, Vec<HudText>) {
-    let (mut sprites, mut text) = (Vec::new(), Vec::new());
-    let mut add = |mut new: Vec<Sprite>, mut new_text: Vec<HudText>, side, pose: Pose| {
+) -> Vec<MenuLayer> {
+    let mut layers = vec![MenuLayer::default()];
+    let add = |layers: &mut Vec<MenuLayer>,
+               mut new: Vec<Sprite>,
+               mut new_text: Vec<HudText>,
+               side,
+               pose: Pose| {
         pose.sprites(&mut new, MIDDLE, side, size);
         pose.text(&mut new_text, MIDDLE);
-        sprites.extend(new);
-        text.extend(new_text);
+        if let Some(layer) = layers.last_mut() {
+            layer.sprites.extend(new);
+            layer.text.extend(new_text);
+        }
     };
     let moves = motion.moves();
     if let Some(pose) = motion.dim() {
-        add(vec![dim(size)], vec![], Side::Center, pose);
+        add(&mut layers, vec![dim(size)], vec![], Side::Center, pose);
     }
     if let Some(moment) = motion.title() {
         let title = match buttons {
             Some(_) => options::title_sprites(size, moves.seconds, moment),
             None => vec![],
         };
-        add(title, vec![], Side::Top, Pose::STILL);
+        add(&mut layers, title, vec![], Side::Top, Pose::STILL);
         if buttons.is_none() {
             let pose = moment.pose(&FADE);
-            add(vec![], vec![options::title_text()], Side::Top, pose);
+            add(
+                &mut layers,
+                vec![],
+                vec![options::title_text()],
+                Side::Top,
+                pose,
+            );
         }
         let strip = options::guide_sprites(size, buttons.is_some());
-        add(strip, vec![], Side::Top, moment.pose(&FADE));
+        add(&mut layers, strip, vec![], Side::Top, moment.pose(&FADE));
     }
     if let Some((name, pose)) = motion.subtitle() {
-        add(vec![], vec![options::subtitle_text(name)], Side::Top, pose);
-    }
-    if let Some((description, alpha)) = motion.description() {
-        let line = options::description_text(description);
-        let pose = Pose {
-            alpha,
-            ..Pose::STILL
-        };
-        add(vec![], vec![line], Side::Top, pose);
+        add(
+            &mut layers,
+            vec![],
+            vec![options::subtitle_text(name)],
+            Side::Top,
+            pose,
+        );
     }
     if let Some((page, moment)) = motion.page() {
         let (sprites, side, motion) = match page {
@@ -774,15 +826,47 @@ fn drawing(
             Page::Menu(menu) => menu.text(),
             Page::Options(options) => options.text(buttons),
         };
-        add(sprites, text, side, moment.pose(motion));
+        add(&mut layers, sprites, text, side, moment.pose(motion));
+    }
+    if let Some((dialog, pose, answered_for)) = motion.dialog() {
+        layers.push(MenuLayer::default());
+        let still = Pose { scale: 1.0, ..pose };
+        add(
+            &mut layers,
+            vec![dialog::dim(size)],
+            vec![],
+            Side::Center,
+            still,
+        );
+        let text_width = dialog.width(&width);
+        let sprites = match buttons {
+            Some(_) => dialog.art_sprites(text_width, size, moves.seconds, answered_for),
+            None => dialog.plain_sprites(text_width, size, answered_for),
+        };
+        add(
+            &mut layers,
+            sprites,
+            dialog.text(text_width),
+            Side::Center,
+            pose,
+        );
+    }
+    // A question does not darken the description, as in the game.
+    if let Some((description, alpha)) = motion.description() {
+        let line = options::description_text(description);
+        let pose = Pose {
+            alpha,
+            ..Pose::STILL
+        };
+        add(&mut layers, vec![], vec![line], Side::Top, pose);
     }
     if let Some((hints, pose)) = motion.hints() {
         let hints = place_hints(hints, width);
         let sprites = buttons.map_or(vec![], |buttons| hint_sprites(&hints, buttons, size));
         let text = hint_text(&hints, buttons.is_some());
-        add(sprites, text, Side::Right, pose);
+        add(&mut layers, sprites, text, Side::Right, pose);
     }
-    (sprites, text)
+    layers
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
 use bytemuck::{Pod, Zeroable};
 use toki_sim::input::{buttons, pad};
 use toki_sim::pad::{Action, Press};
-use toki_sim::{BattleWorld, Fighter, HEALTH_SHOWN};
+use toki_sim::{BattleWorld, ButtonMap, Fighter, HEALTH_SHOWN};
 
 use crate::hud_font::{ATLAS_SIZE, CAPITALS, HudFont};
 
@@ -171,7 +171,8 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
 
 /// The skill on each button, while a skill button is held: what
 /// [`crate::skill_palette`] shows, for when its art is missing.
-pub fn skill_menu(f: &Fighter) -> Option<HudText> {
+/// `own` is as in [`pad_button`].
+pub fn skill_menu(f: &Fighter, own: Option<&ButtonMap>) -> Option<HudText> {
     let held = f.command.pad_output().buttons;
     if held & (buttons::SKILL_MOD | buttons::ULT_MOD) == 0 {
         return None;
@@ -184,7 +185,7 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
             plain
         };
         let name = skills[slot].as_ref().map_or("", |s| s.name.as_str());
-        format!("{} - {name}", button_name(f, action))
+        format!("{} - {name}", button_name(f, action, own))
     });
     Some(HudText {
         place: SKILL_PLACE,
@@ -195,16 +196,26 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     })
 }
 
-/// The pad button that a fighter's layout has an action on, 0 for none.
-pub(crate) fn pad_button(f: &Fighter, action: Action) -> u32 {
+/// The pad button that an action is on, 0 for none: in `own`, the buttons of
+/// the player at this screen, or else in the fighter's layout.
+pub(crate) fn pad_button(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> u32 {
+    if let Some(own) = own {
+        return match action {
+            Action::Light => own.light,
+            Action::Heavy => own.heavy,
+            Action::KiBlast => own.ki_blast,
+            Action::Jump => own.jump,
+            _ => 0,
+        };
+    }
     let layout = f.command.pad_layout();
     let mut bound = layout.bindings().iter();
     let pad = bound.find(|b| b.action == action && b.press == Press::Held);
     pad.map_or(0, |b| b.pad)
 }
 
-fn button_name(f: &Fighter, action: Action) -> &'static str {
-    match pad_button(f, action) {
+fn button_name(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> &'static str {
+    match pad_button(f, action, own) {
         pad::SOUTH => "A",
         pad::EAST => "B",
         pad::WEST => "X",
@@ -626,7 +637,7 @@ mod tests {
     fn skills_show_while_their_button_is_held() {
         let menu = |held| {
             let world = skilled(held);
-            skill_menu(&world.fighters[0]).map(|b| b.lines)
+            skill_menu(&world.fighters[0], None).map(|b| b.lines)
         };
         assert_eq!(menu(0), None);
         assert_eq!(menu(pad::LT), None);
@@ -641,7 +652,7 @@ mod tests {
     fn text_keeps_to_its_corner_at_every_size() {
         let world = skilled(pad::RT);
         let mut text = battle_text(&world, 0);
-        text.extend(skill_menu(&world.fighters[0]));
+        text.extend(skill_menu(&world.fighters[0], None));
         assert_eq!(text.len(), 3);
         let font = HudFont::new();
         for (width, height) in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)] {

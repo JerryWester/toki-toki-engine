@@ -19,7 +19,6 @@ use toki_sim::{
     FlickAssist, PadLayout, script,
 };
 
-use crate::controls::ControlSettings;
 use crate::options::Settings;
 use crate::pause::{PauseMenu, Press};
 use crate::{set_up_battle, stage_loader, upload_bundle};
@@ -36,7 +35,7 @@ Several ticks save out_N.png each; the sound goes up to the last. --distance put
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
-a, b and x for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
+a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.";
 
 struct Options {
@@ -74,6 +73,7 @@ fn presses(text: &str) -> Result<(Vec<Press>, u32), Error> {
             'a' => Press::Confirm,
             'b' => Press::Back,
             'x' => Press::Default,
+            'y' => Press::Clear,
             _ => return Err(format!("{letter} is not a press").into()),
         })
     };
@@ -83,7 +83,7 @@ fn presses(text: &str) -> Result<(Vec<Press>, u32), Error> {
 
 /// Shows the menu after these presses, so many frames after the last one.
 fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &mut f32) {
-    let mut menu = PauseMenu::new(true, &ControlSettings::default(), &Settings::default());
+    let mut menu = PauseMenu::new(true, &Settings::default());
     let mut run = |page: Option<Page>, frames: u32| {
         for _ in 0..=frames {
             renderer.set_menu(page.clone(), *seconds);
@@ -94,7 +94,7 @@ fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &
     let mut page = Some(menu.view());
     for press in presses {
         run(page, SETTLED);
-        page = match menu.press(*press) {
+        page = match menu.tap_pad(*press) {
             Some(_) => None,
             None => Some(menu.view()),
         };

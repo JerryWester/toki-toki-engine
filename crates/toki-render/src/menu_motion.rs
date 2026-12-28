@@ -9,7 +9,7 @@ use toki_formats::ems::Sprite;
 
 use crate::hud::{HudPlace, HudText, Side, layout_scale, to_screen};
 use crate::menu::{Hint, Page};
-use crate::options::Pushed;
+use crate::options::{Dialog, Pushed};
 
 const FRAMES: f32 = 60.0;
 
@@ -287,6 +287,10 @@ pub(crate) struct MenuMotion {
     hints: Layer<(&'static str, Vec<Hint>)>,
     /// The description, and since when it is there.
     description: (&'static str, f32),
+    /// The window with a question over the page.
+    dialog: Layer<Dialog>,
+    /// Since when its answer is selected.
+    answered: f32,
     /// The selected item, and since when.
     selected: Option<((&'static str, usize), f32)>,
     /// The arrow that was pushed last, and when.
@@ -348,6 +352,14 @@ impl MenuMotion {
         let hints = page.map(|page| (page.name(), page.hints().to_vec()));
         self.hints.update(hints, |a, b| a.0 == b.0, seconds);
 
+        let dialog = options.and_then(|options| options.dialog);
+        let answer = |layer: &Layer<Dialog>| layer.shown.as_ref().map(|(d, _)| d.answer);
+        let before = answer(&self.dialog);
+        self.dialog.update(dialog, |a, b| a.text == b.text, seconds);
+        if answer(&self.dialog) != before {
+            self.answered = seconds;
+        }
+
         if let Some(options) = options {
             if options.description != self.description.0 || self.title.is_leaving {
                 self.description = (options.description, seconds);
@@ -371,6 +383,15 @@ impl MenuMotion {
 
     pub fn page(&self) -> Option<(&Page, Moment)> {
         self.page.get(self.seconds)
+    }
+
+    /// The window over the page, and seconds since its answer was selected.
+    pub fn dialog(&self) -> Option<(&Dialog, Pose, f32)> {
+        let (dialog, moment) = self.dialog.get(self.seconds)?;
+        // One that waits for a key is gone at once, as in the game.
+        let is_gone = moment.is_leaving && dialog.answer.is_none();
+        let pose = moment.pose(&WINDOW);
+        (!is_gone).then_some((dialog, pose, self.seconds - self.answered))
     }
 
     pub fn dim(&self) -> Option<Pose> {
@@ -418,7 +439,7 @@ impl MenuMotion {
 mod tests {
     use super::*;
     use crate::menu::Menu;
-    use crate::options::{Kind, Options};
+    use crate::options::{Answer, Kind, Options};
 
     fn menu() -> Page {
         Page::Menu(Menu {
@@ -438,6 +459,7 @@ mod tests {
             description: subtitle,
             hints: vec![Hint::Return],
             pushed: None,
+            dialog: None,
         })
     }
 
@@ -539,5 +561,33 @@ mod tests {
         assert_eq!(motion.moves().arrow(1, false).0, 0.0);
         run(&mut motion, Some(&push(2)), 4);
         assert!(motion.moves().arrow(1, false).0 < -5.0);
+    }
+
+    #[test]
+    fn a_question_grows_over_its_page() {
+        let asking = |text, answer| {
+            let mut page = options("One");
+            if let Page::Options(options) = &mut page {
+                options.dialog = Some(Dialog { text, answer });
+            }
+            page
+        };
+        let mut motion = MenuMotion::default();
+        run(&mut motion, Some(&options("One")), 30);
+        assert!(motion.dialog().is_none());
+        run(&mut motion, Some(&asking("Which?", None)), 1);
+        assert_eq!(motion.dialog().unwrap().1.alpha, 0.0);
+        run(&mut motion, Some(&asking("Which?", None)), 30);
+        assert_eq!(motion.dialog().unwrap().1, Pose::STILL);
+        let sure = asking("Sure?", Some(Answer::Yes));
+        run(&mut motion, Some(&sure), 1);
+        assert!(motion.dialog().is_none());
+        run(&mut motion, Some(&sure), 30);
+        assert_eq!(motion.dialog().unwrap().0.text, "Sure?");
+        assert_eq!(page_pose(&motion), ("One", Pose::STILL));
+        run(&mut motion, Some(&options("One")), 3);
+        assert!(motion.dialog().unwrap().1.alpha < 1.0);
+        run(&mut motion, Some(&options("One")), 6);
+        assert!(motion.dialog().is_none());
     }
 }

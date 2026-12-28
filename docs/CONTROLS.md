@@ -2,19 +2,19 @@
 
 Input goes through two layers:
 
-1. **Device to pad** (`crates/toki-app/src/controls.rs`). Keyboard keys and
-   gamepad buttons set *pad* bits (`toki_sim::input::pad`: south/east/west/north,
-   LB/RB/LT/RT, stick clicks, D-pad, start/select, and four extra buttons for
-   keys or back paddles). Only these bits go into `PlayerInput`, which is what
-   rollback netcode sends. This layer is local to your machine.
+1. **Device to function** (`crates/toki-app/src/controls.rs`). Keyboard keys,
+   mouse buttons and pad buttons are bound to functions such as "jump". This
+   is the layer you change, in the options or in `controls.cfg`. It is local to
+   your machine and can change in the middle of a battle, also online.
    Pads go through gilrs, whose mapping table can be wrong for a pad on
    Windows (`misnumbered_right_stick`). The log names the pad in use.
-2. **Pad to game** (`crates/toki-sim/src/pad.rs`). The player's `PadLayout`
-   turns pad bits into the BCM buttons `Command` reads, the way the game's
+2. **Function to game** (`crates/toki-sim/src/pad.rs`). Each function has a fixed
+   *pad* bit (`toki_sim::input::pad`), and only these bits go into `PlayerInput`,
+   which is what rollback netcode sends. A `PadLayout`, the same for everyone,
+   turns them into the BCM buttons `Command` reads, the way the game's
    `CommandPadButton` objects (`Command::m_padD48`) do. This is where the left
    trigger's context rule (with RT it is the ultimate menu) lives, inside the
-   deterministic sim. A layout is part of match setup: online, both peers must
-   use the same layouts.
+   deterministic sim.
 
 ## Defaults
 
@@ -50,11 +50,11 @@ the free camera, the pause menu or another window lets it go.
 goes back one page and Start closes everything. The battle and its sounds stand
 still meanwhile; the music and the menu's own sounds play on.
 
-| | Move | Change a value | Confirm | Return | Default |
-| --- | --- | --- | --- | --- | --- |
-| Mouse | Point at an item, wheel for long lists | Click its arrows or its bar | Left click | Right click | Click the hint |
-| Keyboard | `W` / `S`, up / down arrows | `A` / `D`, left / right arrows | `Enter`, `Space` | `Esc`, `Backspace` | `X` |
-| Pad | D-pad, left stick | D-pad, left stick | A | B | X |
+| | Move | Change a value | Confirm | Return | Default | Clear a binding |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mouse | Point at an item, wheel for long lists | Click its arrows or its bar | Left click | Right click | Click the hint | Click the hint |
+| Keyboard | `W` / `S`, up / down arrows | `A` / `D`, left / right arrows | `Enter`, `Space` | `Esc`, `Backspace` | `X` | `Delete` |
+| Pad | D-pad, left stick | D-pad, left stick | A | B | X | Y |
 
 All hints at the bottom right can be clicked.
 
@@ -63,17 +63,34 @@ All hints at the bottom right can be clicked.
   recorded or played back.
 - **Options** has three of the game's pages. The camera's direction and speed and
   the volumes of music, effects and voices work at once and are saved
-  (see [Saved options](#saved-options)). The page of the controls shows your buttons and keys but can't
-  change them yet: use `controls.cfg`.
+  (see [Saved options](#saved-options)). For the controls, see
+  [Changing the controls](#changing-the-controls).
 - **Close Game** is only in the desktop build.
 
 The hints at the bottom right show the Xbox pad's buttons, whichever device you
 use.
 
-These keys and buttons are fixed. Start always opens the menu, so don't bind it
-to anything else. Online the battle goes on behind the menu, and your fighter
+These keys and buttons are fixed. Online the battle goes on behind the menu, and your fighter
 stands still. In a browser, `Esc` first makes the browser let go of the mouse,
 which opens the menu.
+
+## Changing the controls
+
+Options, Control Settings has a page for the keyboard and the mouse and one for
+the controller. Confirm an action, then press the key or button that it should
+have:
+
+- If another action has it, the menu asks first. After Yes that action has none.
+- Clear (Y or `Delete`) leaves an action without a key or button. The game does
+  not allow that.
+- Default puts the page back to the game's own controls, after a question.
+- `Esc` cancels. So does Start for a controller button, and B for a key.
+- The keys for moving and for menus and views can't be assigned: `W` `A` `S` `D`,
+  the arrows, `Esc`, `M`, `Tab`, `Home` and `PageUp` / `PageDown`. Nor
+  can Start on a controller.
+
+Light and heavy stamina breaks in one press are at the end of the list. They have
+no controller button at first. Actions that the engine lacks are not listed.
 
 ## Skills
 
@@ -106,7 +123,12 @@ camera_invert_y = no
 music_volume = 5       # 0 to 5
 sfx_volume = 5
 voice_volume = 5
+jump = a               # a pad button, or none
+jump_key = Space       # a key, several with commas, or none
 ```
+
+The names of the actions, buttons and keys are those of
+[`controls.cfg`](#controlscfg).
 
 It only has the options you changed, and they win over `controls.cfg`. The
 variables under [Sound](#sound) win over both, for that run. Delete the file to
@@ -152,8 +174,8 @@ lock-on target). Held through it, the dash continues until the stick returns
 to neutral. So the tap/hold threshold is the length of the start animation,
 not a setting.
 
-Rebinding `boost_step` moves both rules to the new button, and the ultimate
-menu follows `skill_menu`.
+A new button for `boost_step` takes both rules with it, and the ultimate menu
+follows `skill_menu`.
 
 The keyboard has a key for each, as in the game: `boost` (left Shift) is only
 ever boost and `ultimate_menu` (`R`) works without `skill_menu`.
@@ -168,7 +190,7 @@ land within about 4 frames. Two assists, both off by default:
 - `flick_assist = lenient`: the flick counts for 10 frames after the stick
   leaves neutral, and needs only 3 neutral frames before it.
 - `stamina_break_light` / `stamina_break_heavy` buttons (keyboard `Y` / `H`,
-  pad `extra1` / `extra2`): one press is a forward flick plus the attack. The
+  none on a pad until you choose one): one press is a forward flick plus the attack. The
   flick points at the character's facing, so it needs a lock-on target like
   the stick version. `flick_forward` binds a flick on its own, to combine
   with any attack button.
@@ -214,7 +236,7 @@ ultimate_menu = extra3
 descend = ls
 lock_on = rb
 switch_target = none
-stamina_break_light = extra1
+stamina_break_light = extra1   # like none: no real pad has it
 stamina_break_heavy = extra2
 flick_forward = none
 scouter = dpad_left
@@ -228,7 +250,10 @@ camera_speed = 5
 camera_invert_x = no
 camera_invert_y = no
 
-# Keys to pad buttons (winit KeyCode names, or MouseLeft, MouseRight,
+# A key for a function, or several with commas, or none
+jump_key = Space
+
+# Or keys for whatever is on a pad button above (winit KeyCode names, or MouseLeft, MouseRight,
 # MouseMiddle, MouseBack, MouseForward). The first `key` line
 # replaces the whole default keyboard map.
 key MouseLeft = x
