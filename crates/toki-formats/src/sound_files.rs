@@ -48,6 +48,11 @@ pub fn voice_bank(name: &str, language: VoiceLanguage) -> Option<String> {
     (!name.is_empty()).then(|| format!("VOX/Battle/Chara/{folder}{name}"))
 }
 
+/// The bank whose cue 1 the options play when the volume of the voices changes.
+pub fn voice_sample(language: VoiceLanguage) -> String {
+    format!("VOX/Sys/{}CAS_ALL_VOX", language.folder())
+}
+
 /// What the names of a skill's banks have in common: `CAR_BTL_S000_KMH_`.
 fn skill_stem(skill: &SkillSpec, kind: &str) -> String {
     let kind = &kind[..1];

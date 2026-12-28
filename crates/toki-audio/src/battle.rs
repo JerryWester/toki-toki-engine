@@ -15,7 +15,7 @@ use toki_formats::collision::layer;
 use toki_sim::mob_action::{MobAction, Trigger, item_trigger};
 use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 
-use crate::mixer::{Handle, Listener, Player};
+use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
 use crate::plan::BattleBanks;
 
@@ -122,6 +122,26 @@ impl Locks {
     }
 }
 
+/// Sounds of the menus: their cues in `CAR_SYS_CMN`. The game's movies ask for
+/// them by these numbers (`playSe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuSound {
+    Confirm = 0,
+    Cancel = 1,
+    /// What was pressed can't be used.
+    Refuse = 2,
+    /// Another item is selected, or a value changes.
+    Move = 3,
+    /// Goku says how loud the voices are. Not in that bank: cue 1 of
+    /// [`toki_formats::sound_files::voice_sample`].
+    Voice = 100,
+}
+
+pub const VOICE_SAMPLE: u32 = 1;
+/// Measured in footage: next to the menu's other sounds, the game plays it this
+/// much quieter than it is stored.
+const VOICE_SAMPLE_VOLUME: f32 = 0.1;
+
 /// Plays the sounds of a battle.
 #[derive(Debug)]
 pub struct BattleSound {
@@ -129,6 +149,7 @@ pub struct BattleSound {
     banks: BattleBanks,
     fighters: HashMap<u32, Watched>,
     lock_sound: Option<Handle>,
+    voice_sample: Option<Handle>,
     /// As of the last tick, if there was one.
     locks: Option<Locks>,
     last_tick: Option<u64>,
@@ -145,6 +166,7 @@ impl BattleSound {
             banks: BattleBanks::default(),
             fighters: HashMap::new(),
             lock_sound: None,
+            voice_sample: None,
             locks: None,
             last_tick: None,
             hits: VecDeque::new(),
@@ -190,6 +212,29 @@ impl BattleSound {
         self.shots.clear();
         self.last_tick = None;
         self.locks = None;
+    }
+
+    /// Plays a sound of the menus, also while the battle is paused. It is
+    /// silent until the first battle is loaded.
+    pub fn play_menu(&mut self, sound: MenuSound) {
+        if sound == MenuSound::Voice {
+            // It starts over with every step (`MenuOptionHud::OnVolumeSample`).
+            if let Some(last) = self.voice_sample.take() {
+                last.stop(0.0);
+            }
+            let how = MenuCue {
+                volume: VOICE_SAMPLE_VOLUME,
+                category: Some(category::STORY_VOICE),
+            };
+            let bank = self.banks.voice_sample.as_ref();
+            self.voice_sample = bank.map(|bank| self.player.play_in_menu(bank, VOICE_SAMPLE, how));
+        } else if let Some(bank) = &self.banks.common.system {
+            let how = MenuCue {
+                volume: 1.0,
+                category: None,
+            };
+            self.player.play_in_menu(bank, sound as u32, how);
+        }
     }
 
     /// Where the camera is and looks, once per frame.

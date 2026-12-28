@@ -449,7 +449,8 @@ impl App {
     }
 
     fn open_pause_menu(&mut self) {
-        let menu = PauseMenu::new(self.can_restart(), &self.controls, &self.settings);
+        let mut menu = PauseMenu::new(self.can_restart(), &self.controls, &self.settings);
+        self.sound.play_menu(menu.take_sounds());
         if let Some(window) = &self.window {
             let size = window.inner_size();
             let [x, y] = menu::cursor_place(0, menu.len(), size.into());
@@ -492,7 +493,15 @@ impl App {
         }
     }
 
-    /// Takes over what changed in the options.
+    /// Takes over what changed in the options, and plays the menu's sounds.
+    fn note_menu(&mut self) {
+        self.apply_settings();
+        if let Some(menu) = &mut self.pause_menu {
+            // With the new volumes.
+            self.sound.play_menu(menu.take_sounds());
+        }
+    }
+
     fn apply_settings(&mut self) {
         let Some(menu) = &self.pause_menu else {
             return;
@@ -525,6 +534,7 @@ impl App {
         {
             menu.point(place, size);
         }
+        self.note_menu();
     }
 
     fn click_in_menu(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
@@ -539,7 +549,7 @@ impl App {
             (MouseButton::Right, _) => menu.press(Press::Back),
             _ => None,
         };
-        self.apply_settings();
+        self.note_menu();
         if let Some(choice) = choice {
             self.choose(choice, event_loop);
         }
@@ -558,7 +568,7 @@ impl App {
             menu.set_can_restart(can_restart);
         }
         let result = self.pad_watch.work(pad, seconds, self.pause_menu.as_mut());
-        self.apply_settings();
+        self.note_menu();
         match result {
             PadResult::Nothing => {}
             PadResult::Open => self.open_pause_menu(),
@@ -1476,7 +1486,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     if let Some(menu) = &mut self.pause_menu {
                         let choice = menu.press_key(code, repeat);
-                        self.apply_settings();
+                        self.note_menu();
                         if let Some(choice) = choice {
                             self.choose(choice, event_loop);
                         }
@@ -1536,7 +1546,8 @@ impl ApplicationHandler<AppEvent> for App {
 
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.set_menu(self.pause_menu.as_ref().map(PauseMenu::view));
+                    let page = self.pause_menu.as_ref().map(PauseMenu::view);
+                    renderer.set_menu(page, wall_elapsed);
                     renderer.render(&self.world, &self.camera, self.local_player, wall_elapsed);
                 }
 

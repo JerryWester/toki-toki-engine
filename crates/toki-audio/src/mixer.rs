@@ -91,6 +91,14 @@ enum Command {
     Hold(bool),
 }
 
+/// How a menu plays a cue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuCue {
+    pub volume: f32,
+    /// In place of the cue's own, if it has none.
+    pub category: Option<u32>,
+}
+
 #[derive(Debug)]
 struct Request {
     id: u64,
@@ -98,6 +106,8 @@ struct Request {
     cue: u32,
     /// Without one it is heard the same everywhere.
     place: Option<Vec3>,
+    /// A menu's sounds play on while the others are held.
+    menu: Option<MenuCue>,
     /// Cues act only on those of the same source.
     source: u32,
     over: Arc<AtomicBool>,
@@ -137,6 +147,22 @@ impl Player {
     /// Plays a cue. `source` is who makes it: a cue that stops others only
     /// stops those of the same source.
     pub fn play(&self, bank: &Arc<Bank>, cue: u32, place: Option<Vec3>, source: u32) -> Handle {
+        self.request(bank, cue, place, source, None)
+    }
+
+    /// Plays a cue of a menu, also while the battle's sounds are held.
+    pub fn play_in_menu(&self, bank: &Arc<Bank>, cue: u32, how: MenuCue) -> Handle {
+        self.request(bank, cue, None, u32::MAX, Some(how))
+    }
+
+    fn request(
+        &self,
+        bank: &Arc<Bank>,
+        cue: u32,
+        place: Option<Vec3>,
+        source: u32,
+        menu: Option<MenuCue>,
+    ) -> Handle {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let found = bank.sheet.cue(cue);
         match found {
@@ -150,6 +176,7 @@ impl Player {
                 bank: bank.clone(),
                 cue,
                 place,
+                menu,
                 source,
                 over: over.clone(),
             };
@@ -247,6 +274,7 @@ struct Sound {
     bank: Arc<Bank>,
     cue: u32,
     place: Option<Place>,
+    is_menu: bool,
     source: u32,
     over: Arc<AtomicBool>,
     category: Option<u32>,
@@ -323,8 +351,9 @@ impl Mixer {
         // Set aside, sounds neither play nor move on. The ones that something
         // stops meanwhile still have to fade out.
         if self.is_held {
-            let stands_still =
-                |s: &mut Sound| s.category != Some(category::MUSIC) && s.fade.is_none();
+            let stands_still = |s: &mut Sound| {
+                s.category != Some(category::MUSIC) && s.fade.is_none() && !s.is_menu
+            };
             self.held = self.sounds.extract_if(.., stands_still).collect();
         }
         out.fill(0.0);
@@ -344,6 +373,13 @@ impl Mixer {
             Command::Play(r) => {
                 let place = r.place.map(|at| self.place(at));
                 self.start(Some(r.id), r.bank, r.cue, place, r.source, r.over);
+                if let Some(s) = self.sounds.last_mut().filter(|s| s.id == Some(r.id))
+                    && let Some(menu) = r.menu
+                {
+                    s.is_menu = true;
+                    s.volume *= menu.volume;
+                    s.category = s.category.or(menu.category);
+                }
             }
             Command::Move(id, at) => {
                 let place = self.place(at);
@@ -431,6 +467,7 @@ impl Mixer {
             id,
             cue: number,
             place,
+            is_menu: false,
             source,
             over,
             category: params.category,
@@ -1029,6 +1066,18 @@ pub(crate) mod tests {
         assert!(!silent(&render(&mut mixer, SECOND / 2)));
         render(&mut mixer, 2 * SECOND);
         assert_eq!(mixer.playing(), 1);
+        // A menu can be heard too.
+        let press = player.play_in_menu(
+            &bank,
+            1,
+            MenuCue {
+                volume: 0.5,
+                category: None,
+            },
+        );
+        assert!(!silent(&render(&mut mixer, SECOND / 2)));
+        render(&mut mixer, SECOND);
+        assert!(press.is_over() && !hit.is_over());
 
         player.hold(false);
         assert!(!silent(&render(&mut mixer, SECOND / 4)));

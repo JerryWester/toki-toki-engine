@@ -49,6 +49,8 @@ pub struct BattleBanks {
     pub common: CommonBanks,
     pub stage: Option<Arc<Bank>>,
     pub music: Option<(Arc<Bank>, u32)>,
+    /// What the options play for the volume of the voices.
+    pub voice_sample: Option<Arc<Bank>>,
     pub fighters: HashMap<u32, FighterBanks>,
 }
 
@@ -121,6 +123,7 @@ impl SoundPlan {
             },
             stage: get(&self.stage),
             music: music.map(|bank| (bank, self.music)),
+            voice_sample: None,
             fighters: (self.fighters.iter())
                 .map(|f| {
                     let banks = FighterBanks {

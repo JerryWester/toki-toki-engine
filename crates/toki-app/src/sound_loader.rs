@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use toki_audio::bank::{AWB_HEADER, Bank};
+use toki_audio::battle::VOICE_SAMPLE;
 use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
 use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
@@ -80,7 +81,12 @@ pub async fn load(
         plan.banks().len(),
         start.elapsed()
     );
-    plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
+    let sample = sound_files::voice_sample(language);
+    let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
+    BattleBanks {
+        voice_sample: sample.map(Arc::new),
+        ..plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
+    }
 }
 
 /// Many skills have no voice in some language, so a missing bank is no error.

@@ -1,6 +1,6 @@
 //! Sends the sounds of the battle to the speakers.
 
-use toki_audio::battle::BattleSound;
+use toki_audio::battle::{BattleSound, MenuSound};
 use toki_audio::mixer::{Volumes, mixer};
 
 pub struct GameSound {
@@ -51,6 +51,12 @@ impl GameSound {
             },
             false => self.volumes,
         });
+    }
+
+    pub fn play_menu(&mut self, sounds: Vec<MenuSound>) {
+        for sound in sounds {
+            self.battle.play_menu(sound);
+        }
     }
 
     /// A browser only lets a page be heard once someone used it.

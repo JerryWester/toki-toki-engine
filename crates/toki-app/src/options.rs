@@ -5,9 +5,10 @@
 //! rows are placeholders: they can be changed, but nothing listens to them yet
 //! (docs/PLACEHOLDERS.md).
 
+use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_render::menu::Hint;
-use toki_render::options::{Kind, Options, Row, Target, Value};
+use toki_render::options::{Kind, Options, Pushed, Row, Target, Value};
 use toki_sim::input::pad;
 use toki_sim::{ButtonMap, CameraOptions};
 use winit::event::MouseButton;
@@ -491,6 +492,8 @@ pub struct OptionsMenu {
     page: Page,
     /// The selected page while another than the first is open.
     came_from: usize,
+    /// The arrow beside a value that was pushed last.
+    pushed: Option<Pushed>,
     selected: usize,
     first: usize,
     /// Keyboard or controller, in the list of controls.
@@ -511,6 +514,7 @@ impl OptionsMenu {
         Self {
             page: Page::Pages,
             came_from: 0,
+            pushed: None,
             selected: 0,
             first: 0,
             device: 0,
@@ -599,22 +603,28 @@ impl OptionsMenu {
             first: self.first,
             description: self.description(),
             hints: self.page.hints(),
+            pushed: self.pushed,
         }
     }
 
-    pub fn press(&mut self, press: Press, settings: &mut Settings) -> Outcome {
-        match press {
+    /// Says what becomes of the menu, and what the press sounds like.
+    pub fn press(&mut self, press: Press, settings: &mut Settings) -> (Outcome, Option<MenuSound>) {
+        let sound = match press {
             Press::Up => self.step(-1, settings),
             Press::Down => self.step(1, settings),
             Press::Left => self.change(-1, settings),
             Press::Right => self.change(1, settings),
             Press::Confirm => self.confirm(settings),
-            Press::Back if self.page == Page::Pages => return Outcome::Closed,
+            Press::Back if self.page == Page::Pages => {
+                return (Outcome::Closed, Some(MenuSound::Cancel));
+            }
             Press::Back => {
                 self.page = Page::Pages;
                 (self.selected, self.first) = (self.came_from, 0);
+                self.pushed = None;
+                Some(MenuSound::Cancel)
             }
-            Press::Default => {
+            Press::Default if self.page.hints().contains(&Hint::Default) => {
                 let default = Settings::default();
                 for line in self.lines() {
                     match line.setting {
@@ -623,37 +633,38 @@ impl OptionsMenu {
                         Setting::Off(_) => {}
                     }
                 }
+                Some(MenuSound::Confirm)
             }
             // The engine can't play a piece of music on its own yet.
-            Press::Replay => {}
-        }
-        Outcome::Open
+            Press::Default | Press::Replay => None,
+        };
+        (Outcome::Open, sound)
     }
 
     /// The mouse is over this.
-    pub fn hover(&mut self, target: Target) {
+    pub fn hover(&mut self, target: Target) -> Option<MenuSound> {
+        let before = self.selected;
         self.selected = match target {
             Target::Row(row) | Target::Before(row) | Target::After(row) | Target::Parts(row, _) => {
                 row
             }
         };
+        (self.selected != before).then_some(MenuSound::Move)
     }
 
     /// The left mouse button went down on this.
-    pub fn click(&mut self, target: Target, settings: &mut Settings) {
+    pub fn click(&mut self, target: Target, settings: &mut Settings) -> Option<MenuSound> {
         self.hover(target);
         match target {
             Target::Row(_) => self.confirm(settings),
             Target::Before(_) => self.change(-1, settings),
             Target::After(_) => self.change(1, settings),
             Target::Parts(row, parts) => {
-                if let Some(&Line {
-                    setting: Setting::Level(of, least, _),
-                    ..
-                }) = self.lines().get(row)
-                {
-                    *of(settings) = parts.max(least);
-                }
+                let Setting::Level(of, least, _) = self.lines().get(row)?.setting else {
+                    return None;
+                };
+                let before = std::mem::replace(of(settings), parts.max(least));
+                (*of(settings) != before).then_some(MenuSound::Move)
             }
         }
     }
@@ -672,7 +683,7 @@ impl OptionsMenu {
     }
 
     /// Moves the selection, around the ends and past what is off.
-    fn step(&mut self, by: i32, settings: &Settings) {
+    fn step(&mut self, by: i32, settings: &Settings) -> Option<MenuSound> {
         let rows = self.rows(settings);
         let count = rows.len();
         for _ in 0..count {
@@ -683,31 +694,42 @@ impl OptionsMenu {
             }
         }
         self.first = (self.page.kind()).first_shown(self.first, self.selected, count);
+        Some(MenuSound::Move)
     }
 
     /// Changes the value of the selected row.
-    fn change(&mut self, by: i32, settings: &mut Settings) {
+    fn change(&mut self, by: i32, settings: &mut Settings) -> Option<MenuSound> {
         if self.page == Page::Controls {
-            if self.selected == 0 {
-                self.device = 1 - self.device;
-                self.first = 0;
+            if self.selected > 0 {
+                return None;
             }
-            return;
+            self.device = 1 - self.device;
+            self.first = 0;
+        } else {
+            match self.lines().get(self.selected)?.setting {
+                Setting::Switch(of, _) => {
+                    let value = of(settings);
+                    *value = !*value;
+                }
+                Setting::Level(of, least, most) => {
+                    let value = of(settings);
+                    let before = *value;
+                    *value = value.saturating_add_signed(by as i8).clamp(least, most);
+                    // A bar has no arrows to push.
+                    return (*value != before).then_some(MenuSound::Move);
+                }
+                Setting::Off(_) => return None,
+            }
         }
-        match self.lines().get(self.selected).map(|line| &line.setting) {
-            Some(Setting::Switch(of, _)) => {
-                let value = of(settings);
-                *value = !*value;
-            }
-            Some(&Setting::Level(of, least, most)) => {
-                let value = of(settings);
-                *value = value.saturating_add_signed(by as i8).clamp(least, most);
-            }
-            _ => {}
-        }
+        self.pushed = Some(Pushed {
+            row: self.selected,
+            is_after: by > 0,
+            count: self.pushed.map_or(0, |last| last.count.wrapping_add(1)),
+        });
+        Some(MenuSound::Move)
     }
 
-    fn confirm(&mut self, settings: &mut Settings) {
+    fn confirm(&mut self, settings: &mut Settings) -> Option<MenuSound> {
         match self.page {
             Page::Pages => {
                 self.came_from = self.selected;
@@ -721,18 +743,17 @@ impl OptionsMenu {
             }
             Page::Music => settings.battle_music = self.selected,
             // Buttons can't be changed here yet.
-            Page::Controls => {
-                if self.selected == 0 {
-                    self.change(1, settings);
-                }
-            }
+            Page::Controls if self.selected > 0 => return Some(MenuSound::Refuse),
+            Page::Controls => return self.change(1, settings),
             Page::Camera | Page::Game => {
-                let line = self.lines().get(self.selected);
-                if let Some(Setting::Switch(..)) = line.map(|line| &line.setting) {
-                    self.change(1, settings);
-                }
+                return match self.lines().get(self.selected)?.setting {
+                    Setting::Switch(..) => self.change(1, settings),
+                    Setting::Level(..) => None,
+                    Setting::Off(_) => Some(MenuSound::Refuse),
+                };
             }
         }
+        Some(MenuSound::Confirm)
     }
 }
 
@@ -761,9 +782,9 @@ mod tests {
                 menu.selected = selected;
                 assert!(!menu.view(&settings).description.is_empty());
             }
-            assert_eq!(menu.press(Press::Back, &mut settings), Outcome::Open);
+            assert_eq!(menu.press(Press::Back, &mut settings).0, Outcome::Open);
             assert_eq!((menu.page, menu.selected), (Page::Pages, index));
-            assert_eq!(menu.press(Press::Back, &mut settings), Outcome::Closed);
+            assert_eq!(menu.press(Press::Back, &mut settings).0, Outcome::Closed);
         }
     }
 

@@ -13,6 +13,7 @@ use glam::Vec3;
 use toki_formats::png;
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
+use toki_render::menu::Page;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, FIGHTER_HALF_HEIGHT,
     FlickAssist, PadLayout, script,
@@ -25,6 +26,9 @@ use crate::{set_up_battle, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
 
+/// Frames after which nothing in the menu moves any more.
+const SETTLED: u32 = 60;
+
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
     [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--menu PRESSES[,...]]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
@@ -32,7 +36,8 @@ Several ticks save out_N.png each; the sound goes up to the last. --distance put
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
-a, b, x and y for the buttons, - for none. Several save out_menu_N.png each.";
+a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
+after the last press, while the menu still moves.";
 
 struct Options {
     cpk: String,
@@ -45,7 +50,7 @@ struct Options {
     height: Option<f32>,
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
-    menus: Vec<Vec<Press>>,
+    menus: Vec<(Vec<Press>, u32)>,
 }
 
 fn vec3(text: &str) -> Result<Vec3, Error> {
@@ -54,7 +59,12 @@ fn vec3(text: &str) -> Result<Vec3, Error> {
     Ok(v.into())
 }
 
-fn presses(text: &str) -> Result<Vec<Press>, Error> {
+/// Presses in the menu, and frames after the last one.
+fn presses(text: &str) -> Result<(Vec<Press>, u32), Error> {
+    let (text, frames) = match text.split_once('+') {
+        Some((text, frames)) => (text, frames.parse()?),
+        None => (text, SETTLED),
+    };
     let press = |letter| {
         Ok(match letter {
             'u' => Press::Up,
@@ -68,7 +78,29 @@ fn presses(text: &str) -> Result<Vec<Press>, Error> {
             _ => return Err(format!("{letter} is not a press").into()),
         })
     };
-    text.chars().filter(|c| *c != '-').map(press).collect()
+    let presses = text.chars().filter(|c| *c != '-').map(press);
+    Ok((presses.collect::<Result<_, Error>>()?, frames))
+}
+
+/// Shows the menu after these presses, so many frames after the last one.
+fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &mut f32) {
+    let mut menu = PauseMenu::new(true, &ControlSettings::default(), &Settings::default());
+    let mut run = |page: Option<Page>, frames: u32| {
+        for _ in 0..=frames {
+            renderer.set_menu(page.clone(), *seconds);
+            *seconds += 1.0 / 60.0;
+        }
+    };
+    run(None, SETTLED);
+    let mut page = Some(menu.view());
+    for press in presses {
+        run(page, SETTLED);
+        page = match menu.press(*press) {
+            Some(_) => None,
+            None => Some(menu.view()),
+        };
+    }
+    run(page, frames);
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
@@ -227,17 +259,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle);
-    let menus = o.menus.iter().map(|presses| {
-        let mut menu = PauseMenu::new(true, &ControlSettings::default(), &Settings::default());
-        for press in presses {
-            menu.press(*press);
-        }
-        Some(menu.view())
-    });
-    let mut menus: Vec<_> = menus.collect();
+    let mut menus: Vec<_> = o.menus.iter().map(Some).collect();
     if menus.is_empty() {
         menus.push(None);
     }
+    let mut menu_seconds = 0.0;
 
     let feet = world.fighters[0].position - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
@@ -277,7 +303,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 _ => format!("_{}", world.tick),
             };
             for (i, menu) in menus.iter().enumerate() {
-                renderer.set_menu(menu.clone());
+                if let Some((presses, frames)) = menu {
+                    show_menu(&mut renderer, presses, *frames, &mut menu_seconds);
+                }
                 let picture = renderer.render_picture(&world, &camera, 0)?;
                 let menu = match menus[..] {
                     [_] => String::new(),

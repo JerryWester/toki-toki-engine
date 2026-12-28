@@ -13,6 +13,7 @@ pub mod loading;
 pub mod lock_cursor;
 pub mod low_rez;
 pub mod menu;
+mod menu_motion;
 pub mod options;
 pub mod post;
 pub mod reflection;
@@ -512,8 +513,10 @@ impl Renderer {
         }
     }
 
-    /// Shows this menu over the battle from now on, or none.
-    pub fn set_menu(&mut self, menu: Option<Page>) {
+    /// Shows this menu over the battle from now on, or none. `seconds` is a
+    /// clock that also runs while the battle is paused, for the menu's motion.
+    pub fn set_menu(&mut self, menu: Option<Page>, seconds: f32) {
+        self.menu_pass.show(menu.as_ref(), seconds);
         self.menu = menu;
     }
 
@@ -1098,39 +1101,31 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.draw_menu(target, wall_elapsed_seconds);
+        self.draw_menu(target);
     }
 
-    /// Draws the open menu. After the frame was submitted, because the text of
-    /// the HUD and that of the menu use the same buffer.
-    fn draw_menu(&mut self, target: &wgpu::Texture, seconds: f32) {
-        let Some(menu) = &self.menu else {
+    /// Draws the open menu, or the one that leaves. After the frame was
+    /// submitted, because the text of the HUD and that of the menu use the same
+    /// buffer.
+    fn draw_menu(&mut self, target: &wgpu::Texture) {
+        let size = (self.config.width, self.config.height);
+        let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+        let hints = self.menu.as_ref().map_or(&[][..], Page::hints);
+        self.hints = menu::place_hints(hints, width);
+        if self.menu_pass.is_empty() {
             return;
-        };
+        }
         let view = target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.gamma_format),
             ..Default::default()
         });
-        let size = (self.config.width, self.config.height);
         let (device, queue) = (&self.device, &self.queue);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("menu-encoder"),
         });
-        let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
-        let hints = menu::place_hints(menu.hints(), width);
-        let text = (self.menu_pass).draw(
-            device,
-            queue,
-            &mut encoder,
-            &view,
-            size,
-            menu,
-            &hints,
-            seconds,
-        );
+        let text = (self.menu_pass).draw(device, queue, &mut encoder, &view, size, width);
         (self.hud).draw(device, queue, &mut encoder, &view, size, &text);
         self.queue.submit([encoder.finish()]);
-        self.hints = hints;
     }
 }
 

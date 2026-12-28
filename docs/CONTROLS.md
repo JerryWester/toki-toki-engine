@@ -48,7 +48,7 @@ the free camera, the pause menu or another window lets it go.
 
 `Esc` or Start opens it, and closes it again. From a page of the options `Esc`
 goes back one page and Start closes everything. The battle and its sounds stand
-still meanwhile; the music plays on.
+still meanwhile; the music and the menu's own sounds play on.
 
 | | Move | Change a value | Confirm | Return | Default | Replay BGM |
 | --- | --- | --- | --- | --- | --- | --- |

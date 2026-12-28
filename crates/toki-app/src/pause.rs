@@ -1,6 +1,7 @@
 //! The pause menu: what is in it, and how keys, mouse and pads work it and the
 //! options behind it. [`toki_render::menu`] draws it.
 
+use toki_audio::battle::MenuSound;
 use toki_render::menu::{self, Hint, Menu, MenuItem, Page};
 use toki_sim::input::pad;
 use winit::keyboard::KeyCode;
@@ -86,6 +87,8 @@ pub struct PauseMenu {
     /// What the options change.
     pub settings: Settings,
     options: Option<OptionsMenu>,
+    /// What the last presses sound like.
+    sounds: Vec<MenuSound>,
 }
 
 impl PauseMenu {
@@ -107,7 +110,13 @@ impl PauseMenu {
             controls: controls.clone(),
             settings: settings.clone(),
             options: None,
+            sounds: vec![MenuSound::Confirm],
         }
+    }
+
+    /// The sounds since the last call.
+    pub fn take_sounds(&mut self) -> Vec<MenuSound> {
+        std::mem::take(&mut self.sounds)
     }
 
     pub fn len(&self) -> usize {
@@ -141,7 +150,13 @@ impl PauseMenu {
 
     pub fn press(&mut self, press: Press) -> Option<Choice> {
         if let Some(options) = &mut self.options {
-            if options.press(press, &mut self.settings) == Outcome::Closed {
+            let voices = self.settings.voices;
+            let (outcome, sound) = options.press(press, &mut self.settings);
+            self.sounds.extend(sound);
+            if press != Press::Default && self.settings.voices != voices {
+                self.sounds.push(MenuSound::Voice);
+            }
+            if outcome == Outcome::Closed {
                 self.options = None;
             }
             return None;
@@ -150,7 +165,7 @@ impl PauseMenu {
             Press::Up => self.step(-1),
             Press::Down => self.step(1),
             Press::Confirm => return self.confirm(),
-            Press::Back => return Some(Choice::Resume),
+            Press::Back => return Some(self.resume()),
             Press::Left | Press::Right | Press::Default | Press::Replay => {}
         }
         None
@@ -160,7 +175,7 @@ impl PauseMenu {
     pub fn point(&mut self, place: [f32; 2], size: (u32, u32)) {
         if let Some(options) = &mut self.options {
             if let Some(target) = options.view(&self.settings).target_at(place, size) {
-                options.hover(target);
+                self.sounds.extend(options.hover(target));
             }
         } else {
             self.hover(menu::item_at(self.items.len(), place, size));
@@ -179,7 +194,12 @@ impl PauseMenu {
         }
         if let Some(options) = &mut self.options {
             if let Some(target) = options.view(&self.settings).target_at(place, size) {
-                options.click(target, &mut self.settings);
+                let voices = self.settings.voices;
+                let sound = options.click(target, &mut self.settings);
+                self.sounds.extend(sound);
+                if self.settings.voices != voices {
+                    self.sounds.push(MenuSound::Voice);
+                }
             }
             return None;
         }
@@ -195,19 +215,28 @@ impl PauseMenu {
 
     /// The mouse is on an item, or beside all of them.
     pub fn hover(&mut self, item: Option<usize>) {
-        if let Some(item) = item {
+        if let Some(item) = item
+            && item != self.selected
+        {
             self.selected = item;
+            self.sounds.push(MenuSound::Move);
         }
     }
 
     fn click(&mut self, item: Option<usize>) -> Option<Choice> {
-        self.hover(item);
-        item.and_then(|_| self.confirm())
+        // One click makes one sound.
+        self.selected = item?;
+        self.confirm()
+    }
+
+    fn resume(&mut self) -> Choice {
+        self.sounds.push(MenuSound::Cancel);
+        Choice::Resume
     }
 
     fn press_pad(&mut self, input: PadInput) -> Option<Choice> {
         if input.pressed & TOGGLE != 0 {
-            return Some(Choice::Resume);
+            return Some(self.resume());
         }
         let pressed = PRESSES.iter().filter(|(b, _)| input.pressed & b != 0);
         let presses = input.direction.into_iter();
@@ -224,10 +253,15 @@ impl PauseMenu {
                 break;
             }
         }
+        self.sounds.push(MenuSound::Move);
     }
 
     fn confirm(&mut self) -> Option<Choice> {
         let (choice, item) = &self.items[self.selected];
+        self.sounds.push(match item.is_on {
+            true => MenuSound::Confirm,
+            false => MenuSound::Refuse,
+        });
         if *choice == Choice::Options {
             self.options = Some(OptionsMenu::new(&self.controls));
             return None;
@@ -459,6 +493,59 @@ mod tests {
         assert_eq!(tap(&mut menu, KeyCode::Escape), None);
         assert!(matches!(menu.view(), Page::Menu(_)));
         assert_eq!(tap(&mut menu, KeyCode::Escape), Some(Choice::Resume));
+    }
+
+    #[test]
+    fn every_press_has_its_sound() {
+        use MenuSound::*;
+        let mut menu = pause_menu(false);
+        assert_eq!(menu.take_sounds(), [Confirm]);
+        menu.click(Some(1));
+        assert_eq!(menu.take_sounds(), [Refuse]);
+        menu.hover(Some(1));
+        assert_eq!(menu.take_sounds(), []);
+        menu.hover(Some(2));
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(menu.take_sounds(), [Move, Confirm]);
+        // Camera, vertical: to both sides, back to the default, and out.
+        let keys = [
+            (KeyCode::KeyS, Some(Move)),
+            (KeyCode::KeyA, None),
+            (KeyCode::Enter, Some(Confirm)),
+            (KeyCode::KeyD, Some(Move)),
+            (KeyCode::KeyA, Some(Move)),
+            (KeyCode::KeyX, Some(Confirm)),
+            (KeyCode::Escape, Some(Cancel)),
+            (KeyCode::Escape, Some(Cancel)),
+            (KeyCode::Escape, Some(Cancel)),
+        ];
+        for (key, sound) in keys {
+            tap(&mut menu, key);
+            assert_eq!(menu.take_sounds(), Vec::from_iter(sound), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_voice_tells_how_loud_the_voices_are() {
+        use MenuSound::*;
+        let mut menu = pause_menu(true);
+        // Options, game settings, third row.
+        for key in [KeyCode::KeyS, KeyCode::KeyS, KeyCode::Enter] {
+            tap(&mut menu, key);
+        }
+        for key in [KeyCode::KeyS, KeyCode::KeyS, KeyCode::Enter] {
+            tap(&mut menu, key);
+        }
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyS);
+        menu.take_sounds();
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(menu.take_sounds(), [Move, Voice]);
+        tap(&mut menu, KeyCode::KeyX);
+        assert_eq!(menu.take_sounds(), [Confirm]);
+        // It is full already.
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.take_sounds(), []);
     }
 
     #[test]

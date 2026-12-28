@@ -17,8 +17,9 @@ use crate::menu::{
     Gradient, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT, PLATE,
     PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE, SELECTED_PLATE,
     SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, TITLE, VALUE, WINDOW, WINDOW_SIZE,
-    WINDOW_STRETCH, cut_box, dim, grown, lit, picture, quad, stretched, text_color,
+    WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
 };
+use crate::menu_motion::{Moment, Moves, TITLE_DISC, TITLE_LINE, TITLE_RING};
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
 /// as the hints do.
@@ -29,9 +30,10 @@ const PAGE_STEP: f32 = 46.0;
 
 /// The middle of the emblem's rings.
 const EMBLEM: [f32; 2] = [119.0, 73.7];
-/// The rings turn to the left, a quarter in this many seconds.
-const ARCS_QUARTER: f32 = 800.0 / 60.0;
-const TICKS_QUARTER: f32 = 400.0 / 60.0;
+/// The rings turn clockwise, a quarter in this many seconds (the movie's steps;
+/// which of them is the fast one was measured in footage).
+const ARCS_QUARTER: f32 = 400.0 / 60.0;
+const TICKS_QUARTER: f32 = 800.0 / 60.0;
 /// The left top corner of the line "Options", its size, and its share of the
 /// picture's height.
 const TITLE_PLACE: Rect = [158.7, 47.3, 670.7, 99.3];
@@ -253,6 +255,18 @@ pub struct Options {
     /// What the selected row does.
     pub description: &'static str,
     pub hints: Vec<Hint>,
+    /// The arrow that was pushed last.
+    pub pushed: Option<Pushed>,
+}
+
+/// An arrow beside a value was pushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pushed {
+    pub row: usize,
+    /// Whether it is the one to the next value.
+    pub is_after: bool,
+    /// Changes with every push.
+    pub count: u32,
 }
 
 /// What is under the mouse.
@@ -281,7 +295,7 @@ fn part(places: [f32; 2], shares: [f32; 2]) -> [(f32, f32); 2] {
     [(places[0], shares[0]), (places[1], shares[1])]
 }
 
-/// Four times the left top quarter of a ring, turned to the left.
+/// Four times the left top quarter of a ring, turned clockwise.
 fn ring(
     texture: usize,
     half: f32,
@@ -294,7 +308,7 @@ fn ring(
         let corners = [[-half, -half], [0.0, -half], [-half, 0.0], [0.0, 0.0]];
         let corners = corners.map(|[x, y]| {
             let [x, y] = [x * sx, y * sy];
-            let turned = [x * cos + y * sin, y * cos - x * sin];
+            let turned = [x * cos - y * sin, y * cos + x * sin];
             to_screen([EMBLEM[0] + turned[0], EMBLEM[1] + turned[1]], SIDE, size)
         });
         Sprite {
@@ -451,19 +465,16 @@ impl Options {
         to_screen([x, y], SIDE, size)
     }
 
-    /// Drawn with the game's art, `seconds` on a clock and `since` seconds
-    /// after the row was selected.
+    /// The window and its rows, drawn with the game's art.
     pub(crate) fn art_sprites(
         &self,
         buttons: &Buttons,
         size: (u32, u32),
-        seconds: f32,
-        since: f32,
+        moves: &Moves,
     ) -> Vec<Sprite> {
-        let mut sprites = vec![dim(size)];
-        sprites.extend(title_sprites(size, seconds));
+        let mut sprites = Vec::new();
         match self.kind.form() {
-            Some(form) => self.form_sprites(form, buttons, size, since, &mut sprites),
+            Some(form) => self.form_sprites(form, buttons, size, moves, &mut sprites),
             None => {
                 let columns = part([PAGE_LEFT, PAGE_LEFT + PAGE_WIDTH], [0.0, 1.0]);
                 for (index, _, y) in self.in_view() {
@@ -476,10 +487,6 @@ impl Options {
                 }
             }
         }
-        let [left, right] = sides(size);
-        let columns = wide(left, right - left, GUIDE_SIZE, GUIDE_STRETCH);
-        let rows = part(GUIDE_ROWS, [0.0, 1.0]);
-        sprites.extend(picture(GUIDE, &columns, &rows, SIDE, size));
         sprites
     }
 
@@ -488,7 +495,7 @@ impl Options {
         form: &Form,
         buttons: &Buttons,
         size: (u32, u32),
-        since: f32,
+        moves: &Moves,
         sprites: &mut Vec<Sprite>,
     ) {
         let [left, top, width, height] = self.window(form);
@@ -553,9 +560,9 @@ impl Options {
             if is_selected {
                 let rows = around(y, PLATE_SIZE);
                 let plate = picture(SELECTED_PLATE, &columns, &rows, SIDE, size);
-                sprites.extend(lit(plate, since));
+                sprites.extend(lit(plate, moves.selected_for));
             }
-            self.value_sprites(form, buttons, index, row, y, size, sprites);
+            self.value_sprites(form, buttons, index, row, y, size, moves, sprites);
         }
     }
 
@@ -568,6 +575,7 @@ impl Options {
         row: &Row,
         y: f32,
         size: (u32, u32),
+        moves: &Moves,
         sprites: &mut Vec<Sprite>,
     ) {
         let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
@@ -581,10 +589,17 @@ impl Options {
         }
         match row.value {
             Value::Choice(_) if row.is_on => {
-                let [before, after] = self.arrows(index).map(|x| around(x, ARROW_SIZE));
                 let rows = around(y, ARROW_SIZE);
-                draw(ARROW, &before, &rows);
-                draw(ARROW, &after.map(|(x, share)| (x, 1.0 - share)), &rows);
+                for (is_after, x) in [false, true].into_iter().zip(self.arrows(index)) {
+                    let (shift, fade) = moves.arrow(index, is_after);
+                    let columns = around(x + shift, ARROW_SIZE);
+                    let columns = match is_after {
+                        true => columns.map(|(x, share)| (x, 1.0 - share)),
+                        false => columns,
+                    };
+                    let arrow = picture(ARROW, &columns, &rows, SIDE, size);
+                    sprites.extend(arrow.into_iter().map(|sprite| Sprite { fade, ..sprite }));
+                }
             }
             Value::Bar(filled, parts) => {
                 let left = middle - BAR_SIZE[0] / 2.0;
@@ -615,7 +630,7 @@ impl Options {
 
     /// Drawn without the game's art.
     pub(crate) fn plain_sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
-        let mut sprites = vec![dim(size)];
+        let mut sprites = Vec::new();
         let mut fill = |rect: Rect, cut: f32, colors: Gradient| {
             sprites.extend(cut_box(rect, cut, colors, SIDE, size));
         };
@@ -694,41 +709,13 @@ impl Options {
                 fill(plate, ITEM_CUT, colors(index == self.selected));
             }
         }
-        let [left, right] = sides(size);
-        let [top, bottom] = GUIDE_ROWS;
-        fill([left, top, right, bottom], 0.0, [GUIDE_COLOR; 2]);
         sprites
     }
 
     /// `buttons` are the game's pictures, if there are any.
     pub(crate) fn text(&self, buttons: Option<&Buttons>) -> Vec<HudText> {
-        let line = |line: &str, [x, y]: [f32; 2], align, size, color| HudText {
-            place: HudPlace::Layout {
-                side: SIDE,
-                x,
-                y,
-                align,
-            },
-            lines: vec![line.to_owned()],
-            size,
-            color,
-            has_outline: false,
-        };
         let has_art = buttons.is_some();
-        let mut text = vec![
-            HudText {
-                has_outline: true,
-                ..line(self.subtitle, SUBTITLE, Align::Left, SUBTITLE_SIZE, WHITE)
-            },
-            line(self.description, GUIDE_TEXT, Align::Left, TEXT_SIZE, WHITE),
-        ];
-        if !has_art {
-            let place = [SUBTITLE[0], 74.0];
-            text.push(HudText {
-                has_outline: true,
-                ..line("Options", place, Align::Left, 34.0, SELECTED[0])
-            });
-        }
+        let mut text = Vec::new();
         if self.kind == Kind::Buttons {
             let label = "P1 Settings";
             text.push(line(label, PLAYER, Align::Center, TEXT_SIZE, SELECTED_TEXT));
@@ -775,24 +762,81 @@ fn sides(size: (u32, u32)) -> [f32; 2] {
     [-spare, LAYOUT_WIDTH + spare]
 }
 
+fn line(line: &str, [x, y]: [f32; 2], align: Align, size: f32, color: [f32; 4]) -> HudText {
+    HudText {
+        place: HudPlace::Layout {
+            side: SIDE,
+            x,
+            y,
+            align,
+        },
+        lines: vec![line.to_owned()],
+        size,
+        color,
+        has_outline: false,
+    }
+}
+
+/// The line "Options", for the plain menu.
+pub(crate) fn title_text() -> HudText {
+    let place = [SUBTITLE[0], 74.0];
+    HudText {
+        has_outline: true,
+        ..line("Options", place, Align::Left, 34.0, SELECTED[0])
+    }
+}
+
+/// The page's name.
+pub(crate) fn subtitle_text(name: &str) -> HudText {
+    HudText {
+        has_outline: true,
+        ..line(name, SUBTITLE, Align::Left, SUBTITLE_SIZE, WHITE)
+    }
+}
+
+pub(crate) fn description_text(description: &str) -> HudText {
+    line(description, GUIDE_TEXT, Align::Left, TEXT_SIZE, WHITE)
+}
+
+/// The strip behind the description.
+pub(crate) fn guide_sprites(size: (u32, u32), has_art: bool) -> Vec<Sprite> {
+    let [left, right] = sides(size);
+    if !has_art {
+        let [top, bottom] = GUIDE_ROWS;
+        let strip = [left, top, right, bottom];
+        return cut_box(strip, 0.0, [GUIDE_COLOR; 2], SIDE, size).to_vec();
+    }
+    let columns = wide(left, right - left, GUIDE_SIZE, GUIDE_STRETCH);
+    picture(GUIDE, &columns, &part(GUIDE_ROWS, [0.0, 1.0]), SIDE, size)
+}
+
 /// The emblem and the line "Options".
-fn title_sprites(size: (u32, u32), seconds: f32) -> Vec<Sprite> {
+pub(crate) fn title_sprites(size: (u32, u32), seconds: f32, moment: Moment) -> Vec<Sprite> {
     let still = |texture, [x, y]: [f32; 2], length| {
         picture(texture, &around(x, length), &around(y, length), SIDE, size)
     };
-    let mut sprites = still(GLOW_DISC, EMBLEM, 512.0);
-    sprites.extend(ring(ARCS, 128.0, seconds / ARCS_QUARTER, size));
-    sprites.extend(ring(TICKS, 128.0, seconds / TICKS_QUARTER, size));
+    let grow = |mut sprites: Vec<Sprite>, delay| {
+        let pose = moment.title_pose(delay);
+        pose.sprites(&mut sprites, EMBLEM, SIDE, size);
+        sprites
+    };
+    let arcs = ring(ARCS, 128.0, seconds / ARCS_QUARTER, size);
+    let mut disc = still(GLOW_DISC, EMBLEM, 512.0);
+    disc.extend(arcs);
+    let mut sprites = grow(disc, TITLE_DISC);
+    let mut rings: Vec<_> = ring(TICKS, 128.0, seconds / TICKS_QUARTER, size).collect();
     let light = still(RING, EMBLEM, 256.0);
-    sprites.extend(light.into_iter().map(|sprite| Sprite {
+    rings.extend(light.into_iter().map(|sprite| Sprite {
         blend: Blend::Add,
         ..sprite
     }));
-    sprites.extend(still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0));
+    sprites.extend(grow(rings, TITLE_RING));
+    let mut line = still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0);
     let [left, top, right, bottom] = TITLE_PLACE;
     let columns = part([left, right], [0.0, 1.0]);
     let rows = part([top, bottom], TITLE_SHARE);
-    sprites.extend(picture(TITLE, &columns, &rows, SIDE, size));
+    line.extend(picture(TITLE, &columns, &rows, SIDE, size));
+    sprites.extend(grow(line, TITLE_LINE));
     sprites
 }
 
@@ -814,6 +858,7 @@ mod tests {
             first: 0,
             description: "",
             hints: vec![],
+            pushed: None,
         }
     }
 

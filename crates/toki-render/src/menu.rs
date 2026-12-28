@@ -17,7 +17,8 @@ use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
 
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
-use crate::options::Options;
+use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
+use crate::options::{self, Options};
 use crate::sprite::SpritePass;
 
 /// In pixels of the game's layout.
@@ -548,8 +549,7 @@ impl Menu {
         let height = WINDOW_HEIGHT + count as f32 * ITEM_STEP;
         let [columns, rows] = [(MIDDLE[0], WINDOW_WIDTH), (MIDDLE[1], height)]
             .map(|(middle, l)| stretched(middle - l / 2.0, l, WINDOW_SIZE, WINDOW_STRETCH));
-        let mut sprites = vec![dim(size)];
-        sprites.extend(picture(WINDOW, &columns, &rows, Side::Center, size));
+        let mut sprites = picture(WINDOW, &columns, &rows, Side::Center, size);
 
         let left = MIDDLE[0] - PLATE_WIDTH / 2.0;
         let columns = stretched(left, PLATE_WIDTH, PLATE_SIZE, PLATE_STRETCH);
@@ -574,7 +574,7 @@ impl Menu {
         let panel = grown([left, top, right, bottom], PADDING);
         let border = grown(panel, [BORDER; 2]);
 
-        let mut sprites = vec![dim(size)];
+        let mut sprites = Vec::new();
         for step in (1..=GLOW_STEPS).rev() {
             let reach = GLOW * f32::from(step) / f32::from(GLOW_STEPS);
             let glow = grown(border, [reach; 2]);
@@ -650,8 +650,13 @@ impl Page {
         }
     }
 
+    /// Pages with different names take each other's place.
+    pub(crate) fn name(&self) -> &'static str {
+        self.selected().0
+    }
+
     /// Changes when something else is selected.
-    fn selected(&self) -> (&'static str, usize) {
+    pub(crate) fn selected(&self) -> (&'static str, usize) {
         match self {
             Self::Menu(menu) => ("", menu.selected),
             Self::Options(options) => (options.subtitle, options.selected),
@@ -664,8 +669,7 @@ pub struct MenuPass {
     sprites: SpritePass,
     /// The pictures of buttons and keys. None without the game's art.
     buttons: Option<Buttons>,
-    /// The selected item, and when it was first drawn as that.
-    selected: Option<((&'static str, usize), f32)>,
+    motion: MenuMotion,
 }
 
 impl MenuPass {
@@ -679,14 +683,23 @@ impl MenuPass {
         Self {
             sprites: SpritePass::new(device, queue, format, textures),
             buttons: art.map(Buttons::new),
-            selected: None,
+            motion: MenuMotion::default(),
         }
     }
 
-    /// Draws everything but the text, which it returns. `seconds` is a clock
-    /// that also runs while the battle is paused, and `hints` come from
-    /// [`place_hints`].
-    #[allow(clippy::too_many_arguments)]
+    /// What is open now, or none. A menu that closed is still drawn while it
+    /// leaves. `seconds` is a clock that also runs while the battle is paused.
+    pub fn show(&mut self, page: Option<&Page>, seconds: f32) {
+        self.motion.update(page, seconds);
+    }
+
+    /// Whether nothing is left to draw.
+    pub fn is_empty(&self) -> bool {
+        self.motion.page().is_none()
+    }
+
+    /// Draws everything but the text, which it returns. `width` says how wide
+    /// a line of a size is.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -694,36 +707,86 @@ impl MenuPass {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
-        page: &Page,
-        hints: &[PlacedHint],
-        seconds: f32,
+        width: impl Fn(&str, f32) -> f32,
     ) -> Vec<HudText> {
-        let since = match self.selected {
-            Some((item, since)) if item == page.selected() => since,
-            _ => seconds,
-        };
-        self.selected = Some((page.selected(), since));
-        let since = seconds - since;
-        let buttons = self.buttons.as_ref();
-        let mut sprites = match (page, buttons) {
-            (Page::Menu(menu), Some(_)) => menu.art_sprites(size, since),
-            (Page::Menu(menu), None) => menu.plain_sprites(size),
-            (Page::Options(options), Some(buttons)) => {
-                options.art_sprites(buttons, size, seconds, since)
-            }
-            (Page::Options(options), None) => options.plain_sprites(size),
-        };
-        if let Some(buttons) = buttons {
-            sprites.extend(hint_sprites(hints, buttons, size));
-        }
+        let (sprites, text) = drawing(&self.motion, self.buttons.as_ref(), size, width);
         (self.sprites).draw(device, queue, encoder, target, size, &sprites);
-        let mut text = match page {
+        text
+    }
+}
+
+/// The pictures of the menu from back to front, and its text.
+fn drawing(
+    motion: &MenuMotion,
+    buttons: Option<&Buttons>,
+    size: (u32, u32),
+    width: impl Fn(&str, f32) -> f32,
+) -> (Vec<Sprite>, Vec<HudText>) {
+    let (mut sprites, mut text) = (Vec::new(), Vec::new());
+    let mut add = |mut new: Vec<Sprite>, mut new_text: Vec<HudText>, side, pose: Pose| {
+        pose.sprites(&mut new, MIDDLE, side, size);
+        pose.text(&mut new_text, MIDDLE);
+        sprites.extend(new);
+        text.extend(new_text);
+    };
+    let moves = motion.moves();
+    if let Some(pose) = motion.dim() {
+        add(vec![dim(size)], vec![], Side::Center, pose);
+    }
+    if let Some(moment) = motion.title() {
+        let title = match buttons {
+            Some(_) => options::title_sprites(size, moves.seconds, moment),
+            None => vec![],
+        };
+        add(title, vec![], Side::Top, Pose::STILL);
+        if buttons.is_none() {
+            let pose = moment.pose(&FADE);
+            add(vec![], vec![options::title_text()], Side::Top, pose);
+        }
+        let strip = options::guide_sprites(size, buttons.is_some());
+        add(strip, vec![], Side::Top, moment.pose(&FADE));
+    }
+    if let Some((name, pose)) = motion.subtitle() {
+        add(vec![], vec![options::subtitle_text(name)], Side::Top, pose);
+    }
+    if let Some((description, alpha)) = motion.description() {
+        let line = options::description_text(description);
+        let pose = Pose {
+            alpha,
+            ..Pose::STILL
+        };
+        add(vec![], vec![line], Side::Top, pose);
+    }
+    if let Some((page, moment)) = motion.page() {
+        let (sprites, side, motion) = match page {
+            Page::Menu(menu) => {
+                let sprites = match buttons {
+                    Some(_) => menu.art_sprites(size, moves.selected_for),
+                    None => menu.plain_sprites(size),
+                };
+                (sprites, Side::Center, &WINDOW_MOTION)
+            }
+            Page::Options(options) => {
+                let sprites = match buttons {
+                    Some(buttons) => options.art_sprites(buttons, size, &moves),
+                    None => options.plain_sprites(size),
+                };
+                (sprites, Side::Top, &PAGE)
+            }
+        };
+        let text = match page {
             Page::Menu(menu) => menu.text(),
             Page::Options(options) => options.text(buttons),
         };
-        text.extend(hint_text(hints, buttons.is_some()));
-        text
+        add(sprites, text, side, moment.pose(motion));
     }
+    if let Some((hints, pose)) = motion.hints() {
+        let hints = place_hints(hints, width);
+        let sprites = buttons.map_or(vec![], |buttons| hint_sprites(&hints, buttons, size));
+        let text = hint_text(&hints, buttons.is_some());
+        add(sprites, text, Side::Right, pose);
+    }
+    (sprites, text)
 }
 
 #[cfg(test)]
@@ -768,8 +831,7 @@ mod tests {
         for size in [(1280, 720), (3440, 1440), (1024, 1024)] {
             for sprites in [menu.plain_sprites(size), menu.art_sprites(size, 0.0)] {
                 for (i, middle) in [size.0, size.1].into_iter().enumerate() {
-                    // The first one covers the screen.
-                    let all = sprites[1..].iter().flat_map(|s| s.corners).map(|c| c[i]);
+                    let all = sprites.iter().flat_map(|s| s.corners).map(|c| c[i]);
                     let low = all.clone().fold(f32::MAX, f32::min);
                     let high = all.fold(f32::MIN, f32::max);
                     assert!((low + high - middle as f32).abs() < 3.0, "{size:?}");
