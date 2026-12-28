@@ -42,6 +42,7 @@ pub mod vfx;
 mod shader_tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
@@ -52,8 +53,6 @@ use toki_formats::spm::{Spm, SpmColorCorrection};
 use toki_formats::stage::{StageAsset, StageLighting};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter};
-
-use std::sync::Arc;
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};

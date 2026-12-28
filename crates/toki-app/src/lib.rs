@@ -558,6 +558,7 @@ impl App {
         };
         select.reopen();
         self.is_selecting = true;
+        self.is_match_chosen = false;
         self.battle_ready = false;
         self.first_world = None;
         self.accumulator = 0.0;

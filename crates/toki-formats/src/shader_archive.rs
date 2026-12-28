@@ -61,9 +61,7 @@ impl ShaderArchive {
                 let emb = Emb::parse(&data)?;
                 for entry in emb.entries {
                     if let Some(name) = entry.name {
-                        self.shaders
-                            .entry(name.to_ascii_lowercase())
-                            .or_insert(entry.data);
+                        self.shaders.entry(name.to_ascii_lowercase()).or_insert(entry.data);
                     }
                 }
                 Ok(())
@@ -112,14 +110,10 @@ impl ShaderArchive {
     pub fn technique_shaders(&self, t: &Technique) -> Result<(Shader, Shader)> {
         let vs = self
             .bytecode(&t.vertex_shader, "xvu")
-            .ok_or(FormatError::Unsupported(
-                "technique's vertex shader is missing",
-            ))?;
+            .ok_or(FormatError::Unsupported("technique's vertex shader is missing"))?;
         let ps = self
             .bytecode(&t.pixel_shader, "xpu")
-            .ok_or(FormatError::Unsupported(
-                "technique's pixel shader is missing",
-            ))?;
+            .ok_or(FormatError::Unsupported("technique's pixel shader is missing"))?;
         Ok((Shader::parse(vs)?, Shader::parse(ps)?))
     }
 }
@@ -138,10 +132,7 @@ mod tests {
         ];
         assert_eq!(
             archive_paths(toc),
-            vec![
-                "data/adam_shader/shader_age_vs.emz",
-                "data/ADAM_SHADER/technique_age_sds.emz"
-            ]
+            vec!["data/adam_shader/shader_age_vs.emz", "data/ADAM_SHADER/technique_age_sds.emz"]
         );
     }
 }
