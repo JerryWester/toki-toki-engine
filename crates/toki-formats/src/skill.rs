@@ -587,8 +587,15 @@ mod tests {
         assert_eq!(def.name, "000_GOK_KMH");
         assert_eq!(
             def.paths().cloned().collect::<Vec<_>>(),
-            ["_PLAYER.bcm", ".bac", "_PLAYER.bdm", ".ean", ".cam.ean"]
-                .map(|end| format!("{stem}{end}"))
+            [
+                "_PLAYER.bcm",
+                ".bac",
+                "_PLAYER.bdm",
+                ".ean",
+                ".cam.ean",
+                ".bas"
+            ]
+            .map(|end| format!("{stem}{end}"))
         );
         // Files that the archive lacks are told apart from ones it needn't have.
         let def = first(&list(flags::BAC | flags::EAN, ""), &GOKU, &|p| {
@@ -609,7 +616,7 @@ mod tests {
         assert_eq!(def.eepk, Some(format!("{stem}.eepk")));
         assert_eq!(
             def.paths().cloned().collect::<Vec<_>>(),
-            [".bsa", "_PLAYER.shot.bdm"].map(|end| format!("{stem}{end}"))
+            [".bsa", "_PLAYER.shot.bdm", ".bas"].map(|end| format!("{stem}{end}"))
         );
         // Shots that do no damage have no `.shot.bdm`, and that is no mistake.
         let def = first(&shoots, &GOKU, &|p| !p.ends_with(".bdm"));
