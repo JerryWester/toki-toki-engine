@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
-use toki_formats::chara::{CharaAsset, CharaTexture};
-use toki_formats::dds::RgbaImage;
+use toki_formats::chara::CharaAsset;
+use toki_formats::dds::DdsImage;
 use toki_formats::ean::{
     AnimLayerBlender, AnimationSequencer, Ean, EanComposition, apply_pose_to_skeleton,
 };
@@ -19,8 +19,8 @@ use wgpu::util::DeviceExt;
 use crate::game_shader::{
     Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
     MaterialState, SceneTextures, SharedCbuffers, TextureRole, VertexSource, texture_role,
-    write_mips,
 };
+use crate::texture;
 
 pub const MAX_BONES: usize = 192;
 
@@ -350,8 +350,8 @@ impl CharaGpu {
         shared: &CharaPipeline,
         asset: &CharaAsset,
         mut game_shaders: Option<&mut GameShaderCache>,
-        environment_toon: Option<&RgbaImage>,
-        dyn_toon_light: Option<&RgbaImage>,
+        environment_toon: Option<&DdsImage>,
+        dyn_toon_light: Option<&DdsImage>,
     ) -> Self {
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
@@ -372,72 +372,32 @@ impl CharaGpu {
             }],
         });
 
+        let upload = |image: &DdsImage, srgb: bool| {
+            texture::upload(device, queue, "chara-texture", image, srgb)
+        };
         let mut textures: Vec<wgpu::Texture> = asset
             .textures
             .iter()
-            .map(|t| upload_chara_texture(device, queue, t))
+            .map(|t| upload(&t.image, t.srgb))
             .collect();
         // Fallback neutral linear DATA texture (zero ink/shadow) + white sRGB DYT fallback.
-        let neutral_data = upload_chara_texture(
-            device,
-            queue,
-            &CharaTexture {
-                image: RgbaImage {
-                    width: 1,
-                    height: 1,
-                    mips: vec![vec![0, 0, 0, 128]],
-                },
-                srgb: false,
-            },
-        );
+        let neutral_data = upload(&texture::plain([0, 0, 0, 128]), false);
         textures.push(neutral_data);
         let neutral_data_idx = textures.len() - 1;
 
-        let white_dyt = upload_chara_texture(
-            device,
-            queue,
-            &CharaTexture {
-                image: RgbaImage {
-                    width: 1,
-                    height: 1,
-                    mips: vec![vec![255, 255, 255, 255]],
-                },
-                srgb: true,
-            },
-        );
+        let white_dyt = upload(&texture::plain([255; 4]), true);
         textures.push(white_dyt);
         let white_dyt_idx = textures.len() - 1;
 
         // The stage's environment toon texture; black adds nothing.
-        let environment = upload_chara_texture(
-            device,
-            queue,
-            &CharaTexture {
-                image: environment_toon.cloned().unwrap_or_else(|| RgbaImage {
-                    width: 1,
-                    height: 1,
-                    mips: vec![vec![0, 0, 0, 255]],
-                }),
-                srgb: false,
-            },
-        );
+        let black = texture::plain([0, 0, 0, 255]);
+        let environment = upload(environment_toon.unwrap_or(&black), false);
         textures.push(environment);
         let environment_idx = textures.len() - 1;
 
         // Shared DynToon dynamic point-light ramp (`data/lighting/cmn_toon/cmn.emb`);
         // black adds nothing when missing.
-        let dyn_toon_tex = upload_chara_texture(
-            device,
-            queue,
-            &CharaTexture {
-                image: dyn_toon_light.cloned().unwrap_or_else(|| RgbaImage {
-                    width: 1,
-                    height: 1,
-                    mips: vec![vec![0, 0, 0, 255]],
-                }),
-                srgb: false,
-            },
-        );
+        let dyn_toon_tex = upload(dyn_toon_light.unwrap_or(&black), false);
         textures.push(dyn_toon_tex);
         let dyn_toon_idx = textures.len() - 1;
 
@@ -1061,39 +1021,4 @@ fn slot_sampler(device: &wgpu::Device, u: TextureAddress, v: TextureAddress) -> 
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     })
-}
-
-fn upload_chara_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    tex: &CharaTexture,
-) -> wgpu::Texture {
-    let img = &tex.image;
-    let format = if tex.srgb {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("chara-texture"),
-        size: wgpu::Extent3d {
-            width: img.width.max(1),
-            height: img.height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: img.mips.len().max(1) as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        // Game shaders view colour textures without sRGB decoding.
-        view_formats: if tex.srgb {
-            &[wgpu::TextureFormat::Rgba8Unorm]
-        } else {
-            &[]
-        },
-        texture_binding_view_dimension: None,
-    });
-    write_mips(queue, &texture, 0, img);
-    texture
 }

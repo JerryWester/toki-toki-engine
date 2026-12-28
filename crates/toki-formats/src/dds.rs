@@ -1,7 +1,8 @@
 //! Minimal DDS reader with CPU block decompression (BC1–BC5) to RGBA8.
 //!
-//! Decoding to RGBA8 keeps the renderer portable across every WebGPU
-//! implementation, including browsers/adapters without `texture-compression-bc`.
+//! Graphics cards read the compressed blocks themselves, so textures for
+//! drawing stay as they are ([`DdsImage`]). Decoding is for code that looks at
+//! pixels, and for adapters without `texture-compression-bc`.
 
 use crate::bin_util::*;
 use crate::{FormatError, Result};
@@ -25,6 +26,47 @@ pub struct RgbaImage {
     pub mips: Vec<Vec<u8>>,
 }
 
+/// A texture with its texels as they are stored in the file.
+#[derive(Debug, Clone)]
+pub struct DdsImage {
+    pub format: DdsFormat,
+    pub width: u32,
+    pub height: u32,
+    /// Mip chain, level 0 first. Each level is tightly packed.
+    pub mips: Vec<Vec<u8>>,
+}
+
+impl DdsImage {
+    /// The width and height of a level of the mip chain.
+    pub fn level_size(&self, level: usize) -> (u32, u32) {
+        let side = |full: u32| (full >> level).max(1);
+        (side(self.width), side(self.height))
+    }
+
+    pub fn decode(&self) -> RgbaImage {
+        let decode = |(level, texels): (usize, &Vec<u8>)| {
+            let (w, h) = self.level_size(level);
+            decode_level(self.format, texels, w, h)
+        };
+        RgbaImage {
+            width: self.width,
+            height: self.height,
+            mips: self.mips.iter().enumerate().map(decode).collect(),
+        }
+    }
+}
+
+impl From<RgbaImage> for DdsImage {
+    fn from(image: RgbaImage) -> Self {
+        Self {
+            format: DdsFormat::Rgba8,
+            width: image.width,
+            height: image.height,
+            mips: image.mips,
+        }
+    }
+}
+
 const DDSD_MIPMAPCOUNT: u32 = 0x20000;
 const DDSCAPS2_CUBEMAP: u32 = 0x200;
 
@@ -34,14 +76,19 @@ fn fourcc(s: &[u8; 4]) -> u32 {
 
 /// Decodes a DDS file to RGBA8. Cubemaps and volume textures are rejected.
 pub fn decode_dds(d: &[u8]) -> Result<RgbaImage> {
-    let mut faces = decode_faces(d, false)?;
+    Ok(read_dds(d)?.decode())
+}
+
+/// Reads a DDS file without decoding it. Cubemaps and volume textures are rejected.
+pub fn read_dds(d: &[u8]) -> Result<DdsImage> {
+    let mut faces = read_faces(d, false)?;
     Ok(faces.remove(0))
 }
 
-/// Decodes a DDS cubemap to its six faces (+X, -X, +Y, -Y, +Z, -Z).
-pub fn decode_dds_cube(d: &[u8]) -> Result<Vec<RgbaImage>> {
-    let faces = decode_faces(d, true)?;
-    let complete = |f: &RgbaImage| f.mips.len() == faces[0].mips.len();
+/// Reads the six faces (+X, -X, +Y, -Y, +Z, -Z) of a DDS cubemap without decoding them.
+pub fn read_dds_cube(d: &[u8]) -> Result<Vec<DdsImage>> {
+    let faces = read_faces(d, true)?;
+    let complete = |f: &DdsImage| f.mips.len() == faces[0].mips.len();
     if faces.len() == 6 && faces.iter().all(complete) {
         Ok(faces)
     } else {
@@ -49,7 +96,7 @@ pub fn decode_dds_cube(d: &[u8]) -> Result<Vec<RgbaImage>> {
     }
 }
 
-fn decode_faces(d: &[u8], cube: bool) -> Result<Vec<RgbaImage>> {
+fn read_faces(d: &[u8], cube: bool) -> Result<Vec<DdsImage>> {
     expect_magic(d, b"DDS ")?;
     let flags = u32_at(d, 8)?;
     let height = u32_at(d, 12)?;
@@ -119,7 +166,7 @@ fn decode_faces(d: &[u8], cube: bool) -> Result<Vec<RgbaImage>> {
             if offset + size > d.len() {
                 break; // Tolerate truncated mip chains.
             }
-            mips.push(decode_level(format, &d[offset..offset + size], w, h));
+            mips.push(d[offset..offset + size].to_vec());
             offset += size;
             if w == 1 && h == 1 {
                 break;
@@ -133,7 +180,8 @@ fn decode_faces(d: &[u8], cube: bool) -> Result<Vec<RgbaImage>> {
                 actual: d.len(),
             });
         }
-        faces.push(RgbaImage {
+        faces.push(DdsImage {
+            format,
             width,
             height,
             mips,
@@ -142,18 +190,21 @@ fn decode_faces(d: &[u8], cube: bool) -> Result<Vec<RgbaImage>> {
     Ok(faces)
 }
 
-fn block_bytes(format: DdsFormat) -> usize {
-    match format {
-        DdsFormat::Bc1 | DdsFormat::Bc4 => 8,
-        DdsFormat::Bc2 | DdsFormat::Bc3 | DdsFormat::Bc5 => 16,
-        _ => 0,
+impl DdsFormat {
+    /// The size of a block of 4x4 texels, or 0 if the format has none.
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Bc1 | Self::Bc4 => 8,
+            Self::Bc2 | Self::Bc3 | Self::Bc5 => 16,
+            Self::Bgra8 | Self::Rgba8 => 0,
+        }
     }
 }
 
 fn level_size(format: DdsFormat, w: u32, h: u32) -> usize {
     match format {
         DdsFormat::Bgra8 | DdsFormat::Rgba8 => (w * h * 4) as usize,
-        _ => (w.div_ceil(4) * h.div_ceil(4)) as usize * block_bytes(format),
+        _ => (w.div_ceil(4) * h.div_ceil(4)) as usize * format.block_bytes(),
     }
 }
 
@@ -174,7 +225,7 @@ fn decode_level(format: DdsFormat, src: &[u8], w: u32, h: u32) -> Vec<u8> {
         }
         _ => {
             let bw = w.div_ceil(4);
-            let bb = block_bytes(format);
+            let bb = format.block_bytes();
             for by in 0..h.div_ceil(4) {
                 for bx in 0..bw {
                     let block = &src[(by * bw + bx) * bb..][..bb];
@@ -317,7 +368,7 @@ mod tests {
 
     #[test]
     fn cubemap_faces_follow_each_other_with_their_mips() {
-        let faces = decode_dds_cube(&dds(6, true)).unwrap();
+        let faces = read_dds_cube(&dds(6, true)).unwrap();
         for (i, f) in faces.iter().enumerate() {
             assert_eq!(f.mips.len(), 2);
             assert_eq!(f.mips[1], vec![i as u8; 4]);
@@ -325,10 +376,25 @@ mod tests {
     }
 
     #[test]
+    fn compressed_mips_keep_whole_blocks() {
+        let mut d = dds(0, false);
+        // 8x4 texels with 4 mips, DXT1.
+        (d[12], d[16], d[28], d[80]) = (4, 8, 4, 4);
+        d[84..88].copy_from_slice(b"DXT1");
+        // White, with every texel on the first colour.
+        d.extend([0xFF, 0xFF, 0, 0, 0, 0, 0, 0].repeat(5));
+        let image = read_dds(&d).unwrap();
+        let sizes: Vec<_> = image.mips.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [16, 8, 8, 8]);
+        assert_eq!(image.level_size(2), (2, 1));
+        assert_eq!(image.decode().mips[2], [255; 8]);
+    }
+
+    #[test]
     fn cubemaps_and_flat_textures_are_not_mixed_up() {
         assert!(decode_dds(&dds(6, true)).is_err());
-        assert!(decode_dds_cube(&dds(1, false)).is_err());
-        assert!(decode_dds_cube(&dds(5, true)).is_err());
+        assert!(read_dds_cube(&dds(1, false)).is_err());
+        assert!(read_dds_cube(&dds(5, true)).is_err());
         assert_eq!(decode_dds(&dds(1, false)).unwrap().mips.len(), 2);
     }
 }

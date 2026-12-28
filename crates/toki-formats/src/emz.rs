@@ -38,15 +38,25 @@ pub fn maybe_decompress(d: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
 
 /// Standard (zlib/PNG) CRC-32.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+    /// What each value of the lowest byte does to the rest.
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            let mut crc = byte as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                bit += 1;
+            }
+            table[byte] = crc;
+            byte += 1;
         }
-    }
-    !crc
+        table
+    };
+    !data.iter().fold(!0u32, |crc, &b| {
+        (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ b)]
+    })
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use glam::Mat4;
 use crate::bcs::{Bcs, BcsPart, PartSet, PartType, PhysicsPart, part_flags, physics_flags};
 use crate::camera::{CharaFiles, chara_model_spec};
 use crate::cpk::CpkToc;
-use crate::dds::{self, RgbaImage};
+use crate::dds::{self, DdsImage};
 use crate::ean::{Ean, EanClip};
 use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
@@ -498,7 +498,7 @@ pub struct CharaDraw {
 
 #[derive(Debug, Clone)]
 pub struct CharaTexture {
-    pub image: RgbaImage,
+    pub image: DdsImage,
     pub srgb: bool,
 }
 
@@ -638,7 +638,7 @@ pub fn build_character<'a>(
 
     let mut textures: Vec<CharaTexture> = Vec::new();
     let mut draws: Vec<CharaDraw> = Vec::new();
-    // Physics parts often share their parent's texture files: decode each once.
+    // Physics parts often share their parent's texture files: read each once.
     let mut dyt_cache: HashMap<(&str, usize), Option<usize>> = HashMap::new();
     let mut emb_cache: HashMap<(&str, u8, bool), Option<usize>> = HashMap::new();
 
@@ -670,7 +670,7 @@ pub fn build_character<'a>(
             .and_then(files)
             .and_then(|b| Emb::parse(b).ok());
 
-        // Decode the DYT entry the costume picks (toon color ramp, sRGB).
+        // The DYT entry the costume picks (toon color ramp, sRGB).
         let dyt_tex = part.dyt_emb.as_deref().and_then(|path| {
             *dyt_cache.entry((path, part.dyt_index)).or_insert_with(|| {
                 let entries = &dyt_emb.as_ref()?.entries;
@@ -678,7 +678,7 @@ pub fn build_character<'a>(
                     warnings.push(format!("{path}: no entry {}", part.dyt_index));
                     entries.first()
                 })?;
-                let image = dds::decode_dds(&entry.data).ok()?;
+                let image = dds::read_dds(&entry.data).ok()?;
                 textures.push(CharaTexture { image, srgb: true });
                 Some(textures.len() - 1)
             })
@@ -721,7 +721,7 @@ pub fn build_character<'a>(
                     .or_insert_with(|| {
                         emb.as_ref()
                             .and_then(|b| b.entries.get(index as usize))
-                            .and_then(|e| dds::decode_dds(&e.data).ok())
+                            .and_then(|e| dds::read_dds(&e.data).ok())
                             .map(|image| {
                                 textures.push(CharaTexture {
                                     image,

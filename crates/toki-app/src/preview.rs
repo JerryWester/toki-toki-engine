@@ -9,8 +9,8 @@ use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles, chara_model_spec};
 use toki_formats::chara::{CharaAsset, CharaDef, build_character};
 use toki_formats::menu_camera::{MENU_CAMERA_PATH, MenuCamera};
 
+use crate::archive::Archive;
 use crate::select::Fighter;
-use crate::stage_loader::UiCpk;
 
 /// A character to show, and how the camera sees it.
 pub struct Preview {
@@ -21,7 +21,7 @@ pub struct Preview {
 
 /// Reads characters without what only a fight needs.
 pub struct PreviewLoader {
-    cpk: UiCpk,
+    cpk: Archive,
     models: Vec<u8>,
     cameras: Vec<u8>,
 }
@@ -29,9 +29,8 @@ pub struct PreviewLoader {
 impl PreviewLoader {
     /// `cpk_path` is `data.cpk`.
     pub fn open(cpk_path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(cpk_path).map_err(|e| e.to_string())?;
-        let mut cpk = UiCpk::open(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-        let mut read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
+        let cpk = Archive::open(cpk_path)?;
+        let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
         let (models, cameras) = (read(CHARA_MODEL_PATH)?, read(MENU_CAMERA_PATH)?);
         Ok(Self {
             cpk,
@@ -48,7 +47,7 @@ impl PreviewLoader {
             .map_err(|e| e.to_string())?
             .ok_or("no camera")?;
 
-        let mut read = |path: &str| self.cpk.read(path).map_err(|e| format!("{path}: {e}"));
+        let read = |path: &str| self.cpk.read(path).map_err(|e| format!("{path}: {e}"));
         let paths = CharaFiles::find(&self.models, code);
         let bcs = read(&paths.bcs)?;
         let bcs = Bcs::parse(&bcs).map_err(|e| e.to_string())?;
@@ -67,8 +66,8 @@ impl PreviewLoader {
             ..def.ok_or("no such costume")?
         };
         let mut files = HashMap::new();
-        for path in def.required_paths() {
-            let file = self.cpk.read(&path).map_err(|e| format!("{path}: {e}"))?;
+        for (path, file) in self.cpk.read_all(def.required_paths()) {
+            let file = file.map_err(|e| format!("{path}: {e}"))?;
             files.insert(path, file);
         }
         let asset = build_character(&def, &|path: &str| files.get(path).map(Vec::as_slice))

@@ -1,5 +1,7 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod archive;
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod icon;
@@ -125,8 +127,11 @@ struct App {
     /// Where the mouse took hold of that character. The cursor stays there, and
     /// moving the mouse turns the character.
     turned_from: Option<PhysicalPosition<f64>>,
-    /// The battle to load once its screens have left.
-    chosen_match: Option<Match>,
+    /// Whether a battle was chosen and the select screens are leaving.
+    is_match_chosen: bool,
+    /// That battle, if it was read before they have left.
+    #[cfg(not(target_arch = "wasm32"))]
+    early_bundle: Option<Box<BattleBundle>>,
     /// What the options change.
     settings: Settings,
     /// How far the mouse wheel turned in a menu since the last whole row.
@@ -379,7 +384,9 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             previewed: None,
             turned_from: None,
-            chosen_match: None,
+            is_match_chosen: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            early_bundle: None,
             pad_watch: PadWatch::default(),
             held_back: HeldBack::default(),
             local_player,
@@ -551,6 +558,7 @@ impl App {
         };
         select.reopen();
         self.is_selecting = true;
+        self.is_match_chosen = false;
         self.battle_ready = false;
         self.first_world = None;
         self.accumulator = 0.0;
@@ -572,9 +580,18 @@ impl App {
                 self.sound.battle.play_select_voice(voice);
             }
         }
-        if chosen.is_some() {
+        if let Some(chosen) = chosen {
             self.is_selecting = false;
-            self.chosen_match = chosen;
+            self.is_match_chosen = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.stages.code = chosen.stage;
+                self.stages.fighters = chosen.fighters;
+                self.stages.music = chosen.music;
+                self.stages.load();
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = chosen;
         }
     }
 
@@ -595,23 +612,40 @@ impl App {
         }
     }
 
-    /// Loads the chosen battle once the screens have left.
-    fn start_chosen_match(&mut self) {
-        if (self.renderer.as_ref()).is_some_and(Renderer::is_selecting) {
+    /// Clears the select away once its screens have left, and starts the chosen battle if it is
+    /// there already.
+    fn finish_select(&mut self) {
+        let is_leaving = (self.renderer.as_ref()).is_some_and(Renderer::is_selecting);
+        if is_leaving || !std::mem::take(&mut self.is_match_chosen) {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(chosen) = self.chosen_match.take() {
+        {
             self.sound.battle.player().stop_all(MUSIC_FADE);
             self.previewed = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_preview(None);
             }
-            self.stages.code = chosen.stage;
-            self.stages.fighters = chosen.fighters;
-            self.stages.music = chosen.music;
-            self.stages.load();
+            if let Some(bundle) = self.early_bundle.take() {
+                self.start_battle(*bundle);
+            }
         }
+    }
+
+    /// Starts a battle that was read.
+    fn start_battle(&mut self, bundle: BattleBundle) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stages.loading = false;
+        }
+        log::info!(
+            "Loaded stage {} ({} draws, {} triangles) + {} characters",
+            bundle.stage.code,
+            bundle.stage.draws.len(),
+            bundle.stage.triangle_count(),
+            bundle.characters.len()
+        );
+        self.install_bundle(bundle);
     }
 
     /// What of the select screens is under the cursor.
@@ -1370,7 +1404,7 @@ fn set_up_battle(
     bundle: &BattleBundle,
     local_player: usize,
 ) -> (CameraParams, CameraStage) {
-    let setup = stage_loader::prepare(&bundle.stage);
+    let setup = bundle.setup.clone();
     let mut camera_params = CameraParams::STAND_IN;
     world.apply_stage(setup.terrain, setup.arena_radius, setup.ceiling, |name| {
         bundle.stage.markers.get(name).map(|m| SpawnTransform {
@@ -1481,6 +1515,7 @@ fn set_up_battle(
 /// Hands everything a battle draws to the renderer. This holds up the frames, so `clock` can
 /// have the loading screen go on in between.
 fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingClock) {
+    let upload_start = Instant::now();
     if let Some(shaders) = &bundle.shaders {
         renderer.set_game_shaders(shaders.clone(), bundle.saved_shaders.clone());
     }
@@ -1538,6 +1573,7 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(blob) = renderer.take_unsaved_shaders() {
         shader_store::save(blob);
     }
+    log::info!("Battle ready to draw after {:.1?}", upload_start.elapsed());
 }
 
 /// Seconds since midnight on the system's clock.
@@ -1689,20 +1725,11 @@ impl ApplicationHandler<AppEvent> for App {
                 log::error!("WebGPU initialization failed: {err}");
                 event_loop.exit();
             }
-            AppEvent::BattleLoaded(bundle) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.stages.loading = false;
-                }
-                log::info!(
-                    "Loaded stage {} ({} draws, {} triangles) + {} characters",
-                    bundle.stage.code,
-                    bundle.stage.draws.len(),
-                    bundle.stage.triangle_count(),
-                    bundle.characters.len()
-                );
-                self.install_bundle(*bundle);
+            #[cfg(not(target_arch = "wasm32"))]
+            AppEvent::BattleLoaded(bundle) if self.is_match_chosen => {
+                self.early_bundle = Some(bundle);
             }
+            AppEvent::BattleLoaded(bundle) => self.start_battle(*bundle),
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::SelectLoaded(bundle) => {
                 self.sound.wake();
@@ -2017,7 +2044,7 @@ impl ApplicationHandler<AppEvent> for App {
                     renderer.render(&self.world, &self.camera, self.local_player, loading);
                 }
 
-                self.start_chosen_match();
+                self.finish_select();
 
                 if let Some(window) = &self.window {
                     window.request_redraw();

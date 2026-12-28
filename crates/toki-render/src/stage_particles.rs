@@ -21,8 +21,9 @@ use toki_sim::rng::EmRandom;
 use wgpu::util::DeviceExt;
 
 use crate::camera::{SceneTargets, SceneView};
-use crate::game_shader::{Blend, MaterialState, write_mips};
+use crate::game_shader::{Blend, MaterialState};
 use crate::lighting::SceneLighting;
+use crate::texture;
 
 /// `MassiveParticlesInterface::c_max_particle_num`.
 const CAPACITY: u32 = 0x10000;
@@ -614,23 +615,8 @@ fn draw_pipeline(
         resource: look.as_entire_binding(),
     }];
     let picture = asset.texture.as_ref().map(|image| {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stage-particle-picture"),
-            size: wgpu::Extent3d {
-                width: image.width.max(1),
-                height: image.height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: image.mips.len().max(1) as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // The scene is drawn with gamma-space values.
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        write_mips(queue, &texture, 0, image);
+        // The scene is drawn with gamma-space values.
+        let texture = texture::upload(device, queue, "stage-particle-picture", image, false);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("stage-particle-sampler"),
             mag_filter: wgpu::FilterMode::Linear,

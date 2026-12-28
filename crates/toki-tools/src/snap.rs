@@ -476,7 +476,7 @@ fn main() -> Result<(), Error> {
     };
     log::info!("{} saved shaders", saved.len());
     let started = std::time::Instant::now();
-    let mut cache = (!engine).then(|| GameShaderCache::new(archive, saved, SCENE_FORMAT, DEPTH));
+    let mut cache = (!engine).then(|| GameShaderCache::new(archive.into(), saved, SCENE_FORMAT, DEPTH));
     let mut stage_gpu = stage
         .as_ref()
         .map(|s| StageGpu::new(&device, &queue, &targets, s, cache.as_mut()));
@@ -498,7 +498,7 @@ fn main() -> Result<(), Error> {
             .and_then(|emb| {
                 emb.entries
                     .first()
-                    .and_then(|e| dds::decode_dds(&e.data).ok())
+                    .and_then(|e| dds::read_dds(&e.data).ok())
             })
     } else {
         None

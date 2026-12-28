@@ -43,6 +43,7 @@ use crate::builtin_shader;
 use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::sub_buffer::CharaSubBufferParams;
+use crate::texture;
 
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
 pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
@@ -543,7 +544,7 @@ fn in_parallel<T: wgpu::WasmNotSync, R: wgpu::WasmNotSend>(
 
 /// The game's shader library plus every technique translated so far.
 pub struct GameShaderCache {
-    archive: ShaderArchive,
+    archive: Arc<ShaderArchive>,
     wgsl: WgslCache,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -553,7 +554,7 @@ pub struct GameShaderCache {
 impl GameShaderCache {
     /// `wgsl` holds translations saved by an earlier run (or nothing).
     pub fn new(
-        archive: ShaderArchive,
+        archive: Arc<ShaderArchive>,
         wgsl: WgslCache,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
@@ -609,8 +610,8 @@ impl GameShaderCache {
     }
 
     /// Whether this was made with the same shaders of the game.
-    pub fn is_of(&self, archive: &ShaderArchive) -> bool {
-        self.archive == *archive
+    pub fn is_of(&self, archive: &Arc<ShaderArchive>) -> bool {
+        Arc::ptr_eq(&self.archive, archive) || self.archive == *archive
     }
 
     /// Gets everything ready that these draws take, which is slow the first time: the technique
@@ -858,11 +859,7 @@ pub struct SceneTextures {
 
 impl SceneTextures {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, shadow: &ShadowMap) -> Self {
-        let grey = toki_formats::dds::RgbaImage {
-            width: 1,
-            height: 1,
-            mips: vec![vec![128, 128, 128, 255]],
-        };
+        let grey = texture::plain([128, 128, 128, 255]);
         let empty = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("empty"),
@@ -879,7 +876,7 @@ impl SceneTextures {
         Self {
             empty,
             shadow: shadow.clone(),
-            cube: upload_cube(device, queue, &vec![grey; 6]),
+            cube: texture::upload_cube(device, queue, &vec![grey; 6]),
             linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("game-linear-sampler"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -888,73 +885,6 @@ impl SceneTextures {
                 ..Default::default()
             }),
         }
-    }
-}
-
-/// Uploads six cubemap faces as raw (not sRGB-decoded) values.
-pub fn upload_cube(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    faces: &[toki_formats::dds::RgbaImage],
-) -> wgpu::TextureView {
-    let first = &faces[0];
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("environment-cube"),
-        size: wgpu::Extent3d {
-            width: first.width.max(1),
-            height: first.height.max(1),
-            depth_or_array_layers: 6,
-        },
-        mip_level_count: first.mips.len().max(1) as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    for (layer, face) in faces.iter().take(6).enumerate() {
-        write_mips(queue, &texture, layer as u32, face);
-    }
-    texture.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::Cube),
-        ..Default::default()
-    })
-}
-
-/// Uploads an RGBA8 mip chain into one layer of a texture.
-pub(crate) fn write_mips(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    layer: u32,
-    image: &toki_formats::dds::RgbaImage,
-) {
-    for (level, data) in image.mips.iter().enumerate() {
-        let width = (image.width >> level).max(1);
-        let height = (image.height >> level).max(1);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: layer,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
     }
 }
 

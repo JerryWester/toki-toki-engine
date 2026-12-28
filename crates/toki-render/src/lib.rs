@@ -35,16 +35,18 @@ pub mod stage;
 pub mod stage_particles;
 pub mod stat_chart;
 pub mod sub_buffer;
+mod texture;
 pub mod vfx;
 
 #[cfg(test)]
 mod shader_tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
-use toki_formats::dds::RgbaImage;
+use toki_formats::dds::DdsImage;
 use toki_formats::ems::Sprite;
 use toki_formats::menu_camera::MenuCamera;
 use toki_formats::spm::{Spm, SpmColorCorrection};
@@ -108,9 +110,9 @@ pub struct Renderer {
     characters: HashMap<u32, CharaGpu>,
     lighting: SceneLighting,
     /// The stage's texture that the toon shaders add to fighters.
-    environment_toon: Option<RgbaImage>,
+    environment_toon: Option<DdsImage>,
     /// Shared DynToon point-light ramp (`data/lighting/cmn_toon/cmn.emb`, `ps_t14`).
-    dyn_toon_light: Option<RgbaImage>,
+    dyn_toon_light: Option<DdsImage>,
     /// The game's own shaders, when the loader found them in `data.cpk`.
     game_shaders: Option<GameShaderCache>,
     vfx: VfxSystem,
@@ -219,10 +221,15 @@ impl Renderer {
 
         log::info!("Using GPU adapter: {:?}", adapter.get_info());
 
+        // A software driver takes far longer to get such textures ready than we take to decode them.
+        let compression = match adapter.get_info().device_type {
+            wgpu::DeviceType::Cpu => wgpu::Features::empty(),
+            _ => adapter.features() & texture::COMPRESSION,
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("toki-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: compression,
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
@@ -410,7 +417,7 @@ impl Renderer {
     /// this keeps all that is ready.
     pub fn set_game_shaders(
         &mut self,
-        archive: toki_formats::shader_archive::ShaderArchive,
+        archive: Arc<toki_formats::shader_archive::ShaderArchive>,
         saved: WgslCache,
     ) {
         if (self.game_shaders.as_ref()).is_some_and(|shaders| shaders.is_of(&archive)) {
