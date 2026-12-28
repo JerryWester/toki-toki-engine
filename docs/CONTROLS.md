@@ -108,6 +108,9 @@ controller page. Nothing is on them at first. The menu calls them `L4`, `R4`,
 | --- | --- | --- | --- |
 | 8BitDo Ultimate 2 | L4, R4 beside the bumpers | PL, PR on the back | The Windows build and DInput mode: hold B and Home while turning it on. In XInput mode Windows does not see them. |
 
+The game has no pictures of these buttons, so the menu and the skill list show
+[our own drawings](../crates/toki-render/assets/buttons/README.md).
+
 Another controller needs its button numbers in `GRIPS` (`controls.rs`). The log
 shows the number of each such button when it is pressed.
 

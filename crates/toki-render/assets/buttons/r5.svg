@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>R5, a button on the back of a controller</title>
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a4a4a"/>
+      <stop offset="1" stop-color="#101010"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="1" y2="0.35">
+      <stop offset="0" stop-color="#a0a0a0"/>
+      <stop offset="0.35" stop-color="#686868"/>
+      <stop offset="1" stop-color="#686868" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g id="paddle" transform="matrix(-1 0 0 1 48 0)">
+    <path fill="url(#body)" stroke="#e2e2e2" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke" d="M12.4 5C15.8 3.8 19 5.2 20.6 8.4C23.6 14.6 26 21.6 27.2 29C27.9 33.4 27.6 37.4 24.4 39.2C20.6 41.4 13.6 41.6 9.4 40.2C6.8 39.4 5.9 37.6 6.2 35C7 28 8.4 20.6 8.8 12.4C9 8.8 9.6 6 12.4 5Z"/>
+    <path fill="url(#gloss)" d="M13.4 7.4C15 6.8 16.4 7.6 17.2 9.2C19.4 18 19.6 29 17.8 38.6C15 38.8 12.2 38.6 10.2 38C8.8 37.6 8.4 36.6 8.6 35.2C9.4 28.4 10.8 21 11.2 12.8C11.4 9.8 11.8 8 13.4 7.4Z"/>
+  </g>
+  <path id="name" fill="#fff" stroke="#1c1c1c" stroke-width="3.6" stroke-linejoin="round" paint-order="stroke" d="M4.75 38V25H10.69Q12.51 25 13.58 25.85Q14.64 26.71 14.64 28.73Q14.64 30.44 13.86 31.32Q13.08 32.21 11.71 32.41L14.5 38H11.99L9.48 32.5H6.88V38ZM6.88 30.5H10.39Q11.34 30.5 11.86 30.09Q12.38 29.68 12.38 28.73Q12.38 27.8 11.86 27.4Q11.34 26.99 10.39 26.99H6.88ZM19.9 38.11Q18.73 38.11 17.72 37.54Q16.72 36.96 16.14 35.99L17.82 34.94Q18.19 35.51 18.7 35.86Q19.21 36.22 19.9 36.22Q20.94 36.22 21.47 35.59Q21.99 34.97 21.99 33.86Q21.99 32.65 21.54 32.1Q21.08 31.56 20.27 31.56Q19.75 31.56 19.34 31.78Q18.93 32 18.74 32.45H16.91V25H23.52V26.82H18.89V30.24Q19.21 30.01 19.58 29.88Q19.95 29.74 20.32 29.74Q21.36 29.74 22.19 30.2Q23.02 30.66 23.51 31.57Q24 32.48 24 33.86Q24 35.88 22.87 37Q21.73 38.11 19.9 38.11Z"/>
+</svg>

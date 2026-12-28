@@ -231,7 +231,7 @@ fn button_name(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> &'static
 }
 
 /// The grip buttons, which the game has no pictures of.
-pub(crate) fn grip_name(button: u32) -> Option<&'static str> {
+fn grip_name(button: u32) -> Option<&'static str> {
     match button {
         pad::L4 => Some("L4"),
         pad::R4 => Some("R4"),

@@ -17,6 +17,7 @@ use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
 
 use crate::dialog;
+use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
 use crate::options::{self, Options};
@@ -287,6 +288,10 @@ impl MenuArt {
                 buttons.insert(number, textures.len());
                 textures.push(image);
             }
+        }
+        for (_, number, image) in grip_pictures::all() {
+            buttons.insert(number, textures.len());
+            textures.push(image);
         }
         for hint in Hint::ALL {
             if !buttons.contains_key(&hint.picture()) {
