@@ -348,3 +348,37 @@ fn options_resize_cbuffers_and_linearize_output() {
     assert!(t.source.contains("srgb_to_linear(c0.rgb)"));
     assert!(t.source.contains("var<uniform> vs_cb0: array<vec4<u32>, 8>"));
 }
+
+#[test]
+fn long_programs_are_split_and_keep_their_flow_control() {
+    let mut p = Program::default();
+    p.op(op::DCL_OUTPUT, &[dst(ot::OUTPUT, 0, 0xf)]).inst(op::DCL_TEMPS, 0, &[], &[1]);
+    let add = |p: &mut Program, times: usize| {
+        for _ in 0..times {
+            p.op(op::ADD, &[dst(ot::TEMP, 0, 0xf), src(ot::TEMP, 0, XYZW), imm4([1.0; 4])]);
+        }
+    };
+    add(&mut p, 3 * PART_LEN);
+    p.inst(op::IF, NONZERO, &[sel(ot::TEMP, 0, 0)], &[]);
+    add(&mut p, PART_LEN + 1);
+    p.op(op::RET, &[]).op(op::ENDIF, &[]);
+    add(&mut p, SHORT_PART_LEN);
+    p.op(op::RET, &[]);
+    let ps = shader(Stage::Pixel, &[], &[("SV_TARGET", 0, TARGET_SV, 0, 0xf)], &p);
+    let t = translate_single(&ps, &Options::default()).unwrap();
+    validate(&t);
+
+    let functions = t.source.split("\nfn ").skip(1);
+    let (parts, rest): (Vec<_>, Vec<_>) =
+        functions.partition(|f| f.starts_with("ps_body") && !f.starts_with("ps_body("));
+    let adds = |f: &str| f.lines().filter(|l| l.contains(" + ")).count();
+    assert!(parts.iter().all(|f| adds(f) <= PART_LEN && !f.contains("return")));
+    let body = rest.iter().find(|f| f.starts_with("ps_body(")).unwrap();
+    // At most a short run before each of the three instructions with flow control.
+    assert!(body.contains("return;") && adds(body) < 3 * SHORT_PART_LEN);
+    // Nothing is lost, and all parts are called in order.
+    let all: usize = parts.iter().map(|f| adds(f)).sum::<usize>() + adds(body);
+    assert_eq!(all, 4 * PART_LEN + 1 + SHORT_PART_LEN);
+    let calls: Vec<_> = (0..parts.len()).map(|i| body.find(&format!("ps_body{i}();"))).collect();
+    assert!(calls.iter().all(Option::is_some) && calls.is_sorted(), "{body}");
+}

@@ -113,6 +113,20 @@ impl Layer {
     }
 }
 
+/// What of the game's shaders a stage is drawn with.
+pub(crate) fn shader_draws(
+    stage: &StageAsset,
+) -> impl Iterator<Item = (&str, VertexSource, MaterialState)> {
+    stage.draws.iter().filter_map(|d| {
+        let emm = &d.game.as_ref()?.emm;
+        let state = MaterialState {
+            mirrored: d.material.role == StageRole::Reflected,
+            ..MaterialState::on(VertexSource::Stage, Some(emm))
+        };
+        Some((emm.shader.as_str(), VertexSource::Stage, state))
+    })
+}
+
 struct DrawCall {
     layer: Layer,
     /// Whether shadows are cut out by the texture's alpha.

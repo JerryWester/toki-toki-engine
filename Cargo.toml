@@ -64,3 +64,8 @@ opt-level = "s"
 # The mixer has to keep up with the sound device in debug builds too.
 [profile.dev.package.toki-audio]
 opt-level = 3
+
+# Every shader of the game goes through naga when it is first used, which takes
+# over ten times as long in a build without optimization.
+[profile.dev.package.naga]
+opt-level = 3

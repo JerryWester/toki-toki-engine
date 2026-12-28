@@ -1484,6 +1484,10 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(shaders) = &bundle.shaders {
         renderer.set_game_shaders(shaders.clone(), bundle.saved_shaders.clone());
     }
+    let start = Instant::now();
+    let characters = bundle.characters.iter().map(|(_, chara)| chara);
+    renderer.warm_up_models(&bundle.stage, characters, clock);
+    log::info!("Model shaders ready after {:.1?}", start.elapsed());
     renderer.set_stage(&bundle.stage);
     renderer.show_loading(clock);
     for (fighter_id, chara) in &bundle.characters {
@@ -1714,6 +1718,12 @@ impl ApplicationHandler<AppEvent> for App {
                     renderer.set_select_art(bundle.art);
                     if let Some(shaders) = bundle.shaders {
                         renderer.set_game_shaders(shaders, bundle.saved_shaders);
+                        let start = Instant::now();
+                        renderer.warm_up_characters(&mut loading_clock(self.started_at, true));
+                        log::info!("Character shaders ready after {:.1?}", start.elapsed());
+                        if let Some(blob) = renderer.take_unsaved_shaders() {
+                            shader_store::save(blob);
+                        }
                     }
                     renderer.set_preview_lighting(bundle.lighting);
                 }

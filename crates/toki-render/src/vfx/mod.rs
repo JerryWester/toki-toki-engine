@@ -556,7 +556,17 @@ impl VfxSystem {
     ) {
         let materials = self.packages.values().flat_map(PackageGpu::materials);
         let materials = materials.filter(|(m, _)| !m.shader.is_empty());
-        shaders.warm_up(device, materials, VertexSource::Vfx, meanwhile);
+        let draws = materials.flat_map(|(material, carves)| {
+            let state = MaterialState::on(VertexSource::Vfx, Some(material));
+            let steps = CarveStep::ALL.into_iter().filter(move |_| carves);
+            std::iter::once(None)
+                .chain(steps.map(Some))
+                .map(move |carve| {
+                    let state = MaterialState { carve, ..state };
+                    (material.shader.as_str(), VertexSource::Vfx, state)
+                })
+        });
+        shaders.warm_up(device, draws, meanwhile);
     }
 
     /// Spawns every `SpawnEntry` of `(bank, package_id, effect_id)`.
