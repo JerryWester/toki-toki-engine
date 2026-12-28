@@ -250,6 +250,8 @@ pub struct ButtonMap {
     /// flick plus the attack, so a stamina break is one press.
     pub stamina_break_light: u32,
     pub stamina_break_heavy: u32,
+    /// Optional: while it is held, `light` and `heavy` are the stamina breaks.
+    pub stamina_break_modifier: u32,
     /// Optional: counts as a forward flick on its own.
     pub flick_forward: u32,
 }
@@ -280,6 +282,7 @@ impl Default for ButtonMap {
             scouter: pad::DPAD_LEFT,
             stamina_break_light: pad::EXTRA1,
             stamina_break_heavy: pad::EXTRA2,
+            stamina_break_modifier: 0,
             flick_forward: 0,
         }
     }
@@ -317,6 +320,12 @@ impl ButtonMap {
             held(Action::FlickForward, self.stamina_break_heavy),
             held(Action::Heavy, self.stamina_break_heavy),
         ];
+        if self.stamina_break_modifier != 0 {
+            b.extend([self.light, self.heavy].map(|attack| Binding {
+                with: self.stamina_break_modifier,
+                ..held(Action::FlickForward, attack)
+            }));
+        }
         b.retain(|b| b.pad != 0);
         PadLayout::new(b)
     }
@@ -329,13 +338,16 @@ pub struct PadOutput {
     pub buttons: u32,
     /// [`Action::FlickForward`] is active.
     pub flick_forward: bool,
+    /// A binding of it became active this tick, maybe while another is held.
+    pub flick_started: bool,
     /// [`Action::Scouter`] is active.
     pub scouter: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct BindingState {
-    /// Frames the binding's pad bits have been held (saturating).
+    /// Frames the binding's pad bits have been held (saturating). For
+    /// [`Press::Held`], frames with its conditions met.
     held_frames: u16,
     /// A tap's conditions failed during this press.
     spoiled: bool,
@@ -372,7 +384,15 @@ impl CommandPad {
             let down = pad_bits & b.pad == b.pad;
             let cond = pad_bits & b.with == b.with && pad_bits & b.without == 0;
             let active = match b.press {
-                Press::Held => down && cond,
+                Press::Held => {
+                    let active = down && cond;
+                    st.held_frames = if active {
+                        st.held_frames.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    active
+                }
                 Press::HeldFor(n) => {
                     st.held_frames = if down {
                         st.held_frames.saturating_add(1)
@@ -397,7 +417,14 @@ impl CommandPad {
             };
             if active {
                 out.buttons |= b.action.bcm_bit();
-                out.flick_forward |= b.action == Action::FlickForward;
+                if b.action == Action::FlickForward {
+                    out.flick_forward = true;
+                    out.flick_started |= match b.press {
+                        Press::Held => st.held_frames == 1,
+                        Press::HeldFor(n) => st.held_frames == n.max(1),
+                        Press::Tap(_) => true,
+                    };
+                }
                 out.scouter |= b.action == Action::Scouter;
             }
         }
@@ -506,6 +533,27 @@ mod tests {
         let o = p.update(pad::EXTRA2);
         assert_eq!(o.buttons, btn::HEAVY);
         assert!(o.flick_forward);
+    }
+
+    #[test]
+    fn stamina_break_modifier_changes_light_and_heavy() {
+        let map = ButtonMap {
+            stamina_break_modifier: pad::RS,
+            ..Default::default()
+        };
+        let mut p = CommandPad::new(Arc::new(map.layout()));
+        let mut update = |bits| {
+            let out = p.update(bits);
+            (out.buttons, out.flick_forward, out.flick_started)
+        };
+        assert_eq!(update(pad::RS), (0, false, false));
+        assert_eq!(update(pad::RS | pad::WEST), (btn::LIGHT, true, true));
+        assert_eq!(update(pad::RS | pad::WEST), (btn::LIGHT, true, false));
+        // The other attack before the first is let go is a flick of its own.
+        let both = pad::RS | pad::WEST | pad::NORTH;
+        assert_eq!(update(both), (btn::LIGHT | btn::HEAVY, true, true));
+        assert_eq!(update(pad::NORTH), (btn::HEAVY, false, false));
+        assert_eq!(update(pad::RS | pad::EAST), (btn::KIBLAST, false, false));
     }
 
     #[test]

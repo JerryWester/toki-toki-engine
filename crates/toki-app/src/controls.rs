@@ -72,13 +72,15 @@ pub enum Function {
     SwitchTarget,
     StaminaBreakLight,
     StaminaBreakHeavy,
+    /// While it is held, light and heavy are the stamina breaks.
+    StaminaBreakModifier,
     FlickForward,
     Scouter,
 }
 
 impl Function {
     /// With their names in `controls.cfg`.
-    const ALL: [(Self, &'static str); 16] = [
+    const ALL: [(Self, &'static str); 17] = [
         (Self::Light, "light"),
         (Self::Heavy, "heavy"),
         (Self::KiBlast, "ki_blast"),
@@ -93,6 +95,7 @@ impl Function {
         (Self::SwitchTarget, "switch_target"),
         (Self::StaminaBreakLight, "stamina_break_light"),
         (Self::StaminaBreakHeavy, "stamina_break_heavy"),
+        (Self::StaminaBreakModifier, "stamina_break_modifier"),
         (Self::FlickForward, "flick_forward"),
         (Self::Scouter, "scouter"),
     ];
@@ -123,6 +126,7 @@ impl Function {
             Self::SwitchTarget => &mut map.switch_target,
             Self::StaminaBreakLight => &mut map.stamina_break_light,
             Self::StaminaBreakHeavy => &mut map.stamina_break_heavy,
+            Self::StaminaBreakModifier => &mut map.stamina_break_modifier,
             Self::FlickForward => &mut map.flick_forward,
             Self::Scouter => &mut map.scouter,
         }
@@ -134,6 +138,7 @@ pub fn sim_buttons() -> ButtonMap {
     ButtonMap {
         switch_target: pad::DPAD_RIGHT,
         flick_forward: pad::DPAD_UP,
+        stamina_break_modifier: pad::RS,
         ..ButtonMap::default()
     }
 }
@@ -290,6 +295,18 @@ const KEY_SUFFIX: &str = "_key";
 const PAD_BUTTONS: u32 = pad::ALL & !(pad::EXTRA1 | pad::EXTRA2 | pad::EXTRA3 | pad::EXTRA4)
     | (pad::L4 | pad::R4 | pad::L5 | pad::R5);
 
+/// The kinds of flick with their names in `controls.cfg`.
+const FLICK_NAMES: [(FlickAssist, &str); 3] = [
+    (FlickAssist::Original, "original"),
+    (FlickAssist::Lenient, "lenient"),
+    (FlickAssist::Off, "off"),
+];
+
+pub fn flick_name(flick: FlickAssist) -> &'static str {
+    let name = FLICK_NAMES.iter().find(|(f, _)| *f == flick);
+    name.map_or("original", |(_, name)| name)
+}
+
 /// Everything a player can change about their controls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlSettings {
@@ -327,7 +344,7 @@ impl ControlSettings {
     /// Applies a `controls.cfg` on top of these settings. Each line is
     /// `<function> = <pad>`, `<function>_key = <KeyName>`,
     /// `key <KeyName> = <pad>` for what is on that button, or an option such
-    /// as `flick_assist = original|lenient`; `#` starts a comment. Returns one
+    /// as `flick_assist = original|lenient|off`; `#` starts a comment. Returns one
     /// message per line it could not use.
     pub fn apply_config(&mut self, text: &str) -> Vec<String> {
         let mut errors = Vec::new();
@@ -384,15 +401,10 @@ impl ControlSettings {
                 );
             }
             "flick_assist" => {
-                self.flick_assist = match value {
-                    "original" => FlickAssist::Original,
-                    "lenient" => FlickAssist::Lenient,
-                    _ => {
-                        return Err(format!(
-                            "flick_assist is `original` or `lenient`, not `{value}`"
-                        ));
-                    }
-                };
+                let flick = FLICK_NAMES.iter().find(|(_, name)| *name == value);
+                self.flick_assist = flick.map(|&(flick, _)| flick).ok_or_else(|| {
+                    format!("flick_assist is `original`, `lenient` or `off`, not `{value}`")
+                })?;
                 return Ok(());
             }
             "camera_speed" => {
@@ -755,6 +767,10 @@ mod tests {
         s.bindings
             .bind(Input::Pad(pad::RS), Function::StaminaBreakHeavy);
         assert_eq!(pressed(&s, pad::RS), (buttons::HEAVY, true));
+        s.bindings
+            .bind(Input::Pad(pad::RS), Function::StaminaBreakModifier);
+        assert_eq!(pressed(&s, pad::RS), (0, false));
+        assert_eq!(pressed(&s, pad::RS | pad::WEST), (buttons::LIGHT, true));
         // A grip button takes the jump from A.
         s.bindings.bind(Input::Pad(pad::L5), Function::Jump);
         assert_eq!(s.bindings.button(Function::Jump), Some(pad::L5));

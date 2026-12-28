@@ -36,6 +36,7 @@ at 0x140f8a4b0, the keys from `s_default_scan_keys` in the decomp's
 | Ultimate menu | RT + LT | `R` |
 | Scouter | D-pad left | `1` |
 | Stamina break, light / heavy | none | `Y` / `H` (not in the game) |
+| Stamina break modifier | none | none (not in the game) |
 
 The game also has keys for what the engine lacks: mouse wheel (next target),
 `Z` or right stick click (Dragon Radar), `2` or D-pad up (quest info), `Tab` or
@@ -62,8 +63,9 @@ All hints at the bottom right can be clicked.
 - **Restart** puts the fighters back to where they started, with the health, ki
   and stamina they started with. It is grey online and while a replay is
   recorded or played back.
-- **Options** has three of the game's pages. The camera's direction and speed and
-  the volumes of music, effects and voices work at once and are saved
+- **Options** has three of the game's pages. The camera's direction and speed,
+  the volumes of music, effects and voices, and the flick for a
+  [stamina break](#stamina-break) work at once and are saved
   (see [Saved options](#saved-options)). For the controls, see
   [Changing the controls](#changing-the-controls).
 - **Close Game** is only in the desktop build.
@@ -90,8 +92,10 @@ have:
   the arrows, `Esc`, `M`, `Tab`, `Home` and `PageUp` / `PageDown`. Nor
   can Start on a controller.
 
-Light and heavy stamina breaks in one press are at the end of the list. They have
-no controller button at first, so they suit a [grip button](#grip-buttons). Actions that the engine lacks are not listed.
+Light and heavy stamina breaks in one press are at the end of the list, with a
+modifier that turns the attacks into them while it is held. The two have no
+controller button at first, and the modifier has no key either. All three suit a
+[grip button](#grip-buttons). Actions that the engine lacks are not listed.
 
 ## Grip buttons
 
@@ -145,9 +149,9 @@ localStorage entry. `TOKI_SETTINGS` names another file; empty saves nothing.
 camera_speed = 5       # 1 to 10
 camera_invert_x = no   # yes | no
 camera_invert_y = no
-music_volume = 5       # 0 to 5
-sfx_volume = 5
-voice_volume = 5
+music_volume = 50%     # 0% to 100%, the menu has steps of 10%
+sfx_volume = 50%
+voice_volume = 50%
 jump = a               # a pad button, or none
 jump_key = Space       # a key, several with commas, or none
 ```
@@ -170,7 +174,8 @@ only opens in the control mode with the fighter's own camera.
 
 ## Sound
 
-`M` turns the sound off and on. These environment variables set it up before
+`M` turns the sound off and on. Music, effects and voices start at half volume,
+5 of 10 in the options. These environment variables set it up before
 the start:
 
 | Variable | Meaning | Default |
@@ -210,18 +215,26 @@ ever boost and `ultimate_menu` (`R`) works without `skill_menu`.
 A stamina break is a BCM entry that needs `CHARA_FWD | FLICK` plus light or
 heavy. The game marks a frame as a flick only if the stick left neutral (after
 6 neutral frames) at most 3 frames earlier, so the flick and the press must
-land within about 4 frames. Two assists, both off by default:
+land within about 4 frames. Options for that, which the game does not have:
 
 - `flick_assist = lenient`: the flick counts for 10 frames after the stick
   leaves neutral, and needs only 3 neutral frames before it.
+- `flick_assist = off`: the stick never does a stamina break, so a flick with
+  light or heavy is the plain attack. The buttons below still work. The one
+  skill that uses flicks otherwise (`1200_GG1_PDV`) is not affected.
+- `stamina_break_modifier`: while it is held, light and heavy are the stamina
+  breaks. It is on nothing until you choose a key or button.
 - `stamina_break_light` / `stamina_break_heavy` buttons (keyboard `Y` / `H`,
   none on a pad until you choose one): one press is a forward flick plus the attack. The
   flick points at the character's facing, so it needs a lock-on target like
   the stick version. `flick_forward` binds a flick on its own, to combine
   with any attack button.
 
-Online, the assists are part of each player's settings that both peers
-agree on; a lobby can later decide whether to allow them.
+`flick_assist` is "Stamina Break Flick" in the Game Settings (Default, Lenient,
+OFF). Each player has their own. Online, both machines learn both players'
+choices when they connect, and a replay keeps them, so a change made during such
+a battle counts from the next one on. Bindings, the modifier included, change at
+once everywhere. A lobby can later decide whether to allow these options.
 
 ## Homebrew options
 
@@ -263,10 +276,11 @@ lock_on = rb
 switch_target = none
 stamina_break_light = extra1   # like none: no real pad has it
 stamina_break_heavy = extra2
+stamina_break_modifier = none
 flick_forward = none
 scouter = dpad_left
 
-# original | lenient
+# original | lenient | off
 flick_assist = original
 
 # Turning the camera without a lock-on, until you change it in the options: 1 (slow) to 10 (fast), in the game's

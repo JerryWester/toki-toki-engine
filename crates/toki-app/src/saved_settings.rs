@@ -8,7 +8,6 @@
 use toki_audio::mixer::Volumes;
 
 use crate::controls::ControlSettings;
-use crate::options::VOLUME_STEPS;
 
 const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
 
@@ -62,14 +61,33 @@ impl SavedSettings {
                     continue;
                 }
             };
-            match value.parse::<u8>() {
-                Ok(steps) if steps <= VOLUME_STEPS => {
-                    *volume = f32::from(steps) / f32::from(VOLUME_STEPS);
-                }
-                _ => errors.push(format!("{name} is 0 to {VOLUME_STEPS}, not `{value}`")),
+            match parse_volume(value) {
+                Some(Saved::Volume(saved)) => *volume = saved,
+                Some(Saved::OldDefault) => {}
+                None => errors.push(format!("{name} is 0% to 100%, not `{value}`")),
             }
         }
         errors
+    }
+}
+
+enum Saved {
+    Volume(f32),
+    OldDefault,
+}
+
+/// A volume in percent. A number without the sign is from the first version of
+/// the options, which saved fifths. Its default was 5, full volume, so whoever
+/// went back to that gets today's default.
+fn parse_volume(value: &str) -> Option<Saved> {
+    if let Some(percent) = value.strip_suffix('%') {
+        let percent = percent.trim_end().parse::<u8>().ok()?;
+        return (percent <= 100).then(|| Saved::Volume(f32::from(percent) / 100.0));
+    }
+    match value.parse::<u8>().ok()? {
+        5 => Some(Saved::OldDefault),
+        fifths @ 0..5 => Some(Saved::Volume(f32::from(fifths) / 5.0)),
+        _ => None,
     }
 }
 
@@ -155,8 +173,8 @@ mod store {
 
 #[cfg(test)]
 mod tests {
-    use toki_sim::CameraOptions;
     use toki_sim::input::pad;
+    use toki_sim::{CameraOptions, FlickAssist};
     use winit::keyboard::KeyCode;
 
     use super::*;
@@ -164,7 +182,8 @@ mod tests {
     use crate::options::Settings;
 
     fn read(text: &str) -> (Settings, Vec<String>) {
-        let (mut controls, mut volumes) = (ControlSettings::default(), Volumes::default());
+        let mut controls = ControlSettings::default();
+        let mut volumes = Settings::default().volumes(Volumes::default());
         let errors = SavedSettings::parse(text).apply(&mut controls, &mut volumes);
         (Settings::new(&controls, volumes), errors)
     }
@@ -185,6 +204,7 @@ mod tests {
             music: 0,
             effects: 2,
             voices: 3,
+            flick_assist: FlickAssist::Off,
             bindings,
         };
         let mut saved = SavedSettings::default();
@@ -214,14 +234,26 @@ mod tests {
         };
         assert_eq!(
             now.changes_since(&before),
-            [("music_volume".to_owned(), "4".to_owned())]
+            [("music_volume".to_owned(), "40%".to_owned())]
         );
     }
 
     #[test]
+    fn volumes_of_the_first_version_stay_as_loud() {
+        let (settings, errors) = read("music_volume = 3\nsfx_volume = 0\nvoice_volume = 5\n");
+        let expected = Settings {
+            music: 6,
+            effects: 0,
+            ..Settings::default()
+        };
+        assert_eq!((settings, errors), (expected, vec![]));
+    }
+
+    #[test]
     fn a_damaged_file_costs_only_its_bad_lines() {
-        let (settings, errors) =
-            read("\u{fffd}\0\nmusic_volume = 9\nvoice_volume\nsfx_volume = 1\ncamera_speed = 0\n");
+        let (settings, errors) = read(
+            "\u{fffd}\0\nmusic_volume = 101%\nvoice_volume\nsfx_volume = 10%\ncamera_speed = 0\n",
+        );
         assert_eq!(errors.len(), 2, "{errors:?}");
         let expected = Settings {
             effects: 1,
@@ -233,11 +265,11 @@ mod tests {
 
     #[test]
     fn settings_of_a_newer_version_stay() {
-        let mut saved = SavedSettings::parse("hints = xbox\nmusic_volume = 1\n");
-        saved.set("music_volume", "2");
+        let mut saved = SavedSettings::parse("hints = xbox\nmusic_volume = 10%\n");
+        saved.set("music_volume", "20%");
         assert_eq!(
             saved.to_text(),
-            format!("{HEADER}hints = xbox\nmusic_volume = 2\n")
+            format!("{HEADER}hints = xbox\nmusic_volume = 20%\n")
         );
     }
 }

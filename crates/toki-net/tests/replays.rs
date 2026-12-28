@@ -171,7 +171,7 @@ fn cut_off_and_foreign_files() {
     }
     let mut newer = file.clone();
     newer[8] += 1;
-    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(3)));
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(4)));
     let mut other_sim = file;
     other_sim[14] ^= 1;
     assert!(!Replay::decode(&other_sim).unwrap().same_sim);
