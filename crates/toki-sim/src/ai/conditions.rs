@@ -174,7 +174,7 @@ impl BattleAi {
                     }
             }
             // Who names the target means the strongest enemy.
-            55 => value >= 0 && value < LEVEL,
+            55 => (0..LEVEL).contains(&value),
             56 => value >= LEVEL,
             57 => state == Guard,
             58 => is_doing(&[600, 610, 620, 630, 640]),
