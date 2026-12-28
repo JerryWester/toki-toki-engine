@@ -1,7 +1,7 @@
 //! Assembles a skinned character costume + idle animation directly from a CPK archive.
 //!
 //! Uses the same two-phase pattern as [`crate::stage`]:
-//! 1. The caller reads the character's `.bcs` ([`CharaDef::bcs_path`]), and
+//! 1. The caller reads the character's `.bcs` ([`CharaFiles::bcs`]), and
 //!    [`CharaDef::resolve`] lists the archive paths one of its part sets needs:
 //!    skeleton (`.esk`), animations (`.ean`), and costume parts (`.emd`,
 //!    `.emm`, `.emb`, `.dyt.emb`, optional `*_scd.esk`).
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use glam::Mat4;
 
 use crate::bcs::{Bcs, BcsPart, PartSet, PartType, PhysicsPart, part_flags, physics_flags};
-use crate::camera::chara_model_spec;
+use crate::camera::{CharaFiles, chara_model_spec};
 use crate::cpk::CpkToc;
 use crate::dds::{self, RgbaImage};
 use crate::ean::{Ean, EanClip};
@@ -117,31 +117,34 @@ pub struct CharaDef {
 }
 
 impl CharaDef {
-    /// Archive path of a character's costume description.
-    pub fn bcs_path(code: &str) -> String {
-        format!("{CHARA_ROOT}/{code}/{code}.bcs")
-    }
-
     /// Lists the files of part set `costume` of the character's `.bcs`.
     ///
     /// Returns `None` when the character or the part set does not exist.
-    pub fn resolve(toc: &CpkToc, code: &str, costume: u32, bcs: &Bcs) -> Option<Self> {
-        let dir = format!("{CHARA_ROOT}/{code}/");
+    pub fn resolve(
+        toc: &CpkToc,
+        code: &str,
+        files: CharaFiles,
+        costume: u32,
+        bcs: &Bcs,
+    ) -> Option<Self> {
         let exists = |p: &str| toc.find(p).is_some();
 
         // Every costume shares the skeleton numbered 000.
-        let esk = format!("{dir}{code}_000.esk");
+        let CharaFiles {
+            esk,
+            ean,
+            cam_ean,
+            bac,
+            bcm,
+            bdm,
+            ..
+        } = files;
         if !exists(&esk) {
             return None;
         }
-        let ean = format!("{dir}{code}.ean");
-        let bcm = format!("{dir}{code}_PLAYER.bcm");
-        let bac = format!("{dir}{code}_PLAYER.bac");
         let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
         let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
-        let bdm = format!("{dir}{code}_PLAYER.bdm");
         let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
-        let cam_ean = format!("{dir}{code}.cam.ean");
         let cmn_cam_ean = format!("{CHARA_ROOT}/CMN/CMN.cam.ean");
 
         let parts = resolve_part_set(bcs.part_set(costume)?, &exists);

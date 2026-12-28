@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 
 use toki_formats::bcs::Bcs;
-use toki_formats::camera::{CHARA_MODEL_PATH, chara_model_spec};
+use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles, chara_model_spec};
 use toki_formats::chara::{CharaAsset, CharaDef, build_character};
 use toki_formats::menu_camera::{MENU_CAMERA_PATH, MenuCamera};
 
@@ -49,9 +49,10 @@ impl PreviewLoader {
             .ok_or("no camera")?;
 
         let mut read = |path: &str| self.cpk.read(path).map_err(|e| format!("{path}: {e}"));
-        let bcs = read(&CharaDef::bcs_path(code))?;
+        let paths = CharaFiles::find(&self.models, code);
+        let bcs = read(&paths.bcs)?;
         let bcs = Bcs::parse(&bcs).map_err(|e| e.to_string())?;
-        let def = CharaDef::resolve(&self.cpk.toc, code, fighter.costume, &bcs);
+        let def = CharaDef::resolve(&self.cpk.toc, code, paths, fighter.costume, &bcs);
         let def = CharaDef {
             bcm: None,
             bac: None,

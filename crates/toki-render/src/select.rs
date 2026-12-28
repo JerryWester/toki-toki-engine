@@ -211,6 +211,14 @@ impl SelectArt {
     /// The small picture of a character in a costume. Some costumes only have
     /// one of a transformation, others none of their own.
     fn face(&self, code: &str, costume: u32) -> Option<usize> {
+        // Trunks's own pictures are of the clothes of Capsule Corporation, the
+        // jacket of the Time Patrol, and GT. The numbers do not say which is
+        // for which costume; this is from looking at them and the recording.
+        let costume = match (code, costume) {
+            ("TRX", 5 | 6) => 2,
+            ("TRX", 7) => 4,
+            _ => costume,
+        };
         let own = format!("{code}_{costume:03}");
         let find = |start: &str| {
             let names = self.faces.keys().filter(|name| name.starts_with(start));

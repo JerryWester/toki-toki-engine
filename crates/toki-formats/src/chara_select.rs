@@ -7,8 +7,6 @@ use crate::Result;
 use crate::bin_util::*;
 
 const ROW_SIZE: usize = 0x3C;
-/// Set in the first mask of downloadable content for what every copy has.
-const BASE_GAME: u32 = 1;
 /// The code of the created characters' places.
 const CREATED: &str = "HUM";
 
@@ -26,9 +24,11 @@ pub struct SelectCostume {
     pub costume: u32,
     /// Picks between fighters with the same costume and other skills.
     pub preset: u32,
-    /// Whether it belongs to the game itself, not to downloadable content.
-    pub is_base: bool,
-    /// Costumes that only show up once something else is in the save file.
+    /// What it comes with, one bit each
+    /// ([`OwnedDlc::opens`](crate::owned_dlc::OwnedDlc::opens)).
+    pub keys: u64,
+    /// Costumes that only show up once something else is in the save file,
+    /// such as the partners that somebody customized.
     pub is_hidden: bool,
 }
 
@@ -62,7 +62,7 @@ impl SelectTable {
                 code: fixed_str_at(d, at + 4, 4)?,
                 costume: u32::from(u16_at(d, at + 8)?),
                 preset: u32::from(u16_at(d, at + 0x0A)?),
-                is_base: u32_at(d, at + 0x14)? & BASE_GAME != 0,
+                keys: u64::from(u32_at(d, at + 0x14)?) | u64::from(u32_at(d, at + 0x18)?) << 32,
                 is_hidden: u32_at(d, at + 0x1C)? != 0 || u32_at(d, at + 0x2C)? != 0,
             };
             if let Some(slot) = slots.last_mut() {
@@ -122,7 +122,7 @@ mod tests {
         .unwrap();
         assert_eq!(table.slots.len(), 3);
         assert_eq!(table.slots[1].costumes[1].preset, 1);
-        let shown = table.filtered(|c| c.is_base && !c.is_hidden && !c.is_created());
+        let shown = table.filtered(|c| c.keys == 1 && !c.is_hidden && !c.is_created());
         let costumes: Vec<_> = shown.slots[0].costumes.iter().map(|c| c.costume).collect();
         assert_eq!((shown.slots.len(), costumes), (1, vec![0, 10]));
     }

@@ -737,7 +737,7 @@ mod tests {
             code: format!("C{i:02}"),
             costume,
             preset: 0,
-            is_base: true,
+            keys: 1,
             is_hidden: false,
         };
         let slots = (0..characters).map(|i| SelectSlot {

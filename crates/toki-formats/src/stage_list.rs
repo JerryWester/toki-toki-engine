@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use crate::cpk::CpkToc;
+use crate::owned_dlc::{self as dlc, OwnedDlc};
 use crate::stage::map_path;
 
 /// Stage loaded when none is chosen: the Cell Games Arena.
@@ -76,7 +77,7 @@ const NOT_STAGES: &[&str] = &["template", "CHR", "LBY", "NLBY_Cls"];
 
 /// The stage screen's order, and which picture of its movie each stage has
 /// (from 0). Both from `DBXV2.exe`: the picture table is by the movie's stage
-/// numbers (0x140fa8020). The ones of downloadable content are left out.
+/// numbers (0x140fa8020).
 const SELECT_ORDER: &[(&str, usize)] = &[
     ("BFten", 23),
     ("BFsei", 15),
@@ -106,13 +107,44 @@ const SELECT_ORDER: &[(&str, usize)] = &[
     ("BFtfl", 21),
     ("BFgen", 22),
     ("BFtok", 28),
+    ("BFsmt", 30),
+    ("BFtwf", 31),
+    ("BFpot", 32),
+    ("BFvol", 33),
+    ("BFrrg", 34),
+    ("BFlbh", 35),
+    ("BFtol", 36),
 ];
 
-/// The stages of the select screen that the archive has, in its order, each
-/// with the number of its small picture.
-pub fn select_stages(toc: &CpkToc) -> Vec<(&'static str, usize)> {
+/// The packs that the stages of downloadable content come with, one of them is
+/// enough. The first five are from `DBXV2.exe` (0x1410cd5e0). The last two are
+/// opened by quests there; that these are in FUTURE SAGA is a guess.
+const STAGE_PACKS: &[(&str, &[u32])] = &[
+    ("BFsmt", &[dlc::SUPER_2]),
+    ("BFtwf", &[dlc::SUPER_4]),
+    ("BFpot", &[dlc::EXTRA_4]),
+    ("BFvol", &[dlc::LEGENDARY_2]),
+    ("BFrrg", &[dlc::HERO_OF_JUSTICE_2]),
+    ("BFlbh", FUTURE_SAGA),
+    ("BFtol", FUTURE_SAGA),
+];
+const FUTURE_SAGA: &[u32] = &[
+    dlc::FUTURE_SAGA_1,
+    dlc::FUTURE_SAGA_2,
+    dlc::FUTURE_SAGA_3,
+    dlc::FUTURE_SAGA_4,
+];
+
+/// The stages of the select screen that the archive has and somebody may play,
+/// in its order, each with the number of its small picture.
+pub fn select_stages(toc: &CpkToc, owned: &OwnedDlc) -> Vec<(&'static str, usize)> {
     let has_map = |(code, _): &&(&str, usize)| toc.find(&map_path(code)).is_some();
-    SELECT_ORDER.iter().filter(has_map).copied().collect()
+    let is_open = |(code, _): &&(&str, usize)| {
+        let pack = STAGE_PACKS.iter().find(|(stage, _)| stage == code);
+        pack.is_none_or(|(_, packs)| owned.has_any(packs))
+    };
+    let stages = SELECT_ORDER.iter().filter(has_map).filter(is_open);
+    stages.copied().collect()
 }
 
 /// A stage that can be picked.

@@ -6,7 +6,8 @@ use toki_formats::aur::AurFile;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
-    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
+    chara_model_spec,
 };
 use toki_formats::chara::{CharaAsset, CharaDef};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +25,8 @@ use toki_formats::ers::ErsFile;
 use toki_formats::hci::CharaImages;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::owned_dlc::OwnedDlc;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
@@ -201,25 +204,25 @@ impl CameraFiles {
 }
 
 /// Which skills each costume has.
-struct SkillList {
+struct SkillList<'a> {
     list: CustomSkillFile,
-    chara_model: Vec<u8>,
+    chara_model: &'a [u8],
 }
 
-impl SkillList {
-    fn new(list: Result<Vec<u8>, String>, chara_model: Result<Vec<u8>, String>) -> Option<Self> {
+impl<'a> SkillList<'a> {
+    fn new(list: Result<Vec<u8>, String>, chara_model: &'a [u8]) -> Option<Self> {
         let load = || {
             Ok::<_, String>(Self {
                 list: CustomSkillFile::parse(&list?)
                     .map_err(|e| format!("{CUSTOM_SKILL_PATH}: {e}"))?,
-                chara_model: chara_model?,
+                chara_model,
             })
         };
         load().inspect_err(|e| log::warn!("no skills: {e}")).ok()
     }
 
     fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, preset: i16) {
-        if let Err(e) = chara.add_skills(toc, &self.list, &self.chara_model, bcs, preset) {
+        if let Err(e) = chara.add_skills(toc, &self.list, self.chara_model, bcs, preset) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
     }
@@ -707,7 +710,8 @@ pub fn load_battle_from_cpk(
 
     let [list, models] =
         [CUSTOM_SKILL_PATH, CHARA_MODEL_PATH].map(|p| cpk.read(p).map_err(|e| e.to_string()));
-    let skills = SkillList::new(list, models);
+    let models = models?;
+    let skills = SkillList::new(list, &models);
     let mut ui_cpk = open_ui_cpk(cpk_path);
     let skill_names = ui_cpk.as_mut().map(skill_names).unwrap_or_default();
     let chara_names = ui_cpk.as_mut().map(select_names);
@@ -720,7 +724,8 @@ pub fn load_battle_from_cpk(
     for (fighter_id, fighter) in fighters.iter().enumerate() {
         let fighter_id = fighter_id as u32;
         let (chara_code, costume) = (fighter.code.as_str(), fighter.costume);
-        let bcs_path = CharaDef::bcs_path(chara_code);
+        let files = CharaFiles::find(&models, chara_code);
+        let bcs_path = files.bcs.clone();
         let bcs = match cpk.read(&bcs_path).and_then(|b| Ok(Bcs::parse(&b)?)) {
             Ok(bcs) => bcs,
             Err(err) => {
@@ -728,7 +733,7 @@ pub fn load_battle_from_cpk(
                 continue;
             }
         };
-        let Some(mut cdef) = CharaDef::resolve(&cpk.toc, chara_code, costume, &bcs) else {
+        let Some(mut cdef) = CharaDef::resolve(&cpk.toc, chara_code, files, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };
@@ -835,6 +840,43 @@ pub fn load_battle_from_cpk(
     })
 }
 
+/// Looks beside the archive for the page with what somebody owns on Steam
+/// ([`OwnedDlc`]). Browsers save it under different names.
+#[cfg(not(target_arch = "wasm32"))]
+fn owned_dlc(cpk_path: &std::path::Path) -> OwnedDlc {
+    // The page of an account with thousands of games is far smaller.
+    const MOST_BYTES: u64 = 16 << 20;
+    let folder = cpk_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let folder = folder.unwrap_or(std::path::Path::new("."));
+    let pages = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let pages = pages.filter(|file| {
+        let path = file.path();
+        let ending = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        ["json", "txt", "htm", "html"]
+            .iter()
+            .any(|e| ending.eq_ignore_ascii_case(e))
+            && file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() < MOST_BYTES)
+    });
+    let read = |file: std::fs::DirEntry| {
+        let page = std::fs::read(file.path()).ok()?;
+        OwnedDlc::parse(&String::from_utf8_lossy(&page))
+    };
+    match pages.filter_map(read).max_by_key(OwnedDlc::packs) {
+        Some(owned) => {
+            log::info!("{} packs of downloadable content are owned", owned.packs());
+            owned
+        }
+        None => {
+            log::info!(
+                "no list of what is owned on Steam beside data.cpk, so no downloadable content"
+            );
+            OwnedDlc::default()
+        }
+    }
+}
+
 /// What the character and stage select needs: what there is to choose from, its
 /// art, and what else every menu takes from a battle's bundle.
 #[cfg(not(target_arch = "wasm32"))]
@@ -872,11 +914,15 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
 
     let table = read(&mut cpk, SelectTable::PATH)?;
     let table = SelectTable::parse(&table).map_err(|e| format!("{}: {e}", SelectTable::PATH))?;
-    // Created characters are not in the engine, and nothing says which
-    // downloadable content is owned.
+    // Created characters are not in the engine.
+    let owned = owned_dlc(cpk_path);
+    let models = read(&mut cpk, CHARA_MODEL_PATH)?;
     let table = table.filtered(|c| {
-        let has_files = || cpk.toc.find(&CharaDef::bcs_path(&c.code)).is_some();
-        c.is_base && !c.is_hidden && !c.is_created() && has_files()
+        let has_files = || {
+            let files = CharaFiles::find(&models, &c.code);
+            cpk.toc.find(&files.bcs).is_some()
+        };
+        owned.opens(c.keys) && !c.is_hidden && !c.is_created() && has_files()
     });
     let names = select_names(&mut ui);
     let skill_names = skill_names(&mut ui);
@@ -885,7 +931,6 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
     let skills = skills
         .inspect_err(|e| log::warn!("{CUSTOM_SKILL_PATH}: {e}"))
         .unwrap_or_default();
-    let models = read(&mut cpk, CHARA_MODEL_PATH)?;
     let [specs, levels, setting, super_souls] = [
         CHARA_SPEC_PATH,
         LEVEL_PARAM_PATH,
@@ -913,7 +958,7 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
             chart: model.and_then(|m| chart(m.id)),
         }
     };
-    let stages = select_stages(&cpk.toc);
+    let stages = select_stages(&cpk.toc, &owned);
     let roster = Roster::new(&table, stages, &names, details)
         .ok_or("no characters or stages to choose from")?;
     let songs = read(&mut cpk, MUSIC_LIST_PATH);
@@ -1060,15 +1105,14 @@ pub async fn load_battle_from_web_file(
     let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
 
     // The names are in `data1.cpk`, which the page does not ask for.
-    let skills = SkillList::new(
-        read_web_entry(file, &toc, CUSTOM_SKILL_PATH).await,
-        read_web_entry(file, &toc, CHARA_MODEL_PATH).await,
-    );
+    let models = read_web_entry(file, &toc, CHARA_MODEL_PATH).await?;
+    let skills = SkillList::new(read_web_entry(file, &toc, CUSTOM_SKILL_PATH).await, &models);
     let mut characters = Vec::new();
     for (fighter_id, fighter) in default_fighters().iter().enumerate() {
         let fighter_id = fighter_id as u32;
         let (chara_code, costume) = (fighter.code.as_str(), fighter.costume);
-        let bcs_path = CharaDef::bcs_path(chara_code);
+        let files = CharaFiles::find(&models, chara_code);
+        let bcs_path = files.bcs.clone();
         let Some(entry) = toc.find(&bcs_path) else {
             log::warn!("{bcs_path} not found in CPK");
             continue;
@@ -1081,7 +1125,7 @@ pub async fn load_battle_from_web_file(
                 continue;
             }
         };
-        let Some(mut cdef) = CharaDef::resolve(&toc, chara_code, costume, &bcs) else {
+        let Some(mut cdef) = CharaDef::resolve(&toc, chara_code, files, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };

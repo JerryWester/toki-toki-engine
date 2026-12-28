@@ -43,6 +43,7 @@ pub mod iggytex;
 pub mod menu_camera;
 pub mod msg;
 pub mod music_list;
+pub mod owned_dlc;
 pub mod png;
 pub mod sds;
 pub mod shader_archive;

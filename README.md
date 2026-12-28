@@ -34,6 +34,9 @@ toki-toki-engine/
 
 ## Development Commands
 
+### Downloadable content
+The character and stage select offers the downloadable characters, costumes and stages that you own on Steam. For that, sign in to Steam's store in a browser, open <https://store.steampowered.com/dynamicstore/userdata/>, and save the page beside `data.cpk`, under any name that ends in `.json`, `.txt` or `.html`. The engine reads only which packs of the game are in it, and sends nothing anywhere. The page lists everything on your account, so don't share it. Without it, only the base game is offered.
+
 ### Run native desktop build
 Starts with the game's character and stage select, read directly from `orig/data.cpk` and `orig/data1.cpk` in place (without unpacking). Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the select and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
 ```bash

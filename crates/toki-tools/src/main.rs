@@ -40,8 +40,10 @@ use std::io::BufReader;
 
 use toki_formats::bcs::Bcs;
 use toki_formats::bsa::BsaFile;
-use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, chara_model_code, chara_model_spec};
-use toki_formats::chara::{CMN_BSA_PATH, CMN_SHOT_BDM_PATH, CharaDef};
+use toki_formats::camera::{
+    CHARA_MODEL_PATH, CHARA_SPEC_PATH, CharaFiles, chara_model_code, chara_model_spec,
+};
+use toki_formats::chara::{CMN_BSA_PATH, CMN_SHOT_BDM_PATH};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
     costumes,
@@ -365,7 +367,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = if code.contains('/') {
                 code.clone()
             } else {
-                format!("data/chara/{code}/{code}.bcs")
+                CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code).bcs
             };
             let set_filter: Option<usize> = args.get(2).and_then(|s| s.parse().ok());
             let bcs = Bcs::parse(&cpk.read(&path)?)?;
@@ -433,8 +435,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let code = args.get(1).map(String::as_str).unwrap_or("GOK");
             let costume: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
             let start = std::time::Instant::now();
-            let bcs = toki_formats::bcs::Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
-            let def = CharaDef::resolve(&cpk.toc, code, costume, &bcs)
+            let paths = CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code);
+            let bcs = toki_formats::bcs::Bcs::parse(&cpk.read(&paths.bcs)?)?;
+            let def = CharaDef::resolve(&cpk.toc, code, paths, costume, &bcs)
                 .ok_or("character or part set not found")?;
             let mut files = HashMap::new();
             for p in def.required_paths() {
@@ -532,18 +535,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use toki_formats::bcs::Bcs;
             use toki_formats::chara::{CharaDef, build_character};
             // Assembles every part set of the given characters and reports problems.
+            let cms = cpk.read(CHARA_MODEL_PATH)?;
             for code in &args[1..] {
-                let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
+                let paths = CharaFiles::find(&cms, code);
+                let bcs = Bcs::parse(&cpk.read(&paths.bcs)?)?;
                 let (mut built, mut max_bones) = (0, 0);
                 for id in 0..bcs.part_sets.len() as u32 {
                     if bcs.part_set(id).is_none() {
                         continue;
                     }
-                    let Some(mut def) = CharaDef::resolve(&cpk.toc, code, id, &bcs) else {
+                    let Some(mut def) = CharaDef::resolve(&cpk.toc, code, paths.clone(), id, &bcs)
+                    else {
                         println!("{code} {id}: no meshes or no skeleton");
                         continue;
                     };
                     // The motion files are the same for every costume.
+                    if built == 0 {
+                        let files = [&def.ean, &def.bcm, &def.bac, &def.bdm];
+                        for (kind, file) in ["ean", "bcm", "bac", "bdm"].iter().zip(files) {
+                            if file.is_none() {
+                                println!("{code}: no .{kind}");
+                            }
+                        }
+                    }
                     (def.ean, def.bcm, def.bac, def.cmn_bac, def.cmn_ean) = Default::default();
                     (def.bdm, def.cmn_bdm) = Default::default();
                     (def.cam_ean, def.cmn_cam_ean) = Default::default();
@@ -1635,8 +1649,9 @@ fn report_hitboxes(
     use toki_sim::mob_action::{AnimBank, slot};
     use toki_sim::{BacSet, BattleWorld, PlayerInput, Rig};
 
-    let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
-    let def = CharaDef::resolve(&cpk.toc, code, 0, &bcs).ok_or("character not found")?;
+    let paths = CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code);
+    let bcs = Bcs::parse(&cpk.read(&paths.bcs)?)?;
+    let def = CharaDef::resolve(&cpk.toc, code, paths, 0, &bcs).ok_or("character not found")?;
     let mut bdm = |path: &Option<String>| -> Result<_, Box<dyn std::error::Error>> {
         Ok(match path {
             Some(p) => Some(BdmFile::parse(&cpk.read(p)?)?),
@@ -1937,7 +1952,7 @@ fn load_skills(
     let mut skills = Default::default();
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
     let cms = cpk.read(CHARA_MODEL_PATH)?;
-    let bcs = Bcs::parse(&cpk.read(&CharaDef::bcs_path(code))?)?;
+    let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&cms, code).bcs)?)?;
     let Some(model) = chara_model_spec(&cms, code)? else {
         return Ok(skills);
     };
@@ -1971,8 +1986,9 @@ fn report_functions(
         "CMN".to_owned(),
         BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?,
     )];
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
     for code in codes {
-        let path = format!("data/chara/{code}/{code}_PLAYER.bac");
+        let path = CharaFiles::find(&cms, code).bac;
         files.push((code.clone(), BacFile::parse(&cpk.read(&path)?)?));
         for skill in load_skills(cpk, code, 0)?.into_iter().flatten() {
             let name = format!("{code} {}", skill.display_name());
@@ -2072,7 +2088,7 @@ fn report_skills(
             continue;
         };
         if !seen.insert((set.chara, set.costume))
-            || cpk.toc.find(&CharaDef::bcs_path(&code)).is_none()
+            || cpk.toc.find(&CharaFiles::find(&cms, &code).bcs).is_none()
         {
             continue;
         }
@@ -2178,7 +2194,7 @@ fn report_shots(
         let Some(code) = chara_model_code(&cms, set.chara)? else {
             continue;
         };
-        if cpk.toc.find(&CharaDef::bcs_path(&code)).is_none() {
+        if cpk.toc.find(&CharaFiles::find(&cms, &code).bcs).is_none() {
             continue;
         }
         let costume = u32::try_from(set.costume).unwrap_or(0);
@@ -2257,17 +2273,17 @@ fn report_moves(
         CameraSystem, FlickAssist, Homebrew, PadLayout, Rig, script,
     };
 
-    let dir = format!("data/chara/{code}/{code}");
-    let bcm = BcmFile::parse(&cpk.read(&format!("{dir}_PLAYER.bcm"))?)?;
-    let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&format!("{dir}_PLAYER.bac"))?)?);
+    let files = CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code);
+    let bcm = BcmFile::parse(&cpk.read(&files.bcm)?)?;
+    let mut bac = BacSet::with_chara(BacFile::parse(&cpk.read(&files.bac)?)?);
     bac.slots[slot::CMN] = Some(BacFile::parse(&cpk.read("data/chara/CMN/CMN.bac")?)?);
-    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&format!("{dir}_000.esk"))?)?);
+    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&files.esk)?)?);
     bac.cmn_anims = Some(AnimBank::from_ean(
         &Ean::parse(&cpk.read("data/chara/CMN/CMN.ean")?)?,
         Some(&rig),
     ));
     bac.chara_anims = Some(AnimBank::from_ean(
-        &Ean::parse(&cpk.read(&format!("{dir}.ean"))?)?,
+        &Ean::parse(&cpk.read(&files.ean)?)?,
         Some(&rig),
     ));
     // Without these and the rig nothing hits.
@@ -2277,7 +2293,7 @@ fn report_moves(
             None => None,
         })
     };
-    bac.chara_bdm = bdm(&format!("{dir}_PLAYER.bdm"))?;
+    bac.chara_bdm = bdm(&files.bdm)?;
     bac.cmn_bdm = bdm("data/chara/CMN/CMN.bdm")?;
     let shot_bdm = bdm(CMN_SHOT_BDM_PATH)?;
     bac.set_common_shots(BsaFile::parse(&cpk.read(CMN_BSA_PATH)?)?, shot_bdm);

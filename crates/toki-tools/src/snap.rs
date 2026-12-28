@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::bac::BacFile;
 use toki_formats::bcs::Bcs;
+use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles};
 use toki_formats::chara::{CharaDef, build_character};
 use toki_formats::cpk::{CpkEntry, CpkReader};
 use toki_formats::dds;
@@ -344,8 +345,9 @@ fn main() -> Result<(), Error> {
         game.add_loose(Path::new(dir), "data")?;
         log::info!("{} files replaced or added by {dir}", game.loose.len());
     }
-    let bcs = Bcs::parse(&game.read(&CharaDef::bcs_path(&chara))?)?;
-    let def = CharaDef::resolve(&game.cpk.toc, &chara, costume, &bcs)
+    let paths = CharaFiles::find(&game.read(CHARA_MODEL_PATH)?, &chara);
+    let bcs = Bcs::parse(&game.read(&paths.bcs)?)?;
+    let def = CharaDef::resolve(&game.cpk.toc, &chara, paths, costume, &bcs)
         .ok_or("character or part set not found")?;
     let mut files = HashMap::new();
     for path in def.required_paths() {
@@ -875,14 +877,7 @@ fn main() -> Result<(), Error> {
         if let Some(font) = own_font(Path::new(cpk_path)) {
             pass.set_font(font);
         }
-        pass.draw(
-            &device,
-            &queue,
-            &mut encoder,
-            &gamma_view,
-            (w, h),
-            &text,
-        );
+        pass.draw(&device, &queue, &mut encoder, &gamma_view, (w, h), &text);
     }
     if let Some(page) = palette_page {
         let gamma = COLOR.remove_srgb_suffix();
@@ -901,14 +896,7 @@ fn main() -> Result<(), Error> {
         if let Some(font) = own_font(Path::new(cpk_path)) {
             pass.set_font(font);
         }
-        pass.draw(
-            &device,
-            &queue,
-            &mut encoder,
-            &gamma_view,
-            (w, h),
-            &text,
-        );
+        pass.draw(&device, &queue, &mut encoder, &gamma_view, (w, h), &text);
     }
     let row = (w * 4).div_ceil(256) * 256;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
