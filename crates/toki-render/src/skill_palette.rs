@@ -282,13 +282,36 @@ impl SkillPalette {
                 alpha,
                 ..Pose::at(grey)
             };
+            let start = all.len();
             self.art.ems.draw(node, &pose, &self.sizes, &mut all);
+            if icon.is_none() {
+                if let Some((index, _)) = self.button(node) {
+                    all.remove(start + index);
+                }
+            }
         }
         for corner in all.iter_mut().flat_map(|s| &mut s.corners) {
             *corner = hud::to_screen(*corner, Side::Right, size);
         }
         sort_sprites(&mut all);
         all
+    }
+
+    /// Which of the sprites of a row is its button: the one that looks
+    /// different with another picture.
+    fn button(&self, node: usize) -> Option<(usize, Sprite)> {
+        let [one, other] = [ICONS[0], ICONS[1]].map(|(_, frame)| {
+            let mut sprites = Vec::new();
+            let pose = Pose {
+                cell_frame: Some(frame),
+                ..Pose::default()
+            };
+            self.art.ems.draw(node, &pose, &self.sizes, &mut sprites);
+            sprites
+        });
+        let mut pairs = one.into_iter().zip(other).enumerate();
+        let button = pairs.find(|(_, (one, other))| one != other);
+        button.map(|(index, (sprite, _))| (index, sprite))
     }
 
     /// The names of the skills.
@@ -315,28 +338,26 @@ impl SkillPalette {
                 has_outline: true,
             })
         };
-        // A grip button has no picture, so its name goes there.
-        let grip = |(row, &node): (&SkillRow, &usize)| {
+        // The game has no picture of a grip button, so its name goes there.
+        let grip = |((row, &node), &plate): ((&SkillRow, &usize), &usize)| {
             let name = hud::grip_name(row.button)?;
-            let text = line((row, &node))?;
-            let HudPlace::Layout { side, x, y, .. } = text.place else {
-                return None;
-            };
+            let (_, button) = self.button(plate)?;
+            let [[left, top], _, _, [right, bottom]] = button.corners;
             Some(HudText {
                 place: HudPlace::Layout {
-                    side,
-                    x: x + HALF_ICON - NAME_OFFSET[0],
-                    y,
+                    side: Side::Right,
+                    x: base[0] + (left + right) / 2.0,
+                    y: base[1] + (top + bottom) / 2.0 + NAME_OFFSET[1],
                     align: Align::Center,
                 },
                 lines: vec![name.to_owned()],
-                ..text
+                ..line((row, &node))?
             })
         };
         let rows = || self.rows.iter().zip(&self.art.names);
         rows()
             .filter_map(line)
-            .chain(rows().filter_map(grip))
+            .chain(rows().zip(&self.art.rows).filter_map(grip))
             .collect()
     }
 }
