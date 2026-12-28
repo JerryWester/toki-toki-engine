@@ -38,6 +38,7 @@ use toki_formats::emb::EmmMaterial;
 use toki_formats::shader_archive::ShaderArchive;
 use toki_formats::wgsl_cache::{WgslCache, WgslKey};
 
+use crate::builtin_shader;
 use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::sub_buffer::CharaSubBufferParams;
@@ -468,6 +469,15 @@ impl GameTechnique {
     }
 }
 
+/// A technique before anything is made of it on the graphics card.
+pub(crate) struct LoadedTechnique {
+    pub name: String,
+    /// What the shaders say about themselves; their code is in `translated`.
+    pub vs: Shader,
+    pub ps: Shader,
+    pub translated: Translated,
+}
+
 /// The game's shader library plus every technique translated so far.
 pub struct GameShaderCache {
     archive: ShaderArchive,
@@ -569,13 +579,11 @@ impl GameShaderCache {
         });
     }
 
-    fn build(
-        &mut self,
-        device: &wgpu::Device,
-        name: &str,
-        source: VertexSource,
-    ) -> Result<GameTechnique, String> {
-        let t = self.archive.technique(name).ok_or("no such technique")?;
+    /// A technique of `data.cpk`, or else one that the game has built in.
+    fn load(&mut self, name: &str) -> Result<LoadedTechnique, String> {
+        let Some(t) = self.archive.technique(name) else {
+            return builtin_shader::technique(name).ok_or_else(|| "no such technique".into());
+        };
         let (vs, ps) = self
             .archive
             .technique_shaders(t)
@@ -597,6 +605,26 @@ impl GameShaderCache {
             validate(&translated.source)?;
             Ok(translated)
         })?;
+        Ok(LoadedTechnique {
+            name,
+            vs,
+            ps,
+            translated,
+        })
+    }
+
+    fn build(
+        &mut self,
+        device: &wgpu::Device,
+        name: &str,
+        source: VertexSource,
+    ) -> Result<GameTechnique, String> {
+        let LoadedTechnique {
+            name,
+            vs,
+            ps,
+            translated,
+        } = self.load(name)?;
 
         // Vertex layout: every input must come from the engine's vertex.
         let mut attributes = Vec::new();
