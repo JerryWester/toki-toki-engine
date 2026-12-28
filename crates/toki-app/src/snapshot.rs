@@ -13,22 +13,30 @@ use glam::Vec3;
 use toki_formats::png;
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
+use toki_render::menu::Page;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, FIGHTER_HALF_HEIGHT,
     FlickAssist, PadLayout, script,
 };
 
+use crate::options::Settings;
+use crate::pause::{PauseMenu, Press};
 use crate::{set_up_battle, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
 
+/// Frames after which nothing in the menu moves any more.
+const SETTLED: u32 = 60;
+
 const USAGE: &str = "usage: toki-battle-snap <data.cpk> <out.png> --script SCRIPT --ticks N[,N...]
-    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z]
+    [--stage CODE] [--size WxH] [--distance M] [--height M] [--eye X,Y,Z --look X,Y,Z] [--menu PRESSES[,...]]
        toki-battle-snap <data.cpk> <out.wav> --script SCRIPT --ticks LAST [...]
 Several ticks save out_N.png each; the sound goes up to the last. --distance puts the target that far ahead,
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
-battle camera films.";
+battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
+a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
+after the last press, while the menu still moves.";
 
 struct Options {
     cpk: String,
@@ -40,12 +48,58 @@ struct Options {
     distance: Option<f32>,
     height: Option<f32>,
     view: Option<(Vec3, Vec3)>,
+    /// One picture for each of these.
+    menus: Vec<(Vec<Press>, u32)>,
 }
 
 fn vec3(text: &str) -> Result<Vec3, Error> {
     let v: Vec<f32> = text.split(',').map(str::parse).collect::<Result<_, _>>()?;
     let v: [f32; 3] = v.try_into().map_err(|_| "expected X,Y,Z")?;
     Ok(v.into())
+}
+
+/// Presses in the menu, and frames after the last one.
+fn presses(text: &str) -> Result<(Vec<Press>, u32), Error> {
+    let (text, frames) = match text.split_once('+') {
+        Some((text, frames)) => (text, frames.parse()?),
+        None => (text, SETTLED),
+    };
+    let press = |letter| {
+        Ok(match letter {
+            'u' => Press::Up,
+            'd' => Press::Down,
+            'l' => Press::Left,
+            'r' => Press::Right,
+            'a' => Press::Confirm,
+            'b' => Press::Back,
+            'x' => Press::Default,
+            'y' => Press::Clear,
+            _ => return Err(format!("{letter} is not a press").into()),
+        })
+    };
+    let presses = text.chars().filter(|c| *c != '-').map(press);
+    Ok((presses.collect::<Result<_, Error>>()?, frames))
+}
+
+/// Shows the menu after these presses, so many frames after the last one.
+fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &mut f32) {
+    let mut menu = PauseMenu::new(true, &Settings::default());
+    let mut run = |page: Option<Page>, frames: u32| {
+        for _ in 0..=frames {
+            renderer.set_menu(page.clone(), *seconds);
+            *seconds += 1.0 / 60.0;
+        }
+    };
+    run(None, SETTLED);
+    let mut page = Some(menu.view());
+    for press in presses {
+        run(page, SETTLED);
+        page = match menu.tap_pad(*press) {
+            Some(_) => None,
+            None => Some(menu.view()),
+        };
+    }
+    run(page, frames);
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
@@ -61,6 +115,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         distance: None,
         height: None,
         view: None,
+        menus: Vec::new(),
     };
     while let Some(arg) = args.next() {
         if !arg.starts_with("--") {
@@ -78,6 +133,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
+            "--menu" => o.menus = value.split(',').map(presses).collect::<Result<_, _>>()?,
             "--eye" => eye = Some(vec3(&value)?),
             "--look" => look = Some(vec3(&value)?),
             _ => return Err(USAGE.into()),
@@ -113,7 +169,7 @@ fn record(
     mut cameras: CameraSystem,
 ) -> Result<(), Error> {
     let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
-    player.set_volumes(crate::sound::volumes_from_env(|name| {
+    player.set_volumes(crate::sound::volumes_from_env(Default::default(), |name| {
         std::env::var(name).ok()
     }));
     let mut sound = toki_audio::battle::BattleSound::new(player);
@@ -202,6 +258,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
     upload_bundle(&mut renderer, &bundle, &mut || None);
+    let mut menus: Vec<_> = o.menus.iter().map(Some).collect();
+    if menus.is_empty() {
+        menus.push(None);
+    }
+    let mut menu_seconds = 0.0;
 
     let feet = world.fighters[0].position - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
@@ -231,23 +292,29 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             let wanted = o.ticks.contains(&world.tick);
             let shrink = if wanted { 1 } else { 16 };
             renderer.resize(width.div_ceil(shrink), height.div_ceil(shrink));
-            let picture = renderer.render_picture(&world, &camera, 0)?;
             if !wanted {
+                renderer.render_picture(&world, &camera, 0)?;
                 continue;
             }
-            let path = match o.ticks[..] {
-                [_] => o.out.clone(),
-                _ => {
-                    let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
-                    format!("{stem}_{}.png", world.tick)
-                }
+            let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
+            let tick = match o.ticks[..] {
+                [_] => String::new(),
+                _ => format!("_{}", world.tick),
             };
-            std::fs::write(&path, png::encode(width, height, &picture))?;
-            log::info!(
-                "tick {}: {} shots, wrote {path}",
-                world.tick,
-                world.shots.len()
-            );
+            for (i, menu) in menus.iter().enumerate() {
+                if let Some((presses, frames)) = menu {
+                    show_menu(&mut renderer, presses, *frames, &mut menu_seconds);
+                }
+                let picture = renderer.render_picture(&world, &camera, 0)?;
+                let menu = match menus[..] {
+                    [_] => String::new(),
+                    _ => format!("_menu_{i}"),
+                };
+                let path = format!("{stem}{tick}{menu}.png");
+                std::fs::write(&path, png::encode(width, height, &picture))?;
+                log::info!("wrote {path}");
+            }
+            log::info!("tick {}: {} shots", world.tick, world.shots.len());
         }
     }
     Err(format!("the script ends before tick {last}").into())

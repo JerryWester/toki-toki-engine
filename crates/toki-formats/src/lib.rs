@@ -37,6 +37,7 @@ pub mod etr;
 pub mod fmp;
 pub mod havok;
 pub mod hci;
+pub mod iggytex;
 pub mod msg;
 pub mod png;
 pub mod sds;

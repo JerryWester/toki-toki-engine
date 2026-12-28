@@ -10,7 +10,7 @@ use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Ems, Pose, Sprite, sort_sprites};
 use toki_sim::input::{buttons, pad};
-use toki_sim::{BattleWorld, Fighter};
+use toki_sim::{BattleWorld, ButtonMap, Fighter};
 
 use crate::hud::{self, Align, HudPlace, HudText, SKILL_BUTTONS, Side};
 
@@ -142,7 +142,7 @@ pub enum Page {
 }
 
 /// The skills of `f` on this page, in the order of [`SKILL_BUTTONS`].
-fn rows(f: &Fighter, page: Page) -> [SkillRow; 4] {
+fn rows(f: &Fighter, page: Page, own: Option<&ButtonMap>) -> [SkillRow; 4] {
     SKILL_BUTTONS.map(|(action, plain, with_ultimate)| {
         let slot = match page {
             Page::Supers => plain,
@@ -158,7 +158,7 @@ fn rows(f: &Fighter, page: Page) -> [SkillRow; 4] {
         SkillRow {
             name: skill.as_ref().map_or(NO_SKILL, |s| &s.name).to_owned(),
             is_usable: skill.is_some() && can_use,
-            button: hud::pad_button(f, action),
+            button: hud::pad_button(f, action, own),
         }
     })
 }
@@ -200,9 +200,16 @@ impl SkillPalette {
         }
     }
 
+    /// The battle starts over: the next update shows nothing of the last one.
+    pub fn restart(&mut self) {
+        // Far from every tick, which update takes for another battle.
+        self.tick = u64::MAX;
+    }
+
     /// Brings the palette to the battle as it is now. `player` is the fighter
-    /// that this screen belongs to.
-    pub fn update(&mut self, world: &BattleWorld, player: usize) {
+    /// that this screen belongs to, and `own` the pad buttons of who plays it,
+    /// if they are not the layout's.
+    pub fn update(&mut self, world: &BattleWorld, player: usize, own: Option<&ButtonMap>) {
         // A rollback can step back a little; the palette waits until it caught up.
         let gap = world.tick.abs_diff(self.tick);
         let mut ticks = world.tick.saturating_sub(self.tick);
@@ -216,7 +223,7 @@ impl SkillPalette {
             self.step(held);
         }
         if let (Some(f), Some(page)) = (fighter, self.page) {
-            self.rows = rows(f, page);
+            self.rows = rows(f, page, own);
         }
     }
 
@@ -389,7 +396,7 @@ mod tests {
                 ..Default::default()
             };
             world.step(&[input]);
-            palette.update(&world, 0);
+            palette.update(&world, 0, None);
             // Without their commands none of them can start.
             assert!(palette.rows.iter().all(|r| !r.is_usable));
             let buttons = palette.rows.each_ref().map(|r| r.button);

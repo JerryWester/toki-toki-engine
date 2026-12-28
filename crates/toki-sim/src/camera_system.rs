@@ -133,11 +133,8 @@ pub struct CameraSystem {
 
 impl CameraSystem {
     pub fn new(options: CameraOptions) -> Self {
-        let mut default = DefaultCamera::new(CameraParams::STAND_IN);
-        let rate = STICK_RATES[usize::from(options.speed.clamp(1, 10)) - 1];
-        let sign = |invert| if invert { -rate } else { rate };
-        default.stick_rate = (sign(options.invert_x), sign(options.invert_y));
-        Self {
+        let default = DefaultCamera::new(CameraParams::STAND_IN);
+        let mut system = Self {
             view: default.pose(),
             scouter: ScouterCamera::new(default.stick_rate),
             default,
@@ -153,7 +150,18 @@ impl CameraSystem {
             walls_end: false,
             held: CameraPose::default(),
             held_frames: 0,
-        }
+        };
+        system.set_options(options);
+        system
+    }
+
+    /// Turns the camera with these options from now on.
+    pub fn set_options(&mut self, options: CameraOptions) {
+        let rate = STICK_RATES[usize::from(options.speed.clamp(1, 10)) - 1];
+        let sign = |invert| if invert { -rate } else { rate };
+        let stick_rate = (sign(options.invert_x), sign(options.invert_y));
+        self.default.stick_rate = stick_rate;
+        self.scouter.stick_rate = stick_rate;
     }
 
     /// Takes the first player's framing values and the stage's walls.

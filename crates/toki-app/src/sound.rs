@@ -1,6 +1,6 @@
 //! Sends the sounds of the battle to the speakers.
 
-use toki_audio::battle::BattleSound;
+use toki_audio::battle::{BattleSound, MenuSound};
 use toki_audio::mixer::{Volumes, mixer};
 
 pub struct GameSound {
@@ -29,8 +29,21 @@ impl GameSound {
         }
     }
 
+    pub fn volumes(&self) -> Volumes {
+        self.volumes
+    }
+
+    pub fn set_volumes(&mut self, volumes: Volumes) {
+        self.volumes = volumes;
+        self.send_volumes();
+    }
+
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        self.send_volumes();
+    }
+
+    fn send_volumes(&self) {
         self.battle.player().set_volumes(match self.muted {
             true => Volumes {
                 all: 0.0,
@@ -38,6 +51,12 @@ impl GameSound {
             },
             false => self.volumes,
         });
+    }
+
+    pub fn play_menu(&mut self, sounds: Vec<MenuSound>) {
+        for sound in sounds {
+            self.battle.play_menu(sound);
+        }
     }
 
     /// A browser only lets a page be heard once someone used it.
@@ -48,24 +67,26 @@ impl GameSound {
     }
 }
 
-/// `TOKI_VOLUME`, `TOKI_MUSIC` and `TOKI_VOICE_VOLUME`, in percent.
-pub fn volumes_from_env(get: impl Fn(&str) -> Option<String>) -> Volumes {
-    let percent = |name: &str| {
+/// `TOKI_VOLUME`, `TOKI_MUSIC` and `TOKI_VOICE_VOLUME`, in percent, over the
+/// volumes from `before`.
+pub fn volumes_from_env(before: Volumes, get: impl Fn(&str) -> Option<String>) -> Volumes {
+    let percent = |name: &str, before: f32| {
         let Some(text) = get(name) else {
-            return 1.0;
+            return before;
         };
         match text.trim().parse::<f32>() {
             Ok(v) if (0.0..=100.0).contains(&v) => v / 100.0,
             _ => {
                 log::warn!("{name}={text}: it can be 0 to 100");
-                1.0
+                before
             }
         }
     };
     Volumes {
-        all: percent("TOKI_VOLUME"),
-        music: percent("TOKI_MUSIC"),
-        voices: percent("TOKI_VOICE_VOLUME"),
+        all: percent("TOKI_VOLUME", before.all),
+        music: percent("TOKI_MUSIC", before.music),
+        voices: percent("TOKI_VOICE_VOLUME", before.voices),
+        ..before
     }
 }
 
@@ -156,14 +177,18 @@ mod tests {
 
     #[test]
     fn reads_the_volumes() {
-        let volumes = volumes_from_env(|name| match name {
+        let before = Volumes {
+            voices: 0.2,
+            ..Volumes::default()
+        };
+        let volumes = volumes_from_env(before, |name| match name {
             "TOKI_VOLUME" => Some("50".to_owned()),
             "TOKI_MUSIC" => Some("loud".to_owned()),
             _ => None,
         });
         assert_eq!(
             (volumes.all, volumes.music, volumes.voices),
-            (0.5, 1.0, 1.0)
+            (0.5, 1.0, 0.2)
         );
     }
 }

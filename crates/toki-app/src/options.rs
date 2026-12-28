@@ -1,0 +1,972 @@
+//! The options of the pause menu: what is on their pages, and what a press or
+//! a click does there. [`toki_render::options`] draws them.
+//!
+//! The pages, rows and texts are those of the game's options in training. What the
+//! engine has nothing for is left out. The game has no rows for the stamina
+//! breaks, and can't leave a function without a button.
+
+use toki_audio::battle::MenuSound;
+use toki_audio::mixer::Volumes;
+use toki_render::menu::Hint;
+use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
+use toki_sim::CameraOptions;
+use toki_sim::input::pad;
+
+use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES};
+use crate::pause::Press;
+
+/// Steps of a volume and of the camera's speed.
+pub const VOLUME_STEPS: u8 = 5;
+const SPEED_STEPS: u8 = 10;
+/// What the options change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub camera: CameraOptions,
+    /// Volumes in fifths.
+    pub music: u8,
+    pub effects: u8,
+    pub voices: u8,
+    pub bindings: Bindings,
+}
+
+impl Settings {
+    pub fn new(controls: &ControlSettings, volumes: Volumes) -> Self {
+        let steps = |volume: f32| (volume * f32::from(VOLUME_STEPS)).round() as u8;
+        Self {
+            camera: controls.camera,
+            bindings: controls.bindings.clone(),
+            music: steps(volumes.music),
+            effects: steps(volumes.effects),
+            voices: steps(volumes.voices),
+        }
+    }
+
+    /// These settings on top of the volumes from before.
+    pub fn volumes(&self, before: Volumes) -> Volumes {
+        let volume = |steps| f32::from(steps) / f32::from(VOLUME_STEPS);
+        Volumes {
+            music: volume(self.music),
+            effects: volume(self.effects),
+            voices: volume(self.voices),
+            ..before
+        }
+    }
+
+    /// What differs from `before`, by the names it is saved under.
+    pub fn changes_since(&self, before: &Self) -> Vec<(String, String)> {
+        let yes_no = |yes| if yes { "yes" } else { "no" }.to_owned();
+        let all = |s: &Self| {
+            [
+                ("camera_speed", s.camera.speed.to_string()),
+                ("camera_invert_x", yes_no(s.camera.invert_x)),
+                ("camera_invert_y", yes_no(s.camera.invert_y)),
+                ("music_volume", s.music.to_string()),
+                ("sfx_volume", s.effects.to_string()),
+                ("voice_volume", s.voices.to_string()),
+            ]
+        };
+        let options = all(self).into_iter().zip(all(before));
+        let options = options.filter(|(now, old)| now != old);
+        let options = options.map(|((name, value), _)| (name.to_owned(), value));
+        let bindings = self.bindings.changes_since(&before.bindings);
+        options.chain(bindings).collect()
+    }
+
+    pub fn has_same_volumes(&self, other: &Self) -> bool {
+        let volumes = |s: &Self| (s.music, s.effects, s.voices);
+        volumes(self) == volumes(other)
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            camera: CameraOptions::default(),
+            music: VOLUME_STEPS,
+            effects: VOLUME_STEPS,
+            voices: VOLUME_STEPS,
+            bindings: Bindings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Pages,
+    Controls,
+    Camera,
+    Game,
+}
+
+/// The pages in the order of the first one, with their labels and texts.
+const PAGES: [(Page, &str, &str); 3] = [
+    (Page::Controls, "Control Settings", "Select Input Settings."),
+    (
+        Page::Camera,
+        "Camera Settings",
+        "Select camera operation settings.",
+    ),
+    (Page::Game, "Game Settings", "Adjust in-game settings."),
+];
+
+impl Page {
+    fn kind(self) -> Kind {
+        match self {
+            Self::Pages => Kind::Pages,
+            Self::Controls => Kind::Buttons,
+            Self::Camera | Self::Game => Kind::Values,
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Pages => "Options",
+            Self::Controls => "Control Settings",
+            Self::Camera => "Camera Settings",
+            Self::Game => "Game Settings",
+        }
+    }
+
+    fn hints(self) -> Vec<Hint> {
+        match self {
+            Self::Pages => vec![Hint::Confirm, Hint::Return],
+            Self::Controls => vec![Hint::Rebind, Hint::Clear, Hint::Return, Hint::Default],
+            Self::Camera | Self::Game => vec![Hint::Return, Hint::Default],
+        }
+    }
+}
+
+/// What a row with a value changes.
+enum Setting {
+    /// One of two: the names of off and on.
+    Switch(fn(&mut Settings) -> &mut bool, [&'static str; 2]),
+    /// A bar from the first number to the second.
+    Level(fn(&mut Settings) -> &mut u8, u8, u8),
+}
+
+struct Line {
+    label: &'static str,
+    description: &'static str,
+    setting: Setting,
+}
+
+const fn line(label: &'static str, description: &'static str, setting: Setting) -> Line {
+    Line {
+        label,
+        description,
+        setting,
+    }
+}
+
+const DIRECTIONS: [&str; 2] = ["Default", "Inverted"];
+
+const CAMERA: [Line; 3] = [
+    line(
+        "Camera Vertical Control",
+        "Set input direction to use when rotating camera vertically.",
+        Setting::Switch(|s| &mut s.camera.invert_y, DIRECTIONS),
+    ),
+    line(
+        "Camera Horizontal Control",
+        "Set input direction to use when rotating camera horizontally.",
+        Setting::Switch(|s| &mut s.camera.invert_x, DIRECTIONS),
+    ),
+    line(
+        "Camera Speed Setting",
+        "Set camera rotation speed.",
+        Setting::Level(|s| &mut s.camera.speed, 1, SPEED_STEPS),
+    ),
+];
+
+const GAME: [Line; 3] = [
+    line(
+        "Music Volume",
+        "Adjust the volume of the background music that plays during the game.",
+        Setting::Level(|s| &mut s.music, 0, VOLUME_STEPS),
+    ),
+    line(
+        "SFX Volume",
+        "Adjust the volume of the sound effects that play during the game.",
+        Setting::Level(|s| &mut s.effects, 0, VOLUME_STEPS),
+    ),
+    line(
+        "Voice Volume",
+        "Adjust the volume of character voices heard during the game.",
+        Setting::Level(|s| &mut s.voices, 0, VOLUME_STEPS),
+    ),
+];
+
+struct Control {
+    label: &'static str,
+    description: &'static str,
+    function: Function,
+}
+
+const fn control(label: &'static str, description: &'static str, function: Function) -> Control {
+    Control {
+        label,
+        description,
+        function,
+    }
+}
+
+const LIGHT: Control = control("Weak Attack", "Use weak attack", Function::Light);
+const HEAVY: Control = control("Strong Attack", "Use strong attack", Function::Heavy);
+const KI_BLAST: Control = control("Ki Blast", "Use Ki Blast", Function::KiBlast);
+const JUMP: Control = control("Jump", "Perform a jump", Function::Jump);
+const DESCEND: Control = control("Descend", "Decrease altitude", Function::Descend);
+const GUARD: Control = control("Guard", "Block incoming attacks", Function::Guard);
+const LOCK_ON: Control = control("Lock On", "Lock on target", Function::LockOn);
+const SCOUTER: Control = control("Scouter", "Scouter view", Function::Scouter);
+const LIGHT_BREAK: Control = control(
+    "Light Stamina Break",
+    "Perform a light Stamina Break without flicking the stick",
+    Function::StaminaBreakLight,
+);
+const HEAVY_BREAK: Control = control(
+    "Heavy Stamina Break",
+    "Perform a heavy Stamina Break without flicking the stick",
+    Function::StaminaBreakHeavy,
+);
+
+const KEYBOARD: [Control; 13] = [
+    LIGHT,
+    HEAVY,
+    KI_BLAST,
+    JUMP,
+    DESCEND,
+    control("Boost/Step", "Fly faster in battles", Function::Boost),
+    GUARD,
+    LOCK_ON,
+    control(
+        "Skill Display",
+        "Open Skill menu in combat",
+        Function::SkillMenu,
+    ),
+    control(
+        "Ultimate Attack",
+        "Open Ultimate Skill menu in combat",
+        Function::UltimateMenu,
+    ),
+    SCOUTER,
+    LIGHT_BREAK,
+    HEAVY_BREAK,
+];
+
+const CONTROLLER: [Control; 12] = [
+    LIGHT,
+    HEAVY,
+    KI_BLAST,
+    JUMP,
+    DESCEND,
+    control(
+        "Boost/Step (Ultimate Attack)",
+        "Fly faster in battles. Press together with Skill Display to open Ultimate Attack menu",
+        Function::BoostStep,
+    ),
+    GUARD,
+    LOCK_ON,
+    control(
+        "Skill Display (Ultimate Attack)",
+        "Open Skill menu in combat. Press together with Boost/Step to open Ultimate Attack menu",
+        Function::SkillMenu,
+    ),
+    SCOUTER,
+    LIGHT_BREAK,
+    HEAVY_BREAK,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Device {
+    Keyboard,
+    Controller,
+}
+
+impl Device {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Keyboard => "Keyboard",
+            Self::Controller => "Controller",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Keyboard => Self::Controller,
+            Self::Controller => Self::Keyboard,
+        }
+    }
+
+    fn controls(self) -> &'static [Control] {
+        match self {
+            Self::Keyboard => &KEYBOARD,
+            Self::Controller => &CONTROLLER,
+        }
+    }
+
+    /// The picture and name of what a function is on. Nothing if it has none,
+    /// as in the game.
+    fn value(self, function: Function, bindings: &Bindings) -> Value {
+        let value = match self {
+            Self::Keyboard => {
+                let key = bindings.key(function);
+                key.map(|key| Value::Button(key.picture(), key.name()))
+            }
+            Self::Controller => bindings.button(function).map(|button| {
+                // The last name is the Xbox pad's.
+                let name = PAD_NAMES.iter().rfind(|(_, b)| *b == button);
+                let name = name.map_or(String::new(), |(name, _)| name.to_uppercase());
+                Value::Button(pad_picture(button), name)
+            }),
+        };
+        value.unwrap_or(Value::None)
+    }
+
+    fn clear(self, function: Function, bindings: &mut Bindings) {
+        match self {
+            Self::Keyboard => bindings.clear_keys(function),
+            Self::Controller => bindings.clear_button(function),
+        }
+    }
+
+    /// Whether the player can bind something to this in the options.
+    fn takes(self, input: Input) -> bool {
+        match input {
+            Input::Key(key) => self == Self::Keyboard && key.can_be_bound(),
+            // It opens the menu.
+            Input::Pad(button) => self == Self::Controller && button != pad::START,
+        }
+    }
+}
+
+/// The number of the picture of a button of the Xbox pad, or 0.
+fn pad_picture(button: u32) -> u16 {
+    const PICTURES: [(u32, u16); 16] = [
+        (pad::DPAD_UP, 384),
+        (pad::DPAD_DOWN, 385),
+        (pad::DPAD_LEFT, 386),
+        (pad::DPAD_RIGHT, 387),
+        (pad::SOUTH, 400),
+        (pad::EAST, 401),
+        (pad::WEST, 402),
+        (pad::NORTH, 403),
+        (pad::LB, 404),
+        (pad::RB, 405),
+        (pad::SELECT, 406),
+        (pad::START, 407),
+        (pad::LS, 408),
+        (pad::RS, 409),
+        (pad::LT, 410),
+        (pad::RT, 411),
+    ];
+    let picture = PICTURES.iter().find(|(b, _)| *b == button);
+    picture.map_or(0, |&(_, number)| number)
+}
+
+/// The window over the list of controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// Waits for what the selected function goes on. `refused` says that the
+    /// last key can't be used.
+    Press { refused: bool },
+    /// Something else is on this already.
+    Reassign(Input, Answer),
+    /// Whether to set the page back.
+    Reset(Answer),
+}
+
+/// The open options.
+#[derive(Debug, Clone)]
+pub struct OptionsMenu {
+    page: Page,
+    /// The selected page while another than the first is open.
+    came_from: usize,
+    /// The arrow beside a value that was pushed last.
+    pushed: Option<Pushed>,
+    selected: usize,
+    first: usize,
+    /// Whose controls are listed.
+    device: Device,
+    window: Option<Window>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Open,
+    /// Back to the pause menu.
+    Closed,
+}
+
+impl OptionsMenu {
+    pub fn new() -> Self {
+        Self {
+            page: Page::Pages,
+            came_from: 0,
+            pushed: None,
+            selected: 0,
+            first: 0,
+            device: Device::Keyboard,
+            window: None,
+        }
+    }
+
+    fn lines(&self) -> &'static [Line] {
+        match self.page {
+            Page::Camera => &CAMERA,
+            Page::Game => &GAME,
+            _ => &[],
+        }
+    }
+
+    fn rows(&self, settings: &Settings) -> Vec<Row> {
+        let row = |label: &str, value| Row {
+            label: label.to_owned(),
+            value,
+            is_on: true,
+        };
+        match self.page {
+            Page::Pages => (PAGES.iter())
+                .map(|(_, label, _)| row(label, Value::None))
+                .collect(),
+            Page::Controls => {
+                let device = row("", Value::Choice(self.device.name()));
+                let value = |c: &Control| self.device.value(c.function, &settings.bindings);
+                let controls = self.device.controls().iter();
+                let controls = controls.map(|c| row(c.label, value(c)));
+                [device].into_iter().chain(controls).collect()
+            }
+            Page::Camera | Page::Game => {
+                // The rows only know how to reach what they change.
+                let mut settings = settings.clone();
+                let mut line_row = |line: &Line| {
+                    let value = match line.setting {
+                        Setting::Switch(of, names) => {
+                            Value::Choice(names[usize::from(*of(&mut settings))])
+                        }
+                        Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
+                    };
+                    row(line.label, value)
+                };
+                self.lines().iter().map(&mut line_row).collect()
+            }
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self.page {
+            Page::Pages => PAGES[self.selected].2,
+            Page::Controls => match self.control() {
+                Some(control) => control.description,
+                None => "Switch device type.",
+            },
+            Page::Camera | Page::Game => self.lines()[self.selected].description,
+        }
+    }
+
+    /// The selected one in the list of controls.
+    fn control(&self) -> Option<&'static Control> {
+        let row = self.selected.checked_sub(1)?;
+        match self.page {
+            Page::Controls => self.device.controls().get(row),
+            _ => None,
+        }
+    }
+
+    fn dialog(&self) -> Option<Dialog> {
+        let (text, answer) = match self.window? {
+            Window::Press { refused: true } => {
+                ("That key can't be assigned.\nPress another key.", None)
+            }
+            Window::Press { .. } => match self.device {
+                Device::Keyboard => ("Press key you want to assign to this action.", None),
+                Device::Controller => ("Press button you want to assign to this action.", None),
+            },
+            Window::Reassign(Input::Key(_), answer) => (
+                "Selected key is already assigned to another action.\n\
+                 Do you want to reassign the key?",
+                Some(answer),
+            ),
+            Window::Reassign(Input::Pad(_), answer) => (
+                "Selected button is already assigned to another action.\n\
+                 Do you want to reassign the button?",
+                Some(answer),
+            ),
+            Window::Reset(answer) => ("Would you like to reset to default settings?", Some(answer)),
+        };
+        Some(Dialog { text, answer })
+    }
+
+    fn hints(&self) -> Vec<Hint> {
+        match self.window {
+            None => self.page.hints(),
+            // The buttons themselves are what it waits for.
+            Some(Window::Press { .. }) if self.device == Device::Controller => {
+                vec![Hint::Cancel]
+            }
+            Some(Window::Press { .. }) => vec![Hint::Return],
+            Some(_) => vec![Hint::Confirm, Hint::Return],
+        }
+    }
+
+    /// Whether the next key or button is for the selected function, and which
+    /// device's.
+    pub fn waits_for_key(&self) -> bool {
+        self.is_waiting(Device::Keyboard)
+    }
+
+    pub fn waits_for_button(&self) -> bool {
+        self.is_waiting(Device::Controller)
+    }
+
+    fn is_waiting(&self, device: Device) -> bool {
+        matches!(self.window, Some(Window::Press { .. })) && self.device == device
+    }
+
+    /// This went down while the menu waits for it.
+    pub fn take(&mut self, input: Input, settings: &mut Settings) -> Option<MenuSound> {
+        let function = self.control()?.function;
+        if !self.device.takes(input) {
+            self.window = Some(Window::Press { refused: true });
+            return Some(MenuSound::Open);
+        }
+        if settings.bindings.is_taken(input, function) {
+            self.window = Some(Window::Reassign(input, Answer::Yes));
+            return Some(MenuSound::Open);
+        }
+        settings.bindings.bind(input, function);
+        self.window = None;
+        None
+    }
+
+    /// Closes the window without a change.
+    pub fn cancel(&mut self) -> MenuSound {
+        self.window = None;
+        MenuSound::Cancel
+    }
+
+    /// A press in the window with a question.
+    fn answer(&mut self, press: Press, settings: &mut Settings) -> Option<MenuSound> {
+        let (Window::Reassign(_, answer) | Window::Reset(answer)) = self.window.as_mut()? else {
+            return (press == Press::Back).then(|| self.cancel());
+        };
+        let wanted = match press {
+            Press::Left => Answer::Yes,
+            Press::Right => Answer::No,
+            Press::Back => return Some(self.cancel()),
+            Press::Confirm if *answer == Answer::No => return Some(self.cancel()),
+            Press::Confirm => {
+                match self.window.take()? {
+                    Window::Reassign(input, _) => {
+                        settings.bindings.bind(input, self.control()?.function);
+                    }
+                    _ => self.reset(settings),
+                }
+                return Some(MenuSound::Confirm);
+            }
+            _ => return None,
+        };
+        (std::mem::replace(answer, wanted) != wanted).then_some(MenuSound::Move)
+    }
+
+    /// Sets the page back to the defaults.
+    fn reset(&self, settings: &mut Settings) {
+        let default = Settings::default();
+        if self.page == Page::Controls {
+            match self.device {
+                Device::Keyboard => settings.bindings.keys = default.bindings.keys,
+                Device::Controller => settings.bindings.buttons = default.bindings.buttons,
+            }
+            return;
+        }
+        for line in self.lines() {
+            match line.setting {
+                Setting::Switch(of, _) => *of(settings) = *of(&mut default.clone()),
+                Setting::Level(of, ..) => *of(settings) = *of(&mut default.clone()),
+            }
+        }
+    }
+
+    /// What to draw.
+    pub fn view(&self, settings: &Settings) -> Options {
+        Options {
+            kind: self.page.kind(),
+            subtitle: self.page.subtitle(),
+            rows: self.rows(settings),
+            selected: self.selected,
+            first: self.first,
+            description: self.description(),
+            hints: self.hints(),
+            pushed: self.pushed,
+            dialog: self.dialog(),
+        }
+    }
+
+    /// Says what becomes of the menu, and what the press sounds like.
+    pub fn press(&mut self, press: Press, settings: &mut Settings) -> (Outcome, Option<MenuSound>) {
+        if self.window.is_some() {
+            return (Outcome::Open, self.answer(press, settings));
+        }
+        let sound = match press {
+            Press::Up => self.step(-1, settings),
+            Press::Down => self.step(1, settings),
+            Press::Left => self.change(-1, settings),
+            Press::Right => self.change(1, settings),
+            Press::Confirm => self.confirm(settings),
+            Press::Back if self.page == Page::Pages => {
+                return (Outcome::Closed, Some(MenuSound::Cancel));
+            }
+            Press::Back => {
+                self.page = Page::Pages;
+                (self.selected, self.first) = (self.came_from, 0);
+                self.pushed = None;
+                Some(MenuSound::Cancel)
+            }
+            Press::Default if self.page == Page::Controls => {
+                self.window = Some(Window::Reset(Answer::Yes));
+                Some(MenuSound::Open)
+            }
+            Press::Default if self.page.hints().contains(&Hint::Default) => {
+                self.reset(settings);
+                Some(MenuSound::Confirm)
+            }
+            Press::Clear => self.control().and_then(|control| {
+                let before = settings.bindings.clone();
+                self.device.clear(control.function, &mut settings.bindings);
+                (settings.bindings != before).then_some(MenuSound::Confirm)
+            }),
+            Press::Default => None,
+        };
+        (Outcome::Open, sound)
+    }
+
+    /// The mouse is over this.
+    pub fn hover(&mut self, target: Target) -> Option<MenuSound> {
+        let before = self.selected;
+        self.selected = match (target, &mut self.window) {
+            (Target::Answer(new), Some(Window::Reassign(_, answer) | Window::Reset(answer))) => {
+                let old = std::mem::replace(answer, new);
+                return (old != new).then_some(MenuSound::Move);
+            }
+            (Target::Answer(_), _) | (_, Some(_)) => return None,
+            (
+                Target::Row(row) | Target::Before(row) | Target::After(row) | Target::Parts(row, _),
+                None,
+            ) => row,
+        };
+        (self.selected != before).then_some(MenuSound::Move)
+    }
+
+    /// The left mouse button went down on this.
+    pub fn click(&mut self, target: Target, settings: &mut Settings) -> Option<MenuSound> {
+        self.hover(target);
+        if self.window.is_some() && !matches!(target, Target::Answer(_)) {
+            return None;
+        }
+        match target {
+            Target::Answer(_) => self.answer(Press::Confirm, settings),
+            Target::Row(_) => self.confirm(settings),
+            Target::Before(_) => self.change(-1, settings),
+            Target::After(_) => self.change(1, settings),
+            Target::Parts(row, parts) => {
+                let Setting::Level(of, least, _) = self.lines().get(row)?.setting else {
+                    return None;
+                };
+                let before = std::mem::replace(of(settings), parts.max(least));
+                (*of(settings) != before).then_some(MenuSound::Move)
+            }
+        }
+    }
+
+    /// The mouse wheel turned: moves the list by this many rows.
+    pub fn scroll(&mut self, by: i32, settings: &Settings) {
+        if self.window.is_some() {
+            return;
+        }
+        let count = self.rows(settings).len();
+        let last = self.page.kind().last_first(count);
+        let first = self.first.saturating_add_signed(by as isize).min(last);
+        // The selected row stays at its place on the screen.
+        let above = usize::from(self.page == Page::Controls);
+        if self.selected >= above {
+            self.selected = self.selected + first - self.first;
+        }
+        self.first = first;
+    }
+
+    /// Moves the selection, around the ends.
+    fn step(&mut self, by: i32, settings: &Settings) -> Option<MenuSound> {
+        let count = self.rows(settings).len();
+        let next = self.selected as i32 + by;
+        self.selected = next.rem_euclid(count as i32) as usize;
+        self.first = (self.page.kind()).first_shown(self.first, self.selected, count);
+        Some(MenuSound::Move)
+    }
+
+    /// Changes the value of the selected row.
+    fn change(&mut self, by: i32, settings: &mut Settings) -> Option<MenuSound> {
+        if self.page == Page::Controls {
+            if self.selected > 0 {
+                return None;
+            }
+            self.device = self.device.other();
+            self.first = 0;
+        } else {
+            match self.lines().get(self.selected)?.setting {
+                Setting::Switch(of, _) => {
+                    let value = of(settings);
+                    *value = !*value;
+                }
+                Setting::Level(of, least, most) => {
+                    let value = of(settings);
+                    let before = *value;
+                    *value = value.saturating_add_signed(by as i8).clamp(least, most);
+                    // A bar has no arrows to push.
+                    return (*value != before).then_some(MenuSound::Move);
+                }
+            }
+        }
+        self.pushed = Some(Pushed {
+            row: self.selected,
+            is_after: by > 0,
+            count: self.pushed.map_or(0, |last| last.count.wrapping_add(1)),
+        });
+        Some(MenuSound::Move)
+    }
+
+    fn confirm(&mut self, settings: &mut Settings) -> Option<MenuSound> {
+        match self.page {
+            Page::Pages => {
+                self.came_from = self.selected;
+                self.page = PAGES[self.selected].0;
+                (self.selected, self.first) = (0, 0);
+            }
+            Page::Controls if self.selected > 0 => {
+                self.window = Some(Window::Press { refused: false });
+                return Some(MenuSound::Open);
+            }
+            Page::Controls => return self.change(1, settings),
+            Page::Camera | Page::Game => {
+                return match self.lines().get(self.selected)?.setting {
+                    Setting::Switch(..) => self.change(1, settings),
+                    Setting::Level(..) => None,
+                };
+            }
+        }
+        Some(MenuSound::Confirm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use winit::keyboard::KeyCode;
+
+    use super::*;
+    use crate::controls::Key;
+
+    fn open(page: Page) -> (OptionsMenu, Settings) {
+        let mut menu = OptionsMenu::new();
+        let mut settings = Settings::default();
+        let index = PAGES.iter().position(|(p, ..)| *p == page).unwrap();
+        for _ in 0..index {
+            menu.press(Press::Down, &mut settings);
+        }
+        menu.press(Press::Confirm, &mut settings);
+        assert_eq!(menu.page, page);
+        (menu, settings)
+    }
+
+    #[test]
+    fn every_page_opens_and_goes_back_to_its_row() {
+        for (index, (page, ..)) in PAGES.into_iter().enumerate() {
+            let (mut menu, mut settings) = open(page);
+            let view = menu.view(&settings);
+            for selected in 0..view.rows.len() {
+                menu.selected = selected;
+                assert!(!menu.view(&settings).description.is_empty());
+            }
+            assert_eq!(menu.press(Press::Back, &mut settings).0, Outcome::Open);
+            assert_eq!((menu.page, menu.selected), (Page::Pages, index));
+            assert_eq!(menu.press(Press::Back, &mut settings).0, Outcome::Closed);
+        }
+    }
+
+    #[test]
+    fn the_camera_can_be_changed_and_reset() {
+        let (mut menu, mut settings) = open(Page::Camera);
+        menu.press(Press::Right, &mut settings);
+        assert!(settings.camera.invert_y && !settings.camera.invert_x);
+        menu.press(Press::Down, &mut settings);
+        menu.press(Press::Left, &mut settings);
+        assert!(settings.camera.invert_x);
+        menu.press(Press::Down, &mut settings);
+        for _ in 0..12 {
+            menu.press(Press::Left, &mut settings);
+        }
+        assert_eq!(settings.camera.speed, 1);
+        menu.click(Target::Parts(2, 0), &mut settings);
+        assert_eq!(settings.camera.speed, 1);
+        menu.click(Target::Parts(2, 8), &mut settings);
+        assert_eq!(settings.camera.speed, 8);
+        menu.press(Press::Default, &mut settings);
+        assert_eq!(settings.camera, CameraOptions::default());
+    }
+
+    #[test]
+    fn volumes_go_from_silent_to_full() {
+        let (mut menu, mut settings) = open(Page::Game);
+        for _ in 0..4 {
+            menu.press(Press::Left, &mut settings);
+        }
+        let all = Volumes {
+            all: 0.5,
+            ..Volumes::default()
+        };
+        let volumes = settings.volumes(all);
+        assert_eq!(
+            (volumes.all, volumes.music, volumes.effects),
+            (0.5, 0.2, 1.0)
+        );
+        assert_eq!(Settings::new(&ControlSettings::default(), volumes).music, 1);
+        menu.press(Press::Left, &mut settings);
+        menu.press(Press::Left, &mut settings);
+        assert_eq!(settings.volumes(all).music, 0.0);
+    }
+
+    #[test]
+    fn long_lists_scroll() {
+        let (mut menu, mut settings) = open(Page::Controls);
+        let last = KEYBOARD.len();
+        menu.press(Press::Up, &mut settings);
+        assert_eq!((menu.first, menu.selected), (last - 10, last));
+
+        menu.scroll(-100, &settings);
+        assert_eq!((menu.first, menu.selected), (0, 10));
+        menu.scroll(3, &settings);
+        assert_eq!((menu.first, menu.selected), (3, 13));
+        // Not behind a window.
+        menu.press(Press::Confirm, &mut settings);
+        menu.scroll(-3, &settings);
+        assert_eq!((menu.first, menu.selected), (3, 13));
+    }
+
+    #[test]
+    fn controls_show_what_the_buttons_are() {
+        let (mut menu, settings) = open(Page::Controls);
+        let value = |menu: &OptionsMenu, row: usize| menu.view(&settings).rows[row].value.clone();
+        assert_eq!(value(&menu, 0), Value::Choice("Keyboard"));
+        assert_eq!(value(&menu, 1), Value::Button(1, "Left mouse".into()));
+        assert_eq!(value(&menu, 3), Value::Button(81, "Q".into()));
+        assert_eq!(value(&menu, 6), Value::Button(160, "ShiftLeft".into()));
+        let mut later = settings.clone();
+        menu.press(Press::Right, &mut later);
+        assert_eq!(value(&menu, 0), Value::Choice("Controller"));
+        assert_eq!(value(&menu, 1), Value::Button(402, "X".into()));
+        assert_eq!(value(&menu, 6), Value::Button(410, "LT".into()));
+    }
+
+    #[test]
+    fn by_default_only_the_stamina_breaks_of_a_pad_are_free() {
+        for device in [Device::Keyboard, Device::Controller] {
+            for control in device.controls() {
+                let value = device.value(control.function, &Bindings::default());
+                match value {
+                    Value::Button(picture, _) => assert_ne!(picture, 0, "{}", control.label),
+                    _ => {
+                        assert_eq!(device, Device::Controller);
+                        assert!(control.label.ends_with("Stamina Break"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn key(code: KeyCode) -> Input {
+        Input::Key(Key::Board(code))
+    }
+
+    /// The controls with the row of the jump selected.
+    fn at_jump(device: Device) -> (OptionsMenu, Settings) {
+        let (mut menu, settings) = open(Page::Controls);
+        menu.device = device;
+        let controls = device.controls().iter();
+        let row = controls
+            .map(|c| c.function)
+            .position(|f| f == Function::Jump);
+        menu.selected = row.unwrap() + 1;
+        (menu, settings)
+    }
+
+    #[test]
+    fn a_free_key_is_taken_at_once() {
+        let (mut menu, mut settings) = at_jump(Device::Keyboard);
+        assert!(!menu.waits_for_key());
+        menu.press(Press::Confirm, &mut settings);
+        assert!(menu.waits_for_key() && !menu.waits_for_button());
+        // What moves the fighter stays.
+        menu.take(key(KeyCode::KeyW), &mut settings);
+        assert!(menu.waits_for_key());
+        assert_eq!(settings, Settings::default());
+        menu.take(key(KeyCode::KeyG), &mut settings);
+        assert_eq!(menu.window, None);
+        let jump = settings.bindings.key(Function::Jump);
+        assert_eq!(jump, Some(Key::Board(KeyCode::KeyG)));
+        assert_eq!(
+            settings.changes_since(&Settings::default()),
+            [("jump_key".to_owned(), "KeyG".to_owned())]
+        );
+        // The same key again is no question.
+        menu.press(Press::Confirm, &mut settings);
+        menu.take(key(KeyCode::KeyG), &mut settings);
+        assert_eq!(menu.window, None);
+    }
+
+    #[test]
+    fn a_taken_button_asks_first() {
+        for (answer, is_moved) in [
+            (vec![Press::Confirm], true),
+            (vec![Press::Right, Press::Confirm], false),
+            (vec![Press::Right, Press::Left, Press::Confirm], true),
+            (vec![Press::Back], false),
+        ] {
+            let (mut menu, mut settings) = at_jump(Device::Controller);
+            menu.press(Press::Confirm, &mut settings);
+            assert!(menu.waits_for_button());
+            menu.take(Input::Pad(pad::LT), &mut settings);
+            assert_eq!(settings, Settings::default());
+            for press in answer {
+                assert!(menu.dialog().unwrap().answer.is_some());
+                assert_eq!(menu.press(press, &mut settings).0, Outcome::Open);
+            }
+            assert_eq!((menu.window, menu.page), (None, Page::Controls));
+            let on = |function| settings.bindings.button(function);
+            let expected = match is_moved {
+                true => (Some(pad::LT), None),
+                false => (Some(pad::SOUTH), Some(pad::LT)),
+            };
+            assert_eq!((on(Function::Jump), on(Function::BoostStep)), expected);
+        }
+    }
+
+    #[test]
+    fn a_button_is_cleared_and_the_defaults_come_back() {
+        let (mut menu, mut settings) = at_jump(Device::Controller);
+        let (_, sound) = menu.press(Press::Clear, &mut settings);
+        assert_eq!(sound, Some(MenuSound::Confirm));
+        assert_eq!(settings.bindings.button(Function::Jump), None);
+        assert_eq!(menu.view(&settings).rows[menu.selected].value, Value::None);
+        assert_eq!(settings.bindings.keys, Bindings::default().keys);
+        // Nothing is left to clear.
+        assert_eq!(menu.press(Press::Clear, &mut settings).1, None);
+
+        menu.press(Press::Default, &mut settings);
+        menu.click(Target::Row(2), &mut settings);
+        menu.click(Target::Answer(Answer::No), &mut settings);
+        assert_eq!(settings.bindings.button(Function::Jump), None);
+        menu.press(Press::Default, &mut settings);
+        menu.click(Target::Answer(Answer::Yes), &mut settings);
+        assert_eq!(settings, Settings::default());
+        // The row with the device has nothing to clear.
+        menu.selected = 0;
+        assert_eq!(menu.press(Press::Clear, &mut settings).1, None);
+    }
+}

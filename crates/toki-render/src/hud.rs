@@ -8,7 +8,7 @@
 use bytemuck::{Pod, Zeroable};
 use toki_sim::input::{buttons, pad};
 use toki_sim::pad::{Action, Press};
-use toki_sim::{BattleWorld, Fighter, HEALTH_SHOWN};
+use toki_sim::{BattleWorld, ButtonMap, Fighter, HEALTH_SHOWN};
 
 use crate::hud_font::{ATLAS_SIZE, CAPITALS, HudFont};
 
@@ -62,15 +62,18 @@ struct Placed {
 }
 
 /// The screen that the game's layouts are made for.
-const LAYOUT_WIDTH: f32 = 1280.0;
+pub const LAYOUT_WIDTH: f32 = 1280.0;
 const LAYOUT_HEIGHT: f32 = 720.0;
 
 /// The side of the screen that a part of the layout keeps to when the screen
-/// is wider than the layout.
+/// is wider than the layout. `Center` keeps to the middle of taller ones too,
+/// and `Top` to their upper edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
+    Center,
+    Top,
 }
 
 /// Which end of a line its place is.
@@ -104,11 +107,17 @@ pub fn layout_scale((width, height): (u32, u32)) -> f32 {
 /// A place in the game's layout, on a screen of this size.
 pub fn to_screen([x, y]: [f32; 2], side: Side, size: (u32, u32)) -> [f32; 2] {
     let scale = layout_scale(size);
-    let left = match side {
-        Side::Left => 0.0,
-        Side::Right => size.0 as f32 - LAYOUT_WIDTH * scale,
+    let spare = [
+        size.0 as f32 - LAYOUT_WIDTH * scale,
+        size.1 as f32 - LAYOUT_HEIGHT * scale,
+    ];
+    let [left, top] = match side {
+        Side::Left => [0.0, 0.0],
+        Side::Right => [spare[0], 0.0],
+        Side::Center => spare.map(|s| s / 2.0),
+        Side::Top => [spare[0] / 2.0, 0.0],
     };
-    [left + x * scale, y * scale]
+    [left + x * scale, top + y * scale]
 }
 
 /// Where the player's numbers go, and where the target's go.
@@ -162,7 +171,8 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
 
 /// The skill on each button, while a skill button is held: what
 /// [`crate::skill_palette`] shows, for when its art is missing.
-pub fn skill_menu(f: &Fighter) -> Option<HudText> {
+/// `own` is as in [`pad_button`].
+pub fn skill_menu(f: &Fighter, own: Option<&ButtonMap>) -> Option<HudText> {
     let held = f.command.pad_output().buttons;
     if held & (buttons::SKILL_MOD | buttons::ULT_MOD) == 0 {
         return None;
@@ -175,7 +185,7 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
             plain
         };
         let name = skills[slot].as_ref().map_or("", |s| s.name.as_str());
-        format!("{} - {name}", button_name(f, action))
+        format!("{} - {name}", button_name(f, action, own))
     });
     Some(HudText {
         place: SKILL_PLACE,
@@ -186,16 +196,26 @@ pub fn skill_menu(f: &Fighter) -> Option<HudText> {
     })
 }
 
-/// The pad button that a fighter's layout has an action on, 0 for none.
-pub(crate) fn pad_button(f: &Fighter, action: Action) -> u32 {
+/// The pad button that an action is on, 0 for none: in `own`, the buttons of
+/// the player at this screen, or else in the fighter's layout.
+pub(crate) fn pad_button(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> u32 {
+    if let Some(own) = own {
+        return match action {
+            Action::Light => own.light,
+            Action::Heavy => own.heavy,
+            Action::KiBlast => own.ki_blast,
+            Action::Jump => own.jump,
+            _ => 0,
+        };
+    }
     let layout = f.command.pad_layout();
     let mut bound = layout.bindings().iter();
     let pad = bound.find(|b| b.action == action && b.press == Press::Held);
     pad.map_or(0, |b| b.pad)
 }
 
-fn button_name(f: &Fighter, action: Action) -> &'static str {
-    match pad_button(f, action) {
+fn button_name(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> &'static str {
+    match pad_button(f, action, own) {
         pad::SOUTH => "A",
         pad::EAST => "B",
         pad::WEST => "X",
@@ -231,6 +251,11 @@ pub fn gauge_text(value: f32, max: f32) -> String {
     format!("{:.0}/{:.0}", value.floor(), max.floor())
 }
 
+/// The height of letters that are `size` tall on the layout.
+fn text_pixels(size: f32, scale: f32) -> u32 {
+    (size * scale).round().max(1.0) as u32
+}
+
 /// Lays the text out for a screen of this size. Lines at the top right end at
 /// the margin; those at the bottom right start below each other, and the
 /// longest one ends there.
@@ -239,7 +264,7 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
     let margin = MARGIN * scale;
     let mut letters = Vec::new();
     for block in text {
-        let size = (block.size * scale).round().max(1.0) as u32;
+        let size = text_pixels(block.size, scale);
         let capitals = CAPITALS * size as f32;
         let line_height = LINE_HEIGHT * size as f32;
         let length = |line: &String| font.width(line.trim_end(), size);
@@ -472,6 +497,13 @@ impl HudPass {
         self.font = font;
     }
 
+    /// How wide a line of this size is on such a screen, both in pixels of the
+    /// game's layout.
+    pub fn text_width(&self, line: &str, size: f32, screen: (u32, u32)) -> f32 {
+        let scale = layout_scale(screen);
+        self.font.width(line, text_pixels(size, scale)) / scale
+    }
+
     /// Draws `text` on `target`, a view of `size` pixels.
     pub fn draw(
         &mut self,
@@ -606,7 +638,7 @@ mod tests {
     fn skills_show_while_their_button_is_held() {
         let menu = |held| {
             let world = skilled(held);
-            skill_menu(&world.fighters[0]).map(|b| b.lines)
+            skill_menu(&world.fighters[0], None).map(|b| b.lines)
         };
         assert_eq!(menu(0), None);
         assert_eq!(menu(pad::LT), None);
@@ -621,7 +653,7 @@ mod tests {
     fn text_keeps_to_its_corner_at_every_size() {
         let world = skilled(pad::RT);
         let mut text = battle_text(&world, 0);
-        text.extend(skill_menu(&world.fighters[0]));
+        text.extend(skill_menu(&world.fighters[0], None));
         assert_eq!(text.len(), 3);
         let font = HudFont::new();
         for (width, height) in [(640, 360), (1280, 720), (1920, 1080), (3840, 2160)] {

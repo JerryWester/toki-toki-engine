@@ -5,33 +5,41 @@ mod controls;
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
 mod online;
+mod options;
+mod pause;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
+mod saved_settings;
 mod shader_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 mod sound;
 mod sound_loader;
 mod stage_loader;
+#[cfg(not(target_arch = "wasm32"))]
+mod user_files;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use controls::{ControlMode, ControlSettings, Gamepads};
+use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
+use options::Settings;
+use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, View, clock};
 use sound::{GameSound, volumes_from_env};
 use stage_loader::BattleBundle;
+use toki_audio::mixer::Volumes;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
-use toki_render::Renderer;
 use toki_render::loading::{LoadingClock, LoadingTime};
+use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_sim::Simulation;
 use toki_sim::{
@@ -79,6 +87,17 @@ struct App {
     pending_bundle: Option<BattleBundle>,
     battle_ready: bool,
     world: BattleWorld,
+    /// The battle before its first tick, to start it over.
+    first_world: Option<Box<BattleWorld>>,
+    /// The pause menu while it is open. Offline the battle stands still
+    /// meanwhile; online it goes on.
+    pause_menu: Option<PauseMenu>,
+    /// What the options change.
+    settings: Settings,
+    /// How far the mouse wheel turned in a menu since the last whole row.
+    menu_scroll: f32,
+    pad_watch: PadWatch,
+    held_back: HeldBack,
     /// The fighter this machine's input drives and its camera follows.
     local_player: usize,
     #[cfg(not(target_arch = "wasm32"))]
@@ -108,6 +127,9 @@ struct App {
     /// The cursor is hidden and held, and moving the mouse turns the camera.
     /// Without this, dragging does.
     cursor_captured: bool,
+    /// Whether the browser had given the page the mouse in the last frame.
+    #[cfg(target_arch = "wasm32")]
+    was_locked: bool,
     mouse_dragging: bool,
     last_cursor_pos: Option<PhysicalPosition<f64>>,
     pending_mouse_delta: (f32, f32),
@@ -260,9 +282,16 @@ impl App {
             (None, Some(replay)) => replay.player().unwrap_or(0),
             (None, None) => 0,
         };
-        let controls = load_control_settings();
+        let mut controls = load_control_settings();
+        let mut volumes = Volumes::default();
+        for e in saved_settings::load().apply(&mut controls, &mut volumes) {
+            log::warn!("saved options: {e}");
+        }
         let world = new_world(&controls);
+        let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
+            settings: Settings::new(&controls, sound.volumes()),
+            menu_scroll: 0.0,
             #[cfg(target_arch = "wasm32")]
             proxy,
             window: None,
@@ -270,6 +299,10 @@ impl App {
             pending_bundle: None,
             battle_ready: false,
             world,
+            first_world: None,
+            pause_menu: None,
+            pad_watch: PadWatch::default(),
+            held_back: HeldBack::default(),
             local_player,
             #[cfg(not(target_arch = "wasm32"))]
             online_settings,
@@ -290,12 +323,14 @@ impl App {
             pressed_keys: HashSet::new(),
             pressed_mouse: HashSet::new(),
             cursor_captured: false,
+            #[cfg(target_arch = "wasm32")]
+            was_locked: false,
             mouse_dragging: false,
             last_cursor_pos: None,
             pending_mouse_delta: (0.0, 0.0),
             pending_scroll_delta: 0.0,
             pending_camera_reset: false,
-            sound: GameSound::new(volumes_from_env(|name| std::env::var(name).ok())),
+            sound,
             started_at: now,
             last_frame: now,
             accumulator: 0.0,
@@ -330,15 +365,11 @@ impl App {
         {
             replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
         }
+        self.first_world = Some(Box::new(self.world.clone()));
 
-        self.camera = BattleCamera::default();
-        let view = self.world.seen_by(self.local_player);
-        self.camera
-            .snap_to_world(&view.fighters, view.player_index, view.player_target());
         self.battle_cameras
             .set_stage(camera_params, Arc::new(camera_stage));
-        self.battle_cameras.reset(&view);
-        self.show_battle_camera();
+        self.reset_cameras();
         self.sound.wake();
         self.sound.battle.begin(bundle.sounds.clone());
         for fighter in &self.world.fighters {
@@ -386,6 +417,197 @@ impl App {
         // A browser wants a click first.
         #[cfg(not(target_arch = "wasm32"))]
         self.update_cursor_capture();
+    }
+
+    /// Looks at the battle as at its start.
+    fn reset_cameras(&mut self) {
+        self.camera = BattleCamera::default();
+        let view = self.world.seen_by(self.local_player);
+        self.camera
+            .snap_to_world(&view.fighters, view.player_index, view.player_target());
+        self.battle_cameras.reset(&view);
+        self.show_battle_camera();
+    }
+
+    /// Whether this machine may start the battle over: not one that is shared
+    /// with another player, or that is recorded or played back.
+    fn can_restart(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.online_settings.is_some() || self.replay.is_some() {
+            return false;
+        }
+        self.battle_ready && self.first_world.is_some()
+    }
+
+    /// Puts the fighters back to where and how they started. The music plays
+    /// on.
+    fn restart_battle(&mut self) {
+        let Some(first) = self.first_world.as_deref().filter(|_| self.can_restart()) else {
+            return;
+        };
+        self.world = first.clone();
+        self.reset_cameras();
+        self.sound.battle.jump();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.restart_battle();
+        }
+        log::info!("battle restarted");
+    }
+
+    /// Whether the battle stands still.
+    fn is_paused(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.online.is_some() {
+            return false;
+        }
+        self.pause_menu.is_some()
+    }
+
+    fn open_pause_menu(&mut self) {
+        let mut menu = PauseMenu::new(self.can_restart(), &self.settings);
+        self.sound.play_menu(menu.take_sounds());
+        if let Some(window) = &self.window {
+            let size = window.inner_size();
+            let [x, y] = menu::cursor_place(0, menu.len(), size.into());
+            self.pause_menu = Some(menu);
+            self.update_cursor_capture();
+            // A browser does not let a page move the cursor.
+            let place = PhysicalPosition::new(f64::from(x), f64::from(y));
+            if let Some(window) = &self.window
+                && window.set_cursor_position(place).is_ok()
+            {
+                self.last_cursor_pos = Some(place);
+            }
+        }
+        self.mouse_dragging = false;
+        let is_paused = self.is_paused();
+        self.sound.battle.player().hold(is_paused);
+    }
+
+    fn close_pause_menu(&mut self) {
+        self.pause_menu = None;
+        self.held_back.start();
+        // What the mouse did in the menu is not for the camera.
+        self.pending_mouse_delta = (0.0, 0.0);
+        self.pending_scroll_delta = 0.0;
+        self.mouse_dragging = false;
+        self.update_cursor_capture();
+        self.sound.battle.player().hold(false);
+    }
+
+    fn choose(&mut self, choice: Choice, event_loop: &ActiveEventLoop) {
+        match choice {
+            Choice::Resume => self.close_pause_menu(),
+            Choice::Restart => {
+                self.restart_battle();
+                self.close_pause_menu();
+            }
+            Choice::CloseGame => event_loop.exit(),
+            // The menu opens them itself.
+            Choice::Options => {}
+        }
+    }
+
+    /// Takes over what changed in the options, and plays the menu's sounds.
+    fn note_menu(&mut self) {
+        self.apply_settings();
+        if let Some(menu) = &mut self.pause_menu {
+            // With the new volumes.
+            self.sound.play_menu(menu.take_sounds());
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        let Some(menu) = &self.pause_menu else {
+            return;
+        };
+        if menu.settings == self.settings {
+            return;
+        }
+        let before = std::mem::replace(&mut self.settings, menu.settings.clone());
+        let now = &self.settings;
+        saved_settings::save(&now.changes_since(&before));
+        if now.camera != before.camera {
+            self.controls.camera = now.camera;
+            self.battle_cameras.set_options(now.camera);
+        }
+        self.controls.bindings.clone_from(&now.bindings);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_pad_buttons(now.bindings.buttons);
+        }
+        if !now.has_same_volumes(&before) {
+            let volumes = now.volumes(self.sound.volumes());
+            self.sound.set_volumes(volumes);
+        }
+    }
+
+    /// Where the cursor is, and the size of the window.
+    fn cursor(&self) -> Option<([f32; 2], (u32, u32))> {
+        let at = self.last_cursor_pos?;
+        let size = self.window.as_ref()?.inner_size().into();
+        Some(([at.x as f32, at.y as f32], size))
+    }
+
+    fn point_in_menu(&mut self) {
+        if let Some((place, size)) = self.cursor()
+            && let Some(menu) = &mut self.pause_menu
+        {
+            menu.point(place, size);
+        }
+        self.note_menu();
+    }
+
+    fn click_in_menu(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        let cursor = self.cursor();
+        let hint = (cursor.zip(self.renderer.as_ref()))
+            .and_then(|((place, _), renderer)| renderer.hint_at(place));
+        let Some(menu) = &mut self.pause_menu else {
+            return;
+        };
+        let choice = match (button, cursor) {
+            _ if hint.is_none() && menu.take_mouse(button) => None,
+            (MouseButton::Left, Some((place, size))) => menu.click_at(place, size, hint),
+            (MouseButton::Right, _) => menu.press(Press::Back),
+            _ => None,
+        };
+        self.note_menu();
+        if let Some(choice) = choice {
+            self.choose(choice, event_loop);
+        }
+    }
+
+    /// Lets the pad open and work the menu, once per frame.
+    fn work_menu_with_pad(
+        &mut self,
+        pad: &DeviceState,
+        seconds: f32,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let can_restart = self.can_restart();
+        if let Some(menu) = &mut self.pause_menu {
+            // The battle can finish loading behind the menu.
+            menu.set_can_restart(can_restart);
+        }
+        let result = self.pad_watch.work(pad, seconds, self.pause_menu.as_mut());
+        self.note_menu();
+        match result {
+            PadResult::Nothing => {}
+            PadResult::Open => self.open_pause_menu(),
+            PadResult::Chose(choice) => self.choose(choice, event_loop),
+        }
+    }
+
+    /// A browser keeps the Escape key to itself while a page holds the mouse,
+    /// and lets the mouse go. That opens the menu instead.
+    #[cfg(target_arch = "wasm32")]
+    fn open_menu_when_mouse_is_let_go(&mut self) {
+        let is_locked = web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| d.pointer_lock_element().is_some());
+        let was_locked = std::mem::replace(&mut self.was_locked, is_locked);
+        if was_locked && !is_locked && self.cursor_captured && self.pause_menu.is_none() {
+            self.open_pause_menu();
+        }
     }
 
     fn take_camera_input(&mut self) -> FreeCamInput {
@@ -476,7 +698,9 @@ impl App {
         if matches!(self.replay, Some(ReplayMode::Playing(_))) {
             return false;
         }
-        self.battle_ready && self.control_mode != ControlMode::FreeCamera
+        self.battle_ready
+            && self.pause_menu.is_none()
+            && self.control_mode != ControlMode::FreeCamera
     }
 
     /// Takes the cursor for the camera, or gives it back. A browser only gives
@@ -521,7 +745,7 @@ impl App {
     /// Only the fighter's own camera can look through the scouter. The other
     /// control modes keep it closed.
     fn without_scouter(&self, mut input: PlayerInput) -> PlayerInput {
-        let button = self.controls.buttons.scouter;
+        let button = controls::sim_buttons().scouter;
         if self.control_mode != ControlMode::Fighter {
             input.buttons &= !button;
             let own = self.world.fighters.get(self.local_player);
@@ -534,11 +758,13 @@ impl App {
         input
     }
 
-    fn step_simulation(&mut self) {
-        let now = Instant::now();
-        let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
+    fn step_simulation(&mut self, pad: DeviceState, frame_dt: f32) {
+        if self.is_paused() {
+            self.accumulator = 0.0;
+            return;
+        }
         self.accumulator += frame_dt;
+        let pad = self.controls.bindings.pad_state(pad);
 
         loop {
             let tick_dt = self.tick_dt();
@@ -551,22 +777,20 @@ impl App {
                 self.accumulator -= tick_dt;
                 continue;
             }
-            let pad = self.gamepads.poll();
-            // Two windows on one machine share its gamepad; the one in front
-            // gets it.
-            #[cfg(not(target_arch = "wasm32"))]
-            let pad = if self.online.is_some() && !self.focused {
-                Default::default()
-            } else {
-                pad
-            };
-            if self.control_mode != ControlMode::FreeCamera {
-                let state = controls::keyboard_state(
+            if self.pause_menu.is_some() {
+                // Online the battle goes on, but the menu has the controls.
+                self.step_world(PlayerInput::default(), CameraStick::default(), false);
+                let view = self.world.seen_by(self.local_player);
+                self.battle_cameras.update(&view, &CameraStick::default());
+                self.show_battle_camera();
+            } else if self.control_mode != ControlMode::FreeCamera {
+                let mut state = controls::keyboard_state(
                     &self.pressed_keys,
                     &self.pressed_mouse,
-                    &self.controls.keys,
+                    &self.controls.bindings.keys,
                 )
                 .merge(pad);
+                state.buttons = self.held_back.filter(state.buttons);
                 let input = state.to_player_input(self.camera.yaw);
                 let look = CameraStick {
                     stick: state.look,
@@ -586,6 +810,8 @@ impl App {
                 // The keyboard flies the camera; a gamepad still drives the
                 // player.
                 let cam_input = self.take_camera_input();
+                let mut pad = pad;
+                pad.buttons = self.held_back.filter(pad.buttons);
                 let input = pad.to_player_input(self.camera.yaw);
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
                 let input = self.without_scouter(input);
@@ -998,6 +1224,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(art) = &bundle.combo_counter_art {
         renderer.set_combo_counter_art(art.clone());
     }
+    if let Some(art) = &bundle.menu_art {
+        renderer.set_menu_art(art);
+    }
     if let Some(art) = &bundle.skill_palette_art {
         renderer.set_skill_palette_art(art.clone());
     }
@@ -1126,6 +1355,7 @@ impl ApplicationHandler<AppEvent> for App {
                             stage_label(&bundle.stage.code)
                         ));
                     }
+                    renderer.set_pad_buttons(self.controls.bindings.buttons);
                     self.renderer = Some(renderer);
                     window.request_redraw();
                     self.update_cursor_capture();
@@ -1171,6 +1401,9 @@ impl ApplicationHandler<AppEvent> for App {
                     window.request_redraw();
                 }
                 self.renderer = Some(*renderer);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_pad_buttons(self.controls.bindings.buttons);
+                }
             }
             AppEvent::RendererError(err) => {
                 log::error!("WebGPU initialization failed: {err}");
@@ -1223,6 +1456,16 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 self.sound.wake();
                 let is_down = state == ElementState::Pressed;
+                if self.pause_menu.is_some() {
+                    if !is_down {
+                        self.pressed_mouse.remove(&button);
+                        return;
+                    }
+                    // Held back from the fighter until it is let go.
+                    self.pressed_mouse.insert(button);
+                    self.click_in_menu(button, event_loop);
+                    return;
+                }
                 if is_down {
                     self.pressed_mouse.insert(button);
                     self.update_cursor_capture();
@@ -1235,6 +1478,10 @@ impl ApplicationHandler<AppEvent> for App {
                         self.last_cursor_pos = None;
                     }
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } if self.pause_menu.is_some() => {
+                self.last_cursor_pos = Some(position);
+                self.point_in_menu();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.mouse_dragging && !self.cursor_captured {
@@ -1252,6 +1499,17 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 60.0,
                 };
+                if let Some(menu) = &mut self.pause_menu {
+                    // A touchpad sends small parts of a row.
+                    self.menu_scroll -= y;
+                    let rows = self.menu_scroll.trunc();
+                    self.menu_scroll -= rows;
+                    if rows != 0.0 {
+                        menu.scroll(rows as i32);
+                        self.point_in_menu();
+                    }
+                    return;
+                }
                 self.pending_scroll_delta += y;
             }
             WindowEvent::Focused(true) => {
@@ -1298,12 +1556,24 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     self.pressed_keys.insert(code);
-                    if code == KeyCode::Home {
-                        self.pending_camera_reset = true;
-                    }
                     self.sound.wake();
                     if code == KeyCode::KeyM && !repeat {
                         self.sound.toggle_mute();
+                    }
+                    if let Some(menu) = &mut self.pause_menu {
+                        let choice = menu.press_key(code, repeat);
+                        self.note_menu();
+                        if let Some(choice) = choice {
+                            self.choose(choice, event_loop);
+                        }
+                        return;
+                    }
+                    if code == KeyCode::Escape && !repeat {
+                        self.open_pause_menu();
+                        return;
+                    }
+                    if code == KeyCode::Home {
+                        self.pending_camera_reset = true;
                     }
                     if code == KeyCode::Tab && !repeat {
                         self.change_control_mode();
@@ -1324,23 +1594,36 @@ impl ApplicationHandler<AppEvent> for App {
                     if code == KeyCode::ArrowLeft && !repeat {
                         self.rewind_replay();
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if code == KeyCode::Escape {
-                        event_loop.exit();
-                    }
                 }
                 ElementState::Released => {
                     self.pressed_keys.remove(&code);
                 }
             },
             WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
+                self.last_frame = now;
+                let pad = self.gamepads.poll();
+                // Two windows on one machine share its gamepad; the one in
+                // front gets it.
+                #[cfg(not(target_arch = "wasm32"))]
+                let pad = if self.online.is_some() && !self.focused {
+                    Default::default()
+                } else {
+                    pad
+                };
+                #[cfg(target_arch = "wasm32")]
+                self.open_menu_when_mouse_is_let_go();
+                self.work_menu_with_pad(&pad, frame_dt, event_loop);
                 if self.battle_ready {
-                    self.step_simulation();
+                    self.step_simulation(pad, frame_dt);
                     (self.sound.battle).listen(self.camera.eye, self.camera.target);
                 }
 
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
+                    let page = self.pause_menu.as_ref().map(PauseMenu::view);
+                    renderer.set_menu(page, wall_elapsed);
                     let loading = LoadingTime {
                         elapsed: wall_elapsed,
                         time_of_day: time_of_day(),
