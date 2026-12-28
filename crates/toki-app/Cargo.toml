@@ -32,8 +32,13 @@ winit.workspace = true
 gilrs = "0.11"
 cpal = { version = "0.18", features = ["wasm-bindgen"] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 env_logger.workspace = true
+# The local time of day, which std doesn't have.
+jiff = "1"
 pollster.workspace = true
 # The browser build joins once there is a WebRTC transport.
 toki-net.workspace = true

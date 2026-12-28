@@ -40,7 +40,7 @@ type Result<T> = std::result::Result<T, TranslateError>;
 
 /// Raise this whenever the generated WGSL or its bindings change, so saved
 /// translations ([`crate::wgsl_cache`]) are redone.
-pub const TRANSLATOR_VERSION: u32 = 1;
+pub const TRANSLATOR_VERSION: u32 = 2;
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(TranslateError(msg.into()))
@@ -387,7 +387,8 @@ fn write_vertex_entry(
     out.push_str("    @builtin(instance_index) instance_index: u32,\n");
     out.push_str("};\n\n");
 
-    out.push_str("struct Varyings {\n    @builtin(position) position: vec4<f32>,\n");
+    // Craters are drawn again at exactly the depth of an earlier pass.
+    out.push_str("struct Varyings {\n    @invariant @builtin(position) position: vec4<f32>,\n");
     for v in &varyings.list {
         let _ = writeln!(
             out,

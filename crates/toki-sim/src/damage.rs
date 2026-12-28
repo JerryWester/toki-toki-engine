@@ -1326,9 +1326,9 @@ impl BattleWorld {
             sub.attacker_slow_rate(),
         );
 
-        // Clear lock-on target if flagged (`hit_flags::CLEAR_LOCK`).
-        if sub.flags & hit_flags::CLEAR_LOCK != 0 && victim_idx == self.player_index {
-            self.lock_on_target = None;
+        // Some hits make the victim lose its lock-on target (`Mob::vf76`).
+        if sub.flags & hit_flags::CLEAR_LOCK != 0 {
+            self.fighters[victim_idx].lock_on = None;
         }
 
         // Transition victim into reaction state and initialize knockback physics.

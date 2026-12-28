@@ -1,5 +1,6 @@
 //! WebGPU (`wgpu`) renderer targeting both native GPUs and browser WebGPU.
 
+mod builtin_shader;
 pub mod camera;
 pub mod chara;
 pub mod combo_counter;
@@ -47,7 +48,7 @@ use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
 use crate::hud_edge::HudEdgePass;
 use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara};
-use crate::loading::LoadingScreen;
+use crate::loading::{LoadingClock, LoadingScreen, LoadingTime};
 use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
 use crate::post::{PostPass, SCENE_FORMAT};
@@ -396,10 +397,33 @@ impl Renderer {
 
     /// Gets the shaders of all loaded effects ready. For the start of a battle, after the last
     /// [`Self::load_vfx_package`].
-    pub fn warm_up_vfx(&mut self) {
-        if let Some(shaders) = &mut self.game_shaders {
-            self.vfx.warm_up(&self.device, shaders);
-        }
+    pub fn warm_up_vfx(&mut self, clock: LoadingClock) {
+        let Some(shaders) = &mut self.game_shaders else {
+            return;
+        };
+        let mut meanwhile = || {
+            present_loading(
+                &self.loading_screen,
+                self.surface.as_ref(),
+                &self.device,
+                &self.queue,
+                &self.config,
+                clock,
+            );
+        };
+        self.vfx.warm_up(&self.device, shaders, &mut meanwhile);
+    }
+
+    /// Shows the loading screen now if `clock` says so, whether there is a stage or not.
+    pub fn show_loading(&self, clock: LoadingClock) {
+        present_loading(
+            &self.loading_screen,
+            self.surface.as_ref(),
+            &self.device,
+            &self.queue,
+            &self.config,
+            clock,
+        );
     }
 
     /// Draws the health, ki and stamina bars with the game's art from now on.
@@ -461,11 +485,11 @@ impl Renderer {
         self.vfx_observer.note_tick(world);
     }
 
-    /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
-    pub fn reset_vfx_for_stage(&mut self, stage_vfx_id: i32) {
+    /// Sets the active stage's code and VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
+    pub fn reset_vfx_for_stage(&mut self, stage_code: &str, stage_vfx_id: i32) {
         self.vfx.clear_active();
         self.vfx_observer.reset();
-        self.vfx_observer.set_stage_vfx_id(stage_vfx_id);
+        self.vfx_observer.set_stage(stage_code, stage_vfx_id);
     }
 
     /// Drops every effect on screen, for a battle that jumps to another
@@ -543,14 +567,14 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
-    /// Renders either the placeholder loading screen (while awaiting CPK assets)
-    /// or the active battle scene, with the HUD of the fighter `player`.
+    /// Renders either the loading screen (while there is no stage) or the active
+    /// battle scene, with the HUD of the fighter `player`.
     pub fn render(
         &mut self,
         world: &BattleWorld,
         camera: &BattleCamera,
         player: usize,
-        wall_elapsed_seconds: f32,
+        loading: LoadingTime,
     ) {
         let Some(surface) = &self.surface else {
             return;
@@ -569,7 +593,7 @@ impl Renderer {
             }
         };
 
-        self.draw(&frame.texture, world, camera, player, wall_elapsed_seconds);
+        self.draw(&frame.texture, world, camera, player, loading);
         self.queue.present(frame);
 
         if needs_reconfigure {
@@ -602,7 +626,7 @@ impl Renderer {
             view_formats: &self.config.view_formats,
             texture_binding_view_dimension: None,
         });
-        self.draw(&picture, world, camera, player, world.elapsed_seconds());
+        self.draw(&picture, world, camera, player, LoadingTime::default());
 
         let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -649,7 +673,7 @@ impl Renderer {
         world: &BattleWorld,
         camera: &BattleCamera,
         player: usize,
-        wall_elapsed_seconds: f32,
+        loading: LoadingTime,
     ) {
         let view = &target.create_view(&wgpu::TextureViewDescriptor::default());
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
@@ -914,6 +938,8 @@ impl Renderer {
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
 
+            self.vfx.draw_craters(&mut pass);
+
             let sspl_active = has_stage_lights(&dyn_lights);
             if stage.needs_scene_depth() || self.vfx.has_draws() || sspl_active {
                 drop(pass);
@@ -1021,35 +1047,34 @@ impl Renderer {
                 &text,
             );
         } else {
+            let size = (self.config.width, self.config.height);
             self.loading_screen
-                .update(&self.queue, wall_elapsed_seconds, aspect);
-
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("loading-screen-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.02,
-                            g: 0.03,
-                            b: 0.06,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            self.loading_screen.draw(&mut pass);
+                .draw(&self.device, &self.queue, view, size, loading);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+    }
+}
+
+/// Shows a frame of the loading screen if `clock` says so and the window can take one.
+/// Not a method, so that it works while the shaders are borrowed.
+fn present_loading(
+    screen: &LoadingScreen,
+    surface: Option<&wgpu::Surface>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    config: &wgpu::SurfaceConfiguration,
+    clock: LoadingClock,
+) {
+    let (Some(surface), Some(time)) = (surface, clock()) else {
+        return;
+    };
+    if let wgpu::CurrentSurfaceTexture::Success(frame)
+    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = surface.get_current_texture()
+    {
+        let view = frame.texture.create_view(&Default::default());
+        screen.draw(device, queue, &view, (config.width, config.height), time);
+        queue.present(frame);
     }
 }
 

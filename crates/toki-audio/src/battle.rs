@@ -33,8 +33,9 @@ mod cue {
     /// Of the aura (0x140f6d970): the start with the loop after it, and the end.
     pub const BOOST: u32 = 0x64;
     pub const BOOST_END: u32 = 0x65;
-    /// Not 126: that one says that an enemy aims at the player.
     pub const LOCK_ON: u32 = 125;
+    /// An enemy starts to aim at the player.
+    pub const LOCKED_ONTO: u32 = 126;
 }
 
 /// The wind, in the bank of every stage.
@@ -87,14 +88,49 @@ struct Watched {
     action: i32,
 }
 
+/// What the lock-on cursor and arrows of the player's HUD show.
+#[derive(Debug, Clone)]
+struct Locks {
+    target: Option<usize>,
+    /// The enemies that are locked on to the player.
+    aimed_by: Vec<usize>,
+}
+
+impl Locks {
+    fn of(world: &BattleWorld, player: usize) -> Self {
+        let team = world.fighters.get(player).map(|f| f.team);
+        let aims = |i: &usize| {
+            Some(world.fighters[*i].team) != team && world.lock_target_of(*i) == Some(player)
+        };
+        Self {
+            target: world.lock_target_of(player),
+            aimed_by: (0..world.fighters.len()).filter(aims).collect(),
+        }
+    }
+
+    /// The sound of what newly shows. The cursor (`HudSub_02::SetCursor`) and
+    /// the arrows of enemies (`SetMark`) share one sound, and the arrows come
+    /// last, so of two in the same tick only theirs is heard.
+    fn new_cue(&self, last: &Self) -> Option<u32> {
+        if self.aimed_by.iter().any(|i| !last.aimed_by.contains(i)) {
+            Some(cue::LOCKED_ONTO)
+        } else if self.target.is_some() && self.target != last.target {
+            Some(cue::LOCK_ON)
+        } else {
+            None
+        }
+    }
+}
+
 /// Plays the sounds of a battle.
 #[derive(Debug)]
 pub struct BattleSound {
     player: Player,
     banks: BattleBanks,
     fighters: HashMap<u32, Watched>,
-    lock_on: Option<Handle>,
-    target: Option<usize>,
+    lock_sound: Option<Handle>,
+    /// As of the last tick, if there was one.
+    locks: Option<Locks>,
     last_tick: Option<u64>,
     /// Hits that were heard, by hit and victim, and shots' sounds.
     hits: VecDeque<(u64, u32, usize)>,
@@ -108,8 +144,8 @@ impl BattleSound {
             player,
             banks: BattleBanks::default(),
             fighters: HashMap::new(),
-            lock_on: None,
-            target: None,
+            lock_sound: None,
+            locks: None,
             last_tick: None,
             hits: VecDeque::new(),
             shots: VecDeque::new(),
@@ -153,7 +189,7 @@ impl BattleSound {
         self.hits.clear();
         self.shots.clear();
         self.last_tick = None;
-        self.target = None;
+        self.locks = None;
     }
 
     /// Where the camera is and looks, once per frame.
@@ -166,9 +202,9 @@ impl BattleSound {
         });
     }
 
-    /// Takes in a tick. `online` says that ticks may have run again since the
-    /// last one. A tick that was seen already changes nothing.
-    pub fn note_tick(&mut self, world: &BattleWorld, online: bool) {
+    /// Takes in a tick, as `listener` at this machine hears it. `online` says
+    /// that ticks may have run again since the last one. A tick that was seen already changes nothing.
+    pub fn note_tick(&mut self, world: &BattleWorld, listener: usize, online: bool) {
         if self.last_tick.is_some_and(|last| world.tick <= last) {
             return;
         }
@@ -195,7 +231,7 @@ impl BattleSound {
                 w.update(fighter);
             }
         }
-        self.note_target(world);
+        self.note_locks(world, listener);
     }
 
     /// `Mob::Func0E2620`: the sound of each hit that landed.
@@ -313,24 +349,16 @@ impl BattleSound {
         }
     }
 
-    /// `HudSub_02::SetCursor`: the lock-on cursor appears. The sound of an enemy
-    /// that aims at the player (`SetMark`, cue 126) is left out: here opponents
-    /// only do so because the player does, and it would replace this one.
-    fn note_target(&mut self, world: &BattleWorld) {
-        let target = world.lock_on_target;
-        if target == self.target {
-            return;
-        }
-        let first = self.target.is_none() && self.lock_on.is_none();
-        self.target = target;
-        // The battle starts with a target, before the HUD shows.
-        if let (Some(_), Some(bank)) = (target, &self.banks.common.battle) {
-            if let Some(last) = self.lock_on.take() {
+    fn note_locks(&mut self, world: &BattleWorld, listener: usize) {
+        let locks = Locks::of(world, listener);
+        // Those that a battle starts with are there before the HUD shows.
+        let cue = self.locks.as_ref().and_then(|last| locks.new_cue(last));
+        self.locks = Some(locks);
+        if let (Some(cue), Some(bank)) = (cue, &self.banks.common.battle) {
+            if let Some(last) = self.lock_sound.take() {
                 last.stop(0.0);
             }
-            if !(first && world.tick <= 1) {
-                self.lock_on = Some(self.player.play(bank, cue::LOCK_ON, None, NOBODY));
-            }
+            self.lock_sound = Some(self.player.play(bank, cue, None, NOBODY));
         }
     }
 }
@@ -773,8 +801,8 @@ mod tests {
         assert!(world.fighters[0].mob_action.start_action(0));
         for tick in 1..10 {
             advance(&mut world);
-            sound.note_tick(&world, false);
-            sound.note_tick(&world, false);
+            sound.note_tick(&world, 0, false);
+            sound.note_tick(&world, 0, false);
             let heard = usize::from(world.fighters[0].mob_action.frame() >= 3 << 16);
             assert_eq!(playing(&mut mixer), heard, "tick {tick}");
         }
@@ -786,7 +814,7 @@ mod tests {
         world.fighters[0].mob_action.start_action(0);
         for _ in 0..5 {
             advance(&mut world);
-            sound.note_tick(&world, true);
+            sound.note_tick(&world, 0, true);
         }
         assert_eq!(playing(&mut mixer), 1);
         // It turns out that the action started three ticks later.
@@ -799,7 +827,7 @@ mod tests {
         };
         for _ in 0..5 {
             advance(&mut world);
-            sound.note_tick(&world, true);
+            sound.note_tick(&world, 0, true);
         }
         assert_eq!(playing(&mut mixer), 1);
     }
@@ -808,13 +836,13 @@ mod tests {
     fn a_rollback_still_plays_what_was_missed() {
         let (mut world, mut sound, mut mixer) = battle();
         world.tick = 1;
-        sound.note_tick(&world, true);
+        sound.note_tick(&world, 0, true);
         // The other player pressed a button four ticks ago.
         world.fighters[0].mob_action.start_action(1);
         for _ in 0..4 {
             advance(&mut world);
         }
-        sound.note_tick(&world, true);
+        sound.note_tick(&world, 0, true);
         assert_eq!(playing(&mut mixer), 1);
     }
 
@@ -822,16 +850,16 @@ mod tests {
     fn a_jump_silences_the_fighters() {
         let (mut world, mut sound, mut mixer) = battle();
         world.fighters[0].state.id = MobStateId::Run;
-        sound.note_tick(&world, false);
+        sound.note_tick(&world, 0, false);
         world.tick += 1;
         world.fighters[0].state.changes += 1;
         world.fighters[0].state.id = MobStateId::JustGuard;
-        sound.note_tick(&world, false);
+        sound.note_tick(&world, 0, false);
         // The end of the run, and the guard.
         assert_eq!(playing(&mut mixer), 2);
         sound.jump();
         world.tick = 0;
-        sound.note_tick(&world, false);
+        sound.note_tick(&world, 0, false);
         assert_eq!(playing(&mut mixer), 2, "short sounds end by themselves");
     }
 
@@ -844,7 +872,7 @@ mod tests {
             fighter.state.changes += u32::from(fighter.state.id != id);
             fighter.state.id = id;
             fighter.mob_action.start_action(action);
-            sound.note_tick(world, false);
+            sound.note_tick(world, 0, false);
             let boosts = &sound.fighters[&world.fighters[0].id];
             (boosts.boosts.len(), boosts.boost_ends.len())
         };
@@ -874,6 +902,47 @@ mod tests {
         assert_eq!(hit_cue(&entry, Some(2)), Some((10, 7)));
         entry.raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_le_bytes());
         assert_eq!(hit_cue(&entry, Some(2)), None);
+    }
+
+    #[test]
+    fn lock_ons_sound_from_the_listeners_side() {
+        let mut world = BattleWorld::new_training_arena();
+        // What each player hears when the fighters' lock-ons change like this.
+        let mut heard = |before: [Option<usize>; 2], after: [Option<usize>; 2]| {
+            [0, 1].map(|listener| {
+                let [last, now] = [before, after].map(|locks| {
+                    for (fighter, lock) in world.fighters.iter_mut().zip(locks) {
+                        fighter.lock_on = lock;
+                    }
+                    Locks::of(&world, listener)
+                });
+                now.new_cue(&last)
+            })
+        };
+        const ON: Option<u32> = Some(cue::LOCK_ON);
+        const ONTO: Option<u32> = Some(cue::LOCKED_ONTO);
+        let (p1, p2, both) = ([Some(1), None], [None, Some(0)], [Some(1), Some(0)]);
+        assert_eq!(heard(both, both), [None, None]);
+        assert_eq!(heard(both, p1), [None, None], "letting go is silent");
+        assert_eq!(heard(p2, both), [ON, ONTO]);
+        assert_eq!(heard(p1, both), [ONTO, ON]);
+        assert_eq!(heard([None; 2], both), [ONTO, ONTO], "the arrow comes last");
+    }
+
+    #[test]
+    fn the_lock_ons_at_the_start_are_silent() {
+        let (mut world, mut sound, mut mixer) = battle();
+        world.tick = 1;
+        sound.note_tick(&world, 0, false);
+        assert!(sound.lock_sound.is_none());
+        world.tick += 1;
+        world.fighters[1].lock_on = None;
+        sound.note_tick(&world, 0, false);
+        world.tick += 1;
+        world.fighters[1].lock_on = Some(0);
+        sound.note_tick(&world, 0, false);
+        assert!(sound.lock_sound.is_some());
+        assert_eq!(playing(&mut mixer), 1);
     }
 
     fn demo_entry() -> BdmSubEntry {

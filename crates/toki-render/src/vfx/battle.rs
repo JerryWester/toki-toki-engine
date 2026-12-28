@@ -18,10 +18,10 @@ use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_sim::mob_action::{Trigger, item_trigger};
-use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent};
+use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng};
-use crate::vfx::{PlayVfxParams, VfxSystem};
+use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
 
 /// Body bone slots (`Chara::m_node_slot4e0`, matching `toki-sim/src/pose.rs`).
 const SLOT_BONES: [&str; 35] = [
@@ -114,6 +114,8 @@ impl Default for WatchedFighter {
 pub struct BattleVfxObserver {
     aur: Option<AurFile>,
     stage_vfx_id: i32,
+    /// The kind of ground that counts as none here ([`plain_ground`]).
+    plain_ground: Option<u32>,
     last_tick: Option<u64>,
     watched: HashMap<u32, WatchedFighter>,
     rng: VfxRng,
@@ -143,6 +145,7 @@ struct NotedShotEvent {
     /// The fighter that shot.
     fighter: Option<u32>,
     ground: f32,
+    surface: Option<EffectGround>,
 }
 
 /// Tells the events of a tick that a rollback runs again from those that are new: the shot, the
@@ -160,7 +163,7 @@ fn shot_event_key(event: &ShotEvent) -> ShotEventKey {
             effect_id,
             ..
         } => (*shot, 1, (*bank, *package_id, *effect_id)),
-        ShotEvent::Contact { shot, effect } => (*shot, 2, key(effect)),
+        ShotEvent::Contact { shot, effect, .. } => (*shot, 2, key(effect)),
         ShotEvent::Over { shot } => (*shot, 3, (0, 0, 0)),
     }
 }
@@ -202,6 +205,38 @@ fn ground_below(world: &BattleWorld, place: Vec3) -> f32 {
         .map_or(place.y - 3.0, |hit| hit.point.y)
 }
 
+/// The kind of ground that a stage's effects take for the first one (exe 0x140969653). The kinds
+/// of the effects there would otherwise run into the next ones.
+fn plain_ground(stage_code: &str) -> Option<u32> {
+    match stage_code {
+        "BFrck" | "BFrcn" | "BFceb" | "BFund" => Some(10),
+        "BFcel" => Some(13),
+        _ => None,
+    }
+}
+
+/// The surface at `height` as the effects of the stage see it (`Vfx::ManagerEntry::Dispatch`).
+fn effect_ground(surface: Surface, height: f32, plain: Option<u32>) -> EffectGround {
+    let is_ground = surface.layer == layer::GROUND;
+    let kind = if is_ground && plain == Some(surface.material) {
+        0
+    } else {
+        surface.material
+    };
+    EffectGround {
+        height: (is_ground || surface.layer == layer::WATER).then_some(height),
+        kind,
+    }
+}
+
+/// The first surface up to two metres above or below a place.
+fn ground_near(world: &BattleWorld, place: Vec3, plain: Option<u32>) -> Option<EffectGround> {
+    let reach = Vec3::Y * 2.0;
+    let hits = (world.terrain).ray_hits(place + reach, place - reach, layer::stops_effects);
+    let hit = hits.first()?;
+    Some(effect_ground(hit.surface(), hit.point.y, plain))
+}
+
 /// What the effects of a hit need, taken down in the tick of the hit.
 #[derive(Debug, Clone, Copy)]
 struct NotedHit {
@@ -216,6 +251,8 @@ struct NotedHit {
     guard_broken: bool,
     /// Health of the victim in percent.
     health: f32,
+    /// What is under the point of the hit, and under the victim.
+    ground: [Option<EffectGround>; 2],
     data: Option<BdmSubEntry>,
 }
 
@@ -224,6 +261,7 @@ impl Default for BattleVfxObserver {
         Self {
             aur: None,
             stage_vfx_id: -1,
+            plain_ground: None,
             last_tick: None,
             watched: HashMap::new(),
             rng: VfxRng(0xBADC_0FFE),
@@ -242,8 +280,9 @@ impl BattleVfxObserver {
         self.aur = Some(aur);
     }
 
-    pub fn set_stage_vfx_id(&mut self, id: i32) {
-        self.stage_vfx_id = id;
+    pub fn set_stage(&mut self, code: &str, vfx_id: i32) {
+        self.stage_vfx_id = vfx_id;
+        self.plain_ground = plain_ground(code);
     }
 
     /// Configures a fighter's aura preset (looked up via `aura_setting.aur`) and
@@ -339,6 +378,8 @@ impl BattleVfxObserver {
                 } else {
                     0.0
                 },
+                ground: [hit.point, victim.position]
+                    .map(|place| ground_near(world, place, self.plain_ground)),
                 data,
             });
         }
@@ -374,11 +415,30 @@ impl BattleVfxObserver {
                 }
                 _ => 0.0,
             };
+            let surface = match event {
+                ShotEvent::EffectStart { effect, .. }
+                | ShotEvent::Contact {
+                    effect,
+                    surface: None,
+                    ..
+                } => ground_near(world, effect.position, self.plain_ground),
+                ShotEvent::Contact {
+                    effect,
+                    surface: Some(surface),
+                    ..
+                } => Some(effect_ground(
+                    *surface,
+                    effect.position.y,
+                    self.plain_ground,
+                )),
+                _ => None,
+            };
             let noted = NotedShotEvent {
                 event: *event,
                 shot: shot.map(|s| shot_owner(s, ground_below(world, s.position))),
                 fighter: fighter.map(|f| f.id),
                 ground,
+                surface,
             };
             self.shots.push(noted.clone());
             if matches!(event, ShotEvent::EffectStart { shot, on_fighter: false, .. } if flies(*shot))
@@ -546,18 +606,7 @@ impl BattleVfxObserver {
             return;
         };
 
-        let target_id = if fighter_idx == world.player_index {
-            world
-                .lock_on_target
-                .and_then(|ti| world.fighters.get(ti))
-                .map(|f| f.id)
-        } else {
-            world
-                .fighters
-                .iter()
-                .find(|other| other.id != fighter.id && other.team != fighter.team)
-                .map(|f| f.id)
-        };
+        let target_id = (world.lock_target_of(fighter_idx)).map(|t| world.fighters[t].id);
 
         for track in &entry.types {
             match track {
@@ -567,7 +616,9 @@ impl BattleVfxObserver {
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }
-                        self.trigger_bac_effect(fighter, item, target_id, owners, camera, vfx);
+                        self.trigger_bac_effect(
+                            world, fighter, item, target_id, owners, camera, vfx,
+                        );
                     }
                 }
                 BacTypeItems::EffectHold(items) => {
@@ -675,6 +726,7 @@ impl BattleVfxObserver {
     #[allow(clippy::too_many_arguments)]
     fn trigger_bac_effect(
         &self,
+        world: &BattleWorld,
         fighter: &Fighter,
         item: &BacEffect,
         target_id: Option<u32>,
@@ -739,6 +791,7 @@ impl BattleVfxObserver {
                 place,
                 direction,
                 ground_height: owner.ground_height,
+                ground: ground_near(world, place, self.plain_ground),
                 ..PlayVfxParams::default()
             },
             owners,
@@ -857,6 +910,7 @@ impl BattleVfxObserver {
                         place: effect.position,
                         direction: effect.direction,
                         ground_height: noted.ground,
+                        ground: noted.surface,
                         ..PlayVfxParams::default()
                     },
                     owners,
@@ -915,23 +969,26 @@ impl BattleVfxObserver {
                 continue;
             };
             let chara_vfx_id = self.watched.get(&hit.victim).map_or(-1, |w| w.chara_vfx_id);
-            let mut play = |(bank, package_id), effect_id, place, direction, replace_near| {
-                vfx.play(
-                    &PlayVfxParams {
-                        bank,
-                        package_id,
-                        effect_id,
-                        owner_id: Some(hit.victim),
-                        place,
-                        direction,
-                        ground_height: owner.ground_height,
-                        replace_near,
-                        ..PlayVfxParams::default()
-                    },
-                    owners,
-                    camera,
-                );
-            };
+            let [at_point, at_feet] = hit.ground;
+            let mut play =
+                |(bank, package_id), effect_id, place, direction, ground, replace_near| {
+                    vfx.play(
+                        &PlayVfxParams {
+                            bank,
+                            package_id,
+                            effect_id,
+                            owner_id: Some(hit.victim),
+                            place,
+                            direction,
+                            ground_height: owner.ground_height,
+                            ground,
+                            replace_near,
+                            ..PlayVfxParams::default()
+                        },
+                        owners,
+                        camera,
+                    );
+                };
 
             // `Mob::Func0E2620` and `Mob::Func0E1C30`.
             if let Some(data) = hit.data {
@@ -963,13 +1020,14 @@ impl BattleVfxObserver {
                         // Only the effects that go on with the status.
                         0x0E..=0x11 | 0x1F => {}
                         // 0x33 when a skill answers the hit (`Mob::IsAnswered`); none does yet.
-                        0x20 => play((0, 6), 0x32, place, hit.direction, replace_near),
-                        0x21 => play((0, 6), 0x46, place, hit.direction, replace_near),
+                        0x20 => play((0, 6), 0x32, place, hit.direction, at_point, replace_near),
+                        0x21 => play((0, 6), 0x46, place, hit.direction, at_point, replace_near),
                         _ => play(
                             self.package(bank, package_id, chara_vfx_id),
                             effect_id,
                             place,
                             hit.direction,
+                            at_point,
                             replace_near,
                         ),
                     }
@@ -978,12 +1036,13 @@ impl BattleVfxObserver {
 
             if hit.just_guarded {
                 // `MobShareStateJustGuard::OnEnter`.
-                play((0, 0), 0x20, owner.position, Vec3::ZERO, false);
+                play((0, 0), 0x20, owner.position, Vec3::ZERO, at_feet, false);
                 play(
                     (1, self.stage_vfx_id),
                     0x244,
                     owner.position,
                     Vec3::ZERO,
+                    at_feet,
                     false,
                 );
             }
@@ -1085,6 +1144,22 @@ mod tests {
         assert_eq!(package(7, 11, -1, 3), (11, 7));
         assert_eq!(package(7, 2, -1, 3), (2, 3));
         assert_eq!(package(7, 2, 40, 3), (2, 40));
+    }
+
+    #[test]
+    fn stage_effects_go_by_the_kind_of_ground() {
+        let at = |layer, material, stage| {
+            effect_ground(Surface { layer, material }, 1.5, plain_ground(stage))
+        };
+        let ground = |height, kind| EffectGround { height, kind };
+        assert_eq!(at(layer::GROUND, 3, "BFcel"), ground(Some(1.5), 3));
+        assert_eq!(at(layer::WATER, 7, "BFcel"), ground(Some(1.5), 7));
+        assert_eq!(at(layer::WALL, 3, "BFcel"), ground(None, 3));
+        // Only on the ground, and each of these stages has one such kind.
+        assert_eq!(at(layer::GROUND, 13, "BFcel").kind, 0);
+        assert_eq!(at(layer::WALL, 13, "BFcel").kind, 13);
+        assert_eq!(at(layer::GROUND, 10, "BFcel").kind, 10);
+        assert_eq!(at(layer::GROUND, 10, "BFund").kind, 0);
     }
 
     #[test]

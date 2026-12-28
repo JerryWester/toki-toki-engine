@@ -575,7 +575,7 @@ mod tests {
         // The other machine of an online battle sees it from its own side.
         assert_eq!(battle_text(&world, 1)[0].lines[0], "Vegeta");
 
-        world.lock_on_target = None;
+        world.fighters[0].lock_on = None;
         let text = battle_text(&world, 0);
         assert_eq!(text.len(), 1);
         assert_eq!(text[0].lines[0], "Goku");
