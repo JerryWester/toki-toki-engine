@@ -378,8 +378,8 @@ impl ObjectInstance {
                     }
                     let skinned = !mesh.bones.is_empty()
                         && (mg.vertex_flags & toki_formats::emd::vertex_flags::BLEND_WEIGHT) != 0;
-                    let mut verts = Vec::with_capacity(mg.vertices.len());
-                    for v in &mg.vertices {
+                    let mut verts = Vec::with_capacity(mesh.vertices.len());
+                    for v in mesh.vertices.iter().map(|&v| &mg.vertices[v as usize]) {
                         let m = if skinned {
                             let mut acc = Mat4::ZERO;
                             let mut wsum = 0.0f32;

@@ -61,13 +61,15 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 
-# The mixer has to keep up with the sound device in debug builds too.
-[profile.dev.package.toki-audio]
-opt-level = 3
+# The game is played in debug builds as well (`cargo run`). Without any
+# optimization, one frame of a full stage takes the processor longer than the
+# game has for it. These settings keep the checks of a debug build.
+[profile.dev]
+opt-level = 1
 
-# Every shader of the game goes through naga when it is first used, which takes
-# over ten times as long in a build without optimization.
-[profile.dev.package.naga]
+# All libraries, among them naga, which every shader of the game goes through,
+# and miniz_oxide, which unpacks files.
+[profile.dev.package."*"]
 opt-level = 3
 
 # Entering a battle unpacks a few hundred files, which takes many times as long
@@ -75,5 +77,6 @@ opt-level = 3
 [profile.dev.package.toki-formats]
 opt-level = 3
 
-[profile.dev.package.miniz_oxide]
+# The mixer has to keep up with the sound device in debug builds too.
+[profile.dev.package.toki-audio]
 opt-level = 3
