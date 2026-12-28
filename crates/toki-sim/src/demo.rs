@@ -203,6 +203,11 @@ impl Demo {
         Some(u32::from(before + self.frame()))
     }
 
+    /// Whether the screen is white, with the fighters where the fight left them.
+    pub(crate) fn is_white(&self) -> bool {
+        self.step == Step::White
+    }
+
     /// Whether this is the tick that puts the fighters back.
     pub(crate) fn places(&self) -> bool {
         self.step == Step::Placed && self.ticks == 1
@@ -339,6 +344,12 @@ impl BattleWorld {
             fighter.floor = (self.terrain)
                 .move_body(feet, feet, fighter.body, false)
                 .floor;
+            // `DrPlaceChara`: on the ground, if there is any within 1.
+            let position = if (feet.y - fighter.floor).abs() <= 1.0 {
+                position.with_y(fighter.floor + FIGHTER_HALF_HEIGHT)
+            } else {
+                position
+            };
             fighter.place_for_result(position, facing, demo.winner == Some(fighter.team));
         }
     }
@@ -408,6 +419,7 @@ impl Checksum for Demo {
 mod tests {
     use super::*;
     use crate::PlayerInput;
+    use crate::camera_system::CameraSystem;
     use crate::checksum::checksum_of;
     use crate::scenario::{ScriptedInputs, demo_world};
 
@@ -535,6 +547,8 @@ mod tests {
         assert_eq!(demo.verdict(Team::Alpha), Verdict::Won);
         assert_eq!(demo.verdict(Team::Beta), Verdict::Lost);
         for (f, start) in world.fighters.iter().zip(starts) {
+            // They start the fight above the ground, but end it on it.
+            assert!(f.altitude().abs() < 1e-3, "{}: {}", f.name, f.altitude());
             let off = f.position - start;
             assert!(off.x.abs() + off.z.abs() < 1e-3, "{}: {off}", f.name);
         }
@@ -548,6 +562,27 @@ mod tests {
         assert_eq!(steps(&mut world), [(Step::Ko, 120), (Step::Result, 183)]);
         let demo = world.demo.as_ref().unwrap();
         assert_eq!(demo.verdict(Team::Beta), Verdict::Won);
+    }
+
+    #[test]
+    fn the_view_of_the_winner_stays_a_little_behind() {
+        let view = |moved: Vec3| {
+            let mut world = fight(Ending::Full);
+            let mut cameras = CameraSystem::new(Default::default());
+            cameras.reset(&world);
+            world.step(&[]);
+            world.fighters[0].position += moved;
+            knock_out(&mut world, 1);
+            while step(&world) != Step::Result {
+                world.step(&[]);
+                cameras.update(&world, &Default::default());
+            }
+            cameras.pose()
+        };
+        let (near, far) = (view(Vec3::ZERO), view(Vec3::X * 8.0));
+        for off in [far.position - near.position, far.interest - near.interest] {
+            assert!((off.length() - 0.12).abs() < 0.02 && off.x > 0.1, "{off}");
+        }
     }
 
     #[test]

@@ -22,11 +22,21 @@ fn follow(from: Vec3, to: Vec3) -> Vec3 {
 }
 
 impl DefaultCamera {
+    /// The last look at the player's own fighter where the fight left them.
+    ///
+    /// The view starts from there, since the bones have yet to follow when the
+    /// game puts the fighters back. So it stays [`SLACK`] short of its place,
+    /// on the side they came from.
+    pub(crate) fn leave_fight(&mut self, world: &BattleWorld) {
+        self.left_at = self.result_view(world);
+    }
+
     /// Looks at the player's own fighter from now on, until it is reset.
     pub(crate) fn show_result(&mut self, world: &BattleWorld) {
+        let left_at = self.left_at.take();
         self.reset(world);
-        self.result = self.result_view(world);
-        self.update_result();
+        self.result = left_at.or_else(|| self.result_view(world));
+        self.follow_result(world);
     }
 
     /// One frame of that. Says whether it is on.

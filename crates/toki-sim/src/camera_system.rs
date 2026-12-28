@@ -274,6 +274,9 @@ impl CameraSystem {
         self.watch_actions(world);
         self.watch_hits(world);
         self.watch_scouter(world);
+        if world.demo.as_ref().is_some_and(Demo::is_white) {
+            self.default.leave_fight(world);
+        }
         if world.demo.as_ref().is_some_and(Demo::places) {
             self.motion.stop();
             self.current = CameraIndex::Default;

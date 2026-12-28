@@ -325,6 +325,8 @@ pub struct DefaultCamera {
     jump: bool,
     /// Position and interest of the view after the fight, while it is on.
     result: Option<(Vec3, Vec3)>,
+    /// The same view of the fighter before they were put back.
+    left_at: Option<(Vec3, Vec3)>,
 }
 
 impl DefaultCamera {
@@ -365,6 +367,7 @@ impl DefaultCamera {
             blending: false,
             jump: false,
             result: None,
+            left_at: None,
         }
     }
 
