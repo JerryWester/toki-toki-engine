@@ -103,7 +103,7 @@ controller page. Nothing is on them at first. The menu calls them `L4`, `R4`,
 | --- | --- | --- | --- |
 | 8BitDo Ultimate 2 | L4, R4 beside the bumpers | PL, PR on the back | DInput mode: hold B and Home while turning it on. In XInput mode it only repeats other buttons. |
 | Steam Deck | L4, R4 | L5, R5 | The Linux build, and Steam Input turned off for it. See below. |
-| Xbox Elite | Upper paddles | Lower paddles | |
+| Xbox Elite | Upper paddles | Lower paddles | Windows may keep them to itself. |
 | DualSense Edge | Back buttons | Fn buttons | |
 
 SDL knows more controllers with such buttons. Only the desktop builds have them: a
