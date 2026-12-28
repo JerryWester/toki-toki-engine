@@ -27,16 +27,17 @@ pub const ARCHIVE_FILES: &[&str] = &[
 /// folder's position in the CPK varies, so files are matched by the end of
 /// their path (`.../adam_shader/<file>`, any case).
 pub fn archive_paths<'a>(all: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    let all: Vec<&str> = all.into_iter().collect();
-    ARCHIVE_FILES
-        .iter()
-        .filter_map(|file| {
-            let suffix = format!("adam_shader/{file}");
-            all.iter()
-                .copied()
-                .find(|p| p.replace('\\', "/").to_ascii_lowercase().ends_with(&suffix))
-        })
-        .collect()
+    let mut found = [None; ARCHIVE_FILES.len()];
+    for path in all {
+        let mut parts = path.rsplit(['/', '\\']);
+        let (file, folder) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if folder.to_ascii_lowercase().ends_with("adam_shader")
+            && let Some(i) = (ARCHIVE_FILES.iter()).position(|f| f.eq_ignore_ascii_case(file))
+        {
+            found[i].get_or_insert(path);
+        }
+    }
+    found.into_iter().flatten().collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -60,7 +61,9 @@ impl ShaderArchive {
                 let emb = Emb::parse(&data)?;
                 for entry in emb.entries {
                     if let Some(name) = entry.name {
-                        self.shaders.entry(name.to_ascii_lowercase()).or_insert(entry.data);
+                        self.shaders
+                            .entry(name.to_ascii_lowercase())
+                            .or_insert(entry.data);
                     }
                 }
                 Ok(())
@@ -109,10 +112,14 @@ impl ShaderArchive {
     pub fn technique_shaders(&self, t: &Technique) -> Result<(Shader, Shader)> {
         let vs = self
             .bytecode(&t.vertex_shader, "xvu")
-            .ok_or(FormatError::Unsupported("technique's vertex shader is missing"))?;
+            .ok_or(FormatError::Unsupported(
+                "technique's vertex shader is missing",
+            ))?;
         let ps = self
             .bytecode(&t.pixel_shader, "xpu")
-            .ok_or(FormatError::Unsupported("technique's pixel shader is missing"))?;
+            .ok_or(FormatError::Unsupported(
+                "technique's pixel shader is missing",
+            ))?;
         Ok((Shader::parse(vs)?, Shader::parse(ps)?))
     }
 }
@@ -131,7 +138,10 @@ mod tests {
         ];
         assert_eq!(
             archive_paths(toc),
-            vec!["data/adam_shader/shader_age_vs.emz", "data/ADAM_SHADER/technique_age_sds.emz"]
+            vec![
+                "data/adam_shader/shader_age_vs.emz",
+                "data/ADAM_SHADER/technique_age_sds.emz"
+            ]
         );
     }
 }

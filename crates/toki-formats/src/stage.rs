@@ -19,7 +19,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::Result;
 use crate::collision::CollisionMesh;
 use crate::cpk::CpkToc;
-use crate::dds::{self, RgbaImage};
+use crate::dds::{self, DdsImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
 use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
@@ -128,7 +128,7 @@ pub struct StageParticlesDef {
 pub struct StageParticlesAsset {
     pub def: StageParticlesDef,
     /// Four blades of grass; only `GrassFlow` has a picture.
-    pub texture: Option<RgbaImage>,
+    pub texture: Option<DdsImage>,
 }
 
 /// An effect that a map object shows for as long as the stage is there: mist,
@@ -357,10 +357,10 @@ pub struct StageVertex {
     pub color: [u8; 4],
 }
 
-/// Decoded texture together with its intended GPU color space.
+/// A texture together with its intended GPU color space.
 #[derive(Debug, Clone)]
 pub struct StageTexture {
-    pub image: RgbaImage,
+    pub image: DdsImage,
     pub srgb: bool,
 }
 
@@ -382,17 +382,17 @@ pub struct StageGameMaterial {
     pub slots: Vec<StageTextureSlot>,
 }
 
-/// A stage's lighting files, decoded.
+/// A stage's lighting files.
 #[derive(Debug, Clone, Default)]
 pub struct StageLighting {
     /// The first entry of the stage's `.spm`.
     pub scene: Option<SpmEntry>,
     /// Texture the toon shaders add to fighters (two rows, by world normal).
-    pub environment_toon: Option<RgbaImage>,
+    pub environment_toon: Option<DdsImage>,
     /// Shared DynToon light ramp (`data/lighting/cmn_toon/cmn.emb`) bound to `ps_t14`.
-    pub dyn_toon_light: Option<RgbaImage>,
+    pub dyn_toon_light: Option<DdsImage>,
     /// Faces of the environment cubemap.
-    pub environment_cube: Option<Vec<RgbaImage>>,
+    pub environment_cube: Option<Vec<DdsImage>>,
 }
 
 /// A single draw: world-space geometry with one material.
@@ -639,7 +639,7 @@ impl TextureCache<'_> {
         let result = bank
             .as_ref()
             .and_then(|b| b.entries.get(def.texture_index as usize))
-            .and_then(|entry| match dds::decode_dds(&entry.data) {
+            .and_then(|entry| match dds::read_dds(&entry.data) {
                 Ok(image) => {
                     self.textures.push(StageTexture { image, srgb });
                     Some(self.textures.len() - 1)
@@ -663,8 +663,7 @@ impl TextureCache<'_> {
     }
 }
 
-/// Decodes the lighting files listed by [`StageDef::optional_paths`].
-/// Decodes the files of [`StageLighting`] for the stage `code`. Those that are
+/// Reads the files of [`StageLighting`] for the stage `code`. Those that are
 /// missing or broken go to `warnings`.
 pub fn build_lighting<'a>(
     code: &str,
@@ -691,7 +690,7 @@ pub fn build_lighting<'a>(
             .entries
             .first()
             .ok_or(crate::FormatError::Unsupported("empty #EMB"))?;
-        dds::decode_dds_cube(&entry.data)
+        dds::read_dds_cube(&entry.data)
     });
 
     let mut keep = |what: &str, err: crate::FormatError| warnings.push(format!("{what}: {err}"));
@@ -706,13 +705,13 @@ pub fn build_lighting<'a>(
 }
 
 /// The first texture of an `#EMB` bank.
-fn first_image(bytes: &[u8]) -> Result<RgbaImage> {
+fn first_image(bytes: &[u8]) -> Result<DdsImage> {
     let bank = Emb::parse(bytes)?;
     let entry = bank
         .entries
         .first()
         .ok_or(crate::FormatError::Unsupported("empty #EMB"))?;
-    dds::decode_dds(&entry.data)
+    dds::read_dds(&entry.data)
 }
 
 /// Builds a [`StageAsset`] from the files listed by [`StageDef::required_paths`].

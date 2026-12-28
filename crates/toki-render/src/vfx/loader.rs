@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use toki_formats::dds::{RgbaImage, decode_dds};
+use toki_formats::dds::{DdsImage, read_dds};
 use toki_formats::ecf::EcfFile;
 use toki_formats::eepk::{EepkFile, PoolKind};
 use toki_formats::ema::EmaFile;
@@ -14,6 +14,7 @@ use toki_formats::emo::EmoFile;
 use toki_formats::emp::EmpFile;
 use toki_formats::etr::EtrFile;
 
+use crate::texture;
 use crate::vfx::{VfxObjectAsset, VfxPackageAsset};
 
 /// Returns the parent directory prefix (with trailing `/`) of a CPK path.
@@ -89,19 +90,13 @@ pub fn package_dependency_paths(eepk: &EepkFile, eepk_path: &str) -> Vec<String>
     paths
 }
 
-fn decode_emb_textures(bytes: &[u8]) -> Vec<RgbaImage> {
+fn emb_textures(bytes: &[u8]) -> Vec<DdsImage> {
     let Ok(emb) = Emb::parse(bytes) else {
         return Vec::new();
     };
     emb.entries
         .iter()
-        .map(|e| {
-            decode_dds(&e.data).unwrap_or_else(|_| RgbaImage {
-                width: 1,
-                height: 1,
-                mips: vec![vec![255, 255, 255, 255]],
-            })
-        })
+        .map(|e| read_dds(&e.data).unwrap_or_else(|_| texture::plain([255; 4])))
         .collect()
 }
 
@@ -141,7 +136,7 @@ pub fn build_vfx_package<'a>(
                     .and_then(read)
                     .and_then(|b| Emm::parse(b).ok());
                 if let Some(tb) = pool.texture_file.as_deref().and_then(read) {
-                    particle_textures = decode_emb_textures(tb);
+                    particle_textures = emb_textures(tb);
                 }
                 if let Some(cb) = pool.collection_file.as_deref().and_then(read) {
                     if let Ok(emb) = Emb::parse(cb) {
@@ -173,7 +168,7 @@ pub fn build_vfx_package<'a>(
                     .and_then(read)
                     .and_then(|b| Emm::parse(b).ok());
                 if let Some(tb) = pool.texture_file.as_deref().and_then(read) {
-                    trace_textures = decode_emb_textures(tb);
+                    trace_textures = emb_textures(tb);
                 }
                 if let Some(cb) = pool.collection_file.as_deref().and_then(read) {
                     if let Ok(emb) = Emb::parse(cb) {
@@ -221,7 +216,7 @@ pub fn build_vfx_package<'a>(
                             .iter()
                             .find(|f| f.kind == 2)
                             .and_then(|f| read(&f.name))
-                            .map(decode_emb_textures)
+                            .map(emb_textures)
                             .unwrap_or_default();
                         let mut obj_motion = None;
                         let mut mat_motion = None;
