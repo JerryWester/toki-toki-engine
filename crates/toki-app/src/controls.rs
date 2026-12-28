@@ -154,7 +154,8 @@ impl ControlSettings {
         errors
     }
 
-    fn apply_setting(&mut self, name: &str, value: &str) -> Result<(), String> {
+    /// One setting of a `controls.cfg` other than a key, in small letters.
+    pub fn apply_setting(&mut self, name: &str, value: &str) -> Result<(), String> {
         match name {
             "boost_hold_frames" => {
                 return Err(
@@ -426,8 +427,8 @@ impl Gamepads {
     pub fn poll(&mut self) -> DeviceState {
         #[cfg(not(target_os = "linux"))]
         if let Some(gilrs) = &mut self.gilrs {
-            use gilrs::{Axis, Button};
             use gilrs::ev::filter::{Filter, axis_dpad_to_button};
+            use gilrs::{Axis, Button};
             while let Some(event) = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs) {
                 gilrs.update(&event);
             }
@@ -542,7 +543,10 @@ mod tests {
         assert_eq!(s.buttons.boost_step, pad::LB);
         assert_eq!(s.buttons.descend, pad::LT);
         assert_eq!(s.flick_assist, FlickAssist::Lenient);
-        assert_eq!((s.camera.speed, s.camera.invert_x, s.camera.invert_y), (8, false, true));
+        assert_eq!(
+            (s.camera.speed, s.camera.invert_x, s.camera.invert_y),
+            (8, false, true)
+        );
         assert_eq!(
             s.keys,
             vec![

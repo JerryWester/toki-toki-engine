@@ -62,8 +62,8 @@ All hints at the bottom right can be clicked.
   and stamina they started with. It is grey online and while a replay is
   recorded or played back.
 - **Options** has three of the game's pages. The camera's direction and speed and
-  the volumes of music, effects and voices work at once and last until the game
-  is closed. The page of the controls shows your buttons and keys but can't
+  the volumes of music, effects and voices work at once and are saved
+  (see [Saved options](#saved-options)). The page of the controls shows your buttons and keys but can't
   change them yet: use `controls.cfg`.
 - **Close Game** is only in the desktop build.
 
@@ -92,6 +92,26 @@ Fighters start without ki, which most supers need: hold RT and A (`F` and
 `Space`) for Goku's and Vegeta's Energy Charge. Evasives cost stamina and also work while
 being hit.
 
+## Saved options
+
+What you change in the options is saved at once, and is still there the next
+time. It is a text file, `toki-toki-engine/settings.cfg` in `%APPDATA%` on
+Windows and in `~/.config` elsewhere. In a browser it is the `toki-settings`
+localStorage entry. `TOKI_SETTINGS` names another file; empty saves nothing.
+
+```
+camera_speed = 5       # 1 to 10
+camera_invert_x = no   # yes | no
+camera_invert_y = no
+music_volume = 5       # 0 to 5
+sfx_volume = 5
+voice_volume = 5
+```
+
+It only has the options you changed, and they win over `controls.cfg`. The
+variables under [Sound](#sound) win over both, for that run. Delete the file to
+start over.
+
 ## Scouter
 
 D-pad left, or `1` on the keyboard, looks through the scouter: the view goes
@@ -109,8 +129,8 @@ the start:
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `TOKI_VOLUME` | Everything, 0 to 100 | 100 |
-| `TOKI_MUSIC` | Music, 0 to 100 | 100 |
-| `TOKI_VOICE_VOLUME` | Voices, 0 to 100 | 100 |
+| `TOKI_MUSIC` | Music, 0 to 100 | as in the options |
+| `TOKI_VOICE_VOLUME` | Voices, 0 to 100 | as in the options |
 | `TOKI_VOICES` | `en` or `ja` | `en` |
 
 Voices are read from `data0.cpk` beside `data.cpk`.
@@ -202,7 +222,7 @@ scouter = dpad_left
 # original | lenient
 flick_assist = original
 
-# Turning the camera without a lock-on: 1 (slow) to 10 (fast), in the game's
+# Turning the camera without a lock-on, until you change it in the options: 1 (slow) to 10 (fast), in the game's
 # steps, and yes | no
 camera_speed = 5
 camera_invert_x = no

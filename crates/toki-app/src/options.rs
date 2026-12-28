@@ -17,7 +17,7 @@ use crate::controls::{ControlSettings, Key, PAD_NAMES};
 use crate::pause::Press;
 
 /// Steps of a volume and of the camera's speed.
-const VOLUME_STEPS: u8 = 5;
+pub const VOLUME_STEPS: u8 = 5;
 const SPEED_STEPS: u8 = 10;
 /// What the options change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,26 @@ impl Settings {
             voices: volume(self.voices),
             ..before
         }
+    }
+
+    /// What differs from `before`, by the names it is saved under.
+    pub fn changes_since(&self, before: &Self) -> Vec<(&'static str, String)> {
+        let yes_no = |yes| if yes { "yes" } else { "no" }.to_owned();
+        let all = |s: &Self| {
+            [
+                ("camera_speed", s.camera.speed.to_string()),
+                ("camera_invert_x", yes_no(s.camera.invert_x)),
+                ("camera_invert_y", yes_no(s.camera.invert_y)),
+                ("music_volume", s.music.to_string()),
+                ("sfx_volume", s.effects.to_string()),
+                ("voice_volume", s.voices.to_string()),
+            ]
+        };
+        let changed = all(self).into_iter().zip(all(before));
+        changed
+            .filter(|(now, old)| now != old)
+            .map(|(now, _)| now)
+            .collect()
     }
 
     pub fn has_same_volumes(&self, other: &Self) -> bool {

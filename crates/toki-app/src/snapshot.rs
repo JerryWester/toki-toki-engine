@@ -169,7 +169,7 @@ fn record(
     mut cameras: CameraSystem,
 ) -> Result<(), Error> {
     let (player, mut mixer) = toki_audio::mixer::mixer(SOUND_RATE);
-    player.set_volumes(crate::sound::volumes_from_env(|name| {
+    player.set_volumes(crate::sound::volumes_from_env(Default::default(), |name| {
         std::env::var(name).ok()
     }));
     let mut sound = toki_audio::battle::BattleSound::new(player);

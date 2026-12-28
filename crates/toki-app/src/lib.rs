@@ -7,12 +7,15 @@ mod options;
 mod pause;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
+mod saved_settings;
 mod shader_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 mod sound;
 mod sound_loader;
 mod stage_loader;
+#[cfg(not(target_arch = "wasm32"))]
+mod user_files;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,6 +30,7 @@ use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu, Press};
 use replay::{FAST_FORWARD, ReplayMode, View, clock};
 use sound::{GameSound, volumes_from_env};
 use stage_loader::BattleBundle;
+use toki_audio::mixer::Volumes;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
@@ -273,9 +277,13 @@ impl App {
             (None, Some(replay)) => replay.player().unwrap_or(0),
             (None, None) => 0,
         };
-        let controls = load_control_settings();
+        let mut controls = load_control_settings();
+        let mut volumes = Volumes::default();
+        for e in saved_settings::load().apply(&mut controls, &mut volumes) {
+            log::warn!("saved options: {e}");
+        }
         let world = new_world(&controls);
-        let sound = GameSound::new(volumes_from_env(|name| std::env::var(name).ok()));
+        let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
             settings: Settings::new(controls.camera, sound.volumes()),
             menu_scroll: 0.0,
@@ -511,6 +519,7 @@ impl App {
         }
         let before = std::mem::replace(&mut self.settings, menu.settings.clone());
         let now = &self.settings;
+        saved_settings::save(&now.changes_since(&before));
         if now.camera != before.camera {
             self.controls.camera = now.camera;
             self.battle_cameras.set_options(now.camera);

@@ -213,14 +213,13 @@ Jerry wants these eventually. Don't start them unasked.
 - There is only the pause menu (`toki-app/src/pause.rs`, drawn by
   `toki-render/src/menu.rs`): resume, restart, options and close. The options
   (`options.rs` in both crates) have the game's pages for controls, camera and
-  volumes. The controls can't be changed there, and nothing is saved. The stage, online play
-  and the homebrew options are set with environment variables, and the controls
-  in `controls.cfg`.
+  volumes. They are saved, but the controls can't be changed there. The stage,
+  online play and the homebrew options are set with environment variables, and
+  the controls in `controls.cfg`.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.
 - First screens: stage, the rest of the options (above all changing the
-  controls, and saving), then
-  character and costume (3A) and online play (3E).
+  controls), then character and costume (3A) and online play (3E).
 - The options need a choice of which buttons the hints show. They stay with that
   choice, unlike in the game, where they follow the last used device. Until then
   they are the Xbox pad's (`Hint` in `menu.rs`). `COMMAND_en.emb` has the

@@ -1,0 +1,230 @@
+//! The options that a player changed in the menu, kept between runs: a text
+//! file on native, a localStorage entry on the web. They come after
+//! `controls.cfg`, which only the player writes, and before the environment.
+//!
+//! Only what was changed is in there. The rest keeps following `controls.cfg`
+//! and the engine's own defaults. Every failure is logged and ignored.
+
+use toki_audio::mixer::Volumes;
+
+use crate::controls::ControlSettings;
+use crate::options::VOLUME_STEPS;
+
+const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
+
+/// The lines `name = value`, in the order they were first saved. Names that
+/// this version does not know stay, for a newer one that does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedSettings(Vec<(String, String)>);
+
+impl SavedSettings {
+    fn parse(text: &str) -> Self {
+        let mut saved = Self::default();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("");
+            if let Some((name, value)) = line.split_once('=') {
+                saved.set(name.trim(), value.trim());
+            }
+        }
+        saved
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        match self.0.iter_mut().find(|(n, _)| n == name) {
+            Some((_, old)) => *old = value.to_owned(),
+            None => self.0.push((name.to_owned(), value.to_owned())),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let lines = self
+            .0
+            .iter()
+            .map(|(name, value)| format!("{name} = {value}\n"));
+        HEADER.to_owned() + &lines.collect::<String>()
+    }
+
+    /// Puts these settings over the given ones. Returns one message per
+    /// setting it could not use.
+    pub fn apply(&self, controls: &mut ControlSettings, volumes: &mut Volumes) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (name, value) in &self.0 {
+            let volume = match name.as_str() {
+                "music_volume" => &mut volumes.music,
+                "sfx_volume" => &mut volumes.effects,
+                "voice_volume" => &mut volumes.voices,
+                _ => {
+                    errors.extend(
+                        controls
+                            .apply_setting(name, &value.to_ascii_lowercase())
+                            .err(),
+                    );
+                    continue;
+                }
+            };
+            match value.parse::<u8>() {
+                Ok(steps) if steps <= VOLUME_STEPS => {
+                    *volume = f32::from(steps) / f32::from(VOLUME_STEPS);
+                }
+                _ => errors.push(format!("{name} is 0 to {VOLUME_STEPS}, not `{value}`")),
+            }
+        }
+        errors
+    }
+}
+
+pub fn load() -> SavedSettings {
+    match store::read() {
+        Ok(text) => SavedSettings::parse(&text.unwrap_or_default()),
+        Err(e) => {
+            log::warn!("reading the saved options: {e}");
+            SavedSettings::default()
+        }
+    }
+}
+
+/// Saves these settings and leaves the others as they are, also those that
+/// another running copy of the engine saved meanwhile.
+pub fn save(changes: &[(&str, String)]) {
+    let result = store::read().and_then(|text| {
+        let mut saved = SavedSettings::parse(&text.unwrap_or_default());
+        for (name, value) in changes {
+            saved.set(name, value);
+        }
+        store::write(&saved.to_text())
+    });
+    if let Err(e) = result {
+        log::warn!("saving the options: {e}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod store {
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    use crate::user_files::{self, Place};
+
+    fn path() -> Option<PathBuf> {
+        const PLACE: Place = Place {
+            name: "settings.cfg",
+            variable: "TOKI_SETTINGS",
+            folders: ["APPDATA", "XDG_CONFIG_HOME"],
+            home_folder: ".config",
+        };
+        PLACE.path(|name| std::env::var_os(name))
+    }
+
+    pub fn read() -> Result<Option<String>, String> {
+        let Some(path) = path() else {
+            return Ok(None);
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn write(text: &str) -> Result<(), String> {
+        let Some(path) = path() else {
+            return Ok(());
+        };
+        user_files::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod store {
+    const KEY: &str = "toki-settings";
+
+    fn storage() -> Result<web_sys::Storage, String> {
+        web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .ok_or_else(|| "this browser keeps nothing for this page".to_owned())
+    }
+
+    pub fn read() -> Result<Option<String>, String> {
+        storage()?.get_item(KEY).map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn write(text: &str) -> Result<(), String> {
+        storage()?.set_item(KEY, text).map_err(|e| format!("{e:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use toki_sim::CameraOptions;
+
+    use super::*;
+    use crate::options::Settings;
+
+    fn read(text: &str) -> (Settings, Vec<String>) {
+        let (mut controls, mut volumes) = (ControlSettings::default(), Volumes::default());
+        let errors = SavedSettings::parse(text).apply(&mut controls, &mut volumes);
+        (Settings::new(controls.camera, volumes), errors)
+    }
+
+    #[test]
+    fn what_was_changed_comes_back() {
+        let changed = Settings {
+            camera: CameraOptions {
+                speed: 8,
+                invert_x: true,
+                invert_y: true,
+            },
+            music: 0,
+            effects: 2,
+            voices: 3,
+        };
+        let mut saved = SavedSettings::default();
+        for (name, value) in changed.changes_since(&Settings::default()) {
+            saved.set(name, &value);
+        }
+        assert_eq!(read(&saved.to_text()), (changed.clone(), vec![]));
+
+        // Back to where it was, which is a change too.
+        for (name, value) in Settings::default().changes_since(&changed) {
+            saved.set(name, &value);
+        }
+        assert_eq!(read(&saved.to_text()), (Settings::default(), vec![]));
+    }
+
+    #[test]
+    fn only_changes_are_saved() {
+        let before = Settings::default();
+        assert_eq!(before.changes_since(&before), []);
+        let now = Settings {
+            music: 4,
+            ..before.clone()
+        };
+        assert_eq!(
+            now.changes_since(&before),
+            [("music_volume", "4".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_damaged_file_costs_only_its_bad_lines() {
+        let (settings, errors) =
+            read("\u{fffd}\0\nmusic_volume = 9\nvoice_volume\nsfx_volume = 1\ncamera_speed = 0\n");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        let expected = Settings {
+            effects: 1,
+            ..Settings::default()
+        };
+        assert_eq!(settings, expected);
+        assert_eq!(read(""), (Settings::default(), vec![]));
+    }
+
+    #[test]
+    fn settings_of_a_newer_version_stay() {
+        let mut saved = SavedSettings::parse("hints = xbox\nmusic_volume = 1\n");
+        saved.set("music_volume", "2");
+        assert_eq!(
+            saved.to_text(),
+            format!("{HEADER}hints = xbox\nmusic_volume = 2\n")
+        );
+    }
+}
