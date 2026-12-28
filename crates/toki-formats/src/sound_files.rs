@@ -14,6 +14,9 @@ pub const BATTLE: &str = "SE/Battle/Common/CAR_BTL_CMN";
 pub const GROUND: &str = "SE/Battle/Field/CAR_BTL_BKG_CMN";
 /// Music of the battles and the menus.
 pub const MUSIC: &str = "BGM/CAR_BGM";
+/// The cue of the character and stage select in it (`CAR_SBGM_02`), as heard
+/// in a recording.
+pub const SELECT_MUSIC: u32 = 29;
 
 /// Which of the two voices of a character is heard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,6 +54,11 @@ pub fn voice_bank(name: &str, language: VoiceLanguage) -> Option<String> {
 /// The bank whose cue 1 the options play when the volume of the voices changes.
 pub fn voice_sample(language: VoiceLanguage) -> String {
     format!("VOX/Sys/{}CAS_ALL_VOX", language.folder())
+}
+
+/// What the characters say when they are chosen for a battle.
+pub fn select_voice_bank(language: VoiceLanguage) -> String {
+    format!("VOX/Sys/{}CRT_CS_vox", language.folder())
 }
 
 /// What the names of a skill's banks have in common: `CAR_BTL_S000_KMH_`.

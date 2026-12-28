@@ -345,7 +345,7 @@ impl ScouterHud {
             let (is_far, is_target) = (is_far(own, f), self.target == Some(i));
             part.arrows(shown_frame(reading.arrows), is_enemy, is_far);
             if !is_far {
-                part.name(f.name, reading.level);
+                part.name(&f.name, reading.level);
                 part.number(&art.health, reading.health, is_target);
                 part.number(&art.ki, reading.ki, is_target);
                 if is_target {
@@ -459,6 +459,7 @@ impl Part<'_> {
             size: (bottom - top) * FONT_PER_HEIGHT,
             color: [r, g, b, rect.colors[0][3]],
             has_outline: false,
+            max_width: None,
         });
     }
 
@@ -540,7 +541,7 @@ fn skill_name(f: &Fighter, slot: usize) -> &str {
 fn plain_text(f: &Fighter, reading: &Reading) -> HudText {
     let mut lines = vec![
         format!("LV. {:.0}", reading.level.floor()),
-        f.name.to_owned(),
+        f.name.to_string(),
         format!("HP {:06.0}", reading.health.floor()),
         format!("KI {:06.0}", reading.ki.floor()),
     ];
@@ -557,6 +558,7 @@ fn plain_text(f: &Fighter, reading: &Reading) -> HudText {
         size: hud::NAME_SIZE,
         color: [r, g, b, 1.0],
         has_outline: true,
+        max_width: None,
     }
 }
 
@@ -617,7 +619,7 @@ mod tests {
         let lines = b.lines();
         let target = &b.world.fighters[1];
         assert_eq!(lines[0], "LV. 199");
-        assert_eq!(lines[1], target.name);
+        assert_eq!(lines[1], *target.name);
         let health = target.health * HEALTH_SHOWN;
         assert_eq!(lines[2], format!("HP {:06.0}", health.floor()));
         assert_eq!(lines[3], format!("KI {:06.0}", target.ki.floor()));

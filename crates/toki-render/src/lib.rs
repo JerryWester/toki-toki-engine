@@ -17,18 +17,22 @@ pub mod lock_cursor;
 pub mod low_rez;
 pub mod menu;
 mod menu_motion;
+pub mod movie;
 pub mod options;
 pub mod post;
+mod preview;
 pub mod reflection;
 pub mod scene_depth;
 pub mod scouter;
 pub mod screen_reflection;
+pub mod select;
 pub mod shadow;
 pub mod skill_palette;
 pub mod sprite;
 pub mod sspl;
 pub mod stage;
 pub mod stage_particles;
+pub mod stat_chart;
 pub mod sub_buffer;
 pub mod vfx;
 
@@ -41,8 +45,9 @@ use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::RgbaImage;
 use toki_formats::ems::Sprite;
+use toki_formats::menu_camera::MenuCamera;
 use toki_formats::spm::{Spm, SpmColorCorrection};
-use toki_formats::stage::StageAsset;
+use toki_formats::stage::{StageAsset, StageLighting};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter};
 
@@ -59,10 +64,12 @@ use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
 use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
+use crate::preview::Preview;
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
 use crate::screen_reflection::ScreenReflection;
+use crate::select::{SelectArt, SelectPass, SelectView};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
 use crate::sprite::SpritePass;
@@ -111,6 +118,10 @@ pub struct Renderer {
     low_rez: LowRezPass,
     hud: HudPass,
     menu_pass: MenuPass,
+    /// The character and stage select, once its art is there.
+    select: Option<SelectPass>,
+    preview: Option<Preview>,
+    select_hints: &'static [menu::Hint],
     /// The menu that is open.
     menu: Option<Page>,
     /// Its hints, where they were last drawn.
@@ -341,6 +352,9 @@ impl Renderer {
             low_rez,
             hud,
             menu_pass,
+            select: None,
+            preview: None,
+            select_hints: &[],
             menu: None,
             hints: Vec::new(),
             gauges: None,
@@ -557,9 +571,80 @@ impl Renderer {
         self.menu = menu;
     }
 
+    /// Shows the loading screen instead of the battle until the next stage.
+    pub fn end_battle(&mut self) {
+        self.stage = None;
+    }
+
+    /// Draws the character and stage select with this art from now on.
+    pub fn set_select_art(&mut self, art: SelectArt) {
+        let pass = SelectPass::new(&self.device, &self.queue, self.gamma_format, art);
+        self.select = Some(pass);
+    }
+
+    /// Shows this select screen instead of the battle, or none. It stays until
+    /// it has left; [`Self::is_selecting`] says so.
+    pub fn set_select(&mut self, view: Option<&SelectView>, seconds: f32) {
+        if let Some(select) = &mut self.select {
+            select.show(view, seconds);
+            self.select_hints = view.map_or(&[], SelectView::hints);
+        }
+    }
+
+    /// Lights the characters of the character select with these files from now
+    /// on.
+    pub fn set_preview_lighting(&mut self, files: StageLighting) {
+        let preview = Preview::new(&self.device, self.config.format, self.gamma_format, files);
+        self.preview = Some(preview);
+    }
+
+    /// Shows this character at the right of the character select, or none.
+    pub fn set_preview(&mut self, character: Option<(&CharaAsset, MenuCamera)>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        match character {
+            Some((asset, camera)) => preview.show(
+                &self.device,
+                &self.queue,
+                &self.chara_pipeline,
+                self.game_shaders.as_mut(),
+                asset,
+                camera,
+            ),
+            None => preview.hide(),
+        }
+    }
+
+    /// Turns the character of the character select by this angle.
+    pub fn turn_preview(&mut self, by: f32) {
+        if let Some(preview) = &mut self.preview {
+            preview.turn(by);
+        }
+    }
+
+    /// Whether this pixel of the screen is near that character.
+    pub fn is_near_preview(&self, place: [f32; 2]) -> bool {
+        let preview = self.preview.as_ref();
+        preview.is_some_and(|preview| preview.is_near(place, self.size()))
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        self.select
+            .as_ref()
+            .is_some_and(|select| !select.is_empty())
+    }
+
+    /// What of the select screen is at this pixel of the screen.
+    pub fn select_target_at(&self, place: [f32; 2]) -> Option<select::Target> {
+        (self.select.as_ref()?).target_at(place, self.size())
+    }
+
     /// The button hint of the open menu at this pixel of the screen.
     pub fn hint_at(&self, place: [f32; 2]) -> Option<menu::Hint> {
-        self.menu.as_ref()?;
+        if self.menu.is_none() && !self.is_selecting() {
+            return None;
+        }
         let size = (self.config.width, self.config.height);
         menu::hint_at(&self.hints, place, size)
     }
@@ -739,6 +824,10 @@ impl Renderer {
         player: usize,
         loading: LoadingTime,
     ) {
+        if self.is_selecting() {
+            self.draw_select(target);
+            return;
+        }
         let view = &target.create_view(&wgpu::TextureViewDescriptor::default());
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
@@ -1125,14 +1214,84 @@ impl Renderer {
         self.draw_menu(target);
     }
 
+    /// Draws the select screen: the background and its pictures, the text over
+    /// them, and the hints.
+    fn draw_select(&mut self, target: &wgpu::Texture) {
+        let size = (self.config.width, self.config.height);
+        let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+        self.hints = menu::place_hints(self.select_hints, width);
+        let Some(select) = &mut self.select else {
+            return;
+        };
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.gamma_format),
+            ..Default::default()
+        });
+        let (device, queue) = (&self.device, &self.queue);
+        let picture = select.picture(size);
+        let new_encoder = || {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("select-encoder"),
+            })
+        };
+        let mut encoder = new_encoder();
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("select-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            ..Default::default()
+        });
+        select.draw_background(device, queue, &mut encoder, &view, size);
+        if let Some(preview) = &mut self.preview
+            && let Some(seconds) = select.character_clock()
+        {
+            let tools = preview::Tools {
+                device,
+                queue,
+                charas: &self.chara_pipeline,
+                shadow: &self.shadow,
+                post: &mut self.post,
+                depth: &self.depth_view,
+                depth_only: &self.depth_only_view,
+                camera_buffer: &self.camera_buffer,
+                camera_bind_group: &self.camera_bind_group,
+            };
+            preview.draw(tools, &mut encoder, &view, size, seconds);
+        }
+        select.draw(device, queue, &mut encoder, &view, size, &picture.drawing);
+        (self.hud).draw(
+            device,
+            queue,
+            &mut encoder,
+            &view,
+            size,
+            &picture.drawing.text,
+        );
+        queue.submit([encoder.finish()]);
+        let layer = (self.menu_pass).hint_layer(&self.hints, &picture.buttons, size);
+        let mut encoder = new_encoder();
+        (self.menu_pass).draw(device, queue, &mut encoder, &view, size, &layer);
+        (self.hud).draw(device, queue, &mut encoder, &view, size, &layer.text);
+        queue.submit([encoder.finish()]);
+        self.draw_menu(target);
+    }
+
     /// Draws the open menu, or the one that leaves. After the frame was
     /// submitted, because the text of the HUD and that of the menu use the same
     /// buffer.
     fn draw_menu(&mut self, target: &wgpu::Texture) {
         let size = (self.config.width, self.config.height);
         let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
-        let hints = self.menu.as_ref().map_or(&[][..], Page::hints);
-        self.hints = menu::place_hints(hints, width);
+        if let Some(menu) = &self.menu {
+            self.hints = menu::place_hints(menu.hints(), width);
+        }
         if self.menu_pass.is_empty() {
             return;
         }

@@ -664,7 +664,9 @@ impl TextureCache<'_> {
 }
 
 /// Decodes the lighting files listed by [`StageDef::optional_paths`].
-fn build_lighting<'a>(
+/// Decodes the files of [`StageLighting`] for the stage `code`. Those that are
+/// missing or broken go to `warnings`.
+pub fn build_lighting<'a>(
     code: &str,
     files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
     warnings: &mut Vec<String>,

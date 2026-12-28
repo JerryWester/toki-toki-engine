@@ -59,6 +59,8 @@ struct Placed {
     y: f32,
     color: [f32; 4],
     has_outline: bool,
+    /// How much narrower than the font it is.
+    squeeze: f32,
 }
 
 /// The screen that the game's layouts are made for.
@@ -146,6 +148,8 @@ pub struct HudText {
     pub color: [f32; 4],
     /// Black, around the letters.
     pub has_outline: bool,
+    /// Longer lines are squeezed to this many pixels of the layout.
+    pub max_width: Option<f32>,
 }
 
 pub const WHITE: [f32; 4] = [1.0; 4];
@@ -160,6 +164,7 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
             size: NUMBER_SIZE,
             color: WHITE,
             has_outline: true,
+            max_width: None,
         })
     };
     let target = world.lock_target_of(player);
@@ -193,6 +198,7 @@ pub fn skill_menu(f: &Fighter, own: Option<&ButtonMap>) -> Option<HudText> {
         size: NAME_SIZE,
         color: WHITE,
         has_outline: true,
+        max_width: None,
     })
 }
 
@@ -243,7 +249,7 @@ fn grip_name(button: u32) -> Option<&'static str> {
 
 fn fighter_lines(f: &Fighter) -> Vec<String> {
     vec![
-        f.name.to_owned(),
+        f.name.to_string(),
         format!("HP {}", health_text(f.health, f.max_health)),
         format!("KI {}", gauge_text(f.ki, f.max_ki)),
         format!("STAMINA {}", gauge_text(f.stamina, f.max_stamina)),
@@ -278,7 +284,12 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
         let size = text_pixels(block.size, scale);
         let capitals = CAPITALS * size as f32;
         let line_height = LINE_HEIGHT * size as f32;
-        let length = |line: &String| font.width(line.trim_end(), size);
+        let squeeze = |line: &String| {
+            let width = font.width(line.trim_end(), size).max(1.0);
+            let max = block.max_width.map_or(f32::MAX, |max| max * scale);
+            (max / width).min(1.0)
+        };
+        let length = |line: &String| font.width(line.trim_end(), size) * squeeze(line);
         let longest = block.lines.iter().map(length).fold(0.0, f32::max);
         let on_screen = |side, x, y| to_screen([x, y], side, (width, height));
         // The line that the first letters stand on.
@@ -304,6 +315,7 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
                     on_screen(side, x, y)[0] - before
                 }
             };
+            let squeeze = squeeze(line);
             for c in line.chars() {
                 let color = block.color;
                 letters.push(Placed {
@@ -313,8 +325,9 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
                     y,
                     color,
                     has_outline: block.has_outline,
+                    squeeze,
                 });
-                x += font.advance(c, size);
+                x += font.advance(c, size) * squeeze;
             }
         }
     }
@@ -332,9 +345,9 @@ fn glyphs(letters: &[Placed], font: &mut HudFont) -> Option<Vec<Glyph>> {
         }
         let shape = Glyph {
             place: [
-                placed.x + letter.offset[0],
+                placed.x + letter.offset[0] * placed.squeeze,
                 placed.y + letter.offset[1],
-                letter.size[0],
+                letter.size[0] * placed.squeeze,
                 letter.size[1],
             ],
             cell: letter.cell.map(|v| v as f32),
@@ -705,6 +718,7 @@ mod tests {
             size: 20.0,
             color: WHITE,
             has_outline: true,
+            max_width: None,
         };
         let font = HudFont::new();
         let start = |align| layout(&[place(align)], 1280, 720, &font)[0];

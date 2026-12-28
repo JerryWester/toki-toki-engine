@@ -113,7 +113,8 @@ pub enum Kind {
     Values,
     /// Rows with buttons. Its first row is the device, above the list.
     Buttons,
-    /// Rows of which one is chosen.
+    /// Rows of which one is chosen. Such a list opens over a select screen,
+    /// which shows the title itself.
     Choices,
 }
 
@@ -338,6 +339,10 @@ fn ring(
 }
 
 impl Options {
+    pub(crate) fn is_in_select(&self) -> bool {
+        self.kind == Kind::Choices
+    }
+
     /// The rows in view with the middle of each.
     fn in_view(&self) -> impl Iterator<Item = (usize, &Row, f32)> {
         let above = self.kind.above();
@@ -803,6 +808,7 @@ fn line(line: &str, [x, y]: [f32; 2], align: Align, size: f32, color: [f32; 4]) 
         size,
         color,
         has_outline: false,
+        max_width: None,
     }
 }
 
@@ -811,6 +817,7 @@ pub(crate) fn title_text() -> HudText {
     let place = [SUBTITLE[0], 74.0];
     HudText {
         has_outline: true,
+        max_width: None,
         ..line("Options", place, Align::Left, 34.0, SELECTED[0])
     }
 }
@@ -819,6 +826,7 @@ pub(crate) fn title_text() -> HudText {
 pub(crate) fn subtitle_text(name: &str) -> HudText {
     HudText {
         has_outline: true,
+        max_width: None,
         ..line(name, SUBTITLE, Align::Left, SUBTITLE_SIZE, WHITE)
     }
 }

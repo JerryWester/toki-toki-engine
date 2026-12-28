@@ -21,6 +21,7 @@ use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
 use crate::options::{self, Options};
+use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
 
 /// In pixels of the game's layout.
@@ -124,16 +125,28 @@ pub enum Hint {
     /// Returns too, while B can be one of the buttons to choose from.
     Cancel,
     Default,
+    /// Goes back from choosing a character.
+    Leave,
+    /// Shows the skills of a character.
+    Skill,
+    /// Picks a character or stage.
+    Random,
+    /// Opens the list of music for the battle.
+    Music,
 }
 
 impl Hint {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 10] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
         Self::Return,
         Self::Cancel,
         Self::Default,
+        Self::Leave,
+        Self::Skill,
+        Self::Random,
+        Self::Music,
     ];
 
     fn label(self) -> &'static str {
@@ -143,16 +156,21 @@ impl Hint {
             Self::Clear => "Clear",
             Self::Return | Self::Cancel => "Return",
             Self::Default => "Default",
+            Self::Leave => "Cancel",
+            Self::Skill => "Skill",
+            Self::Random => "Random",
+            Self::Music => "Music Settings",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
-            Self::Clear => "Y",
-            Self::Return => "B",
+            Self::Clear | Self::Random => "Y",
+            Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
-            Self::Default => "X",
+            Self::Music => "View",
+            Self::Default | Self::Skill => "X",
         }
     }
 
@@ -160,10 +178,11 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
-            Self::Clear => 403,
-            Self::Return => 401,
+            Self::Clear | Self::Random => 403,
+            Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
-            Self::Default => 402,
+            Self::Music => 406,
+            Self::Default | Self::Skill => 402,
         }
     }
 }
@@ -345,7 +364,7 @@ fn movie_textures(iggytex: &[u8], indices: &[usize]) -> Result<Vec<RgbaImage>, S
 /// The colours in the movies' textures are already multiplied by their alpha
 /// (found by comparing the window with footage), and [`SpritePass`] does that
 /// itself.
-fn with_straight_alpha(mut image: RgbaImage) -> RgbaImage {
+pub(crate) fn with_straight_alpha(mut image: RgbaImage) -> RgbaImage {
     for mip in &mut image.mips {
         for [r, g, b, alpha] in mip.as_chunks_mut::<4>().0 {
             let alpha = u32::from(*alpha).max(1);
@@ -569,6 +588,7 @@ fn hint_text(hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
             size: if has_art { TEXT_SIZE } else { HINT_SIZE },
             color: WHITE,
             has_outline: !has_art,
+            max_width: None,
         }
     };
     hints.iter().map(line).collect()
@@ -653,6 +673,7 @@ impl Menu {
                 size: TEXT_SIZE,
                 color: text_color(item.is_on, index == self.selected),
                 has_outline: false,
+                max_width: None,
             }
         });
         items.collect()
@@ -736,6 +757,30 @@ impl MenuPass {
         layers(&self.motion, self.buttons.as_ref(), size, width)
     }
 
+    /// The hints of a screen of its own, and these buttons.
+    pub(crate) fn hint_layer(
+        &self,
+        hints: &[PlacedHint],
+        shown: &[ShownButton],
+        size: (u32, u32),
+    ) -> MenuLayer {
+        let mut layer = MenuLayer {
+            sprites: vec![],
+            text: hint_text(hints, self.buttons.is_some()),
+        };
+        if let Some(buttons) = &self.buttons {
+            layer.sprites = hint_sprites(hints, buttons, size);
+            for button in shown {
+                if let Some((texture, picture)) = buttons.get(button.number) {
+                    layer
+                        .sprites
+                        .push(button_sprite(button, texture, picture, size));
+                }
+            }
+        }
+        layer
+    }
+
     /// Draws the pictures of one layer. The next one needs another submission,
     /// because it uses the same buffer.
     pub fn draw(
@@ -783,12 +828,13 @@ fn layers(
         add(&mut layers, vec![dim(size)], vec![], Side::Center, pose);
     }
     if let Some(moment) = motion.title() {
+        let has_art = buttons.is_some() || !motion.has_title();
         let title = match buttons {
-            Some(_) => options::title_sprites(size, moves.seconds, moment),
-            None => vec![],
+            Some(_) if motion.has_title() => options::title_sprites(size, moves.seconds, moment),
+            _ => vec![],
         };
         add(&mut layers, title, vec![], Side::Top, Pose::STILL);
-        if buttons.is_none() {
+        if !has_art {
             let pose = moment.pose(&FADE);
             add(
                 &mut layers,

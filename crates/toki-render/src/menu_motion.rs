@@ -283,6 +283,8 @@ pub(crate) struct MenuMotion {
     /// The title and the strip of the description, which stay while the pages
     /// of the options change.
     title: Layer<()>,
+    /// Whether the page is over a select screen ([`Options::is_in_select`]).
+    is_in_select: bool,
     subtitle: Layer<&'static str>,
     hints: Layer<(&'static str, Vec<Hint>)>,
     /// The description, and since when it is there.
@@ -344,8 +346,12 @@ impl MenuMotion {
             Some(Page::Options(options)) if shown == Some(true) => Some(options),
             _ => None,
         };
+        if let Some(page) = page {
+            self.is_in_select = matches!(page, Page::Options(options) if options.is_in_select());
+        }
+        let dimmed = page.filter(|_| !self.is_in_select);
         self.dim
-            .update(page.map(is_options), |a, b| a == b, seconds);
+            .update(dimmed.map(is_options), |a, b| a == b, seconds);
         self.title.update(options.map(|_| ()), |_, _| true, seconds);
         let subtitle = options.map(|options| options.subtitle);
         self.subtitle.update(subtitle, |a, b| a == b, seconds);
@@ -403,8 +409,16 @@ impl MenuMotion {
         self.title.get(self.seconds).map(|(_, moment)| moment)
     }
 
+    /// Whether the title is drawn here. The select screens have their own.
+    pub fn has_title(&self) -> bool {
+        !self.is_in_select
+    }
+
     /// The page's name slides in with the title, but changes at its place.
     pub fn subtitle(&self) -> Option<(&'static str, Pose)> {
+        if !self.has_title() {
+            return None;
+        }
         let (name, moment) = self.subtitle.get(self.seconds)?;
         let title = self.title()?;
         let x = title.pose(&SUBTITLE).x;

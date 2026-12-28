@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use toki_audio::bank::{AWB_HEADER, Bank};
 use toki_audio::battle::VOICE_SAMPLE;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_audio::plan::SYSTEM;
 use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
 use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
@@ -34,12 +36,14 @@ pub fn voice_language() -> VoiceLanguage {
     }
 }
 
+/// `music` is a cue to play instead of the stage's own.
 pub async fn load(
     source: &mut impl Source,
     stage: &str,
     characters: &[(u32, CharaAsset)],
     camera: Option<&CameraFiles>,
     language: VoiceLanguage,
+    music: Option<u32>,
 ) -> BattleBanks {
     let start = web_time::Instant::now();
     let names = source.read(CHARA_SOUND_PATH).await.and_then(|b| {
@@ -61,7 +65,8 @@ pub async fn load(
             }),
         })
         .collect();
-    let plan = SoundPlan::new(stage, &fighters, names.as_ref(), language);
+    let mut plan = SoundPlan::new(stage, &fighters, names.as_ref(), language);
+    plan.music = music.unwrap_or(plan.music);
 
     let mut banks = HashMap::new();
     for name in plan.banks() {
@@ -76,9 +81,10 @@ pub async fn load(
             .ok()
     });
     log::info!(
-        "Loaded {} of {} sound banks in {:.1?}",
+        "Loaded {} of {} sound banks and music {} in {:.1?}",
         banks.len(),
         plan.banks().len(),
+        plan.music,
         start.elapsed()
     );
     let sample = sound_files::voice_sample(language);
@@ -86,6 +92,28 @@ pub async fn load(
     BattleBanks {
         voice_sample: sample.map(Arc::new),
         ..plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
+    }
+}
+
+/// The sounds and the music of the character and stage select.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> BattleBanks {
+    let plan = SoundPlan::new("", &[], None, language);
+    let mut banks = HashMap::new();
+    if let Some(bank) = read_bank(source, SYSTEM).await {
+        banks.insert(SYSTEM.to_owned(), Arc::new(bank));
+    }
+    let acf = source.read(ACF_PATH).await;
+    let acf = acf.and_then(|b| Acf::parse(&b).ok()).unwrap_or_default();
+    let sample = sound_files::voice_sample(language);
+    let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
+    let music = read_cue(source, sound_files::MUSIC, sound_files::SELECT_MUSIC).await;
+    let voices = read_bank(source, &sound_files::select_voice_bank(language)).await;
+    BattleBanks {
+        voice_sample: sample.map(Arc::new),
+        select_voices: voices.map(Arc::new),
+        music: music.map(|bank| (Arc::new(bank), sound_files::SELECT_MUSIC)),
+        ..plan.assign(acf, banks, None)
     }
 }
 
