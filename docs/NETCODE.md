@@ -42,7 +42,7 @@ GGPO. `crates/toki-net` connects it to the sim:
   them. `UdpTransport` is the native one.
 - **`Lobby`** swaps the match setup first. The sim reads things that are not in
   the inputs, so both machines need them: both players' button layouts and
-  flick assist, the stage, and a random seed made from both sides' numbers. It
+  flick option, the stage, and a random seed made from both sides' numbers. It
   refuses a player with another stage, the same player number, or a build whose
   sim behaves differently (it compares a checksum of two seconds of scripted
   fighting).

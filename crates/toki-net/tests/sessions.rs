@@ -3,13 +3,15 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use toki_net::{
     Controls, Event, FinalTick, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError,
     Transport, UdpTransport,
 };
-use toki_sim::pad::{Action, Binding, PadLayout};
+use toki_sim::math::radians_to_bam16;
+use toki_sim::pad::{Action, Binding, ButtonMap, PadLayout};
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
 use toki_sim::{
     BattleWorld, EmRandom, FlickAssist, Homebrew, PlayerInput, Simulation, pad_buttons,
@@ -333,6 +335,84 @@ fn both_players_keep_their_own_controls() {
         std::thread::sleep(Duration::from_micros(500));
     }
     panic!("player 2's light attack: {attacked:?}");
+}
+
+/// Both players flick forward with a heavy attack and then hold the modifier
+/// for one. Only player 1's flick is a stamina break.
+#[test]
+fn players_with_different_stamina_break_options_stay_in_sync() {
+    const STAMINA_BREAK: i32 = 30;
+    let ([a, b], _) = link(Net {
+        latency: 3,
+        jitter: 2,
+        loss_percent: 10,
+    });
+    let map = ButtonMap {
+        stamina_break_modifier: pad_buttons::RS,
+        ..Default::default()
+    };
+    let setups = [FlickAssist::Original, FlickAssist::Off].map(|flick_assist| Controls {
+        layout: map.layout(),
+        flick_assist,
+        homebrew: Homebrew::default(),
+    });
+    let [first, second] = setups;
+    let mut worlds = [demo_world(false), demo_world(false)];
+    let lobbies = [(a, 0, first), (b, 1, second)].map(|(link, player, controls)| {
+        Lobby::new(
+            link,
+            MatchSetup {
+                controls,
+                ..setup(player)
+            },
+        )
+    });
+    let mut sessions = meet(lobbies, &mut worlds, SessionConfig::default());
+
+    // Forward on the stick is toward the opponent.
+    let scripts = [0, 1].map(|player| {
+        let facing = worlds[0].fighters[player].facing;
+        let input = |buttons, stick_y| PlayerInput {
+            buttons,
+            stick_y,
+            camera_yaw: radians_to_bam16(facing.x.atan2(facing.z)),
+            ..Default::default()
+        };
+        let script = (0..400).map(|tick| match tick {
+            60..64 => input(pad_buttons::NORTH, 127),
+            250..300 => input(pad_buttons::RS, 0),
+            300..304 => input(pad_buttons::RS | pad_buttons::NORTH, 0),
+            _ => input(0, 0),
+        });
+        script.collect::<Vec<PlayerInput>>()
+    });
+    // Whether each player's first and second attack is a stamina break.
+    let breaks = |flicks: [FlickAssist; 2]| {
+        let mut world = demo_world(false);
+        for (fighter, flick) in world.fighters.iter_mut().zip(flicks) {
+            fighter.set_controls(Arc::new(map.layout()), flick);
+        }
+        let mut breaks = [[false; 2]; 2];
+        for tick in 0..400 {
+            world.advance(&[scripts[0][tick], scripts[1][tick]]);
+            for (fighter, breaks) in world.fighters.iter().zip(&mut breaks) {
+                breaks[usize::from(tick >= 250)] |= fighter.mob_action.action_id() == STAMINA_BREAK;
+            }
+        }
+        breaks
+    };
+    assert_eq!(breaks([FlickAssist::Original; 2]), [[true, true]; 2]);
+    assert_eq!(
+        breaks([FlickAssist::Original, FlickAssist::Off]),
+        [[true, true], [false, true]]
+    );
+
+    play(&mut sessions, &mut worlds, &scripts);
+    assert_eq!(worlds[0].checksum(), worlds[1].checksum());
+    for s in &mut sessions {
+        let events = s.take_events();
+        assert!(!events.iter().any(|e| matches!(e, Event::Desync { .. })));
+    }
 }
 
 #[test]

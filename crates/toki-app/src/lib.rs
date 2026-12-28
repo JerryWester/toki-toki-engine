@@ -432,11 +432,17 @@ impl App {
     /// Whether this machine may start the battle over: not one that is shared
     /// with another player, or that is recorded or played back.
     fn can_restart(&self) -> bool {
+        self.owns_battle() && self.battle_ready && self.first_world.is_some()
+    }
+
+    /// Whether nothing else has to know how the battle goes: neither another
+    /// player nor a replay.
+    fn owns_battle(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.online_settings.is_some() || self.replay.is_some() {
             return false;
         }
-        self.battle_ready && self.first_world.is_some()
+        true
     }
 
     /// Puts the fighters back to where and how they started. The music plays
@@ -530,6 +536,19 @@ impl App {
         if now.camera != before.camera {
             self.controls.camera = now.camera;
             self.battle_cameras.set_options(now.camera);
+        }
+        if now.flick_assist != before.flick_assist {
+            self.controls.flick_assist = now.flick_assist;
+            // Otherwise it was agreed on at the start, and counts from the
+            // next battle on.
+            if self.owns_battle() {
+                let first = self.first_world.as_deref_mut();
+                for world in [Some(&mut self.world), first].into_iter().flatten() {
+                    if let Some(p1) = world.fighters.get_mut(world.player_index) {
+                        p1.command.set_flick_assist(now.flick_assist);
+                    }
+                }
+            }
         }
         self.controls.bindings.clone_from(&now.bindings);
         if let Some(renderer) = &mut self.renderer {
