@@ -2931,14 +2931,19 @@ impl Fighter {
     // Down (MobShareStateDown.cpp: 0x1401295b0 / 0x140129670) -------------
 
     fn down_enter(&mut self) {
-        const TABLE: [i32; 6] = [0x51, 0x52, 0xc8, 0xc9, 0x2ee, 0x2ef];
+        const TABLE: [i32; 12] = [
+            0x51, 0x52, 0xc8, 0xc9, 0x2ee, 0x2ef, 0xdc, 0xdd, 0xde, 0xdf, 0x2f0, 0x2f1,
+        ];
         let mut idx = usize::from(self.damage.posture == 2);
         if self.in_air() {
             idx += 2;
         } else if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
             idx += 4;
         }
-        let bac_id = TABLE[idx.min(TABLE.len() - 1)];
+        if self.stats.ko && self.perks.gets_up {
+            idx += 6;
+        }
+        let bac_id = TABLE[idx];
         self.damage.launch_active = false;
         self.damage.push_active = false;
         self.move_velocity = Vec3::ZERO;
@@ -2947,7 +2952,7 @@ impl Fighter {
     }
 
     fn down_update(&mut self, dt: f32) -> Option<MobStateId> {
-        if self.stats.ko {
+        if self.stats.ko && !self.perks.gets_up {
             return Some(MobStateId::Dead);
         }
         if let Some(next) = self.check_cancel_transition() {
@@ -2983,6 +2988,11 @@ impl Fighter {
             return Some(next);
         }
         if self.mob_action.is_current_anim_finished() {
+            // `MobExBehaviorDefault::vf09` (0x1400be0f0): `Stun` in training mode.
+            if self.stats.ko && self.perks.gets_up {
+                self.revive();
+                return Some(MobStateId::Stun);
+            }
             if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK {
                 return Some(MobStateId::Stun);
             }

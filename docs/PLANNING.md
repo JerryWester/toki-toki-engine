@@ -179,7 +179,7 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 
 ### 3A. Battle flow (Ready/Go and results need 3C)
 - `DemoBegining` (intro, Ready/Go), KO, round end, `DemoResult`, rematch. Today
-  a KO ends nothing.
+  a KO ends nothing; in training mode the loser gets back up.
 - The fighters, costumes and stage can be chosen (3G). Rounds, the loading screen
   with portraits and the way back after a result are missing.
 

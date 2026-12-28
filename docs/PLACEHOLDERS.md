@@ -164,7 +164,7 @@ nobody has compared the result with the running game yet.
   - Not modeled: screen effects, skill levels, the effect volumes (item type 14), skills that counter or reflect shots with an answer of their own, and the water surface, which the stage mesh leaves out.
 
 ### 1.6 Battle Flow & AI
-- **Current state:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), but skips the rest of the intro sequence (`DemoBegining::UpdateMain`, intro motions, Ready/Go) and leaves the second fighter to the CPU Status of the training settings (1.8), unless another player controls it online. A KO leaves the loser in `Dead`; the battle does not end or restart.
+- **Current state:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), but skips the rest of the intro sequence (`DemoBegining::UpdateMain`, intro motions, Ready/Go) and leaves the second fighter to the CPU Status of the training settings (1.8), unless another player controls it online. In training mode the loser of a KO gets back up (1.8). Online, a KO leaves the loser in `Dead`; the battle does not end or restart.
 - **Needs reimplementation & accuracy check:**
   - `DemoBegining` / `DemoLoading` / `DemoResult` battle state flow.
   - AI controller parsing `.bai` / `.amk` / skill selection for CPU opponents (`BattleAI` and the `AIBehavior*` classes, written in the decomp).
@@ -194,7 +194,7 @@ nobody has compared the result with the running game yet.
   - Tried with the game's files: every CPU Status with Goku against Vegeta, and Ultimate Attack 2 with Trunks. Compared with `orig/auto-recovery.mkv` and `orig/guard_from_start.mkv`: the speed of Auto-Recovery, and that Guard From Start begins after the first hit. Not compared with footage: all others.
 - **Guesses:** how long Guard From Start holds its guard (90 ticks after a hit, 60 after a guarded one, counted from the last tick in that state); that Unlimited does not save a fighter from a combo that takes more than its health.
 - **Left out:** the four strengths of the battle AI and Player Controls of CPU Status, and the row Display with the damage and input displays.
-- **Not known:** what the game's training mode does after a KO. Here the loser stays down until Restart.
+- **After a KO** the fighter lies down for as long as the last hit says, gets up with 20% health, full stamina and no ki, and staggers for 3 seconds (`MobShareStateDown`, `MobShareStateWakeup`, and `MobExBehaviorDefault` at `0x1400be0e0` and `0x1400be0f0`, which the decomp lacks). It can be hit all that time. That a stamina break and the combo end with it is a guess.
 
 ---
 

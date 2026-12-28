@@ -21,6 +21,10 @@ const RECOVERY: f32 = 10.0;
 const REFILL: f32 = 9999.0;
 /// The share of the full health that Danger leaves.
 const DANGER: f32 = 0.24;
+/// The share of the health a fighter gets up with after a KO, and the seconds
+/// it then staggers (`MobExBehaviorDefault::vf10`, 0x1400be0e0).
+const REVIVED_HEALTH: f32 = 0.2;
+const REVIVED_STUN: f32 = 3.0;
 
 /// Ticks that a skill's buttons are held.
 const SKILL_PRESS: u16 = 20;
@@ -159,6 +163,8 @@ pub(crate) struct Perks {
     /// `+0x58 & 0x100`).
     pub auto_guard: bool,
     pub auto_just_guard: bool,
+    /// Gets back up after a KO.
+    pub gets_up: bool,
 }
 
 /// A battle in training mode.
@@ -223,6 +229,7 @@ impl BattleWorld {
                 free_stamina: settings.stamina == Refill::Unlimited,
                 auto_guard: is_cpu && guards,
                 auto_just_guard: is_cpu && settings.cpu == CpuStatus::AutoJustGuard,
+                gets_up: true,
             };
             f.refill(settings);
             if is_cpu {
@@ -343,6 +350,19 @@ impl Fighter {
         }
     }
 
+    /// The end of getting up after a KO (`MobShareStateWakeup::OnUpdate`,
+    /// `Mob::vf60`).
+    pub(crate) fn revive(&mut self) {
+        self.stats.ko = false;
+        self.health = self.max_health * REVIVED_HEALTH;
+        self.stats.recoverable_hp = 0.0;
+        self.ki = 0.0;
+        self.stamina = self.max_stamina;
+        self.stats.stamina_break_frames = 0.0;
+        self.stats.reset_combo();
+        self.damage.last_bdm_status_time = REVIVED_STUN;
+    }
+
     /// Knocked down and able to recover (0x140075c02 to 0x140075d55).
     fn waits_to_recover(&self) -> bool {
         use MobStateId::*;
@@ -412,12 +432,14 @@ impl Checksum for Perks {
             free_stamina,
             auto_guard,
             auto_just_guard,
+            gets_up,
         } = self;
         free_ki.checksum(h);
         free_health.checksum(h);
         free_stamina.checksum(h);
         auto_guard.checksum(h);
         auto_just_guard.checksum(h);
+        gets_up.checksum(h);
     }
 }
 
@@ -732,6 +754,41 @@ mod tests {
         };
         assert!(recovers(true));
         assert!(!recovers(false));
+    }
+
+    #[test]
+    fn a_fighter_gets_back_up_after_a_ko() {
+        for kind in [damage_type::NORMAL, damage_type::BLOW_DOWN] {
+            let settings = TrainingSettings {
+                ki: Refill::Normal,
+                ..with_cpu(CpuStatus::Standing)
+            };
+            let mut w = world(kind, settings);
+            w.fighters[1].health = 100.0;
+            hit(&mut w);
+            assert!(w.fighters[1].stats.ko);
+            let mut states = Vec::new();
+            let mut staggers = 0;
+            for _ in 0..900 {
+                run(&mut w, 1);
+                let f = &w.fighters[1];
+                if states.last() != Some(&f.state.id) {
+                    states.push(f.state.id);
+                }
+                // Defeated until it stands.
+                assert_eq!(f.stats.ko, f.health == 0.0);
+                staggers += usize::from(f.state.id == MobStateId::Stun);
+                assert_ne!(f.state.id, MobStateId::Dead);
+            }
+            use MobStateId::*;
+            assert!(states.pop().is_some_and(|last| last.is_idle()));
+            assert!(states.ends_with(&[Down, Wakeup, Stun]), "{states:?}");
+            assert!(staggers >= 180, "{staggers}");
+            let f = &w.fighters[1];
+            assert_eq!(f.health, f.max_health * 0.2);
+            assert_eq!((f.ki, f.stamina), (0.0, f.max_stamina));
+            assert!(!hit(&mut w).guarded, "and it can be hit again");
+        }
     }
 
     #[test]
