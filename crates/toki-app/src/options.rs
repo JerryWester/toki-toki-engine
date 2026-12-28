@@ -721,6 +721,7 @@ impl OptionsMenu {
     pub fn view(&self, settings: &Settings) -> Options {
         Options {
             kind: self.page.kind(),
+            title: None,
             subtitle: self.page.subtitle(),
             rows: self.rows(settings),
             selected: self.selected,

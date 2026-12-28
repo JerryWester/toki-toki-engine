@@ -20,6 +20,7 @@ use toki_sim::{
     FlickAssist, PadLayout, script,
 };
 
+use crate::modes::ModeMenu;
 use crate::options::Settings;
 use crate::pause::{PauseMenu, Press};
 use crate::preview::PreviewLoader;
@@ -41,7 +42,9 @@ battle camera films. --menu shows the pause menu after these presses: u, d, l an
 a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
+       toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
+--modes shows the mode select, with presses as in --menu.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights.";
 
 struct Options {
@@ -57,6 +60,7 @@ struct Options {
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
+    modes: Vec<(Vec<Press>, u32)>,
     /// The same for the character and stage select.
     selects: Vec<(Vec<select::Press>, u32)>,
 }
@@ -177,9 +181,45 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
     Ok(())
 }
 
+/// Saves pictures of the mode select.
+fn picture_modes(o: &Options) -> Result<(), Error> {
+    let bundle = stage_loader::load_select_from_cpk(o.cpk.as_ref())?;
+    let (width, height) = o.size;
+    let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
+    if let Some(font) = bundle.hud_font {
+        renderer.set_hud_font(font);
+    }
+    if let Some(art) = &bundle.menu_art {
+        renderer.set_menu_art(art);
+    }
+    let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let mut seconds = 0.0;
+    for (i, (presses, frames)) in o.modes.iter().enumerate() {
+        let mut menu = ModeMenu::new();
+        let mut run = |page: Option<Page>, frames: u32| {
+            for _ in 0..=frames {
+                renderer.set_menu(page.clone(), seconds);
+                seconds += 1.0 / 60.0;
+            }
+        };
+        run(None, SETTLED);
+        for press in presses {
+            run(Some(menu.view()), SETTLED);
+            menu.press(*press);
+        }
+        run(Some(menu.view()), *frames);
+        let picture = renderer.render_picture(&world, &camera, 0)?;
+        let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
+        let path = format!("{stem}_{i}.png");
+        std::fs::write(&path, png::encode(width, height, &picture))?;
+        log::info!("wrote {path}");
+    }
+    Ok(())
+}
+
 /// Shows the menu after these presses, so many frames after the last one.
 fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &mut f32) {
-    let mut menu = PauseMenu::new(true, false, &Settings::default());
+    let mut menu = PauseMenu::new(true, false, false, &Settings::default());
     let mut run = |page: Option<Page>, frames: u32| {
         for _ in 0..=frames {
             renderer.set_menu(page.clone(), *seconds);
@@ -213,6 +253,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         height: None,
         view: None,
         menus: Vec::new(),
+        modes: Vec::new(),
         selects: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -238,6 +279,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, menu_press);
                 o.menus = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
+            "--modes" => {
+                let menu = |text| presses(text, menu_press);
+                o.modes = value.split(',').map(menu).collect::<Result<_, _>>()?;
+            }
             "--select" => {
                 let menu = |text| presses(text, select_press);
                 o.selects = value.split(',').map(menu).collect::<Result<_, _>>()?;
@@ -249,7 +294,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     }
     o.view = eye.zip(look);
     [o.cpk, o.out] = files.try_into().map_err(|_| USAGE)?;
-    let has_pictures = !o.ticks.is_empty() || !o.selects.is_empty();
+    let has_pictures = !(o.ticks.is_empty() && o.selects.is_empty() && o.modes.is_empty());
     if !has_pictures || o.view.is_none() && (eye.is_some() || look.is_some()) {
         return Err(USAGE.into());
     }
@@ -342,6 +387,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let o = options(args)?;
     if !o.selects.is_empty() {
         return picture_selects(&o);
+    }
+    if !o.modes.is_empty() {
+        return picture_modes(&o);
     }
     let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
 

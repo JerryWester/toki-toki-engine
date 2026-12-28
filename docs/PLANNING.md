@@ -210,17 +210,33 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 Jerry wants these eventually. Don't start them unasked.
 
 ### 3G. In-engine menu system
-- The desktop version starts with the game's character and stage select
+- The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
+  the panels of the options and over the loading screen, without music (Jerry).
+  It only has what works: training, a direct connection to another player,
+  options and close.
+- Training goes on to the game's character and stage select
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
   section 6. The browser version has no `data1.cpk`, so it has none.
 - The pause menu (`toki-app/src/pause.rs`, drawn by `toki-render/src/menu.rs`)
-  has resume, restart, the training settings, options, the way back to the character select, and close.
+  has resume, restart, the training settings, options, the ways back
+  to the character select and to the mode select, and close.
   The options (`options.rs` in both crates) have the game's pages for controls,
-  camera and volumes, and save them. Online play and the homebrew options are
-  set with environment variables.
+  camera and volumes, and save them. The homebrew options are set with
+  environment variables.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.
-- Next screens: the rest of the options, and online play (3E).
+- Next screens: the rest of the options, and the rest of the modes. Jerry's
+  layout for them (Dec 28, 2026):
+  - Training.
+  - Battle: offline, with teams, who plays each fighter and homebrew settings;
+    and online, with a quick match (1v1 with anybody whose connection is good
+    enough, no homebrew), creating a lobby and searching for one. Lobbies have
+    the settings of offline battles. Unlike in the game, two players on one
+    machine can play online against others.
+  - Parallel Quests, Expert Missions and so on, without rewards but with the
+    game's ranks.
+- A battle over a direct connection is Goku against Vegeta on the default stage
+  until the two sides can tell each other their choices before they load.
 - The options need a choice of which buttons the hints show. They stay with that
   choice, unlike in the game, where they follow the last used device. Until then
   they are the Xbox pad's (`Hint` in `menu.rs`). `COMMAND_en.emb` has the

@@ -852,18 +852,21 @@ fn layers(
         );
     }
     if let Some(moment) = motion.title() {
-        let has_art = buttons.is_some() || !motion.has_title();
+        let line = motion.title_line();
+        let has_picture = line.is_none() && buttons.is_some();
         let title = match buttons {
-            Some(_) if motion.has_title() => options::title_sprites(size, moves.seconds, moment),
+            Some(_) if motion.has_title() => {
+                options::title_sprites(size, moves.seconds, moment, has_picture)
+            }
             _ => vec![],
         };
         add(&mut layers, title, vec![], Side::Top, Pose::STILL);
-        if !has_art {
+        if motion.has_title() && !has_picture {
             let pose = moment.pose(&FADE);
             add(
                 &mut layers,
                 vec![],
-                vec![options::title_text()],
+                vec![options::title_text(line.unwrap_or("Options"))],
                 Side::Top,
                 pose,
             );

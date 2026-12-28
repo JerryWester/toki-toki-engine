@@ -9,6 +9,11 @@ This is not how Xenoverse 2 does it (one machine hosts the battle there).
 
 ## Try it
 
+In the mode select, choose Battle, Online, Direct Connection. One of you is
+player 1 and the other is player 2, and each enters the other's address. An
+empty address means a second window on the same computer. The same goes with
+environment variables, which skip the menus:
+
 On one machine, open two terminals. The first window is player 1, the second
 player 2:
 

@@ -1,7 +1,7 @@
 //! Online 1v1 for the app: settings, the wait for the other player, and
 //! stepping the battle through a [`toki_net::Session`].
 //!
-//! There is no menu yet, so the desktop build reads environment variables.
+//! The mode select starts it, or environment variables do.
 //! See `docs/NETCODE.md`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -38,7 +38,6 @@ impl OnlineSettings {
             Some("2") => 1,
             Some(other) => return Err(format!("TOKI_PLAYER is 1 or 2, not `{other}`")),
         };
-        let default_port = |player: usize| FIRST_PORT + player as u16;
         let port = match get("TOKI_PORT") {
             None => default_port(player),
             Some(v) => v
@@ -47,16 +46,9 @@ impl OnlineSettings {
                 .map_err(|_| format!("TOKI_PORT is a port number, not `{v}`"))?,
         };
         let peer = match get("TOKI_PEER") {
-            None => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), default_port(1 - player)),
-            Some(v) => {
-                let v = v.trim();
-                v.parse::<SocketAddr>()
-                    .or_else(|_| {
-                        v.parse::<IpAddr>()
-                            .map(|ip| SocketAddr::new(ip, default_port(1 - player)))
-                    })
-                    .map_err(|_| format!("TOKI_PEER is `ip` or `ip:port`, not `{v}`"))?
-            }
+            None => this_machine(player),
+            Some(v) => peer_address(&v, player)
+                .ok_or_else(|| format!("TOKI_PEER is `ip` or `ip:port`, not `{v}`"))?,
         };
         let input_delay = match get("TOKI_INPUT_DELAY") {
             None => SessionConfig::default().input_delay,
@@ -74,6 +66,45 @@ impl OnlineSettings {
             input_delay,
         }))
     }
+
+    /// A connection to the other player's `ip` or `ip:port`, or to this machine
+    /// if `address` is empty. None if it is neither.
+    pub fn direct(player: usize, address: &str) -> Option<Self> {
+        let peer = match address.trim() {
+            "" => this_machine(player),
+            address => peer_address(address, player)?,
+        };
+        Some(Self {
+            player,
+            port: default_port(player),
+            peer,
+            input_delay: SessionConfig::default().input_delay,
+        })
+    }
+
+    /// Whether this machine can listen on the port.
+    pub fn is_port_free(&self) -> bool {
+        UdpTransport::new(self.port, self.peer).is_ok()
+    }
+}
+
+fn default_port(player: usize) -> u16 {
+    FIRST_PORT + player as u16
+}
+
+/// Where the other player of `player` listens, if on the same machine.
+fn this_machine(player: usize) -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), default_port(1 - player))
+}
+
+/// Reads the address of the other player of `player`.
+fn peer_address(text: &str, player: usize) -> Option<SocketAddr> {
+    let text = text.trim();
+    let only_ip = || {
+        let ip = text.parse::<IpAddr>().ok()?;
+        Some(SocketAddr::new(ip, default_port(1 - player)))
+    };
+    text.parse().ok().or_else(only_ip)
 }
 
 enum Phase {
