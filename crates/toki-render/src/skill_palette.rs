@@ -284,10 +284,10 @@ impl SkillPalette {
             };
             let start = all.len();
             self.art.ems.draw(node, &pose, &self.sizes, &mut all);
-            if icon.is_none() {
-                if let Some((index, _)) = self.button(node) {
-                    all.remove(start + index);
-                }
+            if icon.is_none()
+                && let Some((index, _)) = self.button(node)
+            {
+                all.remove(start + index);
             }
         }
         for corner in all.iter_mut().flat_map(|s| &mut s.corners) {
