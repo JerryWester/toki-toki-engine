@@ -31,7 +31,6 @@ toki-toki-engine/
 - **Rust** with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
 - **wasm-pack** (`cargo install wasm-pack` or `cargo binstall wasm-pack`)
 - **Node.js** (v20+) & **npm**
-- **CMake** and a C compiler for the desktop build, which builds SDL for gamepads (on Linux also `libudev-dev`, for the Steam Deck's own controls)
 
 ## Development Commands
 

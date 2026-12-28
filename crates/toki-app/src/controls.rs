@@ -670,6 +670,174 @@ pub fn keyboard_state(
     s
 }
 
+/// Gamepads through gilrs (Windows Gaming Input, IOKit on macOS, the
+/// Gamepad API in browsers). Linux desktop builds skip gamepads so they do
+/// not need libudev.
+pub struct Gamepads {
+    #[cfg(not(target_os = "linux"))]
+    gilrs: Option<gilrs::Gilrs>,
+    /// The gilrs pad last written to the log.
+    #[cfg(not(target_os = "linux"))]
+    reported: Option<gilrs::GamepadId>,
+}
+
+impl Gamepads {
+    pub fn new() -> Self {
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Without the default filters: they treat a right stick and a
+            // trigger that a wrong mapping calls one stick as a pair.
+            let gilrs = match gilrs::GilrsBuilder::new()
+                .with_default_filters(false)
+                .set_update_state(false)
+                .build()
+            {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    log::warn!("gamepad support unavailable: {err}");
+                    None
+                }
+            };
+            Self {
+                gilrs,
+                reported: None,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Self {}
+    }
+
+    /// Drains events and reads the first connected pad. Buttons map one to
+    /// one onto [`pad`] bits; what they do is up to [`Bindings::pad_state`].
+    pub fn poll(&mut self) -> DeviceState {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(gilrs) = &mut self.gilrs {
+            use gilrs::ev::filter::{Filter, axis_dpad_to_button};
+            use gilrs::{Axis, Button, EventType};
+            while let Some(event) = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs) {
+                gilrs.update(&event);
+                // The number is what a new entry in `GRIPS` needs.
+                if let EventType::ButtonPressed(Button::Unknown, code) = event.event {
+                    log::info!("gamepad button {} has no name", code.into_u32());
+                }
+            }
+            let Some((id, gp)) = gilrs.gamepads().next() else {
+                self.reported = None;
+                return DeviceState::default();
+            };
+            if self.reported.replace(id) != Some(id) {
+                log::info!(
+                    "using gamepad {:?} (vendor {:04x?}, product {:04x?}, mapping {:?})",
+                    gp.name(),
+                    gp.vendor_id(),
+                    gp.product_id(),
+                    gp.mapping_source()
+                );
+            }
+            const MAP: &[(Button, u32)] = &[
+                (Button::South, pad::SOUTH),
+                (Button::East, pad::EAST),
+                (Button::West, pad::WEST),
+                (Button::North, pad::NORTH),
+                (Button::LeftTrigger, pad::LB),
+                (Button::RightTrigger, pad::RB),
+                (Button::LeftTrigger2, pad::LT),
+                (Button::RightTrigger2, pad::RT),
+                (Button::LeftThumb, pad::LS),
+                (Button::RightThumb, pad::RS),
+                (Button::DPadUp, pad::DPAD_UP),
+                (Button::DPadDown, pad::DPAD_DOWN),
+                (Button::DPadLeft, pad::DPAD_LEFT),
+                (Button::DPadRight, pad::DPAD_RIGHT),
+                (Button::Start, pad::START),
+                (Button::Select, pad::SELECT),
+            ];
+            let mut s = DeviceState::default();
+            for &(b, bits) in MAP {
+                if gp.is_pressed(b) {
+                    s.buttons |= bits;
+                }
+            }
+            s.buttons |= grip_buttons(&gp);
+            let tilt = |(x, y): (f32, f32)| {
+                const DEADZONE: f32 = 0.15;
+                if x * x + y * y < DEADZONE * DEADZONE {
+                    (0.0, 0.0)
+                } else {
+                    (x, y)
+                }
+            };
+            s.stick = tilt((gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY)));
+            s.look = tilt(
+                misnumbered_right_stick(&gp)
+                    .unwrap_or_else(|| (gp.value(Axis::RightStickX), gp.value(Axis::RightStickY))),
+            );
+            return s;
+        }
+        DeviceState::default()
+    }
+}
+
+/// Vendor and product of the 8BitDo Ultimate 2 in its DirectInput mode.
+#[cfg(not(target_os = "linux"))]
+const ULTIMATE_2: (u16, u16) = (0x2dc8, 0x6012);
+
+/// The grip buttons of known pads: vendor and product, the button's number and
+/// its bit. gilrs has no names for such buttons.
+#[cfg(not(target_os = "linux"))]
+const GRIPS: &[((u16, u16), u32, u32)] = &[
+    // L4 and R4 beside the bumpers, PL and PR on the back. The numbers are
+    // those of the entry in SDL's gamecontrollerdb.txt.
+    (ULTIMATE_2, 16, pad::L4),
+    (ULTIMATE_2, 17, pad::R4),
+    (ULTIMATE_2, 5, pad::L5),
+    (ULTIMATE_2, 2, pad::R5),
+];
+
+/// The grip buttons that are held. Only Windows numbers buttons this way.
+#[cfg(not(target_os = "linux"))]
+fn grip_buttons(pad: &gilrs::Gamepad) -> u32 {
+    // A pad that Windows takes for an Xbox one has other codes and no such mapping.
+    if !cfg!(windows) || pad.mapping_source() != gilrs::MappingSource::SdlMappings {
+        return 0;
+    }
+    let id = pad.vendor_id().zip(pad.product_id());
+    // `Code` packs the kind, 0 for a button, above the number.
+    let is_held = |number: u32| {
+        let mut buttons = pad.state().buttons();
+        buttons.any(|(code, data)| code.into_u32() == number && data.is_pressed())
+    };
+    let grips = GRIPS.iter().filter(|(known, ..)| Some(*known) == id);
+    let held = grips.filter(|(_, number, _)| is_held(*number));
+    held.fold(0, |all, (.., bit)| all | bit)
+}
+
+/// The right stick of a pad whose entry in gilrs's mapping table is wrong for
+/// Windows Gaming Input. The table numbers axes as DirectInput does, Windows
+/// Gaming Input numbers them in the order the pad lists them.
+#[cfg(not(target_os = "linux"))]
+fn misnumbered_right_stick(pad: &gilrs::Gamepad) -> Option<(f32, f32)> {
+    // The Ultimate 2 has left stick, right stick, right trigger, left trigger.
+    // The table has the right stick at 3 and 4.
+    const RIGHT_STICK: (u32, u32) = (2, 3);
+    if !cfg!(windows)
+        || pad.mapping_source() != gilrs::MappingSource::SdlMappings
+        || (pad.vendor_id()?, pad.product_id()?) != ULTIMATE_2
+    {
+        return None;
+    }
+    // `Code` packs the kind, 1 for an axis, above the number.
+    let axis = |number: u32| {
+        pad.state()
+            .axes()
+            .find(|(code, _)| code.into_u32() == (1 << 16 | number))
+            .map_or(0.0, |(_, data)| data.value())
+    };
+    // The pad counts down as positive, and gilrs only flips what it takes
+    // for a Y axis.
+    Some((axis(RIGHT_STICK.0), -axis(RIGHT_STICK.1)))
+}
+
 #[cfg(test)]
 mod tests {
     use toki_sim::input::buttons;
