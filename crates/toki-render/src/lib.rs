@@ -616,6 +616,19 @@ impl Renderer {
         }
     }
 
+    /// Turns the character of the character select by this angle.
+    pub fn turn_preview(&mut self, by: f32) {
+        if let Some(preview) = &mut self.preview {
+            preview.turn(by);
+        }
+    }
+
+    /// Whether this pixel of the screen is near that character.
+    pub fn is_near_preview(&self, place: [f32; 2]) -> bool {
+        let preview = self.preview.as_ref();
+        preview.is_some_and(|preview| preview.is_near(place, self.size()))
+    }
+
     pub fn is_selecting(&self) -> bool {
         self.select
             .as_ref()

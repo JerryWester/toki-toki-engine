@@ -138,9 +138,10 @@ pub enum MenuSound {
 }
 
 pub const VOICE_SAMPLE: u32 = 1;
-/// Measured in footage: next to the menu's other sounds, the game plays it this
-/// much quieter than it is stored.
-const VOICE_SAMPLE_VOLUME: f32 = 0.1;
+/// Measured in two recordings, one of the options and one of the character
+/// select: next to the menu's other sounds, the game plays the voices of its
+/// menus this much quieter than they are stored.
+const MENU_VOICE_VOLUME: f32 = 0.1;
 
 /// Plays the sounds of a battle.
 #[derive(Debug)]
@@ -223,7 +224,7 @@ impl BattleSound {
                 last.stop(0.0);
             }
             let how = MenuCue {
-                volume: VOICE_SAMPLE_VOLUME,
+                volume: MENU_VOICE_VOLUME,
                 category: Some(category::STORY_VOICE),
             };
             let bank = self.banks.voice_sample.as_ref();
@@ -234,6 +235,17 @@ impl BattleSound {
                 category: None,
             };
             self.player.play_in_menu(bank, sound as u32, how);
+        }
+    }
+
+    /// A character says this cue of [`BattleBanks::select_voices`].
+    pub fn play_select_voice(&mut self, cue: u32) {
+        if let Some(bank) = &self.banks.select_voices {
+            let how = MenuCue {
+                volume: MENU_VOICE_VOLUME,
+                category: None,
+            };
+            self.player.play_in_menu(bank, cue, how);
         }
     }
 

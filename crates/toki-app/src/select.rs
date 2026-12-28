@@ -178,6 +178,8 @@ struct Costume {
     fighter: Fighter,
     name: String,
     costume_name: String,
+    /// Cues, of which one is heard when it is confirmed.
+    voices: Vec<u32>,
     details: Details,
 }
 
@@ -217,6 +219,7 @@ impl Roster {
             },
             name: names.character(&c.code, c.costume),
             costume_name: names.costume(c, i + 1),
+            voices: c.voices.clone(),
             details: details(c),
         };
         let slots: Vec<Vec<_>> = (table.slots.iter())
@@ -351,6 +354,7 @@ pub struct SelectMenu {
     /// Counts up, for random choices.
     seed: u32,
     sounds: Vec<MenuSound>,
+    voice: Option<u32>,
 }
 
 impl SelectMenu {
@@ -367,6 +371,7 @@ impl SelectMenu {
                 .duration_since(web_time::UNIX_EPOCH)
                 .map_or(1, |t| t.subsec_nanos()),
             sounds: Vec::new(),
+            voice: None,
             roster,
         }
     }
@@ -381,6 +386,11 @@ impl SelectMenu {
     /// The sounds since the last call.
     pub fn take_sounds(&mut self) -> Vec<MenuSound> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// What the character says that was confirmed since the last call.
+    pub fn take_voice(&mut self) -> Option<u32> {
+        self.voice.take()
     }
 
     fn costumes(&self, side: usize) -> &[Costume] {
@@ -625,13 +635,17 @@ impl SelectMenu {
         None
     }
 
-    fn pick_any(&mut self) {
+    fn random(&mut self) -> usize {
         // Steps of a full cycle of numbers (Numerical Recipes).
         self.seed = self
             .seed
             .wrapping_mul(1_664_525)
             .wrapping_add(1_013_904_223);
-        let random = (self.seed >> 8) as usize;
+        (self.seed >> 8) as usize
+    }
+
+    fn pick_any(&mut self) {
+        let random = self.random();
         self.change(|grid| {
             if grid.count > 1 {
                 // Another one than now.
@@ -643,6 +657,11 @@ impl SelectMenu {
 
     fn confirm(&mut self) -> Option<Match> {
         self.sounds.push(MenuSound::Confirm);
+        if let Step::Fighter(side) = self.step {
+            let random = self.random();
+            let voices = &self.chosen(side).voices;
+            self.voice = voices.get(random % voices.len().max(1)).copied();
+        }
         match self.step {
             Step::Fighter(0) => self.step = Step::Fighter(1),
             Step::Fighter(_) => {
@@ -710,6 +729,17 @@ impl SelectMenu {
         None
     }
 
+    /// The mouse wheel turned while Shift is held: goes through the costumes of
+    /// the character. Without a character it moves the list.
+    pub fn scroll_costumes(&mut self, by: i32) {
+        match self.step {
+            Step::Fighter(_) => {
+                self.press(Press::Costume(by));
+            }
+            Step::Stage => self.scroll(by),
+        }
+    }
+
     /// The mouse wheel turned, or an arrow was clicked: moves the list by this
     /// many columns.
     pub fn scroll(&mut self, by: i32) {
@@ -737,8 +767,10 @@ mod tests {
             code: format!("C{i:02}"),
             costume,
             preset: 0,
+            voices: vec![2 * i as u32, 2 * i as u32 + 1],
             keys: 1,
             is_hidden: false,
+            is_festival: false,
         };
         let slots = (0..characters).map(|i| SelectSlot {
             costumes: (0..3).map(|c| costume(i, c)).collect(),
@@ -751,6 +783,21 @@ mod tests {
             Details::default()
         });
         SelectMenu::new(Arc::new(roster.unwrap()))
+    }
+
+    #[test]
+    fn a_confirmed_character_says_one_of_its_lines() {
+        let mut heard = std::collections::BTreeSet::new();
+        for seed in 0..40 {
+            let mut menu = menu(9);
+            menu.seed = seed;
+            menu.press(Press::Down);
+            assert_eq!(menu.take_voice(), None);
+            menu.press(Press::Confirm);
+            heard.extend(menu.take_voice());
+            assert_eq!(menu.take_voice(), None);
+        }
+        assert_eq!(heard.into_iter().collect::<Vec<_>>(), [2, 3]);
     }
 
     fn selected(menu: &SelectMenu) -> (usize, usize) {

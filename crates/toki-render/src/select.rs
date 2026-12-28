@@ -604,6 +604,10 @@ impl Screen {
             }
             let arrow = self.arrow(side);
             self.player.play(&arrow, "push");
+            // The slide begins a column away from where the pictures belong, so
+            // they change first.
+            self.shown_column = first;
+            self.show_tiles(art);
             self.is_sliding = true;
         }
     }
@@ -650,12 +654,10 @@ impl Screen {
         let (count, first, selected, columns) = self.view.grid();
         if self.is_sliding && self.player.is_done(&self.set(1)) {
             self.is_sliding = false;
-            self.shown_column = first;
             for column in 0..columns + 2 {
                 let set = self.set(column);
                 self.player.stop_at(&set, 0);
             }
-            self.show_tiles(art);
         }
         for (side, is_shown) in [
             ("l", first > 0),
@@ -682,10 +684,13 @@ impl Screen {
                         _ => {}
                     }
                 }
-                if self.player.part("cha_skill") == Some("start")
-                    && self.player.is_done("cha_skill")
-                {
-                    self.player.play("cha_skill", "wait");
+                if self.player.is_done("cha_skill") {
+                    match self.player.part("cha_skill") {
+                        Some("start") => self.player.play("cha_skill", "wait"),
+                        // Its last frame is not empty.
+                        Some("end") => self.player.show("cha_skill", false),
+                        _ => {}
+                    }
                 }
             }
             SelectView::Stages(view) => {
