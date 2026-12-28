@@ -9,9 +9,11 @@ use toki_audio::battle::VOICE_SAMPLE;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::plan::SYSTEM;
 use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
+use toki_audio::talk::Talks;
 use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
 use toki_formats::chara_sound::{CHARA_SOUND_PATH, CharaSoundFile};
+use toki_formats::event_voice::{EVENT_VOICE_PATH, EventVoiceFile, Who};
 use toki_formats::sound_files::{self, VoiceLanguage};
 
 use crate::stage_loader::CameraFiles;
@@ -89,8 +91,11 @@ pub async fn load(
     );
     let sample = sound_files::voice_sample(language);
     let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
+    let who = fighters.iter().map(|f| (f.id, (f.chara, f.costume)));
+    let talks = read_talks(source, who.collect(), language).await;
     BattleBanks {
         voice_sample: sample.map(Arc::new),
+        talks: talks.map(Arc::new),
         ..plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
     }
 }
@@ -130,12 +135,52 @@ async fn read_bank(source: &mut impl Source, name: &str) -> Option<Bank> {
         .ok()
 }
 
+/// What these fighters say to each other before and after the fight.
+async fn read_talks(
+    source: &mut impl Source,
+    fighters: HashMap<u32, Who>,
+    language: VoiceLanguage,
+) -> Option<Talks> {
+    let file = source.read(EVENT_VOICE_PATH).await?;
+    let lines = EventVoiceFile::parse(&file)
+        .inspect_err(|e| log::warn!("{EVENT_VOICE_PATH}: {e}"))
+        .ok()?;
+    let cues = lines.dialogue_cues(&fighters.values().copied().collect::<Vec<_>>());
+    let [first, more] = sound_files::dialogue_banks(language);
+    let first = read_cues(source, &first, &cues).await;
+    // The second one goes on counting where the first ends.
+    let count = first
+        .as_ref()
+        .map_or(0, |bank| bank.sheet.cues.len() as u32);
+    let more_cues: Vec<u32> = cues.iter().filter_map(|c| c.checked_sub(count)).collect();
+    let more = match more_cues.is_empty() {
+        true => None,
+        false => read_cues(source, &more, &more_cues).await,
+    };
+    Some(Talks {
+        lines,
+        fighters,
+        dialogue: [first, more].map(|bank| bank.map(Arc::new)),
+    })
+}
+
 /// A bank with nothing but the waves of one cue.
 async fn read_cue(source: &mut impl Source, name: &str, cue: u32) -> Option<Bank> {
+    read_cues(source, name, &[cue]).await
+}
+
+/// A bank with nothing but the waves of these cues.
+async fn read_cues(source: &mut impl Source, name: &str, cues: &[u32]) -> Option<Bank> {
     let [acb, awb] = sound_files::paths(name);
     let sheet = source.read(&acb).await?;
     let header = source.read_part(&awb, 0..AWB_HEADER as u64).await?;
-    let read = Bank::parse(&sheet).and_then(|bank| Ok((bank.streams(&header, Some(cue))?, bank)));
+    let read = Bank::parse(&sheet).and_then(|bank| {
+        let streams = cues.iter().map(|cue| bank.streams(&header, Some(*cue)));
+        Ok((
+            streams.collect::<toki_formats::Result<Vec<_>>>()?.concat(),
+            bank,
+        ))
+    });
     let (streams, mut bank) = read.inspect_err(|e| log::warn!("{name}: {e}")).ok()?;
     for (index, place) in streams {
         let place = place.start as u64..place.end as u64;

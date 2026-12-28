@@ -145,6 +145,8 @@ pub struct BattleVfxObserver {
     hits: Vec<NotedHit>,
     shots: Vec<NotedShotEvent>,
     in_flight: ShotEffects,
+    /// All effects but the stage's end with the next frame that is drawn.
+    all_end: bool,
     /// The shot events of the last ticks, by tick.
     shown_shots: VecDeque<(u64, ShotEventKey)>,
     /// The packages that ids of skills stand for.
@@ -309,6 +311,7 @@ impl Default for BattleVfxObserver {
             hits: Vec::new(),
             shots: Vec::new(),
             in_flight: ShotEffects::default(),
+            all_end: false,
             shown_shots: VecDeque::new(),
             skill_packages: HashMap::new(),
         }
@@ -396,6 +399,12 @@ impl BattleVfxObserver {
         self.last_tick = None;
         self.owed = 0.0;
         self.noted_tick = None;
+        self.all_end = false;
+        self.forget_effects();
+    }
+
+    /// Forgets which effects the fighters and their shots have.
+    fn forget_effects(&mut self) {
         self.hits.clear();
         self.shots.clear();
         self.in_flight.0.clear();
@@ -427,6 +436,10 @@ impl BattleVfxObserver {
     /// Takes down the hits and shots of a tick for the next frame that is drawn. Without it, only
     /// those of the last tick before each frame show their effects.
     pub fn note_tick(&mut self, world: &BattleWorld) {
+        if world.demo.as_ref().is_some_and(|d| d.clears_the_stage()) {
+            self.forget_effects();
+            self.all_end = true;
+        }
         self.note_shots(world);
         self.note_states(world);
         // A tick that a rollback runs again has shown its hits already.
@@ -587,6 +600,9 @@ impl BattleVfxObserver {
             }
         };
 
+        if std::mem::take(&mut self.all_end) {
+            vfx.end_all_but(|owner| (STAGE_OWNER..SHOT_OWNER).contains(&owner));
+        }
         if delta_ticks > 0 {
             self.play_stage_effects(owners, camera, vfx);
 
@@ -1382,6 +1398,32 @@ mod tests {
         seen.stage_effects_due = false;
         seen.reset();
         assert!(seen.stage_effects_due, "they start again after a jump");
+    }
+
+    #[test]
+    fn effects_of_the_fight_end_behind_the_white_screen() {
+        use toki_sim::demo::Step;
+
+        let mut world = shooting(60);
+        world.begin_demo(toki_sim::Ending::Full);
+        let mut seen = BattleVfxObserver::default();
+        while world.is_in_intro() {
+            world.step(&[Default::default(); 2]);
+        }
+        world.fighters[1].stats.ko = true;
+        let step = |world: &BattleWorld| world.demo.as_ref().unwrap().step();
+        while step(&world) != Step::White {
+            seen.note_tick(&world);
+            assert!(!seen.all_end);
+            for w in seen.watched.values_mut() {
+                w.boost_aura_on = true;
+            }
+            world.step(&[Default::default(); 2]);
+        }
+        seen.note_tick(&world);
+        assert!(seen.all_end);
+        assert!(seen.watched.values().all(|w| !w.boost_aura_on));
+        assert!(seen.shots.is_empty() && seen.in_flight.0.is_empty());
     }
 
     #[test]

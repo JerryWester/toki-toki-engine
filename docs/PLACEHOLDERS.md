@@ -168,7 +168,7 @@ nobody has compared the result with the running game yet.
 - **Needs reimplementation & accuracy check:**
   - The battle timer, and the draw or win by time that it brings.
   - The results screen after the verdict (`RESULT.iggy`).
-  - What the fighters say during the ending. In the reference video the loser cries out (cue 57 of its voice bank) and the winner speaks (cue 68). The game's battle dialogue starts lines by events (`0x1400653c0`, `0x14004e100`, not decompiled); it is a system of its own.
+  - What the fighters say before and after the fight is in (`toki-formats/src/event_voice.rs`, `toki-audio/src/talk.rs`; `Battle::SpecialEventVoice`, exe `0x140194170` to `0x140196500`, not decompiled). `special_event_voice.sev` lists the lines by speaker, costume, opponent and occasion, and each machine picks its own at random. Differences: in the one recording at hand each line starts 7 to 8 ticks sooner than the file says; the cry after a KO has a measured delay (35 ticks into the slow motion), because what the game waits for is not known; the mouths don't move; transformed fighters would have lines of their own.
   - Online, the game mostly skips the entrance. The engine keeps it.
   - The beginnings of quests, which are different sequences.
   - The loading sequence with the portraits (`DemoLoading`) is left out on purpose, as is the half second of the entrance that the game spends behind it.

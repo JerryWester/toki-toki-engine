@@ -180,9 +180,9 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ### 3A. Battle flow (Ready/Go and results need 3C)
 - Battles have the sequences before and after the fight (`toki-sim/src/demo.rs`),
   and a menu with a rematch after them. Training mode has neither.
-- Missing: the battle timer, the results screen, the voice lines of the ending,
-  and the sequences that begin quests (`PLACEHOLDERS.md` 1.6). Jerry doesn't
-  want the loading screen with the portraits.
+- Missing: the battle timer, the results screen, and the sequences that begin
+  quests (`PLACEHOLDERS.md` 1.6). Jerry doesn't want the loading screen with
+  the portraits.
 
 ### 3F. Stage destruction (needs the 2A corrections)
 - `NeStageBreak`, breakable objects and the debris chunks (`PLACEHOLDERS.md`

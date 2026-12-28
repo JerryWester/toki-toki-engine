@@ -18,6 +18,7 @@ use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
 use crate::plan::BattleBanks;
+use crate::talk::Talker;
 
 /// Cues of the battle bank that the engine's code asks for (`MobShareState*`).
 mod cue {
@@ -159,6 +160,7 @@ pub struct BattleSound {
     /// Hits that were heard, by hit and victim, and shots' sounds.
     hits: VecDeque<(u64, u32, usize)>,
     shots: VecDeque<(u64, ShotSound)>,
+    talker: Talker,
     random: u32,
 }
 
@@ -174,6 +176,7 @@ impl BattleSound {
             last_tick: None,
             hits: VecDeque::new(),
             shots: VecDeque::new(),
+            talker: Talker::default(),
             random: 0x2545_f491,
         }
     }
@@ -213,6 +216,7 @@ impl BattleSound {
             .collect();
         self.hits.clear();
         self.shots.clear();
+        self.talker.stop();
         self.last_tick = None;
         self.locks = None;
     }
@@ -291,6 +295,11 @@ impl BattleSound {
             }
         }
         self.note_locks(world, listener);
+        if world.demo.as_ref().is_some_and(|d| d.clears_the_stage()) {
+            self.fighters.values().for_each(Watched::silence);
+        }
+        self.talker
+            .note_tick(world, listener, &self.banks, &self.player);
     }
 
     /// `Mob::Func0E2620`: the sound of each hit that landed.

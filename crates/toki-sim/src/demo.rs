@@ -22,6 +22,8 @@ const FLOATS: i32 = 0xc8;
 /// Ticks before the controls count.
 pub const INTRO_TICKS: usize =
     (Step::Entrance.ticks() + Step::Ready.ticks() + Step::Go.ticks()) as usize;
+/// The game's entrance has gone on for this long before the picture shows.
+pub const INTRO_LEAD: u32 = 30;
 /// Ticks into the entrance after which the view goes over to that of the
 /// fight, and for how long (`CameraSystem::FLAG_LEAVE_DEFAULT`).
 pub(crate) const VIEW_LEAVES: u32 = 168;
@@ -155,8 +157,8 @@ impl Demo {
     /// Whether the controls move the fighters.
     fn has_controls(&self) -> bool {
         // Online nobody is put back, and they stay in control.
-        let is_placed = self.step >= Step::Placed && self.ending == Ending::Full;
-        !self.is_intro() && !is_placed
+        let is_reset = self.step >= Step::White && self.ending == Ending::Full;
+        !self.is_intro() && !is_reset
     }
 
     /// How white the screen is, 0 to 1.
@@ -206,6 +208,13 @@ impl Demo {
     /// Whether the screen is white, with the fighters where the fight left them.
     pub(crate) fn is_white(&self) -> bool {
         self.step == Step::White
+    }
+
+    /// Whether this is the tick in which all that is left of the fight ends,
+    /// behind the white screen (`MainSystem::ResetRound`): attacks, effects,
+    /// and the sounds of the fighters.
+    pub fn clears_the_stage(&self) -> bool {
+        self.step == Step::White && self.ticks == 1
     }
 
     /// Whether this is the tick that puts the fighters back.
@@ -299,6 +308,12 @@ impl BattleWorld {
         }
         if before == Step::Ko && demo.step != Step::Ko {
             demo.winner = self.last_team_standing();
+        }
+        if demo.clears_the_stage() {
+            self.shots.clear();
+            for fighter in &mut self.fighters {
+                fighter.change_state(MobStateId::Fw);
+            }
         }
         if demo.places() {
             self.place_for_result(&demo);
@@ -582,6 +597,30 @@ mod tests {
         let (near, far) = (view(Vec3::ZERO), view(Vec3::X * 8.0));
         for off in [far.position - near.position, far.interest - near.interest] {
             assert!((off.length() - 0.12).abs() < 0.02 && off.x > 0.1, "{off}");
+        }
+    }
+
+    #[test]
+    fn the_white_screen_ends_what_the_winner_was_doing() {
+        let mut world = fight(Ending::Full);
+        world.step(&[]);
+        world.fighters[0].change_state(MobStateId::Guard);
+        knock_out(&mut world, 1);
+        while step(&world) != Step::White {
+            assert!(!world.demo.as_ref().unwrap().clears_the_stage());
+            world.step(&[]);
+        }
+        assert!(world.demo.as_ref().unwrap().clears_the_stage());
+        // The button is still held, but it no longer counts.
+        let guard = PlayerInput {
+            buttons: crate::pad_buttons::LB,
+            ..Default::default()
+        };
+        while step(&world) < Step::Result {
+            let state = world.fighters[0].state.id;
+            let is_idle = matches!(state, MobStateId::Fw | MobStateId::ShootingFw);
+            assert!(is_idle, "{state:?}");
+            world.step(&[guard; 2]);
         }
     }
 

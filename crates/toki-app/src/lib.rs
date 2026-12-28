@@ -921,7 +921,8 @@ impl App {
             }
         }
         self.mouse_dragging = false;
-        let is_paused = self.is_paused();
+        // The menu after a fight lets the winner finish the sentence.
+        let is_paused = self.is_paused() && !self.world.is_over();
         self.sound.battle.player().hold(is_paused);
     }
 
