@@ -14,6 +14,7 @@
 //! toki-cpk nsk <path.nsk>
 //! toki-cpk bac <path.bac> [entry_id]...
 //! toki-cpk bcm <path.bcm> [parent_idx | plays <bac_id>...]
+//! toki-cpk fight <CODE> <CODE> [seconds] [seed]
 //! toki-cpk moves <CODE> <distance> <script>...
 //! toki-cpk stage [code]
 //! toki-cpk collision [CODE]...
@@ -31,13 +32,20 @@
 //! toki-cpk ems <path.ems> [node [frame]]
 //! toki-cpk effects <path.eepk> [effect_id]...
 //! toki-cpk craters [path_prefix]
+//! toki-cpk ai <mode | path.bai | path.bas> [section]
+//! toki-cpk ai uses <section>...
 //! ```
 
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::Arc;
 
+use toki_formats::ai::{
+    AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRule, AiRules, AiSettings, COMMON_RULES_PATH,
+    COMMON_SECTION,
+};
 use toki_formats::bcs::Bcs;
 use toki_formats::bsa::BsaFile;
 use toki_formats::camera::{
@@ -57,6 +65,7 @@ use toki_formats::msg::MsgFile;
 use toki_formats::skill::{
     CUSTOM_SKILL_PATH, CustomSkillFile, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
 };
+use toki_sim::{BacSet, BcmSet};
 
 const DEFAULT_CPK: &str = "orig/data.cpk";
 
@@ -700,6 +709,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_collision(&mut cpk, &code)?;
             }
         }
+        Some("ai") => print_ai(&mut cpk, &args[1..])?,
+        Some("fight") => report_fight(&mut cpk, &args[1..])?,
         Some("moves") => {
             let [code, distance, script @ ..] = &args[1..] else {
                 return Err(MOVES_USAGE.into());
@@ -2255,24 +2266,14 @@ fn report_shots(
     Ok(())
 }
 
-/// Plays a button script with a character's own files on flat ground, and
-/// prints every action the fighter goes through: when, where and how fast.
-fn report_moves(
+/// A character's commands and moves.
+fn load_fighter(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
-    distance: f32,
-    script: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::Arc;
-
-    use glam::Vec3;
-    use toki_formats::camera::{CAMERA_PATH, CameraTable, camera_ids};
+) -> Result<(Arc<BcmSet>, Arc<BacSet>), Box<dyn std::error::Error>> {
     use toki_formats::{bac::BacFile, bcm::BcmFile, bdm::BdmFile, ean::Ean, esk::Esk};
+    use toki_sim::Rig;
     use toki_sim::mob_action::{AnimBank, slot};
-    use toki_sim::{
-        BacSet, BattleWorld, BcmSet, CameraOptions, CameraParams, CameraStage, CameraStick,
-        CameraSystem, FlickAssist, Homebrew, PadLayout, Rig, script,
-    };
 
     let files = CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code);
     let bcm = BcmFile::parse(&cpk.read(&files.bcm)?)?;
@@ -2306,7 +2307,123 @@ fn report_moves(
         }
     }
     bac.rig = Some(rig);
+    Ok((Arc::new(bcm), Arc::new(bac)))
+}
 
+const FIGHT_USAGE: &str =
+    "usage: fight <CODE> <CODE> [seconds] [seed] [mode or -section] [mode or -section]
+  Two computer players on flat ground. The first may be - for one that stands still.";
+
+/// Has the AI of two characters fight, and prints every order and state.
+fn report_fight(
+    cpk: &mut CpkReader<BufReader<File>>,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::ai::{
+        AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRules, AiSettings, COMMON_RULES_PATH,
+    };
+    use toki_sim::ai::festival_mode;
+    use toki_sim::{AiChoice, AiData, BattleWorld, HEALTH_SHOWN, PlayerInput, Simulation};
+
+    let [one, two, rest @ ..] = args else {
+        return Err(FIGHT_USAGE.into());
+    };
+    let number = |i: usize, or: i32| rest.get(i).map_or(Ok(or), |v| v.parse::<i32>());
+    let (seconds, seed) = (number(0, 60)?, number(1, 1)?);
+    let common = Arc::new(AiRules::parse(&cpk.read(COMMON_RULES_PATH)?)?);
+    let modes = Arc::new(AiModes::parse(&cpk.read(AI_TABLE_PATH)?)?);
+    let settings = Arc::new(AiSettings::parse(&cpk.read(AI_SETTING_PATH)?)?);
+    let models = cpk.read(CHARA_MODEL_PATH)?;
+
+    let mut world = BattleWorld::new_training_arena();
+    world.init_positions(false, |_| None);
+    world.reseed(seed as u32);
+    for (i, code) in [one, two].into_iter().enumerate() {
+        let is_idle = code == "-";
+        let code = if is_idle { "GOK" } else { code };
+        let (bcm, bac) = load_fighter(cpk, code)?;
+        let model = chara_model_spec(&models, code)?.ok_or("no such character")?;
+        let (stats, setting) = battle_stats(cpk, model.id)?;
+        let own = AiRules::parse(&cpk.read(&CharaFiles::find(&models, code).bai)?)?;
+        let f = &mut world.fighters[i];
+        f.set_bcm(bcm);
+        f.set_bac(bac);
+        f.set_stats(&stats, &setting);
+        f.ai_data = Some(Arc::new(AiData {
+            own,
+            common: common.clone(),
+            modes: modes.clone(),
+            settings: settings.clone(),
+            festival: festival_mode(code),
+        }));
+        let choice = match number(2 + i, 0)? {
+            section @ ..0 => AiChoice::Section(-section),
+            mode => AiChoice::Mode(mode),
+        };
+        world.set_ai(i, (!is_idle).then_some(choice));
+    }
+
+    let mut last = [None::<(i32, _, _)>; 2];
+    let mut orders = BTreeMap::<_, [u32; 2]>::new();
+    let mut states = BTreeMap::<_, [u32; 2]>::new();
+    let mut hits = [0; 2];
+    for _ in 0..seconds * 60 {
+        world.advance(&[PlayerInput::default(); 2]);
+        for hit in &world.resolved_hits {
+            hits[1 - hit.victim] += 1;
+        }
+        let distance = (world.fighters[1].position - world.fighters[0].position).length();
+        for (i, f) in world.fighters.iter().enumerate() {
+            let order = f.ai.as_ref().map_or(0, |ai| ai.order());
+            let now = (order, f.state.id, f.mob_action.action_id());
+            states.entry(f.state.id.name()).or_default()[i] += 1;
+            if last[i].is_none_or(|(o, ..)| o != order) {
+                orders.entry(order).or_default()[i] += 1;
+            }
+            if last[i] != Some(now) {
+                last[i] = Some(now);
+                println!(
+                    "{:5} {i} {code} mode {} order {order:3} {:14} action {:5} at {distance:5.1} m, \
+                     {:4.1} up, hp {:.0} ki {:.0} stamina {:.0}",
+                    world.tick,
+                    f.ai.as_ref().map_or(-1, |ai| ai.mode()),
+                    f.state.id.name(),
+                    now.2,
+                    f.altitude(),
+                    f.health * HEALTH_SHOWN,
+                    f.ki,
+                    f.stamina,
+                    code = [one, two][i],
+                );
+            }
+        }
+        if world.fighters.iter().any(|f| f.stats.ko) {
+            println!("{:5} KO", world.tick);
+            break;
+        }
+    }
+    println!("hits landed: {hits:?}");
+    println!("times an order began: {orders:?}");
+    println!("ticks in a state: {states:?}");
+    Ok(())
+}
+
+/// Plays a button script with a character's own files on flat ground, and
+/// prints every action the fighter goes through: when, where and how fast.
+fn report_moves(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    distance: f32,
+    script: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use glam::Vec3;
+    use toki_formats::camera::{CAMERA_PATH, CameraTable, camera_ids};
+    use toki_sim::{
+        BattleWorld, CameraOptions, CameraParams, CameraStage, CameraStick, CameraSystem,
+        FlickAssist, Homebrew, PadLayout, script,
+    };
+
+    let (bcm, bac) = load_fighter(cpk, code)?;
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None);
     world.arena_radius = 1000.0;
@@ -2316,7 +2433,6 @@ fn report_moves(
             (f.lock_on, f.is_played) = (None, true);
         }
     }
-    let (bcm, bac) = (Arc::new(bcm), Arc::new(bac));
     for f in &mut world.fighters {
         f.set_bcm(Arc::clone(&bcm));
         f.set_bac(Arc::clone(&bac));
@@ -2943,4 +3059,79 @@ fn print_emo(emo: &EmoFile) {
             }
         }
     }
+}
+
+/// What an AI mode does, or the rules of a file.
+fn print_ai(
+    cpk: &mut CpkReader<BufReader<File>>,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: ai <mode | path.bai | path.bas> [section] | uses <section>...";
+    let what = args.first().ok_or(USAGE)?;
+    let print_rule = |r: &AiRule| {
+        let conditions: Vec<String> = (r.conditions.iter())
+            .filter(|c| c.kind != -1)
+            .map(|c| format!("{}:c{}({})", c.who, c.kind, c.value))
+            .collect();
+        println!(
+            "  {:8} {}{} t{:<3} w{:<4} o{:<3} {:?} {:?} pause {} list +{} -{} after {} cd {}#{}  {}",
+            r.name,
+            if r.interrupts { "I" } else { "." },
+            if r.is_disabled { "X" } else { "." },
+            r.table,
+            r.weight,
+            r.order,
+            r.ints,
+            r.floats,
+            r.pause,
+            r.adds,
+            r.removes,
+            r.adds_after,
+            r.cooldown,
+            r.cooldown_id,
+            conditions.join(" ")
+        );
+    };
+    if what == "uses" {
+        let common = AiRules::parse(&cpk.read(COMMON_RULES_PATH)?)?;
+        let mut conditions: BTreeMap<i32, usize> = BTreeMap::new();
+        let mut orders: BTreeMap<i32, usize> = BTreeMap::new();
+        for section in &args[1..] {
+            let index = section.parse::<i32>()? - COMMON_SECTION;
+            for rule in common.section(index).ok_or("no such section")? {
+                *orders.entry(rule.order).or_default() += 1;
+                for c in &rule.conditions {
+                    *conditions.entry(c.kind).or_default() += 1;
+                }
+            }
+        }
+        println!("orders {orders:?}\nconditions {conditions:?}");
+        return Ok(());
+    }
+    if let Ok(id) = what.parse::<i32>() {
+        let modes = AiModes::parse(&cpk.read(AI_TABLE_PATH)?)?;
+        let settings = AiSettings::parse(&cpk.read(AI_SETTING_PATH)?)?;
+        let mode = modes.get(id).ok_or("no such mode")?;
+        for (i, s) in mode.situations.iter().enumerate() {
+            if (s.section, s.targets, s.setting) != (-1, -1, -1) {
+                println!("{i:2} {s:?} {:?}", settings.get(s.setting));
+            }
+        }
+        return Ok(());
+    }
+    let data = cpk.read(what)?;
+    let rules = if what.ends_with(".bas") {
+        AiRules::parse_skill(&data)?
+    } else {
+        AiRules::parse(&data)?
+    };
+    let only: Option<usize> = args.get(1).map(|s| s.parse()).transpose()?;
+    for (i, section) in rules.sections.iter().enumerate() {
+        if only.is_some_and(|o| o != i) {
+            continue;
+        }
+        println!("section {i}: {} rules", section.len());
+        section.iter().for_each(print_rule);
+    }
+    Ok(())
 }

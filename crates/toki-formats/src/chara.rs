@@ -113,6 +113,8 @@ pub struct CharaDef {
     pub cam_ean: Option<String>,
     /// `CMN/CMN.cam.ean`: cameras every character's moves use.
     pub cmn_cam_ean: Option<String>,
+    /// The `.bai`: how a computer plays the character.
+    pub bai: Option<String>,
     /// The skills of the costume, by slot. [`Self::resolve`] leaves them empty;
     /// [`crate::skill::CustomSkillFile::resolve`] lists them.
     pub skills: [Option<SkillDef>; crate::skill::SLOT_COUNT],
@@ -140,6 +142,7 @@ impl CharaDef {
             bac,
             bcm,
             bdm,
+            bai,
             ..
         } = files;
         if !exists(&esk) {
@@ -173,6 +176,7 @@ impl CharaDef {
             cmn_shot_bdm: exists(CMN_SHOT_BDM_PATH).then(|| CMN_SHOT_BDM_PATH.to_owned()),
             cam_ean: exists(&cam_ean).then_some(cam_ean),
             cmn_cam_ean: exists(&cmn_cam_ean).then_some(cmn_cam_ean),
+            bai: exists(&bai).then_some(bai),
             skills: Default::default(),
             parts,
         })
@@ -216,6 +220,7 @@ impl CharaDef {
             &self.cmn_shot_bdm,
             &self.cam_ean,
             &self.cmn_cam_ean,
+            &self.bai,
         ]
         .into_iter()
         .flatten()
@@ -545,6 +550,8 @@ pub struct CharaAsset {
     /// Parsed `{code}.cam.ean` and `CMN.cam.ean` (cameras of moves).
     pub cam_ean: Option<Ean>,
     pub cmn_cam_ean: Option<Ean>,
+    /// The parsed `.bai`.
+    pub bai: Option<crate::ai::AiRules>,
     /// The skills of the costume, by slot.
     pub skills: [Option<SkillAsset>; crate::skill::SLOT_COUNT],
     pub draws: Vec<CharaDraw>,
@@ -906,6 +913,11 @@ pub fn build_character<'a>(
     let tail_ean = parse_ean(def.tail_ean.as_deref());
     let cam_ean = parse_ean(def.cam_ean.as_deref());
     let cmn_cam_ean = parse_ean(def.cmn_cam_ean.as_deref());
+    let bai = def.bai.as_deref().and_then(|path| {
+        crate::ai::AiRules::parse(files(path)?)
+            .inspect_err(|err| warnings.push(format!("{path}: {err}")))
+            .ok()
+    });
     let skills = std::array::from_fn(|slot| {
         let skill = def.skills[slot].as_ref()?;
         Some(skill.load(files, &mut warnings))
@@ -932,6 +944,7 @@ pub fn build_character<'a>(
         cmn_shot_bdm,
         cam_ean,
         cmn_cam_ean,
+        bai,
         skills,
         draws,
         textures,

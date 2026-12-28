@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn the_training_settings_count_once_their_page_closes() {
-        use toki_sim::{CpuStatus, HealthRule};
+        use toki_sim::{AiStrength, CpuStatus, HealthRule};
         let mut menu = pause_menu(true);
         menu.hover(Some(2));
         tap(&mut menu, KeyCode::Enter);
@@ -680,7 +680,10 @@ mod tests {
             tap(&mut menu, KeyCode::KeyS);
         }
         tap(&mut menu, KeyCode::KeyA);
-        assert_eq!(menu.settings.training.cpu, CpuStatus::ZVanish);
+        assert_eq!(
+            menu.settings.training.cpu,
+            CpuStatus::Ai(AiStrength::Festival)
+        );
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::KeyD);
         assert!(!menu.settings.training.cpu_recovery);

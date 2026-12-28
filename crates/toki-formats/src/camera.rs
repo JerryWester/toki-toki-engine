@@ -238,6 +238,8 @@ pub struct CharaFiles {
     pub bac: String,
     pub bcm: String,
     pub bdm: String,
+    /// The rules of its AI.
+    pub bai: String,
 }
 
 impl CharaFiles {
@@ -269,6 +271,7 @@ impl CharaFiles {
             cam_ean: base(0x38) + ".cam.ean",
             bac: base(0x3C) + "_PLAYER.bac",
             bcm: base(0x40) + "_PLAYER.bcm",
+            bai: base(0x44) + ".bai",
             // Not every entry names it. The one beside the actions is a guess
             // that fits where the files are.
             bdm: base(if has_bdm { 0x50 } else { 0x3C }) + "_PLAYER.bdm",
@@ -338,7 +341,14 @@ mod tests {
         let mut d = header(b"#CMS", 0, 1, end);
         put(&mut d, 0x0C, 16);
         d[20..23].copy_from_slice(b"CL4");
-        for (field, name) in [(0x20, 1), (0x24, 12), (0x38, 1), (0x3C, 12), (0x40, 12)] {
+        for (field, name) in [
+            (0x20, 1),
+            (0x24, 12),
+            (0x38, 1),
+            (0x3C, 12),
+            (0x40, 12),
+            (0x44, 1),
+        ] {
             put(&mut d, 16 + field, end as i32 + name);
         }
         d.extend(names);
@@ -350,6 +360,7 @@ mod tests {
         assert_eq!(files.bac, "data/chara/CL4/CL4_PLAYER.bac");
         assert_eq!(files.bcm, "data/chara/CL4/CL4_PLAYER.bcm");
         assert_eq!(files.bdm, "data/chara/CL4/CL4_PLAYER.bdm");
+        assert_eq!(files.bai, "data/chara/CL3/CL3.bai");
         // The fields of an unknown character follow its code.
         let other = CharaFiles::find(&d, "ABC");
         assert_eq!(other.bcs, "data/chara/ABC/ABC.bcs");

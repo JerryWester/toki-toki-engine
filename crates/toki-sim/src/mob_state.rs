@@ -1081,18 +1081,23 @@ impl Fighter {
     /// `CanEnterGuard` (0x140118940): cannot guard while stamina-broken.
     fn can_enter_guard(&self) -> bool {
         !self.stats.is_stamina_broken()
+            && !self.ai_control.is_some_and(|ai| ai.blocks_guard())
             && self.has_share_action(pick(cmn::GUARD_START, self.in_air()))
             && self.command.is_guard_held()
     }
 
     /// `CanEnterJumpHeld` (0x1401189f0).
     fn can_enter_jump_held(&self) -> bool {
-        !self.super_chord_held() && self.command.is_ascend_held()
+        !self.super_chord_held() && !self.ai_blocks_jump() && self.command.is_ascend_held()
     }
 
     /// `CanEnterJumpPressed` (0x140118ab0).
     fn can_enter_jump_pressed(&self) -> bool {
-        !self.super_chord_held() && self.command.is_ascend_pressed()
+        !self.super_chord_held() && !self.ai_blocks_jump() && self.command.is_ascend_pressed()
+    }
+
+    fn ai_blocks_jump(&self) -> bool {
+        self.ai_control.is_some_and(|ai| ai.blocks_jump())
     }
 
     /// `CheckMovementTransition` (0x14011b510). `check_current` also allows

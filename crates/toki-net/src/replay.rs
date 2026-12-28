@@ -12,15 +12,17 @@ use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
 use toki_sim::demo::INTRO_TICKS;
-use toki_sim::{BattleWorld, CameraStick, Ending, PlayerInput, Simulation};
+use toki_sim::{AiChoice, BattleWorld, CameraStick, Ending, PlayerInput, Simulation};
 
 use crate::PLAYERS;
 use crate::setup::{Controls, WireControls, sim_fingerprint};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 4;
-/// The last version, which knew no beginning and end.
+const VERSION: u16 = 5;
+/// The last version without computer players.
+const VERSION_WITHOUT_AI: u16 = 4;
+/// The last one that knew no beginning and end either.
 const VERSION_WITHOUT_DEMO: u16 = 3;
 /// Magic, version and the setup's length.
 const PREFIX_SIZE: usize = MAGIC.len() + 2 + 4;
@@ -45,10 +47,15 @@ pub struct ReplaySetup {
     /// How the battle ends, if it has a beginning and an end. The recording
     /// starts with the first tick whose inputs count.
     pub ending: Option<Ending>,
+    /// The fighters that a computer plays, and how. Their inputs are not used.
+    pub ai: [Option<AiChoice>; PLAYERS],
 }
 
 /// What [`WireReplaySetup::ending`] can be, by its number.
 const ENDINGS: [Option<Ending>; 3] = [None, Some(Ending::Full), Some(Ending::Online)];
+
+/// In [`WireReplaySetup::ai`]: a player plays this fighter.
+const NO_AI: (u8, i32) = (u8::MAX, 0);
 
 #[derive(Serialize, Deserialize)]
 struct WireReplaySetup {
@@ -59,6 +66,8 @@ struct WireReplaySetup {
     controls: [WireControls; PLAYERS],
     /// Index into [`ENDINGS`].
     ending: u8,
+    /// [`AiChoice::to_bits`], or [`NO_AI`].
+    ai: [(u8, i32); PLAYERS],
 }
 
 impl ReplaySetup {
@@ -71,6 +80,11 @@ impl ReplaySetup {
         world.reseed(self.seed);
         if let Some(ending) = self.ending {
             world.begin_demo(ending);
+        }
+        for (index, ai) in self.ai.iter().enumerate() {
+            if ai.is_some() {
+                world.set_ai(index, *ai);
+            }
         }
     }
 }
@@ -166,6 +180,7 @@ impl<W: Write> Recorder<W> {
             ending: (ENDINGS.iter())
                 .position(|e| *e == setup.ending)
                 .expect("ENDINGS lists every ending") as u8,
+            ai: setup.ai.map(|ai| ai.map_or(NO_AI, AiChoice::to_bits)),
         };
         let body = bincode::serialize(&wire).expect("a setup always serializes");
         out.write_all(&MAGIC)?;
@@ -217,7 +232,7 @@ impl Replay {
             return Err(ReplayError::NotAReplay);
         }
         let version = u16::from_le_bytes(take(&mut rest));
-        if ![VERSION, VERSION_WITHOUT_DEMO].contains(&version) {
+        if !(VERSION_WITHOUT_DEMO..=VERSION).contains(&version) {
             return Err(ReplayError::Version(version));
         }
         let setup_size = u32::from_le_bytes(take(&mut rest)) as usize;
@@ -227,6 +242,10 @@ impl Replay {
         let mut setup = setup.to_vec();
         if version == VERSION_WITHOUT_DEMO {
             setup.push(0);
+        }
+        if version <= VERSION_WITHOUT_AI {
+            let none = bincode::serialize(&[NO_AI; PLAYERS]).expect("numbers always serialize");
+            setup.extend(none);
         }
         let wire: WireReplaySetup =
             bincode::deserialize(&setup).map_err(|_| ReplayError::NotAReplay)?;
@@ -238,6 +257,12 @@ impl Replay {
         let [Some(p1), Some(p2)] = wire.controls.each_ref().map(Controls::from_wire) else {
             return Err(ReplayError::NotAReplay);
         };
+        let mut ai = [None; PLAYERS];
+        for (ai, bits) in ai.iter_mut().zip(wire.ai) {
+            if bits != NO_AI {
+                *ai = Some(AiChoice::from_bits(bits).ok_or(ReplayError::NotAReplay)?);
+            }
+        }
         let (records, _cut_off) = records.as_chunks::<RECORD_SIZE>();
         Ok(Self {
             setup: ReplaySetup {
@@ -246,6 +271,7 @@ impl Replay {
                 player,
                 controls: [p1, p2],
                 ending,
+                ai,
             },
             ticks: records.iter().map(ReplayTick::from_bytes).collect(),
             same_sim: wire.sim == sim_fingerprint(),

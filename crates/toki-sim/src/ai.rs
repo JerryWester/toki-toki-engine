@@ -1,0 +1,627 @@
+//! The battle AI: it plays a fighter by pressing the buttons of its
+//! [`Command`] and tilting its stick, as a player would.
+//!
+//! What it does comes from the game's rule files ([`toki_formats::ai`]). A rule
+//! names an order, up to three conditions and a weight. Whenever the fighter is
+//! free, one of the rules that apply is drawn by weight ([`choice`]), and a
+//! behaviour then carries the order out over several ticks: [`attack`],
+//! [`combo`], [`moves`] or [`skill`]. Some rules may also interrupt an order.
+//!
+//! Ported from the decomp's `BattleAI`, `IAiBehavior` and `AIBehavior*`. The
+//! choice of orders is missing there and was read from `DBXV2.exe`
+//! (0x140070dc0, 0x1400745d0, 0x140075720); addresses are given where that is
+//! so. What the game calls seconds in the AI's memory are frames, 60 per
+//! second, and so are the times here.
+//!
+//! Left out, because the sim has none of it: teams, giants, transformations,
+//! limit bursts, dragon balls and other quest goals.
+//!
+//! [`Command`]: crate::Command
+
+use std::sync::Arc;
+
+use glam::Vec3;
+use toki_formats::ai::{AiModes, AiRules, AiSetting, AiSettings, COMMON_SECTION};
+
+use crate::checksum::{Checksum, StateHasher};
+use crate::fighter::Fighter;
+use crate::input::{PlayerInput, buttons};
+use crate::mob_state::MobStateId;
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
+
+mod attack;
+mod choice;
+mod combo;
+mod conditions;
+mod memory;
+mod moves;
+mod skill;
+
+use choice::Behavior;
+use memory::Memory;
+
+/// The files the AI of one character plays by. Static data, shared between
+/// snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct AiData {
+    /// The character's own `.bai`.
+    pub own: AiRules,
+    /// `CMN.bai`.
+    pub common: Arc<AiRules>,
+    pub modes: Arc<AiModes>,
+    pub settings: Arc<AiSettings>,
+    /// The mode that plays this character's best, see [`festival_mode`].
+    pub festival: i32,
+}
+
+/// How strong a computer opponent is, and how it fights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiChoice {
+    /// An AI mode of `ai_table.ait`. Mode 0 is what battles outside of quests
+    /// use: the character's own rules go by the enemy's level.
+    Mode(i32),
+    /// This section of the rules, whatever the mode says, with the default
+    /// setting. Training mode has its strengths this way.
+    Section(i32),
+}
+
+impl AiChoice {
+    /// Both parts as one number, for the checksum and for recordings.
+    pub fn to_bits(self) -> (u8, i32) {
+        match self {
+            Self::Mode(id) => (0, id),
+            Self::Section(id) => (1, id),
+        }
+    }
+
+    pub fn from_bits((kind, id): (u8, i32)) -> Option<Self> {
+        match kind {
+            0 => Some(Self::Mode(id)),
+            1 => Some(Self::Section(id)),
+            _ => None,
+        }
+    }
+}
+
+/// The mode that has a computer play the character's best in the 1-on-1
+/// battles of the Festival of Universes.
+pub fn festival_mode(code: &str) -> i32 {
+    match code {
+        "STN" => 666,
+        "SIG" => 778,
+        _ => 777,
+    }
+}
+
+/// What a fighter's commands and states have to know about its computer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AiControl {
+    /// An order has cut another one short, which lets it cancel nearly every
+    /// action (`BattleAIQueue::m_unk1c`).
+    pub interrupts: bool,
+    /// It holds a charged blow (`Mob +0x78 & 0x4000`).
+    is_charging: bool,
+    order: i32,
+}
+
+impl AiControl {
+    /// These press the jump button for something else (`CanEnterJumpHeld`).
+    pub fn blocks_jump(self) -> bool {
+        self.is_charging || matches!(self.order, 98 | 5 | 11)
+    }
+
+    /// `CanEnterGuard`.
+    pub fn blocks_guard(self) -> bool {
+        self.order == 4
+    }
+}
+
+/// Buttons that the AI presses in turn to get out of something
+/// (0x14008d6b0).
+const STRUGGLE: u32 = 0x7_003F;
+const STRUGGLE_TICKS: f32 = 8.0;
+
+/// What a fighter was doing one tick ago (`BattleAI::Watched`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Watched {
+    action: i32,
+    /// `BcmEntry +0x4c` of its command, -1 for none.
+    receiver: i32,
+    was_hit: bool,
+    state: Option<MobStateId>,
+}
+
+impl Default for Watched {
+    fn default() -> Self {
+        Self {
+            action: -1,
+            receiver: -1,
+            was_hit: false,
+            state: None,
+        }
+    }
+}
+
+/// `BattleAI`: the state of a computer player.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BattleAi {
+    choice: AiChoice,
+    memory: Memory,
+    behavior: Option<Behavior>,
+    /// The behaviour has not run yet.
+    is_new: bool,
+    /// A hit ends the current order (`+0x2cc`).
+    ends_on_hit: bool,
+    /// The guard rolls that the current order won (`+0x2d0`, `+0x2d4`).
+    guards: bool,
+    just_guards: bool,
+    /// The last rule came from the table for the time after a combo
+    /// (`+0x2dc`).
+    follows_combo: bool,
+    /// The action that an order interrupted (`+0x364`).
+    interrupted: u32,
+    /// Hits taken, and at which of them it last rolled for a recovery
+    /// (`Mob +0x2730`, `+0x2c8`).
+    hits: u32,
+    rolled_at: u32,
+    /// Percent, instead of the setting's (`+0x328`).
+    recovery: Option<i32>,
+    /// The fighter itself, its target and the first enemy (`+0x2e4`).
+    watched: [Watched; 3],
+    struggle: f32,
+    /// Frames until it looks for a target again.
+    target_pause: u16,
+}
+
+/// Frames between two looks for a target: the first row of
+/// `ai_target_table.ata`, which every mode for a 1-on-1 names.
+const TARGET_PAUSE: u16 = 600;
+
+impl BattleAi {
+    pub fn new(choice: AiChoice) -> Self {
+        Self {
+            choice,
+            memory: Memory::new(match choice {
+                AiChoice::Mode(mode) => mode,
+                // No mode of the table (0x140192ec0).
+                AiChoice::Section(_) => 999,
+            }),
+            behavior: None,
+            is_new: false,
+            ends_on_hit: true,
+            guards: false,
+            just_guards: false,
+            follows_combo: false,
+            interrupted: u32::MAX,
+            hits: 0,
+            rolled_at: 0,
+            recovery: None,
+            watched: Default::default(),
+            struggle: 0.0,
+            target_pause: 0,
+        }
+    }
+
+    pub fn choice(&self) -> AiChoice {
+        self.choice
+    }
+
+    /// The mode it is in now. Mode 0 changes to another one at once.
+    pub fn mode(&self) -> i32 {
+        self.memory.mode
+    }
+
+    /// What it is doing (`BattleAIMemory::m_order`).
+    pub fn order(&self) -> i32 {
+        self.memory.order
+    }
+
+    /// Whether it always recovers from being knocked down, or never does.
+    pub(crate) fn set_recovery(&mut self, recovers: bool) {
+        self.recovery = Some(if recovers { 101 } else { 0 });
+    }
+
+    /// The section of the rules and the setting (0x14007fd30, 0x14007f310).
+    /// Of the situations, a 1-on-1 only has the first.
+    fn section(&self, data: &AiData) -> (i32, i32) {
+        if let AiChoice::Section(section) = self.choice {
+            return (section, 0);
+        }
+        let row = data.modes.get(self.memory.mode).map(|m| m.situations[0]);
+        let or_first = |index: i32| index.max(0);
+        row.map_or((0, 0), |s| (or_first(s.section), or_first(s.setting)))
+    }
+
+    fn setting<'a>(&self, data: &'a AiData) -> Option<&'a AiSetting> {
+        data.settings.get(self.section(data).1)
+    }
+
+    fn rules<'a>(&self, data: &'a AiData) -> &'a [toki_formats::ai::AiRule] {
+        let section = self.section(data).0;
+        let rules = if section >= COMMON_SECTION {
+            data.common.section(section - COMMON_SECTION)
+        } else {
+            data.own.section(section)
+        };
+        rules.unwrap_or_default()
+    }
+
+    /// `BattleAI::vf03`: what it knows, and buttons that do not depend on the
+    /// order. False if nothing else happens on this tick.
+    fn sense(&mut self, data: &AiData, body: &mut Body) -> bool {
+        if body.fighter().stats.ko {
+            return false;
+        }
+        let memory = &mut self.memory;
+        memory.can_go_up = body.can_go_up();
+        memory.can_go_down = body.can_go_down();
+        if body.was_hit(body.me) {
+            self.hits += 1;
+        }
+        memory.tick();
+        if let Some(held) = memory.hold.tick(body.state()) {
+            body.press(held);
+        }
+        // Falls or flies on for long.
+        if matches!(body.action(), 0x51..=0x54 | 200..=203) {
+            let frame = body.action_frame();
+            if frame >= 5 * 60 && frame % 10 == 0 {
+                body.press(buttons::ASCEND);
+                return false;
+            }
+        }
+        if body.state() == MobStateId::Skill && body.receiver(body.me) != VANISH {
+            self.struggle += 1.0;
+            if self.struggle >= STRUGGLE_TICKS {
+                self.struggle = 0.0;
+                let of_skill = skill::buttons_of(self.memory.order);
+                body.press(of_skill.unwrap_or(STRUGGLE));
+            }
+        } else {
+            self.struggle = 0.0;
+        }
+
+        self.look_for_target(body);
+        let ranges = self
+            .setting(data)
+            .map_or([4.0, 10.0, 20.0], |setting| setting.ranges);
+        let memory = &mut self.memory;
+        if memory.situation == -1 {
+            memory.situation = 0;
+            memory.time = memory.limit;
+            memory.stopwatch = 0.0;
+        }
+        memory.look(body, ranges);
+        true
+    }
+
+    /// 0x140082660: takes the nearest enemy now and then. Until then, a
+    /// target that a hit has cost it (`Mob::vf76`) is gone.
+    fn look_for_target(&mut self, body: &mut Body) {
+        use MobStateId::{LockSkill, LockSkillDamage, Skill};
+        if self.target_pause > 0 {
+            self.target_pause -= 1;
+        } else if !matches!(body.state(), Skill | LockSkill | LockSkillDamage) {
+            self.target_pause = TARGET_PAUSE;
+            let me = body.me;
+            body.world.fighters[me].lock_on = body.world.nearest_enemy(me);
+            body.target = body.world.lock_target_of(me);
+        }
+    }
+
+    /// `BattleAI::vf02`, after the choice of an order.
+    fn watch(&mut self, body: &Body) {
+        for who in 0..self.watched.len() {
+            self.watched[who] = body.who(who as i32).map_or_else(Default::default, |i| {
+                let f = &body.world.fighters[i];
+                Watched {
+                    action: action_of(f),
+                    receiver: body.receiver(i),
+                    was_hit: body.was_hit(i),
+                    state: Some(f.state.id),
+                }
+            });
+        }
+    }
+}
+
+/// `BcmEntry +0x4c` of a Z-Vanish.
+const VANISH: i32 = 7;
+
+/// `MobStateUtil::GetBacId`: the action as the share states count them.
+fn action_of(f: &Fighter) -> i32 {
+    f.mob_action.action_id() - f.mob_action.bac().share_base
+}
+
+/// The fighter that an AI plays, and what it can see.
+struct Body<'a> {
+    world: &'a mut BattleWorld,
+    me: usize,
+    /// The index of the lock-on target.
+    target: Option<usize>,
+    /// The stick, in the world.
+    stick: Vec3,
+}
+
+impl Body<'_> {
+    fn fighter(&self) -> &Fighter {
+        &self.world.fighters[self.me]
+    }
+
+    fn target(&self) -> Option<&Fighter> {
+        self.world.fighters.get(self.target?)
+    }
+
+    /// The index of whom a rule names (`BattleAI::GetWatched`).
+    fn who(&self, who: i32) -> Option<usize> {
+        match who {
+            0 => Some(self.me),
+            1 => self.target,
+            2 => self.first_enemy(),
+            _ => None,
+        }
+    }
+
+    fn first_enemy(&self) -> Option<usize> {
+        let team = self.fighter().team;
+        (self.world.fighters.iter()).position(|f| f.team != team && !f.stats.ko)
+    }
+
+    /// `Command::vf38`.
+    fn press(&mut self, buttons: u32) {
+        self.press_toward(buttons, 0);
+    }
+
+    /// `Command::vf39`: with a direction of the stick.
+    fn press_toward(&mut self, buttons: u32, dir: u32) {
+        let command = &mut self.world.fighters[self.me].command;
+        command.inject_input(buttons, dir);
+    }
+
+    /// `Command::vf40`: tilts the stick towards `way`, whose height does not
+    /// count.
+    fn tilt(&mut self, way: Vec3) {
+        self.stick = Vec3::new(way.x, 0.0, way.z).clamp_length_max(1.0);
+    }
+
+    /// `EmRandom::GetInt() % n`.
+    fn random(&mut self, n: i32) -> i32 {
+        (self.world.rng.next_u32() % n.max(1) as u32) as i32
+    }
+
+    /// `EmRandom::GetFlt`.
+    fn share(&mut self) -> f32 {
+        self.world.rng.next_f32()
+    }
+
+    fn state(&self) -> MobStateId {
+        self.fighter().state.id
+    }
+
+    /// `MobStateUtil::GetBacId`.
+    fn action(&self) -> i32 {
+        action_of(self.fighter())
+    }
+
+    /// Counts the actions, so that the same one again is another number.
+    fn action_serial(&self) -> u32 {
+        self.fighter().mob_action.starts()
+    }
+
+    fn action_frame(&self) -> i32 {
+        self.fighter().mob_action.frame() >> 16
+    }
+
+    /// The kind of the command that a fighter carries out, -1 for none.
+    fn receiver(&self, index: usize) -> i32 {
+        let entry = self.world.fighters[index].command.current_entry();
+        entry.map_or(-1, |e| e.receiver_type)
+    }
+
+    /// `Command::vf37` for any of these categories.
+    fn can_cancel(&self, categories: &[u32]) -> bool {
+        let f = self.fighter();
+        let view = f.mob_view();
+        (categories.iter()).any(|&c| f.command.can_cancel_category(c, false, &view))
+    }
+
+    /// 0x1400867c0: nothing plays that has to end first.
+    fn is_free(&self) -> bool {
+        self.fighter().mob_action.is_idle_clip()
+    }
+
+    fn is_interrupting(&self) -> bool {
+        self.fighter().ai_control.is_some_and(|ai| ai.interrupts)
+    }
+
+    fn set_interrupting(&mut self, interrupts: bool) {
+        if let Some(ai) = &mut self.world.fighters[self.me].ai_control {
+            ai.interrupts = interrupts;
+        }
+    }
+
+    /// Whether the jump button makes it jump.
+    fn set_jumps(&mut self, jumps: bool) {
+        if let Some(ai) = &mut self.world.fighters[self.me].ai_control {
+            ai.is_charging = !jumps;
+        }
+    }
+
+    /// `Mob +0x1f30`: hit since the last tick.
+    fn was_hit(&self, index: usize) -> bool {
+        (self.world.resolved_hits.iter()).any(|hit| hit.victim == index)
+    }
+
+    /// The origin of a character in the game, between its feet.
+    fn feet(&self, index: usize) -> Vec3 {
+        self.world.fighters[index].position - Vec3::Y * FIGHTER_HALF_HEIGHT
+    }
+
+    fn own_feet(&self) -> Vec3 {
+        self.feet(self.me)
+    }
+
+    fn is_blocked(&self, from: Vec3, to: Vec3) -> bool {
+        self.world.terrain.blocks_ray(from, to)
+    }
+
+    /// 0x140085e70: nothing is right above the head.
+    fn can_go_up(&self) -> bool {
+        let head = self.own_feet() + Vec3::Y * self.fighter().body.height;
+        let above = head + Vec3::Y * 1.2;
+        above.y < self.fighter().ceiling_height && !self.is_blocked(head, above)
+    }
+
+    /// 0x140085e40: in the air and not about to land.
+    fn can_go_down(&self) -> bool {
+        const LOW: f32 = 0.5;
+        self.fighter().in_air() && self.fighter().altitude() >= LOW
+    }
+
+    /// Whether the last blow that `index` took came from this fighter.
+    fn hit_last(&self, index: usize) -> bool {
+        self.world.fighters[index].stats.last_attacker == Some(self.me)
+    }
+}
+
+impl BattleWorld {
+    /// Lets the computer play the fighter `index`, which has to have
+    /// [`Fighter::ai_data`]; `None` gives it back. Without the files it
+    /// stays as it is.
+    pub fn set_ai(&mut self, index: usize, choice: Option<AiChoice>) {
+        let f = &mut self.fighters[index];
+        f.command.clear_input_ring();
+        f.is_played = false;
+        let choice = choice.filter(|_| f.ai_data.is_some());
+        f.ai = choice.map(|choice| Box::new(BattleAi::new(choice)));
+        f.ai_control = f.ai.is_some().then(AiControl::default);
+        f.perks.auto_guard = false;
+        f.perks.auto_just_guard = false;
+    }
+
+    /// One tick of the computer players, before the fighters move. Returns
+    /// everyone's input. Without `has_controls` they stand still.
+    pub(crate) fn update_ai(
+        &mut self,
+        inputs: &[PlayerInput],
+        has_controls: bool,
+    ) -> Vec<PlayerInput> {
+        let mut inputs = inputs.to_vec();
+        inputs.resize(self.fighters.len(), PlayerInput::default());
+        for (index, input) in inputs.iter_mut().enumerate() {
+            if self.fighters[index].ai.is_some() {
+                *input = if has_controls {
+                    self.update_ai_of(index)
+                } else {
+                    PlayerInput::default()
+                };
+            }
+        }
+        inputs
+    }
+
+    fn update_ai_of(&mut self, index: usize) -> PlayerInput {
+        let f = &mut self.fighters[index];
+        let (Some(data), Some(mut ai)) = (f.ai_data.clone(), f.ai.take()) else {
+            return PlayerInput::default();
+        };
+        let mut body = Body {
+            target: self.lock_target_of(index),
+            world: self,
+            me: index,
+            stick: Vec3::ZERO,
+        };
+        if ai.sense(&data, &mut body) {
+            ai.choose(&data, &mut body);
+            ai.watch(&body);
+        }
+        let stick = body.stick;
+        let f = &mut self.fighters[index];
+        f.perks.auto_guard = ai.guards;
+        f.perks.auto_just_guard = ai.just_guards;
+        if let Some(control) = &mut f.ai_control {
+            control.order = ai.memory.order;
+        }
+        f.ai = Some(ai);
+        tilted(stick)
+    }
+}
+
+/// The stick as far as this into this direction in the world.
+fn tilted(way: Vec3) -> PlayerInput {
+    PlayerInput {
+        stick_y: (way.length() * 127.0 + 0.5) as i8,
+        camera_yaw: math::radians_to_bam16(math::atan2(way.x, way.z)),
+        ..PlayerInput::default()
+    }
+}
+
+impl Checksum for Watched {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            action,
+            receiver,
+            was_hit,
+            state,
+        } = *self;
+        action.checksum(h);
+        receiver.checksum(h);
+        was_hit.checksum(h);
+        state.map(|s| s as u8).checksum(h);
+    }
+}
+
+impl Checksum for AiControl {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            interrupts,
+            is_charging,
+            order,
+        } = self;
+        interrupts.checksum(h);
+        is_charging.checksum(h);
+        order.checksum(h);
+    }
+}
+
+impl Checksum for BattleAi {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            choice,
+            memory,
+            behavior,
+            is_new,
+            ends_on_hit,
+            guards,
+            just_guards,
+            follows_combo,
+            interrupted,
+            hits,
+            rolled_at,
+            recovery,
+            watched,
+            struggle,
+            target_pause,
+        } = self;
+        let (kind, id) = choice.to_bits();
+        kind.checksum(h);
+        id.checksum(h);
+        memory.checksum(h);
+        behavior.checksum(h);
+        is_new.checksum(h);
+        ends_on_hit.checksum(h);
+        guards.checksum(h);
+        just_guards.checksum(h);
+        follows_combo.checksum(h);
+        interrupted.checksum(h);
+        hits.checksum(h);
+        rolled_at.checksum(h);
+        recovery.checksum(h);
+        watched[..].checksum(h);
+        struggle.checksum(h);
+        target_pause.checksum(h);
+    }
+}
+
+#[cfg(test)]
+mod tests;

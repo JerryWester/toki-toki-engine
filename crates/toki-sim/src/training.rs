@@ -8,6 +8,7 @@
 
 use glam::Vec3;
 
+use crate::ai::AiChoice;
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::hit::FROM_BEHIND;
@@ -83,8 +84,33 @@ impl Default for HealthRule {
     }
 }
 
-/// What the opponent does. The game also has four strengths of its battle AI
-/// and a second player, which the engine lacks.
+/// How well the battle AI plays the opponent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiStrength {
+    Weak,
+    Normal,
+    Strong,
+    SuperStrong,
+    /// Not in the game's menu: the way that a character fights in the 1-on-1
+    /// battles of the Festival of Universes.
+    Festival,
+}
+
+impl AiStrength {
+    /// `training_ai.tai`, kind 3: sections of the common rules.
+    fn choice(self, festival: i32) -> AiChoice {
+        match self {
+            Self::Weak => AiChoice::Section(132),
+            Self::Normal => AiChoice::Section(138),
+            Self::Strong => AiChoice::Section(146),
+            Self::SuperStrong => AiChoice::Section(155),
+            Self::Festival => AiChoice::Mode(festival),
+        }
+    }
+}
+
+/// What the opponent does. The game also lets a second player do it, which the
+/// engine lacks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CpuStatus {
     #[default]
@@ -99,11 +125,12 @@ pub enum CpuStatus {
     /// Uses it to get out of combos.
     EvasiveSkill,
     ZVanish,
+    Ai(AiStrength),
 }
 
 impl CpuStatus {
     /// In the order of the game's menu.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::Standing,
         Self::Guard,
         Self::GuardFromStart,
@@ -116,6 +143,11 @@ impl CpuStatus {
         Self::Ultimate(1),
         Self::EvasiveSkill,
         Self::ZVanish,
+        Self::Ai(AiStrength::Weak),
+        Self::Ai(AiStrength::Normal),
+        Self::Ai(AiStrength::Strong),
+        Self::Ai(AiStrength::SuperStrong),
+        Self::Ai(AiStrength::Festival),
     ];
 
     /// `training_ai.tai`: an order comes again after more than this many ticks.
@@ -197,11 +229,19 @@ impl BattleWorld {
             settings,
             ..Training::default()
         });
-        for (index, f) in self.fighters.iter_mut().enumerate() {
+        for index in 0..self.fighters.len() {
             if index != self.player_index {
                 // Nothing of what it did before goes on.
-                f.command.clear_input_ring();
-                f.is_played = false;
+                let festival = (self.fighters[index].ai_data.as_ref()).map_or(0, |ai| ai.festival);
+                let choice = match settings.cpu {
+                    CpuStatus::Ai(strength) => Some(strength.choice(festival)),
+                    _ => None,
+                };
+                self.set_ai(index, choice);
+            }
+            let f = &mut self.fighters[index];
+            if let Some(ai) = &mut f.ai {
+                ai.set_recovery(settings.cpu_recovery);
             }
             if settings.health == HealthRule::Danger && !f.stats.ko {
                 f.health = f.max_health * DANGER;
@@ -232,7 +272,7 @@ impl BattleWorld {
                 gets_up: true,
             };
             f.refill(settings);
-            if is_cpu {
+            if is_cpu && f.ai.is_none() {
                 // The lock-on goes by it.
                 f.is_played = false;
                 *input = self.work_controls(&mut training, index);
@@ -364,14 +404,17 @@ impl Fighter {
     }
 
     /// Knocked down and able to recover (0x140075c02 to 0x140075d55).
-    fn waits_to_recover(&self) -> bool {
+    pub(crate) fn waits_to_recover(&self) -> bool {
+        !self.stats.ko && self.damage.recovery_lock <= 0.0 && self.is_knocked_down()
+    }
+
+    /// In a state that a recovery can end.
+    pub(crate) fn is_knocked_down(&self) -> bool {
         use MobStateId::*;
-        !self.stats.ko
-            && self.damage.recovery_lock <= 0.0
-            && matches!(
-                self.state.id,
-                Bound | Down | DamageAir | FloatDown | BlowDown | SpinDown | LockSkillDamage
-            )
+        matches!(
+            self.state.id,
+            Bound | Down | DamageAir | FloatDown | BlowDown | SpinDown | LockSkillDamage
+        )
     }
 
     /// What the opponent presses next, and for how many ticks (`TRN.bai`).

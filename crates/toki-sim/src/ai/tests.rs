@@ -1,0 +1,275 @@
+use toki_formats::ai::{AiCondition, AiMode, AiRule, AiSituation, SITUATION_COUNT};
+
+use super::*;
+use crate::Simulation;
+use crate::checksum::checksum_of;
+use crate::scenario::demo_brawl;
+use crate::training::{AiStrength, CpuStatus, TrainingSettings};
+
+/// A rule for one order that always applies.
+fn rule(order: i32, ints: [i32; 2]) -> AiRule {
+    AiRule {
+        name: String::new(),
+        interrupts: false,
+        is_disabled: false,
+        conditions: [condition(0, -1, 0); 3],
+        weight: 100,
+        table: 0,
+        order,
+        ints,
+        floats: [-1.0; 3],
+        pause: -1.0,
+        adds: 0,
+        removes: 0,
+        adds_after: 0,
+        cooldown: 0.0,
+        cooldown_id: -1,
+    }
+}
+
+fn condition(who: i32, kind: i32, value: i32) -> AiCondition {
+    AiCondition { who, kind, value }
+}
+
+fn only_if(mut rule: AiRule, who: i32, kind: i32, value: i32) -> AiRule {
+    rule.conditions[0] = condition(who, kind, value);
+    rule
+}
+
+fn setting(guard: i16) -> AiSetting {
+    AiSetting {
+        name: String::new(),
+        ranges: [4.0, 10.0, 20.0],
+        pause: [0, 0],
+        recovery: 100,
+        guard,
+        just_guard: 0,
+    }
+}
+
+/// The files of someone with these rules in mode 0, and these in the common
+/// section 100, which mode 148 uses with a perfect guard.
+fn files(own: Vec<AiRule>, common: Vec<AiRule>) -> AiData {
+    let mode = |id, section, setting| AiMode {
+        id,
+        situations: [AiSituation {
+            section,
+            targets: -1,
+            setting,
+        }; SITUATION_COUNT],
+    };
+    AiData {
+        own: AiRules {
+            sections: vec![own],
+        },
+        common: Arc::new(AiRules {
+            sections: vec![common],
+        }),
+        modes: Arc::new(AiModes {
+            modes: vec![mode(0, 0, 0), mode(148, 100, 1), mode(777, 0, 1)],
+        }),
+        settings: Arc::new(AiSettings {
+            settings: vec![setting(0), setting(100)],
+        }),
+        festival: 777,
+    }
+}
+
+/// Two fighters this far apart, the second with these files.
+fn world(data: AiData, distance: f32) -> BattleWorld {
+    let mut world = demo_brawl();
+    world.arena_radius = 1000.0;
+    let feet = world.fighters[0].position;
+    world.fighters[1].position = feet - Vec3::Z * distance;
+    world.fighters[1].facing = Vec3::Z;
+    world.fighters[0].facing = Vec3::NEG_Z;
+    world.fighters[1].ai_data = Some(Arc::new(data));
+    world
+}
+
+fn run(world: &mut BattleWorld, ticks: usize) {
+    for _ in 0..ticks {
+        world.advance(&[PlayerInput::default(); 2]);
+    }
+}
+
+fn distance(world: &BattleWorld) -> f32 {
+    let [one, two] = &world.fighters[..] else {
+        panic!("two fighters");
+    };
+    one.position.distance(two.position)
+}
+
+#[test]
+fn a_choice_as_numbers() {
+    for choice in [AiChoice::Mode(0), AiChoice::Section(155)] {
+        assert_eq!(AiChoice::from_bits(choice.to_bits()), Some(choice));
+    }
+    assert_eq!(AiChoice::from_bits((2, 0)), None);
+}
+
+#[test]
+fn the_festival_has_two_exceptions() {
+    let modes = ["GOK", "STN", "SIG"].map(festival_mode);
+    assert_eq!(modes, [777, 666, 778]);
+}
+
+/// Level 199 is above every rung of the ladder.
+#[test]
+fn mode_0_goes_by_the_level_of_the_opponent() {
+    let ladder = vec![
+        only_if(rule(1, [130, -1]), 1, 56, 90),
+        only_if(rule(1, [148, -1]), 1, 55, 90),
+    ];
+    let mut world = world(files(ladder, vec![rule(27, [60, -1])]), 10.0);
+    world.set_ai(1, Some(AiChoice::Mode(0)));
+    assert_eq!(world.fighters[1].ai.as_ref().unwrap().mode(), 0);
+    run(&mut world, 3);
+    let ai = world.fighters[1].ai.as_ref().unwrap();
+    assert_eq!((ai.mode(), ai.order()), (148, 27));
+    assert_eq!(ai.choice(), AiChoice::Mode(0));
+    // The new mode has a perfect guard.
+    assert!(world.fighters[1].perks.auto_guard);
+}
+
+#[test]
+fn it_goes_to_its_target_until_that_is_near() {
+    let rules = vec![
+        only_if(rule(27, [60, -1]), 1, 2, 0),
+        only_if(rule(3, [0, 0]), 1, 6, 0),
+        only_if(rule(3, [0, 0]), 1, 7, 0),
+        only_if(rule(3, [0, 0]), 1, 8, 0),
+        only_if(rule(3, [0, 0]), 1, 9, 0),
+    ];
+    let mut world = world(files(rules, Vec::new()), 25.0);
+    world.set_ai(1, Some(AiChoice::Mode(0)));
+    run(&mut world, 5 * 60);
+    assert!(distance(&world) < 5.0, "{} away", distance(&world));
+    assert_eq!(world.fighters[1].ai.as_ref().unwrap().order(), 27);
+}
+
+#[test]
+fn the_pad_of_a_computer_player_does_nothing() {
+    let start = || {
+        let mut world = world(files(vec![rule(2, [30, 0])], Vec::new()), 10.0);
+        world.set_ai(1, Some(AiChoice::Mode(0)));
+        world
+    };
+    let (mut alone, mut disturbed) = (start(), start());
+    run(&mut alone, 60);
+    let pad = PlayerInput {
+        buttons: buttons::LIGHT,
+        stick_y: 127,
+        ..PlayerInput::default()
+    };
+    for _ in 0..60 {
+        disturbed.advance(&[PlayerInput::default(), pad]);
+    }
+    assert_eq!(checksum_of(&alone), checksum_of(&disturbed));
+    assert_ne!(alone.fighters[1].position.x, 0.0);
+}
+
+/// Attacks land, and a snapshot goes on in the same way.
+#[test]
+fn a_fight_is_deterministic() {
+    let rules = vec![
+        only_if(rule(65, [-1, -1]), 1, 2, 0),
+        only_if(rule(104, [-1, -1]), 1, 2, 0),
+        only_if(rule(98, [-1, -1]), 0, 10, 0),
+        rule(3, [-1, 0]),
+        rule(2, [20, -1]),
+    ];
+    let data = files(rules, Vec::new());
+    let mut world = world(data.clone(), 12.0);
+    world.fighters[0].ai_data = Some(Arc::new(data));
+    // The stand-in attacks reach only as far as this.
+    world.arena_radius = 1.5;
+    for i in 0..2 {
+        world.set_ai(i, Some(AiChoice::Mode(0)));
+    }
+    let mut hits = 0;
+    for _ in 0..10 {
+        let mut again = world.clone();
+        for _ in 0..60 {
+            world.advance(&[]);
+            again.advance(&[]);
+            hits += world.resolved_hits.len();
+            assert_eq!(checksum_of(&world), checksum_of(&again));
+        }
+    }
+    assert!(hits > 0);
+}
+
+/// Stuck at something, it goes to the nearest of the stage's markers.
+#[test]
+fn markers_help_around_walls() {
+    let near = Vec3::new(5.0, 0.0, 3.0);
+    let mut world = world(files(Vec::new(), Vec::new()), 10.0);
+    world.ai_markers = [Vec3::new(50.0, 0.0, 0.0), near].into();
+    let goes_to = |world: &mut BattleWorld, farthest| {
+        let mut memory = Memory::new(0);
+        memory.ints[0] = 3;
+        let mut body = Body {
+            target: Some(0),
+            world,
+            me: 1,
+            stick: Vec3::ZERO,
+        };
+        let way = moves::way_to_marker(&mut memory, &mut body, farthest);
+        assert!(body.stick.normalize().distance(way.with_y(0.0).normalize()) < 1e-3);
+        way + body.own_feet()
+    };
+    assert!(goes_to(&mut world, false).distance(near) < 1e-3);
+    assert!(goes_to(&mut world, true).x > 49.0);
+    world.ai_markers = Arc::default();
+    assert!(goes_to(&mut world, false).length() < 1e-3, "the middle");
+}
+
+/// It looks for one every 10 seconds, but not in the middle of an attack.
+#[test]
+fn a_lost_target_is_found_again() {
+    let mut world = world(files(Vec::new(), Vec::new()), 10.0);
+    world.player_index = 1;
+    world.fighters[1].lock_on = None;
+    world.set_ai(1, Some(AiChoice::Mode(0)));
+    run(&mut world, 1);
+    assert_eq!(world.fighters[1].lock_on, Some(0));
+    world.fighters[1].lock_on = None;
+    run(&mut world, 600);
+    assert_eq!(world.fighters[1].lock_on, None);
+    run(&mut world, 1);
+    assert_eq!(world.fighters[1].lock_on, Some(0));
+}
+
+#[test]
+fn without_files_nobody_plays() {
+    let mut world = demo_brawl();
+    world.set_ai(1, Some(AiChoice::Mode(0)));
+    assert_eq!(world.fighters[1].ai, None);
+    assert_eq!(world.fighters[1].ai_control, None);
+}
+
+#[test]
+fn training_mode_sets_the_strength() {
+    let mut world = world(files(Vec::new(), Vec::new()), 10.0);
+    let choice = |world: &BattleWorld| world.fighters[1].ai.as_ref().map(|ai| ai.choice());
+    let mut set = |cpu| {
+        world.set_training(TrainingSettings {
+            cpu,
+            ..TrainingSettings::default()
+        });
+        assert_eq!(world.fighters[0].ai, None);
+        choice(&world)
+    };
+    assert_eq!(set(CpuStatus::Standing), None);
+    for (strength, expected) in [
+        (AiStrength::Weak, AiChoice::Section(132)),
+        (AiStrength::Normal, AiChoice::Section(138)),
+        (AiStrength::Strong, AiChoice::Section(146)),
+        (AiStrength::SuperStrong, AiChoice::Section(155)),
+        (AiStrength::Festival, AiChoice::Mode(777)),
+    ] {
+        assert_eq!(set(CpuStatus::Ai(strength)), Some(expected));
+    }
+    assert_eq!(set(CpuStatus::Guard), None);
+}

@@ -176,7 +176,7 @@ nobody has compared the result with the running game yet.
 
 ### 1.7 Lock-on & Targeting (`XG::Game::Battle::MobTarget`)
 - **Current state:** every fighter has its own target (`Fighter::lock_on`) and its own lock-on button, also online. The button lets go of the target, or takes the nearest enemy (`BattleWorld::update_lock_on`). A hit that takes the lock-on (`Mob::vf76`) takes the victim's, whoever that is. The rest of the search below is missing, so range and cover do not matter yet.
-- **Stand-in for the CPU:** a second fighter whose controls nobody has touched (`Fighter::is_played`) locks on again by itself once it has recovered from such a hit. In the game that is up to `BattleAI`.
+- **Stand-in for the CPU:** a second fighter whose controls nobody has touched (`Fighter::is_played`) locks on again by itself once it has recovered from such a hit. In the game that is up to its AI, which looks for a target every 10 seconds (0x140082660) and is ported (1.9), for a fighter that a computer plays.
 - **In the game:** every `Mob` has its own `MobTarget` (`Mob +0x1fd0`, 0x230 bytes). The decomp has all of its functions written (`src/DBXV2/Game/Battle/MobTarget.cpp` and `MobTargetList.cpp`), though not all match exactly yet; class and member names are guesses.
   - `UpdateButton`: the lock-on button toggles the lock.
   - `Collect`: lists what can be aimed at: in range, and with nothing of the stage between the two fighters (a ray from body point 2 to body point 2, probably the heads, against the layers that stop the camera; `sub_1401441f0` with 0x16). This is why a fighter behind cover cannot be locked on to.
@@ -195,11 +195,23 @@ nobody has compared the result with the running game yet.
 ### 1.8 Training Mode (`TrainingEvent`)
 - **Current state:** `crates/toki-sim/src/training.rs` has the rules of the game's training settings. The decomp lacks most of that class, so they are read from `DBXV2.exe`, `training_ai.tai` and `TRN.bai`. Every battle that is neither online nor recorded or played back is one in training mode.
   - Health, Stamina and Ki: Auto-Recovery gives 10 per tick, only while a fighter stands or flies idle. Unlimited fills up at once, health only after the combo, and skills cost nothing. Danger sets both fighters to 24% of their health when the settings are applied.
-  - CPU Status: Standing to Z-Vanish. The opponent presses the buttons that the game's AI would, so an empty slot or missing ki or stamina means that nothing happens. CPU Recovery works by itself.
+  - CPU Status: Standing to Z-Vanish. The opponent presses the buttons that the game's AI would, so an empty slot or missing ki or stamina means that nothing happens. CPU Recovery works by itself. The strengths AI (Weak) to AI (Super Strong) are 1.9 with sections 132, 138, 146 and 155 of the common rules and the default setting (mode 999), as in the game.
+  - AI (Festival) is not in the game's menu (Jerry's wish): the mode that the 1-on-1 battles of the Festival of Universes use from the second fight on, 777, or 666 for Hercule and 778 for Gohan Beast.
   - Tried with the game's files: every CPU Status with Goku against Vegeta, and Ultimate Attack 2 with Trunks. Compared with `orig/auto-recovery.mkv` and `orig/guard_from_start.mkv`: the speed of Auto-Recovery, and that Guard From Start begins after the first hit. Not compared with footage: all others.
 - **Guesses:** how long Guard From Start holds its guard (90 ticks after a hit, 60 after a guarded one, counted from the last tick in that state); that Unlimited does not save a fighter from a combo that takes more than its health.
-- **Left out:** the four strengths of the battle AI and Player Controls of CPU Status, and the row Display with the damage and input displays.
+- **Left out:** Player Controls of CPU Status, and the row Display with the damage and input displays.
 - **After a KO** the fighter lies down for as long as the last hit says, gets up with 20% health, full stamina and no ki, and staggers for 3 seconds (`MobShareStateDown`, `MobShareStateWakeup`, and `MobExBehaviorDefault` at `0x1400be0e0` and `0x1400be0f0`, which the decomp lacks). It can be hit all that time. That a stamina break and the combo end with it is a guess.
+
+### 1.9 CPU Opponent (`BattleAI`)
+- **Current state:** `crates/toki-sim/src/ai.rs` and `ai/` play a fighter by pressing its buttons and tilting its stick, by the game's own rule files (`toki_formats::ai`): the character's `.bai`, `CMN.bai`, `ai_table.ait`, `ai_setting_table.aig`, and the `.bas` of a skill. Whenever the fighter is free, one of the rules that apply is drawn by weight, and a behaviour carries it out.
+- **Which AI:** Battle > Offline uses AI mode 0, as the game does outside of quests. That is section 0 of the character's own `.bai`, which changes to another mode by the highest level among the opponents. Fighters here are all level 199, so it is always the strongest one: 148 for Goku, 325 for Vegeta.
+- **Sources:** the conditions and behaviours follow the decomp (`BattleAI::CheckRule`, `AIBehavior*`). It lacks the choice of orders, their start and end, cooldowns and the skill scripts, which are read from `DBXV2.exe` (0x140070dc0, 0x1400745d0, 0x140075720, 0x140074c00). One mistake in the decomp: the case labels of `BattleAI::IsSkillUnusable` (0x14006f8e0) are off; the jump table says order 5 is slot 6, 8 to 13 are 0 to 5, and 96 is 7.
+- **Tried** with the game's files: `toki-cpk fight CODE CODE [seconds] [seed]` has two of them fight on flat ground and prints every order, and `toki-battle-snap --cpu 1` or `2` does so on a stage. Not compared with footage of the game's AI.
+- **Not ported:**
+  - The path finder: it goes straight. After half a second at a wall it goes to the nearest `AI_MOVE_` marker of the stage, as in the game, but straight as well.
+  - What needs teams, giants, transformations, limit bursts, or quest goals: orders to help others or change the target, the conditions about them (75 to 76 and others), and the counter to attacks with a partner (`UpdateCounter`). Such a condition never holds, so its rule is never drawn.
+  - A target that looks away (condition 16).
+- **Guesses:** that nothing is right above the head or below the feet within 1.2 m and 0.5 m (`+0x1c0`, `+0x1c4`); that a skill whose script has no rule that fits is asked again on the next tick; which counters start a cooldown.
 
 ---
 

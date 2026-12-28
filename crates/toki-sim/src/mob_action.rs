@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
+use toki_formats::ai::AiRules;
 use toki_formats::bac::{
     BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacProjectile, BacTypeItems,
     cond_flags,
@@ -261,7 +262,7 @@ pub mod functions {
 }
 
 /// An equipped skill, apart from its files.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkillInfo {
     /// The name to show for it.
     pub name: String,
@@ -269,6 +270,14 @@ pub struct SkillInfo {
     pub is_ki_blast: bool,
     /// A ki blast that shows an effect while its button is held.
     pub has_hold_effect: bool,
+    /// The number in its file names, and what it does (`SkillSpec::kind`).
+    pub number: i32,
+    pub kind: u16,
+    /// When the AI uses it, see `SkillSpec`, and how.
+    pub ai_side: u16,
+    pub ai_ranges: u16,
+    pub ai_kind: i16,
+    pub script: Option<Arc<AiRules>>,
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -355,6 +364,12 @@ impl BacSet {
             name: skill.display_name().to_owned(),
             is_ki_blast: skill.is_ki_blast,
             has_hold_effect: skill.has_hold_effect,
+            number: i32::from(skill.def.spec.number),
+            kind: skill.def.spec.kind,
+            ai_side: skill.def.spec.ai_side,
+            ai_ranges: skill.def.spec.ai_ranges,
+            ai_kind: skill.def.spec.ai_kind,
+            script: skill.bas.clone().map(Arc::new),
         });
         self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
             Arc::new(ShotBank {
@@ -1680,6 +1695,17 @@ impl MobAction {
             }
             None => self.is_finished(),
         }
+    }
+
+    /// Whether the playing clip starts over at its end.
+    pub(crate) fn plays_a_loop(&self) -> bool {
+        self.is_active()
+            && (self.anim_at(self.frame())).is_some_and(|(_, anim)| anim.frame_loop >= 0)
+    }
+
+    /// 0x1400867c0: nothing plays that has to end first.
+    pub(crate) fn is_idle_clip(&self) -> bool {
+        self.plays_a_loop() || self.is_current_anim_finished()
     }
 
     /// The animation item playing at 16.16 `frame` (`m_curAnimD8`): the

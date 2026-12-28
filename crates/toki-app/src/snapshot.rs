@@ -17,7 +17,7 @@ use toki_render::menu::Page;
 use toki_render::select::SelectView;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
-    FIGHTER_HALF_HEIGHT, FlickAssist, PadLayout, interpolate, script,
+    FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
 };
 
 use crate::modes::ModeMenu;
@@ -25,7 +25,7 @@ use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::select::{self, Fighter, SelectMenu};
-use crate::{set_up_battle, slow_motion_from, stage_loader, upload_bundle};
+use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
 
@@ -46,7 +46,8 @@ after the last press, while the menu still moves.
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --modes shows the mode select, with presses as in --menu.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights. --match HEALTH gives the battle its beginning and end,
-and the target that share of its health. The ticks then also count while time stands still after a KO.";
+and the target that share of its health. The ticks then also count while time stands still after a KO.
+--cpu 1 does so too, and has the computer play the target as in an offline battle; --cpu 2 has it play both.";
 
 struct Options {
     cpk: String,
@@ -60,6 +61,8 @@ struct Options {
     height: Option<f32>,
     /// A match, with this share of the target's health left.
     health: Option<f32>,
+    /// A match with so many computer players.
+    cpus: usize,
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
@@ -260,6 +263,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         distance: None,
         height: None,
         health: None,
+        cpus: 0,
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
@@ -281,6 +285,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
+            "--cpu" => o.cpus = value.parse()?,
             "--match" => o.health = Some(value.parse()?),
             "--fighters" => {
                 o.fighters = value.split(',').map(fighter).collect::<Result<_, _>>()?;
@@ -322,6 +327,27 @@ fn place_target(world: &mut BattleWorld, distance: f32) {
     target.facing = -ahead;
 }
 
+/// Once a second, what the fighters do that a computer plays.
+fn log_cpus(world: &BattleWorld) {
+    if !world.tick.is_multiple_of(60) {
+        return;
+    }
+    for f in &world.fighters {
+        let Some(ai) = &f.ai else { continue };
+        log::info!(
+            "tick {}: {} in mode {}, order {}, {} at {:.1}, health {:.0}, ki {:.0}",
+            world.tick,
+            f.name,
+            ai.mode(),
+            ai.order(),
+            f.state.id.name(),
+            f.position,
+            f.health * HEALTH_SHOWN,
+            f.ki,
+        );
+    }
+}
+
 /// Samples per second of the sound it saves.
 const SOUND_RATE: u32 = 48_000;
 
@@ -358,6 +384,7 @@ fn record(
         let input = step.input(&world);
         step.tick(&mut world, input);
         if world.tick != before {
+            log_cpus(&world);
             cameras.update(&world, &CameraStick::default());
         }
         let mut camera = BattleCamera::default();
@@ -426,6 +453,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         world.fighters[1].health *= health;
         world.begin_demo(Ending::Full);
     }
+    if o.cpus > 0 {
+        begin_match(&mut world, |index| index + o.cpus >= 2);
+    }
     let mut cameras = CameraSystem::new(CameraOptions::default());
     cameras.set_stage(camera_params, Arc::new(camera_stage));
     cameras.reset(&world);
@@ -461,6 +491,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             ticks += 1;
             step.tick(&mut world, input);
             if world.tick != before {
+                log_cpus(&world);
                 cameras.update(&world, &CameraStick::default());
                 slow_from = from;
             }

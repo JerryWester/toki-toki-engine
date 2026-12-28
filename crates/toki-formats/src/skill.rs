@@ -7,6 +7,7 @@
 //! single files).
 
 use crate::Result;
+use crate::ai::AiRules;
 use crate::bac::BacFile;
 use crate::bcm::BcmFile;
 use crate::bcs::Bcs;
@@ -79,6 +80,13 @@ pub struct SkillSpec {
     pub voice: Option<String>,
     /// 1 and 10: its hits count as ki blasts, not as blows (`Mob::vf28`).
     pub kind: u16,
+    /// Whom the AI uses it on: 0 not on allies, 1 not on enemies.
+    pub ai_side: u16,
+    /// How far away the target may be for the AI: 1 near, 2 in the middle, 4
+    /// far, 8 out of reach.
+    pub ai_ranges: u16,
+    /// What the AI takes it for, 0 an attack.
+    pub ai_kind: i16,
 }
 
 impl SkillSpec {
@@ -153,6 +161,9 @@ impl CustomSkillFile {
                     sound: path(0x20)?,
                     voice: path(0x24)?,
                     kind: u16_at(data, o + 0x36)?,
+                    ai_side: u16_at(data, o + 0x30)?,
+                    ai_ranges: u16_at(data, o + 0x32)?,
+                    ai_kind: i16_at(data, o + 0x34)?,
                 });
             }
         }
@@ -248,6 +259,8 @@ pub struct SkillDef {
     /// What its shots do, and the damage of these.
     pub bsa: Option<String>,
     pub shot_bdm: Option<String>,
+    /// How the AI uses it.
+    pub bas: Option<String>,
     /// Its effect package. [`Self::paths`] leaves it out, because only a
     /// renderer needs it and it names more files.
     pub eepk: Option<String>,
@@ -342,6 +355,7 @@ impl SkillDef {
             shot_bdm: has(flags::BSA)
                 .then(|| format!("{stem}_PLAYER.shot.bdm"))
                 .filter(|path| exists(path)),
+            bas: Some(format!("{stem}.bas")).filter(|path| exists(path)),
             eepk: found(has(flags::EEPK).then(|| format!("{stem}.eepk"))),
             name,
             spec: spec.clone(),
@@ -359,6 +373,7 @@ impl SkillDef {
             &self.cam_ean,
             &self.bsa,
             &self.shot_bdm,
+            &self.bas,
         ]
         .into_iter()
         .flatten()
@@ -396,6 +411,7 @@ impl SkillDef {
             cam_ean: part(&self.cam_ean, files, Ean::parse, warnings),
             bsa: part(&self.bsa, files, BsaFile::parse, warnings),
             shot_bdm: part(&self.shot_bdm, files, BdmFile::parse, warnings),
+            bas: part(&self.bas, files, AiRules::parse_skill, warnings),
             def: self.clone(),
         }
     }
@@ -418,6 +434,7 @@ pub struct SkillAsset {
     pub cam_ean: Option<Ean>,
     pub bsa: Option<BsaFile>,
     pub shot_bdm: Option<BdmFile>,
+    pub bas: Option<AiRules>,
 }
 
 impl SkillAsset {

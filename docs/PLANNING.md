@@ -68,8 +68,8 @@ The first plan's Tier 1 is done, apart from the leftovers named here.
 | 2F Character stats | Ported, level 199 only, matches the game for Goku and Vegeta (Jerry) | Super Souls, equipment, choosing a level |
 
 The decomp has moved too. The game code behind projectiles (2B), secondary
-physics (2E), character stats (2F), the CPU opponent (3B) and the battle intro
-(3A) is now written there, so none of them waits for decomp work. Parts of it
+physics (2E), character stats (2F), the CPU opponent (3B, ported) and the
+battle intro (3A) is now written there, so none of them waits for decomp work. Parts of it
 are not byte-exact yet.
 
 ---
@@ -198,8 +198,6 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 - **2H. Transformations** (needs 2B-1 and 2F): awoken skills, part swaps, stat
   changes, auras, and guard dash and guard run (states 0x0b and 0x0c), which
   only the running transformation of kind 11 has.
-- **3B. CPU opponent** (needs 2B-3): `BattleAI` and the `AIBehavior` classes,
-  with the `.bai` and `.amk` files.
 - **3E. Online 1v1, full battles** (needs 2B-3 and 3A): try it between
   two real machines early, since that needs nothing new. Then rematches
   and comparing both sides' game files in the lobby.
@@ -213,7 +211,7 @@ Jerry wants these eventually. Don't start them unasked.
 ### 3G. In-engine menu system
 - The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
   the panels of the options and over the loading screen, without music (Jerry).
-  It only has what works: training, an offline 1v1, a direct connection to
+  It only has what works: training, a 1v1 against the computer, a direct connection to
   another player, options and close.
 - Training and the offline battle go on to the game's character and stage select
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,

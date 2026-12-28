@@ -77,7 +77,7 @@ const MODES: [Line; 4] = [
 const BATTLE: [Line; 2] = [
     line(
         "Offline",
-        "Fight on any stage. The opponent doesn't fight back yet.",
+        "Fight a computer opponent on any stage.",
         Action::Battle,
     ),
     line(
