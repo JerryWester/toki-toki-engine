@@ -1711,6 +1711,7 @@ fn set_up_battle(
         };
         bac.cmn_anims = bank(&chara.cmn_ean);
         bac.chara_anims = bank(&chara.ean);
+        bac.tail_anims = bank(&chara.tail_ean);
         for (slot, skill) in chara.skills.iter().enumerate() {
             if let Some(skill) = skill {
                 bac.set_skill(slot, skill, Some(&rig));

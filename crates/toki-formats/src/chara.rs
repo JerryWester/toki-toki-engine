@@ -99,6 +99,9 @@ pub struct CharaDef {
     pub cmn_bac: Option<String>,
     /// `CMN/CMN.ean`: the animations `CMN.bac` plays (EAN type 0).
     pub cmn_ean: Option<String>,
+    /// `CMN/CMN.tal.ean`: how tails move while a clip without a tail plays
+    /// (EAN type 9).
+    pub tail_ean: Option<String>,
     /// `{code}_PLAYER.bdm`: what the character's hitboxes do (BDM bank 1).
     pub bdm: Option<String>,
     /// `CMN/CMN.bdm`: the same for shared hitboxes (BDM bank 0).
@@ -144,6 +147,7 @@ impl CharaDef {
         }
         let cmn_bac = format!("{CHARA_ROOT}/CMN/CMN.bac");
         let cmn_ean = format!("{CHARA_ROOT}/CMN/CMN.ean");
+        let tail_ean = format!("{CHARA_ROOT}/CMN/CMN.tal.ean");
         let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
         let cmn_cam_ean = format!("{CHARA_ROOT}/CMN/CMN.cam.ean");
 
@@ -162,6 +166,7 @@ impl CharaDef {
             bac: exists(&bac).then_some(bac),
             cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
+            tail_ean: exists(&tail_ean).then_some(tail_ean),
             bdm: exists(&bdm).then_some(bdm),
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
             cmn_bsa: exists(CMN_BSA_PATH).then(|| CMN_BSA_PATH.to_owned()),
@@ -204,6 +209,7 @@ impl CharaDef {
             &self.bac,
             &self.cmn_bac,
             &self.cmn_ean,
+            &self.tail_ean,
             &self.bdm,
             &self.cmn_bdm,
             &self.cmn_bsa,
@@ -527,6 +533,8 @@ pub struct CharaAsset {
     pub cmn_bac: Option<crate::bac::BacFile>,
     /// Parsed `CMN.ean`.
     pub cmn_ean: Option<Ean>,
+    /// Parsed `CMN.tal.ean`.
+    pub tail_ean: Option<Ean>,
     /// Parsed `{code}_PLAYER.bdm`.
     pub bdm: Option<crate::bdm::BdmFile>,
     /// Parsed `CMN.bdm`.
@@ -895,6 +903,7 @@ pub fn build_character<'a>(
         }
     };
     let cmn_ean = parse_ean(def.cmn_ean.as_deref());
+    let tail_ean = parse_ean(def.tail_ean.as_deref());
     let cam_ean = parse_ean(def.cam_ean.as_deref());
     let cmn_cam_ean = parse_ean(def.cmn_cam_ean.as_deref());
     let skills = std::array::from_fn(|slot| {
@@ -916,6 +925,7 @@ pub fn build_character<'a>(
         bac,
         cmn_bac,
         cmn_ean,
+        tail_ean,
         bdm,
         cmn_bdm,
         cmn_bsa,

@@ -281,6 +281,8 @@ pub struct BacSet {
     pub cmn_anims: Option<AnimBank>,
     /// The character's `.ean` (BAC EAN type 5).
     pub chara_anims: Option<AnimBank>,
+    /// `CMN.tal.ean` (BAC EAN type 9), for the lengths of its clips.
+    pub tail_anims: Option<AnimBank>,
     /// Bones for hitboxes to attach to. Without it they sit at the feet.
     pub rig: Option<Rig>,
     /// `CMN.cam.ean` (camera item kind 3, `Mob +0x598`).
@@ -318,6 +320,7 @@ impl Default for BacSet {
             base_ids: SLOT_BASE_IDS,
             cmn_anims: None,
             chara_anims: None,
+            tail_anims: None,
             rig: None,
             cmn_cameras: None,
             chara_cameras: None,
@@ -428,8 +431,8 @@ impl BacSet {
     }
 
     /// `ResolveEanBank` for the banks the sim loads: type 0 is `CMN.ean`,
-    /// type 5 the character's, and 12 to 20 are the skills'. Face and tail
-    /// banks are not loaded. [`own_bank`] makes type -2 one of these.
+    /// type 5 the character's, and 12 to 20 are the skills'. Faces are not
+    /// loaded, and tails have [`Self::tail_anims`]. [`own_bank`] makes type -2 one of these.
     pub fn anim_bank(&self, ean_type: i16) -> Option<&AnimBank> {
         match ean_type {
             0 => self.cmn_anims.as_ref(),
@@ -630,6 +633,7 @@ pub struct MobAction {
     /// The action's [`Self::hold_loop`] goes on (`m_unk10c`).
     hold_loop_on: bool,
     blend: ClipBlend,
+    tail: TailLayer,
     /// The fighter is in the air (`Mob +0x54 & 0x30`), as
     /// [`Self::set_in_air`] last said.
     in_air: bool,
@@ -671,6 +675,80 @@ struct ClipBlend {
     shift: Vec3,
     /// The fighter was in the air when the clip started.
     in_air: bool,
+}
+
+/// EAN type of the tail animations, `CMN.tal.ean`.
+const TAIL_BANK: i16 = 9;
+/// EAN type of the character's own animations. They move the tail themselves.
+const CHARA_BANK: i16 = 5;
+
+/// The animation on the tail layer (`CharaAnimation` 9 of `Chara`). It has its
+/// own clock: it goes on while the action loops or (a guess) is slowed down by
+/// a time scale, and holds its last frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TailLayer {
+    clip: i16,
+    frame: f32,
+    /// Where the clip ends, and where it then goes on from if it loops.
+    end: f32,
+    loop_start: Option<f32>,
+    speed: f32,
+    /// See [`ClipBlend`]. The rest is the pose of the body's clip, or the
+    /// tail at rest.
+    weight: f32,
+    rate: f32,
+    /// The clip and frame that were last seen.
+    shown: Option<(i16, f32)>,
+    /// What the body's clip blends in from on the tail's bones, if not from
+    /// the clip before it.
+    from: Option<(i16, f32)>,
+}
+
+impl Default for TailLayer {
+    /// What `Mob::PlayAction` (0x1400c3be0) starts with every action: clip 0,
+    /// at once.
+    fn default() -> Self {
+        Self {
+            clip: 0,
+            frame: 0.0,
+            end: f32::MAX,
+            loop_start: None,
+            speed: 1.0,
+            weight: 1.0,
+            rate: 1.0,
+            shown: None,
+            from: None,
+        }
+    }
+}
+
+impl TailLayer {
+    /// `CharaAnimation::Update` (0x14028ba70).
+    fn advance(&mut self, frames: f32) {
+        self.frame += frames * self.speed;
+        if self.frame >= self.end {
+            let span = self.end - self.loop_start.unwrap_or(self.end);
+            if span > 0.0 {
+                let laps = ((self.frame - self.end) / span).floor() + 1.0;
+                self.frame -= laps * span;
+            } else {
+                self.frame = self.end;
+            }
+        }
+        self.weight = (self.weight + self.rate * frames).min(1.0);
+    }
+}
+
+/// How the tail is drawn over the body's clip, for the renderer. Clips are
+/// those of `CMN.tal.ean`, each with a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TailPose {
+    pub clip: (i16, f32),
+    /// The clip's share, from 0 to 1.
+    pub weight: f32,
+    /// Where the tail is taken to have been before the body's clip, while
+    /// that still blends in. `None`: where the clip before had it.
+    pub from: Option<(i16, f32)>,
 }
 
 /// See [`MobAction::charge_window`]; frames are 16.16.
@@ -748,6 +826,7 @@ impl MobAction {
             charge: Charge::default(),
             hold_loop_on: false,
             blend: ClipBlend::default(),
+            tail: TailLayer::default(),
             in_air: false,
         }
     }
@@ -991,6 +1070,11 @@ impl MobAction {
         self.hold_loop_on = self.hold_loop().is_some();
         // The item that starts at once is put on right away.
         self.update_blend(0.0);
+        self.tail = TailLayer {
+            shown: self.tail.shown,
+            ..TailLayer::default()
+        };
+        self.update_tail(0.0);
         true
     }
 
@@ -1128,6 +1212,7 @@ impl MobAction {
         self.wrap_hold_loop();
         self.wrap_loop();
         self.update_blend(speed);
+        self.update_tail(speed);
         first
     }
 
@@ -1180,6 +1265,82 @@ impl MobAction {
             blend.shift = Vec3::ZERO;
         }
         self.blend = blend;
+    }
+
+    /// Starts the action's tail animations that begin now (`MobAction::vf04`),
+    /// or else moves the running one on by `frames`.
+    fn update_tail(&mut self, frames: f32) {
+        let mut tail = self.tail;
+        let mut started = false;
+        // Not again when the action repeats a part of itself.
+        let items = self
+            .entry()
+            .filter(|_| self.replay_count <= 0)
+            .map_or(&[][..], |e| e.animations());
+        for a in items {
+            let trigger = self.trigger(&a.hdr);
+            if !matches!(trigger, Trigger::Enter | Trigger::EnterAndExit) {
+                continue;
+            }
+            if is_main_layer(a) {
+                tail.from = None;
+            } else if a.ean_type == TAIL_BANK && a.ean_index >= 0 {
+                started = true;
+                tail = self.start_tail(a, tail.shown);
+            }
+        }
+        if !started {
+            tail.advance(frames);
+        }
+        self.tail = tail;
+        if self.shows_tail_layer() {
+            self.tail.shown = Some((tail.clip, tail.frame));
+        }
+    }
+
+    /// `Chara::vf20` (0x1402832e0) with the start frame of 0x1400bde60.
+    fn start_tail(&self, anim: &BacAnimation, shown: Option<(i16, f32)>) -> TailLayer {
+        let late = match anim.hdr.start_time {
+            0 => 0,
+            start => self.frame() - ((start as u16 as i32) << 16),
+        };
+        let bank = self.active_bac().tail_anims.as_ref();
+        let length = || Some(bank?.clip(anim.ean_index)?.frame_count as f32);
+        let ClipBlend { weight, rate, .. } = ClipBlend::new(anim.blend_weight, anim.blend_time);
+        TailLayer {
+            clip: anim.ean_index,
+            frame: anim.frame_start as u16 as f32 + late as f32 / 65536.0,
+            end: if anim.frame_end >= 0 {
+                anim.frame_end as f32
+            } else {
+                length().unwrap_or(f32::MAX)
+            },
+            loop_start: (anim.frame_loop >= 0).then_some(anim.frame_loop as f32),
+            speed: anim.speed,
+            weight: weight.min(1.0),
+            rate,
+            shown,
+            from: shown,
+        }
+    }
+
+    /// Whether the body's clip leaves the tail to the tail layer
+    /// (`Chara::vf02`, 0x140284ff0): all but the character's own do. A fighter
+    /// who is grabbed plays a clip of the attacker's.
+    fn shows_tail_layer(&self) -> bool {
+        self.borrowed_bac.is_some()
+            || self
+                .current_clip()
+                .is_some_and(|(bank, ..)| bank != CHARA_BANK)
+    }
+
+    /// The tail animation to draw over [`Self::current_clip`], if any.
+    pub fn tail_pose(&self) -> Option<TailPose> {
+        self.shows_tail_layer().then_some(TailPose {
+            clip: (self.tail.clip, self.tail.frame),
+            weight: self.tail.weight,
+            from: self.tail.from,
+        })
     }
 
     /// Blends the playing clip in from the start, by `rate` per frame
@@ -1832,6 +1993,7 @@ impl Checksum for MobAction {
             charge,
             hold_loop_on,
             blend,
+            tail,
             in_air,
             chest_bend,
         } = self;
@@ -1846,6 +2008,26 @@ impl Checksum for MobAction {
             shift,
             in_air: clip_in_air,
         } = blend;
+        let TailLayer {
+            clip,
+            frame: tail_frame,
+            end: tail_end,
+            loop_start,
+            speed,
+            weight: tail_weight,
+            rate: tail_rate,
+            shown,
+            from,
+        } = tail;
+        clip.checksum(h);
+        for v in [tail_frame, tail_end, speed, tail_weight, tail_rate] {
+            v.checksum(h);
+        }
+        loop_start.checksum(h);
+        for at in [shown, from] {
+            at.map(|(clip, _)| clip).checksum(h);
+            at.map(|(_, frame)| frame).checksum(h);
+        }
         in_air.checksum(h);
         clip_in_air.checksum(h);
         item.checksum(h);
@@ -2178,6 +2360,62 @@ mod tests {
             .collect();
         assert_eq!(hidden.iter().filter(|h| **h).count(), 3);
         assert!(!hidden[0] && !hidden[7]);
+    }
+
+    #[test]
+    fn the_tail_layer_covers_clips_without_a_tail() {
+        let run = |bank: i16, tails: Vec<BacAnimation>| {
+            let mut bac = crate::scenario::demo_bac();
+            let BacTypeItems::Animation(anims) = &mut bac.entries[20].types[0] else {
+                unreachable!()
+            };
+            anims[0].ean_type = bank;
+            anims.extend(tails);
+            let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+            assert!(a.start_action(20));
+            a
+        };
+        let item = |start: i16, clip: i16| BacAnimation {
+            hdr: hdr(start, 1),
+            ean_type: TAIL_BANK,
+            ean_index: clip,
+            flags: 0,
+            frame_start: 7,
+            frame_end: 10,
+            frame_loop: 6,
+            unk16: 0,
+            speed: 1.0,
+            blend_weight: 0.0,
+            blend_time: 0.25,
+        };
+
+        // The character's own clips move the tail themselves.
+        assert_eq!(run(CHARA_BANK, vec![]).tail_pose(), None);
+
+        // Every action starts with clip 0 at full weight.
+        let mut a = run(0, vec![item(2, 3)]);
+        let whole = |frame| TailPose {
+            clip: (0, frame),
+            weight: 1.0,
+            from: None,
+        };
+        assert_eq!(a.tail_pose(), Some(whole(0.0)));
+        a.advance();
+        assert_eq!(a.tail_pose(), Some(whole(1.0)));
+        // Its items blend others in, which loop on their own clock.
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            a.advance();
+            let t = a.tail_pose().unwrap();
+            assert_eq!((t.clip.0, t.from), (3, Some((0, 1.0))));
+            seen.push((t.clip.1, t.weight));
+        }
+        let expected = [(7.0, 0.25), (8.0, 0.5), (9.0, 0.75), (6.0, 1.0), (7.0, 1.0)];
+        assert_eq!(seen, expected);
+
+        // The next action's clip 0 is back at once.
+        assert!(a.start_action(20));
+        assert_eq!(a.tail_pose(), Some(whole(0.0)));
     }
 
     #[test]
