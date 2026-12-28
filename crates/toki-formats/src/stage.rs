@@ -23,7 +23,7 @@ use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
 use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
-use crate::fmp::{Fmp, is_debris_template, is_quest_object};
+use crate::fmp::{Fmp, FmpEffect, is_debris_template, is_quest_object};
 use crate::spm::{Spm, SpmEntry, stage_spm_path};
 
 /// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
@@ -131,6 +131,15 @@ pub struct StageParticlesAsset {
     pub texture: Option<RgbaImage>,
 }
 
+/// An effect that a map object shows for as long as the stage is there: mist,
+/// the spray of waterfalls, fireflies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageEffectDef {
+    pub effect: FmpEffect,
+    /// Of the object that shows it.
+    pub transform: Mat4,
+}
+
 /// Resolved list of placed instances and archive paths required to build a stage.
 #[derive(Debug, Clone)]
 pub struct StageDef {
@@ -141,6 +150,7 @@ pub struct StageDef {
     /// Solid surfaces from the `.map`; empty when the stage has none.
     pub collision: Arc<CollisionMesh>,
     pub particles: Option<StageParticlesDef>,
+    pub effects: Vec<StageEffectDef>,
 }
 
 impl StageDef {
@@ -192,6 +202,14 @@ impl StageDef {
                     position: o.position(),
                 })
             }),
+            effects: (fmp.objects.iter())
+                .flat_map(|o| {
+                    o.effects.iter().map(|&effect| StageEffectDef {
+                        effect,
+                        transform: o.transform,
+                    })
+                })
+                .collect(),
         };
         def.add_markers_from_fmp(fmp);
         def
@@ -256,6 +274,7 @@ impl StageDef {
             markers: HashMap::new(),
             collision: Arc::default(),
             particles: None,
+            effects: Vec::new(),
         })
     }
 
@@ -399,6 +418,7 @@ pub struct StageAsset {
     pub lighting: StageLighting,
     pub collision: Arc<CollisionMesh>,
     pub particles: Option<StageParticlesAsset>,
+    pub effects: Vec<StageEffectDef>,
     pub warnings: Vec<String>,
 }
 
@@ -791,6 +811,7 @@ pub fn build_stage<'a>(
             def,
             texture: grass.flatten(),
         }),
+        effects: def.effects.clone(),
         warnings,
     })
 }
@@ -1005,6 +1026,7 @@ mod tests {
                 transform: Mat4::IDENTITY,
             }],
             particle_preset: None,
+            effects: Vec::new(),
         };
         let fmp = Fmp {
             objects: [

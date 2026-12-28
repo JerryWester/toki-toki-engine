@@ -351,6 +351,7 @@ impl Renderer {
             post::color_correction(&self.lighting.color_correction),
         );
         self.post.set_glare(&self.queue, &self.lighting.glare, true);
+        self.vfx_observer.set_stage_effects(stage.effects.clone());
         self.environment_toon = stage.lighting.environment_toon.clone();
         self.dyn_toon_light = stage.lighting.dyn_toon_light.clone();
         self.stage = Some(StageGpu::new(
@@ -767,6 +768,7 @@ impl Renderer {
             }
 
             vfx_owners.extend(shot_owners(world));
+            vfx_owners.extend(self.vfx_observer.stage_owners());
 
             // Observe battle triggers & advance VFX before updating character shader constants
             // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.

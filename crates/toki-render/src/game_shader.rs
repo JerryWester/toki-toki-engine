@@ -46,6 +46,12 @@ use crate::sub_buffer::CharaSubBufferParams;
 /// Bones a palette holds: every bone of the skeleton (see `chara::MAX_BONES`).
 pub const PALETTE_BONES: u32 = crate::chara::MAX_BONES as u32;
 
+/// How much of its first and second texture `T2_C_Blend_NoFog_PS` shows. The
+/// skies of five stages (`BFice`, `BFvol`, `BFhel`, `BFlnc` and `BFnmb`) pair it
+/// with a vertex shader that does not write these weights. A screenshot of the
+/// game's `BFice` shows the first texture in full and not the second.
+const SKY_LAYER_WEIGHTS: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+
 /// The cbuffer holding the bone palette, resized to [`PALETTE_BONES`].
 const PALETTE_CBUFFER: &str = "vs_mtxplt_cb";
 
@@ -592,6 +598,7 @@ impl GameShaderCache {
             color_targets: 2,
             min_cbuffer_rows: vec![(PALETTE_CBUFFER.to_owned(), PALETTE_BONES * 3)],
             linearize_target0: self.color_format.remove_srgb_suffix() != self.color_format,
+            unwritten: vec![("TEXCOORD".to_owned(), 2, SKY_LAYER_WEIGHTS)],
         };
         let bytecode = |name, ext| self.archive.bytecode(name, ext).unwrap_or_default();
         let key = WgslKey::new(

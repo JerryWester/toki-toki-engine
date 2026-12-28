@@ -243,6 +243,8 @@ nobody has compared the result with the running game yet.
   - Post-processing beyond bloom and colour correction (3.4): depth of field, radial blur.
   - Per-texture filter and mip LOD bias; all textures use trilinear with 8x anisotropy.
   - Draws whose bounds are out of view are skipped, for the camera, the shadow map and the reflection alike; the reflection images are only made when something in view reads them. The game's own visibility rules are not traced. `toki-snap --profile N` times each part of a frame, and `--no-culling` turns this off to compare.
+  - Height fog (`.spm` 0x22c, 0x2c0, 0x420, 0x430) is always off; about 25 stages turn it on.
+  - The skies of `BFice`, `BFvol`, `BFhel`, `BFlnc` and `BFnmb` use a pixel shader (`T2_C_Blend_NoFog_PS`) that reads weights for its two textures which their vertex shader never writes. The engine shows the first in full and not the second, which fits a screenshot of the game's `BFice`; the other four are not compared.
   - Draw order within the blended layers is by distance to the draw's centre, not the game's order.
 
 - **Floor reflections and water (`crates/toki-render/src/reflection.rs`, `scene_depth.rs`) — Partial.** The stage's mirror scenery is drawn from a flipped camera into its own image, which the game's `Plane_Reflect_*`, `Step_Reflect_*`, `U2_MUV_L_S_Reflect` and `Plane_Water_*` shaders read at slot 8.
@@ -282,6 +284,8 @@ nobody has compared the result with the running game yet.
   - The engine's own choices: a ring of slots instead of append buffers, steps of 1/60 second that follow the ticks of the battle (at most 8 in a frame), and no going back when a rollback does.
   - Left out, because no stage uses them: the presets Welding, Friction, Explosion, EnergyEmission and Fireball, the shapes Rect, Line and RoundFade, and the emitter Sphere.
   - Not compared with the running game. `toki-battle-snap` draws them; `toki-snap` does not.
+- **Effects of the stage's own objects:** the mist, wind and waterfall spray of `BFice`, fireflies (`BFkai`), lightning (`BFnmb`) and more. The action "PLAY EFFECT" of an object in the `.map` names an effect of the package in group 11 of `vfx_spec.ers` (`data/vfx/stage`), its own stage's or another one's. They start with the battle and again after a jump in time, and take their place from the object (`StageVfxOwner`).
+  - Guesses: the "Scale" and "Movable" of the action are not used, and an effect that starts too far from the camera waits for it to come closer. The function that runs the action is not traced.
 - **Known difference, cause not found:** the thin lines behind the ball of Goku's Kamehameha (`Kmh_LineAll.emp`: `stripe`, `line_add*`, `ring*`, `sprite*`). The game draws them too, but fainter: in a video of the game without mods, from about the same camera, they cover 3 to 5% of the area behind Goku, here about 9%. The rays around the ball agree. It is not the distance limit of the effect (`ManagerEntry::Dispatch`, `DBXV2.exe` 0x1409693b0) nor the node limit of its file (1024). Jerry is fine with it as it is (December 27).
 - **Start of an effect of a shot:** taken down in the tick of the event, with the place of the shot, because several ticks can pass before a frame is drawn. Effects on fighters still start where the fighter is when the frame is drawn.
 - **Shaders of effects** are translated and compiled while the battle loads (`VfxSystem::warm_up`), for every material of every package that is loaded, not when an effect first shows.

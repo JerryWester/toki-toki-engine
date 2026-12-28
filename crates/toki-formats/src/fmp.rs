@@ -44,6 +44,17 @@ pub struct FmpObject {
     /// The preset of its action "Play Massive Particles": the confetti, snow,
     /// embers or grass that fill the stage from this object on.
     pub particle_preset: Option<String>,
+    /// Its actions "PLAY EFFECT".
+    pub effects: Vec<FmpEffect>,
+}
+
+/// An effect that a map object shows for as long as the stage is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FmpEffect {
+    pub effect_id: u32,
+    /// The stage whose package has the effect, as its id in group 11 of
+    /// `vfx_spec.ers`; `None` is the stage of the map.
+    pub package: Option<u16>,
 }
 
 impl FmpObject {
@@ -123,30 +134,58 @@ fn read_string_table(d: &[u8], count_off: usize, table_off: usize) -> Result<Vec
     Ok(out)
 }
 
-/// The "Preset Name" of the action "Play Massive Particles" in the action list
-/// at `list`, if it has one. An action is its name, two more values, and a
-/// count and offset of parameters: name, type and value. Type 6 is a string.
-fn particle_preset(d: &[u8], list: usize) -> Result<Option<String>> {
+/// What the actions of an object start.
+#[derive(Debug, Default, PartialEq)]
+struct Actions {
+    particle_preset: Option<String>,
+    effects: Vec<FmpEffect>,
+}
+
+/// Reads the action list at `list`. An action is its name, two more values, and
+/// a count and offset of parameters: name, type and value. The value of type 6 is
+/// a string, that of type 1 is the offset of a whole number.
+fn read_actions(d: &[u8], list: usize) -> Result<Actions> {
     const ACTION_STRIDE: usize = 0x10;
     const PARAMETER_STRIDE: usize = 0x0C;
+    const NUMBER: u32 = 1;
     const STRING: u32 = 6;
 
     let offset_at = |at: usize| u32_at(d, at).map(|v| v as usize);
-    for i in 0..offset_at(list + 0x08)? {
-        let action = offset_at(list + 0x0C)? + i * ACTION_STRIDE;
-        if cstr_at(d, offset_at(action)?)? != "Play Massive Particles" {
-            continue;
-        }
+    let parameter = |action: usize, name: &str, kind: u32| -> Result<Option<usize>> {
         for j in 0..offset_at(action + 0x08)? {
             let parameter = offset_at(action + 0x0C)? + j * PARAMETER_STRIDE;
-            if u32_at(d, parameter + 0x04)? == STRING
-                && cstr_at(d, offset_at(parameter)?)? == "Preset Name"
-            {
-                return cstr_at(d, offset_at(parameter + 0x08)?).map(Some);
+            if u32_at(d, parameter + 0x04)? == kind && cstr_at(d, offset_at(parameter)?)? == name {
+                return offset_at(parameter + 0x08).map(Some);
             }
         }
+        Ok(None)
+    };
+    let mut actions = Actions::default();
+    for i in 0..offset_at(list + 0x08)? {
+        let action = offset_at(list + 0x0C)? + i * ACTION_STRIDE;
+        match cstr_at(d, offset_at(action)?)?.as_str() {
+            "Play Massive Particles" if actions.particle_preset.is_none() => {
+                if let Some(preset) = parameter(action, "Preset Name", STRING)? {
+                    actions.particle_preset = Some(cstr_at(d, preset)?);
+                }
+            }
+            "PLAY EFFECT" => {
+                if let Some(id) = parameter(action, "Effect ID", NUMBER)? {
+                    let package = match parameter(action, "Group ID", NUMBER)? {
+                        // -1 is the stage's own.
+                        Some(group) => u16::try_from(u32_at(d, group)?).ok(),
+                        None => None,
+                    };
+                    actions.effects.push(FmpEffect {
+                        effect_id: u32_at(d, id)?,
+                        package,
+                    });
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(None)
+    Ok(actions)
 }
 
 fn resolve_opt(table: &[String], idx: i32) -> Option<String> {
@@ -210,16 +249,18 @@ impl Fmp {
                 }
             }
 
+            // Lists that read otherwise belong to objects without particles or effects.
+            let actions = match actions {
+                0 => Actions::default(),
+                list => read_actions(d, list).unwrap_or_default(),
+            };
             objects.push(FmpObject {
                 name,
                 flags,
                 transform,
                 entities,
-                // Lists that read otherwise belong to objects without particles.
-                particle_preset: match actions {
-                    0 => None,
-                    list => particle_preset(d, list).ok().flatten(),
-                },
+                particle_preset: actions.particle_preset,
+                effects: actions.effects,
             });
         }
 
@@ -281,9 +322,11 @@ mod tests {
     #[test]
     fn finds_the_particle_preset_of_an_object() {
         let d = action_list("Snowfall");
-        assert_eq!(particle_preset(&d, 0).unwrap().as_deref(), Some("Snowfall"));
+        let actions = read_actions(&d, 0).unwrap();
+        assert_eq!(actions.particle_preset.as_deref(), Some("Snowfall"));
+        assert_eq!(actions.effects, []);
         // A list that points outside the file is an error, not a panic.
-        assert!(particle_preset(&d[..0x30], 0).is_err());
+        assert!(read_actions(&d[..0x30], 0).is_err());
     }
 
     #[test]
@@ -291,6 +334,26 @@ mod tests {
         let mut d = action_list("Snowfall");
         // "Xlay Massive Particles"
         d[0x38] = b'X';
-        assert_eq!(particle_preset(&d, 0).unwrap(), None);
+        assert_eq!(read_actions(&d, 0).unwrap(), Actions::default());
+    }
+
+    #[test]
+    fn finds_the_effect_of_an_object() {
+        let list = |group: u32| {
+            let names = b"PLAY EFFECT\0Effect ID\0Group ID\0";
+            // The list, its action, two parameters, their two values and the strings.
+            let words = [
+                [0, 0x4002, 1, 0x10],
+                [0x40, 0, 2, 0x20],
+                [0x4C, 1, 0x38, 0x56],
+                [1, 0x3C, 20, group],
+            ];
+            let mut d: Vec<u8> = words.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+            d.extend(names);
+            d
+        };
+        let effect = |package| FmpEffect { effect_id: 20, package };
+        assert_eq!(read_actions(&list(u32::MAX), 0).unwrap().effects, [effect(None)]);
+        assert_eq!(read_actions(&list(0), 0).unwrap().effects, [effect(Some(0))]);
     }
 }

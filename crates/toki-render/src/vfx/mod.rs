@@ -603,7 +603,9 @@ impl VfxSystem {
                 && spawn.flags20 & flags20::ON_GROUND != 0
                 && spawn.flags24 & flags24::FADE_NEAR_FAR == 0
                 && ground_height + 2.0 < params.place.y;
-            if over_a_void || tf.is_outside_lod_range(camera) {
+            // Those of the stage's objects stay, for when the camera comes closer.
+            let too_far = params.bank != battle::STAGE_OBJECT_BANK && tf.is_outside_lod_range(camera);
+            if over_a_void || too_far {
                 continue;
             }
             match kind {
