@@ -933,6 +933,7 @@ impl Renderer {
                     let blend = ActionBlend {
                         weight: fighter.mob_action.blend_weight(),
                         root_shift: fighter.mob_action.root_shift(),
+                        tail: fighter.mob_action.tail_pose(),
                     };
                     let frame = match clip {
                         Some((ean_type, index, frame, flags))

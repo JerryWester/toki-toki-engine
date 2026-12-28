@@ -1104,6 +1104,21 @@ impl AnimLayerBlender {
         self.prev_pose = Some(self.out_pose.clone());
     }
 
+    /// Puts the bones that `pose` animates into the pose that
+    /// [`Self::evaluate_at`] blends from.
+    pub fn overwrite_captured(&mut self, pose: &AnimationPose) {
+        let Some(prev) = &mut self.prev_pose else {
+            return;
+        };
+        for (i, name) in pose.bone_names.iter().enumerate() {
+            let mask = pose.flags[i];
+            if let Some(to) = prev.find_node(name).filter(|_| mask != 0) {
+                mix_channels(&mut prev.transforms[to], mask, &pose.transforms[i], 1.0);
+                prev.flags[to] |= mask;
+            }
+        }
+    }
+
     /// Advances the blend timer by `dt_sec` and produces the blended output pose.
     pub fn evaluate(&mut self, current: &AnimationPose, dt_sec: f32) -> &AnimationPose {
         if let Some(ref prev) = self.prev_pose {
@@ -1138,7 +1153,9 @@ impl AnimLayerBlender {
 ///   `position` adds onto `bind.position`, `rotation` multiplies `bind.rotation * q`,
 ///   and `scale` multiplies `bind.scale * s`.
 ///
-/// `bend` turns one more bone, in its own axes, on top of the pose.
+/// `layer` is a second pose and its share: its bones move from where `pose`
+/// (or else the bind pose) has them towards it, as `Chara::vf02` lays the tail
+/// over the body. `bend` turns one more bone, in its own axes, on top of that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EanComposition {
     /// Direct channel replacement matching `XG::Eva::SkeletonAnimator::Visit`
@@ -1148,11 +1165,26 @@ pub enum EanComposition {
     RelativeBind,
 }
 
+/// Moves the channels in `mask` by `weight` of the way to `to`.
+fn mix_channels(t: &mut BoneTransform, mask: u32, to: &BoneTransform, weight: f32) {
+    let weight = weight.clamp(0.0, 1.0);
+    if mask & FLAG_TRANSLATE != 0 {
+        t.position = lerp4(t.position, to.position, weight);
+    }
+    if mask & (FLAG_ROTATE | FLAG_EULER) != 0 {
+        t.rotation = quat_slerp(t.rotation, to.rotation, weight);
+    }
+    if mask & FLAG_SCALE != 0 {
+        t.scale = lerp4(t.scale, to.scale, weight);
+    }
+}
+
 pub fn apply_pose_to_skeleton(
     esk: &Esk,
     inv_bind: &[Mat4],
     pose: &AnimationPose,
     composition: EanComposition,
+    layer: Option<(&AnimationPose, f32)>,
     bend: Option<(usize, Quat)>,
 ) -> Vec<Mat4> {
     let mut local = Vec::with_capacity(esk.bones.len());
@@ -1198,6 +1230,17 @@ pub fn apply_pose_to_skeleton(
             }
         }
         local.push(t);
+    }
+    if let Some((pose, weight)) = layer {
+        for (name, (&mask, v)) in pose
+            .bone_names
+            .iter()
+            .zip(pose.flags.iter().zip(&pose.transforms))
+        {
+            if let Some(i) = esk.find_bone_index(name).filter(|_| mask != 0) {
+                mix_channels(&mut local[i], mask, v, weight);
+            }
+        }
     }
     if let Some((bone, turn)) = bend
         && let Some(t) = local.get_mut(bone)
@@ -1360,6 +1403,46 @@ mod tests {
         assert!((c.evaluate(EmCurveMethod::Hermite, 10.0).x - 10.0).abs() < 1e-5);
         assert!((c.evaluate(EmCurveMethod::Linear, 2.5).x - 2.5).abs() < 1e-5);
         assert!((c.evaluate(EmCurveMethod::Constant, 7.0).x - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_layer_moves_only_the_bones_it_animates() {
+        let mut esk = Esk::default();
+        for (name, parent) in [("b_C_Pelvis", None), ("x_T_Tail1", Some(0))] {
+            esk.bones.push(crate::esk::Bone {
+                name: name.into(),
+                parent,
+                child: None,
+                sibling: None,
+                relative: BoneTransform::default(),
+                inv_bind: None,
+            });
+        }
+        let mut body = AnimationPose::from_skeleton(&esk);
+        body.flags[0] = FLAG_TRANSLATE;
+        body.transforms[0].position = [0.0, 1.0, 0.0, 1.0];
+        // Banks write the names of the bones their own way.
+        let mut tail_esk = Esk::default();
+        tail_esk.bones.push(crate::esk::Bone {
+            name: "X_T_TAIL1".into(),
+            parent: None,
+            ..esk.bones[1].clone()
+        });
+        let mut tail = AnimationPose::from_skeleton(&tail_esk);
+        tail.flags[0] = FLAG_ROTATE;
+        tail.transforms[0].rotation = quat_from_euler(1.0, 0.0, 0.0);
+
+        let inv_bind = [Mat4::IDENTITY; 2];
+        let turn = |layer| {
+            let skin =
+                apply_pose_to_skeleton(&esk, &inv_bind, &body, EanComposition::Direct, layer, None);
+            assert_eq!(skin[0].w_axis.y, 1.0);
+            assert_eq!(skin[1].w_axis.y, 1.0);
+            Quat::from_mat4(&skin[1]).to_axis_angle().1
+        };
+        assert!(turn(None).abs() < 1e-3);
+        assert!((turn(Some((&tail, 0.5))) - 0.5).abs() < 1e-3);
+        assert!((turn(Some((&tail, 1.0))) - 1.0).abs() < 1e-3);
     }
 
     #[test]
