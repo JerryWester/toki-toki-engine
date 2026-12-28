@@ -41,7 +41,7 @@ battle camera films. --menu shows the pause menu after these presses: u, d, l an
 a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
-shows the character and stage select instead, after these presses: as above, and q and e for LB and RB.
+shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights.";
 
 struct Options {
@@ -104,6 +104,7 @@ fn select_press(letter: char) -> Option<select::Press> {
         'y' => select::Press::Random,
         'q' => select::Press::Costume(-1),
         'e' => select::Press::Costume(1),
+        'm' => select::Press::Music,
         _ => return None,
     })
 }
@@ -136,22 +137,23 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
     for (i, (presses, frames)) in o.selects.iter().enumerate() {
         let mut menu = SelectMenu::new(roster.clone());
         renderer.set_preview(None);
-        let mut run = |view: Option<SelectView>, frames: u32| {
+        let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
             for _ in 0..=frames {
+                renderer.set_menu(page.clone(), seconds);
                 renderer.set_select(view.as_ref(), seconds);
                 seconds += 1.0 / 60.0;
             }
         };
-        run(None, SETTLED);
-        let mut view = Some(menu.view());
+        run((None, None), SETTLED);
+        let mut view = (Some(menu.view()), None);
         for press in presses {
             run(view, SETTLED);
             view = match menu.press(*press) {
                 Some(chosen) => {
                     log::info!("chose {chosen:?}");
-                    None
+                    (None, None)
                 }
-                None => Some(menu.view()),
+                None => (Some(menu.view()), menu.page()),
             };
         }
         run(view, *frames);
@@ -338,7 +340,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if !o.selects.is_empty() {
         return picture_selects(&o);
     }
-    let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters)?;
+    let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
 
     let mut world = BattleWorld::new_training_arena();
     let (camera_params, camera_stage) = set_up_battle(&mut world, &bundle, 0);

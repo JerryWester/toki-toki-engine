@@ -22,6 +22,8 @@ use toki_formats::eepk::EepkFile;
 use toki_formats::ers::ErsFile;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::hci::CharaImages;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
@@ -649,11 +651,13 @@ fn game_shaders(cpk: &mut UiCpk) -> Option<ShaderArchive> {
 }
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
+/// `music` is a cue to play instead of the stage's own.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
     cpk_path: &std::path::Path,
     code: &str,
     fighters: &[Fighter],
+    music: Option<u32>,
 ) -> Result<BattleBundle, String> {
     use std::collections::HashMap;
     use std::fs::File;
@@ -804,6 +808,7 @@ pub fn load_battle_from_cpk(
         &characters,
         camera.as_ref(),
         voice_language(),
+        music,
     ));
 
     Ok(BattleBundle {
@@ -911,6 +916,12 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
     let stages = select_stages(&cpk.toc);
     let roster = Roster::new(&table, stages, &names, details)
         .ok_or("no characters or stages to choose from")?;
+    let songs = read(&mut cpk, MUSIC_LIST_PATH);
+    let songs = songs.and_then(|b| battle_songs(&b).map_err(|e| e.to_string()));
+    let songs = songs
+        .inspect_err(|e| log::warn!("{MUSIC_LIST_PATH}: {e}"))
+        .unwrap_or_default();
+    let roster = roster.with_songs(songs.iter().map(|s| (s.cue, names.song(*s))).collect());
 
     let mut files = Vec::new();
     for path in SelectArt::PATHS {
@@ -1152,6 +1163,7 @@ pub async fn load_battle_from_web_file(
         &characters,
         camera.as_ref(),
         voice_language(),
+        None,
     )
     .await;
 

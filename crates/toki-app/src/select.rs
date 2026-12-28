@@ -9,7 +9,9 @@ use std::sync::Arc;
 use toki_audio::battle::MenuSound;
 use toki_formats::chara_select::{SelectCostume, SelectTable};
 use toki_formats::msg::MsgFile;
-use toki_render::menu::Hint;
+use toki_formats::music_list::Song;
+use toki_render::menu::{Hint, Page};
+use toki_render::options::{self, Kind, Options, Row, Value};
 use toki_render::select::{
     CHARACTER_COLUMNS, CharacterView, Face, ROWS, STAGE_COLUMNS, SelectView, StageView, Target,
 };
@@ -34,15 +36,21 @@ pub enum Press {
     Random,
     /// The costume before or after.
     Costume(i32),
+    /// Opens the list of music.
+    Music,
 }
 
-const BUTTONS: [(u32, Press); 6] = [
+/// The title of the list of music.
+const SONGS_TITLE: &str = "Battle Music";
+
+const BUTTONS: [(u32, Press); 7] = [
     (pad::SOUTH, Press::Confirm),
     (pad::EAST, Press::Back),
     (pad::WEST, Press::Skill),
     (pad::NORTH, Press::Random),
     (pad::LB, Press::Costume(-1)),
     (pad::RB, Press::Costume(1)),
+    (pad::SELECT, Press::Music),
 ];
 
 impl Press {
@@ -60,6 +68,7 @@ impl Press {
             KeyCode::Backspace => Self::Back,
             KeyCode::KeyX => Self::Skill,
             KeyCode::KeyR => Self::Random,
+            KeyCode::KeyM => Self::Music,
             _ => return None,
         })
     }
@@ -70,6 +79,7 @@ impl Press {
             Hint::Leave | Hint::Return => Self::Back,
             Hint::Skill => Self::Skill,
             Hint::Random => Self::Random,
+            Hint::Music => Self::Music,
             _ => return None,
         })
     }
@@ -99,24 +109,28 @@ impl Fighter {
 pub struct Match {
     pub fighters: Vec<Fighter>,
     pub stage: String,
+    /// The cue of the music, if it is not that of the stage.
+    pub music: Option<u32>,
 }
 
 /// The texts of both screens, in English.
 #[derive(Debug, Default)]
 pub struct SelectNames {
-    files: [Option<MsgFile>; 4],
+    files: [Option<MsgFile>; 5],
 }
 
 impl SelectNames {
-    /// In `data1.cpk`: characters, their costumes and stages.
-    pub const PATHS: [&str; 4] = [
+    /// In `data1.cpk`: characters, their costumes, stages, Super
+    /// Souls and music.
+    pub const PATHS: [&str; 5] = [
         "data/msg/proper_noun_character_name_en.msg",
         "data/msg/proper_noun_variation_name_en.msg",
         "data/msg/proper_noun_stage_name_en.msg",
         "data/msg/proper_noun_talisman_name_en.msg",
+        "data/msg/option_text_en.msg",
     ];
 
-    pub fn new(files: [Option<MsgFile>; 4]) -> Self {
+    pub fn new(files: [Option<MsgFile>; 5]) -> Self {
         Self { files }
     }
 
@@ -144,6 +158,11 @@ impl SelectNames {
 
     pub fn super_soul(&self, number: u16) -> Option<String> {
         self.get(3, &format!("talisman_{number:03}"))
+    }
+
+    pub fn song(&self, song: Song) -> String {
+        let text = self.get(4, &format!("OPT_BGM_{:03}", song.name));
+        text.unwrap_or_else(|| format!("Battle Music {}", song.name + 1))
     }
 
     fn stage(&self, code: &str) -> String {
@@ -178,6 +197,8 @@ pub struct Roster {
     faces: Arc<Vec<Face>>,
     stages: Arc<Vec<(&'static str, usize)>>,
     stage_names: Vec<String>,
+    /// Cues and names.
+    songs: Vec<(u32, String)>,
 }
 
 impl Roster {
@@ -212,7 +233,13 @@ impl Roster {
             faces: Arc::new(faces),
             stage_names: stages.iter().map(|(code, _)| names.stage(code)).collect(),
             stages: Arc::new(stages),
+            songs: Vec::new(),
         })
+    }
+
+    /// With this music to choose from.
+    pub fn with_songs(self, songs: Vec<(u32, String)>) -> Self {
+        Self { songs, ..self }
     }
 }
 
@@ -301,6 +328,14 @@ enum Step {
     Stage,
 }
 
+/// The list of music while it is open over the stages.
+#[derive(Debug, Clone, Copy)]
+struct SongList {
+    /// The selected row, and the first one in view.
+    selected: usize,
+    first: usize,
+}
+
 /// The two screens while they are open.
 #[derive(Debug, Clone)]
 pub struct SelectMenu {
@@ -310,6 +345,9 @@ pub struct SelectMenu {
     fighters: [(Grid, usize); 2],
     stage: Grid,
     shows_skills: bool,
+    /// The row of the chosen music: 0 is that of the stage, then come the songs.
+    song: usize,
+    song_list: Option<SongList>,
     /// Counts up, for random choices.
     seed: u32,
     sounds: Vec<MenuSound>,
@@ -323,6 +361,8 @@ impl SelectMenu {
             fighters: [fighter; 2],
             stage: Grid::new(roster.stages.len(), STAGE_COLUMNS),
             shows_skills: false,
+            song: 0,
+            song_list: None,
             seed: web_time::SystemTime::now()
                 .duration_since(web_time::UNIX_EPOCH)
                 .map_or(1, |t| t.subsec_nanos()),
@@ -335,6 +375,7 @@ impl SelectMenu {
     pub fn reopen(&mut self) {
         self.step = Step::Fighter(0);
         self.shows_skills = false;
+        self.song_list = None;
     }
 
     /// The sounds since the last call.
@@ -366,6 +407,7 @@ impl SelectMenu {
                 first_column: self.stage.first_column,
                 selected: self.stage.selected,
                 name: self.roster.stage_names[self.stage.selected].clone(),
+                list: self.song_list.map(|_| SONGS_TITLE),
             });
         };
         let (grid, costume) = self.fighters[side];
@@ -384,6 +426,110 @@ impl SelectMenu {
             skills: self.shows_skills.then(|| chosen.details.skills.clone()),
             chart: chosen.details.chart,
         })
+    }
+
+    /// The list of music over the screen, if it is open.
+    pub fn page(&self) -> Option<Page> {
+        self.song_page().map(Page::Options)
+    }
+
+    fn song_page(&self) -> Option<Options> {
+        let list = self.song_list?;
+        let songs = self.roster.songs.iter().map(|(_, name)| name.as_str());
+        let row = |(row, label): (usize, &str)| Row {
+            label: label.to_owned(),
+            value: Value::Check(row == self.song),
+            is_on: true,
+        };
+        Some(Options {
+            kind: Kind::Choices,
+            subtitle: SONGS_TITLE,
+            rows: ["Default"]
+                .into_iter()
+                .chain(songs)
+                .enumerate()
+                .map(row)
+                .collect(),
+            selected: list.selected,
+            first: list.first,
+            description: "Change the background music for battles.",
+            hints: vec![Hint::Confirm, Hint::Return],
+            pushed: None,
+            dialog: None,
+        })
+    }
+
+    pub fn is_list_open(&self) -> bool {
+        self.song_list.is_some()
+    }
+
+    /// The row of the open list at this place of a screen of `size` pixels.
+    pub fn row_at(&self, place: [f32; 2], size: (u32, u32)) -> Option<usize> {
+        match self.song_page()?.target_at(place, size)? {
+            options::Target::Row(row) => Some(row),
+            _ => None,
+        }
+    }
+
+    fn open_songs(&mut self) {
+        // Without a sound, as in the game.
+        let count = self.roster.songs.len() + 1;
+        self.song_list = Some(SongList {
+            selected: self.song,
+            first: Kind::Choices.first_shown(0, self.song, count),
+        });
+    }
+
+    fn select_song(&mut self, row: usize) {
+        let count = self.roster.songs.len() + 1;
+        if let Some(list) = &mut self.song_list
+            && list.selected != row
+        {
+            list.selected = row;
+            list.first = Kind::Choices.first_shown(list.first, row, count);
+            self.sounds.push(MenuSound::Move);
+        }
+    }
+
+    fn press_in_songs(&mut self, press: Press, SongList { selected, .. }: SongList) {
+        let count = self.roster.songs.len() + 1;
+        match press {
+            Press::Up => self.select_song((selected + count - 1) % count),
+            Press::Down => self.select_song((selected + 1) % count),
+            Press::Confirm => {
+                self.song = selected;
+                self.song_list = None;
+                self.sounds.push(MenuSound::Confirm);
+            }
+            Press::Back => {
+                self.song_list = None;
+                self.sounds.push(MenuSound::Cancel);
+            }
+            _ => {}
+        }
+    }
+
+    /// The mouse moved to this row of the open list.
+    pub fn point_at_row(&mut self, row: Option<usize>) {
+        if let Some(row) = row {
+            self.select_song(row);
+        }
+    }
+
+    /// A mouse button went down on this row of the open list, or on a hint.
+    pub fn click_row(&mut self, button: MouseButton, row: Option<usize>, hint: Option<Hint>) {
+        let press = match button {
+            MouseButton::Right => Some(Press::Back),
+            MouseButton::Left => hint.and_then(Press::of_hint).or_else(|| {
+                let list = self.song_list.as_mut()?;
+                list.selected = row?;
+                Some(Press::Confirm)
+            }),
+            _ => None,
+        };
+        if let Some(press) = press {
+            self.press(press);
+        }
     }
 
     fn grid(&mut self) -> &mut Grid {
@@ -445,7 +591,16 @@ impl SelectMenu {
     }
 
     pub fn press(&mut self, press: Press) -> Option<Match> {
+        if let Some(list) = self.song_list {
+            self.press_in_songs(press, list);
+            return None;
+        }
         match press {
+            Press::Music => {
+                if self.step == Step::Stage && !self.roster.songs.is_empty() {
+                    self.open_songs();
+                }
+            }
             Press::Up => self.change(|grid| grid.step(-1, 0)),
             Press::Down => self.change(|grid| grid.step(1, 0)),
             Press::Left => self.change(|grid| grid.step(0, -1)),
@@ -501,6 +656,7 @@ impl SelectMenu {
                         self.chosen(1).fighter.clone(),
                     ],
                     stage: self.roster.stages[self.stage.selected].0.to_owned(),
+                    music: (self.song.checked_sub(1)).map(|song| self.roster.songs[song].0),
                 });
             }
         }
@@ -557,6 +713,14 @@ impl SelectMenu {
     /// The mouse wheel turned, or an arrow was clicked: moves the list by this
     /// many columns.
     pub fn scroll(&mut self, by: i32) {
+        if let Some(list) = &mut self.song_list {
+            // The selected row stays at its place on the screen.
+            let last = Kind::Choices.last_first(self.roster.songs.len() + 1);
+            let first = list.first.saturating_add_signed(by as isize).min(last);
+            list.selected = list.selected + first - list.first;
+            list.first = first;
+            return;
+        }
         self.change(|grid| {
             grid.scroll(by);
         });
@@ -663,6 +827,37 @@ mod tests {
         menu.scroll(5);
         assert_eq!(selected(&menu), (6, 2));
         assert_eq!(menu.take_sounds(), [MenuSound::Move]);
+    }
+
+    #[test]
+    fn music_is_chosen_from_its_list() {
+        let mut menu = menu(4);
+        menu.press(Press::Confirm);
+        menu.press(Press::Confirm);
+        // Without music there is no list.
+        menu.press(Press::Music);
+        assert!(!menu.is_list_open());
+
+        let songs = (30..50).map(|cue| (cue, format!("Song {cue}")));
+        let roster = Arc::into_inner(menu.roster).unwrap();
+        menu.roster = Arc::new(roster.with_songs(songs.collect()));
+        menu.take_sounds();
+        menu.press(Press::Music);
+        assert_eq!(menu.take_sounds(), []);
+        // Up from the first row goes to the last, which is brought into view.
+        menu.press(Press::Up);
+        let page = menu.song_page().unwrap();
+        assert_eq!((page.rows.len(), page.selected, page.first), (21, 20, 13));
+        menu.scroll(-3);
+        assert_eq!(menu.song_page().unwrap().selected, 17);
+        assert_eq!(menu.press(Press::Confirm), None);
+        assert!(!menu.is_list_open());
+
+        // Going back keeps the choice.
+        menu.press(Press::Music);
+        menu.press(Press::Down);
+        menu.press(Press::Back);
+        assert_eq!(menu.press(Press::Confirm).unwrap().music, Some(46));
     }
 
     #[test]

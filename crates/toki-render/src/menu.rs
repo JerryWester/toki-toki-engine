@@ -131,10 +131,12 @@ pub enum Hint {
     Skill,
     /// Picks a character or stage.
     Random,
+    /// Opens the list of music for the battle.
+    Music,
 }
 
 impl Hint {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
@@ -144,6 +146,7 @@ impl Hint {
         Self::Leave,
         Self::Skill,
         Self::Random,
+        Self::Music,
     ];
 
     fn label(self) -> &'static str {
@@ -156,6 +159,7 @@ impl Hint {
             Self::Leave => "Cancel",
             Self::Skill => "Skill",
             Self::Random => "Random",
+            Self::Music => "Music Settings",
         }
     }
 
@@ -165,6 +169,7 @@ impl Hint {
             Self::Clear | Self::Random => "Y",
             Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
+            Self::Music => "View",
             Self::Default | Self::Skill => "X",
         }
     }
@@ -176,6 +181,7 @@ impl Hint {
             Self::Clear | Self::Random => 403,
             Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
+            Self::Music => 406,
             Self::Default | Self::Skill => 402,
         }
     }
@@ -822,12 +828,13 @@ fn layers(
         add(&mut layers, vec![dim(size)], vec![], Side::Center, pose);
     }
     if let Some(moment) = motion.title() {
+        let has_art = buttons.is_some() || !motion.has_title();
         let title = match buttons {
-            Some(_) => options::title_sprites(size, moves.seconds, moment),
-            None => vec![],
+            Some(_) if motion.has_title() => options::title_sprites(size, moves.seconds, moment),
+            _ => vec![],
         };
         add(&mut layers, title, vec![], Side::Top, Pose::STILL);
-        if buttons.is_none() {
+        if !has_art {
             let pose = moment.pose(&FADE);
             add(
                 &mut layers,

@@ -65,7 +65,7 @@ impl Press {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
             Hint::Return | Hint::Cancel | Hint::Leave => Self::Back,
             Hint::Default | Hint::Skill => Self::Default,
-            Hint::Clear | Hint::Random => Self::Clear,
+            Hint::Clear | Hint::Random | Hint::Music => Self::Clear,
         }
     }
 }

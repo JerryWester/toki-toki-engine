@@ -113,7 +113,8 @@ pub enum Kind {
     Values,
     /// Rows with buttons. Its first row is the device, above the list.
     Buttons,
-    /// Rows of which one is chosen.
+    /// Rows of which one is chosen. Such a list opens over a select screen,
+    /// which shows the title itself.
     Choices,
 }
 
@@ -338,6 +339,10 @@ fn ring(
 }
 
 impl Options {
+    pub(crate) fn is_in_select(&self) -> bool {
+        self.kind == Kind::Choices
+    }
+
     /// The rows in view with the middle of each.
     fn in_view(&self) -> impl Iterator<Item = (usize, &Row, f32)> {
         let above = self.kind.above();

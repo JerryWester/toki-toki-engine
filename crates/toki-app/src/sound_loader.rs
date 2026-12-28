@@ -36,12 +36,14 @@ pub fn voice_language() -> VoiceLanguage {
     }
 }
 
+/// `music` is a cue to play instead of the stage's own.
 pub async fn load(
     source: &mut impl Source,
     stage: &str,
     characters: &[(u32, CharaAsset)],
     camera: Option<&CameraFiles>,
     language: VoiceLanguage,
+    music: Option<u32>,
 ) -> BattleBanks {
     let start = web_time::Instant::now();
     let names = source.read(CHARA_SOUND_PATH).await.and_then(|b| {
@@ -63,7 +65,8 @@ pub async fn load(
             }),
         })
         .collect();
-    let plan = SoundPlan::new(stage, &fighters, names.as_ref(), language);
+    let mut plan = SoundPlan::new(stage, &fighters, names.as_ref(), language);
+    plan.music = music.unwrap_or(plan.music);
 
     let mut banks = HashMap::new();
     for name in plan.banks() {
@@ -78,9 +81,10 @@ pub async fn load(
             .ok()
     });
     log::info!(
-        "Loaded {} of {} sound banks in {:.1?}",
+        "Loaded {} of {} sound banks and music {} in {:.1?}",
         banks.len(),
         plan.banks().len(),
+        plan.music,
         start.elapsed()
     );
     let sample = sound_files::voice_sample(language);

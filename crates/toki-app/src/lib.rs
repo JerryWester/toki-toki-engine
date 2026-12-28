@@ -242,6 +242,8 @@ struct StageCycler {
     /// Stage last asked for.
     code: String,
     fighters: Vec<Fighter>,
+    /// The cue of the music, if it is not that of the stage.
+    music: Option<u32>,
     loading: bool,
 }
 
@@ -258,6 +260,7 @@ impl StageCycler {
             stages,
             code,
             fighters: stage_loader::default_fighters(),
+            music: None,
             loading: false,
         }
     }
@@ -266,6 +269,7 @@ impl StageCycler {
         self.loading = true;
         let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
         let (code, fighters) = (self.code.clone(), self.fighters.clone());
+        let music = self.music;
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
                 .map(|f| format!("{}_{:03}", f.code, f.costume))
@@ -276,7 +280,8 @@ impl StageCycler {
                 names.join("/"),
                 cpk_path.display()
             );
-            let event = match stage_loader::load_battle_from_cpk(&cpk_path, &code, &fighters) {
+            let bundle = stage_loader::load_battle_from_cpk(&cpk_path, &code, &fighters, music);
+            let event = match bundle {
                 Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
                 Err(err) => AppEvent::BattleError(err),
             };
@@ -590,6 +595,7 @@ impl App {
             }
             self.stages.code = chosen.stage;
             self.stages.fighters = chosen.fighters;
+            self.stages.music = chosen.music;
             self.stages.load();
         }
     }
@@ -600,12 +606,33 @@ impl App {
         self.renderer.as_ref()?.select_target_at(place)
     }
 
+    fn point_in_select(&mut self) {
+        let (target, row) = (self.select_target(), self.select_row());
+        match &mut self.select {
+            Some(select) if select.is_list_open() => select.point_at_row(row),
+            Some(select) => select.point(target),
+            None => {}
+        }
+    }
+
+    /// The row under the cursor, of the list over the select screens.
+    fn select_row(&self) -> Option<usize> {
+        let (place, size) = self.cursor()?;
+        self.select.as_ref()?.row_at(place, size)
+    }
+
     fn click_in_select(&mut self, button: MouseButton) {
         let hint = (self.cursor().zip(self.renderer.as_ref()))
             .and_then(|((place, _), renderer)| renderer.hint_at(place));
-        let target = self.select_target();
-        let select = self.select.as_mut();
-        let chosen = select.and_then(|select| select.click(button, target, hint));
+        let (target, row) = (self.select_target(), self.select_row());
+        let chosen = match &mut self.select {
+            Some(select) if select.is_list_open() => {
+                select.click_row(button, row, hint);
+                None
+            }
+            Some(select) => select.click(button, target, hint),
+            None => None,
+        };
         self.note_select(chosen);
     }
 
@@ -1719,10 +1746,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } if self.is_selecting => {
                 self.last_cursor_pos = Some(position);
-                let target = self.select_target();
-                if let Some(select) = &mut self.select {
-                    select.point(target);
-                }
+                self.point_in_select();
                 self.note_select(None);
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1817,7 +1841,14 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     if code == KeyCode::Escape && !repeat {
-                        self.open_pause_menu();
+                        let select = self.select.as_mut().filter(|_| self.is_selecting);
+                        match select.filter(|select| select.is_list_open()) {
+                            Some(select) => {
+                                select.press(select::Press::Back);
+                                self.note_select(None);
+                            }
+                            None => self.open_pause_menu(),
+                        }
                         return;
                     }
                     if self.is_selecting {
@@ -1879,9 +1910,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.change_preview();
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
-                    let page = self.pause_menu.as_ref().map(PauseMenu::view);
-                    renderer.set_menu(page, wall_elapsed);
                     let select = self.select.as_ref().filter(|_| self.is_selecting);
+                    let page = self.pause_menu.as_ref().map(PauseMenu::view);
+                    let page = page.or_else(|| select?.page());
+                    renderer.set_menu(page, wall_elapsed);
                     renderer.set_select(select.map(SelectMenu::view).as_ref(), wall_elapsed);
                     let loading = LoadingTime {
                         elapsed: wall_elapsed,

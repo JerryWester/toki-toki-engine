@@ -63,8 +63,13 @@ const STAGE_SHADES: [(f32, f32); 20] = [
     (1304.0, 0.0),
 ];
 const TITLE: &str = "menutitle01";
-/// The frames of the title's movie with "Select Character" and "Select Stage".
-const TITLE_FRAMES: [usize; 2] = [62, 71];
+/// The frames of the title's movie with "Select Character", "Select Stage" and
+/// "Options".
+const TITLE_FRAMES: [usize; 3] = [62, 71, 16];
+const TITLE_BASE: &str = "menutitle01.menutitle_base";
+/// The line under the title.
+const SUBTITLE: &str = "menutitle01.subtitle";
+const SUBTITLE_TEXT: &str = "menutitle01.subtitle.sys_subtitle.sys";
 /// Half the size of a small picture that the mouse can hit.
 const TILE_REACH: [f32; 2] = [38.0, 30.0];
 const STAGE_REACH: [f32; 2] = [42.0, 28.0];
@@ -290,6 +295,9 @@ pub struct StageView {
     pub first_column: usize,
     pub selected: usize,
     pub name: String,
+    /// What is under the title "Options" while a list is open over the screen
+    /// ([`crate::options::Kind::Choices`]).
+    pub list: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -314,7 +322,18 @@ impl SelectView {
     pub fn hints(&self) -> &'static [Hint] {
         match self {
             Self::Characters(_) => &[Hint::Confirm, Hint::Leave, Hint::Skill, Hint::Random],
-            Self::Stages(_) => &[Hint::Confirm, Hint::Return, Hint::Random],
+            // The list has its own.
+            Self::Stages(StageView { list: Some(_), .. }) => &[],
+            Self::Stages(_) => &[Hint::Confirm, Hint::Return, Hint::Random, Hint::Music],
+        }
+    }
+
+    /// The frame of the title, and the line under it.
+    fn title(&self) -> (usize, Option<&'static str>) {
+        match self {
+            Self::Characters(_) => (TITLE_FRAMES[0], None),
+            Self::Stages(StageView { list: None, .. }) => (TITLE_FRAMES[1], None),
+            Self::Stages(StageView { list, .. }) => (TITLE_FRAMES[2], *list),
         }
     }
 
@@ -764,6 +783,18 @@ fn show_choice(player: &mut Player, art: &SelectArt, view: &CharacterView) {
     }
 }
 
+fn show_title(title: &mut Player, view: &SelectView) {
+    let (frame, line) = view.title();
+    title.stop_at(TITLE_BASE, frame - 1);
+    title.show(SUBTITLE, line.is_some());
+    if let Some(line) = line {
+        title.write(SUBTITLE_TEXT, line);
+        title.keep(SUBTITLE, "start");
+    } else {
+        title.play(SUBTITLE, "init");
+    }
+}
+
 fn show_stage(player: &mut Player, art: &SelectArt, view: &StageView) {
     player.write(STAGE_NAME, &view.name);
     let code = view.stages.get(view.selected).map(|(code, _)| *code);
@@ -823,7 +854,6 @@ impl SelectPass {
         if view.is_some() && self.wanted.is_none() && self.screen.is_none() {
             self.age = 0;
             self.title = Player::new(self.art.title.clone());
-            self.title.show("subtitle", false);
         }
         self.wanted = view.cloned();
         let last = *self.seconds.get_or_insert(seconds);
@@ -862,6 +892,7 @@ impl SelectPass {
             {
                 if screen.view != *view {
                     screen.change(&self.art, view);
+                    show_title(&mut self.title, view);
                 }
             }
             Some(screen) => {
@@ -870,13 +901,8 @@ impl SelectPass {
             }
             None => {
                 self.screen = Some(Screen::new(&self.art, view.clone()));
-                let frame = match view {
-                    SelectView::Characters(_) => TITLE_FRAMES[0],
-                    SelectView::Stages(_) => TITLE_FRAMES[1],
-                };
                 self.title.play(TITLE, "start");
-                let base = format!("{TITLE}.menutitle_base");
-                self.title.stop_at(&base, frame - 1);
+                show_title(&mut self.title, view);
             }
         }
     }
