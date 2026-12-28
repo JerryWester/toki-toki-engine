@@ -3,6 +3,7 @@
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod online;
+mod options;
 mod pause;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
@@ -20,7 +21,8 @@ use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
-use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu};
+use options::Settings;
+use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, View, clock};
 use sound::{GameSound, volumes_from_env};
@@ -81,6 +83,10 @@ struct App {
     /// The pause menu while it is open. Offline the battle stands still
     /// meanwhile; online it goes on.
     pause_menu: Option<PauseMenu>,
+    /// What the options change.
+    settings: Settings,
+    /// How far the mouse wheel turned in a menu since the last whole row.
+    menu_scroll: f32,
     pad_watch: PadWatch,
     held_back: HeldBack,
     /// The fighter this machine's input drives and its camera follows.
@@ -269,7 +275,10 @@ impl App {
         };
         let controls = load_control_settings();
         let world = new_world(&controls);
+        let sound = GameSound::new(volumes_from_env(|name| std::env::var(name).ok()));
         Self {
+            settings: Settings::new(controls.camera, sound.volumes()),
+            menu_scroll: 0.0,
             #[cfg(target_arch = "wasm32")]
             proxy,
             window: None,
@@ -308,7 +317,7 @@ impl App {
             pending_mouse_delta: (0.0, 0.0),
             pending_scroll_delta: 0.0,
             pending_camera_reset: false,
-            sound: GameSound::new(volumes_from_env(|name| std::env::var(name).ok())),
+            sound,
             started_at: now,
             last_frame: now,
             accumulator: 0.0,
@@ -440,7 +449,7 @@ impl App {
     }
 
     fn open_pause_menu(&mut self) {
-        let menu = PauseMenu::new(self.can_restart());
+        let menu = PauseMenu::new(self.can_restart(), &self.controls, &self.settings);
         if let Some(window) = &self.window {
             let size = window.inner_size();
             let [x, y] = menu::cursor_place(0, menu.len(), size.into());
@@ -478,15 +487,62 @@ impl App {
                 self.close_pause_menu();
             }
             Choice::CloseGame => event_loop.exit(),
+            // The menu opens them itself.
+            Choice::Options => {}
         }
     }
 
-    /// The item of the open menu under the cursor.
-    fn item_under_cursor(&self) -> Option<usize> {
-        let (window, menu) = (self.window.as_ref()?, self.pause_menu.as_ref()?);
+    /// Takes over what changed in the options.
+    fn apply_settings(&mut self) {
+        let Some(menu) = &self.pause_menu else {
+            return;
+        };
+        if menu.settings == self.settings {
+            return;
+        }
+        let before = std::mem::replace(&mut self.settings, menu.settings.clone());
+        let now = &self.settings;
+        if now.camera != before.camera {
+            self.controls.camera = now.camera;
+            self.battle_cameras.set_options(now.camera);
+        }
+        if !now.has_same_volumes(&before) {
+            let volumes = now.volumes(self.sound.volumes());
+            self.sound.set_volumes(volumes);
+        }
+    }
+
+    /// Where the cursor is, and the size of the window.
+    fn cursor(&self) -> Option<([f32; 2], (u32, u32))> {
         let at = self.last_cursor_pos?;
-        let size = window.inner_size().into();
-        menu::item_at(menu.len(), [at.x as f32, at.y as f32], size)
+        let size = self.window.as_ref()?.inner_size().into();
+        Some(([at.x as f32, at.y as f32], size))
+    }
+
+    fn point_in_menu(&mut self) {
+        if let Some((place, size)) = self.cursor()
+            && let Some(menu) = &mut self.pause_menu
+        {
+            menu.point(place, size);
+        }
+    }
+
+    fn click_in_menu(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        let cursor = self.cursor();
+        let hint = (cursor.zip(self.renderer.as_ref()))
+            .and_then(|((place, _), renderer)| renderer.hint_at(place));
+        let Some(menu) = &mut self.pause_menu else {
+            return;
+        };
+        let choice = match (button, cursor) {
+            (MouseButton::Left, Some((place, size))) => menu.click_at(place, size, hint),
+            (MouseButton::Right, _) => menu.press(Press::Back),
+            _ => None,
+        };
+        self.apply_settings();
+        if let Some(choice) = choice {
+            self.choose(choice, event_loop);
+        }
     }
 
     /// Lets the pad open and work the menu, once per frame.
@@ -502,6 +558,7 @@ impl App {
             menu.set_can_restart(can_restart);
         }
         let result = self.pad_watch.work(pad, seconds, self.pause_menu.as_mut());
+        self.apply_settings();
         match result {
             PadResult::Nothing => {}
             PadResult::Open => self.open_pause_menu(),
@@ -1320,13 +1377,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     // Held back from the fighter until it is let go.
                     self.pressed_mouse.insert(button);
-                    let item = self.item_under_cursor();
-                    if button == MouseButton::Left
-                        && let Some(menu) = &mut self.pause_menu
-                        && let Some(choice) = menu.click(item)
-                    {
-                        self.choose(choice, event_loop);
-                    }
+                    self.click_in_menu(button, event_loop);
                     return;
                 }
                 if is_down {
@@ -1344,10 +1395,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } if self.pause_menu.is_some() => {
                 self.last_cursor_pos = Some(position);
-                let item = self.item_under_cursor();
-                if let Some(menu) = &mut self.pause_menu {
-                    menu.hover(item);
-                }
+                self.point_in_menu();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.mouse_dragging && !self.cursor_captured {
@@ -1365,6 +1413,17 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 60.0,
                 };
+                if let Some(menu) = &mut self.pause_menu {
+                    // A touchpad sends small parts of a row.
+                    self.menu_scroll -= y;
+                    let rows = self.menu_scroll.trunc();
+                    self.menu_scroll -= rows;
+                    if rows != 0.0 {
+                        menu.scroll(rows as i32);
+                        self.point_in_menu();
+                    }
+                    return;
+                }
                 self.pending_scroll_delta += y;
             }
             WindowEvent::Focused(true) => {
@@ -1416,7 +1475,9 @@ impl ApplicationHandler<AppEvent> for App {
                         self.sound.toggle_mute();
                     }
                     if let Some(menu) = &mut self.pause_menu {
-                        if let Some(choice) = menu.press_key(code, repeat) {
+                        let choice = menu.press_key(code, repeat);
+                        self.apply_settings();
+                        if let Some(choice) = choice {
                             self.choose(choice, event_loop);
                         }
                         return;

@@ -1,11 +1,12 @@
-//! The pause menu: what is in it, and how keys, mouse and pads work it.
-//! [`toki_render::menu`] draws it.
+//! The pause menu: what is in it, and how keys, mouse and pads work it and the
+//! options behind it. [`toki_render::menu`] draws it.
 
-use toki_render::menu::{Hint, Menu, MenuItem};
+use toki_render::menu::{self, Hint, Menu, MenuItem, Page};
 use toki_sim::input::pad;
 use winit::keyboard::KeyCode;
 
-use crate::controls::DeviceState;
+use crate::controls::{ControlSettings, DeviceState};
+use crate::options::{OptionsMenu, Outcome, Settings};
 
 /// How far a stick has to tilt to move the selection.
 const TILT: f32 = 0.5;
@@ -14,16 +15,65 @@ const TILT: f32 = 0.5;
 const FIRST_REPEAT: f32 = 0.4;
 const REPEAT: f32 = 0.1;
 
-/// Buttons of the pad that open the menu, close it, and use an item.
+/// The button of the pad that opens and closes the menu.
 const TOGGLE: u32 = pad::START;
-const BACK: u32 = pad::EAST;
-const CONFIRM: u32 = pad::SOUTH;
+/// What the other buttons do in it.
+const PRESSES: [(u32, Press); 4] = [
+    (pad::SOUTH, Press::Confirm),
+    (pad::EAST, Press::Back),
+    (pad::WEST, Press::Default),
+    (pad::NORTH, Press::Replay),
+];
+
+/// What keys and buttons do in a menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Back,
+    /// Sets the values of a page back.
+    Default,
+    /// Plays the selected music.
+    Replay,
+}
+
+impl Press {
+    fn of_key(code: KeyCode, repeat: bool) -> Option<Self> {
+        Some(match code {
+            KeyCode::KeyW | KeyCode::ArrowUp => Self::Up,
+            KeyCode::KeyS | KeyCode::ArrowDown => Self::Down,
+            KeyCode::KeyA | KeyCode::ArrowLeft => Self::Left,
+            KeyCode::KeyD | KeyCode::ArrowRight => Self::Right,
+            // Held since before the menu opened, or from the last item.
+            _ if repeat => return None,
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Self::Confirm,
+            KeyCode::Escape | KeyCode::Backspace => Self::Back,
+            // As the hints call them.
+            KeyCode::KeyX => Self::Default,
+            KeyCode::KeyY => Self::Replay,
+            _ => return None,
+        })
+    }
+
+    fn of_hint(hint: Hint) -> Self {
+        match hint {
+            Hint::Confirm | Hint::Rebind => Self::Confirm,
+            Hint::Return => Self::Back,
+            Hint::Default => Self::Default,
+            Hint::Replay => Self::Replay,
+        }
+    }
+}
 
 /// What an item, or closing the menu, asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Resume,
     Restart,
+    Options,
     CloseGame,
 }
 
@@ -32,21 +82,32 @@ pub enum Choice {
 pub struct PauseMenu {
     items: Vec<(Choice, MenuItem)>,
     selected: usize,
+    controls: ControlSettings,
+    /// What the options change.
+    pub settings: Settings,
+    options: Option<OptionsMenu>,
 }
 
 impl PauseMenu {
     /// `can_restart` says whether there is a battle that can start over.
-    pub fn new(can_restart: bool) -> Self {
+    pub fn new(can_restart: bool, controls: &ControlSettings, settings: &Settings) -> Self {
         let item = |choice, label, is_on| (choice, MenuItem { label, is_on });
         let mut items = vec![
             item(Choice::Resume, "Resume", true),
             item(Choice::Restart, "Restart", can_restart),
+            item(Choice::Options, "Options", true),
         ];
         // A page can't close its own tab.
         if cfg!(not(target_arch = "wasm32")) {
             items.push(item(Choice::CloseGame, "Close Game", true));
         }
-        Self { items, selected: 0 }
+        Self {
+            items,
+            selected: 0,
+            controls: controls.clone(),
+            settings: settings.clone(),
+            options: None,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -62,59 +123,102 @@ impl PauseMenu {
     }
 
     /// What to draw.
-    pub fn view(&self) -> Menu {
-        Menu {
+    pub fn view(&self) -> Page {
+        if let Some(options) = &self.options {
+            return Page::Options(options.view(&self.settings));
+        }
+        Page::Menu(Menu {
             items: self.items.iter().map(|(_, item)| item.clone()).collect(),
             selected: self.selected,
             hints: vec![Hint::Confirm, Hint::Return],
-        }
+        })
     }
 
     /// A key went down, or `repeat`s because it is held.
     pub fn press_key(&mut self, code: KeyCode, repeat: bool) -> Option<Choice> {
-        match code {
-            KeyCode::KeyW | KeyCode::ArrowUp => self.step(-1),
-            KeyCode::KeyS | KeyCode::ArrowDown => self.step(1),
-            // Held since before the menu opened, or from the last item.
-            _ if repeat => {}
-            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => return self.confirm(),
-            KeyCode::Escape | KeyCode::Backspace => return Some(Choice::Resume),
-            _ => {}
+        self.press(Press::of_key(code, repeat)?)
+    }
+
+    pub fn press(&mut self, press: Press) -> Option<Choice> {
+        if let Some(options) = &mut self.options {
+            if options.press(press, &mut self.settings) == Outcome::Closed {
+                self.options = None;
+            }
+            return None;
+        }
+        match press {
+            Press::Up => self.step(-1),
+            Press::Down => self.step(1),
+            Press::Confirm => return self.confirm(),
+            Press::Back => return Some(Choice::Resume),
+            Press::Left | Press::Right | Press::Default | Press::Replay => {}
         }
         None
     }
 
-    /// The mouse moved onto an item, or off all of them.
+    /// The mouse moved to this place of a screen of `size` pixels.
+    pub fn point(&mut self, place: [f32; 2], size: (u32, u32)) {
+        if let Some(options) = &mut self.options {
+            if let Some(target) = options.view(&self.settings).target_at(place, size) {
+                options.hover(target);
+            }
+        } else {
+            self.hover(menu::item_at(self.items.len(), place, size));
+        }
+    }
+
+    /// The left mouse button went down at this place, or on a hint.
+    pub fn click_at(
+        &mut self,
+        place: [f32; 2],
+        size: (u32, u32),
+        hint: Option<Hint>,
+    ) -> Option<Choice> {
+        if let Some(hint) = hint {
+            return self.press(Press::of_hint(hint));
+        }
+        if let Some(options) = &mut self.options {
+            if let Some(target) = options.view(&self.settings).target_at(place, size) {
+                options.click(target, &mut self.settings);
+            }
+            return None;
+        }
+        self.click(menu::item_at(self.items.len(), place, size))
+    }
+
+    /// The mouse wheel turned: moves a long list by this many rows.
+    pub fn scroll(&mut self, by: i32) {
+        if let Some(options) = &mut self.options {
+            options.scroll(by, &self.settings);
+        }
+    }
+
+    /// The mouse is on an item, or beside all of them.
     pub fn hover(&mut self, item: Option<usize>) {
         if let Some(item) = item {
             self.selected = item;
         }
     }
 
-    /// The left mouse button went down on an item, or beside all of them.
-    pub fn click(&mut self, item: Option<usize>) -> Option<Choice> {
+    fn click(&mut self, item: Option<usize>) -> Option<Choice> {
         self.hover(item);
         item.and_then(|_| self.confirm())
     }
 
     fn press_pad(&mut self, input: PadInput) -> Option<Choice> {
-        if input == PadInput::default() {
-            return None;
+        if input.pressed & TOGGLE != 0 {
+            return Some(Choice::Resume);
         }
-        self.step(input.steps);
-        if input.pressed & (TOGGLE | BACK) != 0 {
-            Some(Choice::Resume)
-        } else if input.pressed & CONFIRM != 0 {
-            self.confirm()
-        } else {
-            None
-        }
+        let pressed = PRESSES.iter().filter(|(b, _)| input.pressed & b != 0);
+        let presses = input.direction.into_iter();
+        let presses: Vec<_> = presses.chain(pressed.map(|(_, press)| *press)).collect();
+        presses.into_iter().find_map(|press| self.press(press))
     }
 
     /// Moves the selection, around the ends and past what is off.
     fn step(&mut self, by: i32) {
         let count = self.items.len() as i32;
-        for _ in 0..if by == 0 { 0 } else { count } {
+        for _ in 0..count {
             self.selected = (self.selected as i32 + by).rem_euclid(count) as usize;
             if self.items[self.selected].1.is_on {
                 break;
@@ -122,8 +226,12 @@ impl PauseMenu {
         }
     }
 
-    fn confirm(&self) -> Option<Choice> {
+    fn confirm(&mut self) -> Option<Choice> {
         let (choice, item) = &self.items[self.selected];
+        if *choice == Choice::Options {
+            self.options = Some(OptionsMenu::new(&self.controls));
+            return None;
+        }
         item.is_on.then_some(*choice)
     }
 }
@@ -133,15 +241,15 @@ impl PauseMenu {
 struct PadInput {
     /// Buttons that went down.
     pressed: u32,
-    /// -1 up, 1 down.
-    steps: i32,
+    /// Where the D-pad or the stick moves the selection.
+    direction: Option<Press>,
 }
 
 /// Turns the state of a pad into presses, once per frame.
 #[derive(Debug, Default)]
 pub struct PadWatch {
     buttons: u32,
-    direction: i32,
+    direction: Option<Press>,
     /// Seconds until a held direction counts again.
     wait: f32,
 }
@@ -150,20 +258,33 @@ impl PadWatch {
     fn update(&mut self, pad: &DeviceState, seconds: f32) -> PadInput {
         let pressed = pad.buttons & !self.buttons;
         self.buttons = pad.buttons;
-        let is_down = |button, tilt: bool| i32::from(pad.buttons & button != 0 || tilt);
-        let direction = is_down(pad::DPAD_DOWN, pad.stick.1 < -TILT)
-            - is_down(pad::DPAD_UP, pad.stick.1 > TILT);
-        let mut steps = 0;
-        if direction != self.direction {
-            (steps, self.wait) = (direction, FIRST_REPEAT);
-        } else if direction != 0 {
+        let (x, y) = pad.stick;
+        let held = [
+            (Press::Up, pad::DPAD_UP, y),
+            (Press::Down, pad::DPAD_DOWN, -y),
+            (Press::Left, pad::DPAD_LEFT, -x),
+            (Press::Right, pad::DPAD_RIGHT, x),
+        ];
+        // Of a slanted stick, the direction that it is tilted to the most.
+        let held = (held.into_iter())
+            .map(|(press, button, tilt)| match pad.buttons & button {
+                0 => (press, tilt),
+                _ => (press, f32::MAX),
+            })
+            .filter(|&(_, tilt)| tilt > TILT)
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(press, _)| press);
+        let mut direction = None;
+        if held != self.direction {
+            (direction, self.wait) = (held, FIRST_REPEAT);
+        } else if held.is_some() {
             self.wait -= seconds;
             if self.wait <= 0.0 {
-                (steps, self.wait) = (direction, REPEAT);
+                (direction, self.wait) = (held, REPEAT);
             }
         }
-        self.direction = direction;
-        PadInput { pressed, steps }
+        self.direction = held;
+        PadInput { pressed, direction }
     }
 
     /// Takes in the pad for a frame that lasts `seconds`. Says whether it
@@ -213,6 +334,14 @@ impl HeldBack {
 mod tests {
     use super::*;
 
+    fn pause_menu(can_restart: bool) -> PauseMenu {
+        PauseMenu::new(
+            can_restart,
+            &ControlSettings::default(),
+            &Settings::default(),
+        )
+    }
+
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {
         menu.press_key(code, false)
     }
@@ -230,23 +359,24 @@ mod tests {
             (KeyCode::KeyW, KeyCode::KeyS),
             (KeyCode::ArrowUp, KeyCode::ArrowDown),
         ] {
-            let mut menu = PauseMenu::new(true);
+            let mut menu = pause_menu(true);
             assert_eq!(tap(&mut menu, down), None);
             assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::Restart));
+            tap(&mut menu, down);
             tap(&mut menu, down);
             assert_eq!(tap(&mut menu, KeyCode::Space), Some(Choice::CloseGame));
             // Around the end and back.
             tap(&mut menu, down);
             assert_eq!(menu.selected, 0);
             tap(&mut menu, up);
-            assert_eq!(menu.selected, 2);
+            assert_eq!(menu.selected, 3);
             assert_eq!(tap(&mut menu, KeyCode::Escape), Some(Choice::Resume));
         }
     }
 
     #[test]
     fn a_held_key_only_moves() {
-        let mut menu = PauseMenu::new(true);
+        let mut menu = pause_menu(true);
         for code in [KeyCode::Escape, KeyCode::Enter, KeyCode::Space] {
             assert_eq!(menu.press_key(code, true), None);
         }
@@ -256,7 +386,7 @@ mod tests {
 
     #[test]
     fn the_mouse_selects_and_clicks() {
-        let mut menu = PauseMenu::new(true);
+        let mut menu = pause_menu(true);
         menu.hover(Some(2));
         menu.hover(None);
         assert_eq!(menu.selected, 2);
@@ -266,7 +396,7 @@ mod tests {
 
     #[test]
     fn restart_can_be_off() {
-        let mut menu = PauseMenu::new(false);
+        let mut menu = pause_menu(false);
         assert_eq!(menu.click(Some(1)), None);
         menu.hover(Some(0));
         tap(&mut menu, KeyCode::KeyS);
@@ -279,7 +409,7 @@ mod tests {
     #[test]
     fn a_pad_opens_works_and_closes_the_menu() {
         let mut watch = PadWatch::default();
-        let mut menu = PauseMenu::new(true);
+        let mut menu = pause_menu(true);
         let idle = holding(0);
         let start = holding(pad::START);
         assert_eq!(watch.work(&start, 0.016, None), PadResult::Open);
@@ -305,16 +435,56 @@ mod tests {
     }
 
     #[test]
+    fn the_options_open_and_change_the_settings() {
+        let mut menu = pause_menu(true);
+        menu.hover(Some(2));
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        assert!(matches!(menu.view(), Page::Options(_)));
+        // Camera, vertical.
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::KeyD);
+        assert!(menu.settings.camera.invert_y);
+        tap(&mut menu, KeyCode::KeyX);
+        assert_eq!(menu.settings, Settings::default());
+
+        let size = (1280, 720);
+        let Page::Options(page) = menu.view() else {
+            panic!("closed");
+        };
+        let place = page.cursor_place(size);
+        menu.click_at(place, size, None);
+        assert!(menu.settings.camera.invert_y);
+        assert_eq!(menu.click_at(place, size, Some(Hint::Return)), None);
+        assert_eq!(tap(&mut menu, KeyCode::Escape), None);
+        assert!(matches!(menu.view(), Page::Menu(_)));
+        assert_eq!(tap(&mut menu, KeyCode::Escape), Some(Choice::Resume));
+    }
+
+    #[test]
+    fn start_closes_the_options_too() {
+        let mut watch = PadWatch::default();
+        let mut menu = pause_menu(true);
+        menu.hover(Some(2));
+        watch.work(&holding(pad::SOUTH), 0.016, Some(&mut menu));
+        assert!(matches!(menu.view(), Page::Options(_)));
+        assert_eq!(
+            watch.work(&holding(pad::START), 0.016, Some(&mut menu)),
+            PadResult::Chose(Choice::Resume)
+        );
+    }
+
+    #[test]
     fn a_held_stick_moves_on_after_a_while() {
         let mut watch = PadWatch::default();
         let down = DeviceState {
             stick: (0.0, -1.0),
             ..Default::default()
         };
-        let mut steps = |frames: usize| -> i32 {
+        let mut steps = |frames: usize| -> usize {
             (0..frames)
-                .map(|_| watch.update(&down, 1.0 / 60.0).steps)
-                .sum()
+                .filter(|_| watch.update(&down, 1.0 / 60.0).direction == Some(Press::Down))
+                .count()
         };
         assert_eq!(steps(20), 1);
         assert_eq!(steps(10), 1);

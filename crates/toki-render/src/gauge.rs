@@ -578,7 +578,7 @@ impl Gauge {
         let [left, right] = span(art, sizes, node, pose);
         match self.side {
             Side::Left => right,
-            Side::Right | Side::Center => left,
+            Side::Right | Side::Center | Side::Top => left,
         }
     }
 
@@ -598,7 +598,7 @@ impl Gauge {
         let shift = self.slide(art, Pose::default()).offset[0];
         let outwards = match self.side {
             Side::Left => Align::Left,
-            Side::Right | Side::Center => Align::Right,
+            Side::Right | Side::Center | Side::Top => Align::Right,
         };
         let line = |x: f32, y: f32, align: Align, text: String| HudText {
             place: HudPlace::Layout {
@@ -620,7 +620,7 @@ impl Gauge {
         if let Some(s) = sprites.first() {
             let start = match self.side {
                 Side::Left => s.corners[0][0],
-                Side::Right | Side::Center => s.corners[1][0],
+                Side::Right | Side::Center | Side::Top => s.corners[1][0],
             };
             let middle = (s.corners[0][1] + s.corners[2][1]) / 2.0;
             text.push(line(start, middle, outwards, v.name.clone()));
@@ -643,7 +643,7 @@ impl Gauge {
             let end = self.edge(art, sizes, nodes.dim, Pose::at(frame));
             let gap = match self.side {
                 Side::Left => NUMBER_GAP,
-                Side::Right | Side::Center => -NUMBER_GAP,
+                Side::Right | Side::Center | Side::Top => -NUMBER_GAP,
             };
             let y = middle_y(art, sizes, nodes.dim, Pose::at(frame));
             text.push(line(end + gap, y, outwards, hud::gauge_text(value, max)));

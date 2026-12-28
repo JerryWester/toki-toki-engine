@@ -376,6 +376,12 @@ nobody has compared the result with the running game yet.
     - Not in: narrowing a name that is too long for its row, the pages for items, chat, team orders and endless battles, and the flash of a used row, which never plays for skills (Jerry). `CanUseSkill` lacks sealed skills, those that need a partner, and those that a mission or a transformation forbids.
   - Approximated: screens that are not 16:9 (each side keeps to its edge).
   - Not started: the player number, the shake of a hit gauge, status icons, bosses' and allies' gauges, the training mode's damage display, the timer, Ready/Go.
+- **Options menu (`toki-app/src/options.rs`, drawn by `toki-render/src/options.rs`):** the pages Control, Camera, Game and Music Settings with the rows, texts and art of the game, compared with `orig/training_pause_menu.mkv`. The camera's direction and speed and the volumes of music, effects and voices work, until the game is closed.
+  - Rows that can be changed but do nothing: Video Volume, Cutscene Subtitles, Join, Promotion Display, Launcher Screen Display and the difficulty of add-on quests, and all of Battle Music with Replay BGM. The grey rows are grey in the game too.
+  - Control Settings: Rebind action and Default do nothing. Dragon Radar, Quest Info, Battle Item, Chat, Chat Log, Photo Mode and Cycle Target show the game's default buttons, because the engine has no such actions. LB and RB do nothing, as there is one player.
+  - Guesses: a volume of n fifths is n/5 as loud; the order of the controls after the tenth and the values of the rows after Promotion Display, which the video does not show; the 37 pieces of battle music.
+  - Different: the text is that of the HUD's font, up to 2% narrower than the game's; the pictures of the left Shift and Alt are wider; the pages appear at once, without the game's sliding and fading; the hints are the Xbox pad's.
+  - Without `data1.cpk`, as in the browser, it is drawn with plain boxes.
 - **Web & Native UX:** Loads a hardcoded matchup (`GOK_000` vs `VGT_000`) with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. A real stage select screen, character/costume selection and an input remapping screen are not implemented yet.
 
 ---

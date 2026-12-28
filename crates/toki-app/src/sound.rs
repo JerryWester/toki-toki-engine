@@ -29,8 +29,21 @@ impl GameSound {
         }
     }
 
+    pub fn volumes(&self) -> Volumes {
+        self.volumes
+    }
+
+    pub fn set_volumes(&mut self, volumes: Volumes) {
+        self.volumes = volumes;
+        self.send_volumes();
+    }
+
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        self.send_volumes();
+    }
+
+    fn send_volumes(&self) {
         self.battle.player().set_volumes(match self.muted {
             true => Volumes {
                 all: 0.0,
@@ -66,6 +79,7 @@ pub fn volumes_from_env(get: impl Fn(&str) -> Option<String>) -> Volumes {
         all: percent("TOKI_VOLUME"),
         music: percent("TOKI_MUSIC"),
         voices: percent("TOKI_VOICE_VOLUME"),
+        effects: 1.0,
     }
 }
 

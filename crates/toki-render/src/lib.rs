@@ -13,6 +13,7 @@ pub mod loading;
 pub mod lock_cursor;
 pub mod low_rez;
 pub mod menu;
+pub mod options;
 pub mod post;
 pub mod reflection;
 pub mod scene_depth;
@@ -51,7 +52,7 @@ use crate::lighting::{DynamicPointLight, Fog, SceneLighting, assign_light_chara}
 use crate::loading::LoadingScreen;
 use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
-use crate::menu::{Menu, MenuArt, MenuPass};
+use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
@@ -106,7 +107,9 @@ pub struct Renderer {
     hud: HudPass,
     menu_pass: MenuPass,
     /// The menu that is open.
-    menu: Option<Menu>,
+    menu: Option<Page>,
+    /// Its hints, where they were last drawn.
+    hints: Vec<PlacedHint>,
     /// The bars and the pass that draws them, once the game's art is loaded.
     gauges: Option<(Gauges, SpritePass)>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
@@ -332,6 +335,7 @@ impl Renderer {
             hud,
             menu_pass,
             menu: None,
+            hints: Vec::new(),
             gauges: None,
             lock_cursor: None,
             combo_counter: None,
@@ -509,8 +513,15 @@ impl Renderer {
     }
 
     /// Shows this menu over the battle from now on, or none.
-    pub fn set_menu(&mut self, menu: Option<Menu>) {
+    pub fn set_menu(&mut self, menu: Option<Page>) {
         self.menu = menu;
+    }
+
+    /// The button hint of the open menu at this pixel of the screen.
+    pub fn hint_at(&self, place: [f32; 2]) -> Option<menu::Hint> {
+        self.menu.as_ref()?;
+        let size = (self.config.width, self.config.height);
+        menu::hint_at(&self.hints, place, size)
     }
 
     /// The effects of the shots in flight.
@@ -1106,11 +1117,20 @@ impl Renderer {
             label: Some("menu-encoder"),
         });
         let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
-        let hints = menu.place_hints(width);
-        let text =
-            (self.menu_pass).draw(device, queue, &mut encoder, &view, size, menu, &hints, seconds);
+        let hints = menu::place_hints(menu.hints(), width);
+        let text = (self.menu_pass).draw(
+            device,
+            queue,
+            &mut encoder,
+            &view,
+            size,
+            menu,
+            &hints,
+            seconds,
+        );
         (self.hud).draw(device, queue, &mut encoder, &view, size, &text);
         self.queue.submit([encoder.finish()]);
+        self.hints = hints;
     }
 }
 

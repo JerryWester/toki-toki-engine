@@ -1,0 +1,898 @@
+//! The pages of the options: a title, a list of rows with values, a
+//! description and hints.
+//!
+//! Drawn with the game's own art, like the other menus ([`crate::menu`]). The
+//! places come from the game's movies (`OPTION.iggy`, `OPTION_LIST.iggy`,
+//! `CMNTITLE_BATTLE.iggy` and `GUIDEWINDOW.iggy`), and where the exe puts each
+//! movie on the screen was measured in footage. Without the art, the engine
+//! draws plain boxes at the same places.
+
+use std::f32::consts::FRAC_PI_2;
+
+use toki_formats::ems::{Blend, Sprite};
+
+use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, to_screen};
+use crate::menu::{
+    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, FIELD, GLOW_DISC, GUIDE,
+    Gradient, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT, PLATE,
+    PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE, SELECTED_PLATE,
+    SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, TITLE, VALUE, WINDOW, WINDOW_SIZE,
+    WINDOW_STRETCH, cut_box, dim, grown, lit, picture, quad, stretched, text_color,
+};
+
+/// The whole menu keeps to the top of screens that are taller than the layout,
+/// as the hints do.
+const SIDE: Side = Side::Top;
+/// From one row to the next, and from one plate of the first page to the next.
+const ROW_STEP: f32 = 34.0;
+const PAGE_STEP: f32 = 46.0;
+
+/// The middle of the emblem's rings.
+const EMBLEM: [f32; 2] = [119.0, 73.7];
+/// The rings turn to the left, a quarter in this many seconds.
+const ARCS_QUARTER: f32 = 800.0 / 60.0;
+const TICKS_QUARTER: f32 = 400.0 / 60.0;
+/// The left top corner of the line "Options", its size, and its share of the
+/// picture's height.
+const TITLE_PLACE: Rect = [158.7, 47.3, 670.7, 99.3];
+const TITLE_SHARE: [f32; 2] = [52.0 / 160.0, 104.0 / 160.0];
+/// The page's name under it.
+const SUBTITLE: [f32; 2] = [167.3, 106.0];
+const SUBTITLE_SIZE: f32 = 19.0;
+
+/// The strip of the description, and its text.
+const GUIDE_ROWS: [f32; 2] = [610.0, 642.0];
+const GUIDE_TEXT: [f32; 2] = [101.3, 626.0];
+const GUIDE_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
+
+/// The plates of the first page: the left end and the width, both with the empty
+/// edges of the picture, which is squeezed to that width as a whole. Then the
+/// middle of the first text, and how much lower the plate's is.
+const PAGE_LEFT: f32 = 130.0;
+const PAGE_WIDTH: f32 = 412.0;
+const PAGE_FIRST: f32 = 208.5;
+const PAGE_PLATE_DROP: f32 = 2.8;
+const PAGE_TEXT: f32 = 177.3;
+const PAGE_TEXT_SIZE: f32 = 23.4;
+/// The plate without the empty edges of its picture.
+const PAGE_EDGES: [f32; 2] = [147.0, 528.0];
+
+/// The knob's picture: its place in that of the groove, and its size.
+const SCROLL_PICTURE: [f32; 2] = [64.0, 128.0];
+const GROOVE_SIZE: [f32; 2] = [32.0, 110.0];
+const GROOVE_STRETCH: [f32; 2] = [27.0, 83.0];
+const KNOB_LEFT: f32 = 40.0;
+const KNOB_SIZE: [f32; 2] = [16.0, 60.0];
+const KNOB_STRETCH: [f32; 2] = [15.0, 45.0];
+
+/// A value's plate, and the part of its picture that stretches.
+const VALUE_SIZE: [f32; 2] = [64.0, 32.0];
+const VALUE_STRETCH: [f32; 2] = [28.0, 36.0];
+const VALUE_COLOR: [f32; 4] = [0.05, 0.05, 0.08, 1.0];
+/// A bar's picture: where its first part begins and the last one ends.
+const BAR_SIZE: [f32; 2] = [256.0, 32.0];
+const BAR_PARTS: [f32; 2] = [29.0, 229.5];
+/// The four bars of the picture are below each other.
+const BAR_ROWS: f32 = 4.0;
+const ARROW_SIZE: f32 = 64.0;
+
+/// What is special about the list of buttons: the field behind it, and the
+/// plate with the player.
+const FIELD_PLACE: Rect = [242.0, 225.0, 975.0, 583.0];
+const FIELD_COLOR: [f32; 4] = [0.05, 0.05, 0.2, 0.5];
+const PLAYER: [f32; 2] = [606.0, 173.0];
+const PLAYER_WIDTH: f32 = 402.0;
+const PLAYER_COLOR: Gradient = [[1.0, 0.93, 0.2, 1.0], [1.0, 0.8, 0.0, 1.0]];
+/// The middles of LB and RB.
+const PLAYER_BUTTONS: [f32; 2] = [378.0, 834.0];
+/// The row with the device above the list.
+const DEVICE_Y: f32 = 208.0;
+const DEVICE_PLATE: [f32; 2] = [408.0, 398.0];
+const DEVICE_VALUE: [f32; 2] = [607.5, 319.0];
+const DEVICE_ARROWS: [f32; 2] = [442.0, 773.0];
+
+/// The mark of what is chosen in a list.
+const CHECK_PLACE: [f32; 2] = [186.0, -4.0];
+const CHECK_SIZE: f32 = 32.0;
+const CHECK_COLOR: [f32; 4] = [0.9, 0.2, 0.1, 1.0];
+
+/// What a page looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The list of the other pages.
+    Pages,
+    /// Rows with values.
+    Values,
+    /// Rows with buttons. Its first row is the device, above the list.
+    Buttons,
+    /// Rows of which one is chosen.
+    Choices,
+}
+
+/// The places of a page with rows, on the layout.
+struct Form {
+    /// The left top corner of the window's picture, and its width.
+    window: [f32; 3],
+    /// The window's height without rows.
+    height: f32,
+    /// Rows that fit.
+    shown: usize,
+    /// The left end of the plates and their width, both with the empty edges
+    /// of the picture, and that of the light left part.
+    plate: [f32; 2],
+    light: f32,
+    text: f32,
+    /// The middle of the first row.
+    first: f32,
+    /// The middle of the values.
+    value: f32,
+    /// The middle of the scroll bar, its top and its bottom.
+    scroll: [f32; 3],
+}
+
+const VALUES: Form = Form {
+    window: [125.0, 117.0, 778.0],
+    height: 154.0,
+    shown: 10,
+    plate: [182.0, 665.0],
+    light: 354.0,
+    text: 198.7,
+    first: 210.7,
+    value: 682.0,
+    scroll: [855.0, 189.0, 535.0],
+};
+/// The window is wider when it has a scroll bar.
+const SCROLLED_WIDTH: f32 = 793.0;
+/// The other window's picture has larger empty edges above and below. It takes
+/// the place of the large one where that one's ends would overlap.
+const SHORT_RISE: f32 = 100.0;
+const SHORT_HEIGHT: f32 = 200.0;
+const SMALLEST_LARGE: f32 = WINDOW_SIZE - (WINDOW_STRETCH[1] - WINDOW_STRETCH[0]);
+/// A full page of values begins this much higher.
+const FULL_RISE: f32 = 2.7;
+const VALUE_WIDTH: f32 = 248.0;
+const VALUE_ARROWS: [f32; 2] = [550.0, 814.0];
+
+const BUTTONS: Form = Form {
+    window: [181.0, 96.0, 857.0],
+    height: 207.0,
+    shown: 10,
+    plate: [322.0, 581.0],
+    light: 345.0,
+    text: 335.3,
+    first: 250.0,
+    value: 776.3,
+    scroll: [910.0, 236.0, 575.0],
+};
+
+const CHOICES: Form = Form {
+    window: [124.0, 146.0, 530.0],
+    height: 152.0,
+    shown: 8,
+    plate: [181.0, 404.0],
+    light: 0.0,
+    text: 201.3,
+    first: 240.0,
+    value: 0.0,
+    scroll: [590.0, 221.0, 499.0],
+};
+
+impl Kind {
+    fn form(self) -> Option<&'static Form> {
+        match self {
+            Self::Pages => None,
+            Self::Values => Some(&VALUES),
+            Self::Buttons => Some(&BUTTONS),
+            Self::Choices => Some(&CHOICES),
+        }
+    }
+
+    /// Rows above the list.
+    fn above(self) -> usize {
+        usize::from(self == Self::Buttons)
+    }
+
+    /// The first row of the list to show, so that `selected` is in view and
+    /// the list moves as little as possible from `first`.
+    pub fn first_shown(self, first: usize, selected: usize, count: usize) -> usize {
+        let Some(form) = self.form() else {
+            return 0;
+        };
+        let count = count - self.above();
+        let first = first.min(count.saturating_sub(form.shown));
+        match selected.checked_sub(self.above()) {
+            Some(row) => first.clamp((row + 1).saturating_sub(form.shown), row),
+            None => 0,
+        }
+    }
+
+    /// The furthest that a list of `count` rows can be moved.
+    pub fn last_first(self, count: usize) -> usize {
+        let shown = self.form().map_or(count, |form| form.shown);
+        (count - self.above()).saturating_sub(shown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    None,
+    /// One of several, with arrows to the others.
+    Choice(&'static str),
+    /// How many of how many parts are full. There are bars of 5 and of 10.
+    Bar(u8, u8),
+    /// The number of a button's picture (`COMMAND_en.emb`), and its name.
+    Button(u16, String),
+    /// Whether it is the chosen one.
+    Check(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub label: String,
+    pub value: Value,
+    /// Whether it can be changed now.
+    pub is_on: bool,
+}
+
+/// What a page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub kind: Kind,
+    /// The page's name.
+    pub subtitle: &'static str,
+    pub rows: Vec<Row>,
+    pub selected: usize,
+    /// The first row in view ([`Kind::first_shown`]).
+    pub first: usize,
+    /// What the selected row does.
+    pub description: &'static str,
+    pub hints: Vec<Hint>,
+}
+
+/// What is under the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Row(usize),
+    /// The arrow to the value before that of a row, and to the next one.
+    Before(usize),
+    After(usize),
+    /// This many parts of a row's bar, up to the mouse.
+    Parts(usize, u8),
+}
+
+/// A picture whose ends keep their size: its left end and width.
+fn wide(from: f32, length: f32, picture: f32, stretch: [f32; 2]) -> [(f32, f32); 4] {
+    stretched(from, length, picture, stretch)
+}
+
+/// Rows or columns of a picture that keeps its size, around a middle.
+fn around(middle: f32, length: f32) -> [(f32, f32); 2] {
+    [(middle - length / 2.0, 0.0), (middle + length / 2.0, 1.0)]
+}
+
+/// A part of a picture along one axis: where it goes and what it shows.
+fn part(places: [f32; 2], shares: [f32; 2]) -> [(f32, f32); 2] {
+    [(places[0], shares[0]), (places[1], shares[1])]
+}
+
+/// Four times the left top quarter of a ring, turned to the left.
+fn ring(
+    texture: usize,
+    half: f32,
+    quarters: f32,
+    size: (u32, u32),
+) -> impl Iterator<Item = Sprite> {
+    let (sin, cos) = (quarters.fract() * FRAC_PI_2).sin_cos();
+    let mirrors = [[1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]];
+    mirrors.into_iter().map(move |[sx, sy]| {
+        let corners = [[-half, -half], [0.0, -half], [-half, 0.0], [0.0, 0.0]];
+        let corners = corners.map(|[x, y]| {
+            let [x, y] = [x * sx, y * sy];
+            let turned = [x * cos + y * sin, y * cos - x * sin];
+            to_screen([EMBLEM[0] + turned[0], EMBLEM[1] + turned[1]], SIDE, size)
+        });
+        Sprite {
+            texture: Some(texture),
+            ..quad(corners, [WHITE; 4])
+        }
+    })
+}
+
+impl Options {
+    /// The rows in view with the middle of each.
+    fn in_view(&self) -> impl Iterator<Item = (usize, &Row, f32)> {
+        let above = self.kind.above();
+        let (first, step, shown) = match self.kind.form() {
+            Some(form) => (self.first_middle(form), ROW_STEP, form.shown),
+            None => (PAGE_FIRST, PAGE_STEP, usize::MAX),
+        };
+        let rows = self.rows.iter().enumerate();
+        let list = rows.clone().skip(above + self.first).take(shown);
+        let list = list.enumerate();
+        let list = list.map(move |(i, (index, row))| (index, row, first + i as f32 * step));
+        let device = rows.take(above);
+        device
+            .map(|(index, row)| (index, row, DEVICE_Y))
+            .chain(list)
+    }
+
+    /// Rows of the list, without those above it.
+    fn count(&self) -> usize {
+        self.rows.len() - self.kind.above()
+    }
+
+    fn is_full(&self, form: &Form) -> bool {
+        self.count() >= form.shown
+    }
+
+    fn first_middle(&self, form: &Form) -> f32 {
+        let is_risen = self.kind == Kind::Values && self.is_full(form);
+        form.first - if is_risen { FULL_RISE } else { 0.0 }
+    }
+
+    /// The window's picture: left, top, width and height.
+    fn window(&self, form: &Form) -> [f32; 4] {
+        let [left, top, width] = form.window;
+        let width = match self.kind == Kind::Values && self.count() > form.shown {
+            true => SCROLLED_WIDTH,
+            false => width,
+        };
+        let height = form.height + self.count().min(form.shown) as f32 * ROW_STEP;
+        [left, top, width, height]
+    }
+
+    /// The left end and width of a row's plate, with the picture's empty edges.
+    fn plate(&self, form: &Form, row: usize) -> [f32; 2] {
+        match row < self.kind.above() {
+            true => DEVICE_PLATE,
+            false => form.plate,
+        }
+    }
+
+    /// The middle and width of a row's value.
+    fn value(&self, form: &Form, row: usize) -> [f32; 2] {
+        match row < self.kind.above() {
+            true => DEVICE_VALUE,
+            false => [form.value, VALUE_WIDTH],
+        }
+    }
+
+    /// The middles of the arrows beside a row's value.
+    fn arrows(&self, row: usize) -> [f32; 2] {
+        match row < self.kind.above() {
+            true => DEVICE_ARROWS,
+            false => VALUE_ARROWS,
+        }
+    }
+
+    /// The scroll bar's middle, top and bottom, and the top and bottom of its
+    /// knob. None when all rows are in view.
+    fn scroll(&self, form: &Form) -> Option<([f32; 3], [f32; 2])> {
+        let last = self.kind.last_first(self.rows.len());
+        if last == 0 {
+            return None;
+        }
+        let [_, top, bottom] = form.scroll;
+        let length = bottom - top;
+        // Only the values' knob says how much of the list is in view.
+        let knob = match self.kind {
+            Kind::Values => (length * form.shown as f32 / self.count() as f32).max(KNOB_SIZE[1]),
+            _ => KNOB_SIZE[1],
+        };
+        let top = top + (length - knob) * self.first as f32 / last as f32;
+        Some((form.scroll, [top, top + knob]))
+    }
+
+    /// What is at this place of a screen of `size` pixels.
+    pub fn target_at(&self, [x, y]: [f32; 2], size: (u32, u32)) -> Option<Target> {
+        let is_in = |[left, top, right, bottom]: Rect| {
+            let [left, top] = to_screen([left, top], SIDE, size);
+            let [right, bottom] = to_screen([right, bottom], SIDE, size);
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        };
+        let Some(form) = self.kind.form() else {
+            let [left, right] = PAGE_EDGES;
+            let half = PAGE_STEP / 2.0;
+            return self
+                .in_view()
+                .find(|&(.., y)| is_in([left, y - half, right, y + half]))
+                .map(|(row, ..)| Target::Row(row));
+        };
+        let half = ROW_STEP / 2.0;
+        self.in_view().find_map(|(index, row, y)| {
+            let across = |left, right| is_in([left, y - half, right, y + half]);
+            let [left, width] = self.plate(form, index);
+            let [middle, _] = self.value(form, index);
+            match row.value {
+                Value::Choice(_) if row.is_on => {
+                    let [before, after] = self.arrows(index);
+                    if across(before - half, before + half) {
+                        return Some(Target::Before(index));
+                    }
+                    if across(after - half, after + half) {
+                        return Some(Target::After(index));
+                    }
+                }
+                Value::Bar(_, parts) if row.is_on => {
+                    let left = middle - BAR_SIZE[0] / 2.0;
+                    let [from, to] = BAR_PARTS.map(|x| left + x);
+                    let step = (to - from) / f32::from(parts);
+                    // To the left of the first part, the bar is empty.
+                    let end = |n: u8| from + step * f32::from(n);
+                    let hit = (0..=parts).find(|&n| across(end(n) - step, end(n)));
+                    if let Some(parts) = hit {
+                        return Some(Target::Parts(index, parts));
+                    }
+                }
+                _ => {}
+            }
+            across(left, left + width).then_some(Target::Row(index))
+        })
+    }
+
+    /// Where the cursor goes when a page opens: near the end of a row, beside
+    /// its text.
+    pub fn cursor_place(&self, size: (u32, u32)) -> [f32; 2] {
+        let row = self.in_view().find(|(index, ..)| *index == self.selected);
+        let y = row.map_or(PAGE_FIRST, |(.., y)| y);
+        let x = match self.kind.form() {
+            Some(form) => {
+                let [left, width] = self.plate(form, self.selected);
+                left + width - ROW_STEP
+            }
+            None => PAGE_EDGES[1] - PAGE_STEP,
+        };
+        to_screen([x, y], SIDE, size)
+    }
+
+    /// Drawn with the game's art, `seconds` on a clock and `since` seconds
+    /// after the row was selected.
+    pub(crate) fn art_sprites(
+        &self,
+        buttons: &Buttons,
+        size: (u32, u32),
+        seconds: f32,
+        since: f32,
+    ) -> Vec<Sprite> {
+        let mut sprites = vec![dim(size)];
+        sprites.extend(title_sprites(size, seconds));
+        match self.kind.form() {
+            Some(form) => self.form_sprites(form, buttons, size, since, &mut sprites),
+            None => {
+                let columns = part([PAGE_LEFT, PAGE_LEFT + PAGE_WIDTH], [0.0, 1.0]);
+                for (index, _, y) in self.in_view() {
+                    let texture = match index == self.selected {
+                        true => SELECTED_PAGE_PLATE,
+                        false => PAGE_PLATE,
+                    };
+                    let rows = around(y + PAGE_PLATE_DROP, PLATE_SIZE);
+                    sprites.extend(picture(texture, &columns, &rows, SIDE, size));
+                }
+            }
+        }
+        let [left, right] = sides(size);
+        let columns = part([left, right], [0.0, 1.0]);
+        let rows = part(GUIDE_ROWS, [0.0, 1.0]);
+        sprites.extend(picture(GUIDE, &columns, &rows, SIDE, size));
+        sprites
+    }
+
+    fn form_sprites(
+        &self,
+        form: &Form,
+        buttons: &Buttons,
+        size: (u32, u32),
+        since: f32,
+        sprites: &mut Vec<Sprite>,
+    ) {
+        let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
+            sprites.extend(picture(texture, columns, rows, SIDE, size));
+        };
+        let [left, top, width, height] = self.window(form);
+        let (texture, top, height) = match height < SMALLEST_LARGE {
+            true => (WINDOW, top - SHORT_RISE, height + SHORT_HEIGHT),
+            false => (LARGE_WINDOW, top, height),
+        };
+        let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
+        let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
+        draw(texture, &columns, &rows);
+
+        if self.kind == Kind::Buttons {
+            let [left, top, right, bottom] = FIELD_PLACE;
+            let columns = stretched(left, right - left, 32.0, [14.0, 18.0]);
+            let rows = stretched(top, bottom - top, 32.0, [14.0, 18.0]);
+            draw(FIELD, &columns, &rows);
+            let rows = around(PLAYER[1], VALUE_SIZE[1]);
+            let left = PLAYER[0] - PLAYER_WIDTH / 2.0;
+            let columns = wide(left, PLAYER_WIDTH, VALUE_SIZE[0], VALUE_STRETCH);
+            draw(TAB, &columns, &rows);
+            for (middle, from) in PLAYER_BUTTONS.into_iter().zip([0.0, 0.5]) {
+                let columns = around(middle, 64.0).map(|(x, share)| (x, from + share / 2.0));
+                draw(TAB_BUTTONS, &columns, &rows);
+            }
+        }
+        if let Some(([middle, top, bottom], [knob, knob_end])) = self.scroll(form) {
+            let [width, height] = SCROLL_PICTURE;
+            let shares = |rows: [(f32, f32); 4], length: f32| {
+                rows.map(|(y, share)| (y, share * length / height))
+            };
+            let columns = around(middle, GROOVE_SIZE[0]);
+            let columns = columns.map(|(x, share)| (x, share * GROOVE_SIZE[0] / width));
+            let rows = stretched(top, bottom - top, GROOVE_SIZE[1], GROOVE_STRETCH);
+            draw(SCROLL, &columns, &shares(rows, GROOVE_SIZE[1]));
+            let columns = around(middle, KNOB_SIZE[0]);
+            let columns = columns.map(|(x, s)| (x, (KNOB_LEFT + s * KNOB_SIZE[0]) / width));
+            let rows = stretched(knob, knob_end - knob, KNOB_SIZE[1], KNOB_STRETCH);
+            draw(SCROLL, &columns, &shares(rows, KNOB_SIZE[1]));
+        }
+
+        for (index, row, y) in self.in_view() {
+            let is_device = index < self.kind.above();
+            let is_selected = index == self.selected;
+            let [left, width] = self.plate(form, index);
+            let columns = wide(left, width, PLATE_SIZE, PLATE_STRETCH);
+            let [upper, lower] = [[0.0, 0.5], [0.5, 1.0]]
+                .map(|shares| part([y - PLATE_SIZE / 2.0, y + PLATE_SIZE / 2.0], shares));
+            sprites.extend(picture(PLATE, &columns, &upper, SIDE, size));
+            if form.light > 0.0 && !is_device {
+                let columns = wide(left, form.light, PLATE_SIZE, [24.0, 32.0]);
+                sprites.extend(picture(PLATE, &columns, &lower, SIDE, size));
+            }
+            if is_selected {
+                let rows = around(y, PLATE_SIZE);
+                let plate = picture(SELECTED_PLATE, &columns, &rows, SIDE, size);
+                sprites.extend(lit(plate, since));
+            }
+            self.value_sprites(form, buttons, index, row, y, size, sprites);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn value_sprites(
+        &self,
+        form: &Form,
+        buttons: &Buttons,
+        index: usize,
+        row: &Row,
+        y: f32,
+        size: (u32, u32),
+        sprites: &mut Vec<Sprite>,
+    ) {
+        let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
+            sprites.extend(picture(texture, columns, rows, SIDE, size));
+        };
+        let [middle, width] = self.value(form, index);
+        if matches!(row.value, Value::Choice(_) | Value::Bar(..)) {
+            let left = middle - width / 2.0;
+            let columns = wide(left, width, VALUE_SIZE[0], VALUE_STRETCH);
+            draw(VALUE, &columns, &around(y, VALUE_SIZE[1]));
+        }
+        match row.value {
+            Value::Choice(_) if row.is_on => {
+                let [before, after] = self.arrows(index).map(|x| around(x, ARROW_SIZE));
+                let rows = around(y, ARROW_SIZE);
+                draw(ARROW, &before, &rows);
+                draw(ARROW, &after.map(|(x, share)| (x, 1.0 - share)), &rows);
+            }
+            Value::Bar(filled, parts) => {
+                let left = middle - BAR_SIZE[0] / 2.0;
+                let [top, bottom] = [y - BAR_SIZE[1] / 2.0, y + BAR_SIZE[1] / 2.0];
+                let first = if parts > 5 { 0.0 } else { 2.0 };
+                let mut bar = |row: f32, end: f32| {
+                    let columns = part([left, left + end], [0.0, end / BAR_SIZE[0]]);
+                    let shares = [row, row + 1.0].map(|row| row / BAR_ROWS);
+                    draw(BARS, &columns, &part([top, bottom], shares));
+                };
+                bar(first, BAR_SIZE[0]);
+                let share = f32::from(filled.min(parts)) / f32::from(parts);
+                let [from, to] = BAR_PARTS;
+                bar(first + 1.0, from + (to - from) * share);
+            }
+            Value::Button(number, _) => {
+                if let Some((texture, [width, height])) = buttons.get(number) {
+                    draw(texture, &around(middle, width), &around(y, height));
+                }
+            }
+            Value::Check(true) => {
+                let [x, up] = CHECK_PLACE;
+                draw(CHECK, &around(x, CHECK_SIZE), &around(y + up, CHECK_SIZE));
+            }
+            _ => {}
+        }
+    }
+
+    /// Drawn without the game's art.
+    pub(crate) fn plain_sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
+        let mut sprites = vec![dim(size)];
+        let mut fill = |rect: Rect, cut: f32, colors: Gradient| {
+            sprites.extend(cut_box(rect, cut, colors, SIDE, size));
+        };
+        let colors = |is_selected| if is_selected { SELECTED } else { ITEM };
+        let around = |[x, y]: [f32; 2], [width, height]: [f32; 2]| {
+            grown([x, y, x, y], [width / 2.0, height / 2.0])
+        };
+        if let Some(form) = self.kind.form() {
+            // The pictures have empty edges.
+            const EDGE: f32 = 37.0;
+            let [left, top, width, height] = self.window(form);
+            let window = [left, top, left + width, top + height];
+            let window = grown(window, [-EDGE; 2]);
+            fill(grown(window, [BORDER; 2]), PANEL_CUT, [BORDER_COLOR; 2]);
+            fill(window, PANEL_CUT, PANEL);
+            if self.kind == Kind::Buttons {
+                fill(FIELD_PLACE, 0.0, [FIELD_COLOR; 2]);
+                fill(around(PLAYER, [PLAYER_WIDTH, 26.0]), ITEM_CUT, PLAYER_COLOR);
+            }
+            if let Some(([middle, top, bottom], [knob, knob_end])) = self.scroll(form) {
+                fill(
+                    [middle - 4.0, top, middle + 4.0, bottom],
+                    0.0,
+                    [VALUE_COLOR; 2],
+                );
+                fill(
+                    [middle - 3.0, knob, middle + 3.0, knob_end],
+                    0.0,
+                    [WHITE; 2],
+                );
+            }
+            for (index, row, y) in self.in_view() {
+                let is_selected = index == self.selected;
+                let [left, width] = self.plate(form, index);
+                let half = ROW_STEP / 2.0 - 0.5;
+                let plate = [left + 5.0, y - half, left + width - 5.0, y + half];
+                fill(plate, ITEM_CUT, colors(is_selected));
+                let [middle, width] = self.value(form, index);
+                match row.value {
+                    Value::Choice(_) => {
+                        fill(
+                            around([middle, y], [width, 26.0]),
+                            ITEM_CUT,
+                            [VALUE_COLOR; 2],
+                        );
+                    }
+                    Value::Bar(filled, parts) => {
+                        fill(
+                            around([middle, y], [width, 26.0]),
+                            ITEM_CUT,
+                            [VALUE_COLOR; 2],
+                        );
+                        let [from, to] = BAR_PARTS.map(|x| middle - BAR_SIZE[0] / 2.0 + x);
+                        let step = (to - from) / f32::from(parts);
+                        for i in 0..parts {
+                            let left = from + step * f32::from(i);
+                            let color = if i < filled { SELECTED } else { [OFF_TEXT; 2] };
+                            fill(
+                                [left + 1.0, y - 7.0, left + step - 1.0, y + 7.0],
+                                0.0,
+                                color,
+                            );
+                        }
+                    }
+                    Value::Check(true) => {
+                        let mark = around([left + 10.0, y], [8.0, 8.0]);
+                        fill(mark, 0.0, [CHECK_COLOR; 2]);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for (index, _, y) in self.in_view() {
+                let [left, right] = PAGE_EDGES;
+                let plate = [left, y - 20.0, right, y + 20.0];
+                fill(plate, ITEM_CUT, colors(index == self.selected));
+            }
+        }
+        let [left, right] = sides(size);
+        let [top, bottom] = GUIDE_ROWS;
+        fill([left, top, right, bottom], 0.0, [GUIDE_COLOR; 2]);
+        sprites
+    }
+
+    /// `buttons` are the game's pictures, if there are any.
+    pub(crate) fn text(&self, buttons: Option<&Buttons>) -> Vec<HudText> {
+        let line = |line: &str, [x, y]: [f32; 2], align, size, color| HudText {
+            place: HudPlace::Layout {
+                side: SIDE,
+                x,
+                y,
+                align,
+            },
+            lines: vec![line.to_owned()],
+            size,
+            color,
+            has_outline: false,
+        };
+        let has_art = buttons.is_some();
+        let mut text = vec![
+            HudText {
+                has_outline: true,
+                ..line(self.subtitle, SUBTITLE, Align::Left, SUBTITLE_SIZE, WHITE)
+            },
+            line(self.description, GUIDE_TEXT, Align::Left, TEXT_SIZE, WHITE),
+        ];
+        if !has_art {
+            let place = [SUBTITLE[0], 74.0];
+            text.push(HudText {
+                has_outline: true,
+                ..line("Options", place, Align::Left, 34.0, SELECTED[0])
+            });
+        }
+        if self.kind == Kind::Buttons {
+            let label = "P1 Settings";
+            text.push(line(label, PLAYER, Align::Center, TEXT_SIZE, SELECTED_TEXT));
+        }
+        for (index, row, y) in self.in_view() {
+            let color = text_color(row.is_on, index == self.selected);
+            let Some(form) = self.kind.form() else {
+                let place = [PAGE_TEXT, y];
+                text.push(line(&row.label, place, Align::Left, PAGE_TEXT_SIZE, color));
+                continue;
+            };
+            let place = [form.text, y];
+            text.push(line(&row.label, place, Align::Left, TEXT_SIZE, color));
+            let [middle, _] = self.value(form, index);
+            // The plate behind a value stays dark.
+            let on_plate = text_color(row.is_on, false);
+            let mut value = |value: &str, x, color| {
+                text.push(line(value, [x, y], Align::Center, TEXT_SIZE, color));
+            };
+            match &row.value {
+                Value::Choice(name) => {
+                    value(name, middle, on_plate);
+                    if !has_art && row.is_on {
+                        let [before, after] = self.arrows(index);
+                        value("<", before, color);
+                        value(">", after, color);
+                    }
+                }
+                Value::Button(number, name) if buttons.is_none_or(|b| b.get(*number).is_none()) => {
+                    value(name, middle, color);
+                }
+                _ => {}
+            }
+        }
+        text
+    }
+}
+
+/// The left and right edge of the screen on the layout.
+fn sides(size: (u32, u32)) -> [f32; 2] {
+    let [from, _] = to_screen([0.0, 0.0], SIDE, size);
+    let [to, _] = to_screen([LAYOUT_WIDTH, 0.0], SIDE, size);
+    let spare = from / (to - from) * LAYOUT_WIDTH;
+    [-spare, LAYOUT_WIDTH + spare]
+}
+
+/// The emblem and the line "Options".
+fn title_sprites(size: (u32, u32), seconds: f32) -> Vec<Sprite> {
+    let still = |texture, [x, y]: [f32; 2], length| {
+        picture(texture, &around(x, length), &around(y, length), SIDE, size)
+    };
+    let mut sprites = still(GLOW_DISC, EMBLEM, 512.0);
+    sprites.extend(ring(ARCS, 128.0, seconds / ARCS_QUARTER, size));
+    sprites.extend(ring(TICKS, 128.0, seconds / TICKS_QUARTER, size));
+    let light = still(RING, EMBLEM, 256.0);
+    sprites.extend(light.into_iter().map(|sprite| Sprite {
+        blend: Blend::Add,
+        ..sprite
+    }));
+    sprites.extend(still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0));
+    let [left, top, right, bottom] = TITLE_PLACE;
+    let columns = part([left, right], [0.0, 1.0]);
+    let rows = part([top, bottom], TITLE_SHARE);
+    sprites.extend(picture(TITLE, &columns, &rows, SIDE, size));
+    sprites
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(kind: Kind, count: usize, value: Value) -> Options {
+        let row = |i| Row {
+            label: format!("Row {i}"),
+            value: value.clone(),
+            is_on: true,
+        };
+        Options {
+            kind,
+            subtitle: "Page",
+            rows: (0..count).map(row).collect(),
+            selected: 0,
+            first: 0,
+            description: "",
+            hints: vec![],
+        }
+    }
+
+    #[test]
+    fn a_list_moves_no_more_than_it_has_to() {
+        let kind = Kind::Values;
+        assert_eq!(kind.first_shown(0, 9, 14), 0);
+        assert_eq!(kind.first_shown(0, 10, 14), 1);
+        assert_eq!(kind.first_shown(4, 13, 14), 4);
+        assert_eq!(kind.first_shown(4, 3, 14), 3);
+        assert_eq!(kind.first_shown(9, 13, 14), 4);
+        assert_eq!(kind.first_shown(0, 2, 3), 0);
+        // The device is above the list.
+        assert_eq!(Kind::Buttons.first_shown(3, 0, 20), 0);
+        assert_eq!(Kind::Buttons.first_shown(0, 11, 20), 1);
+        assert_eq!(Kind::Buttons.last_first(20), 9);
+    }
+
+    #[test]
+    fn finds_what_is_under_the_mouse_at_every_size() {
+        for size in [(1280, 720), (1920, 1080), (3440, 1440), (1024, 1024)] {
+            for (kind, count) in [
+                (Kind::Pages, 4),
+                (Kind::Values, 14),
+                (Kind::Buttons, 20),
+                (Kind::Choices, 30),
+            ] {
+                let mut page = page(kind, count, Value::None);
+                for selected in 0..count {
+                    page.selected = selected;
+                    page.first = kind.first_shown(page.first, selected, count);
+                    let place = page.cursor_place(size);
+                    let target = page.target_at(place, size);
+                    assert_eq!(target, Some(Target::Row(selected)), "{kind:?} {size:?}");
+                }
+                assert_eq!(page.target_at([1.0, 1.0], size), None);
+            }
+        }
+    }
+
+    #[test]
+    fn arrows_and_bars_can_be_clicked() {
+        let size = (1280, 720);
+        let mut choice = page(Kind::Values, 3, Value::Choice("ON"));
+        let y = VALUES.first;
+        let at = |page: &Options, x| page.target_at([x, y], size);
+        assert_eq!(at(&choice, VALUE_ARROWS[0]), Some(Target::Before(0)));
+        assert_eq!(at(&choice, VALUE_ARROWS[1]), Some(Target::After(0)));
+        assert_eq!(at(&choice, VALUES.value), Some(Target::Row(0)));
+        choice.rows[0].is_on = false;
+        assert_eq!(at(&choice, VALUE_ARROWS[0]), Some(Target::Row(0)));
+
+        let bar = page(Kind::Values, 3, Value::Bar(2, 5));
+        let left = VALUES.value - BAR_SIZE[0] / 2.0;
+        let [from, to] = BAR_PARTS.map(|x| left + x);
+        assert_eq!(at(&bar, from - 5.0), Some(Target::Parts(0, 0)));
+        assert_eq!(at(&bar, from + 5.0), Some(Target::Parts(0, 1)));
+        assert_eq!(at(&bar, to - 5.0), Some(Target::Parts(0, 5)));
+        assert_eq!(at(&bar, VALUES.text), Some(Target::Row(0)));
+    }
+
+    #[test]
+    fn the_knob_stays_in_its_groove() {
+        for (kind, count) in [(Kind::Values, 14), (Kind::Buttons, 22), (Kind::Choices, 60)] {
+            let form = kind.form().unwrap();
+            let mut page = page(kind, count, Value::None);
+            let [_, top, bottom] = form.scroll;
+            assert_eq!(page.scroll(form).unwrap().1[0], top);
+            page.first = kind.last_first(count);
+            assert!((page.scroll(form).unwrap().1[1] - bottom).abs() < 0.01);
+        }
+        assert!(page(Kind::Values, 3, Value::None).scroll(&VALUES).is_none());
+    }
+
+    #[test]
+    fn the_strip_reaches_both_edges() {
+        for size in [(1280, 720), (3440, 1440), (1024, 1024)] {
+            let edges = sides(size).map(|x| to_screen([x, 0.0], SIDE, size)[0]);
+            assert!(edges[0].abs() < 0.1 && (edges[1] - size.0 as f32).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn a_full_window_is_as_tall_as_in_the_game() {
+        let height = |kind: Kind, count| {
+            let page = page(kind, count, Value::None);
+            page.window(kind.form().unwrap())[3]
+        };
+        assert_eq!(height(Kind::Values, 14), 494.0);
+        assert_eq!(height(Kind::Values, 3), 256.0);
+        assert_eq!(height(Kind::Buttons, 22), 547.0);
+        assert_eq!(height(Kind::Choices, 38), 424.0);
+    }
+}

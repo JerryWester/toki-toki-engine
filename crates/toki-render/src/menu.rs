@@ -6,7 +6,9 @@
 //! from the movie of its pause menu (`POPUP_PAUSE.iggy`), and the parts of the
 //! pictures that stretch from `CMN_MENU_BATTLE.iggy`. Without the art, the
 //! engine draws plain boxes with about the same places and colours.
+//! [`crate::options`] draws the options with the same parts.
 
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 use toki_formats::dds::{RgbaImage, decode_dds};
@@ -15,6 +17,7 @@ use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
 
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
+use crate::options::Options;
 use crate::sprite::SpritePass;
 
 /// In pixels of the game's layout.
@@ -24,34 +27,36 @@ const ITEM_HEIGHT: f32 = 33.0;
 const ITEM_STEP: f32 = 34.0;
 /// Between the items and the edge of the panel, at the sides and above.
 const PADDING: [f32; 2] = [17.0, 33.0];
-const BORDER: f32 = 3.0;
+pub(crate) const BORDER: f32 = 3.0;
 /// How far the light around the panel reaches, and in how many steps.
 const GLOW: f32 = 9.0;
 const GLOW_STEPS: u8 = 3;
 /// The corners that are cut off the panel and the items.
-const PANEL_CUT: f32 = 22.0;
-const ITEM_CUT: f32 = 6.0;
-const TEXT_SIZE: f32 = 21.0;
+pub(crate) const PANEL_CUT: f32 = 22.0;
+pub(crate) const ITEM_CUT: f32 = 6.0;
+pub(crate) const TEXT_SIZE: f32 = 21.0;
 const HINT_SIZE: f32 = 18.0;
 /// The middle of the layout, where the panel is.
 const MIDDLE: [f32; 2] = [640.0, 360.0];
 
 /// Colours from top to bottom, as the game writes them (sRGB).
-type Gradient = [[f32; 4]; 2];
+pub(crate) type Gradient = [[f32; 4]; 2];
 const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.28];
-const BORDER_COLOR: [f32; 4] = [0.94, 0.95, 0.86, 1.0];
+pub(crate) const BORDER_COLOR: [f32; 4] = [0.94, 0.95, 0.86, 1.0];
 const GLOW_COLOR: [f32; 4] = [0.75, 0.9, 1.0, 0.18];
-const PANEL: Gradient = [[0.25, 0.33, 0.58, 1.0], [0.48, 0.68, 0.92, 1.0]];
-const ITEM: Gradient = [[0.16, 0.27, 0.43, 1.0], [0.25, 0.41, 0.6, 1.0]];
-const SELECTED: Gradient = [[0.95, 0.82, 0.52, 1.0], [0.88, 0.7, 0.38, 1.0]];
-const SELECTED_TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+pub(crate) const PANEL: Gradient = [[0.25, 0.33, 0.58, 1.0], [0.48, 0.68, 0.92, 1.0]];
+pub(crate) const ITEM: Gradient = [[0.16, 0.27, 0.43, 1.0], [0.25, 0.41, 0.6, 1.0]];
+pub(crate) const SELECTED: Gradient = [[0.95, 0.82, 0.52, 1.0], [0.88, 0.7, 0.38, 1.0]];
+pub(crate) const SELECTED_TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The text of an item that can't be used now.
-const OFF_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
+pub(crate) const OFF_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 
 /// The window's picture is this wide and tall. Only its middle, between these
 /// two places, stretches.
-const WINDOW_SIZE: f32 = 512.0;
-const WINDOW_STRETCH: [f32; 2] = [192.0, 320.0];
+pub(crate) const WINDOW_SIZE: f32 = 512.0;
+pub(crate) const WINDOW_STRETCH: [f32; 2] = [192.0, 320.0];
+/// Pixels of the pictures for one of the layout.
+const TEXTURE_SCALE: f32 = 1.5;
 /// The size of the window: its width, its height without items, and what each
 /// item adds.
 const WINDOW_WIDTH: f32 = 474.0;
@@ -59,8 +64,8 @@ const WINDOW_HEIGHT: f32 = 350.0;
 
 /// The pictures of the items are this wide and tall, and only the middle
 /// stretches sideways.
-const PLATE_SIZE: f32 = 64.0;
-const PLATE_STRETCH: [f32; 2] = [16.0, 48.0];
+pub(crate) const PLATE_SIZE: f32 = 64.0;
+pub(crate) const PLATE_STRETCH: [f32; 2] = [16.0, 48.0];
 /// With the empty edges of the picture.
 const PLATE_WIDTH: f32 = 360.0;
 
@@ -110,28 +115,39 @@ pub struct Menu {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hint {
     Confirm,
+    Rebind,
     Return,
+    Default,
+    Replay,
 }
 
 impl Hint {
     fn label(self) -> &'static str {
         match self {
             Self::Confirm => "Confirm",
+            Self::Rebind => "Rebind action",
             Self::Return => "Return",
+            Self::Default => "Default",
+            Self::Replay => "Replay BGM",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
-            Self::Confirm => "A",
+            Self::Confirm | Self::Rebind => "A",
             Self::Return => "B",
+            Self::Default => "X",
+            Self::Replay => "Y",
         }
     }
 
-    fn texture(self) -> usize {
+    /// The number of the button's picture ([`MenuArt::button`]).
+    fn picture(self) -> u16 {
         match self {
-            Self::Confirm => BUTTON_A,
-            Self::Return => BUTTON_B,
+            Self::Confirm | Self::Rebind => 400,
+            Self::Return => 401,
+            Self::Default => 402,
+            Self::Replay => 403,
         }
     }
 }
@@ -142,68 +158,161 @@ pub struct PlacedHint {
     hint: Hint,
     button: f32,
     text: f32,
+    /// Where its text ends.
+    end: f32,
 }
 
-/// The game's pictures of a window with a list.
+/// The hint at this place of a screen of `size` pixels.
+pub fn hint_at(hints: &[PlacedHint], [x, y]: [f32; 2], size: (u32, u32)) -> Option<Hint> {
+    let half = BUTTON_SIZE / 2.0;
+    let is_on = |placed: &&PlacedHint| {
+        let [left, top] = [placed.button - half, HINTS_Y - half];
+        let [left, top] = to_screen([left, top], Side::Right, size);
+        let [right, bottom] = to_screen([placed.end, HINTS_Y + half], Side::Right, size);
+        (left..right).contains(&x) && (top..bottom).contains(&y)
+    };
+    hints.iter().find(is_on).map(|placed| placed.hint)
+}
+
+/// The game's pictures of its menus.
 #[derive(Debug, Clone)]
 pub struct MenuArt {
-    /// In the order of the constants from [`WINDOW`] to [`BUTTON_B`].
-    textures: [RgbaImage; 6],
+    /// In the order of the constants from [`WINDOW`] to [`CHECK`], then the
+    /// buttons.
+    textures: Vec<RgbaImage>,
+    /// The textures of the pictures of buttons and keys, by their number.
+    buttons: HashMap<u16, usize>,
 }
 
-const WINDOW: usize = 0;
-/// The upper half is an item's plate.
-const PLATE: usize = 1;
-/// What is added to the plate of the selected item, without a colour.
-const SELECTED_PLATE: usize = 2;
-const STRIP: usize = 3;
-const BUTTON_A: usize = 4;
-const BUTTON_B: usize = 5;
+/// `cmn_plt_window01_s`.
+pub(crate) const WINDOW: usize = 0;
+/// `cmn_btn01`: the upper half is an item's plate. The lower half is the light
+/// left part of a row with a value.
+pub(crate) const PLATE: usize = 1;
+/// `cmn_btn02`: what is added to the plate of the selected item, without a
+/// colour.
+pub(crate) const SELECTED_PLATE: usize = 2;
+/// `cmn_plt_window01`.
+pub(crate) const LARGE_WINDOW: usize = 3;
+/// `cmn_btn_lr`: the yellow plate of a page's name.
+pub(crate) const TAB: usize = 4;
+/// `cmn_arw01`: what points to the value before. The next one is its mirror
+/// image.
+pub(crate) const ARROW: usize = 5;
+/// LB and RB beside each other.
+pub(crate) const TAB_BUTTONS: usize = 6;
+/// `cmn_mb_scroll`: the groove, and the knob to the right of it.
+pub(crate) const SCROLL: usize = 7;
+/// `cmn_plt_list`: the dark field behind a list.
+pub(crate) const FIELD: usize = 8;
+/// `cmn_plt_menu01_off` and `_on`: the plates of the first page.
+pub(crate) const PAGE_PLATE: usize = 9;
+pub(crate) const SELECTED_PAGE_PLATE: usize = 10;
+/// `cmn_plt_spin01`: the dark plate behind a value.
+pub(crate) const VALUE: usize = 11;
+/// The strip behind the hints.
+const STRIP: usize = 12;
+/// Bars of ten and of five parts, each empty and full.
+pub(crate) const BARS: usize = 13;
+/// The parts of the title's emblem from back to front, then the title.
+pub(crate) const GLOW_DISC: usize = 14;
+pub(crate) const ARCS: usize = 15;
+pub(crate) const TICKS: usize = 16;
+pub(crate) const RING: usize = 17;
+pub(crate) const CLOUDS: usize = 18;
+/// Its second line is "Options".
+pub(crate) const TITLE: usize = 19;
+/// The strip behind the description.
+pub(crate) const GUIDE: usize = 20;
+/// The mark of what is chosen in a list.
+pub(crate) const CHECK: usize = 21;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
-    pub const PATHS: [&'static str; 3] = [
+    pub const PATHS: [&'static str; 7] = [
         "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
         "data/ui/iggy/BTNGUIDE.iggytex",
+        "data/ui/iggy/OPTION.iggytex",
+        "data/ui/iggy/CMNTITLE_BATTLE_en.iggytex",
+        "data/ui/iggy/GUIDEWINDOW.iggytex",
+        "data/ui/iggy/OPTION_LIST.iggytex",
         "data/ui/sprite/COMMAND_en.emb",
     ];
-    /// `cmn_plt_window01_s`, `cmn_btn01` and `cmn_btn02` in the first file.
-    const MENU_TEXTURES: [usize; 3] = [24, 2, 3];
-    /// The Xbox pad's A and B in the last file.
-    const BUTTONS: [&'static str; 2] = ["kb_400_int.dds", "kb_401_int.dds"];
+    /// The textures of the movies' files, in the order of the constants.
+    const MOVIE_TEXTURES: [&'static [usize]; 6] = [
+        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21],
+        &[0],
+        &[12],
+        &[7, 5, 6, 8, 3, 9],
+        &[0],
+        &[0],
+    ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(menu: &[u8], guide: &[u8], command: &[u8]) -> Result<Self, String> {
-        let [window, plate, selected] = movie_textures(menu, Self::MENU_TEXTURES)
-            .map_err(|e| format!("{}: {e}", Self::PATHS[0]))?;
-        let [strip] = movie_textures(guide, [0]).map_err(|e| format!("{}: {e}", Self::PATHS[1]))?;
-        let failed = |e: String| format!("{}: {e}", Self::PATHS[2]);
+    pub fn parse(files: [&[u8]; 7]) -> Result<Self, String> {
+        let [movies @ .., command] = files;
+        let mut textures = Vec::new();
+        for ((file, indices), path) in movies.iter().zip(Self::MOVIE_TEXTURES).zip(Self::PATHS) {
+            let part = movie_textures(file, indices).map_err(|e| format!("{path}: {e}"))?;
+            textures.extend(part);
+        }
+        let mut buttons = HashMap::new();
+        let failed = |e: String| format!("{}: {e}", Self::PATHS[6]);
         let command = Emb::parse(command).map_err(|e| failed(e.to_string()))?;
-        let button = |name: &str| {
-            let entry = (command.entries.iter()).find(|entry| entry.name.as_deref() == Some(name));
-            let entry = entry.ok_or_else(|| failed(format!("no texture {name}")))?;
-            decode_dds(&entry.data).map_err(|e| failed(e.to_string()))
-        };
-        let [a, b] = Self::BUTTONS.map(button);
-        Ok(Self {
-            textures: [window, plate, selected, strip, a?, b?],
-        })
+        for entry in &command.entries {
+            if let Some(number) = entry.name.as_deref().and_then(button_number) {
+                let image = decode_dds(&entry.data).map_err(|e| failed(e.to_string()))?;
+                buttons.insert(number, textures.len());
+                textures.push(image);
+            }
+        }
+        for hint in [Hint::Confirm, Hint::Return, Hint::Default, Hint::Replay] {
+            if !buttons.contains_key(&hint.picture()) {
+                return Err(failed(format!("no picture of {}", hint.button())));
+            }
+        }
+        Ok(Self { textures, buttons })
+    }
+}
+
+/// Which button or key this texture of `COMMAND_en.emb` shows, if any:
+/// Windows' key codes with 1 to 6 for the mouse, and from 384 the Xbox pad.
+fn button_number(name: &str) -> Option<u16> {
+    let number = name.strip_prefix("kb_")?.strip_suffix("_int.dds")?;
+    let number = number.parse().ok()?;
+    matches!(number, 1..=223 | 384..=411).then_some(number)
+}
+
+/// The textures of [`MenuArt`] on the graphics card: their sizes on the layout.
+#[derive(Debug, Default)]
+pub(crate) struct Buttons(HashMap<u16, (usize, [f32; 2])>);
+
+impl Buttons {
+    fn new(art: &MenuArt) -> Self {
+        let size = |i: usize| [art.textures[i].width, art.textures[i].height];
+        let buttons = art.buttons.iter();
+        Self(
+            buttons
+                .map(|(&number, &i)| (number, (i, size(i).map(|l| l as f32 / TEXTURE_SCALE))))
+                .collect(),
+        )
+    }
+
+    /// The texture of a picture and its size.
+    pub(crate) fn get(&self, number: u16) -> Option<(usize, [f32; 2])> {
+        self.0.get(&number).copied()
     }
 }
 
 /// These textures of an `.iggytex` file.
-fn movie_textures<const N: usize>(
-    iggytex: &[u8],
-    indices: [usize; N],
-) -> Result<[RgbaImage; N], String> {
+fn movie_textures(iggytex: &[u8], indices: &[usize]) -> Result<Vec<RgbaImage>, String> {
     let files = iggytex_textures(iggytex).map_err(|e| e.to_string())?;
-    let textures = indices.map(|index| {
+    let textures = indices.iter().map(|&index| {
         let file = files.get(index).ok_or(format!("no texture {index}"))?;
         let image = decode_dds(file).map_err(|e| e.to_string())?;
         Ok(with_straight_alpha(image))
     });
-    let textures = textures.into_iter().collect::<Result<Vec<_>, String>>()?;
-    textures.try_into().map_err(|_| unreachable!())
+    textures.collect()
 }
 
 /// The colours in the movies' textures are already multiplied by their alpha
@@ -222,7 +331,7 @@ fn with_straight_alpha(mut image: RgbaImage) -> RgbaImage {
 }
 
 /// Left, top, right and bottom.
-type Rect = [f32; 4];
+pub(crate) type Rect = [f32; 4];
 
 /// Item `index` of `count`, in pixels of the layout.
 fn item_rect(index: usize, count: usize) -> Rect {
@@ -255,11 +364,11 @@ pub fn cursor_place(index: usize, count: usize, size: (u32, u32)) -> [f32; 2] {
     )
 }
 
-fn grown([left, top, right, bottom]: Rect, by: [f32; 2]) -> Rect {
+pub(crate) fn grown([left, top, right, bottom]: Rect, by: [f32; 2]) -> Rect {
     [left - by[0], top - by[1], right + by[0], bottom + by[1]]
 }
 
-fn quad(corners: [[f32; 2]; 4], colors: [[f32; 4]; 4]) -> Sprite {
+pub(crate) fn quad(corners: [[f32; 2]; 4], colors: [[f32; 4]; 4]) -> Sprite {
     Sprite {
         corners,
         z: 0.0,
@@ -274,7 +383,13 @@ fn quad(corners: [[f32; 2]; 4], colors: [[f32; 4]; 4]) -> Sprite {
 }
 
 /// A rectangle without its top right and bottom left corners.
-fn cut_box(rect: Rect, cut: f32, [from, to]: Gradient, size: (u32, u32)) -> [Sprite; 2] {
+pub(crate) fn cut_box(
+    rect: Rect,
+    cut: f32,
+    [from, to]: Gradient,
+    side: Side,
+    size: (u32, u32),
+) -> [Sprite; 2] {
     let [left, top, right, bottom] = rect;
     let color = |y: f32| {
         let share = (y - top) / (bottom - top);
@@ -282,7 +397,7 @@ fn cut_box(rect: Rect, cut: f32, [from, to]: Gradient, size: (u32, u32)) -> [Spr
     };
     let part = |corners: [[f32; 2]; 4]| {
         quad(
-            corners.map(|c| to_screen(c, Side::Center, size)),
+            corners.map(|c| to_screen(c, side, size)),
             corners.map(|[_, y]| color(y)),
         )
     };
@@ -295,7 +410,7 @@ fn cut_box(rect: Rect, cut: f32, [from, to]: Gradient, size: (u32, u32)) -> [Spr
 
 /// Where the parts of a stretched picture begin and end along one axis: places
 /// on the layout and shares of the picture. The ends keep their size.
-fn stretched(from: f32, length: f32, picture: f32, [a, b]: [f32; 2]) -> [(f32, f32); 4] {
+pub(crate) fn stretched(from: f32, length: f32, picture: f32, [a, b]: [f32; 2]) -> [(f32, f32); 4] {
     let to = from + length;
     [
         (from, 0.0),
@@ -306,7 +421,7 @@ fn stretched(from: f32, length: f32, picture: f32, [a, b]: [f32; 2]) -> [(f32, f
 }
 
 /// A picture whose columns and rows are at these places ([`stretched`]).
-fn picture(
+pub(crate) fn picture(
     texture: usize,
     columns: &[(f32, f32)],
     rows: &[(f32, f32)],
@@ -331,7 +446,7 @@ fn picture(
 }
 
 /// The strip behind the hints, and their buttons.
-fn hint_sprites(hints: &[PlacedHint], size: (u32, u32)) -> Vec<Sprite> {
+fn hint_sprites(hints: &[PlacedHint], buttons: &Buttons, size: (u32, u32)) -> Vec<Sprite> {
     let Some(first) = hints.first() else {
         return vec![];
     };
@@ -346,9 +461,11 @@ fn hint_sprites(hints: &[PlacedHint], size: (u32, u32)) -> Vec<Sprite> {
     let row = |y: f32, height: f32| [(y - height / 2.0, 0.0), (y + height / 2.0, 1.0)];
     let mut sprites = picture(STRIP, &columns, &row(HINTS_Y, height), Side::Right, size);
     for placed in hints {
+        let Some((texture, _)) = buttons.get(placed.hint.picture()) else {
+            continue;
+        };
         let column = row(placed.button + BUTTON_OFFSET, BUTTON_SIZE);
         let row = row(HINTS_Y + BUTTON_OFFSET, BUTTON_SIZE);
-        let texture = placed.hint.texture();
         sprites.extend(picture(texture, &column, &row, Side::Right, size));
     }
     sprites
@@ -360,27 +477,71 @@ fn pulse(seconds: f32) -> [f32; 4] {
     std::array::from_fn(|i| PULSE[0][i] + (PULSE[1][i] - PULSE[0][i]) * share)
 }
 
-fn dim((width, height): (u32, u32)) -> Sprite {
+/// The plate of a selected item: what is added to it, `seconds` after it was
+/// selected.
+pub(crate) fn lit(plate: Vec<Sprite>, seconds: f32) -> impl Iterator<Item = Sprite> {
+    let [r, g, b, a] = pulse(seconds);
+    plate.into_iter().map(move |sprite| Sprite {
+        colors: [[1.0, 1.0, 1.0, a]; 4],
+        fade: [r, g, b, 1.0],
+        blend: Blend::Add,
+        ..sprite
+    })
+}
+
+pub(crate) fn dim((width, height): (u32, u32)) -> Sprite {
     let (width, height) = (width as f32, height as f32);
     let screen = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]];
     quad(screen, [DIM; 4])
 }
 
-impl Menu {
-    /// Where the hints go. `width` says how wide a line of a size is.
-    pub fn place_hints(&self, width: impl Fn(&str, f32) -> f32) -> Vec<PlacedHint> {
-        let mut end = HINTS_END;
-        let place = |&hint: &Hint| {
-            let text = end - width(hint.label(), TEXT_SIZE);
-            let button = text - BUTTON_TO_TEXT;
-            end = button - TEXT_TO_BUTTON;
-            PlacedHint { hint, button, text }
-        };
-        let mut hints: Vec<_> = self.hints.iter().rev().map(place).collect();
-        hints.reverse();
-        hints
-    }
+/// Where hints go. `width` says how wide a line of a size is.
+pub fn place_hints(hints: &[Hint], width: impl Fn(&str, f32) -> f32) -> Vec<PlacedHint> {
+    let mut next = HINTS_END;
+    let place = |&hint: &Hint| {
+        let end = next;
+        let text = end - width(hint.label(), TEXT_SIZE);
+        let button = text - BUTTON_TO_TEXT;
+        next = button - TEXT_TO_BUTTON;
+        PlacedHint {
+            hint,
+            button,
+            text,
+            end,
+        }
+    };
+    let mut hints: Vec<_> = hints.iter().rev().map(place).collect();
+    hints.reverse();
+    hints
+}
 
+/// The text of the hints, beside the pictures of [`hint_sprites`].
+fn hint_text(hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
+    let line = |placed: &PlacedHint| {
+        let label = placed.hint.label();
+        let (x, line) = if has_art {
+            (placed.text, label.to_owned())
+        } else {
+            let start = placed.button - BUTTON_TO_TEXT / 2.0;
+            (start, format!("{}: {label}", placed.hint.button()))
+        };
+        HudText {
+            place: HudPlace::Layout {
+                side: Side::Right,
+                x,
+                y: HINTS_Y,
+                align: Align::Left,
+            },
+            lines: vec![line],
+            size: if has_art { TEXT_SIZE } else { HINT_SIZE },
+            color: WHITE,
+            has_outline: !has_art,
+        }
+    };
+    hints.iter().map(line).collect()
+}
+
+impl Menu {
     /// Drawn with [`MenuArt`], `seconds` after the item was selected.
     fn art_sprites(&self, size: (u32, u32), seconds: f32) -> Vec<Sprite> {
         let count = self.items.len();
@@ -399,14 +560,7 @@ impl Menu {
             let part = |texture, end| picture(texture, &columns, &rows(end), Side::Center, size);
             sprites.extend(part(PLATE, 0.5));
             if index == self.selected {
-                let [r, g, b, a] = pulse(seconds);
-                let light = part(SELECTED_PLATE, 1.0);
-                sprites.extend(light.into_iter().map(|sprite| Sprite {
-                    colors: [[1.0, 1.0, 1.0, a]; 4],
-                    fade: [r, g, b, 1.0],
-                    blend: Blend::Add,
-                    ..sprite
-                }));
+                sprites.extend(lit(part(SELECTED_PLATE, 1.0), seconds));
             }
         }
         sprites
@@ -424,22 +578,35 @@ impl Menu {
         for step in (1..=GLOW_STEPS).rev() {
             let reach = GLOW * f32::from(step) / f32::from(GLOW_STEPS);
             let glow = grown(border, [reach; 2]);
-            sprites.extend(cut_box(glow, PANEL_CUT, [GLOW_COLOR; 2], size));
+            sprites.extend(cut_box(
+                glow,
+                PANEL_CUT,
+                [GLOW_COLOR; 2],
+                Side::Center,
+                size,
+            ));
         }
-        sprites.extend(cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], size));
-        sprites.extend(cut_box(panel, PANEL_CUT, PANEL, size));
+        sprites.extend(cut_box(
+            border,
+            PANEL_CUT,
+            [BORDER_COLOR; 2],
+            Side::Center,
+            size,
+        ));
+        sprites.extend(cut_box(panel, PANEL_CUT, PANEL, Side::Center, size));
         for index in 0..count {
             let colors = if index == self.selected {
                 SELECTED
             } else {
                 ITEM
             };
-            sprites.extend(cut_box(item_rect(index, count), ITEM_CUT, colors, size));
+            let rect = item_rect(index, count);
+            sprites.extend(cut_box(rect, ITEM_CUT, colors, Side::Center, size));
         }
         sprites
     }
 
-    fn text(&self, hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
+    fn text(&self) -> Vec<HudText> {
         let count = self.items.len();
         let items = self.items.iter().enumerate().map(|(index, item)| {
             let [_, top, _, bottom] = item_rect(index, count);
@@ -452,48 +619,53 @@ impl Menu {
                 },
                 lines: vec![item.label.to_owned()],
                 size: TEXT_SIZE,
-                color: match (item.is_on, index == self.selected) {
-                    (false, _) => OFF_TEXT,
-                    (true, true) => SELECTED_TEXT,
-                    (true, false) => WHITE,
-                },
+                color: text_color(item.is_on, index == self.selected),
                 has_outline: false,
             }
         });
-        if has_art {
-            let hints = hints.iter().map(|placed| HudText {
-                place: HudPlace::Layout {
-                    side: Side::Right,
-                    x: placed.text,
-                    y: HINTS_Y,
-                    align: Align::Left,
-                },
-                lines: vec![placed.hint.label().to_owned()],
-                size: TEXT_SIZE,
-                color: WHITE,
-                has_outline: false,
-            });
-            return items.chain(hints).collect();
-        }
-        let hints = self.hints.iter();
-        let hints = hints.map(|hint| format!("{}: {}", hint.button(), hint.label()));
-        let hints = HudText {
-            place: HudPlace::BottomRight,
-            lines: vec![hints.collect::<Vec<_>>().join("    ")],
-            size: HINT_SIZE,
-            color: WHITE,
-            has_outline: true,
-        };
-        items.chain([hints]).collect()
+        items.collect()
     }
 }
 
-/// Draws a [`Menu`] over a finished frame.
+pub(crate) fn text_color(is_on: bool, is_selected: bool) -> [f32; 4] {
+    match (is_on, is_selected) {
+        (false, _) => OFF_TEXT,
+        (true, true) => SELECTED_TEXT,
+        (true, false) => WHITE,
+    }
+}
+
+/// What is shown over the battle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Page {
+    Menu(Menu),
+    Options(Options),
+}
+
+impl Page {
+    pub fn hints(&self) -> &[Hint] {
+        match self {
+            Self::Menu(menu) => &menu.hints,
+            Self::Options(options) => &options.hints,
+        }
+    }
+
+    /// Changes when something else is selected.
+    fn selected(&self) -> (&'static str, usize) {
+        match self {
+            Self::Menu(menu) => ("", menu.selected),
+            Self::Options(options) => (options.subtitle, options.selected),
+        }
+    }
+}
+
+/// Draws a [`Page`] over a finished frame.
 pub struct MenuPass {
     sprites: SpritePass,
-    has_art: bool,
+    /// The pictures of buttons and keys. None without the game's art.
+    buttons: Option<Buttons>,
     /// The selected item, and when it was first drawn as that.
-    selected: Option<(usize, f32)>,
+    selected: Option<((&'static str, usize), f32)>,
 }
 
 impl MenuPass {
@@ -503,17 +675,17 @@ impl MenuPass {
         format: wgpu::TextureFormat,
         art: Option<&MenuArt>,
     ) -> Self {
-        let textures = art.map_or(&[][..], |art| &art.textures);
+        let textures = art.map_or(&[][..], |art| &art.textures[..]);
         Self {
             sprites: SpritePass::new(device, queue, format, textures),
-            has_art: art.is_some(),
+            buttons: art.map(Buttons::new),
             selected: None,
         }
     }
 
     /// Draws everything but the text, which it returns. `seconds` is a clock
     /// that also runs while the battle is paused, and `hints` come from
-    /// [`Menu::place_hints`].
+    /// [`place_hints`].
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -522,24 +694,35 @@ impl MenuPass {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
-        menu: &Menu,
+        page: &Page,
         hints: &[PlacedHint],
         seconds: f32,
     ) -> Vec<HudText> {
         let since = match self.selected {
-            Some((item, since)) if item == menu.selected => since,
+            Some((item, since)) if item == page.selected() => since,
             _ => seconds,
         };
-        self.selected = Some((menu.selected, since));
-        let sprites = if self.has_art {
-            let mut sprites = menu.art_sprites(size, seconds - since);
-            sprites.extend(hint_sprites(hints, size));
-            sprites
-        } else {
-            menu.plain_sprites(size)
+        self.selected = Some((page.selected(), since));
+        let since = seconds - since;
+        let buttons = self.buttons.as_ref();
+        let mut sprites = match (page, buttons) {
+            (Page::Menu(menu), Some(_)) => menu.art_sprites(size, since),
+            (Page::Menu(menu), None) => menu.plain_sprites(size),
+            (Page::Options(options), Some(buttons)) => {
+                options.art_sprites(buttons, size, seconds, since)
+            }
+            (Page::Options(options), None) => options.plain_sprites(size),
         };
+        if let Some(buttons) = buttons {
+            sprites.extend(hint_sprites(hints, buttons, size));
+        }
         (self.sprites).draw(device, queue, encoder, target, size, &sprites);
-        menu.text(hints, self.has_art)
+        let mut text = match page {
+            Page::Menu(menu) => menu.text(),
+            Page::Options(options) => options.text(buttons),
+        };
+        text.extend(hint_text(hints, buttons.is_some()));
+        text
     }
 }
 
@@ -605,13 +788,9 @@ mod tests {
 
     #[test]
     fn hints_end_at_the_same_place() {
-        let menu = Menu {
-            items: vec![],
-            selected: 0,
-            hints: vec![Hint::Confirm, Hint::Return],
-        };
         let width = |line: &str, _| line.len() as f32 * 10.0;
-        let [confirm, back] = menu.place_hints(width).try_into().unwrap();
+        let hints = place_hints(&[Hint::Confirm, Hint::Return], width);
+        let [confirm, back] = hints.clone().try_into().unwrap();
         assert_eq!((confirm.hint, back.hint), (Hint::Confirm, Hint::Return));
         assert_eq!(back.text + 60.0, HINTS_END);
         assert_eq!(confirm.text + 70.0 + TEXT_TO_BUTTON, back.button);
@@ -619,10 +798,28 @@ mod tests {
 
         // The strip reaches the edge of the screen, and nothing is outside.
         let size = (1280, 720);
-        let sprites = hint_sprites(&menu.place_hints(width), size);
+        let sprites = hint_sprites(&hints, &Buttons::default(), size);
         let right = |s: &Sprite| s.corners.map(|c| c[0]).into_iter().fold(0.0, f32::max);
         assert_eq!(sprites.iter().map(right).fold(0.0, f32::max), 1280.0);
-        assert!(hint_sprites(&[], size).is_empty());
+        assert!(hint_sprites(&[], &Buttons::default(), size).is_empty());
+
+        assert_eq!(
+            hint_at(&hints, [back.text, HINTS_Y], size),
+            Some(Hint::Return)
+        );
+        assert_eq!(
+            hint_at(&hints, [confirm.button, HINTS_Y], size),
+            Some(Hint::Confirm)
+        );
+        assert_eq!(hint_at(&hints, [back.text, 100.0], size), None);
+    }
+
+    #[test]
+    fn finds_the_pictures_of_buttons() {
+        assert_eq!(button_number("kb_400_int.dds"), Some(400));
+        assert_eq!(button_number("kb_081_int.dds"), Some(81));
+        assert_eq!(button_number("kb_336_int.dds"), None);
+        assert_eq!(button_number("kb_013_ger.dds"), None);
     }
 
     #[test]

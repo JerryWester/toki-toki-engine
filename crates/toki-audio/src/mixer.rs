@@ -62,6 +62,8 @@ pub struct Volumes {
     pub all: f32,
     pub music: f32,
     pub voices: f32,
+    /// Everything else.
+    pub effects: f32,
 }
 
 impl Default for Volumes {
@@ -70,6 +72,7 @@ impl Default for Volumes {
             all: 1.0,
             music: 1.0,
             voices: 1.0,
+            effects: 1.0,
         }
     }
 }
@@ -559,7 +562,7 @@ impl Mixer {
         let chosen = match s.category {
             Some(category::MUSIC) => self.volumes.music,
             Some(c) if category::is_voice(c) => self.volumes.voices,
-            _ => 1.0,
+            _ => self.volumes.effects,
         };
         let volume = s.volume * ducked * chosen;
         let Some(place) = s.place else {

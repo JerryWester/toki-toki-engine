@@ -66,12 +66,14 @@ pub const LAYOUT_WIDTH: f32 = 1280.0;
 const LAYOUT_HEIGHT: f32 = 720.0;
 
 /// The side of the screen that a part of the layout keeps to when the screen
-/// is wider than the layout. `Center` keeps to the middle of taller ones too.
+/// is wider than the layout. `Center` keeps to the middle of taller ones too,
+/// and `Top` to their upper edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
     Center,
+    Top,
 }
 
 /// Which end of a line its place is.
@@ -113,6 +115,7 @@ pub fn to_screen([x, y]: [f32; 2], side: Side, size: (u32, u32)) -> [f32; 2] {
         Side::Left => [0.0, 0.0],
         Side::Right => [spare[0], 0.0],
         Side::Center => spare.map(|s| s / 2.0),
+        Side::Top => [spare[0] / 2.0, 0.0],
     };
     [left + x * scale, top + y * scale]
 }
