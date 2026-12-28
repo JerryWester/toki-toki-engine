@@ -128,6 +128,9 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
     renderer.set_select_art(bundle.art);
     if let Some(shaders) = bundle.shaders {
         renderer.set_game_shaders(shaders, bundle.saved_shaders);
+        let start = std::time::Instant::now();
+        renderer.warm_up_characters(&mut || None);
+        log::info!("Character shaders ready after {:.1?}", start.elapsed());
     }
     renderer.set_preview_lighting(bundle.lighting);
     let mut previews = PreviewLoader::open(o.cpk.as_ref())?;

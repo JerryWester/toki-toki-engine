@@ -39,7 +39,7 @@ pub fn archive_paths<'a>(all: impl IntoIterator<Item = &'a str>) -> Vec<&'a str>
         .collect()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShaderArchive {
     /// Lower-case shader name with extension → DXBC bytecode.
     shaders: BTreeMap<String, Vec<u8>>,
