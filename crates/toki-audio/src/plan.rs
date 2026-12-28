@@ -51,6 +51,8 @@ pub struct BattleBanks {
     pub music: Option<(Arc<Bank>, u32)>,
     /// What the options play for the volume of the voices.
     pub voice_sample: Option<Arc<Bank>>,
+    /// What characters say when they are chosen.
+    pub select_voices: Option<Arc<Bank>>,
     pub fighters: HashMap<u32, FighterBanks>,
 }
 
@@ -124,6 +126,7 @@ impl SoundPlan {
             stage: get(&self.stage),
             music: music.map(|bank| (bank, self.music)),
             voice_sample: None,
+            select_voices: None,
             fighters: (self.fighters.iter())
                 .map(|f| {
                     let banks = FighterBanks {

@@ -6,6 +6,8 @@
 //! Its picture then lies over the background wherever it filled the depth
 //! buffer.
 
+use std::f32::consts::{PI, TAU};
+
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::menu_camera::MenuCamera;
@@ -38,6 +40,10 @@ fn view_of(camera: &MenuCamera, aspect: f32) -> (Vec3, Mat4, Mat4) {
     let shift = Vec3::new(right / 640.0, -down / 360.0, 0.0);
     (eye, view, Mat4::from_translation(shift) * projection)
 }
+
+/// Half of the width in which the character can be taken hold of, in heights of
+/// the screen.
+const REACH: f32 = 0.3;
 
 struct Shown {
     chara: CharaGpu,
@@ -142,6 +148,23 @@ impl Preview {
 
     pub fn hide(&mut self) {
         self.shown = None;
+    }
+
+    /// Turns the character by this angle, by moving the camera around it.
+    pub fn turn(&mut self, by: f32) {
+        if let Some(shown) = &mut self.shown {
+            let yaw = shown.camera.yaw + by;
+            shown.camera.yaw = (yaw + PI).rem_euclid(TAU) - PI;
+        }
+    }
+
+    /// Whether this pixel of a screen of `size` pixels is near the character.
+    pub fn is_near(&self, [x, _]: [f32; 2], (width, height): (u32, u32)) -> bool {
+        let (width, height) = (width as f32, height as f32);
+        self.shown.as_ref().is_some_and(|shown| {
+            let middle = width / 2.0 * (1.0 + shown.camera.offset[0] / 640.0);
+            (x - middle).abs() < REACH * height
+        })
     }
 
     /// Draws the character on `target`, which has `size` pixels. `seconds` is

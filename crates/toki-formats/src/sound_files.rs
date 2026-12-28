@@ -56,6 +56,11 @@ pub fn voice_sample(language: VoiceLanguage) -> String {
     format!("VOX/Sys/{}CAS_ALL_VOX", language.folder())
 }
 
+/// What the characters say when they are chosen for a battle.
+pub fn select_voice_bank(language: VoiceLanguage) -> String {
+    format!("VOX/Sys/{}CRT_CS_vox", language.folder())
+}
+
 /// What the names of a skill's banks have in common: `CAR_BTL_S000_KMH_`.
 fn skill_stem(skill: &SkillSpec, kind: &str) -> String {
     let kind = &kind[..1];

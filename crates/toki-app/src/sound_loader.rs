@@ -108,8 +108,10 @@ pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> Bat
     let sample = sound_files::voice_sample(language);
     let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
     let music = read_cue(source, sound_files::MUSIC, sound_files::SELECT_MUSIC).await;
+    let voices = read_bank(source, &sound_files::select_voice_bank(language)).await;
     BattleBanks {
         voice_sample: sample.map(Arc::new),
+        select_voices: voices.map(Arc::new),
         music: music.map(|bank| (Arc::new(bank), sound_files::SELECT_MUSIC)),
         ..plan.assign(acf, banks, None)
     }

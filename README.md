@@ -93,5 +93,9 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Alt`+`Enter` or `F11` | Switch between windowed and borderless fullscreen (native) |
 | `Esc` / Start | Pause menu: resume, restart, options, back to the character select, close the game (native) |
 
+In the character select, the arrows, `W` `A` `S` `D` or the D-pad choose, `Q` / `E`, LB / RB or `Shift` with the
+mouse wheel change the costume, `X` shows the skills, and `R` / Y picks at random. The right stick, or dragging the
+character with the mouse, turns it.
+
 Keys and gamepad buttons, [grip buttons](docs/CONTROLS.md#grip-buttons) included, can be changed in the options of the pause menu, and
 with the stamina-break assist in `controls.cfg`; see [docs/CONTROLS.md](docs/CONTROLS.md).
