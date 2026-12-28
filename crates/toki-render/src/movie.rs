@@ -25,6 +25,8 @@ pub(crate) const UNMOVED: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 const LOOPING_PART: &str = "on";
 /// Text starts this far inside of its field.
 const TEXT_MARGIN: f32 = 2.0;
+/// The HUD's font is this much smaller than the game's at the same size.
+const TEXT_GROWS: f32 = 1.1;
 /// From the top of a line to the middle of its capitals, in font sizes.
 const CAPITALS_MIDDLE: f32 = 0.64;
 
@@ -819,7 +821,7 @@ fn text_block(field: &TextField, text: &str, look: Look) -> Option<HudText> {
             align,
         },
         lines: text.lines().map(str::to_owned).collect(),
-        size: field.size * tall,
+        size: field.size * tall * TEXT_GROWS,
         color: color.map(|v| v.clamp(0.0, 1.0)),
         has_outline: false,
         max_width: Some((right - left - 2.0 * TEXT_MARGIN) * wide),
