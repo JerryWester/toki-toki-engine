@@ -120,9 +120,9 @@ localStorage entry. `TOKI_SETTINGS` names another file; empty saves nothing.
 camera_speed = 5       # 1 to 10
 camera_invert_x = no   # yes | no
 camera_invert_y = no
-music_volume = 5       # 0 to 5
-sfx_volume = 5
-voice_volume = 5
+music_volume = 50%     # 0% to 100%, the menu has steps of 10%
+sfx_volume = 50%
+voice_volume = 50%
 jump = a               # a pad button, or none
 jump_key = Space       # a key, several with commas, or none
 ```
@@ -145,7 +145,8 @@ only opens in the control mode with the fighter's own camera.
 
 ## Sound
 
-`M` turns the sound off and on. These environment variables set it up before
+`M` turns the sound off and on. Music, effects and voices start at half volume,
+5 of 10 in the options. These environment variables set it up before
 the start:
 
 | Variable | Meaning | Default |
