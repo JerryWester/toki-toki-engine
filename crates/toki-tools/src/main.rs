@@ -559,7 +559,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     (def.ean, def.bcm, def.bac, def.cmn_bac, def.cmn_ean) = Default::default();
-                    (def.bdm, def.cmn_bdm) = Default::default();
+                    (def.tail_ean, def.bdm, def.cmn_bdm) = Default::default();
                     (def.cam_ean, def.cmn_cam_ean) = Default::default();
                     let mut files = HashMap::new();
                     for p in def.required_paths() {
@@ -1713,6 +1713,7 @@ fn report_hitboxes(
     for (path, anims) in [
         (&def.ean, &mut set.chara_anims),
         (&def.cmn_ean, &mut set.cmn_anims),
+        (&def.tail_ean, &mut set.tail_anims),
     ] {
         if let Some(p) = path {
             *anims = Some(AnimBank::from_ean(&Ean::parse(&cpk.read(p)?)?, Some(&rig)));

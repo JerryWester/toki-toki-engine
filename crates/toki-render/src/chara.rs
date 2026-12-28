@@ -8,12 +8,13 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::DdsImage;
 use toki_formats::ean::{
-    AnimLayerBlender, AnimationSequencer, Ean, EanComposition, apply_pose_to_skeleton,
+    AnimLayerBlender, AnimationPose, AnimationSequencer, Ean, EanComposition,
+    apply_pose_to_skeleton,
 };
 use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
 use toki_sim::mob_action::anim_flags::pinned_axes;
-use toki_sim::mob_action::skill_bank_slot;
+use toki_sim::mob_action::{TailPose, skill_bank_slot};
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
@@ -48,6 +49,8 @@ use crate::sub_buffer::CharaSubBufferParams;
 const ROOT_BONE: &str = "b_C_Base";
 const PELVIS_BONE: &str = "b_C_Pelvis";
 const CHEST_BONE: &str = "b_C_Chest";
+/// The first bone of a tail.
+const TAIL_BONE: &str = "X_T_TAIL1";
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -278,6 +281,27 @@ impl CharaPipeline {
 pub struct ActionBlend {
     pub weight: f32,
     pub root_shift: Vec3,
+    /// `MobAction::tail_pose`.
+    pub tail: Option<TailPose>,
+}
+
+/// `CMN.tal.ean`, which moves the tail over clips that have none, and its
+/// player.
+struct TailBank {
+    ean: Ean,
+    sequencer: AnimationSequencer,
+}
+
+impl TailBank {
+    /// The tail as a clip has it at a frame.
+    fn pose(&mut self, (clip, frame): (i16, f32)) -> Option<&AnimationPose> {
+        self.sequencer
+            .set_id(&self.ean, usize::try_from(clip).ok()?);
+        self.sequencer.set_frame(frame);
+        self.sequencer
+            .calculate(&self.ean)
+            .then_some(&self.sequencer.pose)
+    }
 }
 
 /// The animation banks of a character, each with its own player.
@@ -320,6 +344,8 @@ pub struct CharaGpu {
     inv_bind: Vec<Mat4>,
     bind_world: Vec<Mat4>,
     banks: AnimBanks,
+    /// For characters with a tail.
+    tail: Option<TailBank>,
     /// The bank the last [`Self::play_action_clip`] picked: 0 = `CMN.ean`,
     /// 5 = the character's `.ean`, 12 to 20 = a skill's (or `borrowed_ean`
     /// when `use_borrowed`).
@@ -602,6 +628,15 @@ impl CharaGpu {
             Some((Arc::new(ean), sequencer))
         });
         let blender = AnimLayerBlender::new(&asset.skeleton);
+        let has_bone = |name: &str| asset.skeleton.find_bone_index(name).is_some();
+        let tail = asset
+            .tail_ean
+            .as_ref()
+            .filter(|_| has_bone(TAIL_BONE))
+            .map(|ean| TailBank {
+                sequencer: AnimationSequencer::new(ean),
+                ean: ean.clone(),
+            });
 
         log::info!(
             "Uploaded character {}_{:03}: {} bones, {} draws, {} tris, ean_clips={}, idle={:?}",
@@ -629,6 +664,7 @@ impl CharaGpu {
                 cmn_sequencer,
                 skills,
             },
+            tail,
             active_bank: 5,
             use_borrowed: false,
             action_clip: None,
@@ -896,8 +932,18 @@ impl CharaGpu {
                         }
                     }
                 }
-                let blended = if self.action_clip.is_some() {
-                    let blend = self.action_blend;
+                let action = self.action_clip.map(|_| self.action_blend);
+                let tail = action
+                    .and_then(|a| a.tail)
+                    .and_then(|t| Some((t, self.tail.as_mut()?)));
+                let mut layer = None;
+                if let Some((tail, bank)) = tail {
+                    if let Some(pose) = tail.from.and_then(|from| bank.pose(from)) {
+                        self.blender.overwrite_captured(pose);
+                    }
+                    layer = bank.pose(tail.clip).map(|pose| (pose, tail.weight));
+                }
+                let blended = if let Some(blend) = action {
                     self.blender.evaluate_at(&seq.pose, blend.weight, ROOT_BONE)
                 } else {
                     self.blender.evaluate(&seq.pose, 1.0 / 60.0)
@@ -907,6 +953,7 @@ impl CharaGpu {
                     &self.inv_bind,
                     blended,
                     EanComposition::Direct,
+                    layer,
                     chest.map(|i| (i, bend)),
                 )
             } else {
