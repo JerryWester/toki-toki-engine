@@ -803,6 +803,7 @@ fn line(line: &str, [x, y]: [f32; 2], align: Align, size: f32, color: [f32; 4]) 
         size,
         color,
         has_outline: false,
+        max_width: None,
     }
 }
 
@@ -811,6 +812,7 @@ pub(crate) fn title_text() -> HudText {
     let place = [SUBTITLE[0], 74.0];
     HudText {
         has_outline: true,
+        max_width: None,
         ..line("Options", place, Align::Left, 34.0, SELECTED[0])
     }
 }
@@ -819,6 +821,7 @@ pub(crate) fn title_text() -> HudText {
 pub(crate) fn subtitle_text(name: &str) -> HudText {
     HudText {
         has_outline: true,
+        max_width: None,
         ..line(name, SUBTITLE, Align::Left, SUBTITLE_SIZE, WHITE)
     }
 }

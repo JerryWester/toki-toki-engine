@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use toki_audio::bank::{AWB_HEADER, Bank};
 use toki_audio::battle::VOICE_SAMPLE;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_audio::plan::SYSTEM;
 use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
 use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
@@ -86,6 +88,24 @@ pub async fn load(
     BattleBanks {
         voice_sample: sample.map(Arc::new),
         ..plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
+    }
+}
+
+/// The sounds of the menus alone, for before the first battle.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> BattleBanks {
+    let plan = SoundPlan::new("", &[], None, language);
+    let mut banks = HashMap::new();
+    if let Some(bank) = read_bank(source, SYSTEM).await {
+        banks.insert(SYSTEM.to_owned(), Arc::new(bank));
+    }
+    let acf = source.read(ACF_PATH).await;
+    let acf = acf.and_then(|b| Acf::parse(&b).ok()).unwrap_or_default();
+    let sample = sound_files::voice_sample(language);
+    let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
+    BattleBanks {
+        voice_sample: sample.map(Arc::new),
+        ..plan.assign(acf, banks, None)
     }
 }
 

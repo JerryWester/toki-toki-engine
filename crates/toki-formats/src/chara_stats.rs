@@ -141,6 +141,32 @@ pub(crate) fn costume_spec(psc: &[u8], chara: i32, costume: i32) -> Result<Optio
     Ok(specs.clone().find(own).or_else(|| specs.next()))
 }
 
+/// The item number of the Super Soul that a costume has.
+pub fn super_soul(psc: &[u8], chara: i32, costume: i32) -> Result<Option<u16>> {
+    let Some(spec) = costume_spec(psc, chara, costume)? else {
+        return Ok(None);
+    };
+    Ok(u16::try_from(i32_at(psc, spec + 0xB8)?).ok())
+}
+
+/// `talisman_item.idb`, which lists the Super Souls.
+pub const SUPER_SOUL_PATH: &str = "data/system/item/talisman_item.idb";
+
+/// The number in the name of a Super Soul's text (`talisman_NNN`).
+pub fn super_soul_text(idb: &[u8], item: u16) -> Result<Option<u16>> {
+    const ITEM_SIZE: usize = 0x310;
+    expect_magic(idb, b"#IDB")?;
+    let count = u32_at(idb, 0x08)? as usize;
+    let start = u32_at(idb, 0x0C)? as usize;
+    check(idb, start, count.saturating_mul(ITEM_SIZE))?;
+    for at in (0..count).map(|i| start + i * ITEM_SIZE) {
+        if u16_at(idb, at)? == item {
+            return u16_at(idb, at + 4).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 /// The costumes that have values of their own.
 pub fn costumes(psc: &[u8], chara: i32) -> Result<Vec<i32>> {
     costume_specs(psc, chara)?.map(|o| i32_at(psc, o)).collect()
@@ -308,6 +334,27 @@ mod tests {
         assert_eq!(health(5, 9), Some(100.0));
         assert_eq!(health(6, 0), None);
         assert_eq!(costumes(&psc(), 5).unwrap(), [0, 3]);
+    }
+
+    #[test]
+    fn finds_the_text_of_a_super_soul() {
+        let mut psc = psc();
+        let spec = costume_spec(&psc, 5, 3).unwrap().unwrap();
+        put(&mut psc, spec + 0xB8, 7i32.to_le_bytes());
+        assert_eq!(super_soul(&psc, 5, 3).unwrap(), Some(7));
+        put(&mut psc, spec + 0xB8, (-1i32).to_le_bytes());
+        assert_eq!(super_soul(&psc, 5, 3).unwrap(), None);
+        assert_eq!(super_soul(&psc, 6, 3).unwrap(), None);
+
+        let mut idb = vec![0; 16 + 2 * 0x310];
+        put(&mut idb, 0, *b"#IDB");
+        put(&mut idb, 8, 2u32.to_le_bytes());
+        put(&mut idb, 12, 16u32.to_le_bytes());
+        put(&mut idb, 16 + 0x310, [7, 0, 1, 0]);
+        put(&mut idb, 16 + 0x314, [33, 0, 0, 0]);
+        assert_eq!(super_soul_text(&idb, 7).unwrap(), Some(33));
+        assert_eq!(super_soul_text(&idb, 8).unwrap(), None);
+        assert!(super_soul_text(&idb[..0x400], 7).is_err());
     }
 
     #[test]

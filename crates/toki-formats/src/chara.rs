@@ -178,9 +178,13 @@ impl CharaDef {
         list: &CustomSkillFile,
         cms: &[u8],
         bcs: &Bcs,
+        preset: i16,
     ) -> Result<()> {
         if let Some(model) = chara_model_spec(cms, &self.code)? {
-            let owner = SkillOwner::new(model.id, &self.code, self.costume, bcs);
+            let owner = SkillOwner {
+                preset,
+                ..SkillOwner::new(model.id, &self.code, self.costume, bcs)
+            };
             self.skills = list.resolve(cms, &owner, &|p| toc.find(p).is_some())?;
         }
         Ok(())

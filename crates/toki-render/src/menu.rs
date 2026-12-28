@@ -21,6 +21,7 @@ use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
 use crate::options::{self, Options};
+use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
 
 /// In pixels of the game's layout.
@@ -124,16 +125,25 @@ pub enum Hint {
     /// Returns too, while B can be one of the buttons to choose from.
     Cancel,
     Default,
+    /// Goes back from choosing a character.
+    Leave,
+    /// Shows the skills of a character.
+    Skill,
+    /// Picks a character or stage.
+    Random,
 }
 
 impl Hint {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
         Self::Return,
         Self::Cancel,
         Self::Default,
+        Self::Leave,
+        Self::Skill,
+        Self::Random,
     ];
 
     fn label(self) -> &'static str {
@@ -143,16 +153,19 @@ impl Hint {
             Self::Clear => "Clear",
             Self::Return | Self::Cancel => "Return",
             Self::Default => "Default",
+            Self::Leave => "Cancel",
+            Self::Skill => "Skill",
+            Self::Random => "Random",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
-            Self::Clear => "Y",
-            Self::Return => "B",
+            Self::Clear | Self::Random => "Y",
+            Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
-            Self::Default => "X",
+            Self::Default | Self::Skill => "X",
         }
     }
 
@@ -160,10 +173,10 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
-            Self::Clear => 403,
-            Self::Return => 401,
+            Self::Clear | Self::Random => 403,
+            Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
-            Self::Default => 402,
+            Self::Default | Self::Skill => 402,
         }
     }
 }
@@ -345,7 +358,7 @@ fn movie_textures(iggytex: &[u8], indices: &[usize]) -> Result<Vec<RgbaImage>, S
 /// The colours in the movies' textures are already multiplied by their alpha
 /// (found by comparing the window with footage), and [`SpritePass`] does that
 /// itself.
-fn with_straight_alpha(mut image: RgbaImage) -> RgbaImage {
+pub(crate) fn with_straight_alpha(mut image: RgbaImage) -> RgbaImage {
     for mip in &mut image.mips {
         for [r, g, b, alpha] in mip.as_chunks_mut::<4>().0 {
             let alpha = u32::from(*alpha).max(1);
@@ -569,6 +582,7 @@ fn hint_text(hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
             size: if has_art { TEXT_SIZE } else { HINT_SIZE },
             color: WHITE,
             has_outline: !has_art,
+            max_width: None,
         }
     };
     hints.iter().map(line).collect()
@@ -653,6 +667,7 @@ impl Menu {
                 size: TEXT_SIZE,
                 color: text_color(item.is_on, index == self.selected),
                 has_outline: false,
+                max_width: None,
             }
         });
         items.collect()
@@ -734,6 +749,30 @@ impl MenuPass {
     /// size is.
     pub fn layers(&self, size: (u32, u32), width: impl Fn(&str, f32) -> f32) -> Vec<MenuLayer> {
         layers(&self.motion, self.buttons.as_ref(), size, width)
+    }
+
+    /// The hints of a screen of its own, and these buttons.
+    pub(crate) fn hint_layer(
+        &self,
+        hints: &[PlacedHint],
+        shown: &[ShownButton],
+        size: (u32, u32),
+    ) -> MenuLayer {
+        let mut layer = MenuLayer {
+            sprites: vec![],
+            text: hint_text(hints, self.buttons.is_some()),
+        };
+        if let Some(buttons) = &self.buttons {
+            layer.sprites = hint_sprites(hints, buttons, size);
+            for button in shown {
+                if let Some((texture, picture)) = buttons.get(button.number) {
+                    layer
+                        .sprites
+                        .push(button_sprite(button, texture, picture, size));
+                }
+            }
+        }
+        layer
     }
 
     /// Draws the pictures of one layer. The next one needs another submission,

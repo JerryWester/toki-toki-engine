@@ -1,5 +1,7 @@
 //! Draws the sprites of `#EMS` layouts over the finished frame.
 
+use std::ops::Range;
+
 use bytemuck::{Pod, Zeroable};
 use toki_formats::dds::RgbaImage;
 use toki_formats::ems::{Blend, Sprite};
@@ -10,6 +12,9 @@ const TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
 /// Room for this many sprites at first; the buffer grows when needed.
 const INITIAL_SPRITES: usize = 128;
 
+/// The sampler that repeats in no direction, see [`sampler_index`].
+const CLAMP_BOTH: usize = 3;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SpriteUniform {
@@ -18,11 +23,23 @@ pub struct SpriteUniform {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-struct Vertex {
-    place: [f32; 2],
-    uv: [f32; 2],
-    color: [f32; 4],
-    fade: [f32; 4],
+pub(crate) struct Vertex {
+    /// In pixels from the top left.
+    pub place: [f32; 2],
+    pub uv: [f32; 2],
+    /// The texture is multiplied with this,
+    pub color: [f32; 4],
+    /// and this is added.
+    pub add: [f32; 4],
+}
+
+/// Triangles with one look.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Mesh {
+    pub texture: Option<usize>,
+    pub repeats: bool,
+    pub blend: Blend,
+    pub vertices: Vec<Vertex>,
 }
 
 /// What a draw call can't change: the texture, the sampler and the pipeline.
@@ -249,11 +266,77 @@ impl SpritePass {
         (width, height): (u32, u32),
         sprites: &[Sprite],
     ) {
-        if sprites.is_empty() {
+        let vertices: Vec<Vertex> = sprites.iter().flat_map(vertices).collect();
+        let white = self.textures.len() - 1;
+        let batches = batches(sprites, white).into_iter().map(|(look, range)| {
+            let vertex = |sprite: usize| (sprite * TRIANGLES.len()) as u32;
+            (look, vertex(range.start)..vertex(range.end))
+        });
+        let batches: Vec<_> = batches.collect();
+        self.draw_vertices(
+            device,
+            queue,
+            encoder,
+            target,
+            [width, height],
+            &vertices,
+            &batches,
+        );
+    }
+
+    /// Draws meshes on `target`, a view of `size` pixels, in this order.
+    pub(crate) fn draw_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        (width, height): (u32, u32),
+        meshes: &[Mesh],
+    ) {
+        let white = self.textures.len() - 1;
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut batches: Vec<(Look, Range<u32>)> = Vec::new();
+        for mesh in meshes {
+            let look = Look {
+                texture: mesh.texture.map_or(white, |t| t.min(white)),
+                sampler: if mesh.repeats { 0 } else { CLAMP_BOTH },
+                pipeline: pipeline_index(mesh.blend),
+            };
+            let start = vertices.len() as u32;
+            vertices.extend(&mesh.vertices);
+            let end = vertices.len() as u32;
+            match batches.last_mut() {
+                Some((last, range)) if *last == look => range.end = end,
+                _ => batches.push((look, start..end)),
+            }
+        }
+        self.draw_vertices(
+            device,
+            queue,
+            encoder,
+            target,
+            [width, height],
+            &vertices,
+            &batches,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_vertices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        [width, height]: [u32; 2],
+        vertices: &[Vertex],
+        batches: &[(Look, Range<u32>)],
+    ) {
+        if vertices.is_empty() {
             return;
         }
-        let vertices: Vec<Vertex> = sprites.iter().flat_map(vertices).collect();
-        let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+        let bytes: &[u8] = bytemuck::cast_slice(vertices);
         if self.vertices.size() < bytes.len() as u64 {
             self.vertices = vertex_buffer(device, vertices.len().next_power_of_two());
         }
@@ -286,13 +369,11 @@ impl SpritePass {
         });
         pass.set_bind_group(0, &self.uniform_group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
-        let white = self.textures.len() - 1;
-        for (look, range) in batches(sprites, white) {
+        for (look, range) in batches {
             pass.set_pipeline(&self.pipelines[look.pipeline]);
             pass.set_bind_group(1, &self.textures[look.texture], &[]);
             pass.set_bind_group(2, &self.samplers[look.sampler], &[]);
-            let vertex = |sprite: usize| (sprite * TRIANGLES.len()) as u32;
-            pass.draw(vertex(range.start)..vertex(range.end), 0..1);
+            pass.draw(range.clone(), 0..1);
         }
     }
 }
@@ -317,18 +398,22 @@ fn sampler_index(sprite: &Sprite) -> usize {
     usize::from(u) | usize::from(v) << 1 | usize::from(sprite.point) << 2
 }
 
+fn pipeline_index(blend: Blend) -> usize {
+    match blend {
+        Blend::Opaque => 0,
+        Blend::Alpha | Blend::Other => 1,
+        Blend::Add => 2,
+    }
+}
+
 /// Runs of sprites that one call can draw.
-fn batches(sprites: &[Sprite], white: usize) -> Vec<(Look, std::ops::Range<usize>)> {
-    let mut batches: Vec<(Look, std::ops::Range<usize>)> = Vec::new();
+fn batches(sprites: &[Sprite], white: usize) -> Vec<(Look, Range<usize>)> {
+    let mut batches: Vec<(Look, Range<usize>)> = Vec::new();
     for (i, sprite) in sprites.iter().enumerate() {
         let look = Look {
             texture: sprite.texture.map_or(white, |t| t.min(white)),
             sampler: sampler_index(sprite),
-            pipeline: match sprite.blend {
-                Blend::Opaque => 0,
-                Blend::Alpha | Blend::Other => 1,
-                Blend::Add => 2,
-            },
+            pipeline: pipeline_index(sprite.blend),
         };
         match batches.last_mut() {
             Some((last, range)) if *last == look => range.end = i + 1,
@@ -341,11 +426,17 @@ fn batches(sprites: &[Sprite], white: usize) -> Vec<(Look, std::ops::Range<usize
 fn vertices(sprite: &Sprite) -> [Vertex; 6] {
     let [left, top, right, bottom] = sprite.uv;
     let uv = [[left, top], [right, top], [left, bottom], [right, bottom]];
-    TRIANGLES.map(|corner| Vertex {
-        place: sprite.corners[corner],
-        uv: uv[corner],
-        color: sprite.colors[corner],
-        fade: sprite.fade,
+    let [red, green, blue, share] = sprite.fade;
+    TRIANGLES.map(|corner| {
+        let [r, g, b, a] = sprite.colors[corner];
+        let [r, g, b] = [r, g, b].map(|v| v * (1.0 - share));
+        let [red, green, blue] = [red, green, blue].map(|v| v * share);
+        Vertex {
+            place: sprite.corners[corner],
+            uv: uv[corner],
+            color: [r, g, b, a],
+            add: [red, green, blue, 0.0],
+        }
     })
 }
 

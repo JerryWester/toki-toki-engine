@@ -349,6 +349,7 @@ impl SkillPalette {
                 size: hud::NAME_SIZE,
                 color: [r, g, b, alpha],
                 has_outline: true,
+                max_width: None,
             })
         };
         let rows = self.rows.iter().zip(&self.art.names);

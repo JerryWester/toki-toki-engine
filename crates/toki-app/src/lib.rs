@@ -10,6 +10,9 @@ mod pause;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
 mod saved_settings;
+// The browser has no data1.cpk, which the screens need.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod select;
 mod shader_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
@@ -30,8 +33,13 @@ use options::Settings;
 use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, View, clock};
+#[cfg(not(target_arch = "wasm32"))]
+use select::Fighter;
+use select::{Match, SelectMenu};
 use sound::{GameSound, volumes_from_env};
 use stage_loader::BattleBundle;
+#[cfg(not(target_arch = "wasm32"))]
+use stage_loader::SelectBundle;
 use toki_audio::mixer::Volumes;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
@@ -77,6 +85,10 @@ enum AppEvent {
     RendererError(String),
     BattleLoaded(Box<BattleBundle>),
     BattleError(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    SelectLoaded(Box<SelectBundle>),
+    #[cfg(not(target_arch = "wasm32"))]
+    SelectError(String),
 }
 
 struct App {
@@ -92,6 +104,12 @@ struct App {
     /// The pause menu while it is open. Offline the battle stands still
     /// meanwhile; online it goes on.
     pause_menu: Option<PauseMenu>,
+    /// The character and stage select, with the last choices.
+    select: Option<SelectMenu>,
+    /// Whether it is shown instead of a battle.
+    is_selecting: bool,
+    /// The battle to load once its screens have left.
+    chosen_match: Option<Match>,
     /// What the options change.
     settings: Settings,
     /// How far the mouse wheel turned in a menu since the last whole row.
@@ -204,6 +222,7 @@ struct StageCycler {
     stages: Vec<StageChoice>,
     /// Stage last asked for.
     code: String,
+    fighters: Vec<Fighter>,
     loading: bool,
 }
 
@@ -219,23 +238,40 @@ impl StageCycler {
             cpk_path,
             stages,
             code,
+            fighters: stage_loader::default_fighters(),
             loading: false,
         }
     }
 
     fn load(&mut self) {
         self.loading = true;
-        let (proxy, cpk_path, code) =
-            (self.proxy.clone(), self.cpk_path.clone(), self.code.clone());
+        let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
+        let (code, fighters) = (self.code.clone(), self.fighters.clone());
         std::thread::spawn(move || {
+            let names: Vec<_> = (fighters.iter())
+                .map(|f| format!("{}_{:03}", f.code, f.costume))
+                .collect();
             log::info!(
-                "Loading {} + Goku/Vegeta in-place from {}...",
+                "Loading {} + {} in-place from {}...",
                 stage_label(&code),
+                names.join("/"),
                 cpk_path.display()
             );
-            let event = match stage_loader::load_battle_from_cpk(&cpk_path, &code) {
+            let event = match stage_loader::load_battle_from_cpk(&cpk_path, &code, &fighters) {
                 Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
                 Err(err) => AppEvent::BattleError(err),
+            };
+            let _ = proxy.send_event(event);
+        });
+    }
+
+    /// Loads the character and stage select.
+    fn load_select(&self) {
+        let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
+        std::thread::spawn(move || {
+            let event = match stage_loader::load_select_from_cpk(&cpk_path) {
+                Ok(bundle) => AppEvent::SelectLoaded(Box::new(bundle)),
+                Err(err) => AppEvent::SelectError(err),
             };
             let _ = proxy.send_event(event);
         });
@@ -301,6 +337,9 @@ impl App {
             world,
             first_world: None,
             pause_menu: None,
+            select: None,
+            is_selecting: false,
+            chosen_match: None,
             pad_watch: PadWatch::default(),
             held_back: HeldBack::default(),
             local_player,
@@ -460,6 +499,70 @@ impl App {
         log::info!("battle restarted");
     }
 
+    /// Whether one can go from the battle back to the character select.
+    fn can_select(&self) -> bool {
+        self.select.is_some() && !self.is_selecting && self.owns_battle() && self.battle_ready
+    }
+
+    /// Ends the battle, if there is one, and shows the character select.
+    fn open_select(&mut self) {
+        let Some(select) = &mut self.select else {
+            return;
+        };
+        select.reopen();
+        self.is_selecting = true;
+        self.battle_ready = false;
+        self.first_world = None;
+        self.accumulator = 0.0;
+        self.sound.battle.end();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.end_battle();
+        }
+        if let Some(window) = &self.window {
+            window.set_title("Toki-Toki Engine — Character Select");
+        }
+        self.update_cursor_capture();
+    }
+
+    /// Plays the sounds of the select screens, and notes what was chosen.
+    fn note_select(&mut self, chosen: Option<Match>) {
+        if let Some(select) = &mut self.select {
+            self.sound.play_menu(select.take_sounds());
+        }
+        if chosen.is_some() {
+            self.is_selecting = false;
+            self.chosen_match = chosen;
+        }
+    }
+
+    /// Loads the chosen battle once the screens have left.
+    fn start_chosen_match(&mut self) {
+        if (self.renderer.as_ref()).is_some_and(Renderer::is_selecting) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(chosen) = self.chosen_match.take() {
+            self.stages.code = chosen.stage;
+            self.stages.fighters = chosen.fighters;
+            self.stages.load();
+        }
+    }
+
+    /// What of the select screens is under the cursor.
+    fn select_target(&self) -> Option<toki_render::select::Target> {
+        let (place, _) = self.cursor()?;
+        self.renderer.as_ref()?.select_target_at(place)
+    }
+
+    fn click_in_select(&mut self, button: MouseButton) {
+        let hint = (self.cursor().zip(self.renderer.as_ref()))
+            .and_then(|((place, _), renderer)| renderer.hint_at(place));
+        let target = self.select_target();
+        let select = self.select.as_mut();
+        let chosen = select.and_then(|select| select.click(button, target, hint));
+        self.note_select(chosen);
+    }
+
     /// Whether the battle stands still.
     fn is_paused(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -470,7 +573,7 @@ impl App {
     }
 
     fn open_pause_menu(&mut self) {
-        let mut menu = PauseMenu::new(self.can_restart(), &self.settings);
+        let mut menu = PauseMenu::new(self.can_restart(), self.can_select(), &self.settings);
         self.sound.play_menu(menu.take_sounds());
         if let Some(window) = &self.window {
             let size = window.inner_size();
@@ -507,6 +610,10 @@ impl App {
             Choice::Restart => {
                 self.restart_battle();
                 self.close_pause_menu();
+            }
+            Choice::Select => {
+                self.close_pause_menu();
+                self.open_select();
             }
             Choice::CloseGame => event_loop.exit(),
             // The menu opens them itself.
@@ -611,6 +718,14 @@ impl App {
         self.note_menu();
         match result {
             PadResult::Nothing => {}
+            PadResult::Pressed(input) => {
+                if self.is_selecting
+                    && let Some(select) = &mut self.select
+                {
+                    let chosen = select.press_pad(input);
+                    self.note_select(chosen);
+                }
+            }
             PadResult::Open => self.open_pause_menu(),
             PadResult::Chose(choice) => self.choose(choice, event_loop),
         }
@@ -975,7 +1090,7 @@ impl App {
     /// Logs resolved hits (damage, guard/Just Guard/guard break, KO, state).
     fn log_hits(&self) {
         for hit in &self.world.resolved_hits {
-            let name = |i: usize| self.world.fighters[i].name;
+            let name = |i: usize| self.world.fighters[i].name.clone();
             let victim = &self.world.fighters[hit.victim];
             log::info!(
                 "{} -> {}: dmg={:.0} hp={:.0}/{:.0} stam={:.0}/{:.0} ki={:.0} guard={} jg={} break={} armor={} ko={} state={:?} combo={} ({:.0})",
@@ -1126,6 +1241,11 @@ fn set_up_battle(
             forward: Vec3::from(m.forward),
         })
     });
+    for (fighter_id, name) in &bundle.names {
+        if let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) {
+            fighter.name = name.as_str().into();
+        }
+    }
     let player_id = world.fighters[local_player].id;
     for (fighter_id, chara) in &bundle.characters {
         let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
@@ -1442,12 +1562,34 @@ impl ApplicationHandler<AppEvent> for App {
                 );
                 self.install_bundle(*bundle);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppEvent::SelectLoaded(bundle) => {
+                self.sound.wake();
+                self.sound.battle.begin(bundle.sounds);
+                self.select = Some(SelectMenu::new(Arc::new(bundle.roster)));
+                if let Some(renderer) = &mut self.renderer {
+                    if let Some(font) = bundle.hud_font {
+                        renderer.set_hud_font(font);
+                    }
+                    if let Some(art) = &bundle.menu_art {
+                        renderer.set_menu_art(art);
+                    }
+                    renderer.set_select_art(bundle.art);
+                }
+                self.open_select();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppEvent::SelectError(err) => {
+                log::warn!("no character select: {err}");
+                self.stages.load();
+            }
             AppEvent::BattleError(err) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.stages.loading = false;
                 }
                 log::error!("Failed to load battle assets from CPK: {err}");
+                self.open_select();
                 if let Some(window) = &self.window {
                     window.set_title("Toki-Toki Engine — Asset Load Error");
                 }
@@ -1485,6 +1627,12 @@ impl ApplicationHandler<AppEvent> for App {
                     self.click_in_menu(button, event_loop);
                     return;
                 }
+                if self.is_selecting {
+                    if is_down {
+                        self.click_in_select(button);
+                    }
+                    return;
+                }
                 if is_down {
                     self.pressed_mouse.insert(button);
                     self.update_cursor_capture();
@@ -1502,6 +1650,14 @@ impl ApplicationHandler<AppEvent> for App {
                 self.last_cursor_pos = Some(position);
                 self.point_in_menu();
             }
+            WindowEvent::CursorMoved { position, .. } if self.is_selecting => {
+                self.last_cursor_pos = Some(position);
+                let target = self.select_target();
+                if let Some(select) = &mut self.select {
+                    select.point(target);
+                }
+                self.note_select(None);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.mouse_dragging && !self.cursor_captured {
                     if let Some(prev) = self.last_cursor_pos {
@@ -1518,14 +1674,20 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 60.0,
                 };
-                if let Some(menu) = &mut self.pause_menu {
+                if self.pause_menu.is_some() || self.is_selecting {
                     // A touchpad sends small parts of a row.
                     self.menu_scroll -= y;
                     let rows = self.menu_scroll.trunc();
                     self.menu_scroll -= rows;
-                    if rows != 0.0 {
+                    if rows == 0.0 {
+                        return;
+                    }
+                    if let Some(menu) = &mut self.pause_menu {
                         menu.scroll(rows as i32);
                         self.point_in_menu();
+                    } else if let Some(select) = &mut self.select {
+                        select.scroll(rows as i32);
+                        self.note_select(None);
                     }
                     return;
                 }
@@ -1591,6 +1753,12 @@ impl ApplicationHandler<AppEvent> for App {
                         self.open_pause_menu();
                         return;
                     }
+                    if self.is_selecting {
+                        let select = self.select.as_mut();
+                        let chosen = select.and_then(|select| select.press_key(code, repeat));
+                        self.note_select(chosen);
+                        return;
+                    }
                     if code == KeyCode::Home {
                         self.pending_camera_reset = true;
                     }
@@ -1599,6 +1767,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if !repeat
+                        && self.battle_ready
                         && self.online_settings.is_none()
                         && matches!(code, KeyCode::PageUp | KeyCode::PageDown)
                     {
@@ -1643,12 +1812,16 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(renderer) = &mut self.renderer {
                     let page = self.pause_menu.as_ref().map(PauseMenu::view);
                     renderer.set_menu(page, wall_elapsed);
+                    let select = self.select.as_ref().filter(|_| self.is_selecting);
+                    renderer.set_select(select.map(SelectMenu::view).as_ref(), wall_elapsed);
                     let loading = LoadingTime {
                         elapsed: wall_elapsed,
                         time_of_day: time_of_day(),
                     };
                     renderer.render(&self.world, &self.camera, self.local_player, loading);
                 }
+
+                self.start_chosen_match();
 
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -1659,9 +1832,10 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
-/// Launches the native desktop window and loads the Cell Games Arena (or the
-/// stage code in `TOKI_STAGE`) plus Goku (P1) and Vegeta (P2) in-place from
-/// `orig/data.cpk` (or `TOKI_CPK`).
+/// Launches the native desktop window with the character and stage select, read
+/// in-place from `orig/data.cpk` (or `TOKI_CPK`) and the `data1.cpk` beside it.
+/// Without that one, online, with a replay or with a stage code in
+/// `TOKI_STAGE`, Goku (P1) and Vegeta (P2) fight right away.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -1686,13 +1860,18 @@ pub fn run_native() {
         log::error!("replay: the file exists already, so this online battle is not recorded");
         replay = None;
     }
+    // Another player, a replay and a named stage settle what is played.
+    let has_choice =
+        online.is_none() && replay.is_none() && std::env::var_os("TOKI_STAGE").is_none();
     let stage_code = match replay.as_ref().and_then(ReplayMode::stage) {
         Some(stage) => stage.to_owned(),
         None => std::env::var("TOKI_STAGE").unwrap_or_else(|_| DEFAULT_STAGE.to_owned()),
     };
 
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
-    if cpk_path.exists() {
+    if cpk_path.exists() && has_choice {
+        stages.load_select();
+    } else if cpk_path.exists() {
         stages.load();
     } else {
         log::warn!(

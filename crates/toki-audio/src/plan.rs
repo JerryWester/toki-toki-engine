@@ -55,7 +55,7 @@ pub struct BattleBanks {
 }
 
 /// Sounds of the menus and the HUD.
-const SYSTEM: &str = "SE/Sys/Common/CAR_SYS_CMN";
+pub const SYSTEM: &str = "SE/Sys/Common/CAR_SYS_CMN";
 
 impl SoundPlan {
     pub fn new(

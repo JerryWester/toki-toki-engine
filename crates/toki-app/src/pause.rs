@@ -63,9 +63,9 @@ impl Press {
     fn of_hint(hint: Hint) -> Self {
         match hint {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
-            Hint::Return | Hint::Cancel => Self::Back,
-            Hint::Default => Self::Default,
-            Hint::Clear => Self::Clear,
+            Hint::Return | Hint::Cancel | Hint::Leave => Self::Back,
+            Hint::Default | Hint::Skill => Self::Default,
+            Hint::Clear | Hint::Random => Self::Clear,
         }
     }
 }
@@ -76,6 +76,8 @@ pub enum Choice {
     Resume,
     Restart,
     Options,
+    /// Back to choosing characters and a stage.
+    Select,
     CloseGame,
 }
 
@@ -92,14 +94,18 @@ pub struct PauseMenu {
 }
 
 impl PauseMenu {
-    /// `can_restart` says whether there is a battle that can start over.
-    pub fn new(can_restart: bool, settings: &Settings) -> Self {
+    /// `can_restart` says whether there is a battle that can start over, and
+    /// `can_select` whether one can go back to the character select.
+    pub fn new(can_restart: bool, can_select: bool, settings: &Settings) -> Self {
         let item = |choice, label, is_on| (choice, MenuItem { label, is_on });
         let mut items = vec![
             item(Choice::Resume, "Resume", true),
             item(Choice::Restart, "Restart", can_restart),
             item(Choice::Options, "Options", true),
         ];
+        if can_select {
+            items.push(item(Choice::Select, "Back to Character Select", true));
+        }
         // A page can't close its own tab.
         if cfg!(not(target_arch = "wasm32")) {
             items.push(item(Choice::CloseGame, "Close Game", true));
@@ -326,11 +332,11 @@ impl PauseMenu {
 
 /// What a pad does to a menu in one frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct PadInput {
+pub struct PadInput {
     /// Buttons that went down.
-    pressed: u32,
+    pub pressed: u32,
     /// Where the D-pad or the stick moves the selection.
-    direction: Option<Press>,
+    pub direction: Option<Press>,
 }
 
 /// Turns the state of a pad into presses, once per frame.
@@ -343,7 +349,8 @@ pub struct PadWatch {
 }
 
 impl PadWatch {
-    fn update(&mut self, pad: &DeviceState, seconds: f32) -> PadInput {
+    /// Takes in the pad for a frame that lasts `seconds`.
+    pub fn update(&mut self, pad: &DeviceState, seconds: f32) -> PadInput {
         let pressed = pad.buttons & !self.buttons;
         self.buttons = pad.buttons;
         let (x, y) = pad.stick;
@@ -389,7 +396,7 @@ impl PadWatch {
                 .press_pad(input)
                 .map_or(PadResult::Nothing, PadResult::Chose),
             None if input.pressed & TOGGLE != 0 => PadResult::Open,
-            None => PadResult::Nothing,
+            None => PadResult::Pressed(input),
         }
     }
 }
@@ -397,6 +404,8 @@ impl PadWatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PadResult {
     Nothing,
+    /// What it did without a menu.
+    Pressed(PadInput),
     Open,
     Chose(Choice),
 }
@@ -423,7 +432,7 @@ mod tests {
     use super::*;
 
     fn pause_menu(can_restart: bool) -> PauseMenu {
-        PauseMenu::new(can_restart, &Settings::default())
+        PauseMenu::new(can_restart, false, &Settings::default())
     }
 
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {

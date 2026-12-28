@@ -13,7 +13,7 @@ with the game for this audit.
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > Skills are loaded, and their blows, ki blasts and beams work, with their
-> effects. Moves, hits, voices and music can be heard. There are no transformations, CPU opponent or round flow. Characters have their own stats, at level 199.
+> effects. Moves, hits, voices and music can be heard. There are no transformations, CPU opponent or round flow. The desktop version has the game's character and stage select. Characters have their own stats, at level 199.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
 (3.3) were merged on December 25 and then compared with the decomp by reading
@@ -401,7 +401,15 @@ nobody has compared the result with the running game yet.
   - Sounds: the cues that the movies ask for (`playSe`), checked against `orig/pause_menu_audio.mkv`: confirm when the pause menu opens and for A and X, cancel for going back and closing, the cursor's for moving and for changing a value, and Goku's line for each step of the voice volume. That line is ten times quieter than it is stored, as measured there; why is not known. The error sound of the movies is never heard in the game (Jerry): grey items are passed over, by the mouse too. A guess: all sounds of the mouse.
   - Brightness: the game draws its finished picture, menus and HUD included, with the exponent `Graphics/GammaBias` (0.8 to 1.2, normally 1; `EngineDX11::DrawLastPass`). Jerry's recordings fit 0.8, so they are brighter than the engine, which has no such setting. Compare colours only after undoing it (`255 * (v / 255)^1.25`).
   - Without `data1.cpk`, as in the browser, it is drawn with plain boxes.
-- **Web & Native UX:** Loads a hardcoded matchup (`GOK_000` vs `VGT_000`) with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. A real stage select screen, character/costume selection and an input remapping screen are not implemented yet.
+- **Character and stage select (`toki-app/src/select.rs`, drawn by `toki-render/src/select.rs`):** the desktop version starts with them. The player is chosen first, then the opponent, then the stage. They are the game's own movies (`CHARASELE.iggy`, `STAGESELE.iggy`, `CMNTITLE.iggy`) over its moving background, played by `toki-render/src/movie.rs`, and were compared with `orig/character_stage_select.mkv`.
+  - Who is there and in which order comes from the game: characters, costumes and presets from `data/system/chara_select_table.cst` (`toki-formats/src/chara_select.rs`), the stages and their small pictures from tables in `DBXV2.exe` (`stage_list.rs`). Names, skills and Super Souls are the game's. All 197 costumes of the base game load.
+  - Left out: created characters (the first and the last places of the game's list), so everyone stands one place earlier than in the game; downloadable characters, costumes and stages, because the engine cannot tell which of them somebody owns; what still has to be unlocked, so everything of the base game is open; the marks for what is new; the timer; Music Settings; the music of the menu.
+  - Not there yet: the character that stands on the right, and the chart of their stats.
+  - Measured, not read: how the dark sides of the stage's picture fade (`STAGE_SHADES`). The gradients in the movie do not give what the recording shows.
+  - The scripts of the movies are not run. What they do is repeated in `select.rs`, after reading them.
+  - Not in the game: the mouse, WASD, `Q` and `E` for the costumes, `X` for the skills and `R` for a random choice.
+  - Cancel does nothing while the player is chosen, because there is no lobby to go back to.
+- **Web & Native UX:** Without `data1.cpk`, as in the browser, and online, the matchup is fixed (`GOK_000` vs `VGT_000`), with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. The browser has no character or stage select.
 
 ---
 
