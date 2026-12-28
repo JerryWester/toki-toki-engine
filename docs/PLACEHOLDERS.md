@@ -116,7 +116,7 @@ nobody has compared the result with the running game yet.
   - The BCMs of skills are loaded, those of ki blasts too. Pad remapping (`kPadBlockTable`), D-pad mash inputs and the system-UI blanking are not ported. Linux desktop builds have no gamepad support.
   - Button bits: the decomp's `Command.h` names `0x20` guard, `0x40` step, `0x200000` boost dash and `0x400000` dash, but the share states read `0x40` for guard, `0x20` for boost and `0x200000` for descend, matching XV2-Tools' `ButtonInput`. The sim follows the states; the `vf08`..`vf24` query names were renamed to match.
   - The pad layer (`crates/toki-sim/src/pad.rs`) models the game's `CommandPadButton` slots as data: LT = boost, LT with RT = ultimate menu. Tap versus hold is not a pad rule: the boost dash state turns into a step when boost is let go during its start action (`CMN` 0x07). The default buttons and keys are the game's. See `docs/CONTROLS.md`.
-  - Character-relative left/right now use `facing x Y` as local `+X` (the body transform is a rotation with local `-Z` forward); the earlier `Y x facing` swapped `CHARA_LEFT` and `CHARA_RIGHT`.
+  - Character-relative left/right now use `facing x Y` as local `+X` (the body transform is a rotation with local `-Z` forward); the earlier `Y x facing` swapped `CHARA_LEFT` and `CHARA_RIGHT`. All four go by the body as the playing clip has turned it (body slot 0, `b_C_Base`), so after an attack that spins the fighter round, "back" points at the target. That is how Gogeta's 5 lights and 3 heavies lead into the reverse Soul Punisher.
   - Not in the game: the optional stamina-break assists (`FlickAssist::Lenient` and `Off`, one-button stamina break, stamina break modifier).
 
 ### 1.4 Hit Detection & Damage (`XG::Game::Battle::Hit`, `#BDM`)

@@ -3841,6 +3841,23 @@ mod tests {
     }
 
     #[test]
+    fn stick_directions_follow_the_turn_of_the_clip() {
+        use crate::command::dir;
+        let sides = dir::CHARA_FWD | dir::CHARA_BACK;
+        let mut f = turning_fighter();
+        let target = at(0.0, 20.0);
+        tick(&mut f, 0, 0, target);
+        // Toward the target: behind the fighter until the clip has turned it.
+        tick(&mut f, 0, 127, target);
+        assert!(f.is_turning_around());
+        assert_eq!(f.command.head_frame().dir & sides, dir::CHARA_BACK);
+        ticks_at(&mut f, 24, 127, target);
+        assert!(f.is_turning_around());
+        assert_eq!(f.facing, Vec3::NEG_Z);
+        assert_eq!(f.command.head_frame().dir & sides, dir::CHARA_FWD);
+    }
+
+    #[test]
     fn attacks_still_work_after_one_was_lost_in_a_turn() {
         let target = at(0.0, 20.0);
         let mut f = turning_fighter();

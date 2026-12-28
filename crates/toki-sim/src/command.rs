@@ -439,8 +439,10 @@ pub trait CommandMob {
     fn has_lock_target(&self) -> bool {
         false
     }
-    /// Horizontal facing, for character-relative directions (the game uses
-    /// `MobBody::GetTransform`).
+    /// The way the body faces, for character-relative directions. The game
+    /// reads body slot 0, `b_C_Base` (`Chara` vf72, 0x140280fc0), so the turn
+    /// of the playing clip counts: after an attack that spins the fighter
+    /// round, "back" is toward where the fighter stood facing before.
     fn facing(&self) -> Vec3 {
         Vec3::Z
     }
