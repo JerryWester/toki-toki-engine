@@ -2,6 +2,8 @@
 
 mod controls;
 #[cfg(not(target_arch = "wasm32"))]
+mod icon;
+#[cfg(not(target_arch = "wasm32"))]
 mod online;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
@@ -29,6 +31,7 @@ use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
 use toki_render::Renderer;
+use toki_render::loading::{LoadingClock, LoadingTime};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_sim::Simulation;
 use toki_sim::{
@@ -362,7 +365,9 @@ impl App {
         }
 
         if let Some(renderer) = &mut self.renderer {
-            upload_bundle(renderer, &bundle);
+            // A stage change keeps showing the last battle.
+            let mut clock = loading_clock(self.started_at, !self.battle_ready);
+            upload_bundle(renderer, &bundle, &mut clock);
             self.battle_ready = true;
             self.last_frame = Instant::now();
             self.accumulator = 0.0;
@@ -969,13 +974,17 @@ fn set_up_battle(
     (camera_params, setup.camera)
 }
 
-fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
+/// Hands everything a battle draws to the renderer. This holds up the frames, so `clock` can
+/// have the loading screen go on in between.
+fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingClock) {
     if let Some(shaders) = &bundle.shaders {
         renderer.set_game_shaders(shaders.clone(), bundle.saved_shaders.clone());
     }
     renderer.set_stage(&bundle.stage);
+    renderer.show_loading(clock);
     for (fighter_id, chara) in &bundle.characters {
         renderer.set_character(*fighter_id, chara);
+        renderer.show_loading(clock);
     }
     renderer.reset_vfx_for_stage(&bundle.stage.code, bundle.stage_vfx_id);
     if let Some(art) = &bundle.gauge_art {
@@ -1010,12 +1019,50 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     }
     for pkg in &bundle.vfx_packages {
         renderer.load_vfx_package(pkg);
+        renderer.show_loading(clock);
     }
     let start = Instant::now();
-    renderer.warm_up_vfx();
+    renderer.warm_up_vfx(clock);
     log::info!("Effect shaders ready after {:.1?}", start.elapsed());
     if let Some(blob) = renderer.take_unsaved_shaders() {
         shader_store::save(blob);
+    }
+}
+
+/// Seconds since midnight on the system's clock.
+fn time_of_day() -> f32 {
+    #[cfg(target_arch = "wasm32")]
+    let (hour, minute, second, ms) = {
+        let now = js_sys::Date::new_0();
+        (
+            now.get_hours(),
+            now.get_minutes(),
+            now.get_seconds(),
+            now.get_milliseconds(),
+        )
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let (hour, minute, second, ms) = {
+        let now = jiff::ZonedDateTime::now();
+        (now.hour(), now.minute(), now.second(), now.millisecond())
+    };
+    hour as f32 * 3600.0 + minute as f32 * 60.0 + second as f32 + ms as f32 / 1000.0
+}
+
+/// Has the loading screen drawn about 30 times a second, or never if not `shown`. A browser
+/// shows nothing before the work is done, so there it isn't worth it.
+fn loading_clock(started_at: Instant, shown: bool) -> impl FnMut() -> Option<LoadingTime> {
+    let mut last = Instant::now();
+    move || {
+        let now = Instant::now();
+        if !shown || cfg!(target_arch = "wasm32") || (now - last).as_millis() < 33 {
+            return None;
+        }
+        last = now;
+        Some(LoadingTime {
+            elapsed: (now - started_at).as_secs_f32(),
+            time_of_day: time_of_day(),
+        })
     }
 }
 
@@ -1050,6 +1097,8 @@ impl ApplicationHandler<AppEvent> for App {
                 .create_window(attrs)
                 .expect("failed to create application window"),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        icon::set(&window);
         self.window = Some(Arc::clone(&window));
 
         let size = window.inner_size();
@@ -1061,7 +1110,8 @@ impl ApplicationHandler<AppEvent> for App {
             match pollster::block_on(Renderer::new(Arc::clone(&window), width, height)) {
                 Ok(mut renderer) => {
                     if let Some(bundle) = self.pending_bundle.take() {
-                        upload_bundle(&mut renderer, &bundle);
+                        let mut clock = loading_clock(self.started_at, true);
+                        upload_bundle(&mut renderer, &bundle, &mut clock);
                         self.battle_ready = true;
                         self.last_frame = Instant::now();
                         self.accumulator = 0.0;
@@ -1101,7 +1151,8 @@ impl ApplicationHandler<AppEvent> for App {
         match event {
             AppEvent::RendererReady(mut renderer) => {
                 if let Some(bundle) = self.pending_bundle.take() {
-                    upload_bundle(&mut renderer, &bundle);
+                    let mut clock = loading_clock(self.started_at, true);
+                    upload_bundle(&mut renderer, &bundle, &mut clock);
                     self.battle_ready = true;
                     self.last_frame = Instant::now();
                     self.accumulator = 0.0;
@@ -1284,7 +1335,11 @@ impl ApplicationHandler<AppEvent> for App {
 
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.render(&self.world, &self.camera, self.local_player, wall_elapsed);
+                    let loading = LoadingTime {
+                        elapsed: wall_elapsed,
+                        time_of_day: time_of_day(),
+                    };
+                    renderer.render(&self.world, &self.camera, self.local_player, loading);
                 }
 
                 if let Some(window) = &self.window {
