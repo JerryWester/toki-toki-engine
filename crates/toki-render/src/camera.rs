@@ -55,6 +55,8 @@ pub struct CameraUniform {
     pub fog_add: [f32; 4],
     /// `g_vFog`: near, far, and the scale and offset of the fog factor.
     pub fog_range: [f32; 4],
+    /// `g_vHeightFog` (see [`crate::lighting::HeightFog::parameter`]).
+    pub height_fog: [f32; 4],
 }
 
 impl CameraUniform {
@@ -81,6 +83,7 @@ impl CameraUniform {
                 .to_array(),
             fog_add: fog.add.to_array(),
             fog_range: fog.parameter().to_array(),
+            height_fog: lighting.height_fog.parameter(scene.eye.y).to_array(),
         }
     }
 }

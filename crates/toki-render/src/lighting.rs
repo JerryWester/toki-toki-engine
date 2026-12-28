@@ -18,7 +18,8 @@
 
 use glam::{Mat4, Vec3, Vec4};
 use toki_formats::spm::{
-    Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmGlare, SpmGlareParam, SpmLight, SpmShadow,
+    Hemisphere, SpmColorCorrection, SpmEntry, SpmFog, SpmGlare, SpmGlareParam, SpmHeightFog,
+    SpmLight, SpmShadow,
 };
 
 /// A directional light in the units of `Eva::EmShaderContext`.
@@ -144,6 +145,67 @@ impl From<SpmFog> for Fog {
     }
 }
 
+/// Fog that depends on height as well, laid over [`Fog`]
+/// (see [`SpmHeightFog`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeightFog {
+    pub enabled: bool,
+    pub from_camera: bool,
+    pub clear_height: f32,
+    pub fogged_height: f32,
+    pub clear_distance: f32,
+    pub fogged_distance: f32,
+    pub multiply: Vec4,
+    pub add: Vec4,
+}
+
+impl HeightFog {
+    pub const OFF: Self = Self {
+        enabled: false,
+        from_camera: false,
+        clear_height: -900.0,
+        fogged_height: -1000.0,
+        clear_distance: 0.0,
+        fogged_distance: 10_000_000.0,
+        multiply: Vec4::ONE,
+        add: Vec4::ZERO,
+    };
+
+    /// `g_vHeightFog`: how clear a point is, from `x + y * height` and
+    /// `z + w * depth`, each held to 0..1, added up and held to 1.
+    pub fn parameter(&self, camera_height: f32) -> Vec4 {
+        if !self.enabled {
+            // Clear everywhere.
+            return Vec4::X;
+        }
+        let base = if self.from_camera { camera_height } else { 0.0 };
+        // 1 at `clear`, 0 at `fogged`.
+        let line = |clear: f32, fogged: f32| {
+            let span = fogged - clear;
+            let scale = if span != 0.0 { 1.0 / span } else { 0.0 };
+            (scale * fogged, -scale)
+        };
+        let (x, y) = line(base + self.clear_height, base + self.fogged_height);
+        let (z, w) = line(self.clear_distance, self.fogged_distance);
+        Vec4::new(x, y, z, w)
+    }
+}
+
+impl From<SpmHeightFog> for HeightFog {
+    fn from(f: SpmHeightFog) -> Self {
+        Self {
+            enabled: f.enabled,
+            from_camera: f.from_camera,
+            clear_height: f.clear_height,
+            fogged_height: f.fogged_height,
+            clear_distance: f.clear_distance,
+            fogged_distance: f.fogged_distance,
+            multiply: f.multiply.into(),
+            add: f.add.into(),
+        }
+    }
+}
+
 /// One scene's lighting state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLighting {
@@ -161,6 +223,7 @@ pub struct SceneLighting {
     pub stage_light: KeyLight,
     pub stage_hemisphere: HemisphereLight,
     pub fog: Fog,
+    pub height_fog: HeightFog,
     pub shadow: SpmShadow,
     /// Colour correction of the finished picture (see [`crate::post`]).
     pub color_correction: SpmColorCorrection,
@@ -184,6 +247,7 @@ impl SceneLighting {
             stage_light: KeyLight::EVA_DEFAULT,
             stage_hemisphere: HemisphereLight::WHITE,
             fog: Fog::OFF,
+            height_fog: HeightFog::OFF,
             shadow: SpmShadow::default(),
             color_correction: SpmColorCorrection::default(),
             glare: SpmGlare::default(),
@@ -200,6 +264,7 @@ impl SceneLighting {
             stage_light: e.stage_light.into(),
             stage_hemisphere: e.stage_hemisphere.into(),
             fog: e.fog.into(),
+            height_fog: e.height_fog.into(),
             shadow: e.shadow,
             color_correction: e.color_correction,
             glare: e.glare,
@@ -498,6 +563,43 @@ mod tests {
         .parameter();
         assert!((p.z + p.w * 30.0 - 1.0).abs() < 1e-6);
         assert!((p.z + p.w * 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn height_fog_follows_height_and_distance() {
+        // The World Tournament's.
+        let fog = HeightFog {
+            enabled: true,
+            from_camera: true,
+            clear_height: 30.0,
+            fogged_height: -5.0,
+            clear_distance: 0.0,
+            fogged_distance: 300.0,
+            ..HeightFog::OFF
+        };
+        let clear = |fog: &HeightFog, y: f32, depth: f32| {
+            let p = fog.parameter(2.0);
+            let part = |a: f32| a.clamp(0.0, 1.0);
+            (part(p.x + p.y * y) + part(p.z + p.w * depth)).min(1.0)
+        };
+        // Heights count from the camera, which is at 2.
+        assert!(clear(&fog, -3.0, 300.0).abs() < 1e-6);
+        assert!((clear(&fog, 32.0, 1000.0) - 1.0).abs() < 1e-6);
+        assert!((clear(&fog, -3.0, 150.0) - 0.5).abs() < 1e-6);
+        assert!((clear(&fog, 14.5, 1000.0) - 0.5).abs() < 1e-6);
+        assert!((clear(&fog, -3.0, 0.0) - 1.0).abs() < 1e-6);
+
+        // Some stages have fog above and none below.
+        let above = HeightFog {
+            from_camera: false,
+            clear_height: 0.0,
+            fogged_height: 30.0,
+            ..fog
+        };
+        assert!((clear(&above, 0.0, 500.0) - 1.0).abs() < 1e-6);
+        assert!(clear(&above, 30.0, 500.0).abs() < 1e-6);
+
+        assert_eq!(clear(&HeightFog::OFF, -5000.0, 9000.0), 1.0);
     }
 
     #[test]

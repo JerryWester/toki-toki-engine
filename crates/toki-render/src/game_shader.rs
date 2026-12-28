@@ -1410,8 +1410,7 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
             v4(SceneLighting::glare_tone_parameter(param))
         }
         "g_vFog" => v4(lit.fog.parameter()),
-        // Height fog off (`EmShaderContext`'s initial range); 1 everywhere.
-        "g_vHeightFog" => Some(vec![1000.0, 1.0, 0.0, 0.0]),
+        "g_vHeightFog" => v4(lit.height_fog.parameter(frame.eye.y)),
         "g_vFogMultiColor" => v4(lit.fog.multiply),
         "g_vFogAddColor" => v4(lit.fog.add),
         "g_mWLPB_SM" => Some(rows(frame.shadow.lookup(frame.model), 4)),
@@ -1459,6 +1458,10 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         // `Scene::PreRenderMain` uploads `sp.glare_chara` to PS c0x6a (`g_vColor12_PS`).
         "g_vColor12" => v4(Vec3::from(lit.glare.chara).extend(0.0)),
         "g_vColor13" => v4(frame.object_color),
+        // `Scene::PreRenderMain` uploads the height fog's own colour to PS c0x6c.
+        // Only the `*_MF` techniques read it.
+        "g_vColor14" => v4(lit.height_fog.multiply),
+        "g_vColor15" => v4(lit.height_fog.add),
         // Avoid dividing by zero where the shader quantises toon coordinates.
         "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         _ => None,
