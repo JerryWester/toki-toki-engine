@@ -13,7 +13,7 @@ with the game for this audit.
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > Skills are loaded, and their blows, ki blasts and beams work, with their
-> effects. Moves, hits, voices and music can be heard. There are no transformations, CPU opponent or round flow. The desktop version has a mode select and the game's character and stage select. Characters have their own stats, at level 199.
+> effects. Moves, hits, voices and music can be heard. The computer plays the opponent. There are no transformations or round flow. The desktop version has a mode select and the game's character and stage select. Characters have their own stats, at level 199.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
 (3.3) were merged on December 25 and then compared with the decomp by reading
@@ -211,7 +211,8 @@ nobody has compared the result with the running game yet.
   - The path finder: it goes straight. After half a second at a wall it goes to the nearest `AI_MOVE_` marker of the stage, as in the game, but straight as well.
   - What needs teams, giants, transformations, limit bursts, or quest goals: orders to help others or change the target, the conditions about them (75 to 76 and others), and the counter to attacks with a partner (`UpdateCounter`). Such a condition never holds, so its rule is never drawn.
   - A target that looks away (condition 16).
-- **Guesses:** that nothing is right above the head or below the feet within 1.2 m and 0.5 m (`+0x1c0`, `+0x1c4`); that a skill whose script has no rule that fits is asked again on the next tick; which counters start a cooldown.
+  - What makes the game look for a target early, such as the KO of the last one. Here it is every 600 frames, the first row of `ai_target_table.ata`, and always the nearest enemy.
+- **Guesses:** that a hit which costs the AI its target leaves it without one until the next look, up to 10 seconds later (nothing else was found that gives it back); that nothing is right above the head or below the feet within 1.2 m and 0.5 m (`+0x1c0`, `+0x1c4`); that a skill whose script has no rule that fits is asked again on the next tick; which counters start a cooldown.
 
 ---
 
