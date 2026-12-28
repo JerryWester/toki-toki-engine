@@ -548,10 +548,15 @@ impl VfxSystem {
 
     /// Gets the shaders of every effect that is loaded ready, so that the first time one shows
     /// does not hold up the battle.
-    pub fn warm_up(&self, device: &wgpu::Device, shaders: &mut GameShaderCache) {
+    pub fn warm_up(
+        &self,
+        device: &wgpu::Device,
+        shaders: &mut GameShaderCache,
+        meanwhile: &mut dyn FnMut(),
+    ) {
         let materials = self.packages.values().flat_map(PackageGpu::materials);
         let materials = materials.filter(|(m, _)| !m.shader.is_empty());
-        shaders.warm_up(device, materials, VertexSource::Vfx);
+        shaders.warm_up(device, materials, VertexSource::Vfx, meanwhile);
     }
 
     /// Spawns every `SpawnEntry` of `(bank, package_id, effect_id)`.

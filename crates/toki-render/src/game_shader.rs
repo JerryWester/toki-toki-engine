@@ -543,16 +543,18 @@ impl GameShaderCache {
     }
 
     /// Gets everything ready that drawing `materials` takes, which is slow the first time. The
-    /// ones with `true` are also those of craters.
+    /// ones with `true` are also those of craters. Calls `meanwhile` over and over.
     pub fn warm_up<'a>(
         &mut self,
         device: &wgpu::Device,
         materials: impl Iterator<Item = (&'a EmmMaterial, bool)>,
         source: VertexSource,
+        meanwhile: &mut dyn FnMut(),
     ) {
         let mut seen = HashSet::new();
         let mut wanted = Vec::new();
         for (material, carves) in materials {
+            meanwhile();
             let Some(technique) = self.technique(device, &material.shader, source) else {
                 continue;
             };
@@ -579,8 +581,12 @@ impl GameShaderCache {
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|scope| {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            for _ in 0..threads.min(wanted.len()) {
-                scope.spawn(work);
+            let workers: Vec<_> = (0..threads.min(wanted.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            while workers.iter().any(|w| !w.is_finished()) {
+                meanwhile();
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
     }
