@@ -41,7 +41,9 @@ use toki_sim::{
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::dpi::LogicalSize;
+use winit::dpi::PhysicalPosition;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -1072,11 +1074,15 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
 
-        #[allow(unused_mut)]
-        let mut attrs = WindowAttributes::default()
-            .with_title("Toki-Toki Engine — Loading...")
-            .with_inner_size(LogicalSize::new(1280, 720));
+        let mut attrs = WindowAttributes::default().with_title("Toki-Toki Engine — Loading...");
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            attrs = attrs.with_inner_size(LogicalSize::new(1280, 720));
+        }
+
+        // No size here: it would override the page's style, which makes the
+        // canvas fill the browser window.
         #[cfg(target_arch = "wasm32")]
         {
             use wasm_bindgen::JsCast;
