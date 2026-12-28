@@ -13,7 +13,7 @@ with the game for this audit.
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > Skills are loaded, and their blows, ki blasts and beams work, with their
-> effects. Moves, hits, voices and music can be heard. There are no transformations, CPU opponent or round flow. The desktop version has the game's character and stage select. Characters have their own stats, at level 199.
+> effects. Moves, hits, voices and music can be heard. There are no transformations, CPU opponent or round flow. The desktop version has a mode select and the game's character and stage select. Characters have their own stats, at level 199.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
 (3.3) were merged on December 25 and then compared with the decomp by reading
@@ -42,7 +42,7 @@ nobody has compared the result with the running game yet.
 | Cloth / Hair Physics, Face Poses | Not implemented (rigid rest pose) | — | `CharaAttachPhysics`, `XG::Secondary*` (`.scd`); `FpfFile` / `FpfOperator` |
 | VFX & Particles | **Partly ported (2D)** (`#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`, `#EMO`, `#EMA`, `#ECF` parsers; game-shader VFX runtime with live `SceneColor` refraction, `#ECF` character color fades, point lights on fighters and stage, and a rollback-safe battle observer for auras and the effects of moves, skills, shots, hits, Just Guard and guard breaks; snow, embers, confetti and grass of stages; no speed lines) | `crates/toki-formats/src/{ers,aur,eepk,emp,etr,emo,ema,ecf}.rs`, `crates/toki-render/src/{vfx/*,stage_particles.rs}` | `DBXV2/Game/Vfx/*`, `render_pass_x64/MassPtcl/*`, `xgcore/Eva/EmParticle*`, `EmTrace*`, `EmObject*`, `IEmColorFadeEngine` |
 | Audio / HUD | Health, ki and stamina bars with the game's art and exact numbers; the rest of the HUD is text or missing. Battle sounds, voices and music are in, without the effects of the game's mixer | `crates/toki-audio/`, `crates/toki-formats/src/ems.rs`, `crates/toki-render/src/{gauge,sprite,hud}.rs` | `HudCockpit`, `xgcore/Eva/IEmSprite*`, CRIWARE ADX2 |
-| Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. No WebRTC, matchmaking or menu | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
+| Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. Started in the mode select or with environment variables. No WebRTC or matchmaking | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
 
@@ -427,7 +427,8 @@ nobody has compared the result with the running game yet.
   - Measured, not read: how the dark sides of the stage's picture fade (`STAGE_SHADES`). The gradients in the movie do not give what the recording shows.
   - The scripts of the movies are not run. What they do is repeated in `select.rs`, after reading them.
   - Not in the game: the mouse, WASD, `Q` and `E` or Shift with the mouse wheel for the costumes, `X` for the skills, `R` for a random choice and `M` for the music.
-  - Cancel does nothing while the player is chosen, because there is no lobby to go back to.
+  - Cancel goes back to the mode select while the player is chosen, where the game goes back to the lobby.
+- **Mode select (`toki-app/src/modes.rs`, drawn by `toki-render/src/options.rs`):** not in the game, where modes start at counters of the lobby. Jerry chose the panels of the options over the loading screen, without music. The title is text, because the game has no picture of it. Claude's choice: all texts, the dark over the loading screen (that of the options over a battle), and how a controller writes an address (up and down change the last character, right adds one, left removes it). While a connected player waits for the other, only the window's title says so.
 - **Web & Native UX:** Without `data1.cpk`, as in the browser, and online, the matchup is fixed (`GOK_000` vs `VGT_000`), with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. The browser has no character or stage select.
 
 ---

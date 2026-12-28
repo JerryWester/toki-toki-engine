@@ -44,7 +44,7 @@ pub enum Press {
 }
 
 impl Press {
-    fn of_key(code: KeyCode, repeat: bool) -> Option<Self> {
+    pub fn of_key(code: KeyCode, repeat: bool) -> Option<Self> {
         Some(match code {
             KeyCode::KeyW | KeyCode::ArrowUp => Self::Up,
             KeyCode::KeyS | KeyCode::ArrowDown => Self::Down,
@@ -61,7 +61,7 @@ impl Press {
         })
     }
 
-    fn of_hint(hint: Hint) -> Self {
+    pub fn of_hint(hint: Hint) -> Self {
         match hint {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
             Hint::Return | Hint::Cancel | Hint::Leave => Self::Back,
@@ -80,6 +80,8 @@ pub enum Choice {
     Options,
     /// Back to choosing characters and a stage.
     Select,
+    /// Back to choosing a mode.
+    Modes,
     CloseGame,
 }
 
@@ -91,6 +93,8 @@ pub struct PauseMenu {
     /// What the options change.
     pub settings: Settings,
     options: Option<OptionsMenu>,
+    /// There are only the options, without the menu around them.
+    has_only_options: bool,
     /// The training settings were closed, and the battle has yet to get them.
     is_training_set: bool,
     /// What the last presses sound like.
@@ -99,8 +103,14 @@ pub struct PauseMenu {
 
 impl PauseMenu {
     /// `can_restart` says whether there is a battle that can start over and
-    /// change its training settings, and `can_select` whether one can go back to the character select.
-    pub fn new(can_restart: bool, can_select: bool, settings: &Settings) -> Self {
+    /// change its training settings, and `can_select` and `can_change_mode` whether one
+    /// can go back to the character select and to the mode select.
+    pub fn new(
+        can_restart: bool,
+        can_select: bool,
+        can_change_mode: bool,
+        settings: &Settings,
+    ) -> Self {
         let item = |choice, label, is_on| (choice, MenuItem { label, is_on });
         let mut items = vec![
             item(Choice::Resume, "Resume", true),
@@ -111,6 +121,9 @@ impl PauseMenu {
         if can_select {
             items.push(item(Choice::Select, "Back to Character Select", true));
         }
+        if can_change_mode {
+            items.push(item(Choice::Modes, "Back to Mode Select", true));
+        }
         // A page can't close its own tab.
         if cfg!(not(target_arch = "wasm32")) {
             items.push(item(Choice::CloseGame, "Close Game", true));
@@ -120,8 +133,21 @@ impl PauseMenu {
             selected: 0,
             settings: settings.clone(),
             options: None,
+            has_only_options: false,
             is_training_set: false,
             sounds: vec![MenuSound::Confirm],
+        }
+    }
+
+    /// Only the options. Closing them closes the menu.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn only_options(settings: &Settings) -> Self {
+        Self {
+            options: Some(OptionsMenu::new()),
+            has_only_options: true,
+            // What opened them makes the sound.
+            sounds: Vec::new(),
+            ..Self::new(false, false, false, settings)
         }
     }
 
@@ -198,6 +224,7 @@ impl PauseMenu {
             }
             if outcome == Outcome::Closed {
                 self.close_options();
+                return self.has_only_options.then_some(Choice::Resume);
             }
             return None;
         }
@@ -316,10 +343,7 @@ impl PauseMenu {
         if input.pressed & TOGGLE != 0 {
             return Some(self.resume());
         }
-        let pressed = PRESSES.iter().filter(|(b, _)| input.pressed & b != 0);
-        let presses = input.direction.into_iter();
-        let presses: Vec<_> = presses.chain(pressed.map(|(_, press)| *press)).collect();
-        presses.into_iter().find_map(|press| self.press(press))
+        input.presses().find_map(|press| self.press(press))
     }
 
     /// Moves the selection, around the ends and past what is off.
@@ -357,6 +381,14 @@ pub struct PadInput {
     pub pressed: u32,
     /// Where the D-pad or the stick moves the selection.
     pub direction: Option<Press>,
+}
+
+impl PadInput {
+    pub fn presses(self) -> impl Iterator<Item = Press> {
+        let pressed = (PRESSES.iter()).filter(move |(b, _)| self.pressed & b != 0);
+        let pressed = pressed.map(|(_, press)| *press);
+        self.direction.into_iter().chain(pressed)
+    }
 }
 
 /// Turns the state of a pad into presses, once per frame.
@@ -452,7 +484,7 @@ mod tests {
     use super::*;
 
     fn pause_menu(can_restart: bool) -> PauseMenu {
-        PauseMenu::new(can_restart, false, &Settings::default())
+        PauseMenu::new(can_restart, false, false, &Settings::default())
     }
 
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {

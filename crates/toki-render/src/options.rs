@@ -255,6 +255,8 @@ pub enum Value {
     None,
     /// One of several, with arrows to the others.
     Choice(&'static str),
+    /// Something that was typed.
+    Text(String),
     /// How many of how many parts are full. There are bars of 5 and of 10.
     Bar(u8, u8),
     /// The number of a button's picture (`COMMAND_en.emb`), and its name.
@@ -275,6 +277,8 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub kind: Kind,
+    /// The line at the top instead of the game's "Options".
+    pub title: Option<&'static str>,
     /// The page's name.
     pub subtitle: &'static str,
     pub rows: Vec<Row>,
@@ -688,7 +692,10 @@ impl Options {
             sprites.extend(picture(texture, columns, rows, self.side(), size));
         };
         let [middle, width] = self.value(form, index);
-        if matches!(row.value, Value::Choice(_) | Value::Bar(..)) {
+        if matches!(
+            row.value,
+            Value::Choice(_) | Value::Text(_) | Value::Bar(..)
+        ) {
             let left = middle - width / 2.0;
             let columns = wide(left, width, VALUE_SIZE[0], VALUE_STRETCH);
             draw(VALUE, &columns, &around(y, VALUE_SIZE[1]));
@@ -789,7 +796,7 @@ impl Options {
                 fill(plate, ITEM_CUT, colors(is_selected));
                 let [middle, width] = self.value(form, index);
                 match row.value {
-                    Value::Choice(_) => {
+                    Value::Choice(_) | Value::Text(_) => {
                         fill(
                             around([middle, y], [width, 26.0]),
                             ITEM_CUT,
@@ -853,7 +860,7 @@ impl Options {
             };
             let place = [form.text, y];
             text.push(self.line(&row.label, place, Align::Left, TEXT_SIZE, color));
-            let [middle, _] = self.value(form, index);
+            let [middle, width] = self.value(form, index);
             // The plate behind a value stays dark.
             let on_plate = text_color(row.is_on, false);
             let mut value = |value: &str, x, color| {
@@ -867,6 +874,13 @@ impl Options {
                         value("<", before, color);
                         value(">", after, color);
                     }
+                }
+                Value::Text(typed) => {
+                    let place = [middle, y];
+                    text.push(HudText {
+                        max_width: Some(width - VALUE_STRETCH[0]),
+                        ..self.line(typed, place, Align::Center, TEXT_SIZE, on_plate)
+                    });
                 }
                 Value::Button(number, name) if buttons.is_none_or(|b| b.get(*number).is_none()) => {
                     value(name, middle, color);
@@ -902,13 +916,13 @@ fn line(line: &str, [x, y]: [f32; 2], align: Align, size: f32, color: [f32; 4]) 
     }
 }
 
-/// The line "Options", for the plain menu.
-pub(crate) fn title_text() -> HudText {
+/// The line at the top, where no picture shows it.
+pub(crate) fn title_text(title: &str) -> HudText {
     let place = [SUBTITLE[0], 74.0];
     HudText {
         has_outline: true,
         max_width: None,
-        ..line("Options", place, Align::Left, 34.0, SELECTED[0])
+        ..line(title, place, Align::Left, 34.0, SELECTED[0])
     }
 }
 
@@ -937,8 +951,13 @@ pub(crate) fn guide_sprites(size: (u32, u32), has_art: bool) -> Vec<Sprite> {
     picture(GUIDE, &columns, &part(GUIDE_ROWS, [0.0, 1.0]), SIDE, size)
 }
 
-/// The emblem and the line "Options".
-pub(crate) fn title_sprites(size: (u32, u32), seconds: f32, moment: Moment) -> Vec<Sprite> {
+/// The emblem and, if `has_line`, the line "Options".
+pub(crate) fn title_sprites(
+    size: (u32, u32),
+    seconds: f32,
+    moment: Moment,
+    has_line: bool,
+) -> Vec<Sprite> {
     let still = |texture, [x, y]: [f32; 2], length| {
         picture(texture, &around(x, length), &around(y, length), SIDE, size)
     };
@@ -959,10 +978,12 @@ pub(crate) fn title_sprites(size: (u32, u32), seconds: f32, moment: Moment) -> V
     }));
     sprites.extend(grow(rings, TITLE_RING));
     let mut line = still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0);
-    let [left, top, right, bottom] = TITLE_PLACE;
-    let columns = part([left, right], [0.0, 1.0]);
-    let rows = part([top, bottom], TITLE_SHARE);
-    line.extend(picture(TITLE, &columns, &rows, SIDE, size));
+    if has_line {
+        let [left, top, right, bottom] = TITLE_PLACE;
+        let columns = part([left, right], [0.0, 1.0]);
+        let rows = part([top, bottom], TITLE_SHARE);
+        line.extend(picture(TITLE, &columns, &rows, SIDE, size));
+    }
     sprites.extend(grow(line, TITLE_LINE));
     sprites
 }
@@ -979,6 +1000,7 @@ mod tests {
         };
         Options {
             kind,
+            title: None,
             subtitle: "Page",
             rows: (0..count).map(row).collect(),
             selected: 0,

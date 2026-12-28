@@ -355,6 +355,8 @@ pub struct SelectMenu {
     seed: u32,
     sounds: Vec<MenuSound>,
     voice: Option<u32>,
+    /// The player went back from the first choice.
+    is_left: bool,
 }
 
 impl SelectMenu {
@@ -372,6 +374,7 @@ impl SelectMenu {
                 .map_or(1, |t| t.subsec_nanos()),
             sounds: Vec::new(),
             voice: None,
+            is_left: false,
             roster,
         }
     }
@@ -381,6 +384,7 @@ impl SelectMenu {
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
+        self.is_left = false;
     }
 
     /// The sounds since the last call.
@@ -391,6 +395,11 @@ impl SelectMenu {
     /// What the character says that was confirmed since the last call.
     pub fn take_voice(&mut self) -> Option<u32> {
         self.voice.take()
+    }
+
+    /// Whether the player went back from the first choice since the last call.
+    pub fn take_leave(&mut self) -> bool {
+        std::mem::take(&mut self.is_left)
     }
 
     fn costumes(&self, side: usize) -> &[Costume] {
@@ -453,6 +462,7 @@ impl SelectMenu {
         };
         Some(Options {
             kind: Kind::Choices,
+            title: None,
             subtitle: SONGS_TITLE,
             rows: ["Default"]
                 .into_iter()
@@ -683,12 +693,12 @@ impl SelectMenu {
     }
 
     fn go_back(&mut self) {
-        self.step = match self.step {
+        match self.step {
             // The game goes back to the lobby.
-            Step::Fighter(0) => return,
-            Step::Fighter(_) => Step::Fighter(0),
-            Step::Stage => Step::Fighter(1),
-        };
+            Step::Fighter(0) => self.is_left = true,
+            Step::Fighter(_) => self.step = Step::Fighter(0),
+            Step::Stage => self.step = Step::Fighter(1),
+        }
         self.sounds.push(MenuSound::Cancel);
     }
 

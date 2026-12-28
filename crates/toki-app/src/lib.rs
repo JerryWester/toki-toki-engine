@@ -6,16 +6,18 @@ mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
+mod modes;
+#[cfg(not(target_arch = "wasm32"))]
 mod online;
 mod options;
 mod pause;
+#[cfg(not(target_arch = "wasm32"))]
+mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
 mod saved_settings;
 // The browser has no data1.cpk, which the screens need.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[cfg(not(target_arch = "wasm32"))]
-mod preview;
 mod select;
 mod shader_store;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +33,8 @@ use std::sync::Arc;
 
 use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
 use glam::Vec3;
+#[cfg(not(target_arch = "wasm32"))]
+use modes::ModeMenu;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
 use options::Settings;
@@ -113,6 +117,13 @@ struct App {
     /// The pause menu while it is open. Offline the battle stands still
     /// meanwhile; online it goes on.
     pause_menu: Option<PauseMenu>,
+    /// The mode select, with the last choices. None if something else settled
+    /// what is played.
+    #[cfg(not(target_arch = "wasm32"))]
+    modes: Option<ModeMenu>,
+    /// Whether it is shown instead of a battle.
+    #[cfg(not(target_arch = "wasm32"))]
+    is_choosing_mode: bool,
     /// The character and stage select, with the last choices.
     select: Option<SelectMenu>,
     /// Whether it is shown instead of a battle.
@@ -376,6 +387,10 @@ impl App {
             world,
             first_world: None,
             pause_menu: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            modes: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            is_choosing_mode: false,
             select: None,
             is_selecting: false,
             select_sounds: BattleBanks::default(),
@@ -553,7 +568,105 @@ impl App {
 
     /// Whether one can go from the battle back to the character select.
     fn can_select(&self) -> bool {
-        self.select.is_some() && !self.is_selecting && self.owns_battle() && self.battle_ready
+        self.select.is_some()
+            && !self.is_selecting
+            && self.owns_battle()
+            && self.battle_ready
+            && !self.is_loading()
+    }
+
+    /// Whether one can go from here back to the mode select.
+    fn can_change_mode(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.modes.is_some() && !self.is_choosing_mode {
+            return (self.is_selecting || self.battle_ready) && !self.is_loading();
+        }
+        false
+    }
+
+    /// Whether another battle is being read, which would start over whatever is
+    /// shown by then.
+    fn is_loading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.stages.loading {
+            return true;
+        }
+        false
+    }
+
+    /// Ends the battle and the connection to the other player, if there are
+    /// any.
+    fn leave_battle(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.online = None;
+            self.online_settings = None;
+            self.early_bundle = None;
+        }
+        self.local_player = 0;
+        self.is_match_chosen = false;
+        self.battle_ready = false;
+        self.first_world = None;
+        self.accumulator = 0.0;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.end_battle();
+        }
+    }
+
+    /// Shows the mode select over the loading screen, without music.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_modes(&mut self) {
+        self.leave_battle();
+        self.is_selecting = false;
+        self.is_choosing_mode = true;
+        self.sound.battle.begin(BattleBanks {
+            music: None,
+            stage: None,
+            ..self.select_sounds.clone()
+        });
+        if let Some(window) = &self.window {
+            window.set_title("Toki-Toki Engine — Mode Select");
+        }
+        self.update_cursor_capture();
+    }
+
+    /// Plays the sounds of the mode select, and does what was chosen.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_modes(&mut self, chosen: Option<modes::Choice>, event_loop: &ActiveEventLoop) {
+        if let Some(modes) = &mut self.modes {
+            self.sound.play_menu(modes.take_sounds());
+        }
+        match chosen {
+            None => {}
+            Some(modes::Choice::Training) => {
+                self.is_choosing_mode = false;
+                self.open_select();
+            }
+            Some(modes::Choice::Online(settings)) => {
+                self.is_choosing_mode = false;
+                self.local_player = settings.player;
+                self.online_settings = Some(settings);
+                // The players can't tell each other yet what they choose.
+                self.stages.code = DEFAULT_STAGE.to_owned();
+                self.stages.fighters = stage_loader::default_fighters();
+                self.stages.music = None;
+                self.stages.load();
+            }
+            Some(modes::Choice::Options) => {
+                self.pause_menu = Some(PauseMenu::only_options(&self.settings));
+            }
+            Some(modes::Choice::CloseGame) => event_loop.exit(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn click_in_modes(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        let hint = (self.cursor().zip(self.renderer.as_ref()))
+            .and_then(|((place, _), renderer)| renderer.hint_at(place));
+        if let (Some((place, size)), Some(modes)) = (self.cursor(), &mut self.modes) {
+            let chosen = modes.click_at(button, place, size, hint);
+            self.note_modes(chosen, event_loop);
+        }
     }
 
     /// Ends the battle, if there is one, and shows the character select.
@@ -562,15 +675,9 @@ impl App {
             return;
         };
         select.reopen();
+        self.leave_battle();
         self.is_selecting = true;
-        self.is_match_chosen = false;
-        self.battle_ready = false;
-        self.first_world = None;
-        self.accumulator = 0.0;
         self.sound.battle.begin(self.select_sounds.clone());
-        if let Some(renderer) = &mut self.renderer {
-            renderer.end_battle();
-        }
         if let Some(window) = &self.window {
             window.set_title("Toki-Toki Engine — Character Select");
         }
@@ -583,6 +690,11 @@ impl App {
             self.sound.play_menu(select.take_sounds());
             if let Some(voice) = select.take_voice() {
                 self.sound.battle.play_select_voice(voice);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if select.take_leave() && self.modes.is_some() {
+                self.open_modes();
+                return;
             }
         }
         if let Some(chosen) = chosen {
@@ -746,7 +858,12 @@ impl App {
 
     fn open_pause_menu(&mut self) {
         self.stop_turning();
-        let mut menu = PauseMenu::new(self.can_restart(), self.can_select(), &self.settings);
+        let mut menu = PauseMenu::new(
+            self.can_restart(),
+            self.can_select(),
+            self.can_change_mode(),
+            &self.settings,
+        );
         self.sound.play_menu(menu.take_sounds());
         if let Some(window) = &self.window {
             let size = window.inner_size();
@@ -787,6 +904,11 @@ impl App {
             Choice::Select => {
                 self.close_pause_menu();
                 self.open_select();
+            }
+            Choice::Modes => {
+                self.close_pause_menu();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.open_modes();
             }
             Choice::CloseGame => event_loop.exit(),
             // The menu opens them itself.
@@ -896,6 +1018,14 @@ impl App {
         self.note_menu();
         match result {
             PadResult::Nothing => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            PadResult::Pressed(input) if self.is_choosing_mode => {
+                let chosen = (self.modes.as_mut()).and_then(|modes| modes.press_pad(input));
+                self.note_modes(chosen, event_loop);
+            }
+            // There is nothing to pause.
+            #[cfg(not(target_arch = "wasm32"))]
+            PadResult::Open if self.is_choosing_mode => {}
             PadResult::Pressed(input) => {
                 if self.is_selecting
                     && let Some(select) = &mut self.select
@@ -1769,7 +1899,8 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
                 };
                 self.previews = Some(PreviewThread::new(self.stages.cpk_path.clone(), done));
-                self.open_select();
+                self.modes = Some(ModeMenu::new());
+                self.open_modes();
             }
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::SelectError(err) => {
@@ -1794,6 +1925,13 @@ impl ApplicationHandler<AppEvent> for App {
                     self.stages.loading = false;
                 }
                 log::error!("Failed to load battle assets from CPK: {err}");
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.online_settings.is_some() && self.modes.is_some() {
+                    self.open_modes();
+                } else {
+                    self.open_select();
+                }
+                #[cfg(target_arch = "wasm32")]
                 self.open_select();
                 if let Some(window) = &self.window {
                     window.set_title("Toki-Toki Engine — Asset Load Error");
@@ -1832,6 +1970,13 @@ impl ApplicationHandler<AppEvent> for App {
                     self.click_in_menu(button, event_loop);
                     return;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.is_choosing_mode {
+                    if is_down {
+                        self.click_in_modes(button, event_loop);
+                    }
+                    return;
+                }
                 if self.is_selecting {
                     if is_down {
                         self.click_in_select(button);
@@ -1856,6 +2001,14 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::CursorMoved { position, .. } if self.pause_menu.is_some() => {
                 self.last_cursor_pos = Some(position);
                 self.point_in_menu();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::CursorMoved { position, .. } if self.is_choosing_mode => {
+                self.last_cursor_pos = Some(position);
+                if let (Some((place, size)), Some(modes)) = (self.cursor(), &mut self.modes) {
+                    modes.point(place, size);
+                }
+                self.note_modes(None, event_loop);
             }
             WindowEvent::CursorMoved { position, .. } if self.turned_from.is_some() => {
                 // Only if the system does not let the cursor be held.
@@ -1941,6 +2094,7 @@ impl ApplicationHandler<AppEvent> for App {
                         physical_key: PhysicalKey::Code(code),
                         state,
                         repeat,
+                        text: _text,
                         ..
                     },
                 is_synthetic: _is_synthetic,
@@ -1969,6 +2123,14 @@ impl ApplicationHandler<AppEvent> for App {
                         if let Some(choice) = choice {
                             self.choose(choice, event_loop);
                         }
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.is_choosing_mode {
+                        let modes = self.modes.as_mut();
+                        let chosen =
+                            modes.and_then(|modes| modes.press_key(code, repeat, _text.as_deref()));
+                        self.note_modes(chosen, event_loop);
                         return;
                     }
                     if code == KeyCode::Escape && !repeat {
@@ -2045,6 +2207,12 @@ impl ApplicationHandler<AppEvent> for App {
                     let select = self.select.as_ref().filter(|_| self.is_selecting);
                     let page = self.pause_menu.as_ref().map(PauseMenu::view);
                     let page = page.or_else(|| select?.page());
+                    // It waits until the select screens have left.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let page = page.or_else(|| {
+                        let is_shown = self.is_choosing_mode && !renderer.is_selecting();
+                        Some(self.modes.as_ref().filter(|_| is_shown)?.view())
+                    });
                     renderer.set_menu(page, wall_elapsed);
                     renderer.set_select(select.map(SelectMenu::view).as_ref(), wall_elapsed);
                     let loading = LoadingTime {
@@ -2065,7 +2233,7 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
-/// Launches the native desktop window with the character and stage select, read
+/// Launches the native desktop window with the mode select, read
 /// in-place from `orig/data.cpk` (or `TOKI_CPK`) and the `data1.cpk` beside it.
 /// Without that one, online, with a replay or with a stage code in
 /// `TOKI_STAGE`, Goku (P1) and Vegeta (P2) fight right away.
