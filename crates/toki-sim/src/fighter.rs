@@ -14,7 +14,7 @@ use crate::damage::DamageState;
 use crate::grab::GrabState;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_action::{BacSet, MobAction};
-use crate::mob_move::{HomingPath, LockTarget, TURN_RATE};
+use crate::mob_move::{HomingPath, LockTarget, TURN_RATE, rotate_y};
 use crate::mob_state::{
     ActivatorContext, Homebrew, MobShareState, MobStateId, PendingState,
     activator_conditions_allow, activator_state_allows,
@@ -185,7 +185,7 @@ impl Heights {
 
 /// What the fighter tells its [`Command`].
 pub(crate) struct FighterMobView<'a> {
-    facing: Vec3,
+    body_facing: Vec3,
     to_target: Option<Vec3>,
     airborne: bool,
     heights: Heights,
@@ -370,7 +370,7 @@ impl CommandMob for FighterMobView<'_> {
         f
     }
     fn facing(&self) -> Vec3 {
-        self.facing
+        self.body_facing
     }
 }
 
@@ -484,9 +484,15 @@ impl Fighter {
             .flatten()
     }
 
+    /// The way the body is seen to face: [`Self::facing`] plus the turn of the
+    /// playing clip, which the facing takes over only when the action ends.
+    fn body_facing(&self) -> Vec3 {
+        rotate_y(self.facing, self.mob_action.root_yaw())
+    }
+
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
         FighterMobView {
-            facing: self.facing,
+            body_facing: self.body_facing(),
             to_target: self.to_target(),
             airborne: self.in_air(),
             heights: self.heights(),
@@ -582,7 +588,7 @@ impl Fighter {
     /// The command to change, with what the fighter tells it.
     pub(crate) fn command_and_view(&mut self) -> (&mut Command, FighterMobView<'_>) {
         let view = FighterMobView {
-            facing: self.facing,
+            body_facing: self.body_facing(),
             to_target: self.to_target(),
             airborne: self.in_air(),
             heights: self.heights(),
