@@ -136,6 +136,8 @@ pub struct BattleVfxObserver {
     /// The kind of ground that counts as none here ([`plain_ground`]).
     plain_ground: Option<u32>,
     last_tick: Option<u64>,
+    /// Ticks that the effects have yet to go.
+    owed: f32,
     watched: HashMap<u32, WatchedFighter>,
     rng: VfxRng,
     /// The last tick whose hits are in `hits`.
@@ -143,6 +145,8 @@ pub struct BattleVfxObserver {
     hits: Vec<NotedHit>,
     shots: Vec<NotedShotEvent>,
     in_flight: ShotEffects,
+    /// All effects but the stage's end with the next frame that is drawn.
+    all_end: bool,
     /// The shot events of the last ticks, by tick.
     shown_shots: VecDeque<(u64, ShotEventKey)>,
     /// The packages that ids of skills stand for.
@@ -300,12 +304,14 @@ impl Default for BattleVfxObserver {
             stage_effects_due: false,
             plain_ground: None,
             last_tick: None,
+            owed: 0.0,
             watched: HashMap::new(),
             rng: VfxRng(0xBADC_0FFE),
             noted_tick: None,
             hits: Vec::new(),
             shots: Vec::new(),
             in_flight: ShotEffects::default(),
+            all_end: false,
             shown_shots: VecDeque::new(),
             skill_packages: HashMap::new(),
         }
@@ -391,7 +397,14 @@ impl BattleVfxObserver {
     pub fn reset(&mut self) {
         self.stage_effects_due = true;
         self.last_tick = None;
+        self.owed = 0.0;
         self.noted_tick = None;
+        self.all_end = false;
+        self.forget_effects();
+    }
+
+    /// Forgets which effects the fighters and their shots have.
+    fn forget_effects(&mut self) {
         self.hits.clear();
         self.shots.clear();
         self.in_flight.0.clear();
@@ -423,6 +436,10 @@ impl BattleVfxObserver {
     /// Takes down the hits and shots of a tick for the next frame that is drawn. Without it, only
     /// those of the last tick before each frame show their effects.
     pub fn note_tick(&mut self, world: &BattleWorld) {
+        if world.demo.as_ref().is_some_and(|d| d.clears_the_stage()) {
+            self.forget_effects();
+            self.all_end = true;
+        }
         self.note_shots(world);
         self.note_states(world);
         // A tick that a rollback runs again has shown its hits already.
@@ -583,6 +600,9 @@ impl BattleVfxObserver {
             }
         };
 
+        if std::mem::take(&mut self.all_end) {
+            vfx.end_all_but(|owner| (STAGE_OWNER..SHOT_OWNER).contains(&owner));
+        }
         if delta_ticks > 0 {
             self.play_stage_effects(owners, camera, vfx);
 
@@ -595,10 +615,15 @@ impl BattleVfxObserver {
             self.play_hits(owners, camera, vfx);
             self.play_shots(owners, camera, vfx);
 
-            // 3. Advance all active particles, traces, objects, and color fades
-            for _ in 0..delta_ticks {
-                vfx.update(1.0, owners, camera);
-            }
+            self.owed += delta_ticks as f32;
+        }
+        // 3. Advance all active particles, traces, objects, and color fades.
+        // In slow motion the picture is behind the last tick.
+        let behind = world.ticks_behind();
+        while self.owed - behind > 1e-3 {
+            let step = (self.owed - behind).min(1.0);
+            self.owed -= step;
+            vfx.update(step, owners, camera);
         }
     }
 
@@ -1373,6 +1398,32 @@ mod tests {
         seen.stage_effects_due = false;
         seen.reset();
         assert!(seen.stage_effects_due, "they start again after a jump");
+    }
+
+    #[test]
+    fn effects_of_the_fight_end_behind_the_white_screen() {
+        use toki_sim::demo::Step;
+
+        let mut world = shooting(60);
+        world.begin_demo(toki_sim::Ending::Full);
+        let mut seen = BattleVfxObserver::default();
+        while world.is_in_intro() {
+            world.step(&[Default::default(); 2]);
+        }
+        world.fighters[1].stats.ko = true;
+        let step = |world: &BattleWorld| world.demo.as_ref().unwrap().step();
+        while step(&world) != Step::White {
+            seen.note_tick(&world);
+            assert!(!seen.all_end);
+            for w in seen.watched.values_mut() {
+                w.boost_aura_on = true;
+            }
+            world.step(&[Default::default(); 2]);
+        }
+        seen.note_tick(&world);
+        assert!(seen.all_end);
+        assert!(seen.watched.values().all(|w| !w.boost_aura_on));
+        assert!(seen.shots.is_empty() && seen.in_flight.0.is_empty());
     }
 
     #[test]

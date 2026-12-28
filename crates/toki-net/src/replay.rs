@@ -11,14 +11,17 @@ use std::fmt;
 use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
-use toki_sim::{BattleWorld, CameraStick, PlayerInput, Simulation};
+use toki_sim::demo::INTRO_TICKS;
+use toki_sim::{BattleWorld, CameraStick, Ending, PlayerInput, Simulation};
 
 use crate::PLAYERS;
 use crate::setup::{Controls, WireControls, sim_fingerprint};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
+/// The last version, which knew no beginning and end.
+const VERSION_WITHOUT_DEMO: u16 = 3;
 /// Magic, version and the setup's length.
 const PREFIX_SIZE: usize = MAGIC.len() + 2 + 4;
 /// Inputs, camera stick and mouse, camera reset, checksum.
@@ -39,7 +42,13 @@ pub struct ReplaySetup {
     /// The player at the recording machine, whose view a playback shows.
     pub player: usize,
     pub controls: [Controls; PLAYERS],
+    /// How the battle ends, if it has a beginning and an end. The recording
+    /// starts with the first tick whose inputs count.
+    pub ending: Option<Ending>,
 }
+
+/// What [`WireReplaySetup::ending`] can be, by its number.
+const ENDINGS: [Option<Ending>; 3] = [None, Some(Ending::Full), Some(Ending::Online)];
 
 #[derive(Serialize, Deserialize)]
 struct WireReplaySetup {
@@ -48,6 +57,8 @@ struct WireReplaySetup {
     seed: u32,
     player: u8,
     controls: [WireControls; PLAYERS],
+    /// Index into [`ENDINGS`].
+    ending: u8,
 }
 
 impl ReplaySetup {
@@ -58,6 +69,9 @@ impl ReplaySetup {
             controls.apply(fighter);
         }
         world.reseed(self.seed);
+        if let Some(ending) = self.ending {
+            world.begin_demo(ending);
+        }
     }
 }
 
@@ -149,6 +163,9 @@ impl<W: Write> Recorder<W> {
             seed: setup.seed,
             player: setup.player as u8,
             controls: setup.controls.each_ref().map(Controls::to_wire),
+            ending: (ENDINGS.iter())
+                .position(|e| *e == setup.ending)
+                .expect("ENDINGS lists every ending") as u8,
         };
         let body = bincode::serialize(&wire).expect("a setup always serializes");
         out.write_all(&MAGIC)?;
@@ -200,15 +217,20 @@ impl Replay {
             return Err(ReplayError::NotAReplay);
         }
         let version = u16::from_le_bytes(take(&mut rest));
-        if version != VERSION {
+        if ![VERSION, VERSION_WITHOUT_DEMO].contains(&version) {
             return Err(ReplayError::Version(version));
         }
         let setup_size = u32::from_le_bytes(take(&mut rest)) as usize;
         let (setup, records) = bytes[PREFIX_SIZE..]
             .split_at_checked(setup_size)
             .ok_or(ReplayError::NotAReplay)?;
+        let mut setup = setup.to_vec();
+        if version == VERSION_WITHOUT_DEMO {
+            setup.push(0);
+        }
         let wire: WireReplaySetup =
-            bincode::deserialize(setup).map_err(|_| ReplayError::NotAReplay)?;
+            bincode::deserialize(&setup).map_err(|_| ReplayError::NotAReplay)?;
+        let ending = *(ENDINGS.get(usize::from(wire.ending))).ok_or(ReplayError::NotAReplay)?;
         let player = usize::from(wire.player);
         if player >= PLAYERS {
             return Err(ReplayError::NotAReplay);
@@ -223,6 +245,7 @@ impl Replay {
                 seed: wire.seed,
                 player,
                 controls: [p1, p2],
+                ending,
             },
             ticks: records.iter().map(ReplayTick::from_bytes).collect(),
             same_sim: wire.sim == sim_fingerprint(),
@@ -234,6 +257,8 @@ impl Replay {
 /// besides the world, such as its cameras.
 pub struct Playback<V> {
     replay: Replay,
+    /// Ticks to go before the recording begins.
+    intro_left: usize,
     /// Ticks played.
     at: usize,
     /// The battle at every multiple of [`SNAPSHOT_TICKS`] reached so far.
@@ -245,6 +270,7 @@ pub struct Playback<V> {
 impl<V: Clone> Playback<V> {
     pub fn new(replay: Replay) -> Self {
         Self {
+            intro_left: replay.setup.ending.map_or(0, |_| INTRO_TICKS),
             replay,
             at: 0,
             snapshots: Vec::new(),
@@ -258,12 +284,24 @@ impl<V: Clone> Playback<V> {
 
     /// Runs the next tick on `world` and returns it, or `None` at the end.
     /// `world` starts as a loaded battle with the [`Self::setup`] applied.
-    /// `view` gives the caller's part of a snapshot when one is due.
+    /// `view` gives the caller's part of a snapshot when one is due. What comes
+    /// before the fight is not in the recording and not counted.
     pub fn advance(
         &mut self,
         world: &mut BattleWorld,
         view: impl FnOnce() -> V,
     ) -> Option<ReplayTick> {
+        if self.intro_left > 0 {
+            self.intro_left -= 1;
+            let tick = ReplayTick {
+                inputs: Default::default(),
+                look: CameraStick::default(),
+                camera_reset: false,
+                checksum: 0,
+            };
+            world.advance(&tick.inputs);
+            return Some(tick);
+        }
         let tick = *self.replay.ticks.get(self.at)?;
         if self.at == self.snapshots.len() * SNAPSHOT_TICKS {
             self.snapshots.push((world.clone(), view()));

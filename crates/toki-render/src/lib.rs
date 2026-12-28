@@ -5,6 +5,7 @@ pub mod camera;
 pub mod chara;
 mod chara_shaders;
 pub mod combo_counter;
+pub mod demo_text;
 mod dialog;
 pub mod game_shader;
 pub mod gauge;
@@ -57,6 +58,7 @@ use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighte
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::combo_counter::{ComboCounter, ComboCounterArt};
+use crate::demo_text::DemoTextArt;
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
 use crate::hud::HudPass;
@@ -133,6 +135,9 @@ pub struct Renderer {
     gauges: Option<(Gauges, SpritePass)>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
+    demo_text: Option<(DemoTextArt, SpritePass)>,
+    /// The white over the picture of the battle's end.
+    white: SpritePass,
     skill_palette: Option<(SkillPalette, SpritePass)>,
     /// The buttons of the player at this screen.
     pad_buttons: Option<ButtonMap>,
@@ -311,6 +316,7 @@ impl Renderer {
         let loading_screen = LoadingScreen::new(&device, config.format);
         let hud = HudPass::new(&device, gamma_format);
         let menu_pass = MenuPass::new(&device, &queue, gamma_format, None);
+        let white = SpritePass::new(&device, &queue, gamma_format, &[]);
         let hud_edge = HudEdgePass::new(&device, gamma_format);
         let shadow = ShadowMap::new(&device);
         let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
@@ -368,6 +374,8 @@ impl Renderer {
             gauges: None,
             lock_cursor: None,
             combo_counter: None,
+            demo_text: None,
+            white,
             skill_palette: None,
             pad_buttons: None,
             scouter: ScouterHud::default(),
@@ -524,13 +532,19 @@ impl Renderer {
         self.combo_counter = Some((ComboCounter::new(art), pass));
     }
 
-    /// Draws the player's skills with the game's art from now on.
+    /// Draws "READY?" and who won with the game's art from now on.
+    pub fn set_demo_text_art(&mut self, art: DemoTextArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.demo_text = Some((art, pass));
+    }
+
     /// What the player at this screen has the functions on, for the button
     /// pictures. Without it they follow the fighter's layout.
     pub fn set_pad_buttons(&mut self, buttons: ButtonMap) {
         self.pad_buttons = Some(buttons);
     }
 
+    /// Draws the player's skills with the game's art from now on.
     pub fn set_skill_palette_art(&mut self, art: SkillPaletteArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.skill_palette = Some((SkillPalette::new(art), pass));
@@ -1232,6 +1246,20 @@ impl Renderer {
                 layers.clear();
                 layers.extend(self.scouter_pass.as_mut().map(|pass| (pass, sprites)));
                 text = readings;
+            }
+            // The HUD only shows during the fight. Before and after it, there
+            // is what the sequence itself shows, over the white.
+            if world.demo.as_ref().is_some_and(|demo| !demo.shows_hud()) {
+                layers.clear();
+                text.clear();
+            }
+            if let Some(white) = demo_text::white(world, size) {
+                layers.push((&mut self.white, vec![white]));
+            }
+            if let Some((art, pass)) = &mut self.demo_text {
+                layers.push((pass, demo_text::sprites(art, world, player, size)));
+            } else {
+                text.extend(demo_text::text(world, player));
             }
             for (pass, sprites) in layers {
                 pass.draw(

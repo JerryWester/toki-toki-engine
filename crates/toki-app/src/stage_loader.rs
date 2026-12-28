@@ -50,6 +50,7 @@ use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
+use toki_render::demo_text::DemoTextArt;
 use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
@@ -113,6 +114,7 @@ pub struct BattleBundle {
     pub gauge_art: Option<GaugeArt>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
+    pub demo_text_art: Option<DemoTextArt>,
     pub menu_art: Option<MenuArt>,
     pub skill_palette_art: Option<SkillPaletteArt>,
     pub scouter_art: Option<ScouterArt>,
@@ -363,6 +365,18 @@ fn combo_counter_art(cpk: &Archive) -> Option<ComboCounterArt> {
         ComboCounterArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     ComboCounterArt::parse(&ems?, &emb?)
         .inspect_err(|e| log::warn!("no combo counter: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn demo_text_art(cpk: &Archive) -> Option<DemoTextArt> {
+    let mut files = Vec::new();
+    for path in DemoTextArt::PATHS {
+        let file = cpk.read(path).inspect_err(|e| log::warn!("{path}: {e}"));
+        files.push(file.ok()?);
+    }
+    DemoTextArt::parse(std::array::from_fn(|i| &files[i][..]))
+        .inspect_err(|e| log::warn!("\"READY?\" is drawn without the game's art: {e}"))
         .ok()
 }
 
@@ -689,6 +703,7 @@ pub fn load_battle_from_cpk(
         let shaders = scope.spawn(|| game_shaders(cpk));
         let lock_cursor_art = scope.spawn(|| ui_cpk.and_then(lock_cursor_art));
         let combo_counter_art = scope.spawn(|| ui_cpk.and_then(combo_counter_art));
+        let demo_text_art = scope.spawn(|| ui_cpk.and_then(demo_text_art));
         let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
         let skill_palette_art = scope.spawn(|| ui_cpk.and_then(skill_palette_art));
         let scouter_art = scope.spawn(|| ui_cpk.and_then(scouter_art));
@@ -749,6 +764,7 @@ pub fn load_battle_from_cpk(
             gauge_art,
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
+            demo_text_art: joined(demo_text_art),
             menu_art: joined(menu_art),
             skill_palette_art: joined(skill_palette_art),
             scouter_art: joined(scouter_art),
@@ -1263,6 +1279,7 @@ pub async fn load_battle_from_web_file(
         gauge_art: None,
         lock_cursor_art: None,
         combo_counter_art: None,
+        demo_text_art: None,
         menu_art: None,
         skill_palette_art: None,
         scouter_art: None,

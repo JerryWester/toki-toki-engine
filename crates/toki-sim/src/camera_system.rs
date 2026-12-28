@@ -8,8 +8,9 @@
 //! It also watches the fighters' actions and hits for the camera items they
 //! start. In the game `MobAction` (0x1400f7d50) and `Mob::vf75` report them.
 //!
-//! Not ported: the extra views of `AddViews`, and the flags only skills and
-//! demos use (`FLAG_KEEP_SIDE`, `FLAG_KEEP_TRACKS`, `FLAG_SKIP_BLEND`).
+//! Not ported: the extra views of `AddViews` other than the end of the intro,
+//! and the flags only skills use (`FLAG_KEEP_SIDE`, `FLAG_KEEP_TRACKS`,
+//! `FLAG_SKIP_BLEND`).
 
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use crate::camera_motion::MotionCamera;
 use crate::default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
+use crate::demo::{Demo, VIEW_LEAVE_TICKS, VIEW_LEAVES};
 use crate::mob_action::{Trigger, item_trigger};
 use crate::{BattleWorld, FIXED_DT};
 
@@ -272,6 +274,15 @@ impl CameraSystem {
         self.watch_actions(world);
         self.watch_hits(world);
         self.watch_scouter(world);
+        if world.demo.as_ref().is_some_and(Demo::is_white) {
+            self.default.leave_fight(world);
+        }
+        if world.demo.as_ref().is_some_and(Demo::places) {
+            self.motion.stop();
+            self.current = CameraIndex::Default;
+            self.blend = 0;
+            self.default.show_result(world);
+        }
         let blending = self.blend != 0;
         match self.current {
             CameraIndex::Default => {
@@ -300,6 +311,7 @@ impl CameraSystem {
                     self.held = self.motion.pose();
                     self.held_frames = HELD_FRAMES + 1;
                 }
+                self.leave_entrance(world);
                 if !self.motion.is_playing() {
                     self.set_camera(CameraIndex::Default, BLEND_FRAMES);
                 }
@@ -314,6 +326,26 @@ impl CameraSystem {
         );
         self.blend = (self.blend - self.blend_step).max(0);
         self.held_frames = self.held_frames.saturating_sub(1);
+    }
+
+    /// `FLAG_LEAVE_DEFAULT` of `AddViews`: towards the end of the intro, the
+    /// recorded camera goes over to the usual one, faster and faster.
+    fn leave_entrance(&mut self, world: &BattleWorld) {
+        let tick = world.demo.as_ref().and_then(Demo::intro_tick);
+        let Some(gone) = tick.and_then(|tick| tick.checked_sub(VIEW_LEAVES)) else {
+            return;
+        };
+        if gone == 0 {
+            self.default.reset(world);
+        }
+        self.default.update(world, &CameraStick::default());
+        let share = ((gone + 1) as f32 / VIEW_LEAVE_TICKS as f32).min(1.0);
+        let share = share * share * share;
+        let (from, to) = (self.motion.pose(), self.default.pose());
+        self.motion.move_to(
+            from.position.lerp(to.position, share),
+            from.interest.lerp(to.interest, share),
+        );
     }
 
     /// Changes to the scouter's view and back (`Mob::Func0D7030` and
@@ -578,7 +610,7 @@ impl CameraSystem {
 
 /// `EmCamera::Interpolate`: blends the direction and the distance to the
 /// interest on their own, so that the view does not pass through it.
-fn interpolate(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
+pub fn interpolate(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
     if t <= 0.0 {
         return *a;
     }

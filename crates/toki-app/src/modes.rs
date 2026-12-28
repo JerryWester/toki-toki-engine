@@ -33,6 +33,7 @@ enum Page {
 enum Action {
     Open(Page),
     Training,
+    Battle,
     Options,
     CloseGame,
     Player,
@@ -62,7 +63,7 @@ const MODES: [Line; 4] = [
     ),
     line(
         "Battle",
-        "Fight against other players.",
+        "Fight a match, until one of you is down.",
         Action::Open(Page::Battle),
     ),
     line(
@@ -73,11 +74,18 @@ const MODES: [Line; 4] = [
     line("Close Game", "Return to the desktop.", Action::CloseGame),
 ];
 
-const BATTLE: [Line; 1] = [line(
-    "Online",
-    "Fight over the internet or the local network.",
-    Action::Open(Page::Online),
-)];
+const BATTLE: [Line; 2] = [
+    line(
+        "Offline",
+        "Fight on any stage. The opponent doesn't fight back yet.",
+        Action::Battle,
+    ),
+    line(
+        "Online",
+        "Fight over the internet or the local network.",
+        Action::Open(Page::Online),
+    ),
+];
 
 const ONLINE: [Line; 1] = [line(
     "Direct Connection",
@@ -133,6 +141,8 @@ impl Page {
 pub enum Choice {
     /// On to the character select.
     Training,
+    /// The same, for a match.
+    Battle,
     Online(OnlineSettings),
     Options,
     CloseGame,
@@ -383,6 +393,7 @@ impl ModeMenu {
             }
             Action::Connect => Some(Choice::Online(self.connect()?)),
             Action::Training => Some(Choice::Training),
+            Action::Battle => Some(Choice::Battle),
             Action::Options => Some(Choice::Options),
             Action::CloseGame => Some(Choice::CloseGame),
         };
@@ -449,7 +460,9 @@ mod tests {
     fn direct() -> ModeMenu {
         let mut menu = ModeMenu::new();
         tap(&mut menu, KeyCode::KeyS);
-        for _ in 0..3 {
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::KeyS);
+        for _ in 0..2 {
             assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         }
         assert_eq!(menu.page, Page::Direct);
@@ -478,10 +491,18 @@ mod tests {
     }
 
     #[test]
+    fn a_match_can_be_offline() {
+        let mut menu = ModeMenu::new();
+        tap(&mut menu, KeyCode::KeyS);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::Battle));
+    }
+
+    #[test]
     fn pages_go_back_to_where_they_were_opened() {
         let mut menu = direct();
         menu.take_sounds();
-        for (page, selected) in [(Page::Online, 0), (Page::Battle, 0), (Page::Modes, 1)] {
+        for (page, selected) in [(Page::Online, 0), (Page::Battle, 1), (Page::Modes, 1)] {
             tap(&mut menu, KeyCode::Escape);
             assert_eq!((menu.page, menu.selected), (page, selected));
             assert_eq!(menu.take_sounds(), [MenuSound::Cancel]);

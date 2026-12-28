@@ -35,6 +35,7 @@ pub mod emz;
 pub mod ers;
 pub mod esk;
 pub mod etr;
+pub mod event_voice;
 pub mod fmp;
 pub mod havok;
 pub mod hci;

@@ -9,3 +9,4 @@ pub mod lips;
 pub mod mixer;
 pub mod mob_sound;
 pub mod plan;
+pub mod talk;
