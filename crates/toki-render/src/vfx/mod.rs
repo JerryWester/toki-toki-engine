@@ -32,7 +32,7 @@ use toki_formats::emp::EmpFile;
 use toki_formats::etr::EtrFile;
 use wgpu::util::DeviceExt;
 
-use crate::camera::{SceneTargets, SceneView};
+use crate::camera::{SceneTargets, SceneView, box_in_view};
 use crate::game_shader::{
     Blend, CarveStep, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache,
     GlareTarget, MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource,
@@ -326,12 +326,15 @@ impl FallbackPipelines {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VfxDrawKey {
     package_key: (i16, i32),
-    pool: u8, // 0=Object, 1=Particle, 2=Trace
+    pool: u8, // 0=Object, 1=Particle ([`PARTICLE_POOL`]), 2=Trace
     resource_index: usize,
     material_name: String,
     textures: [Option<DrawTexture>; 2],
     slot: u16,
 }
+
+/// [`VfxDrawKey::pool`] of the particles.
+const PARTICLE_POOL: u8 = 1;
 
 /// A texture of a draw and how its U and V repeat.
 type DrawTexture = (u8, [TextureAddress; 2]);
@@ -343,6 +346,8 @@ struct CachedVfxDraw {
     fallback_blend: Blend,
     fallback_tint: [f32; 4],
     fallback_tex_idx: Option<usize>,
+    /// What depends on the place and the time of the draw. Particles use
+    /// [`VfxSystem::particle_shared`] instead.
     shared: SharedCbuffers,
 }
 
@@ -383,6 +388,9 @@ pub struct VfxSystem {
     fallback: FallbackPipelines,
     fallback_low_rez: FallbackPipelines,
     draw_cache: HashMap<VfxDrawKey, CachedVfxDraw>,
+    /// The constants without material values of all particles. They are the
+    /// same for each, because the vertices are in world space.
+    particle_shared: SharedCbuffers,
     fallback_buffers: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -444,6 +452,7 @@ impl VfxSystem {
                 true,
             ),
             draw_cache: HashMap::new(),
+            particle_shared: SharedCbuffers::default(),
             fallback_buffers: Vec::new(),
             vertex_buffer,
             index_buffer,
@@ -609,7 +618,8 @@ impl VfxSystem {
                 && spawn.flags24 & flags24::FADE_NEAR_FAR == 0
                 && ground_height + 2.0 < params.place.y;
             // Those of the stage's objects stay, for when the camera comes closer.
-            let too_far = params.bank != battle::STAGE_OBJECT_BANK && tf.is_outside_lod_range(camera);
+            let too_far =
+                params.bank != battle::STAGE_OBJECT_BANK && tf.is_outside_lod_range(camera);
             if over_a_void || too_far {
                 continue;
             }
@@ -888,6 +898,7 @@ impl VfxSystem {
         // Inside a [`draw_layer`] the particles come first, then the objects and traces from the
         // farthest to the nearest
         // (`ParticleContainer.cpp:616` with priority 0, `EmGeDeviceContext::SetPriorityUserDepth`).
+        let view_proj = scene.projection * scene.view;
         let depth = |matrix: &Mat4| scene.view.transform_point3(matrix.w_axis.truncate()).z;
 
         // 1. `#EMO` Objects
@@ -1000,6 +1011,9 @@ impl VfxSystem {
                 .get(&ptcl.package_key)
                 .and_then(|p| p.particle_emm.as_ref());
             for b in batches {
+                if !is_in_view(view_proj, &b.vertices) {
+                    continue;
+                }
                 let base_vertex = vertices.len() as i32;
                 let first_index = indices.len() as u32;
                 let index_count = b.indices.len() as u32;
@@ -1013,7 +1027,7 @@ impl VfxSystem {
                     })
                     .map(|m| m.name.clone())
                     .unwrap_or_default();
-                let key = alloc_key(ptcl.package_key, 1, 0, mat_name, b.textures);
+                let key = alloc_key(ptcl.package_key, PARTICLE_POOL, 0, mat_name, b.textures);
                 self.prepared.push(PreparedDraw {
                     key,
                     layer: (SubScene::Main, 0),
@@ -1064,7 +1078,7 @@ impl VfxSystem {
         queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
 
         // Build/update shader draws
-        let view_proj = scene.projection * scene.view;
+        let mut particles_are_filled = false;
         for draw in &self.prepared {
             let key = &draw.key;
             if !self.draw_cache.contains_key(key) {
@@ -1078,8 +1092,11 @@ impl VfxSystem {
                     &self.scene_color,
                     &self.white_view,
                     &self.samplers,
+                    &mut self.particle_shared,
                     game_shaders.as_deref_mut(),
                 );
+                // It may use buffers that were not there yet.
+                particles_are_filled = false;
                 self.draw_cache.insert(key.clone(), cached);
             }
             let cached = self.draw_cache.get_mut(key).unwrap();
@@ -1109,6 +1126,10 @@ impl VfxSystem {
                 }
                 g.set_anim_overrides(draw.anim);
                 cached.shared.update(queue, &frame);
+                if key.pool == PARTICLE_POOL && !particles_are_filled {
+                    self.particle_shared.update(queue, &frame);
+                    particles_are_filled = true;
+                }
                 g.update(queue, &frame);
             } else {
                 let mvp = view_proj * draw.model;
@@ -1371,6 +1392,7 @@ fn build_cached_draw(
     scene_color: &SceneColor,
     white: &wgpu::TextureView,
     samplers: &Samplers,
+    particle_shared: &mut SharedCbuffers,
     game_shaders: Option<&mut GameShaderCache>,
 ) -> CachedVfxDraw {
     let emm = lookup_material(packages, key);
@@ -1401,7 +1423,12 @@ fn build_cached_draw(
         texture.or(key.textures[0])
     };
 
-    let mut shared = SharedCbuffers::default();
+    let mut own_shared = SharedCbuffers::default();
+    let shared = if key.pool == PARTICLE_POOL {
+        particle_shared
+    } else {
+        &mut own_shared
+    };
     let game = emm
         .filter(|e| !e.shader.is_empty())
         .and_then(|e| game_shaders?.technique(device, &e.shader, VertexSource::Vfx))
@@ -1417,7 +1444,7 @@ fn build_cached_draw(
                 device,
                 technique,
                 mat,
-                &mut shared,
+                shared,
                 scene,
                 |b| {
                     let name = b.name.as_deref().unwrap_or("");
@@ -1451,8 +1478,18 @@ fn build_cached_draw(
         fallback_blend,
         fallback_tint,
         fallback_tex_idx: key.textures[0].map(|(index, _)| usize::from(index)),
-        shared,
+        shared: own_shared,
     }
+}
+
+/// Whether vertices in world space can show up in the picture.
+fn is_in_view(view_proj: Mat4, vertices: &[VfxVertex]) -> bool {
+    let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for v in vertices {
+        let position = Vec3::from(v.position);
+        (min, max) = (min.min(position), max.max(position));
+    }
+    !vertices.is_empty() && box_in_view(view_proj, min, max)
 }
 
 fn upload_rgba(

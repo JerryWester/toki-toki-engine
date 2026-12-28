@@ -61,6 +61,19 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 
+# The game is played in debug builds as well (`cargo run`). Without any
+# optimization, one frame of a full stage takes the processor longer than the
+# game has for it. These settings keep the checks of a debug build.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Reads and unpacks the game's files.
+[profile.dev.package.toki-formats]
+opt-level = 3
+
 # The mixer has to keep up with the sound device in debug builds too.
 [profile.dev.package.toki-audio]
 opt-level = 3

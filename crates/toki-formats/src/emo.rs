@@ -33,7 +33,10 @@ pub struct EmoNode {
 pub struct EmoMesh {
     pub material_name: String,
     pub texture_group_index: u16,
-    /// Triangle-list indices (strips are converted on load).
+    /// The vertices of the group that this draws. A group can hold those of
+    /// dozens of meshes.
+    pub vertices: Vec<u32>,
+    /// Triangle list over [`Self::vertices`] (strips are converted on load).
     pub indices: Vec<u32>,
     /// Skeleton node indices referenced by vertex `blend_indices`.
     pub bones: Vec<u16>,
@@ -99,6 +102,27 @@ fn strip_to_triangles(strip: &[u16]) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Splits a triangle list into the vertices it uses, in the order of their
+/// first use, and a triangle list over those. Leaves out triangles with a
+/// vertex that does not exist.
+fn used_vertices(triangles: &[u32], vertex_count: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut places = vec![None; vertex_count];
+    let mut used = Vec::new();
+    let mut indices = Vec::with_capacity(triangles.len());
+    for triangle in triangles.as_chunks::<3>().0 {
+        if triangle.iter().any(|&v| v as usize >= vertex_count) {
+            continue;
+        }
+        indices.extend(triangle.iter().map(|&v| {
+            *places[v as usize].get_or_insert_with(|| {
+                used.push(v);
+                used.len() as u32 - 1
+            })
+        }));
+    }
+    (used, indices)
 }
 
 impl EmoFile {
@@ -277,11 +301,12 @@ pub(crate) fn parse_emg(d: &[u8], base: usize) -> Result<EmoModel> {
                 for ii in 0..index_count {
                     raw_indices.push(u16_at(d, idx_base + ii * 2)?);
                 }
-                let indices = if prim_type == 1 {
+                let triangles: Vec<u32> = if prim_type == 1 {
                     strip_to_triangles(&raw_indices)
                 } else {
                     raw_indices.into_iter().map(u32::from).collect()
                 };
+                let (used, indices) = used_vertices(&triangles, vertices.len());
 
                 let bone_base = idx_base + index_count * 2;
                 let mut bones = Vec::with_capacity(bone_count);
@@ -292,6 +317,7 @@ pub(crate) fn parse_emg(d: &[u8], base: usize) -> Result<EmoModel> {
                 meshes.push(EmoMesh {
                     material_name,
                     texture_group_index,
+                    vertices: used,
                     indices,
                     bones,
                 });
@@ -320,5 +346,12 @@ mod tests {
     fn rejects_bad_magic_and_short_input() {
         assert!(EmoFile::parse(b"BAD!").is_err());
         assert!(EmoFile::parse(b"#EMO\x00\x00").is_err());
+    }
+
+    #[test]
+    fn meshes_list_only_the_vertices_they_draw() {
+        let (used, indices) = used_vertices(&[7, 3, 5, 5, 3, 9, 3, 5, 10], 10);
+        assert_eq!(used, [7, 3, 5, 9]);
+        assert_eq!(indices, [0, 1, 2, 2, 1, 3], "the last one has no vertex 10");
     }
 }
