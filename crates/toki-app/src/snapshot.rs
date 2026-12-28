@@ -481,8 +481,13 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 camera.up = Vec3::Y;
                 camera.roll = 0.0;
             }
-            // The frames in between only move the effects on.
+            // The frames in between only move the effects on. Those can catch up
+            // on four ticks at once.
             let wanted = o.ticks.contains(&ticks);
+            if !wanted && ticks % 4 != 0 {
+                renderer.note_vfx_tick(&world);
+                continue;
+            }
             let shrink = if wanted { 1 } else { 16 };
             renderer.resize(width.div_ceil(shrink), height.div_ceil(shrink));
             if !wanted {
