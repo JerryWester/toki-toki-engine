@@ -41,7 +41,11 @@ const SUBTITLE: [f32; 2] = [167.3, 106.0];
 const SUBTITLE_SIZE: f32 = 19.0;
 
 /// The strip of the description, and its text.
-const GUIDE_ROWS: [f32; 2] = [610.0, 642.0];
+const GUIDE_ROWS: [f32; 2] = [609.3, 641.3];
+/// Its picture fades to both ends. They keep their size, and only the middle
+/// column stretches.
+const GUIDE_SIZE: f32 = 256.0;
+const GUIDE_STRETCH: [f32; 2] = [128.0, 128.0];
 const GUIDE_TEXT: [f32; 2] = [101.3, 626.0];
 const GUIDE_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
 
@@ -78,6 +82,8 @@ const ARROW_SIZE: f32 = 64.0;
 
 /// What is special about the list of buttons: the field behind it, and the
 /// plate with the player.
+/// The field's picture is drawn with this opacity.
+const FIELD_ALPHA: f32 = 0.5;
 const FIELD_PLACE: Rect = [242.0, 225.0, 975.0, 583.0];
 const FIELD_COLOR: [f32; 4] = [0.05, 0.05, 0.2, 0.5];
 const PLAYER: [f32; 2] = [606.0, 173.0];
@@ -471,7 +477,7 @@ impl Options {
             }
         }
         let [left, right] = sides(size);
-        let columns = part([left, right], [0.0, 1.0]);
+        let columns = wide(left, right - left, GUIDE_SIZE, GUIDE_STRETCH);
         let rows = part(GUIDE_ROWS, [0.0, 1.0]);
         sprites.extend(picture(GUIDE, &columns, &rows, SIDE, size));
         sprites
@@ -485,9 +491,6 @@ impl Options {
         since: f32,
         sprites: &mut Vec<Sprite>,
     ) {
-        let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
-            sprites.extend(picture(texture, columns, rows, SIDE, size));
-        };
         let [left, top, width, height] = self.window(form);
         let (texture, top, height) = match height < SMALLEST_LARGE {
             true => (WINDOW, top - SHORT_RISE, height + SHORT_HEIGHT),
@@ -495,13 +498,22 @@ impl Options {
         };
         let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
         let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
-        draw(texture, &columns, &rows);
-
+        sprites.extend(picture(texture, &columns, &rows, SIDE, size));
         if self.kind == Kind::Buttons {
             let [left, top, right, bottom] = FIELD_PLACE;
             let columns = stretched(left, right - left, 32.0, [14.0, 18.0]);
             let rows = stretched(top, bottom - top, 32.0, [14.0, 18.0]);
-            draw(FIELD, &columns, &rows);
+            let field = picture(FIELD, &columns, &rows, SIDE, size);
+            sprites.extend(field.into_iter().map(|sprite| Sprite {
+                colors: [[1.0, 1.0, 1.0, FIELD_ALPHA]; 4],
+                ..sprite
+            }));
+        }
+
+        let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
+            sprites.extend(picture(texture, columns, rows, SIDE, size));
+        };
+        if self.kind == Kind::Buttons {
             let rows = around(PLAYER[1], VALUE_SIZE[1]);
             let left = PLAYER[0] - PLAYER_WIDTH / 2.0;
             let columns = wide(left, PLAYER_WIDTH, VALUE_SIZE[0], VALUE_STRETCH);

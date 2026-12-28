@@ -41,7 +41,7 @@ const MIDDLE: [f32; 2] = [640.0, 360.0];
 
 /// Colours from top to bottom, as the game writes them (sRGB).
 pub(crate) type Gradient = [[f32; 4]; 2];
-const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.28];
+const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.5];
 pub(crate) const BORDER_COLOR: [f32; 4] = [0.94, 0.95, 0.86, 1.0];
 const GLOW_COLOR: [f32; 4] = [0.75, 0.9, 1.0, 0.18];
 pub(crate) const PANEL: Gradient = [[0.25, 0.33, 0.58, 1.0], [0.48, 0.68, 0.92, 1.0]];
