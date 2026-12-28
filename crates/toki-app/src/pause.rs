@@ -19,11 +19,10 @@ const REPEAT: f32 = 0.1;
 /// The button of the pad that opens and closes the menu.
 const TOGGLE: u32 = pad::START;
 /// What the other buttons do in it.
-const PRESSES: [(u32, Press); 4] = [
+const PRESSES: [(u32, Press); 3] = [
     (pad::SOUTH, Press::Confirm),
     (pad::EAST, Press::Back),
     (pad::WEST, Press::Default),
-    (pad::NORTH, Press::Replay),
 ];
 
 /// What keys and buttons do in a menu.
@@ -37,8 +36,6 @@ pub enum Press {
     Back,
     /// Sets the values of a page back.
     Default,
-    /// Plays the selected music.
-    Replay,
 }
 
 impl Press {
@@ -52,9 +49,8 @@ impl Press {
             _ if repeat => return None,
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Self::Confirm,
             KeyCode::Escape | KeyCode::Backspace => Self::Back,
-            // As the hints call them.
+            // As the hint calls it.
             KeyCode::KeyX => Self::Default,
-            KeyCode::KeyY => Self::Replay,
             _ => return None,
         })
     }
@@ -64,7 +60,6 @@ impl Press {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
             Hint::Return => Self::Back,
             Hint::Default => Self::Default,
-            Hint::Replay => Self::Replay,
         }
     }
 }
@@ -166,7 +161,7 @@ impl PauseMenu {
             Press::Down => self.step(1),
             Press::Confirm => return self.confirm(),
             Press::Back => return Some(self.resume()),
-            Press::Left | Press::Right | Press::Default | Press::Replay => {}
+            Press::Left | Press::Right | Press::Default => {}
         }
         None
     }

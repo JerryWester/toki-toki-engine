@@ -1,9 +1,8 @@
 //! The options of the pause menu: what is on their pages, and what a press or
 //! a click does there. [`toki_render::options`] draws them.
 //!
-//! The pages, rows and texts are those of the game's options in training. Many
-//! rows are placeholders: they can be changed, but nothing listens to them yet
-//! (docs/PLACEHOLDERS.md).
+//! The pages, rows and texts are those of the game's options in training. What the
+//! engine has nothing for is left out, except for the buttons of the controls.
 
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
@@ -20,10 +19,6 @@ use crate::pause::Press;
 /// Steps of a volume and of the camera's speed.
 const VOLUME_STEPS: u8 = 5;
 const SPEED_STEPS: u8 = 10;
-/// How many pieces of battle music there are to choose from, after "Default".
-/// The game's list has more, with names of their own.
-const BATTLE_MUSIC: usize = 37;
-
 /// What the options change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -32,15 +27,6 @@ pub struct Settings {
     pub music: u8,
     pub effects: u8,
     pub voices: u8,
-    /// From here on, nothing listens yet.
-    video: u8,
-    has_subtitles: bool,
-    accepts_joins: bool,
-    shows_promotions: bool,
-    shows_launcher_news: bool,
-    changes_quest_difficulty: bool,
-    /// 0 is the stage's own.
-    battle_music: usize,
 }
 
 impl Settings {
@@ -51,7 +37,6 @@ impl Settings {
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
-            ..Self::default()
         }
     }
 
@@ -79,13 +64,6 @@ impl Default for Settings {
             music: VOLUME_STEPS,
             effects: VOLUME_STEPS,
             voices: VOLUME_STEPS,
-            video: VOLUME_STEPS,
-            has_subtitles: true,
-            accepts_joins: true,
-            shows_promotions: true,
-            shows_launcher_news: true,
-            changes_quest_difficulty: true,
-            battle_music: 0,
         }
     }
 }
@@ -96,11 +74,10 @@ enum Page {
     Controls,
     Camera,
     Game,
-    Music,
 }
 
 /// The pages in the order of the first one, with their labels and texts.
-const PAGES: [(Page, &str, &str); 4] = [
+const PAGES: [(Page, &str, &str); 3] = [
     (Page::Controls, "Control Settings", "Select Input Settings."),
     (
         Page::Camera,
@@ -108,11 +85,6 @@ const PAGES: [(Page, &str, &str); 4] = [
         "Select camera operation settings.",
     ),
     (Page::Game, "Game Settings", "Adjust in-game settings."),
-    (
-        Page::Music,
-        "Music Settings",
-        "Adjust settings for the music that plays in-game.",
-    ),
 ];
 
 impl Page {
@@ -121,7 +93,6 @@ impl Page {
             Self::Pages => Kind::Pages,
             Self::Controls => Kind::Buttons,
             Self::Camera | Self::Game => Kind::Values,
-            Self::Music => Kind::Choices,
         }
     }
 
@@ -131,7 +102,6 @@ impl Page {
             Self::Controls => "Control Settings",
             Self::Camera => "Camera Settings",
             Self::Game => "Game Settings",
-            Self::Music => "Battle Music",
         }
     }
 
@@ -140,7 +110,6 @@ impl Page {
             Self::Pages => vec![Hint::Confirm, Hint::Return],
             Self::Controls => vec![Hint::Rebind, Hint::Return, Hint::Default],
             Self::Camera | Self::Game => vec![Hint::Return, Hint::Default],
-            Self::Music => vec![Hint::Confirm, Hint::Return, Hint::Replay],
         }
     }
 }
@@ -151,8 +120,6 @@ enum Setting {
     Switch(fn(&mut Settings) -> &mut bool, [&'static str; 2]),
     /// A bar from the first number to the second.
     Level(fn(&mut Settings) -> &mut u8, u8, u8),
-    /// Grey, with what the game shows there.
-    Off(Option<&'static str>),
 }
 
 struct Line {
@@ -170,7 +137,6 @@ const fn line(label: &'static str, description: &'static str, setting: Setting) 
 }
 
 const DIRECTIONS: [&str; 2] = ["Default", "Inverted"];
-const OFF_ON: [&str; 2] = ["OFF", "ON"];
 
 const CAMERA: [Line; 3] = [
     line(
@@ -190,7 +156,7 @@ const CAMERA: [Line; 3] = [
     ),
 ];
 
-const GAME: [Line; 14] = [
+const GAME: [Line; 3] = [
     line(
         "Music Volume",
         "Adjust the volume of the background music that plays during the game.",
@@ -205,61 +171,6 @@ const GAME: [Line; 14] = [
         "Voice Volume",
         "Adjust the volume of character voices heard during the game.",
         Setting::Level(|s| &mut s.voices, 0, VOLUME_STEPS),
-    ),
-    line(
-        "Video Volume",
-        "Adjust video volume for Conton City TV.",
-        Setting::Level(|s| &mut s.video, 0, VOLUME_STEPS),
-    ),
-    line(
-        "Display Name",
-        "Change the name displayed above characters.",
-        Setting::Off(Some("Char. Name")),
-    ),
-    line(
-        "Cutscene Subtitles",
-        "Turn cutscene movie subtitles on or off.",
-        Setting::Switch(|s| &mut s.has_subtitles, OFF_ON),
-    ),
-    line(
-        "Join Settings",
-        "Set whether to accept team invitations or battle challenges in the Multi Lobby.",
-        Setting::Switch(|s| &mut s.accepts_joins, ["Decline", "Accept"]),
-    ),
-    line(
-        "Change Display Name",
-        "Change the character name shown when connecting online.",
-        Setting::Off(Some("Char. Name")),
-    ),
-    line(
-        "Voice Language",
-        "Change the language for character voices.",
-        Setting::Off(Some("English")),
-    ),
-    line(
-        "Promotion Display Settings",
-        "Show/hide pop-up notifications of promotions.",
-        Setting::Switch(|s| &mut s.shows_promotions, OFF_ON),
-    ),
-    line(
-        "Launcher Screen Display Settings",
-        "Show/hide DRAGON BALL: THE BREAKERS info on the title screen.",
-        Setting::Switch(|s| &mut s.shows_launcher_news, OFF_ON),
-    ),
-    line(
-        "Add-On Quest Difficulty Adjustment",
-        "Enable the ability to adjust difficulty for add-on quests.",
-        Setting::Switch(|s| &mut s.changes_quest_difficulty, OFF_ON),
-    ),
-    line(
-        "Adjust Brightness",
-        "Adjust brightness to make the screen easy to see.",
-        Setting::Off(None),
-    ),
-    line(
-        "Lobby Item Settings",
-        "Select the vehicle/CC Mascot to use in Conton City.",
-        Setting::Off(None),
     ),
 ];
 
@@ -551,30 +462,17 @@ impl OptionsMenu {
             Page::Camera | Page::Game => {
                 // The rows only know how to reach what they change.
                 let mut settings = settings.clone();
-                let mut line_row = |line: &Line| Row {
-                    is_on: !matches!(line.setting, Setting::Off(_)),
-                    ..row(
-                        line.label,
-                        match line.setting {
-                            Setting::Switch(of, names) => {
-                                Value::Choice(names[usize::from(*of(&mut settings))])
-                            }
-                            Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
-                            Setting::Off(name) => name.map_or(Value::None, Value::Choice),
-                        },
-                    )
+                let mut line_row = |line: &Line| {
+                    let value = match line.setting {
+                        Setting::Switch(of, names) => {
+                            Value::Choice(names[usize::from(*of(&mut settings))])
+                        }
+                        Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
+                    };
+                    row(line.label, value)
                 };
                 self.lines().iter().map(&mut line_row).collect()
             }
-            Page::Music => (0..=BATTLE_MUSIC)
-                .map(|i| {
-                    let label = match i {
-                        0 => "Default".to_owned(),
-                        i => format!("Battle Music {i}"),
-                    };
-                    row(&label, Value::Check(i == settings.battle_music))
-                })
-                .collect(),
         }
     }
 
@@ -589,7 +487,6 @@ impl OptionsMenu {
                 }
             }
             Page::Camera | Page::Game => self.lines()[self.selected].description,
-            Page::Music => "Change the background music for battles.",
         }
     }
 
@@ -630,13 +527,11 @@ impl OptionsMenu {
                     match line.setting {
                         Setting::Switch(of, _) => *of(settings) = *of(&mut default.clone()),
                         Setting::Level(of, ..) => *of(settings) = *of(&mut default.clone()),
-                        Setting::Off(_) => {}
                     }
                 }
                 Some(MenuSound::Confirm)
             }
-            // The engine can't play a piece of music on its own yet.
-            Press::Default | Press::Replay => None,
+            Press::Default => None,
         };
         (Outcome::Open, sound)
     }
@@ -682,17 +577,11 @@ impl OptionsMenu {
         self.first = first;
     }
 
-    /// Moves the selection, around the ends and past what is off.
+    /// Moves the selection, around the ends.
     fn step(&mut self, by: i32, settings: &Settings) -> Option<MenuSound> {
-        let rows = self.rows(settings);
-        let count = rows.len();
-        for _ in 0..count {
-            let next = self.selected as i32 + by;
-            self.selected = next.rem_euclid(count as i32) as usize;
-            if rows[self.selected].is_on {
-                break;
-            }
-        }
+        let count = self.rows(settings).len();
+        let next = self.selected as i32 + by;
+        self.selected = next.rem_euclid(count as i32) as usize;
         self.first = (self.page.kind()).first_shown(self.first, self.selected, count);
         Some(MenuSound::Move)
     }
@@ -718,7 +607,6 @@ impl OptionsMenu {
                     // A bar has no arrows to push.
                     return (*value != before).then_some(MenuSound::Move);
                 }
-                Setting::Off(_) => return None,
             }
         }
         self.pushed = Some(Pushed {
@@ -735,13 +623,7 @@ impl OptionsMenu {
                 self.came_from = self.selected;
                 self.page = PAGES[self.selected].0;
                 (self.selected, self.first) = (0, 0);
-                if self.page == Page::Music {
-                    self.selected = settings.battle_music;
-                    let count = self.rows(settings).len();
-                    self.first = self.page.kind().first_shown(0, self.selected, count);
-                }
             }
-            Page::Music => settings.battle_music = self.selected,
             // Buttons can't be changed here yet.
             Page::Controls if self.selected > 0 => return Some(MenuSound::Refuse),
             Page::Controls => return self.change(1, settings),
@@ -749,7 +631,6 @@ impl OptionsMenu {
                 return match self.lines().get(self.selected)?.setting {
                     Setting::Switch(..) => self.change(1, settings),
                     Setting::Level(..) => None,
-                    Setting::Off(_) => Some(MenuSound::Refuse),
                 };
             }
         }
@@ -831,33 +712,16 @@ mod tests {
     }
 
     #[test]
-    fn grey_rows_are_skipped_and_stay_as_they_are() {
-        let (mut menu, mut settings) = open(Page::Game);
-        for _ in 0..4 {
-            menu.press(Press::Down, &mut settings);
-        }
-        assert_eq!(GAME[menu.selected].label, "Cutscene Subtitles");
-        let before = settings.clone();
-        menu.click(Target::Row(4), &mut settings);
-        menu.press(Press::Right, &mut settings);
-        assert_eq!(settings, before);
-    }
-
-    #[test]
     fn long_lists_scroll() {
-        let (mut menu, mut settings) = open(Page::Music);
+        let (mut menu, mut settings) = open(Page::Controls);
+        let last = KEYBOARD.len();
         menu.press(Press::Up, &mut settings);
-        assert_eq!(menu.selected, BATTLE_MUSIC);
-        assert_eq!(menu.first, BATTLE_MUSIC + 1 - 8);
-        menu.press(Press::Confirm, &mut settings);
-        menu.press(Press::Back, &mut settings);
-        menu.press(Press::Confirm, &mut settings);
-        assert_eq!(menu.selected, BATTLE_MUSIC);
+        assert_eq!((menu.first, menu.selected), (last - 10, last));
 
         menu.scroll(-100, &settings);
-        assert_eq!((menu.first, menu.selected), (0, 7));
+        assert_eq!((menu.first, menu.selected), (0, 10));
         menu.scroll(3, &settings);
-        assert_eq!((menu.first, menu.selected), (3, 10));
+        assert_eq!((menu.first, menu.selected), (3, 13));
     }
 
     #[test]

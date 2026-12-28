@@ -212,8 +212,8 @@ Jerry wants these eventually. Don't start them unasked.
 ### 3G. In-engine menu system
 - There is only the pause menu (`toki-app/src/pause.rs`, drawn by
   `toki-render/src/menu.rs`): resume, restart, options and close. The options
-  (`options.rs` in both crates) have the game's pages, but many rows are
-  placeholders, and nothing is saved. The stage, online play
+  (`options.rs` in both crates) have the game's pages for controls, camera and
+  volumes. The controls can't be changed there, and nothing is saved. The stage, online play
   and the homebrew options are set with environment variables, and the controls
   in `controls.cfg`.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,

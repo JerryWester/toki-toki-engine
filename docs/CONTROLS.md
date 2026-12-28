@@ -50,22 +50,21 @@ the free camera, the pause menu or another window lets it go.
 goes back one page and Start closes everything. The battle and its sounds stand
 still meanwhile; the music and the menu's own sounds play on.
 
-| | Move | Change a value | Confirm | Return | Default | Replay BGM |
-| --- | --- | --- | --- | --- | --- | --- |
-| Mouse | Point at an item, wheel for long lists | Click its arrows or its bar | Left click | Right click | Click the hint | Click the hint |
-| Keyboard | `W` / `S`, up / down arrows | `A` / `D`, left / right arrows | `Enter`, `Space` | `Esc`, `Backspace` | `X` | `Y` |
-| Pad | D-pad, left stick | D-pad, left stick | A | B | X | Y |
+| | Move | Change a value | Confirm | Return | Default |
+| --- | --- | --- | --- | --- | --- |
+| Mouse | Point at an item, wheel for long lists | Click its arrows or its bar | Left click | Right click | Click the hint |
+| Keyboard | `W` / `S`, up / down arrows | `A` / `D`, left / right arrows | `Enter`, `Space` | `Esc`, `Backspace` | `X` |
+| Pad | D-pad, left stick | D-pad, left stick | A | B | X |
 
 All hints at the bottom right can be clicked.
 
 - **Restart** puts the fighters back to where they started, with the health, ki
   and stamina they started with. It is grey online and while a replay is
   recorded or played back.
-- **Options** has the pages of the game. The camera's direction and speed and the
-  volumes of music, effects and voices work at once and last until the game is
-  closed. The page of the controls shows your buttons and keys but can't change
-  them yet: use `controls.cfg`. The rest does nothing yet
-  (`docs/PLACEHOLDERS.md`, section 6).
+- **Options** has three of the game's pages. The camera's direction and speed and
+  the volumes of music, effects and voices work at once and last until the game
+  is closed. The page of the controls shows your buttons and keys but can't
+  change them yet: use `controls.cfg`.
 - **Close Game** is only in the desktop build.
 
 The hints at the bottom right show the Xbox pad's buttons, whichever device you

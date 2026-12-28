@@ -119,7 +119,6 @@ pub enum Hint {
     Rebind,
     Return,
     Default,
-    Replay,
 }
 
 impl Hint {
@@ -129,7 +128,6 @@ impl Hint {
             Self::Rebind => "Rebind action",
             Self::Return => "Return",
             Self::Default => "Default",
-            Self::Replay => "Replay BGM",
         }
     }
 
@@ -138,7 +136,6 @@ impl Hint {
             Self::Confirm | Self::Rebind => "A",
             Self::Return => "B",
             Self::Default => "X",
-            Self::Replay => "Y",
         }
     }
 
@@ -148,7 +145,6 @@ impl Hint {
             Self::Confirm | Self::Rebind => 400,
             Self::Return => 401,
             Self::Default => 402,
-            Self::Replay => 403,
         }
     }
 }
@@ -267,7 +263,7 @@ impl MenuArt {
                 textures.push(image);
             }
         }
-        for hint in [Hint::Confirm, Hint::Return, Hint::Default, Hint::Replay] {
+        for hint in [Hint::Confirm, Hint::Return, Hint::Default] {
             if !buttons.contains_key(&hint.picture()) {
                 return Err(failed(format!("no picture of {}", hint.button())));
             }

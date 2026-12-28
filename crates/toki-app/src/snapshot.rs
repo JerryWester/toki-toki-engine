@@ -36,7 +36,7 @@ Several ticks save out_N.png each; the sound goes up to the last. --distance put
 --height lifts the first fighter into the air above it. --eye and --look
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
-a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
+a, b and x for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
 after the last press, while the menu still moves.";
 
 struct Options {
@@ -74,7 +74,6 @@ fn presses(text: &str) -> Result<(Vec<Press>, u32), Error> {
             'a' => Press::Confirm,
             'b' => Press::Back,
             'x' => Press::Default,
-            'y' => Press::Replay,
             _ => return Err(format!("{letter} is not a press").into()),
         })
     };
