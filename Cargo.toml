@@ -69,3 +69,11 @@ opt-level = 3
 # over ten times as long in a build without optimization.
 [profile.dev.package.naga]
 opt-level = 3
+
+# Entering a battle unpacks a few hundred files, which takes many times as long
+# without optimization.
+[profile.dev.package.toki-formats]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
