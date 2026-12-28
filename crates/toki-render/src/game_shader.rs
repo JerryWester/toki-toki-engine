@@ -122,6 +122,93 @@ pub enum Blend {
     Subtract,
 }
 
+/// The steps in which `Common::DecalManager` draws a crater: a closed shape around a hole. The
+/// first three find where the scene is inside of it and move the depth of the scene back to the
+/// bottom there, the last one paints it. Fighters are left out by [`crate::sspl::CHARA_STENCIL_BIT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarveStep {
+    /// Counts the faces of the hole up that are in front of the scene.
+    CountUp,
+    /// Counts those of the lid down.
+    CountDown,
+    /// Moves the depth back where the counts differ, and evens them out.
+    Deepen,
+    /// Paints what [`Self::Deepen`] left.
+    Paint,
+}
+
+impl CarveStep {
+    pub const ALL: [Self; 4] = [Self::CountUp, Self::CountDown, Self::Deepen, Self::Paint];
+
+    /// The bits that count faces.
+    const COUNT_BITS: u32 = 0x7f;
+
+    /// The stencil reference to draw with.
+    pub fn stencil_reference(self) -> u32 {
+        match self {
+            Self::Deepen => 0,
+            _ => crate::sspl::CHARA_STENCIL_BIT,
+        }
+    }
+
+    fn state(self, material: MaterialState) -> (wgpu::StencilState, wgpu::CompareFunction, bool) {
+        let (pass_op, depth_compare, depth_write) = match self {
+            Self::CountUp => (
+                wgpu::StencilOperation::IncrementWrap,
+                wgpu::CompareFunction::LessEqual,
+                false,
+            ),
+            Self::CountDown => (
+                wgpu::StencilOperation::DecrementWrap,
+                wgpu::CompareFunction::LessEqual,
+                false,
+            ),
+            Self::Deepen => (
+                wgpu::StencilOperation::IncrementWrap,
+                wgpu::CompareFunction::GreaterEqual,
+                true,
+            ),
+            // `DecalZTestFuncSettingMCbFunctor`.
+            Self::Paint => (
+                wgpu::StencilOperation::Keep,
+                if material.depth_test {
+                    wgpu::CompareFunction::Equal
+                } else {
+                    wgpu::CompareFunction::Always
+                },
+                material.depth_write,
+            ),
+        };
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::NotEqual,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op,
+        };
+        let stencil = wgpu::StencilState {
+            front: face,
+            back: face,
+            read_mask: match self {
+                Self::Deepen => Self::COUNT_BITS,
+                _ => crate::sspl::CHARA_STENCIL_BIT,
+            },
+            write_mask: match self {
+                Self::Paint => 0,
+                _ => Self::COUNT_BITS,
+            },
+        };
+        (stencil, depth_compare, depth_write)
+    }
+
+    fn cull_mode(self, material: MaterialState) -> Option<wgpu::Face> {
+        match self {
+            Self::CountUp | Self::Deepen => Some(wgpu::Face::Back),
+            Self::CountDown => Some(wgpu::Face::Front),
+            Self::Paint => material.cull_back.then_some(wgpu::Face::Back),
+        }
+    }
+}
+
 /// The pipeline state an `.emm` material asks for
 /// (`Eva::EmMaterial::BeginContext`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +223,8 @@ pub struct MaterialState {
     /// A fighter's draw: its glow factors replace what is behind it even where
     /// its colour blends (`CharaMaterialController`'s translucent callback).
     pub fighter: bool,
+    /// A crater, which is cut into the scene in steps.
+    pub carve: Option<CarveStep>,
     /// Drawn into one of the pictures of [`crate::low_rez`], whose alpha is how
     /// much of the scene shows through.
     pub low_rez: bool,
@@ -157,6 +246,7 @@ impl MaterialState {
             depth_write: !on("ZWriteMask"),
             mirrored: false,
             fighter: false,
+            carve: None,
             low_rez: false,
         }
     }
@@ -254,10 +344,14 @@ impl GameTechnique {
     }
 
     fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
+        let write_mask = match state.carve {
+            None | Some(CarveStep::Paint) => wgpu::ColorWrites::ALL,
+            Some(_) => wgpu::ColorWrites::empty(),
+        };
         let target0 = wgpu::ColorTargetState {
             format: self.color_format,
             blend: Some(state.blend_state()),
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask,
         };
         let targets_single = [Some(target0.clone())];
         // `EmMaterial::BeginContext` (`setBlendPair`) gives the scene and the
@@ -273,13 +367,25 @@ impl GameTechnique {
             self.has_target1.then_some(wgpu::ColorTargetState {
                 format: self.color_format,
                 blend: Some(glare_blend),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             }),
         ];
         let targets: &[Option<wgpu::ColorTargetState>] = if state.mirrored {
             &targets_single
         } else {
             &targets_mrt
+        };
+        let (stencil, depth_compare, depth_write) = match state.carve {
+            Some(step) => step.state(state),
+            None => (
+                self.stencil_state(),
+                if state.depth_test {
+                    wgpu::CompareFunction::LessEqual
+                } else {
+                    wgpu::CompareFunction::Always
+                },
+                state.depth_write,
+            ),
         };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&self.name),
@@ -308,43 +414,43 @@ impl GameTechnique {
                 } else {
                     wgpu::FrontFace::Cw
                 },
-                cull_mode: state.cull_back.then_some(wgpu::Face::Back),
+                cull_mode: match state.carve {
+                    Some(step) => step.cull_mode(state),
+                    None => state.cull_back.then_some(wgpu::Face::Back),
+                },
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: self.depth_format,
-                depth_write_enabled: Some(state.depth_write),
-                depth_compare: Some(if state.depth_test {
-                    wgpu::CompareFunction::LessEqual
-                } else {
-                    wgpu::CompareFunction::Always
-                }),
-                stencil: if self.source == VertexSource::Skinned
-                    && self.depth_format.has_stencil_aspect()
-                {
-                    // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
-                    // tag fighter pixels with bit `0x80` so stage SSPL skips them.
-                    let face = wgpu::StencilFaceState {
-                        compare: wgpu::CompareFunction::Always,
-                        fail_op: wgpu::StencilOperation::Keep,
-                        depth_fail_op: wgpu::StencilOperation::Keep,
-                        pass_op: wgpu::StencilOperation::Replace,
-                    };
-                    wgpu::StencilState {
-                        front: face,
-                        back: face,
-                        read_mask: crate::sspl::CHARA_STENCIL_BIT,
-                        write_mask: crate::sspl::CHARA_STENCIL_BIT,
-                    }
-                } else {
-                    wgpu::StencilState::default()
-                },
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(depth_compare),
+                stencil,
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
+    }
+
+    fn stencil_state(&self) -> wgpu::StencilState {
+        if self.source != VertexSource::Skinned || !self.depth_format.has_stencil_aspect() {
+            return wgpu::StencilState::default();
+        }
+        // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
+        // tag fighter pixels with bit `0x80` so stage SSPL skips them.
+        let face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        wgpu::StencilState {
+            front: face,
+            back: face,
+            read_mask: crate::sspl::CHARA_STENCIL_BIT,
+            write_mask: crate::sspl::CHARA_STENCIL_BIT,
+        }
     }
 
     pub fn bindings(&self) -> &[wgsl::ResourceBinding] {
@@ -420,22 +526,27 @@ impl GameShaderCache {
         built
     }
 
-    /// Gets everything ready that drawing `materials` takes, which is slow the first time.
+    /// Gets everything ready that drawing `materials` takes, which is slow the first time. The
+    /// ones with `true` are also those of craters.
     pub fn warm_up<'a>(
         &mut self,
         device: &wgpu::Device,
-        materials: impl Iterator<Item = &'a EmmMaterial>,
+        materials: impl Iterator<Item = (&'a EmmMaterial, bool)>,
         source: VertexSource,
     ) {
         let mut seen = HashSet::new();
         let mut wanted = Vec::new();
-        for material in materials {
+        for (material, carves) in materials {
             let Some(technique) = self.technique(device, &material.shader, source) else {
                 continue;
             };
             let state = technique.material_state(Some(material));
-            if seen.insert((Arc::as_ptr(&technique), state)) {
-                wanted.push((technique, state));
+            let steps = CarveStep::ALL.into_iter().filter(|_| carves);
+            for carve in std::iter::once(None).chain(steps.map(Some)) {
+                let state = MaterialState { carve, ..state };
+                if seen.insert((Arc::as_ptr(&technique), state)) {
+                    wanted.push((technique.clone(), state));
+                }
             }
         }
         // The graphics driver compiles here, so this takes the longest.
@@ -957,6 +1068,15 @@ impl GameDraw {
             technique,
             material,
             own,
+        })
+    }
+
+    /// The pipelines that draw this as a crater, in the order of [`CarveStep::ALL`].
+    pub fn carve_pipelines(&self, device: &wgpu::Device) -> [wgpu::RenderPipeline; 4] {
+        let state = self.technique.material_state(self.material.emm.as_ref());
+        CarveStep::ALL.map(|step| {
+            let carve = Some(step);
+            (self.technique).pipeline(device, MaterialState { carve, ..state })
         })
     }
 

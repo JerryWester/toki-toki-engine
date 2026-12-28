@@ -16,14 +16,14 @@ pub mod particle;
 mod ribbon;
 pub mod trace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use toki_formats::dds::RgbaImage;
 use toki_formats::ecf::EcfFile;
-use toki_formats::eepk::{EepkFile, PoolKind};
+use toki_formats::eepk::{EepkFile, PoolKind, flags20, flags24};
 use toki_formats::ema::EmaFile;
 use toki_formats::emb::{Emm, EmmMaterial};
 use toki_formats::emd::TextureAddress;
@@ -34,8 +34,9 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{SceneTargets, SceneView};
 use crate::game_shader::{
-    Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
-    MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource, write_mips,
+    Blend, CarveStep, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache,
+    GlareTarget, MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource,
+    write_mips,
 };
 use crate::low_rez::SubScene;
 use crate::scene_depth::{SceneColor, SceneDepth};
@@ -102,9 +103,30 @@ pub struct PlayVfxParams {
     pub direction: Vec3,
     pub extra_euler: Vec3,
     pub ground_height: f32,
+    /// What the effect is at, for the effects that differ by kind of ground
+    /// ([`toki_formats::eepk::EepkEffect::by_ground`]).
+    pub ground: Option<EffectGround>,
     /// Ends the same effect in half a second if one is within two metres (`m_value58` & 4).
     pub replace_near: bool,
 }
+
+/// The surface of the stage that an effect finds (`Vfx::ManagerEntry::Dispatch`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectGround {
+    /// Of ground or water; walls and objects have none.
+    pub height: Option<f32>,
+    /// What is added to the number of the effect.
+    pub kind: u32,
+}
+
+/// The bank of the stage's own effects.
+const STAGE_BANK: i16 = 1;
+
+/// The height of the ground where there is none.
+const NO_GROUND: f32 = -10000.0;
+
+/// How many craters show at once (`Common::DecalManager`).
+const MAX_CRATERS: usize = 32;
 
 /// How long a replaced effect still shows (`Particle::m_fade_timer`, 0.5 s).
 const REPLACE_FRAMES: f32 = 30.0;
@@ -132,14 +154,26 @@ struct PackageGpu {
 }
 
 impl PackageGpu {
-    /// The materials of all particles, traces and objects.
-    fn materials(&self) -> impl Iterator<Item = &EmmMaterial> {
-        let objects = self.objects.iter().flatten();
-        let lists = objects.map(|o| o.resource.emm.as_ref());
+    /// The materials of all particles, traces and objects, and whether they are on craters.
+    fn materials(&self) -> impl Iterator<Item = (&EmmMaterial, bool)> {
+        let spawns = self.eepk.effects.iter().flatten().flat_map(|e| &e.spawns);
+        let craters: HashSet<usize> = spawns
+            .filter(|s| s.pool_kind() == Some(PoolKind::Object) && s.flags24 & flags24::CARVE != 0)
+            .map(|s| usize::from(s.resource_index))
+            .collect();
+        let objects = self.objects.iter().enumerate();
+        let lists = objects.filter_map(move |(i, o)| {
+            let emm = o.as_ref()?.resource.emm.as_ref()?;
+            Some((emm, craters.contains(&i)))
+        });
         lists
-            .chain([self.particle_emm.as_ref(), self.trace_emm.as_ref()])
-            .flatten()
-            .flat_map(|emm| &emm.materials)
+            .chain(
+                [&self.particle_emm, &self.trace_emm]
+                    .into_iter()
+                    .flatten()
+                    .map(|emm| (emm, false)),
+            )
+            .flat_map(|(emm, carves)| emm.materials.iter().map(move |m| (m, carves)))
     }
 }
 
@@ -304,6 +338,8 @@ type DrawTexture = (u8, [TextureAddress; 2]);
 
 struct CachedVfxDraw {
     game: Option<GameDraw>,
+    /// How to draw it as a crater, once it is one.
+    carve: Option<[wgpu::RenderPipeline; 4]>,
     fallback_blend: Blend,
     fallback_tint: [f32; 4],
     fallback_tex_idx: Option<usize>,
@@ -314,6 +350,8 @@ struct PreparedDraw {
     key: VfxDrawKey,
     /// [`draw_layer`] of the material.
     layer: (SubScene, u8),
+    /// Which crater it belongs to; those are drawn by [`VfxSystem::draw_craters`].
+    crater: Option<usize>,
     order: f32,
     model: Mat4,
     elapsed_time: f32,
@@ -512,7 +550,7 @@ impl VfxSystem {
     /// does not hold up the battle.
     pub fn warm_up(&self, device: &wgpu::Device, shaders: &mut GameShaderCache) {
         let materials = self.packages.values().flat_map(PackageGpu::materials);
-        let materials = materials.filter(|m| !m.shader.is_empty());
+        let materials = materials.filter(|(m, _)| !m.shader.is_empty());
         shaders.warm_up(device, materials, VertexSource::Vfx);
     }
 
@@ -530,7 +568,20 @@ impl VfxSystem {
         let Some(effect) = pkg.eepk.effect(params.effect_id as usize) else {
             return;
         };
+        // One effect for each kind of ground.
+        let by_ground = effect.by_ground && params.bank == STAGE_BANK;
+        let (effect, ground_height) = if by_ground {
+            let kind = params.ground.map_or(0, |g| g.kind);
+            let Some(effect) = pkg.eepk.effect((params.effect_id + kind) as usize) else {
+                return;
+            };
+            let height = params.ground.and_then(|g| g.height);
+            (effect, height.unwrap_or(NO_GROUND))
+        } else {
+            (effect, params.ground_height)
+        };
         let owner = params.owner_id.and_then(|id| owners.get(&id));
+        log::debug!("Effect {} of {key:?} at {}", effect.id, params.place);
 
         for spawn in &effect.spawns {
             let Some(kind) = spawn.pool_kind() else {
@@ -543,12 +594,16 @@ impl VfxSystem {
                 params.place,
                 params.direction,
                 params.extra_euler,
-                params.ground_height,
+                ground_height,
                 owner,
                 camera,
                 &mut self.rng,
             );
-            if tf.is_outside_lod_range(camera) {
+            let over_a_void = by_ground
+                && spawn.flags20 & flags20::ON_GROUND != 0
+                && spawn.flags24 & flags24::FADE_NEAR_FAR == 0
+                && ground_height + 2.0 < params.place.y;
+            if over_a_void || tf.is_outside_lod_range(camera) {
                 continue;
             }
             match kind {
@@ -829,7 +884,20 @@ impl VfxSystem {
         let depth = |matrix: &Mat4| scene.view.transform_point3(matrix.w_axis.truncate()).z;
 
         // 1. `#EMO` Objects
-        for obj in (self.objects.iter()).filter(|o| is_shown(o.transform.owner_id)) {
+        let shown = (self.objects.iter())
+            .filter(|o| is_shown(o.transform.owner_id) && !o.has_flag(flags24::GRASS));
+        let count = shown.clone().filter(|o| o.has_flag(flags24::CARVE)).count();
+        // The newest ones stay.
+        let mut craters = (0..count).map(|i| i.checked_sub(count.saturating_sub(MAX_CRATERS)));
+        for obj in shown {
+            let crater = if obj.has_flag(flags24::CARVE) {
+                let Some(crater) = craters.next().flatten() else {
+                    continue;
+                };
+                Some(crater)
+            } else {
+                None
+            };
             let order = -depth(&obj.transform.world_matrix);
             let batches = obj.build_meshes();
             let elapsed = obj.elapsed_normalized();
@@ -855,6 +923,7 @@ impl VfxSystem {
                 self.prepared.push(PreparedDraw {
                     key,
                     layer: (SubScene::Main, 0),
+                    crater,
                     order,
                     model: obj.transform.world_matrix,
                     elapsed_time: elapsed,
@@ -896,6 +965,7 @@ impl VfxSystem {
                 self.prepared.push(PreparedDraw {
                     key,
                     layer: (SubScene::Main, 0),
+                    crater: None,
                     order,
                     model: trc.matrix(),
                     elapsed_time: elapsed,
@@ -940,6 +1010,7 @@ impl VfxSystem {
                 self.prepared.push(PreparedDraw {
                     key,
                     layer: (SubScene::Main, 0),
+                    crater: None,
                     order: f32::NEG_INFINITY,
                     model: Mat4::IDENTITY,
                     elapsed_time: 0.0,
@@ -1026,6 +1097,9 @@ impl VfxSystem {
                 overrides: scene.overrides,
             };
             if let Some(g) = &mut cached.game {
+                if draw.crater.is_some() && cached.carve.is_none() {
+                    cached.carve = Some(g.carve_pipelines(device));
+                }
                 g.set_anim_overrides(draw.anim);
                 cached.shared.update(queue, &frame);
                 g.update(queue, &frame);
@@ -1089,7 +1163,7 @@ impl VfxSystem {
                 fb_idx += 1;
                 self.fallback_buffers.get(fb_idx - 1)
             });
-            if draw.layer.0 != sub_scene {
+            if draw.layer.0 != sub_scene || draw.crater.is_some() {
                 continue;
             }
             let range = draw.first_index..draw.first_index + draw.index_count;
@@ -1103,6 +1177,43 @@ impl VfxSystem {
                 pass.draw_indexed(range, draw.base_vertex, 0..1);
             }
         }
+    }
+
+    /// Cuts the craters into the scene, before anything that looks at its depth
+    /// (`Common::DecalManager::BeginDrawCarvingDecal` and following).
+    pub fn draw_craters(&self, pass: &mut wgpu::RenderPass) {
+        let draws: Vec<_> = (self.prepared.iter())
+            .filter_map(|draw| {
+                let crater = draw.crater?;
+                let cached = self.draw_cache.get(&draw.key)?;
+                let bind_group = &cached.game.as_ref()?.bind_group;
+                Some((crater, draw, cached.carve.as_ref()?, bind_group))
+            })
+            .collect();
+        let Some(last) = draws.iter().map(|d| d.0).max() else {
+            return;
+        };
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        let mut draw_step = |step: usize, crater: Option<usize>| {
+            pass.set_stencil_reference(CarveStep::ALL[step].stencil_reference());
+            for (_, draw, pipelines, bind_group) in
+                draws.iter().filter(|d| crater.is_none_or(|c| d.0 == c))
+            {
+                pass.set_pipeline(&pipelines[step]);
+                pass.set_bind_group(0, *bind_group, &[]);
+                let range = draw.first_index..draw.first_index + draw.index_count;
+                pass.draw_indexed(range, draw.base_vertex, 0..1);
+            }
+        };
+        let paint = CarveStep::ALL.len() - 1;
+        for crater in 0..=last {
+            for step in 0..paint {
+                draw_step(step, Some(crater));
+            }
+        }
+        draw_step(paint, None);
+        pass.set_stencil_reference(0);
     }
 
     pub fn has_draws(&self) -> bool {
@@ -1329,6 +1440,7 @@ fn build_cached_draw(
 
     CachedVfxDraw {
         game,
+        carve: None,
         fallback_blend,
         fallback_tint,
         fallback_tex_idx: key.textures[0].map(|(index, _)| usize::from(index)),

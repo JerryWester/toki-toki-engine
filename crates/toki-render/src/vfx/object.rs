@@ -88,6 +88,11 @@ impl ObjectInstance {
         }
     }
 
+    /// One of [`flags24`].
+    pub fn has_flag(&self, flag: u32) -> bool {
+        self.transform.flags_24 & flag != 0
+    }
+
     /// `Object::Update`. An object without motions stays until it is released.
     pub fn update(&mut self, step: f32) {
         if self.transform.released {

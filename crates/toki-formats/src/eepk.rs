@@ -66,11 +66,16 @@ pub mod flags24 {
     pub const LOOP: u32 = 0x0000_0001;
     pub const FADE_NEAR_FAR: u32 = 0x0001_0000;
     pub const NO_FRUSTUM_CULL: u32 = 0x0002_0000;
+    /// An object that only pushes the grass around: it is drawn into the picture of
+    /// `Common::GrassActionManager` instead of the scene (`Object::vf02`).
+    pub const GRASS: u32 = 0x0004_0000;
     /// A new effect takes the largest scale of its owner (`ParticleContainer::vf00`).
     pub const SPAWN_OWNER_SCALE: u32 = 0x0010_0000;
     /// The same with the scale of the bone.
     pub const SPAWN_BONE_SCALE: u32 = 0x0020_0000;
     pub const OWNER_ROTATION: u32 = 0x0040_0000;
+    /// An object that is a hole in the scene (`Object::Create`, `Common::DecalManager`).
+    pub const CARVE: u32 = 0x0100_0000;
     pub const OWNER_SCALES_BONE: u32 = 0x0800_0000;
     pub const OWNER_SCALE: u32 = 0x1000_0000;
     pub const BONE_SCALE: u32 = 0x2000_0000;
@@ -158,6 +163,9 @@ impl SpawnEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EepkEffect {
     pub id: u32,
+    /// Stands for one effect per kind of ground: the kind that is under it is added to the
+    /// number (`Vfx::ManagerEntry::Dispatch`, stage packages only).
+    pub by_ground: bool,
     pub spawns: Vec<SpawnEntry>,
 }
 
@@ -258,7 +266,8 @@ impl EepkFile {
                 effects.push(None);
                 continue;
             }
-            let id = u32_at(d, e_off)?;
+            let id = u32::from(u16_at(d, e_off)?);
+            let by_ground = (u16_at(d, e_off + 0x02)? & 1) != 0;
             let spawn_count = u16_at(d, e_off + 0x0A)? as usize;
             let spawn_rel = u32_at(d, e_off + 0x0C)? as usize;
             let mut spawns = Vec::with_capacity(spawn_count);
@@ -297,7 +306,11 @@ impl EepkFile {
                     });
                 }
             }
-            effects.push(Some(EepkEffect { id, spawns }));
+            effects.push(Some(EepkEffect {
+                id,
+                by_ground,
+                spawns,
+            }));
         }
 
         Ok(Self { pools, effects })
@@ -329,5 +342,26 @@ mod tests {
         let epk = EepkFile::parse(&buf).expect("empty EEPK");
         assert!(epk.pools.is_empty());
         assert!(epk.effects.is_empty());
+    }
+
+    #[test]
+    fn reads_which_effects_go_by_the_ground() {
+        let file = |flags: u16| {
+            let mut buf = vec![0u8; 0x30];
+            buf[0..4].copy_from_slice(b"#EPK");
+            buf[0x0E] = 1; // one effect,
+            buf[0x14] = 0x18; // the list of places,
+            buf[0x18] = 0x20; // and its place
+            buf[0x22..0x24].copy_from_slice(&flags.to_le_bytes());
+            buf
+        };
+        let by_ground = |flags| {
+            EepkFile::parse(&file(flags)).unwrap().effects[0]
+                .as_ref()
+                .unwrap()
+                .by_ground
+        };
+        assert!(by_ground(1));
+        assert!(!by_ground(2));
     }
 }

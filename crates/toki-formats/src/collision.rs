@@ -32,6 +32,7 @@ pub mod layer {
     pub const WALL: u32 = 2;
     pub const INVISIBLE_WALL: u32 = 3;
     pub const BG_OBJECT: u32 = 4;
+    pub const WATER: u32 = 6;
     pub const BG_OBJECT_BIG: u32 = 9;
     pub const INVISIBLE_WALL_CAMERA: u32 = 12;
     pub const CAMERA_ONLY: u32 = 13;
@@ -51,6 +52,11 @@ pub mod layer {
             layer,
             GROUND | WALL | BG_OBJECT | BG_OBJECT_BIG | INVISIBLE_WALL_CAMERA | CAMERA_ONLY
         )
+    }
+
+    /// The layers where effects look for the ground (`CheckWaterSurface`, layer 27).
+    pub fn stops_effects(layer: u32) -> bool {
+        matches!(layer, GROUND | WALL | BG_OBJECT | WATER | 7 | BG_OBJECT_BIG)
     }
 
     /// Whether a downward-facing surface counts as a ceiling for a launched

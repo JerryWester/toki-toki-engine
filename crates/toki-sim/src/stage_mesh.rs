@@ -14,6 +14,8 @@ use std::ops::Range;
 use glam::Vec3;
 use toki_formats::collision::layer;
 
+use crate::checksum::{Checksum, StateHasher};
+
 /// Steepest surface a fighter stands on: the character proxy's 60 degree
 /// maximum slope, as the smallest upward part of the surface normal.
 const WALKABLE_NORMAL_Y: f32 = 0.5;
@@ -91,6 +93,22 @@ pub struct SphereHit {
     pub splattable: bool,
 }
 
+/// What a surface of the stage is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Surface {
+    /// The collision [`layer`].
+    pub layer: u32,
+    /// What it is made of, 0 if that is not known.
+    pub material: u32,
+}
+
+impl Checksum for Surface {
+    fn checksum(&self, h: &mut StateHasher) {
+        self.layer.checksum(h);
+        self.material.checksum(h);
+    }
+}
+
 /// Where [`StageMesh::cast_ray`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RayHit {
@@ -101,6 +119,15 @@ pub struct RayHit {
     pub layer: u32,
     /// What it is made of, 0 if that is not known.
     pub material: u32,
+}
+
+impl RayHit {
+    pub fn surface(&self) -> Surface {
+        Surface {
+            layer: self.layer,
+            material: self.material,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
