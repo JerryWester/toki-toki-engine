@@ -315,10 +315,28 @@ impl SkillPalette {
                 has_outline: true,
             })
         };
-        self.rows
-            .iter()
-            .zip(&self.art.names)
+        // A grip button has no picture, so its name goes there.
+        let grip = |(row, &node): (&SkillRow, &usize)| {
+            let name = hud::grip_name(row.button)?;
+            let text = line((row, &node))?;
+            let HudPlace::Layout { side, x, y, .. } = text.place else {
+                return None;
+            };
+            Some(HudText {
+                place: HudPlace::Layout {
+                    side,
+                    x: x + HALF_ICON - NAME_OFFSET[0],
+                    y,
+                    align: Align::Center,
+                },
+                lines: vec![name.to_owned()],
+                ..text
+            })
+        };
+        let rows = || self.rows.iter().zip(&self.art.names);
+        rows()
             .filter_map(line)
+            .chain(rows().filter_map(grip))
             .collect()
     }
 }

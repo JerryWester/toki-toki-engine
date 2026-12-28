@@ -1,6 +1,7 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
 mod controls;
+mod gamepads;
 #[cfg(not(target_arch = "wasm32"))]
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,7 +23,8 @@ mod user_files;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
+use controls::{ControlMode, ControlSettings, DeviceState};
+use gamepads::Gamepads;
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
@@ -1604,13 +1606,13 @@ impl ApplicationHandler<AppEvent> for App {
                 let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
                 let pad = self.gamepads.poll();
-                // Two windows on one machine share its gamepad; the one in
-                // front gets it.
+                // The window in front gets the gamepad, which SDL reads in the
+                // background too.
                 #[cfg(not(target_arch = "wasm32"))]
-                let pad = if self.online.is_some() && !self.focused {
-                    Default::default()
-                } else {
+                let pad = if self.focused {
                     pad
+                } else {
+                    Default::default()
                 };
                 #[cfg(target_arch = "wasm32")]
                 self.open_menu_when_mouse_is_let_go();

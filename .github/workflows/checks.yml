@@ -77,3 +77,7 @@ jobs:
 
       - name: Check
         run: cargo check --workspace
+
+      # SDL is built from source, so the link can fail where the check passes.
+      - name: Link the desktop app
+        run: cargo build -p toki-app --bin toki-desktop

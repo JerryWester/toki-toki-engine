@@ -26,10 +26,8 @@ toki-sim.workspace = true
 web-time.workspace = true
 winit.workspace = true
 
-# Gamepads and sound everywhere except Linux desktop, where gilrs needs libudev
-# and cpal needs ALSA.
+# Sound everywhere except Linux desktop, where cpal needs ALSA.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-gilrs = "0.11"
 cpal = { version = "0.18", features = ["wasm-bindgen"] }
 
 [build-dependencies]
@@ -40,12 +38,23 @@ env_logger.workspace = true
 # The local time of day, which std doesn't have.
 jiff = "1"
 pollster.workspace = true
+# Gamepads. SDL reads the grip buttons of many pads, which Windows' own APIs
+# leave out. Built from source with CMake, only the parts for pads.
+sdl3-sys = { version = "0.7.4", default-features = false, features = [
+    "build-from-source-static",
+    "no-default-subsystems",
+    "sdl-joystick",
+    "sdl-haptic",
+    "sdl-hidapi",
+    "sdl-unix-console-build",
+] }
 # The browser build joins once there is a WebRTC transport.
 toki-net.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook.workspace = true
 console_log.workspace = true
+gilrs = "0.11"
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true

@@ -226,7 +226,18 @@ fn button_name(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> &'static
         pad::RT => "RT",
         pad::LS => "LS",
         pad::RS => "RS",
-        _ => action.name(),
+        button => grip_name(button).unwrap_or(action.name()),
+    }
+}
+
+/// The grip buttons, which the game has no pictures of.
+pub(crate) fn grip_name(button: u32) -> Option<&'static str> {
+    match button {
+        pad::L4 => Some("L4"),
+        pad::R4 => Some("R4"),
+        pad::L5 => Some("L5"),
+        pad::R5 => Some("R5"),
+        _ => None,
     }
 }
 

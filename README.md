@@ -31,6 +31,7 @@ toki-toki-engine/
 - **Rust** with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
 - **wasm-pack** (`cargo install wasm-pack` or `cargo binstall wasm-pack`)
 - **Node.js** (v20+) & **npm**
+- **CMake** and a C compiler for the desktop build, which builds SDL for gamepads (on Linux also `libudev-dev`, for the Steam Deck's own controls)
 
 ## Development Commands
 
@@ -90,5 +91,5 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Alt`+`Enter` or `F11` | Switch between windowed and borderless fullscreen (native) |
 | `Esc` / Start | Pause menu: resume, restart, options, close the game (native) |
 
-Keys and gamepad buttons can be changed in the options of the pause menu, and
+Keys and gamepad buttons, [grip buttons](docs/CONTROLS.md#grip-buttons) included, can be changed in the options of the pause menu, and
 with the stamina-break assist in `controls.cfg`; see [docs/CONTROLS.md](docs/CONTROLS.md).

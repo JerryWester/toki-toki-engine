@@ -6,8 +6,9 @@ Input goes through two layers:
    mouse buttons and pad buttons are bound to functions such as "jump". This
    is the layer you change, in the options or in `controls.cfg`. It is local to
    your machine and can change in the middle of a battle, also online.
-   Pads go through gilrs, whose mapping table can be wrong for a pad on
-   Windows (`misnumbered_right_stick`). The log names the pad in use.
+   Pads are read in `gamepads.rs`: with SDL on the desktop, with gilrs in a
+   browser. The log names the pad in use and says how many
+   [grip buttons](#grip-buttons) it has.
 2. **Function to game** (`crates/toki-sim/src/pad.rs`). Each function has a fixed
    *pad* bit (`toki_sim::input::pad`), and only these bits go into `PlayerInput`,
    which is what rollback netcode sends. A `PadLayout`, the same for everyone,
@@ -90,7 +91,31 @@ have:
   can Start on a controller.
 
 Light and heavy stamina breaks in one press are at the end of the list. They have
-no controller button at first. Actions that the engine lacks are not listed.
+no controller button at first, so they suit a [grip button](#grip-buttons). Actions that the engine lacks are not listed.
+
+## Grip buttons
+
+The buttons on the back of a controller can be bound like any other on the
+controller page. Nothing is on them at first. The menu calls them `L4`, `R4`,
+`L5` and `R5`, as on the Steam Deck:
+
+| Controller | L4, R4 | L5, R5 | What it needs |
+| --- | --- | --- | --- |
+| 8BitDo Ultimate 2 | L4, R4 beside the bumpers | PL, PR on the back | DInput mode: hold B and Home while turning it on. In XInput mode it only repeats other buttons. |
+| Steam Deck | L4, R4 | L5, R5 | The Linux build, and Steam Input turned off for it. See below. |
+| Xbox Elite | Upper paddles | Lower paddles | |
+| DualSense Edge | Back buttons | Fn buttons | |
+
+SDL knows more controllers with such buttons. Only the desktop builds have them: a
+browser does not tell a page about them.
+
+With Steam Input on, Steam shows games a plain Xbox controller instead, on the
+Deck and elsewhere. Then either turn it off for the engine (Properties,
+Controller, Disable Steam Input), or put a keyboard key on the grip button in
+Steam's own controller layout and bind that key on the keyboard page.
+
+A Linux build only finds the Deck's own controls if `libudev.h` was there when it was
+built (`libudev-dev` on Debian and Ubuntu). Ordinary pads work without it.
 
 ## Skills
 
@@ -223,7 +248,7 @@ comment. Unknown lines are logged and skipped.
 ```
 # Game functions to pad buttons
 # (none, a/south, b/east, x/west, y/north, lb, rb, lt, rt, ls, rs,
-#  dpad_up/down/left/right, start, select, extra1..extra4)
+#  dpad_up/down/left/right, start, select, l4, r4, l5, r5, extra1..extra4)
 light = x
 heavy = y
 ki_blast = b

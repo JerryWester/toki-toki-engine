@@ -32,13 +32,20 @@ pub mod pad {
     pub const DPAD_RIGHT: u32 = 1 << 13;
     pub const START: u32 = 1 << 14;
     pub const SELECT: u32 = 1 << 15;
-    /// Buttons a standard pad does not have: keyboard keys, back paddles.
+    /// Buttons a standard pad does not have: keyboard keys.
     pub const EXTRA1: u32 = 1 << 16;
     pub const EXTRA2: u32 = 1 << 17;
     pub const EXTRA3: u32 = 1 << 18;
     pub const EXTRA4: u32 = 1 << 19;
 
     pub const ALL: u32 = (1 << 20) - 1;
+
+    /// The grip buttons on the back of a pad, by the Steam Deck's names. The
+    /// sim never gets them: the player's own bindings turn them into others.
+    pub const L4: u32 = 1 << 20;
+    pub const R4: u32 = 1 << 21;
+    pub const L5: u32 = 1 << 22;
+    pub const R5: u32 = 1 << 23;
 }
 
 /// BCM button bits: `BcmButtonBit` from `XG::Game::Battle::Command`
