@@ -35,12 +35,20 @@ fn neg(mut o: Vec<u32>) -> Vec<u32> {
 
 /// `cb{slot}[{index}]` with a swizzle.
 fn cb(slot: u32, index: u32, s: u32) -> Vec<u32> {
-    vec![2 | 1 << 2 | s << 4 | u32::from(ot::CONSTANT_BUFFER) << 12 | 2 << 20, slot, index]
+    vec![
+        2 | 1 << 2 | s << 4 | u32::from(ot::CONSTANT_BUFFER) << 12 | 2 << 20,
+        slot,
+        index,
+    ]
 }
 
 /// `cb{slot}[r{reg}.{c} + base]`.
 fn cb_rel(slot: u32, base: u32, reg: u32, c: u32, s: u32) -> Vec<u32> {
-    let mut v = vec![2 | 1 << 2 | s << 4 | u32::from(ot::CONSTANT_BUFFER) << 12 | 2 << 20 | 3 << 25, slot, base];
+    let mut v = vec![
+        2 | 1 << 2 | s << 4 | u32::from(ot::CONSTANT_BUFFER) << 12 | 2 << 20 | 3 << 25,
+        slot,
+        base,
+    ];
     v.extend(sel(ot::TEMP, reg, c));
     v
 }
@@ -67,7 +75,8 @@ struct Program {
 impl Program {
     fn inst(&mut self, opcode: u16, flags: u32, operands: &[Vec<u32>], extra: &[u32]) -> &mut Self {
         let len = 1 + operands.iter().map(Vec::len).sum::<usize>() + extra.len();
-        self.words.push(u32::from(opcode) | flags | (len as u32) << 24);
+        self.words
+            .push(u32::from(opcode) | flags | (len as u32) << 24);
         for o in operands {
             self.words.extend(o);
         }
@@ -171,22 +180,67 @@ fn vertex_shader() -> Shader {
         .op(op::DCL_CONSTANT_BUFFER, &[cb(0, 8, XYZW)])
         .op(op::DCL_INPUT, &[dst(ot::INPUT, 0, 0b0111)])
         .op(op::DCL_INPUT, &[dst(ot::INPUT, 1, 0b0011)])
-        .inst(op::DCL_OUTPUT_SIV, 0, &[dst(ot::OUTPUT, 0, 0xf)], &[POSITION_SV])
+        .inst(
+            op::DCL_OUTPUT_SIV,
+            0,
+            &[dst(ot::OUTPUT, 0, 0xf)],
+            &[POSITION_SV],
+        )
         .op(op::DCL_OUTPUT, &[dst(ot::OUTPUT, 1, 0b0011)])
         .inst(op::DCL_TEMPS, 0, &[], &[2])
         // r0 = v0.x * cb0[0] + v0.y * cb0[1] + v0.z * cb0[2] + cb0[3]
-        .op(op::MUL, &[dst(ot::TEMP, 0, 0xf), src(ot::INPUT, 0, swz(1, 1, 1, 1)), cb(0, 1, XYZW)])
-        .op(op::MAD, &[dst(ot::TEMP, 0, 0xf), src(ot::INPUT, 0, 0), cb(0, 0, XYZW), src(ot::TEMP, 0, XYZW)])
-        .op(op::MAD, &[dst(ot::TEMP, 0, 0xf), src(ot::INPUT, 0, swz(2, 2, 2, 2)), cb(0, 2, XYZW), src(ot::TEMP, 0, XYZW)])
-        .op(op::ADD, &[dst(ot::OUTPUT, 0, 0xf), src(ot::TEMP, 0, XYZW), cb(0, 3, XYZW)])
+        .op(
+            op::MUL,
+            &[
+                dst(ot::TEMP, 0, 0xf),
+                src(ot::INPUT, 0, swz(1, 1, 1, 1)),
+                cb(0, 1, XYZW),
+            ],
+        )
+        .op(
+            op::MAD,
+            &[
+                dst(ot::TEMP, 0, 0xf),
+                src(ot::INPUT, 0, 0),
+                cb(0, 0, XYZW),
+                src(ot::TEMP, 0, XYZW),
+            ],
+        )
+        .op(
+            op::MAD,
+            &[
+                dst(ot::TEMP, 0, 0xf),
+                src(ot::INPUT, 0, swz(2, 2, 2, 2)),
+                cb(0, 2, XYZW),
+                src(ot::TEMP, 0, XYZW),
+            ],
+        )
+        .op(
+            op::ADD,
+            &[
+                dst(ot::OUTPUT, 0, 0xf),
+                src(ot::TEMP, 0, XYZW),
+                cb(0, 3, XYZW),
+            ],
+        )
         // A dynamically indexed palette read: r1.x = ftoi(v1.x); o1.xy = cb0[r1.x + 4].xy - v1.xy
         .op(op::FTOI, &[dst(ot::TEMP, 1, 0b0001), sel(ot::INPUT, 1, 0)])
-        .op(op::ADD, &[dst(ot::OUTPUT, 1, 0b0011), cb_rel(0, 4, 1, 0, XYZW), neg(src(ot::INPUT, 1, swz(0, 1, 0, 0)))])
+        .op(
+            op::ADD,
+            &[
+                dst(ot::OUTPUT, 1, 0b0011),
+                cb_rel(0, 4, 1, 0, XYZW),
+                neg(src(ot::INPUT, 1, swz(0, 1, 0, 0))),
+            ],
+        )
         .op(op::RET, &[]);
     shader(
         Stage::Vertex,
         &[("POSITION", 0, 0, 0, 0b0111), ("TEXCOORD", 0, 0, 1, 0b0011)],
-        &[("SV_POSITION", 0, POSITION_SV, 0, 0xf), ("TEXCOORD", 0, 0, 1, 0b0011)],
+        &[
+            ("SV_POSITION", 0, POSITION_SV, 0, 0xf),
+            ("TEXCOORD", 0, 0, 1, 0b0011),
+        ],
         &p,
     )
 }
@@ -195,50 +249,119 @@ fn pixel_shader() -> Shader {
     let mut p = Program::default();
     p.op(op::DCL_CONSTANT_BUFFER, &[cb(2, 4, XYZW)])
         .op(op::DCL_SAMPLER, &[slot(ot::SAMPLER, 0)])
-        .inst(op::DCL_RESOURCE, 3 << 11, &[slot(ot::RESOURCE, 1)], &[0x5555])
-        .inst(op::DCL_INPUT_PS_SIV, 4 << 11, &[dst(ot::INPUT, 0, 0xf)], &[POSITION_SV])
+        .inst(
+            op::DCL_RESOURCE,
+            3 << 11,
+            &[slot(ot::RESOURCE, 1)],
+            &[0x5555],
+        )
+        .inst(
+            op::DCL_INPUT_PS_SIV,
+            4 << 11,
+            &[dst(ot::INPUT, 0, 0xf)],
+            &[POSITION_SV],
+        )
         .inst(op::DCL_INPUT_PS, 2 << 11, &[dst(ot::INPUT, 1, 0b0011)], &[])
         .op(op::DCL_OUTPUT, &[dst(ot::OUTPUT, 0, 0xf)])
         .op(op::DCL_OUTPUT, &[dst(ot::OUTPUT, 1, 0xf)])
         .inst(op::DCL_TEMPS, 0, &[], &[3])
-        .op(op::SAMPLE, &[dst(ot::TEMP, 0, 0xf), src(ot::INPUT, 1, swz(0, 1, 0, 0)), src(ot::RESOURCE, 1, XYZW), slot(ot::SAMPLER, 0)])
+        .op(
+            op::SAMPLE,
+            &[
+                dst(ot::TEMP, 0, 0xf),
+                src(ot::INPUT, 1, swz(0, 1, 0, 0)),
+                src(ot::RESOURCE, 1, XYZW),
+                slot(ot::SAMPLER, 0),
+            ],
+        )
         // Alpha test: discard if r0.w < cb2[0].x.
-        .op(op::LT, &[dst(ot::TEMP, 1, 0b0001), sel(ot::TEMP, 0, 3), vec![2 | 2 << 2 | u32::from(ot::CONSTANT_BUFFER) << 12 | 2 << 20, 2, 0]])
+        .op(
+            op::LT,
+            &[
+                dst(ot::TEMP, 1, 0b0001),
+                sel(ot::TEMP, 0, 3),
+                vec![
+                    2 | 2 << 2 | u32::from(ot::CONSTANT_BUFFER) << 12 | 2 << 20,
+                    2,
+                    0,
+                ],
+            ],
+        )
         .inst(op::DISCARD, NONZERO, &[sel(ot::TEMP, 1, 0)], &[])
         // Loop four times, accumulating cb2[i + 1] into r2.
         .op(op::MOV, &[dst(ot::TEMP, 2, 0xf), imm4([0.0; 4])])
         .op(op::MOV, &[dst(ot::TEMP, 1, 0b0010), imm1(0)])
         .op(op::LOOP, &[])
-        .op(op::IGE, &[dst(ot::TEMP, 1, 0b0100), sel(ot::TEMP, 1, 1), imm1(3)])
+        .op(
+            op::IGE,
+            &[dst(ot::TEMP, 1, 0b0100), sel(ot::TEMP, 1, 1), imm1(3)],
+        )
         .inst(op::BREAKC, NONZERO, &[sel(ot::TEMP, 1, 2)], &[])
-        .op(op::ADD, &[dst(ot::TEMP, 2, 0xf), src(ot::TEMP, 2, XYZW), cb_rel(2, 1, 1, 1, XYZW)])
-        .op(op::IADD, &[dst(ot::TEMP, 1, 0b0010), sel(ot::TEMP, 1, 1), imm1(1)])
+        .op(
+            op::ADD,
+            &[
+                dst(ot::TEMP, 2, 0xf),
+                src(ot::TEMP, 2, XYZW),
+                cb_rel(2, 1, 1, 1, XYZW),
+            ],
+        )
+        .op(
+            op::IADD,
+            &[dst(ot::TEMP, 1, 0b0010), sel(ot::TEMP, 1, 1), imm1(1)],
+        )
         .op(op::ENDLOOP, &[])
         // switch on an integer: case 0 → red, case 1/2 → green, default → keep.
         .op(op::FTOI, &[dst(ot::TEMP, 1, 0b0001), sel(ot::INPUT, 1, 0)])
         .op(op::SWITCH, &[sel(ot::TEMP, 1, 0)])
         .op(op::CASE, &[imm1(0)])
-        .op(op::MOV, &[dst(ot::TEMP, 2, 0b0111), imm4([1.0, 0.0, 0.0, 0.0])])
+        .op(
+            op::MOV,
+            &[dst(ot::TEMP, 2, 0b0111), imm4([1.0, 0.0, 0.0, 0.0])],
+        )
         .op(op::BREAK, &[])
         .op(op::CASE, &[imm1(1)])
         .op(op::CASE, &[imm1(2)])
-        .op(op::MOV, &[dst(ot::TEMP, 2, 0b0111), imm4([0.0, 1.0, 0.0, 0.0])])
+        .op(
+            op::MOV,
+            &[dst(ot::TEMP, 2, 0b0111), imm4([0.0, 1.0, 0.0, 0.0])],
+        )
         .op(op::BREAK, &[])
         .op(op::DEFAULT, &[])
         .op(op::BREAK, &[])
         .op(op::ENDSWITCH, &[])
         .inst(op::IF, NONZERO, &[sel(ot::TEMP, 1, 0)], &[])
-        .op(op::MUL, &[dst(ot::TEMP, 0, 0b0111), src(ot::TEMP, 0, XYZW), src(ot::TEMP, 2, XYZW)])
+        .op(
+            op::MUL,
+            &[
+                dst(ot::TEMP, 0, 0b0111),
+                src(ot::TEMP, 0, XYZW),
+                src(ot::TEMP, 2, XYZW),
+            ],
+        )
         .op(op::ELSE, &[])
-        .op(op::DERIV_RTX_FINE, &[dst(ot::TEMP, 0, 0b0001), sel(ot::TEMP, 0, 0)])
+        .op(
+            op::DERIV_RTX_FINE,
+            &[dst(ot::TEMP, 0, 0b0001), sel(ot::TEMP, 0, 0)],
+        )
         .op(op::ENDIF, &[])
-        .inst(op::MOV, SATURATE, &[dst(ot::OUTPUT, 0, 0xf), src(ot::TEMP, 0, XYZW)], &[])
+        .inst(
+            op::MOV,
+            SATURATE,
+            &[dst(ot::OUTPUT, 0, 0xf), src(ot::TEMP, 0, XYZW)],
+            &[],
+        )
         .op(op::MOV, &[dst(ot::OUTPUT, 1, 0xf), src(ot::INPUT, 0, XYZW)])
         .op(op::RET, &[]);
     shader(
         Stage::Pixel,
-        &[("SV_POSITION", 0, POSITION_SV, 0, 0xf), ("TEXCOORD", 0, 0, 1, 0b0011)],
-        &[("SV_TARGET", 0, TARGET_SV, 0, 0xf), ("SV_TARGET", 1, TARGET_SV, 1, 0xf)],
+        &[
+            ("SV_POSITION", 0, POSITION_SV, 0, 0xf),
+            ("TEXCOORD", 0, 0, 1, 0b0011),
+        ],
+        &[
+            ("SV_TARGET", 0, TARGET_SV, 0, 0xf),
+            ("SV_TARGET", 1, TARGET_SV, 1, 0xf),
+        ],
         &p,
     )
 }
@@ -273,7 +396,10 @@ fn pixel_shader_translates_and_validates() {
 
 #[test]
 fn pair_links_varyings_and_bindings() {
-    let opts = Options { color_targets: 2, ..Options::default() };
+    let opts = Options {
+        color_targets: 2,
+        ..Options::default()
+    };
     let t = translate_pair(&vertex_shader(), &pixel_shader(), &opts).unwrap();
     validate(&t);
     let mut slots: Vec<_> = t.bindings.iter().map(|b| b.binding).collect();
@@ -317,7 +443,10 @@ fn pixel_input_may_sit_in_other_lanes_than_the_vertex_output() {
     let register = input.register;
     let t = translate_pair(&vs, &ps, &Options::default()).unwrap();
     validate(&t);
-    let set = |lane: &str| t.source.contains(&format!("ps_v{register}.{lane} = bitcast<u32>(i.l"));
+    let set = |lane: &str| {
+        t.source
+            .contains(&format!("ps_v{register}.{lane} = bitcast<u32>(i.l"))
+    };
     assert!(set("z") && !set("x"), "{}", t.source);
 }
 
@@ -346,16 +475,27 @@ fn options_resize_cbuffers_and_linearize_output() {
     let t = translate_pair(&vertex_shader(), &pixel_shader(), &opts).unwrap();
     validate(&t);
     assert!(t.source.contains("srgb_to_linear(c0.rgb)"));
-    assert!(t.source.contains("var<uniform> vs_cb0: array<vec4<u32>, 8>"));
+    assert!(
+        t.source
+            .contains("var<uniform> vs_cb0: array<vec4<u32>, 8>")
+    );
 }
 
 #[test]
 fn long_programs_are_split_and_keep_their_flow_control() {
     let mut p = Program::default();
-    p.op(op::DCL_OUTPUT, &[dst(ot::OUTPUT, 0, 0xf)]).inst(op::DCL_TEMPS, 0, &[], &[1]);
+    p.op(op::DCL_OUTPUT, &[dst(ot::OUTPUT, 0, 0xf)])
+        .inst(op::DCL_TEMPS, 0, &[], &[1]);
     let add = |p: &mut Program, times: usize| {
         for _ in 0..times {
-            p.op(op::ADD, &[dst(ot::TEMP, 0, 0xf), src(ot::TEMP, 0, XYZW), imm4([1.0; 4])]);
+            p.op(
+                op::ADD,
+                &[
+                    dst(ot::TEMP, 0, 0xf),
+                    src(ot::TEMP, 0, XYZW),
+                    imm4([1.0; 4]),
+                ],
+            );
         }
     };
     add(&mut p, 3 * PART_LEN);
@@ -364,7 +504,12 @@ fn long_programs_are_split_and_keep_their_flow_control() {
     p.op(op::RET, &[]).op(op::ENDIF, &[]);
     add(&mut p, SHORT_PART_LEN);
     p.op(op::RET, &[]);
-    let ps = shader(Stage::Pixel, &[], &[("SV_TARGET", 0, TARGET_SV, 0, 0xf)], &p);
+    let ps = shader(
+        Stage::Pixel,
+        &[],
+        &[("SV_TARGET", 0, TARGET_SV, 0, 0xf)],
+        &p,
+    );
     let t = translate_single(&ps, &Options::default()).unwrap();
     validate(&t);
 
@@ -372,13 +517,22 @@ fn long_programs_are_split_and_keep_their_flow_control() {
     let (parts, rest): (Vec<_>, Vec<_>) =
         functions.partition(|f| f.starts_with("ps_body") && !f.starts_with("ps_body("));
     let adds = |f: &str| f.lines().filter(|l| l.contains(" + ")).count();
-    assert!(parts.iter().all(|f| adds(f) <= PART_LEN && !f.contains("return")));
+    assert!(
+        parts
+            .iter()
+            .all(|f| adds(f) <= PART_LEN && !f.contains("return"))
+    );
     let body = rest.iter().find(|f| f.starts_with("ps_body(")).unwrap();
     // At most a short run before each of the three instructions with flow control.
     assert!(body.contains("return;") && adds(body) < 3 * SHORT_PART_LEN);
     // Nothing is lost, and all parts are called in order.
     let all: usize = parts.iter().map(|f| adds(f)).sum::<usize>() + adds(body);
     assert_eq!(all, 4 * PART_LEN + 1 + SHORT_PART_LEN);
-    let calls: Vec<_> = (0..parts.len()).map(|i| body.find(&format!("ps_body{i}();"))).collect();
-    assert!(calls.iter().all(Option::is_some) && calls.is_sorted(), "{body}");
+    let calls: Vec<_> = (0..parts.len())
+        .map(|i| body.find(&format!("ps_body{i}();")))
+        .collect();
+    assert!(
+        calls.iter().all(Option::is_some) && calls.is_sorted(),
+        "{body}"
+    );
 }

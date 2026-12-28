@@ -508,11 +508,21 @@ fn ignores_guard(entry: &BdmEntry) -> bool {
 
 /// Cosine past which a hit comes from behind (0x14148a26c, 105 degrees off
 /// the front).
-const FROM_BEHIND: f32 = 0.258_819;
+pub(crate) const FROM_BEHIND: f32 = 0.258_819;
 
 /// `Mob::vf74` (`0x1400c8bf0`): picks which of the ten BDM sub-entry versions
 /// applies based on the victim's current state, posture, and hit direction.
 fn bdm_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> usize {
+    match pose_state(victim, direction, ignore_guard_status) {
+        // `Mob::vf75`.
+        state if state != state_index::FROM_BEHIND && victim.guards_by_itself() => {
+            state_index::GUARD
+        }
+        state => state,
+    }
+}
+
+fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> usize {
     let flat = Vec3::new(direction.x, 0.0, direction.z).normalize_or_zero();
     let from_behind = flat.dot(victim.facing) > FROM_BEHIND;
     match victim.mob_action.active_invulnerability() {
@@ -1007,7 +1017,7 @@ impl Checksum for HitResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use toki_formats::bac::{BacFile, BacTypeItems};
@@ -1057,6 +1067,10 @@ mod tests {
             out.extend(w.hits.iter().map(|h| (tick, h.clone())));
         }
         out
+    }
+
+    pub(crate) fn state_from_behind(f: &Fighter) -> usize {
+        bdm_state(f, f.facing, false)
     }
 
     #[test]

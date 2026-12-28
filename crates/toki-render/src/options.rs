@@ -11,13 +11,13 @@ use std::f32::consts::FRAC_PI_2;
 
 use toki_formats::ems::{Blend, Sprite};
 
-use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, to_screen};
+use crate::hud::{Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, to_screen};
 use crate::menu::{
     ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, FIELD, GLOW_DISC, GUIDE,
-    Gradient, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT, PLATE,
-    PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE, SELECTED_PLATE,
-    SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, TITLE, VALUE, WINDOW, WINDOW_SIZE,
-    WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
+    Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT,
+    PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE,
+    SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, TITLE, VALUE, WINDOW,
+    WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
 };
 use crate::menu_motion::{Moment, Moves, TITLE_DISC, TITLE_LINE, TITLE_RING};
 
@@ -116,6 +116,8 @@ pub enum Kind {
     /// Rows of which one is chosen. Such a list opens over a select screen,
     /// which shows the title itself.
     Choices,
+    /// Rows with values in a window of its own, in the middle of the screen.
+    Training,
 }
 
 /// The places of a page with rows, on the layout.
@@ -186,6 +188,31 @@ const CHOICES: Form = Form {
     scroll: [590.0, 221.0, 499.0],
 };
 
+/// `POPUP_TRAINING.iggy`. Its window grows with the rows to both sides, so
+/// `first` is where the middle of a single row would be.
+const TRAINING: Form = Form {
+    window: [320.0, 0.0, 680.0],
+    height: 378.0,
+    shown: 10,
+    plate: [377.0, 566.0],
+    light: 282.0,
+    text: 393.3,
+    first: 368.0,
+    value: 790.0,
+    scroll: [0.0; 3],
+};
+const TRAINING_VALUE_WIDTH: f32 = 219.0;
+const TRAINING_ARROWS: [f32; 2] = [673.5, 906.5];
+/// The plate with the window's name: its left end, its size, and how far its
+/// middle is above that of the first row. Then the middle of the name.
+const HEADER_LEFT: f32 = 404.0;
+const HEADER_SIZE: [f32; 2] = [512.0, 64.0];
+const HEADER_RISE: f32 = 55.0;
+const HEADER_TEXT: f32 = 660.0;
+const HEADER_TEXT_SIZE: f32 = 23.1;
+const HEADER_TEXT_COLOR: [f32; 4] = [0.17, 0.17, 0.17, 1.0];
+const HEADER_COLOR: Gradient = [[0.95, 0.96, 0.98, 1.0], [0.8, 0.84, 0.9, 1.0]];
+
 impl Kind {
     fn form(self) -> Option<&'static Form> {
         match self {
@@ -193,6 +220,7 @@ impl Kind {
             Self::Values => Some(&VALUES),
             Self::Buttons => Some(&BUTTONS),
             Self::Choices => Some(&CHOICES),
+            Self::Training => Some(&TRAINING),
         }
     }
 
@@ -343,6 +371,30 @@ impl Options {
         self.kind == Kind::Choices
     }
 
+    /// What the page keeps to on a screen of another shape than the layout.
+    pub(crate) fn side(&self) -> Side {
+        match self.kind {
+            Kind::Training => Side::Center,
+            _ => SIDE,
+        }
+    }
+
+    fn line(
+        &self,
+        text: &str,
+        [x, y]: [f32; 2],
+        align: Align,
+        size: f32,
+        color: [f32; 4],
+    ) -> HudText {
+        let side = self.side();
+        let place = HudPlace::Layout { side, x, y, align };
+        HudText {
+            place,
+            ..line(text, [x, y], align, size, color)
+        }
+    }
+
     /// The rows in view with the middle of each.
     fn in_view(&self) -> impl Iterator<Item = (usize, &Row, f32)> {
         let above = self.kind.above();
@@ -370,8 +422,15 @@ impl Options {
     }
 
     fn first_middle(&self, form: &Form) -> f32 {
-        let is_risen = self.kind == Kind::Values && self.is_full(form);
-        form.first - if is_risen { FULL_RISE } else { 0.0 }
+        match self.kind {
+            Kind::Values if self.is_full(form) => form.first - FULL_RISE,
+            // The middle of all rows stays where it is.
+            Kind::Training => {
+                let above = self.count().min(form.shown).saturating_sub(1);
+                form.first - above as f32 * ROW_STEP / 2.0
+            }
+            _ => form.first,
+        }
     }
 
     /// The window's picture: left, top, width and height.
@@ -382,6 +441,10 @@ impl Options {
             false => width,
         };
         let height = form.height + self.count().min(form.shown) as f32 * ROW_STEP;
+        let top = match self.kind {
+            Kind::Training => (LAYOUT_HEIGHT - height) / 2.0,
+            _ => top,
+        };
         [left, top, width, height]
     }
 
@@ -397,6 +460,7 @@ impl Options {
     fn value(&self, form: &Form, row: usize) -> [f32; 2] {
         match row < self.kind.above() {
             true => DEVICE_VALUE,
+            false if self.kind == Kind::Training => [form.value, TRAINING_VALUE_WIDTH],
             false => [form.value, VALUE_WIDTH],
         }
     }
@@ -412,6 +476,7 @@ impl Options {
     fn arrows(&self, row: usize) -> [f32; 2] {
         match row < self.kind.above() {
             true => DEVICE_ARROWS,
+            false if self.kind == Kind::Training => TRAINING_ARROWS,
             false => VALUE_ARROWS,
         }
     }
@@ -437,8 +502,8 @@ impl Options {
     /// What is at this place of a screen of `size` pixels.
     pub fn target_at(&self, [x, y]: [f32; 2], size: (u32, u32)) -> Option<Target> {
         let is_in = |[left, top, right, bottom]: Rect| {
-            let [left, top] = to_screen([left, top], SIDE, size);
-            let [right, bottom] = to_screen([right, bottom], SIDE, size);
+            let [left, top] = to_screen([left, top], self.side(), size);
+            let [right, bottom] = to_screen([right, bottom], self.side(), size);
             (left..right).contains(&x) && (top..bottom).contains(&y)
         };
         if let Some(dialog) = &self.dialog {
@@ -496,7 +561,7 @@ impl Options {
             }
             None => PAGE_EDGES[1] - PAGE_STEP,
         };
-        to_screen([x, y], SIDE, size)
+        to_screen([x, y], self.side(), size)
     }
 
     /// The window and its rows, drawn with the game's art.
@@ -517,7 +582,7 @@ impl Options {
                         false => PAGE_PLATE,
                     };
                     let rows = around(y + PAGE_PLATE_DROP, PLATE_SIZE);
-                    sprites.extend(picture(texture, &columns, &rows, SIDE, size));
+                    sprites.extend(picture(texture, &columns, &rows, self.side(), size));
                 }
             }
         }
@@ -534,17 +599,18 @@ impl Options {
     ) {
         let [left, top, width, height] = self.window(form);
         let (texture, top, height) = match height < SMALLEST_LARGE {
+            _ if self.kind == Kind::Training => (WINDOW, top, height),
             true => (WINDOW, top - SHORT_RISE, height + SHORT_HEIGHT),
             false => (LARGE_WINDOW, top, height),
         };
         let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
         let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
-        sprites.extend(picture(texture, &columns, &rows, SIDE, size));
+        sprites.extend(picture(texture, &columns, &rows, self.side(), size));
         if self.kind == Kind::Buttons {
             let [left, top, right, bottom] = FIELD_PLACE;
             let columns = stretched(left, right - left, 32.0, [14.0, 18.0]);
             let rows = stretched(top, bottom - top, 32.0, [14.0, 18.0]);
-            let field = picture(FIELD, &columns, &rows, SIDE, size);
+            let field = picture(FIELD, &columns, &rows, self.side(), size);
             sprites.extend(field.into_iter().map(|sprite| Sprite {
                 colors: [[1.0, 1.0, 1.0, FIELD_ALPHA]; 4],
                 ..sprite
@@ -552,8 +618,14 @@ impl Options {
         }
 
         let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
-            sprites.extend(picture(texture, columns, rows, SIDE, size));
+            sprites.extend(picture(texture, columns, rows, self.side(), size));
         };
+        if self.kind == Kind::Training {
+            let [width, height] = HEADER_SIZE;
+            let columns = part([HEADER_LEFT, HEADER_LEFT + width], [0.0, 1.0]);
+            let y = self.first_middle(form) - HEADER_RISE;
+            draw(HEADER, &columns, &around(y, height));
+        }
         if self.kind == Kind::Buttons {
             let rows = around(PLAYER[1], VALUE_SIZE[1]);
             let left = PLAYER[0] - PLAYER_WIDTH / 2.0;
@@ -586,14 +658,14 @@ impl Options {
             let columns = wide(left, width, PLATE_SIZE, PLATE_STRETCH);
             let [upper, lower] = [[0.0, 0.5], [0.5, 1.0]]
                 .map(|shares| part([y - PLATE_SIZE / 2.0, y + PLATE_SIZE / 2.0], shares));
-            sprites.extend(picture(PLATE, &columns, &upper, SIDE, size));
+            sprites.extend(picture(PLATE, &columns, &upper, self.side(), size));
             if form.light > 0.0 && !is_device {
                 let columns = wide(left, form.light, PLATE_SIZE, [24.0, 32.0]);
-                sprites.extend(picture(PLATE, &columns, &lower, SIDE, size));
+                sprites.extend(picture(PLATE, &columns, &lower, self.side(), size));
             }
             if is_selected {
                 let rows = around(y, PLATE_SIZE);
-                let plate = picture(SELECTED_PLATE, &columns, &rows, SIDE, size);
+                let plate = picture(SELECTED_PLATE, &columns, &rows, self.side(), size);
                 sprites.extend(lit(plate, moves.selected_for));
             }
             self.value_sprites(form, buttons, index, row, y, size, moves, sprites);
@@ -613,7 +685,7 @@ impl Options {
         sprites: &mut Vec<Sprite>,
     ) {
         let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
-            sprites.extend(picture(texture, columns, rows, SIDE, size));
+            sprites.extend(picture(texture, columns, rows, self.side(), size));
         };
         let [middle, width] = self.value(form, index);
         if matches!(row.value, Value::Choice(_) | Value::Bar(..)) {
@@ -631,7 +703,7 @@ impl Options {
                         true => columns.map(|(x, share)| (x, 1.0 - share)),
                         false => columns,
                     };
-                    let arrow = picture(ARROW, &columns, &rows, SIDE, size);
+                    let arrow = picture(ARROW, &columns, &rows, self.side(), size);
                     sprites.extend(arrow.into_iter().map(|sprite| Sprite { fade, ..sprite }));
                 }
             }
@@ -665,8 +737,9 @@ impl Options {
     /// Drawn without the game's art.
     pub(crate) fn plain_sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
         let mut sprites = Vec::new();
+        let side = self.side();
         let mut fill = |rect: Rect, cut: f32, colors: Gradient| {
-            sprites.extend(cut_box(rect, cut, colors, SIDE, size));
+            sprites.extend(cut_box(rect, cut, colors, side, size));
         };
         let colors = |is_selected| if is_selected { SELECTED } else { ITEM };
         let around = |[x, y]: [f32; 2], [width, height]: [f32; 2]| {
@@ -677,9 +750,21 @@ impl Options {
             const EDGE: f32 = 37.0;
             let [left, top, width, height] = self.window(form);
             let window = [left, top, left + width, top + height];
-            let window = grown(window, [-EDGE; 2]);
+            let above = match self.kind {
+                Kind::Training => EDGE + SHORT_RISE,
+                _ => EDGE,
+            };
+            let window = grown(window, [-EDGE, -above]);
             fill(grown(window, [BORDER; 2]), PANEL_CUT, [BORDER_COLOR; 2]);
             fill(window, PANEL_CUT, PANEL);
+            if self.kind == Kind::Training {
+                let y = self.first_middle(form) - HEADER_RISE;
+                fill(
+                    around([HEADER_TEXT, y], [300.0, 34.0]),
+                    ITEM_CUT,
+                    HEADER_COLOR,
+                );
+            }
             if self.kind == Kind::Buttons {
                 fill(FIELD_PLACE, 0.0, [FIELD_COLOR; 2]);
                 fill(around(PLAYER, [PLAYER_WIDTH, 26.0]), ITEM_CUT, PLAYER_COLOR);
@@ -750,24 +835,29 @@ impl Options {
     pub(crate) fn text(&self, buttons: Option<&Buttons>) -> Vec<HudText> {
         let has_art = buttons.is_some();
         let mut text = Vec::new();
+        if self.kind == Kind::Training {
+            let place = [HEADER_TEXT, self.first_middle(&TRAINING) - HEADER_RISE];
+            let (size, color) = (HEADER_TEXT_SIZE, HEADER_TEXT_COLOR);
+            text.push(self.line(self.subtitle, place, Align::Center, size, color));
+        }
         if self.kind == Kind::Buttons {
             let label = "P1 Settings";
-            text.push(line(label, PLAYER, Align::Center, TEXT_SIZE, SELECTED_TEXT));
+            text.push(self.line(label, PLAYER, Align::Center, TEXT_SIZE, SELECTED_TEXT));
         }
         for (index, row, y) in self.in_view() {
             let color = text_color(row.is_on, index == self.selected);
             let Some(form) = self.kind.form() else {
                 let place = [PAGE_TEXT, y];
-                text.push(line(&row.label, place, Align::Left, PAGE_TEXT_SIZE, color));
+                text.push(self.line(&row.label, place, Align::Left, PAGE_TEXT_SIZE, color));
                 continue;
             };
             let place = [form.text, y];
-            text.push(line(&row.label, place, Align::Left, TEXT_SIZE, color));
+            text.push(self.line(&row.label, place, Align::Left, TEXT_SIZE, color));
             let [middle, _] = self.value(form, index);
             // The plate behind a value stays dark.
             let on_plate = text_color(row.is_on, false);
             let mut value = |value: &str, x, color| {
-                text.push(line(value, [x, y], Align::Center, TEXT_SIZE, color));
+                text.push(self.line(value, [x, y], Align::Center, TEXT_SIZE, color));
             };
             match &row.value {
                 Value::Choice(name) => {
@@ -923,6 +1013,7 @@ mod tests {
                 (Kind::Values, 14),
                 (Kind::Buttons, 20),
                 (Kind::Choices, 30),
+                (Kind::Training, 5),
             ] {
                 let mut page = page(kind, count, Value::None);
                 for selected in 0..count {
@@ -989,5 +1080,21 @@ mod tests {
         assert_eq!(height(Kind::Values, 3), 256.0);
         assert_eq!(height(Kind::Buttons, 22), 547.0);
         assert_eq!(height(Kind::Choices, 38), 424.0);
+        assert_eq!(height(Kind::Training, 5), 548.0);
+        assert_eq!(height(Kind::Training, 6), 582.0);
+    }
+
+    #[test]
+    fn the_training_settings_grow_from_the_middle() {
+        // The rows of `POPUP_TRAINING.iggy` with 5 and 6 of them.
+        for (count, first) in [(5, 300.0), (6, 283.0)] {
+            let page = page(Kind::Training, count, Value::Choice("ON"));
+            let y = page.in_view().next().unwrap().2;
+            assert_eq!(y, first);
+            let size = (1280, 720);
+            let at = |x| page.target_at([x, y], size);
+            assert_eq!(at(TRAINING_ARROWS[0]), Some(Target::Before(0)));
+            assert_eq!(at(TRAINING_ARROWS[1]), Some(Target::After(0)));
+        }
     }
 }

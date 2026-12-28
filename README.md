@@ -91,7 +91,7 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Home` | Put the camera back behind player 1 |
 | `Tab` | Switch between the battle camera, the camera for two players on one screen, and the debug free camera |
 | `Alt`+`Enter` or `F11` | Switch between windowed and borderless fullscreen (native) |
-| `Esc` / Start | Pause menu: resume, restart, options, back to the character select, close the game (native) |
+| `Esc` / Start | Pause menu: resume, restart, training settings, options, back to the character select, close the game (native) |
 
 In the character select, the arrows, `W` `A` `S` `D` or the D-pad choose, `Q` / `E`, LB / RB or `Shift` with the
 mouse wheel change the costume, `X` shows the skills, and `R` / Y picks at random. The right stick, or dragging the

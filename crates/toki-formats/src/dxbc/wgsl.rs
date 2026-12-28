@@ -105,9 +105,16 @@ pub enum TextureDim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceKind {
     /// A constant buffer of `size` bytes (a multiple of 16).
-    Uniform { size: u32 },
-    Texture { dim: TextureDim, sample: TextureSample },
-    Sampler { comparison: bool },
+    Uniform {
+        size: u32,
+    },
+    Texture {
+        dim: TextureDim,
+        sample: TextureSample,
+    },
+    Sampler {
+        comparison: bool,
+    },
 }
 
 /// One resource the generated module declares in bind group 0.
@@ -152,7 +159,9 @@ pub fn translate_pair(vs: &Shader, ps: &Shader, opts: &Options) -> Result<Transl
     let ps_interp = pixel_interpolation(ps);
     let varyings = Varyings::build(&vs.outputs, &ps.inputs, &ps_interp)?;
     let mut out = String::new();
-    out.push_str("// Translated at load time from Direct3D 11 bytecode by toki-formats::dxbc::wgsl.\n");
+    out.push_str(
+        "// Translated at load time from Direct3D 11 bytecode by toki-formats::dxbc::wgsl.\n",
+    );
     out.push_str("diagnostic(off, derivative_uniformity);\n\n");
 
     let mut bindings = Vec::new();
@@ -291,7 +300,9 @@ impl Varyings {
             let ps = ps_in.iter().find(|p| key(p) == key(e));
             let (first, count) = mask_span(e.mask);
             let component_type = ps.map(|p| p.component_type).unwrap_or(e.component_type);
-            let mode = ps.and_then(|p| ps_interp.get(&p.register).copied()).unwrap_or(2);
+            let mode = ps
+                .and_then(|p| ps_interp.get(&p.register).copied())
+                .unwrap_or(2);
             let interpolation = interpolation_attr(mode, component_type);
             list.push(Varying {
                 semantic: e.semantic.to_ascii_uppercase(),
@@ -358,7 +369,11 @@ fn copy_into_register(out: &mut String, reg: &str, field: &str, first: u32, coun
         } else {
             format!("{field}.{}", LANES[k as usize])
         };
-        let src = if comp == 1 { src } else { format!("bitcast<u32>({src})") };
+        let src = if comp == 1 {
+            src
+        } else {
+            format!("bitcast<u32>({src})")
+        };
         let _ = writeln!(out, "    {reg}.{lane} = {src};");
     }
 }
@@ -438,12 +453,21 @@ fn write_vertex_entry(
     let mut wrote_position = false;
     for e in &vs.outputs {
         if e.system_value == 1 {
-            let _ = writeln!(out, "    o.position = bitcast<vec4<f32>>(vs_o{});", e.register);
+            let _ = writeln!(
+                out,
+                "    o.position = bitcast<vec4<f32>>(vs_o{});",
+                e.register
+            );
             wrote_position = true;
         } else if is_system_value(e) {
             continue;
         } else if let Some(v) = varyings.find(e) {
-            let value = read_from_register(&format!("vs_o{}", e.register), v.first, v.count, v.component_type);
+            let value = read_from_register(
+                &format!("vs_o{}", e.register),
+                v.first,
+                v.count,
+                v.component_type,
+            );
             let _ = writeln!(out, "    o.l{} = {value};", v.location);
         }
     }
@@ -455,7 +479,11 @@ fn write_vertex_entry(
             .filter(|_| v.component_type == 3);
         let value = given.map_or_else(String::new, |(_, _, value)| {
             let parts = &value[v.first as usize..(v.first + v.count) as usize];
-            parts.iter().map(|x| float_literal(x.to_bits())).collect::<Vec<_>>().join(", ")
+            parts
+                .iter()
+                .map(|x| float_literal(x.to_bits()))
+                .collect::<Vec<_>>()
+                .join(", ")
         });
         let _ = writeln!(out, "    o.l{} = {}({value});", v.location, v.ty);
     }
@@ -488,7 +516,11 @@ fn write_pixel_entry(
         let v = varyings
             .find(e)
             .ok_or_else(|| TranslateError(format!("no varying for {}", e.semantic)))?;
-        let _ = writeln!(out, "    @location({}) {}l{}: {},", v.location, v.interpolation, v.location, v.ty);
+        let _ = writeln!(
+            out,
+            "    @location({}) {}l{}: {},",
+            v.location, v.interpolation, v.location, v.ty
+        );
     }
     out.push_str("};\n\n");
 
@@ -500,7 +532,13 @@ fn write_pixel_entry(
     let depth = t.writes_depth;
     out.push_str("struct PsOut {\n");
     for e in &targets {
-        let _ = writeln!(out, "    @location({}) c{}: vec4<{}>,", e.semantic_index, e.semantic_index, scalar_type(e.component_type));
+        let _ = writeln!(
+            out,
+            "    @location({}) c{}: vec4<{}>,",
+            e.semantic_index,
+            e.semantic_index,
+            scalar_type(e.component_type)
+        );
     }
     if depth {
         out.push_str("    @builtin(frag_depth) depth: f32,\n");
@@ -525,7 +563,14 @@ fn write_pixel_entry(
                 // where the vertex shader writes it.
                 let (first, count) = mask_span(e.mask);
                 let first = if count == v.count { first } else { v.first };
-                copy_into_register(out, &reg, &format!("i.l{}", v.location), first, v.count, v.component_type);
+                copy_into_register(
+                    out,
+                    &reg,
+                    &format!("i.l{}", v.location),
+                    first,
+                    v.count,
+                    v.component_type,
+                );
             }
             // SV_Position: D3D's w is clip w, WGSL's is its reciprocal.
             1 => {
@@ -537,16 +582,28 @@ fn write_pixel_entry(
             // SV_IsFrontFace.
             9 => {
                 let (first, _) = mask_span(e.mask);
-                let _ = writeln!(out, "    {reg}.{} = select(0u, 0xffffffffu, i.front_facing);", LANES[first as usize]);
+                let _ = writeln!(
+                    out,
+                    "    {reg}.{} = select(0u, 0xffffffffu, i.front_facing);",
+                    LANES[first as usize]
+                );
             }
             sv => return err(format!("pixel input system value {sv} ({})", e.semantic)),
         }
     }
     out.push_str("    ps_body();\n    var o: PsOut;\n");
     for e in &targets {
-        let value = format!("bitcast<vec4<{}>>(ps_o{})", scalar_type(e.component_type), e.register);
+        let value = format!(
+            "bitcast<vec4<{}>>(ps_o{})",
+            scalar_type(e.component_type),
+            e.register
+        );
         if opts.linearize_target0 && e.semantic_index == 0 && e.component_type == 3 {
-            let _ = writeln!(out, "    let c{0} = {value};\n    o.c{0} = vec4<f32>(srgb_to_linear(c{0}.rgb), c{0}.a);", e.semantic_index);
+            let _ = writeln!(
+                out,
+                "    let c{0} = {value};\n    o.c{0} = vec4<f32>(srgb_to_linear(c{0}.rgb), c{0}.a);",
+                e.semantic_index
+            );
         } else {
             let _ = writeln!(out, "    o.c{} = {value};", e.semantic_index);
         }
@@ -581,12 +638,21 @@ impl Ty {
 fn is_flow_control(opcode: u16) -> bool {
     matches!(
         opcode,
-        op::IF | op::ELSE | op::ENDIF
-            | op::LOOP | op::ENDLOOP
-            | op::BREAK | op::BREAKC
-            | op::CONTINUE | op::CONTINUEC
-            | op::RET | op::RETC
-            | op::SWITCH | op::CASE | op::DEFAULT | op::ENDSWITCH
+        op::IF
+            | op::ELSE
+            | op::ENDIF
+            | op::LOOP
+            | op::ENDLOOP
+            | op::BREAK
+            | op::BREAKC
+            | op::CONTINUE
+            | op::CONTINUEC
+            | op::RET
+            | op::RETC
+            | op::SWITCH
+            | op::CASE
+            | op::DEFAULT
+            | op::ENDSWITCH
     )
 }
 
@@ -605,7 +671,11 @@ struct StageInfo {
 enum Block {
     If,
     Loop,
-    Switch { open: bool, labels: Vec<String>, has_default: bool },
+    Switch {
+        open: bool,
+        labels: Vec<String>,
+        has_default: bool,
+    },
 }
 
 struct StageWriter<'a> {
@@ -681,11 +751,15 @@ impl<'a> StageWriter<'a> {
                         let reflected = cb.map(|c| c.size.div_ceil(16)).unwrap_or(0);
                         let wanted = cb
                             .and_then(|c| {
-                                self.opts.min_cbuffer_rows.iter().find(|(n, _)| *n == c.name)
+                                self.opts
+                                    .min_cbuffer_rows
+                                    .iter()
+                                    .find(|(n, _)| *n == c.name)
                             })
                             .map(|&(_, rows)| rows)
                             .unwrap_or(0);
-                        self.cbuffers.insert(slot, size.max(reflected).max(wanted).max(1));
+                        self.cbuffers
+                            .insert(slot, size.max(reflected).max(wanted).max(1));
                     } else {
                         return err("constant buffer declaration without immediate slot");
                     }
@@ -728,7 +802,8 @@ impl<'a> StageWriter<'a> {
                     let r = reg().unwrap_or(0);
                     self.inputs.insert(r);
                     if self.shader.stage == Stage::Vertex {
-                        self.input_svs.push((r, i.extra.first().copied().unwrap_or(0)));
+                        self.input_svs
+                            .push((r, i.extra.first().copied().unwrap_or(0)));
                     }
                 }
                 op::DCL_OUTPUT | op::DCL_OUTPUT_SIV | op::DCL_OUTPUT_SGV => {
@@ -758,7 +833,9 @@ impl<'a> StageWriter<'a> {
         }
         for s in &compare_samplers {
             if plain_samplers.contains(s) {
-                return err(format!("sampler s{s} used for both compare and plain sampling"));
+                return err(format!(
+                    "sampler s{s} used for both compare and plain sampling"
+                ));
             }
             self.samplers.insert(*s, true);
         }
@@ -825,7 +902,10 @@ impl<'a> StageWriter<'a> {
                 binding,
                 stage,
                 register: slot,
-                name: self.shader.binding_name(BindingKind::Texture, slot).map(str::to_owned),
+                name: self
+                    .shader
+                    .binding_name(BindingKind::Texture, slot)
+                    .map(str::to_owned),
                 kind: ResourceKind::Texture {
                     dim: decl.dim,
                     sample: decl.sample,
@@ -834,13 +914,20 @@ impl<'a> StageWriter<'a> {
         }
         for (&slot, &comparison) in &self.samplers {
             let binding = samp_base + slot;
-            let ty = if comparison { "sampler_comparison" } else { "sampler" };
+            let ty = if comparison {
+                "sampler_comparison"
+            } else {
+                "sampler"
+            };
             let _ = writeln!(out, "@group(0) @binding({binding}) var {p}s{slot}: {ty};");
             bindings.push(ResourceBinding {
                 binding,
                 stage,
                 register: slot,
-                name: self.shader.binding_name(BindingKind::Sampler, slot).map(str::to_owned),
+                name: self
+                    .shader
+                    .binding_name(BindingKind::Sampler, slot)
+                    .map(str::to_owned),
                 kind: ResourceKind::Sampler { comparison },
             });
         }
@@ -867,7 +954,9 @@ impl<'a> StageWriter<'a> {
                 self.shader
                     .outputs
                     .iter()
-                    .filter(|e| e.system_value != 65 && !e.semantic.eq_ignore_ascii_case("SV_DEPTH"))
+                    .filter(|e| {
+                        e.system_value != 65 && !e.semantic.eq_ignore_ascii_case("SV_DEPTH")
+                    })
                     .map(|e| e.register),
             )
             .collect();
@@ -882,7 +971,11 @@ impl<'a> StageWriter<'a> {
         let instructions = &self.shader.instructions;
         for inst in instructions {
             let is_flow_control = is_flow_control(inst.opcode);
-            let longest = if is_flow_control { SHORT_PART_LEN } else { PART_LEN };
+            let longest = if is_flow_control {
+                SHORT_PART_LEN
+            } else {
+                PART_LEN
+            };
             if self.run_len >= longest {
                 self.move_run_to_part();
             }
@@ -1000,7 +1093,10 @@ impl<'a> StageWriter<'a> {
     fn swizzle(o: &Operand) -> String {
         match o.components {
             Components::Swizzle(s) if s != [0, 1, 2, 3] => {
-                format!(".{}", s.iter().map(|&c| LANES[c as usize]).collect::<String>())
+                format!(
+                    ".{}",
+                    s.iter().map(|&c| LANES[c as usize]).collect::<String>()
+                )
             }
             Components::Select(c) => {
                 let l = LANES[c as usize];
@@ -1024,8 +1120,10 @@ impl<'a> StageWriter<'a> {
                     format!("vec4<f32>({})", parts.join(", "))
                 }
                 Ty::I => {
-                    let parts: Vec<String> = vals.iter().map(|&v| format!("{}i", v as i32)).collect();
-                    format!("vec4<i32>({})", parts.join(", ")).replace("-2147483648i", "i32(-2147483647 - 1)")
+                    let parts: Vec<String> =
+                        vals.iter().map(|&v| format!("{}i", v as i32)).collect();
+                    format!("vec4<i32>({})", parts.join(", "))
+                        .replace("-2147483648i", "i32(-2147483647 - 1)")
                 }
                 Ty::U => {
                     let parts: Vec<String> = vals.iter().map(|&v| format!("{v}u")).collect();
@@ -1083,11 +1181,11 @@ impl<'a> StageWriter<'a> {
         if dst.ty == ot::OUTPUT && self.shader.stage == Stage::Pixel {
             // Drop writes to render targets the pass does not have.
             if let Some(reg) = dst.reg() {
-                let is_dropped = self
-                    .shader
-                    .outputs
-                    .iter()
-                    .any(|e| e.register == reg && e.system_value == 64 && e.semantic_index >= self.opts.color_targets);
+                let is_dropped = self.shader.outputs.iter().any(|e| {
+                    e.register == reg
+                        && e.system_value == 64
+                        && e.semantic_index >= self.opts.color_targets
+                });
                 if is_dropped {
                     return Ok(());
                 }
@@ -1150,7 +1248,9 @@ impl<'a> StageWriter<'a> {
                 w.src(&o[2], t)?
             ))
         };
-        let un = |w: &Self, f: &str, t: Ty| -> Result<String> { Ok(format!("{f}({})", w.src(&o[1], t)?)) };
+        let un = |w: &Self, f: &str, t: Ty| -> Result<String> {
+            Ok(format!("{f}({})", w.src(&o[1], t)?))
+        };
 
         match inst.opcode {
             op::DCL_RESOURCE
@@ -1177,47 +1277,134 @@ impl<'a> StageWriter<'a> {
             }
 
             // Float arithmetic.
-            op::ADD => { self.ops(inst, 3)?; let v = bin(self, &|a, b| format!("({a} + {b})"), F)?; self.store(&o[0], v, F, sat)?; }
-            op::MUL => { self.ops(inst, 3)?; let v = bin(self, &|a, b| format!("({a} * {b})"), F)?; self.store(&o[0], v, F, sat)?; }
-            op::DIV => { self.ops(inst, 3)?; let v = bin(self, &|a, b| format!("({a} / {b})"), F)?; self.store(&o[0], v, F, sat)?; }
-            op::MIN => { self.ops(inst, 3)?; let v = bin(self, &|a, b| format!("min({a}, {b})"), F)?; self.store(&o[0], v, F, sat)?; }
-            op::MAX => { self.ops(inst, 3)?; let v = bin(self, &|a, b| format!("max({a}, {b})"), F)?; self.store(&o[0], v, F, sat)?; }
+            op::ADD => {
+                self.ops(inst, 3)?;
+                let v = bin(self, &|a, b| format!("({a} + {b})"), F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::MUL => {
+                self.ops(inst, 3)?;
+                let v = bin(self, &|a, b| format!("({a} * {b})"), F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::DIV => {
+                self.ops(inst, 3)?;
+                let v = bin(self, &|a, b| format!("({a} / {b})"), F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::MIN => {
+                self.ops(inst, 3)?;
+                let v = bin(self, &|a, b| format!("min({a}, {b})"), F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::MAX => {
+                self.ops(inst, 3)?;
+                let v = bin(self, &|a, b| format!("max({a}, {b})"), F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
             op::MAD => {
                 self.ops(inst, 4)?;
-                let v = format!("({} * {} + {})", self.src(&o[1], F)?, self.src(&o[2], F)?, self.src(&o[3], F)?);
+                let v = format!(
+                    "({} * {} + {})",
+                    self.src(&o[1], F)?,
+                    self.src(&o[2], F)?,
+                    self.src(&o[3], F)?
+                );
                 self.store(&o[0], v, F, sat)?;
             }
             op::DP2 | op::DP3 | op::DP4 => {
                 self.ops(inst, 3)?;
-                let lanes = match inst.opcode { op::DP2 => "xy", op::DP3 => "xyz", _ => "" };
+                let lanes = match inst.opcode {
+                    op::DP2 => "xy",
+                    op::DP3 => "xyz",
+                    _ => "",
+                };
                 let (a, b) = (self.src(&o[1], F)?, self.src(&o[2], F)?);
-                let d = if lanes.is_empty() { format!("dot({a}, {b})") } else { format!("dot({a}.{lanes}, {b}.{lanes})") };
+                let d = if lanes.is_empty() {
+                    format!("dot({a}, {b})")
+                } else {
+                    format!("dot({a}.{lanes}, {b}.{lanes})")
+                };
                 self.store(&o[0], format!("vec4<f32>({d})"), F, sat)?;
             }
-            op::EXP => { let v = un(self, "exp2", F)?; self.store(&o[0], v, F, sat)?; }
-            op::LOG => { let v = un(self, "log2", F)?; self.store(&o[0], v, F, sat)?; }
-            op::RSQ => { let v = un(self, "inverseSqrt", F)?; self.store(&o[0], v, F, sat)?; }
-            op::SQRT => { let v = un(self, "sqrt", F)?; self.store(&o[0], v, F, sat)?; }
-            op::FRC => { let v = un(self, "fract", F)?; self.store(&o[0], v, F, sat)?; }
-            op::ROUND_NE => { let v = un(self, "round", F)?; self.store(&o[0], v, F, sat)?; }
-            op::ROUND_NI => { let v = un(self, "floor", F)?; self.store(&o[0], v, F, sat)?; }
-            op::ROUND_PI => { let v = un(self, "ceil", F)?; self.store(&o[0], v, F, sat)?; }
-            op::ROUND_Z => { let v = un(self, "trunc", F)?; self.store(&o[0], v, F, sat)?; }
-            op::RCP => { let v = format!("(vec4<f32>(1.0) / {})", self.src(&o[1], F)?); self.store(&o[0], v, F, sat)?; }
-            op::DERIV_RTX | op::DERIV_RTX_COARSE => { let v = un(self, "dpdx", F)?; self.store(&o[0], v, F, sat)?; }
-            op::DERIV_RTY | op::DERIV_RTY_COARSE => { let v = un(self, "dpdy", F)?; self.store(&o[0], v, F, sat)?; }
-            op::DERIV_RTX_FINE => { let v = un(self, "dpdxFine", F)?; self.store(&o[0], v, F, sat)?; }
-            op::DERIV_RTY_FINE => { let v = un(self, "dpdyFine", F)?; self.store(&o[0], v, F, sat)?; }
+            op::EXP => {
+                let v = un(self, "exp2", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::LOG => {
+                let v = un(self, "log2", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::RSQ => {
+                let v = un(self, "inverseSqrt", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::SQRT => {
+                let v = un(self, "sqrt", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::FRC => {
+                let v = un(self, "fract", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::ROUND_NE => {
+                let v = un(self, "round", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::ROUND_NI => {
+                let v = un(self, "floor", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::ROUND_PI => {
+                let v = un(self, "ceil", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::ROUND_Z => {
+                let v = un(self, "trunc", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::RCP => {
+                let v = format!("(vec4<f32>(1.0) / {})", self.src(&o[1], F)?);
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::DERIV_RTX | op::DERIV_RTX_COARSE => {
+                let v = un(self, "dpdx", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::DERIV_RTY | op::DERIV_RTY_COARSE => {
+                let v = un(self, "dpdy", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::DERIV_RTX_FINE => {
+                let v = un(self, "dpdxFine", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::DERIV_RTY_FINE => {
+                let v = un(self, "dpdyFine", F)?;
+                self.store(&o[0], v, F, sat)?;
+            }
             op::SINCOS => {
                 self.ops(inst, 3)?;
                 let a = self.src(&o[2], F)?;
                 self.store(&o[0], format!("sin({a})"), F, sat)?;
                 self.store(&o[1], format!("cos({a})"), F, sat)?;
             }
-            op::EQ => { let v = cmp(self, "==", F)?; self.store(&o[0], v, U, false)?; }
-            op::NE => { let v = cmp(self, "!=", F)?; self.store(&o[0], v, U, false)?; }
-            op::LT => { let v = cmp(self, "<", F)?; self.store(&o[0], v, U, false)?; }
-            op::GE => { let v = cmp(self, ">=", F)?; self.store(&o[0], v, U, false)?; }
+            op::EQ => {
+                let v = cmp(self, "==", F)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::NE => {
+                let v = cmp(self, "!=", F)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::LT => {
+                let v = cmp(self, "<", F)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::GE => {
+                let v = cmp(self, ">=", F)?;
+                self.store(&o[0], v, U, false)?;
+            }
 
             // Moves.
             op::MOV => {
@@ -1234,25 +1421,46 @@ impl<'a> StageWriter<'a> {
                 self.ops(inst, 4)?;
                 let c = self.src(&o[1], U)?;
                 if sat || o[2].modifier != Modifier::None || o[3].modifier != Modifier::None {
-                    let v = format!("select({}, {}, {c} != vec4<u32>(0u))", self.src(&o[3], F)?, self.src(&o[2], F)?);
+                    let v = format!(
+                        "select({}, {}, {c} != vec4<u32>(0u))",
+                        self.src(&o[3], F)?,
+                        self.src(&o[2], F)?
+                    );
                     self.store(&o[0], v, F, sat)?;
                 } else {
-                    let v = format!("select({}, {}, {c} != vec4<u32>(0u))", self.src(&o[3], U)?, self.src(&o[2], U)?);
+                    let v = format!(
+                        "select({}, {}, {c} != vec4<u32>(0u))",
+                        self.src(&o[3], U)?,
+                        self.src(&o[2], U)?
+                    );
                     self.store(&o[0], v, U, false)?;
                 }
             }
             op::SWAPC => return err("swapc"),
 
             // Integer arithmetic and bit operations.
-            op::IADD => { let v = bin(self, &|a, b| format!("({a} + {b})"), I)?; self.store(&o[0], v, I, false)?; }
+            op::IADD => {
+                let v = bin(self, &|a, b| format!("({a} + {b})"), I)?;
+                self.store(&o[0], v, I, false)?;
+            }
             op::IMAD => {
                 self.ops(inst, 4)?;
-                let v = format!("({} * {} + {})", self.src(&o[1], I)?, self.src(&o[2], I)?, self.src(&o[3], I)?);
+                let v = format!(
+                    "({} * {} + {})",
+                    self.src(&o[1], I)?,
+                    self.src(&o[2], I)?,
+                    self.src(&o[3], I)?
+                );
                 self.store(&o[0], v, I, false)?;
             }
             op::UMAD => {
                 self.ops(inst, 4)?;
-                let v = format!("({} * {} + {})", self.src(&o[1], U)?, self.src(&o[2], U)?, self.src(&o[3], U)?);
+                let v = format!(
+                    "({} * {} + {})",
+                    self.src(&o[1], U)?,
+                    self.src(&o[2], U)?,
+                    self.src(&o[3], U)?
+                );
                 self.store(&o[0], v, U, false)?;
             }
             op::IMUL | op::UMUL => {
@@ -1270,34 +1478,107 @@ impl<'a> StageWriter<'a> {
                 self.store(&o[0], format!("({a} / {b})"), U, false)?;
                 self.store(&o[1], format!("({a} % {b})"), U, false)?;
             }
-            op::IMAX => { let v = bin(self, &|a, b| format!("max({a}, {b})"), I)?; self.store(&o[0], v, I, false)?; }
-            op::IMIN => { let v = bin(self, &|a, b| format!("min({a}, {b})"), I)?; self.store(&o[0], v, I, false)?; }
-            op::UMAX => { let v = bin(self, &|a, b| format!("max({a}, {b})"), U)?; self.store(&o[0], v, U, false)?; }
-            op::UMIN => { let v = bin(self, &|a, b| format!("min({a}, {b})"), U)?; self.store(&o[0], v, U, false)?; }
-            op::INEG => { let v = format!("(vec4<i32>(0) - {})", self.src(&o[1], I)?); self.store(&o[0], v, I, false)?; }
-            op::AND => { let v = bin(self, &|a, b| format!("({a} & {b})"), U)?; self.store(&o[0], v, U, false)?; }
-            op::OR => { let v = bin(self, &|a, b| format!("({a} | {b})"), U)?; self.store(&o[0], v, U, false)?; }
-            op::XOR => { let v = bin(self, &|a, b| format!("({a} ^ {b})"), U)?; self.store(&o[0], v, U, false)?; }
-            op::NOT => { let v = format!("(~{})", self.src(&o[1], U)?); self.store(&o[0], v, U, false)?; }
-            op::ISHL => { let v = bin(self, &|a, b| format!("({a} << ({b} & vec4<u32>(31u)))"), U)?; self.store(&o[0], v, U, false)?; }
-            op::USHR => { let v = bin(self, &|a, b| format!("({a} >> ({b} & vec4<u32>(31u)))"), U)?; self.store(&o[0], v, U, false)?; }
-            op::ISHR => {
-                self.ops(inst, 3)?;
-                let v = format!("({} >> ({} & vec4<u32>(31u)))", self.src(&o[1], I)?, self.src(&o[2], U)?);
+            op::IMAX => {
+                let v = bin(self, &|a, b| format!("max({a}, {b})"), I)?;
                 self.store(&o[0], v, I, false)?;
             }
-            op::IEQ => { let v = cmp(self, "==", I)?; self.store(&o[0], v, U, false)?; }
-            op::INE => { let v = cmp(self, "!=", I)?; self.store(&o[0], v, U, false)?; }
-            op::ILT => { let v = cmp(self, "<", I)?; self.store(&o[0], v, U, false)?; }
-            op::IGE => { let v = cmp(self, ">=", I)?; self.store(&o[0], v, U, false)?; }
-            op::ULT => { let v = cmp(self, "<", U)?; self.store(&o[0], v, U, false)?; }
-            op::UGE => { let v = cmp(self, ">=", U)?; self.store(&o[0], v, U, false)?; }
-            op::FTOI => { let v = format!("vec4<i32>({})", self.src(&o[1], F)?); self.store(&o[0], v, I, false)?; }
-            op::FTOU => { let v = format!("vec4<u32>({})", self.src(&o[1], F)?); self.store(&o[0], v, U, false)?; }
-            op::ITOF => { let v = format!("vec4<f32>({})", self.src(&o[1], I)?); self.store(&o[0], v, F, sat)?; }
-            op::UTOF => { let v = format!("vec4<f32>({})", self.src(&o[1], U)?); self.store(&o[0], v, F, sat)?; }
-            op::COUNTBITS => { let v = un(self, "countOneBits", U)?; self.store(&o[0], v, U, false)?; }
-            op::BFREV => { let v = un(self, "reverseBits", U)?; self.store(&o[0], v, U, false)?; }
+            op::IMIN => {
+                let v = bin(self, &|a, b| format!("min({a}, {b})"), I)?;
+                self.store(&o[0], v, I, false)?;
+            }
+            op::UMAX => {
+                let v = bin(self, &|a, b| format!("max({a}, {b})"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::UMIN => {
+                let v = bin(self, &|a, b| format!("min({a}, {b})"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::INEG => {
+                let v = format!("(vec4<i32>(0) - {})", self.src(&o[1], I)?);
+                self.store(&o[0], v, I, false)?;
+            }
+            op::AND => {
+                let v = bin(self, &|a, b| format!("({a} & {b})"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::OR => {
+                let v = bin(self, &|a, b| format!("({a} | {b})"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::XOR => {
+                let v = bin(self, &|a, b| format!("({a} ^ {b})"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::NOT => {
+                let v = format!("(~{})", self.src(&o[1], U)?);
+                self.store(&o[0], v, U, false)?;
+            }
+            op::ISHL => {
+                let v = bin(self, &|a, b| format!("({a} << ({b} & vec4<u32>(31u)))"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::USHR => {
+                let v = bin(self, &|a, b| format!("({a} >> ({b} & vec4<u32>(31u)))"), U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::ISHR => {
+                self.ops(inst, 3)?;
+                let v = format!(
+                    "({} >> ({} & vec4<u32>(31u)))",
+                    self.src(&o[1], I)?,
+                    self.src(&o[2], U)?
+                );
+                self.store(&o[0], v, I, false)?;
+            }
+            op::IEQ => {
+                let v = cmp(self, "==", I)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::INE => {
+                let v = cmp(self, "!=", I)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::ILT => {
+                let v = cmp(self, "<", I)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::IGE => {
+                let v = cmp(self, ">=", I)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::ULT => {
+                let v = cmp(self, "<", U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::UGE => {
+                let v = cmp(self, ">=", U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::FTOI => {
+                let v = format!("vec4<i32>({})", self.src(&o[1], F)?);
+                self.store(&o[0], v, I, false)?;
+            }
+            op::FTOU => {
+                let v = format!("vec4<u32>({})", self.src(&o[1], F)?);
+                self.store(&o[0], v, U, false)?;
+            }
+            op::ITOF => {
+                let v = format!("vec4<f32>({})", self.src(&o[1], I)?);
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::UTOF => {
+                let v = format!("vec4<f32>({})", self.src(&o[1], U)?);
+                self.store(&o[0], v, F, sat)?;
+            }
+            op::COUNTBITS => {
+                let v = un(self, "countOneBits", U)?;
+                self.store(&o[0], v, U, false)?;
+            }
+            op::BFREV => {
+                let v = un(self, "reverseBits", U)?;
+                self.store(&o[0], v, U, false)?;
+            }
             op::F32TOF16 => {
                 let a = self.src(&o[1], F)?;
                 let v = format!(
@@ -1393,12 +1674,20 @@ impl<'a> StageWriter<'a> {
                 let s = self.scalar(&o[0], I)?;
                 self.line(&format!("switch ({s}) {{"));
                 self.indent += 1;
-                self.blocks.push(Block::Switch { open: false, labels: Vec::new(), has_default: false });
+                self.blocks.push(Block::Switch {
+                    open: false,
+                    labels: Vec::new(),
+                    has_default: false,
+                });
             }
             op::CASE | op::DEFAULT => {
                 let label = if inst.opcode == op::CASE {
                     let v = o.first().map(|x| x.imm[0] as i32).unwrap_or(0);
-                    if v == i32::MIN { "i32(-2147483647 - 1)".to_owned() } else { format!("{v}i") }
+                    if v == i32::MIN {
+                        "i32(-2147483647 - 1)".to_owned()
+                    } else {
+                        format!("{v}i")
+                    }
                 } else {
                     "default".to_owned()
                 };
@@ -1414,7 +1703,12 @@ impl<'a> StageWriter<'a> {
                     self.indent -= 1;
                     self.raw_line("}");
                 }
-                let Some(Block::Switch { labels, has_default, .. }) = self.blocks.last_mut() else {
+                let Some(Block::Switch {
+                    labels,
+                    has_default,
+                    ..
+                }) = self.blocks.last_mut()
+                else {
                     unreachable!()
                 };
                 if label == "default" {
@@ -1423,7 +1717,12 @@ impl<'a> StageWriter<'a> {
                 labels.push(label);
             }
             op::ENDSWITCH => {
-                let Some(Block::Switch { open, labels, has_default }) = self.blocks.pop() else {
+                let Some(Block::Switch {
+                    open,
+                    labels,
+                    has_default,
+                }) = self.blocks.pop()
+                else {
                     return err("endswitch outside switch");
                 };
                 if open {
@@ -1443,7 +1742,12 @@ impl<'a> StageWriter<'a> {
             }
 
             // Resources.
-            op::SAMPLE | op::SAMPLE_L | op::SAMPLE_B | op::SAMPLE_D | op::SAMPLE_C | op::SAMPLE_C_LZ => {
+            op::SAMPLE
+            | op::SAMPLE_L
+            | op::SAMPLE_B
+            | op::SAMPLE_D
+            | op::SAMPLE_C
+            | op::SAMPLE_C_LZ => {
                 self.sample(inst)?;
             }
             op::LD => self.load(inst)?,
@@ -1463,7 +1767,9 @@ impl<'a> StageWriter<'a> {
     }
 
     fn texture(&self, o: &Operand) -> Result<(u32, &TextureDecl)> {
-        let slot = o.reg().ok_or_else(|| TranslateError("texture slot".into()))?;
+        let slot = o
+            .reg()
+            .ok_or_else(|| TranslateError("texture slot".into()))?;
         let decl = self
             .textures
             .get(&slot)
@@ -1486,7 +1792,9 @@ impl<'a> StageWriter<'a> {
             (Some([u, v, _]), TextureDim::D2 | TextureDim::D2Array) if (u, v) != (0, 0) => {
                 format!(", vec2<i32>({u}, {v})")
             }
-            (Some([u, v, w]), TextureDim::D3) if (u, v, w) != (0, 0, 0) => format!(", vec3<i32>({u}, {v}, {w})"),
+            (Some([u, v, w]), TextureDim::D3) if (u, v, w) != (0, 0, 0) => {
+                format!(", vec3<i32>({u}, {v}, {w})")
+            }
             _ => String::new(),
         }
     }
@@ -1497,7 +1805,9 @@ impl<'a> StageWriter<'a> {
         let (slot, decl) = self.texture(&o[2])?;
         let dim = decl.dim;
         let depth = decl.sample == TextureSample::Depth;
-        let samp = o[3].reg().ok_or_else(|| TranslateError("sampler slot".into()))?;
+        let samp = o[3]
+            .reg()
+            .ok_or_else(|| TranslateError("sampler slot".into()))?;
         let p = self.p;
         let c = self.src(&o[1], Ty::F)?;
         let (coord, layer) = Self::coords(dim, &c);
@@ -1508,11 +1818,17 @@ impl<'a> StageWriter<'a> {
             op::SAMPLE => format!("textureSample({tex}{offset})"),
             op::SAMPLE_L => {
                 self.ops(inst, 5)?;
-                format!("textureSampleLevel({tex}, {}{offset})", self.scalar(&o[4], Ty::F)?)
+                format!(
+                    "textureSampleLevel({tex}, {}{offset})",
+                    self.scalar(&o[4], Ty::F)?
+                )
             }
             op::SAMPLE_B => {
                 self.ops(inst, 5)?;
-                format!("textureSampleBias({tex}, {}{offset})", self.scalar(&o[4], Ty::F)?)
+                format!(
+                    "textureSampleBias({tex}, {}{offset})",
+                    self.scalar(&o[4], Ty::F)?
+                )
             }
             op::SAMPLE_D => {
                 self.ops(inst, 6)?;
@@ -1527,15 +1843,23 @@ impl<'a> StageWriter<'a> {
             }
             op::SAMPLE_C => {
                 self.ops(inst, 5)?;
-                format!("vec4<f32>(textureSampleCompare({tex}, {}{offset}))", self.scalar(&o[4], Ty::F)?)
+                format!(
+                    "vec4<f32>(textureSampleCompare({tex}, {}{offset}))",
+                    self.scalar(&o[4], Ty::F)?
+                )
             }
             _ => {
                 self.ops(inst, 5)?;
-                format!("vec4<f32>(textureSampleCompareLevel({tex}, {}{offset}))", self.scalar(&o[4], Ty::F)?)
+                format!(
+                    "vec4<f32>(textureSampleCompareLevel({tex}, {}{offset}))",
+                    self.scalar(&o[4], Ty::F)?
+                )
             }
         };
         if depth && !matches!(inst.opcode, op::SAMPLE_C | op::SAMPLE_C_LZ) {
-            return err(format!("texture t{slot} used for both compare and plain sampling"));
+            return err(format!(
+                "texture t{slot} used for both compare and plain sampling"
+            ));
         }
         if matches!(dim, TextureDim::D1) && inst.opcode != op::SAMPLE {
             return err("1D texture with sample_l/b/d");
@@ -1567,7 +1891,11 @@ impl<'a> StageWriter<'a> {
             TextureDim::D3 => format!("textureLoad({p}t{slot}, {c}.xyz, {c}.w)"),
             _ => return err("ld from a cube texture"),
         };
-        let call = if sample == TextureSample::Depth { format!("vec4<f32>({call})") } else { call };
+        let call = if sample == TextureSample::Depth {
+            format!("vec4<f32>({call})")
+        } else {
+            call
+        };
         let value = format!("({call}){}", Self::swizzle(&o[2]));
         let ty = self.texel_type(sample);
         self.store(&o[0], value, ty, inst.saturate())
@@ -1583,7 +1911,9 @@ impl<'a> StageWriter<'a> {
         let t = format!("{p}t{slot}");
         let size = match dim {
             TextureDim::D1 => format!("vec3<u32>(textureDimensions({t}, {mip}), 0u, 0u)"),
-            TextureDim::D2 | TextureDim::Cube => format!("vec3<u32>(textureDimensions({t}, {mip}), 0u)"),
+            TextureDim::D2 | TextureDim::Cube => {
+                format!("vec3<u32>(textureDimensions({t}, {mip}), 0u)")
+            }
             TextureDim::D2Array | TextureDim::CubeArray => {
                 format!("vec3<u32>(textureDimensions({t}, {mip}), textureNumLayers({t}))")
             }
@@ -1592,9 +1922,15 @@ impl<'a> StageWriter<'a> {
         let levels = format!("textureNumLevels({t})");
         let swz = Self::swizzle(&o[2]);
         match (inst.token >> 11) & 3 {
-            2 => self.store(&o[0], format!("vec4<u32>({size}, {levels}){swz}"), Ty::U, false),
+            2 => self.store(
+                &o[0],
+                format!("vec4<u32>({size}, {levels}){swz}"),
+                Ty::U,
+                false,
+            ),
             1 => {
-                let v = format!("vec4<f32>(vec3<f32>(1.0) / vec3<f32>({size}), f32({levels})){swz}");
+                let v =
+                    format!("vec4<f32>(vec3<f32>(1.0) / vec3<f32>({size}), f32({levels})){swz}");
                 self.store(&o[0], v, Ty::F, inst.saturate())
             }
             _ => {

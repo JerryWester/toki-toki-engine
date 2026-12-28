@@ -9,7 +9,7 @@ use toki_formats::ems::Sprite;
 
 use crate::hud::{HudPlace, HudText, Side, layout_scale, to_screen};
 use crate::menu::{Hint, Page};
-use crate::options::{Dialog, Pushed};
+use crate::options::{Dialog, Kind, Pushed};
 
 const FRAMES: f32 = 60.0;
 
@@ -279,7 +279,7 @@ pub(crate) struct MenuMotion {
     seconds: f32,
     page: Layer<Page>,
     /// The dark over the battle.
-    dim: Layer<bool>,
+    dim: Layer<(bool, f32)>,
     /// The title and the strip of the description, which stay while the pages
     /// of the options change.
     title: Layer<()>,
@@ -329,7 +329,8 @@ impl MenuMotion {
     /// the battle is paused.
     pub fn update(&mut self, page: Option<&Page>, seconds: f32) {
         self.seconds = seconds;
-        let is_options = |page: &Page| matches!(page, Page::Options(_));
+        // The training settings have no title but their window's.
+        let is_options = |page: &Page| matches!(page, Page::Options(o) if o.kind != Kind::Training);
         let shown = |page: &Layer<Page>| page.shown.as_ref().map(|(page, _)| is_options(page));
         let before = shown(&self.page);
         self.page
@@ -342,16 +343,16 @@ impl MenuMotion {
         {
             *since += PAGE_DELAY / FRAMES;
         }
-        let options = match page {
-            Some(Page::Options(options)) if shown == Some(true) => Some(options),
+        let rows = match page {
+            Some(Page::Options(options)) if shown.is_some() => Some(options),
             _ => None,
         };
+        let options = rows.filter(|_| shown == Some(true));
         if let Some(page) = page {
             self.is_in_select = matches!(page, Page::Options(options) if options.is_in_select());
         }
-        let dimmed = page.filter(|_| !self.is_in_select);
-        self.dim
-            .update(dimmed.map(is_options), |a, b| a == b, seconds);
+        let dim = page.and_then(|page| Some((is_options(page), page.dim()?)));
+        self.dim.update(dim, |a, b| a == b, seconds);
         self.title.update(options.map(|_| ()), |_, _| true, seconds);
         let subtitle = options.map(|options| options.subtitle);
         self.subtitle.update(subtitle, |a, b| a == b, seconds);
@@ -366,11 +367,13 @@ impl MenuMotion {
             self.answered = seconds;
         }
 
-        if let Some(options) = options {
-            if options.description != self.description.0 || self.title.is_leaving {
-                self.description = (options.description, seconds);
-            }
-            if let Some(new) = options.pushed
+        if let Some(options) = options
+            && (options.description != self.description.0 || self.title.is_leaving)
+        {
+            self.description = (options.description, seconds);
+        }
+        if let Some(rows) = rows {
+            if let Some(new) = rows.pushed
                 && self.pushed.is_none_or(|(old, _)| old != new)
             {
                 self.pushed = Some((new, seconds));
@@ -400,9 +403,10 @@ impl MenuMotion {
         (!is_gone).then_some((dialog, pose, self.seconds - self.answered))
     }
 
-    pub fn dim(&self) -> Option<Pose> {
-        let (_, moment) = self.dim.get(self.seconds)?;
-        Some(moment.pose(&FADE))
+    /// How dark the battle gets, and how far it is on its way there.
+    pub fn dim(&self) -> Option<(f32, Pose)> {
+        let (&(_, alpha), moment) = self.dim.get(self.seconds)?;
+        Some((alpha, moment.pose(&FADE)))
     }
 
     pub fn title(&self) -> Option<Moment> {
@@ -453,7 +457,7 @@ impl MenuMotion {
 mod tests {
     use super::*;
     use crate::menu::Menu;
-    use crate::options::{Answer, Kind, Options};
+    use crate::options::{Answer, Options};
 
     fn menu() -> Page {
         Page::Menu(Menu {
@@ -529,11 +533,27 @@ mod tests {
         run(&mut motion, Some(&options("Two")), 3);
         assert_eq!(page_pose(&motion).0, "One");
         assert_eq!(motion.title().unwrap().title_pose(TITLE_DISC), Pose::STILL);
-        assert_eq!(motion.dim(), Some(Pose::STILL));
+        assert_eq!(motion.dim(), Some((0.5, Pose::STILL)));
         run(&mut motion, Some(&options("Two")), 30);
         assert_eq!(page_pose(&motion), ("Two", Pose::STILL));
         run(&mut motion, None, 10);
         assert!(motion.title().is_none() && motion.subtitle().is_none());
+    }
+
+    #[test]
+    fn the_training_settings_come_without_the_title_of_the_options() {
+        let mut page = options("Training Settings");
+        if let Page::Options(options) = &mut page {
+            options.kind = Kind::Training;
+        }
+        let mut motion = MenuMotion::default();
+        run(&mut motion, Some(&menu()), 30);
+        assert_eq!(motion.dim(), Some((0.5, Pose::STILL)));
+        run(&mut motion, Some(&page), 30);
+        assert_eq!(page_pose(&motion).0, "Training Settings");
+        assert_eq!(motion.dim(), Some((0.28, Pose::STILL)));
+        assert!(motion.title().is_none() && motion.subtitle().is_none());
+        assert!(motion.description().is_none() && motion.hints().is_some());
     }
 
     #[test]

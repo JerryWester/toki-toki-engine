@@ -130,6 +130,8 @@ pub enum MenuSound {
     Cancel = 1,
     /// Another item is selected, or a value changes.
     Move = 3,
+    /// A value of the training settings changes.
+    Page = 4,
     /// A window with a question opens.
     Open = 5,
     /// Goku says how loud the voices are. Not in that bank: cue 1 of

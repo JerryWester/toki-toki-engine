@@ -11,7 +11,7 @@ use toki_render::grip_pictures;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
 use toki_sim::input::pad;
-use toki_sim::{CameraOptions, FlickAssist};
+use toki_sim::{CameraOptions, CpuStatus, FlickAssist, HealthRule, Refill, TrainingSettings};
 
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
@@ -31,6 +31,8 @@ pub struct Settings {
     pub voices: u8,
     pub flick_assist: FlickAssist,
     pub bindings: Bindings,
+    /// Not saved: each start of the game begins with the defaults.
+    pub training: TrainingSettings,
 }
 
 impl Settings {
@@ -43,6 +45,7 @@ impl Settings {
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
+            training: TrainingSettings::default(),
         }
     }
 
@@ -94,6 +97,7 @@ impl Default for Settings {
             voices: DEFAULT_VOLUME,
             flick_assist: FlickAssist::default(),
             bindings: Bindings::default(),
+            training: TrainingSettings::default(),
         }
     }
 }
@@ -104,6 +108,8 @@ enum Page {
     Controls,
     Camera,
     Game,
+    /// On its own, not behind the first page.
+    Training,
 }
 
 /// The pages in the order of the first one, with their labels and texts.
@@ -123,6 +129,7 @@ impl Page {
             Self::Pages => Kind::Pages,
             Self::Controls => Kind::Buttons,
             Self::Camera | Self::Game => Kind::Values,
+            Self::Training => Kind::Training,
         }
     }
 
@@ -132,6 +139,7 @@ impl Page {
             Self::Controls => "Control Settings",
             Self::Camera => "Camera Settings",
             Self::Game => "Game Settings",
+            Self::Training => "Training Settings",
         }
     }
 
@@ -140,6 +148,7 @@ impl Page {
             Self::Pages => vec![Hint::Confirm, Hint::Return],
             Self::Controls => vec![Hint::Rebind, Hint::Clear, Hint::Return, Hint::Default],
             Self::Camera | Self::Game => vec![Hint::Return, Hint::Default],
+            Self::Training => vec![Hint::Return],
         }
     }
 }
@@ -149,6 +158,12 @@ enum Setting {
     /// One of two: the names of off and on.
     Switch(fn(&mut Settings) -> &mut bool, [&'static str; 2]),
     Flick(fn(&mut Settings) -> &mut FlickAssist),
+    /// One of several names: which one it is, and how to change that.
+    Choice(
+        &'static [&'static str],
+        fn(&Settings) -> usize,
+        fn(&mut Settings, usize),
+    ),
     /// A bar from the first number to the second.
     Level(fn(&mut Settings) -> &mut u8, u8, u8),
 }
@@ -209,6 +224,71 @@ const GAME: [Line; 4] = [
         Setting::Flick(|s| &mut s.flick_assist),
     ),
 ];
+
+const REFILLS: [&str; 3] = ["Normal", "Unlimited", "Auto-Recovery"];
+
+/// The game also has a row for its displays (damage, combos and inputs), which
+/// the engine lacks.
+const TRAINING: [Line; 5] = [
+    line(
+        "Health",
+        "",
+        Setting::Choice(
+            &["Normal", "Unlimited", "Auto-Recovery", "Danger"],
+            |s| place(&HealthRule::ALL, s.training.health),
+            |s, i| s.training.health = HealthRule::ALL[i],
+        ),
+    ),
+    line(
+        "Stamina",
+        "",
+        Setting::Choice(
+            &REFILLS,
+            |s| place(&Refill::ALL, s.training.stamina),
+            |s, i| s.training.stamina = Refill::ALL[i],
+        ),
+    ),
+    line(
+        "Ki",
+        "",
+        Setting::Choice(
+            &REFILLS,
+            |s| place(&Refill::ALL, s.training.ki),
+            |s, i| s.training.ki = Refill::ALL[i],
+        ),
+    ),
+    line(
+        "CPU Status",
+        "",
+        Setting::Choice(
+            &[
+                "Standing",
+                "Guard",
+                "Guard From Start",
+                "Auto Just Guard",
+                "Super Attack 1",
+                "Super Attack 2",
+                "Super Attack 3",
+                "Super Attack 4",
+                "Ultimate Attack 1",
+                "Ultimate Attack 2",
+                "Evasive Skill",
+                "Z-Vanish",
+            ],
+            |s| place(&CpuStatus::ALL, s.training.cpu),
+            |s, i| s.training.cpu = CpuStatus::ALL[i],
+        ),
+    ),
+    line(
+        "CPU Recovery",
+        "",
+        Setting::Switch(|s| &mut s.training.cpu_recovery, ["OFF", "ON"]),
+    ),
+];
+
+fn place<T: PartialEq>(all: &[T], value: T) -> usize {
+    all.iter().position(|a| *a == value).unwrap_or(0)
+}
 
 /// The game has no such row, and no words for these.
 fn flick_label(flick: FlickAssist) -> &'static str {
@@ -444,10 +524,23 @@ impl OptionsMenu {
         }
     }
 
+    /// The settings of training mode, which are a page of their own.
+    pub fn training() -> Self {
+        Self {
+            page: Page::Training,
+            ..Self::new()
+        }
+    }
+
+    pub fn is_training(&self) -> bool {
+        self.page == Page::Training
+    }
+
     fn lines(&self) -> &'static [Line] {
         match self.page {
             Page::Camera => &CAMERA,
             Page::Game => &GAME,
+            Page::Training => &TRAINING,
             _ => &[],
         }
     }
@@ -469,7 +562,7 @@ impl OptionsMenu {
                 let controls = controls.map(|c| row(c.label, value(c)));
                 [device].into_iter().chain(controls).collect()
             }
-            Page::Camera | Page::Game => {
+            Page::Camera | Page::Game | Page::Training => {
                 // The rows only know how to reach what they change.
                 let mut settings = settings.clone();
                 let mut line_row = |line: &Line| {
@@ -478,6 +571,7 @@ impl OptionsMenu {
                             Value::Choice(names[usize::from(*of(&mut settings))])
                         }
                         Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings))),
+                        Setting::Choice(names, of, _) => Value::Choice(names[of(&settings)]),
                         Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
                     };
                     row(line.label, value)
@@ -494,7 +588,7 @@ impl OptionsMenu {
                 Some(control) => control.description,
                 None => "Switch device type.",
             },
-            Page::Camera | Page::Game => self.lines()[self.selected].description,
+            Page::Camera | Page::Game | Page::Training => self.lines()[self.selected].description,
         }
     }
 
@@ -617,6 +711,7 @@ impl OptionsMenu {
             match line.setting {
                 Setting::Switch(of, _) => *of(settings) = *of(&mut default.clone()),
                 Setting::Flick(of) => *of(settings) = *of(&mut default.clone()),
+                Setting::Choice(_, of, set) => set(settings, of(&default)),
                 Setting::Level(of, ..) => *of(settings) = *of(&mut default.clone()),
             }
         }
@@ -648,7 +743,7 @@ impl OptionsMenu {
             Press::Left => self.change(-1, settings),
             Press::Right => self.change(1, settings),
             Press::Confirm => self.confirm(settings),
-            Press::Back if self.page == Page::Pages => {
+            Press::Back if matches!(self.page, Page::Pages | Page::Training) => {
                 return (Outcome::Closed, Some(MenuSound::Cancel));
             }
             Press::Back => {
@@ -758,6 +853,10 @@ impl OptionsMenu {
                     let at = all.iter().position(|a| a == value).unwrap_or(0) as i32;
                     *value = all[(at + by).rem_euclid(all.len() as i32) as usize];
                 }
+                Setting::Choice(names, of, set) => {
+                    let next = (of(settings) as i32 + by).rem_euclid(names.len() as i32);
+                    set(settings, next as usize);
+                }
                 Setting::Level(of, least, most) => {
                     let value = of(settings);
                     let before = *value;
@@ -772,7 +871,10 @@ impl OptionsMenu {
             is_after: by > 0,
             count: self.pushed.map_or(0, |last| last.count.wrapping_add(1)),
         });
-        Some(MenuSound::Move)
+        Some(match self.page {
+            Page::Training => MenuSound::Page,
+            _ => MenuSound::Move,
+        })
     }
 
     fn confirm(&mut self, settings: &mut Settings) -> Option<MenuSound> {
@@ -787,9 +889,11 @@ impl OptionsMenu {
                 return Some(MenuSound::Open);
             }
             Page::Controls => return self.change(1, settings),
-            Page::Camera | Page::Game => {
+            Page::Camera | Page::Game | Page::Training => {
                 return match self.lines().get(self.selected)?.setting {
-                    Setting::Switch(..) | Setting::Flick(_) => self.change(1, settings),
+                    Setting::Switch(..) | Setting::Flick(_) | Setting::Choice(..) => {
+                        self.change(1, settings)
+                    }
                     Setting::Level(..) => None,
                 };
             }

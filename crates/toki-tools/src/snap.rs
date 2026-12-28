@@ -476,7 +476,8 @@ fn main() -> Result<(), Error> {
     };
     log::info!("{} saved shaders", saved.len());
     let started = std::time::Instant::now();
-    let mut cache = (!engine).then(|| GameShaderCache::new(archive.into(), saved, SCENE_FORMAT, DEPTH));
+    let mut cache =
+        (!engine).then(|| GameShaderCache::new(archive.into(), saved, SCENE_FORMAT, DEPTH));
     let mut stage_gpu = stage
         .as_ref()
         .map(|s| StageGpu::new(&device, &queue, &targets, s, cache.as_mut()));

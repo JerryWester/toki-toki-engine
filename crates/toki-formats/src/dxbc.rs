@@ -476,7 +476,9 @@ fn parse_program(shex: &[u8]) -> Result<Vec<Instruction>> {
         let token = words[i];
         let opcode = (token & 0x7ff) as u16;
         let length = if opcode == op::CUSTOMDATA {
-            *words.get(i + 1).ok_or(FormatError::Unsupported("DXBC: truncated customdata"))? as usize
+            *words
+                .get(i + 1)
+                .ok_or(FormatError::Unsupported("DXBC: truncated customdata"))? as usize
         } else {
             ((token >> 24) & 0x7f) as usize
         };
@@ -505,7 +507,9 @@ fn decode_instruction(opcode: u16, token: u32, body: &[u32]) -> Result<Instructi
     let mut texel_offset = None;
     if token >> 31 != 0 {
         loop {
-            let ext = *body.get(p).ok_or(FormatError::Unsupported("DXBC: truncated opcode"))?;
+            let ext = *body
+                .get(p)
+                .ok_or(FormatError::Unsupported("DXBC: truncated opcode"))?;
             p += 1;
             if ext & 0x3f == 1 {
                 // Sample controls: 4-bit signed offsets at bits 9, 13, 17.
@@ -554,7 +558,9 @@ fn decode_instruction(opcode: u16, token: u32, body: &[u32]) -> Result<Instructi
 
 fn read_operand(w: &[u32], p: &mut usize) -> Result<Operand> {
     let next = |p: &mut usize| -> Result<u32> {
-        let v = *w.get(*p).ok_or(FormatError::Unsupported("DXBC: truncated operand"))?;
+        let v = *w
+            .get(*p)
+            .ok_or(FormatError::Unsupported("DXBC: truncated operand"))?;
         *p += 1;
         Ok(v)
     };

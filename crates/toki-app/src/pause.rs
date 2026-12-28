@@ -3,6 +3,7 @@
 
 use toki_audio::battle::MenuSound;
 use toki_render::menu::{self, Hint, Menu, MenuItem, Page};
+use toki_sim::TrainingSettings;
 use toki_sim::input::pad;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
@@ -75,6 +76,7 @@ impl Press {
 pub enum Choice {
     Resume,
     Restart,
+    Training,
     Options,
     /// Back to choosing characters and a stage.
     Select,
@@ -89,18 +91,21 @@ pub struct PauseMenu {
     /// What the options change.
     pub settings: Settings,
     options: Option<OptionsMenu>,
+    /// The training settings were closed, and the battle has yet to get them.
+    is_training_set: bool,
     /// What the last presses sound like.
     sounds: Vec<MenuSound>,
 }
 
 impl PauseMenu {
-    /// `can_restart` says whether there is a battle that can start over, and
-    /// `can_select` whether one can go back to the character select.
+    /// `can_restart` says whether there is a battle that can start over and
+    /// change its training settings, and `can_select` whether one can go back to the character select.
     pub fn new(can_restart: bool, can_select: bool, settings: &Settings) -> Self {
         let item = |choice, label, is_on| (choice, MenuItem { label, is_on });
         let mut items = vec![
             item(Choice::Resume, "Resume", true),
             item(Choice::Restart, "Restart", can_restart),
+            item(Choice::Training, "Training Settings", can_restart),
             item(Choice::Options, "Options", true),
         ];
         if can_select {
@@ -115,6 +120,7 @@ impl PauseMenu {
             selected: 0,
             settings: settings.clone(),
             options: None,
+            is_training_set: false,
             sounds: vec![MenuSound::Confirm],
         }
     }
@@ -124,13 +130,18 @@ impl PauseMenu {
         std::mem::take(&mut self.sounds)
     }
 
+    /// The training settings, once after their page was closed.
+    pub fn take_training(&mut self) -> Option<TrainingSettings> {
+        std::mem::take(&mut self.is_training_set).then_some(self.settings.training)
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
     pub fn set_can_restart(&mut self, can_restart: bool) {
         for (choice, item) in &mut self.items {
-            if *choice == Choice::Restart {
+            if matches!(choice, Choice::Restart | Choice::Training) {
                 item.is_on = can_restart;
             }
         }
@@ -186,7 +197,7 @@ impl PauseMenu {
                 self.sounds.push(MenuSound::Voice);
             }
             if outcome == Outcome::Closed {
-                self.options = None;
+                self.close_options();
             }
             return None;
         }
@@ -260,7 +271,15 @@ impl PauseMenu {
         self.confirm()
     }
 
+    /// As in the game, the training settings count once their page closes.
+    fn close_options(&mut self) {
+        if let Some(options) = self.options.take() {
+            self.is_training_set |= options.is_training();
+        }
+    }
+
     fn resume(&mut self) -> Choice {
+        self.close_options();
         self.sounds.push(MenuSound::Cancel);
         Choice::Resume
     }
@@ -322,11 +341,12 @@ impl PauseMenu {
             return None;
         }
         self.sounds.push(MenuSound::Confirm);
-        if *choice == Choice::Options {
-            self.options = Some(OptionsMenu::new());
-            return None;
-        }
-        Some(*choice)
+        self.options = match choice {
+            Choice::Options => Some(OptionsMenu::new()),
+            Choice::Training => Some(OptionsMenu::training()),
+            _ => return Some(*choice),
+        };
+        None
     }
 }
 
@@ -455,14 +475,15 @@ mod tests {
             let mut menu = pause_menu(true);
             assert_eq!(tap(&mut menu, down), None);
             assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::Restart));
-            tap(&mut menu, down);
-            tap(&mut menu, down);
+            for _ in 0..3 {
+                tap(&mut menu, down);
+            }
             assert_eq!(tap(&mut menu, KeyCode::Space), Some(Choice::CloseGame));
             // Around the end and back.
             tap(&mut menu, down);
             assert_eq!(menu.selected, 0);
             tap(&mut menu, up);
-            assert_eq!(menu.selected, 3);
+            assert_eq!(menu.selected, 4);
             assert_eq!(tap(&mut menu, KeyCode::Escape), Some(Choice::Resume));
         }
     }
@@ -493,10 +514,12 @@ mod tests {
         assert_eq!(menu.click(Some(1)), None);
         menu.hover(Some(0));
         tap(&mut menu, KeyCode::KeyS);
-        assert_eq!(menu.selected, 2);
+        assert_eq!(menu.selected, 3);
         menu.set_can_restart(true);
-        tap(&mut menu, KeyCode::KeyW);
-        assert_eq!(menu.selected, 1);
+        for selected in [2, 1] {
+            tap(&mut menu, KeyCode::KeyW);
+            assert_eq!(menu.selected, selected);
+        }
     }
 
     #[test]
@@ -530,7 +553,7 @@ mod tests {
     #[test]
     fn the_options_open_and_change_the_settings() {
         let mut menu = pause_menu(true);
-        menu.hover(Some(2));
+        menu.hover(Some(3));
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         assert!(matches!(menu.view(), Page::Options(_)));
         // Camera, vertical.
@@ -555,6 +578,45 @@ mod tests {
     }
 
     #[test]
+    fn the_training_settings_count_once_their_page_closes() {
+        use toki_sim::{CpuStatus, HealthRule};
+        let mut menu = pause_menu(true);
+        menu.hover(Some(2));
+        tap(&mut menu, KeyCode::Enter);
+        menu.take_sounds();
+        // Health: from Auto-Recovery to Danger. The values go around.
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.take_sounds(), [MenuSound::Page]);
+        assert_eq!(menu.settings.training.health, HealthRule::Danger);
+        for _ in 0..3 {
+            tap(&mut menu, KeyCode::KeyS);
+        }
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(menu.settings.training.cpu, CpuStatus::ZVanish);
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyD);
+        assert!(!menu.settings.training.cpu_recovery);
+        // There is no such button here.
+        tap(&mut menu, KeyCode::KeyX);
+        assert!(!menu.settings.training.cpu_recovery);
+
+        assert_eq!(menu.take_training(), None);
+        assert_eq!(tap(&mut menu, KeyCode::Escape), None);
+        assert!(matches!(menu.view(), Page::Menu(_)) && menu.selected == 2);
+        let settings = menu.settings.training;
+        assert_eq!(menu.take_training(), Some(settings));
+        assert_eq!(menu.take_training(), None);
+        // Start closes both at once.
+        tap(&mut menu, KeyCode::Enter);
+        let start = PadInput {
+            pressed: pad::START,
+            direction: None,
+        };
+        assert_eq!(menu.press_pad(start), Some(Choice::Resume));
+        assert_eq!(menu.take_training(), Some(settings));
+    }
+
+    #[test]
     fn every_press_has_its_sound() {
         use MenuSound::*;
         let mut menu = pause_menu(false);
@@ -563,7 +625,7 @@ mod tests {
         menu.click(Some(1));
         menu.hover(Some(1));
         assert_eq!((menu.selected, menu.take_sounds()), (0, vec![]));
-        menu.hover(Some(2));
+        menu.hover(Some(3));
         tap(&mut menu, KeyCode::Enter);
         assert_eq!(menu.take_sounds(), [Move, Confirm]);
         // Camera, vertical: to both sides, back to the default, and out.
@@ -589,9 +651,8 @@ mod tests {
         use MenuSound::*;
         let mut menu = pause_menu(true);
         // Options, game settings, third row.
-        for key in [KeyCode::KeyS, KeyCode::KeyS, KeyCode::Enter] {
-            tap(&mut menu, key);
-        }
+        menu.hover(Some(3));
+        tap(&mut menu, KeyCode::Enter);
         for key in [KeyCode::KeyS, KeyCode::KeyS, KeyCode::Enter] {
             tap(&mut menu, key);
         }
@@ -615,7 +676,7 @@ mod tests {
     fn start_closes_the_options_too() {
         let mut watch = PadWatch::default();
         let mut menu = pause_menu(true);
-        menu.hover(Some(2));
+        menu.hover(Some(3));
         watch.work(&holding(pad::SOUTH), 0.016, Some(&mut menu));
         assert!(matches!(menu.view(), Page::Options(_)));
         assert_eq!(
@@ -627,7 +688,7 @@ mod tests {
     /// The menu waits for a jump on this device.
     fn waiting(is_pad: bool) -> PauseMenu {
         let mut menu = pause_menu(true);
-        menu.hover(Some(2));
+        menu.hover(Some(3));
         tap(&mut menu, KeyCode::Enter);
         tap(&mut menu, KeyCode::Enter);
         if is_pad {
