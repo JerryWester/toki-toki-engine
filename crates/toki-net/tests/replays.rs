@@ -141,7 +141,6 @@ fn the_entrance_is_not_in_the_file() {
         };
         let mut world = start(&setup);
         for _ in 0..INTRO_TICKS {
-            assert!(!world.fighters.iter().any(|f| f.is_played));
             world.advance(&[PlayerInput::default(); 2]);
         }
         assert!(world.is_in_intro());

@@ -7,8 +7,8 @@ menu yet, so one environment variable does both:
 $env:TOKI_REPLAY = "fight.replay"; cargo run -p toki-app --bin toki-desktop
 ```
 
-- If the file does not exist, the battle is recorded to it, from the moment the
-  stage has loaded until the game closes.
+- If the file does not exist, the battle is recorded to it, from the moment
+  "FIGHT!!!" disappears and the controls count until the battle is over.
 - If the file exists, it is played back. The same command run twice records and
   then shows the recording. The game never writes over a file, so delete it or
   pick another name to record again.
@@ -22,8 +22,7 @@ The window title shows which of the two is happening, and the time.
 | Tab | Changes the camera as usual. The free camera can fly around the replay (WASD, mouse) |
 
 Online battles can be recorded too ([NETCODE.md](NETCODE.md)). Each player sets
-`TOKI_REPLAY` on their own machine, and the recording starts when both are
-connected. To play it back, leave `TOKI_PLAYER` unset; it shows the view of the
+`TOKI_REPLAY` on their own machine. To play it back, leave `TOKI_PLAYER` unset; it shows the view of the
 player who recorded it. With `TOKI_PLAYER` set, a file that exists is neither
 played back nor written over, and the battle is not recorded. Two windows on
 one machine need two file names.
@@ -41,6 +40,10 @@ about 9 MB an hour, in `toki_net::replay`. Each tick has:
 - both players' `PlayerInput`;
 - how the player turned the camera, so that the playback shows the same view;
 - a checksum of the world after the tick.
+
+The entrance is not in the file. It takes no input, so a playback runs it
+anyway, and does not count its time. Files from before battles had an entrance
+(format version 3) still open and play without one.
 
 The 30-second snapshots are copies of the battle and its cameras in memory,
 taken as the playback reaches them. They are not in the file, so one can only

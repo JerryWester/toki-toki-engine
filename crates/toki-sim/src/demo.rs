@@ -238,6 +238,11 @@ impl BattleWorld {
     /// Gives this battle its beginning and end. Call it once the fighters are
     /// in place and before the first tick.
     pub fn begin_demo(&mut self, ending: Ending) {
+        for fighter in &mut self.fighters {
+            // The players lock on themselves once they can.
+            fighter.lock_on = None;
+            fighter.is_played |= ending == Ending::Online;
+        }
         self.demo = Some(Demo {
             ending,
             step: Step::Entrance,

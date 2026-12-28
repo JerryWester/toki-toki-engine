@@ -164,9 +164,14 @@ nobody has compared the result with the running game yet.
   - Not modeled: screen effects, skill levels, the effect volumes (item type 14), skills that counter or reflect shots with an answer of their own, and the water surface, which the stage mesh leaves out.
 
 ### 1.6 Battle Flow & AI
-- **Current state:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), but skips the rest of the intro sequence (`DemoBegining::UpdateMain`, intro motions, Ready/Go) and leaves the second fighter to the CPU Status of the training settings (1.8), unless another player controls it online. In training mode the loser of a KO gets back up (1.8). Online, a KO leaves the loser in `Dead`; the battle does not end or restart.
+- **Current state:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), and `demo.rs` runs what comes before and after the fight, with the step lengths and cameras of `DemoBegining` and `DemoResult`: the pose, "READY?" and "FIGHT!!!", then the freeze and the slow motion after the KO, the white fades, the fighters back in place and the verdict. The app then offers a rematch. Training mode has none of it; there the loser of a KO gets back up (1.8). Online battles have the short ending (`Ending::Online`). The opponent of an offline battle locks on but does not fight back; in training mode it follows the CPU Status (1.8).
 - **Needs reimplementation & accuracy check:**
-  - `DemoBegining` / `DemoLoading` / `DemoResult` battle state flow.
+  - The battle timer, and the draw or win by time that it brings.
+  - The results screen after the verdict (`RESULT.iggy`).
+  - What the fighters say during the ending. In the reference video the loser cries out (cue 57 of its voice bank) and the winner speaks (cue 68). The game's battle dialogue starts lines by events (`0x1400653c0`, `0x14004e100`, not decompiled); it is a system of its own.
+  - Online, the game mostly skips the entrance. The engine keeps it.
+  - The beginnings of quests, which are different sequences.
+  - The loading sequence with the portraits (`DemoLoading`) is left out on purpose, as is the half second of the entrance that the game spends behind it.
   - AI controller parsing `.bai` / `.amk` / skill selection for CPU opponents (`BattleAI` and the `AIBehavior*` classes, written in the decomp).
 
 ### 1.7 Lock-on & Targeting (`XG::Game::Battle::MobTarget`)

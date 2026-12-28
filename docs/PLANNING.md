@@ -178,10 +178,11 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
   used since 2B-1.
 
 ### 3A. Battle flow (Ready/Go and results need 3C)
-- `DemoBegining` (intro, Ready/Go), KO, round end, `DemoResult`, rematch. Today
-  a KO ends nothing; in training mode the loser gets back up.
-- The fighters, costumes and stage can be chosen (3G). Rounds, the loading screen
-  with portraits and the way back after a result are missing.
+- Battles have the sequences before and after the fight (`toki-sim/src/demo.rs`),
+  and a menu with a rematch after them. Training mode has neither.
+- Missing: the battle timer, the results screen, the voice lines of the ending,
+  and the sequences that begin quests (`PLACEHOLDERS.md` 1.6). Jerry doesn't
+  want the loading screen with the portraits.
 
 ### 3F. Stage destruction (needs the 2A corrections)
 - `NeStageBreak`, breakable objects and the debris chunks (`PLACEHOLDERS.md`
@@ -212,9 +213,9 @@ Jerry wants these eventually. Don't start them unasked.
 ### 3G. In-engine menu system
 - The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
   the panels of the options and over the loading screen, without music (Jerry).
-  It only has what works: training, a direct connection to another player,
-  options and close.
-- Training goes on to the game's character and stage select
+  It only has what works: training, an offline 1v1, a direct connection to
+  another player, options and close.
+- Training and the offline battle go on to the game's character and stage select
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
   section 6. The browser version has no `data1.cpk`, so it has none.
 - The pause menu (`toki-app/src/pause.rs`, drawn by `toki-render/src/menu.rs`)
