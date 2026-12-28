@@ -94,7 +94,6 @@ enum Command {
 /// How a menu plays a cue.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MenuCue {
-    pub volume: f32,
     /// In place of the cue's own, if it has none.
     pub category: Option<u32>,
 }
@@ -377,7 +376,6 @@ impl Mixer {
                     && let Some(menu) = r.menu
                 {
                     s.is_menu = true;
-                    s.volume *= menu.volume;
                     s.category = s.category.or(menu.category);
                 }
             }
@@ -1067,14 +1065,7 @@ pub(crate) mod tests {
         render(&mut mixer, 2 * SECOND);
         assert_eq!(mixer.playing(), 1);
         // A menu can be heard too.
-        let press = player.play_in_menu(
-            &bank,
-            1,
-            MenuCue {
-                volume: 0.5,
-                category: None,
-            },
-        );
+        let press = player.play_in_menu(&bank, 1, MenuCue { category: None });
         assert!(!silent(&render(&mut mixer, SECOND / 2)));
         render(&mut mixer, SECOND);
         assert!(press.is_over() && !hit.is_over());
