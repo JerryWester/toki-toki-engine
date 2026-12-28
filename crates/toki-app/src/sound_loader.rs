@@ -91,7 +91,7 @@ pub async fn load(
     }
 }
 
-/// The sounds of the menus alone, for before the first battle.
+/// The sounds and the music of the character and stage select.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> BattleBanks {
     let plan = SoundPlan::new("", &[], None, language);
@@ -103,8 +103,10 @@ pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> Bat
     let acf = acf.and_then(|b| Acf::parse(&b).ok()).unwrap_or_default();
     let sample = sound_files::voice_sample(language);
     let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
+    let music = read_cue(source, sound_files::MUSIC, sound_files::SELECT_MUSIC).await;
     BattleBanks {
         voice_sample: sample.map(Arc::new),
+        music: music.map(|bank| (Arc::new(bank), sound_files::SELECT_MUSIC)),
         ..plan.assign(acf, banks, None)
     }
 }

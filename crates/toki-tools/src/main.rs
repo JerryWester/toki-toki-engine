@@ -2738,7 +2738,11 @@ fn print_bank(
                     let seconds = wave.and_then(|w| bank.wave(w)).map(|h| h.seconds());
                     let looped = wave.is_some_and(|w| bank.sheet.waves[w].looped.is_some());
                     match seconds {
-                        Some(s) => format!("wave {s:.2} s{}", if looped { ", loops" } else { "" }),
+                        Some(s) => {
+                            let id = wave.map_or(0, |w| bank.sheet.waves[w].id);
+                            let looped = if looped { ", loops" } else { "" };
+                            format!("wave {id}, {s:.2} s{looped}")
+                        }
                         None => "no wave".to_owned(),
                     }
                 }

@@ -194,13 +194,6 @@ impl BattleSound {
         }
     }
 
-    /// The battle is over, and its sounds with it. Those of the menus stay.
-    pub fn end(&mut self) {
-        self.player.stop_all(LEAVE);
-        self.banks.fighters.clear();
-        self.forget();
-    }
-
     /// The battle jumps to another moment: what plays belongs to the last one.
     /// The music goes on.
     pub fn jump(&mut self) {

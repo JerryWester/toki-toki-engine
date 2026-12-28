@@ -455,8 +455,8 @@ impl SelectMenu {
             Press::Back => self.go_back(),
             Press::Skill => {
                 if self.step != Step::Stage {
+                    // Without a sound, in the game too.
                     self.shows_skills = !self.shows_skills;
-                    self.sounds.push(MenuSound::Confirm);
                 }
             }
             Press::Costume(by) => {

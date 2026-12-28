@@ -45,6 +45,7 @@ use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use stage_loader::SelectBundle;
 use toki_audio::mixer::Volumes;
+use toki_audio::plan::BattleBanks;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
@@ -114,6 +115,8 @@ struct App {
     select: Option<SelectMenu>,
     /// Whether it is shown instead of a battle.
     is_selecting: bool,
+    /// The sounds and the music that go with it.
+    select_sounds: BattleBanks,
     #[cfg(not(target_arch = "wasm32"))]
     previews: Option<PreviewThread>,
     /// The character that the select shows, or will once it is loaded.
@@ -171,6 +174,11 @@ struct App {
     #[cfg(target_arch = "wasm32")]
     canvas_id: String,
 }
+
+/// How long the music of the select screens takes to fade, once they have left,
+/// in milliseconds.
+#[cfg(not(target_arch = "wasm32"))]
+const MUSIC_FADE: f32 = 500.0;
 
 /// Default controls plus `controls.cfg` (native: the working directory;
 /// web: the `toki-controls` localStorage entry), if there is one.
@@ -350,6 +358,7 @@ impl App {
             pause_menu: None,
             select: None,
             is_selecting: false,
+            select_sounds: BattleBanks::default(),
             #[cfg(not(target_arch = "wasm32"))]
             previews: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -529,7 +538,7 @@ impl App {
         self.battle_ready = false;
         self.first_world = None;
         self.accumulator = 0.0;
-        self.sound.battle.end();
+        self.sound.battle.begin(self.select_sounds.clone());
         if let Some(renderer) = &mut self.renderer {
             renderer.end_battle();
         }
@@ -574,6 +583,7 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(chosen) = self.chosen_match.take() {
+            self.sound.battle.player().stop_all(MUSIC_FADE);
             self.previewed = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_preview(None);
@@ -1601,7 +1611,7 @@ impl ApplicationHandler<AppEvent> for App {
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::SelectLoaded(bundle) => {
                 self.sound.wake();
-                self.sound.battle.begin(bundle.sounds);
+                self.select_sounds = bundle.sounds;
                 self.select = Some(SelectMenu::new(Arc::new(bundle.roster)));
                 if let Some(renderer) = &mut self.renderer {
                     if let Some(font) = bundle.hud_font {
