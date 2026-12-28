@@ -31,7 +31,7 @@ body {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  padding-bottom: 14vh;
+  padding-bottom: 3vh;
   pointer-events: none;
 }
 
@@ -92,6 +92,10 @@ body {
   flex-direction: column;
   gap: 12px;
   user-select: none;
+}
+
+#hud[hidden] {
+  display: none;
 }
 
 .hud-header {

@@ -108,8 +108,12 @@ fn sprite_shader_matches_uniform() {
 }
 
 #[test]
-fn loading_shader_validates() {
-    parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
+fn loading_shader_matches_uniform() {
+    let m = parse("loading.wgsl", include_str!("shaders/loading.wgsl"));
+    assert_eq!(
+        struct_size(&m, "LoadingUniform") as usize,
+        std::mem::size_of::<crate::loading::LoadingUniform>()
+    );
 }
 
 #[test]

@@ -201,7 +201,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
 
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
-    upload_bundle(&mut renderer, &bundle);
+    upload_bundle(&mut renderer, &bundle, &mut || None);
 
     let feet = world.fighters[0].position - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
