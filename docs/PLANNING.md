@@ -214,7 +214,7 @@ Jerry wants these eventually. Don't start them unasked.
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
   section 6. The browser version has no `data1.cpk`, so it has none.
 - The pause menu (`toki-app/src/pause.rs`, drawn by `toki-render/src/menu.rs`)
-  has resume, restart, options, the way back to the character select, and close.
+  has resume, restart, the training settings, options, the way back to the character select, and close.
   The options (`options.rs` in both crates) have the game's pages for controls,
   camera and volumes, and save them. Online play and the homebrew options are
   set with environment variables.

@@ -201,13 +201,13 @@ const TRAINING: Form = Form {
     value: 790.0,
     scroll: [0.0; 3],
 };
-const TRAINING_VALUE_WIDTH: f32 = 203.0;
-const TRAINING_ARROWS: [f32; 2] = [672.0, 908.0];
+const TRAINING_VALUE_WIDTH: f32 = 219.0;
+const TRAINING_ARROWS: [f32; 2] = [673.5, 906.5];
 /// The plate with the window's name: its left end, its size, and how far its
 /// middle is above that of the first row. Then the middle of the name.
 const HEADER_LEFT: f32 = 404.0;
 const HEADER_SIZE: [f32; 2] = [512.0, 64.0];
-const HEADER_RISE: f32 = 54.0;
+const HEADER_RISE: f32 = 55.0;
 const HEADER_TEXT: f32 = 660.0;
 const HEADER_TEXT_SIZE: f32 = 23.1;
 const HEADER_TEXT_COLOR: [f32; 4] = [0.17, 0.17, 0.17, 1.0];

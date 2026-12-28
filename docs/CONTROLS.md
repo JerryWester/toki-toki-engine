@@ -64,6 +64,10 @@ All hints at the bottom right can be clicked.
 - **Restart** puts the fighters back to where they started, with the health, ki
   and stamina they started with. It is grey online and while a replay is
   recorded or played back.
+- **Training Settings** sets how health, stamina and ki fill, what the opponent
+  does (**CPU Status**), and whether it recovers when it is knocked down. As in
+  the game, all gauges start on Auto-Recovery. The settings count once the page
+  closes and stay until the game is closed. Grey whenever Restart is.
 - **Options** has three of the game's pages. The camera's direction and speed,
   the volumes of music, effects and voices, and the flick for a
   [stamina break](#stamina-break) work at once and are saved
