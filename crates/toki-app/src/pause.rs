@@ -212,6 +212,7 @@ impl PauseMenu {
     pub fn hover(&mut self, item: Option<usize>) {
         if let Some(item) = item
             && item != self.selected
+            && self.items[item].1.is_on
         {
             self.selected = item;
             self.sounds.push(MenuSound::Move);
@@ -219,8 +220,9 @@ impl PauseMenu {
     }
 
     fn click(&mut self, item: Option<usize>) -> Option<Choice> {
+        let item = item.filter(|&item| self.items[item].1.is_on)?;
         // One click makes one sound.
-        self.selected = item?;
+        self.selected = item;
         self.confirm()
     }
 
@@ -253,15 +255,16 @@ impl PauseMenu {
 
     fn confirm(&mut self) -> Option<Choice> {
         let (choice, item) = &self.items[self.selected];
-        self.sounds.push(match item.is_on {
-            true => MenuSound::Confirm,
-            false => MenuSound::Refuse,
-        });
+        // It can turn off while it is selected.
+        if !item.is_on {
+            return None;
+        }
+        self.sounds.push(MenuSound::Confirm);
         if *choice == Choice::Options {
             self.options = Some(OptionsMenu::new(&self.controls));
             return None;
         }
-        item.is_on.then_some(*choice)
+        Some(*choice)
     }
 }
 
@@ -495,10 +498,10 @@ mod tests {
         use MenuSound::*;
         let mut menu = pause_menu(false);
         assert_eq!(menu.take_sounds(), [Confirm]);
+        // Grey, so it is passed over.
         menu.click(Some(1));
-        assert_eq!(menu.take_sounds(), [Refuse]);
         menu.hover(Some(1));
-        assert_eq!(menu.take_sounds(), []);
+        assert_eq!((menu.selected, menu.take_sounds()), (0, vec![]));
         menu.hover(Some(2));
         tap(&mut menu, KeyCode::Enter);
         assert_eq!(menu.take_sounds(), [Move, Confirm]);

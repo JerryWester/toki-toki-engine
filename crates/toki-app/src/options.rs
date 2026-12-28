@@ -625,7 +625,7 @@ impl OptionsMenu {
                 (self.selected, self.first) = (0, 0);
             }
             // Buttons can't be changed here yet.
-            Page::Controls if self.selected > 0 => return Some(MenuSound::Refuse),
+            Page::Controls if self.selected > 0 => return None,
             Page::Controls => return self.change(1, settings),
             Page::Camera | Page::Game => {
                 return match self.lines().get(self.selected)?.setting {

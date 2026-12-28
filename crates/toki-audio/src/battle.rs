@@ -128,8 +128,6 @@ impl Locks {
 pub enum MenuSound {
     Confirm = 0,
     Cancel = 1,
-    /// What was pressed can't be used.
-    Refuse = 2,
     /// Another item is selected, or a value changes.
     Move = 3,
     /// Goku says how loud the voices are. Not in that bank: cue 1 of
