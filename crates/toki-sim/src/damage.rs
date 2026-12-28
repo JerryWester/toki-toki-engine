@@ -1803,6 +1803,7 @@ mod tests {
             set.skill_info[index] = Some(SkillInfo {
                 name: String::new(),
                 is_ki_blast,
+                has_hold_effect: false,
             });
         }
         f.set_bac(Arc::new(set));
@@ -1810,6 +1811,37 @@ mod tests {
         let damage = |slot| BattleWorld::compute_hit_damage(a, b, 100.0, slot, None);
         assert_eq!(damage(0), damage(-1) * 2.0);
         assert_eq!(damage(1), damage(-1) * 3.0);
+    }
+
+    #[test]
+    fn a_held_ki_blast_button_shows_until_it_is_let_go() {
+        use crate::input::{PlayerInput, buttons};
+        let shown = |has_hold_effect| {
+            let mut w = combat_world(BdmFile::default(), |_| {});
+            let f = &mut w.fighters[0];
+            let mut set = BacSet::clone(f.mob_action.bac());
+            set.skill_info[7] = Some(SkillInfo {
+                name: String::new(),
+                is_ki_blast: true,
+                has_hold_effect,
+            });
+            f.set_bac(Arc::new(set));
+            let mut step = |buttons| {
+                w.step(&[PlayerInput {
+                    buttons,
+                    ..PlayerInput::default()
+                }]);
+                w.fighters[0].shows_ki_blast_hold()
+            };
+            [
+                step(0),
+                step(buttons::KIBLAST),
+                step(buttons::KIBLAST),
+                step(0),
+            ]
+        };
+        assert_eq!(shown(true), [false, true, true, false]);
+        assert_eq!(shown(false), [false; 4], "not every ki blast has it");
     }
 
     #[test]

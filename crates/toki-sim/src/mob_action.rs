@@ -267,6 +267,8 @@ pub struct SkillInfo {
     pub name: String,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
+    /// A ki blast that shows an effect while its button is held.
+    pub has_hold_effect: bool,
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -349,6 +351,7 @@ impl BacSet {
         self.skill_info[index] = Some(SkillInfo {
             name: skill.display_name().to_owned(),
             is_ki_blast: skill.is_ki_blast,
+            has_hold_effect: skill.has_hold_effect,
         });
         self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
             Arc::new(ShotBank {
