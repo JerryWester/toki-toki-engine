@@ -1,0 +1,558 @@
+//! What comes before and after a fight: `DemoBegining` and `DemoResult` of the
+//! decomp (`src/DBXV2/Game/Battle/`), with the lengths of their steps.
+//!
+//! It is part of the battle, because it decides when the controls count and
+//! when time stands still. A battle in training mode has neither, as in the
+//! game. What the steps look like is up to the cameras and the renderer.
+
+use glam::Vec3;
+
+use crate::checksum::{Checksum, StateHasher};
+use crate::fighter::{Fighter, Team};
+use crate::mob_state::MobStateId;
+use crate::{BattleWorld, DamageState, FIGHTER_HALF_HEIGHT};
+
+/// Entry of `<CODE>_PLAYER.bac` with a fighter's pose before the fight and
+/// the camera around it.
+const ENTRANCE: i32 = 0xd2;
+/// Actions of the losers after the fight: lying on the ground and in the air.
+const LIES: i32 = 0x51;
+const FLOATS: i32 = 0xc8;
+
+/// Ticks before the controls count.
+pub const INTRO_TICKS: usize =
+    (Step::Entrance.ticks() + Step::Ready.ticks() + Step::Go.ticks()) as usize;
+/// Ticks into the entrance after which the view goes over to that of the
+/// fight, and for how long (`CameraSystem::FLAG_LEAVE_DEFAULT`).
+pub(crate) const VIEW_LEAVES: u32 = 168;
+pub(crate) const VIEW_LEAVE_TICKS: u32 = 36;
+
+/// Ticks of the last step after which it says who won.
+const VERDICT: u16 = 60;
+/// Ticks that the screen takes to turn white, and to clear up again.
+const TO_WHITE: f32 = 30.0;
+const FROM_WHITE: f32 = 60.0;
+/// The speed of slow motion, in tenths (`KoSlow`).
+const SLOW: u16 = 3;
+
+/// The steps of both sequences, with the fight in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// Each fighter in a pose, seen by a camera that goes around them. The game
+    /// begins half a second earlier, behind its loading screen.
+    Entrance,
+    /// "READY?"
+    Ready,
+    /// "FIGHT!!!"
+    Go,
+    Fight,
+    /// The hit that decided the fight.
+    Ko,
+    /// Time stands still.
+    KoStop,
+    KoSlow,
+    /// The screen turns white.
+    FadeOut,
+    White,
+    /// Still white, with the fighters back where they started.
+    Placed,
+    FadeIn,
+    /// Shows the winner, or the loser to themselves.
+    Result,
+    Over,
+}
+
+impl Step {
+    const fn ticks(self) -> u16 {
+        match self {
+            Self::Entrance => 102,
+            Self::Ready => 96,
+            Self::Go => 42,
+            Self::Fight | Self::Over => 0,
+            Self::Ko => 6,
+            Self::KoStop => 60,
+            Self::KoSlow | Self::FadeOut => 42,
+            Self::White => 12,
+            Self::Placed => 30,
+            Self::FadeIn => 60,
+            Self::Result => 183,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Entrance => Self::Ready,
+            Self::Ready => Self::Go,
+            Self::Go => Self::Fight,
+            Self::Fight => Self::Ko,
+            Self::Ko => Self::KoStop,
+            Self::KoStop => Self::KoSlow,
+            Self::KoSlow => Self::FadeOut,
+            Self::FadeOut => Self::White,
+            Self::White => Self::Placed,
+            Self::Placed => Self::FadeIn,
+            Self::FadeIn => Self::Result,
+            Self::Result | Self::Over => Self::Over,
+        }
+    }
+}
+
+/// How the fight went for one player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Won,
+    Lost,
+    Draw,
+}
+
+/// Which of the game's endings a battle has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The hit freezes, then the fighters show themselves where they started.
+    Full,
+    /// Online: the fight goes on for two seconds, without slow motion.
+    Online,
+}
+
+/// Two seconds of [`Step::Ko`] in the online ending.
+const ONLINE_KO: u16 = 120;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Demo {
+    ending: Ending,
+    step: Step,
+    /// The tick of the step, from 1. 0 before its first.
+    ticks: u16,
+    /// Nobody in a draw. Counts from [`Step::KoStop`] on.
+    winner: Option<Team>,
+    /// Where the fighters started, and which way they faced.
+    starts: Vec<(Vec3, Vec3)>,
+}
+
+impl Demo {
+    pub fn step(&self) -> Step {
+        self.step
+    }
+
+    /// Ticks of the step before this one.
+    pub fn frame(&self) -> u16 {
+        self.ticks.saturating_sub(1)
+    }
+
+    pub fn is_intro(&self) -> bool {
+        self.step < Step::Fight
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.step == Step::Over
+    }
+
+    /// Whether the gauges and all that show.
+    pub fn shows_hud(&self) -> bool {
+        self.step == Step::Fight
+    }
+
+    /// Whether the controls move the fighters.
+    fn has_controls(&self) -> bool {
+        // Online nobody is put back, and they stay in control.
+        let is_placed = self.step >= Step::Placed && self.ending == Ending::Full;
+        !self.is_intro() && !is_placed
+    }
+
+    /// How white the screen is, 0 to 1.
+    pub fn white(&self) -> f32 {
+        let frame = f32::from(self.frame());
+        match self.step {
+            Step::FadeOut => (frame / TO_WHITE).min(1.0),
+            Step::White | Step::Placed => 1.0,
+            Step::FadeIn => 1.0 - frame / FROM_WHITE,
+            _ => 0.0,
+        }
+    }
+
+    /// Ticks since it says who won, once it does.
+    pub fn verdict_frame(&self) -> Option<u16> {
+        match self.step {
+            Step::Result => self.frame().checked_sub(VERDICT),
+            _ => None,
+        }
+    }
+
+    pub fn verdict(&self, team: Team) -> Verdict {
+        match self.winner {
+            None => Verdict::Draw,
+            Some(winner) if winner == team => Verdict::Won,
+            Some(_) => Verdict::Lost,
+        }
+    }
+
+    /// In slow motion, how much of the last tick's way the picture has gone.
+    pub fn slow_share(&self) -> Option<f32> {
+        (self.step == Step::KoSlow)
+            .then(|| 1.0 - f32::from((10 - self.ticks * SLOW % 10) % 10) / 10.0)
+    }
+
+    /// Ticks since the entrance began, while the fight has yet to.
+    pub(crate) fn intro_tick(&self) -> Option<u32> {
+        let before = match self.step {
+            Step::Entrance => 0,
+            Step::Ready => Step::Entrance.ticks(),
+            Step::Go => Step::Entrance.ticks() + Step::Ready.ticks(),
+            _ => return None,
+        };
+        Some(u32::from(before + self.frame()))
+    }
+
+    /// Whether this is the tick that puts the fighters back.
+    pub(crate) fn places(&self) -> bool {
+        self.step == Step::Placed && self.ticks == 1
+    }
+
+    /// Goes on by a tick. Says whether the fighters do too.
+    fn advance(&mut self) -> bool {
+        let length = match (self.step, self.ending) {
+            (Step::Fight | Step::Over, _) => return true,
+            (Step::Ko, Ending::Online) => ONLINE_KO,
+            (step, _) => step.ticks(),
+        };
+        self.ticks += 1;
+        if self.ticks > length {
+            self.step = match (self.step, self.ending) {
+                (Step::Ko, Ending::Online) => Step::Result,
+                (step, _) => step.next(),
+            };
+            self.ticks = 1;
+        }
+        match self.step {
+            Step::KoStop => false,
+            Step::KoSlow => {
+                let gone = |ticks: u16| (ticks * SLOW).div_ceil(10);
+                gone(self.ticks) > gone(self.ticks - 1)
+            }
+            _ => true,
+        }
+    }
+}
+
+impl BattleWorld {
+    /// Gives this battle its beginning and end. Call it once the fighters are
+    /// in place and before the first tick.
+    pub fn begin_demo(&mut self, ending: Ending) {
+        self.demo = Some(Demo {
+            ending,
+            step: Step::Entrance,
+            ticks: 0,
+            winner: None,
+            starts: (self.fighters.iter())
+                .map(|f| (f.position, f.facing))
+                .collect(),
+        });
+    }
+
+    /// Whether the fight has yet to begin, so that no input counts.
+    pub fn is_in_intro(&self) -> bool {
+        self.demo.as_ref().is_some_and(Demo::is_intro)
+    }
+
+    /// Whether there is nothing left to see.
+    pub fn is_over(&self) -> bool {
+        self.demo.as_ref().is_some_and(Demo::is_over)
+    }
+
+    /// In slow motion, the battle on its way from `before`, one tick ago, to
+    /// this one. Only for the picture.
+    pub fn in_slow_motion(&self, before: &Self) -> Option<Self> {
+        let share = self.demo.as_ref()?.slow_share()?;
+        let mut shown = self.clone();
+        for (fighter, old) in shown.fighters.iter_mut().zip(&before.fighters) {
+            fighter.move_back(old, share);
+        }
+        for shot in &mut shown.shots {
+            if let Some(old) = before.shots.iter().find(|old| old.id == shot.id) {
+                shot.position = old.position.lerp(shot.position, share);
+                shot.base = old.base.lerp(shot.base, share);
+            }
+        }
+        Some(shown)
+    }
+
+    /// One tick of the sequences, before the fighters move. Says whether they
+    /// do, and whether the controls count.
+    pub(crate) fn update_demo(&mut self) -> (bool, bool) {
+        let Some(mut demo) = self.demo.take() else {
+            return (true, true);
+        };
+        let before = demo.step;
+        let moves = demo.advance();
+        if demo.step == Step::Entrance && demo.ticks == 1 {
+            self.fighters.iter_mut().for_each(Fighter::enter_stage);
+        }
+        if before == Step::Ko && demo.step != Step::Ko {
+            demo.winner = self.last_team_standing();
+        }
+        if demo.places() {
+            self.place_for_result(&demo);
+        }
+        let has_controls = demo.has_controls();
+        self.demo = Some(demo);
+        (moves, has_controls)
+    }
+
+    /// Ends the fight once a whole team is out.
+    pub(crate) fn watch_for_ko(&mut self) {
+        let is_out = |team| {
+            let mut members = self.fighters.iter().filter(|f| f.team == team).peekable();
+            members.peek().is_some() && members.all(|f| f.stats.ko)
+        };
+        let is_decided = is_out(Team::Alpha) || is_out(Team::Beta);
+        if let Some(demo) = &mut self.demo
+            && demo.step == Step::Fight
+            && is_decided
+        {
+            (demo.step, demo.ticks) = (Step::Ko, 0);
+        }
+    }
+
+    fn last_team_standing(&self) -> Option<Team> {
+        let stands = |team| {
+            let mut members = self.fighters.iter().filter(|f| f.team == team);
+            members.any(|f| !f.stats.ko)
+        };
+        match (stands(Team::Alpha), stands(Team::Beta)) {
+            (true, false) => Some(Team::Alpha),
+            (false, true) => Some(Team::Beta),
+            _ => None,
+        }
+    }
+
+    /// `DemoResult::PlaceTeams`: everyone back to where they started, the
+    /// losers down.
+    fn place_for_result(&mut self, demo: &Demo) {
+        self.shots.clear();
+        for (fighter, &(position, facing)) in self.fighters.iter_mut().zip(&demo.starts) {
+            let feet = position - Vec3::Y * FIGHTER_HALF_HEIGHT;
+            fighter.floor = (self.terrain)
+                .move_body(feet, feet, fighter.body, false)
+                .floor;
+            fighter.place_for_result(position, facing, demo.winner == Some(fighter.team));
+        }
+    }
+}
+
+impl Fighter {
+    /// Shows this fighter `share` of the way from where it was a tick ago.
+    fn move_back(&mut self, old: &Self, share: f32) {
+        let between = |a: f32, b: f32| a + (b - a) * share;
+        self.position = old.position.lerp(self.position, share);
+        self.facing = (old.facing.lerp(self.facing, share)).normalize_or(self.facing);
+        self.pitch = between(old.pitch, self.pitch);
+        self.lean = between(old.lean, self.lean);
+        self.floor = between(old.floor, self.floor);
+        self.mob_action.move_back(&old.mob_action, share);
+    }
+
+    /// Strikes the pose before the fight.
+    fn enter_stage(&mut self) {
+        if self.mob_action.has_action(ENTRANCE) {
+            self.change_state(MobStateId::Skill);
+            self.start_action(ENTRANCE);
+        }
+    }
+
+    fn place_for_result(&mut self, position: Vec3, facing: Vec3, has_won: bool) {
+        // Whatever held the body ends with its state.
+        self.change_state(MobStateId::Fw);
+        self.damage = DamageState::new(self.id);
+        self.stats.reset_combo();
+        self.position = position;
+        self.facing = facing;
+        self.velocity = Vec3::ZERO;
+        self.path = None;
+        (self.turn, self.lean) = (0.0, 0.0);
+        (self.pitch, self.pitch_to) = (0.0, 0.0);
+        self.air_lock = false;
+        // There is ground where it starts, unless the stage has none.
+        self.airborne = self.altitude() > 1.0;
+        if has_won {
+            self.change_state(MobStateId::Fw);
+        } else {
+            self.change_state(MobStateId::Dead);
+            self.play_or_finish(if self.airborne { FLOATS } else { LIES });
+        }
+    }
+}
+
+impl Checksum for Demo {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            ending,
+            step,
+            ticks,
+            winner,
+            // Known since before the first tick.
+            starts: _,
+        } = self;
+        (*ending as u8).checksum(h);
+        (*step as u8).checksum(h);
+        ticks.checksum(h);
+        winner.checksum(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PlayerInput;
+    use crate::checksum::checksum_of;
+    use crate::scenario::{ScriptedInputs, demo_world};
+
+    /// A world whose fight has just begun.
+    fn fight(ending: Ending) -> BattleWorld {
+        let mut world = demo_world(false);
+        world.begin_demo(ending);
+        for _ in 0..INTRO_TICKS {
+            world.step(&[]);
+        }
+        world
+    }
+
+    fn step(world: &BattleWorld) -> Step {
+        world.demo.as_ref().unwrap().step()
+    }
+
+    fn knock_out(world: &mut BattleWorld, index: usize) {
+        world.fighters[index].health = 0.0;
+        world.fighters[index].change_state(MobStateId::Dead);
+    }
+
+    /// The steps from here on, with their lengths in ticks.
+    fn steps(world: &mut BattleWorld) -> Vec<(Step, usize)> {
+        let mut steps: Vec<(Step, usize)> = Vec::new();
+        while !world.is_over() {
+            world.step(&[]);
+            match steps.last_mut() {
+                Some((last, ticks)) if *last == step(world) => *ticks += 1,
+                _ => steps.push((step(world), 1)),
+            }
+        }
+        steps.pop();
+        steps
+    }
+
+    #[test]
+    fn controls_count_once_the_intro_is_over() {
+        let mut inputs = ScriptedInputs::new(3, 2);
+        let mut mashed = demo_world(false);
+        mashed.begin_demo(Ending::Full);
+        for tick in 0..INTRO_TICKS {
+            assert!(mashed.is_in_intro(), "tick {tick}");
+            mashed.step(&inputs.next_tick());
+        }
+        assert_eq!(step(&mashed), Step::Go);
+        // Nothing of the mashing is left, not even in the input buffer.
+        assert_eq!(checksum_of(&mashed), checksum_of(&fight(Ending::Full)));
+
+        let start = mashed.fighters[0].position;
+        let forward = PlayerInput {
+            stick_y: 127,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            mashed.step(&[forward]);
+        }
+        assert_eq!(step(&mashed), Step::Fight);
+        assert_ne!(mashed.fighters[0].position, start);
+    }
+
+    #[test]
+    fn a_ko_freezes_then_slows_the_fight() {
+        let mut world = fight(Ending::Full);
+        world.step(&[]);
+        knock_out(&mut world, 1);
+        let mut moved = Vec::new();
+        while step(&world) < Step::FadeOut {
+            let (tick, before) = (world.tick, step(&world));
+            world.step(&[]);
+            moved.push((step(&world), world.tick > tick));
+            if before == Step::KoStop && step(&world) == Step::KoStop {
+                assert_eq!(world.tick, tick);
+            }
+        }
+        let count = |of| moved.iter().filter(|m| **m == (of, true)).count();
+        assert_eq!(count(Step::KoStop), 0);
+        // 0.7 s at 0.3 of the speed.
+        assert_eq!(count(Step::KoSlow), 13);
+    }
+
+    #[test]
+    fn slow_motion_goes_on_evenly() {
+        let mut world = fight(Ending::Full);
+        world.step(&[]);
+        knock_out(&mut world, 1);
+        while step(&world) != Step::KoStop {
+            world.step(&[]);
+        }
+        let start = world.tick as f32;
+        while step(&world) != Step::KoSlow {
+            world.step(&[]);
+        }
+        for ticks in 1..=42 {
+            let share = world.demo.as_ref().unwrap().slow_share().unwrap();
+            let shown = world.tick as f32 - 1.0 + share - start;
+            assert!(
+                (shown - ticks as f32 * 0.3).abs() < 1e-3,
+                "{ticks}: {shown}"
+            );
+            world.step(&[]);
+        }
+    }
+
+    #[test]
+    fn the_endings_last_as_long_as_in_the_game() {
+        let mut world = fight(Ending::Full);
+        world.step(&[]);
+        let starts = demo_world(false).fighters.into_iter().map(|f| f.position);
+        world.fighters[0].position += Vec3::new(3.0, 2.0, 1.0);
+        knock_out(&mut world, 1);
+        world.step(&[]);
+        let expected = [
+            (Step::Ko, 6),
+            (Step::KoStop, 60),
+            (Step::KoSlow, 42),
+            (Step::FadeOut, 42),
+            (Step::White, 12),
+            (Step::Placed, 30),
+            (Step::FadeIn, 60),
+            (Step::Result, 183),
+        ];
+        assert_eq!(steps(&mut world), expected);
+        let demo = world.demo.as_ref().unwrap();
+        assert_eq!(demo.verdict(Team::Alpha), Verdict::Won);
+        assert_eq!(demo.verdict(Team::Beta), Verdict::Lost);
+        for (f, start) in world.fighters.iter().zip(starts) {
+            let off = f.position - start;
+            assert!(off.x.abs() + off.z.abs() < 1e-3, "{}: {off}", f.name);
+        }
+        assert!(world.fighters[0].state.id.is_idle());
+        assert_eq!(world.fighters[1].state.id, MobStateId::Dead);
+
+        let mut world = fight(Ending::Online);
+        world.step(&[]);
+        knock_out(&mut world, 0);
+        world.step(&[]);
+        assert_eq!(steps(&mut world), [(Step::Ko, 120), (Step::Result, 183)]);
+        let demo = world.demo.as_ref().unwrap();
+        assert_eq!(demo.verdict(Team::Beta), Verdict::Won);
+    }
+
+    #[test]
+    fn both_out_at_once_is_a_draw() {
+        let mut world = fight(Ending::Full);
+        world.step(&[]);
+        knock_out(&mut world, 0);
+        knock_out(&mut world, 1);
+        steps(&mut world);
+        let demo = world.demo.as_ref().unwrap();
+        assert_eq!(demo.verdict(Team::Alpha), Verdict::Draw);
+    }
+}

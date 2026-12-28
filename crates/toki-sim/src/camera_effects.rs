@@ -56,9 +56,9 @@ pub mod kind {
 pub(crate) const BONE_CHEST: u16 = 1;
 pub(crate) const BONE_HEAD: u16 = 2;
 pub(crate) const BONE_NECK: u16 = 3;
-const BONE_PELVIS: u16 = 4;
+pub(crate) const BONE_PELVIS: u16 = 4;
 /// `g_x_LND`, on the ground below the fighter.
-const BONE_GROUND: u16 = 0x18;
+pub(crate) const BONE_GROUND: u16 = 0x18;
 
 const TINY: f32 = 1.192_092_9e-7;
 /// Distance of the close views (`GetView`).

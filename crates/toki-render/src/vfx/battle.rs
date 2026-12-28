@@ -136,6 +136,8 @@ pub struct BattleVfxObserver {
     /// The kind of ground that counts as none here ([`plain_ground`]).
     plain_ground: Option<u32>,
     last_tick: Option<u64>,
+    /// Ticks that the effects have yet to go.
+    owed: f32,
     watched: HashMap<u32, WatchedFighter>,
     rng: VfxRng,
     /// The last tick whose hits are in `hits`.
@@ -300,6 +302,7 @@ impl Default for BattleVfxObserver {
             stage_effects_due: false,
             plain_ground: None,
             last_tick: None,
+            owed: 0.0,
             watched: HashMap::new(),
             rng: VfxRng(0xBADC_0FFE),
             noted_tick: None,
@@ -391,6 +394,7 @@ impl BattleVfxObserver {
     pub fn reset(&mut self) {
         self.stage_effects_due = true;
         self.last_tick = None;
+        self.owed = 0.0;
         self.noted_tick = None;
         self.hits.clear();
         self.shots.clear();
@@ -595,10 +599,15 @@ impl BattleVfxObserver {
             self.play_hits(owners, camera, vfx);
             self.play_shots(owners, camera, vfx);
 
-            // 3. Advance all active particles, traces, objects, and color fades
-            for _ in 0..delta_ticks {
-                vfx.update(1.0, owners, camera);
-            }
+            self.owed += delta_ticks as f32;
+        }
+        // 3. Advance all active particles, traces, objects, and color fades.
+        // In slow motion the picture is behind the last tick.
+        let behind = world.ticks_behind();
+        while self.owed - behind > 1e-3 {
+            let step = (self.owed - behind).min(1.0);
+            self.owed -= step;
+            vfx.update(step, owners, camera);
         }
     }
 

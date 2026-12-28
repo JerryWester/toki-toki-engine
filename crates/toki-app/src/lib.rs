@@ -38,7 +38,7 @@ use modes::ModeMenu;
 #[cfg(not(target_arch = "wasm32"))]
 use online::{Online, OnlineSettings};
 use options::Settings;
-use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu, Press};
+use pause::{Choice, HeldBack, Offer, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,10 +61,11 @@ use toki_render::loading::{LoadingClock, LoadingTime};
 use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_sim::Simulation;
+use toki_sim::demo::Step;
 use toki_sim::{
-    BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
-    CameraStage, CameraStick, CameraSystem, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew,
-    PlayerInput, SpawnTransform,
+    BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams, CameraPose,
+    CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew,
+    PlayerInput, SpawnTransform, interpolate,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -112,6 +113,12 @@ struct App {
     pending_bundle: Option<BattleBundle>,
     battle_ready: bool,
     world: BattleWorld,
+    /// In slow motion, the battle and the camera's view before the last tick,
+    /// to show what lies in between.
+    slow_from: Option<Box<(BattleWorld, CameraPose)>>,
+    /// Whether the offline battle is in training mode, which has no
+    /// beginning and end.
+    is_training: bool,
     /// The battle before its first tick, to start it over.
     first_world: Option<Box<BattleWorld>>,
     /// The pause menu while it is open. Offline the battle stands still
@@ -385,6 +392,8 @@ impl App {
             pending_bundle: None,
             battle_ready: false,
             world,
+            slow_from: None,
+            is_training: true,
             first_world: None,
             pause_menu: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -466,9 +475,11 @@ impl App {
         {
             replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
         }
+        if self.owns_battle() && !self.is_training {
+            self.world.begin_demo(Ending::Full);
+        }
         self.first_world = Some(Box::new(self.world.clone()));
-        // The others have to agree on everything, or are recorded without it.
-        if self.owns_battle() {
+        if self.trains() {
             self.world.set_training(self.settings.training);
         }
 
@@ -524,8 +535,15 @@ impl App {
         self.update_cursor_capture();
     }
 
+    /// Whether the battle is in training mode. The others have to agree on
+    /// everything, or are recorded without it.
+    fn trains(&self) -> bool {
+        self.is_training && self.owns_battle()
+    }
+
     /// Looks at the battle as at its start.
     fn reset_cameras(&mut self) {
+        self.slow_from = None;
         self.camera = BattleCamera::default();
         let view = self.world.seen_by(self.local_player);
         self.camera
@@ -557,7 +575,9 @@ impl App {
             return;
         };
         self.world = first.clone();
-        self.world.set_training(self.settings.training);
+        if self.trains() {
+            self.world.set_training(self.settings.training);
+        }
         self.reset_cameras();
         self.sound.battle.jump();
         if let Some(renderer) = &mut self.renderer {
@@ -638,7 +658,8 @@ impl App {
         }
         match chosen {
             None => {}
-            Some(modes::Choice::Training) => {
+            Some(choice @ (modes::Choice::Training | modes::Choice::Battle)) => {
+                self.is_training = choice == modes::Choice::Training;
                 self.is_choosing_mode = false;
                 self.open_select();
             }
@@ -853,17 +874,38 @@ impl App {
         if self.online.is_some() {
             return false;
         }
-        self.pause_menu.is_some()
+        // After the battle, the winner goes on standing there.
+        (self.pause_menu.as_ref()).is_some_and(PauseMenu::can_close)
+    }
+
+    /// What the pause menu can offer now.
+    fn offer(&self) -> Offer {
+        Offer {
+            can_restart: self.can_restart(),
+            is_training: self.trains(),
+            can_select: self.can_select(),
+            can_change_mode: self.can_change_mode(),
+        }
     }
 
     fn open_pause_menu(&mut self) {
+        self.open_menu(PauseMenu::new(self.offer(), &self.settings));
+    }
+
+    /// Asks what to do next once a battle is over. A playback stands still
+    /// instead.
+    fn open_menu_after_battle(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.replay, Some(ReplayMode::Playing(_))) {
+            return;
+        }
+        if self.battle_ready && self.world.is_over() && self.pause_menu.is_none() {
+            self.open_menu(PauseMenu::after_battle(self.offer(), &self.settings));
+        }
+    }
+
+    fn open_menu(&mut self, mut menu: PauseMenu) {
         self.stop_turning();
-        let mut menu = PauseMenu::new(
-            self.can_restart(),
-            self.can_select(),
-            self.can_change_mode(),
-            &self.settings,
-        );
         self.sound.play_menu(menu.take_sounds());
         if let Some(window) = &self.window {
             let size = window.inner_size();
@@ -922,6 +964,7 @@ impl App {
         if let Some(menu) = &mut self.pause_menu {
             if let Some(training) = menu.take_training()
                 && self.battle_ready
+                && self.is_training
             {
                 self.world.set_training(training);
             }
@@ -1216,18 +1259,20 @@ impl App {
             if self.accumulator < tick_dt {
                 break;
             }
+            self.accumulator -= tick_dt;
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(self.replay, Some(ReplayMode::Playing(_))) {
                 self.play_replay();
-                self.accumulator -= tick_dt;
                 continue;
             }
             if self.pause_menu.is_some() {
-                // Online the battle goes on, but the menu has the controls.
-                self.step_world(PlayerInput::default(), CameraStick::default(), false);
-                let view = self.world.seen_by(self.local_player);
-                self.battle_cameras.update(&view, &CameraStick::default());
-                self.show_battle_camera();
+                // Online and after the end the battle goes on, but the menu
+                // has the controls.
+                if self.step_world(PlayerInput::default(), CameraStick::default(), false) {
+                    let view = self.world.seen_by(self.local_player);
+                    self.battle_cameras.update(&view, &CameraStick::default());
+                    self.show_battle_camera();
+                }
             } else if self.control_mode != ControlMode::FreeCamera {
                 let mut state = controls::keyboard_state(
                     &self.pressed_keys,
@@ -1237,15 +1282,21 @@ impl App {
                 .merge(pad);
                 state.buttons = self.held_back.filter(state.buttons);
                 let input = state.to_player_input(self.camera.yaw);
-                let look = CameraStick {
+                let mut look = CameraStick {
                     stick: state.look,
                     mouse: std::mem::take(&mut self.pending_mouse_delta),
                 };
-                let reset = std::mem::take(&mut self.pending_camera_reset);
-                let input = self.without_scouter(input);
-                self.step_world(input, look, reset);
-                let view = self.world.seen_by(self.local_player);
+                let mut reset = std::mem::take(&mut self.pending_camera_reset);
                 self.pending_scroll_delta = 0.0;
+                if self.world.is_in_intro() {
+                    // Nothing counts yet, nor is it recorded.
+                    (look, reset) = Default::default();
+                }
+                let input = self.without_scouter(input);
+                if !self.step_world(input, look, reset) {
+                    continue;
+                }
+                let view = self.world.seen_by(self.local_player);
                 if reset {
                     self.battle_cameras.reset(&view);
                 }
@@ -1260,11 +1311,11 @@ impl App {
                 let input = pad.to_player_input(self.camera.yaw);
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
                 let input = self.without_scouter(input);
-                self.step_world(input, CameraStick::default(), false);
-                let view = self.world.seen_by(self.local_player);
-                self.battle_cameras.update(&view, &CameraStick::default());
+                if self.step_world(input, CameraStick::default(), false) {
+                    let view = self.world.seen_by(self.local_player);
+                    self.battle_cameras.update(&view, &CameraStick::default());
+                }
             }
-            self.accumulator -= tick_dt;
         }
         self.update_command_debug();
     }
@@ -1292,7 +1343,7 @@ impl App {
             let Some(ReplayMode::Playing(playback)) = &mut self.replay else {
                 return;
             };
-            let before = playback.differs_at();
+            let differed = playback.differs_at();
             let view = || View {
                 cameras: self.battle_cameras.clone(),
                 mode: self.control_mode,
@@ -1300,16 +1351,24 @@ impl App {
                     .map(|r| r.shot_effects().clone())
                     .unwrap_or_default(),
             };
+            let before = (
+                self.world.tick,
+                slow_motion_from(&self.world, &self.battle_cameras),
+            );
             let Some(tick) = playback.advance(&mut self.world, view) else {
                 return;
             };
-            if let (None, Some(at)) = (before, playback.differs_at()) {
+            if let (None, Some(at)) = (differed, playback.differs_at()) {
                 log::warn!(
                     "replay: the battle is not the recorded one from {} (tick {at}) on; \
                      was it recorded with another build or another data.cpk?",
                     clock(at)
                 );
             }
+            if self.world.tick == before.0 {
+                continue;
+            }
+            self.slow_from = before.1;
             self.log_hits();
             self.note_tick();
             let view = self.world.seen_by(self.local_player);
@@ -1331,6 +1390,7 @@ impl App {
             return;
         };
         self.battle_cameras = view.cameras;
+        self.slow_from = None;
         if view.mode != self.control_mode {
             self.use_mode_camera(0);
         }
@@ -1353,26 +1413,32 @@ impl App {
 
     /// Runs one tick with this machine's input. Online, the battle stands
     /// still while it waits for the other player. The camera's input is only
-    /// for the recording.
+    /// for the recording. Says whether the camera goes on: after a KO, time
+    /// stands still for a moment.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    fn step_world(&mut self, input: PlayerInput, look: CameraStick, camera_reset: bool) {
+    fn step_world(&mut self, input: PlayerInput, look: CameraStick, camera_reset: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &mut self.online {
             let stepped = online.advance(&mut self.world, input);
             if let (Some(replay), Some(session)) = (&mut self.replay, online.session()) {
-                replay.record_online(session, stepped.then_some((look, camera_reset)));
+                let look = stepped.then_some((look, camera_reset));
+                replay.record_online(session, &self.world, look);
             }
             if stepped {
                 self.log_hits();
                 self.note_tick();
             }
-            return;
+            return true;
         }
         let mut inputs = [PlayerInput::default(); 2];
         inputs[self.local_player] = input;
+        let tick = self.world.tick;
+        let slow_from = slow_motion_from(&self.world, &self.battle_cameras);
         self.world.step(&inputs);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(replay) = &mut self.replay {
+        if let Some(replay) = &mut self.replay
+            && replay::counts(&self.world)
+        {
             replay.record(ReplayTick {
                 inputs,
                 look,
@@ -1380,8 +1446,26 @@ impl App {
                 checksum: self.world.checksum(),
             });
         }
+        if self.world.tick == tick {
+            return false;
+        }
+        self.slow_from = slow_from;
         self.log_hits();
         self.note_tick();
+        true
+    }
+
+    /// The battle and the camera to draw, if that isn't the last tick but
+    /// something on the way there.
+    fn in_slow_motion(&self) -> Option<(BattleWorld, BattleCamera)> {
+        let (before, pose) = self.slow_from.as_deref()?;
+        let world = self.world.in_slow_motion(before)?;
+        let mut camera = self.camera.clone();
+        if self.control_mode != ControlMode::FreeCamera {
+            let share = 1.0 - world.ticks_behind();
+            camera.show(&interpolate(pose, &self.battle_cameras.pose(), share));
+        }
+        Some((world, camera))
     }
 
     /// Shows the effects of a tick that has run, and plays its sounds.
@@ -1537,6 +1621,15 @@ impl App {
     }
 }
 
+/// What to keep of this battle before a tick of slow motion.
+fn slow_motion_from(
+    world: &BattleWorld,
+    cameras: &CameraSystem,
+) -> Option<Box<(BattleWorld, CameraPose)>> {
+    let step = world.demo.as_ref()?.step();
+    matches!(step, Step::KoStop | Step::KoSlow).then(|| Box::new((world.clone(), cameras.pose())))
+}
+
 /// Gives the fighters of a new battle their files and puts them on the stage. Returns what the
 /// camera of the fighter `local_player` needs.
 fn set_up_battle(
@@ -1678,6 +1771,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     if let Some(art) = &bundle.combo_counter_art {
         renderer.set_combo_counter_art(art.clone());
+    }
+    if let Some(art) = &bundle.demo_text_art {
+        renderer.set_demo_text_art(art.clone());
     }
     if let Some(art) = &bundle.menu_art {
         renderer.set_menu_art(art);
@@ -2198,11 +2294,13 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.battle_ready {
                     self.step_simulation(pad, frame_dt);
                     (self.sound.battle).listen(self.camera.eye, self.camera.target);
+                    self.open_menu_after_battle();
                 }
 
                 #[cfg(not(target_arch = "wasm32"))]
                 self.change_preview();
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
+                let slowed = self.in_slow_motion();
                 if let Some(renderer) = &mut self.renderer {
                     let select = self.select.as_ref().filter(|_| self.is_selecting);
                     let page = self.pause_menu.as_ref().map(PauseMenu::view);
@@ -2219,7 +2317,11 @@ impl ApplicationHandler<AppEvent> for App {
                         elapsed: wall_elapsed,
                         time_of_day: time_of_day(),
                     };
-                    renderer.render(&self.world, &self.camera, self.local_player, loading);
+                    let (world, camera) = match &slowed {
+                        Some((world, camera)) => (world, camera),
+                        None => (&self.world, &self.camera),
+                    };
+                    renderer.render(world, camera, self.local_player, loading);
                 }
 
                 self.finish_select();

@@ -259,6 +259,7 @@ mod tests {
         use crate::replay::ReplayMode;
         use toki_net::replay::{Playback, Replay};
         use toki_sim::Simulation;
+        use toki_sim::demo::INTRO_TICKS;
         use toki_sim::scenario::{ScriptedInputs, demo_world};
 
         // Not the default ports, which a running game may hold.
@@ -282,27 +283,27 @@ mod tests {
         let files = ["p1", "p2"].map(|name| dir.join(name));
         let mut recordings = files.clone().map(ReplayMode::ToRecord);
 
-        // Mash for 400 ticks, then let go until every prediction is settled.
+        // Mash for 640 ticks, of which the entrance takes the first, then let go until every prediction is settled.
         let mut script = ScriptedInputs::new(1, 2);
-        let mashing: Vec<_> = (0..400).map(|_| script.next_tick()).collect();
+        let mashing: Vec<_> = (0..640).map(|_| script.next_tick()).collect();
         let mut ticks = [0; 2];
         for _ in 0..20_000 {
             for (p, (online, world)) in sides.iter_mut().enumerate() {
                 let input = mashing.get(ticks[p]).map(|t| t[p]).unwrap_or_default();
-                if ticks[p] < 460 {
+                if ticks[p] < 700 {
                     let stepped = online.advance(world, input);
                     ticks[p] += usize::from(stepped);
                     if let Some(session) = online.session() {
-                        recordings[p].record_online(session, stepped.then(Default::default));
+                        recordings[p].record_online(session, world, stepped.then(Default::default));
                     }
                 }
             }
-            if ticks == [460, 460] {
+            if ticks == [700, 700] {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_micros(500));
         }
-        assert_eq!(ticks, [460, 460], "the match got stuck");
+        assert_eq!(ticks, [700, 700], "the match got stuck");
         assert_eq!(sides[0].1.checksum(), sides[1].1.checksum());
         // Player 1's machine saw both of them move.
         for (now, start) in sides[0].1.fighters.iter().zip(demo_world(false).fighters) {
@@ -313,10 +314,11 @@ mod tests {
         for (p, file) in files.iter().enumerate() {
             let replay = Replay::decode(&std::fs::read(file).unwrap()).unwrap();
             assert_eq!(replay.setup.player, p);
-            // The last ticks could still have changed.
+            // The entrance is left out, and the last ticks could still have
+            // changed.
             assert_eq!(
                 replay.ticks.len(),
-                460 - SessionConfig::default().max_rollback
+                700 - INTRO_TICKS - SessionConfig::default().max_rollback
             );
             let mut world = demo_world(false);
             replay.setup.apply(&mut world);

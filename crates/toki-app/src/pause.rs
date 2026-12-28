@@ -85,6 +85,18 @@ pub enum Choice {
     CloseGame,
 }
 
+/// What the menu can do for the battle behind it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Offer {
+    /// The battle can start over.
+    pub can_restart: bool,
+    /// It has training settings.
+    pub is_training: bool,
+    /// One can go back to the character select, and to the mode select.
+    pub can_select: bool,
+    pub can_change_mode: bool,
+}
+
 /// The open menu.
 #[derive(Debug, Clone)]
 pub struct PauseMenu {
@@ -93,6 +105,8 @@ pub struct PauseMenu {
     /// What the options change.
     pub settings: Settings,
     options: Option<OptionsMenu>,
+    /// It belongs to a battle that is over, which can't go on.
+    is_after_battle: bool,
     /// There are only the options, without the menu around them.
     has_only_options: bool,
     /// The training settings were closed, and the battle has yet to get them.
@@ -102,26 +116,21 @@ pub struct PauseMenu {
 }
 
 impl PauseMenu {
-    /// `can_restart` says whether there is a battle that can start over and
-    /// change its training settings, and `can_select` and `can_change_mode` whether one
-    /// can go back to the character select and to the mode select.
-    pub fn new(
-        can_restart: bool,
-        can_select: bool,
-        can_change_mode: bool,
-        settings: &Settings,
-    ) -> Self {
+    pub fn new(offer: Offer, settings: &Settings) -> Self {
         let item = |choice, label, is_on| (choice, MenuItem { label, is_on });
         let mut items = vec![
             item(Choice::Resume, "Resume", true),
-            item(Choice::Restart, "Restart", can_restart),
-            item(Choice::Training, "Training Settings", can_restart),
-            item(Choice::Options, "Options", true),
+            item(Choice::Restart, "Restart", offer.can_restart),
         ];
-        if can_select {
+        if offer.is_training {
+            let label = "Training Settings";
+            items.push(item(Choice::Training, label, offer.can_restart));
+        }
+        items.push(item(Choice::Options, "Options", true));
+        if offer.can_select {
             items.push(item(Choice::Select, "Back to Character Select", true));
         }
-        if can_change_mode {
+        if offer.can_change_mode {
             items.push(item(Choice::Modes, "Back to Mode Select", true));
         }
         // A page can't close its own tab.
@@ -133,10 +142,28 @@ impl PauseMenu {
             selected: 0,
             settings: settings.clone(),
             options: None,
+            is_after_battle: false,
             has_only_options: false,
             is_training_set: false,
             sounds: vec![MenuSound::Confirm],
         }
+    }
+
+    /// What to do after a battle: the same, but there is nothing to go back to.
+    pub fn after_battle(offer: Offer, settings: &Settings) -> Self {
+        let mut menu = Self::new(offer, settings);
+        menu.items.retain(|(choice, _)| match choice {
+            Choice::Resume => false,
+            Choice::Restart => offer.can_restart,
+            _ => true,
+        });
+        menu.is_after_battle = true;
+        menu
+    }
+
+    /// Whether one can go back to the battle.
+    pub fn can_close(&self) -> bool {
+        !self.is_after_battle
     }
 
     /// Only the options. Closing them closes the menu.
@@ -147,7 +174,7 @@ impl PauseMenu {
             has_only_options: true,
             // What opened them makes the sound.
             sounds: Vec::new(),
-            ..Self::new(false, false, false, settings)
+            ..Self::new(Offer::default(), settings)
         }
     }
 
@@ -181,7 +208,10 @@ impl PauseMenu {
         Page::Menu(Menu {
             items: self.items.iter().map(|(_, item)| item.clone()).collect(),
             selected: self.selected,
-            hints: vec![Hint::Confirm, Hint::Return],
+            hints: match self.can_close() {
+                true => vec![Hint::Confirm, Hint::Return],
+                false => vec![Hint::Confirm],
+            },
         })
     }
 
@@ -232,8 +262,8 @@ impl PauseMenu {
             Press::Up => self.step(-1),
             Press::Down => self.step(1),
             Press::Confirm => return self.confirm(),
-            Press::Back => return Some(self.resume()),
-            Press::Left | Press::Right | Press::Default | Press::Clear => {}
+            Press::Back if self.can_close() => return Some(self.resume()),
+            Press::Left | Press::Right | Press::Back | Press::Default | Press::Clear => {}
         }
         None
     }
@@ -340,7 +370,7 @@ impl PauseMenu {
             }
             return None;
         }
-        if input.pressed & TOGGLE != 0 {
+        if input.pressed & TOGGLE != 0 && self.can_close() {
             return Some(self.resume());
         }
         input.presses().find_map(|press| self.press(press))
@@ -484,7 +514,12 @@ mod tests {
     use super::*;
 
     fn pause_menu(can_restart: bool) -> PauseMenu {
-        PauseMenu::new(can_restart, false, false, &Settings::default())
+        let offer = Offer {
+            can_restart,
+            is_training: true,
+            ..Default::default()
+        };
+        PauseMenu::new(offer, &Settings::default())
     }
 
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {
@@ -518,6 +553,27 @@ mod tests {
             assert_eq!(menu.selected, 4);
             assert_eq!(tap(&mut menu, KeyCode::Escape), Some(Choice::Resume));
         }
+    }
+
+    #[test]
+    fn a_battle_that_is_over_only_starts_over() {
+        let mut offer = Offer {
+            can_restart: true,
+            ..Default::default()
+        };
+        let mut menu = PauseMenu::after_battle(offer, &Settings::default());
+        assert_eq!(tap(&mut menu, KeyCode::Escape), None);
+        let start = PadInput {
+            pressed: pad::START,
+            direction: None,
+        };
+        assert_eq!(menu.press_pad(start), None);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::Restart));
+
+        // Online there is no second try.
+        offer.can_restart = false;
+        let menu = PauseMenu::after_battle(offer, &Settings::default());
+        assert_eq!(menu.items[0].0, Choice::Options);
     }
 
     #[test]

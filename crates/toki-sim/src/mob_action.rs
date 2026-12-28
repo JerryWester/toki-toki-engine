@@ -1216,6 +1216,21 @@ impl MobAction {
         self.blend.shift
     }
 
+    /// Shows the action `share` of the way from where it was a tick ago, if
+    /// it is the same one.
+    pub(crate) fn move_back(&mut self, old: &Self, share: f32) {
+        if self.starts != old.starts || self.frame < old.frame {
+            return;
+        }
+        self.frame = old.frame + ((self.frame - old.frame) as f32 * share) as i32;
+        self.chest_bend = old.chest_bend.slerp(self.chest_bend, share);
+        if self.blend.item == old.blend.item {
+            let (new, old) = (&mut self.blend, &old.blend);
+            new.weight = old.weight + (new.weight - old.weight) * share;
+            new.shift = old.shift.lerp(new.shift, share);
+        }
+    }
+
     /// Where the clip has `b_C_Base` now.
     fn clip_root(&self, index: usize, anim: &BacAnimation) -> Vec3 {
         let Some(clip) = self.active_bac().clip_of(anim, self.active_skill_slot) else {

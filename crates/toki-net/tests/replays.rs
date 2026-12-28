@@ -4,8 +4,9 @@ use toki_net::Controls;
 use toki_net::replay::{
     Playback, Recorder, Replay, ReplayError, ReplaySetup, ReplayTick, SNAPSHOT_TICKS,
 };
+use toki_sim::demo::INTRO_TICKS;
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
-use toki_sim::{BattleWorld, CameraStick, FlickAssist, PlayerInput, Simulation};
+use toki_sim::{BattleWorld, CameraStick, Ending, FlickAssist, PlayerInput, Simulation};
 
 const SECOND: usize = 60;
 
@@ -18,6 +19,7 @@ fn setup() -> ReplaySetup {
         seed: 99,
         player: 1,
         controls,
+        ending: None,
     }
 }
 
@@ -129,6 +131,53 @@ fn rewinding_goes_to_snapshots() {
     assert_eq!(world.checksum(), *checksums.last().unwrap());
 }
 
+/// The recording starts with the first tick whose inputs count.
+#[test]
+fn the_entrance_is_not_in_the_file() {
+    for ending in [Ending::Full, Ending::Online] {
+        let setup = ReplaySetup {
+            ending: Some(ending),
+            ..setup()
+        };
+        let mut world = start(&setup);
+        for _ in 0..INTRO_TICKS {
+            assert!(!world.fighters.iter().any(|f| f.is_played));
+            world.advance(&[PlayerInput::default(); 2]);
+        }
+        assert!(world.is_in_intro());
+        let (file, checksums) = record_fight(world, &setup, 5, 2 * SECOND);
+
+        let replay = Replay::decode(&file).unwrap();
+        assert_eq!(replay.setup, setup);
+        let mut world = start(&setup);
+        let mut playback = Playback::new(replay);
+        play(&mut playback, &mut world, INTRO_TICKS);
+        assert_eq!((playback.position(), world.checksum()), (0, checksums[0]));
+        play(&mut playback, &mut world, 2 * SECOND);
+        assert_eq!(playback.differs_at(), None);
+        assert_eq!(world.checksum(), *checksums.last().unwrap());
+        // A rewind goes to the fight, not to the entrance.
+        assert_eq!(playback.rewind(&mut world), Some(0));
+        assert_eq!(world.checksum(), checksums[0]);
+    }
+}
+
+/// Files from before battles had a beginning and an end.
+#[test]
+fn version_3_still_plays() {
+    let (mut file, checksums) = record(SECOND);
+    let size = u32::from_le_bytes(file[10..14].try_into().unwrap());
+    file[8] = 3;
+    file[10..14].copy_from_slice(&(size - 1).to_le_bytes());
+    file.remove(13 + size as usize);
+    let replay = Replay::decode(&file).unwrap();
+    assert_eq!(replay.setup, setup());
+    let mut world = start(&replay.setup);
+    let mut playback = Playback::new(replay);
+    play(&mut playback, &mut world, SECOND);
+    assert_eq!(world.checksum(), *checksums.last().unwrap());
+}
+
 /// Going back to a time with projectiles in the air.
 #[test]
 fn a_snapshot_has_the_shots_in_flight() {
@@ -171,7 +220,7 @@ fn cut_off_and_foreign_files() {
     }
     let mut newer = file.clone();
     newer[8] += 1;
-    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(4)));
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(5)));
     let mut other_sim = file;
     other_sim[14] ^= 1;
     assert!(!Replay::decode(&other_sim).unwrap().same_sim);

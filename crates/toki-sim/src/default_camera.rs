@@ -16,13 +16,14 @@
 //! ([`toki_formats::camera`]).
 
 mod local;
+mod result;
 mod scouter;
 
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use toki_formats::camera::{
-    COMMON_RECORD, CameraIds, CameraTable, SIZE_COUNT, ViewData, ViewKind, ViewSet,
+    COMMON_RECORD, CameraIds, CameraTable, CloseView, SIZE_COUNT, ViewData, ViewKind, ViewSet,
 };
 
 pub use local::LocalCamera;
@@ -115,7 +116,21 @@ impl CameraParams {
             }; SIZE_COUNT],
             ..near
         };
-        let usual = ViewData { near, far };
+        let standing = CloseView {
+            bone: 0,
+            position: [-0.45, -0.1, -1.0],
+            interest: [-0.35, -0.15, -0.5],
+        };
+        let lying = CloseView {
+            bone: 1,
+            position: [-0.5, 1.2, 1.0],
+            interest: [0.7, -1.0, 0.2],
+        };
+        let usual = ViewData {
+            near,
+            far,
+            close: [standing, lying, lying],
+        };
         Self {
             usual,
             giant: usual,
@@ -123,6 +138,7 @@ impl CameraParams {
             common: ViewData {
                 near: common,
                 far: common,
+                ..usual
             },
         }
     };
@@ -307,6 +323,8 @@ pub struct DefaultCamera {
     blending: bool,
     /// Take the next view at once.
     jump: bool,
+    /// Position and interest of the view after the fight, while it is on.
+    result: Option<(Vec3, Vec3)>,
 }
 
 impl DefaultCamera {
@@ -346,6 +364,7 @@ impl DefaultCamera {
             hover_time: 0.0,
             blending: false,
             jump: false,
+            result: None,
         }
     }
 
@@ -422,6 +441,9 @@ impl DefaultCamera {
         let Some((subject, target)) = subjects(world) else {
             return;
         };
+        if self.follow_result(world) {
+            return;
+        }
         self.camera.position = self.shown.position;
         self.camera.interest = self.shown.interest;
         self.update_blends();
@@ -532,7 +554,7 @@ impl DefaultCamera {
     }
 
     fn update_blends(&mut self) {
-        let ViewData { near, far } = *self.data();
+        let ViewData { near, far, .. } = *self.data();
         let way = self.target - self.position;
         self.distance_blend = blend_between(way.length(), near.distance, far.distance);
         self.height_blend = blend_between(way.y.abs(), near.height, far.height);
@@ -728,7 +750,7 @@ impl DefaultCamera {
     /// looking up, below 0 the one for looking down. Directions flatter than
     /// `flat_angle` stay as they are.
     fn limit_pitch(&mut self, rise: f32, flat_angle: f32) -> f32 {
-        let ViewData { near, far } = *self.data();
+        let ViewData { near, far, .. } = *self.data();
         let distance = self.target.distance(self.position);
         if distance < near.height {
             return 0.0;
