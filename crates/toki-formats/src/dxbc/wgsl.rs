@@ -9,7 +9,7 @@
 //! A vertex and a pixel shader are translated together ([`translate_pair`]) so
 //! their varyings get matching locations and interpolation. Each stage's
 //! registers are module-scope `var<private>`s with a stage prefix, its program
-//! is a function (`vs_body` / `ps_body`), and the entry points copy the stage
+//! is a function (`vs_body` / `ps_body`) that calls its parts, and the entry points copy the stage
 //! inputs into registers, run the body, and read the outputs back.
 //!
 //! Bind group 0 holds every resource, at these binding numbers:
@@ -40,7 +40,15 @@ type Result<T> = std::result::Result<T, TranslateError>;
 
 /// Raise this whenever the generated WGSL or its bindings change, so saved
 /// translations ([`crate::wgsl_cache`]) are redone.
-pub const TRANSLATOR_VERSION: u32 = 3;
+pub const TRANSLATOR_VERSION: u32 = 4;
+
+/// How many instructions in a row, without flow control, become a function of
+/// their own. The time that naga (wgpu's WGSL front end) takes for a function
+/// grows with the square of its length, and the game's shaders have hundreds
+/// of instructions: in one piece, one takes over 100 ms.
+const PART_LEN: usize = 12;
+/// The same where flow control follows.
+const SHORT_PART_LEN: usize = 3;
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(TranslateError(msg.into()))
@@ -570,6 +578,18 @@ impl Ty {
     }
 }
 
+fn is_flow_control(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        op::IF | op::ELSE | op::ENDIF
+            | op::LOOP | op::ENDLOOP
+            | op::BREAK | op::BREAKC
+            | op::CONTINUE | op::CONTINUEC
+            | op::RET | op::RETC
+            | op::SWITCH | op::CASE | op::DEFAULT | op::ENDSWITCH
+    )
+}
+
 struct TextureDecl {
     dim: TextureDim,
     sample: TextureSample,
@@ -602,6 +622,11 @@ struct StageWriter<'a> {
     outputs: BTreeSet<u32>,
     writes_depth: bool,
     body: String,
+    /// Pieces taken out of `body`, which calls them ([`PART_LEN`]).
+    parts: Vec<String>,
+    /// Where in `body` the last instructions without flow control start.
+    run_start: usize,
+    run_len: usize,
     indent: usize,
     blocks: Vec<Block>,
     last_terminates: bool,
@@ -623,6 +648,9 @@ impl<'a> StageWriter<'a> {
             outputs: BTreeSet::new(),
             writes_depth: false,
             body: String::new(),
+            parts: Vec::new(),
+            run_start: 0,
+            run_len: 0,
             indent: 1,
             blocks: Vec::new(),
             last_terminates: false,
@@ -853,10 +881,23 @@ impl<'a> StageWriter<'a> {
 
         let instructions = &self.shader.instructions;
         for inst in instructions {
+            let is_flow_control = is_flow_control(inst.opcode);
+            let longest = if is_flow_control { SHORT_PART_LEN } else { PART_LEN };
+            if self.run_len >= longest {
+                self.move_run_to_part();
+            }
             self.instruction(inst)?;
+            if is_flow_control {
+                self.start_run();
+            } else {
+                self.run_len += 1;
+            }
         }
         if !self.blocks.is_empty() {
             return err("unterminated control flow block");
+        }
+        for (i, part) in self.parts.iter().enumerate() {
+            let _ = writeln!(out, "fn {p}body{i}() {{\n{part}}}\n");
         }
         let _ = writeln!(out, "fn {p}body() {{");
         out.push_str(&self.body);
@@ -902,6 +943,21 @@ impl<'a> StageWriter<'a> {
         *open = true;
         self.raw_line(&head);
         self.indent += 1;
+        self.start_run();
+    }
+
+    fn start_run(&mut self) {
+        (self.run_start, self.run_len) = (self.body.len(), 0);
+    }
+
+    /// Has `body` call the last instructions instead of holding them.
+    fn move_run_to_part(&mut self) {
+        let part = self.body.split_off(self.run_start);
+        if !part.is_empty() {
+            self.raw_line(&format!("{}body{}();", self.p, self.parts.len()));
+            self.parts.push(part);
+        }
+        self.start_run();
     }
 
     fn index_expr(&self, idx: &Index) -> Result<String> {

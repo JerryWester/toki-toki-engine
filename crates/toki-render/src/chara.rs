@@ -24,6 +24,20 @@ use crate::game_shader::{
 
 pub const MAX_BONES: usize = 192;
 
+/// What of the game's shaders a character is drawn with.
+pub(crate) fn shader_draws(
+    asset: &CharaAsset,
+) -> impl Iterator<Item = (&str, VertexSource, MaterialState)> {
+    let materials = asset.draws.iter().filter_map(|d| d.emm.as_ref());
+    materials.filter(|m| !m.shader.is_empty()).map(|m| {
+        let state = MaterialState {
+            fighter: true,
+            ..MaterialState::on(VertexSource::Skinned, Some(m))
+        };
+        (m.shader.as_str(), VertexSource::Skinned, state)
+    })
+}
+
 use crate::camera::{SceneTargets, SceneView};
 use crate::lighting::{CharaDynToonLight, KeyLight};
 use crate::shadow::ShadowMap;

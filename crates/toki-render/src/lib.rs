@@ -3,6 +3,7 @@
 mod builtin_shader;
 pub mod camera;
 pub mod chara;
+mod chara_shaders;
 pub mod combo_counter;
 mod dialog;
 pub mod game_shader;
@@ -405,12 +406,16 @@ impl Renderer {
     /// Makes the game's own shaders (read from the user's `data.cpk`) available
     /// to stages and characters uploaded after this call. Materials whose
     /// technique cannot be translated keep the engine's shader. `saved` holds
-    /// the translations of earlier runs, or nothing.
+    /// the translations of earlier runs, or nothing. If they are there already,
+    /// this keeps all that is ready.
     pub fn set_game_shaders(
         &mut self,
         archive: toki_formats::shader_archive::ShaderArchive,
         saved: WgslCache,
     ) {
+        if (self.game_shaders.as_ref()).is_some_and(|shaders| shaders.is_of(&archive)) {
+            return;
+        }
         self.game_shaders = Some(GameShaderCache::new(
             archive,
             saved,
@@ -432,32 +437,56 @@ impl Renderer {
     /// Gets the shaders of all loaded effects ready. For the start of a battle, after the last
     /// [`Self::load_vfx_package`].
     pub fn warm_up_vfx(&mut self, clock: LoadingClock) {
-        let Some(shaders) = &mut self.game_shaders else {
+        self.warm_up(clock, |renderer, shaders, meanwhile| {
+            (renderer.vfx).warm_up(&renderer.device, shaders, meanwhile);
+        });
+    }
+
+    /// Gets the shaders of all characters ready, so that a new one can show up without a delay.
+    pub fn warm_up_characters(&mut self, clock: LoadingClock) {
+        self.warm_up(clock, |renderer, shaders, meanwhile| {
+            shaders.warm_up(&renderer.device, chara_shaders::draws(), meanwhile);
+        });
+    }
+
+    /// Gets the shaders of a battle's stage and fighters ready, before they are uploaded.
+    pub fn warm_up_models<'a>(
+        &mut self,
+        stage: &'a StageAsset,
+        characters: impl Iterator<Item = &'a CharaAsset>,
+        clock: LoadingClock,
+    ) {
+        self.warm_up(clock, |renderer, shaders, meanwhile| {
+            let draws = stage::shader_draws(stage).chain(characters.flat_map(chara::shader_draws));
+            shaders.warm_up(&renderer.device, draws, meanwhile);
+        });
+    }
+
+    fn warm_up(
+        &mut self,
+        clock: LoadingClock,
+        work: impl FnOnce(&Self, &mut GameShaderCache, &mut dyn FnMut()),
+    ) {
+        let Some(mut shaders) = self.game_shaders.take() else {
             return;
         };
-        let mut meanwhile = || {
-            present_loading(
-                &self.loading_screen,
-                self.surface.as_ref(),
-                &self.device,
-                &self.queue,
-                &self.config,
-                clock,
-            );
-        };
-        self.vfx.warm_up(&self.device, shaders, &mut meanwhile);
+        work(self, &mut shaders, &mut || self.show_loading(clock));
+        self.game_shaders = Some(shaders);
     }
 
     /// Shows the loading screen now if `clock` says so, whether there is a stage or not.
     pub fn show_loading(&self, clock: LoadingClock) {
-        present_loading(
-            &self.loading_screen,
-            self.surface.as_ref(),
-            &self.device,
-            &self.queue,
-            &self.config,
-            clock,
-        );
+        let (Some(surface), Some(time)) = (&self.surface, clock()) else {
+            return;
+        };
+        if let wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = surface.get_current_texture()
+        {
+            let view = frame.texture.create_view(&Default::default());
+            let size = (self.config.width, self.config.height);
+            (self.loading_screen).draw(&self.device, &self.queue, &view, size, time);
+            self.queue.present(frame);
+        }
     }
 
     /// Draws the health, ki and stamina bars with the game's art from now on.
@@ -1308,28 +1337,6 @@ impl Renderer {
             (self.hud).draw(device, queue, &mut encoder, &view, size, &layer.text);
             queue.submit([encoder.finish()]);
         }
-    }
-}
-
-/// Shows a frame of the loading screen if `clock` says so and the window can take one.
-/// Not a method, so that it works while the shaders are borrowed.
-fn present_loading(
-    screen: &LoadingScreen,
-    surface: Option<&wgpu::Surface>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    config: &wgpu::SurfaceConfiguration,
-    clock: LoadingClock,
-) {
-    let (Some(surface), Some(time)) = (surface, clock()) else {
-        return;
-    };
-    if let wgpu::CurrentSurfaceTexture::Success(frame)
-    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = surface.get_current_texture()
-    {
-        let view = frame.texture.create_view(&Default::default());
-        screen.draw(device, queue, &view, (config.width, config.height), time);
-        queue.present(frame);
     }
 }
 

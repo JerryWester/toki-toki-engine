@@ -28,6 +28,7 @@
 //! - Shadow map lookups: [`crate::shadow`].
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,7 +37,7 @@ use toki_formats::dxbc::wgsl::{self, ResourceKind, TextureDim, TextureSample, Tr
 use toki_formats::dxbc::{CbVariable, ConstantBuffer, Shader, Stage};
 use toki_formats::emb::EmmMaterial;
 use toki_formats::shader_archive::ShaderArchive;
-use toki_formats::wgsl_cache::{WgslCache, WgslKey};
+use toki_formats::wgsl_cache::{SavedEntry, WgslCache, WgslKey};
 
 use crate::builtin_shader;
 use crate::lighting::{CharaDynToonLight, HemisphereLight, KeyLight, SceneLighting};
@@ -258,6 +259,17 @@ impl MaterialState {
         }
     }
 
+    /// The state of a material on such vertices, if it is neither mirrored nor on a fighter.
+    pub(crate) fn on(source: VertexSource, emm: Option<&EmmMaterial>) -> Self {
+        Self {
+            low_rez: source == VertexSource::Vfx
+                && ["LowRez", "LowRezSmoke"]
+                    .iter()
+                    .any(|name| emm_param(emm, name).unwrap_or(0.0) != 0.0),
+            ..Self::from_emm(emm)
+        }
+    }
+
     pub(crate) fn blend_state(self) -> wgpu::BlendState {
         let color = |dst_factor, operation| {
             let color = wgpu::BlendComponent {
@@ -337,17 +349,6 @@ impl GameTechnique {
             .entry(state)
             .or_insert_with(|| self.build_pipeline(device, state))
             .clone()
-    }
-
-    /// The render state of a material that is neither mirrored nor on a fighter.
-    fn material_state(&self, emm: Option<&EmmMaterial>) -> MaterialState {
-        MaterialState {
-            low_rez: self.source == VertexSource::Vfx
-                && ["LowRez", "LowRezSmoke"]
-                    .iter()
-                    .any(|name| emm_param(emm, name).unwrap_or(0.0) != 0.0),
-            ..MaterialState::from_emm(emm)
-        }
     }
 
     fn build_pipeline(&self, device: &wgpu::Device, state: MaterialState) -> wgpu::RenderPipeline {
@@ -484,6 +485,62 @@ pub(crate) struct LoadedTechnique {
     pub translated: Translated,
 }
 
+type NewTranslation = (WgslKey, SavedEntry);
+
+struct Built {
+    technique: Result<GameTechnique, String>,
+    new_translation: Option<NewTranslation>,
+}
+
+/// Does `work` for each item, on all processor cores where there are threads, and calls
+/// `meanwhile` over and over. The results are in the order of the items.
+fn in_parallel<T: wgpu::WasmNotSync, R: wgpu::WasmNotSend>(
+    items: &[T],
+    work: impl Fn(&T) -> R + wgpu::WasmNotSync,
+    meanwhile: &mut dyn FnMut(),
+) -> Vec<R> {
+    #[cfg(target_arch = "wasm32")]
+    return (items.iter())
+        .map(|item| {
+            meanwhile();
+            work(item)
+        })
+        .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else {
+                    return done;
+                };
+                done.push((i, work(item)));
+            }
+        };
+        std::thread::scope(|scope| {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let workers: Vec<_> = (0..threads.min(items.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            while workers.iter().any(|w| !w.is_finished()) {
+                meanwhile();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mut done = Vec::new();
+            for worker in workers {
+                match worker.join() {
+                    Ok(part) => done.extend(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            done.sort_by_key(|(i, _)| *i);
+            done.into_iter().map(|(_, result)| result).collect()
+        })
+    }
+}
+
 /// The game's shader library plus every technique translated so far.
 pub struct GameShaderCache {
     archive: ShaderArchive,
@@ -528,7 +585,16 @@ impl GameShaderCache {
         if let Some(t) = self.techniques.get(&key) {
             return t.clone();
         }
-        let built = match self.build(device, name, source) {
+        let built = self.build(device, name, source);
+        self.keep(key, built)
+    }
+
+    fn keep(&mut self, key: (String, VertexSource), built: Built) -> Option<Arc<GameTechnique>> {
+        if let Some((key, translated)) = built.new_translation {
+            self.wgsl.insert(key, translated);
+        }
+        let name = &key.0;
+        let technique = match built.technique {
             Ok(t) => {
                 log::debug!("Game shader {name}: ready");
                 Some(Arc::new(t))
@@ -538,68 +604,69 @@ impl GameShaderCache {
                 None
             }
         };
-        self.techniques.insert(key, built.clone());
-        built
+        self.techniques.insert(key, technique.clone());
+        technique
     }
 
-    /// Gets everything ready that drawing `materials` takes, which is slow the first time. The
-    /// ones with `true` are also those of craters. Calls `meanwhile` over and over.
+    /// Whether this was made with the same shaders of the game.
+    pub fn is_of(&self, archive: &ShaderArchive) -> bool {
+        self.archive == *archive
+    }
+
+    /// Gets everything ready that these draws take, which is slow the first time: the technique
+    /// that a material names, on such vertices, with a pipeline for such a state. Works on all
+    /// processor cores, and calls `meanwhile` over and over.
     pub fn warm_up<'a>(
         &mut self,
         device: &wgpu::Device,
-        materials: impl Iterator<Item = (&'a EmmMaterial, bool)>,
-        source: VertexSource,
+        draws: impl IntoIterator<Item = (&'a str, VertexSource, MaterialState)>,
         meanwhile: &mut dyn FnMut(),
     ) {
         let mut seen = HashSet::new();
-        let mut wanted = Vec::new();
-        for (material, carves) in materials {
-            meanwhile();
-            let Some(technique) = self.technique(device, &material.shader, source) else {
-                continue;
-            };
-            let state = technique.material_state(Some(material));
-            let steps = CarveStep::ALL.into_iter().filter(|_| carves);
-            for carve in std::iter::once(None).chain(steps.map(Some)) {
-                let state = MaterialState { carve, ..state };
-                if seen.insert((Arc::as_ptr(&technique), state)) {
-                    wanted.push((technique.clone(), state));
-                }
-            }
+        let draws: Vec<_> = (draws.into_iter())
+            .map(|(name, source, state)| ((name.to_ascii_uppercase(), source), state))
+            .filter(|draw| seen.insert(draw.clone()))
+            .collect();
+
+        let mut seen = HashSet::new();
+        let missing: Vec<_> = (draws.iter().map(|(key, _)| key))
+            .filter(|key| !self.techniques.contains_key(key) && seen.insert(*key))
+            .collect();
+        let built = in_parallel(
+            &missing,
+            |(name, source)| self.build(device, name, *source),
+            meanwhile,
+        );
+        for (key, built) in missing.into_iter().zip(built) {
+            self.keep(key.clone(), built);
         }
-        // The graphics driver compiles here, so this takes the longest.
-        let next = AtomicUsize::new(0);
-        let work = || {
-            while let Some((technique, state)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let pipeline = technique.build_pipeline(device, *state);
-                let mut pipelines = technique.lock_pipelines();
-                pipelines.entry(*state).or_insert(pipeline);
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
-        work();
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::scope(|scope| {
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let workers: Vec<_> = (0..threads.min(wanted.len()))
-                .map(|_| scope.spawn(work))
-                .collect();
-            while workers.iter().any(|w| !w.is_finished()) {
-                meanwhile();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        });
+
+        let pipelines: Vec<_> = (draws.iter())
+            .filter_map(|(key, state)| Some((self.techniques.get(key)?.as_ref()?, *state)))
+            .filter(|(technique, state)| !technique.lock_pipelines().contains_key(state))
+            .collect();
+        // The graphics driver compiles here.
+        let built = in_parallel(
+            &pipelines,
+            |(technique, state)| technique.build_pipeline(device, *state),
+            meanwhile,
+        );
+        for ((technique, state), pipeline) in pipelines.into_iter().zip(built) {
+            technique.lock_pipelines().insert(state, pipeline);
+        }
     }
 
-    /// A technique of `data.cpk`, or else one that the game has built in.
-    fn load(&mut self, name: &str) -> Result<LoadedTechnique, String> {
+    /// A technique of `data.cpk`, or else one that the game has built in, and its translation if
+    /// that is not in the cache.
+    fn load(&self, name: &str) -> (Result<LoadedTechnique, String>, Option<NewTranslation>) {
         let Some(t) = self.archive.technique(name) else {
-            return builtin_shader::technique(name).ok_or_else(|| "no such technique".into());
+            let technique = builtin_shader::technique(name);
+            return (technique.ok_or_else(|| "no such technique".into()), None);
         };
-        let (vs, ps) = self
-            .archive
-            .technique_shaders(t)
-            .map_err(|e| e.to_string())?;
+        let (vs, ps) = match self.archive.technique_shaders(t) {
+            Ok(shaders) => shaders,
+            Err(e) => return (Err(e.to_string()), None),
+        };
         let opts = wgsl::Options {
             color_targets: 2,
             min_cbuffer_rows: vec![(PALETTE_CBUFFER.to_owned(), PALETTE_BONES * 3)],
@@ -612,24 +679,38 @@ impl GameShaderCache {
             bytecode(&t.pixel_shader, "xpu"),
             &opts,
         );
+        let (translated, new) = match self.wgsl.get(key) {
+            Some(saved) => (saved, None),
+            None => {
+                let translated = wgsl::translate_pair(&vs, &ps, &opts)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| validate(&t.source).map(|()| t));
+                let new = (key, SavedEntry::new(&translated));
+                (translated, Some(new))
+            }
+        };
         let name = t.name.clone();
-        let translated = self.wgsl.get_or_translate(key, || {
-            let translated = wgsl::translate_pair(&vs, &ps, &opts).map_err(|e| e.to_string())?;
-            validate(&translated.source)?;
-            Ok(translated)
-        })?;
-        Ok(LoadedTechnique {
+        let loaded = translated.map(|translated| LoadedTechnique {
             name,
             vs,
             ps,
             translated,
-        })
+        });
+        (loaded, new)
     }
 
-    fn build(
-        &mut self,
+    fn build(&self, device: &wgpu::Device, name: &str, source: VertexSource) -> Built {
+        let (loaded, new_translation) = self.load(name);
+        Built {
+            technique: loaded.and_then(|loaded| self.compile(device, loaded, source)),
+            new_translation,
+        }
+    }
+
+    fn compile(
+        &self,
         device: &wgpu::Device,
-        name: &str,
+        loaded: LoadedTechnique,
         source: VertexSource,
     ) -> Result<GameTechnique, String> {
         let LoadedTechnique {
@@ -637,7 +718,7 @@ impl GameShaderCache {
             vs,
             ps,
             translated,
-        } = self.load(name)?;
+        } = loaded;
 
         // Vertex layout: every input must come from the engine's vertex.
         let mut attributes = Vec::new();
@@ -1101,7 +1182,7 @@ impl GameDraw {
         let state = MaterialState {
             mirrored: material.mirrored,
             fighter: material.fighter,
-            ..technique.material_state(material.emm.as_ref())
+            ..MaterialState::on(technique.source, material.emm.as_ref())
         };
         Some(Self {
             pipeline: technique.pipeline(device, state),
@@ -1114,7 +1195,7 @@ impl GameDraw {
 
     /// The pipelines that draw this as a crater, in the order of [`CarveStep::ALL`].
     pub fn carve_pipelines(&self, device: &wgpu::Device) -> [wgpu::RenderPipeline; 4] {
-        let state = self.technique.material_state(self.material.emm.as_ref());
+        let state = MaterialState::on(self.technique.source, self.material.emm.as_ref());
         CarveStep::ALL.map(|step| {
             let carve = Some(step);
             (self.technique).pipeline(device, MaterialState { carve, ..state })
@@ -1651,6 +1732,15 @@ pub fn stage_texture_role(name: Option<&str>) -> Option<StageTextureRole> {
 mod tests {
     use super::*;
     use toki_formats::emb::EmmParam;
+
+    #[test]
+    fn parallel_results_keep_their_order() {
+        let items: Vec<u32> = (0..100).collect();
+        let doubled = in_parallel(&items, |i| i * 2, &mut || {});
+        assert!(doubled.iter().zip(&items).all(|(d, i)| *d == i * 2));
+        assert_eq!(doubled.len(), items.len());
+        assert!(in_parallel(&[], |i: &u32| *i, &mut || {}).is_empty());
+    }
 
     #[test]
     fn low_resolution_pictures_keep_how_much_of_the_scene_shows() {
