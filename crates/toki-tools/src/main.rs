@@ -1029,6 +1029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             color_targets: 1,
                             min_cbuffer_rows: Vec::new(),
                             linearize_target0: false,
+                            ..Default::default()
                         };
                         if let Ok(tr) = toki_formats::dxbc::wgsl::translate_pair(&vs, &ps, &opts) {
                             println!("--- WGSL {tech_name} ---\n{}", tr.source);

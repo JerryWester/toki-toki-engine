@@ -17,10 +17,11 @@ use toki_formats::aur::{AurFile, aura_type};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
+use toki_formats::stage::StageEffectDef;
 use toki_sim::mob_action::{Trigger, item_trigger};
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
-use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng};
+use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
 
 /// Body bone slots (`Chara::m_node_slot4e0`, matching `toki-sim/src/pose.rs`).
@@ -77,6 +78,12 @@ const SKILL_BANK: i16 = 3;
 /// Shots own effects under their own ids, away from those of the fighters.
 const SHOT_OWNER: u32 = 0x8000_0000;
 
+/// Owner ids of the objects of the stage: this and their place in the list.
+const STAGE_OWNER: u32 = 0x4000_0000;
+
+/// The bank of the effects that the objects of a stage show.
+pub const STAGE_OBJECT_BANK: i16 = 11;
+
 /// The nodes of a shot (`Shot::Actor::GetBoneNodeIndex`). All of them are where the shot is.
 const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NULL_3"];
 
@@ -123,6 +130,9 @@ impl Default for WatchedFighter {
 pub struct BattleVfxObserver {
     aur: Option<AurFile>,
     stage_vfx_id: i32,
+    stage_effects: Vec<StageEffectDef>,
+    /// `stage_effects` have yet to start.
+    stage_effects_due: bool,
     /// The kind of ground that counts as none here ([`plain_ground`]).
     plain_ground: Option<u32>,
     last_tick: Option<u64>,
@@ -203,6 +213,22 @@ fn shot_owner(shot: &Shot, ground_height: f32) -> VfxOwnerState {
     }
 }
 
+fn stage_owner(transform: Mat4) -> VfxOwnerState {
+    let place = transform.w_axis.truncate();
+    VfxOwnerState {
+        world_matrix: transform,
+        rotation: quat_from_basis(transform),
+        position: place,
+        forward: transform.z_axis.truncate().normalize_or(Vec3::Z),
+        up: Vec3::Y,
+        ground_height: place.y,
+        scale: Vec3::ONE,
+        time_scale: 1.0,
+        bones: Vec::new(),
+        bone_offsets: Vec::new(),
+    }
+}
+
 /// The ground that an effect finds (`EffectCastRay`): up to two metres above or below, or else
 /// too far down for effects on the ground.
 fn ground_below(world: &BattleWorld, place: Vec3) -> f32 {
@@ -270,6 +296,8 @@ impl Default for BattleVfxObserver {
         Self {
             aur: None,
             stage_vfx_id: -1,
+            stage_effects: Vec::new(),
+            stage_effects_due: false,
             plain_ground: None,
             last_tick: None,
             watched: HashMap::new(),
@@ -292,6 +320,48 @@ impl BattleVfxObserver {
     pub fn set_stage(&mut self, code: &str, vfx_id: i32) {
         self.stage_vfx_id = vfx_id;
         self.plain_ground = plain_ground(code);
+    }
+
+    /// The effects that the objects of the stage show. They start with the next tick, and again
+    /// after each [`Self::reset`].
+    pub fn set_stage_effects(&mut self, effects: Vec<StageEffectDef>) {
+        self.stage_effects = effects;
+        self.stage_effects_due = true;
+    }
+
+    /// The objects of the stage, for their effects (`StageVfxOwner`).
+    pub fn stage_owners(&self) -> impl Iterator<Item = (u32, VfxOwnerState)> {
+        (STAGE_OWNER..)
+            .zip(&self.stage_effects)
+            .map(|(id, e)| (id, stage_owner(e.transform)))
+    }
+
+    fn play_stage_effects(
+        &mut self,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        if !std::mem::take(&mut self.stage_effects_due) {
+            return;
+        }
+        for (owner_id, stage) in (STAGE_OWNER..).zip(&self.stage_effects) {
+            let place = stage.transform.w_axis.truncate();
+            let package = stage.effect.package.map_or(self.stage_vfx_id, i32::from);
+            let params = PlayVfxParams {
+                bank: STAGE_OBJECT_BANK,
+                package_id: package,
+                effect_id: stage.effect.effect_id,
+                owner_id: Some(owner_id),
+                place,
+                direction: stage.transform.z_axis.truncate(),
+                extra_euler: Vec3::ZERO,
+                ground_height: place.y,
+                ground: None,
+                replace_near: false,
+            };
+            vfx.play(&params, owners, camera);
+        }
     }
 
     /// Configures a fighter's aura preset (looked up via `aura_setting.aur`) and
@@ -319,6 +389,7 @@ impl BattleVfxObserver {
     }
 
     pub fn reset(&mut self) {
+        self.stage_effects_due = true;
         self.last_tick = None;
         self.noted_tick = None;
         self.hits.clear();
@@ -513,6 +584,8 @@ impl BattleVfxObserver {
         };
 
         if delta_ticks > 0 {
+            self.play_stage_effects(owners, camera, vfx);
+
             // 1. Observe per-fighter BAC effects & auras
             for (idx, fighter) in world.fighters.iter().enumerate() {
                 self.observe_fighter(world, idx, fighter, owners, camera, vfx);
@@ -1273,6 +1346,33 @@ mod tests {
             world.step(&[Default::default(); 2]);
         }
         world
+    }
+
+    #[test]
+    fn stage_objects_are_the_owners_of_their_effects() {
+        let turned = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(1.0, 2.0, 3.0),
+        );
+        let effect = toki_formats::fmp::FmpEffect {
+            effect_id: 20,
+            package: None,
+        };
+        let mut seen = BattleVfxObserver::default();
+        seen.set_stage_effects(vec![StageEffectDef {
+            effect,
+            transform: turned,
+        }]);
+        let owners: Vec<_> = seen.stage_owners().collect();
+        assert_eq!(owners.len(), 1);
+        let (id, owner) = &owners[0];
+        assert_eq!(*id, STAGE_OWNER);
+        assert_eq!(owner.position, Vec3::new(1.0, 2.0, 3.0));
+        assert!(owner.forward.abs_diff_eq(Vec3::X, 1e-5));
+        assert!(seen.stage_effects_due);
+        seen.stage_effects_due = false;
+        seen.reset();
+        assert!(seen.stage_effects_due, "they start again after a jump");
     }
 
     #[test]

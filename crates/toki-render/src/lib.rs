@@ -23,6 +23,7 @@ pub mod skill_palette;
 pub mod sprite;
 pub mod sspl;
 pub mod stage;
+pub mod stage_particles;
 pub mod sub_buffer;
 pub mod vfx;
 
@@ -350,6 +351,7 @@ impl Renderer {
             post::color_correction(&self.lighting.color_correction),
         );
         self.post.set_glare(&self.queue, &self.lighting.glare, true);
+        self.vfx_observer.set_stage_effects(stage.effects.clone());
         self.environment_toon = stage.lighting.environment_toon.clone();
         self.dyn_toon_light = stage.lighting.dyn_toon_light.clone();
         self.stage = Some(StageGpu::new(
@@ -724,6 +726,7 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
             stage.update_game_constants(&self.queue, &scene);
+            stage.update_particles(&self.queue, &mut encoder, &scene, world.tick);
 
             // Update skinned character pose buffers (XV2 #EAN animations run at 60 fps).
             let anim_frame = world.elapsed_seconds() * 60.0;
@@ -788,6 +791,7 @@ impl Renderer {
             }
 
             vfx_owners.extend(shot_owners(world));
+            vfx_owners.extend(self.vfx_observer.stage_owners());
 
             // Observe battle triggers & advance VFX before updating character shader constants
             // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
@@ -953,6 +957,7 @@ impl Renderer {
             }
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
+            stage.draw_particles(&mut pass);
             self.vfx.draw(&mut pass, SubScene::Main);
             drop(pass);
             if sspl_active {

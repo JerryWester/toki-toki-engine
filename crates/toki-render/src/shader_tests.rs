@@ -139,6 +139,26 @@ fn low_rez_shader_is_valid() {
 }
 
 #[test]
+fn stage_particle_shaders_match_uniforms() {
+    let sim = parse(
+        "stage_particles_sim.wgsl",
+        include_str!("shaders/stage_particles_sim.wgsl"),
+    );
+    assert_eq!(
+        struct_size(&sim, "Step") as usize,
+        std::mem::size_of::<crate::stage_particles::GpuStep>()
+    );
+    let draw = parse(
+        "stage_particles.wgsl",
+        include_str!("shaders/stage_particles.wgsl"),
+    );
+    assert_eq!(
+        struct_size(&draw, "Look") as usize,
+        std::mem::size_of::<crate::stage_particles::GpuLook>()
+    );
+}
+
+#[test]
 fn decal_color_matches_its_description() {
     let t = crate::builtin_shader::technique("decalcolor").expect("built in");
     let m = parse("decal_color.wgsl", &t.translated.source);

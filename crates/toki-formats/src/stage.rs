@@ -23,7 +23,7 @@ use crate::dds::{self, RgbaImage};
 use crate::emb::{Emb, Emm, EmmMaterial};
 use crate::emd::{EmdSubmesh, EmdTextureDef, TextureAddress, vertex_flags};
 use crate::esk::{Esk, Nsk};
-use crate::fmp::{Fmp, is_debris_template, is_quest_object};
+use crate::fmp::{Fmp, FmpEffect, is_debris_template, is_quest_object};
 use crate::spm::{Spm, SpmEntry, stage_spm_path};
 
 /// Stage code for the Hyperbolic Time Chamber (精神と時の部屋, *Seishin to Toki no Heya*).
@@ -111,6 +111,35 @@ pub struct StageInstanceDef {
     pub role: StageRole,
 }
 
+/// Archive path of the blades of grass that blow through a stage
+/// (`MassiveParticlesInterface::Initialize`).
+const GRASS_PATH: &str = "data/vfx/cmn/grass_tile.emb";
+
+/// Small particles that fill a stage: snow, confetti, embers or grass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageParticlesDef {
+    /// Name of the preset in `XG::MassPtcl`, like `Snowfall`.
+    pub preset: String,
+    pub position: Vec3,
+}
+
+/// [`StageParticlesDef`] with its picture.
+#[derive(Debug, Clone)]
+pub struct StageParticlesAsset {
+    pub def: StageParticlesDef,
+    /// Four blades of grass; only `GrassFlow` has a picture.
+    pub texture: Option<RgbaImage>,
+}
+
+/// An effect that a map object shows for as long as the stage is there: mist,
+/// the spray of waterfalls, fireflies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageEffectDef {
+    pub effect: FmpEffect,
+    /// Of the object that shows it.
+    pub transform: Mat4,
+}
+
 /// Resolved list of placed instances and archive paths required to build a stage.
 #[derive(Debug, Clone)]
 pub struct StageDef {
@@ -120,6 +149,8 @@ pub struct StageDef {
     pub markers: HashMap<String, SpawnMarker>,
     /// Solid surfaces from the `.map`; empty when the stage has none.
     pub collision: Arc<CollisionMesh>,
+    pub particles: Option<StageParticlesDef>,
+    pub effects: Vec<StageEffectDef>,
 }
 
 impl StageDef {
@@ -164,6 +195,21 @@ impl StageDef {
             instances,
             markers: HashMap::new(),
             collision: Arc::clone(&fmp.collision),
+            // The game has one set of these particles at a time.
+            particles: fmp.objects.iter().find_map(|o| {
+                Some(StageParticlesDef {
+                    preset: o.particle_preset.clone()?,
+                    position: o.position(),
+                })
+            }),
+            effects: (fmp.objects.iter())
+                .flat_map(|o| {
+                    o.effects.iter().map(|&effect| StageEffectDef {
+                        effect,
+                        transform: o.transform,
+                    })
+                })
+                .collect(),
         };
         def.add_markers_from_fmp(fmp);
         def
@@ -227,6 +273,8 @@ impl StageDef {
             instances,
             markers: HashMap::new(),
             collision: Arc::default(),
+            particles: None,
+            effects: Vec::new(),
         })
     }
 
@@ -246,17 +294,27 @@ impl StageDef {
         out
     }
 
-    /// Lighting files to read when the archive has them; a stage without
-    /// them still loads.
+    /// Lighting and particle files to read when the archive has them; a stage
+    /// without them still loads.
     pub fn optional_paths(&self) -> Vec<String> {
         let [toon, common_toon] = environment_toon_paths(&self.code);
-        vec![
+        let mut paths = vec![
             stage_spm_path(&self.code),
             environment_cube_path(&self.code),
             toon,
             common_toon,
             DYN_TOON_LIGHT_PATH.to_owned(),
-        ]
+        ];
+        if self.has_grass() {
+            paths.push(GRASS_PATH.to_owned());
+        }
+        paths
+    }
+
+    fn has_grass(&self) -> bool {
+        self.particles
+            .as_ref()
+            .is_some_and(|p| p.preset == "GrassFlow")
     }
 }
 
@@ -359,6 +417,8 @@ pub struct StageAsset {
     pub markers: HashMap<String, SpawnMarker>,
     pub lighting: StageLighting,
     pub collision: Arc<CollisionMesh>,
+    pub particles: Option<StageParticlesAsset>,
+    pub effects: Vec<StageEffectDef>,
     pub warnings: Vec<String>,
 }
 
@@ -731,6 +791,15 @@ pub fn build_stage<'a>(
 
     let mut warnings = cache.warnings;
     let lighting = build_lighting(&def.code, files, &mut warnings);
+    let grass = def.has_grass().then(|| match files(GRASS_PATH) {
+        Some(bytes) => first_image(bytes)
+            .map_err(|e| warnings.push(format!("{GRASS_PATH}: {e}")))
+            .ok(),
+        None => {
+            warnings.push(format!("no {GRASS_PATH}"));
+            None
+        }
+    });
     Ok(StageAsset {
         code: def.code.clone(),
         draws,
@@ -738,6 +807,11 @@ pub fn build_stage<'a>(
         markers: def.markers.clone(),
         lighting,
         collision: Arc::clone(&def.collision),
+        particles: def.particles.clone().map(|def| StageParticlesAsset {
+            def,
+            texture: grass.flatten(),
+        }),
+        effects: def.effects.clone(),
         warnings,
     })
 }
@@ -951,6 +1025,8 @@ mod tests {
                 },
                 transform: Mat4::IDENTITY,
             }],
+            particle_preset: None,
+            effects: Vec::new(),
         };
         let fmp = Fmp {
             objects: [

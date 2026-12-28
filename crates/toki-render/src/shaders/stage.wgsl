@@ -17,6 +17,8 @@ struct CameraUniform {
     fog_add: vec4<f32>,
     // z + w * depth is 1 before the fog starts and 0 where it ends
     fog_range: vec4<f32>,
+    // clear = clamp(x + y * height) + clamp(z + w * depth), at most 1
+    height_fog: vec4<f32>,
 };
 
 struct Material {
@@ -63,12 +65,15 @@ struct VertexOutput {
 };
 
 // The game's fog works on gamma-space colours: blend towards c * multiply + add.
-fn apply_fog(linear: vec3<f32>, depth: f32) -> vec3<f32> {
+fn apply_fog(linear: vec3<f32>, depth: f32, height: f32) -> vec3<f32> {
     if (camera.fog_multiply.w == 0.0) {
         return linear;
     }
     let c = pow(max(linear, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    let clear = clamp(camera.fog_range.z + camera.fog_range.w * depth, 0.0, 1.0);
+    let by_height = clamp(camera.height_fog.x + camera.height_fog.y * height, 0.0, 1.0);
+    let by_depth = clamp(camera.height_fog.z + camera.height_fog.w * depth, 0.0, 1.0);
+    let clear = clamp(camera.fog_range.z + camera.fog_range.w * depth, 0.0, 1.0)
+        * min(by_height + by_depth, 1.0);
     let fogged = mix(c * camera.fog_multiply.rgb + camera.fog_add.rgb, c, clear);
     return pow(max(fogged, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
@@ -118,7 +123,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         discard;
     }
 
-    color = vec4<f32>(linear_to_srgb(apply_fog(color.rgb, in.depth)), color.a);
+    color = vec4<f32>(linear_to_srgb(apply_fog(color.rgb, in.depth, in.world_pos.y)), color.a);
 
     let alpha = color.a * material.scroll.z;
     if ((flags & FLAG_OPAQUE) != 0u) {

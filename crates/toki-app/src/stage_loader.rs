@@ -33,6 +33,7 @@ use toki_render::lock_cursor::LockCursorArt;
 use toki_render::scouter::{self, ScouterArt};
 use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
+use toki_render::vfx::battle::STAGE_OBJECT_BANK;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
 
@@ -370,11 +371,11 @@ fn add_portraits(
 }
 
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
-/// active stage `BG_*`, any character `.eepk` listed in `vfx_spec.ers`, and those
-/// of the skills).
+/// active stage `BG_*` and what its objects show, any character `.eepk` listed in
+/// `vfx_spec.ers`, and those of the skills).
 fn collect_vfx_targets(
     ers: Option<&ErsFile>,
-    stage_code: &str,
+    stage: &StageAsset,
     characters: &[(u32, CharaAsset)],
     camera: Option<&CameraFiles>,
 ) -> VfxTargets {
@@ -392,9 +393,26 @@ fn collect_vfx_targets(
     targets.push(((0, 1), aura_path));
 
     let mut stage_vfx_id = -1i32;
-    if let Some(entry) = ers.and_then(|e| e.find_by_name(1, stage_code)) {
+    if let Some(entry) = ers.and_then(|e| e.find_by_name(1, &stage.code)) {
         stage_vfx_id = entry.id as i32;
         targets.push(((1, stage_vfx_id), entry.cpk_path()));
+    }
+    // What the objects of the stage show: mist, spray, fireflies.
+    for stage_effect in &stage.effects {
+        let entry = ers.and_then(|e| match stage_effect.effect.package {
+            Some(id) => e.find(STAGE_OBJECT_BANK as usize, id),
+            None => e.find_by_name(STAGE_OBJECT_BANK as usize, &stage.code),
+        });
+        let Some(entry) = entry else {
+            continue;
+        };
+        let id = i32::from(entry.id);
+        if stage_effect.effect.package.is_none() && stage_vfx_id < 0 {
+            stage_vfx_id = id;
+        }
+        if !targets.iter().any(|(k, _)| *k == (STAGE_OBJECT_BANK, id)) {
+            targets.push(((STAGE_OBJECT_BANK, id), entry.cpk_path()));
+        }
     }
 
     let mut fighter_vfx = Vec::new();
@@ -686,7 +704,7 @@ pub fn load_battle_from_cpk(
         .read(scouter::FILTER_PATH)
         .ok()
         .and_then(|b| Spm::parse(&b).ok());
-    let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), &stage, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
     for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = cpk.read(&eepk_path) else {
@@ -907,7 +925,7 @@ pub async fn load_battle_from_web_file(
         .await
         .ok()
         .and_then(|b| Spm::parse(&b).ok());
-    let vfx = collect_vfx_targets(ers.as_ref(), code, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), &stage, &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
     for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = read_web_entry(file, &toc, &eepk_path).await else {

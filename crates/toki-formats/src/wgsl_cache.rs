@@ -55,6 +55,11 @@ impl WgslKey {
             add(name.as_bytes());
             add(&rows.to_le_bytes());
         }
+        for (semantic, index, value) in &opts.unwritten {
+            add(semantic.as_bytes());
+            add(&index.to_le_bytes());
+            value.iter().for_each(|v| add(&v.to_le_bytes()));
+        }
         Self(hash)
     }
 }
