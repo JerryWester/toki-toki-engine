@@ -92,6 +92,12 @@ struct WatchedFighter {
     charge_shown: bool,
     /// The effect of a held ki blast button is on (`Mob +0x1a50`).
     hold_effect_on: bool,
+    /// How often the state had changed (`MobShareState::changes`), for the last ticks.
+    state_changes: VecDeque<(u64, u32)>,
+    /// The last ticks whose new state ended all effects.
+    ended_ticks: VecDeque<u64>,
+    /// The effects end with the next frame that is drawn.
+    effects_end: bool,
     aura_id: u32,
     chara_vfx_id: i32,
 }
@@ -104,6 +110,9 @@ impl Default for WatchedFighter {
             boost_aura_on: false,
             charge_shown: false,
             hold_effect_on: false,
+            state_changes: VecDeque::new(),
+            ended_ticks: VecDeque::new(),
+            effects_end: false,
             aura_id: 0,
             chara_vfx_id: -1,
         }
@@ -322,6 +331,9 @@ impl BattleVfxObserver {
             w.boost_aura_on = false;
             w.charge_shown = false;
             w.hold_effect_on = false;
+            w.state_changes.clear();
+            w.ended_ticks.clear();
+            w.effects_end = false;
         }
     }
 
@@ -341,6 +353,7 @@ impl BattleVfxObserver {
     /// those of the last tick before each frame show their effects.
     pub fn note_tick(&mut self, world: &BattleWorld) {
         self.note_shots(world);
+        self.note_states(world);
         // A tick that a rollback runs again has shown its hits already.
         if self.noted_tick.is_some_and(|noted| world.tick <= noted) {
             return;
@@ -382,6 +395,25 @@ impl BattleVfxObserver {
                     .map(|place| ground_near(world, place, self.plain_ground)),
                 data,
             });
+        }
+    }
+
+    /// Takes down which fighters lose their effects because of a new state (`Mob::SetupState`).
+    /// A tick that a rollback runs again does so only if it did not before.
+    fn note_states(&mut self, world: &BattleWorld) {
+        let tick = world.tick;
+        for fighter in &world.fighters {
+            let state = &fighter.state;
+            let w = self.watched.entry(fighter.id).or_default();
+            w.state_changes
+                .retain(|&(t, _)| t < tick && t + ROLLBACK_TICKS >= tick);
+            w.ended_ticks.retain(|t| t + ROLLBACK_TICKS >= tick);
+            let changed = (w.state_changes.back()).is_some_and(|&(_, n)| n != state.changes);
+            w.state_changes.push_back((tick, state.changes));
+            if changed && state.id.ends_effects(state.prev_id) && !w.ended_ticks.contains(&tick) {
+                w.ended_ticks.push_back(tick);
+                w.effects_end = true;
+            }
         }
     }
 
@@ -523,6 +555,13 @@ impl BattleVfxObserver {
             w.last_frame = cur_frame;
             (prev, w.aura_id, w.boost_aura_on)
         };
+
+        if let Some(w) = self.watched.get_mut(&fighter.id)
+            && std::mem::take(&mut w.effects_end)
+        {
+            w.hold_effect_on = false;
+            vfx.stop_effect(fighter.id, None, None, -1);
+        }
 
         // --- Boost Dash / Burst Dash Aura (`MobShareStateBoostDash`) ---
         let want_boost_aura = fighter.has_boost_aura();
@@ -1175,6 +1214,40 @@ mod tests {
         // Frames that are not drawn may skip the exact one.
         assert_eq!(run(&[Some(0), Some(5), Some(7), Some(8), Some(29)]), 1);
         assert_eq!(run(&[None, Some(0), Some(6)]), 1, "the next charge");
+    }
+
+    #[test]
+    fn a_hit_ends_the_effects_of_the_fighter_once() {
+        let mut world = BattleWorld::new_training_arena();
+        let id = world.fighters[0].id;
+        let mut seen = BattleVfxObserver::default();
+        let mut note = |world: &BattleWorld| {
+            seen.note_tick(world);
+            std::mem::take(&mut seen.watched.get_mut(&id).unwrap().effects_end)
+        };
+        // The next tick, in which the state changes to `state`.
+        let mut enter = |state: Option<MobStateId>, world: &mut BattleWorld| {
+            world.tick += 1;
+            if let Some(state) = state {
+                let s = &mut world.fighters[0].state;
+                s.prev_id = std::mem::replace(&mut s.id, state);
+                s.changes += 1;
+            }
+            note(world)
+        };
+        assert!(!enter(Some(MobStateId::Skill), &mut world));
+        assert!(!enter(Some(MobStateId::Skill), &mut world));
+        let before = world.clone();
+        assert!(enter(Some(MobStateId::Damage), &mut world));
+        // Knocked down by the same hit: the effects of the hit itself stay.
+        assert!(!enter(Some(MobStateId::BlowDown), &mut world));
+        // A rollback to the tick of the hit.
+        world = before.clone();
+        assert!(!enter(Some(MobStateId::Damage), &mut world));
+        // The hit came a tick later than predicted.
+        world = before;
+        assert!(!enter(None, &mut world));
+        assert!(enter(Some(MobStateId::Damage), &mut world));
     }
 
     #[test]
