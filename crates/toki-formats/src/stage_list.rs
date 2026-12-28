@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use crate::cpk::CpkToc;
+use crate::owned_dlc::{self as dlc, OwnedDlc};
 use crate::stage::map_path;
 
 /// Stage loaded when none is chosen: the Cell Games Arena.
@@ -73,6 +74,78 @@ const COMPANION_SUFFIXES: &[&str] = &["_CMB", "_EVE", "_QST", "_GBB", "_BTL"];
 
 /// Maps that are not stages: an empty template and maps without any model.
 const NOT_STAGES: &[&str] = &["template", "CHR", "LBY", "NLBY_Cls"];
+
+/// The stage screen's order, and which picture of its movie each stage has
+/// (from 0). Both from `DBXV2.exe`: the picture table is by the movie's stage
+/// numbers (0x140fa8020).
+const SELECT_ORDER: &[(&str, usize)] = &[
+    ("BFten", 23),
+    ("BFsei", 15),
+    ("BFkoh", 12),
+    ("BFpln", 1),
+    ("BFrck", 2),
+    ("BFrcn", 3),
+    ("BFnmc", 4),
+    ("BFnmb", 5),
+    ("BFtre", 29),
+    ("BFlnd", 24),
+    ("BFcel", 7),
+    ("BFceb", 8),
+    ("BFtwh", 11),
+    ("BFtwn", 10),
+    ("BFtwc", 9),
+    ("DMtwh", 25),
+    ("BFsin", 14),
+    ("BFsky", 13),
+    ("BFlnc", 26),
+    ("BFhel", 27),
+    ("BFkai", 16),
+    ("BFspe", 18),
+    ("BFspv", 19),
+    ("BFund", 17),
+    ("BFice", 20),
+    ("BFtfl", 21),
+    ("BFgen", 22),
+    ("BFtok", 28),
+    ("BFsmt", 30),
+    ("BFtwf", 31),
+    ("BFpot", 32),
+    ("BFvol", 33),
+    ("BFrrg", 34),
+    ("BFlbh", 35),
+    ("BFtol", 36),
+];
+
+/// The packs that the stages of downloadable content come with, one of them is
+/// enough. The first five are from `DBXV2.exe` (0x1410cd5e0). The last two are
+/// opened by quests there; that these are in FUTURE SAGA is a guess.
+const STAGE_PACKS: &[(&str, &[u32])] = &[
+    ("BFsmt", &[dlc::SUPER_2]),
+    ("BFtwf", &[dlc::SUPER_4]),
+    ("BFpot", &[dlc::EXTRA_4]),
+    ("BFvol", &[dlc::LEGENDARY_2]),
+    ("BFrrg", &[dlc::HERO_OF_JUSTICE_2]),
+    ("BFlbh", FUTURE_SAGA),
+    ("BFtol", FUTURE_SAGA),
+];
+const FUTURE_SAGA: &[u32] = &[
+    dlc::FUTURE_SAGA_1,
+    dlc::FUTURE_SAGA_2,
+    dlc::FUTURE_SAGA_3,
+    dlc::FUTURE_SAGA_4,
+];
+
+/// The stages of the select screen that the archive has and somebody may play,
+/// in its order, each with the number of its small picture.
+pub fn select_stages(toc: &CpkToc, owned: &OwnedDlc) -> Vec<(&'static str, usize)> {
+    let has_map = |(code, _): &&(&str, usize)| toc.find(&map_path(code)).is_some();
+    let is_open = |(code, _): &&(&str, usize)| {
+        let pack = STAGE_PACKS.iter().find(|(stage, _)| stage == code);
+        pack.is_none_or(|(_, packs)| owned.has_any(packs))
+    };
+    let stages = SELECT_ORDER.iter().filter(has_map).filter(is_open);
+    stages.copied().collect()
+}
 
 /// A stage that can be picked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,8 +233,17 @@ mod tests {
     #[test]
     fn named_stages_come_first_and_companion_maps_are_hidden() {
         let got = list(&[
-            "template", "NLBY", "CHR", "FLBY01", "BFsei", "BFsei_EVE", "BFcel", "BFcel_CMB", "BFcel_GBB",
-            "BFlnc_BTL", "BFcel_QST",
+            "template",
+            "NLBY",
+            "CHR",
+            "FLBY01",
+            "BFsei",
+            "BFsei_EVE",
+            "BFcel",
+            "BFcel_CMB",
+            "BFcel_GBB",
+            "BFlnc_BTL",
+            "BFcel_QST",
         ]);
         let want = [
             ("BFcel", "Cell Games Arena"),
@@ -174,8 +256,14 @@ mod tests {
 
     #[test]
     fn repeated_names_get_their_code() {
-        let labels: Vec<String> = list(&["BFtwh", "DMtwh2"]).into_iter().map(|s| s.1).collect();
-        assert_eq!(labels, ["West City (Suburbs)", "West City (Suburbs) [DMtwh2]"]);
+        let labels: Vec<String> = list(&["BFtwh", "DMtwh2"])
+            .into_iter()
+            .map(|s| s.1)
+            .collect();
+        assert_eq!(
+            labels,
+            ["West City (Suburbs)", "West City (Suburbs) [DMtwh2]"]
+        );
     }
 
     #[test]
@@ -185,8 +273,17 @@ mod tests {
 
     #[test]
     fn namek_lighting_is_in_its_own_directory() {
-        assert_eq!(crate::spm::stage_spm_path("BFnmc"), "data/stage/AFnmc/AFnmc.spm");
-        assert_eq!(crate::spm::stage_spm_path("LBY04"), "data/stage/LBY/LBY04.spm");
-        assert_eq!(crate::spm::stage_spm_path("BFcel"), "data/stage/BFcel/BFcel.spm");
+        assert_eq!(
+            crate::spm::stage_spm_path("BFnmc"),
+            "data/stage/AFnmc/AFnmc.spm"
+        );
+        assert_eq!(
+            crate::spm::stage_spm_path("LBY04"),
+            "data/stage/LBY/LBY04.spm"
+        );
+        assert_eq!(
+            crate::spm::stage_spm_path("BFcel"),
+            "data/stage/BFcel/BFcel.spm"
+        );
     }
 }

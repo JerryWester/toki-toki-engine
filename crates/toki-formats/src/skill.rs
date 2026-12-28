@@ -181,7 +181,7 @@ impl CustomSkillFile {
         exists: &dyn Fn(&str) -> bool,
     ) -> Result<[Option<SkillDef>; SLOT_COUNT]> {
         let mut out: [Option<SkillDef>; SLOT_COUNT] = Default::default();
-        let Some(set) = self.set(owner.id, owner.costume as i32, 0) else {
+        let Some(set) = self.set(owner.id, owner.costume as i32, owner.preset) else {
             return Ok(out);
         };
         for (slot, def) in out.iter_mut().enumerate() {
@@ -201,6 +201,8 @@ pub struct SkillOwner<'a> {
     pub id: i32,
     pub code: &'a str,
     pub costume: u32,
+    /// Which of the sets for this costume.
+    pub preset: i16,
     pub race: u8,
     pub gender: u8,
 }
@@ -211,6 +213,7 @@ impl<'a> SkillOwner<'a> {
             id,
             code,
             costume,
+            preset: 0,
             race: bcs.race,
             gender: bcs.gender,
         }
@@ -455,6 +458,19 @@ impl SkillNames {
         let name = format!("{prefix}_{:04}", skill.spec.number);
         self.files[file].as_ref()?.get(&name)
     }
+
+    /// The name of a skill in this slot.
+    pub fn of_slot(&self, slot: usize, spec: &SkillSpec) -> Option<&str> {
+        let (file, prefix) = match SLOT_CATEGORY.get(slot)? {
+            0 => (0, "spe_skill"),
+            1 => (1, "ult"),
+            2 => (2, "avoid_skill"),
+            5 => (3, "met_skill"),
+            _ => return None,
+        };
+        let name = format!("{prefix}_{:04}", spec.number);
+        self.files[file].as_ref()?.get(&name)
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +536,7 @@ mod tests {
         id: 0,
         code: "GOK",
         costume: 0,
+        preset: 0,
         race: 0,
         gender: 0,
     };

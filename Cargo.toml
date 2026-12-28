@@ -67,10 +67,13 @@ opt-level = "s"
 [profile.dev]
 opt-level = 1
 
+# All libraries, among them naga, which every shader of the game goes through,
+# and miniz_oxide, which unpacks files.
 [profile.dev.package."*"]
 opt-level = 3
 
-# Reads and unpacks the game's files.
+# Entering a battle unpacks a few hundred files, which takes many times as long
+# without optimization.
 [profile.dev.package.toki-formats]
 opt-level = 3
 

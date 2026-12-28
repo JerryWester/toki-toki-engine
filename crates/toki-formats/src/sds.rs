@@ -56,7 +56,7 @@ impl Technique {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sds {
     pub techniques: Vec<Technique>,
     by_name: HashMap<String, usize>,

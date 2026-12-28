@@ -270,6 +270,11 @@ impl<R: std::io::Read + std::io::Seek> CpkReader<R> {
         })
     }
 
+    /// The table of contents alone.
+    pub fn into_toc(self) -> CpkToc {
+        self.toc
+    }
+
     /// Reads and decodes a file directly from the archive into memory.
     pub fn read(&mut self, path: &str) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
         let entry = self

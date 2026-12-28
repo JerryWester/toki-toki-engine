@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
-use toki_formats::dds::RgbaImage;
+use toki_formats::dds::DdsImage;
 use toki_formats::ecf::EcfFile;
 use toki_formats::eepk::{EepkFile, PoolKind, flags20, flags24};
 use toki_formats::ema::EmaFile;
@@ -36,11 +36,11 @@ use crate::camera::{SceneTargets, SceneView, box_in_view};
 use crate::game_shader::{
     Blend, CarveStep, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache,
     GlareTarget, MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, VertexSource,
-    write_mips,
 };
 use crate::low_rez::SubScene;
 use crate::scene_depth::{SceneColor, SceneDepth};
 use crate::stage::address_mode;
+use crate::texture;
 use crate::vfx::color_fade::{ColorFadeInstance, OwnerColorFades};
 use crate::vfx::effect::{EffectTransform, VfxCamera, VfxOwnerState, VfxRng};
 use crate::vfx::light::{ActiveVfxLight, LightInstance};
@@ -67,7 +67,7 @@ const _: () = assert!(std::mem::size_of::<VfxVertex>() == crate::game_shader::VF
 pub struct VfxObjectAsset {
     pub emo: Arc<EmoFile>,
     pub emm: Option<Emm>,
-    pub textures: Vec<RgbaImage>,
+    pub textures: Vec<DdsImage>,
     pub obj_motion: Option<Arc<EmaFile>>,
     pub mat_motion: Option<Arc<EmaFile>>,
 }
@@ -83,10 +83,10 @@ pub struct VfxPackageAsset {
     pub eepk: EepkFile,
     pub particles: Vec<Option<Arc<EmpFile>>>,
     pub particle_emm: Option<Emm>,
-    pub particle_textures: Vec<RgbaImage>,
+    pub particle_textures: Vec<DdsImage>,
     pub traces: Vec<Option<Arc<EtrFile>>>,
     pub trace_emm: Option<Emm>,
-    pub trace_textures: Vec<RgbaImage>,
+    pub trace_textures: Vec<DdsImage>,
     pub objects: Vec<Option<VfxObjectAsset>>,
     pub color_fades: Vec<Option<Arc<EcfFile>>>,
     pub lights: Vec<Option<Arc<EmaFile>>>,
@@ -401,12 +401,8 @@ pub struct VfxSystem {
 
 impl VfxSystem {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, targets: &SceneTargets) -> Self {
-        let white_img = RgbaImage {
-            width: 1,
-            height: 1,
-            mips: vec![vec![255, 255, 255, 255]],
-        };
-        let white_tex = upload_rgba(device, queue, "vfx-white", &white_img);
+        let white_img = texture::plain([255; 4]);
+        let white_tex = texture::upload(device, queue, "vfx-white", &white_img, false);
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let scene_color = SceneColor::new(device, targets.color_format);
         let vertex_cap = 4096;
@@ -469,11 +465,11 @@ impl VfxSystem {
         queue: &wgpu::Queue,
         asset: &VfxPackageAsset,
     ) {
-        let upload_list = |prefix: &str, imgs: &[RgbaImage]| {
+        let upload_list = |prefix: &str, imgs: &[DdsImage]| {
             let mut texs = Vec::with_capacity(imgs.len());
             let mut views = Vec::with_capacity(imgs.len());
             for (i, img) in imgs.iter().enumerate() {
-                let t = upload_rgba(device, queue, &format!("{prefix}-{i}"), img);
+                let t = texture::upload(device, queue, &format!("{prefix}-{i}"), img, false);
                 views.push(t.create_view(&wgpu::TextureViewDescriptor::default()));
                 texs.push(t);
             }
@@ -565,7 +561,17 @@ impl VfxSystem {
     ) {
         let materials = self.packages.values().flat_map(PackageGpu::materials);
         let materials = materials.filter(|(m, _)| !m.shader.is_empty());
-        shaders.warm_up(device, materials, VertexSource::Vfx, meanwhile);
+        let draws = materials.flat_map(|(material, carves)| {
+            let state = MaterialState::on(VertexSource::Vfx, Some(material));
+            let steps = CarveStep::ALL.into_iter().filter(move |_| carves);
+            std::iter::once(None)
+                .chain(steps.map(Some))
+                .map(move |carve| {
+                    let state = MaterialState { carve, ..state };
+                    (material.shader.as_str(), VertexSource::Vfx, state)
+                })
+        });
+        shaders.warm_up(device, draws, meanwhile);
     }
 
     /// Spawns every `SpawnEntry` of `(bank, package_id, effect_id)`.
@@ -1490,31 +1496,6 @@ fn is_in_view(view_proj: Mat4, vertices: &[VfxVertex]) -> bool {
         (min, max) = (min.min(position), max.max(position));
     }
     !vertices.is_empty() && box_in_view(view_proj, min, max)
-}
-
-fn upload_rgba(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    img: &RgbaImage,
-) -> wgpu::Texture {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: img.width.max(1),
-            height: img.height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: img.mips.len().max(1) as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    write_mips(queue, &tex, 0, img);
-    tex
 }
 
 #[cfg(test)]

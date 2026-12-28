@@ -3,6 +3,7 @@
 mod builtin_shader;
 pub mod camera;
 pub mod chara;
+mod chara_shaders;
 pub mod combo_counter;
 mod dialog;
 pub mod game_shader;
@@ -17,32 +18,39 @@ pub mod lock_cursor;
 pub mod low_rez;
 pub mod menu;
 mod menu_motion;
+pub mod movie;
 pub mod options;
 pub mod post;
+mod preview;
 pub mod reflection;
 pub mod scene_depth;
 pub mod scouter;
 pub mod screen_reflection;
+pub mod select;
 pub mod shadow;
 pub mod skill_palette;
 pub mod sprite;
 pub mod sspl;
 pub mod stage;
 pub mod stage_particles;
+pub mod stat_chart;
 pub mod sub_buffer;
+mod texture;
 pub mod vfx;
 
 #[cfg(test)]
 mod shader_tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
-use toki_formats::dds::RgbaImage;
+use toki_formats::dds::DdsImage;
 use toki_formats::ems::Sprite;
+use toki_formats::menu_camera::MenuCamera;
 use toki_formats::spm::{Spm, SpmColorCorrection};
-use toki_formats::stage::StageAsset;
+use toki_formats::stage::{StageAsset, StageLighting};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter};
 
@@ -59,10 +67,12 @@ use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
 use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
+use crate::preview::Preview;
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
 use crate::screen_reflection::ScreenReflection;
+use crate::select::{SelectArt, SelectPass, SelectView};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
 use crate::sprite::SpritePass;
@@ -100,9 +110,9 @@ pub struct Renderer {
     characters: HashMap<u32, CharaGpu>,
     lighting: SceneLighting,
     /// The stage's texture that the toon shaders add to fighters.
-    environment_toon: Option<RgbaImage>,
+    environment_toon: Option<DdsImage>,
     /// Shared DynToon point-light ramp (`data/lighting/cmn_toon/cmn.emb`, `ps_t14`).
-    dyn_toon_light: Option<RgbaImage>,
+    dyn_toon_light: Option<DdsImage>,
     /// The game's own shaders, when the loader found them in `data.cpk`.
     game_shaders: Option<GameShaderCache>,
     vfx: VfxSystem,
@@ -111,6 +121,10 @@ pub struct Renderer {
     low_rez: LowRezPass,
     hud: HudPass,
     menu_pass: MenuPass,
+    /// The character and stage select, once its art is there.
+    select: Option<SelectPass>,
+    preview: Option<Preview>,
+    select_hints: &'static [menu::Hint],
     /// The menu that is open.
     menu: Option<Page>,
     /// Its hints, where they were last drawn.
@@ -207,10 +221,15 @@ impl Renderer {
 
         log::info!("Using GPU adapter: {:?}", adapter.get_info());
 
+        // A software driver takes far longer to get such textures ready than we take to decode them.
+        let compression = match adapter.get_info().device_type {
+            wgpu::DeviceType::Cpu => wgpu::Features::empty(),
+            _ => adapter.features() & texture::COMPRESSION,
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("toki-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: compression,
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
@@ -341,6 +360,9 @@ impl Renderer {
             low_rez,
             hud,
             menu_pass,
+            select: None,
+            preview: None,
+            select_hints: &[],
             menu: None,
             hints: Vec::new(),
             gauges: None,
@@ -391,12 +413,16 @@ impl Renderer {
     /// Makes the game's own shaders (read from the user's `data.cpk`) available
     /// to stages and characters uploaded after this call. Materials whose
     /// technique cannot be translated keep the engine's shader. `saved` holds
-    /// the translations of earlier runs, or nothing.
+    /// the translations of earlier runs, or nothing. If they are there already,
+    /// this keeps all that is ready.
     pub fn set_game_shaders(
         &mut self,
-        archive: toki_formats::shader_archive::ShaderArchive,
+        archive: Arc<toki_formats::shader_archive::ShaderArchive>,
         saved: WgslCache,
     ) {
+        if (self.game_shaders.as_ref()).is_some_and(|shaders| shaders.is_of(&archive)) {
+            return;
+        }
         self.game_shaders = Some(GameShaderCache::new(
             archive,
             saved,
@@ -418,32 +444,56 @@ impl Renderer {
     /// Gets the shaders of all loaded effects ready. For the start of a battle, after the last
     /// [`Self::load_vfx_package`].
     pub fn warm_up_vfx(&mut self, clock: LoadingClock) {
-        let Some(shaders) = &mut self.game_shaders else {
+        self.warm_up(clock, |renderer, shaders, meanwhile| {
+            (renderer.vfx).warm_up(&renderer.device, shaders, meanwhile);
+        });
+    }
+
+    /// Gets the shaders of all characters ready, so that a new one can show up without a delay.
+    pub fn warm_up_characters(&mut self, clock: LoadingClock) {
+        self.warm_up(clock, |renderer, shaders, meanwhile| {
+            shaders.warm_up(&renderer.device, chara_shaders::draws(), meanwhile);
+        });
+    }
+
+    /// Gets the shaders of a battle's stage and fighters ready, before they are uploaded.
+    pub fn warm_up_models<'a>(
+        &mut self,
+        stage: &'a StageAsset,
+        characters: impl Iterator<Item = &'a CharaAsset>,
+        clock: LoadingClock,
+    ) {
+        self.warm_up(clock, |renderer, shaders, meanwhile| {
+            let draws = stage::shader_draws(stage).chain(characters.flat_map(chara::shader_draws));
+            shaders.warm_up(&renderer.device, draws, meanwhile);
+        });
+    }
+
+    fn warm_up(
+        &mut self,
+        clock: LoadingClock,
+        work: impl FnOnce(&Self, &mut GameShaderCache, &mut dyn FnMut()),
+    ) {
+        let Some(mut shaders) = self.game_shaders.take() else {
             return;
         };
-        let mut meanwhile = || {
-            present_loading(
-                &self.loading_screen,
-                self.surface.as_ref(),
-                &self.device,
-                &self.queue,
-                &self.config,
-                clock,
-            );
-        };
-        self.vfx.warm_up(&self.device, shaders, &mut meanwhile);
+        work(self, &mut shaders, &mut || self.show_loading(clock));
+        self.game_shaders = Some(shaders);
     }
 
     /// Shows the loading screen now if `clock` says so, whether there is a stage or not.
     pub fn show_loading(&self, clock: LoadingClock) {
-        present_loading(
-            &self.loading_screen,
-            self.surface.as_ref(),
-            &self.device,
-            &self.queue,
-            &self.config,
-            clock,
-        );
+        let (Some(surface), Some(time)) = (&self.surface, clock()) else {
+            return;
+        };
+        if let wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = surface.get_current_texture()
+        {
+            let view = frame.texture.create_view(&Default::default());
+            let size = (self.config.width, self.config.height);
+            (self.loading_screen).draw(&self.device, &self.queue, &view, size, time);
+            self.queue.present(frame);
+        }
     }
 
     /// Draws the health, ki and stamina bars with the game's art from now on.
@@ -557,9 +607,80 @@ impl Renderer {
         self.menu = menu;
     }
 
+    /// Shows the loading screen instead of the battle until the next stage.
+    pub fn end_battle(&mut self) {
+        self.stage = None;
+    }
+
+    /// Draws the character and stage select with this art from now on.
+    pub fn set_select_art(&mut self, art: SelectArt) {
+        let pass = SelectPass::new(&self.device, &self.queue, self.gamma_format, art);
+        self.select = Some(pass);
+    }
+
+    /// Shows this select screen instead of the battle, or none. It stays until
+    /// it has left; [`Self::is_selecting`] says so.
+    pub fn set_select(&mut self, view: Option<&SelectView>, seconds: f32) {
+        if let Some(select) = &mut self.select {
+            select.show(view, seconds);
+            self.select_hints = view.map_or(&[], SelectView::hints);
+        }
+    }
+
+    /// Lights the characters of the character select with these files from now
+    /// on.
+    pub fn set_preview_lighting(&mut self, files: StageLighting) {
+        let preview = Preview::new(&self.device, self.config.format, self.gamma_format, files);
+        self.preview = Some(preview);
+    }
+
+    /// Shows this character at the right of the character select, or none.
+    pub fn set_preview(&mut self, character: Option<(&CharaAsset, MenuCamera)>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        match character {
+            Some((asset, camera)) => preview.show(
+                &self.device,
+                &self.queue,
+                &self.chara_pipeline,
+                self.game_shaders.as_mut(),
+                asset,
+                camera,
+            ),
+            None => preview.hide(),
+        }
+    }
+
+    /// Turns the character of the character select by this angle.
+    pub fn turn_preview(&mut self, by: f32) {
+        if let Some(preview) = &mut self.preview {
+            preview.turn(by);
+        }
+    }
+
+    /// Whether this pixel of the screen is near that character.
+    pub fn is_near_preview(&self, place: [f32; 2]) -> bool {
+        let preview = self.preview.as_ref();
+        preview.is_some_and(|preview| preview.is_near(place, self.size()))
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        self.select
+            .as_ref()
+            .is_some_and(|select| !select.is_empty())
+    }
+
+    /// What of the select screen is at this pixel of the screen.
+    pub fn select_target_at(&self, place: [f32; 2]) -> Option<select::Target> {
+        (self.select.as_ref()?).target_at(place, self.size())
+    }
+
     /// The button hint of the open menu at this pixel of the screen.
     pub fn hint_at(&self, place: [f32; 2]) -> Option<menu::Hint> {
-        self.menu.as_ref()?;
+        if self.menu.is_none() && !self.is_selecting() {
+            return None;
+        }
         let size = (self.config.width, self.config.height);
         menu::hint_at(&self.hints, place, size)
     }
@@ -739,6 +860,10 @@ impl Renderer {
         player: usize,
         loading: LoadingTime,
     ) {
+        if self.is_selecting() {
+            self.draw_select(target);
+            return;
+        }
         let view = &target.create_view(&wgpu::TextureViewDescriptor::default());
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
 
@@ -1125,14 +1250,84 @@ impl Renderer {
         self.draw_menu(target);
     }
 
+    /// Draws the select screen: the background and its pictures, the text over
+    /// them, and the hints.
+    fn draw_select(&mut self, target: &wgpu::Texture) {
+        let size = (self.config.width, self.config.height);
+        let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+        self.hints = menu::place_hints(self.select_hints, width);
+        let Some(select) = &mut self.select else {
+            return;
+        };
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.gamma_format),
+            ..Default::default()
+        });
+        let (device, queue) = (&self.device, &self.queue);
+        let picture = select.picture(size);
+        let new_encoder = || {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("select-encoder"),
+            })
+        };
+        let mut encoder = new_encoder();
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("select-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            ..Default::default()
+        });
+        select.draw_background(device, queue, &mut encoder, &view, size);
+        if let Some(preview) = &mut self.preview
+            && let Some(seconds) = select.character_clock()
+        {
+            let tools = preview::Tools {
+                device,
+                queue,
+                charas: &self.chara_pipeline,
+                shadow: &self.shadow,
+                post: &mut self.post,
+                depth: &self.depth_view,
+                depth_only: &self.depth_only_view,
+                camera_buffer: &self.camera_buffer,
+                camera_bind_group: &self.camera_bind_group,
+            };
+            preview.draw(tools, &mut encoder, &view, size, seconds);
+        }
+        select.draw(device, queue, &mut encoder, &view, size, &picture.drawing);
+        (self.hud).draw(
+            device,
+            queue,
+            &mut encoder,
+            &view,
+            size,
+            &picture.drawing.text,
+        );
+        queue.submit([encoder.finish()]);
+        let layer = (self.menu_pass).hint_layer(&self.hints, &picture.buttons, size);
+        let mut encoder = new_encoder();
+        (self.menu_pass).draw(device, queue, &mut encoder, &view, size, &layer);
+        (self.hud).draw(device, queue, &mut encoder, &view, size, &layer.text);
+        queue.submit([encoder.finish()]);
+        self.draw_menu(target);
+    }
+
     /// Draws the open menu, or the one that leaves. After the frame was
     /// submitted, because the text of the HUD and that of the menu use the same
     /// buffer.
     fn draw_menu(&mut self, target: &wgpu::Texture) {
         let size = (self.config.width, self.config.height);
         let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
-        let hints = self.menu.as_ref().map_or(&[][..], Page::hints);
-        self.hints = menu::place_hints(hints, width);
+        if let Some(menu) = &self.menu {
+            self.hints = menu::place_hints(menu.hints(), width);
+        }
         if self.menu_pass.is_empty() {
             return;
         }
@@ -1149,28 +1344,6 @@ impl Renderer {
             (self.hud).draw(device, queue, &mut encoder, &view, size, &layer.text);
             queue.submit([encoder.finish()]);
         }
-    }
-}
-
-/// Shows a frame of the loading screen if `clock` says so and the window can take one.
-/// Not a method, so that it works while the shaders are borrowed.
-fn present_loading(
-    screen: &LoadingScreen,
-    surface: Option<&wgpu::Surface>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    config: &wgpu::SurfaceConfiguration,
-    clock: LoadingClock,
-) {
-    let (Some(surface), Some(time)) = (surface, clock()) else {
-        return;
-    };
-    if let wgpu::CurrentSurfaceTexture::Success(frame)
-    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = surface.get_current_texture()
-    {
-        let view = frame.texture.create_view(&Default::default());
-        screen.draw(device, queue, &view, (config.width, config.height), time);
-        queue.present(frame);
     }
 }
 

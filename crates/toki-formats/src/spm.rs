@@ -322,7 +322,9 @@ impl EntryReader<'_> {
 
 impl Spm {
     pub fn parse(d: &[u8]) -> Result<Self> {
-        expect_magic(d, b"#SPX")?;
+        // An older file, such as that of the character select, only lacks what
+        // follows the entries in the newer ones.
+        expect_magic(d, b"#SPX").or_else(|_| expect_magic(d, b"#SPE"))?;
         let count = u32_at(d, 0x08)? as usize;
         let size = u32_at(d, 0x0C)? as usize;
         let table = u32_at(d, 0x10)? as usize;
@@ -392,6 +394,13 @@ mod tests {
         for (i, v) in values.iter().enumerate() {
             e[offset + i * 4..][..4].copy_from_slice(&v.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn older_files_are_read_too() {
+        let mut d = file(0x390, |e| put(e, 0xE0, &[0.25, 0.75]));
+        d[..4].copy_from_slice(b"#SPE");
+        assert_eq!(Spm::parse(&d).unwrap().entries[0].rim_back, 0.75);
     }
 
     #[test]

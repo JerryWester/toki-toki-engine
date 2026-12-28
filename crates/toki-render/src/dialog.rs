@@ -219,6 +219,7 @@ impl Dialog {
             size,
             color,
             has_outline: false,
+            max_width: None,
         };
         let left = MIDDLE[0] - text_width / 2.0;
         let lines = self.text.lines().enumerate().map(|(i, text)| {

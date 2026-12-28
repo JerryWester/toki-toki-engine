@@ -4,22 +4,19 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
-use toki_formats::dds::RgbaImage;
 use toki_formats::dxbc::wgsl::ResourceKind;
 use toki_formats::emd::TextureAddress;
-use toki_formats::stage::{
-    BlendMode, StageAsset, StageDraw, StageGameMaterial, StageRole, StageTexture,
-};
+use toki_formats::stage::{BlendMode, StageAsset, StageDraw, StageGameMaterial, StageRole};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{SceneTargets, SceneView, box_in_view};
 use crate::game_shader::{
     Blend, DrawMaterial, FrameConstants, GameDraw, GameShaderCache, GlareTarget, MaterialState,
-    SceneTextures, SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role, upload_cube,
-    write_mips,
+    SceneTextures, SharedCbuffers, StageTextureRole, VertexSource, stage_texture_role,
 };
 use crate::reflection::{self, ReflectionMap};
 use crate::stage_particles::StageParticles;
+use crate::texture;
 
 const FLAG_ALPHA_TEST: u32 = 2;
 const FLAG_VERTEX_COLOR: u32 = 4;
@@ -111,6 +108,20 @@ impl Layer {
             BlendMode::Subtract => Self::MainSubtract,
         }
     }
+}
+
+/// What of the game's shaders a stage is drawn with.
+pub(crate) fn shader_draws(
+    stage: &StageAsset,
+) -> impl Iterator<Item = (&str, VertexSource, MaterialState)> {
+    stage.draws.iter().filter_map(|d| {
+        let emm = &d.game.as_ref()?.emm;
+        let state = MaterialState {
+            mirrored: d.material.role == StageRole::Reflected,
+            ..MaterialState::on(VertexSource::Stage, Some(emm))
+        };
+        Some((emm.shader.as_str(), VertexSource::Stage, state))
+    })
 }
 
 struct DrawCall {
@@ -309,20 +320,10 @@ impl StageGpu {
         let mut textures: Vec<wgpu::Texture> = stage
             .textures
             .iter()
-            .map(|tex| upload_texture(device, queue, tex))
+            .map(|t| texture::upload(device, queue, "stage-texture", &t.image, t.srgb))
             .collect();
-        let white = upload_texture(
-            device,
-            queue,
-            &StageTexture {
-                image: RgbaImage {
-                    width: 1,
-                    height: 1,
-                    mips: vec![vec![255, 255, 255, 255]],
-                },
-                srgb: true,
-            },
-        );
+        let white = texture::plain([255; 4]);
+        let white = texture::upload(device, queue, "stage-texture", &white, true);
         textures.push(white);
         let white_index = textures.len() - 1;
         let views: Vec<wgpu::TextureView> = textures
@@ -334,7 +335,7 @@ impl StageGpu {
             .iter()
             .map(|t| {
                 t.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                    format: Some(t.format().remove_srgb_suffix()),
                     ..Default::default()
                 })
             })
@@ -343,7 +344,7 @@ impl StageGpu {
             .lighting
             .environment_cube
             .as_ref()
-            .map(|faces| upload_cube(device, queue, faces));
+            .map(|faces| texture::upload_cube(device, queue, faces));
         let scene_textures = SceneTextures::new(device, queue, targets.shadow);
         let mut shared_cbuffers = SharedCbuffers::default();
         let mut reflected_cbuffers = SharedCbuffers::default();
@@ -876,35 +877,4 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
-}
-
-fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &StageTexture) -> wgpu::Texture {
-    let img = &tex.image;
-    let size = wgpu::Extent3d {
-        width: img.width.max(1),
-        height: img.height.max(1),
-        depth_or_array_layers: 1,
-    };
-    let format = if tex.srgb {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("stage-texture"),
-        size,
-        mip_level_count: img.mips.len().max(1) as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: if tex.srgb {
-            &[wgpu::TextureFormat::Rgba8Unorm]
-        } else {
-            &[]
-        },
-        texture_binding_view_dimension: None,
-    });
-    write_mips(queue, &texture, 0, img);
-    texture
 }

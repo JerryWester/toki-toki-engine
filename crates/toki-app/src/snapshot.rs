@@ -14,6 +14,7 @@ use toki_formats::png;
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
 use toki_render::menu::Page;
+use toki_render::select::SelectView;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, FIGHTER_HALF_HEIGHT,
     FlickAssist, PadLayout, script,
@@ -21,6 +22,8 @@ use toki_sim::{
 
 use crate::options::Settings;
 use crate::pause::{PauseMenu, Press};
+use crate::preview::PreviewLoader;
+use crate::select::{self, Fighter, SelectMenu};
 use crate::{set_up_battle, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
@@ -36,7 +39,10 @@ Several ticks save out_N.png each; the sound goes up to the last. --distance put
 place the camera from the first fighter's feet: right, up and towards the target; without them the
 battle camera films. --menu shows the pause menu after these presses: u, d, l and r for the directions,
 a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. With +N at the end, N frames
-after the last press, while the menu still moves.";
+after the last press, while the menu still moves.
+       toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
+shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
+--fighters CODE:COSTUME,CODE:COSTUME picks who fights.";
 
 struct Options {
     cpk: String,
@@ -44,12 +50,15 @@ struct Options {
     script: Vec<script::Step>,
     ticks: Vec<u64>,
     stage: String,
+    fighters: Vec<Fighter>,
     size: (u32, u32),
     distance: Option<f32>,
     height: Option<f32>,
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
+    /// The same for the character and stage select.
+    selects: Vec<(Vec<select::Press>, u32)>,
 }
 
 fn vec3(text: &str) -> Result<Vec3, Error> {
@@ -59,31 +68,118 @@ fn vec3(text: &str) -> Result<Vec3, Error> {
 }
 
 /// Presses in the menu, and frames after the last one.
-fn presses(text: &str) -> Result<(Vec<Press>, u32), Error> {
+fn presses<T>(text: &str, press: fn(char) -> Option<T>) -> Result<(Vec<T>, u32), Error> {
     let (text, frames) = match text.split_once('+') {
         Some((text, frames)) => (text, frames.parse()?),
         None => (text, SETTLED),
     };
-    let press = |letter| {
-        Ok(match letter {
-            'u' => Press::Up,
-            'd' => Press::Down,
-            'l' => Press::Left,
-            'r' => Press::Right,
-            'a' => Press::Confirm,
-            'b' => Press::Back,
-            'x' => Press::Default,
-            'y' => Press::Clear,
-            _ => return Err(format!("{letter} is not a press").into()),
-        })
-    };
+    let press = |letter| press(letter).ok_or(format!("{letter} is not a press").into());
     let presses = text.chars().filter(|c| *c != '-').map(press);
     Ok((presses.collect::<Result<_, Error>>()?, frames))
 }
 
+fn menu_press(letter: char) -> Option<Press> {
+    Some(match letter {
+        'u' => Press::Up,
+        'd' => Press::Down,
+        'l' => Press::Left,
+        'r' => Press::Right,
+        'a' => Press::Confirm,
+        'b' => Press::Back,
+        'x' => Press::Default,
+        'y' => Press::Clear,
+        _ => return None,
+    })
+}
+
+fn select_press(letter: char) -> Option<select::Press> {
+    Some(match letter {
+        'u' => select::Press::Up,
+        'd' => select::Press::Down,
+        'l' => select::Press::Left,
+        'r' => select::Press::Right,
+        'a' => select::Press::Confirm,
+        'b' => select::Press::Back,
+        'x' => select::Press::Skill,
+        'y' => select::Press::Random,
+        'q' => select::Press::Costume(-1),
+        'e' => select::Press::Costume(1),
+        'm' => select::Press::Music,
+        _ => return None,
+    })
+}
+
+fn fighter(text: &str) -> Result<Fighter, Error> {
+    let (code, costume) = text.split_once(':').unwrap_or((text, "0"));
+    Ok(Fighter::new(code, costume.parse()?))
+}
+
+/// Saves pictures of the select screens.
+fn picture_selects(o: &Options) -> Result<(), Error> {
+    let bundle = stage_loader::load_select_from_cpk(o.cpk.as_ref())?;
+    let (width, height) = o.size;
+    let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
+    if let Some(font) = bundle.hud_font {
+        renderer.set_hud_font(font);
+    }
+    if let Some(art) = &bundle.menu_art {
+        renderer.set_menu_art(art);
+    }
+    renderer.set_select_art(bundle.art);
+    if let Some(shaders) = bundle.shaders {
+        renderer.set_game_shaders(shaders, bundle.saved_shaders);
+        let start = std::time::Instant::now();
+        renderer.warm_up_characters(&mut || None);
+        log::info!("Character shaders ready after {:.1?}", start.elapsed());
+    }
+    renderer.set_preview_lighting(bundle.lighting);
+    let mut previews = PreviewLoader::open(o.cpk.as_ref())?;
+    let roster = Arc::new(bundle.roster);
+    let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let mut seconds = 0.0;
+    for (i, (presses, frames)) in o.selects.iter().enumerate() {
+        let mut menu = SelectMenu::new(roster.clone());
+        renderer.set_preview(None);
+        let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
+            for _ in 0..=frames {
+                renderer.set_menu(page.clone(), seconds);
+                renderer.set_select(view.as_ref(), seconds);
+                seconds += 1.0 / 60.0;
+            }
+        };
+        run((None, None), SETTLED);
+        let mut view = (Some(menu.view()), None);
+        for press in presses {
+            run(view, SETTLED);
+            view = match menu.press(*press) {
+                Some(chosen) => {
+                    log::info!("chose {chosen:?}");
+                    (None, None)
+                }
+                None => (Some(menu.view()), menu.page()),
+            };
+        }
+        run(view, *frames);
+        if let Some(fighter) = menu.fighter() {
+            let start = std::time::Instant::now();
+            let preview = previews.load(fighter.clone())?;
+            let read = start.elapsed();
+            renderer.set_preview(Some((&preview.asset, preview.camera)));
+            let ready = start.elapsed();
+            log::info!("{fighter:?} read after {read:.1?}, ready after {ready:.1?}");
+        }
+        let picture = renderer.render_picture(&world, &camera, 0)?;
+        let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
+        let path = format!("{stem}_{i}.png");
+        std::fs::write(&path, png::encode(width, height, &picture))?;
+        log::info!("wrote {path}");
+    }
+    Ok(())
+}
+
 /// Shows the menu after these presses, so many frames after the last one.
 fn show_menu(renderer: &mut Renderer, presses: &[Press], frames: u32, seconds: &mut f32) {
-    let mut menu = PauseMenu::new(true, &Settings::default());
+    let mut menu = PauseMenu::new(true, false, &Settings::default());
     let mut run = |page: Option<Page>, frames: u32| {
         for _ in 0..=frames {
             renderer.set_menu(page.clone(), *seconds);
@@ -111,11 +207,13 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         script: Vec::new(),
         ticks: Vec::new(),
         stage: DEFAULT_STAGE.to_owned(),
+        fighters: stage_loader::default_fighters(),
         size: (1280, 720),
         distance: None,
         height: None,
         view: None,
         menus: Vec::new(),
+        selects: Vec::new(),
     };
     while let Some(arg) = args.next() {
         if !arg.starts_with("--") {
@@ -133,7 +231,17 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             }
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
-            "--menu" => o.menus = value.split(',').map(presses).collect::<Result<_, _>>()?,
+            "--fighters" => {
+                o.fighters = value.split(',').map(fighter).collect::<Result<_, _>>()?;
+            }
+            "--menu" => {
+                let menu = |text| presses(text, menu_press);
+                o.menus = value.split(',').map(menu).collect::<Result<_, _>>()?;
+            }
+            "--select" => {
+                let menu = |text| presses(text, select_press);
+                o.selects = value.split(',').map(menu).collect::<Result<_, _>>()?;
+            }
             "--eye" => eye = Some(vec3(&value)?),
             "--look" => look = Some(vec3(&value)?),
             _ => return Err(USAGE.into()),
@@ -141,7 +249,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     }
     o.view = eye.zip(look);
     [o.cpk, o.out] = files.try_into().map_err(|_| USAGE)?;
-    if o.ticks.is_empty() || o.view.is_none() && (eye.is_some() || look.is_some()) {
+    let has_pictures = !o.ticks.is_empty() || !o.selects.is_empty();
+    if !has_pictures || o.view.is_none() && (eye.is_some() || look.is_some()) {
         return Err(USAGE.into());
     }
     Ok(o)
@@ -231,7 +340,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     )
     .init();
     let o = options(args)?;
-    let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage)?;
+    if !o.selects.is_empty() {
+        return picture_selects(&o);
+    }
+    let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
 
     let mut world = BattleWorld::new_training_arena();
     let (camera_params, camera_stage) = set_up_battle(&mut world, &bundle, 0);

@@ -180,8 +180,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 ### 3A. Battle flow (Ready/Go and results need 3C)
 - `DemoBegining` (intro, Ready/Go), KO, round end, `DemoResult`, rematch. Today
   a KO ends nothing.
-- A character and costume select can come with it; the matchup is fixed. Its
-  screens belong to the menu system (3G).
+- The fighters, costumes and stage can be chosen (3G). Rounds, the loading screen
+  with portraits and the way back after a result are missing.
 
 ### 3F. Stage destruction (needs the 2A corrections)
 - `NeStageBreak`, breakable objects and the debris chunks (`PLACEHOLDERS.md`
@@ -210,25 +210,30 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 Jerry wants these eventually. Don't start them unasked.
 
 ### 3G. In-engine menu system
-- There is only the pause menu (`toki-app/src/pause.rs`, drawn by
-  `toki-render/src/menu.rs`): resume, restart, options and close. The options
-  (`options.rs` in both crates) have the game's pages for controls, camera and
-  volumes, and save them. The stage, online play and the homebrew options are
+- The desktop version starts with the game's character and stage select
+  (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
+  section 6. The browser version has no `data1.cpk`, so it has none.
+- The pause menu (`toki-app/src/pause.rs`, drawn by `toki-render/src/menu.rs`)
+  has resume, restart, options, the way back to the character select, and close.
+  The options (`options.rs` in both crates) have the game's pages for controls,
+  camera and volumes, and save them. Online play and the homebrew options are
   set with environment variables.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.
-- First screens: stage, the rest of the options, then character and costume (3A) and online play (3E).
+- Next screens: the rest of the options, and online play (3E).
 - The options need a choice of which buttons the hints show. They stay with that
   choice, unlike in the game, where they follow the last used device. Until then
   they are the Xbox pad's (`Hint` in `menu.rs`). `COMMAND_en.emb` has the
   pictures of every key, the mouse, and Xbox, PlayStation and other pads.
 - Menus stay out of `toki-sim`. What a player picks reaches the sim only when a
   battle is set up, and online both sides must get the same picks.
-- The game's own menus are `.iggy` movies with ActionScript in `data1.cpk`,
-  which the engine can't play. It draws the menus itself, with the pictures of
-  those movies (`CMN_MENU_BATTLE_en.iggytex`: window, lists, buttons, arrows,
-  scroll bar) and the places and tints read from them. The browser version has
-  no `data1.cpk`, so every menu also needs plain boxes.
+- The game's own menus are `.iggy` movies with ActionScript in `data1.cpk`.
+  `toki-formats/src/iggy.rs` reads their timelines and
+  `toki-render/src/movie.rs` plays them; the scripts are not run, so each screen
+  repeats in Rust what its script does. The select screens work that way. The
+  pause menu and the options are older and draw the pictures of the movies
+  themselves (`CMN_MENU_BATTLE_en.iggytex`). The browser version has no
+  `data1.cpk`, so it needs plain boxes.
 - **Done when** a battle can be set up and started without environment variables.
 
 ### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)

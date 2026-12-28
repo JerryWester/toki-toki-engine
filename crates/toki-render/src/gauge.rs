@@ -224,7 +224,7 @@ impl Values {
     fn of(f: &Fighter) -> Self {
         Self {
             fighter: f.id,
-            name: f.name.to_owned(),
+            name: f.name.to_string(),
             health: f.health.max(0.0),
             max_health: f.max_health.max(0.0),
             ki: f.ki,
@@ -611,6 +611,7 @@ impl Gauge {
             size: hud::NUMBER_SIZE,
             color: hud::WHITE,
             has_outline: true,
+            max_width: None,
         };
 
         let mut text = Vec::new();

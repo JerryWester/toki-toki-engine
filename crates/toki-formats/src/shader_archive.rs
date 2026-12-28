@@ -27,19 +27,20 @@ pub const ARCHIVE_FILES: &[&str] = &[
 /// folder's position in the CPK varies, so files are matched by the end of
 /// their path (`.../adam_shader/<file>`, any case).
 pub fn archive_paths<'a>(all: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    let all: Vec<&str> = all.into_iter().collect();
-    ARCHIVE_FILES
-        .iter()
-        .filter_map(|file| {
-            let suffix = format!("adam_shader/{file}");
-            all.iter()
-                .copied()
-                .find(|p| p.replace('\\', "/").to_ascii_lowercase().ends_with(&suffix))
-        })
-        .collect()
+    let mut found = [None; ARCHIVE_FILES.len()];
+    for path in all {
+        let mut parts = path.rsplit(['/', '\\']);
+        let (file, folder) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if folder.to_ascii_lowercase().ends_with("adam_shader")
+            && let Some(i) = (ARCHIVE_FILES.iter()).position(|f| f.eq_ignore_ascii_case(file))
+        {
+            found[i].get_or_insert(path);
+        }
+    }
+    found.into_iter().flatten().collect()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShaderArchive {
     /// Lower-case shader name with extension → DXBC bytecode.
     shaders: BTreeMap<String, Vec<u8>>,

@@ -1,0 +1,677 @@
+//! `.iggy`: menu movies, Flash movies converted for RAD's Iggy player.
+//!
+//! Read: the pictures, shapes, text fields and timelines. Their scripts are
+//! not run; [`crate::iggytex`] has the textures. No description of the format
+//! was at hand, so the layout is read from the movies of the two select screens,
+//! the title and the stat chart, and checked by drawing them.
+//!
+//! All links are 64-bit and count from where they are; 0 and 1 are none.
+
+use std::collections::HashMap;
+
+use crate::bin_util::*;
+use crate::{FormatError, Result};
+
+const MAGIC: u32 = 0xED0A_6749;
+/// Links to the characters by their number, and to the main timeline.
+const CHARACTERS: usize = 0xF8;
+const ROOT: usize = 0x50;
+/// The size of the stage.
+const STAGE: usize = 0x78;
+/// A timeline longer than this is taken for a loop in a broken file.
+const MAX_COMMANDS: usize = 200_000;
+/// Flags of a placement.
+const HAS_MATRIX: u32 = 0x100;
+const HAS_TINT: u32 = 0x200;
+const HAS_NAME: u32 = 0x4000;
+/// Gradients go from minus to plus this.
+const GRADIENT_REACH: f32 = 16384.0;
+
+/// `[a, b, c, d, x, y]`: x' = a x + c y + x, y' = b x + d y + y.
+pub type Matrix = [f32; 6];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Movie {
+    pub size: [u32; 2],
+    pub characters: HashMap<u16, Character>,
+    pub root: Timeline,
+}
+
+/// What a timeline can show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Character {
+    Picture(Picture),
+    Shape(Vec<Area>),
+    Text(TextField),
+    Clip(Timeline),
+}
+
+/// A texture of the `.iggytex`, and its size on the stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picture {
+    pub texture: usize,
+    pub size: [u32; 2],
+}
+
+/// A filled part of a shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Area {
+    /// Closed lines; what is inside an odd number of them is filled.
+    pub outlines: Vec<Vec<[f32; 2]>>,
+    pub fill: Fill,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fill {
+    /// Red, green, blue and alpha.
+    Color([f32; 4]),
+    Gradient(Gradient),
+    Picture {
+        /// The number of its character.
+        picture: u16,
+        /// From the picture's pixels to the shape.
+        matrix: Matrix,
+        repeats: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    /// From x between -1 and 1 to the shape.
+    pub matrix: Matrix,
+    /// Shares of the way, and their colours.
+    pub stops: Vec<(f32, [f32; 4])>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextField {
+    /// Left, top, right and bottom.
+    pub bounds: [f32; 4],
+    pub size: f32,
+    pub color: [f32; 4],
+    pub align: TextAlign,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Timeline {
+    pub frames: Vec<Frame>,
+    /// Left, top, right and bottom of the middle that grows when the clip is
+    /// stretched. What is outside of it keeps its thickness.
+    pub middle: Option<[f32; 4]>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Frame {
+    pub label: Option<String>,
+    pub commands: Vec<Command>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Place(Box<Place>),
+    Remove { depth: u16 },
+}
+
+/// Puts something at a depth, or changes what is there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub depth: u16,
+    pub character: Option<u16>,
+    pub matrix: Option<Matrix>,
+    pub tint: Option<Tint>,
+    /// It is not shown, but cuts everything up to this depth.
+    pub cuts_to: Option<u16>,
+    pub name: Option<String>,
+    /// Its colours are added to what is behind it.
+    pub is_added: bool,
+}
+
+/// What colours are multiplied with, and what is added to them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tint {
+    pub scale: [f32; 4],
+    pub add: [f32; 4],
+}
+
+impl Tint {
+    pub const NONE: Self = Self {
+        scale: [1.0; 4],
+        add: [0.0; 4],
+    };
+
+    /// This one after `inner`.
+    pub fn after(&self, inner: &Self) -> Self {
+        Self {
+            scale: std::array::from_fn(|i| self.scale[i] * inner.scale[i]),
+            add: std::array::from_fn(|i| self.scale[i] * inner.add[i] + self.add[i]),
+        }
+    }
+}
+
+impl Timeline {
+    /// The first and the last frame of a label: up to the next one.
+    pub fn part(&self, label: &str) -> Option<(usize, usize)> {
+        let has_label = |frame: &Frame| frame.label.as_deref() == Some(label);
+        let first = self.frames.iter().position(has_label)?;
+        let mut after = self.frames[first + 1..].iter();
+        let length = after
+            .position(|frame| frame.label.is_some())
+            .unwrap_or(self.frames.len() - first - 1);
+        Some((first, first + length))
+    }
+}
+
+impl Movie {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        if u32_at(d, 0)? != MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: MAGIC.to_le_bytes(),
+                actual: u32_at(d, 0)?.to_le_bytes(),
+            });
+        }
+        let offsets = character_offsets(d)?;
+        let numbers: HashMap<usize, u16> = offsets.iter().map(|&(n, at)| (at, n)).collect();
+        let mut textures = 0;
+        let mut characters = HashMap::new();
+        for &(number, at) in &offsets {
+            let character = match u8_at(d, at)? {
+                1 => Character::Shape(read_shape(d, at, &numbers)?),
+                3 => {
+                    let mut clip = read_timeline(d, link(d, at + 0x38)?, &numbers)?;
+                    let middle = link(d, at + 0x20)?;
+                    clip.middle = middle.map(|at| f32s_at(d, at)).transpose()?;
+                    Character::Clip(clip)
+                }
+                4 => {
+                    let size = [u16_at(d, at + 0x20)?, u16_at(d, at + 0x22)?];
+                    textures += 1;
+                    Character::Picture(Picture {
+                        texture: textures - 1,
+                        size: size.map(u32::from),
+                    })
+                }
+                6 => Character::Text(read_text(d, at)?),
+                _ => return Err(FormatError::Unsupported("kind of .iggy character")),
+            };
+            characters.insert(number, character);
+        }
+        Ok(Self {
+            size: [u32_at(d, STAGE)?, u32_at(d, STAGE + 4)?],
+            characters,
+            root: read_timeline(d, link(d, ROOT)?, &numbers)?,
+        })
+    }
+}
+
+/// Where the link at `at` points.
+fn link(d: &[u8], at: usize) -> Result<Option<usize>> {
+    let distance = u64_at(d, at)?;
+    if distance <= 1 {
+        return Ok(None);
+    }
+    let target = (at as u64).wrapping_add(distance);
+    let target = usize::try_from(target).unwrap_or(usize::MAX);
+    check(d, target, 1)?;
+    Ok(Some(target))
+}
+
+/// The number and place of each character. The list ends where the first of
+/// them begins, or before with something that is no link to one.
+fn character_offsets(d: &[u8]) -> Result<Vec<(u16, usize)>> {
+    let mut offsets: Vec<(u16, usize)> = Vec::new();
+    let mut end = d.len();
+    for number in 0..=u16::MAX {
+        let at = CHARACTERS + usize::from(number) * 8;
+        if at >= end {
+            break;
+        }
+        let Ok(target) = link(d, at) else {
+            break;
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        // A character starts with its kind, 0xff and its number.
+        let mark = u8_at(d, target + 1).ok().zip(u16_at(d, target + 2).ok());
+        if mark != Some((0xFF, number)) {
+            break;
+        }
+        end = end.min(target);
+        offsets.push((number, target));
+    }
+    Ok(offsets)
+}
+
+fn color_at(d: &[u8], at: usize) -> Result<[f32; 4]> {
+    let bytes = slice_at(d, at, 4)?;
+    Ok(std::array::from_fn(|i| f32::from(bytes[i]) / 255.0))
+}
+
+fn read_shape(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Vec<Area>> {
+    let count = usize::from(u16_at(d, at + 0x38)?);
+    let mut areas = Vec::new();
+    for area in (0..count).map(|i| at + 0x50 + i * 0x40) {
+        let points = link(d, area + 0x10)?;
+        let style = link(d, area + 0x20)?;
+        let (Some(points), Some(style)) = (points, style) else {
+            continue;
+        };
+        areas.push(Area {
+            outlines: read_outlines(d, points, u32_at(d, area + 0x18)? as usize)?,
+            fill: read_fill(d, style, numbers)?,
+        });
+    }
+    Ok(areas)
+}
+
+fn read_outlines(d: &[u8], at: usize, count: usize) -> Result<Vec<Vec<[f32; 2]>>> {
+    const SIZE: usize = 0x18;
+    /// Lines for one curve. The movies' are almost straight.
+    const STEPS: u8 = 4;
+    check(d, at, count.saturating_mul(SIZE))?;
+    let mut outlines: Vec<Vec<[f32; 2]>> = Vec::new();
+    for point in (0..count).map(|i| at + i * SIZE) {
+        let [x, y, bend_x, bend_y] = f32s_at(d, point)?;
+        let kind = u8_at(d, point + 0x10)?;
+        if kind == 1 {
+            outlines.push(vec![[x, y]]);
+            continue;
+        }
+        let line = outlines
+            .last_mut()
+            .ok_or(FormatError::Unsupported(".iggy outline without a start"))?;
+        match kind {
+            2 => line.push([x, y]),
+            3 => {
+                let from = *line.last().unwrap_or(&[x, y]);
+                for step in 1..=STEPS {
+                    let t = f32::from(step) / f32::from(STEPS);
+                    let bend = |a: f32, b: f32, c: f32| {
+                        a * (1.0 - t) * (1.0 - t) + 2.0 * b * t * (1.0 - t) + c * t * t
+                    };
+                    line.push([bend(from[0], bend_x, x), bend(from[1], bend_y, y)]);
+                }
+            }
+            _ => return Err(FormatError::Unsupported("kind of .iggy line")),
+        }
+    }
+    outlines.retain(|line| line.len() > 2);
+    Ok(outlines)
+}
+
+fn read_fill(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Fill> {
+    let detail = || link(d, at + 0x48);
+    match u32_at(d, at + 0x08)? {
+        0 => Ok(Fill::Color(color_at(d, at + 0x18)?)),
+        0x10 => {
+            let table = detail()?.ok_or(FormatError::Unsupported("empty .iggy gradient"))?;
+            let count = usize::from(u16_at(d, table + 2)?);
+            let stop = |i: usize| {
+                let stop = table + 0x0C + i * 10;
+                let share = f32::from(u16_at(d, stop + 8)?) / 255.0;
+                Ok((share, color_at(d, stop)?))
+            };
+            let [a, b, c, e, x, y] = f32s_at(d, at + 0x18)?;
+            let [a, b, c, e] = [a, b, c, e].map(|v: f32| v * GRADIENT_REACH);
+            Ok(Fill::Gradient(Gradient {
+                matrix: [a, b, c, e, x, y],
+                stops: (0..count).map(stop).collect::<Result<_>>()?,
+            }))
+        }
+        kind @ (0x40 | 0x42) => {
+            let picture = detail()?.and_then(|at| numbers.get(&at));
+            Ok(Fill::Picture {
+                picture: *picture.ok_or(FormatError::Unsupported("picture of an .iggy fill"))?,
+                matrix: f32s_at(d, at + 0x18)?,
+                repeats: kind == 0x40,
+            })
+        }
+        _ => Err(FormatError::Unsupported("kind of .iggy fill")),
+    }
+}
+
+fn read_text(d: &[u8], at: usize) -> Result<TextField> {
+    Ok(TextField {
+        bounds: f32s_at(d, at + 0x20)?,
+        size: f32::from(u16_at(d, at + 0x44)?) / 20.0,
+        color: color_at(d, at + 0x40)?,
+        align: match u8_at(d, at + 0x50)? {
+            1 => TextAlign::Right,
+            2 => TextAlign::Center,
+            _ => TextAlign::Left,
+        },
+    })
+}
+
+fn read_timeline(
+    d: &[u8],
+    first: Option<usize>,
+    numbers: &HashMap<usize, u16>,
+) -> Result<Timeline> {
+    let mut frames = Vec::new();
+    let mut frame = Frame::default();
+    let mut next = first;
+    for _ in 0..MAX_COMMANDS {
+        let Some(at) = next else {
+            return Ok(Timeline {
+                frames,
+                middle: None,
+            });
+        };
+        next = link(d, at)?;
+        let at = at + 8;
+        match u8_at(d, at)? {
+            1 => frames.push(std::mem::take(&mut frame)),
+            2 => {
+                let place = Box::new(read_place(d, at, numbers)?);
+                frame.commands.push(Command::Place(place));
+            }
+            3 => frame.commands.push(Command::Remove {
+                depth: u16_at(d, at + 2)?,
+            }),
+            5 => frame.label = link(d, at + 8)?.map(|at| utf16_at(d, at)).transpose()?,
+            _ => return Err(FormatError::Unsupported("kind of .iggy command")),
+        }
+    }
+    Err(FormatError::Unsupported("endless .iggy timeline"))
+}
+
+fn read_place(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Place> {
+    let flags = u32_at(d, at)?;
+    let character = match link(d, at + 0x28)? {
+        Some(at) => Some(
+            *numbers
+                .get(&at)
+                .ok_or(FormatError::Unsupported("character of an .iggy place"))?,
+        ),
+        None => None,
+    };
+    // A record without a name or tint ends before their links.
+    let optional = |flag: u32, offset| {
+        if flags & flag == 0 {
+            return Ok(None);
+        }
+        link(d, at + offset)
+    };
+    let tint = match optional(HAS_TINT, 0x40)? {
+        Some(at) => {
+            let add = |i: usize| Ok(f32::from(i16_at(d, at + 0x14 + i * 2)?) / 255.0);
+            Some(Tint {
+                scale: f32s_at(d, at + 4)?,
+                add: [add(0)?, add(1)?, add(2)?, add(3)?],
+            })
+        }
+        // Back to its own colours.
+        None => (flags & HAS_TINT != 0).then_some(Tint::NONE),
+    };
+    let cuts_to = u16_at(d, at + 0x32)?;
+    Ok(Place {
+        depth: u16_at(d, at + 0x20)?,
+        character,
+        matrix: if flags & HAS_MATRIX != 0 {
+            Some(f32s_at(d, at + 8)?)
+        } else {
+            None
+        },
+        tint,
+        cuts_to: (cuts_to != 0).then_some(cuts_to),
+        name: optional(HAS_NAME, 0x38)?
+            .map(|at| utf16_at(d, at))
+            .transpose()?,
+        is_added: flags >> 24 & 0xF == 7,
+    })
+}
+
+fn utf16_at(d: &[u8], at: usize) -> Result<String> {
+    let mut units = Vec::new();
+    loop {
+        match u16_at(d, at + units.len() * 2)? {
+            0 => return Ok(String::from_utf16_lossy(&units)),
+            unit => units.push(unit),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a movie: characters from number 1, then the main timeline.
+    struct Builder(Vec<u8>);
+
+    impl Builder {
+        const COUNT: usize = 4;
+
+        fn new() -> Self {
+            let mut d = vec![0; CHARACTERS + (Self::COUNT + 1) * 8];
+            d[..4].copy_from_slice(&MAGIC.to_le_bytes());
+            d[STAGE..STAGE + 4].copy_from_slice(&1280u32.to_le_bytes());
+            d[STAGE + 4..STAGE + 8].copy_from_slice(&720u32.to_le_bytes());
+            Self(d)
+        }
+
+        fn put(&mut self, at: usize, bytes: &[u8]) {
+            self.0[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn link(&mut self, at: usize, to: usize) {
+            let distance = (to as u64).wrapping_sub(at as u64);
+            self.put(at, &distance.to_le_bytes());
+        }
+
+        fn grow(&mut self, size: usize) -> usize {
+            let at = self.0.len();
+            self.0.resize(at + size, 0);
+            at
+        }
+
+        fn floats(&mut self, at: usize, values: &[f32]) {
+            for (i, v) in values.iter().enumerate() {
+                self.put(at + i * 4, &v.to_le_bytes());
+            }
+        }
+
+        fn character(&mut self, number: u16, kind: u8, size: usize) -> usize {
+            let at = self.grow(size);
+            self.put(at, &[kind, 0xFF]);
+            self.put(at + 2, &number.to_le_bytes());
+            self.link(CHARACTERS + usize::from(number) * 8, at);
+            at
+        }
+
+        fn text(&mut self, text: &str) -> usize {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let at = self.grow(bytes.len().next_multiple_of(8) + 8);
+            self.put(at, &bytes);
+            at
+        }
+
+        /// A timeline of these commands, and the end that the game writes.
+        fn timeline(&mut self, link_at: usize, commands: &[(u8, usize)]) -> Vec<usize> {
+            let mut places = Vec::new();
+            let mut last = link_at;
+            for &(kind, size) in commands {
+                let at = self.grow(8 + size.max(8));
+                self.link(last, at);
+                self.put(at + 8, &[kind]);
+                places.push(at + 8);
+                last = at;
+            }
+            let end = self.grow(16);
+            self.link(last, end);
+            self.put(end + 8, &[1]);
+            places
+        }
+    }
+
+    fn movie() -> Vec<u8> {
+        let mut b = Builder::new();
+        // No character has the number 0.
+        b.put(CHARACTERS, &[1]);
+        let picture = b.character(1, 4, 0x48);
+        b.put(picture + 0x20, &[128, 0, 64, 0]);
+
+        let shape = b.character(2, 1, 0x50 + 0x40);
+        b.put(shape + 0x38, &[1, 0, 1, 0]);
+        let area = shape + 0x50;
+        let points = b.grow(4 * 0x18);
+        for (i, [kind, x, y]) in [[1.0, 0.0, 0.0], [2.0, 8.0, 0.0], [3.0, 8.0, 8.0]]
+            .iter()
+            .enumerate()
+        {
+            b.floats(points + i * 0x18, &[*x, *y, 9.0, 4.0]);
+            b.put(points + i * 0x18 + 0x10, &[*kind as u8]);
+        }
+        // Outlines often end with a lone start.
+        b.put(points + 3 * 0x18 + 0x10, &[1]);
+        b.link(area + 0x10, points);
+        b.put(area + 0x18, &[4]);
+        let style = b.grow(0x50);
+        b.link(area + 0x20, style);
+        b.put(style + 8, &[0x42]);
+        b.floats(style + 0x18, &[1.0, 0.0, 0.0, 1.0, -4.0, 2.0]);
+        b.link(style + 0x48, picture);
+
+        let field = b.character(3, 6, 0x60);
+        b.floats(field + 0x20, &[-2.0, -2.0, 50.0, 30.0]);
+        b.put(field + 0x40, &[255, 0, 0, 255]);
+        b.put(field + 0x44, &360u16.to_le_bytes());
+        b.put(field + 0x50, &[2]);
+
+        let clip = b.character(4, 3, 0x48);
+        let commands = [
+            (5, 16),
+            (2, 0x60),
+            (1, 8),
+            (1, 8),
+            (5, 16),
+            (2, 0x60),
+            (3, 8),
+        ];
+        let middle = b.grow(0x10);
+        b.floats(middle, &[1.0, 2.0, 3.0, 4.0]);
+        b.link(clip + 0x20, middle);
+        let at = b.timeline(clip + 0x38, &commands);
+        let [off, on, name] = ["off", "on", "icon"].map(|t| b.text(t));
+        b.link(at[0] + 8, off);
+        b.link(at[4] + 8, on);
+        b.put(at[1], &0x0F00_4102u32.to_le_bytes());
+        b.floats(at[1] + 8, &[1.0, 0.0, 0.0, 1.0, 5.0, 6.0]);
+        b.put(at[1] + 0x20, &[7]);
+        b.link(at[1] + 0x28, shape);
+        b.put(at[1] + 0x32, &[9]);
+        b.link(at[1] + 0x38, name);
+        b.put(at[5], &0x070F_0602u32.to_le_bytes());
+        b.put(at[5] + 0x20, &[7]);
+        let tint = b.grow(0x20);
+        b.floats(tint + 4, &[1.0, 1.0, 1.0, 0.5]);
+        b.put(tint + 0x14, &255i16.to_le_bytes());
+        b.link(at[5] + 0x40, tint);
+        b.put(at[6] + 2, &[7]);
+
+        b.timeline(ROOT, &[]);
+        b.0
+    }
+
+    #[test]
+    fn reads_a_movie() {
+        let movie = Movie::parse(&movie()).unwrap();
+        assert_eq!(movie.size, [1280, 720]);
+        assert_eq!(movie.root.frames.len(), 1);
+        assert_eq!(
+            movie.characters[&1],
+            Character::Picture(Picture {
+                texture: 0,
+                size: [128, 64]
+            })
+        );
+        let Character::Shape(areas) = &movie.characters[&2] else {
+            panic!("not a shape");
+        };
+        let [area] = &areas[..] else {
+            panic!("{areas:?}");
+        };
+        let [outline] = &area.outlines[..] else {
+            panic!("{area:?}");
+        };
+        // The middle of the curve lies towards its bend.
+        assert_eq!(outline[..2], [[0.0, 0.0], [8.0, 0.0]]);
+        assert_eq!(outline[3], [8.5, 4.0]);
+        assert_eq!(outline.last(), Some(&[8.0, 8.0]));
+        let fill = Fill::Picture {
+            picture: 1,
+            matrix: [1.0, 0.0, 0.0, 1.0, -4.0, 2.0],
+            repeats: false,
+        };
+        assert_eq!(area.fill, fill);
+        let Character::Text(field) = movie.characters[&3] else {
+            panic!("not a text");
+        };
+        assert_eq!(field.size, 18.0);
+        assert_eq!(field.align, TextAlign::Center);
+        assert_eq!(field.color, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn reads_what_a_timeline_does() {
+        let movie = Movie::parse(&movie()).unwrap();
+        let Character::Clip(clip) = &movie.characters[&4] else {
+            panic!("not a clip");
+        };
+        assert_eq!(clip.middle, Some([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(clip.part("off"), Some((0, 1)));
+        assert_eq!(clip.part("on"), Some((2, 2)));
+        assert_eq!(clip.part("push"), None);
+        let first = Place {
+            depth: 7,
+            character: Some(2),
+            matrix: Some([1.0, 0.0, 0.0, 1.0, 5.0, 6.0]),
+            tint: None,
+            cuts_to: Some(9),
+            name: Some("icon".into()),
+            is_added: false,
+        };
+        assert_eq!(clip.frames[0].commands, [Command::Place(Box::new(first))]);
+        let changed = Place {
+            depth: 7,
+            character: None,
+            matrix: None,
+            tint: Some(Tint {
+                scale: [1.0, 1.0, 1.0, 0.5],
+                add: [1.0, 0.0, 0.0, 0.0],
+            }),
+            cuts_to: None,
+            name: None,
+            is_added: true,
+        };
+        let commands = [
+            Command::Place(Box::new(changed)),
+            Command::Remove { depth: 7 },
+        ];
+        assert_eq!(clip.frames[2].commands, commands);
+    }
+
+    #[test]
+    fn broken_movies_do_not_panic() {
+        let whole = movie();
+        assert!(Movie::parse(b"nothing").is_err());
+        for len in (0..whole.len()).step_by(3) {
+            _ = Movie::parse(&whole[..len]);
+        }
+        for at in (0..whole.len()).step_by(8) {
+            let mut broken = whole.clone();
+            broken[at..at + 4].fill(0xFF);
+            _ = Movie::parse(&broken);
+            broken[at..at + 8].fill(0);
+            broken[at] = 8;
+            _ = Movie::parse(&broken);
+        }
+    }
+}

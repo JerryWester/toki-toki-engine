@@ -1,29 +1,52 @@
 //! Battle asset loading: reads the stage and fighter models straight out of a CPK
 //! archive in place (never extracting to disk) and prepares simulation terrain.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, PoisonError};
+
 use toki_audio::plan::BattleBanks;
 use toki_formats::aur::AurFile;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
-    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, camera_ids, chara_model_spec,
+    CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
+    chara_model_spec,
 };
 use toki_formats::chara::{CharaAsset, CharaDef};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::chara_select::{SelectCostume, SelectTable};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::chara_stats::{SUPER_SOUL_PATH, stat_chart, super_soul, super_soul_text};
 use toki_formats::collision::layer;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
 use toki_formats::ers::ErsFile;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::hci::CharaImages;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::owned_dlc::OwnedDlc;
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
 use toki_formats::spm::Spm;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::spm::stage_spm_path;
 use toki_formats::stage::StageAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::stage::{
+    DYN_TOON_LIGHT_PATH, StageLighting, build_lighting, environment_toon_paths,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
@@ -32,19 +55,28 @@ use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
 use toki_render::menu::MenuArt;
 use toki_render::scouter::{self, ScouterArt};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_render::select::SelectArt;
 use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::archive::{Archive, in_parallel};
+use crate::select::Fighter;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::select::{Details, Roster, SelectNames};
 use crate::sound_loader::{self, voice_language};
 
 const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
 const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
 
-/// Default 1v1 roster loaded from `data.cpk`: P1 Goku (costume 0) vs P2 Vegeta (costume 0).
-pub const DEFAULT_FIGHTERS: &[(u32, &str, u32)] = &[(0, "GOK", 0), (1, "VGT", 0)];
+/// Who fights when nobody was chosen: Goku and Vegeta.
+pub fn default_fighters() -> Vec<Fighter> {
+    vec![Fighter::new("GOK", 0), Fighter::new("VGT", 0)]
+}
 
 /// Ground level of the mirror void outside the raised courtyard platform.
 const VOID_FLOOR: f32 = 0.0;
@@ -54,12 +86,16 @@ const GRID_CELL: f32 = 1.0;
 /// Combined stage + character assets assembled in memory from `data.cpk`.
 pub struct BattleBundle {
     pub stage: StageAsset,
+    /// What the simulation takes from the stage.
+    pub setup: StageSetup,
     pub characters: Vec<(u32, CharaAsset)>,
+    /// What the HUD calls each fighter. Without `data1.cpk` there are none.
+    pub names: Vec<(u32, String)>,
     /// The game's camera framing; `None` keeps the engine's own.
     pub camera: Option<CameraFiles>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
     /// when the stage and characters are uploaded. `None` keeps the engine's own shaders.
-    pub shaders: Option<ShaderArchive>,
+    pub shaders: Option<Arc<ShaderArchive>>,
     /// Shader translations saved by an earlier run.
     pub saved_shaders: WgslCache,
     /// Loaded `.eepk` VFX packages (`BTL_CMN`, `BTL_AURA`, stage, character, skills).
@@ -97,10 +133,12 @@ fn game_shaders_enabled() -> bool {
 
 /// Builds the shader library from the archive files read so far; a broken or
 /// missing file only means the engine's shaders are used.
-fn shader_archive(files: Vec<(&str, Result<Vec<u8>, String>)>) -> Option<ShaderArchive> {
+fn shader_archive<'a>(
+    files: impl IntoIterator<Item = (&'a str, Result<impl AsRef<[u8]>, String>)>,
+) -> Option<ShaderArchive> {
     let mut archive = ShaderArchive::new();
     for (path, bytes) in files {
-        match bytes.map(|b| archive.add_file(&b).map_err(|e| e.to_string())) {
+        match bytes.map(|b| archive.add_file(b.as_ref()).map_err(|e| e.to_string())) {
             Ok(Ok(())) => {}
             Ok(Err(e)) | Err(e) => log::warn!("{path}: {e}"),
         }
@@ -178,25 +216,25 @@ impl CameraFiles {
 }
 
 /// Which skills each costume has.
-struct SkillList {
+struct SkillList<'a> {
     list: CustomSkillFile,
-    chara_model: Vec<u8>,
+    chara_model: &'a [u8],
 }
 
-impl SkillList {
-    fn new(list: Result<Vec<u8>, String>, chara_model: Result<Vec<u8>, String>) -> Option<Self> {
+impl<'a> SkillList<'a> {
+    fn new(list: Result<Vec<u8>, String>, chara_model: &'a [u8]) -> Option<Self> {
         let load = || {
             Ok::<_, String>(Self {
                 list: CustomSkillFile::parse(&list?)
                     .map_err(|e| format!("{CUSTOM_SKILL_PATH}: {e}"))?,
-                chara_model: chara_model?,
+                chara_model,
             })
         };
         load().inspect_err(|e| log::warn!("no skills: {e}")).ok()
     }
 
-    fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs) {
-        if let Err(e) = chara.add_skills(toc, &self.list, &self.chara_model, bcs) {
+    fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, preset: i16) {
+        if let Err(e) = chara.add_skills(toc, &self.list, self.chara_model, bcs, preset) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
     }
@@ -206,30 +244,27 @@ impl SkillList {
 /// UI. Without it, skills show the short names of their files and the HUD is
 /// plain text.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<UiCpk> {
+fn open_ui_cpk(cpk_path: &std::path::Path) -> Option<Archive> {
     open_beside(cpk_path, "data1.cpk", "skill names or HUD art")
 }
 
 /// Another of the game's archives, beside the first. `what` is missing
 /// without it.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_beside(cpk_path: &std::path::Path, name: &str, what: &str) -> Option<UiCpk> {
-    let path = cpk_path.with_file_name(name);
-    std::fs::File::open(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|f| UiCpk::open(std::io::BufReader::new(f)).map_err(|e| e.to_string()))
-        .inspect_err(|e| log::warn!("no {what}: {}: {e}", path.display()))
+fn open_beside(cpk_path: &std::path::Path, name: &str, what: &str) -> Option<Archive> {
+    Archive::open(&cpk_path.with_file_name(name))
+        .inspect_err(|e| log::warn!("no {what}: {e}"))
         .ok()
 }
 
 /// The archives that sounds are read from.
 #[cfg(not(target_arch = "wasm32"))]
-struct Archives(Vec<UiCpk>);
+struct Archives(Vec<Archive>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Archives {
-    fn with(&mut self, path: &str) -> Option<&mut UiCpk> {
-        self.0.iter_mut().find(|cpk| cpk.toc.find(path).is_some())
+    fn with(&self, path: &str) -> Option<&Archive> {
+        self.0.iter().find(|cpk| cpk.has(path))
     }
 }
 
@@ -272,10 +307,7 @@ impl sound_loader::Source for WebArchive<'_> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type UiCpk = toki_formats::cpk::CpkReader<std::io::BufReader<std::fs::File>>;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn skill_names(cpk: &mut UiCpk) -> SkillNames {
+fn skill_names(cpk: &Archive) -> SkillNames {
     use toki_formats::msg::MsgFile;
 
     SkillNames::new(SkillNames::PATHS.map(|p| {
@@ -287,7 +319,17 @@ fn skill_names(cpk: &mut UiCpk) -> SkillNames {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn gauge_art(cpk: &mut UiCpk) -> Option<GaugeArt> {
+fn select_names(cpk: &Archive) -> SelectNames {
+    SelectNames::new(SelectNames::PATHS.map(|path| {
+        cpk.read(path)
+            .and_then(|b| Ok(toki_formats::msg::MsgFile::parse(&b)?))
+            .inspect_err(|e| log::warn!("{path}: {e}"))
+            .ok()
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gauge_art(cpk: &Archive) -> Option<GaugeArt> {
     let [ems, emb] =
         GaugeArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     GaugeArt::parse(&ems?, &emb?)
@@ -307,7 +349,7 @@ struct VfxTargets {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn lock_cursor_art(cpk: &mut UiCpk) -> Option<LockCursorArt> {
+fn lock_cursor_art(cpk: &Archive) -> Option<LockCursorArt> {
     let [ems, emb] =
         LockCursorArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     LockCursorArt::parse(&ems?, &emb?)
@@ -316,7 +358,7 @@ fn lock_cursor_art(cpk: &mut UiCpk) -> Option<LockCursorArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn combo_counter_art(cpk: &mut UiCpk) -> Option<ComboCounterArt> {
+fn combo_counter_art(cpk: &Archive) -> Option<ComboCounterArt> {
     let [ems, emb] =
         ComboCounterArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     ComboCounterArt::parse(&ems?, &emb?)
@@ -325,7 +367,7 @@ fn combo_counter_art(cpk: &mut UiCpk) -> Option<ComboCounterArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn menu_art(cpk: &mut UiCpk) -> Option<MenuArt> {
+fn menu_art(cpk: &Archive) -> Option<MenuArt> {
     let mut files = Vec::new();
     for path in MenuArt::PATHS {
         let file = cpk.read(path).inspect_err(|e| log::warn!("{path}: {e}"));
@@ -337,7 +379,7 @@ fn menu_art(cpk: &mut UiCpk) -> Option<MenuArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn skill_palette_art(cpk: &mut UiCpk) -> Option<SkillPaletteArt> {
+fn skill_palette_art(cpk: &Archive) -> Option<SkillPaletteArt> {
     let [ems, emb] =
         SkillPaletteArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     SkillPaletteArt::parse(&ems?, &emb?)
@@ -346,7 +388,7 @@ fn skill_palette_art(cpk: &mut UiCpk) -> Option<SkillPaletteArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn scouter_art(cpk: &mut UiCpk) -> Option<ScouterArt> {
+fn scouter_art(cpk: &Archive) -> Option<ScouterArt> {
     let [ems, emb] =
         ScouterArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
     ScouterArt::parse(&ems?, &emb?)
@@ -358,7 +400,7 @@ fn scouter_art(cpk: &mut UiCpk) -> Option<ScouterArt> {
 #[cfg(not(target_arch = "wasm32"))]
 fn add_portraits(
     art: &mut GaugeArt,
-    cpk: &mut UiCpk,
+    cpk: &Archive,
     characters: &[(u32, CharaAsset)],
     camera: Option<&CameraFiles>,
 ) {
@@ -533,6 +575,7 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
 }
 
 /// Simulation parameters derived from a loaded stage.
+#[derive(Clone)]
 pub struct StageSetup {
     pub terrain: Terrain,
     pub arena_radius: f32,
@@ -540,7 +583,7 @@ pub struct StageSetup {
     pub camera: CameraStage,
 }
 
-pub fn prepare(asset: &StageAsset) -> StageSetup {
+fn prepare(asset: &StageAsset) -> StageSetup {
     let solid = asset
         .collision
         .triangles
@@ -593,195 +636,421 @@ pub fn prepare(asset: &StageAsset) -> StageSetup {
 /// Stages in a local CPK that can be loaded.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>, String> {
-    let file = std::fs::File::open(cpk_path).map_err(|e| format!("{}: {e}", cpk_path.display()))?;
-    let cpk = toki_formats::cpk::CpkReader::open(std::io::BufReader::new(file))
-        .map_err(|e| e.to_string())?;
+    let cpk = Archive::open(cpk_path)?;
     Ok(available_stages(&cpk.toc))
 }
 
+/// The game's shaders, unless they are switched off.
+#[cfg(not(target_arch = "wasm32"))]
+fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
+    /// Those that were read last, and where they came from.
+    static LAST: Mutex<Option<(Arc<CpkToc>, Arc<ShaderArchive>)>> = Mutex::new(None);
+
+    if !game_shaders_enabled() {
+        return None;
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((toc, shaders)) = &*last
+        && Arc::ptr_eq(toc, &cpk.toc)
+    {
+        return Some(shaders.clone());
+    }
+    let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let files = cpk.read_all(paths);
+    let files = files.iter().map(|(path, file)| {
+        let file = file.as_ref().map(|f| &f[..]);
+        (path.as_str(), file.map_err(|e| e.to_string()))
+    });
+    let shaders = Arc::new(shader_archive(files)?);
+    *last = Some((cpk.toc.clone(), shaders.clone()));
+    Some(shaders)
+}
+
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
+/// `music` is a cue to play instead of the stage's own.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
     cpk_path: &std::path::Path,
     code: &str,
+    fighters: &[Fighter],
+    music: Option<u32>,
 ) -> Result<BattleBundle, String> {
-    use std::collections::HashMap;
-    use std::fs::File;
-    use std::io::BufReader;
-    use toki_formats::chara::build_character;
-    use toki_formats::cpk::CpkReader;
+    let start = std::time::Instant::now();
+    let cpk = &Archive::open(cpk_path)?;
+    let ui_cpk = &open_ui_cpk(cpk_path);
+    let ui_cpk = ui_cpk.as_ref();
+
+    std::thread::scope(|scope| {
+        // Nothing here waits for anything else.
+        let stage = scope.spawn(|| load_stage(cpk, code));
+        let shaders = scope.spawn(|| game_shaders(cpk));
+        let lock_cursor_art = scope.spawn(|| ui_cpk.and_then(lock_cursor_art));
+        let combo_counter_art = scope.spawn(|| ui_cpk.and_then(combo_counter_art));
+        let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
+        let skill_palette_art = scope.spawn(|| ui_cpk.and_then(skill_palette_art));
+        let scouter_art = scope.spawn(|| ui_cpk.and_then(scouter_art));
+        let gauge_art = scope.spawn(|| ui_cpk.and_then(gauge_art));
+        let names = scope.spawn(|| {
+            let names = ui_cpk.map(select_names)?;
+            let name = |f: &Fighter| names.character(&f.code, f.costume);
+            Some((0..).zip(fighters.iter().map(name)).collect())
+        });
+        let characters = load_characters(cpk, ui_cpk, fighters)?;
+        let read = |p| cpk.read(p).map_err(|e| format!("{p}: {e}"));
+        let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
+
+        let ers = cpk.read(VFX_SPEC_PATH).ok();
+        let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
+        let mut archives = Archives(vec![Archive::open(cpk_path)?]);
+        (archives.0).extend(open_beside(cpk_path, "data0.cpk", "voices"));
+        let (sounds, gauge_art, (stage, setup), vfx) = std::thread::scope(|scope| {
+            let (characters, camera) = (&characters, camera.as_ref());
+            let sounds = scope.spawn(move || {
+                let language = voice_language();
+                let sounds =
+                    sound_loader::load(&mut archives, code, characters, camera, language, music);
+                pollster::block_on(sounds)
+            });
+            let gauge_art = scope.spawn(move || {
+                let mut art = joined(gauge_art)?;
+                add_portraits(&mut art, ui_cpk?, characters, camera);
+                Some(art)
+            });
+            let stage = joined(stage)?;
+            let vfx = collect_vfx_targets(ers.as_ref(), &stage, characters, camera);
+            let load = |(key, path): &((i16, i32), String)| load_vfx_package(cpk, *key, path);
+            let (setup, packages) = std::thread::scope(|scope| {
+                let setup = scope.spawn(|| prepare(&stage));
+                let packages = in_parallel(&vfx.packages, load);
+                (joined(setup), packages)
+            });
+            let art = joined(gauge_art);
+            Ok::<_, String>((joined(sounds), art, (stage, setup), (vfx, packages)))
+        })?;
+        let (vfx, vfx_packages) = vfx;
+        let aura_setting = cpk.read(AURA_SETTING_PATH).ok();
+        let common_lighting = cpk.read(scouter::FILTER_PATH).ok();
+        let bundle = BattleBundle {
+            stage,
+            setup,
+            characters,
+            names: joined(names).unwrap_or_default(),
+            camera,
+            shaders: joined(shaders),
+            saved_shaders: crate::shader_store::load(),
+            vfx_packages: vfx_packages.into_iter().flatten().collect(),
+            aura_setting: aura_setting.and_then(|b| AurFile::parse(&b).ok()),
+            stage_vfx_id: vfx.stage_vfx_id,
+            fighter_vfx: vfx.fighters,
+            skill_vfx: vfx.skills,
+            gauge_art,
+            lock_cursor_art: joined(lock_cursor_art),
+            combo_counter_art: joined(combo_counter_art),
+            menu_art: joined(menu_art),
+            skill_palette_art: joined(skill_palette_art),
+            scouter_art: joined(scouter_art),
+            common_lighting: common_lighting.and_then(|b| Spm::parse(&b).ok()),
+            hud_font: toki_render::hud_font::own_font(cpk_path),
+            sounds,
+        };
+        log::info!("Read the battle in {:.1?}", start.elapsed());
+        Ok(bundle)
+    })
+}
+
+/// The result of a thread, or its panic.
+#[cfg(not(target_arch = "wasm32"))]
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    (thread.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
     use toki_formats::fmp::Fmp;
     use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
 
-    let file = File::open(cpk_path).map_err(|e| format!("{}: {e}", cpk_path.display()))?;
-    let mut cpk = CpkReader::open(BufReader::new(file)).map_err(|e| e.to_string())?;
-
     let mp = map_path(code);
-    let mut def = if cpk.toc.find(&mp).is_some() {
+    let mut def = if cpk.has(&mp) {
         let map_bytes = cpk.read(&mp).map_err(|e| e.to_string())?;
         let fmp = Fmp::parse(&map_bytes).map_err(|e| e.to_string())?;
         StageDef::from_fmp(code, &fmp)
     } else {
-        StageDef::resolve(&cpk.toc, code)
-            .ok_or_else(|| format!("stage {code} not found in {}", cpk_path.display()))?
+        StageDef::resolve(&cpk.toc, code).ok_or_else(|| format!("stage {code} not found"))?
     };
-
     let ep = eve_map_path(code);
-    if cpk.toc.find(&ep).is_some()
+    if cpk.has(&ep)
         && let Ok(eve_bytes) = cpk.read(&ep)
         && let Ok(eve_fmp) = Fmp::parse(&eve_bytes)
     {
         def.add_markers_from_fmp(&eve_fmp);
     }
 
-    let mut stage_files = HashMap::new();
-    for path in def.required_paths() {
-        let bytes = cpk.read(&path).map_err(|e| format!("{path}: {e}"))?;
-        stage_files.insert(path, bytes);
-    }
-    for path in def.optional_paths() {
-        if cpk.toc.find(&path).is_none() {
-            continue;
-        }
-        match cpk.read(&path) {
-            Ok(bytes) => _ = stage_files.insert(path, bytes),
+    let mut files = required_files(cpk, def.required_paths())?;
+    let mut optional = def.optional_paths();
+    optional.retain(|path| cpk.has(path));
+    for (path, file) in cpk.read_all(optional) {
+        match file {
+            Ok(bytes) => _ = files.insert(path, bytes),
             Err(e) => log::warn!("{path}: {e}"),
         }
     }
-    let stage_lookup = |p: &str| stage_files.get(p).map(Vec::as_slice);
-    let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
+    build_stage(&def, &|p: &str| files.get(p).map(Vec::as_slice)).map_err(|e| e.to_string())
+}
 
-    let [list, models] =
-        [CUSTOM_SKILL_PATH, CHARA_MODEL_PATH].map(|p| cpk.read(p).map_err(|e| e.to_string()));
-    let skills = SkillList::new(list, models);
-    let mut ui_cpk = open_ui_cpk(cpk_path);
-    let names = ui_cpk.as_mut().map(skill_names).unwrap_or_default();
-    let mut characters = Vec::new();
-    for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
-        let bcs_path = CharaDef::bcs_path(chara_code);
+/// Reads files that all have to be there.
+#[cfg(not(target_arch = "wasm32"))]
+fn required_files(cpk: &Archive, paths: Vec<String>) -> Result<HashMap<String, Vec<u8>>, String> {
+    let files = cpk.read_all(paths).into_iter();
+    files
+        .map(|(path, file)| match file {
+            Ok(bytes) => Ok((path, bytes)),
+            Err(e) => Err(format!("{path}: {e}")),
+        })
+        .collect()
+}
+
+/// The fighters with their number. Leaves out those that cannot be built.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_characters(
+    cpk: &Archive,
+    ui_cpk: Option<&Archive>,
+    fighters: &[Fighter],
+) -> Result<Vec<(u32, CharaAsset)>, String> {
+    use toki_formats::chara::build_character;
+
+    let read = |path: &str| cpk.read(path).map_err(|e| e.to_string());
+    let models = read(CHARA_MODEL_PATH)?;
+    let skills = SkillList::new(read(CUSTOM_SKILL_PATH), &models);
+    let skill_names = ui_cpk.map(skill_names).unwrap_or_default();
+    let load = |fighter: &Fighter| {
+        let (code, costume) = (fighter.code.as_str(), fighter.costume);
+        let files = CharaFiles::find(&models, code);
+        let bcs_path = files.bcs.clone();
         let bcs = match cpk.read(&bcs_path).and_then(|b| Ok(Bcs::parse(&b)?)) {
             Ok(bcs) => bcs,
             Err(err) => {
                 log::warn!("{bcs_path}: {err}");
-                continue;
+                return Ok(None);
             }
         };
-        let Some(mut cdef) = CharaDef::resolve(&cpk.toc, chara_code, costume, &bcs) else {
-            log::warn!("Character {chara_code}_{costume:03} not found in CPK");
-            continue;
+        let Some(mut def) = CharaDef::resolve(&cpk.toc, code, files, costume, &bcs) else {
+            log::warn!("Character {code}_{costume:03} not found in CPK");
+            return Ok(None);
         };
         if let Some(skills) = &skills {
-            skills.add_to(&mut cdef, &cpk.toc, &bcs);
+            skills.add_to(&mut def, &cpk.toc, &bcs, fighter.preset as i16);
         }
-        let mut cfiles = HashMap::new();
-        for path in cdef.required_paths() {
-            let bytes = cpk.read(&path).map_err(|e| format!("{path}: {e}"))?;
-            cfiles.insert(path, bytes);
-        }
-        let clookup = |p: &str| cfiles.get(p).map(Vec::as_slice);
-        match build_character(&cdef, &clookup) {
+        let files = required_files(cpk, def.required_paths())?;
+        match build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice)) {
             Ok(mut asset) => {
-                asset.name_skills(&names);
-                characters.push((fighter_id, asset));
+                asset.name_skills(&skill_names);
+                Ok(Some(asset))
             }
-            Err(err) => log::warn!("Failed to build {chara_code}_{costume:03}: {err}"),
+            Err(err) => {
+                log::warn!("Failed to build {code}_{costume:03}: {err}");
+                Ok(None)
+            }
         }
-    }
-
-    let camera =
-        CameraFiles::new(CameraFiles::PATHS.map(|p| cpk.read(p).map_err(|e| format!("{p}: {e}"))));
-
-    let shaders = if game_shaders_enabled() {
-        let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        shader_archive(
-            paths
-                .iter()
-                .map(|p| (p.as_str(), cpk.read(p).map_err(|e| e.to_string())))
-                .collect(),
-        )
-    } else {
-        None
     };
+    let characters: Result<Vec<_>, String> = in_parallel(fighters, load).into_iter().collect();
+    let numbered = (0..).zip(characters?);
+    Ok(numbered.filter_map(|(id, c)| Some((id, c?))).collect())
+}
 
-    let ers = cpk
-        .read(VFX_SPEC_PATH)
-        .ok()
-        .and_then(|b| ErsFile::parse(&b).ok());
-    let aura_setting = cpk
-        .read(AURA_SETTING_PATH)
-        .ok()
-        .and_then(|b| AurFile::parse(&b).ok());
-    let common_lighting = cpk
-        .read(scouter::FILTER_PATH)
-        .ok()
-        .and_then(|b| Spm::parse(&b).ok());
-    let vfx = collect_vfx_targets(ers.as_ref(), &stage, &characters, camera.as_ref());
-    let mut vfx_packages = Vec::new();
-    for (key, eepk_path) in vfx.packages {
-        let Ok(eepk_bytes) = cpk.read(&eepk_path) else {
-            log::warn!("VFX package not found: {eepk_path}");
-            continue;
-        };
-        let Ok(eepk) = EepkFile::parse(&eepk_bytes) else {
-            log::warn!("VFX package failed to parse: {eepk_path}");
-            continue;
-        };
-        let deps = package_dependency_paths(&eepk, &eepk_path);
-        let mut files = HashMap::new();
-        for p in deps {
-            if cpk.toc.find(&p).is_some()
-                && let Ok(bytes) = cpk.read(&p)
-            {
-                files.insert(p, bytes);
-            }
-        }
-        vfx_packages.push(build_vfx_package(key, &eepk_path, eepk, &|p| {
-            files.get(p).map(Vec::as_slice)
-        }));
-    }
+#[cfg(not(target_arch = "wasm32"))]
+fn load_vfx_package(cpk: &Archive, key: (i16, i32), path: &str) -> Option<VfxPackageAsset> {
+    let Ok(eepk) = cpk.read(path) else {
+        log::warn!("VFX package not found: {path}");
+        return None;
+    };
+    let Ok(eepk) = EepkFile::parse(&eepk) else {
+        log::warn!("VFX package failed to parse: {path}");
+        return None;
+    };
+    let mut paths = package_dependency_paths(&eepk, path);
+    paths.retain(|p| cpk.has(p));
+    let files: HashMap<_, _> = (cpk.read_all(paths).into_iter())
+        .filter_map(|(path, file)| Some((path, file.ok()?)))
+        .collect();
+    let file = |p: &str| files.get(p).map(Vec::as_slice);
+    Some(build_vfx_package(key, path, eepk, &file))
+}
 
-    let gauge_art = ui_cpk.as_mut().and_then(|cpk| {
-        let mut art = gauge_art(cpk)?;
-        add_portraits(&mut art, cpk, &characters, camera.as_ref());
-        Some(art)
+/// Looks beside the archive for the page with what somebody owns on Steam
+/// ([`OwnedDlc`]). Browsers save it under different names.
+#[cfg(not(target_arch = "wasm32"))]
+fn owned_dlc(cpk_path: &std::path::Path) -> OwnedDlc {
+    // The page of an account with thousands of games is far smaller.
+    const MOST_BYTES: u64 = 16 << 20;
+    let folder = cpk_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let folder = folder.unwrap_or(std::path::Path::new("."));
+    let pages = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let pages = pages.filter(|file| {
+        let path = file.path();
+        let ending = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        ["json", "txt", "htm", "html"]
+            .iter()
+            .any(|e| ending.eq_ignore_ascii_case(e))
+            && file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() < MOST_BYTES)
     });
+    let read = |file: std::fs::DirEntry| {
+        let page = std::fs::read(file.path()).ok()?;
+        OwnedDlc::parse(&String::from_utf8_lossy(&page))
+    };
+    match pages.filter_map(read).max_by_key(OwnedDlc::packs) {
+        Some(owned) => {
+            log::info!("{} packs of downloadable content are owned", owned.packs());
+            owned
+        }
+        None => {
+            log::info!(
+                "no list of what is owned on Steam beside data.cpk, so no downloadable content"
+            );
+            OwnedDlc::default()
+        }
+    }
+}
 
-    let mut archives = Archives(vec![cpk]);
+/// What the character and stage select needs: what there is to choose from, its
+/// art, and what else every menu takes from a battle's bundle.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SelectBundle {
+    pub roster: Roster,
+    pub art: SelectArt,
+    pub menu_art: Option<MenuArt>,
+    pub hud_font: Option<HudFont>,
+    pub sounds: BattleBanks,
+    pub shaders: Option<Arc<ShaderArchive>>,
+    pub saved_shaders: WgslCache,
+    /// The light on the character that is shown.
+    pub lighting: StageLighting,
+}
+
+/// Has the lighting files of the menus' characters, like a stage.
+#[cfg(not(target_arch = "wasm32"))]
+const MENU_LIGHTING: &str = "CHR";
+
+/// The slots of the skills in the order of the character screen: RT with Y, X,
+/// B and A, then both triggers with Y, X, A and B.
+#[cfg(not(target_arch = "wasm32"))]
+const SKILL_ROWS: [usize; 8] = [1, 0, 2, 3, 5, 4, 6, 8];
+
+/// Reads the select screens out of `data.cpk` and `data1.cpk` beside it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, String> {
+    let cpk = Archive::open(cpk_path)?;
+    let ui = Archive::open(&cpk_path.with_file_name("data1.cpk"))?;
+    let read = |cpk: &Archive, path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
+
+    let table = read(&cpk, SelectTable::PATH)?;
+    let table = SelectTable::parse(&table).map_err(|e| format!("{}: {e}", SelectTable::PATH))?;
+    // Created characters are not in the engine.
+    let owned = owned_dlc(cpk_path);
+    let models = read(&cpk, CHARA_MODEL_PATH)?;
+    let table = table.filtered(|c| {
+        let has_files = || {
+            let files = CharaFiles::find(&models, &c.code);
+            cpk.has(&files.bcs)
+        };
+        owned.opens(c.keys) && !c.is_hidden && !c.is_created() && has_files()
+    });
+    let names = select_names(&ui);
+    let skill_names = skill_names(&ui);
+    let skills = read(&cpk, CUSTOM_SKILL_PATH);
+    let skills = skills.and_then(|b| CustomSkillFile::parse(&b).map_err(|e| e.to_string()));
+    let skills = skills
+        .inspect_err(|e| log::warn!("{CUSTOM_SKILL_PATH}: {e}"))
+        .unwrap_or_default();
+    let [specs, levels, setting, super_souls] = [
+        CHARA_SPEC_PATH,
+        LEVEL_PARAM_PATH,
+        BATTLE_SETTING_PATH,
+        SUPER_SOUL_PATH,
+    ]
+    .map(|path| read(&cpk, path).inspect_err(|e| log::warn!("{e}")))
+    .map(Result::unwrap_or_default);
+    let details = |c: &SelectCostume| {
+        let model = chara_model_spec(&models, &c.code).ok().flatten();
+        let set = model.and_then(|m| skills.set(m.id, c.costume as i32, c.preset as i16));
+        let name = |&slot: &usize| {
+            let spec = skills.skill(slot, set?.skills[slot])?;
+            Some(skill_names.of_slot(slot, spec)?.to_owned())
+        };
+        let super_soul = || {
+            let item = super_soul(&specs, model?.id, c.costume as i32).ok()??;
+            names.super_soul(super_soul_text(&super_souls, item).ok()??)
+        };
+        let shown = SKILL_ROWS.iter().map(name).chain([super_soul()]);
+        let files = [&specs[..], &levels, &setting, &super_souls];
+        let chart = |id| stat_chart(files, id, c.costume as i32, FIGHTER_LEVEL).ok()?;
+        Details {
+            skills: shown.map(|n| n.unwrap_or_else(|| "---".into())).collect(),
+            chart: model.and_then(|m| chart(m.id)),
+        }
+    };
+    let stages = select_stages(&cpk.toc, &owned);
+    let roster = Roster::new(&table, stages, &names, details)
+        .ok_or("no characters or stages to choose from")?;
+    let songs = read(&cpk, MUSIC_LIST_PATH);
+    let songs = songs.and_then(|b| battle_songs(&b).map_err(|e| e.to_string()));
+    let songs = songs
+        .inspect_err(|e| log::warn!("{MUSIC_LIST_PATH}: {e}"))
+        .unwrap_or_default();
+    let roster = roster.with_songs(songs.iter().map(|s| (s.cue, names.song(*s))).collect());
+
+    let mut files = Vec::new();
+    for path in SelectArt::PATHS {
+        files.push(read(&ui, path)?);
+    }
+    let art = SelectArt::parse(std::array::from_fn(|i| &files[i][..]))?;
+    let menu_art = menu_art(&ui);
+    let shaders = game_shaders(&cpk);
+    let lighting = menu_lighting(&cpk);
+    let mut archives = Archives(vec![cpk, ui]);
     archives
         .0
         .extend(open_beside(cpk_path, "data0.cpk", "voices"));
-    let sounds = pollster::block_on(sound_loader::load(
-        &mut archives,
-        code,
-        &characters,
-        camera.as_ref(),
-        voice_language(),
-    ));
-
-    Ok(BattleBundle {
-        stage,
-        characters,
-        camera,
+    Ok(SelectBundle {
+        roster,
+        art,
+        menu_art,
+        hud_font: toki_render::hud_font::own_font(cpk_path),
+        sounds: pollster::block_on(sound_loader::load_menu(&mut archives, voice_language())),
         shaders,
         saved_shaders: crate::shader_store::load(),
-        vfx_packages,
-        aura_setting,
-        stage_vfx_id: vfx.stage_vfx_id,
-        fighter_vfx: vfx.fighters,
-        skill_vfx: vfx.skills,
-        gauge_art,
-        lock_cursor_art: ui_cpk.as_mut().and_then(lock_cursor_art),
-        combo_counter_art: ui_cpk.as_mut().and_then(combo_counter_art),
-        menu_art: ui_cpk.as_mut().and_then(menu_art),
-        skill_palette_art: ui_cpk.as_mut().and_then(skill_palette_art),
-        scouter_art: ui_cpk.as_mut().and_then(scouter_art),
-        common_lighting,
-        hud_font: toki_render::hud_font::own_font(cpk_path),
-        sounds,
+        lighting,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn menu_lighting(cpk: &Archive) -> StageLighting {
+    let [toon, _] = environment_toon_paths(MENU_LIGHTING);
+    let paths = [
+        stage_spm_path(MENU_LIGHTING),
+        toon,
+        DYN_TOON_LIGHT_PATH.to_owned(),
+    ];
+    let files: Vec<_> = (paths.into_iter())
+        .filter_map(|path| {
+            let file = cpk.read(&path).inspect_err(|e| log::warn!("{path}: {e}"));
+            Some((path, file.ok()?))
+        })
+        .collect();
+    let file = |path: &str| {
+        let (_, file) = files.iter().find(|(p, _)| p == path)?;
+        Some(&file[..])
+    };
+    let mut warnings = Vec::new();
+    let lighting = build_lighting(MENU_LIGHTING, &file, &mut warnings);
+    for w in warnings {
+        log::warn!("light of the character select: {w}");
+    }
+    lighting
 }
 
 /// Reads the table of contents of a CPK picked in the browser.
@@ -871,13 +1140,14 @@ pub async fn load_battle_from_web_file(
     let stage = build_stage(&def, &stage_lookup).map_err(|e| e.to_string())?;
 
     // The names are in `data1.cpk`, which the page does not ask for.
-    let skills = SkillList::new(
-        read_web_entry(file, &toc, CUSTOM_SKILL_PATH).await,
-        read_web_entry(file, &toc, CHARA_MODEL_PATH).await,
-    );
+    let models = read_web_entry(file, &toc, CHARA_MODEL_PATH).await?;
+    let skills = SkillList::new(read_web_entry(file, &toc, CUSTOM_SKILL_PATH).await, &models);
     let mut characters = Vec::new();
-    for &(fighter_id, chara_code, costume) in DEFAULT_FIGHTERS {
-        let bcs_path = CharaDef::bcs_path(chara_code);
+    for (fighter_id, fighter) in default_fighters().iter().enumerate() {
+        let fighter_id = fighter_id as u32;
+        let (chara_code, costume) = (fighter.code.as_str(), fighter.costume);
+        let files = CharaFiles::find(&models, chara_code);
+        let bcs_path = files.bcs.clone();
         let Some(entry) = toc.find(&bcs_path) else {
             log::warn!("{bcs_path} not found in CPK");
             continue;
@@ -890,12 +1160,12 @@ pub async fn load_battle_from_web_file(
                 continue;
             }
         };
-        let Some(mut cdef) = CharaDef::resolve(&toc, chara_code, costume, &bcs) else {
+        let Some(mut cdef) = CharaDef::resolve(&toc, chara_code, files, costume, &bcs) else {
             log::warn!("Character {chara_code}_{costume:03} not found in CPK");
             continue;
         };
         if let Some(skills) = &skills {
-            skills.add_to(&mut cdef, &toc, &bcs);
+            skills.add_to(&mut cdef, &toc, &bcs, fighter.preset as i16);
         }
         let mut cfiles = HashMap::new();
         for path in cdef.required_paths() {
@@ -926,7 +1196,7 @@ pub async fn load_battle_from_web_file(
     for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
         shader_files.push((path, read_web_entry(file, &toc, path).await));
     }
-    let shaders = shader_archive(shader_files);
+    let shaders = shader_archive(shader_files).map(Arc::new);
 
     let ers = read_web_entry(file, &toc, VFX_SPEC_PATH)
         .await
@@ -972,12 +1242,15 @@ pub async fn load_battle_from_web_file(
         &characters,
         camera.as_ref(),
         voice_language(),
+        None,
     )
     .await;
 
     Ok(BattleBundle {
+        setup: prepare(&stage),
         stage,
         characters,
+        names: Vec::new(),
         camera,
         shaders,
         saved_shaders: crate::shader_store::load().await,

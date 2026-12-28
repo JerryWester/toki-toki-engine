@@ -175,6 +175,16 @@ pub struct CharaModelSpec {
 
 /// Finds a character by its three-letter code.
 pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>> {
+    let Some(o) = cms_entry(cms, code)? else {
+        return Ok(None);
+    };
+    Ok(Some(CharaModelSpec {
+        id: i32_at(cms, o)?,
+        size: (u32_at(cms, o + 0x10)? as usize).min(SIZE_COUNT - 1),
+    }))
+}
+
+fn cms_entry(cms: &[u8], code: &str) -> Result<Option<usize>> {
     expect_magic(cms, b"#CMS")?;
     let count = u32_at(cms, 0x08)? as usize;
     let start = u32_at(cms, 0x0C)? as usize;
@@ -182,13 +192,59 @@ pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>
         let o = start + i * CMS_ENTRY_SIZE;
         check(cms, o, CMS_ENTRY_SIZE)?;
         if cms[o + 4..o + 7] == *code.as_bytes() {
-            return Ok(Some(CharaModelSpec {
-                id: i32_at(cms, o)?,
-                size: (u32_at(cms, o + 0x10)? as usize).min(SIZE_COUNT - 1),
-            }));
+            return Ok(Some(o));
         }
     }
     Ok(None)
+}
+
+/// Where a character's files are. Many characters use some files of another
+/// one: Cell (Semi-Perfect) has the body of Cell (Perfect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharaFiles {
+    pub bcs: String,
+    pub esk: String,
+    pub ean: String,
+    pub cam_ean: String,
+    pub bac: String,
+    pub bcm: String,
+    pub bdm: String,
+}
+
+impl CharaFiles {
+    /// Reads them from [`CHARA_MODEL_PATH`]. A character that is not in it has
+    /// all files in a folder of its own.
+    pub fn find(cms: &[u8], code: &str) -> Self {
+        let entry = cms_entry(cms, code).ok().flatten();
+        // Relative to the character's folder, without the end of the name.
+        let base = |field: usize| {
+            let name = entry.and_then(|o| {
+                let at = u32_at(cms, o + field).ok()? as usize;
+                let len = cms.get(at..)?.iter().position(|&b| b == 0)?;
+                std::str::from_utf8(&cms[at..at + len]).ok()
+            });
+            match name.filter(|n| !n.is_empty()) {
+                Some(name) => match name.strip_prefix("../") {
+                    Some(name) => format!("data/chara/{name}"),
+                    None => format!("data/chara/{code}/{name}"),
+                },
+                None => format!("data/chara/{code}/{code}"),
+            }
+        };
+        let has_bdm = entry.is_some_and(|o| u32_at(cms, o + 0x50).is_ok_and(|at| at != 0));
+        let body = base(0x20);
+        Self {
+            bcs: format!("{body}.bcs"),
+            esk: format!("{body}_000.esk"),
+            ean: base(0x24) + ".ean",
+            cam_ean: base(0x38) + ".cam.ean",
+            bac: base(0x3C) + "_PLAYER.bac",
+            bcm: base(0x40) + "_PLAYER.bcm",
+            // Not every entry names it. The one beside the actions is a guess
+            // that fits where the files are.
+            bdm: base(if has_bdm { 0x50 } else { 0x3C }) + "_PLAYER.bdm",
+        }
+    }
 }
 
 /// The three-letter code of the character with this id.
@@ -244,6 +300,31 @@ mod tests {
         assert!(CameraTable::parse(&d[..d.len() - 1]).is_err());
         put(&mut d, 0x0C, 2);
         assert!(CameraTable::parse(&d).is_err());
+    }
+
+    #[test]
+    fn finds_borrowed_files() {
+        let names = b"\0../CL3/CL3\0CL4\0";
+        let end = 16 + CMS_ENTRY_SIZE;
+        let mut d = header(b"#CMS", 0, 1, end);
+        put(&mut d, 0x0C, 16);
+        d[20..23].copy_from_slice(b"CL4");
+        for (field, name) in [(0x20, 1), (0x24, 12), (0x38, 1), (0x3C, 12), (0x40, 12)] {
+            put(&mut d, 16 + field, end as i32 + name);
+        }
+        d.extend(names);
+        let files = CharaFiles::find(&d, "CL4");
+        assert_eq!(files.bcs, "data/chara/CL3/CL3.bcs");
+        assert_eq!(files.esk, "data/chara/CL3/CL3_000.esk");
+        assert_eq!(files.ean, "data/chara/CL4/CL4.ean");
+        assert_eq!(files.cam_ean, "data/chara/CL3/CL3.cam.ean");
+        assert_eq!(files.bac, "data/chara/CL4/CL4_PLAYER.bac");
+        assert_eq!(files.bcm, "data/chara/CL4/CL4_PLAYER.bcm");
+        assert_eq!(files.bdm, "data/chara/CL4/CL4_PLAYER.bdm");
+        // The fields of an unknown character follow its code.
+        let other = CharaFiles::find(&d, "ABC");
+        assert_eq!(other.bcs, "data/chara/ABC/ABC.bcs");
+        assert_eq!(other.bdm, "data/chara/ABC/ABC_PLAYER.bdm");
     }
 
     #[test]

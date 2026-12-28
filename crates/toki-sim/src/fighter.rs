@@ -41,7 +41,7 @@ pub enum Team {
 #[derive(Debug, Clone)]
 pub struct Fighter {
     pub id: u32,
-    pub name: &'static str,
+    pub name: Arc<str>,
     pub team: Team,
     pub position: Vec3,
     /// Size of the collision capsule (`Mob +0x300` / `+0x304`).
@@ -375,10 +375,10 @@ impl Fighter {
         self.stats.set_chara(stats, setting);
     }
 
-    pub fn new(id: u32, name: &'static str, team: Team, position: Vec3) -> Self {
+    pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
         Self {
             id,
-            name,
+            name: name.into(),
             team,
             position,
             body: Body::default(),

@@ -64,7 +64,18 @@ impl WgslKey {
     }
 }
 
-type Entry = std::result::Result<Translated, String>;
+/// A translation, or why there is none.
+pub type Entry = std::result::Result<Translated, String>;
+
+/// An [`Entry`] as the cache holds it. Making one takes a moment, which another
+/// thread can do.
+pub struct SavedEntry(Vec<u8>);
+
+impl SavedEntry {
+    pub fn new(entry: &Entry) -> Self {
+        Self(encode(entry))
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct WgslCache {
@@ -141,13 +152,21 @@ impl WgslCache {
 
     /// The saved translation, or the result of `translate`, which is kept.
     pub fn get_or_translate(&mut self, key: WgslKey, translate: impl FnOnce() -> Entry) -> Entry {
-        if let Some(entry) = self.entries.get(&key).and_then(|d| decode(d).ok()) {
+        if let Some(entry) = self.get(key) {
             return entry;
         }
         let entry = translate();
-        self.entries.insert(key, encode(&entry));
-        self.dirty = true;
+        self.insert(key, SavedEntry::new(&entry));
         entry
+    }
+
+    pub fn get(&self, key: WgslKey) -> Option<Entry> {
+        self.entries.get(&key).and_then(|d| decode(d).ok())
+    }
+
+    pub fn insert(&mut self, key: WgslKey, entry: SavedEntry) {
+        self.entries.insert(key, entry.0);
+        self.dirty = true;
     }
 }
 
