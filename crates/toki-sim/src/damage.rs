@@ -1561,7 +1561,10 @@ pub(crate) mod tests {
 
     /// Helper to build a synthetic BDM file where every entry's sub-entries
     /// can be customized via `fill(entry_id, sub_idx, raw_sub)`.
-    pub(crate) fn build_bdm(count: usize, mut fill: impl FnMut(usize, usize, &mut [u8])) -> BdmFile {
+    pub(crate) fn build_bdm(
+        count: usize,
+        mut fill: impl FnMut(usize, usize, &mut [u8]),
+    ) -> BdmFile {
         let mut b = vec![0u8; 0x10 + count * BDM_ENTRY_SIZE];
         b[0..4].copy_from_slice(b"#BDM");
         b[8..12].copy_from_slice(&(count as u32).to_le_bytes());

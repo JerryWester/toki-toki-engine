@@ -79,8 +79,8 @@ impl Default for HealthRule {
     }
 }
 
-/// What the opponent does. The game also has four strengths of its battle AI,
-/// which the engine lacks.
+/// What the opponent does. The game also has four strengths of its battle AI
+/// and a second player, which the engine lacks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CpuStatus {
     #[default]
@@ -95,13 +95,11 @@ pub enum CpuStatus {
     /// Uses it to get out of combos.
     EvasiveSkill,
     ZVanish,
-    /// Someone else plays it.
-    Player,
 }
 
 impl CpuStatus {
     /// In the order of the game's menu.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::Standing,
         Self::Guard,
         Self::GuardFromStart,
@@ -114,7 +112,6 @@ impl CpuStatus {
         Self::Ultimate(1),
         Self::EvasiveSkill,
         Self::ZVanish,
-        Self::Player,
     ];
 
     /// `training_ai.tai`: an order comes again after more than this many ticks.
@@ -216,8 +213,8 @@ impl BattleWorld {
             return inputs;
         };
         let settings = training.settings;
-        for index in 0..self.fighters.len() {
-            let is_cpu = index != self.player_index && settings.cpu != CpuStatus::Player;
+        for (index, input) in inputs.iter_mut().enumerate() {
+            let is_cpu = index != self.player_index;
             let guards = matches!(settings.cpu, CpuStatus::Guard | CpuStatus::AutoJustGuard);
             let f = &mut self.fighters[index];
             f.perks = Perks {
@@ -231,7 +228,7 @@ impl BattleWorld {
             if is_cpu {
                 // The lock-on goes by it.
                 f.is_played = false;
-                inputs[index] = self.work_controls(&mut training, index);
+                *input = self.work_controls(&mut training, index);
             }
         }
         self.training = Some(training);
@@ -735,23 +732,6 @@ mod tests {
         };
         assert!(recovers(true));
         assert!(!recovers(false));
-    }
-
-    #[test]
-    fn a_second_player_only_counts_with_player_controls() {
-        let guard = PlayerInput {
-            buttons: btn::GUARD,
-            ..Default::default()
-        };
-        for (cpu, guards) in [(CpuStatus::Player, true), (CpuStatus::Standing, false)] {
-            let mut w = world(damage_type::NORMAL, with_cpu(cpu));
-            for _ in 0..10 {
-                w.step(&[PlayerInput::default(), guard]);
-            }
-            let f = &w.fighters[1];
-            assert_eq!(f.state.id == MobStateId::Guard, guards);
-            assert_eq!(f.is_played, guards);
-        }
     }
 
     #[test]

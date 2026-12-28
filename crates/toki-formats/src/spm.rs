@@ -297,10 +297,7 @@ impl EntryReader<'_> {
 
     fn glare(&self) -> SpmGlare {
         let d = SpmGlare::default();
-        let [intensity, threshold, remap] = self.floats(
-            0x17C,
-            [d.intensity, d.threshold, d.remap],
-        );
+        let [intensity, threshold, remap] = self.floats(0x17C, [d.intensity, d.threshold, d.remap]);
         SpmGlare {
             intensity,
             threshold,

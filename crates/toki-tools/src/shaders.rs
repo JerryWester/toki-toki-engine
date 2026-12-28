@@ -70,10 +70,7 @@ fn load(source: &Path) -> Result<ShaderArchive, Error> {
 fn validate(t: &Translated) -> Result<(), String> {
     let module = naga::front::wgsl::parse_str(&t.source).map_err(|e| {
         let msg = e.emit_to_string(&t.source);
-        msg.lines()
-            .take(12)
-            .collect::<Vec<_>>()
-            .join("\n")
+        msg.lines().take(12).collect::<Vec<_>>().join("\n")
     })?;
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -115,16 +112,25 @@ impl Tally {
         groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
         for (key, names) in groups {
             let sample: Vec<_> = names.iter().take(4).map(String::as_str).collect();
-            let _ = writeln!(out, "  {:>5} × {key}\n        e.g. {}", names.len(), sample.join(", "));
+            let _ = writeln!(
+                out,
+                "  {:>5} × {key}\n        e.g. {}",
+                names.len(),
+                sample.join(", ")
+            );
         }
     }
 }
 
-
 /// Prints one technique's reflection data and translated WGSL.
 fn show_technique(a: &ShaderArchive, name: &str) -> Result<(), Error> {
-    let t = a.technique(name).ok_or_else(|| format!("no technique {name}"))?;
-    println!("technique {} vs={} ps={}", t.name, t.vertex_shader, t.pixel_shader);
+    let t = a
+        .technique(name)
+        .ok_or_else(|| format!("no technique {name}"))?;
+    println!(
+        "technique {} vs={} ps={}",
+        t.name, t.vertex_shader, t.pixel_shader
+    );
     for (group, drivers) in &t.drivers {
         println!("  /{group} {}", drivers.join(" "));
     }
@@ -132,23 +138,45 @@ fn show_technique(a: &ShaderArchive, name: &str) -> Result<(), Error> {
     for (label, s) in [("VS", &vs), ("PS", &ps)] {
         println!("== {label} inputs");
         for e in &s.inputs {
-            println!("  {}{} reg{} sv{} type{} mask{:#x}", e.semantic, e.semantic_index, e.register, e.system_value, e.component_type, e.mask);
+            println!(
+                "  {}{} reg{} sv{} type{} mask{:#x}",
+                e.semantic, e.semantic_index, e.register, e.system_value, e.component_type, e.mask
+            );
         }
         println!("== {label} outputs");
         for e in &s.outputs {
-            println!("  {}{} reg{} sv{} type{} mask{:#x}", e.semantic, e.semantic_index, e.register, e.system_value, e.component_type, e.mask);
+            println!(
+                "  {}{} reg{} sv{} type{} mask{:#x}",
+                e.semantic, e.semantic_index, e.register, e.system_value, e.component_type, e.mask
+            );
         }
         println!("== {label} bindings");
         for b in &s.bindings {
             println!("  {:?} {} slot{} count{}", b.kind, b.name, b.slot, b.count);
         }
         for c in &s.cbuffers {
-            println!("== {label} cbuffer {} ({} bytes, slot {:?})", c.name, c.size, s.cbuffer_slot(&c.name));
+            println!(
+                "== {label} cbuffer {} ({} bytes, slot {:?})",
+                c.name,
+                c.size,
+                s.cbuffer_slot(&c.name)
+            );
             for v in &c.variables {
                 let def = v.default.as_ref().map(|d| {
-                    d.chunks(4).take(4).map(|w| f32::from_le_bytes(w.try_into().unwrap_or([0; 4])).to_string()).collect::<Vec<_>>().join(",")
+                    d.chunks(4)
+                        .take(4)
+                        .map(|w| f32::from_le_bytes(w.try_into().unwrap_or([0; 4])).to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
                 });
-                println!("  {:>5} {:>4} {}{} {}", v.offset, v.size, if v.used { "*" } else { " " }, v.name, def.unwrap_or_default());
+                println!(
+                    "  {:>5} {:>4} {}{} {}",
+                    v.offset,
+                    v.size,
+                    if v.used { "*" } else { " " },
+                    v.name,
+                    def.unwrap_or_default()
+                );
             }
         }
     }
@@ -180,7 +208,9 @@ fn main() -> Result<(), Error> {
         }
     }
     let Some(source) = source else {
-        eprintln!("usage: toki-shaders <data.cpk | data folder> [--report FILE] [--dump DIR] [--only NAME] [--shard I/N]");
+        eprintln!(
+            "usage: toki-shaders <data.cpk | data folder> [--report FILE] [--dump DIR] [--only NAME] [--shard I/N]"
+        );
         std::process::exit(2);
     };
     if let Some(d) = &dump {
@@ -193,13 +223,29 @@ fn main() -> Result<(), Error> {
     }
     let opts = Options::default();
     let in_shard = |name: &str| {
-        let h = name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+        let h = name
+            .bytes()
+            .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
         h as usize % shard.1 == shard.0
     };
-    let wanted = |name: &str| in_shard(name) && only.as_deref().is_none_or(|o| name.to_ascii_lowercase().contains(o));
+    let wanted = |name: &str| {
+        in_shard(name)
+            && only
+                .as_deref()
+                .is_none_or(|o| name.to_ascii_lowercase().contains(o))
+    };
     let dump_failure = |name: &str, src: &str, e: &str| {
         if let Some(d) = &dump {
-            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            let safe: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
             if let Ok(mut f) = File::create(d.join(format!("{safe}.wgsl"))) {
                 let _ = writeln!(f, "/*\n{e}\n*/\n{src}");
             }

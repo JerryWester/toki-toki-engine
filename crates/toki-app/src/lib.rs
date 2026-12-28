@@ -452,6 +452,10 @@ impl App {
             replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
         }
         self.first_world = Some(Box::new(self.world.clone()));
+        // The others have to agree on everything, or are recorded without it.
+        if self.owns_battle() {
+            self.world.set_training(self.settings.training);
+        }
 
         self.battle_cameras
             .set_stage(camera_params, Arc::new(camera_stage));
@@ -538,6 +542,7 @@ impl App {
             return;
         };
         self.world = first.clone();
+        self.world.set_training(self.settings.training);
         self.reset_cameras();
         self.sound.battle.jump();
         if let Some(renderer) = &mut self.renderer {
@@ -785,7 +790,7 @@ impl App {
             }
             Choice::CloseGame => event_loop.exit(),
             // The menu opens them itself.
-            Choice::Options => {}
+            Choice::Training | Choice::Options => {}
         }
     }
 
@@ -793,6 +798,11 @@ impl App {
     fn note_menu(&mut self) {
         self.apply_settings();
         if let Some(menu) = &mut self.pause_menu {
+            if let Some(training) = menu.take_training()
+                && self.battle_ready
+            {
+                self.world.set_training(training);
+            }
             // With the new volumes.
             self.sound.play_menu(menu.take_sounds());
         }

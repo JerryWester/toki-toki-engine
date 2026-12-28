@@ -20,7 +20,7 @@ use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
-use crate::options::{self, Options};
+use crate::options::{self, Kind, Options};
 use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
 
@@ -45,7 +45,10 @@ const MIDDLE: [f32; 2] = [640.0, 360.0];
 
 /// Colours from top to bottom, as the game writes them (sRGB).
 pub(crate) type Gradient = [[f32; 4]; 2];
-const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.5];
+/// How dark the battle gets behind the menus, and behind the training settings
+/// (`POPUP_TRAINING.iggy`; both measured in footage).
+const DIM: f32 = 0.5;
+const TRAINING_DIM: f32 = 0.28;
 pub(crate) const BORDER_COLOR: [f32; 4] = [0.94, 0.95, 0.86, 1.0];
 const GLOW_COLOR: [f32; 4] = [0.75, 0.9, 1.0, 0.18];
 pub(crate) const PANEL: Gradient = [[0.25, 0.33, 0.58, 1.0], [0.48, 0.68, 0.92, 1.0]];
@@ -245,27 +248,30 @@ pub(crate) const PAGE_PLATE: usize = 9;
 pub(crate) const SELECTED_PAGE_PLATE: usize = 10;
 /// `cmn_plt_spin01`: the dark plate behind a value.
 pub(crate) const VALUE: usize = 11;
+/// `cmn_plt_winheader01`: the light plate at the top of a window, behind its
+/// name.
+pub(crate) const HEADER: usize = 12;
 /// The strip behind the hints.
-const STRIP: usize = 12;
+const STRIP: usize = 13;
 /// Bars of ten and of five parts, each empty and full.
-pub(crate) const BARS: usize = 13;
+pub(crate) const BARS: usize = 14;
 /// The parts of the title's emblem from back to front, then the title.
-pub(crate) const GLOW_DISC: usize = 14;
-pub(crate) const ARCS: usize = 15;
-pub(crate) const TICKS: usize = 16;
-pub(crate) const RING: usize = 17;
-pub(crate) const CLOUDS: usize = 18;
+pub(crate) const GLOW_DISC: usize = 15;
+pub(crate) const ARCS: usize = 16;
+pub(crate) const TICKS: usize = 17;
+pub(crate) const RING: usize = 18;
+pub(crate) const CLOUDS: usize = 19;
 /// Its second line is "Options".
-pub(crate) const TITLE: usize = 19;
+pub(crate) const TITLE: usize = 20;
 /// The strip behind the description.
-pub(crate) const GUIDE: usize = 20;
+pub(crate) const GUIDE: usize = 21;
 /// The mark of what is chosen in a list.
-pub(crate) const CHECK: usize = 21;
+pub(crate) const CHECK: usize = 22;
 /// `cmn_plt_cmnwin`: the window of a question.
-pub(crate) const DIALOG: usize = 22;
+pub(crate) const DIALOG: usize = 23;
 /// The ring of light of a window that waits: the ring, its shadow and its
 /// outline below each other.
-pub(crate) const WAIT_RING: usize = 23;
+pub(crate) const WAIT_RING: usize = 24;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
@@ -281,7 +287,7 @@ impl MenuArt {
     ];
     /// The textures of the movies' files, in the order of the constants.
     const MOVIE_TEXTURES: [&'static [usize]; 7] = [
-        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21],
+        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21, 16],
         &[0],
         &[12],
         &[7, 5, 6, 8, 3, 9],
@@ -541,10 +547,10 @@ pub(crate) fn lit(plate: Vec<Sprite>, seconds: f32) -> impl Iterator<Item = Spri
     })
 }
 
-pub(crate) fn dim((width, height): (u32, u32)) -> Sprite {
+pub(crate) fn dim((width, height): (u32, u32), alpha: f32) -> Sprite {
     let (width, height) = (width as f32, height as f32);
     let screen = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]];
-    quad(screen, [DIM; 4])
+    quad(screen, [[0.0, 0.0, 0.0, alpha]; 4])
 }
 
 /// Where hints go. `width` says how wide a line of a size is.
@@ -708,6 +714,18 @@ impl Page {
         self.selected().0
     }
 
+    /// How dark the battle behind it gets, if at all.
+    pub(crate) fn dim(&self) -> Option<f32> {
+        match self {
+            Self::Menu(_) => Some(DIM),
+            Self::Options(options) => match options.kind {
+                Kind::Choices => None,
+                Kind::Training => Some(TRAINING_DIM),
+                _ => Some(DIM),
+            },
+        }
+    }
+
     /// Changes when something else is selected.
     pub(crate) fn selected(&self) -> (&'static str, usize) {
         match self {
@@ -824,8 +842,14 @@ fn layers(
         }
     };
     let moves = motion.moves();
-    if let Some(pose) = motion.dim() {
-        add(&mut layers, vec![dim(size)], vec![], Side::Center, pose);
+    if let Some((alpha, pose)) = motion.dim() {
+        add(
+            &mut layers,
+            vec![dim(size, alpha)],
+            vec![],
+            Side::Center,
+            pose,
+        );
     }
     if let Some(moment) = motion.title() {
         let has_art = buttons.is_some() || !motion.has_title();
@@ -870,7 +894,11 @@ fn layers(
                     Some(buttons) => options.art_sprites(buttons, size, &moves),
                     None => options.plain_sprites(size),
                 };
-                (sprites, Side::Top, &PAGE)
+                let motion = match options.kind {
+                    Kind::Training => &WINDOW_MOTION,
+                    _ => &PAGE,
+                };
+                (sprites, options.side(), motion)
             }
         };
         let text = match page {

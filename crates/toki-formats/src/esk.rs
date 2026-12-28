@@ -430,7 +430,8 @@ impl Esk {
             if (m.flags & 1) != 0 {
                 let w = m.weights[0];
                 for c in 0..4 {
-                    out.position[c] = (second.position[c] - first.position[c]) * w + first.position[c];
+                    out.position[c] =
+                        (second.position[c] - first.position[c]) * w + first.position[c];
                 }
             } else {
                 let composed = parent.compose(&local[idx]);

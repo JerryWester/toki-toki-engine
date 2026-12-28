@@ -206,6 +206,7 @@ mod tests {
             voices: 3,
             flick_assist: FlickAssist::Off,
             bindings,
+            ..Settings::default()
         };
         let mut saved = SavedSettings::default();
         for (name, value) in changed.changes_since(&Settings::default()) {

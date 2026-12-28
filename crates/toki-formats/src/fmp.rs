@@ -189,7 +189,9 @@ fn read_actions(d: &[u8], list: usize) -> Result<Actions> {
 }
 
 fn resolve_opt(table: &[String], idx: i32) -> Option<String> {
-    usize::try_from(idx).ok().and_then(|i| table.get(i).cloned())
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| table.get(i).cloned())
 }
 
 impl Fmp {
@@ -297,7 +299,12 @@ mod tests {
 
     /// An action list with one action, "Play Massive Particles", and its strings.
     fn action_list(preset: &str) -> Vec<u8> {
-        let names = ["Play Massive Particles", "Category ID", "Preset Name", preset];
+        let names = [
+            "Play Massive Particles",
+            "Category ID",
+            "Preset Name",
+            preset,
+        ];
         let mut strings = Vec::new();
         let at = names.map(|name| {
             let offset = 0x38 + strings.len() as u32;
@@ -313,7 +320,11 @@ mod tests {
             [at[1], 1, 0, at[2]],
             [6, at[3], 0, 0],
         ];
-        let mut d: Vec<u8> = words.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+        let mut d: Vec<u8> = words
+            .into_iter()
+            .flatten()
+            .flat_map(u32::to_le_bytes)
+            .collect();
         d.truncate(0x38);
         d.extend(strings);
         d
@@ -348,12 +359,25 @@ mod tests {
                 [0x4C, 1, 0x38, 0x56],
                 [1, 0x3C, 20, group],
             ];
-            let mut d: Vec<u8> = words.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+            let mut d: Vec<u8> = words
+                .into_iter()
+                .flatten()
+                .flat_map(u32::to_le_bytes)
+                .collect();
             d.extend(names);
             d
         };
-        let effect = |package| FmpEffect { effect_id: 20, package };
-        assert_eq!(read_actions(&list(u32::MAX), 0).unwrap().effects, [effect(None)]);
-        assert_eq!(read_actions(&list(0), 0).unwrap().effects, [effect(Some(0))]);
+        let effect = |package| FmpEffect {
+            effect_id: 20,
+            package,
+        };
+        assert_eq!(
+            read_actions(&list(u32::MAX), 0).unwrap().effects,
+            [effect(None)]
+        );
+        assert_eq!(
+            read_actions(&list(0), 0).unwrap().effects,
+            [effect(Some(0))]
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! `#EMB` binary packs (used for texture banks) and `#EMM` material sets.
 
-use crate::bin_util::*;
 use crate::Result;
+use crate::bin_util::*;
 
 #[derive(Debug, Clone)]
 pub struct EmbEntry {
@@ -68,7 +68,9 @@ pub struct EmmMaterial {
 
 impl EmmMaterial {
     pub fn param(&self, name: &str) -> Option<&EmmParam> {
-        self.params.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+        self.params
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 }
 

@@ -65,7 +65,7 @@ struct Placed {
 
 /// The screen that the game's layouts are made for.
 pub const LAYOUT_WIDTH: f32 = 1280.0;
-const LAYOUT_HEIGHT: f32 = 720.0;
+pub(crate) const LAYOUT_HEIGHT: f32 = 720.0;
 
 /// The side of the screen that a part of the layout keeps to when the screen
 /// is wider than the layout. `Center` keeps to the middle of taller ones too,
