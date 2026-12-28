@@ -22,6 +22,7 @@ use toki_sim::{
 
 use crate::options::Settings;
 use crate::pause::{PauseMenu, Press};
+use crate::preview::PreviewLoader;
 use crate::select::{self, Fighter, SelectMenu};
 use crate::{set_up_battle, stage_loader, upload_bundle};
 
@@ -124,11 +125,17 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
         renderer.set_menu_art(art);
     }
     renderer.set_select_art(bundle.art);
+    if let Some(shaders) = bundle.shaders {
+        renderer.set_game_shaders(shaders, bundle.saved_shaders);
+    }
+    renderer.set_preview_lighting(bundle.lighting);
+    let mut previews = PreviewLoader::open(o.cpk.as_ref())?;
     let roster = Arc::new(bundle.roster);
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.selects.iter().enumerate() {
         let mut menu = SelectMenu::new(roster.clone());
+        renderer.set_preview(None);
         let mut run = |view: Option<SelectView>, frames: u32| {
             for _ in 0..=frames {
                 renderer.set_select(view.as_ref(), seconds);
@@ -148,6 +155,14 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
             };
         }
         run(view, *frames);
+        if let Some(fighter) = menu.fighter() {
+            let start = std::time::Instant::now();
+            let preview = previews.load(fighter.clone())?;
+            let read = start.elapsed();
+            renderer.set_preview(Some((&preview.asset, preview.camera)));
+            let ready = start.elapsed();
+            log::info!("{fighter:?} read after {read:.1?}, ready after {ready:.1?}");
+        }
         let picture = renderer.render_picture(&world, &camera, 0)?;
         let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
         let path = format!("{stem}_{i}.png");

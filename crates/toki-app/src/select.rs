@@ -350,6 +350,14 @@ impl SelectMenu {
         &self.costumes(side)[self.fighters[side].1]
     }
 
+    /// The fighter that is being chosen, if one is.
+    pub fn fighter(&self) -> Option<&Fighter> {
+        match self.step {
+            Step::Fighter(side) => Some(&self.chosen(side).fighter),
+            Step::Stage => None,
+        }
+    }
+
     /// What to draw.
     pub fn view(&self) -> SelectView {
         let Step::Fighter(side) = self.step else {

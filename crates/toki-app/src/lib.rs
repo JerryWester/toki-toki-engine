@@ -12,6 +12,8 @@ mod replay;
 mod saved_settings;
 // The browser has no data1.cpk, which the screens need.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
+mod preview;
 mod select;
 mod shader_store;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +33,8 @@ use glam::Vec3;
 use online::{Online, OnlineSettings};
 use options::Settings;
 use pause::{Choice, HeldBack, PadResult, PadWatch, PauseMenu, Press};
+#[cfg(not(target_arch = "wasm32"))]
+use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, View, clock};
 #[cfg(not(target_arch = "wasm32"))]
@@ -89,6 +93,8 @@ enum AppEvent {
     SelectLoaded(Box<SelectBundle>),
     #[cfg(not(target_arch = "wasm32"))]
     SelectError(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    PreviewLoaded(Box<Preview>),
 }
 
 struct App {
@@ -108,6 +114,11 @@ struct App {
     select: Option<SelectMenu>,
     /// Whether it is shown instead of a battle.
     is_selecting: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    previews: Option<PreviewThread>,
+    /// The character that the select shows, or will once it is loaded.
+    #[cfg(not(target_arch = "wasm32"))]
+    previewed: Option<Fighter>,
     /// The battle to load once its screens have left.
     chosen_match: Option<Match>,
     /// What the options change.
@@ -339,6 +350,10 @@ impl App {
             pause_menu: None,
             select: None,
             is_selecting: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            previews: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            previewed: None,
             chosen_match: None,
             pad_watch: PadWatch::default(),
             held_back: HeldBack::default(),
@@ -535,6 +550,23 @@ impl App {
         }
     }
 
+    /// Shows another character at the right of the select once it is loaded.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn change_preview(&mut self) {
+        let select = self.select.as_ref().filter(|_| self.is_selecting);
+        if let Some(fighter) = select.and_then(SelectMenu::fighter)
+            && self.previewed.as_ref() != Some(fighter)
+        {
+            self.previewed = Some(fighter.clone());
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_preview(None);
+            }
+            if let Some(previews) = &self.previews {
+                previews.load(fighter.clone());
+            }
+        }
+    }
+
     /// Loads the chosen battle once the screens have left.
     fn start_chosen_match(&mut self) {
         if (self.renderer.as_ref()).is_some_and(Renderer::is_selecting) {
@@ -542,6 +574,10 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(chosen) = self.chosen_match.take() {
+            self.previewed = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_preview(None);
+            }
             self.stages.code = chosen.stage;
             self.stages.fighters = chosen.fighters;
             self.stages.load();
@@ -1575,13 +1611,34 @@ impl ApplicationHandler<AppEvent> for App {
                         renderer.set_menu_art(art);
                     }
                     renderer.set_select_art(bundle.art);
+                    if let Some(shaders) = bundle.shaders {
+                        renderer.set_game_shaders(shaders, bundle.saved_shaders);
+                    }
+                    renderer.set_preview_lighting(bundle.lighting);
                 }
+                let proxy = self.stages.proxy.clone();
+                let done = move |preview| {
+                    let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
+                };
+                self.previews = Some(PreviewThread::new(self.stages.cpk_path.clone(), done));
                 self.open_select();
             }
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::SelectError(err) => {
                 log::warn!("no character select: {err}");
                 self.stages.load();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppEvent::PreviewLoaded(preview) => {
+                // Unless another one was chosen meanwhile.
+                if self.previewed.as_ref() == Some(&preview.fighter)
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.set_preview(Some((&preview.asset, preview.camera)));
+                    if let Some(blob) = renderer.take_unsaved_shaders() {
+                        shader_store::save(blob);
+                    }
+                }
             }
             AppEvent::BattleError(err) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1808,6 +1865,8 @@ impl ApplicationHandler<AppEvent> for App {
                     (self.sound.battle).listen(self.camera.eye, self.camera.target);
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
+                self.change_preview();
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 if let Some(renderer) = &mut self.renderer {
                     let page = self.pause_menu.as_ref().map(PauseMenu::view);

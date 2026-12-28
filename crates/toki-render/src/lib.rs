@@ -20,6 +20,7 @@ mod menu_motion;
 pub mod movie;
 pub mod options;
 pub mod post;
+mod preview;
 pub mod reflection;
 pub mod scene_depth;
 pub mod scouter;
@@ -44,8 +45,9 @@ use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::RgbaImage;
 use toki_formats::ems::Sprite;
+use toki_formats::menu_camera::MenuCamera;
 use toki_formats::spm::{Spm, SpmColorCorrection};
-use toki_formats::stage::StageAsset;
+use toki_formats::stage::{StageAsset, StageLighting};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighter};
 
@@ -62,6 +64,7 @@ use crate::lock_cursor::{LockCursor, LockCursorArt};
 use crate::low_rez::{LowRezPass, SubScene};
 use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
+use crate::preview::Preview;
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
@@ -117,6 +120,7 @@ pub struct Renderer {
     menu_pass: MenuPass,
     /// The character and stage select, once its art is there.
     select: Option<SelectPass>,
+    preview: Option<Preview>,
     select_hints: &'static [menu::Hint],
     /// The menu that is open.
     menu: Option<Page>,
@@ -349,6 +353,7 @@ impl Renderer {
             hud,
             menu_pass,
             select: None,
+            preview: None,
             select_hints: &[],
             menu: None,
             hints: Vec::new(),
@@ -583,6 +588,31 @@ impl Renderer {
         if let Some(select) = &mut self.select {
             select.show(view, seconds);
             self.select_hints = view.map_or(&[], SelectView::hints);
+        }
+    }
+
+    /// Lights the characters of the character select with these files from now
+    /// on.
+    pub fn set_preview_lighting(&mut self, files: StageLighting) {
+        let preview = Preview::new(&self.device, self.config.format, self.gamma_format, files);
+        self.preview = Some(preview);
+    }
+
+    /// Shows this character at the right of the character select, or none.
+    pub fn set_preview(&mut self, character: Option<(&CharaAsset, MenuCamera)>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        match character {
+            Some((asset, camera)) => preview.show(
+                &self.device,
+                &self.queue,
+                &self.chara_pipeline,
+                self.game_shaders.as_mut(),
+                asset,
+                camera,
+            ),
+            None => preview.hide(),
         }
     }
 
@@ -1205,6 +1235,23 @@ impl Renderer {
             })],
             ..Default::default()
         });
+        select.draw_background(device, queue, &mut encoder, &view, size);
+        if let Some(preview) = &mut self.preview
+            && let Some(seconds) = select.character_clock()
+        {
+            let tools = preview::Tools {
+                device,
+                queue,
+                charas: &self.chara_pipeline,
+                shadow: &self.shadow,
+                post: &mut self.post,
+                depth: &self.depth_view,
+                depth_only: &self.depth_only_view,
+                camera_buffer: &self.camera_buffer,
+                camera_bind_group: &self.camera_bind_group,
+            };
+            preview.draw(tools, &mut encoder, &view, size, seconds);
+        }
         select.draw(device, queue, &mut encoder, &view, size, &picture.drawing);
         (self.hud).draw(
             device,

@@ -957,7 +957,26 @@ impl SelectPass {
         picture
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The running clock while there is a character screen.
+    pub(crate) fn character_clock(&self) -> Option<f32> {
+        let screen = self.screen.as_ref()?;
+        self.seconds
+            .filter(|_| matches!(screen.view, SelectView::Characters(_)))
+    }
+
+    pub(crate) fn draw_background(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+    ) {
+        let background = self.background(size);
+        (self.background).draw(device, queue, encoder, target, size, &background);
+    }
+
+    /// Draws everything over the background and the character.
     pub(crate) fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -967,8 +986,6 @@ impl SelectPass {
         size: (u32, u32),
         drawing: &Drawing,
     ) {
-        let background = self.background(size);
-        (self.background).draw(device, queue, encoder, target, size, &background);
         (self.sprites).draw_meshes(device, queue, encoder, target, size, &drawing.meshes);
     }
 

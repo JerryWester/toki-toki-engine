@@ -27,7 +27,13 @@ use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 use toki_formats::skill::SkillNames;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
 use toki_formats::spm::Spm;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::spm::stage_spm_path;
 use toki_formats::stage::StageAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::stage::{
+    DYN_TOON_LIGHT_PATH, StageLighting, build_lighting, environment_toon_paths,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
@@ -287,7 +293,7 @@ impl sound_loader::Source for WebArchive<'_> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type UiCpk = toki_formats::cpk::CpkReader<std::io::BufReader<std::fs::File>>;
+pub type UiCpk = toki_formats::cpk::CpkReader<std::io::BufReader<std::fs::File>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn skill_names(cpk: &mut UiCpk) -> SkillNames {
@@ -624,6 +630,24 @@ pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>
     Ok(available_stages(&cpk.toc))
 }
 
+/// The game's shaders, unless they are switched off.
+#[cfg(not(target_arch = "wasm32"))]
+fn game_shaders(cpk: &mut UiCpk) -> Option<ShaderArchive> {
+    if !game_shaders_enabled() {
+        return None;
+    }
+    let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    shader_archive(
+        paths
+            .iter()
+            .map(|p| (p.as_str(), cpk.read(p).map_err(|e| e.to_string())))
+            .collect(),
+    )
+}
+
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
@@ -725,20 +749,7 @@ pub fn load_battle_from_cpk(
     let camera =
         CameraFiles::new(CameraFiles::PATHS.map(|p| cpk.read(p).map_err(|e| format!("{p}: {e}"))));
 
-    let shaders = if game_shaders_enabled() {
-        let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        shader_archive(
-            paths
-                .iter()
-                .map(|p| (p.as_str(), cpk.read(p).map_err(|e| e.to_string())))
-                .collect(),
-        )
-    } else {
-        None
-    };
+    let shaders = game_shaders(&mut cpk);
 
     let ers = cpk
         .read(VFX_SPEC_PATH)
@@ -828,7 +839,15 @@ pub struct SelectBundle {
     pub menu_art: Option<MenuArt>,
     pub hud_font: Option<HudFont>,
     pub sounds: BattleBanks,
+    pub shaders: Option<ShaderArchive>,
+    pub saved_shaders: WgslCache,
+    /// The light on the character that is shown.
+    pub lighting: StageLighting,
 }
+
+/// Has the lighting files of the menus' characters, like a stage.
+#[cfg(not(target_arch = "wasm32"))]
+const MENU_LIGHTING: &str = "CHR";
 
 /// The slots of the skills in the order of the character screen: RT with Y, X,
 /// B and A, then both triggers with Y, X, A and B.
@@ -899,6 +918,8 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
     }
     let art = SelectArt::parse(std::array::from_fn(|i| &files[i][..]))?;
     let menu_art = menu_art(&mut ui);
+    let shaders = game_shaders(&mut cpk);
+    let lighting = menu_lighting(&mut cpk);
     let mut archives = Archives(vec![cpk, ui]);
     archives
         .0
@@ -909,7 +930,36 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
         menu_art,
         hud_font: toki_render::hud_font::own_font(cpk_path),
         sounds: pollster::block_on(sound_loader::load_menu(&mut archives, voice_language())),
+        shaders,
+        saved_shaders: crate::shader_store::load(),
+        lighting,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn menu_lighting(cpk: &mut UiCpk) -> StageLighting {
+    let [toon, _] = environment_toon_paths(MENU_LIGHTING);
+    let paths = [
+        stage_spm_path(MENU_LIGHTING),
+        toon,
+        DYN_TOON_LIGHT_PATH.to_owned(),
+    ];
+    let files: Vec<_> = (paths.into_iter())
+        .filter_map(|path| {
+            let file = cpk.read(&path).inspect_err(|e| log::warn!("{path}: {e}"));
+            Some((path, file.ok()?))
+        })
+        .collect();
+    let file = |path: &str| {
+        let (_, file) = files.iter().find(|(p, _)| p == path)?;
+        Some(&file[..])
+    };
+    let mut warnings = Vec::new();
+    let lighting = build_lighting(MENU_LIGHTING, &file, &mut warnings);
+    for w in warnings {
+        log::warn!("light of the character select: {w}");
+    }
+    lighting
 }
 
 /// Reads the table of contents of a CPK picked in the browser.
