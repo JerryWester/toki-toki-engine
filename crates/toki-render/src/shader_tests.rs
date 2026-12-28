@@ -153,3 +153,28 @@ fn stage_particle_shaders_match_uniforms() {
         std::mem::size_of::<crate::stage_particles::GpuLook>()
     );
 }
+
+#[test]
+fn decal_color_matches_its_description() {
+    let t = crate::builtin_shader::technique("decalcolor").expect("built in");
+    let m = parse("decal_color.wgsl", &t.translated.source);
+    let mut declared: Vec<u32> = m
+        .global_variables
+        .iter()
+        .filter_map(|(_, v)| v.binding.map(|b| b.binding))
+        .collect();
+    declared.sort_unstable();
+    let described: Vec<u32> = t.translated.bindings.iter().map(|b| b.binding).collect();
+    assert_eq!(declared, described);
+    for (stage, entry) in [
+        (naga::ShaderStage::Vertex, t.translated.vertex_entry),
+        (naga::ShaderStage::Fragment, t.translated.fragment_entry),
+    ] {
+        assert!(
+            m.entry_points
+                .iter()
+                .any(|e| e.stage == stage && e.name == entry)
+        );
+    }
+    assert!(crate::builtin_shader::technique("White").is_none());
+}

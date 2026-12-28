@@ -977,7 +977,7 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle) {
     for (fighter_id, chara) in &bundle.characters {
         renderer.set_character(*fighter_id, chara);
     }
-    renderer.reset_vfx_for_stage(bundle.stage_vfx_id);
+    renderer.reset_vfx_for_stage(&bundle.stage.code, bundle.stage_vfx_id);
     if let Some(art) = &bundle.gauge_art {
         renderer.set_gauge_art(art.clone());
     }

@@ -1,5 +1,6 @@
 //! WebGPU (`wgpu`) renderer targeting both native GPUs and browser WebGPU.
 
+mod builtin_shader;
 pub mod camera;
 pub mod chara;
 pub mod combo_counter;
@@ -462,11 +463,11 @@ impl Renderer {
         self.vfx_observer.note_tick(world);
     }
 
-    /// Sets the active stage's VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
-    pub fn reset_vfx_for_stage(&mut self, stage_vfx_id: i32) {
+    /// Sets the active stage's code and VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
+    pub fn reset_vfx_for_stage(&mut self, stage_code: &str, stage_vfx_id: i32) {
         self.vfx.clear_active();
         self.vfx_observer.reset();
-        self.vfx_observer.set_stage_vfx_id(stage_vfx_id);
+        self.vfx_observer.set_stage(stage_code, stage_vfx_id);
     }
 
     /// Drops every effect on screen, for a battle that jumps to another
@@ -915,6 +916,8 @@ impl Renderer {
                 );
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
+
+            self.vfx.draw_craters(&mut pass);
 
             let sspl_active = has_stage_lights(&dyn_lights);
             if stage.needs_scene_depth() || self.vfx.has_draws() || sspl_active {
