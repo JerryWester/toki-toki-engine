@@ -292,7 +292,8 @@ impl Bindings {
 /// What the name of a function ends with when it is about its key.
 const KEY_SUFFIX: &str = "_key";
 /// The buttons that a pad has.
-const PAD_BUTTONS: u32 = pad::ALL & !(pad::EXTRA1 | pad::EXTRA2 | pad::EXTRA3 | pad::EXTRA4);
+const PAD_BUTTONS: u32 = pad::ALL & !(pad::EXTRA1 | pad::EXTRA2 | pad::EXTRA3 | pad::EXTRA4)
+    | (pad::L4 | pad::R4 | pad::L5 | pad::R5);
 
 /// The kinds of flick with their names in `controls.cfg`.
 const FLICK_NAMES: [(FlickAssist, &str); 3] = [
@@ -471,6 +472,10 @@ pub const PAD_NAMES: &[(&str, u32)] = &[
     ("dpad_right", pad::DPAD_RIGHT),
     ("start", pad::START),
     ("select", pad::SELECT),
+    ("l4", pad::L4),
+    ("r4", pad::R4),
+    ("l5", pad::L5),
+    ("r5", pad::R5),
     ("extra1", pad::EXTRA1),
     ("extra2", pad::EXTRA2),
     ("extra3", pad::EXTRA3),
@@ -708,9 +713,13 @@ impl Gamepads {
         #[cfg(not(target_os = "linux"))]
         if let Some(gilrs) = &mut self.gilrs {
             use gilrs::ev::filter::{Filter, axis_dpad_to_button};
-            use gilrs::{Axis, Button};
+            use gilrs::{Axis, Button, EventType};
             while let Some(event) = gilrs.next_event().filter_ev(&axis_dpad_to_button, gilrs) {
                 gilrs.update(&event);
+                // The number is what a new entry in `GRIPS` needs.
+                if let EventType::ButtonPressed(Button::Unknown, code) = event.event {
+                    log::info!("gamepad button {} has no name", code.into_u32());
+                }
             }
             let Some((id, gp)) = gilrs.gamepads().next() else {
                 self.reported = None;
@@ -749,6 +758,7 @@ impl Gamepads {
                     s.buttons |= bits;
                 }
             }
+            s.buttons |= grip_buttons(&gp);
             let tilt = |(x, y): (f32, f32)| {
                 const DEADZONE: f32 = 0.15;
                 if x * x + y * y < DEADZONE * DEADZONE {
@@ -768,14 +778,47 @@ impl Gamepads {
     }
 }
 
+/// Vendor and product of the 8BitDo Ultimate 2 in its DirectInput mode.
+#[cfg(not(target_os = "linux"))]
+const ULTIMATE_2: (u16, u16) = (0x2dc8, 0x6012);
+
+/// The grip buttons of known pads: vendor and product, the button's number and
+/// its bit. gilrs has no names for such buttons.
+#[cfg(not(target_os = "linux"))]
+const GRIPS: &[((u16, u16), u32, u32)] = &[
+    // L4 and R4 beside the bumpers, PL and PR on the back. The numbers are
+    // those of the entry in SDL's gamecontrollerdb.txt.
+    (ULTIMATE_2, 16, pad::L4),
+    (ULTIMATE_2, 17, pad::R4),
+    (ULTIMATE_2, 5, pad::L5),
+    (ULTIMATE_2, 2, pad::R5),
+];
+
+/// The grip buttons that are held. Only Windows numbers buttons this way.
+#[cfg(not(target_os = "linux"))]
+fn grip_buttons(pad: &gilrs::Gamepad) -> u32 {
+    // A pad that Windows takes for an Xbox one has other codes and no such mapping.
+    if !cfg!(windows) || pad.mapping_source() != gilrs::MappingSource::SdlMappings {
+        return 0;
+    }
+    let id = pad.vendor_id().zip(pad.product_id());
+    // `Code` packs the kind, 0 for a button, above the number.
+    let is_held = |number: u32| {
+        let mut buttons = pad.state().buttons();
+        buttons.any(|(code, data)| code.into_u32() == number && data.is_pressed())
+    };
+    let grips = GRIPS.iter().filter(|(known, ..)| Some(*known) == id);
+    let held = grips.filter(|(_, number, _)| is_held(*number));
+    held.fold(0, |all, (.., bit)| all | bit)
+}
+
 /// The right stick of a pad whose entry in gilrs's mapping table is wrong for
 /// Windows Gaming Input. The table numbers axes as DirectInput does, Windows
 /// Gaming Input numbers them in the order the pad lists them.
 #[cfg(not(target_os = "linux"))]
 fn misnumbered_right_stick(pad: &gilrs::Gamepad) -> Option<(f32, f32)> {
-    // 8BitDo Ultimate 2 in its DirectInput mode: left stick, right stick,
-    // right trigger, left trigger. The table has the right stick at 3 and 4.
-    const ULTIMATE_2: (u16, u16) = (0x2dc8, 0x6012);
+    // The Ultimate 2 has left stick, right stick, right trigger, left trigger.
+    // The table has the right stick at 3 and 4.
     const RIGHT_STICK: (u32, u32) = (2, 3);
     if !cfg!(windows)
         || pad.mapping_source() != gilrs::MappingSource::SdlMappings
@@ -880,6 +923,12 @@ mod tests {
         assert_eq!(pressed(&s, pad::WEST), (buttons::LIGHT, false));
         assert_eq!(pressed(&s, pad::START | pad::RS), (0, false));
         assert_eq!(pressed(&s, pad::LT), (buttons::BOOST, false));
+        assert_eq!(
+            pressed(&s, pad::L4 | pad::R4 | pad::L5 | pad::R5),
+            (0, false)
+        );
+        let pressed_a = pressed(&s, pad::SOUTH);
+        assert_ne!(pressed_a.0, 0);
         let ultimates = buttons::SKILL_MOD | buttons::ULT_MOD;
         assert_eq!(pressed(&s, pad::LT | pad::RT), (ultimates, false));
 
@@ -890,6 +939,11 @@ mod tests {
             .bind(Input::Pad(pad::RS), Function::StaminaBreakModifier);
         assert_eq!(pressed(&s, pad::RS), (0, false));
         assert_eq!(pressed(&s, pad::RS | pad::WEST), (buttons::LIGHT, true));
+        // A grip button takes the jump from A.
+        s.bindings.bind(Input::Pad(pad::L5), Function::Jump);
+        assert_eq!(s.bindings.button(Function::Jump), Some(pad::L5));
+        assert_eq!(pressed(&s, pad::L5), pressed_a);
+        assert_eq!(pressed(&s, pad::SOUTH), (0, false));
         // Boost and guard trade places, and the ultimates follow.
         s.bindings.bind(Input::Pad(pad::LB), Function::BoostStep);
         assert_eq!(s.bindings.button(Function::Guard), None);

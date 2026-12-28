@@ -7,6 +7,7 @@
 
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
+use toki_render::grip_pictures;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
 use toki_sim::input::pad;
@@ -369,7 +370,7 @@ impl Device {
     }
 }
 
-/// The number of the picture of a button of the Xbox pad, or 0.
+/// The number of the picture of a button of the pad, or 0.
 fn pad_picture(button: u32) -> u16 {
     const PICTURES: [(u32, u16); 16] = [
         (pad::DPAD_UP, 384),
@@ -390,7 +391,10 @@ fn pad_picture(button: u32) -> u16 {
         (pad::RT, 411),
     ];
     let picture = PICTURES.iter().find(|(b, _)| *b == button);
-    picture.map_or(0, |&(_, number)| number)
+    let picture = picture.map(|&(_, number)| number);
+    picture
+        .or_else(|| grip_pictures::number(button))
+        .unwrap_or(0)
 }
 
 /// The window over the list of controls.

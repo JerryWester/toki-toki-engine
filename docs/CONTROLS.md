@@ -7,7 +7,9 @@ Input goes through two layers:
    is the layer you change, in the options or in `controls.cfg`. It is local to
    your machine and can change in the middle of a battle, also online.
    Pads go through gilrs, whose mapping table can be wrong for a pad on
-   Windows (`misnumbered_right_stick`). The log names the pad in use.
+   Windows (`misnumbered_right_stick`). It has no names for
+   [grip buttons](#grip-buttons), so `GRIPS` has their numbers for each pad.
+   The log names the pad in use.
 2. **Function to game** (`crates/toki-sim/src/pad.rs`). Each function has a fixed
    *pad* bit (`toki_sim::input::pad`), and only these bits go into `PlayerInput`,
    which is what rollback netcode sends. A `PadLayout`, the same for everyone,
@@ -93,7 +95,29 @@ have:
 
 Light and heavy stamina breaks in one press are at the end of the list, with a
 modifier that turns the attacks into them while it is held. The two have no
-controller button at first, and the modifier has no key either. Actions that the engine lacks are not listed.
+controller button at first, and the modifier has no key either. All three suit a
+[grip button](#grip-buttons). Actions that the engine lacks are not listed.
+
+## Grip buttons
+
+The buttons on the back of a controller can be bound like any other on the
+controller page. Nothing is on them at first. The menu calls them `L4`, `R4`,
+`L5` and `R5`, as on the Steam Deck:
+
+| Controller | L4, R4 | L5, R5 | What it needs |
+| --- | --- | --- | --- |
+| 8BitDo Ultimate 2 | L4, R4 beside the bumpers | PL, PR on the back | The Windows build and DInput mode: hold B and Home while turning it on. In XInput mode Windows does not see them. |
+
+The game has no pictures of these buttons, so the menu and the skill list show
+[our own drawings](../crates/toki-render/assets/buttons/README.md).
+
+Another controller needs its button numbers in `GRIPS` (`controls.rs`). The log
+shows the number of each such button when it is pressed.
+
+For the Steam Deck, and for any other controller that Steam knows, put a keyboard
+key on the grip button in Steam's controller layout for the engine, and bind that
+key on the keyboard page. Steam shows games a plain Xbox controller, so a grip
+button can't reach the engine as one.
 
 ## Skills
 
@@ -235,7 +259,7 @@ comment. Unknown lines are logged and skipped.
 ```
 # Game functions to pad buttons
 # (none, a/south, b/east, x/west, y/north, lb, rb, lt, rt, ls, rs,
-#  dpad_up/down/left/right, start, select, extra1..extra4)
+#  dpad_up/down/left/right, start, select, l4, r4, l5, r5, extra1..extra4)
 light = x
 heavy = y
 ki_blast = b

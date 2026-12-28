@@ -12,6 +12,7 @@ use toki_formats::ems::{Ems, Pose, Sprite, sort_sprites};
 use toki_sim::input::{buttons, pad};
 use toki_sim::{BattleWorld, ButtonMap, Fighter};
 
+use crate::grip_pictures;
 use crate::hud::{self, Align, HudPlace, HudText, SKILL_BUTTONS, Side};
 
 /// The base slides in up to this frame, and then stays at `SHOWN_FRAME`.
@@ -71,6 +72,8 @@ pub struct SkillPaletteArt {
     rows: [usize; 4],
     /// Where the name of each row goes.
     names: [usize; 4],
+    /// The textures of the grip buttons, which are not the game's.
+    grips: Vec<(u32, usize)>,
 }
 
 impl SkillPaletteArt {
@@ -98,11 +101,16 @@ impl SkillPaletteArt {
         Self::new(ems, textures)
     }
 
-    fn new(ems: Ems, textures: Vec<RgbaImage>) -> Result<Self, String> {
+    fn new(ems: Ems, mut textures: Vec<RgbaImage>) -> Result<Self, String> {
         let find = |name: &str| {
             ems.find(name)
                 .ok_or_else(|| format!("{}: no node {name}", Self::PATHS[0]))
         };
+        let mut grips = Vec::new();
+        for (button, _, image) in grip_pictures::all() {
+            grips.push((button, textures.len()));
+            textures.push(image);
+        }
         // The game's row 2 has the B button, and its row 4 the X button.
         Ok(Self {
             base: find("base_guide")?,
@@ -118,6 +126,7 @@ impl SkillPaletteArt {
                 find("sys_guide2")?,
                 find("sys_guide3")?,
             ],
+            grips,
             ems,
             textures,
         })
@@ -276,19 +285,46 @@ impl SkillPalette {
         for (row, &node) in self.rows.iter().zip(&self.art.rows) {
             let grey = if row.is_usable { 0.0 } else { 1.0 };
             let icon = ICONS.iter().find(|(button, _)| *button == row.button);
+            // Our own pictures take the place of one of the game's.
+            let (_, frame) = icon.unwrap_or(&ICONS[0]);
             let pose = Pose {
-                cell_frame: icon.map(|(_, frame)| frame + grey),
+                cell_frame: Some(frame + grey),
                 offset,
                 alpha,
                 ..Pose::at(grey)
             };
+            let start = all.len();
             self.art.ems.draw(node, &pose, &self.sizes, &mut all);
+            if icon.is_none()
+                && let Some(index) = self.button(node)
+            {
+                let mut grips = self.art.grips.iter();
+                match grips.find(|(button, _)| *button == row.button) {
+                    Some(&(_, texture)) => all[start + index].texture = Some(texture),
+                    None => _ = all.remove(start + index),
+                }
+            }
         }
         for corner in all.iter_mut().flat_map(|s| &mut s.corners) {
             *corner = hud::to_screen(*corner, Side::Right, size);
         }
         sort_sprites(&mut all);
         all
+    }
+
+    /// Which of the sprites of a row is its button: the one that looks
+    /// different with another picture.
+    fn button(&self, node: usize) -> Option<usize> {
+        let [one, other] = [ICONS[0], ICONS[1]].map(|(_, frame)| {
+            let mut sprites = Vec::new();
+            let pose = Pose {
+                cell_frame: Some(frame),
+                ..Pose::default()
+            };
+            self.art.ems.draw(node, &pose, &self.sizes, &mut sprites);
+            sprites
+        });
+        one.iter().zip(&other).position(|(one, other)| one != other)
     }
 
     /// The names of the skills.
@@ -315,11 +351,8 @@ impl SkillPalette {
                 has_outline: true,
             })
         };
-        self.rows
-            .iter()
-            .zip(&self.art.names)
-            .filter_map(line)
-            .collect()
+        let rows = self.rows.iter().zip(&self.art.names);
+        rows.filter_map(line).collect()
     }
 }
 

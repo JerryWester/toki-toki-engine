@@ -7,6 +7,7 @@ pub mod combo_counter;
 mod dialog;
 pub mod game_shader;
 pub mod gauge;
+pub mod grip_pictures;
 pub mod hud;
 pub mod hud_edge;
 pub mod hud_font;

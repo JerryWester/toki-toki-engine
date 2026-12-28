@@ -90,5 +90,5 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Alt`+`Enter` or `F11` | Switch between windowed and borderless fullscreen (native) |
 | `Esc` / Start | Pause menu: resume, restart, options, close the game (native) |
 
-Keys and gamepad buttons can be changed in the options of the pause menu, and
+Keys and gamepad buttons, [grip buttons](docs/CONTROLS.md#grip-buttons) included, can be changed in the options of the pause menu, and
 with the stamina-break assist in `controls.cfg`; see [docs/CONTROLS.md](docs/CONTROLS.md).
