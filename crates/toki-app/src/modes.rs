@@ -12,6 +12,10 @@ use winit::keyboard::KeyCode;
 
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
+use crate::quick_match::server_address;
+
+/// The matchmaking server, unless the player names another one.
+pub const DEFAULT_SERVER: &str = "127.0.0.1:7777";
 
 const TITLE: &str = "Mode Select";
 
@@ -39,6 +43,8 @@ enum Action {
     Player,
     Address,
     Connect,
+    QuickMatch,
+    Server,
 }
 
 struct Line {
@@ -87,11 +93,23 @@ const BATTLE: [Line; 2] = [
     ),
 ];
 
-const ONLINE: [Line; 1] = [line(
-    "Direct Connection",
-    "Fight a player whose IP address you know, as Goku against Vegeta.",
-    Action::Open(Page::Direct),
-)];
+const ONLINE: [Line; 3] = [
+    line(
+        "Quick Match",
+        "Choose a character and a stage, then fight whoever else is looking for a match.",
+        Action::QuickMatch,
+    ),
+    line(
+        "Direct Connection",
+        "Fight a player whose IP address you know, as Goku against Vegeta.",
+        Action::Open(Page::Direct),
+    ),
+    line(
+        "Matchmaking Server",
+        "The server that finds opponents for a quick match.",
+        Action::Server,
+    ),
+];
 
 const DIRECT: [Line; 3] = [
     line(
@@ -113,6 +131,7 @@ const DIRECT: [Line; 3] = [
 
 const TYPING: &str = "Type the address. On a controller, up and down change a digit, right adds one, left removes it.";
 const BAD_ADDRESS: &str = "That is not an IP address. One looks like 192.168.1.5.";
+const BAD_SERVER: &str = "That is no address of a server. One looks like 127.0.0.1:7777.";
 const PORT_TAKEN: &str =
     "Another program uses this player's port. Is the game open twice as the same player?";
 
@@ -137,13 +156,15 @@ impl Page {
 }
 
 /// What the player chose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
     /// On to the character select.
     Training,
     /// The same, for a match.
     Battle,
     Online(OnlineSettings),
+    /// The same as for training, but with the matchmaking server at this address.
+    QuickMatch(String),
     Options,
     CloseGame,
 }
@@ -158,6 +179,10 @@ pub struct ModeMenu {
     /// 0 or 1.
     player: usize,
     address: String,
+    /// The matchmaking server.
+    server: String,
+    /// It has yet to be saved.
+    is_server_new: bool,
     is_typing: bool,
     /// The arrow beside a value that was pushed last.
     pushed: Option<Pushed>,
@@ -168,13 +193,16 @@ pub struct ModeMenu {
 }
 
 impl ModeMenu {
-    pub fn new() -> Self {
+    /// `server` is the address of the matchmaking server.
+    pub fn new(server: String) -> Self {
         Self {
             page: Page::Modes,
             selected: 0,
             before: Vec::new(),
             player: 0,
             address: String::new(),
+            server,
+            is_server_new: false,
             is_typing: false,
             pushed: None,
             problem: None,
@@ -187,6 +215,11 @@ impl ModeMenu {
         std::mem::take(&mut self.sounds)
     }
 
+    /// The address of the matchmaking server, once after it was changed.
+    pub fn take_server(&mut self) -> Option<String> {
+        std::mem::take(&mut self.is_server_new).then(|| self.server.clone())
+    }
+
     fn line(&self) -> &'static Line {
         &self.page.lines()[self.selected]
     }
@@ -194,7 +227,10 @@ impl ModeMenu {
     fn value(&self, action: Action) -> Value {
         match action {
             Action::Player => Value::Choice(["1", "2"][self.player]),
-            Action::Address if self.is_typing => Value::Text(format!("{}_", self.address)),
+            Action::Address | Action::Server if self.is_typing && action == self.line().action => {
+                Value::Text(format!("{}_", self.text()))
+            }
+            Action::Server => Value::Text(self.server.clone()),
             Action::Address if self.address.is_empty() => Value::Text("This Computer".to_owned()),
             Action::Address => Value::Text(self.address.clone()),
             _ => Value::None,
@@ -217,7 +253,7 @@ impl ModeMenu {
         }
         Options {
             kind: match self.page {
-                Page::Direct => Kind::Values,
+                Page::Online | Page::Direct => Kind::Values,
                 _ => Kind::Pages,
             },
             title: Some(TITLE),
@@ -276,7 +312,7 @@ impl ModeMenu {
                     None
                 }
                 Press::Confirm | Press::Back => {
-                    self.is_typing = false;
+                    self.stop_typing();
                     self.sounds.push(MenuSound::Confirm);
                     None
                 }
@@ -341,7 +377,7 @@ impl ModeMenu {
         if self.is_typing && target == Target::Row(self.selected) {
             return None;
         }
-        self.is_typing = false;
+        self.stop_typing();
         // One click makes one sound.
         let sounds = self.sounds.len();
         self.hover(target);
@@ -387,11 +423,18 @@ impl ModeMenu {
                 self.change(1);
                 return None;
             }
-            Action::Address => {
+            Action::Address | Action::Server => {
                 self.is_typing = true;
                 None
             }
             Action::Connect => Some(Choice::Online(self.connect()?)),
+            Action::QuickMatch => {
+                let Some(server) = server_address(&self.server) else {
+                    self.problem = Some(BAD_SERVER);
+                    return None;
+                };
+                Some(Choice::QuickMatch(server))
+            }
             Action::Training => Some(Choice::Training),
             Action::Battle => Some(Choice::Battle),
             Action::Options => Some(Choice::Options),
@@ -414,25 +457,54 @@ impl ModeMenu {
         Some(settings)
     }
 
+    /// What the selected row lets one type.
+    fn text(&self) -> &str {
+        match self.line().action {
+            Action::Server => &self.server,
+            _ => &self.address,
+        }
+    }
+
+    fn text_mut(&mut self) -> &mut String {
+        match self.line().action {
+            Action::Server => &mut self.server,
+            _ => &mut self.address,
+        }
+    }
+
+    fn stop_typing(&mut self) {
+        if std::mem::take(&mut self.is_typing) && self.line().action == Action::Server {
+            if self.server.is_empty() {
+                self.server = DEFAULT_SERVER.to_owned();
+            }
+            self.is_server_new = true;
+        }
+    }
+
     fn type_text(&mut self, text: &str) {
-        let is_wanted = |c: &char| c.is_ascii_hexdigit() || ".:[]".contains(*c);
-        let room = LONGEST_ADDRESS.saturating_sub(self.address.len());
-        self.address
-            .extend(text.chars().filter(is_wanted).take(room));
+        // A server can have a name.
+        let is_server = self.line().action == Action::Server;
+        let is_wanted = |c: &char| match is_server {
+            true => c.is_ascii_alphanumeric() || ".:[]-_".contains(*c),
+            false => c.is_ascii_hexdigit() || ".:[]".contains(*c),
+        };
+        let address = self.text_mut();
+        let room = LONGEST_ADDRESS.saturating_sub(address.len());
+        address.extend(text.chars().filter(is_wanted).take(room));
     }
 
     fn remove_character(&mut self) -> Option<Choice> {
-        self.address.pop();
+        self.text_mut().pop();
         None
     }
 
     /// Changes the last character to the next one that a pad can choose.
     fn turn_character(&mut self, by: i32) -> Option<Choice> {
         let all = PAD_CHARACTERS.len() as i32;
-        let last = self.address.pop().and_then(|c| PAD_CHARACTERS.find(c));
+        let address = self.text_mut();
+        let last = address.pop().and_then(|c| PAD_CHARACTERS.find(c));
         let next = last.map_or(0, |at| (at as i32 + by).rem_euclid(all));
-        self.address
-            .extend(PAD_CHARACTERS.chars().nth(next as usize));
+        address.extend(PAD_CHARACTERS.chars().nth(next as usize));
         None
     }
 }
@@ -458,20 +530,20 @@ mod tests {
 
     /// The page of the direct connection.
     fn direct() -> ModeMenu {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(DEFAULT_SERVER.to_owned());
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::Enter);
         tap(&mut menu, KeyCode::KeyS);
-        for _ in 0..2 {
-            assert_eq!(tap(&mut menu, KeyCode::Enter), None);
-        }
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        tap(&mut menu, KeyCode::KeyS);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         assert_eq!(menu.page, Page::Direct);
         menu
     }
 
     #[test]
     fn every_mode_can_be_chosen() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(DEFAULT_SERVER.to_owned());
         let mut chosen = Vec::new();
         for _ in 0..MODES.len() {
             chosen.push(tap(&mut menu, KeyCode::Enter));
@@ -492,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_match_can_be_offline() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(DEFAULT_SERVER.to_owned());
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::Battle));
@@ -502,7 +574,7 @@ mod tests {
     fn pages_go_back_to_where_they_were_opened() {
         let mut menu = direct();
         menu.take_sounds();
-        for (page, selected) in [(Page::Online, 0), (Page::Battle, 1), (Page::Modes, 1)] {
+        for (page, selected) in [(Page::Online, 1), (Page::Battle, 1), (Page::Modes, 1)] {
             tap(&mut menu, KeyCode::Escape);
             assert_eq!((menu.page, menu.selected), (page, selected));
             assert_eq!(menu.take_sounds(), [MenuSound::Cancel]);
@@ -534,6 +606,35 @@ mod tests {
             OnlineSettings::direct(menu.player, &menu.address),
             Some(settings)
         );
+    }
+
+    #[test]
+    fn the_server_can_be_changed() {
+        let mut menu = direct();
+        tap(&mut menu, KeyCode::Escape);
+        tap(&mut menu, KeyCode::KeyW);
+        let choice = tap(&mut menu, KeyCode::Enter);
+        assert_eq!(choice, Some(Choice::QuickMatch(DEFAULT_SERVER.to_owned())));
+        tap(&mut menu, KeyCode::KeyW);
+        tap(&mut menu, KeyCode::Enter);
+        for _ in 0..DEFAULT_SERVER.len() {
+            tap(&mut menu, KeyCode::Backspace);
+        }
+        type_all(&mut menu, "my-server.org");
+        assert_eq!(menu.take_server(), None);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(menu.take_server(), Some("my-server.org".to_owned()));
+        assert_eq!(menu.take_server(), None);
+        tap(&mut menu, KeyCode::KeyS);
+        let wanted = Choice::QuickMatch("my-server.org:7777".to_owned());
+        assert_eq!(tap(&mut menu, KeyCode::Enter), Some(wanted));
+        // Nothing at all means the default.
+        menu.selected = 2;
+        menu.server = "x".to_owned();
+        for key in [KeyCode::Enter, KeyCode::Backspace, KeyCode::Enter] {
+            tap(&mut menu, key);
+        }
+        assert_eq!(menu.server, DEFAULT_SERVER);
     }
 
     #[test]
@@ -573,7 +674,7 @@ mod tests {
 
     #[test]
     fn the_mouse_works_every_row() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(DEFAULT_SERVER.to_owned());
         let at = |menu: &ModeMenu, row| {
             let mut options = menu.options();
             options.selected = row;
@@ -623,7 +724,7 @@ mod tests {
                 );
             }
         }
-        for text in [TYPING, BAD_ADDRESS, PORT_TAKEN] {
+        for text in [TYPING, BAD_ADDRESS, BAD_SERVER, PORT_TAKEN] {
             assert!(text.len() <= 100, "{text}");
         }
     }

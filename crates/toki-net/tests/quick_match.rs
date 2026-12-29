@@ -1,0 +1,180 @@
+//! Two games, a matchmaking server and real UDP on this machine.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use toki_matchmaker::socket;
+use toki_net::{
+    Chosen, Connection, Controls, Lobby, MatchSetup, Progress, Search, SessionConfig, Status,
+};
+use toki_sim::scenario::{ScriptedInputs, demo_world};
+use toki_sim::{BattleWorld, Simulation};
+
+/// Starts a server on a free port.
+fn server(address: &str) -> std::io::Result<SocketAddr> {
+    let socket = socket::bind(address.parse().unwrap())?;
+    let place = socket.local_addr()?;
+    std::thread::spawn(move || toki_matchmaker::serve(&[socket]));
+    Ok(place)
+}
+
+fn wait<T>(seconds: u64, mut step: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(done) = step() {
+            return done;
+        }
+        assert!(start.elapsed().as_secs() < seconds, "nothing happened");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Lets two players find each other. Player 1 comes first.
+fn meet(server: SocketAddr) -> [Connection; 2] {
+    let search = || Search::new(&server.to_string(), 5).unwrap();
+    let mut searches = [search(), search()];
+    let mut found = [None, None];
+    wait(20, || {
+        for (search, found) in searches.iter_mut().zip(&mut found) {
+            if found.is_none() {
+                *found = search.update();
+            } else if let Some(connection) = found {
+                connection.update();
+            }
+        }
+        found.iter().all(Option::is_some).then_some(())
+    });
+    let mut found = found.map(Option::unwrap);
+    found.sort_by_key(Connection::player);
+    assert_eq!(found.each_ref().map(Connection::player), [0, 1]);
+    found
+}
+
+fn chosen(character: &str, stage: &str, seed_share: u32) -> Chosen {
+    Chosen {
+        character: character.to_owned(),
+        costume: 1,
+        preset: 2,
+        stage: stage.to_owned(),
+        seed_share,
+    }
+}
+
+/// Plays a short match over the connections.
+fn fight(connections: &mut [Connection; 2]) {
+    let stages = ["BFten", "BFkoh"];
+    for (p, connection) in connections.iter_mut().enumerate() {
+        assert_eq!(connection.agreed(), None);
+        connection.choose(chosen(["GOK", "VGT"][p], stages[p], 77 + p as u32));
+    }
+    let agreed = wait(5, || {
+        let all = connections.each_mut().map(|c| {
+            assert!(c.update());
+            c.agreed()
+        });
+        let [Some(a), Some(b)] = all else { return None };
+        Some([a, b])
+    });
+    assert_eq!(agreed[0], agreed[1]);
+    assert_eq!(agreed[0].chosen[1].character, "VGT");
+    assert_eq!(agreed[0].stage(), stages[agreed[0].stage_of]);
+
+    let mut worlds: [BattleWorld; 2] = [demo_world(false), demo_world(false)];
+    let lobby = |p: usize| {
+        let setup = MatchSetup {
+            player: p,
+            stage: agreed[p].stage().to_owned(),
+            controls: Controls::default(),
+            seed_share: agreed[p].chosen[p].seed_share,
+        };
+        Lobby::new(connections[p].transport(), setup)
+    };
+    let mut lobbies = [lobby(0), lobby(1)];
+    let ready = |lobbies: &mut [Lobby; 2]| {
+        let all = lobbies.each_mut().map(|l| l.poll().unwrap());
+        (all == [true; 2]).then_some(())
+    };
+    wait(5, || ready(&mut lobbies));
+    let [a, b] = lobbies;
+    let mut sessions = [
+        a.start(&mut worlds[0], SessionConfig::default()).unwrap(),
+        b.start(&mut worlds[1], SessionConfig::default()).unwrap(),
+    ];
+    let mut script = ScriptedInputs::new(1, 2);
+    let script: Vec<_> = (0..400).map(|_| script.next_tick()).collect();
+    let mut ticks = [0; 2];
+    wait(30, || {
+        for p in 0..2 {
+            connections[p].update();
+            // At the end, nobody presses anything, until all is settled.
+            if ticks[p] < 450 {
+                let input = script.get(ticks[p]).map(|t| t[p]).unwrap_or_default();
+                let progress = sessions[p].advance(&mut worlds[p], input);
+                ticks[p] += usize::from(progress == Progress::Stepped);
+            }
+        }
+        (ticks == [450; 2]).then_some(())
+    });
+    assert_eq!(worlds[0].checksum(), worlds[1].checksum());
+}
+
+#[test]
+fn two_players_meet_fight_and_fight_again() {
+    let mut players = meet(server("127.0.0.1:0").unwrap());
+    fight(&mut players);
+    // One alone gets no rematch.
+    players[0].ask_for_rematch();
+    for _ in 0..200 {
+        for player in &mut players {
+            assert!(player.update());
+            assert!(!player.begin_rematch());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    players[1].ask_for_rematch();
+    let mut has_begun = [false; 2];
+    wait(5, || {
+        for (player, has_begun) in players.iter_mut().zip(&mut has_begun) {
+            player.update();
+            *has_begun |= player.begin_rematch();
+        }
+        has_begun.iter().all(|b| *b).then_some(())
+    });
+    fight(&mut players);
+
+    let [mut stays, leaves] = players;
+    drop(leaves);
+    wait(5, || (!stays.update()).then_some(()));
+}
+
+#[test]
+fn ipv6_is_preferred() {
+    let Ok(server) = server("[::1]:0") else {
+        eprintln!("no IPv6 on this machine");
+        return;
+    };
+    let players = meet(server);
+    assert!(players.iter().all(|p| p.peer().is_ipv6()));
+}
+
+#[test]
+fn a_search_says_how_it_goes() {
+    let place = server("127.0.0.1:0").unwrap().to_string();
+    let mut one = Search::new(&place, 1).unwrap();
+    assert_eq!(one.status(), Status::Asking);
+    let mut until = |search: &mut Search, wanted| {
+        wait(10, || {
+            assert!(search.update().is_none());
+            one.update();
+            (search.status() == wanted).then_some(())
+        });
+    };
+    let mut other = Search::new(&place, 2).unwrap();
+    until(&mut other, Status::OnlyOtherBuilds);
+    // Nobody listens there.
+    let mut lost = Search::new("127.0.0.1:9", 1).unwrap();
+    until(&mut lost, Status::NoServer);
+    let mut typo = Search::new("not a server", 1).unwrap();
+    until(&mut typo, Status::BadAddress);
+}

@@ -360,7 +360,10 @@ impl MenuMotion {
         let hints = page.map(|page| (page.name(), page.hints().to_vec()));
         self.hints.update(hints, |a, b| a.0 == b.0, seconds);
 
-        let dialog = options.and_then(|options| options.dialog);
+        let dialog = match page {
+            Some(Page::Window(window)) => Some(window.dialog),
+            _ => options.and_then(|options| options.dialog),
+        };
         let answer = |layer: &Layer<Dialog>| layer.shown.as_ref().map(|(d, _)| d.answer);
         let before = answer(&self.dialog);
         self.dialog.update(dialog, |a, b| a.text == b.text, seconds);
@@ -609,7 +612,11 @@ mod tests {
         let asking = |text, answer| {
             let mut page = options("One");
             if let Page::Options(options) = &mut page {
-                options.dialog = Some(Dialog { text, answer });
+                options.dialog = Some(Dialog {
+                    text,
+                    answer,
+                    is_waiting: answer.is_none(),
+                });
             }
             page
         };

@@ -41,6 +41,7 @@ env_logger.workspace = true
 jiff = "1"
 pollster.workspace = true
 # The browser build joins once there is a WebRTC transport.
+toki-matchmaker.workspace = true
 toki-net.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

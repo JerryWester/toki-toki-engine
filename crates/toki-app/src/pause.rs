@@ -76,6 +76,8 @@ impl Press {
 pub enum Choice {
     Resume,
     Restart,
+    /// Another match against the same player, if they want it too.
+    Rematch,
     Training,
     Options,
     /// Back to choosing characters and a stage.
@@ -90,6 +92,9 @@ pub enum Choice {
 pub struct Offer {
     /// The battle can start over.
     pub can_restart: bool,
+    /// Whether there is another player, and if so, whether they are still there
+    /// for a rematch.
+    pub rematch: Option<bool>,
     /// It has training settings.
     pub is_training: bool,
     /// One can go back to the character select, and to the mode select.
@@ -152,6 +157,12 @@ impl PauseMenu {
     /// What to do after a battle: the same, but there is nothing to go back to.
     pub fn after_battle(offer: Offer, settings: &Settings) -> Self {
         let mut menu = Self::new(offer, settings);
+        if let Some(is_on) = offer.rematch {
+            let label = "Rematch";
+            menu.items
+                .insert(0, (Choice::Rematch, MenuItem { label, is_on }));
+            menu.selected = usize::from(!is_on);
+        }
         menu.items.retain(|(choice, _)| match choice {
             Choice::Resume => false,
             Choice::Restart => offer.can_restart,
@@ -192,10 +203,13 @@ impl PauseMenu {
         self.items.len()
     }
 
-    pub fn set_can_restart(&mut self, can_restart: bool) {
+    /// Takes over what changed behind the open menu.
+    pub fn set_offer(&mut self, offer: Offer) {
         for (choice, item) in &mut self.items {
-            if matches!(choice, Choice::Restart | Choice::Training) {
-                item.is_on = can_restart;
+            match choice {
+                Choice::Restart | Choice::Training => item.is_on = offer.can_restart,
+                Choice::Rematch => item.is_on = offer.rematch == Some(true),
+                _ => {}
             }
         }
     }
@@ -603,7 +617,10 @@ mod tests {
         menu.hover(Some(0));
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(menu.selected, 3);
-        menu.set_can_restart(true);
+        menu.set_offer(Offer {
+            can_restart: true,
+            ..Default::default()
+        });
         for selected in [2, 1] {
             tap(&mut menu, KeyCode::KeyW);
             assert_eq!(menu.selected, selected);

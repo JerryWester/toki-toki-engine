@@ -9,6 +9,10 @@ This is not how Xenoverse 2 does it (one machine hosts the battle there).
 
 ## Try it
 
+For a match against whoever is searching, see
+[MATCHMAKING.md](MATCHMAKING.md). This page is about the battle itself and the
+direct connection.
+
 In the mode select, choose Battle, Online, Direct Connection. One of you is
 player 1 and the other is player 2, and each enters the other's address. An
 empty address means a second window on the same computer. The same goes with
@@ -89,5 +93,7 @@ bit-identical to the same inputs played offline.
 - **Web.** The browser needs a WebRTC transport (`matchbox_socket`) and a
   signaling server where the two players find each other.
 - **Different game files.** Two players with different (modded) `data.cpk`
-  files connect and then desync; the lobby does not compare the files.
-- Menus, matchmaking, rematches, rejoining after a disconnect, spectators.
+  files connect directly and then desync; the lobby does not compare the files.
+  The matchmaking does.
+- Characters and stages, a rematch and a clear end for the direct connection.
+- Rejoining after a disconnect, spectators.

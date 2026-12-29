@@ -116,7 +116,7 @@ impl Fighter {
     }
 }
 
-/// A battle to load: the player, the opponent and the stage.
+/// A battle to load: the player, the opponent if one was chosen, and the stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub fighters: Vec<Fighter>,
@@ -357,6 +357,8 @@ struct SongList {
 pub struct SelectMenu {
     roster: Arc<Roster>,
     step: Step,
+    /// Whether the player chooses the opponent too.
+    has_opponent: bool,
     /// The choices of the player and of the opponent.
     fighters: [(Grid, usize); 2],
     stage: Grid,
@@ -377,6 +379,7 @@ impl SelectMenu {
         let fighter = (Grid::new(roster.slots.len(), CHARACTER_COLUMNS), 0);
         Self {
             step: Step::Fighter(0),
+            has_opponent: true,
             fighters: [fighter; 2],
             stage: Grid::new(roster.stages.len(), STAGE_COLUMNS),
             shows_skills: false,
@@ -393,7 +396,8 @@ impl SelectMenu {
     }
 
     /// Opens the screens again, with the last choices.
-    pub fn reopen(&mut self) {
+    pub fn reopen(&mut self, has_opponent: bool) {
+        self.has_opponent = has_opponent;
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
@@ -686,17 +690,17 @@ impl SelectMenu {
             self.voice = voices.get(random % voices.len().max(1)).copied();
         }
         match self.step {
-            Step::Fighter(0) => self.step = Step::Fighter(1),
+            Step::Fighter(0) if self.has_opponent => self.step = Step::Fighter(1),
             Step::Fighter(_) => {
                 self.shows_skills = false;
                 self.step = Step::Stage;
             }
             Step::Stage => {
+                let sides = if self.has_opponent { 2 } else { 1 };
                 return Some(Match {
-                    fighters: vec![
-                        self.chosen(0).fighter.clone(),
-                        self.chosen(1).fighter.clone(),
-                    ],
+                    fighters: (0..sides)
+                        .map(|side| self.chosen(side).fighter.clone())
+                        .collect(),
                     stage: self.roster.stages[self.stage.selected].0.to_owned(),
                     music: (self.song.checked_sub(1)).map(|song| self.roster.songs[song].0),
                 });
@@ -710,7 +714,7 @@ impl SelectMenu {
             // The game goes back to the lobby.
             Step::Fighter(0) => self.is_left = true,
             Step::Fighter(_) => self.step = Step::Fighter(0),
-            Step::Stage => self.step = Step::Fighter(1),
+            Step::Stage => self.step = Step::Fighter(usize::from(self.has_opponent)),
         }
         self.sounds.push(MenuSound::Cancel);
     }
@@ -885,8 +889,24 @@ mod tests {
         assert_eq!(result.stage, "BFkoh");
         let sounds = menu.take_sounds();
         assert_eq!(sounds.last(), Some(&MenuSound::Confirm));
-        menu.reopen();
+        menu.reopen(true);
         assert_eq!(menu.fighters[0].1, 1);
+    }
+
+    #[test]
+    fn online_everybody_chooses_only_for_themselves() {
+        let mut menu = menu(4);
+        menu.reopen(false);
+        menu.press(Press::Down);
+        assert_eq!(menu.press(Press::Confirm), None);
+        assert_eq!(menu.step, Step::Stage);
+        menu.press(Press::Back);
+        assert_eq!(menu.step, Step::Fighter(0));
+        menu.press(Press::Confirm);
+        let result = menu.press(Press::Confirm).unwrap();
+        assert_eq!(result.fighters, [Fighter::new("C01", 0)]);
+        // The search can be cancelled, and the stage is still being chosen.
+        assert_eq!(menu.step, Step::Stage);
     }
 
     #[test]

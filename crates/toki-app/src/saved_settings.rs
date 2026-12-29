@@ -11,6 +11,9 @@ use crate::controls::ControlSettings;
 
 const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
 
+/// The name of the matchmaking server's address, which the mode select changes.
+pub const SERVER: &str = "matchmaking_server";
+
 /// The lines `name = value`, in the order they were first saved. Names that
 /// this version does not know stay, for a newer one that does.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -43,6 +46,13 @@ impl SavedSettings {
         HEADER.to_owned() + &lines.collect::<String>()
     }
 
+    /// The matchmaking server.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn server(&self) -> Option<&str> {
+        let (_, value) = self.0.iter().find(|(name, _)| name == SERVER)?;
+        Some(value)
+    }
+
     /// Puts these settings over the given ones. Returns one message per
     /// setting it could not use.
     pub fn apply(&self, controls: &mut ControlSettings, volumes: &mut Volumes) -> Vec<String> {
@@ -52,6 +62,8 @@ impl SavedSettings {
                 "music_volume" => &mut volumes.music,
                 "sfx_volume" => &mut volumes.effects,
                 "voice_volume" => &mut volumes.voices,
+                // Neither a control nor a volume.
+                SERVER => continue,
                 _ => {
                     errors.extend(
                         controls
@@ -223,6 +235,14 @@ mod tests {
         let (back, errors) = read(&saved.to_text());
         let left = back.changes_since(&Settings::default());
         assert_eq!((left, errors), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_server_is_no_unknown_setting() {
+        let text = "matchmaking_server = [2001:db8::1]:7777\n";
+        assert_eq!(read(text), (Settings::default(), vec![]));
+        let saved = SavedSettings::parse(text);
+        assert_eq!(saved.server(), Some("[2001:db8::1]:7777"));
     }
 
     #[test]

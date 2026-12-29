@@ -301,6 +301,8 @@ pub struct Dialog {
     pub text: &'static str,
     /// The selected one.
     pub answer: Option<Answer>,
+    /// Shows the ring of light, if there is no question.
+    pub is_waiting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
