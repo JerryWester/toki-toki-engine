@@ -38,6 +38,11 @@ toki-toki-engine/
 ### Downloadable content
 The character and stage select offers the downloadable characters, costumes and stages that you own on Steam. For that, sign in to Steam's store in a browser, open <https://store.steampowered.com/dynamicstore/userdata/>, and save the page beside `data.cpk`, under any name that ends in `.json`, `.txt` or `.html`. The engine reads only which packs of the game are in it, and sends nothing anywhere. The page lists everything on your account, so don't share it. Without it, only the base game is offered.
 
+### Created characters
+"Create Character" in the mode select makes characters of your own: race and gender, name and voice, body, face, colors, equipment, skills and attribute points, on pages beside each other. The first place of the character select switches between the game's characters and yours.
+
+Each one is an `.excac` file, the format that the Xenoverse 2 Save Editor exports, in `%APPDATA%\toki-toki-engine\characters` (Linux: `~/.config/toki-toki-engine/characters`). To bring in a character from the game, export it with the save editor and drop the file on that menu, or copy it to the folder. `TOKI_CHARACTERS` names another folder. There is no limit to how many you can have. Loading a character that was made here into the real game has not been tried. They need `data1.cpk`, and can't be used online yet.
+
 ### Run native desktop build
 Starts with the mode select: training or a battle against the computer, which go on to the game's character and stage select, or a battle against another player ([docs/MATCHMAKING.md](docs/MATCHMAKING.md), [docs/NETCODE.md](docs/NETCODE.md)). Everything is read directly from `orig/data.cpk` and `orig/data1.cpk` in place (without unpacking). Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the menus and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
 ```bash

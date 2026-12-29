@@ -2235,6 +2235,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     renderer.reset_vfx_for_stage(&bundle.stage.code, bundle.stage_vfx_id);
     if let Some(art) = &bundle.gauge_art {
+        #[cfg(target_arch = "wasm32")]
+        let art = art.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut art = art.clone();
         #[cfg(not(target_arch = "wasm32"))]
         for (fighter, shot) in &bundle.portraits {

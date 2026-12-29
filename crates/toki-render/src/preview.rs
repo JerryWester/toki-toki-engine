@@ -166,6 +166,7 @@ impl Preview {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         device: &wgpu::Device,
@@ -329,7 +330,7 @@ pub(crate) fn new_picture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: format,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[format.remove_srgb_suffix()],
         texture_binding_view_dimension: None,

@@ -414,8 +414,9 @@ mod tests {
         put(&mut d, o, 9);
         d[o + 4..o + 7].copy_from_slice(b"ABC");
         put(&mut d, o + 0x10, 3);
-        let spec = chara_model_spec(&d, "ABC").unwrap();
-        assert_eq!(spec, Some(CharaModelSpec { id: 9, size: 3 }));
+        d[o + 0x17] = 200;
+        let spec = chara_model_spec(&d, "ABC").unwrap().unwrap();
+        assert_eq!((spec.id, spec.size, spec.portrait), (9, 3, 200));
         assert_eq!(chara_model_spec(&d, "XYZ").unwrap(), None);
         assert_eq!(chara_model_code(&d, 9).unwrap().as_deref(), Some("ABC"));
         assert_eq!(chara_model_code(&d, 8).unwrap(), None);

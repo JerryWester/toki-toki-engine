@@ -58,7 +58,7 @@ shows the character and stage select instead, after these presses: as above, q a
 --modes shows the mode select and the options behind it, with presses as in --menu.
 --creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
 --menu, and q and e for LB and RB. TEXT in brackets is typed.
---fighters CODE:COSTUME,CODE:COSTUME picks who fights, and
+--fighters CODE:COSTUME,CODE:COSTUME picks who fights, CODE:COSTUME:PRESET another of its skill sets, and
 FILE.excac:PRESET a created character. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
@@ -144,13 +144,18 @@ fn select_press(letter: char) -> Option<select::Press> {
 
 fn fighter(text: &str) -> Result<Fighter, Error> {
     // A path may have a colon of its own.
-    let number = |(code, number): (_, &str)| Some((code, number.parse::<u32>().ok()?));
-    let (code, costume) = text.rsplit_once(':').and_then(number).unwrap_or((text, 0));
-    if !code.ends_with(".excac") {
-        return Ok(Fighter::new(code, costume));
+    if let Some(end) = text.find(".excac") {
+        let (path, preset) = text.split_at(end + ".excac".len());
+        let preset = preset.strip_prefix(':').map_or(Ok(0), str::parse)?;
+        let character = Character::parse(&std::fs::read(path)?)?;
+        return Ok(Fighter::created(Arc::new(character), preset));
     }
-    let character = Character::parse(&std::fs::read(code)?)?;
-    Ok(Fighter::created(Arc::new(character), costume as usize))
+    let mut parts = text.split(':');
+    let code = parts.next().unwrap_or_default();
+    let mut number = || parts.next().map_or(Ok(0), str::parse);
+    let mut fighter = Fighter::new(code, number()?);
+    fighter.preset = number()?;
+    Ok(fighter)
 }
 
 /// What the menus need: the renderer with their art, and what can be chosen.
@@ -469,6 +474,17 @@ fn place_target(world: &mut BattleWorld, distance: f32) {
     target.facing = -ahead;
 }
 
+/// Says which form each fighter is in now, if that has changed since `forms`.
+fn log_forms(world: &BattleWorld, forms: &mut Vec<Option<(i16, Option<u32>)>>) {
+    let now = world.fighters.iter();
+    let now = now.map(|f| f.form().map(|form| (form.kind(), form.part_set())));
+    let now: Vec<_> = now.collect();
+    if now != *forms {
+        log::info!("tick {}: forms (kind, part set) {now:?}", world.tick);
+        *forms = now;
+    }
+}
+
 /// Once a second, what the fighters do that a computer plays.
 fn log_cpus(world: &BattleWorld) {
     if !world.tick.is_multiple_of(60) {
@@ -508,6 +524,7 @@ fn record(
     sound.begin(bundle.sounds.clone());
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut samples = Vec::new();
+    let mut forms = Vec::new();
     let mut ticks = 0;
     let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
     let steps = o
@@ -527,6 +544,7 @@ fn record(
         step.tick(&mut world, input);
         if world.tick != before {
             log_cpus(&world);
+            log_forms(&world, &mut forms);
             cameras.update(&world, &CameraStick::default());
         }
         let mut camera = BattleCamera::default();
@@ -636,6 +654,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut ticks = 0;
     let mut slow_from = None;
+    let mut forms = Vec::new();
     for step in &o.script {
         step.begin(&mut world);
         for _ in 0..step.frames {
@@ -653,6 +672,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             renderer.set_mouths(&mouths);
             if world.tick != before {
                 log_cpus(&world);
+                log_forms(&world, &mut forms);
                 cameras.update(&world, &CameraStick::default());
                 slow_from = from;
             }

@@ -12,6 +12,7 @@ use toki_formats::ai::{
     AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRules, AiSettings, COMMON_RULES_PATH,
 };
 use toki_formats::aur::AurFile;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::avatar::voice_code;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
@@ -30,6 +31,7 @@ use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::chara_stats::{stat_chart, super_soul_text};
 use toki_formats::collision::layer;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
@@ -41,6 +43,7 @@ use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
 use toki_formats::nav::{NavMesh, nav_path};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::owned_dlc::OwnedDlc;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::{PORTRAIT_PATH, PortraitShot};
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
@@ -138,6 +141,7 @@ pub struct BattleBundle {
     /// the numbers alone.
     pub gauge_art: Option<GaugeArt>,
     /// How to take the pictures that the bars show of created characters.
+    #[cfg(not(target_arch = "wasm32"))]
     pub portraits: Vec<(u32, PortraitShot)>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
@@ -163,6 +167,7 @@ pub struct Created {
     pub voice: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn created(fighters: &[Fighter], wardrobe: &Wardrobe) -> Vec<(u32, Created)> {
     let created = |(id, fighter): (u32, &Fighter)| {
         let character = fighter.created.as_ref()?;
@@ -1305,7 +1310,7 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
 
     let table = read(&cpk, SelectTable::PATH)?;
     let table = SelectTable::parse(&table).map_err(|e| format!("{}: {e}", SelectTable::PATH))?;
-    // Created characters are not in the engine.
+    // Created characters come from the player's folder instead.
     let owned = owned_dlc(cpk_path);
     let models = read(&cpk, CHARA_MODEL_PATH)?;
     let table = table.filtered(|c| {
@@ -1661,7 +1666,6 @@ pub async fn load_battle_from_web_file(
         skill_vfx: vfx.skills,
         // The page only has `data.cpk`, which lacks the UI.
         gauge_art: None,
-        portraits: Vec::new(),
         lock_cursor_art: None,
         combo_counter_art: None,
         demo_text_art: None,
