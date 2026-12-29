@@ -36,6 +36,7 @@ use crate::damage::{
     JUST_GUARD_INVINCIBLE_FRAMES, JUST_GUARD_KI_BONUS, adjust_damage_reaction_flags,
 };
 use crate::fighter::Fighter;
+use crate::forms::FormContext;
 use crate::grab::{end_state as grab_end, step_flags as grab_step};
 use crate::input::buttons as btn;
 use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
@@ -411,6 +412,7 @@ pub(crate) struct ActivatorContext {
     pub shot_live: bool,
     /// `Mob +0x64 & 1`.
     pub ki_blast_ready: bool,
+    pub form: FormContext,
 }
 
 /// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
@@ -461,9 +463,11 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
     if bits & 0x2000000 != 0 && ctx.stamina_broken {
         return false;
     }
-    // Base form: 0x80 holds, 0x100 does not; both together are ignored.
-    if bits & 0x180 == 0x100 {
-        return false;
+    // Only while not transformed, or only while so; both together are ignored.
+    match bits & 0x180 {
+        0x80 if ctx.form.kind.is_some() => return false,
+        0x100 if !ctx.form.allows_next() => return false,
+        _ => {}
     }
     if bits & 0x400000 != 0 && ctx.to_target.is_none() {
         return false;
@@ -795,6 +799,7 @@ impl Fighter {
         let turned = self.turn_to_root();
         self.mob_action.set_in_air(self.in_air());
         self.mob_action.start_action(action_id);
+        self.set_action_rate(1.0);
         if turned {
             self.mob_action.skip_blend();
         }
@@ -1211,11 +1216,16 @@ impl Fighter {
     }
 
     fn idle_id(&self) -> i32 {
-        if self.in_air() {
-            cmn::IDLE_AIR
-        } else {
-            cmn::IDLE_GROUND
-        }
+        self.idle_of(self.in_air())
+    }
+
+    /// `Mob::PlayAction`: some transformations stand and hover their own way.
+    fn idle_of(&self, in_air: bool) -> i32 {
+        let usual = pick([cmn::IDLE_GROUND, cmn::IDLE_AIR], in_air);
+        let own = self.form().and_then(|form| form.idles());
+        own.map(|ids| pick(ids, in_air))
+            .filter(|id| self.has_share_action(*id))
+            .unwrap_or(usual)
     }
 
     /// Whether share action `id` is playing and has run out.
@@ -1256,7 +1266,8 @@ impl Fighter {
                 && ki_cost == 0
                 && entry.cost_44() <= 0.0
             {
-                MobStats::add_ki(&mut self.ki, self.max_ki, self.stats.ki_gain_rate);
+                let gain = self.ki_gain_rate();
+                MobStats::add_ki(&mut self.ki, self.max_ki, gain);
             }
         }
         self.change_state(MobStateId::Skill);
@@ -1508,11 +1519,11 @@ impl Fighter {
             self.play(if tilted {
                 cmn::JUMP + jump::LAND
             } else {
-                cmn::IDLE_GROUND
+                self.idle_of(false)
             });
         } else if !self.in_air() && !on_ground {
             self.set_airborne();
-            self.play(cmn::IDLE_AIR);
+            self.play(self.idle_of(true));
         }
     }
 
@@ -1531,9 +1542,11 @@ impl Fighter {
                 self.state.pending_end_bac = end;
             }
         }
-        if bac == cmn::IDLE_AIR {
-            // The pitch the body is on its way to: `Mob +0x1cbc`.
-            bac = self.hover_id(self.pitch_to);
+        if bac == self.idle_of(true) {
+            if bac == cmn::IDLE_AIR {
+                // The pitch the body is on its way to: `Mob +0x1cbc`.
+                bac = self.hover_id(self.pitch_to);
+            }
             self.set_airborne();
         }
         if bac != self.cur_action() {
@@ -2021,7 +2034,7 @@ impl Fighter {
                 }
             }
         }
-        self.mob_action.set_anim_speed(speed);
+        self.set_action_rate(speed);
         if self.is_step_action() && self.target_in_range() {
             self.face_target(true, true);
         } else {
@@ -3562,6 +3575,7 @@ mod tests {
             shot_caught: false,
             shot_live: false,
             ki_blast_ready: false,
+            form: FormContext::default(),
         };
         let (touching, near, far) = (at(1.0), at(3.0), at(30.0));
         assert!(activator_conditions_allow(0, &far));

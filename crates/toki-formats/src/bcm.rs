@@ -124,6 +124,11 @@ pub struct BcmEntry {
     pub ki_limit: i16,
     /// `+0x60`: IEEE-754 f32 bits of health-ratio threshold (`Mob::vf57`, `m_healthRate60`).
     pub health_rate_bits: u32,
+    /// `+0x64`: the stage of a transformation that the entry starts, from 0
+    /// (`m_formLevel64`).
+    pub form_stage: i16,
+    /// `+0x66`: the only transformation it works in, or -1 (`m_form66`).
+    pub form: i16,
     pub extra_flags: u8,
     /// `+0x6C`: `1` = created characters only, `2..=9` = models `0x64..=0x6B`.
     pub model: u8,
@@ -235,6 +240,8 @@ impl BcmFile {
                 stamina_cost: u32_at(d, o + 0x54)?,
                 ki_limit: i16_at(d, o + 0x5C)?,
                 health_rate_bits: u32_at(d, o + 0x60)?,
+                form_stage: i16_at(d, o + 0x64)?,
+                form: i16_at(d, o + 0x66)?,
                 extra_flags: u8_at(d, o + 0x68)?,
                 model: u8_at(d, o + 0x6C)?,
             });

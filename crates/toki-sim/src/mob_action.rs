@@ -41,7 +41,7 @@ use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::power_up::PowerUps;
-use toki_formats::skill::SkillAsset;
+use toki_formats::skill::{SkillAsset, Transformation};
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
@@ -280,6 +280,8 @@ pub struct SkillInfo {
     pub ai_kind: i16,
     /// The power-up that it gives (`toki_formats::power_up`).
     pub power_up: Option<i32>,
+    /// What it turns its user into.
+    pub transformation: Option<Transformation>,
     pub script: Option<Arc<AiRules>>,
     /// Its animations were made for this character alone
     /// (`SkillDef::own_ean`).
@@ -383,6 +385,7 @@ impl BacSet {
             ai_ranges: skill.def.spec.ai_ranges,
             ai_kind: skill.def.spec.ai_kind,
             power_up: skill.def.spec.power_up,
+            transformation: skill.def.spec.transformation,
             script: skill.bas.clone().map(Arc::new),
             own_anims: skill.def.own_ean,
         });

@@ -89,8 +89,62 @@ pub struct SkillSpec {
     /// What the AI takes it for, 0 an attack.
     pub ai_kind: i16,
     /// The buff that it gives ([`crate::power_up`]). `None` for a
-    /// transformation, which names its first stage in the same place.
+    /// transformation, whose stages have one each.
     pub power_up: Option<i32>,
+    pub transformation: Option<Transformation>,
+}
+
+/// Stages of a transformation that can have a part set of their own.
+const FORM_STAGES: usize = 3;
+
+/// What an awoken skill turns its user into (`SkillData` in the decomp's
+/// `MobStatsB0.h`, +0x38 to +0x58).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transformation {
+    /// The kind of the first stage (`Mob +0x22ec`). The later ones follow it.
+    pub first_kind: i16,
+    pub stages: i16,
+    /// The power-up of the first stage, which the others follow too.
+    pub power_up: i16,
+    /// The part sets that the stages put on, -1 for none.
+    part_sets: [i16; FORM_STAGES],
+    /// Each stage has its own entry of `part_sets`.
+    own_part_sets: bool,
+}
+
+impl Transformation {
+    /// One whose part sets follow each other from `part_set` on.
+    pub fn new(first_kind: i16, stages: i16, power_up: i16, part_set: i16) -> Self {
+        Self {
+            first_kind,
+            stages,
+            power_up,
+            part_sets: [part_set, -1, -1],
+            own_part_sets: false,
+        }
+    }
+
+    /// The character's part set in this stage, counted from 0.
+    pub fn part_set(&self, stage: i16) -> Option<u32> {
+        let set = if self.own_part_sets {
+            *self.part_sets.get(usize::try_from(stage).ok()?)?
+        } else {
+            match self.part_sets[0] {
+                first @ 0.. => first + stage,
+                none => none,
+            }
+        };
+        u32::try_from(set).ok()
+    }
+
+    pub fn power_up_of(&self, stage: i16) -> i32 {
+        i32::from(self.power_up) + i32::from(stage)
+    }
+
+    /// Every part set that it can put on.
+    pub fn all_part_sets(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.stages.max(1)).filter_map(|stage| self.part_set(stage))
+    }
 }
 
 impl SkillSpec {
@@ -170,6 +224,20 @@ impl CustomSkillFile {
                     ai_kind: i16_at(data, o + 0x34)?,
                     power_up: match (i16_at(data, o + 0x38)?, i16_at(data, o + 0x3A)?) {
                         (id @ 0.., ..0) => Some(i32::from(id)),
+                        _ => None,
+                    },
+                    transformation: match i16_at(data, o + 0x3A)? {
+                        first_kind @ 0.. => Some(Transformation {
+                            first_kind,
+                            stages: i16_at(data, o + 0x3C)?,
+                            power_up: i16_at(data, o + 0x38)?,
+                            part_sets: [
+                                i16_at(data, o + 0x40)?,
+                                i16_at(data, o + 0x42)?,
+                                i16_at(data, o + 0x44)?,
+                            ],
+                            own_part_sets: u32_at(data, o + 0x58)? & 4 != 0,
+                        }),
                         _ => None,
                     },
                 });

@@ -61,6 +61,29 @@ impl HitRates {
     }
 }
 
+/// What changes while a fighter is transformed, by its costume (`MobStatsB0
+/// +0x38`). The power-up of the transformation comes on top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FormRates {
+    /// The speed of its actions.
+    pub action_speed: f32,
+    /// The ki that it gets.
+    pub ki_gain: f32,
+    /// The stamina that its hits take.
+    pub stamina_attack: f32,
+    /// The damage that it takes.
+    pub damage_taken: f32,
+}
+
+impl FormRates {
+    pub const ONE: Self = Self {
+        action_speed: 1.0,
+        ki_gain: 1.0,
+        stamina_attack: 1.0,
+        damage_taken: 1.0,
+    };
+}
+
 /// The stats of a fighter at the start of a battle (`MobStatsB0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharaStats {
@@ -100,6 +123,8 @@ pub struct CharaStats {
     /// How long power-ups last on it, as a share of their own time
     /// (`SpecParamSystem::GetPowerUp`). Only one character has more than 1.
     pub buff_time: f32,
+    /// These do not add up with those of a bonus.
+    pub form: FormRates,
 }
 
 impl CharaStats {
@@ -121,6 +146,7 @@ impl CharaStats {
         boost_start_speed: 0.0,
         stamina_break: 0.0,
         buff_time: 0.0,
+        form: FormRates::ONE,
     };
 
     fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
@@ -143,6 +169,7 @@ impl CharaStats {
             boost_start_speed: by(|s| s.boost_start_speed),
             stamina_break: by(|s| s.stamina_break),
             buff_time: by(|s| s.buff_time),
+            form: self.form,
         }
     }
 
@@ -358,6 +385,12 @@ pub fn chara_stats(
         boost_start_speed: stat(0x7C, 18)?,
         stamina_break: f32_at(psc, spec + 0xC4)?,
         buff_time: f32_at(psc, spec + 0x84)? + 1.0,
+        form: FormRates {
+            action_speed: f32_at(psc, spec + 0x08)?,
+            ki_gain: f32_at(psc, spec + 0x0C)?,
+            stamina_attack: f32_at(psc, spec + 0x10)?,
+            damage_taken: f32_at(psc, spec + 0x14)?,
+        },
     }))
 }
 
