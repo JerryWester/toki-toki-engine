@@ -1929,7 +1929,8 @@ gives the step's buttons to the target, \"full\" fills the ki bar first, \"away\
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
-TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.";
+TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
+TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.";
 
 /// The stats of a character's first costume, and the settings of a battle.
 fn battle_stats(
@@ -2614,9 +2615,14 @@ fn report_moves(
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
+    if let Ok(number) = std::env::var("TOKI_SUPER_SOUL") {
+        let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number.parse()?, |_| None)?;
+        world.fighters[0].set_super_soul(Arc::new(soul.ok_or("no such Super Soul")?));
+    }
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;
     let mut last = None;
+    let mut souls_started = 0;
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
@@ -2659,6 +2665,7 @@ fn report_moves(
                 }
             }
             print_shots(&world, start);
+            print_soul(&world, &mut souls_started);
             let f = &world.fighters[0];
             let foe = world.fighters[1].state.id;
             // What the skill palette of the HUD shows as usable.
@@ -2730,6 +2737,32 @@ fn report_moves(
         world.fighters[1].health * toki_sim::HEALTH_SHOWN
     );
     Ok(())
+}
+
+/// With `TOKI_SUPER_SOUL`: when its effects start, and what each hit does.
+fn print_soul(world: &toki_sim::BattleWorld, before: &mut u32) {
+    let Some(soul) = world.fighters[0].super_soul() else {
+        return;
+    };
+    let (starts, _) = soul.starts();
+    if std::mem::replace(before, starts) != starts {
+        println!("  {:4} the Super Soul starts, {starts} so far", world.tick);
+    }
+    let foe = &world.fighters[1];
+    for hit in world.resolved_hits.iter().filter(|h| h.attacker == 0) {
+        println!(
+            "  {:4} hit for {:.1}{}, foe ki {:.0} stamina {:.0}",
+            world.tick,
+            hit.damage,
+            if hit.charged_ki_blast {
+                " by a charged ki blast"
+            } else {
+                ""
+            },
+            foe.ki,
+            foe.stamina,
+        );
+    }
 }
 
 /// What the shots did in the last tick: their hits and effects, and with

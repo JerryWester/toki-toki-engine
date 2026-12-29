@@ -250,18 +250,20 @@ nobody has compared the result with the running game yet.
 
 ### 1.12 Super Souls
 - **Current state:** each fighter brings the default Super Soul of its costume (`.psc` `+0xb8`), read from `talisman_item.idb` (`toki-formats/src/super_soul.rs`), with up to three effects (`toki-sim/src/super_soul.rs`). `TOKI_SUPER_SOUL=N` and `toki-battle-snap --super-soul N` give the player any other. `toki-cpk souls` lists all of them, with what is missing from each.
-- **Read from the exe**, because the decomp lacks it (0x14004e100, 0x14004ce00, 0x140056200, 0x14005bf80, 0x14005c3d0, 0x140060350):
+- **Read from the exe**, because the decomp lacks it (0x14004e100, 0x14004ce00, 0x140056200, 0x14005bf80, 0x14005c3d0, 0x140060350; charged ki blasts 0x14006b740, 0x140064490, 0x14004f0e0, 0x1400626d0):
   - An effect starts on an event, or works as long as something is so. Events use up its number of times. An effect with a time starts over when its event comes again, one without does not, and some stack.
   - Effects on low or high health need the health to stay there for 5 frames first, unless they give health. The others start and end at once.
   - Health, ki and stamina are given for each frame of the effect's time, so 0.1 seconds are 6 times the amount. Health never falls below 1 that way.
   - Stats are another row in the sum of 1.10.
   - When an effect starts, its effect of `BTL_CMN` or `BTL_AURA` plays once and the name slides in under the bars for 5 seconds (0x1401e6d10, 0x1401e7718), for the player's own fighter only. Effects that always work do neither.
   - The icon (picture 5 or 6 of `STATES_3`) and a lasting effect show as long as an effect works. An effect that always works has an icon only if it has a lasting effect too (0x14005e190): 40 of the 116 such souls.
+  - A ki blast is charged if its command names action 11, 12, 13, 21 or 22 of its file, the ones for letting go of a held button. Each of its hits counts, unless guarded. Of the rapid ki blast (1081) only one in so many frames does.
+  - Its extra damage already applies to the ki blast that sets it off. What the opponent loses, they lose at once; that has no icon or lasting effect.
   - Pictures of Goku's "Time to go all out!" match a recording of the game: place and size of the name, pillar of light, icon.
-- **Conditions that work:** always; 3 an ally and 5 an enemy is knocked out; 6 health falls to a share, once; 7, 8 and 9 using a super, an ultimate or an evasive skill, any or certain ones; 13 a reinforcement skill; 14 an awoken skill; 20 seconds of battle; 21 to 26 health, ki or stamina above or below a share; 33 just guard; 46 broken guard; 48 to 50 while using a skill; 95 and 96 more or less ki than the target.
-- **Effects that work:** stats; 1 to 6 health, ki and stamina; 18 to 20 armour; 25 skills cost no ki; 85 the stamina that commands cost; 98 to 101 ki and stamina at once.
+- **Conditions that work:** always; 3 an ally and 5 an enemy is knocked out; 6 health falls to a share, once; 7, 8 and 9 using a super, an ultimate or an evasive skill, any or certain ones; 13 a reinforcement skill; 14 an awoken skill; 20 seconds of battle; 21 to 26 health, ki or stamina above or below a share; 30 a charged ki blast; 33 just guard; 41 a charged ki blast hits; 46 broken guard; 48 to 50 while using a skill; 95 and 96 more or less ki than the target.
+- **Effects that work:** stats; 1 to 6 health, ki and stamina; 18 to 20 armour; 25 skills cost no ki; 71 damage of charged ki blasts; 85 the stamina that commands cost; 98 to 101 ki and stamina at once. On who was hit by a charged ki blast: 3 and 5, ki and stamina.
 - **Stand-ins and gaps:**
-  - All other conditions and kinds of effects, and those for the opponent. Of an effect whose kind is missing, the stats and the looks still work. The log names what is missing when a battle loads.
+  - All other conditions and kinds of effects, and the others for the opponent. Of an effect whose kind is missing, the stats and the looks still work. The log names what is missing when a battle loads.
   - Effects for the whole team only reach the fighter itself: there are no allies yet.
   - That a fighter whose Super Soul always gives more health starts with all of it is assumed.
   - A skill counts as used from the tick after it starts, and once until another action.

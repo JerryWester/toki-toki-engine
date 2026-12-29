@@ -1124,7 +1124,7 @@ mod tests {
                 stacks: false,
                 frames: None,
                 values: [25.0; 6],
-                amount: 0.0,
+                amounts: [0.0; 6],
                 target: 0,
                 start_vfx: None,
                 lasting_vfx: None,

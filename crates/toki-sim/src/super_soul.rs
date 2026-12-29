@@ -11,12 +11,15 @@ use std::sync::Arc;
 
 use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::{StatBonus, effect_kind};
-use toki_formats::super_soul::{EffectId, SoulEffect, SuperSoul, condition, target};
+use toki_formats::super_soul::{
+    EffectId, RAPID_KI_BLAST, SoulEffect, SuperSoul, condition, target,
+};
 
 use crate::BattleWorld;
 use crate::buffs::{armor_of, hash_stats};
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
+use crate::mob_action::slot;
 
 /// Conditions on health have to be true for this many ticks before stats
 /// change (0x14005c3d0).
@@ -34,6 +37,8 @@ struct EffectState {
     frames_left: f32,
     /// Ticks that the condition has been true.
     settled: u8,
+    /// Frames until the next hit of a rapid ki blast counts.
+    pause: i32,
 }
 
 /// A fighter's Super Soul in a battle.
@@ -73,13 +78,16 @@ pub fn supports(effect: &SoulEffect) -> bool {
     let has_condition = matches!(
         effect.condition,
         ALWAYS | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT | AWOKEN | BATTLE_TIME..=STAMINA_BELOW
-            | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
-            | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
+            | CHARGED_KI_BLAST | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
+            | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET | CHARGED_KI_BLAST_HIT
     );
+    if is_on_opponent(effect) {
+        return true;
+    }
     let has_kind = matches!(
         effect.kind,
         0..=6 | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
-            | kind::FREE_KI | kind::STAMINA_COST
+            | kind::FREE_KI | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
             | kind::KI_ONCE..=kind::STAMINA_SHARE_ONCE
     );
     has_condition && has_kind && is_own(effect)
@@ -89,6 +97,14 @@ pub fn supports(effect: &SoulEffect) -> bool {
 /// in the engine's battles.
 fn is_own(effect: &SoulEffect) -> bool {
     matches!(effect.target, target::OWN | target::TEAM)
+}
+
+/// Takes ki or stamina from who was hit. The others are left out.
+fn is_on_opponent(effect: &SoulEffect) -> bool {
+    use effect_kind::{KI, STAMINA};
+    effect.target == target::OPPONENT
+        && effect.condition == condition::CHARGED_KI_BLAST_HIT
+        && matches!(effect.kind, KI | STAMINA)
 }
 
 /// Works as long as something is so. That does not use up the times.
@@ -134,7 +150,23 @@ impl SoulState {
     pub(crate) fn stamina_cost(&self) -> f32 {
         self.active()
             .filter(|(effect, _)| effect.kind == effect_kind::STAMINA_COST)
-            .fold(1.0, |all, (effect, _)| all * effect.amount)
+            .fold(1.0, |all, (effect, _)| all * effect.amount())
+    }
+
+    /// How much more damage charged ki blasts do, for the ki blast with this
+    /// number (0x1400626d0, 0x14005e6d0).
+    fn charged_ki_blast_bonus(&self, number: Option<i32>) -> f32 {
+        let on_blasts = |(effect, _): &(&SoulEffect, &EffectState)| {
+            effect.kind == effect_kind::CHARGED_KI_BLAST
+        };
+        self.active()
+            .filter(on_blasts)
+            .flat_map(|(effect, state)| {
+                let each = effect.values.iter().zip(&effect.amounts);
+                each.filter(|(value, _)| **value < 0.0 || Some(**value as i32) == number)
+                    .map(|(_, amount)| amount * state.count as f32)
+            })
+            .sum()
     }
 
     fn has_free_ki(&self) -> bool {
@@ -204,10 +236,11 @@ impl SoulState {
         let mut gains = [0.0; 3];
         let mut has_ended = false;
         for (effect, state) in self.soul.effects.iter().zip(&mut self.effects) {
+            state.pause = (state.pause - 1).max(0);
             if state.count == 0 {
                 continue;
             }
-            let amount = effect.amount * state.count as f32;
+            let amount = effect.amount() * state.count as f32;
             match effect.kind {
                 effect_kind::HEALTH => gains[0] += amount,
                 effect_kind::HEALTH_SHARE => gains[0] += amount * health,
@@ -241,6 +274,7 @@ impl Fighter {
             count: u32::from(effect.condition == condition::ALWAYS && is_own(effect)),
             frames_left: effect.frames.unwrap_or(0.0),
             settled: 0,
+            pause: 0,
         });
         let base = self.base_stats();
         self.super_soul = Some(Box::new(SoulState {
@@ -267,6 +301,26 @@ impl Fighter {
         }
     }
 
+    /// Whether the action that plays is a ki blast that was charged: its
+    /// command names one of these actions of the ki blast's file (0x14006b740).
+    pub(crate) fn fires_charged_ki_blast(&self) -> bool {
+        let action = &self.mob_action;
+        let first = action.active_bac().base_ids[slot::KI_BLAST];
+        let is_ki_blast = action.active_skill_slot() == (slot::KI_BLAST - slot::SKILL0) as i32;
+        is_ki_blast && matches!(action.action_id() - first, 11..=13 | 21 | 22)
+    }
+
+    fn ki_blast_number(&self) -> Option<i32> {
+        let skills = &self.mob_action.active_bac().skill_info;
+        Some(skills[slot::KI_BLAST - slot::SKILL0].as_ref()?.number)
+    }
+
+    /// The factor on the damage of its charged ki blasts.
+    pub(crate) fn charged_ki_blast_rate(&self) -> f32 {
+        let soul = self.super_soul();
+        1.0 + soul.map_or(0.0, |s| s.charged_ki_blast_bonus(self.ki_blast_number()))
+    }
+
     /// Skills cost no ki.
     pub(crate) fn keeps_ki(&self) -> bool {
         self.perks.free_ki || self.super_soul().is_some_and(SoulState::has_free_ki)
@@ -285,6 +339,39 @@ impl Fighter {
         self.start_effects(&waiting);
     }
 
+    /// A charged ki blast of this fighter hit. Returns the ki and stamina that
+    /// the other one loses.
+    fn charged_ki_blast_hit(&mut self) -> [f32; 2] {
+        let is_rapid = self.ki_blast_number() == Some(RAPID_KI_BLAST);
+        let mut losses = [0.0; 2];
+        let Some(soul) = &mut self.super_soul else {
+            return losses;
+        };
+        let mut starting = Vec::new();
+        for i in 0..soul.effects.len() {
+            let effect = &soul.soul.effects[i];
+            let state = &mut soul.effects[i];
+            if effect.condition != condition::CHARGED_KI_BLAST_HIT {
+                continue;
+            }
+            if is_rapid {
+                if state.pause > 0 {
+                    continue;
+                }
+                state.pause = effect.values[1] as i32;
+            }
+            if !is_on_opponent(effect) {
+                starting.push(i);
+            } else if state.times != 0 {
+                state.times = (state.times - 1).max(-1);
+                losses[usize::from(effect.kind == effect_kind::STAMINA)] += effect.amount();
+                soul.show(i);
+            }
+        }
+        self.start_effects(&starting);
+        losses
+    }
+
     fn start_effects(&mut self, which: &[usize]) {
         let mut has_started = false;
         for &index in which {
@@ -292,7 +379,7 @@ impl Fighter {
                 continue;
             };
             has_started = true;
-            let (kind, amount) = (effect.kind, effect.amount);
+            let (kind, amount) = (effect.kind, effect.amount());
             if self.stats.ko {
                 continue;
             }
@@ -343,6 +430,9 @@ impl Fighter {
 
         if let Some((during, number)) = self.skill_in_use().filter(|_| new_slot) {
             self.soul_event(used(during), number);
+        }
+        if new_slot && self.fires_charged_ki_blast() {
+            self.soul_event(condition::CHARGED_KI_BLAST, None);
         }
         if is_newly_broken {
             self.soul_event(condition::GUARD_BROKEN, None);
@@ -464,6 +554,14 @@ impl BattleWorld {
                 let victim = hit.victim;
                 self.fighters[victim].soul_event(condition::JUST_GUARD, None);
             }
+            if hit.charged_ki_blast {
+                let (attacker, victim) = (hit.attacker, hit.victim);
+                let [ki, stamina] = self.fighters[attacker].charged_ki_blast_hit();
+                let victim = &mut self.fighters[victim];
+                if !victim.stats.ko {
+                    victim.gain([0.0, ki, stamina]);
+                }
+            }
         }
         for (out, &was_ko) in was_ko.iter().enumerate() {
             let fighter = &self.fighters[out];
@@ -505,11 +603,13 @@ impl Checksum for SoulState {
                 count,
                 frames_left,
                 settled,
+                pause,
             } = state;
             times.checksum(h);
             count.checksum(h);
             frames_left.checksum(h);
             u32::from(*settled).checksum(h);
+            pause.checksum(h);
         }
         ticks.checksum(h);
         named.checksum(h);
@@ -528,10 +628,11 @@ mod tests {
 
     use super::*;
     use crate::damage::invuln_type;
-    use crate::damage::tests::{build_bdm, combat_world};
+    use crate::damage::tests::{build_bdm, combat_world, write_sub};
     use crate::mob_action::{BacSet, SkillInfo, slot};
     use crate::scenario::demo_bac;
     use crate::{PlayerInput, Simulation};
+    use toki_formats::bdm::damage_type;
 
     const BEAM: i32 = 104;
 
@@ -554,7 +655,7 @@ mod tests {
             stacks: false,
             frames: None,
             values: [value, -1.0, -1.0, -1.0, -1.0, -1.0],
-            amount: 0.0,
+            amounts: [0.0; 6],
             target: target::OWN,
             start_vfx: Some((0, 70)),
             lasting_vfx: Some((0, 71)),
@@ -569,7 +670,7 @@ mod tests {
             kind,
             times: 1,
             frames: Some(seconds * 60.0),
-            amount,
+            amounts: [amount, 0.0, 0.0, 0.0, 0.0, 0.0],
             bonus: StatBonus::ZERO,
             ..effect(condition, value)
         }
@@ -776,7 +877,7 @@ mod tests {
         let mut armor = effect(condition::ALWAYS, -1.0);
         armor.kind = effect_kind::SUPER_ARMOR;
         let mut cost = effect(condition::ALWAYS, -1.0);
-        (cost.kind, cost.amount) = (effect_kind::STAMINA_COST, 0.5);
+        (cost.kind, cost.amounts[0]) = (effect_kind::STAMINA_COST, 0.5);
         let mut free = effect(condition::ALWAYS, -1.0);
         free.kind = effect_kind::FREE_KI;
         let w = world(vec![armor, cost, free]);
@@ -784,6 +885,117 @@ mod tests {
         assert_eq!(f.armor(), Some(invuln_type::SUPER_ARMOR));
         assert_eq!(f.stamina_cost_rate(), 0.5);
         assert!(f.keeps_ki() && !w.fighters[1].keeps_ki());
+    }
+
+    /// Two fighters face to face, the first with this ki blast.
+    fn ki_blast_world(number: i32, effects: Vec<SoulEffect>) -> BattleWorld {
+        let mut w = world(effects);
+        let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+        let bdm = build_bdm(64, |_, _, raw| {
+            let normal = damage_type::NORMAL;
+            write_sub(raw, normal, 100, 0, 0.0, 0.0, 0, 0, [0.0; 3], 0.0, 0);
+        });
+        set.chara_bdm = Some(bdm);
+        set.slots[slot::KI_BLAST] = Some(demo_bac());
+        set.skill_info[slot::KI_BLAST - slot::SKILL0] = Some(SkillInfo {
+            number,
+            ..Default::default()
+        });
+        w.fighters[0].set_bac(Arc::new(set));
+        w.fighters[1].ki = 200.0;
+        w
+    }
+
+    /// Fires the ki blast with this action until it hits, and returns the
+    /// damage that did.
+    fn fire(w: &mut BattleWorld, action: i32) -> f32 {
+        let id = w.fighters[0].mob_action.bac().base_ids[slot::KI_BLAST] + action;
+        w.fighters[0].change_state(crate::MobStateId::Fw);
+        wait(w, 1);
+        w.fighters[0].enter_skill(id, &Default::default());
+        for _ in 0..40 {
+            wait(w, 1);
+            if let Some(hit) = w.resolved_hits.first() {
+                assert_eq!(hit.charged_ki_blast, action == 11);
+                return hit.damage;
+            }
+        }
+        panic!("no hit");
+    }
+
+    #[test]
+    fn charged_ki_blasts_grow_stronger_with_each_one() {
+        let mut stacks = effect(condition::CHARGED_KI_BLAST, -1.0);
+        (stacks.kind, stacks.stacks, stacks.times) = (effect_kind::CHARGED_KI_BLAST, true, 2);
+        stacks.amounts[0] = 0.5;
+        stacks.bonus = StatBonus::ZERO;
+        let mut other = stacks.clone();
+        (other.condition, other.values[0]) = (condition::ALWAYS, 1011.0);
+        let mut w = ki_blast_world(1010, vec![stacks, other]);
+        let plain = fire(&mut w, 0);
+        assert!(plain > 0.0);
+        assert_eq!(soul(&w).starts().0, 0);
+        // The one that sets it off is stronger already.
+        for (action, rate) in [(11, 1.5), (11, 2.0), (11, 2.0), (0, 1.0)] {
+            assert_eq!(fire(&mut w, action), plain * rate);
+        }
+    }
+
+    #[test]
+    fn charged_ki_blasts_take_ki_from_who_they_hit() {
+        let hit = condition::CHARGED_KI_BLAST_HIT;
+        let mut drain = gain(hit, -1.0, effect_kind::KI, -50.0, 1.0);
+        (drain.times, drain.target) = (2, target::OPPONENT);
+        let stronger = effect(hit, -1.0);
+        let mut plain = ki_blast_world(1010, vec![stronger.clone()]);
+        let mut w = ki_blast_world(1010, vec![drain, stronger]);
+        let mut lost = |action| {
+            fire(&mut plain, action);
+            fire(&mut w, action);
+            assert_eq!(tenths(&w), tenths(&plain));
+            (plain.fighters[1].ki - w.fighters[1].ki, tenths(&w))
+        };
+        assert_eq!(lost(0), (0.0, 0));
+        assert_eq!(lost(11), (50.0, 1));
+        assert_eq!(lost(11), (100.0, 1));
+        assert_eq!(lost(11), (100.0, 1));
+    }
+
+    #[test]
+    fn a_guarded_charged_ki_blast_is_no_event() {
+        let mut w = ki_blast_world(1010, vec![effect(condition::CHARGED_KI_BLAST_HIT, -1.0)]);
+        let guard = PlayerInput {
+            buttons: crate::buttons::GUARD,
+            ..Default::default()
+        };
+        let inputs = [PlayerInput::default(), guard];
+        for _ in 0..20 {
+            w.step(&inputs);
+        }
+        let id = w.fighters[0].mob_action.bac().base_ids[slot::KI_BLAST] + 11;
+        w.fighters[0].enter_skill(id, &Default::default());
+        while w.resolved_hits.is_empty() {
+            assert!(w.tick < 60, "no hit");
+            w.step(&inputs);
+        }
+        assert!(w.resolved_hits[0].guarded && !w.resolved_hits[0].charged_ki_blast);
+        assert_eq!(tenths(&w), 0);
+    }
+
+    #[test]
+    fn a_rapid_ki_blast_counts_once_in_a_while() {
+        let mut stacks = effect(condition::CHARGED_KI_BLAST_HIT, -1.0);
+        (stacks.stacks, stacks.times, stacks.values[1]) = (true, 3, 30.0);
+        for (number, pairs) in [(RAPID_KI_BLAST, [1, 2]), (1010, [2, 3])] {
+            let mut w = ki_blast_world(number, vec![stacks.clone()]);
+            w.fighters[0].charged_ki_blast_hit();
+            wait(&mut w, 29);
+            w.fighters[0].charged_ki_blast_hit();
+            assert_eq!(tenths(&w), pairs[0]);
+            wait(&mut w, 1);
+            w.fighters[0].charged_ki_blast_hit();
+            assert_eq!(tenths(&w), pairs[1]);
+        }
     }
 
     #[test]

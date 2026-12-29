@@ -506,6 +506,7 @@ impl BattleWorld {
                 super_armored: false,
                 ko: false,
                 next_state: Some(MobStateId::LockSkillDamage),
+                charged_ki_blast: false,
             });
         }
 

@@ -40,7 +40,14 @@ pub mod condition {
     pub const HEALTH_BELOW: i32 = 24;
     pub const KI_BELOW: i32 = 25;
     pub const STAMINA_BELOW: i32 = 26;
+    /// Let go of a charged ki blast.
+    pub const CHARGED_KI_BLAST: i32 = 30;
     pub const JUST_GUARD: i32 = 33;
+    /// A charged ki blast hit someone who did not guard. The second value is
+    /// how many frames have to pass between hits of [`RAPID_KI_BLAST`].
+    ///
+    /// [`RAPID_KI_BLAST`]: super::RAPID_KI_BLAST
+    pub const CHARGED_KI_BLAST_HIT: i32 = 41;
     pub const GUARD_BROKEN: i32 = 46;
     /// As long as the skill plays.
     pub const DURING_SUPER: i32 = 48;
@@ -56,7 +63,12 @@ pub mod target {
     pub const OWN: i32 = 0;
     /// The fighter and its allies.
     pub const TEAM: i32 = 1;
+    /// Who the fighter hit.
+    pub const OPPONENT: i32 = 5;
 }
+
+/// The ki blast whose charged version is many small shots (`1081_CMN_RSH`).
+pub const RAPID_KI_BLAST: i32 = 1081;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoulEffect {
@@ -73,8 +85,8 @@ pub struct SoulEffect {
     pub frames: Option<f32>,
     /// -1 for those that are not used.
     pub values: [f32; 6],
-    /// How much of it, for the kinds that count something.
-    pub amount: f32,
+    /// How much of it. Most kinds use the first one alone.
+    pub amounts: [f32; 6],
     /// See [`target`].
     pub target: i32,
     /// Shows once when it starts.
@@ -84,6 +96,12 @@ pub struct SoulEffect {
     /// Which picture of `STATES_3` the HUD shows for it.
     pub icon: u32,
     pub bonus: StatBonus,
+}
+
+impl SoulEffect {
+    pub fn amount(&self) -> f32 {
+        self.amounts[0]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,7 +155,7 @@ fn effect(d: &[u8], o: usize) -> Result<Option<SoulEffect>> {
         stacks: i32_at(d, o + 0x0C)? != 0,
         frames: (seconds > 0.0).then_some(seconds * 60.0),
         values: f32s_at(d, o + 0x14)?,
-        amount: f32_at(d, o + 0x3C)?,
+        amounts: f32s_at(d, o + 0x3C)?,
         target: i32_at(d, o + 0x6C)?,
         start_vfx: vfx(0x54)?,
         lasting_vfx: vfx(0x5C)?,
@@ -182,7 +200,7 @@ mod tests {
         assert_eq!((below.times, below.frames), (-1, None));
         assert_eq!((below.start_vfx, below.lasting_vfx), (Some((0, 70)), None));
         assert_eq!((below.icon, below.bonus.attack.basic_melee), (6, 0.1));
-        assert_eq!((ki.kind, ki.frames, ki.amount), (3, Some(30.0), 0.2));
+        assert_eq!((ki.kind, ki.frames, ki.amount()), (3, Some(30.0), 0.2));
         assert_eq!(SuperSoul::numbers(&idb).unwrap(), [102]);
         assert!(SuperSoul::parse(&idb, 7, name).unwrap().is_none());
         assert!(SuperSoul::parse(&idb[..0x100], 102, name).is_err());

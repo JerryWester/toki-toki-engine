@@ -88,6 +88,8 @@ pub struct ResolvedHit {
     pub super_armored: bool,
     pub ko: bool,
     pub next_state: Option<MobStateId>,
+    /// A charged ki blast landed.
+    pub charged_ki_blast: bool,
 }
 
 impl Checksum for ResolvedHit {
@@ -104,6 +106,7 @@ impl Checksum for ResolvedHit {
             super_armored,
             ko,
             next_state,
+            charged_ki_blast,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -116,6 +119,7 @@ impl Checksum for ResolvedHit {
         super_armored.checksum(h);
         ko.checksum(h);
         next_state.checksum(h);
+        charged_ki_blast.checksum(h);
     }
 }
 
@@ -1071,13 +1075,20 @@ impl BattleWorld {
     fn provisional_damage(&self, hit: &HitResult, victim_idx: usize) -> Option<f32> {
         let sub = self.first_sub_entry(hit)?;
         let raw = Self::raw_hit_amount(hit, &sub, hit.bdm_state as usize);
-        Some(Self::compute_hit_damage(
-            self.fighters.get(hit.attacker)?,
+        let attacker = self.fighters.get(hit.attacker)?;
+        let damage = Self::compute_hit_damage(
+            attacker,
             self.fighters.get(victim_idx)?,
             raw,
             hit.skill_slot,
             hit.shot.as_ref().map(|s| s.attack),
-        ))
+        );
+        let is_charged = hit.charged_ki_blast && hit.bdm_state as usize != state_index::GUARD;
+        Some(if is_charged {
+            damage * attacker.charged_ki_blast_rate()
+        } else {
+            damage
+        })
     }
 
     /// The BDM version that counts for `hit`: another table of the file takes over for the last
@@ -1359,6 +1370,13 @@ impl BattleWorld {
             super_armored: armored,
             ko,
             next_state,
+            // 0x14004f0e0: neither guarded nor without any reaction.
+            charged_ki_blast: hit.charged_ki_blast
+                && kind != state_index::GUARD
+                && !matches!(
+                    sub.damage_type,
+                    damage_type::NONE | damage_type::NO_REACTION_1D
+                ),
         }
     }
 
@@ -1420,6 +1438,7 @@ impl BattleWorld {
             super_armored: false,
             ko: false,
             next_state: Some(MobStateId::JustGuard),
+            charged_ki_blast: false,
         }
     }
 }

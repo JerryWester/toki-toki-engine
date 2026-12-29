@@ -432,6 +432,8 @@ pub struct HitResult {
     pub guard_damage_bac: u16,
     /// `BacHitbox::ki_damage()` (`MobHitRecord::m_ki8c`).
     pub ki_bac: u16,
+    /// By a charged ki blast ([`Fighter::fires_charged_ki_blast`]).
+    pub charged_ki_blast: bool,
     /// The shot that hit, if one did.
     pub shot: Option<ShotHit>,
 }
@@ -775,6 +777,7 @@ impl BattleWorld {
                     bank: BdmBank::Shot,
                     bdm_entry_id: id as u16,
                     skill_slot: shot.skill_slot,
+                    charged_ki_blast: shot.is_charged,
                     bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
                     damage_bac: 0,
                     guard_damage_bac: 0,
@@ -917,6 +920,7 @@ impl BattleWorld {
             bank: v.bank,
             bdm_entry_id: v.bdm_entry_id,
             skill_slot: v.skill_slot,
+            charged_ki_blast: self.fighters[v.owner].fires_charged_ki_blast(),
             bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
             damage_bac: v.damage_bac,
             guard_damage_bac: v.guard_damage_bac,
@@ -983,6 +987,7 @@ impl Checksum for HitResult {
             damage_bac,
             guard_damage_bac,
             ki_bac,
+            charged_ki_blast,
             shot,
         } = self;
         attacker.checksum(h);
@@ -1003,6 +1008,7 @@ impl Checksum for HitResult {
         damage_bac.checksum(h);
         guard_damage_bac.checksum(h);
         ki_bac.checksum(h);
+        charged_ki_blast.checksum(h);
         shot.as_ref().map(|s| s.id).checksum(h);
         if let Some(ShotHit {
             id: _,

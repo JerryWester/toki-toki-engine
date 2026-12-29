@@ -57,6 +57,9 @@ pub mod effect_kind {
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
     pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// Charged ki blasts do more damage. Each of the six amounts is for the ki
+    /// blast with the number in the value beside it, or for any if that is -1.
+    pub const CHARGED_KI_BLAST: i32 = 71;
 }
 
 /// The [`ItemEffect::condition`] of effects that work all the time.
