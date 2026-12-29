@@ -2385,7 +2385,7 @@ fn report_holds(
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
     let cms = cpk.read(CHARA_MODEL_PATH)?;
     let commands = cpk.read(&CharaFiles::find(&cms, USER).bcm)?;
-    let (_, base_bac) = load_moves(cpk, USER, Default::default())?;
+    let (_, base_bac) = load_moves(cpk, USER, Default::default(), &SkillChanges::new())?;
     let model = chara_model_spec(&cms, USER)?.ok_or("no such character")?;
     let (stats, setting) = battle_stats(cpk, model.id)?;
     for (slot, category, button) in [(0, 0, "super1"), (4, 1, "ult1")] {
@@ -3085,7 +3085,7 @@ fn report_moves(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
                      ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way} \
-                     | foe speed {:.4}, ki {:.0}, stamina {:.0}, awoken skill {}{statuses}{foe_lock}",
+                     | foe at {to:.2} speed {:.4}, ki {:.0}, stamina {:.0}, awoken skill {}{statuses}{foe_lock}",
                     world.tick,
                     now.0.name(),
                     now.1,
