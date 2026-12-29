@@ -1144,7 +1144,7 @@ impl BattleWorld {
             Some(value) => (value, skill_rate),
             None => (attacker.blow_attack(skill_slot), skill_rate),
         };
-        calc_damage(value, raw, victim.stats.defense) * rate * victim.form_rates().damage_taken
+        calc_damage(value, raw, victim.stats.defense) * rate
     }
 
     fn apply_hit_to_victim(
@@ -1171,8 +1171,7 @@ impl BattleWorld {
             .first_sub_entry(hit)
             .map_or(0.0, |first| Self::raw_hit_amount(hit, &first, kind));
         let stamina_rate = self.fighters[attacker_idx].stats.stamina_attack_scale
-            * self.fighters[victim_idx].stats.stamina_defense_scale
-            * self.fighters[attacker_idx].form_rates().stamina_attack;
+            * self.fighters[victim_idx].stats.stamina_defense_scale;
         let stamina_cost = (f32::from(sub.damage_special) + f32::from(hit.ki_bac)) * stamina_rate;
 
         let attacker_facing = self.fighters[attacker_idx].facing;
@@ -1246,7 +1245,7 @@ impl BattleWorld {
 
         {
             let v = &mut self.fighters[victim_idx];
-            let gain = raw * v.ki_gain_rate() * victim_ki_share(invuln, next_state);
+            let gain = raw * v.stats.ki_gain_rate * victim_ki_share(invuln, next_state);
             crate::mob_stats::MobStats::add_ki(&mut v.ki, v.max_ki, gain);
         }
 
@@ -1259,7 +1258,7 @@ impl BattleWorld {
             None => hit.skill_slot < 0,
         };
         if gains {
-            let gain = raw * a.ki_gain_rate() * 0.125;
+            let gain = raw * a.stats.ki_gain_rate * 0.125;
             crate::mob_stats::MobStats::add_ki(&mut a.ki, a.max_ki, gain);
         }
 
@@ -1556,7 +1555,7 @@ pub(crate) mod tests {
     use crate::rollback::SyncTest;
     use crate::scenario::{BcmSpec, ScriptedInputs, build_bcm, demo_bac, demo_bac_set, demo_stage};
     use crate::terrain::Terrain;
-    use toki_formats::chara_stats::{BattleSetting, CharaStats, FormRates};
+    use toki_formats::chara_stats::{BattleSetting, CharaStats};
 
     /// Helper to build a synthetic BDM file where every entry's sub-entries
     /// can be customized via `fill(entry_id, sub_idx, raw_sub)`.
@@ -1655,7 +1654,6 @@ pub(crate) mod tests {
             boost_start_speed: 1.0,
             stamina_break: 8.0,
             buff_time: 1.0,
-            form: FormRates::ONE,
         };
         let setting = BattleSetting {
             max_stamina: 1500.0,

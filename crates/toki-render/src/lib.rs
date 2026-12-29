@@ -472,7 +472,11 @@ impl Renderer {
         clock: LoadingClock,
     ) {
         self.warm_up(clock, |renderer, shaders, meanwhile| {
-            let draws = stage::shader_draws(stage).chain(characters.flat_map(chara::shader_draws));
+            let draws = stage::shader_draws(stage).chain(
+                characters
+                    .flat_map(CharaAsset::looks)
+                    .flat_map(chara::shader_draws),
+            );
             shaders.warm_up(&renderer.device, draws, meanwhile);
         });
     }
@@ -947,6 +951,7 @@ impl Renderer {
                     Some((owner_id, ean))
                 });
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
+                    chara.wear(fighter.form().and_then(|f| f.part_set()));
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
                     let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);

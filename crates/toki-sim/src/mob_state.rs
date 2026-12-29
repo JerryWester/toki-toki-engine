@@ -799,7 +799,6 @@ impl Fighter {
         let turned = self.turn_to_root();
         self.mob_action.set_in_air(self.in_air());
         self.mob_action.start_action(action_id);
-        self.set_action_rate(1.0);
         if turned {
             self.mob_action.skip_blend();
         }
@@ -1267,8 +1266,7 @@ impl Fighter {
                 && ki_cost == 0
                 && entry.cost_44() <= 0.0
             {
-                let gain = self.ki_gain_rate();
-                MobStats::add_ki(&mut self.ki, self.max_ki, gain);
+                MobStats::add_ki(&mut self.ki, self.max_ki, self.stats.ki_gain_rate);
             }
         }
         self.change_state(MobStateId::Skill);
@@ -2035,7 +2033,7 @@ impl Fighter {
                 }
             }
         }
-        self.set_action_rate(speed);
+        self.mob_action.set_anim_speed(speed);
         if self.is_step_action() && self.target_in_range() {
             self.face_target(true, true);
         } else {

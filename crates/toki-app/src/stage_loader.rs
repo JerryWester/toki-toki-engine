@@ -500,10 +500,12 @@ fn add_portraits(
             continue;
         };
         let path = CharaImages::texture_path(&chara.code);
+        let kinds = chara.form_kinds();
+        let ids = (cms_id, chara.costume);
         let added = cpk
             .read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|emb| art.read_portrait(*fighter_id, &images, (cms_id, chara.costume), &emb));
+            .and_then(|emb| art.read_portrait(*fighter_id, &images, ids, kinds, &emb));
         if let Err(e) = added {
             log::warn!("{path}: {e}");
         }

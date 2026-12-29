@@ -145,6 +145,14 @@ impl PartSet {
         self.parts[ty as usize].as_ref()
     }
 
+    /// This set with the parts of `over` in the place of its own.
+    pub fn with(&self, over: &PartSet) -> PartSet {
+        let part = |i: usize| over.parts[i].as_ref().or(self.parts[i].as_ref()).cloned();
+        PartSet {
+            parts: std::array::from_fn(part),
+        }
+    }
+
     /// Slots present in the set, in file order.
     pub fn iter(&self) -> impl Iterator<Item = (PartType, &BcsPart)> {
         PartType::ALL

@@ -9,7 +9,7 @@
 //! - `Mob::StartStaminaBreak` (`0x1400d8f50`)
 //! - `Mob::Func0EA5A0` (`0x1400ea5a0`, per-frame Ki & stamina regen / break fill)
 
-use toki_formats::chara_stats::{BattleSetting, CharaStats, FormRates, HitRates};
+use toki_formats::chara_stats::{BattleSetting, CharaStats, HitRates};
 
 use crate::checksum::{Checksum, StateHasher};
 
@@ -109,8 +109,6 @@ pub struct MobStats {
     pub boost_start_speed: f32,
     /// How long buffs last on it, as a share of their own time.
     pub buff_time: f32,
-    /// What a transformation changes besides its power-up.
-    pub form: FormRates,
 }
 
 impl Default for MobStats {
@@ -142,7 +140,6 @@ impl Default for MobStats {
             boost_speed: 1.0,
             boost_start_speed: 1.0,
             buff_time: 1.0,
-            form: FormRates::ONE,
         }
     }
 }
@@ -171,7 +168,6 @@ impl MobStats {
         self.boost_speed = stats.boost_speed;
         self.boost_start_speed = stats.boost_start_speed;
         self.buff_time = stats.buff_time;
-        self.form = stats.form;
     }
 
     /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
@@ -347,7 +343,6 @@ impl Checksum for MobStats {
             boost_start_speed,
             buff_time,
             // Set for the whole battle, and only counts together with `Form`.
-            form: _,
         } = self;
         // Recordings made before buffs existed still match.
         if *buff_time != 1.0 {

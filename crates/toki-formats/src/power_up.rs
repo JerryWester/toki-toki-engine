@@ -9,7 +9,7 @@
 
 use crate::Result;
 use crate::bin_util::*;
-use crate::chara_stats::{CharaStats, FormRates, HitRates, SUPER_SOUL_PATH, find_super_soul};
+use crate::chara_stats::{CharaStats, HitRates, SUPER_SOUL_PATH, find_super_soul};
 
 pub const POWER_UP_PATH: &str = "data/system/powerup_parameter.pup";
 /// The files of [`PowerUps::parse`], in its order.
@@ -76,7 +76,8 @@ pub struct PowerUp {
     pub vfx: Option<u32>,
     pub items: [Option<PowerUpItem>; ITEM_COUNT],
     pub bonus: StatBonus,
-    /// How long it lasts, in frames of 1/60 second. 0 for transformations.
+    /// How long it lasts, in frames of 1/60 second. Transformations have a
+    /// number here too, but the game does not use it.
     pub frames: f32,
 }
 
@@ -140,7 +141,6 @@ fn power_up(d: &[u8], o: usize, items: &[u8]) -> Result<PowerUp> {
             boost_start_speed: f32_at(d, o + 0x60)?,
             stamina_break: 0.0,
             buff_time: 0.0,
-            form: FormRates::ONE,
         },
         frames: f32_at(d, o + 0x68)?,
     })
@@ -175,7 +175,6 @@ fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
             defence: hit_rates(d, o + 0xAC)?,
             stamina_break: 0.0,
             buff_time: 0.0,
-            form: FormRates::ONE,
         };
         Ok(Some(ItemEffect {
             kind,

@@ -6,11 +6,16 @@
 //! the numbers of `Mob +0x22ec`: a skill names that of its first stage and the
 //! later stages follow it.
 //!
+//! The game also has four rates that count while transformed: the speed of the
+//! actions, the ki and stamina of hits and the damage taken (`MobStatsB0 +0x38`
+//! to `+0x44`). Nothing was found in `DBXV2.exe` that makes them differ from 1,
+//! so they are not here.
+//!
 //! Left out: what only created characters or quests have (the colours of the
 //! hair, the skills of a form, the timer of Beast's kind).
 
 use toki_formats::bcm::BcmEntry;
-use toki_formats::chara_stats::{CharaStats, FormRates};
+use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::StatBonus;
 
 use crate::buffs::{ItemEffects, hash_stats};
@@ -24,8 +29,6 @@ const AWOKEN_SLOT: i32 = 8;
 
 /// Kinds of transformations that have rules of their own.
 mod kind {
-    /// The one kind whose user gets ki as if it were not transformed.
-    pub const KEEPS_KI_GAIN: i16 = 0x0a;
     /// Ends with any reaction to a hit.
     pub const ENDS_WHEN_HIT: i16 = 0x0b;
     pub const GIANT: i16 = 0x0c;
@@ -153,34 +156,6 @@ impl Fighter {
         self.form.as_deref()
     }
 
-    /// The rates that only count while transformed.
-    pub(crate) fn form_rates(&self) -> FormRates {
-        match self.form {
-            Some(_) => self.stats.form,
-            None => FormRates::ONE,
-        }
-    }
-
-    /// `MobStatsB0::GetKiGain`.
-    pub(crate) fn ki_gain_rate(&self) -> f32 {
-        let keeps = self.form().is_some_and(|f| f.kind == kind::KEEPS_KI_GAIN);
-        let rate = if keeps {
-            1.0
-        } else {
-            self.form_rates().ki_gain
-        };
-        self.stats.ki_gain_rate * rate
-    }
-
-    /// `Mob::SetActionRate` (0x1400d70a0).
-    pub(crate) fn set_action_rate(&mut self, rate: f32) {
-        let own = match self.state.id {
-            MobStateId::LockSkill | MobStateId::LockSkillDamage | MobStateId::Dead => 1.0,
-            _ => self.form_rates().action_speed,
-        };
-        self.mob_action.set_anim_speed(rate * own);
-    }
-
     pub(crate) fn form_stops_recovery(&self) -> bool {
         self.form().is_some_and(Form::lives_on_stamina)
     }
@@ -222,14 +197,12 @@ impl Fighter {
         }
         self.form = Some(Box::new(form));
         self.apply_bonuses(&base);
-        self.set_action_rate(1.0);
     }
 
     /// `Mob::RevertForm` (0x1400c9a20).
     pub(crate) fn revert_form(&mut self) {
         let Some(form) = self.form.take() else { return };
         self.apply_bonuses(&form.base);
-        self.set_action_rate(1.0);
         let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
         if matches!(self.state.id, MobStateId::Fw | MobStateId::ShootingFw)
             && form.idles().is_some_and(|ids| ids.contains(&action))
@@ -312,13 +285,6 @@ mod tests {
     /// The power-up of the first stage; the second one's is the next.
     const STAGE_1: i32 = 100;
     const BUFF: i32 = 12;
-    const RATES: FormRates = FormRates {
-        action_speed: 1.5,
-        ki_gain: 0.5,
-        stamina_attack: 2.0,
-        damage_taken: 1.25,
-    };
-
     fn attack(share: f32) -> StatBonus {
         StatBonus {
             attack: HitRates {
@@ -367,7 +333,6 @@ mod tests {
             ..Default::default()
         });
         w.fighters[0].set_bac(Arc::new(set));
-        w.fighters[0].stats.form = RATES;
         w
     }
 
@@ -416,22 +381,6 @@ mod tests {
         assert!((power(&w) - 1.5).abs() < 1e-6);
         wait(&mut w, 30);
         assert_eq!(power(&w), 1.0);
-    }
-
-    #[test]
-    fn the_costumes_rates_count_only_while_transformed() {
-        let mut w = world(0);
-        let gain = w.fighters[0].ki_gain_rate();
-        enter(&mut w, 0, 0);
-        let f = &w.fighters[0];
-        assert_eq!(f.form_rates(), RATES);
-        assert_eq!(f.ki_gain_rate(), gain * 0.5);
-        assert_eq!(f.mob_action.anim_speed(), 1.5);
-        w.fighters[0].revert_form();
-        let f = &w.fighters[0];
-        assert_eq!(f.form_rates(), FormRates::ONE);
-        assert_eq!(f.ki_gain_rate(), gain);
-        assert_eq!(f.mob_action.anim_speed(), 1.0);
     }
 
     #[test]

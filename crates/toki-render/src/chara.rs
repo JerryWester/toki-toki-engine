@@ -414,6 +414,11 @@ pub struct CharaGpu {
     shared_cbuffers: SharedCbuffers,
     model: Mat4,
     skin: Vec<Mat4>,
+    /// The other looks of the character, by the part set of a transformation
+    /// or `None` for the costume.
+    wardrobe: Vec<(Option<u32>, CharaGpu)>,
+    /// Which one it has now.
+    worn: Option<u32>,
     _textures: Vec<wgpu::Texture>,
     _buffers: Vec<wgpu::Buffer>,
 }
@@ -428,6 +433,20 @@ impl CharaGpu {
         environment_toon: Option<&DdsImage>,
         dyn_toon_light: Option<&DdsImage>,
     ) -> Self {
+        let mut wardrobe = Vec::with_capacity(asset.forms.len());
+        for (set, form) in &asset.forms {
+            let shaders = game_shaders.as_deref_mut();
+            let form = Self::new(
+                device,
+                queue,
+                shared,
+                form,
+                shaders,
+                environment_toon,
+                dyn_toon_light,
+            );
+            wardrobe.push((Some(*set), form));
+        }
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
             model: identity,
@@ -729,9 +748,39 @@ impl CharaGpu {
             shared_cbuffers,
             model: Mat4::IDENTITY,
             skin: Vec::new(),
+            wardrobe,
+            worn: None,
             _textures: textures,
             _buffers: buffers,
         }
+    }
+
+    /// Puts on the part set of a transformation, or the costume. One that is
+    /// not there leaves the character as it is.
+    pub fn wear(&mut self, set: Option<u32>) {
+        use std::mem::swap;
+        if set == self.worn {
+            return;
+        }
+        let Some(i) = self.wardrobe.iter().position(|(s, _)| *s == set) else {
+            return;
+        };
+        let (_, mut other) = self.wardrobe.swap_remove(i);
+        let before = self.worn;
+        swap(self, &mut other);
+        // What it does goes on, and only the costume has the animations.
+        swap(&mut self.wardrobe, &mut other.wardrobe);
+        swap(&mut self.banks, &mut other.banks);
+        swap(&mut self.tail, &mut other.tail);
+        swap(&mut self.mouth, &mut other.mouth);
+        swap(&mut self.active_bank, &mut other.active_bank);
+        swap(&mut self.use_borrowed, &mut other.use_borrowed);
+        swap(&mut self.action_clip, &mut other.action_clip);
+        swap(&mut self.pin_axes, &mut other.pin_axes);
+        swap(&mut self.action_blend, &mut other.action_blend);
+        self.model = other.model;
+        self.worn = set;
+        self.wardrobe.push((before, other));
     }
 
     /// Shared reference to one of this character's own `#EAN` animation banks

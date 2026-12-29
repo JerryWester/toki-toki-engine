@@ -108,6 +108,8 @@ pub struct CharaDef {
     pub face_eans: [Option<String>; 2],
     /// [`crate::bcs::BcsPart::eye_scale`] of the eyes.
     pub eye_scale: [f32; 2],
+    /// [`Self::face_eans`] where the parts bring none.
+    pub usual_face_eans: [Option<String>; 2],
     /// `{code}_PLAYER.bdm`: what the character's hitboxes do (BDM bank 1).
     pub bdm: Option<String>,
     /// `CMN/CMN.bdm`: the same for shared hitboxes (BDM bank 0).
@@ -125,6 +127,10 @@ pub struct CharaDef {
     /// [`crate::skill::CustomSkillFile::resolve`] lists them.
     pub skills: [Option<SkillDef>; crate::skill::SLOT_COUNT],
     pub parts: Vec<CharaPartDef>,
+    /// What the character looks like in the transformations of its skills, by
+    /// the part set. These only have files that differ from the costume's, and
+    /// the skeleton.
+    pub forms: Vec<(u32, CharaDef)>,
 }
 
 impl CharaDef {
@@ -164,17 +170,7 @@ impl CharaDef {
 
         let set = bcs.part_set(costume)?;
         let parts = resolve_part_set(set, &exists);
-        // `Chara::SyncAnimation`: the animations of the part win.
-        let face = |slot: PartType, usual: Option<String>| {
-            let part = set.part(slot);
-            let own = part.and_then(|p| Some(chara_file(&p.code, p.files.ean.as_ref()?) + ".ean"));
-            own.filter(|p| exists(p)).or(usual).filter(|p| exists(p))
-        };
-        let face_eans = [
-            face(PartType::FaceBase, Some(face_ean)),
-            face(PartType::FaceForehead, forehead_ean),
-        ];
-        let eyes = set.part(PartType::FaceEye);
+        let usual_face_eans = [Some(face_ean), forehead_ean].map(|p| p.filter(|p| exists(p)));
 
         (!parts.is_empty()).then(|| Self {
             code: code.to_owned(),
@@ -190,8 +186,9 @@ impl CharaDef {
             cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
             tail_ean: exists(&tail_ean).then_some(tail_ean),
-            face_eans,
-            eye_scale: eyes.map_or([0.0; 2], |p| p.eye_scale),
+            face_eans: face_eans(set, &usual_face_eans, &exists),
+            eye_scale: eye_scale(set),
+            usual_face_eans,
             bdm: exists(&bdm).then_some(bdm),
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
             cmn_bsa: exists(CMN_BSA_PATH).then(|| CMN_BSA_PATH.to_owned()),
@@ -201,11 +198,48 @@ impl CharaDef {
             bai: exists(&bai).then_some(bai),
             skills: Default::default(),
             parts,
+            forms: Vec::new(),
+        })
+    }
+
+    /// The character in a transformation that puts on the part set `id`. It
+    /// goes over the costume: most only have a new head.
+    fn form(&self, bcs: &Bcs, id: u32, exists: &dyn Fn(&str) -> bool) -> Option<Self> {
+        let set = bcs.part_set(self.costume)?.with(bcs.part_set(id)?);
+        let parts = resolve_part_set(&set, exists);
+        (!parts.is_empty()).then(|| Self {
+            code: self.code.clone(),
+            costume: id,
+            view_height: self.view_height,
+            reach: self.reach,
+            body_height: self.body_height,
+            body_radius: self.body_radius,
+            esk: self.esk.clone(),
+            face_eans: face_eans(&set, &self.usual_face_eans, exists),
+            eye_scale: eye_scale(&set),
+            usual_face_eans: self.usual_face_eans.clone(),
+            parts,
+            ean: None,
+            bcm: None,
+            bac: None,
+            cmn_bac: None,
+            cmn_ean: None,
+            tail_ean: None,
+            bdm: None,
+            cmn_bdm: None,
+            cmn_bsa: None,
+            cmn_shot_bdm: None,
+            cam_ean: None,
+            cmn_cam_ean: None,
+            bai: None,
+            skills: Default::default(),
+            forms: Vec::new(),
         })
     }
 
     /// Adds the files of the costume's skills, but for the `others` that take
-    /// the places of its own ([`SkillOwner::others`]). `cms` is
+    /// the places of its own ([`SkillOwner::others`]), and of the looks that
+    /// they can give it. `cms` is
     /// [`crate::camera::CHARA_MODEL_PATH`].
     pub fn add_skills(
         &mut self,
@@ -222,7 +256,15 @@ impl CharaDef {
                 others,
                 ..SkillOwner::new(model.id, &self.code, self.costume, bcs)
             };
-            self.skills = list.resolve(cms, &owner, &|p| toc.find(p).is_some())?;
+            let exists = |p: &str| toc.find(p).is_some();
+            self.skills = list.resolve(cms, &owner, &exists)?;
+            let skills = self.skills.iter().flatten();
+            let transformations = skills.filter_map(|s| s.spec.transformation.as_ref());
+            let mut sets: Vec<_> = transformations.flat_map(|t| t.all_part_sets()).collect();
+            sets.sort_unstable();
+            sets.dedup();
+            let form = |id| Some((id, self.form(bcs, id, &exists)?));
+            self.forms = sets.into_iter().filter_map(form).collect();
         }
         Ok(())
     }
@@ -275,8 +317,35 @@ impl CharaDef {
                 }
             }
         }
+        for path in self.forms.iter().flat_map(|(_, f)| f.required_paths()) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
         out
     }
+}
+
+/// `Chara::SyncAnimation`: the animations of a part win over the usual ones.
+fn face_eans(
+    set: &PartSet,
+    usual: &[Option<String>; 2],
+    exists: &dyn Fn(&str) -> bool,
+) -> [Option<String>; 2] {
+    let of = |slot: PartType, usual: &Option<String>| {
+        let part = set.part(slot);
+        let own = part.and_then(|p| Some(chara_file(&p.code, p.files.ean.as_ref()?) + ".ean"));
+        own.filter(|p| exists(p)).or_else(|| usual.clone())
+    };
+    [
+        of(PartType::FaceBase, &usual[0]),
+        of(PartType::FaceForehead, &usual[1]),
+    ]
+}
+
+fn eye_scale(set: &PartSet) -> [f32; 2] {
+    set.part(PartType::FaceEye)
+        .map_or([0.0; 2], |p| p.eye_scale)
 }
 
 /// Lists the meshes of a part set and the files each one uses.
@@ -585,6 +654,8 @@ pub struct CharaAsset {
     pub bai: Option<crate::ai::AiRules>,
     /// The skills of the costume, by slot.
     pub skills: [Option<SkillAsset>; crate::skill::SLOT_COUNT],
+    /// [`CharaDef::forms`].
+    pub forms: Vec<(u32, CharaAsset)>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -600,6 +671,18 @@ impl CharaAsset {
 
     pub fn triangle_count(&self) -> usize {
         self.draws.iter().map(|d| d.indices.len() / 3).sum()
+    }
+
+    /// The kinds of transformations that its skills have.
+    pub fn form_kinds(&self) -> impl Iterator<Item = i16> {
+        let skills = self.skills.iter().flatten();
+        let transformations = skills.filter_map(|s| s.def.spec.transformation.as_ref());
+        transformations.flat_map(|t| (0..t.stages.max(1)).map(|stage| t.first_kind + stage))
+    }
+
+    /// The character in its costume and in every form.
+    pub fn looks(&self) -> impl Iterator<Item = &CharaAsset> {
+        std::iter::once(self).chain(self.forms.iter().map(|(_, form)| form))
     }
 
     /// Convenience accessor for clip `[0]` (`*_BAS_STAND` idle).
@@ -955,7 +1038,14 @@ pub fn build_character<'a>(
         Some(skill.load(files, &mut warnings))
     });
 
+    let forms = def
+        .forms
+        .iter()
+        .map(|(set, form)| Ok((*set, build_character(form, files)?)))
+        .collect::<Result<_>>()?;
+
     Ok(CharaAsset {
+        forms,
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,

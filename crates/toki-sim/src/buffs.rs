@@ -339,7 +339,6 @@ impl Fighter {
             boost_start_speed: s.boost_start_speed,
             stamina_break: s.break_base_seconds,
             buff_time: s.buff_time,
-            form: s.form,
         }
     }
 
@@ -414,7 +413,6 @@ pub(crate) fn hash_stats(stats: &CharaStats, h: &mut StateHasher) {
         boost_start_speed,
         stamina_break,
         buff_time,
-        form: _,
     } = stats;
     health.checksum(h);
     ki.checksum(h);
