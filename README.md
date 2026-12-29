@@ -45,6 +45,8 @@ cargo run -p toki-app --bin toki-desktop
 
 The battle has sound; voices need the game's `data0.cpk` beside `data.cpk`. `M` mutes it, and [docs/CONTROLS.md](docs/CONTROLS.md#sound) has the volumes.
 
+Set `TOKI_SUPERS` to numbers of supers, separated by commas, to give your own fighter these from the first slot on, whoever it is. `204,1240` are "Fighting Pose K" and "Do or Die". It is a way to try skills that no character on the select screen has, and does nothing online or with replays. `cargo run -p toki-tools --bin toki-cpk skills CODE` shows the numbers in the file names of a character's skills.
+
 Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
 
 ### Build WASM and start the Vite web dev server

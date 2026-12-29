@@ -198,6 +198,7 @@ mod tests {
             ai_side: 0,
             ai_ranges: 0,
             ai_kind: 0,
+            power_up: None,
         }
     }
 

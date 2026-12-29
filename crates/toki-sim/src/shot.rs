@@ -1700,7 +1700,7 @@ impl Shot {
         if victim.is_invincible() {
             return;
         }
-        let armor = victim.mob_action.active_invulnerability();
+        let armor = victim.armor();
         if self.entry_flags & entry_flags::NO_CONTACT_SNAP != 0 && matches!(armor, Some(6 | 7)) {
             self.flags |= run::OVER;
             return;

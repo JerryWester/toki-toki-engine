@@ -1,0 +1,215 @@
+//! Power-ups: what a skill does to its user for a while. Fighting poses and
+//! other buffs are ones, and so are transformations.
+//!
+//! `data/system/powerup_parameter.pup` lists them. Beside changed stats, one
+//! can bring items of `talisman_item.idb`, the list of the Super Souls, whose
+//! effects do the rest, such as armour. The row's layout is `PowerUpEntry` in
+//! the decomp's `SpecParamSystem.h`; the items were read from `DBXV2.exe`
+//! (0x14006e1a0, 0x1400554a0).
+
+use crate::Result;
+use crate::bin_util::*;
+use crate::chara_stats::{CharaStats, HitRates, SUPER_SOUL_PATH, find_super_soul};
+
+pub const POWER_UP_PATH: &str = "data/system/powerup_parameter.pup";
+/// The files of [`PowerUps::parse`], in its order.
+pub const PATHS: [&str; 2] = [POWER_UP_PATH, SUPER_SOUL_PATH];
+
+const ROW_START: usize = 0x10;
+const ROW_SIZE: usize = 0x98;
+const EFFECT_START: usize = 0x40;
+const EFFECT_SIZE: usize = 0xF0;
+
+/// Effects of an item.
+pub const EFFECT_COUNT: usize = 3;
+/// Items of a power-up.
+pub const ITEM_COUNT: usize = 2;
+
+/// Changes of the stats as shares of the fighter's own: 0.5 is half as much
+/// again. What comes from several places adds up.
+pub type StatBonus = CharaStats;
+
+/// What an effect does besides changing stats ([`ItemEffect::kind`]).
+pub mod effect_kind {
+    /// Armour as that of an action: hits hurt, but do not interrupt.
+    pub const SUPER_ARMOR: i32 = 18;
+    /// The same, and hits do no damage.
+    pub const UNBREAKABLE_ARMOR: i32 = 19;
+    /// Hits take stamina instead of health.
+    pub const STAMINA_ARMOR: i32 = 20;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemEffect {
+    /// See [`effect_kind`]; 0 only changes stats.
+    pub kind: i32,
+    pub bonus: StatBonus,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerUpItem {
+    pub id: u16,
+    pub effects: [Option<ItemEffect>; EFFECT_COUNT],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerUp {
+    pub id: i32,
+    /// The effect of `BTL_CMN` that shows on the fighter all the while.
+    pub vfx: Option<u32>,
+    pub items: [Option<PowerUpItem>; ITEM_COUNT],
+    pub bonus: StatBonus,
+    /// How long it lasts, in frames of 1/60 second. 0 for transformations.
+    pub frames: f32,
+}
+
+/// All power-ups of the game.
+#[derive(Debug, Clone, Default)]
+pub struct PowerUps {
+    pub rows: Vec<PowerUp>,
+}
+
+impl PowerUps {
+    pub fn parse(pup: &[u8], items: &[u8]) -> Result<Self> {
+        expect_magic(pup, b"#PUP")?;
+        let count = u32_at(pup, 0x08)? as usize;
+        check(pup, ROW_START, count.saturating_mul(ROW_SIZE))?;
+        let rows = (0..count).map(|i| power_up(pup, ROW_START + i * ROW_SIZE, items));
+        Ok(Self {
+            rows: rows.collect::<Result<_>>()?,
+        })
+    }
+
+    pub fn get(&self, id: i32) -> Option<&PowerUp> {
+        self.rows.iter().find(|p| p.id == id)
+    }
+}
+
+fn hit_rates(d: &[u8], o: usize) -> Result<HitRates> {
+    let [basic_melee, basic_ki_blast, strike_super, ki_blast_super] = f32s_at(d, o)?;
+    Ok(HitRates {
+        basic_melee,
+        basic_ki_blast,
+        strike_super,
+        ki_blast_super,
+    })
+}
+
+fn power_up(d: &[u8], o: usize, items: &[u8]) -> Result<PowerUp> {
+    let recovery = f32_at(d, o + 0x24)?;
+    let item = |at: usize| match u16::try_from(i32_at(d, o + at)?) {
+        Ok(id) => item(items, id),
+        Err(_) => Ok(None),
+    };
+    Ok(PowerUp {
+        id: i32_at(d, o)?,
+        vfx: u32::try_from(i32_at(d, o + 0x04)?).ok(),
+        items: [item(0x08)?, item(0x0C)?],
+        bonus: StatBonus {
+            health: f32_at(d, o + 0x10)?,
+            ki: f32_at(d, o + 0x18)?,
+            ki_gain: f32_at(d, o + 0x1C)?,
+            stamina: f32_at(d, o + 0x20)?,
+            stamina_recovery_move: recovery,
+            stamina_recovery_air: recovery,
+            stamina_recovery_ground: recovery,
+            stamina_attack: f32_at(d, o + 0x28)?,
+            stamina_defence: f32_at(d, o + 0x2C)?,
+            attack: hit_rates(d, o + 0x34)?,
+            defence: hit_rates(d, o + 0x44)?,
+            ground_speed: f32_at(d, o + 0x54)?,
+            air_speed: f32_at(d, o + 0x58)?,
+            boost_speed: f32_at(d, o + 0x5C)?,
+            boost_start_speed: f32_at(d, o + 0x60)?,
+            stamina_break: 0.0,
+            buff_time: 0.0,
+        },
+        frames: f32_at(d, o + 0x68)?,
+    })
+}
+
+fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
+    let Some(start) = find_super_soul(d, id)? else {
+        return Ok(None);
+    };
+    let effect = |i: usize| {
+        let o = start + EFFECT_START + i * EFFECT_SIZE;
+        let kind = i32_at(d, o)?;
+        if kind < 0 {
+            return Ok(None);
+        }
+        let recovery = f32_at(d, o + 0x80)?;
+        let bonus = StatBonus {
+            health: f32_at(d, o + 0x70)?,
+            ki: f32_at(d, o + 0x74)?,
+            ki_gain: f32_at(d, o + 0x78)?,
+            stamina: f32_at(d, o + 0x7C)?,
+            stamina_recovery_move: recovery,
+            stamina_recovery_air: recovery,
+            stamina_recovery_ground: recovery,
+            stamina_attack: f32_at(d, o + 0x84)?,
+            stamina_defence: f32_at(d, o + 0x88)?,
+            ground_speed: f32_at(d, o + 0x8C)?,
+            air_speed: f32_at(d, o + 0x90)?,
+            boost_speed: f32_at(d, o + 0x94)?,
+            boost_start_speed: f32_at(d, o + 0x98)?,
+            attack: hit_rates(d, o + 0x9C)?,
+            defence: hit_rates(d, o + 0xAC)?,
+            stamina_break: 0.0,
+            buff_time: 0.0,
+        };
+        Ok(Some(ItemEffect { kind, bonus }))
+    };
+    Ok(Some(PowerUpItem {
+        id,
+        effects: [effect(0)?, effect(1)?, effect(2)?],
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(d: &mut [u8], o: usize, v: [u8; 4]) {
+        d[o..o + 4].copy_from_slice(&v);
+    }
+
+    #[test]
+    fn reads_a_row_and_its_item() {
+        let mut pup = vec![0; ROW_START + 2 * ROW_SIZE];
+        put(&mut pup, 0, *b"#PUP");
+        put(&mut pup, 8, 2u32.to_le_bytes());
+        for (row, [id, vfx, item]) in [[7, 934, -1], [12, -1, 207]].iter().enumerate() {
+            let o = ROW_START + row * ROW_SIZE;
+            put(&mut pup, o, i32::to_le_bytes(*id));
+            put(&mut pup, o + 4, i32::to_le_bytes(*vfx));
+            put(&mut pup, o + 8, i32::to_le_bytes(*item));
+            put(&mut pup, o + 12, (-1i32).to_le_bytes());
+            put(&mut pup, o + 0x4C, 0.5f32.to_le_bytes());
+            put(&mut pup, o + 0x68, 480f32.to_le_bytes());
+        }
+        let mut idb = vec![0; 0x10 + 0x310];
+        put(&mut idb, 0, *b"#IDB");
+        put(&mut idb, 8, 1u32.to_le_bytes());
+        put(&mut idb, 12, 0x10u32.to_le_bytes());
+        put(&mut idb, 0x10, 207u32.to_le_bytes());
+        let effect = |i: usize| 0x10 + EFFECT_START + i * EFFECT_SIZE;
+        put(&mut idb, effect(1), 18i32.to_le_bytes());
+        put(&mut idb, effect(1) + 0x88, 2f32.to_le_bytes());
+        put(&mut idb, effect(2), (-1i32).to_le_bytes());
+
+        let all = PowerUps::parse(&pup, &idb).unwrap();
+        let first = all.get(7).unwrap();
+        assert_eq!((first.vfx, &first.items), (Some(934), &[None, None]));
+        assert_eq!(first.bonus.defence.strike_super, 0.5);
+        let second = all.get(12).unwrap();
+        assert_eq!((second.vfx, second.frames), (None, 480.0));
+        let item = second.items[0].as_ref().unwrap();
+        let armor = item.effects[1].as_ref().unwrap();
+        assert_eq!(armor.kind, effect_kind::SUPER_ARMOR);
+        assert_eq!(armor.bonus.stamina_defence, 2.0);
+        assert_eq!(item.effects[2], None);
+        assert!(all.get(8).is_none());
+        assert!(PowerUps::parse(&pup[..0x40], &idb).is_err());
+    }
+}

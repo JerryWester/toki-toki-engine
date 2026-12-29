@@ -295,6 +295,9 @@ struct StageCycler {
     fighters: Vec<Fighter>,
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
+    /// What the player's fighter gets offline ([`select::supers`]).
+    supers: Vec<i16>,
+    is_online: bool,
     loading: bool,
 }
 
@@ -312,6 +315,8 @@ impl StageCycler {
             code,
             fighters: stage_loader::default_fighters(),
             music: None,
+            supers: Vec::new(),
+            is_online: false,
             loading: false,
         }
     }
@@ -319,7 +324,10 @@ impl StageCycler {
     fn load(&mut self) {
         self.loading = true;
         let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
-        let (code, fighters) = (self.code.clone(), self.fighters.clone());
+        let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
+        if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
+            player.supers = self.supers.clone();
+        }
         let music = self.music;
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
@@ -692,6 +700,7 @@ impl App {
                 self.stages.code = DEFAULT_STAGE.to_owned();
                 self.stages.fighters = stage_loader::default_fighters();
                 self.stages.music = None;
+                self.stages.is_online = true;
                 self.stages.load();
             }
             Some(modes::Choice::Options) => {
@@ -747,6 +756,7 @@ impl App {
                 self.stages.code = chosen.stage;
                 self.stages.fighters = chosen.fighters;
                 self.stages.music = chosen.music;
+                self.stages.is_online = false;
                 self.stages.load();
             }
             #[cfg(target_arch = "wasm32")]
@@ -1748,6 +1758,7 @@ fn set_up_battle(
         if let Some(bsa) = &chara.cmn_bsa {
             bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
         }
+        bac.power_ups = bundle.power_ups.clone();
         bac.rig = Some(rig);
         let cameras =
             |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
@@ -2402,6 +2413,16 @@ pub fn run_native() {
     };
 
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
+    // The other player and a replay don't know of them.
+    stages.is_online = online.is_some();
+    if replay.is_none()
+        && let Ok(supers) = std::env::var("TOKI_SUPERS")
+    {
+        stages.supers = select::supers(&supers).unwrap_or_else(|e| {
+            log::error!("TOKI_SUPERS: {e}");
+            Vec::new()
+        });
+    }
     if cpk_path.exists() && has_choice {
         stages.load_select();
     } else if cpk_path.exists() {

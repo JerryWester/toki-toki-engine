@@ -153,7 +153,7 @@ impl BattleWorld {
         if f.stats.ko || way.length() > REACH {
             return false;
         }
-        let armor = f.mob_action.active_invulnerability();
+        let armor = f.armor();
         let invincible = f.is_invincible();
         // `Mob::HasBadStatus` is any of the armours, which take the damage too.
         if !invincible && !matches!(armor, Some(1..=7 | 0x0F..=0x19)) {

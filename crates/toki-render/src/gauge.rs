@@ -8,7 +8,7 @@
 //! The rules are read from `DBXV2.exe`, because the decomp does not have them:
 //! the health gauge (0x1401e8e60, 0x1401e7590) and the ki and stamina gauge
 //! (0x1401e6c00 to 0x1401e86d0), and the portrait (0x1401bc3e0, 0x1401e6400,
-//! 0x1401e40d0).
+//! 0x1401e40d0), and the status icon (0x1401e7160, 0x1401e4cf0).
 
 use std::collections::HashMap;
 
@@ -47,6 +47,18 @@ const LONGEST_GAP: u64 = 120;
 const PORTRAIT_MASK: usize = 2;
 const PORTRAIT_WIDTH: f32 = 256.0;
 
+/// The layout has the status icons in a row, with a timed buff second. The game
+/// moves it back to the first place.
+const ICON_SHIFT: f32 = -26.0;
+/// The picture of a timed buff in the icons' texture.
+const BUFF_ICON: f32 = 7.0;
+/// The frames in which an icon appears, and those in which it goes.
+const ICON_SHOWN: f32 = 10.0;
+const ICON_GOES: f32 = 100.0;
+const ICON_GONE: f32 = 110.0;
+/// It blinks while less time than this is left.
+const ICON_BLINKS: f32 = 180.0;
+
 /// Pixels between a bar and the number beside it.
 const NUMBER_GAP: f32 = 6.0;
 
@@ -83,6 +95,16 @@ struct Nodes {
     broken: usize,
     break_in: usize,
     break_out: usize,
+    /// The icon of a timed buff. The game shows none for an opponent.
+    buff: Option<IconNodes>,
+}
+
+#[derive(Debug, Clone)]
+struct IconNodes {
+    icon: usize,
+    /// Two nodes whose places add up to that of the first icon.
+    base: [usize; 2],
+    blink: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +149,13 @@ impl GaugeArt {
                 gain_place: find(&format!("{side}_BASE_{kind}_MAX"))?,
             })
         };
+        let icon = || {
+            Ok::<_, String>(IconNodes {
+                icon: find("STATES_2")?,
+                base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
+                blink: find("STATES_BASE_blink")?,
+            })
+        };
         let side = |side: &str, inout: &str, breaks: &str| {
             let node = |end: &str| find(&format!("{side}_{end}"));
             Ok::<_, String>(Nodes {
@@ -144,6 +173,7 @@ impl GaugeArt {
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
                 break_out: find(&format!("{breaks}_BREAK_OUT"))?,
+                buff: (side == "OWN").then(icon).transpose()?,
             })
         };
         Ok(Self {
@@ -218,6 +248,8 @@ struct Values {
     stamina: f32,
     max_stamina: f32,
     broken: bool,
+    /// Ticks until the buffs end, if there are any.
+    buff: Option<f32>,
 }
 
 impl Values {
@@ -232,6 +264,7 @@ impl Values {
             stamina: f.stamina,
             max_stamina: f.max_stamina,
             broken: f.stats.is_stamina_broken(),
+            buff: f.buffs().map(|b| b.frames_left()),
         }
     }
 }
@@ -270,6 +303,31 @@ impl Segments {
     }
 }
 
+/// The icon of something that lasts for a while.
+#[derive(Debug, Clone, Default)]
+struct Icon {
+    /// Where it is between coming and going; `None` while it does not show.
+    frame: Option<f32>,
+    /// Ticks since it began to blink.
+    blink: Option<f32>,
+}
+
+impl Icon {
+    fn update(&mut self, ticks: f32, left: Option<f32>) {
+        let Some(left) = left else {
+            self.blink = None;
+            self.frame = self
+                .frame
+                .map(|f| f.max(ICON_GOES) + ticks)
+                .filter(|f| *f < ICON_GONE);
+            return;
+        };
+        let shows = self.frame.filter(|f| *f < ICON_GOES);
+        self.frame = Some(shows.map_or(0.0, |f| (f + ticks).min(ICON_SHOWN)));
+        self.blink = (left < ICON_BLINKS).then(|| self.blink.map_or(0.0, |b| b + ticks));
+    }
+}
+
 /// One fighter's gauges on the screen.
 #[derive(Debug, Clone)]
 struct Gauge {
@@ -285,6 +343,7 @@ struct Gauge {
     stamina: Segments,
     break_in: Effect,
     break_out: Effect,
+    buff: Icon,
     /// Ticks since the fighter was knocked out.
     ko: f32,
     /// Frame of the sliding in and out.
@@ -378,6 +437,7 @@ impl Gauge {
             stamina: Segments::new(values.stamina),
             break_in: None,
             break_out: None,
+            buff: Icon::default(),
             ko: 0.0,
             inout: 0.0,
             leaving: false,
@@ -429,6 +489,7 @@ impl Gauge {
                 (None, began)
             };
         }
+        self.buff.update(ticks, new.buff);
         self.values = new;
     }
 
@@ -531,6 +592,23 @@ impl Gauge {
         }
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
+        }
+        if let (Some(nodes), Some(frame)) = (&nodes.buff, self.buff.frame) {
+            let places = nodes.base.map(|node| art.ems.place(node, 0.0).0);
+            let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
+            let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
+            draw(
+                nodes.icon,
+                Pose {
+                    cell_frame: Some(BUFF_ICON),
+                    offset: [
+                        places[0][0] + places[1][0] + ICON_SHIFT,
+                        places[0][1] + places[1][1],
+                    ],
+                    alpha: self.buff.blink.map_or(1.0, blink),
+                    ..Pose::at(frame)
+                },
+            );
         }
         out.extend(self.portrait(art, sizes));
         out
@@ -834,7 +912,8 @@ mod tests {
             })
             .collect();
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
-                      OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT";
+                      OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
+                      STATES_2 STATES_BASE_OWN STATES_BASE_blink";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -917,6 +996,27 @@ mod tests {
             let [a, _, _, d] = shown.last().unwrap().corners;
             assert_eq!([d[0] - a[0], d[1] - a[1]], [256.0, 128.0]);
         }
+    }
+
+    #[test]
+    fn an_icon_shows_and_blinks_while_a_buff_lasts() {
+        let mut icon = Icon::default();
+        let mut after = |ticks, left| {
+            icon.update(ticks, left);
+            (icon.frame, icon.blink)
+        };
+        assert_eq!(after(1.0, None), (None, None));
+        assert_eq!(after(1.0, Some(480.0)), (Some(0.0), None));
+        assert_eq!(after(4.0, Some(476.0)), (Some(4.0), None));
+        assert_eq!(after(290.0, Some(186.0)), (Some(10.0), None));
+        assert_eq!(after(10.0, Some(176.0)), (Some(10.0), Some(0.0)));
+        // A new buff in time stops the blinking, and nothing else.
+        assert_eq!(after(10.0, Some(1200.0)), (Some(10.0), None));
+        assert_eq!(after(3.0, None), (Some(103.0), None));
+        // One while the icon goes has it come again.
+        assert_eq!(after(1.0, Some(480.0)), (Some(0.0), None));
+        assert_eq!(after(4.0, None), (Some(104.0), None));
+        assert_eq!(after(6.0, None), (None, None));
     }
 
     #[test]

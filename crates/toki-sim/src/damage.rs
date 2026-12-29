@@ -746,7 +746,7 @@ fn apply_armor(victim: &Fighter, flags: u32, hit: &mut TakenHit) {
     if matches!(hit.code, 0x16 | 0x17 | 0x18 | 0x1C | 0x1E) {
         return;
     }
-    let Some(kind) = victim.mob_action.active_invulnerability() else {
+    let Some(kind) = victim.armor() else {
         return;
     };
     if kind == ABSORB {
@@ -804,7 +804,7 @@ fn victim_ki_share(kind: Option<i16>, state: Option<MobStateId>) -> f32 {
 fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> bool {
     let in_guard = matches!(victim.state.id, MobStateId::Guard);
     let guards = state == Some(MobStateId::DamageGuard);
-    match victim.mob_action.active_invulnerability() {
+    match victim.armor() {
         Some(5 | 0x15 | 0x11 | 0x12) if armored => true,
         Some(2 | 0x14) if armored => in_guard || guards,
         _ => guards,
@@ -818,7 +818,7 @@ impl Fighter {
     pub fn is_invincible(&self) -> bool {
         self.state.id == MobStateId::Dead
             || self.damage.invincible_frames > 0.0
-            || self.mob_action.active_invulnerability() == Some(invuln_type::FULL)
+            || self.armor() == Some(invuln_type::FULL)
     }
 
     /// Whether a hit of this kind without damage or flags gets past the armour.
@@ -1227,9 +1227,7 @@ impl BattleWorld {
         }
 
         let mut next_state = damage_type_to_state(code, &self.fighters[victim_idx]);
-        let invuln = self.fighters[victim_idx]
-            .mob_action
-            .active_invulnerability();
+        let invuln = self.fighters[victim_idx].armor();
 
         // `Mob::SetInvincibleTime`. The hit's own time wins, also when it is shorter.
         if sub.damage_type != code
@@ -1655,6 +1653,7 @@ pub(crate) mod tests {
             boost_speed: 1.0,
             boost_start_speed: 1.0,
             stamina_break: 8.0,
+            buff_time: 1.0,
         };
         let setting = BattleSetting {
             max_stamina: 1500.0,

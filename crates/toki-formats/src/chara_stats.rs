@@ -44,6 +44,21 @@ impl HitRates {
         strike_super: 1.0,
         ki_blast_super: 1.0,
     };
+    pub const ZERO: Self = Self {
+        basic_melee: 0.0,
+        basic_ki_blast: 0.0,
+        strike_super: 0.0,
+        ki_blast_super: 0.0,
+    };
+
+    fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
+        Self {
+            basic_melee: f(self.basic_melee, other.basic_melee),
+            basic_ki_blast: f(self.basic_ki_blast, other.basic_ki_blast),
+            strike_super: f(self.strike_super, other.strike_super),
+            ki_blast_super: f(self.ki_blast_super, other.ki_blast_super),
+        }
+    }
 }
 
 /// The stats of a fighter at the start of a battle (`MobStatsB0`).
@@ -82,6 +97,69 @@ pub struct CharaStats {
     pub boost_start_speed: f32,
     /// `+0x2fc`: seconds that a stamina break lasts with 300 stamina.
     pub stamina_break: f32,
+    /// How long power-ups last on it, as a share of their own time
+    /// (`SpecParamSystem::GetPowerUp`). Only one character has more than 1.
+    pub buff_time: f32,
+}
+
+impl CharaStats {
+    pub const ZERO: Self = Self {
+        health: 0.0,
+        ki: 0.0,
+        ki_gain: 0.0,
+        stamina: 0.0,
+        stamina_recovery_move: 0.0,
+        stamina_recovery_air: 0.0,
+        stamina_recovery_ground: 0.0,
+        stamina_attack: 0.0,
+        stamina_defence: 0.0,
+        attack: HitRates::ZERO,
+        defence: HitRates::ZERO,
+        ground_speed: 0.0,
+        air_speed: 0.0,
+        boost_speed: 0.0,
+        boost_start_speed: 0.0,
+        stamina_break: 0.0,
+        buff_time: 0.0,
+    };
+
+    fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
+        let by = |of: fn(&Self) -> f32| f(of(&self), of(&other));
+        Self {
+            health: by(|s| s.health),
+            ki: by(|s| s.ki),
+            ki_gain: by(|s| s.ki_gain),
+            stamina: by(|s| s.stamina),
+            stamina_recovery_move: by(|s| s.stamina_recovery_move),
+            stamina_recovery_air: by(|s| s.stamina_recovery_air),
+            stamina_recovery_ground: by(|s| s.stamina_recovery_ground),
+            stamina_attack: by(|s| s.stamina_attack),
+            stamina_defence: by(|s| s.stamina_defence),
+            attack: self.attack.zip(other.attack, &f),
+            defence: self.defence.zip(other.defence, &f),
+            ground_speed: by(|s| s.ground_speed),
+            air_speed: by(|s| s.air_speed),
+            boost_speed: by(|s| s.boost_speed),
+            boost_start_speed: by(|s| s.boost_start_speed),
+            stamina_break: by(|s| s.stamina_break),
+            buff_time: by(|s| s.buff_time),
+        }
+    }
+
+    /// Two changes together.
+    pub fn plus(self, other: Self) -> Self {
+        self.zip(other, |a, b| a + b)
+    }
+
+    /// These stats changed by the sum of all bonuses (0x140057b20 in the exe).
+    pub fn with_bonus(self, bonus: Self) -> Self {
+        let changed = self.zip(bonus, |own, share| own * (1.0 + share));
+        Self {
+            ki: changed.ki.clamp(0.0, GAUGE_LIMIT),
+            stamina: changed.stamina.clamp(0.0, GAUGE_LIMIT),
+            ..changed
+        }
+    }
 }
 
 /// The part of `setting.stg` that the engine uses (0x1402f5220 in the exe).
@@ -153,7 +231,7 @@ pub fn super_soul(psc: &[u8], chara: i32, costume: i32) -> Result<Option<u16>> {
 pub const SUPER_SOUL_PATH: &str = "data/system/item/talisman_item.idb";
 
 /// Where a Super Soul is in `talisman_item.idb`.
-fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
+pub(crate) fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
     const ITEM_SIZE: usize = 0x310;
     expect_magic(idb, b"#IDB")?;
     let count = u32_at(idb, 0x08)? as usize;
@@ -279,6 +357,7 @@ pub fn chara_stats(
         boost_speed: stat(0x78, 17)?,
         boost_start_speed: stat(0x7C, 18)?,
         stamina_break: f32_at(psc, spec + 0xC4)?,
+        buff_time: f32_at(psc, spec + 0x84)? + 1.0,
     }))
 }
 

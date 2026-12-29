@@ -541,6 +541,8 @@ impl Fighter {
         const SET_GRAB_STUN: u16 = 0x0b;
         /// Stamina for every frame: taken, or given if negative.
         const STAMINA: u16 = 0x16;
+        /// The power-up of the skill that plays.
+        const SKILL_POWER_UP: u16 = 0x1b;
         const SET_HEAVY_MASS: u16 = 0x21;
         /// No hits until this many frames after the item's start.
         const INVINCIBLE: u16 = 0x37;
@@ -548,6 +550,8 @@ impl Fighter {
         const HEALTH_PERCENT: u16 = 0x44;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
+        /// The power-up of this number.
+        const POWER_UP: u16 = 0x4c;
         const IGNORE_HIT_CODE: u16 = 0x63;
         let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
@@ -598,6 +602,16 @@ impl Fighter {
                         .apply_damage(&mut self.health, amount, 0.0, false);
                 }
             }
+            SKILL_POWER_UP if starting => {
+                let slot = usize::try_from(self.mob_action.active_skill_slot());
+                let info = slot.map(|i| self.mob_action.bac().skill_info.get(i));
+                if let Ok(Some(Some(skill))) = info
+                    && let Some(id) = skill.power_up
+                {
+                    self.start_power_up(id);
+                }
+            }
+            POWER_UP if starting => self.start_power_up(item.params[0] as i32),
             SET_HEAVY_MASS => match trigger {
                 Trigger::Enter | Trigger::Stay => self.phys_mass = HEAVY_PHYS_MASS,
                 Trigger::Exit | Trigger::EnterAndExit => self.phys_mass = DEFAULT_PHYS_MASS,

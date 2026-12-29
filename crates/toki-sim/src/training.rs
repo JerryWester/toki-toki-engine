@@ -459,7 +459,7 @@ impl Fighter {
         self.perks.auto_just_guard
             && self.guards_by_itself()
             && !matches!(self.state.id, Guard | DamageGuard)
-            && match self.mob_action.active_invulnerability() {
+            && match self.armor() {
                 Some(2 | 3 | 0x13 | 0x14) => false,
                 Some(5 | 0x15) => is_guarded,
                 _ => true,
