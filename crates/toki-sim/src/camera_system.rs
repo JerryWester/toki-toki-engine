@@ -110,6 +110,8 @@ impl Default for Watched {
 #[derive(Debug, Clone)]
 pub struct CameraSystem {
     default: DefaultCamera,
+    /// How it frames the first player, who can turn into someone else.
+    params: CameraParams,
     scouter: ScouterCamera,
     local: LocalCamera,
     motion: MotionCamera,
@@ -140,6 +142,7 @@ impl CameraSystem {
             view: default.pose(),
             scouter: ScouterCamera::new(default.stick_rate),
             default,
+            params: CameraParams::STAND_IN,
             local: LocalCamera::new(CameraParams::STAND_IN),
             current: CameraIndex::Default,
             last: CameraIndex::Default,
@@ -168,6 +171,7 @@ impl CameraSystem {
 
     /// Takes the first player's framing values and the stage's walls.
     pub fn set_stage(&mut self, params: CameraParams, stage: Arc<CameraStage>) {
+        self.params = params;
         self.default.params = params;
         self.default.stage = Arc::clone(&stage);
         self.motion.stage = Arc::clone(&stage);
@@ -271,6 +275,9 @@ impl CameraSystem {
 
     /// `Update`: one 60 Hz frame. The camera gets no input during a blend.
     pub fn update(&mut self, world: &BattleWorld, stick: &CameraStick) {
+        let player = world.fighters.get(world.player_index);
+        let form = player.and_then(|f| f.form_chara()?.camera);
+        self.default.params = form.unwrap_or(self.params);
         self.watch_actions(world);
         self.watch_hits(world);
         self.watch_scouter(world);

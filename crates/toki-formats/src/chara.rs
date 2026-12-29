@@ -20,7 +20,10 @@ use crate::ean::{Ean, EanClip};
 use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
-use crate::skill::{CustomSkillFile, OtherSkills, SkillAsset, SkillDef, SkillNames, SkillOwner};
+use crate::skill::{
+    AWOKEN_SLOT, CustomSkillFile, FormCharaRef, OtherSkills, SkillAsset, SkillDef, SkillNames,
+    SkillOwner,
+};
 use crate::{FormatError, Result};
 
 /// The shots that every character has, and their damage.
@@ -131,6 +134,9 @@ pub struct CharaDef {
     /// the part set. These only have files that differ from the costume's, and
     /// the skeleton.
     pub forms: Vec<(u32, CharaDef)>,
+    /// The other characters that its awoken skill turns it into, by the stage
+    /// ([`Self::add_form_chara`]).
+    pub form_charas: Vec<(i16, CharaDef)>,
 }
 
 impl CharaDef {
@@ -199,6 +205,7 @@ impl CharaDef {
             skills: Default::default(),
             parts,
             forms: Vec::new(),
+            form_charas: Vec::new(),
         })
     }
 
@@ -234,6 +241,7 @@ impl CharaDef {
             bai: None,
             skills: Default::default(),
             forms: Vec::new(),
+            form_charas: Vec::new(),
         })
     }
 
@@ -267,6 +275,45 @@ impl CharaDef {
             self.forms = sets.into_iter().filter_map(form).collect();
         }
         Ok(())
+    }
+
+    /// The other characters that the awoken skill turns it into, by the stage.
+    /// Each has to be added with [`Self::add_form_chara`].
+    pub fn form_chara_refs(&self) -> Vec<(i16, FormCharaRef)> {
+        let awoken = self.skills[AWOKEN_SLOT].as_ref();
+        let transformation = awoken.and_then(|s| s.spec.transformation);
+        transformation.map_or_else(Vec::new, |t| t.charas().collect())
+    }
+
+    /// Adds what `stage` of the awoken skill turns the character into: `code`
+    /// with its own files, `bcs` among them, and the skills that `form` says.
+    /// Returns false if the archive lacks it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_form_chara(
+        &mut self,
+        toc: &CpkToc,
+        list: &CustomSkillFile,
+        cms: &[u8],
+        (stage, form): (i16, FormCharaRef),
+        code: &str,
+        bcs: &Bcs,
+    ) -> Result<bool> {
+        let files = CharaFiles::find(cms, code);
+        let Some(mut def) = Self::resolve(toc, code, files, form.part_set, bcs) else {
+            return Ok(false);
+        };
+        def.skills = if let Some(preset) = form.skill_set {
+            let owner = SkillOwner {
+                preset,
+                ..SkillOwner::new(form.chara, code, form.part_set, bcs)
+            };
+            list.resolve(cms, &owner, &|p| toc.find(p).is_some())?
+        } else {
+            // The user's skills stay, with the files made for the user.
+            self.skills.clone()
+        };
+        self.form_charas.push((stage, def));
+        Ok(true)
     }
 
     /// Unique archive paths to read from the CPK.
@@ -317,7 +364,9 @@ impl CharaDef {
                 }
             }
         }
-        for path in self.forms.iter().flat_map(|(_, f)| f.required_paths()) {
+        let forms = self.forms.iter().map(|(_, form)| form);
+        let forms = forms.chain(self.form_charas.iter().map(|(_, chara)| chara));
+        for path in forms.flat_map(|f| f.required_paths()) {
             if !out.contains(&path) {
                 out.push(path);
             }
@@ -656,6 +705,8 @@ pub struct CharaAsset {
     pub skills: [Option<SkillAsset>; crate::skill::SLOT_COUNT],
     /// [`CharaDef::forms`].
     pub forms: Vec<(u32, CharaAsset)>,
+    /// [`CharaDef::form_charas`].
+    pub form_charas: Vec<(i16, CharaAsset)>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -667,6 +718,9 @@ impl CharaAsset {
         for skill in self.skills.iter_mut().flatten() {
             skill.title = names.get(&skill.def).map(str::to_owned);
             skill.awoken_names = names.awoken(&skill.def);
+        }
+        for (_, chara) in &mut self.form_charas {
+            chara.name_skills(names);
         }
     }
 
@@ -683,7 +737,13 @@ impl CharaAsset {
 
     /// The character in its costume and in every form.
     pub fn looks(&self) -> impl Iterator<Item = &CharaAsset> {
-        std::iter::once(self).chain(self.forms.iter().map(|(_, form)| form))
+        let forms = self.forms.iter().map(|(_, form)| form);
+        self.characters().chain(forms)
+    }
+
+    /// The character and the others that its awoken skill turns it into.
+    pub fn characters(&self) -> impl Iterator<Item = &CharaAsset> {
+        std::iter::once(self).chain(self.form_charas.iter().map(|(_, chara)| chara))
     }
 
     /// Convenience accessor for clip `[0]` (`*_BAS_STAND` idle).
@@ -1044,9 +1104,15 @@ pub fn build_character<'a>(
         .iter()
         .map(|(set, form)| Ok((*set, build_character(form, files)?)))
         .collect::<Result<_>>()?;
+    let form_charas = def
+        .form_charas
+        .iter()
+        .map(|(stage, chara)| Ok((*stage, build_character(chara, files)?)))
+        .collect::<Result<_>>()?;
 
     Ok(CharaAsset {
         forms,
+        form_charas,
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,
