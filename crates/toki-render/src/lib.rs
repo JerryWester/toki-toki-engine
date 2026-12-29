@@ -955,6 +955,7 @@ impl Renderer {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     chara.become_chara(fighter.form().and_then(|f| f.chara()));
                     chara.wear(fighter.form().and_then(|f| f.part_set()));
+                    chara.use_form_skills(fighter.mob_action.has_form_skills());
                     let toon_table = fighter.mob_action.toon_table();
                     chara.set_toon_table(&self.device, &self.queue, toon_table);
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);

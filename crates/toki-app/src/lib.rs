@@ -2066,6 +2066,7 @@ fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
     if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
         bcm.set_form_commands(form);
     }
+    bcm.set_form_skills(&chara.form_skills);
     Some(bcm)
 }
 
@@ -2125,6 +2126,8 @@ fn bac_set(
             giant.map(|(_, giant)| toki_sim::Rig::with_scales(&giant.skeleton, &giant.bone_scales));
         bac.set_form_actions(form, rig);
     }
+    let rig = bac.rig.clone();
+    bac.set_form_skills(&chara.form_skills, rig.as_ref());
     bac
 }
 

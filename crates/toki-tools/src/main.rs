@@ -69,7 +69,7 @@ use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
     AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, FormSkillSet, OtherSkills, SLOT_COUNT,
-    SkillAsset, SkillNames, SkillOwner,
+    SkillAsset, SkillChanges, SkillDef, SkillNames, SkillOwner, skill_changes,
 };
 use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
@@ -2067,17 +2067,54 @@ fn load_skill_set(
     let defs = list.resolve(&cms, &owner, &|p| cpk.toc.find(p).is_some())?;
     for (skill, def) in skills.iter_mut().zip(defs) {
         let Some(def) = def else { continue };
-        let mut files = HashMap::new();
-        for p in def.paths() {
-            files.insert(p.as_str(), cpk.read(p)?);
-        }
-        let mut warnings = Vec::new();
-        *skill = Some(def.load(&|p| files.get(p).map(Vec::as_slice), &mut warnings));
-        for w in warnings {
-            println!("{code} {costume}: {w}");
-        }
+        *skill = Some(load_skill(cpk, &def)?);
     }
     Ok(skills)
+}
+
+fn load_skill(
+    cpk: &mut CpkReader<BufReader<File>>,
+    def: &SkillDef,
+) -> Result<SkillAsset, Box<dyn std::error::Error>> {
+    let mut files = HashMap::new();
+    for p in def.paths() {
+        files.insert(p.as_str(), cpk.read(p)?);
+    }
+    let mut warnings = Vec::new();
+    let skill = def.load(&|p| files.get(p).map(Vec::as_slice), &mut warnings);
+    for w in warnings {
+        println!("{w}");
+    }
+    Ok(skill)
+}
+
+/// What the awoken skill changes about the skills of a character that stays
+/// itself.
+fn load_form_skills(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    skills: &[Option<SkillAsset>; SLOT_COUNT],
+) -> Result<SkillChanges<SkillAsset>, Box<dyn std::error::Error>> {
+    let awoken = skills[AWOKEN_SLOT].as_ref();
+    let Some(preset) = awoken.and_then(|s| s.def.spec.transformation?.own_skill_set()) else {
+        return Ok(Vec::new());
+    };
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&cms, code).bcs)?)?;
+    let model = chara_model_spec(&cms, code)?.ok_or("no such character")?;
+    let owner = SkillOwner {
+        preset,
+        ..SkillOwner::new(model.id, code, 0, &bcs)
+    };
+    let users = skills.each_ref().map(|s| s.as_ref().map(|s| s.def.clone()));
+    let form = list.resolve_form(&cms, &owner, &users, &|p| cpk.toc.find(p).is_some())?;
+    let mut changes = Vec::new();
+    for (slot, def) in skill_changes(&users, form) {
+        let skill = def.map(|def| load_skill(cpk, &def)).transpose()?;
+        changes.push((slot, skill));
+    }
+    Ok(changes)
 }
 
 /// Which type 0x0f functions and animation flags the actions of these
@@ -2617,7 +2654,8 @@ fn load_fighter(
     let form = skills[AWOKEN_SLOT]
         .as_ref()
         .and_then(|s| s.def.spec.transformation);
-    let (bcm, bac) = load_moves(cpk, code, skills)?;
+    let changes = load_form_skills(cpk, code, &skills)?;
+    let (bcm, bac) = load_moves(cpk, code, skills, &changes)?;
     let mut form_charas = Vec::new();
     for (stage, form) in form.iter().flat_map(|t| t.charas()) {
         let cms = cpk.read(CHARA_MODEL_PATH)?;
@@ -2631,7 +2669,7 @@ fn load_fighter(
             Some(FormSkillSet::User(set)) => load_skill_set(cpk, user, 0, set, &OtherSkills::NONE)?,
             None => load_skills(cpk, user, 0, &others)?,
         };
-        let (bcm, bac) = load_moves(cpk, &code, skills)?;
+        let (bcm, bac) = load_moves(cpk, &code, skills, &SkillChanges::new())?;
         let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&cms, &code).bcs)?)?;
         let levels = cpk.read(LEVEL_PARAM_PATH)?;
         let stats = match battle_stats(cpk, model.id) {
@@ -2661,6 +2699,7 @@ fn load_moves(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
     skills: [Option<SkillAsset>; SLOT_COUNT],
+    changes: &SkillChanges<SkillAsset>,
 ) -> Result<(Arc<BcmSet>, Arc<BacSet>), Box<dyn std::error::Error>> {
     use toki_formats::{bac::BacFile, bcm::BcmFile, bdm::BdmFile, ean::Ean, esk::Esk};
     use toki_sim::Rig;
@@ -2710,6 +2749,9 @@ fn load_moves(
     if let Some(actions) = forms.1 {
         bac.set_form_actions(actions, None);
     }
+    bcm.set_form_skills(changes);
+    let rig = bac.rig.clone();
+    bac.set_form_skills(changes, rig.as_ref());
     Ok((Arc::new(bcm), Arc::new(bac)))
 }
 

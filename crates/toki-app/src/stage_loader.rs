@@ -823,7 +823,7 @@ fn collect_vfx_targets(
 
     // Skills bring their own.
     let mut skill_vfx = Vec::new();
-    for skill in all.iter().flat_map(|(.., c)| c.skills.iter().flatten()) {
+    for skill in all.iter().flat_map(|(.., c)| c.all_skills()) {
         let Some(path) = &skill.def.eepk else {
             continue;
         };
@@ -861,7 +861,7 @@ fn collect_vfx_targets(
 /// the stage and of the skills go another way (`Vfx::Manager::Play`).
 fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
-    let skills = || chara.skills.iter().flatten();
+    let skills = || chara.all_skills();
     let bacs = [&chara.bac, &chara.cmn_bac].into_iter();
     for bac in bacs
         .chain(skills().flat_map(|s| [&s.bac, &s.form_bac]))

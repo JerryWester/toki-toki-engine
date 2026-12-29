@@ -13,6 +13,7 @@ use toki_formats::ean::{
 };
 use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
+use toki_formats::skill::{SkillAsset, SkillChanges};
 use toki_sim::mob_action::anim_flags::pinned_axes;
 use toki_sim::mob_action::{LayerPose, skill_bank_slot};
 use wgpu::util::DeviceExt;
@@ -368,10 +369,25 @@ struct AnimBanks {
     cmn_ean: Option<Ean>,
     cmn_sequencer: Option<AnimationSequencer>,
     /// The skills' `.ean` files (BAC EAN types 12 to 20) and their players.
-    skills: [Option<(Arc<Ean>, AnimationSequencer)>; toki_formats::skill::SLOT_COUNT],
+    skills: [Option<SkillBank>; toki_formats::skill::SLOT_COUNT],
+    /// Those of the skills that a form changes, or the user's own while they
+    /// are changed.
+    other_skills: SkillChanges<SkillBank>,
+    has_form_skills: bool,
 }
 
+type SkillBank = (Arc<Ean>, AnimationSequencer);
+
 impl AnimBanks {
+    fn use_form_skills(&mut self, on: bool) {
+        if self.has_form_skills != on {
+            self.has_form_skills = on;
+            for (slot, bank) in &mut self.other_skills {
+                std::mem::swap(&mut self.skills[*slot], bank);
+            }
+        }
+    }
+
     /// An animation bank and its player.
     fn bank(&mut self, ean_type: i16, borrowed: bool) -> Option<(&Ean, &mut AnimationSequencer)> {
         match ean_type {
@@ -732,11 +748,15 @@ impl CharaGpu {
         });
         let cmn_ean = asset.cmn_ean.clone();
         let cmn_sequencer = cmn_ean.as_ref().map(AnimationSequencer::new);
-        let skills = std::array::from_fn(|slot| {
-            let ean = asset.skills[slot].as_ref()?.ean.clone()?;
+        let skill_bank = |skill: &Option<SkillAsset>| {
+            let ean = skill.as_ref()?.ean.clone()?;
             let sequencer = AnimationSequencer::new(&ean);
             Some((Arc::new(ean), sequencer))
-        });
+        };
+        let skills = std::array::from_fn(|slot| skill_bank(&asset.skills[slot]));
+        let form_skills = asset.form_skills.iter();
+        let other_skills = form_skills.map(|(slot, s)| (*slot, skill_bank(s)));
+        let other_skills = other_skills.collect();
         let blender = AnimLayerBlender::new(&asset.skeleton);
         let has_bone = |name: &str| asset.skeleton.find_bone_index(name).is_some();
         let tail = asset
@@ -772,6 +792,8 @@ impl CharaGpu {
                 cmn_ean,
                 cmn_sequencer,
                 skills,
+                other_skills,
+                has_form_skills: false,
             },
             tail,
             faces,
@@ -822,6 +844,12 @@ impl CharaGpu {
         // Its clip starts anew, without a blend from what it did last.
         self.action_clip = None;
         self.others.push((before, other));
+    }
+
+    /// Has the animations of the skills of its form in their slots, or those of
+    /// its own.
+    pub fn use_form_skills(&mut self, on: bool) {
+        self.banks.use_form_skills(on);
     }
 
     /// Puts on the part set of a transformation, or the costume. One that is

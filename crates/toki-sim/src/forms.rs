@@ -15,8 +15,7 @@
 //! stats and skills ([`FormChara`]): "Super Saiyan" of Broly (Restrained) and
 //! of Broly (DB Super), and "Purification" of created Majins.
 //!
-//! Left out: the skill sets of forms that keep their character, and what only
-//! quests have (the timer of Beast's kind). The colours of a created character's hair are drawn, and do not count
+//! Left out: what only quests have (the timer of Beast's kind). The colours of a created character's hair are drawn, and do not count
 //! here.
 
 use std::sync::Arc;
@@ -727,6 +726,33 @@ mod tests {
         // The game loads them for the first stage only.
         enter(&mut w, 0, 1);
         assert!(!has(&w));
+    }
+
+    #[test]
+    fn a_form_can_take_skills_away_until_it_ends() {
+        let mut w = world(0x0b);
+        let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+        let super1 = set.base_ids[slot::SKILL0];
+        set.slots[slot::SKILL0] = Some(demo_bac());
+        let rig = set.rig.clone();
+        set.set_form_skills(&vec![(0, None)], rig.as_ref());
+        w.fighters[0].mob_action.set_bac(Arc::new(set));
+        let has = |w: &BattleWorld| {
+            let action = &w.fighters[0].mob_action;
+            let has_awoken = action.bac().slots[slot::SKILL0 + AWOKEN_SLOT as usize].is_some();
+            assert!(has_awoken);
+            action.bac().resolve(super1).is_some()
+        };
+        assert!(has(&w));
+        enter(&mut w, 0x0b, 0);
+        assert!(!has(&w));
+        // The files change with the next action.
+        w.fighters[0].change_state(MobStateId::Fw);
+        assert!(w.fighters[0].mob_action.has_form_skills());
+        w.fighters[0].revert_form();
+        assert!(has(&w));
+        w.fighters[0].change_state(MobStateId::Fw);
+        assert!(!w.fighters[0].mob_action.has_form_skills());
     }
 
     #[test]

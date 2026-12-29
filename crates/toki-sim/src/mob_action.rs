@@ -41,7 +41,7 @@ use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::power_up::PowerUps;
-use toki_formats::skill::{AwokenNames, SkillAsset, Transformation};
+use toki_formats::skill::{AwokenNames, SkillAsset, SkillChanges, Transformation};
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
@@ -347,6 +347,8 @@ pub struct BacSet {
     /// What replaces this set while the awoken skill has the fighter
     /// transformed. Most have none.
     pub form: Option<Arc<BacSet>>,
+    /// [`Self::set_form_skills`] was used for this one.
+    pub has_form_skills: bool,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -380,6 +382,7 @@ impl Default for BacSet {
             common_shots: None,
             power_ups: None,
             form: None,
+            has_form_skills: false,
             share_base: SLOT_BASE_IDS[slot::CHARA],
             created: None,
             root_scale: [1.0; 3],
@@ -433,14 +436,45 @@ impl BacSet {
     /// else has to be in the set already. `giant` has the bones of the Giant
     /// Form.
     pub fn set_form_actions(&mut self, actions: BacFile, giant: Option<Rig>) {
-        let mut form = self.clone();
+        let mut form = self.take_form();
         if let Some(rig) = giant {
             form.root_scale = rig.base_scale();
             form.rig = Some(rig);
         }
         form.slots[slot::CHARA] = Some(actions);
-        form.form = None;
         self.form = Some(Arc::new(form));
+    }
+
+    /// The skills that change while the awoken skill has the character
+    /// transformed. Everything else has to be in the set already.
+    pub fn set_form_skills(&mut self, changes: &SkillChanges<SkillAsset>, rig: Option<&Rig>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut form = self.take_form();
+        for (index, skill) in changes {
+            match skill {
+                Some(skill) => form.set_skill(*index, skill, rig),
+                None => form.clear_skill(*index),
+            }
+        }
+        form.has_form_skills = true;
+        self.form = Some(Arc::new(form));
+    }
+
+    /// The set of the form so far, or one like this.
+    fn take_form(&mut self) -> Self {
+        let form = self.form.take();
+        form.map_or_else(|| self.clone(), |form| Self::clone(&form))
+    }
+
+    fn clear_skill(&mut self, index: usize) {
+        self.slots[slot::SKILL0 + index] = None;
+        self.skill_bdm[index] = None;
+        self.skill_anims[index] = None;
+        self.skill_cameras[index] = None;
+        self.skill_info[index] = None;
+        self.skill_shots[index] = None;
     }
 
     /// Everyone's shots.
@@ -1115,6 +1149,12 @@ impl MobAction {
     /// The fighter's files, in which its next action is looked up.
     pub fn bac(&self) -> &Arc<BacSet> {
         self.next_bac.as_ref().unwrap_or(&self.bac)
+    }
+
+    /// Whether the fighter's current action is from the files of a form that
+    /// has other skills, so that their slots mean those.
+    pub fn has_form_skills(&self) -> bool {
+        self.bac.has_form_skills
     }
 
     /// Other files for the actions to come. The current one goes on in its
