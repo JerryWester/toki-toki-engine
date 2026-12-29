@@ -388,11 +388,27 @@ impl Fighter {
         }
     }
 
+    /// Is out, but gets up again (`MobExBehaviorDefault::vf09`): always in
+    /// training, else once the revival gauge is full.
+    pub(crate) fn gets_up(&self) -> bool {
+        self.stats.ko && self.perks.gets_up || self.stats.is_revived()
+    }
+
     /// The end of getting up after a KO (`MobShareStateWakeup::OnUpdate`,
     /// `Mob::vf60`).
     pub(crate) fn revive(&mut self) {
+        let share = if self.stats.is_revived() {
+            // `+0xe8` counts in percent, and 0 gives all of it.
+            match self.stats.revive_health * 0.01 {
+                share if share > 0.0 => share.min(1.0),
+                _ => 1.0,
+            }
+        } else {
+            REVIVED_HEALTH
+        };
         self.stats.ko = false;
-        self.health = self.max_health * REVIVED_HEALTH;
+        self.stats.revival = 0.0;
+        self.health = self.max_health * share;
         self.stats.recoverable_hp = 0.0;
         self.ki = 0.0;
         self.stamina = self.max_stamina;

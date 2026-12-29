@@ -18,6 +18,7 @@ use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
+use toki_formats::super_soul::EffectId;
 use toki_sim::mob_action::{Trigger, item_trigger};
 use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
@@ -206,6 +207,10 @@ struct WatchedFighter {
     hold_effect_on: bool,
     /// The effect of a buff that is on (`MobObj11A8`, `Mob +0x11a8`).
     buff_effect: Option<u32>,
+    /// The same of its Super Soul, and how many of that's effects have
+    /// started.
+    soul_effect: Option<EffectId>,
+    soul_starts: u32,
     /// The state now, and the effects of hits that go on while it lasts
     /// (`Mob +0x28d0`).
     state: Option<MobStateId>,
@@ -254,6 +259,8 @@ impl Default for WatchedFighter {
             charge_shown: false,
             hold_effect_on: false,
             buff_effect: None,
+            soul_effect: None,
+            soul_starts: 0,
             state: None,
             held_effects: Vec::new(),
             held_in: None,
@@ -552,6 +559,9 @@ impl BattleVfxObserver {
         self.noted_tick = None;
         self.all_end = false;
         self.forget_effects();
+        for w in self.watched.values_mut() {
+            w.soul_starts = 0;
+        }
     }
 
     /// Forgets which effects the fighters and their shots have.
@@ -567,6 +577,7 @@ impl BattleVfxObserver {
             w.charge_shown = false;
             w.hold_effect_on = false;
             w.buff_effect = None;
+            w.soul_effect = None;
             w.held_effects.clear();
             w.held_in = None;
             w.is_candy = false;
@@ -835,6 +846,7 @@ impl BattleVfxObserver {
         {
             w.hold_effect_on = false;
             w.buff_effect = None;
+            w.soul_effect = None;
             w.held_effects.clear();
             w.held_in = None;
             w.candy_effect_on = false;
@@ -847,6 +859,7 @@ impl BattleVfxObserver {
         let aura_id = self.observe_aura(fighter, aura_id, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
+        self.observe_super_soul(fighter, owners, camera, vfx);
         self.observe_statuses(world.tick, fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
 
@@ -996,21 +1009,47 @@ impl BattleVfxObserver {
             vfx.stop_effect(fighter.id, Some(BUFF_PACKAGE), Some(old), -1);
         }
         let Some(effect_id) = effect else { return };
-        let owner = owners.get(&fighter.id);
-        vfx.play(
-            &PlayVfxParams {
-                bank: BUFF_PACKAGE.0,
-                package_id: BUFF_PACKAGE.1,
-                effect_id,
-                owner_id: Some(fighter.id),
-                place: owner.map_or(fighter.position, |o| o.position),
-                direction: owner.map_or(fighter.facing, |o| o.forward),
-                ground_height: owner.map_or(0.0, |o| o.ground_height),
-                ..PlayVfxParams::default()
-            },
+        play_on(
+            fighter,
+            (BUFF_PACKAGE.1 as u32, effect_id),
             owners,
             camera,
+            vfx,
         );
+    }
+
+    /// The effect that shows once when a Super Soul starts (0x140063760), and
+    /// the one that shows as long as it works (0x14011d51d). That is off while
+    /// the fighter is out.
+    ///
+    /// The game also has it off while the fighter begins to charge ki.
+    fn observe_super_soul(
+        &mut self,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let soul = fighter.super_soul();
+        let (starts, start_effect) = soul.map_or((0, None), |s| s.starts());
+        let lasting = soul.filter(|_| !fighter.stats.ko);
+        let lasting = lasting.and_then(|s| s.lasting_vfx());
+        let watched = self.watched.entry(fighter.id).or_default();
+        let has_started = starts > watched.soul_starts;
+        watched.soul_starts = starts;
+        if let Some(effect) = start_effect.filter(|_| has_started) {
+            play_on(fighter, effect, owners, camera, vfx);
+        }
+        if lasting == watched.soul_effect {
+            return;
+        }
+        if let Some((package, id)) = std::mem::replace(&mut watched.soul_effect, lasting) {
+            let package = Some((BUFF_PACKAGE.0, package as i32));
+            vfx.stop_effect(fighter.id, package, Some(id), -1);
+        }
+        if let Some(effect) = lasting {
+            play_on(fighter, effect, owners, camera, vfx);
+        }
     }
 
     /// What shows for as long as a status lasts: the effects of the hit that
@@ -1575,6 +1614,31 @@ fn hit_effect_place(point: Vec3, ground: f32, camera: &VfxCamera, rng: &mut VfxR
     let mut way = (camera.position - place).normalize_or_zero() * 0.5;
     way.y = 0.0;
     place + way
+}
+
+/// Plays an effect of the common packages on a fighter.
+fn play_on(
+    fighter: &Fighter,
+    (package, effect_id): EffectId,
+    owners: &HashMap<u32, VfxOwnerState>,
+    camera: &VfxCamera,
+    vfx: &mut VfxSystem,
+) {
+    let owner = owners.get(&fighter.id);
+    vfx.play(
+        &PlayVfxParams {
+            bank: BUFF_PACKAGE.0,
+            package_id: package as i32,
+            effect_id,
+            owner_id: Some(fighter.id),
+            place: owner.map_or(fighter.position, |o| o.position),
+            direction: owner.map_or(fighter.facing, |o| o.forward),
+            ground_height: owner.map_or(0.0, |o| o.ground_height),
+            ..PlayVfxParams::default()
+        },
+        owners,
+        camera,
+    );
 }
 
 #[cfg(test)]

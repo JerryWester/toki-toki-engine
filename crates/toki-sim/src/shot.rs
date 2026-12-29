@@ -137,6 +137,7 @@ impl Checksum for ShotBank {
 pub(crate) struct ShotRequest {
     pub item: BacProjectile,
     pub skill_slot: i32,
+    pub is_charged: bool,
 }
 
 /// What a fighter keeps about its shots.
@@ -328,6 +329,8 @@ pub struct Shot {
     pub entry: usize,
     /// Skill slot of the action that started it, or -1.
     pub skill_slot: i32,
+    /// Of a ki blast that was charged.
+    pub is_charged: bool,
     /// In the fighter's list of shots of the skill (`Mob +0x18a0`).
     in_list: bool,
     /// How it was started; `None` for a shot that was sent back.
@@ -486,6 +489,7 @@ impl Shot {
             target,
             entry,
             skill_slot: fighter.mob_action.active_skill_slot(),
+            is_charged: false,
             in_list: false,
             spawn: None,
             pending: true,
@@ -1861,6 +1865,7 @@ impl Fighter {
         self.shooting.requests.push(ShotRequest {
             item: *item,
             skill_slot: self.mob_action.active_skill_slot(),
+            is_charged: self.fires_charged_ki_blast(),
         });
     }
 
@@ -2006,6 +2011,7 @@ impl BattleWorld {
             &self.fighters[owner],
         );
         shot.skill_slot = request.skill_slot;
+        shot.is_charged = request.is_charged;
         shot.base = start;
         shot.spawn = Some(item);
         if item.flags & projectile_flags::HAS_HP != 0 && item.hp_or_lead > 0.0 {
@@ -2161,6 +2167,7 @@ impl Checksum for Shooting {
         for r in requests {
             hash_spawn(&Some(r.item), h);
             r.skill_slot.checksum(h);
+            r.is_charged.checksum(h);
         }
         links.checksum(h);
         live.len().checksum(h);
@@ -2269,6 +2276,7 @@ impl Checksum for Shot {
             target,
             entry,
             skill_slot,
+            is_charged,
             in_list,
             spawn,
             pending,
@@ -2318,6 +2326,7 @@ impl Checksum for Shot {
         target.checksum(h);
         entry.checksum(h);
         skill_slot.checksum(h);
+        is_charged.checksum(h);
         in_list.checksum(h);
         hash_spawn(spawn, h);
         pending.checksum(h);

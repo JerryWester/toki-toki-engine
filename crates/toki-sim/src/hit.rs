@@ -432,8 +432,20 @@ pub struct HitResult {
     pub guard_damage_bac: u16,
     /// `BacHitbox::ki_damage()` (`MobHitRecord::m_ki8c`).
     pub ki_bac: u16,
+    /// What Super Souls ask for.
+    pub special: Option<SpecialHit>,
     /// The shot that hit, if one did.
     pub shot: Option<ShotHit>,
+}
+
+/// Hits that Super Souls ask for (0x140064490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpecialHit {
+    ChargedKiBlast = 1,
+    /// The blow that breaks the guard.
+    HeavySmash,
+    ChargedAttack,
 }
 
 /// What a hit needs to know of its shot, which may be gone by then.
@@ -780,6 +792,7 @@ impl BattleWorld {
                     bank: BdmBank::Shot,
                     bdm_entry_id: id as u16,
                     skill_slot: shot.skill_slot,
+                    special: shot.is_charged.then_some(SpecialHit::ChargedKiBlast),
                     bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
                     damage_bac: 0,
                     guard_damage_bac: 0,
@@ -922,6 +935,7 @@ impl BattleWorld {
             bank: v.bank,
             bdm_entry_id: v.bdm_entry_id,
             skill_slot: v.skill_slot,
+            special: self.fighters[v.owner].special_blow(),
             bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
             damage_bac: v.damage_bac,
             guard_damage_bac: v.guard_damage_bac,
@@ -988,6 +1002,7 @@ impl Checksum for HitResult {
             damage_bac,
             guard_damage_bac,
             ki_bac,
+            special,
             shot,
         } = self;
         attacker.checksum(h);
@@ -1008,6 +1023,7 @@ impl Checksum for HitResult {
         damage_bac.checksum(h);
         guard_damage_bac.checksum(h);
         ki_bac.checksum(h);
+        special.map_or(0, |s| s as u32).checksum(h);
         shot.as_ref().map(|s| s.id).checksum(h);
         if let Some(ShotHit {
             id: _,

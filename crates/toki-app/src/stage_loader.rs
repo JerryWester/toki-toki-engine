@@ -25,8 +25,9 @@ use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
     unlisted_stats,
 };
+use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul};
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::chara_stats::{SUPER_SOUL_PATH, stat_chart, super_soul, super_soul_text};
+use toki_formats::chara_stats::{stat_chart, super_soul_text};
 use toki_formats::collision::layer;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
@@ -54,6 +55,7 @@ use toki_formats::stage::{
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
+use toki_formats::super_soul::SuperSoul;
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
 use toki_render::demo_text::DemoTextArt;
@@ -105,6 +107,8 @@ pub struct BattleBundle {
     pub ai: Option<AiFiles>,
     /// What skills do to their user's stats; `None` leaves that out.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// The Super Soul of each fighter that has one.
+    pub super_souls: Vec<(u32, Arc<SuperSoul>)>,
     /// How it gets around the scenery; only some stages have it.
     pub nav_mesh: Option<Arc<NavMesh>>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
@@ -236,6 +240,12 @@ impl CameraFiles {
         .ok()?
     }
 
+    /// The number of the Super Soul that a costume comes with.
+    fn super_soul(&self, code: &str, costume: u32) -> Option<u16> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        super_soul(&self.chara_spec, model.id, costume as i32).ok()?
+    }
+
     /// Character CMS ID (`char_model_spec.cms`), used by `aura_setting.aur` and `vfx_spec.ers`.
     pub fn cms_id(&self, code: &str) -> Option<u32> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
@@ -298,6 +308,38 @@ fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<PowerUps
         .inspect_err(|e| log::warn!("skills give no buffs: {e}"))
         .ok()
         .map(Arc::new)
+}
+
+/// The Super Souls of the fighters. `items` is the file at [`SUPER_SOUL_PATH`],
+/// and `name` finds the text for a number.
+fn super_souls(
+    items: Result<Vec<u8>, String>,
+    fighters: &[Fighter],
+    camera: Option<&CameraFiles>,
+    name: impl Fn(u16) -> Option<String>,
+) -> Vec<(u32, Arc<SuperSoul>)> {
+    let items = match items {
+        Ok(items) => items,
+        Err(e) => {
+            log::warn!("no Super Souls: {e}");
+            return Vec::new();
+        }
+    };
+    let soul = |f: &Fighter| {
+        let own = || camera?.super_soul(&f.code, f.costume);
+        let number = f.super_soul.or_else(own)?;
+        let soul = SuperSoul::parse(&items, number, &name)
+            .inspect_err(|e| log::warn!("{SUPER_SOUL_PATH}: {e}"))
+            .ok()?;
+        if soul.is_none() {
+            log::warn!("there is no Super Soul {number}");
+        }
+        soul.map(Arc::new)
+    };
+    (0..)
+        .zip(fighters.iter().map(soul))
+        .filter_map(|(id, soul)| Some((id, soul?)))
+        .collect()
 }
 
 /// Which skills each costume has.
@@ -839,13 +881,21 @@ pub fn load_battle_from_cpk(
         let names = scope.spawn(|| {
             let names = ui_cpk.map(select_names)?;
             let name = |f: &Fighter| names.character(&f.code, f.costume);
-            Some((0..).zip(fighters.iter().map(name)).collect())
+            let shown = (0..).zip(fighters.iter().map(name)).collect();
+            Some((shown, names))
         });
         let characters = load_characters(cpk, ui_cpk, fighters)?;
         let read = |p| cpk.read(p).map_err(|e| format!("{p}: {e}"));
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
         let ai = AiFiles::new(AiFiles::PATHS.map(read));
         let power_ups = power_ups(power_up::PATHS.map(read));
+        let (names, texts) = joined(names).unzip();
+        let soul_name = |number| {
+            texts
+                .as_ref()
+                .and_then(|t: &SelectNames| t.super_soul(number))
+        };
+        let super_souls = super_souls(read(SUPER_SOUL_PATH), fighters, camera.as_ref(), soul_name);
 
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
@@ -886,10 +936,11 @@ pub fn load_battle_from_cpk(
             stage,
             setup,
             characters,
-            names: joined(names).unwrap_or_default(),
+            names: names.unwrap_or_default(),
             camera,
             ai,
             power_ups,
+            super_souls,
             nav_mesh,
             shaders: joined(shaders),
             saved_shaders: crate::shader_store::load(),
@@ -1363,6 +1414,9 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, list).await,
         read_web_entry(file, &toc, items).await,
     ]);
+    // The names are in `data1.cpk`, which the page does not have.
+    let items = read_web_entry(file, &toc, SUPER_SOUL_PATH).await;
+    let super_souls = super_souls(items, &default_fighters(), camera.as_ref(), |_| None);
 
     let nav_path = nav_path(code);
     let nav_mesh = if toc.find(&nav_path).is_some() {
@@ -1433,6 +1487,7 @@ pub async fn load_battle_from_web_file(
         camera,
         ai,
         power_ups,
+        super_souls,
         nav_mesh,
         shaders,
         saved_shaders: crate::shader_store::load().await,

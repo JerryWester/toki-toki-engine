@@ -32,6 +32,7 @@ pub mod fighter;
 pub mod forms;
 pub mod grab;
 pub mod hit;
+mod imposed;
 pub mod input;
 pub mod math;
 pub mod mob_action;
@@ -49,6 +50,8 @@ pub mod shot;
 pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;
+pub mod super_soul;
+mod taunt;
 pub mod terrain;
 pub mod training;
 
@@ -337,6 +340,10 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
             })
             .collect();
+        let soul_targets: Vec<_> = (0..self.fighters.len())
+            .map(|i| self.soul_target_of(i))
+            .collect();
+        let was_ko: Vec<bool> = self.fighters.iter().map(|f| f.stats.ko).collect();
         let stances = self.begin_clashes();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
@@ -345,6 +352,8 @@ impl BattleWorld {
             fighter.tick_buffs();
             fighter.tick_items();
             fighter.tick_form();
+            fighter.tick_super_soul(has_controls, soul_targets[i]);
+            fighter.tick_imposed();
             fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
@@ -368,6 +377,8 @@ impl BattleWorld {
             let held = f.command.pad_output().scouter;
             f.scouter.update(held, f.state.id);
         }
+        self.tell_super_souls(&was_ko);
+        self.update_taunts();
         self.update_lock_on();
         self.watch_for_ko();
     }
@@ -404,7 +415,7 @@ impl BattleWorld {
                 && fighter.ai.is_none()
                 && fighter.lock_on.is_none()
                 && !fighter.state.id.is_damage_state();
-            if pressed || by_itself {
+            if (pressed || by_itself) && !fighter.keeps_target() && !fighter.is_taunted() {
                 self.fighters[i].lock_on = match fighter.lock_on {
                     Some(_) => None,
                     None => self.nearest_enemy(i),
