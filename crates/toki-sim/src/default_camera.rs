@@ -36,7 +36,7 @@ pub use scouter::ScouterCamera;
 
 use scene::SceneCamera;
 
-use crate::camera_effects::{CameraEffects, CameraTracks, EffectView};
+use crate::camera_effects::{CameraEffects, CameraTracks, EffectView, Origin};
 use crate::math;
 use crate::mob_state::MobStateId;
 use crate::stage_mesh::{SphereHit, StageMesh};
@@ -438,6 +438,20 @@ impl DefaultCamera {
         // Both it and the first view after it come at once.
         self.jump = true;
         Some(shown.map_or(0.0, |shown| shown.pose.roll))
+    }
+
+    /// `vf04`: starts an effect for some seconds.
+    pub(crate) fn start_effect(
+        &mut self,
+        kind: u16,
+        time: f32,
+        flags: u16,
+        world: &BattleWorld,
+        origin: Option<Origin>,
+    ) {
+        self.scene.disturb();
+        let pose = self.pose();
+        self.effects.start(kind, time, flags, world, &pose, origin);
     }
 
     /// Starts behind the player at once: `vf01`, then `vf03`.

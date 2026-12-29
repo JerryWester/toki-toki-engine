@@ -479,12 +479,11 @@ impl CameraSystem {
                 victim: hit.victim,
                 direction: hit.direction,
             };
-            self.default.effects.start(
+            self.default.start_effect(
                 kind,
                 frames.max(1.0) * FIXED_DT - 0.001,
                 0,
                 world,
-                &self.default.pose(),
                 Some(Origin::Hit(struck)),
             );
         }
@@ -536,12 +535,11 @@ impl CameraSystem {
                     self.blend = 0;
                 }
                 if current == CameraIndex::Default {
-                    self.default.effects.start(
+                    self.default.start_effect(
                         item.kind,
                         (f32::from(item.hdr.duration as u16) + 1.0) * FIXED_DT,
                         item.flags,
                         world,
-                        &self.default.pose(),
                         held,
                     );
                 }

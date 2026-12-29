@@ -91,6 +91,8 @@ struct Scene {
     position: Vec3,
     interest: Vec3,
     path: Path,
+    /// On the one who holds the fighter.
+    on_holder: bool,
     /// The point on the body, which lags behind.
     anchor: Vec3,
     /// What it looked at first.
@@ -124,6 +126,19 @@ impl SceneCamera {
 
     pub fn stop(&mut self) {
         self.scene = None;
+    }
+
+    /// `ResetUpVector`, which `CameraDefault::vf04` calls for each shake and
+    /// other effect that starts. It also puts the view back on the fighter's
+    /// pelvis, so a charged Kamehameha's camera leaves the head as it fires.
+    pub fn disturb(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene.view.params[6] = 0.0;
+            scene.on_holder = false;
+            if scene.path == Path::Swing {
+                scene.path = Path::Orbit;
+            }
+        }
     }
 
     /// Takes what goes on as known, so that it does not start a view.
@@ -189,7 +204,8 @@ impl SceneCamera {
             Stage::Out => 1.0 - scene.left / scene.total,
             Stage::Delay | Stage::Hold => 0.0,
         };
-        let pose = scene.blend(&own, usual, subject, share.clamp(0.0, 1.0));
+        let center = scene.anchor_of(world, subject);
+        let pose = scene.blend(&own, usual, subject, center, share.clamp(0.0, 1.0));
         let holds = scene.stage == Stage::Hold;
         if holds
             && stage
@@ -263,6 +279,10 @@ impl Scene {
             position,
             interest,
             path,
+            on_holder: matches!(
+                view.kind,
+                HOLDER_DISTANCE..=HOLDER_SHOULDER_ORBIT | SHOULDER_TO_TARGET
+            ),
             anchor: Vec3::ZERO,
             first_interest: Vec3::ZERO,
         };
@@ -280,12 +300,7 @@ impl Scene {
 
     /// The fighter whose body the view is on.
     fn body<'a>(&self, world: &'a BattleWorld, subject: &'a Fighter) -> &'a Fighter {
-        use scene_kind::*;
-        let is_on_holder = matches!(
-            self.view.kind,
-            HOLDER_DISTANCE..=HOLDER_SHOULDER_ORBIT | SHOULDER_TO_TARGET
-        );
-        let holder = holder(world, subject).filter(|_| is_on_holder);
+        let holder = holder(world, subject).filter(|_| self.on_holder);
         holder.unwrap_or(subject)
     }
 
@@ -293,9 +308,6 @@ impl Scene {
         let body = self.body(world, subject);
         match self.view.params[6].round() as i32 {
             0 => body.camera_bone(BONE_PELVIS),
-            // The game's code takes the head for these too, but in
-            // `orig/kamehameha.mkv` the view sits on the pelvis. Why is open.
-            1 if is_shoulder(self.view.kind) => body.camera_bone(BONE_PELVIS),
             1 => body.camera_bone(BONE_HEAD),
             _ => body.feet(),
         }
@@ -374,13 +386,14 @@ impl Scene {
         own: &CameraPose,
         usual: &CameraPose,
         subject: &Fighter,
+        center: Vec3,
         share: f32,
     ) -> CameraPose {
         let straight = own.position.lerp(usual.position, share);
-        let (from, to) = (own.position - self.anchor, usual.position - self.anchor);
+        let (from, to) = (own.position - center, usual.position - center);
         let way = match self.path {
             Path::Straight => None,
-            Path::Orbit => (straight - self.anchor).try_normalize(),
+            Path::Orbit => (straight - center).try_normalize(),
             Path::Swing => {
                 let start = (own.position - own.interest).normalize_or(Vec3::Z);
                 let goal = if self.stage == Stage::Out {
@@ -394,7 +407,7 @@ impl Scene {
         };
         let distance = from.length() + (to.length() - from.length()) * share;
         CameraPose {
-            position: way.map_or(straight, |way| self.anchor + way * distance),
+            position: way.map_or(straight, |way| center + way * distance),
             interest: own.interest.lerp(usual.interest, share),
             fov_y: own.fov_y + (usual.fov_y - own.fov_y) * share,
             roll: own.roll * (1.0 - share),
@@ -506,6 +519,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shake_moves_the_view_from_the_head_to_the_pelvis() {
+        let (mut w, first) = battle();
+        let mut c = camera(&w, shoulder());
+        assert!(w.fighters[0].mob_action.start_action(first));
+        for _ in 0..20 {
+            c.update(&w, &CameraStick::default());
+        }
+        let height = |c: &DefaultCamera| c.pose().position.y - 0.5;
+        assert!((height(&c) - head(&w).y).abs() < 1e-3);
+        c.scene.disturb();
+        c.update(&w, &CameraStick::default());
+        // It stops short of it.
+        assert!((height(&c) - pelvis(&w).y - SLACK).abs() < 1e-3);
+        assert!(c.scene.is_active());
+    }
+
+    #[test]
     fn a_view_can_be_for_one_character_or_one_entry() {
         let (mut w, first) = battle();
         assert!(w.fighters[0].mob_action.start_action(first + 1));
@@ -534,17 +564,17 @@ mod tests {
         let (mut w, first) = battle();
         let mut c = camera(&w, shoulder());
         let right = w.fighters[0].facing.cross(Vec3::Y);
-        let side = |c: &DefaultCamera, w: &BattleWorld| (c.pose().position - pelvis(w)).dot(right);
+        let side = |c: &DefaultCamera, w: &BattleWorld| (c.pose().position - head(w)).dot(right);
         let before = side(&c, &w);
         assert!(before.abs() > 0.1);
         assert!(w.fighters[0].mob_action.start_action(first));
         c.update(&w, &CameraStick::default());
         // The usual view first catches up with where it was going.
         c.update(&w, &CameraStick::default());
-        let mut far = c.pose().position.distance(pelvis(&w));
+        let mut far = c.pose().position.distance(head(&w));
         for _ in 0..7 {
             c.update(&w, &CameraStick::default());
-            let now = c.pose().position.distance(pelvis(&w));
+            let now = c.pose().position.distance(head(&w));
             assert!(now < far);
             far = now;
         }
