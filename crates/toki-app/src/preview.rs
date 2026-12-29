@@ -58,6 +58,7 @@ impl PreviewLoader {
             cmn_bac: None,
             cmn_ean: None,
             tail_ean: None,
+            face_eans: [None, None],
             bdm: None,
             cmn_bdm: None,
             cmn_bsa: None,

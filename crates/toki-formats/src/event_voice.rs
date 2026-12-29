@@ -42,6 +42,8 @@ pub struct Line {
     pub delay: u32,
     pub cue: u32,
     pub bank: LineBank,
+    /// The line of the speaker's [`crate::lips::LipFile`] that moves the mouth.
+    pub mouth: Option<u32>,
 }
 
 /// A line, and mostly the answer to it.
@@ -190,6 +192,11 @@ impl Opponent {
 /// Not read: at +0x1c and +0x20 the lines that move the mouth of whoever
 /// speaks first.
 fn talk(d: &[u8], at: usize) -> Result<Talk> {
+    // Only the fighter's own line has a mouth, whoever speaks first, and only
+    // if the talk allows it (0x140195670).
+    let mouth = i32_at(d, at + 0x20)?;
+    let mouth = u32::try_from(mouth).ok();
+    let mouth = mouth.filter(|_| i32_at(d, at + 0x1c).is_ok_and(|on| on != 0));
     // The first belongs to the fighter, the second to the opponent.
     let line = |at: usize, by_opponent: bool| {
         let cue = i32_at(d, at + 0x04)?;
@@ -203,6 +210,7 @@ fn talk(d: &[u8], at: usize) -> Result<Talk> {
             delay: i32_at(d, at).unwrap_or(0).max(0) as u32,
             cue,
             bank,
+            mouth: mouth.filter(|_| !by_opponent && bank != LineBank::Other),
         }))
     };
     let mut lines = vec![line(at, false)?, line(at + 0x0c, true)?];

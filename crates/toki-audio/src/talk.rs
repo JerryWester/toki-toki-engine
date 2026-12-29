@@ -47,12 +47,17 @@ impl Talks {
     }
 }
 
+/// Whose mouth moves with a line ([`Fighter::id`]), and which line of the
+/// fighter's lip file it follows.
+pub(crate) type Mouth = (u32, u32);
+
 /// A line that waits for its turn.
 #[derive(Debug)]
 struct Waiting {
     bank: Arc<Bank>,
     cue: u32,
     delay: u32,
+    mouth: Option<Mouth>,
 }
 
 #[derive(Debug, Default)]
@@ -62,8 +67,9 @@ struct Running {
 }
 
 impl Running {
-    /// Goes on by a tick. Says whether there is more to come.
-    fn advance(&mut self, player: &Player) -> bool {
+    /// Goes on by a tick. Says whether there is more to come. A mouth that
+    /// starts to move goes to `mouths`.
+    fn advance(&mut self, player: &Player, mouths: &mut Vec<Mouth>) -> bool {
         if self.speaks.as_ref().is_some_and(|line| !line.is_over()) {
             return true;
         }
@@ -73,6 +79,7 @@ impl Running {
             Some(line) if line.delay > 0 => line.delay -= 1,
             Some(_) => {
                 let line = self.lines.pop_front();
+                mouths.extend(line.as_ref().and_then(|l| l.mouth));
                 self.speaks = line.map(|l| player.play(&l.bank, l.cue, None, NOBODY));
             }
         }
@@ -112,16 +119,18 @@ impl Talker {
         self.has_cried = false;
     }
 
-    /// Takes in a tick that was not seen before.
+    /// Takes in a tick that was not seen before. Returns the mouths that
+    /// start to move.
     pub fn note_tick(
         &mut self,
         world: &BattleWorld,
         listener: usize,
         banks: &BattleBanks,
         player: &Player,
-    ) {
+    ) -> Vec<Mouth> {
+        let mut mouths = Vec::new();
         let (Some(demo), Some(talks)) = (&world.demo, &banks.talks) else {
-            return;
+            return mouths;
         };
         let last = self.step.replace(demo.step());
         let begins = last != Some(demo.step()) && demo.frame() < LATE;
@@ -148,7 +157,8 @@ impl Talker {
             }
             _ => {}
         }
-        self.running.retain_mut(|r| r.advance(player));
+        self.running.retain_mut(|r| r.advance(player, &mut mouths));
+        mouths
     }
 
     /// Picks something to say. `gone` ticks of the wait are over.
@@ -204,6 +214,7 @@ impl Talker {
                 lines.push_back(Waiting {
                     bank,
                     cue,
+                    mouth: pair[0].zip(line.mouth),
                     delay: line.delay.saturating_sub(gone),
                 });
             }
@@ -234,6 +245,7 @@ fn is_time_to_cry(demo: &Demo) -> bool {
 mod tests {
     use toki_formats::acb::TrackStep;
     use toki_formats::event_voice::sample;
+    use toki_formats::lips::{LipFile, LipKey, LipLine};
     use toki_sim::Ending;
 
     use super::*;
@@ -244,6 +256,21 @@ mod tests {
 
     /// Samples of a tick, left and right.
     const TICK: usize = 48_000 / 60 * 2;
+
+    /// Line 1 opens the mouth at once, for 40 frames.
+    fn lips() -> LipFile {
+        let line = LipLine {
+            frames: 40,
+            keys: vec![LipKey {
+                frame: 1,
+                mouth: 3,
+                expression: 0,
+            }],
+        };
+        LipFile {
+            lines: vec![LipLine::default(), line],
+        }
+    }
 
     fn battle(ending: Ending) -> (BattleWorld, BattleSound, Mixer) {
         const NONE: i32 = -1;
@@ -281,6 +308,7 @@ mod tests {
         };
         let fighter = FighterBanks {
             voice: Some(voice("VOICE")),
+            lips: Some(Arc::new(lips())),
             ..Default::default()
         };
         let (player, mixer) = mixer(48_000);
@@ -332,6 +360,26 @@ mod tests {
         let (mut world, mut sound, mut mixer) = battle(Ending::Full);
         let heard = starts(&mut world, &mut sound, &mut mixer, 1, 200);
         assert!(heard.is_empty(), "{heard:?}");
+    }
+
+    #[test]
+    fn only_the_fighters_own_line_moves_a_mouth() {
+        let (mut world, mut sound, mut mixer) = battle(Ending::Full);
+        let speaker = world.fighters[0].id;
+        let mut speaking = Vec::new();
+        for tick in 1..=200 {
+            starts(&mut world, &mut sound, &mut mixer, 0, 1);
+            let mouths = sound.mouths();
+            assert!(mouths.keys().all(|id| *id == speaker));
+            if let Some(mix) = mouths.get(&speaker) {
+                assert!(mix.iter().all(|(clip, _)| [0, 3].contains(clip)));
+                speaking.push(tick);
+            }
+        }
+        // The line starts at tick 16 and lasts 40, and the mouth takes 14 to
+        // close.
+        assert_eq!(speaking.first(), Some(&17));
+        assert_eq!(speaking.len(), 54, "{speaking:?}");
     }
 
     #[test]

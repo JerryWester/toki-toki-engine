@@ -1480,6 +1480,7 @@ impl App {
             .note_tick(&self.world, self.local_player, online);
         if let Some(renderer) = &mut self.renderer {
             renderer.note_vfx_tick(&self.world);
+            renderer.set_mouths(&self.sound.battle.mouths());
         }
     }
 
@@ -1713,6 +1714,10 @@ fn set_up_battle(
         bac.cmn_anims = bank(&chara.cmn_ean);
         bac.chara_anims = bank(&chara.ean);
         bac.tail_anims = bank(&chara.tail_ean);
+        bac.face_anims = [0, 1].map(|i| {
+            let ean = chara.face_eans[i].as_ref()?;
+            Some(toki_sim::mob_action::AnimBank::from_ean(ean, None))
+        });
         for (slot, skill) in chara.skills.iter().enumerate() {
             if let Some(skill) = skill {
                 bac.set_skill(slot, skill, Some(&rig));

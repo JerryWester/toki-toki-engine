@@ -14,6 +14,7 @@ use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
 use toki_formats::chara_sound::{CHARA_SOUND_PATH, CharaSoundFile};
 use toki_formats::event_voice::{EVENT_VOICE_PATH, EventVoiceFile, Who};
+use toki_formats::lips::LipFile;
 use toki_formats::sound_files::{self, VoiceLanguage};
 
 use crate::stage_loader::CameraFiles;
@@ -76,6 +77,16 @@ pub async fn load(
             banks.insert(name.to_owned(), Arc::new(bank));
         }
     }
+    let mut lips = HashMap::new();
+    for path in plan.lips() {
+        let Some(file) = source.read(path).await else {
+            continue;
+        };
+        match LipFile::parse(&file) {
+            Ok(file) => drop(lips.insert(path.to_owned(), Arc::new(file))),
+            Err(e) => log::warn!("{path}: {e}"),
+        }
+    }
     let music = read_cue(source, sound_files::MUSIC, plan.music).await;
     let acf = source.read(ACF_PATH).await.and_then(|b| {
         Acf::parse(&b)
@@ -96,7 +107,7 @@ pub async fn load(
     BattleBanks {
         voice_sample: sample.map(Arc::new),
         talks: talks.map(Arc::new),
-        ..plan.assign(acf.unwrap_or_default(), banks, music.map(Arc::new))
+        ..plan.assign(acf.unwrap_or_default(), banks, lips, music.map(Arc::new))
     }
 }
 
@@ -118,7 +129,7 @@ pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> Bat
         voice_sample: sample.map(Arc::new),
         select_voices: voices.map(Arc::new),
         music: music.map(|bank| (Arc::new(bank), sound_files::SELECT_MUSIC)),
-        ..plan.assign(acf, banks, None)
+        ..plan.assign(acf, banks, HashMap::new(), None)
     }
 }
 

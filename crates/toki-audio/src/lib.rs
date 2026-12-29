@@ -5,6 +5,7 @@ pub mod bank;
 pub mod battle;
 mod compressor;
 pub mod hca;
+pub mod lips;
 pub mod mixer;
 pub mod mob_sound;
 pub mod plan;
