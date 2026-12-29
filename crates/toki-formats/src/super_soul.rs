@@ -155,6 +155,9 @@ pub mod condition {
     pub const TARGET_HEALTH_BELOW: i32 = 130;
     /// The number of enemies has changed.
     pub const ENEMY_COUNT: i32 = 133;
+    /// As long as it has at most that and neither acts nor reels from a blow
+    /// (the first stage of "The Power to Overcome").
+    pub const HEALTH_LOW_AND_FREE: i32 = 138;
     /// As long as one of the skills in the values plays. Tenths tell what it
     /// is: 0 a super, 1 an ultimate, 2 an evasive and 3 an awoken skill.
     pub const DURING_LISTED: i32 = 134;

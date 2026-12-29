@@ -1018,6 +1018,7 @@ impl Renderer {
             // Observe battle triggers & advance VFX before updating character shader constants
             // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
             let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
+            self.vfx_observer.viewer = world.fighters.get(player).map(|f| f.id);
             self.vfx_observer
                 .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
 

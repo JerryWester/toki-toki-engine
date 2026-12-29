@@ -19,6 +19,7 @@ use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
 use toki_formats::super_soul::EffectId;
+use toki_sim::forms::kind;
 use toki_sim::mob_action::Trigger;
 use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
@@ -90,6 +91,10 @@ const CANDY_ENDS: u32 = 0x4F;
 
 /// What bursts when a sealed awoken skill works again.
 const SEAL_ENDS: u32 = 0x15;
+
+/// What the player sees on their own fighter in the second stage of "The Power
+/// to Overcome" (`Mob::SetEffect29`).
+const OVERCOME_EFFECT: u32 = 0x29;
 
 /// Ticks that each of several marks over a head shows.
 const MARK_TICKS: u64 = 128;
@@ -230,6 +235,7 @@ struct WatchedFighter {
     mark: Option<((i16, i32), u32)>,
     marks_since: Option<u64>,
     is_sealed: bool,
+    overcome_effect_on: bool,
     /// How often the state had changed (`MobShareState::changes`), for the last ticks.
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
@@ -276,6 +282,7 @@ impl Default for WatchedFighter {
             mark: None,
             marks_since: None,
             is_sealed: false,
+            overcome_effect_on: false,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
             clash_spark: None,
@@ -290,6 +297,8 @@ impl Default for WatchedFighter {
 
 /// Observes `BattleWorld` and dispatches accurate Xenoverse 2 VFX events.
 pub struct BattleVfxObserver {
+    /// The fighter of the player who looks, by [`Fighter::id`].
+    pub viewer: Option<u32>,
     aur: Option<AurFile>,
     stage_vfx_id: i32,
     stage_effects: Vec<StageEffectDef>,
@@ -460,6 +469,7 @@ struct NotedHit {
 impl Default for BattleVfxObserver {
     fn default() -> Self {
         Self {
+            viewer: None,
             aur: None,
             stage_vfx_id: -1,
             stage_effects: Vec::new(),
@@ -591,6 +601,7 @@ impl BattleVfxObserver {
             w.candy_effect_on = false;
             w.mark = None;
             w.is_sealed = false;
+            w.overcome_effect_on = false;
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
@@ -870,6 +881,7 @@ impl BattleVfxObserver {
             w.held_in = None;
             w.candy_effect_on = false;
             w.mark = None;
+            w.overcome_effect_on = false;
             // A transformation's comes back at once.
             w.aura = w.aura.filter(|a| a.is_boost);
             vfx.stop_effect(fighter.id, None, None, -1);
@@ -1137,6 +1149,16 @@ impl BattleVfxObserver {
                 play(vfx, package, effect);
             }
         }
+        let is_overcoming = self.viewer == Some(fighter.id)
+            && (fighter.form()).is_some_and(|f| f.kind() == kind::OVERCOME_TIMED);
+        let was_overcoming = std::mem::replace(&mut w.overcome_effect_on, is_overcoming);
+        if is_overcoming && !was_overcoming {
+            play(vfx, STATUS_PACKAGE, OVERCOME_EFFECT);
+        }
+        if was_overcoming && !is_overcoming {
+            stop(vfx, (STATUS_PACKAGE, OVERCOME_EFFECT));
+        }
+
         if std::mem::replace(&mut w.is_sealed, statuses.is_sealed()) && !statuses.is_sealed() {
             play(vfx, STATUS_PACKAGE, SEAL_ENDS);
         }

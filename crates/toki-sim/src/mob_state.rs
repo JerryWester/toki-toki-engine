@@ -143,6 +143,16 @@ impl MobStateId {
         }
     }
 
+    /// The states of `MobStateUtil::IsPlainMove` (0x140120d90): moving, guarding
+    /// and lying there, but no attack and no blow that it reels from.
+    pub(crate) fn is_plain_move(self) -> bool {
+        matches!(
+            self as i32,
+            0x01 | 0x02 | 0x04..=0x09 | 0x0d..=0x11 | 0x16 | 0x19 | 0x1a | 0x20..=0x24
+                | 0x26..=0x2a | 0x50
+        )
+    }
+
     /// Standing or hovering, free to do anything.
     pub fn is_idle(self) -> bool {
         matches!(self, Self::Fw | Self::ShootingFw)

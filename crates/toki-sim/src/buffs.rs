@@ -28,17 +28,49 @@ struct ActiveEffect {
     kind: i32,
     /// Only of the kinds that count something.
     counts: Option<Amount>,
-    /// Only works during these ultimates, as in [`ItemEffect::values`].
-    during: Option<[f32; 6]>,
+    when: When,
     /// How much more damage ultimates do, by [`ItemEffect::values`].
     damage: Option<[[f32; 6]; 2]>,
 }
 
-impl ActiveEffect {
-    fn is_on(&self, ultimate: Option<i32>) -> bool {
-        self.during
-            .is_none_or(|values| ultimate.is_some_and(|number| names(&values, number)))
+/// When an effect works.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum When {
+    Always,
+    /// During these ultimates, as in [`ItemEffect::values`].
+    Ultimate([f32; 6]),
+    /// At this health in percent or less, see
+    /// [`condition::HEALTH_LOW_AND_FREE`].
+    LowAndFree(f32),
+}
+
+impl When {
+    /// `None` for those that are left out.
+    fn of(effect: &ItemEffect) -> Option<Self> {
+        match effect.condition {
+            ALWAYS => Some(Self::Always),
+            condition::DURING_ULTIMATE => Some(Self::Ultimate(effect.values)),
+            condition::HEALTH_LOW_AND_FREE => Some(Self::LowAndFree(effect.values[0])),
+            _ => None,
+        }
     }
+
+    fn is_now(&self, moment: &Moment) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Ultimate(values) => moment.ultimate.is_some_and(|n| names(values, n)),
+            Self::LowAndFree(most) => moment.free_health.is_some_and(|h| h <= *most),
+        }
+    }
+}
+
+/// What a fighter is doing, as far as effects ask.
+#[derive(Debug, Clone, Copy, Default)]
+struct Moment {
+    /// The number of the ultimate that it uses.
+    ultimate: Option<i32>,
+    /// Its health in percent, if it neither acts nor reels from a blow.
+    free_health: Option<f32>,
 }
 
 /// Whether the values are about the skill of this number.
@@ -54,17 +86,23 @@ struct Amount {
 }
 
 impl Amount {
-    /// What works on condition of something else, such as a new
-    /// transformation, is left out.
-    fn of(effect: &ItemEffect) -> Option<Self> {
+    fn of(kind: i32, amount: f32, times: i32) -> Option<Self> {
         use effect_kind::*;
-        let counts = matches!(effect.kind, HEALTH | KI | STAMINA | STAMINA_COST);
-        let is_known = matches!(effect.condition, ALWAYS | condition::DURING_ULTIMATE);
-        (counts && is_known && effect.times != 0).then_some(Self {
-            amount: effect.amount,
-            times: effect.times,
-        })
+        let counts = matches!(kind, HEALTH | KI | STAMINA | STAMINA_COST);
+        (counts && times != 0).then_some(Self { amount, times })
     }
+}
+
+/// The kinds and amounts of an effect: that of all gauges is one for each.
+fn parts_of(effect: &ItemEffect) -> impl Iterator<Item = (i32, f32)> {
+    use effect_kind::*;
+    let parts = if effect.kind == ALL_GAUGES {
+        let [health, _, ki, _, stamina, _] = effect.amounts;
+        [(HEALTH, health), (KI, ki), (STAMINA, stamina)].map(|p| (p.1 != 0.0).then_some(p))
+    } else {
+        [Some((effect.kind, effect.amount)), None, None]
+    };
+    parts.into_iter().flatten()
 }
 
 /// What the items of power-ups do to a fighter.
@@ -133,19 +171,19 @@ impl ItemEffects {
                 if armor_of(effect.kind).is_some() {
                     self.effects.retain(|e| armor_of(e.kind).is_none());
                 }
-                if effect.kind != 0
-                    && matches!(effect.condition, ALWAYS | condition::DURING_ULTIMATE)
-                {
-                    self.effects.push(ActiveEffect {
+                let Some(when) = When::of(effect).filter(|_| effect.kind != 0) else {
+                    continue;
+                };
+                self.effects.extend(parts_of(effect).map(|(kind, amount)| {
+                    ActiveEffect {
                         item: item.id,
-                        kind: effect.kind,
-                        counts: Amount::of(effect),
-                        during: (effect.condition == condition::DURING_ULTIMATE)
-                            .then_some(effect.values),
-                        damage: (effect.kind == effect_kind::ULTIMATE_DAMAGE)
+                        kind,
+                        counts: Amount::of(kind, amount, effect.times),
+                        when,
+                        damage: (kind == effect_kind::ULTIMATE_DAMAGE)
                             .then_some([effect.values, effect.amounts]),
-                    });
-                }
+                    }
+                }));
             }
         }
     }
@@ -164,7 +202,7 @@ impl ItemEffects {
     /// The kinds of the effects that work all the time.
     fn kinds(&self) -> impl Iterator<Item = i32> {
         (self.effects.iter())
-            .filter(|e| e.during.is_none())
+            .filter(|e| e.when == When::Always)
             .map(|e| e.kind)
     }
 
@@ -177,9 +215,8 @@ impl ItemEffects {
             .sum()
     }
 
-    /// Health, ki and stamina to give in this frame, in which the fighter uses
-    /// the ultimate of this number.
-    fn tick(&mut self, ultimate: Option<i32>) -> [f32; 3] {
+    /// Health, ki and stamina to give in this frame.
+    fn tick(&mut self, moment: &Moment) -> [f32; 3] {
         let mut gains = [0.0; 3];
         for effect in &mut self.effects {
             let gauge = match effect.kind {
@@ -188,7 +225,7 @@ impl ItemEffects {
                 effect_kind::STAMINA => 2,
                 _ => continue,
             };
-            if !effect.is_on(ultimate) {
+            if !effect.when.is_now(moment) {
                 continue;
             }
             let Some(counts) = &mut effect.counts else {
@@ -336,12 +373,16 @@ impl Fighter {
         if self.stats.ko {
             return;
         }
-        let ultimate = self.ultimate_in_use();
+        let moment = Moment {
+            ultimate: self.ultimate_in_use(),
+            free_health: (self.is_plain_move() && self.max_health > 0.0)
+                .then(|| self.health / self.max_health * 100.0),
+        };
         let mut gains = [0.0; 3];
         let buffs = self.buffs.as_mut().map(|b| &mut b.items);
         let form = self.form.as_mut().map(|f| &mut f.items);
         for items in buffs.into_iter().chain(form) {
-            for (sum, gain) in gains.iter_mut().zip(items.tick(ultimate)) {
+            for (sum, gain) in gains.iter_mut().zip(items.tick(&moment)) {
                 *sum += gain;
             }
         }
@@ -507,7 +548,7 @@ impl Checksum for ItemEffects {
             item,
             kind,
             counts,
-            during,
+            when,
             damage,
         } in effects
         {
@@ -518,7 +559,12 @@ impl Checksum for ItemEffects {
                 amount.checksum(h);
                 times.checksum(h);
             }
-            let numbers = during.iter().chain(damage.iter().flatten()).flatten();
+            match when {
+                When::Always => {}
+                When::Ultimate(values) => values.iter().for_each(|n| n.checksum(h)),
+                When::LowAndFree(most) => most.checksum(h),
+            }
+            let numbers = damage.iter().flatten().flatten();
             numbers.for_each(|n| n.checksum(h));
         }
     }
@@ -996,9 +1042,13 @@ mod tests {
         });
         let mut items = ItemEffects::new();
         items.add(&row);
-        assert_eq!(items.tick(None)[2], -0.2);
-        assert_eq!(items.tick(Some(51))[2], -0.2);
-        assert_eq!(items.tick(Some(2020))[2], 0.0);
+        let during = |number| Moment {
+            ultimate: Some(number),
+            ..Moment::default()
+        };
+        assert_eq!(items.tick(&Moment::default())[2], -0.2);
+        assert_eq!(items.tick(&during(51))[2], -0.2);
+        assert_eq!(items.tick(&during(2020))[2], 0.0);
     }
 
     #[test]

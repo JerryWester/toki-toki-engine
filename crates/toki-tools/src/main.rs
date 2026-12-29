@@ -2956,6 +2956,7 @@ fn lasting_statuses(f: &toki_sim::Fighter) -> String {
         (s.is_immune_to_poison(), ", never poisoned"),
         (s.forbids_skills(), ", no skills"),
         (f.form().is_some(), ", transformed"),
+        (f.skill_seals.is_sealed(8), ", awoken skill waits"),
     ];
     all.into_iter()
         .filter_map(|(on, name)| on.then_some(name))
