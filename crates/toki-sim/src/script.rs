@@ -25,6 +25,8 @@ pub struct Step {
     pub dying: bool,
     /// Their revival gauge is full.
     pub revived: bool,
+    /// The stamina of whoever presses them breaks first.
+    pub broken: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
 }
@@ -33,7 +35,7 @@ impl Step {
     /// What happens to the battle before the step.
     pub fn begin(&self, world: &mut BattleWorld) {
         let target = world.fighters[1].position;
-        if self.full {
+        if self.full || self.broken {
             let movers = if self.by_both {
                 0..2
             } else {
@@ -41,7 +43,15 @@ impl Step {
                 mover..mover + 1
             };
             for mover in &mut world.fighters[movers] {
-                mover.ki = mover.max_ki;
+                if self.full {
+                    mover.ki = mover.max_ki;
+                }
+                if self.broken {
+                    let most = mover.max_stamina;
+                    mover
+                        .stats
+                        .start_stamina_break(-1.0, &mut mover.stamina, most);
+                }
             }
         }
         if self.revived {
@@ -109,6 +119,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
         weak: false,
         dying: false,
         revived: false,
+        broken: false,
         away: false,
     };
     let input = &mut step.input;
@@ -141,6 +152,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "weak" => step.weak = true,
             "dying" => step.dying = true,
             "revived" => step.revived = true,
+            "broken" => step.broken = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
         }

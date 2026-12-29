@@ -1978,6 +1978,7 @@ A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then wha
 Held: up, down, left, right (up is toward the target), light, heavy, jump, descend,
 boost, guard, super1 to super4, ult1, ult2, evasive, awoken; \"ki\" is the ki blast. \"foe\"
 gives the step's buttons to the target, \"both\" to both, \"full\" fills the ki bar of whoever moves first,
+\"broken\" breaks their stamina,
 \"weak\" and \"dying\" leave a fifth and one point of the health, \"revived\" gets who is out back up,
 \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle

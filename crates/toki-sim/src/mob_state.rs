@@ -380,6 +380,8 @@ const LANDING_TILT: f32 = FRAC_PI_6;
 const BOOST_MAX_PITCH: f32 = FRAC_PI_4;
 /// `MobShareStateBoostDash::UpdatePitchInput`'s pitch step.
 const BOOST_PITCH_STEP: f32 = 0.4;
+/// `MobShareStateBoostDash::OnUpdate`: the stamina that the loop takes.
+const BOOST_STAMINA_PER_FRAME: f32 = 0.16;
 /// `MobShareStateBoostDash::OnEnter`: a dash away from a near target turns
 /// after this many frames.
 const BACK_DASH_TURN_FRAMES: u8 = 5;
@@ -852,6 +854,8 @@ impl Fighter {
         self.aim.start_action();
         self.damage.hit_landed = false;
         self.damage.hit_guarded = false;
+        self.damage.cancel_locked = false;
+        self.damage.shot_just_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
         self.path = None;
         self.preview_move = false;
@@ -1139,9 +1143,10 @@ impl Fighter {
     // MobStateShareBase
     // ------------------------------------------------------------------
 
-    /// `CanEnterBoostDash` (0x140118640).
+    /// `CanEnterBoostDash` (0x140118640): not while stamina-broken.
     fn can_enter_boost_dash(&self) -> bool {
         !self.held(btn::SKILL_MOD)
+            && !self.stats.is_stamina_broken()
             && !self.is_barred()
             && self.command.is_boost_held()
             && self.stick_tilted(RUN_TILT)
@@ -1277,7 +1282,7 @@ impl Fighter {
                 } else {
                     false
                 };
-                if triggered {
+                if triggered && !self.stats.is_stamina_broken() {
                     return Some(BoostDash);
                 }
             }
@@ -2135,9 +2140,20 @@ impl Fighter {
                 self.face_dir(self.state.dash_dir, true);
             }
         }
-        if self.cur_action() == cmn::BOOST_LOOP && !self.stick_tilted(RUN_TILT) {
+        let broken = self.stats.is_stamina_broken();
+        let exhausted = self.stamina <= 0.0 && !broken;
+        if exhausted {
+            self.stats
+                .start_stamina_break(-1.0, &mut self.stamina, self.max_stamina);
+        }
+        let looping = self.cur_action() == cmn::BOOST_LOOP;
+        if exhausted || (looping && (broken || !self.stick_tilted(RUN_TILT))) {
             self.boost_dash_ground_if_low();
             self.play(cmn::BOOST_STOP);
+        }
+        if self.cur_action() == cmn::BOOST_LOOP {
+            self.stats
+                .drain_stamina(&mut self.stamina, BOOST_STAMINA_PER_FRAME);
         }
         self.boost_dash_steer();
         if !(self.is_step_action() && self.super_chord_held()) {
@@ -3816,6 +3832,59 @@ mod tests {
         ticks(&mut f, 1, btn::BOOST, 0);
         assert_eq!(f.cur_action(), cmn::BOOST_STOP);
         assert!(!f.has_boost_aura(), "it ends as the stop begins");
+    }
+
+    #[test]
+    fn a_broken_fighter_neither_steps_nor_dashes() {
+        let broken = || {
+            let mut f = fighter();
+            ticks(&mut f, 2, 0, 0);
+            f.stats
+                .start_stamina_break(-1.0, &mut f.stamina, f.max_stamina);
+            f
+        };
+        // A tap, a hold, and boost held before the stick tilts, which goes
+        // through the cancel windows.
+        for (first, stick) in [(btn::BOOST, 127), (0, 127), (btn::BOOST, 0)] {
+            let mut f = broken();
+            ticks(&mut f, 3, first, stick);
+            for _ in 0..20 {
+                ticks(&mut f, 1, btn::BOOST, 127);
+                assert_ne!(f.state.id, MobStateId::BoostDash);
+            }
+            ticks(&mut f, 1, 0, 127);
+            assert_eq!(f.state.id, MobStateId::Run, "it can still run");
+        }
+        // It can again once the break is over.
+        let mut f = broken();
+        f.stats.stamina_break_frames = 1.0;
+        ticks(&mut f, 2, 0, 0);
+        ticks(&mut f, 3, btn::BOOST, 127);
+        assert_eq!(f.state.id, MobStateId::BoostDash);
+    }
+
+    #[test]
+    fn a_boost_dash_takes_stamina_until_it_breaks() {
+        let mut f = fighter();
+        ticks(&mut f, 2, 0, 0);
+        ticks(&mut f, 20, btn::BOOST, 127);
+        assert_eq!(f.cur_action(), cmn::BOOST_LOOP);
+        let before = f.stamina;
+        ticks(&mut f, 10, btn::BOOST, 127);
+        assert!((before - f.stamina - 10.0 * BOOST_STAMINA_PER_FRAME).abs() < 1e-3);
+        f.stamina = BOOST_STAMINA_PER_FRAME;
+        ticks(&mut f, 2, btn::BOOST, 127);
+        assert!(f.stats.is_stamina_broken());
+        assert_eq!(f.cur_action(), cmn::BOOST_STOP);
+
+        // A break from elsewhere stops the dash too.
+        let mut f = fighter();
+        ticks(&mut f, 2, 0, 0);
+        ticks(&mut f, 20, btn::BOOST, 127);
+        f.stats
+            .start_stamina_break(-1.0, &mut f.stamina, f.max_stamina);
+        ticks(&mut f, 1, btn::BOOST, 127);
+        assert_eq!(f.cur_action(), cmn::BOOST_STOP);
     }
 
     #[test]

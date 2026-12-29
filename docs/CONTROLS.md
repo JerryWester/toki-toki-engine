@@ -208,6 +208,9 @@ lock-on target). Held through it, the dash continues until the stick returns
 to neutral. So the tap/hold threshold is the length of the start animation,
 not a setting.
 
+The dash takes 9.6 stamina a second, and the stamina breaks when none is left.
+While it is broken there is no step and no dash, as in the game.
+
 A new button for `boost_step` takes both rules with it, and the ultimate menu
 follows `skill_menu`.
 
