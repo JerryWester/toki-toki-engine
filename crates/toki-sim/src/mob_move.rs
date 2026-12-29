@@ -592,8 +592,8 @@ impl Fighter {
                 let taken = passed * item.params[0];
                 if taken > 0.0 {
                     self.stats.drain_stamina(&mut self.stamina, taken);
-                } else if self.stats.stamina_regen_move > 0.0 {
-                    self.stamina = (self.stamina - taken).min(self.max_stamina);
+                } else {
+                    self.gain_stamina_from_action(-taken);
                 }
             }
             INVINCIBLE if starting => {
