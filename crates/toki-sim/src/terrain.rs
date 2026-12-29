@@ -51,6 +51,16 @@ impl Terrain {
         }
     }
 
+    /// Whether the stage has a ring that fighters do not leave on foot.
+    pub fn has_ring_out(&self) -> bool {
+        matches!(self, Self::Mesh(m) if m.has_ring_out())
+    }
+
+    /// Whether a body at `feet` is over the ground around the ring.
+    pub fn is_out_of_ring(&self, feet: Vec3, body: Body) -> bool {
+        matches!(self, Self::Mesh(m) if m.is_out_of_ring(feet, body))
+    }
+
     /// Where a sphere moving from `from` to `to` first touches the stage.
     pub fn cast_sphere(&self, from: Vec3, to: Vec3, radius: f32) -> Option<SphereHit> {
         match self {

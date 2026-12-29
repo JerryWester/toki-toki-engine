@@ -39,6 +39,15 @@ const EPSILON: f32 = 1e-4;
 /// through the seam (Havok rounds shapes off by the same 1 cm).
 const SEAM: f32 = 0.01;
 
+/// How low a fighter gets outside the ring. The ground there is at -1.5.
+const RING_OUT_FLOOR: f32 = -1.0;
+
+/// Whether a floor is the ground around a ring, whose top is at 0.
+fn is_around_ring(y: f32, material: u32) -> bool {
+    const GRASS: u32 = 1;
+    material == GRASS || y < -0.1
+}
+
 /// A fighter's collision size, from the `.bcs` header.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Body {
@@ -71,7 +80,8 @@ pub struct Moved {
     pub feet: Vec3,
     /// Height of the floor below, or [`RAY_REACH`] below the feet if none.
     pub floor: f32,
-    /// Whether that floor is one to hover over ([`material::is_hovered_over`]).
+    /// Whether that floor is one to hover over ([`material::is_hovered_over`]),
+    /// or the ground outside a ring.
     pub no_footing: bool,
 }
 
@@ -171,6 +181,7 @@ struct Node {
 pub struct StageMesh {
     triangles: Vec<Triangle>,
     nodes: Vec<Node>,
+    ring_out: bool,
 }
 
 impl StageMesh {
@@ -222,7 +233,30 @@ impl StageMesh {
         let mut nodes = Vec::new();
         let all = 0..triangles.len();
         build_node(&mut triangles, all, &mut nodes);
-        Some(Self { triangles, nodes })
+        Some(Self {
+            triangles,
+            nodes,
+            ring_out: false,
+        })
+    }
+
+    /// Makes fighters float over the ground around the ring
+    /// ([`toki_formats::stage_list::has_ring_out`]).
+    pub fn with_ring_out(self, ring_out: bool) -> Self {
+        Self { ring_out, ..self }
+    }
+
+    pub fn has_ring_out(&self) -> bool {
+        self.ring_out
+    }
+
+    /// `BattleUtil::IsOverVoid` (`0x1402793e0`): whether the floor under a
+    /// body is the ground around the ring.
+    pub fn is_out_of_ring(&self, feet: Vec3, body: Body) -> bool {
+        let half = body.height * 0.5;
+        self.ring_out
+            && (self.floor_triangle(feet + Vec3::Y * half, half + RAY_REACH))
+                .is_some_and(|(y, t)| is_around_ring(y, t.material))
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -299,12 +333,18 @@ impl StageMesh {
 
     /// The game's floor test: a ray from the middle of the body to
     /// [`RAY_REACH`] below the feet. Returns the height, and whether it is
-    /// a floor to hover over ([`material::is_hovered_over`]).
+    /// a floor to hover over ([`material::is_hovered_over`]). Around a ring
+    /// it is the height that fighters float at.
     pub fn floor_under(&self, feet: Vec3, body: Body) -> (f32, bool) {
         let half = body.height * 0.5;
         self.floor_triangle(feet + Vec3::Y * half, half + RAY_REACH)
             .map_or((feet.y - RAY_REACH, false), |(y, t)| {
-                (y, material::is_hovered_over(t.material))
+                if self.ring_out && is_around_ring(y, t.material) {
+                    // `PhysChar::vf07` keeps the body above this height.
+                    (y.max(RING_OUT_FLOOR), true)
+                } else {
+                    (y, material::is_hovered_over(t.material))
+                }
             })
     }
 

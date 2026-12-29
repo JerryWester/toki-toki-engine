@@ -24,6 +24,7 @@ use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
+use crate::vfx::STAGE_BANK;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
 
@@ -715,6 +716,19 @@ impl BattleVfxObserver {
             | ShotEvent::Over { shot }) = event;
             let shot = world.shots.iter().find(|s| s.id == *shot);
             let fighter = shot.and_then(|s| world.fighters.get(s.owner));
+            // `ShotVfxOwner`: as for actions, no ground effects around a ring.
+            if let ShotEvent::EffectStart {
+                effect,
+                flags,
+                on_fighter: true,
+                ..
+            } = event
+                && effect.bank == STAGE_BANK
+                && flags & 1 == 0
+                && fighter.is_some_and(|f| world.terrain.is_out_of_ring(f.feet(), f.body))
+            {
+                continue;
+            }
             let ground = match event {
                 ShotEvent::EffectStart { effect, .. } | ShotEvent::Contact { effect, .. } => {
                     ground_below(world, effect.position)
@@ -1184,7 +1198,11 @@ impl BattleVfxObserver {
         }
         // Left out: 0x02 tilts the direction by `Mob::m_effectTilt22d8`, 0x10 and 0x40 ask the
         // recorded cameras who is in view, 0x20 picks a side of the versus screen and 0x80 is
-        // for the players of this machine. Effects of the stage are also skipped over a void.
+        // for the players of this machine.
+        let on_stage = item.bank == STAGE_BANK && (item.flags & 0x01) == 0;
+        if on_stage && (world.terrain).is_out_of_ring(fighter.feet(), fighter.body) {
+            return;
+        }
         let owner_id = if (item.flags & 0x04) != 0 {
             target_id.unwrap_or(fighter.id)
         } else {

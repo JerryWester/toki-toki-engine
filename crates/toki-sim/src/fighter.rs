@@ -133,7 +133,8 @@ pub struct Fighter {
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
-    /// Whether that floor is an invisible one, which nobody stands on: the
+    /// Whether that floor is an invisible one or the ground around a ring,
+    /// which nobody stands on: the
     /// fighter keeps hovering where it touches it.
     pub no_footing: bool,
     /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the fighter,

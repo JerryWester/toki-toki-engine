@@ -1887,6 +1887,7 @@ fn report_collision(
         println!("  warning: {w}");
     }
     let Some(mesh) = mesh else { return Ok(()) };
+    let mesh = mesh.with_ring_out(toki_formats::stage_list::has_ring_out(code));
     let (min, max) = mesh.bounds();
     println!("  bounds {min:.1} to {max:.1}");
     if let Ok(eve) = cpk.read(&eve_map_path(code)) {
@@ -2684,6 +2685,7 @@ fn enter_stage(
         .filter(|t| layer::is_solid(t.layer))
         .map(|t| (t.vertices, t.layer, t.material));
     let mesh = StageMesh::with_materials(solid).ok_or("the stage has no collision data")?;
+    let mesh = mesh.with_ring_out(toki_formats::stage_list::has_ring_out(code));
     world.apply_stage(Terrain::Mesh(mesh), 1000.0, 1000.0, |name| {
         def.markers.get(name).map(|m| SpawnTransform {
             position: m.position.into(),

@@ -3627,6 +3627,79 @@ mod tests {
         assert_eq!(f.state.id, MobStateId::Rise);
     }
 
+    /// The World Tournament Stage: a ring with its top at 0 in grass at -1.5.
+    #[test]
+    fn floats_over_the_grass_around_a_ring() {
+        use crate::stage_mesh::{StageMesh, tests::quad};
+        use toki_formats::collision::layer;
+        let square = |half: f32, y: f32, material| {
+            let corner = Vec3::new(-half, y, -half);
+            quad(corner, Vec3::Z * 2.0 * half, Vec3::X * 2.0 * half)
+                .map(|t| (t, layer::GROUND, material))
+        };
+        let stage = |ring_out| {
+            let parts = square(17.5, 0.0, 3)
+                .into_iter()
+                .chain(square(42.0, -1.5, 1));
+            Terrain::Mesh(
+                StageMesh::with_materials(parts)
+                    .unwrap()
+                    .with_ring_out(ring_out),
+            )
+        };
+        let run = |stage: &Terrain, ticks: &[(usize, i8)]| {
+            let mut f = fighter();
+            f.facing = Vec3::Z;
+            f.position.z = 16.0;
+            for &(n, stick_y) in ticks {
+                for _ in 0..n {
+                    let input = PlayerInput {
+                        stick_y,
+                        ..Default::default()
+                    };
+                    f.update_command(&input, None);
+                    let from = f.position;
+                    f.apply_input(&input, FIXED_DT);
+                    f.constrain(from, stage, 1000.0, 100.0);
+                }
+            }
+            f
+        };
+        let f = run(&stage(true), &[(20, 0)]);
+        assert_eq!((f.cur_action(), f.in_air()), (cmn::IDLE_GROUND, false));
+        assert_eq!(f.feet().y, 0.0, "on the ring");
+
+        // Off the ring and then down as far as it goes.
+        let settle = |stage: &Terrain| {
+            let mut f = run(stage, &[(60, 127), (30, 0)]);
+            assert!(f.feet().z > 18.0, "{}", f.position);
+            for _ in 0..240 {
+                let from = f.position;
+                let input = PlayerInput {
+                    buttons: btn::DESCEND,
+                    ..Default::default()
+                };
+                f.update_command(&input, None);
+                f.apply_input(&input, FIXED_DT);
+                f.constrain(from, stage, 1000.0, 100.0);
+            }
+            for _ in 0..60 {
+                let from = f.position;
+                f.update_command(&PlayerInput::default(), None);
+                f.apply_input(&PlayerInput::default(), FIXED_DT);
+                f.constrain(from, stage, 1000.0, 100.0);
+            }
+            f
+        };
+        let f = settle(&stage(true));
+        assert_eq!((f.cur_action(), f.in_air()), (cmn::IDLE_AIR, true));
+        assert!((-1.0..-0.8).contains(&f.feet().y), "{}", f.feet().y);
+        assert!(stage(true).is_out_of_ring(f.feet(), f.body));
+        let f = settle(&stage(false));
+        assert_eq!((f.cur_action(), f.in_air()), (cmn::IDLE_GROUND, false));
+        assert_eq!(f.feet().y, -1.5, "other stages have no such rule");
+    }
+
     #[test]
     fn lies_and_gets_up_afloat_on_an_invisible_floor() {
         let mut f = fighter();
