@@ -594,6 +594,9 @@ fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
         0x4a..=0x50 => (18, false, [0.0; 3]),
         0x53..=0x5c | 0xc7 | 0xca | 0xcb => (20, false, [0.0; 3]),
         0x5d..=0xa5 | 0xe2..=0xf9 => (18, false, [0.0; 3]),
+        // Asleep, and paralysed.
+        0xb5 | 0xb6 => (200, true, [0.0; 3]),
+        0xb7 => (60, true, [0.0; 3]),
         0xab | 0xad => (16, false, [0.0; 3]),
         0xac | 0xae => (60, true, [0.0; 3]),
         0x109..=0x114 => (24, false, [0.0; 3]),
@@ -602,8 +605,8 @@ fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
 }
 
 /// Number of entries in [`demo_cmn_bac`] (covers movement, guard, damage,
-/// knockdown, wall-down, stun, and float-down share actions `0x00..0x120`).
-const DEMO_CMN_COUNT: usize = 0x120;
+/// knockdown, wall-down, stun, float-down and status effect share actions).
+const DEMO_CMN_COUNT: usize = 0x130;
 
 /// A `CMN.bac` stand-in for worlds without game data: entries `0..0x120`,
 /// each one animation from [`demo_cmn_anims`] with root motion on all axes.

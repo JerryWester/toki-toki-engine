@@ -165,6 +165,12 @@ impl CharaStats {
 /// The part of `setting.stg` that the engine uses (0x1402f5220 in the exe).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BattleSetting {
+    /// `+0x14`: what being slowed adds to the speeds, as a share of them.
+    pub slow: f32,
+    /// `+0x18`: the seconds that a fighter stays candy.
+    pub candy_seconds: f32,
+    /// `+0x1c`: how fast poison takes health.
+    pub poison: f32,
     /// `+0x24`: the most stamina a fighter can have.
     pub max_stamina: f32,
     /// `+0xec`: how much longer a stamina break lasts with that much stamina
@@ -179,6 +185,9 @@ impl BattleSetting {
             return Err(FormatError::Unsupported("#STG version"));
         }
         Ok(Self {
+            slow: f32_at(d, 0x14)?,
+            candy_seconds: f32_at(d, 0x18)?,
+            poison: f32_at(d, 0x1C)?,
             max_stamina: f32_at(d, 0x24)?,
             break_rate: f32_at(d, 0xEC)?,
         })

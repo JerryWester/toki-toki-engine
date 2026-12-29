@@ -39,6 +39,9 @@ pub const DEFAULT_MAX_STAMINA: f32 = 500.0;
 const BASE_STAMINA_FOR_BREAK: f32 = 300.0;
 /// Stand-ins for `setting.stg`.
 const DEFAULT_BREAK_SETTING: BattleSetting = BattleSetting {
+    slow: -0.2,
+    candy_seconds: 5.0,
+    poison: 0.15,
     max_stamina: 1000.0,
     break_rate: 2.0,
 };
@@ -173,6 +176,12 @@ impl MobStats {
     /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
     pub fn is_stamina_broken(&self) -> bool {
         self.stamina_break_frames > 0.0
+    }
+
+    /// `Mob::IsStaminaBreakStarting` (`0x1400d01d0`), a misnomer: the stamina
+    /// is broken for less than the fighter's own time.
+    pub(crate) fn breaks_briefly(&self) -> bool {
+        self.is_stamina_broken() && self.break_base_seconds * 60.0 > self.stamina_break_total
     }
 
     /// `Mob::StartStaminaBreak` (`0x1400d8f50`): starts a stamina break.
@@ -359,6 +368,10 @@ impl Checksum for MobStats {
         let BattleSetting {
             max_stamina,
             break_rate,
+            // `Statuses` keeps and hashes what it makes of them.
+            slow: _,
+            candy_seconds: _,
+            poison: _,
         } = break_setting;
         max_stamina.checksum(h);
         break_rate.checksum(h);

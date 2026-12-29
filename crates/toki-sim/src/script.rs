@@ -17,7 +17,7 @@ pub struct Step {
     pub by_foe: bool,
     /// Both fighters press them.
     pub by_both: bool,
-    /// The first fighter's ki bar fills up.
+    /// The ki bar of whoever presses them fills up first.
     pub full: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
@@ -27,10 +27,18 @@ impl Step {
     /// What happens to the battle before the step.
     pub fn begin(&self, world: &mut BattleWorld) {
         let target = world.fighters[1].position;
-        let fighter = &mut world.fighters[0];
         if self.full {
-            fighter.ki = fighter.max_ki;
+            let movers = if self.by_both {
+                0..2
+            } else {
+                let mover = usize::from(self.by_foe);
+                mover..mover + 1
+            };
+            for mover in &mut world.fighters[movers] {
+                mover.ki = mover.max_ki;
+            }
         }
+        let fighter = &mut world.fighters[0];
         if self.away {
             let mut way = fighter.position - target;
             way.y = 0.0;

@@ -71,7 +71,18 @@ pub enum MobStateId {
     SpinDown = 0x21,
     WallDown = 0x22,
     KuzureDown = 0x23,
+    SquashDown = 0x24,
+    LargeShotDamage = 0x25,
     Stun = 0x26,
+    /// Blinded, as by a Solar Flare (Taiyo-ken).
+    Taiyou = 0x27,
+    ShockDamage = 0x28,
+    SleepDamage = 0x29,
+    ParalysisDamage = 0x2a,
+    StopDamage = 0x2b,
+    TimeStopDamage = 0x2c,
+    /// Plays the action that the hit names.
+    CmnReaction = 0x2e,
     LockSkill = 0x33,
     LockSkillDamage = 0x34,
     Dead = 0x3d,
@@ -107,7 +118,16 @@ impl MobStateId {
             MobStateId::SpinDown => "SpinDown",
             MobStateId::WallDown => "WallDown",
             MobStateId::KuzureDown => "KuzureDown",
+            MobStateId::SquashDown => "SquashDown",
+            MobStateId::LargeShotDamage => "LargeShotDamage",
             MobStateId::Stun => "Stun",
+            MobStateId::Taiyou => "Taiyou",
+            MobStateId::ShockDamage => "ShockDamage",
+            MobStateId::SleepDamage => "SleepDamage",
+            MobStateId::ParalysisDamage => "ParalysisDamage",
+            MobStateId::StopDamage => "StopDamage",
+            MobStateId::TimeStopDamage => "TimeStopDamage",
+            MobStateId::CmnReaction => "CmnReaction",
             MobStateId::LockSkill => "LockSkill",
             MobStateId::LockSkillDamage => "LockSkillDamage",
             MobStateId::Dead => "Dead",
@@ -137,7 +157,13 @@ impl MobStateId {
                 | Self::SpinDown
                 | Self::WallDown
                 | Self::KuzureDown
+                | Self::SquashDown
+                | Self::LargeShotDamage
                 | Self::Stun
+                | Self::Taiyou
+                | Self::ShockDamage
+                | Self::SleepDamage
+                | Self::ParalysisDamage
         )
     }
 
@@ -148,7 +174,17 @@ impl MobStateId {
         is_hurt(self) && !is_hurt(prev)
             || matches!(
                 self,
-                Self::Jump | Self::Guard | Self::DamageGuard | Self::JustGuard | Self::Dokabaki
+                Self::Jump
+                    | Self::Guard
+                    | Self::DamageGuard
+                    | Self::JustGuard
+                    | Self::ShockDamage
+                    | Self::SleepDamage
+                    | Self::ParalysisDamage
+                    | Self::StopDamage
+                    | Self::TimeStopDamage
+                    | Self::CmnReaction
+                    | Self::Dokabaki
             )
     }
 
@@ -174,6 +210,7 @@ impl MobStateId {
                 | Self::YorokeDamage
                 | Self::WallDown
                 | Self::KuzureDown
+                | Self::SquashDown
         )
     }
 
@@ -248,6 +285,17 @@ pub mod cmn {
     pub const RECOVER_BACK_HIGH: i32 = 0xc7;
     /// Collapse (`KuzureDown`, finite collapse into `Down`).
     pub const KUZURE_DOWN: i32 = 0xaf;
+    /// What status effects play. Pairs are for the ground and the air.
+    pub const BLINDED: [i32; 2] = [0xb0, 0xb1];
+    pub const SHOCKED: i32 = 0xb3;
+    pub const SQUASHED: i32 = 0xb4;
+    pub const ASLEEP: [i32; 2] = [0xb5, 0xb6];
+    pub const WAKE: i32 = 0x53;
+    pub const PARALYZED: i32 = 0xb7;
+    pub const PARALYZED_END: i32 = 0xb8;
+    /// The common reaction that ends on the ground.
+    pub const REACTION_FALL: i32 = 0xc2;
+    pub const LARGE_SHOT: i32 = 0x126;
     /// The clash of two blows: one side's part, the other's, and how both
     /// spring apart.
     pub const CLASH_ALPHA: i32 = 0xd7;
@@ -360,8 +408,15 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
     if bits & 0x10 != 0
         && matches!(
             state,
-            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x26
+            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f..=0x23 | 0x25..=0x2a
         )
+    {
+        return true;
+    }
+    // Some of the reactions that a hit names.
+    if bits & 0x10 != 0
+        && state == MobStateId::CmnReaction as i32
+        && matches!(action, 0xc0 | 0xc2 | 0xdb | 0x2f3..=0x2fa)
     {
         return true;
     }
@@ -757,7 +812,7 @@ impl Checksum for MobShareState {
 }
 
 /// Which of a (ground, air) pair applies.
-fn pick(pair: [i32; 2], airborne: bool) -> i32 {
+pub(crate) fn pick(pair: [i32; 2], airborne: bool) -> i32 {
     pair[airborne as usize]
 }
 
@@ -1078,7 +1133,7 @@ impl Fighter {
     /// `CanEnterBoostDash` (0x140118640).
     fn can_enter_boost_dash(&self) -> bool {
         !self.held(btn::SKILL_MOD)
-            && !self.scouter.is_open()
+            && !self.is_barred()
             && self.command.is_boost_held()
             && self.stick_tilted(RUN_TILT)
     }
@@ -1151,7 +1206,7 @@ impl Fighter {
     }
 
     /// `CheckMovementOrIdle` (0x14011b7b0).
-    fn check_movement_or_idle(&self) -> MobStateId {
+    pub(crate) fn check_movement_or_idle(&self) -> MobStateId {
         self.check_movement_transition(false, false)
             .unwrap_or(if self.shooting.ready {
                 MobStateId::ShootingFw
@@ -1162,7 +1217,7 @@ impl Fighter {
 
     /// `CheckCancelTransition` (0x14011b170): what the current action's
     /// cancel windows let the player switch to.
-    fn check_cancel_transition(&mut self) -> Option<MobStateId> {
+    pub(crate) fn check_cancel_transition(&mut self) -> Option<MobStateId> {
         use MobStateId::*;
         let st = self.state.id;
         let mut allow_held = !matches!(st, Jump | Rise | Fall | BoostDash);
@@ -1205,7 +1260,7 @@ impl Fighter {
             if !matches!(st, Jump | Rise | Fall) && self.can_enter_boost_dash() {
                 return Some(BoostDash);
             }
-            if !self.held(btn::SKILL_MOD) && !self.scouter.is_open() {
+            if !self.held(btn::SKILL_MOD) && !self.is_barred() {
                 let triggered = if self.command.is_boost_pressed_buffered() {
                     self.stick_tilted(RUN_TILT)
                 } else if self.command.is_boost_held() {
@@ -1233,8 +1288,12 @@ impl Fighter {
         self.idle_of(self.in_air())
     }
 
-    /// `Mob::PlayAction`: some transformations stand and hover their own way.
+    /// `Mob::PlayAction`: some transformations stand and hover their own way,
+    /// and the poisoned stagger.
     fn idle_of(&self, in_air: bool) -> i32 {
+        if self.statuses.is_poisoned() {
+            return pick(cmn::STUN_START, in_air);
+        }
         let usual = pick([cmn::IDLE_GROUND, cmn::IDLE_AIR], in_air);
         let own = self.form().and_then(|form| form.idles());
         own.map(|ids| pick(ids, in_air))
@@ -1311,6 +1370,7 @@ impl Fighter {
             return;
         }
         self.pending = None;
+        self.statuses.on_state_change(next);
         self.sub_buffer.clear();
         self.state.changes = self.state.changes.wrapping_add(1);
         self.damage.clear_slow();
@@ -1377,7 +1437,15 @@ impl Fighter {
             MobStateId::SpinDown => self.spin_down_enter(),
             MobStateId::WallDown => self.wall_down_enter(),
             MobStateId::KuzureDown => self.kuzure_down_enter(),
+            MobStateId::SquashDown => self.squash_down_enter(),
+            MobStateId::LargeShotDamage => self.large_shot_damage_enter(),
             MobStateId::Stun => self.stun_enter(),
+            MobStateId::Taiyou => self.taiyou_enter(),
+            MobStateId::ShockDamage => self.shock_damage_enter(),
+            MobStateId::SleepDamage => self.sleep_damage_enter(),
+            MobStateId::ParalysisDamage => self.paralysis_damage_enter(),
+            MobStateId::StopDamage | MobStateId::TimeStopDamage => self.stop_enter(),
+            MobStateId::CmnReaction => self.cmn_reaction_enter(),
             MobStateId::LockSkill => self.lock_skill_enter(),
             MobStateId::LockSkillDamage => self.lock_skill_damage_enter(),
             MobStateId::Dead => self.dead_enter(),
@@ -1415,7 +1483,15 @@ impl Fighter {
             MobStateId::SpinDown => self.spin_down_update(dt),
             MobStateId::WallDown => self.wall_down_update(dt),
             MobStateId::KuzureDown => self.kuzure_down_update(),
+            MobStateId::SquashDown => self.squash_down_update(),
+            MobStateId::LargeShotDamage => self.large_shot_damage_update(),
             MobStateId::Stun => self.stun_update(dt),
+            MobStateId::Taiyou => self.taiyou_update(),
+            MobStateId::ShockDamage => self.shock_damage_update(),
+            MobStateId::SleepDamage => self.sleep_damage_update(),
+            MobStateId::ParalysisDamage => self.paralysis_damage_update(),
+            MobStateId::StopDamage | MobStateId::TimeStopDamage => self.stop_update(),
+            MobStateId::CmnReaction => self.cmn_reaction_update(),
             MobStateId::LockSkill => self.lock_skill_update(),
             MobStateId::LockSkillDamage => self.lock_skill_damage_update(dt),
             MobStateId::Dead => None,
@@ -1424,7 +1500,14 @@ impl Fighter {
             MobStateId::Dokabaki => self.dokabaki_update(),
         };
         if let Some(next) = next {
+            let from = self.state.id;
             self.change_state(next);
+            // Hits that throw their victim have set the way of the fall.
+            let had_no_throw = from.is_idle()
+                || matches!(from, MobStateId::LargeShotDamage | MobStateId::CmnReaction);
+            if next == MobStateId::FloatDown && had_no_throw {
+                self.start_fall();
+            }
         }
     }
 
@@ -1537,6 +1620,12 @@ impl Fighter {
                 self.play(self.idle_id());
                 self.state.pending_end_bac = -1;
             }
+        } else if cmn::STUN_START.contains(&self.cur_action()) && finished {
+            self.play(pick(cmn::STUN_LOOP, self.in_air()));
+        } else if cmn::STUN_LOOP.contains(&self.cur_action()) {
+            if !self.statuses.is_poisoned() {
+                self.play(pick(cmn::STUN_END, self.in_air()));
+            }
         } else if finished {
             self.play(self.idle_id());
             self.state.pending_end_bac = -1;
@@ -1587,12 +1676,8 @@ impl Fighter {
     /// a held jump button does not lift it: it takes a new press.
     fn shooting_fw_update(&mut self) -> Option<MobStateId> {
         // The other way round than in Fw.
-        if self.stats.ko {
-            return Some(if self.in_air() {
-                MobStateId::FloatDown
-            } else {
-                MobStateId::KuzureDown
-            });
+        if let Some(next) = self.ko_fall() {
+            return Some(next);
         }
         if self.is_turning_around() {
             return None;
@@ -3048,7 +3133,9 @@ impl Fighter {
                 self.revive();
                 return Some(MobStateId::Stun);
             }
-            if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK {
+            if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK
+                || self.statuses.is_stunned()
+            {
                 return Some(MobStateId::Stun);
             }
             return Some(self.check_movement_or_idle());
@@ -3284,12 +3371,7 @@ impl Fighter {
     // Stun (MobShareStateStun.cpp: 0x140136e20 / 0x140136ed0) -------------
 
     fn stun_enter(&mut self) {
-        let frames = if self.damage.last_bdm_status_time > 0.0 {
-            self.damage.last_bdm_status_time * TICK_RATE_HZ
-        } else {
-            90.0
-        };
-        self.damage.stun_duration_frames = frames;
+        self.damage.stun_duration_frames = self.statuses.stun_frames();
         let bac_id = pick(cmn::STUN_START, self.in_air());
         self.play_or_finish(bac_id);
     }

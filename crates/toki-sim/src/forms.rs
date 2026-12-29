@@ -464,7 +464,9 @@ impl Fighter {
         let ends = exhausted
             || (form.lives_on_ki() && self.ki <= 0.0)
             || (form.ends_in_stamina_break() && broken)
-            || (form.ends_when_hit() && state.is_damage_state());
+            || (form.ends_when_hit() && state.is_damage_state())
+            || (form.kind == kind::ENDS_WHEN_HIT && state == MobStateId::CmnReaction)
+            || self.statuses.is_sealed();
         if !ends {
             return;
         }

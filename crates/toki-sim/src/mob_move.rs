@@ -16,6 +16,7 @@ use toki_formats::bac::{
     BacFunction, BacHomingMovement, BacItemHeader, BacTargetColFlags, BacThrowHandler, BacTracking,
     BacTypeItems,
 };
+use toki_formats::chara_stats::CharaStats;
 
 use crate::chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 use crate::checksum::{Checksum, StateHasher};
@@ -909,17 +910,30 @@ impl Fighter {
 
     /// The fighter's own speed for the movement items of its action
     /// (`Mob::ApplyMovement`, 0x1400d2470). Attacks move everyone alike.
-    fn move_speed(&self) -> f32 {
+    pub(crate) fn move_speed(&self) -> f32 {
         let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
         match self.state.id {
-            MobStateId::Run if !self.in_air() => self.stats.ground_speed,
+            MobStateId::Run if !self.in_air() => self.slowed(|s| s.ground_speed),
             MobStateId::Run | MobStateId::Jump | MobStateId::Rise | MobStateId::Fall => {
-                self.stats.air_speed
+                self.slowed(|s| s.air_speed)
             }
-            MobStateId::BoostDash if (0xd..=0x14).contains(&action) => self.stats.boost_start_speed,
-            MobStateId::BoostDash => self.stats.boost_speed,
+            MobStateId::BoostDash if (0xd..=0x14).contains(&action) => {
+                self.slowed(|s| s.boost_start_speed)
+            }
+            MobStateId::BoostDash => self.slowed(|s| s.boost_speed),
             _ => 1.0,
         }
+    }
+
+    /// One of the fighter's speeds. What slows it counts from the speed it has
+    /// without buffs, like the buffs themselves.
+    fn slowed(&self, speed: impl Fn(&CharaStats) -> f32) -> f32 {
+        let now = speed(&self.chara_stats());
+        let rate = self.statuses.slow_rate();
+        if rate == 0.0 {
+            return now;
+        }
+        (now + speed(&self.base_stats()) * rate).max(0.0)
     }
 
     /// `Mob::Move` for one item.
