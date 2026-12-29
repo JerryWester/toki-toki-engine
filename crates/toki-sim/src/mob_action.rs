@@ -748,9 +748,10 @@ const TAIL: usize = 0;
 const CHARA_BANK: i16 = 5;
 /// BAC flags of a layer's animation item: it stops the layer instead.
 const STOP_LAYER: u32 = 0x10000;
-/// The layer gives way to skill animations made for the character alone, which
-/// move the face themselves (`Chara::vf02`).
-const YIELDS_TO_OWN: u32 = 0x2000;
+/// The layer also lies over skill animations made for the character alone.
+/// Those move the face themselves, so any other layer gives way to them
+/// (0x140285899 in `Chara::vf02`).
+const OVER_OWN: u32 = 0x2000;
 
 /// The animation on a layer beside the body's (`CharaAnimation` 9 to 11 of
 /// `Chara`). It has its own clock: it goes on while the action loops or (a
@@ -1617,7 +1618,7 @@ impl MobAction {
             let skill = skill_bank_slot(bank?)?;
             Some(self.bac.skill_info[skill].as_ref()?.own_anims)
         };
-        let held = layer.flags & YIELDS_TO_OWN != 0 && !grabbed && own_anims() == Some(true);
+        let held = layer.flags & OVER_OWN == 0 && !grabbed && own_anims() == Some(true);
         let body_moves_it = index == TAIL && !grabbed && bank.is_none_or(|bank| bank == CHARA_BANK);
         layer.playing && !held && !body_moves_it
     }
@@ -2846,10 +2847,13 @@ mod tests {
             };
             with_faces(bank, vec![face], own).face_poses()[0].is_some()
         };
-        assert!(shows(12, 0, true));
-        assert!(!shows(12, YIELDS_TO_OWN, true));
-        assert!(shows(12, YIELDS_TO_OWN, false));
-        assert!(shows(CHARA_BANK, YIELDS_TO_OWN, true));
+        assert!(!shows(12, 0, true));
+        assert!(shows(12, OVER_OWN, true));
+        assert!(shows(12, 0, false));
+        assert!(shows(CHARA_BANK, 0, true));
+        // The face that every action starts with gives way too.
+        let rests = |own| with_faces(12, Vec::new(), own).face_poses()[0].is_none();
+        assert!(rests(true) && !rests(false));
         assert!(!shows(CHARA_BANK, STOP_LAYER, false));
     }
 
