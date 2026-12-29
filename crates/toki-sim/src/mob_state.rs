@@ -804,7 +804,7 @@ impl Fighter {
             self.lean = 0.0;
         }
         self.max_lean = self.state_max_lean();
-        let turned = self.turn_to_root();
+        let turned = self.turn_to_root() | std::mem::take(&mut self.turned_early);
         self.mob_action.set_in_air(self.in_air());
         self.mob_action.start_action(action_id);
         if turned {
@@ -838,6 +838,13 @@ impl Fighter {
             self.root_turn = yaw;
         }
         turned
+    }
+
+    /// Plays the actions of another fighter from now on, or its own again. The
+    /// turn of the clip so far counts first, as the new files don't know it.
+    pub(crate) fn borrow_bac(&mut self, bac: Option<std::sync::Arc<crate::BacSet>>) {
+        self.turned_early = self.turn_to_root();
+        self.mob_action.set_borrowed_bac(bac);
     }
 
     // ------------------------------------------------------------------
@@ -1322,7 +1329,7 @@ impl Fighter {
             }
             MobStateId::LockSkillDamage => {
                 self.chara_collision = true;
-                self.mob_action.set_borrowed_bac(None);
+                self.borrow_bac(None);
                 if !self.grab.released {
                     self.facing = self.grab.start_dir;
                     self.turn = 0.0;
