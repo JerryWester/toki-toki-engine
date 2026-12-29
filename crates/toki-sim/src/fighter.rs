@@ -13,6 +13,7 @@ use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
 use crate::damage::DamageState;
+use crate::dokabaki::Clash;
 use crate::forms::{Form, FormContext};
 use crate::grab::GrabState;
 use crate::input::{PlayerInput, buttons};
@@ -165,6 +166,8 @@ pub struct Fighter {
     pub(crate) buffs: Option<Box<Buffs>>,
     /// What a transformation has turned it into.
     pub(crate) form: Option<Box<Form>>,
+    /// The clash of two blows that it is in.
+    pub(crate) clash: Option<Clash>,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -493,6 +496,7 @@ impl Fighter {
             perks: Perks::default(),
             buffs: None,
             form: None,
+            clash: None,
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -1001,6 +1005,7 @@ impl Checksum for Fighter {
             perks,
             buffs,
             form,
+            clash,
             ai_data: _,
             ai,
             ai_control,
@@ -1069,6 +1074,9 @@ impl Checksum for Fighter {
         }
         if let Some(form) = form {
             form.checksum(h);
+        }
+        if let Some(clash) = clash {
+            clash.checksum(h);
         }
         if let Some(ai) = ai {
             ai.checksum(h);

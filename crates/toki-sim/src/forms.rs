@@ -344,7 +344,8 @@ impl Fighter {
             return;
         }
         if exhausted && !broken {
-            if state.is_damage_state() || is_held || state == MobStateId::JustGuardDamage {
+            let is_struck = matches!(state, MobStateId::JustGuardDamage | MobStateId::Dokabaki);
+            if state.is_damage_state() || is_held || is_struck {
                 self.stats
                     .start_stamina_break(-1.0, &mut self.stamina, self.max_stamina);
             } else if state != MobStateId::Dead {
