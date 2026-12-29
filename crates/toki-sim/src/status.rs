@@ -56,6 +56,8 @@ pub struct Statuses {
     hold_frames: f32,
     /// Mashing buttons takes this down, and the state ends at 0.
     mash: Option<f32>,
+    /// How many times longer paralysis lasts in addition.
+    pub(crate) paralysis_extra: f32,
     /// The sleeper is on its way up.
     waking: bool,
 }
@@ -146,19 +148,30 @@ impl Fighter {
             self.statuses.stun = Some(if mashes { sub.mash } else { sub.status_time });
         }
         if has(status_flags::POISON) {
-            let health = self.max_health.min(POISON_MAX_HEALTH);
-            self.statuses.poison = Some(health * setting.poison / 6000.0);
+            self.poison();
         }
         if has(status_flags::SLOW) {
-            self.statuses.slow = Some(setting.slow);
+            self.slow_down();
         }
         if has(status_flags::SEAL) {
             self.statuses.seal = Some(sub.status_time);
         }
     }
 
+    pub(crate) fn poison(&mut self) {
+        let health = self.max_health.min(POISON_MAX_HEALTH);
+        self.statuses.poison = Some(health * self.stats.break_setting.poison / 6000.0);
+    }
+
+    pub(crate) fn slow_down(&mut self) {
+        self.statuses.slow = Some(self.stats.break_setting.slow);
+    }
+
     /// `MobBadStatus::Update`, once per tick, also in hitstop.
     pub(crate) fn tick_statuses(&mut self) {
+        if self.state.id != MobStateId::ParalysisDamage {
+            self.statuses.paralysis_extra = 0.0;
+        }
         if let Some(left) = &mut self.statuses.candy {
             *left -= 1.0;
             if *left < 0.0 {
@@ -277,7 +290,8 @@ impl Fighter {
         if self.statuses.hold_frames <= 0.0 {
             self.play_or_finish(cmn::PARALYZED_END);
         } else {
-            self.statuses.hold_frames -= 1.0;
+            // 0x1401312d0.
+            self.statuses.hold_frames -= 1.0 / (1.0 + self.statuses.paralysis_extra);
         }
         None
     }
@@ -436,12 +450,14 @@ impl Checksum for Statuses {
             seal,
             hold_frames,
             mash,
+            paralysis_extra,
             waking,
         } = self;
         for value in [candy, stun, poison, slow, seal, mash] {
             value.checksum(h);
         }
         hold_frames.checksum(h);
+        paralysis_extra.checksum(h);
         waking.checksum(h);
     }
 }

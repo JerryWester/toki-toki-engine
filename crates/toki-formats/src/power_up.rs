@@ -79,6 +79,17 @@ pub mod effect_kind {
     /// Charged ki blasts do more damage. Each of the six amounts is for the ki
     /// blast with the number in the value beside it, or for any if that is -1.
     pub const CHARGED_KI_BLAST: i32 = 71;
+    /// The target is poisoned. One is for charged attacks, the other for ki
+    /// blasts, but the game treats them the same.
+    pub const POISON_HIT: i32 = 41;
+    pub const POISON: i32 = 83;
+    /// The target gets slower.
+    pub const SLOW: i32 = 44;
+    /// Paralysis lasts this many times longer in addition.
+    pub const PARALYSIS_TIME: i32 = 81;
+    /// More damage to those that are poisoned, with values like
+    /// [`CHARGED_KI_BLAST`].
+    pub const AGAINST_POISONED: i32 = 95;
     /// The guard break runs down more slowly, or faster if the amount is
     /// negative.
     pub const GUARD_BREAK_TIME: i32 = 79;

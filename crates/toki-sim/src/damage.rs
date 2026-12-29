@@ -1163,11 +1163,8 @@ impl BattleWorld {
         );
         let is_charged = hit.special == Some(SpecialHit::ChargedKiBlast)
             && hit.bdm_state as usize != state_index::GUARD;
-        Some(if is_charged {
-            damage * attacker.charged_ki_blast_rate()
-        } else {
-            damage
-        })
+        let is_poisoned = self.fighters[victim_idx].statuses.is_poisoned();
+        Some(damage * attacker.special_damage_rate(is_charged, is_poisoned))
     }
 
     /// The BDM version that counts for `hit`: another table of the file takes over for the last

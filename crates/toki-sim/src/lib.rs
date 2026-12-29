@@ -32,6 +32,7 @@ pub mod fighter;
 pub mod forms;
 pub mod grab;
 pub mod hit;
+mod imposed;
 pub mod input;
 pub mod math;
 pub mod mob_action;
@@ -352,6 +353,7 @@ impl BattleWorld {
             fighter.tick_items();
             fighter.tick_form();
             fighter.tick_super_soul(has_controls, soul_targets[i]);
+            fighter.tick_imposed();
             fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;

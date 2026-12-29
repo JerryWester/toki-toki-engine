@@ -2758,6 +2758,7 @@ fn report_moves(
     let start = world.fighters[0].position;
     let mut last = None;
     let mut souls_started = 0;
+    let mut foe_stats = foe_stats_of(&world);
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
@@ -2801,6 +2802,15 @@ fn report_moves(
             }
             print_shots(&world, start);
             print_soul(&world, &mut souls_started);
+            let stats = foe_stats_of(&world);
+            if std::mem::replace(&mut foe_stats, stats) != stats {
+                let [melee, defence, speed, recovery] = stats;
+                println!(
+                    "  {:4} the target's melee attacks {melee:.3}, defence {defence:.3}, \
+                     speed {speed:.3}, stamina recovery {recovery:.3}",
+                    world.tick
+                );
+            }
             let f = &world.fighters[0];
             let foe = world.fighters[1].state.id;
             // What the skill palette of the HUD shows as usable.
@@ -2841,7 +2851,7 @@ fn report_moves(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
                      ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way} \
-                     | foe speed {:.4}, awoken skill {}{statuses}{foe_lock}",
+                     | foe speed {:.4}, ki {:.0}, stamina {:.0}, awoken skill {}{statuses}{foe_lock}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -2872,6 +2882,8 @@ fn report_moves(
                         .iter()
                         .collect::<String>(),
                     world.fighters[1].velocity.length() / 60.0,
+                    world.fighters[1].ki,
+                    world.fighters[1].stamina,
                     if awoken { "usable" } else { "not usable" },
                 );
             }
@@ -2916,6 +2928,13 @@ fn print_soul(world: &toki_sim::BattleWorld, before: &mut u32) {
             if hit.ko { ", knocked out" } else { "" },
         );
     }
+}
+
+/// Some of the target's stats, which a Super Soul can change.
+fn foe_stats_of(world: &toki_sim::BattleWorld) -> [f32; 4] {
+    let s = &world.fighters[1].stats;
+    let (attack, defence) = (s.attack_scale.basic_melee, s.defense_scale.basic_melee);
+    [attack, defence, s.ground_speed, s.stamina_regen_move]
 }
 
 /// The statuses that last and whether it is transformed, each with a comma

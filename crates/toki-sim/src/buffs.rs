@@ -318,6 +318,7 @@ impl Fighter {
         buffs
             .or_else(|| self.form().map(|f| f.base))
             .or_else(|| self.super_soul().map(|s| s.base))
+            .or_else(|| self.imposed.as_ref().map(|i| i.base))
             .unwrap_or_else(|| self.chara_stats())
     }
 
@@ -333,6 +334,9 @@ impl Fighter {
         if let Some(soul) = &mut self.super_soul {
             soul.base = base;
         }
+        if let Some(imposed) = &mut self.imposed {
+            imposed.base = base;
+        }
         if self.buffs.is_none() && self.form.is_none() {
             self.change_stats(&base);
         }
@@ -343,7 +347,9 @@ impl Fighter {
         let buffs = self.buffs().map_or(StatBonus::ZERO, Buffs::bonus);
         let form = self.form().map_or(StatBonus::ZERO, |f| f.bonus());
         let soul = self.super_soul().map_or(StatBonus::ZERO, |s| s.bonus());
-        self.change_stats(&base.with_bonus(buffs.plus(form).plus(soul)));
+        let imposed = self.imposed.as_ref().map_or(StatBonus::ZERO, |i| i.bonus());
+        let sum = buffs.plus(form).plus(soul).plus(imposed);
+        self.change_stats(&base.with_bonus(sum));
     }
 
     /// The stats that the fighter has now.

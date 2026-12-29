@@ -16,6 +16,7 @@ use crate::damage::DamageState;
 use crate::dokabaki::Clash;
 use crate::forms::{Form, FormChara, FormContext};
 use crate::grab::GrabState;
+use crate::imposed::Imposed;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_action::{BacSet, MobAction, SkillInfo};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE, rotate_y};
@@ -173,6 +174,8 @@ pub struct Fighter {
     pub(crate) form: Option<Box<Form>>,
     /// See [`crate::super_soul`].
     pub(crate) super_soul: Option<Box<SoulState>>,
+    /// What the Super Souls of others do to it.
+    pub(crate) imposed: Option<Box<Imposed>>,
     /// Poison and the like, and what a status effect's state counts.
     pub statuses: Statuses,
     /// Who it forces to target it, and who does that to it.
@@ -469,6 +472,7 @@ impl Fighter {
         self.buffs = None;
         self.form = None;
         self.super_soul = None;
+        self.imposed = None;
         self.statuses = Statuses::default();
         self.taunts = Taunts::default();
     }
@@ -535,6 +539,7 @@ impl Fighter {
             buffs: None,
             form: None,
             super_soul: None,
+            imposed: None,
             statuses: Statuses::default(),
             taunts: Taunts::default(),
             clash: None,
@@ -1070,6 +1075,7 @@ impl Checksum for Fighter {
             buffs,
             form,
             super_soul,
+            imposed,
             statuses,
             taunts,
             clash,
@@ -1146,6 +1152,9 @@ impl Checksum for Fighter {
         }
         if let Some(soul) = super_soul {
             soul.checksum(h);
+        }
+        if let Some(imposed) = imposed {
+            imposed.checksum(h);
         }
         if *statuses != Statuses::default() {
             statuses.checksum(h);

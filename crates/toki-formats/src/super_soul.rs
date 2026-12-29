@@ -100,8 +100,15 @@ pub mod target {
     pub const OWN: i32 = 0;
     /// The fighter and its allies.
     pub const TEAM: i32 = 1;
-    /// Who the fighter hit.
+    /// All enemies.
+    pub const ENEMIES: i32 = 2;
+    /// Everyone but the fighter.
+    pub const OTHERS: i32 = 3;
+    pub const EVERYONE: i32 = 4;
+    /// Who the fighter hit, or whose hit it guarded.
     pub const OPPONENT: i32 = 5;
+    /// The same, or the target if there was no hit.
+    pub const ENEMY: i32 = 6;
 }
 
 /// The ki blast whose charged version is many small shots (`1081_CMN_RSH`).
