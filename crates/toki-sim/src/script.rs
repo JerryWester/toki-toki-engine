@@ -15,7 +15,9 @@ pub struct Step {
     pub input: PlayerInput,
     /// The second fighter presses the buttons.
     pub by_foe: bool,
-    /// The first fighter's ki bar fills up.
+    /// Both fighters press them.
+    pub by_both: bool,
+    /// The ki bar of whoever presses them fills up first.
     pub full: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
@@ -26,8 +28,15 @@ impl Step {
     pub fn begin(&self, world: &mut BattleWorld) {
         let target = world.fighters[1].position;
         if self.full {
-            let mover = &mut world.fighters[usize::from(self.by_foe)];
-            mover.ki = mover.max_ki;
+            let movers = if self.by_both {
+                0..2
+            } else {
+                let mover = usize::from(self.by_foe);
+                mover..mover + 1
+            };
+            for mover in &mut world.fighters[movers] {
+                mover.ki = mover.max_ki;
+            }
         }
         let fighter = &mut world.fighters[0];
         if self.away {
@@ -51,7 +60,9 @@ impl Step {
 
     /// Runs a tick of the battle with `input`.
     pub fn tick(&self, world: &mut BattleWorld, input: PlayerInput) {
-        if self.by_foe {
+        if self.by_both {
+            world.step(&[input, input]);
+        } else if self.by_foe {
             world.step(&[PlayerInput::default(), input]);
         } else {
             world.step(&[input]);
@@ -76,6 +87,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
         frames: frames.parse().map_err(|_| frames.to_owned())?,
         input: PlayerInput::default(),
         by_foe: false,
+        by_both: false,
         full: false,
         away: false,
     };
@@ -104,6 +116,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "scouter" => input.buttons |= buttons::SCOUTER,
             "lock" => input.buttons |= buttons::LOCK_ON,
             "foe" => step.by_foe = true,
+            "both" => step.by_both = true,
             "full" => step.full = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
@@ -125,6 +138,7 @@ mod tests {
         assert_eq!(steps[1].input.buttons, buttons::SKILL_MOD | buttons::LIGHT);
         assert!(steps[2].by_foe);
         assert_eq!((steps[3].frames, steps[3].by_foe), (200, false));
+        assert!(parse("8:both+light").unwrap()[0].by_both);
         assert_eq!(parse("8:light+jab"), Err("jab".to_owned()));
         assert_eq!(parse("8:jab"), Err("jab".to_owned()));
         assert_eq!(parse("light"), Err("light".to_owned()));

@@ -656,6 +656,9 @@ pub struct CharaDraw {
 pub struct CharaTexture {
     pub image: DdsImage,
     pub srgb: bool,
+    /// For a toon ramp, every table of its `.dyt.emb`: actions can switch to
+    /// another ([`crate::bac::BacToonColors`]).
+    pub tables: Vec<Option<DdsImage>>,
 }
 
 /// A fully assembled skinned character ready for GPU upload and pose evaluation.
@@ -869,7 +872,12 @@ pub fn build_character<'a>(
                     entries.first()
                 })?;
                 let image = dds::read_dds(&entry.data).ok()?;
-                textures.push(CharaTexture { image, srgb: true });
+                let tables = entries.iter().map(|e| dds::read_dds(&e.data).ok());
+                textures.push(CharaTexture {
+                    image,
+                    srgb: true,
+                    tables: tables.collect(),
+                });
                 Some(textures.len() - 1)
             })
         });
@@ -916,6 +924,7 @@ pub fn build_character<'a>(
                                 textures.push(CharaTexture {
                                     image,
                                     srgb: is_eye,
+                                    tables: Vec::new(),
                                 });
                                 textures.len() - 1
                             })

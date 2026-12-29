@@ -192,6 +192,7 @@ mod tests {
             flags,
             ean: None,
             camera: None,
+            effects: None,
             sound: None,
             voice: None,
             form_bac: None,

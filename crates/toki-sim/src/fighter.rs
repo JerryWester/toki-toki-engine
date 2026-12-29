@@ -13,6 +13,7 @@ use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
 use crate::damage::DamageState;
+use crate::dokabaki::Clash;
 use crate::forms::{Form, FormChara, FormContext};
 use crate::grab::GrabState;
 use crate::input::{PlayerInput, buttons};
@@ -170,6 +171,8 @@ pub struct Fighter {
     pub(crate) form: Option<Box<Form>>,
     /// Poison and the like, and what a status effect's state counts.
     pub statuses: Statuses,
+    /// The clash of two blows that it is in.
+    pub(crate) clash: Option<Clash>,
     /// The other characters that its awoken skill can turn it into, by the
     /// stage. Static data, not part of the checksum.
     pub form_charas: Arc<Vec<(i16, FormChara)>>,
@@ -509,6 +512,7 @@ impl Fighter {
             buffs: None,
             form: None,
             statuses: Statuses::default(),
+            clash: None,
             form_charas: Arc::default(),
             ai_data: None,
             ai: None,
@@ -1032,6 +1036,7 @@ impl Checksum for Fighter {
             buffs,
             form,
             statuses,
+            clash,
             ai_data: _,
             form_charas: _, // static data
             ai,
@@ -1105,6 +1110,9 @@ impl Checksum for Fighter {
         }
         if *statuses != Statuses::default() {
             statuses.checksum(h);
+        }
+        if let Some(clash) = clash {
+            clash.checksum(h);
         }
         if let Some(ai) = ai {
             ai.checksum(h);

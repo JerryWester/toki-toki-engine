@@ -27,6 +27,7 @@ pub mod command;
 pub mod damage;
 pub mod default_camera;
 pub mod demo;
+pub mod dokabaki;
 pub mod fighter;
 pub mod forms;
 pub mod grab;
@@ -68,6 +69,7 @@ pub use default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 pub use demo::{Demo, Ending, Verdict};
+pub use dokabaki::Clash;
 pub use fighter::{Fighter, Team};
 pub use forms::FormChara;
 pub use grab::{GrabHold, GrabState};
@@ -335,6 +337,7 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
             })
             .collect();
+        let stances = self.begin_clashes();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
@@ -351,12 +354,15 @@ impl BattleWorld {
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.place_clashes(&stances, &from_positions, &ground_terrain);
         self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
         self.update_aims();
         let (shot_volumes, lost_shots) = self.update_shots();
         self.update_hits(&shot_volumes);
+        let chests = self.chests_at_hits();
         self.resolve_hits();
+        self.try_clashes(&chests);
         self.update_clashes(&lost_shots);
         for f in &mut self.fighters {
             let held = f.command.pad_output().scouter;

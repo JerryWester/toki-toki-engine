@@ -89,7 +89,7 @@ nobody has compared the result with the running game yet.
   - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage (a negative amount in the file is damage that cannot knock out, as for the hits of Dragon Fist before the last), escapes and wall avoidance, from `MobGrab` and `HitCheck`. Missing: the second hold, giants, lifting taller victims, throw techs.
 - **Needs reimplementation & accuracy check:**
   - Slot & team architecture (`Core::MainSystem` up to 14 battle slots, teams, lock-on target resolution, ally/enemy queries).
-  - Dokabaki clashes (`MobShareStateDokabaki`) and full `Skill` state features.
+  - Full `Skill` state features.
 
 ### 1.2 Mob Actions (`XG::Game::Battle::MobAction`, `#BAC`)
 - **Current state:** `#BAC` binary parser (`crates/toki-formats/src/bac.rs`) decodes `CMN.bac`, `<CODE>_PLAYER.bac`, and skill `.bac` files (`BacType00Animation` through `BacType1EMobParam`). `crates/toki-sim/src/mob_action.rs` ports `MobAction`'s timeline: `StartAction` / `ResolveBacFile` over the 15 BAC slots (`InitBacSlotTable` bases 0/1000/1100/1500..2400), the 16.16 frame cursor, `CheckBacEntryCondition`'s window test (`sub_1400bdc10`, read from the exe), `vf12` cancel windows feeding `Command`, type 0x04 time scale, type 0x02 movement, and root motion: `b_C_Base`'s translation in the playing EAN clip (`CMN.ean` for EAN type 0, the character's `.ean` for type 5), applied per tick on the axes the animation's `MOVE_X/Y/Z` flags allow, wrapping at the loop frame. Each fighter loads `<CODE>_PLAYER.bac`, `CMN.bac` and `CMN.ean`; the share states (1.1) decide what plays.
@@ -128,7 +128,8 @@ nobody has compared the result with the running game yet.
 - **Stand-ins and gaps:**
   - **Character-on-character capsule collision** is handled in `chara_collision.rs` (`PhysChar` Part 0 `Chara` capsule, `70.0`/`99999.0` mass via BAC `0x0F` `0x21`, Part 0 toggles via `0x48`/`0x49`), stopping close-range lunges from phasing straight through opponents.
   - Shapes are intersected directly instead of through Havok. A body is the collision capsule plus the two default spheres; the game uses its physics body's shapes, and other spheres or scales for some characters (`Mob::vf16`).
-  - Two attacks meeting (layers 0x20 and 0x22) is not reported yet.
+  - Two attack boxes that only touch each other (layers 0x20 and 0x22) do nothing. The decomp has code for it (`m_clash2710`), but in the exe only hits on bodies get that far (`0x1400cb908`), so nothing happens in the game either.
+  - Two fighters whose blows hit each other in the same tick clash (Dokabaki, `crates/toki-sim/src/dokabaki.rs`): `Mob::TryClash` (`0x1400dd130`) and `MobShareStateDokabaki`, checked against the exe. They must be locked on to each other and within 3 m, both must reel from the hit, neither hit may belong to a skill or a shot, and neither may be a giant. Both hits still do their damage. Hits from a third fighter are ignored during a clash (`Mob::IgnoresHit`), which was not checked in a fight of more than two. Not compared with footage.
   - Hitboxes tilt with a flying fighter about its feet; the game tilts about the pelvis (`Chara::vf03`), as the renderer does.
   - The pose snaps to the new clip: no cross-fade or helper-bone solvers. Per-character hitbox scale (0x14085c850) is not applied.
   - As in the game, an item whose BDM file is missing also stops the items after it.
@@ -136,7 +137,7 @@ nobody has compared the result with the running game yet.
   - The armour kinds that answer shots (0x16 to 0x18), the endless hit stop of kind 7, blocking on its own (`MobStateUtil::GuardsByItself`), and throws to a point or to an ally (`CalcThrow` flags 0x1000 to 0x4000) are left out. So are the second hold of a grab and its variants for giants.
   - Sensor items and items that need a grabbed victim are not run; BAC type `0x03` invulnerability and super armor are active in `mob_action.rs` / `damage.rs`.
 - **Needs reimplementation & accuracy check:**
-  - Multi-hit intervals, attack-vs-attack clashes, Dokabaki and throw techs.
+  - Multi-hit intervals and throw techs.
   - Combo damage scaling curves.
 
 ### 1.5 Shot / Projectiles & Skills (`XG::Game::Battle::Shot::*`, `#BSA`)
@@ -308,7 +309,7 @@ nobody has compared the result with the running game yet.
   - Character sub-buffer draws (`g_mWV_VS_padding`, `g_vColor4_PS`, `g_vParam8-10_PS`) follow BAC type 0x17 (1.2, `crates/toki-render/src/sub_buffer.rs`). See-through fighters are drawn apart and laid over the scene: mode 1 before water and effects, mode 4 after them and their lights. Their glow factors go through the same second picture and blend as in the game. Mode 4 is still hidden by scenery in front of it and hides effects behind it; the game's last merge (`taskProcMergeCharaSubBufferFinal`) binds no depth buffer, so it does neither. None of the common, `_PLAYER` or skill `.bac` files uses mode 4. The outline pass (`CharaSubBufferEdgeLine`), figure draws (`g_vParam11-13_PS`; `Param11.w` is set to 1 to avoid a divide by zero), and statues are missing. A costume's own `ToonFlags` (`SetDefaultToonFlags`) are taken as 0; the quality level that sets them in battle is not traced.
   - `g_vColor12_PS` (`sp.glare_chara`), `g_vTone_PS` (`PS_MRT_GLARE`, `sp.glare` / `sp.glare_vfx`), `g_GlareCoeff_VS/PS` (`GlareCol*`), and per-material `g_bOutputGlareMRT_PS` (`Glare` flag) now drive the second MRT glare attachment (`Mrt Scene`).
   - `g_vUserFlag0_VS` is given the camera position, inferred from how the toon shaders use it; its producer is not found.
-  - `.spm` fields with no known consumer: depth of field. Only the first `.spm` entry is used. DYT blending / `DynToonCustomColor` palettes are not ported yet.
+  - `.spm` fields with no known consumer: depth of field. Only the first `.spm` entry is used. BAC type 0x1C switches a fighter to another table of its `.dyt.emb` files, such as Broly (DB Super)'s red eyes and yellow skin when the skill Super Saiyan starts (`MobAction::toon_table`). `DynToonCustomColor` palettes and the mixing of two tables that they allow are not ported yet.
   - The game renders in gamma space: textures are read without sRGB decoding, the scene image holds gamma-space colour, and the post pass (3.4) decodes it for an sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
 - **Engine shader (`shaders/chara.wgsl`)**, used when a technique is missing or cannot be translated: decomp-backed inputs (DYT 8×4 layout, key light, rim light, `MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower`) with an approximated combine.
 - Bone palette: `MAX_BONES = 192` in a uniform buffer for both paths; verify whether any giant boss / merged costume exceeds 192 bones.

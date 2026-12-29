@@ -173,8 +173,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 - The recorded cameras of skills (kind 5) are loaded and run since 2B-1; compare
   them with the game. Then camera scenes for finishers.
 
-### 2G. Remaining reactions and clashes (needs the 2A corrections)
-- Two attacks meeting, Dokabaki, throw techs, and the missing states
+### 2G. Remaining reactions (needs the 2A corrections)
+- Throw techs and the missing states
   (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop` and the rest in
   `PLACEHOLDERS.md` 1.1). Skills that cause the status effects can be
   used since 2B-1.

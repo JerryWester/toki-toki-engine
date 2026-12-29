@@ -88,6 +88,8 @@ pub enum MobStateId {
     Dead = 0x3d,
     JustGuard = 0x3f,
     JustGuardDamage = 0x40,
+    /// Two blows that hit at once: the clash.
+    Dokabaki = 0x41,
 }
 
 impl MobStateId {
@@ -131,6 +133,7 @@ impl MobStateId {
             MobStateId::Dead => "Dead",
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
+            MobStateId::Dokabaki => "Dokabaki",
         }
     }
 
@@ -165,7 +168,7 @@ impl MobStateId {
     }
 
     /// Whether the fighter's effects end when this state follows `prev`
-    /// (`Mob::SetupState`).
+    /// (`Mob::SetupState`). A clash follows a damage state of the same tick.
     pub fn ends_effects(self, prev: Self) -> bool {
         let is_hurt = |s: Self| s.is_damage_state() || s == Self::LockSkillDamage;
         is_hurt(self) && !is_hurt(prev)
@@ -181,6 +184,7 @@ impl MobStateId {
                     | Self::StopDamage
                     | Self::TimeStopDamage
                     | Self::CmnReaction
+                    | Self::Dokabaki
             )
     }
 
@@ -292,6 +296,11 @@ pub mod cmn {
     /// The common reaction that ends on the ground.
     pub const REACTION_FALL: i32 = 0xc2;
     pub const LARGE_SHOT: i32 = 0x126;
+    /// The clash of two blows: one side's part, the other's, and how both
+    /// spring apart.
+    pub const CLASH_ALPHA: i32 = 0xd7;
+    pub const CLASH_BETA: i32 = 0xd8;
+    pub const CLASH_END: i32 = 0xd9;
 }
 
 /// The turn-around, an entry of `CMN.bac` (absolute id).
@@ -1051,7 +1060,7 @@ impl Fighter {
     }
 
     /// Whether a share-state action id exists (see [`Fighter::play`]).
-    fn has_share_action(&self, action_id: i32) -> bool {
+    pub(crate) fn has_share_action(&self, action_id: i32) -> bool {
         let base = self.mob_action.bac().share_base;
         self.mob_action.has_action(action_id + base)
     }
@@ -1387,6 +1396,10 @@ impl Fighter {
                 }
                 self.grab.clear_on_exit();
             }
+            MobStateId::Dokabaki => {
+                self.phys_mass = DEFAULT_PHYS_MASS;
+                self.clash = None;
+            }
             _ => {}
         }
         self.state.prev_id = self.state.id;
@@ -1438,6 +1451,8 @@ impl Fighter {
             MobStateId::Dead => self.dead_enter(),
             MobStateId::JustGuard => self.just_guard_enter(),
             MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
+            // The body keeps the pose of the hit until the freeze is over.
+            MobStateId::Dokabaki => {}
         }
     }
 
@@ -1482,6 +1497,7 @@ impl Fighter {
             MobStateId::Dead => None,
             MobStateId::JustGuard => self.just_guard_update(dt),
             MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
+            MobStateId::Dokabaki => self.dokabaki_update(),
         };
         if let Some(next) = next {
             let from = self.state.id;
@@ -1568,8 +1584,13 @@ impl Fighter {
     }
 
     fn fw_update(&mut self, dt: f32) -> Option<MobStateId> {
-        if let Some(next) = self.ko_fall() {
-            return Some(next);
+        // A fighter without health left, as after a clash, goes down.
+        if self.stats.ko {
+            return Some(if self.in_air() {
+                MobStateId::KuzureDown
+            } else {
+                MobStateId::FloatDown
+            });
         }
         if let Some(next) = self.check_movement_transition(false, false) {
             return Some(next);
@@ -1654,11 +1675,12 @@ impl Fighter {
     /// Unlike Fw, this never tilts the body to a target above or below, and
     /// a held jump button does not lift it: it takes a new press.
     fn shooting_fw_update(&mut self) -> Option<MobStateId> {
-        if self.is_turning_around() {
-            return None;
-        }
+        // The other way round than in Fw.
         if let Some(next) = self.ko_fall() {
             return Some(next);
+        }
+        if self.is_turning_around() {
+            return None;
         }
         if let Some(next) = self.check_movement_transition(false, false) {
             let on_ground = self.on_ground();

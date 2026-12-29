@@ -34,7 +34,7 @@ use glam::{Quat, Vec2, Vec3};
 use toki_formats::ai::AiRules;
 use toki_formats::bac::{
     BacAnimation, BacEntry, BacEyeMovement, BacFile, BacHitbox, BacItemHeader, BacProjectile,
-    BacTypeItems, cond_flags,
+    BacTypeItems, ToonColors, cond_flags,
 };
 use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
@@ -1686,6 +1686,39 @@ impl MobAction {
         self.gaze?.offsets()
     }
 
+    /// The colour table of the character that the action shows instead of the
+    /// costume's (`MobAction::vf37`). The next action starts without one.
+    pub fn toon_table(&self) -> Option<i16> {
+        let now = self.frame().max(0) as f32 / 65536.0;
+        let types = self.entry()?.types.iter();
+        let items = types.flat_map(|t| match t {
+            BacTypeItems::ToonColors(items) => &items[..],
+            _ => &[],
+        });
+        let shown = items.filter_map(|item| {
+            let hdr = &item.hdr;
+            let (start, stop) = (f32::from(hdr.start_time), hdr.end_time() as f32);
+            let created_only = hdr.cond_flags & cond_flags::SELF_FLAG_B0_SET != 0;
+            if created_only || hdr.duration <= 0 || now < start {
+                return None;
+            }
+            if now >= stop {
+                return Some((stop, item.end));
+            }
+            let done = (now - start) / f32::from(hdr.duration);
+            let ratio = item.start.ratio + (item.end.ratio - item.start.ratio) * done;
+            Some((
+                start,
+                ToonColors {
+                    ratio,
+                    ..item.start
+                },
+            ))
+        });
+        let last = shown.max_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some(last.1.table())
+    }
+
     /// Blends the playing clip in from the start, by `rate` per frame
     /// (`MobShareStateRun::StartMotionBlend`).
     pub(crate) fn restart_blend(&mut self, rate: f32) {
@@ -2896,6 +2929,41 @@ mod tests {
         a.advance();
         a.advance();
         assert_eq!(a.gaze(), None);
+    }
+
+    #[test]
+    fn colour_tables_change_with_their_items_and_stay_until_the_action_ends() {
+        let colors = |main, blend, ratio| ToonColors { main, blend, ratio };
+        let item = |start, frames, a, b| toki_formats::bac::BacToonColors {
+            hdr: hdr(start, frames),
+            start: a,
+            end: b,
+        };
+        let mut bac = crate::scenario::demo_bac();
+        bac.entries[20].types.push(BacTypeItems::ToonColors(vec![
+            item(1, 1, colors(2, 0, 0.0), colors(2, 0, 0.0)),
+            item(2, 4, colors(0, 1, 0.0), colors(0, 1, 1.0)),
+        ]));
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+        assert!(a.start_action(20));
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(a.toon_table());
+            a.advance();
+        }
+        let expected = [
+            None,
+            Some(2),
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+        ];
+        assert_eq!(seen, expected);
+        assert!(a.start_action(20));
+        assert_eq!(a.toon_table(), None);
     }
 
     /// Broly (DB Super) has negative ones only.
