@@ -65,7 +65,7 @@ The first plan's Tier 1 is done, apart from the leftovers named here.
 | 1G Rollback sessions | Merged for desktop | No record of a try between two machines; web on hold |
 | 2A Damage, reactions, grabs | Merged and corrected (PR 45), not playtested | See "Finish first", then 2G |
 | 2D Effects | Merged and reworked (PR 45), not playtested | See "Finish first"; leftovers in `PLACEHOLDERS.md` 3.3 |
-| 2F Character stats | Ported, level 199 only, matches the game for Goku and Vegeta (Jerry) | Equipment, choosing a level; buffs of skills are in, see `PLACEHOLDERS.md` 1.10, and the simpler Super Souls, see 1.12 |
+| 2F Character stats | Ported, level 199 only, matches the game for Goku and Vegeta (Jerry) | Equipment, choosing a level; buffs of skills are in, see `PLACEHOLDERS.md` 1.10, and the simpler Super Souls, see 1.13 |
 
 The decomp has moved too. The game code behind projectiles (2B), secondary
 physics (2E), character stats (2F), the CPU opponent (3B, ported) and the
@@ -113,7 +113,7 @@ These touch code that most later items build on.
 ### 2F. Character stats
 - Done from the game's files, at level 199: gauges, recovery, attack, defence
   (`PLACEHOLDERS.md` 1.1). Equipment and a level to choose are left; Super Souls
-  have the simpler conditions and effects (1.12).
+  have the simpler conditions and effects (1.13).
 - Buffs that skills give for a while are in (`PLACEHOLDERS.md` 1.10), and are
   what transformations (2H) and Super Souls build on.
 - Health, ki, stamina and Goku's light string damage agree with the game
@@ -174,8 +174,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 - The recorded cameras of skills (kind 5) are loaded and run since 2B-1; compare
   them with the game. Then camera scenes for finishers.
 
-### 2G. Remaining reactions and clashes (needs the 2A corrections)
-- Two attacks meeting, Dokabaki, throw techs, and the missing states
+### 2G. Remaining reactions (needs the 2A corrections)
+- Throw techs and the missing states
   (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop` and the rest in
   `PLACEHOLDERS.md` 1.1). Skills that cause the status effects can be
   used since 2B-1.

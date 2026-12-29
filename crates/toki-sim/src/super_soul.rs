@@ -4,7 +4,7 @@
 //! have this, so the rules come from `DBXV2.exe` (0x14004e100, 0x140056200 and
 //! what they call).
 //!
-//! `docs/PLACEHOLDERS.md` 1.12 lists what is left out. [`supports`] tells which
+//! `docs/PLACEHOLDERS.md` 1.13 lists what is left out. [`supports`] tells which
 //! effects do all that they should.
 
 use std::sync::Arc;

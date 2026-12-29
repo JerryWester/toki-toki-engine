@@ -27,7 +27,7 @@ use crate::pose::Rig;
 use crate::rng::EmRandom;
 use crate::stage_mesh::StageMesh;
 use crate::terrain::Terrain;
-use crate::{BattleWorld, BcmSet, SpawnTransform};
+use crate::{BattleWorld, BcmSet, FIGHTER_HALF_HEIGHT, SpawnTransform};
 
 /// Pad buttons the scenario presses at random, through the default layout
 /// ([`crate::pad::PadLayout::xv2_default`]): LT is tapped and held (step,
@@ -481,6 +481,27 @@ pub fn demo_bdm() -> BdmFile {
     BdmFile::parse(&b).expect("synthetic BDM must parse")
 }
 
+/// Two fighters close to each other that swing at the same time.
+pub fn demo_trade() -> BattleWorld {
+    let mut world = BattleWorld::new_training_arena();
+    let mut set = demo_bac_set();
+    let bdm = set.chara_bdm.as_mut().expect("the demo has hits");
+    for sub in bdm.entries.iter_mut().flat_map(|e| &mut e.sub_entries) {
+        // The others only do damage.
+        sub.damage_type = 3;
+        sub.damage_amount = 100;
+    }
+    let bac = Arc::new(set);
+    for (i, f) in world.fighters.iter_mut().enumerate() {
+        f.position = Vec3::new(3.0, FIGHTER_HALF_HEIGHT, -4.0 - 1.1 * i as f32);
+        f.facing = if i == 0 { Vec3::NEG_Z } else { Vec3::Z };
+        f.set_bac(Arc::clone(&bac));
+        f.lock_on = Some(1 - i);
+        f.enter_skill(20, &Default::default());
+    }
+    world
+}
+
 /// A pelvis with one arm held out in front.
 fn demo_rig() -> Rig {
     let bones = [
@@ -573,6 +594,9 @@ fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
         0x4a..=0x50 => (18, false, [0.0; 3]),
         0x53..=0x5c | 0xc7 | 0xca | 0xcb => (20, false, [0.0; 3]),
         0x5d..=0xa5 | 0xe2..=0xf9 => (18, false, [0.0; 3]),
+        // Asleep, and paralysed.
+        0xb5 | 0xb6 => (200, true, [0.0; 3]),
+        0xb7 => (60, true, [0.0; 3]),
         0xab | 0xad => (16, false, [0.0; 3]),
         0xac | 0xae => (60, true, [0.0; 3]),
         0x109..=0x114 => (24, false, [0.0; 3]),
@@ -581,8 +605,8 @@ fn demo_cmn_motion(id: i32) -> (u32, bool, [f32; 3]) {
 }
 
 /// Number of entries in [`demo_cmn_bac`] (covers movement, guard, damage,
-/// knockdown, wall-down, stun, and float-down share actions `0x00..0x120`).
-const DEMO_CMN_COUNT: usize = 0x120;
+/// knockdown, wall-down, stun, float-down and status effect share actions).
+const DEMO_CMN_COUNT: usize = 0x130;
 
 /// A `CMN.bac` stand-in for worlds without game data: entries `0..0x120`,
 /// each one animation from [`demo_cmn_anims`] with root motion on all axes.

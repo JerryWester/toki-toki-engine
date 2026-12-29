@@ -110,6 +110,11 @@ impl Form {
         self.kind
     }
 
+    /// `Mob::TryClash`: blows of these forms never clash.
+    pub(crate) fn may_clash(&self) -> bool {
+        !matches!(self.kind, kind::ENDS_WHEN_HIT | kind::GIANT)
+    }
+
     pub fn stage(&self) -> i16 {
         self.stage
     }
@@ -462,12 +467,15 @@ impl Fighter {
         let ends = exhausted
             || (form.lives_on_ki() && self.ki <= 0.0)
             || (form.ends_in_stamina_break() && broken)
-            || (form.ends_when_hit() && state.is_damage_state());
+            || (form.ends_when_hit() && state.is_damage_state())
+            || (form.kind == kind::ENDS_WHEN_HIT && state == MobStateId::CmnReaction)
+            || self.statuses.is_sealed();
         if !ends {
             return;
         }
         if exhausted && !broken {
-            if state.is_damage_state() || is_held || state == MobStateId::JustGuardDamage {
+            let is_struck = matches!(state, MobStateId::JustGuardDamage | MobStateId::Dokabaki);
+            if state.is_damage_state() || is_held || is_struck {
                 self.stats
                     .start_stamina_break(-1.0, &mut self.stamina, self.max_stamina);
             } else if state != MobStateId::Dead {

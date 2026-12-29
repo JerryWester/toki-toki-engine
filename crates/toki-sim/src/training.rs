@@ -22,10 +22,8 @@ const RECOVERY: f32 = 10.0;
 const REFILL: f32 = 9999.0;
 /// The share of the full health that Danger leaves.
 const DANGER: f32 = 0.24;
-/// The share of the health a fighter gets up with after a KO, and the seconds
-/// it then staggers (`MobExBehaviorDefault::vf10`, 0x1400be0e0).
+/// The share of the health a fighter gets up with after a KO.
 const REVIVED_HEALTH: f32 = 0.2;
-const REVIVED_STUN: f32 = 3.0;
 
 /// Ticks that a skill's buttons are held.
 const SKILL_PRESS: u16 = 20;
@@ -400,7 +398,6 @@ impl Fighter {
         self.stamina = self.max_stamina;
         self.stats.stamina_break_frames = 0.0;
         self.stats.reset_combo();
-        self.damage.last_bdm_status_time = REVIVED_STUN;
     }
 
     /// Knocked down and able to recover (0x140075c02 to 0x140075d55).

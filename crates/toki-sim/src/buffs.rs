@@ -347,7 +347,7 @@ impl Fighter {
     }
 
     /// The stats that the fighter has now.
-    fn chara_stats(&self) -> CharaStats {
+    pub(crate) fn chara_stats(&self) -> CharaStats {
         let s = &self.stats;
         CharaStats {
             health: self.max_health,

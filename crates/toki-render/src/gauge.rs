@@ -49,14 +49,24 @@ const LONGEST_GAP: u64 = 120;
 const PORTRAIT_MASK: usize = 2;
 const PORTRAIT_WIDTH: f32 = 256.0;
 
-/// The layout has the status icons in a row: of a transformation, of a timed buff
-/// and of a Super Soul. In the game each moves up to the first free
-/// place.
+/// The layout has the status icons in a row: of a transformation, of a timed
+/// buff, of a Super Soul, of poison and of slowness. Each moves up to the first
+/// free place.
 const ICON_SHIFT: f32 = -26.0;
 /// The picture of a timed buff in the icons' texture.
 const BUFF_ICON: f32 = 7.0;
 /// The picture of a transformation.
 const FORM_ICON: f32 = 4.0;
+/// Those of poison and slowness, which have the fourth and fifth place in the
+/// layout.
+const POISON_ICON: f32 = 0.0;
+const SLOW_ICON: f32 = 2.0;
+/// The layout's place for each kind of icon.
+const FORM_PLACE: usize = 0;
+const BUFF_PLACE: usize = 1;
+const SOUL_PLACE: usize = 2;
+const POISON_PLACE: usize = 3;
+const SLOW_PLACE: usize = 4;
 /// The frames in which an icon appears, and those in which it goes.
 const ICON_SHOWN: f32 = 10.0;
 const ICON_GOES: f32 = 100.0;
@@ -124,6 +134,8 @@ struct IconNodes {
     buff: usize,
     form: usize,
     soul: usize,
+    poison: usize,
+    slow: usize,
     /// Two nodes whose places add up to that of the first icon.
     base: [usize; 2],
     blink: usize,
@@ -184,6 +196,8 @@ impl GaugeArt {
                 form: find("STATES_1")?,
                 buff: find("STATES_2")?,
                 soul: find("STATES_3")?,
+                poison: find("STATES_4")?,
+                slow: find("STATES_5")?,
                 base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
                 blink: find("STATES_BASE_blink")?,
             })
@@ -304,6 +318,8 @@ struct Values {
     soul: Option<SoulIcon>,
     /// The name of its Super Soul, and the ticks since that started.
     soul_name: Option<(String, u32)>,
+    is_poisoned: bool,
+    is_slowed: bool,
 }
 
 impl Values {
@@ -324,6 +340,8 @@ impl Values {
             soul: soul.and_then(SoulState::icon),
             soul_name: (soul.and_then(SoulState::shown_name))
                 .map(|(name, ticks)| (name.to_owned(), ticks)),
+            is_poisoned: f.statuses.is_poisoned(),
+            is_slowed: f.statuses.is_slowed(),
         }
     }
 }
@@ -406,6 +424,8 @@ struct Gauge {
     form: Icon,
     soul: Icon,
     soul_picture: f32,
+    poison: Icon,
+    slow: Icon,
     /// Ticks since the fighter was knocked out.
     ko: f32,
     /// Frame of the sliding in and out.
@@ -509,6 +529,8 @@ impl Gauge {
             form: Icon::default(),
             soul: Icon::default(),
             soul_picture: 0.0,
+            poison: Icon::default(),
+            slow: Icon::default(),
             ko: 0.0,
             inout: 0.0,
             leaving: false,
@@ -568,6 +590,9 @@ impl Gauge {
         if let Some(soul) = new.soul {
             self.soul_picture = soul.picture as f32;
         }
+        let endless = |on: bool| on.then_some(f32::INFINITY);
+        self.poison.update(ticks, endless(new.is_poisoned));
+        self.slow.update(ticks, endless(new.is_slowed));
         self.values = new;
     }
 
@@ -675,17 +700,17 @@ impl Gauge {
             let places = nodes.base.map(|node| art.ems.place(node, 0.0).0);
             let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
             let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
-            let mut shift = 0.0;
-            for (icon, node, picture) in [
-                (&self.form, nodes.form, FORM_ICON),
-                (&self.buff, nodes.buff, BUFF_ICON),
-                (&self.soul, nodes.soul, self.soul_picture),
+            let mut place = 0;
+            for (icon, node, picture, own_place) in [
+                (&self.form, nodes.form, FORM_ICON, FORM_PLACE),
+                (&self.buff, nodes.buff, BUFF_ICON, BUFF_PLACE),
+                (&self.soul, nodes.soul, self.soul_picture, SOUL_PLACE),
+                (&self.poison, nodes.poison, POISON_ICON, POISON_PLACE),
+                (&self.slow, nodes.slow, SLOW_ICON, SLOW_PLACE),
             ] {
-                let Some(frame) = icon.frame else {
-                    // The others move up.
-                    shift += ICON_SHIFT;
-                    continue;
-                };
+                let Some(frame) = icon.frame else { continue };
+                let shift = ICON_SHIFT * (own_place - place) as f32;
+                place += 1;
                 draw(
                     node,
                     Pose {
@@ -1063,7 +1088,7 @@ mod tests {
             .collect();
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
-                      STATES_1 STATES_2 STATES_3 STATES_BASE_OWN STATES_BASE_blink \
+                      STATES_1 STATES_2 STATES_3 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink \
                       CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT";
         names.extend(others.split_whitespace().map(str::to_owned));
 

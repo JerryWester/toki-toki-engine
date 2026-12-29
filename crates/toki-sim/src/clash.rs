@@ -186,6 +186,7 @@ impl BattleWorld {
         f.damage.last_bdm_launch = Vec3::from(LAUNCH);
         f.damage.last_bdm_gravity = 0.0;
         f.damage.last_bdm_status_time = 0.0;
+        f.damage.last_bdm_mash = 0.0;
         f.damage.last_bdm_flight_frames = 0.0;
         f.damage.last_bdm_steer_weight = 0.0;
         f.damage.knockback_delay = 0.0;

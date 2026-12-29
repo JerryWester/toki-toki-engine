@@ -102,6 +102,16 @@ pub mod damage_type {
     pub const SPIN_DOWN: u16 = 0x09;
     pub const GRAB: u16 = 0x0A;
     pub const KUZURE_DOWN: u16 = 0x0B;
+    /// Solar Flare.
+    pub const BLIND: u16 = 0x0C;
+    pub const SQUASH: u16 = 0x0D;
+    pub const SHOCK: u16 = 0x0E;
+    pub const SLEEP: u16 = 0x0F;
+    pub const PARALYSIS: u16 = 0x10;
+    /// Frozen, turned to stone and the like, until the victim breaks free.
+    pub const STOP: u16 = 0x11;
+    /// Plays the action that `status_time` names.
+    pub const REACTION: u16 = 0x12;
     pub const HEAVY_STAMINA_BREAK: u16 = 0x14;
     pub const FLOAT_STAMINA_BREAK: u16 = 0x15;
     pub const RECEIVE: u16 = 0x16;
@@ -111,6 +121,7 @@ pub mod damage_type {
     pub const BLOW_C: u16 = 0x1B;
     pub const BLOW_D: u16 = 0x1C;
     pub const NO_REACTION_1D: u16 = 0x1D;
+    pub const TIME_STOP: u16 = 0x1F;
     pub const REFLECT: u16 = 0x21;
 }
 
@@ -153,9 +164,10 @@ pub struct BdmSubEntry {
     pub pull_time: u16,
     /// Frames of invincibility after the hit; negative for the default.
     pub invincible_time: i16,
-    /// Bad statuses the hit causes (bits 0 and 16..=20).
+    /// Statuses the hit causes: candy (bit 0), stun (16), poison (17), slowness
+    /// (18), provocation (19), the awoken skill sealed (20).
     pub status: u32,
-    /// How long a stun-like state or status lasts; the common reaction
+    /// Frames that a stun-like state or status lasts; the common reaction
     /// state reads an action id from it instead.
     pub status_time: f32,
     /// Button mashing needed to get out of a stop state.

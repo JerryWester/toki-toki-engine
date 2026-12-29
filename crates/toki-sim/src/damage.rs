@@ -181,6 +181,8 @@ pub struct DamageState {
     pub last_bdm_launch: Vec3,
     pub last_bdm_gravity: f32,
     pub last_bdm_status_time: f32,
+    /// `Mob +0x1df4` (`BDM +0x60`).
+    pub last_bdm_mash: f32,
     /// `Mob::m_hitSteer1dce * 0.01` (`BDM +0x3A`).
     pub last_bdm_steer_weight: f32,
     /// `Mob::m_hitTime1de2` (`BDM +0x4E`): frames of the flight that must be free of walls.
@@ -219,6 +221,8 @@ pub struct DamageState {
     pub float_back_hit: bool,
     /// `MobShareStateStun::m_stunDurationFixed28` in 60 Hz frames.
     pub stun_duration_frames: f32,
+    /// `Mob +0x2720`: the last hit was a blow, neither of a skill nor a shot.
+    pub last_was_blow: bool,
     /// Per-fighter RNG (`Mob +0x90`) used by damage BAC selection.
     pub rng: EmRandom,
 }
@@ -256,6 +260,7 @@ impl DamageState {
             last_bdm_launch: Vec3::ZERO,
             last_bdm_gravity: 0.0,
             last_bdm_status_time: 0.0,
+            last_bdm_mash: 0.0,
             last_bdm_steer_weight: 0.0,
             last_bdm_flight_frames: 0.0,
             ignored_code: -1,
@@ -277,6 +282,7 @@ impl DamageState {
             float_delayed: false,
             float_back_hit: false,
             stun_duration_frames: 90.0,
+            last_was_blow: false,
             rng: EmRandom::new(DEFAULT_SEED ^ fighter_id.wrapping_mul(0x9e37_79b9)),
         }
     }
@@ -391,6 +397,7 @@ impl Checksum for DamageState {
             last_bdm_launch,
             last_bdm_gravity,
             last_bdm_status_time,
+            last_bdm_mash,
             last_bdm_steer_weight,
             last_bdm_flight_frames,
             ignored_code,
@@ -412,6 +419,9 @@ impl Checksum for DamageState {
             float_delayed,
             float_back_hit,
             stun_duration_frames,
+            // Follows from the hits, which are part of the checksum.
+            // Recordings made before it existed still match.
+            last_was_blow: _,
             rng,
         } = self;
         hitstop_frames.checksum(h);
@@ -444,6 +454,10 @@ impl Checksum for DamageState {
         last_bdm_launch.checksum(h);
         last_bdm_gravity.checksum(h);
         last_bdm_status_time.checksum(h);
+        // Recordings made before status effects existed still match.
+        if *last_bdm_mash != 0.0 {
+            last_bdm_mash.checksum(h);
+        }
         last_bdm_steer_weight.checksum(h);
         last_bdm_flight_frames.checksum(h);
         ignored_code.checksum(h);
@@ -598,16 +612,22 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
         | damage_type::BLOW_C
         | damage_type::BLOW_D => Some(MobStateId::BlowDown),
         damage_type::SPIN_DOWN => Some(MobStateId::SpinDown),
-        // Stand-in for the state 0x25.
-        damage_type::LARGE_SHOT => Some(MobStateId::BlowDown),
+        damage_type::LARGE_SHOT => Some(MobStateId::LargeShotDamage),
         damage_type::KUZURE_DOWN => Some(if victim.stats.ko {
             ko_state()
         } else {
             MobStateId::KuzureDown
         }),
-        // Stands in for the states 0x27 to 0x2c.
-        0x0C | 0x0E..=0x11 | 0x1F => Some(MobStateId::Stun),
-        // The states of 0x0d, 0x12, 0x13, 0x16, 0x17 and 0x1e are not there yet.
+        damage_type::BLIND => Some(MobStateId::Taiyou),
+        damage_type::SQUASH => Some(MobStateId::SquashDown),
+        damage_type::SHOCK => Some(MobStateId::ShockDamage),
+        damage_type::SLEEP => Some(MobStateId::SleepDamage),
+        damage_type::PARALYSIS => Some(MobStateId::ParalysisDamage),
+        damage_type::STOP => Some(MobStateId::StopDamage),
+        damage_type::TIME_STOP => Some(MobStateId::TimeStopDamage),
+        damage_type::REACTION => Some(MobStateId::CmnReaction),
+        // No hit has 0x13. The states of 0x16, 0x17 and 0x1e, which only missions use, are not
+        // there.
         _ => victim.stats.ko.then(ko_state),
     }
 }
@@ -818,10 +838,12 @@ fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> 
 impl Fighter {
     /// `Mob::IsInvincible` (`0x1400e2d50`): ignores incoming hits while
     /// post-hit/wakeup/Just-Guard i-frames or BAC Type `0x03 == 0` are active,
-    /// or while already in `Dead`.
+    /// or while already in `Dead`. Nothing hits a fighter in a clash either
+    /// (`Mob::IgnoresHit`, `0x1400e2e10`).
     pub fn is_invincible(&self) -> bool {
-        self.state.id == MobStateId::Dead
+        matches!(self.state.id, MobStateId::Dead | MobStateId::Dokabaki)
             || self.damage.invincible_frames > 0.0
+            || self.statuses.is_candy()
             || self.armor() == Some(invuln_type::FULL)
     }
 
@@ -1201,6 +1223,7 @@ impl BattleWorld {
             v.damage.last_bdm_launch = Vec3::from(sub.launch);
             v.damage.last_bdm_gravity = sub.launch_accel_y;
             v.damage.last_bdm_status_time = sub.status_time;
+            v.damage.last_bdm_mash = sub.mash;
             v.damage.last_bdm_flight_frames = f32::from(sub.knockback_delay());
             v.damage.last_bdm_steer_weight = f32::from(sub.throw_steer_weight()) * 0.01;
             if code != damage_type::NONE {
@@ -1210,6 +1233,7 @@ impl BattleWorld {
                 v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
                 v.damage.vanish_lock = f32::from(sub.vanish_lock());
             }
+            v.damage.note_blow(hit.skill_slot, hit.shot.is_some());
             v.stats.last_attacker = Some(attacker_idx);
         }
 
@@ -1317,6 +1341,9 @@ impl BattleWorld {
                 next_state = Some(MobStateId::GuardBreak);
             }
         }
+        if next_state.is_some_and(|state| self.fighters[victim_idx].keeps_state(state, &sub)) {
+            next_state = None;
+        }
         let guard_broken = next_state == Some(MobStateId::GuardBreak);
         let guarded = held_off && !armored;
 
@@ -1353,6 +1380,8 @@ impl BattleWorld {
                 terrain,
             );
         }
+        let can_be_candy = !matches!(invuln, Some(0x11..=0x13));
+        self.fighters[victim_idx].apply_hit_status(&sub, can_be_candy);
         // After the change of state, which ends the slow motion of earlier hits.
         self.fighters[victim_idx]
             .damage
@@ -1678,6 +1707,9 @@ pub(crate) mod tests {
         let setting = BattleSetting {
             max_stamina: 1500.0,
             break_rate: 1.5,
+            slow: -0.2,
+            candy_seconds: 5.0,
+            poison: 0.15,
         };
         let bdm = build_bdm(64, |_, _, raw| {
             let normal = damage_type::NORMAL;
@@ -2487,8 +2519,8 @@ pub(crate) mod tests {
                 -0.02,
                 0x82,
             );
-            // Status time = 0.5s (30 frames stun loop).
-            raw[0x5C..0x60].copy_from_slice(&0.5f32.to_le_bytes());
+            raw[0x54..0x58].copy_from_slice(&0x1_0000u32.to_le_bytes());
+            raw[0x5C..0x60].copy_from_slice(&30f32.to_le_bytes());
         });
         let mut w = combat_world(bdm, |_| {});
         w.fighters[0].enter_skill(20, &Default::default());

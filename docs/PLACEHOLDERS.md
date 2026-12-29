@@ -59,7 +59,7 @@ nobody has compared the result with the running game yet.
     - The `.psc` has two groups of values. The game picks one by the battle mode (0x140850b50), and only the second fits those numbers, so the engine always uses it (`PSC_GROUP`). Which modes use the first is not known.
     - Ki and stamina stop at 1500 (`EventMobSpec::ApplyStats`).
     - Fighters start without ki, because Jerry sees that in most of the game's battles. `SetupStats` fills it, and what empties it was not found, nor when it stays full.
-    - Left out: attribute points and equipment, which only created fighters have. Both add to the costume's rates. Super Souls: 1.12.
+    - Left out: attribute points and equipment, which only created fighters have. Both add to the costume's rates. Super Souls: 1.13.
     - A costume that is not in the `.psc` gets the character's first one; the game gives it a rate of 1 for everything.
     - Attacks of skills count as strike supers, those of skills with a kind of 1 or 10 as ki blast supers (`Mob::vf28`).
   - **Lean:** a running or dashing body leans into its turns, by up to 10 degrees in the air, 25 on the ground and 45 in a boost dash (`Mob +0x1cc0`).
@@ -85,11 +85,11 @@ nobody has compared the result with the running game yet.
   - Guard dash and guard run (states 0x0b, 0x0c) are not ported: every way in asks for the running transformation of kind 11 (`0x1400c8bb0`), so they belong with transformations.
   - Guard deflects, suite height, Limit Burst, Flash Revive and remote/replay modes are not modeled.
   - **Damage, guard & recovery states (2A):** `Damage`, `DamageAir`, `DamageGuard`, `JustGuard`, `JustGuardDamage`, `GuardBreak`, `YorokeDamage`, `FloatDown`, `BlowDown`, `WallDown`, `KuzureDown`, `Bound`, `Down`, `DownRecovery` (ukemi), `Wakeup`, `Stun`, and `Dead` are ported in `mob_state.rs`, backed by `MobStats` (`mob_stats.rs`) and `DamageState` (`damage.rs`). `HP`, `Ki`, `Stamina`, recoverable HP, stamina-break timers/refill, passive stamina regen, combo counters, and BCM resource costs are active state.
-  - States 0x18, 0x24, 0x25, 0x27 to 0x2c, 0x2e to 0x30 and 0x51 do not exist here; see 1.4 for what their hit codes do.
+  - States 0x18, 0x2f, 0x30 and 0x51 do not exist here; see 1.12.
   - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage (a negative amount in the file is damage that cannot knock out, as for the hits of Dragon Fist before the last), escapes and wall avoidance, from `MobGrab` and `HitCheck`. Missing: the second hold, giants, lifting taller victims, throw techs.
 - **Needs reimplementation & accuracy check:**
   - Slot & team architecture (`Core::MainSystem` up to 14 battle slots, teams, lock-on target resolution, ally/enemy queries).
-  - Dokabaki clashes (`MobShareStateDokabaki`), status-effect states (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop`), and full `Skill` state features.
+  - Full `Skill` state features.
 
 ### 1.2 Mob Actions (`XG::Game::Battle::MobAction`, `#BAC`)
 - **Current state:** `#BAC` binary parser (`crates/toki-formats/src/bac.rs`) decodes `CMN.bac`, `<CODE>_PLAYER.bac`, and skill `.bac` files (`BacType00Animation` through `BacType1EMobParam`). `crates/toki-sim/src/mob_action.rs` ports `MobAction`'s timeline: `StartAction` / `ResolveBacFile` over the 15 BAC slots (`InitBacSlotTable` bases 0/1000/1100/1500..2400), the 16.16 frame cursor, `CheckBacEntryCondition`'s window test (`sub_1400bdc10`, read from the exe), `vf12` cancel windows feeding `Command`, type 0x04 time scale, type 0x02 movement, and root motion: `b_C_Base`'s translation in the playing EAN clip (`CMN.ean` for EAN type 0, the character's `.ean` for type 5), applied per tick on the axes the animation's `MOVE_X/Y/Z` flags allow, wrapping at the loop frame. Each fighter loads `<CODE>_PLAYER.bac`, `CMN.bac` and `CMN.ean`; the share states (1.1) decide what plays.
@@ -128,16 +128,17 @@ nobody has compared the result with the running game yet.
 - **Stand-ins and gaps:**
   - **Character-on-character capsule collision** is handled in `chara_collision.rs` (`PhysChar` Part 0 `Chara` capsule, `70.0`/`99999.0` mass via BAC `0x0F` `0x21`, Part 0 toggles via `0x48`/`0x49`), stopping close-range lunges from phasing straight through opponents.
   - Shapes are intersected directly instead of through Havok. A body is the collision capsule plus the two default spheres; the game uses its physics body's shapes, and other spheres or scales for some characters (`Mob::vf16`).
-  - Two attacks meeting (layers 0x20 and 0x22) is not reported yet.
+  - Two attack boxes that only touch each other (layers 0x20 and 0x22) do nothing. The decomp has code for it (`m_clash2710`), but in the exe only hits on bodies get that far (`0x1400cb908`), so nothing happens in the game either.
+  - Two fighters whose blows hit each other in the same tick clash (Dokabaki, `crates/toki-sim/src/dokabaki.rs`): `Mob::TryClash` (`0x1400dd130`) and `MobShareStateDokabaki`, checked against the exe. They must be locked on to each other and within 3 m, both must reel from the hit, neither hit may belong to a skill or a shot, and neither may be a giant. Both hits still do their damage. Hits from a third fighter are ignored during a clash (`Mob::IgnoresHit`), which was not checked in a fight of more than two. Not compared with footage.
   - Hitboxes tilt with a flying fighter about its feet; the game tilts about the pelvis (`Chara::vf03`), as the renderer does.
   - The pose snaps to the new clip: no cross-fade or helper-bone solvers. Per-character hitbox scale (0x14085c850) is not applied.
   - As in the game, an item whose BDM file is missing also stops the items after it.
-  - **Damage codes without their state:** 0x18 (state 0x25) launches as `BlowDown`; 0x0c, 0x0e to 0x11 and 0x1f (states 0x27 to 0x2c) stun; 0x0d, 0x12, 0x13, 0x16, 0x17 and 0x1e (states 0x24, 0x2e, 0x2f, 0x18, 0x30, 0x51) do nothing unless the hit is the last one.
+  - **Damage codes without their state:** 0x13, 0x16, 0x17 and 0x1e (states 0x2f, 0x18, 0x30, 0x51) do nothing unless the hit is the last one. See 1.12 for those of status effects.
   - The armour kinds that answer shots (0x16 to 0x18), the endless hit stop of kind 7, blocking on its own (`MobStateUtil::GuardsByItself`), and throws to a point or to an ally (`CalcThrow` flags 0x1000 to 0x4000) are left out. So are the second hold of a grab and its variants for giants.
   - Sensor items and items that need a grabbed victim are not run; BAC type `0x03` invulnerability and super armor are active in `mob_action.rs` / `damage.rs`.
 - **Needs reimplementation & accuracy check:**
-  - Multi-hit intervals, attack-vs-attack clashes, Dokabaki and throw techs.
-  - Combo damage scaling curves and status-effect states (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop`).
+  - Multi-hit intervals and throw techs.
+  - Combo damage scaling curves.
 
 ### 1.5 Shot / Projectiles & Skills (`XG::Game::Battle::Shot::*`, `#BSA`)
 - **Current state:** skills are loaded and projectiles are ported.
@@ -252,7 +253,22 @@ nobody has compared the result with the running game yet.
   - The exe seems to drop the hitboxes of the user's own skills in "Super Saiyan" of Broly (Restrained) (`Mob::SetCharacterFiles` takes them from files that have none). The engine keeps them.
   - The computer does not think of its form (its conditions about transformations never hold).
 
-### 1.12 Super Souls
+### 1.12 Status Effects
+- **Current state** (`crates/toki-sim/src/status.rs`): two kinds, as in the game. `toki-cpk statuses` lists every hit in the game that has one.
+  - **Reactions**, which are states of their own that a hit's damage code names (`Mob::Func0E1590`): blinded by a Solar Flare (`Taiyou`, code 0x0c), squashed (0x0d), electric shock (0x0e), sleep (0x0f), paralysis (0x10), time stopped (0x11 and 0x1f), an action of the hit's choice (`CmnReaction`, 0x12), and `LargeShotDamage` (0x18). The hit says for how many frames, and for some how much mashing buttons it takes to get out sooner. The blinding lasts as long as its animation.
+  - **Lasting statuses** (`MobBadStatus`, the bits at +0x54 of a hit): candy (5 s, then the fighter falls down), a stun once the fighter is up again, poison (15% of the health, at most of 50,000, over 100 s; never a KO), slowness (20% off the speeds) and a sealed awoken skill, which also ends the transformation. Poison and slowness from hits have no end. The rates come from `setting.stg`.
+- **Looks:** the hit effects of a held state last as long as the state, a mark hangs over the head for poison, slowness or a sealed skill (128 frames each in turn, the seal first), and candy hides the body. The player's own poison and slowness have icons under the bars.
+- **Fixed on the way:** the time of a stun was read as seconds, but it is frames.
+- **Checked on real files** with `TOKI_SUPERS=N toki-cpk moves GOK ...`: Solar Flare (123), sleep (106), shock (105), paralysis (631, 1410), time stop (480), candy (1441) and poison (141) start and end as their files say. Bloody Sauce (539) takes 20% of the fighter's own speed: running falls from 0.157 to 0.126 metres per tick, and a boost dash from 0.340 to 0.272. "Remote Serious Bomb" (Fu's ultimate) ends the target's transformation and keeps its awoken skill away for 20 seconds. Besides it and its dual version, only "DUAL Justice Combination" has hits that seal. Not compared with footage.
+- **Stand-ins and gaps:**
+  - Where slowness enters the speeds is inferred from the sum of speed bonuses (0x140057b20); the code that adds it was not found.
+  - Immunity is left out (`Mob +0x6c`, and type 34 of the item effects), and so are statuses that a Super Soul gives or cures. That includes statuses with a time.
+  - The states of missions are left out: `Receive`, hypnosis and its release (codes 0x16, 0x17, 0x1e). So is `Provocation` (0x13), which no hit uses.
+  - BAC functions 0x38 (lifts the target's seal) and 0x4a (seals an own skill), the release from a time stop by its user (state 0x2d), the voices and sounds of candy, and hair and cloth standing still in a time stop are left out.
+  - When a second hit with the same status finds its victim held already, the effects just go on. The game stops and starts some of them again.
+  - The effects of a status start again when a state ends all effects of the fighter, where the marks of the game stay.
+
+### 1.13 Super Souls
 - **Current state:** each fighter brings the default Super Soul of its costume (`.psc` `+0xb8`), read from `talisman_item.idb` (`toki-formats/src/super_soul.rs`), with up to three effects (`toki-sim/src/super_soul.rs`). `TOKI_SUPER_SOUL=N` and `toki-battle-snap --super-soul N` give the player any other. `toki-cpk souls` lists all of them, with what is missing from each.
 - **Read from the exe**, because the decomp lacks it (0x14004e100, 0x14004ce00, 0x140056200, 0x14005bf80, 0x14005c3d0, 0x140060350; charged ki blasts 0x14006b740, 0x140064490, 0x14004f0e0, 0x1400626d0):
   - An effect starts on an event, or works as long as something is so. Events use up its number of times. An effect with a time starts over when its event comes again, one without does not, and some stack.
@@ -318,7 +334,7 @@ nobody has compared the result with the running game yet.
   - Character sub-buffer draws (`g_mWV_VS_padding`, `g_vColor4_PS`, `g_vParam8-10_PS`) follow BAC type 0x17 (1.2, `crates/toki-render/src/sub_buffer.rs`). See-through fighters are drawn apart and laid over the scene: mode 1 before water and effects, mode 4 after them and their lights. Their glow factors go through the same second picture and blend as in the game. Mode 4 is still hidden by scenery in front of it and hides effects behind it; the game's last merge (`taskProcMergeCharaSubBufferFinal`) binds no depth buffer, so it does neither. None of the common, `_PLAYER` or skill `.bac` files uses mode 4. The outline pass (`CharaSubBufferEdgeLine`), figure draws (`g_vParam11-13_PS`; `Param11.w` is set to 1 to avoid a divide by zero), and statues are missing. A costume's own `ToonFlags` (`SetDefaultToonFlags`) are taken as 0; the quality level that sets them in battle is not traced.
   - `g_vColor12_PS` (`sp.glare_chara`), `g_vTone_PS` (`PS_MRT_GLARE`, `sp.glare` / `sp.glare_vfx`), `g_GlareCoeff_VS/PS` (`GlareCol*`), and per-material `g_bOutputGlareMRT_PS` (`Glare` flag) now drive the second MRT glare attachment (`Mrt Scene`).
   - `g_vUserFlag0_VS` is given the camera position, inferred from how the toon shaders use it; its producer is not found.
-  - `.spm` fields with no known consumer: depth of field. Only the first `.spm` entry is used. DYT blending / `DynToonCustomColor` palettes are not ported yet.
+  - `.spm` fields with no known consumer: depth of field. Only the first `.spm` entry is used. BAC type 0x1C switches a fighter to another table of its `.dyt.emb` files, such as Broly (DB Super)'s red eyes and yellow skin when the skill Super Saiyan starts (`MobAction::toon_table`). `DynToonCustomColor` palettes and the mixing of two tables that they allow are not ported yet.
   - The game renders in gamma space: textures are read without sRGB decoding, the scene image holds gamma-space colour, and the post pass (3.4) decodes it for an sRGB swapchain. Outlines are the DATA ink lines only (no separate edge pass yet).
 - **Engine shader (`shaders/chara.wgsl`)**, used when a technique is missing or cannot be translated: decomp-backed inputs (DYT 8×4 layout, key light, rim light, `MatDif/MatSpc/SpcCoeff/SpcPower/RimCoeff/RimPower`) with an approximated combine.
 - Bone palette: `MAX_BONES = 192` in a uniform buffer for both paths; verify whether any giant boss / merged costume exceeds 192 bones.
@@ -387,7 +403,7 @@ nobody has compared the result with the running game yet.
 - **Not checked** against the running game. The tests use made-up files.
 - **Remaining follow-ups:**
   - Screen flashes.
-  - Speed lines (`BTL_CMN:40/41`), limb trails, effects that last as long as a status other than a buff, footprints and other flat decals, grass, the camera effect of a guard break, effects during pauses, and the limit on how many effects of a kind may run.
+  - Speed lines (`BTL_CMN:40/41`), limb trails, footprints and other flat decals, grass, the camera effect of a guard break, effects during pauses, and the limit on how many effects of a kind may run.
   - Of shots: the hold that waits for the fighter (`Effect::vf10`), the two skills whose effects take another up direction, and hiding them with their fighter.
   - Of the flags of a BAC effect: tilting (0x2), the versus screen (0x20), and who is in the recorded camera's view (0x10, 0x40). Effects of the stage also play over a void.
 

@@ -297,6 +297,15 @@ pub struct ActionBlend {
     pub gaze: Option<[[f32; 2]; 2]>,
 }
 
+/// A toon ramp that actions can change.
+struct ToonRamp {
+    texture: wgpu::Texture,
+    /// The costume's table.
+    own: DdsImage,
+    /// [`toki_formats::chara::CharaTexture::tables`].
+    tables: Vec<Option<DdsImage>>,
+}
+
 /// Animations of the tail or the face, which are laid over the body's, and
 /// their player.
 struct LayerBank {
@@ -405,6 +414,9 @@ pub struct CharaGpu {
     action_clip: Option<(i16, usize, Option<u32>)>,
     pin_axes: u32,
     action_blend: ActionBlend,
+    toon_ramps: Vec<ToonRamp>,
+    /// The table that they show instead of the costume's.
+    toon_table: Option<i16>,
     blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
     pose_bind_group: wgpu::BindGroup,
@@ -491,6 +503,15 @@ impl CharaGpu {
             .textures
             .iter()
             .map(|t| upload(&t.image, t.srgb))
+            .collect();
+        let ramps = asset.textures.iter().zip(&textures);
+        let toon_ramps = ramps
+            .filter(|(t, _)| t.tables.len() > 1)
+            .map(|(t, texture)| ToonRamp {
+                texture: texture.clone(),
+                own: t.image.clone(),
+                tables: t.tables.clone(),
+            })
             .collect();
         // Fallback neutral linear DATA texture (zero ink/shadow) + white sRGB DYT fallback.
         let neutral_data = upload(&texture::plain([0, 0, 0, 128]), false);
@@ -757,6 +778,8 @@ impl CharaGpu {
             action_clip: None,
             pin_axes: 0,
             action_blend: ActionBlend::default(),
+            toon_ramps,
+            toon_table: None,
             blender,
             pose_buffer,
             pose_bind_group,
@@ -1167,6 +1190,33 @@ impl CharaGpu {
     pub fn set_mouth(&mut self, mix: &[(i16, f32)]) {
         self.mouth.clear();
         self.mouth.extend_from_slice(mix);
+    }
+
+    /// Colours the character with another table of its toon ramps, or the
+    /// costume's. A ramp without that table keeps the colours it has.
+    pub fn set_toon_table(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        table: Option<i16>,
+    ) {
+        if table == self.toon_table {
+            return;
+        }
+        self.toon_table = table;
+        for ramp in &self.toon_ramps {
+            let image = match table {
+                None => Some(&ramp.own),
+                Some(i) => usize::try_from(i)
+                    .ok()
+                    .and_then(|i| ramp.tables.get(i)?.as_ref()),
+            };
+            if let Some(image) = image
+                && !texture::replace(device, queue, &ramp.texture, image)
+            {
+                log::warn!("toon table {table:?} differs in size or format");
+            }
+        }
     }
 
     /// Moves the pictures of the pupils: with their bones, or where the action

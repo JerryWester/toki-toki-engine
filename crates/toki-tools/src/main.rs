@@ -22,9 +22,10 @@
 //! toki-cpk bcs <CODE|path.bcs> [part_set]
 //! toki-cpk costumes <CODE>...
 //! toki-cpk bdm <path.bdm> [entry_id]
+//! toki-cpk statuses
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
-//! toki-cpk skills [CODE [costume]]
+//! toki-cpk skills [CODE [costume] | NUMBER]
 //! toki-cpk souls
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
@@ -687,6 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Some("statuses") => report_statuses(&mut cpk)?,
         Some("bsa") => match args.get(1) {
             Some(path) => {
                 let wanted = args.get(2).map(|s| s.parse()).transpose()?;
@@ -1514,6 +1516,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Lists the hits of all `.bdm` files that put their victim in a disabling
+/// state (blinded, electrocuted, asleep...) or give it a lasting status.
+fn report_statuses(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bdm::BdmFile;
+
+    let paths: Vec<String> = (cpk.toc.entries.iter())
+        .map(|e| e.path.clone())
+        .filter(|path| path.to_ascii_lowercase().ends_with(".bdm"))
+        .collect();
+    for path in paths {
+        let bdm = match BdmFile::parse(&cpk.read(&path)?) {
+            Ok(bdm) => bdm,
+            Err(err) => {
+                println!("{path}: {err}");
+                continue;
+            }
+        };
+        for e in &bdm.entries {
+            // Versions that do the same share a line.
+            let mut lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (version, s) in e.sub_entries.iter().enumerate() {
+                let state =
+                    matches!(s.damage_type, 0x0C..=0x13 | 0x16..=0x18 | 0x1E..=0x20 | 0x22..);
+                if !state && s.status == 0 {
+                    continue;
+                }
+                let effects: Vec<String> = (s.hit_effects().iter())
+                    .filter(|e| e.effect_id >= 0)
+                    .map(|e| format!("{}:{}:{}", e.bank, e.package_id, e.effect_id))
+                    .collect();
+                let line = format!(
+                    "type {:#04x}, status {:#x}, time {}, mash {}, flags {:#x}, effects [{}]",
+                    s.damage_type,
+                    s.status,
+                    s.status_time,
+                    s.mash,
+                    s.flags,
+                    effects.join(", ")
+                );
+                lines.entry(line).or_default().push(version);
+            }
+            for (line, versions) in lines {
+                println!("{path} {} {versions:?}: {line}", e.id);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prints the entries of a `.bsa` file, or one of them with all its items.
 fn print_bsa(
     cpk: &mut CpkReader<BufReader<File>>,
@@ -1926,7 +1977,7 @@ const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, jump, descend,
 boost, guard, super1 to super4, ult1, ult2, evasive, awoken; \"ki\" is the ki blast. \"foe\"
-gives the step's buttons to the target, \"full\" fills the ki bar first,
+gives the step's buttons to the target, \"both\" to both, \"full\" fills the ki bar of whoever moves first,
 \"weak\" and \"dying\" leave a fifth and one point of the health, \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
@@ -2136,6 +2187,17 @@ fn report_skills(
 
     if args.first().is_some_and(|a| a == "forms") {
         return report_forms(cpk);
+    }
+    if let Some(number) = args.first().and_then(|a| a.parse::<i16>().ok()) {
+        let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+        // Super, ultimate, evasive and awoken.
+        for (slot, category) in [(0, 0), (4, 1), (6, 2), (8, 5)] {
+            for skill in list.skills[category].iter().filter(|s| s.number == number) {
+                let name = names.of_slot(slot, skill).unwrap_or("no name");
+                println!("{number}_{} (id {}): {name:?}", skill.code, skill.id);
+            }
+        }
+        return Ok(());
     }
     if let Some(code) = args.first() {
         let costume = args.get(1).map_or(Ok(0), |s| s.parse())?;
@@ -2735,9 +2797,15 @@ fn report_moves(
             let action = f.mob_action.action_id();
             let buff = f.buffs().map(|b| b.id());
             let form = f.form().map(|form| form.kind());
-            let now = (f.state.id, action, f.in_air(), foe, usable, buff, form);
-            if last != Some(now) || every_tick {
-                last = Some(now);
+            let foe_statuses = lasting_statuses(&world.fighters[1]);
+            let foe_awoken = world.fighters[1].can_use_skill(toki_formats::skill::AWOKEN_SLOT);
+            let now = (
+                (f.state.id, action, f.in_air(), foe, usable, buff, form),
+                (foe_statuses, foe_awoken),
+            );
+            if last.as_ref() != Some(&now) || every_tick {
+                last = Some(now.clone());
+                let (now, (statuses, awoken)) = now;
                 let buff = f.buffs().map_or(String::new(), |b| {
                     let left = b.frames_left();
                     format!(" buff {} for {left}, armour {:?}", b.id(), f.armor())
@@ -2749,7 +2817,8 @@ fn report_moves(
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
-                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way}",
+                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way} \
+                     | foe speed {:.4}, awoken skill {}{statuses}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -2779,6 +2848,8 @@ fn report_moves(
                         .map(|u| if u { '+' } else { '-' })
                         .iter()
                         .collect::<String>(),
+                    world.fighters[1].velocity.length() / 60.0,
+                    if awoken { "usable" } else { "not usable" },
                 );
             }
         }
@@ -2822,6 +2893,22 @@ fn print_soul(world: &toki_sim::BattleWorld, before: &mut u32) {
             if hit.ko { ", knocked out" } else { "" },
         );
     }
+}
+
+/// The statuses that last and whether it is transformed, each with a comma
+/// before it.
+fn lasting_statuses(f: &toki_sim::Fighter) -> String {
+    let s = &f.statuses;
+    let all = [
+        (s.is_candy(), ", candy"),
+        (s.is_poisoned(), ", poison"),
+        (s.is_slowed(), ", slow"),
+        (s.is_sealed(), ", sealed"),
+        (f.form().is_some(), ", transformed"),
+    ];
+    all.into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
 }
 
 /// What the shots did in the last tick: their hits and effects, and with
