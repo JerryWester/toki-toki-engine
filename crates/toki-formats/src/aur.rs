@@ -86,6 +86,27 @@ pub fn form_aura(kind: i16) -> Option<u32> {
     })
 }
 
+/// The screen effect (`data/pe/cmn.bpe`) that puts a glowing outline around the fighter while a
+/// transformation shows this preset, read from `DBXV2.exe` (0x140103ca0). There is none while the
+/// fighter boosts.
+pub fn aura_screen_effect(preset: u32) -> Option<usize> {
+    Some(match preset {
+        26 | 27 | 29 | 31 | 50 => 0x53,
+        36 => 0x101,
+        39 => 0x104,
+        45 => 0x109,
+        46 => 0x111,
+        51 => 0x118,
+        52 => 0x119,
+        53 => 0x12E,
+        57..=60 | 65 | 66 | 69 | 71 => 0x140,
+        61 => 0x154,
+        63 | 67 | 68 | 70 => 0x172,
+        64 => 0x173,
+        _ => return None,
+    })
+}
+
 /// Character-to-aura assignment (`chara_id` matches `CMS` character ID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AurChara {

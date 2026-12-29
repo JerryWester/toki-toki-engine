@@ -1,10 +1,11 @@
 //! The screen effects of moves (`XG::Game::Pe`), such as the darkening while an awoken skill
-//! begins. Of their tracks only the fills are drawn: one color over the stage and the fighters,
-//! below the effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`).
+//! begins. Of their tracks two are drawn: the fills, one color over the stage and the fighters
+//! below the effects (the task "BG Fill" in `GameRenderPassTasks.cpp` of `dbxv2_slop_decomp`), and
+//! the outlines of fighters (see `chara_edge.rs`).
 
 use std::collections::HashMap;
 
-use toki_formats::bpe::{BpeFile, FillKey, FillTrack, ScreenEffect};
+use toki_formats::bpe::{BpeFile, EdgeKey, EdgeTrack, FillKey, FillTrack, ScreenEffect};
 use wgpu::util::DeviceExt;
 
 use crate::DEPTH_FORMAT;
@@ -17,6 +18,24 @@ pub struct Fill {
     pub color: [f32; 4],
 }
 
+/// The glowing outline of a fighter (`EffectEdgeParam`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Edge {
+    pub color: [f32; 3],
+    range: [f32; 2],
+    strength: [f32; 2],
+}
+
+impl Edge {
+    /// How strong it is on a fighter `distance` metres away (`NORMAL_FADE_WATERDEPTH_MRT`).
+    pub fn strength(&self, distance: f32) -> f32 {
+        let [near, far] = self.range;
+        let rate = ((distance - near) / (far - near + 1e-5)).clamp(0.0, 1.0);
+        let rate = rate * rate * (3.0 - 2.0 * rate);
+        self.strength[0] + (self.strength[1] - self.strength[0]) * rate
+    }
+}
+
 /// One effect that plays (`Pe::Actor`).
 struct Actor {
     effect: usize,
@@ -25,9 +44,23 @@ struct Actor {
     is_new: bool,
     is_loop: bool,
     is_stopping: bool,
+    /// It belongs to the fighter's aura, not to a move.
+    is_aura: bool,
 }
 
 impl Actor {
+    /// `Pe::Player::UpdateEdge`.
+    fn edge(&self, track: &EdgeTrack) -> Option<Edge> {
+        let frame = self.time as u16;
+        if frame < track.start || frame >= track.end {
+            return None;
+        }
+        let reached = track.keys.iter().take_while(|k| k.frame <= frame).count();
+        let first = track.keys.get(reached.saturating_sub(1))?;
+        let second = track.keys.get(reached).unwrap_or(first);
+        Some(mix_edges(first, second, frame))
+    }
+
     /// `Pe::Player::UpdateFill`.
     fn fill(&mut self, track: &FillTrack) -> Option<Fill> {
         let frame = self.time as u16;
@@ -54,12 +87,27 @@ impl Actor {
     }
 }
 
-fn mix(a: &FillKey, b: &FillKey, frame: u16) -> Fill {
-    let rate = if a.frame < b.frame {
-        (f32::from(frame) - f32::from(a.frame)) / f32::from(b.frame - a.frame)
+/// How far `frame` is from one key to the next.
+fn rate_between(from: u16, to: u16, frame: u16) -> f32 {
+    if from < to {
+        (f32::from(frame) - f32::from(from)).max(0.0) / f32::from(to - from)
     } else {
         0.0
-    };
+    }
+}
+
+fn mix_edges(a: &EdgeKey, b: &EdgeKey, frame: u16) -> Edge {
+    let rate = rate_between(a.frame, b.frame, frame);
+    let mix = |a: f32, b: f32| a + (b - a) * rate;
+    Edge {
+        color: std::array::from_fn(|i| mix(a.color[i], b.color[i]).clamp(0.0, 1.0)),
+        range: std::array::from_fn(|i| mix(a.range[i], b.range[i])),
+        strength: std::array::from_fn(|i| mix(a.strength[i], b.strength[i])),
+    }
+}
+
+fn mix(a: &FillKey, b: &FillKey, frame: u16) -> Fill {
+    let rate = rate_between(a.frame, b.frame, frame);
     Fill {
         blend: a.blend,
         color: std::array::from_fn(|i| {
@@ -74,6 +122,8 @@ pub struct ScreenEffects {
     file: Option<BpeFile>,
     actors: Vec<Actor>,
     fill: Option<Fill>,
+    /// By fighter.
+    edges: HashMap<u32, Edge>,
 }
 
 impl ScreenEffects {
@@ -85,6 +135,7 @@ impl ScreenEffects {
     pub fn reset(&mut self) {
         self.actors.clear();
         self.fill = None;
+        self.edges.clear();
     }
 
     fn effect(&self, id: usize) -> Option<&ScreenEffect> {
@@ -92,8 +143,25 @@ impl ScreenEffects {
     }
 
     pub fn play(&mut self, id: usize, owner: u32) {
+        self.start(id, owner, false);
+    }
+
+    /// Plays the effect of an aura until [`Self::stop_aura`].
+    ///
+    /// In the game an aura ends all screen effects of the fighter. In the second stage of "The
+    /// Power to Overcome" the screen stays dark for longer, though, so here it only ends its own.
+    pub fn play_aura(&mut self, id: usize, owner: u32) {
+        self.stop_aura(owner);
+        self.start(id, owner, true);
+    }
+
+    pub fn stop_aura(&mut self, owner: u32) {
+        self.stop_where(|a| a.owner == owner && a.is_aura);
+    }
+
+    fn start(&mut self, id: usize, owner: u32, is_aura: bool) {
         let Some(is_loop) = (self.effect(id))
-            .filter(|e| e.fill.is_some())
+            .filter(|e| e.fill.is_some() || e.edge.is_some())
             .map(|e| e.is_loop)
         else {
             return;
@@ -105,12 +173,17 @@ impl ScreenEffects {
             is_new: true,
             is_loop,
             is_stopping: false,
+            is_aura,
         });
     }
 
     /// Loops of this fighter run on to their end (`Pe::Actor::Stop`).
     pub fn stop(&mut self, owner: u32) {
-        for actor in self.actors.iter_mut().filter(|a| a.owner == owner) {
+        self.stop_where(|a| a.owner == owner && !a.is_aura);
+    }
+
+    fn stop_where(&mut self, wanted: impl Fn(&Actor) -> bool) {
+        for actor in self.actors.iter_mut().filter(|a| wanted(a)) {
             actor.is_loop = false;
             actor.is_stopping = true;
         }
@@ -135,16 +208,27 @@ impl ScreenEffects {
             self.fill = None;
         }
         // The one that started last wins.
+        self.edges.clear();
         for actor in &mut self.actors {
-            let track = file.effect(actor.effect).and_then(|e| e.fill.as_ref());
-            if let Some(fill) = track.and_then(|t| actor.fill(t)) {
+            let Some(effect) = file.effect(actor.effect) else {
+                continue;
+            };
+            if let Some(fill) = effect.fill.as_ref().and_then(|t| actor.fill(t)) {
                 self.fill = Some(fill);
+            }
+            if let Some(edge) = effect.edge.as_ref().and_then(|t| actor.edge(t)) {
+                self.edges.insert(actor.owner, edge);
             }
         }
     }
 
     pub fn fill(&self) -> Option<Fill> {
         self.fill
+    }
+
+    /// The outline of this fighter.
+    pub fn edge(&self, owner: u32) -> Option<Edge> {
+        self.edges.get(&owner).copied()
     }
 }
 
@@ -272,6 +356,7 @@ mod tests {
             is_new: false,
             is_loop,
             is_stopping,
+            is_aura: false,
         }
     }
 
@@ -304,5 +389,28 @@ mod tests {
         assert_eq!(stopped.time, 60.0);
         stopped.time = 80.0;
         assert!((alpha(&mut stopped) - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn an_outline_pulses_and_fades_with_the_distance() {
+        let key = |frame, green, strength| EdgeKey {
+            frame,
+            range: [10.0, 20.0],
+            strength: [strength, 0.0],
+            color: [0.0, green, 0.0, 1.0],
+        };
+        let track = EdgeTrack {
+            start: 0,
+            end: 30,
+            keys: vec![key(0, 0.2, 0.4), key(15, 0.4, 0.8), key(30, 0.2, 0.4)],
+        };
+        let edge = actor(7.5, true, false).edge(&track).unwrap();
+        // Whole frames, as in the game.
+        assert!((edge.color[1] - (0.2 + 0.2 * 7.0 / 15.0)).abs() < 1e-5);
+        let edge = actor(15.0, true, false).edge(&track).unwrap();
+        assert_eq!(edge.strength(5.0), 0.8);
+        assert!((edge.strength(15.0) - 0.4).abs() < 1e-3);
+        assert!(edge.strength(30.0) < 1e-5);
+        assert_eq!(actor(30.0, true, false).edge(&track), None);
     }
 }

@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use toki_formats::aur::{AurFile, aura_type, form_aura};
+use toki_formats::aur::{AurFile, aura_screen_effect, aura_type, form_aura};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacPostEffect, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
@@ -895,14 +895,42 @@ impl BattleVfxObserver {
             vfx.stop_effect(fighter.id, None, None, -1);
         }
 
-        let aura_id = self.observe_aura(fighter, aura_id, owners, camera, vfx);
+        let preset = aura_preset(fighter, aura_id);
+        self.observe_action(
+            world,
+            fighter_idx,
+            fighter,
+            prev_frame,
+            preset,
+            owners,
+            camera,
+            vfx,
+        );
+        // A form's aura comes after the effects of the action that begins it. Its color fade
+        // would end with theirs otherwise (`OwnerColorFades::push`).
+        self.observe_aura(fighter, aura_id, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
         self.observe_super_soul(fighter, owners, camera, vfx);
         self.observe_statuses(world.tick, fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
+    }
 
-        // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
+    /// The effects of the action's frames since the last tick: BAC types 0x08
+    /// (`MobAction::vf13`), 0x13 (`MobAction::vf29`) and 0x10.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_action(
+        &mut self,
+        world: &BattleWorld,
+        fighter_idx: usize,
+        fighter: &Fighter,
+        prev_frame: i32,
+        aura_id: u32,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let cur_frame = fighter.mob_action.raw_frame();
         if cur_frame == prev_frame {
             return;
         }
@@ -1003,8 +1031,7 @@ impl BattleVfxObserver {
         );
     }
 
-    /// Starts and ends the auras of boosts and transformations. Returns the
-    /// preset that the fighter has now, given its costume's.
+    /// Starts and ends the auras of boosts and transformations.
     fn observe_aura(
         &mut self,
         fighter: &Fighter,
@@ -1012,15 +1039,19 @@ impl BattleVfxObserver {
         owners: &HashMap<u32, VfxOwnerState>,
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
-    ) -> u32 {
-        let preset = aura_preset(fighter, own);
+    ) {
         let watched = self.watched.entry(fighter.id).or_default();
         let aura = aura_of(fighter, own);
         let old = std::mem::replace(&mut watched.aura, aura);
         if old == aura {
-            return preset;
+            return;
         }
-        let Some(aur) = &self.aur else { return preset };
+        let glow = aura.filter(|a| !a.is_boost);
+        match glow.and_then(|a| aura_screen_effect(a.preset)) {
+            Some(id) => self.screen.play_aura(id, fighter.id),
+            None => self.screen.stop_aura(fighter.id),
+        }
+        let Some(aur) = &self.aur else { return };
         let effect = |(preset, kind)| aur.aura(preset)?.effect_id(kind);
         let [stops, starts] = aura_change(old, aura);
         for effect_id in stops.into_iter().filter_map(effect) {
@@ -1043,7 +1074,6 @@ impl BattleVfxObserver {
                 camera,
             );
         }
-        preset
     }
 
     /// The effect that shows while a buff lasts (0x14011ced0). A new buff with

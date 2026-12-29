@@ -15,6 +15,7 @@ use toki_formats::stage::StageLighting;
 
 use crate::camera::{CameraUniform, SceneView};
 use crate::chara::{CharaGpu, CharaPipeline};
+use crate::chara_edge::stencil_reference;
 use crate::game_shader::GameShaderCache;
 use crate::lighting::SceneLighting;
 use crate::post::{self, PostPass};
@@ -291,7 +292,12 @@ impl Preview {
             tools.depth,
             Some(wgpu::Color::BLACK),
         );
-        chara.draw(&mut pass, tools.charas, tools.camera_bind_group);
+        chara.draw(
+            &mut pass,
+            tools.charas,
+            tools.camera_bind_group,
+            stencil_reference(0),
+        );
         drop(pass);
 
         if self.picture.as_ref().is_none_or(|(s, _)| *s != size) {
