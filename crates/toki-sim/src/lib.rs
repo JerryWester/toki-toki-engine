@@ -338,8 +338,8 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
             })
             .collect();
-        let target_ki: Vec<Option<f32>> = (0..self.fighters.len())
-            .map(|i| Some(self.fighters[self.lock_target_of(i)?].ki))
+        let soul_targets: Vec<_> = (0..self.fighters.len())
+            .map(|i| self.soul_target_of(i))
             .collect();
         let was_ko: Vec<bool> = self.fighters.iter().map(|f| f.stats.ko).collect();
         let stances = self.begin_clashes();
@@ -350,7 +350,7 @@ impl BattleWorld {
             fighter.tick_buffs();
             fighter.tick_items();
             fighter.tick_form();
-            fighter.tick_super_soul(has_controls, target_ki[i]);
+            fighter.tick_super_soul(has_controls, soul_targets[i]);
             fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;

@@ -28,6 +28,10 @@ pub mod condition {
     pub const SUPER: i32 = 7;
     pub const ULTIMATE: i32 = 8;
     pub const EVASIVE: i32 = 9;
+    /// A skill of someone else hit the fighter, guarded or not.
+    pub const HIT_BY_SUPER: i32 = 10;
+    pub const HIT_BY_ULTIMATE: i32 = 11;
+    pub const HIT_BY_EVASIVE: i32 = 12;
     /// Used a skill that gives a buff.
     pub const REINFORCEMENT: i32 = 13;
     /// Transformed. Without a time it lasts as long as the transformation.
@@ -77,6 +81,10 @@ pub mod condition {
     /// As long as the target has less ki, or more.
     pub const MORE_KI_THAN_TARGET: i32 = 95;
     pub const LESS_KI_THAN_TARGET: i32 = 96;
+    /// The target used a skill.
+    pub const TARGET_SUPER: i32 = 109;
+    pub const TARGET_ULTIMATE: i32 = 110;
+    pub const TARGET_EVASIVE: i32 = 111;
 }
 
 /// Who gets the effect ([`SoulEffect::target`]).
