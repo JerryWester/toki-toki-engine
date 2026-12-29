@@ -1294,7 +1294,9 @@ impl Renderer {
     fn draw_select(&mut self, target: &wgpu::Texture) {
         let size = (self.config.width, self.config.height);
         let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
-        self.hints = menu::place_hints(self.select_hints, width);
+        // A page over the screen has its own, in the same place.
+        let hints = self.menu.as_ref().map_or(self.select_hints, |_| &[]);
+        self.hints = menu::place_hints(hints, width);
         let Some(select) = &mut self.select else {
             return;
         };

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/toki-formats",
     "crates/toki-sim",
+    "crates/toki-matchmaker",
     "crates/toki-net",
     "crates/toki-render",
     "crates/toki-audio",
@@ -19,6 +20,7 @@ license = "MIT"
 # Internal crates
 toki-formats = { path = "crates/toki-formats" }
 toki-sim = { path = "crates/toki-sim" }
+toki-matchmaker = { path = "crates/toki-matchmaker" }
 toki-net = { path = "crates/toki-net" }
 toki-render = { path = "crates/toki-render" }
 toki-audio = { path = "crates/toki-audio" }
@@ -39,6 +41,10 @@ miniz_oxide = "0.8"
 ggrs = "0.13"
 bincode = "1.3"
 serde = { version = "1", features = ["derive"] }
+
+# Sockets and random numbers of the matchmaking
+getrandom = "0.4"
+socket2 = "0.6"
 
 # Async & time
 pollster = "1.0"

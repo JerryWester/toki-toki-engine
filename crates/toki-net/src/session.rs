@@ -193,6 +193,13 @@ impl Session {
         self.recent.drain(..ready).collect()
     }
 
+    /// Goes on without the other player, who said goodbye. Otherwise it would
+    /// wait for them for a while.
+    pub fn drop_peer(&mut self) {
+        // It is an error if they are gone already.
+        let _ = self.ggrs.disconnect_player(PLAYERS - 1 - self.setup.player);
+    }
+
     /// Runs one 60 Hz tick with this player's input, first correcting `world`
     /// if inputs arrived that differ from what was predicted.
     ///

@@ -11,7 +11,7 @@ use toki_sim::{Ending, Fighter, FlickAssist, Homebrew, Simulation};
 use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
-const PROTOCOL: u16 = 4;
+pub(crate) const PROTOCOL: u16 = 4;
 const MAGIC: [u8; 4] = *b"TOKI";
 
 /// One player's settings that the sim reads.
@@ -251,13 +251,18 @@ impl MatchSetup {
         };
         ReplaySetup {
             stage: self.stage.clone(),
-            seed: first.seed_share ^ second.seed_share.rotate_left(16),
+            seed: agreed_seed([first.seed_share, second.seed_share]),
             player: self.player,
             controls: [first.controls.clone(), second.controls.clone()],
             ending: Some(Ending::Online),
             ai: [None; crate::PLAYERS],
         }
     }
+}
+
+/// The seed that comes of both players' numbers, in the order of the players.
+pub(crate) fn agreed_seed([first, second]: [u32; 2]) -> u32 {
+    first ^ second.rotate_left(16)
 }
 
 /// A checksum of what this build's sim makes of two seconds of scripted

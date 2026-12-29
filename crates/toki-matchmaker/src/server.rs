@@ -1,0 +1,526 @@
+//! Who is searching, and who goes with whom. This part has no sockets and no
+//! clock of its own; `main.rs` gives it both.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use crate::message::{Find, Matched, ToClient, ToServer, Tried};
+
+/// A player who says nothing for this long is gone. The game asks once a second.
+const GONE_AFTER: Duration = Duration::from_secs(6);
+/// The same for players who were matched, who stop asking. Then nobody can ask
+/// for a match again whose packet got lost.
+const MATCH_KEPT: Duration = Duration::from_secs(30);
+/// How long a new player waits before a match, so that both the IPv4 and the
+/// IPv6 address are known.
+const SETTLE: Duration = Duration::from_millis(700);
+
+/// The highest ping that a player gets at first, how much it rises for each
+/// second of waiting, and where that ends. In milliseconds.
+const FIRST_PING: u64 = 80;
+const PING_PER_SECOND: u64 = 8;
+const LAST_PING: u64 = 280;
+
+/// Players at once, in total and from one address. A few can share a router.
+const MOST_PLAYERS: usize = 10_000;
+const MOST_PER_ADDRESS: usize = 16;
+
+/// A cookie is good for one to two of these.
+const COOKIE_SECONDS: u64 = 60;
+
+struct Player {
+    build: u64,
+    /// Where the packets of each kind come from, as seen from here.
+    v4: Option<SocketAddr>,
+    v6: Option<SocketAddr>,
+    find: Find,
+    /// Since when this player waits. A failed attempt does not start it over.
+    since: Instant,
+    last_heard: Instant,
+    /// The match this player was sent into, and with whom.
+    matched: Option<(u128, Matched)>,
+    /// Those that did not work out.
+    tried: HashMap<u128, Tried>,
+}
+
+/// The state of the server.
+pub struct Server {
+    started: Instant,
+    /// Makes the cookies. Nobody else knows its keys.
+    cookies: RandomState,
+    players: HashMap<u128, Player>,
+}
+
+impl Server {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            cookies: RandomState::new(),
+            players: HashMap::new(),
+        }
+    }
+
+    /// Players who are looking for an opponent.
+    pub fn waiting(&self) -> usize {
+        let waiting = self.players.values().filter(|p| p.matched.is_none());
+        waiting.count()
+    }
+
+    fn cookie(&self, address: SocketAddr, window: u64) -> u64 {
+        // 0 stands for no cookie.
+        self.cookies.hash_one((address, window)).max(1)
+    }
+
+    fn window(&self, now: Instant) -> u64 {
+        // Starts at 1, so that there is always one before it.
+        1 + (now - self.started).as_secs() / COOKIE_SECONDS
+    }
+
+    /// Takes in a packet, and returns the answer to the one who sent it.
+    pub fn receive(&mut self, now: Instant, from: SocketAddr, packet: &[u8]) -> Option<ToClient> {
+        let message = match ToServer::decode(packet)? {
+            Ok(message) => message,
+            Err(_) => {
+                return Some(ToClient::Outdated {
+                    protocol: crate::PROTOCOL,
+                });
+            }
+        };
+        let cookie = match &message {
+            ToServer::Find(find) => find.cookie,
+            ToServer::Cancel { cookie, .. } => *cookie,
+        };
+        let window = self.window(now);
+        if ![window, window - 1]
+            .iter()
+            .any(|&w| self.cookie(from, w) == cookie)
+        {
+            return Some(ToClient::Challenge {
+                cookie: self.cookie(from, window),
+            });
+        }
+        match message {
+            ToServer::Find(find) => self.find(now, from, find),
+            ToServer::Cancel { ticket, .. } => {
+                self.players.remove(&ticket);
+                None
+            }
+        }
+    }
+
+    fn find(&mut self, now: Instant, from: SocketAddr, find: Find) -> Option<ToClient> {
+        let ticket = find.ticket;
+        if !self.players.contains_key(&ticket) {
+            let is_same = |p: &&Player| [p.v4, p.v6].iter().flatten().any(|a| a.ip() == from.ip());
+            let from_there = self.players.values().filter(is_same).count();
+            if self.players.len() >= MOST_PLAYERS || from_there >= MOST_PER_ADDRESS {
+                return None;
+            }
+        }
+        let player = self.players.entry(ticket).or_insert_with(|| Player {
+            build: find.build,
+            v4: None,
+            v6: None,
+            find: find.clone(),
+            since: now,
+            last_heard: now,
+            matched: None,
+            tried: HashMap::new(),
+        });
+        player.last_heard = now;
+        match from {
+            SocketAddr::V4(_) => player.v4 = Some(from),
+            SocketAddr::V6(_) => player.v6 = Some(from),
+        }
+        if let Some((other, matched)) = &player.matched {
+            if find.attempt <= matched.attempt {
+                // The packet about it got lost.
+                return Some(ToClient::Matched(matched.clone()));
+            }
+            // It did not work out, so both look on.
+            let tried = find.tried.unwrap_or(Tried::Unreachable);
+            player.tried.insert(*other, tried);
+            player.matched = None;
+        }
+        if find.attempt >= player.find.attempt {
+            player.find = find;
+        }
+        let build = player.build;
+        let mut others = (self.players.iter())
+            .filter(|(t, p)| **t != ticket && p.matched.is_none())
+            .map(|(_, p)| p.build == build)
+            .peekable();
+        Some(ToClient::Waiting {
+            only_other_builds: others.peek().is_some() && !others.any(|is_same| is_same),
+        })
+    }
+
+    /// Call a few times per second. Forgets who is gone, and returns whom to
+    /// tell about a new match.
+    pub fn update(&mut self, now: Instant) -> Vec<(SocketAddr, ToClient)> {
+        self.players.retain(|_, player| {
+            let limit = match player.matched {
+                Some(_) => MATCH_KEPT,
+                None => GONE_AFTER,
+            };
+            now - player.last_heard < limit
+        });
+
+        let mut waiting: Vec<_> = (self.players.iter())
+            .filter(|(_, p)| p.matched.is_none() && now - p.since >= SETTLE)
+            .map(|(ticket, p)| (p.since, *ticket))
+            .collect();
+        // Whoever waits the longest chooses first.
+        waiting.sort_unstable();
+        let mut packets = Vec::new();
+        while !waiting.is_empty() {
+            let (_, first) = waiting.remove(0);
+            let fitting = |&(_, second): &(Instant, u128)| self.do_fit(now, first, second);
+            let Some(at) = waiting.iter().position(fitting) else {
+                continue;
+            };
+            let (_, second) = waiting.remove(at);
+            packets.extend(self.introduce(now, [first, second]));
+        }
+        packets
+    }
+
+    /// The ping that the two may have by now. The longer one waited, the more
+    /// it takes.
+    fn max_ping(&self, now: Instant, players: [u128; 2]) -> u16 {
+        let waited = players.map(|ticket| (now - self.players[&ticket].since).as_secs());
+        let ping = FIRST_PING + PING_PER_SECOND * waited[0].max(waited[1]);
+        ping.min(LAST_PING) as u16
+    }
+
+    fn do_fit(&self, now: Instant, first: u128, second: u128) -> bool {
+        let [a, b] = [&self.players[&first], &self.players[&second]];
+        let limit = self.max_ping(now, [first, second]);
+        let is_open = |tried: Option<&Tried>| match tried {
+            None => true,
+            Some(Tried::Unreachable) => false,
+            Some(Tried::TooSlow(ping)) => *ping <= limit,
+        };
+        a.build == b.build
+            && is_open(a.tried.get(&second))
+            && is_open(b.tried.get(&first))
+            && !addresses(a, b).is_empty()
+            && !addresses(b, a).is_empty()
+    }
+
+    fn introduce(&mut self, now: Instant, tickets: [u128; 2]) -> Vec<(SocketAddr, ToClient)> {
+        let mut random = [0; 20];
+        if let Err(e) = getrandom::fill(&mut random) {
+            log::error!("no random numbers: {e}");
+            return Vec::new();
+        }
+        let (secret, seed) = random.split_at(16);
+        let secret = u128::from_le_bytes(secret.try_into().expect("16 bytes"));
+        let seed = u32::from_le_bytes(seed.try_into().expect("4 bytes"));
+        let max_ping = self.max_ping(now, tickets);
+        let known = {
+            let [a, b] = tickets.map(|ticket| &self.players[&ticket]);
+            [addresses(b, a), addresses(a, b)]
+        };
+        let mut packets = Vec::new();
+        for (player, addresses) in known.into_iter().enumerate() {
+            let other = tickets[1 - player];
+            let Some(this) = self.players.get_mut(&tickets[player]) else {
+                continue;
+            };
+            let matched = Matched {
+                attempt: this.find.attempt,
+                secret,
+                player: player as u8,
+                seed,
+                addresses,
+                max_ping,
+            };
+            this.matched = Some((other, matched.clone()));
+            let message = ToClient::Matched(matched);
+            let places = [this.v6, this.v4].into_iter().flatten();
+            packets.extend(places.map(|to| (to, message.clone())));
+        }
+        packets
+    }
+}
+
+/// Where `other` can reach `player`. IPv6 comes first.
+fn addresses(player: &Player, other: &Player) -> Vec<SocketAddr> {
+    let is_public_v6 =
+        |ip: IpAddr| matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000);
+    // Within the server's own network, it can't see the address that others
+    // need.
+    let is_near = |address: SocketAddr| match address.ip() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(_) => !is_public_v6(address.ip()),
+    };
+    let mut found = Vec::new();
+    // This one the player says without proof, so only a public address counts.
+    if player.v6.is_none_or(is_near)
+        && let Some(local) = player.find.local_v6.map(SocketAddr::V6)
+        && is_public_v6(local.ip())
+        && local.port() != 0
+    {
+        found.push(local);
+    }
+    found.extend(player.v6);
+    // Behind the same router, the way over the public address often fails. Others
+    // have no use for this one, and need not know it.
+    let is_same_network = match (player.v4, other.v4) {
+        (Some(a), Some(b)) => a.ip() == b.ip() || is_near(a) || is_near(b),
+        _ => false,
+    };
+    if is_same_network
+        && let Some(local) = player.find.local_v4
+        && local.ip().is_private()
+        && local.port() != 0
+    {
+        found.push(SocketAddr::V4(local));
+    }
+    found.extend(player.v4);
+    found.dedup();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Game {
+        find: Find,
+        address: SocketAddr,
+    }
+
+    fn game(ticket: u128, address: &str) -> Game {
+        Game {
+            find: Find {
+                ticket,
+                cookie: 0,
+                build: 1,
+                local_v4: None,
+                local_v6: None,
+                attempt: 0,
+                tried: None,
+            },
+            address: address.parse().unwrap(),
+        }
+    }
+
+    impl Game {
+        /// Asks, with the cookie it gets on the way.
+        fn ask(&mut self, server: &mut Server, now: Instant) -> Option<ToClient> {
+            let mut send = |find: &Find| {
+                let packet = ToServer::Find(find.clone()).encode();
+                server.receive(now, self.address, &packet)
+            };
+            match send(&self.find) {
+                Some(ToClient::Challenge { cookie }) => {
+                    self.find.cookie = cookie;
+                    send(&self.find)
+                }
+                answer => answer,
+            }
+        }
+    }
+
+    fn matched(packets: &[(SocketAddr, ToClient)], game: &Game) -> Option<Matched> {
+        packets.iter().find_map(|(to, message)| match message {
+            ToClient::Matched(m) if *to == game.address => Some(m.clone()),
+            _ => None,
+        })
+    }
+
+    const WAITING: Option<ToClient> = Some(ToClient::Waiting {
+        only_other_builds: false,
+    });
+
+    #[test]
+    fn two_players_get_each_others_address() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        let mut b = game(2, "198.51.100.2:2000");
+        assert_eq!(a.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        assert!(server.update(now).is_empty());
+        assert_eq!(b.ask(&mut server, now), WAITING);
+        // It may still have an IPv6 address to tell about.
+        assert!(server.update(now).is_empty());
+        now += SETTLE;
+        let packets = server.update(now);
+        let [for_a, for_b] = [&a, &b].map(|game| matched(&packets, game).unwrap());
+        assert_eq!(for_a.addresses, [b.address]);
+        assert_eq!(for_b.addresses, [a.address]);
+        assert_eq!((for_a.player, for_b.player), (0, 1));
+        assert_eq!((for_a.secret, for_a.seed), (for_b.secret, for_b.seed));
+        assert_eq!(server.waiting(), 0);
+        // Whoever missed it is told again.
+        assert_eq!(a.ask(&mut server, now), Some(ToClient::Matched(for_a)));
+        assert!(server.update(now).is_empty());
+    }
+
+    #[test]
+    fn nobody_gets_in_from_an_address_that_is_not_theirs() {
+        let now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        a.ask(&mut server, now);
+        let packet = ToServer::Find(Find {
+            ticket: 5,
+            ..a.find.clone()
+        });
+        let other = "203.0.113.9:1000".parse().unwrap();
+        let answer = server.receive(now, other, &packet.encode());
+        assert!(matches!(answer, Some(ToClient::Challenge { .. })));
+        let answer = answer.unwrap().encode();
+        assert!(answer.len() < packet.encode().len());
+        assert_eq!(server.waiting(), 1);
+        // Later the cookie is too old.
+        let later = now + Duration::from_secs(3 * COOKIE_SECONDS);
+        let packet = ToServer::Find(a.find.clone()).encode();
+        let answer = server.receive(later, a.address, &packet);
+        assert!(matches!(answer, Some(ToClient::Challenge { .. })));
+    }
+
+    #[test]
+    fn other_builds_do_not_match() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        let mut b = game(2, "198.51.100.2:2000");
+        b.find.build = 2;
+        a.ask(&mut server, now);
+        let only_others = Some(ToClient::Waiting {
+            only_other_builds: true,
+        });
+        assert_eq!(b.ask(&mut server, now), only_others);
+        now += SETTLE;
+        assert!(server.update(now).is_empty());
+        let mut c = game(3, "198.51.100.3:2000");
+        assert_eq!(c.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        assert_eq!(server.update(now).len(), 2);
+    }
+
+    /// Matches the two and returns the ping they may have.
+    fn meet(server: &mut Server, now: Instant, games: [&mut Game; 2]) -> Option<u16> {
+        let mut limit = None;
+        for game in games {
+            game.ask(server, now);
+        }
+        for (_, message) in server.update(now) {
+            if let ToClient::Matched(m) = message {
+                limit = Some(m.max_ping);
+            }
+        }
+        limit
+    }
+
+    #[test]
+    fn a_pair_that_cannot_connect_is_not_tried_again() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        let mut b = game(2, "198.51.100.2:2000");
+        meet(&mut server, now, [&mut a, &mut b]);
+        now += SETTLE;
+        assert!(meet(&mut server, now, [&mut a, &mut b]).is_some());
+        for game in [&mut a, &mut b] {
+            game.find.attempt = 1;
+            game.find.tried = Some(Tried::Unreachable);
+        }
+        for _ in 0..60 {
+            now += Duration::from_secs(1);
+            assert_eq!(meet(&mut server, now, [&mut a, &mut b]), None);
+        }
+        // Somebody else is still welcome.
+        let mut c = game(3, "198.51.100.3:2000");
+        c.ask(&mut server, now);
+        now += SETTLE;
+        assert_eq!(server.update(now).len(), 2);
+    }
+
+    #[test]
+    fn a_slow_pair_is_tried_again_after_a_while() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        let mut b = game(2, "198.51.100.2:2000");
+        meet(&mut server, now, [&mut a, &mut b]);
+        now += SETTLE;
+        assert_eq!(meet(&mut server, now, [&mut a, &mut b]), Some(80));
+        for game in [&mut a, &mut b] {
+            game.find.attempt = 1;
+            game.find.tried = Some(Tried::TooSlow(150));
+        }
+        let mut seconds = 0;
+        let limit = loop {
+            now += Duration::from_secs(1);
+            seconds += 1;
+            assert!(seconds < 60);
+            if let Some(limit) = meet(&mut server, now, [&mut a, &mut b]) {
+                break limit;
+            }
+        };
+        assert!((150..160).contains(&limit) && seconds > 5, "{limit}");
+    }
+
+    #[test]
+    fn who_is_silent_or_cancels_is_forgotten() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        let mut b = game(2, "198.51.100.2:2000");
+        a.ask(&mut server, now);
+        now += GONE_AFTER;
+        b.ask(&mut server, now);
+        now += SETTLE;
+        assert!(server.update(now).is_empty());
+        assert_eq!(server.waiting(), 1);
+        let cancel = ToServer::Cancel {
+            ticket: 2,
+            cookie: b.find.cookie,
+        };
+        server.receive(now, b.address, &cancel.encode());
+        assert_eq!(server.waiting(), 0);
+    }
+
+    #[test]
+    fn ipv6_comes_first_and_home_addresses_stay_at_home() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut a = game(1, "203.0.113.1:1000");
+        a.find.local_v4 = Some("192.168.1.5:1000".parse().unwrap());
+        a.ask(&mut server, now);
+        // The same player over IPv6.
+        let v4 = std::mem::replace(&mut a.address, "[2001:db8::1]:1001".parse().unwrap());
+        a.ask(&mut server, now);
+        assert_eq!(server.waiting(), 1);
+        let mut stranger = game(2, "198.51.100.2:2000");
+        // Says itself where it is, because the server saw no IPv6 of it.
+        stranger.find.local_v6 = Some("[2001:db8::2]:2001".parse().unwrap());
+        stranger.ask(&mut server, now);
+        now += SETTLE;
+        let packets = server.update(now);
+        assert_eq!(packets.len(), 3);
+        let for_stranger = matched(&packets, &stranger).unwrap();
+        assert_eq!(for_stranger.addresses, [a.address, v4]);
+        let for_a = matched(&packets, &a).unwrap();
+        let v6 = SocketAddr::V6(stranger.find.local_v6.unwrap());
+        assert_eq!(for_a.addresses, [v6, stranger.address]);
+
+        let neighbours = ["203.0.113.7:1", "203.0.113.7:2"];
+        let mut games = [5, 6].map(|i| game(i, neighbours[i as usize - 5]));
+        games[0].find.local_v4 = Some("192.168.1.8:1".parse().unwrap());
+        let [c, d] = &mut games;
+        c.ask(&mut server, now);
+        d.ask(&mut server, now);
+        now += SETTLE;
+        let for_d = matched(&server.update(now), d).unwrap();
+        let home = SocketAddr::V4(c.find.local_v4.unwrap());
+        assert_eq!(for_d.addresses, [home, c.address]);
+    }
+}

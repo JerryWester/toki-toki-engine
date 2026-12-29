@@ -13,7 +13,7 @@ use glam::Vec3;
 use toki_formats::png;
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
-use toki_render::menu::Page;
+use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
@@ -24,10 +24,13 @@ use crate::modes::ModeMenu;
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
+use crate::quick_match;
 use crate::select::{self, Fighter, SelectMenu};
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
+
+const SEARCHING: &str = "Searching for an opponent.";
 
 /// Frames after which nothing in the menu moves any more.
 const SETTLED: u32 = 60;
@@ -44,6 +47,7 @@ after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
+--quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select, with presses as in --menu.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights. --supers N,N gives the first one these
 supers, by the numbers in their file names. --match HEALTH gives the battle its beginning and end,
@@ -69,6 +73,8 @@ struct Options {
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
     modes: Vec<(Vec<Press>, u32)>,
+    /// The select screens of a quick match.
+    is_quick: bool,
     /// The same for the character and stage select.
     selects: Vec<(Vec<select::Press>, u32)>,
 }
@@ -151,6 +157,7 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.selects.iter().enumerate() {
         let mut menu = SelectMenu::new(roster.clone());
+        menu.reopen(!o.is_quick);
         renderer.set_preview(None);
         let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
             for _ in 0..=frames {
@@ -166,7 +173,13 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
             view = match menu.press(*press) {
                 Some(chosen) => {
                     log::info!("chose {chosen:?}");
-                    (None, None)
+                    match o.is_quick {
+                        true => {
+                            let page = quick_match::waiting(SEARCHING, Some(Hint::Leave));
+                            (Some(menu.view()), Some(page))
+                        }
+                        false => (None, None),
+                    }
                 }
                 None => (Some(menu.view()), menu.page()),
             };
@@ -203,7 +216,7 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.modes.iter().enumerate() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(crate::modes::DEFAULT_SERVER.to_owned());
         let mut run = |page: Option<Page>, frames: u32| {
             for _ in 0..=frames {
                 renderer.set_menu(page.clone(), seconds);
@@ -270,6 +283,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
+        is_quick: false,
         selects: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -302,7 +316,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, menu_press);
                 o.modes = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
-            "--select" => {
+            "--select" | "--quick" => {
+                o.is_quick = arg == "--quick";
                 let menu = |text| presses(text, select_press);
                 o.selects = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }

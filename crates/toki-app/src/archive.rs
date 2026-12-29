@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use toki_formats::cpk::{CpkReader, CpkToc};
+use toki_sim::StateHasher;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -43,6 +44,17 @@ impl Archive {
             }
         };
         Ok(Self { file, toc })
+    }
+
+    /// Differs for archives with other files in them.
+    pub fn checksum(&self) -> u64 {
+        let mut hash = StateHasher::default();
+        for entry in &self.toc.entries {
+            hash.write(entry.path.as_bytes());
+            hash.write(&entry.stored_size.to_le_bytes());
+            hash.write(&entry.extract_size.to_le_bytes());
+        }
+        hash.finish()
     }
 
     pub fn has(&self, path: &str) -> bool {

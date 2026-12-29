@@ -13,6 +13,11 @@ serde.workspace = true
 toki-sim.workspace = true
 web-time.workspace = true
 
+# A browser has no UDP sockets.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom.workspace = true
+toki-matchmaker.workspace = true
+
 # GGRS reads the browser's clock and random numbers.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 ggrs = { workspace = true, features = ["wasm-bindgen"] }

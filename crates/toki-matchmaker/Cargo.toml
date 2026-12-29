@@ -1,0 +1,14 @@
+[package]
+name = "toki-matchmaker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Brings two players of an online quick match together"
+
+[dependencies]
+bincode.workspace = true
+env_logger.workspace = true
+getrandom.workspace = true
+log.workspace = true
+serde.workspace = true
+socket2.workspace = true
