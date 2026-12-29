@@ -152,6 +152,13 @@ impl Form {
         )
     }
 
+    /// `MobAction::vf21`, function 0x16 (0x1400fd80e): actions give no stamina
+    /// in Kaioken. Unlike in [`Form::lives_on_stamina`], they do in the other
+    /// forms, such as Super Saiyan Blue Kaioken.
+    fn is_kaioken(&self) -> bool {
+        matches!(self.kind, 0x04..=0x06)
+    }
+
     /// Those that live on ki end without it.
     fn lives_on_ki(&self) -> bool {
         matches!(self.kind, 0x18 | 0x19)
@@ -233,6 +240,16 @@ impl Fighter {
 
     pub(crate) fn form_stops_recovery(&self) -> bool {
         self.form().is_some_and(Form::lives_on_stamina)
+    }
+
+    /// Function 0x16 of an action with a negative amount gives stamina. What
+    /// buffs and Super Souls give does not come through here, and works in
+    /// Kaioken too (0x140062be0).
+    pub(crate) fn gain_stamina_from_action(&mut self, amount: f32) {
+        let is_kaioken = self.form().is_some_and(Form::is_kaioken);
+        if !is_kaioken && self.stats.stamina_regen_move > 0.0 {
+            self.stamina = (self.stamina + amount).min(self.max_stamina);
+        }
     }
 
     /// Function 0x0d of an action: the transformation of the skill that plays,
@@ -822,6 +839,30 @@ mod tests {
         wait(&mut w, 30);
         assert!(w.fighters[0].form().is_some());
         assert!(w.fighters[0].stamina > 0.0);
+    }
+
+    #[test]
+    fn actions_give_no_stamina_in_kaioken_but_items_do() {
+        let gained = |kind| {
+            let mut w = world(kind);
+            enter(&mut w, kind, 0);
+            w.fighters[0].stamina = 50.0;
+            w.fighters[0].gain_stamina_from_action(20.0);
+            w.fighters[0].stamina - 50.0
+        };
+        for (kind, amount) in [(4, 0.0), (5, 0.0), (6, 0.0), (0x14, 20.0), (0, 20.0)] {
+            assert_eq!(gained(kind), amount, "kind {kind:#x}");
+        }
+
+        let mut w = world(4);
+        w.fighters[0].stamina = 50.0;
+        let gain = item(effect_kind::STAMINA, ALWAYS, -1, 0.5);
+        enter_with(&mut w, [gain, None]);
+        enter(&mut w, 4, 0);
+        assert_eq!(w.fighters[0].form().map(Form::kind), Some(4));
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].form().map(Form::kind), Some(4));
+        assert!(w.fighters[0].stamina > 50.0);
     }
 
     /// An item with one effect.
