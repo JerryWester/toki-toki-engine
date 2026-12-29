@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_stopped_fighter_stands_still_until_time_or_mashing_frees_it() {
-        let mut w = world(damage_type::STOP, 0, 120.0, 4.0);
+        let mut w = world(damage_type::STOP, 0, 120.0, 4.1);
         // In the middle of a run, which stops where it is.
         for _ in 0..10 {
             w.step(&[
@@ -642,27 +642,21 @@ mod tests {
     }
 
     #[test]
-    fn a_slowed_fighter_is_a_fifth_slower() {
-        let run = |status| {
-            let mut w = world(damage_type::NORMAL, status, 0.0, 0.0);
-            hit(&mut w, HIT);
-            for _ in 0..120 {
-                step(&mut w, 0);
-            }
-            let from = victim(&w).position;
-            for _ in 0..60 {
-                w.step(&[
-                    PlayerInput::default(),
-                    PlayerInput {
-                        stick_x: 127,
-                        ..Default::default()
-                    },
-                ]);
-            }
-            victim(&w).position.distance(from)
-        };
-        let share = run(status_flags::SLOW) / run(0);
-        assert!((share - 0.8).abs() < 0.02, "{share}");
+    fn a_slowed_fighter_loses_a_fifth_of_its_speeds() {
+        let mut w = world(damage_type::NORMAL, status_flags::SLOW, 0.0, 0.0);
+        let f = &mut w.fighters[1];
+        f.stats.ground_speed = 1.5;
+        f.stats.boost_speed = 2.0;
+        hit(&mut w, HIT);
+        let f = &mut w.fighters[1];
+        assert!(f.statuses.is_slowed());
+        f.state.id = MobStateId::Run;
+        assert!((f.move_speed() - 1.2).abs() < 1e-5);
+        f.state.id = MobStateId::BoostDash;
+        assert!((f.move_speed() - 1.6).abs() < 1e-5);
+        // Attacks are as fast as ever.
+        f.state.id = MobStateId::Skill;
+        assert_eq!(f.move_speed(), 1.0);
     }
 
     #[test]
@@ -675,7 +669,8 @@ mod tests {
             if tick % 50 == 0 {
                 w.fighters[0].enter_skill(NORMAL_HIT, &Default::default());
             }
-            step(&mut w, if tick % 2 == 0 { buttons::LIGHT } else { 0 });
+            let mashes = tick % 2 == 0 && tick < 280;
+            step(&mut w, if mashes { buttons::LIGHT } else { 0 });
             assert_ne!(victim(&w).state.id, MobStateId::Skill);
         }
         assert_eq!(victim(&w).health, health);

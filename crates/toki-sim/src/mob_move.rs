@@ -539,6 +539,9 @@ impl Fighter {
         /// Ki for every frame: spent, or given if negative.
         const KI: u16 = 0x04;
         const TURN_AROUND: u16 = 0x07;
+        /// The transformation of the skill that plays, and the end of it.
+        const TRANSFORM: u16 = 0x0d;
+        const REVERT: u16 = 0x0e;
         const SET_GRAB_STUN: u16 = 0x0b;
         /// Stamina for every frame: taken, or given if negative.
         const STAMINA: u16 = 0x16;
@@ -603,6 +606,8 @@ impl Fighter {
                         .apply_damage(&mut self.health, amount, 0.0, false);
                 }
             }
+            TRANSFORM if starting => self.transform(),
+            REVERT if starting => self.revert_form(),
             SKILL_POWER_UP if starting => {
                 let slot = usize::try_from(self.mob_action.active_skill_slot());
                 let info = slot.map(|i| self.mob_action.bac().skill_info.get(i));
@@ -905,7 +910,7 @@ impl Fighter {
 
     /// The fighter's own speed for the movement items of its action
     /// (`Mob::ApplyMovement`, 0x1400d2470). Attacks move everyone alike.
-    fn move_speed(&self) -> f32 {
+    pub(crate) fn move_speed(&self) -> f32 {
         let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
         match self.state.id {
             MobStateId::Run if !self.in_air() => self.slowed(|s| s.ground_speed),
@@ -928,8 +933,7 @@ impl Fighter {
         if rate == 0.0 {
             return now;
         }
-        let base = self.buffs().map_or(now, |b| speed(b.base()));
-        (now + base * rate).max(0.0)
+        (now + speed(&self.base_stats()) * rate).max(0.0)
     }
 
     /// `Mob::Move` for one item.

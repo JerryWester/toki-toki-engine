@@ -197,8 +197,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 
 ## Tier 3: needs most of Tier 2
 
-- **2H. Transformations** (needs 2B-1 and 2F): awoken skills, part swaps, stat
-  changes, auras, and guard dash and guard run (states 0x0b and 0x0c), which
+- **2H. Transformations**: in, see `PLACEHOLDERS.md` 1.11 for what is left. Of these
+  the largest are the guard dash and guard run (states 0x0b and 0x0c), which
   only the running transformation of kind 11 has.
 - **3E. Online 1v1, full battles** (needs 2B-3 and 3A): try it between
   two real machines early, since that needs nothing new. Then rematches

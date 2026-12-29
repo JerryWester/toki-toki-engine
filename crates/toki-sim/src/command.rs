@@ -179,6 +179,9 @@ pub struct BcmSet {
     /// names the same address `g_mob_level_thresholds`, which these values
     /// do not support.
     pub skill_bac_base: [i32; 9],
+    /// What replaces this set while the awoken skill has the fighter
+    /// transformed. Most have none.
+    pub form: Option<Arc<BcmSet>>,
 }
 
 impl Default for BcmSet {
@@ -187,6 +190,7 @@ impl Default for BcmSet {
             base: None,
             skills: Default::default(),
             skill_bac_base: SKILL_BAC_BASE,
+            form: None,
         }
     }
 }
@@ -197,6 +201,17 @@ impl BcmSet {
             base: Some(base),
             ..Default::default()
         }
+    }
+
+    /// Adds the character's commands for the time that its awoken skill has it
+    /// transformed. Everything else has to be in the set already.
+    pub fn set_form_commands(&mut self, base: BcmFile) {
+        self.form = Some(Arc::new(Self {
+            base: Some(base),
+            skills: self.skills.clone(),
+            skill_bac_base: self.skill_bac_base,
+            form: None,
+        }));
     }
 
     pub fn file(&self, slot: BcmSlot) -> Option<&BcmFile> {
@@ -675,6 +690,16 @@ impl Command {
     pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
         self.bcm = bcm;
         self.reset_bcm_state();
+    }
+
+    /// `SetBaseBcm` (0x1401f7ba0): other commands of the character, in the
+    /// middle of a battle. The skills have to be the same.
+    pub(crate) fn swap_base(&mut self, bcm: Arc<BcmSet>) {
+        self.bcm = bcm;
+        // The game goes on in the old file, which a combo cannot do here.
+        if self.cur_slot == Some(BcmSlot::Base) {
+            self.reset_bcm_state();
+        }
     }
 
     // ------------------------------------------------------------------

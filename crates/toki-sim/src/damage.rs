@@ -932,7 +932,7 @@ impl Fighter {
 
     /// Whether passive stamina regeneration runs this tick (`Mob::Func0EA5A0`).
     fn can_regen_stamina(&self) -> bool {
-        if self.stats.ko || self.state.id.is_guard_state() {
+        if self.stats.ko || self.state.id.is_guard_state() || self.form_stops_recovery() {
             return false;
         }
         if matches!(

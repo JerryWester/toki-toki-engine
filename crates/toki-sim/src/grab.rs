@@ -932,6 +932,8 @@ mod tests {
             stamina_cost: 0,
             ki_limit: 0,
             health_rate_bits: 0,
+            form_stage: 0,
+            form: -1,
             extra_flags: 0,
             model: 0,
         };
@@ -960,6 +962,8 @@ mod tests {
             stamina_cost: 0,
             ki_limit: 0,
             health_rate_bits: 0,
+            form_stage: 0,
+            form: -1,
             extra_flags: 0,
             model: 0,
         };

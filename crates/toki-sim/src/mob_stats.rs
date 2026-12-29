@@ -351,6 +351,7 @@ impl Checksum for MobStats {
             boost_speed,
             boost_start_speed,
             buff_time,
+            // Set for the whole battle, and only counts together with `Form`.
         } = self;
         // Recordings made before buffs existed still match.
         if *buff_time != 1.0 {

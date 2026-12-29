@@ -41,7 +41,7 @@ use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::power_up::PowerUps;
-use toki_formats::skill::SkillAsset;
+use toki_formats::skill::{AwokenNames, SkillAsset, Transformation};
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
@@ -267,6 +267,8 @@ pub mod functions {
 pub struct SkillInfo {
     /// The name to show for it.
     pub name: String,
+    /// The names of an awoken skill's stages, for the skill palette.
+    pub awoken_names: Option<AwokenNames>,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
     /// A ki blast that shows an effect while its button is held.
@@ -280,6 +282,8 @@ pub struct SkillInfo {
     pub ai_kind: i16,
     /// The power-up that it gives (`toki_formats::power_up`).
     pub power_up: Option<i32>,
+    /// What it turns its user into.
+    pub transformation: Option<Transformation>,
     pub script: Option<Arc<AiRules>>,
     /// Its animations were made for this character alone
     /// (`SkillDef::own_ean`).
@@ -326,6 +330,9 @@ pub struct BacSet {
     pub common_shots: Option<Arc<ShotBank>>,
     /// Everything that skills can do to their user's stats.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// What replaces this set while the awoken skill has the fighter
+    /// transformed. Most have none.
+    pub form: Option<Arc<BacSet>>,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -354,6 +361,7 @@ impl Default for BacSet {
             skill_shots: Default::default(),
             common_shots: None,
             power_ups: None,
+            form: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
@@ -375,6 +383,7 @@ impl BacSet {
         self.skill_cameras[index] = skill.cam_ean.as_ref().map(CameraBank::from_ean);
         self.skill_info[index] = Some(SkillInfo {
             name: skill.display_name().to_owned(),
+            awoken_names: skill.awoken_names.clone(),
             is_ki_blast: skill.is_ki_blast,
             has_hold_effect: skill.has_hold_effect,
             number: i32::from(skill.def.spec.number),
@@ -383,6 +392,7 @@ impl BacSet {
             ai_ranges: skill.def.spec.ai_ranges,
             ai_kind: skill.def.spec.ai_kind,
             power_up: skill.def.spec.power_up,
+            transformation: skill.def.spec.transformation,
             script: skill.bas.clone().map(Arc::new),
             own_anims: skill.def.own_ean,
         });
@@ -395,6 +405,16 @@ impl BacSet {
                 bdm: skill.shot_bdm.clone(),
             })
         });
+    }
+
+    /// Adds the character's actions for the time that its awoken skill has it
+    /// transformed. They stand in the place of its own file, so everything
+    /// else has to be in the set already.
+    pub fn set_form_actions(&mut self, actions: BacFile) {
+        let mut form = self.clone();
+        form.slots[slot::CHARA] = Some(actions);
+        form.form = None;
+        self.form = Some(Arc::new(form));
     }
 
     /// Everyone's shots.
@@ -632,6 +652,8 @@ pub struct MobAction {
     /// Borrowed `BacSet` while playing another fighter's throw-victim actions
     /// (`MobAction::m_borrowedSet0a0` during `LockSkillDamage`).
     borrowed_bac: Option<Arc<BacSet>>,
+    /// The files from the next action on, if they are others.
+    next_bac: Option<Arc<BacSet>>,
     action_id: i32,                        // m_actionIdB8
     prev_action_id: i32,                   // m_prevActionIdBC
     entry: Option<(u8, u16)>,              // m_curBacFileB0 / m_curBacEntryC0
@@ -957,6 +979,7 @@ impl MobAction {
         Self {
             bac,
             borrowed_bac: None,
+            next_bac: None,
             action_id: -1,
             prev_action_id: -1,
             entry: None,
@@ -1039,8 +1062,20 @@ impl MobAction {
         None
     }
 
+    /// The fighter's files, in which its next action is looked up.
     pub fn bac(&self) -> &Arc<BacSet> {
-        &self.bac
+        self.next_bac.as_ref().unwrap_or(&self.bac)
+    }
+
+    /// Other files for the actions to come. The current one goes on in its
+    /// own file, as in the game.
+    pub(crate) fn swap_bac(&mut self, bac: Arc<BacSet>) {
+        self.next_bac = Some(bac);
+    }
+
+    /// Where an action that starts now is looked up.
+    fn next_active_bac(&self) -> &Arc<BacSet> {
+        self.borrowed_bac.as_ref().unwrap_or(self.bac())
     }
 
     /// The `BacSet` currently resolving actions and animation clips: the
@@ -1180,6 +1215,9 @@ impl MobAction {
                 Some(self.local_anim_frame(i, a, cur))
             })
             .flatten();
+        if let Some(bac) = self.next_bac.take() {
+            self.bac = bac;
+        }
         self.reset();
         self.starts = self.starts.wrapping_add(1);
         self.prev_action_id = prev;
@@ -1898,13 +1936,13 @@ impl MobAction {
 
     /// `HasActionEntry` (0x1400ef470): some loaded BAC holds `action_id`.
     pub fn has_action(&self, action_id: i32) -> bool {
-        self.active_bac().resolve(action_id).is_some()
+        self.next_active_bac().resolve(action_id).is_some()
     }
 
     /// `HasType0EFlag2`: `action_id` picks its ground or air version without
     /// looking at the target.
     pub fn ignores_target_height(&self, action_id: i32) -> bool {
-        let bac = self.active_bac();
+        let bac = self.next_active_bac();
         let Some(entry) = bac.resolve(action_id).and_then(|at| bac.entry(at)) else {
             return false;
         };
@@ -2234,6 +2272,7 @@ impl Checksum for MobAction {
         let Self {
             bac: _, // static data
             borrowed_bac,
+            next_bac,
             action_id,
             prev_action_id,
             entry,
@@ -2303,6 +2342,10 @@ impl Checksum for MobAction {
         holding.checksum(h);
         shift.checksum(h);
         borrowed_bac.is_some().checksum(h);
+        // Only while it waits, so that fighters without a form hash as before.
+        if next_bac.is_some() {
+            true.checksum(h);
+        }
         action_id.checksum(h);
         prev_action_id.checksum(h);
         entry.map(|(s, i)| (s as u32) << 16 | i as u32).checksum(h);

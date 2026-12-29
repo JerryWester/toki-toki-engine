@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::png;
+use toki_formats::skill::OtherSkills;
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
 use toki_render::menu::{Hint, Page};
@@ -50,7 +51,7 @@ shows the character and stage select instead, after these presses: as above, q a
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select, with presses as in --menu.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights. --supers N,N gives the first one these
-supers, by the numbers in their file names. --match HEALTH gives the battle its beginning and end,
+supers, by the numbers in their file names, and --awoken N this awoken skill. --match HEALTH gives the battle its beginning and end,
 and the target that share of its health. The ticks then also count while time stands still after a KO.
 --cpu 1 does so too, and has the computer play the target as in an offline battle; --cpu 2 has it play both.";
 
@@ -61,7 +62,8 @@ struct Options {
     ticks: Vec<u64>,
     stage: String,
     fighters: Vec<Fighter>,
-    supers: Vec<i16>,
+    supers: String,
+    awoken: String,
     size: (u32, u32),
     distance: Option<f32>,
     height: Option<f32>,
@@ -274,7 +276,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         ticks: Vec::new(),
         stage: DEFAULT_STAGE.to_owned(),
         fighters: stage_loader::default_fighters(),
-        supers: Vec::new(),
+        supers: String::new(),
+        awoken: String::new(),
         size: (1280, 720),
         distance: None,
         height: None,
@@ -304,7 +307,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--height" => o.height = Some(value.parse()?),
             "--cpu" => o.cpus = value.parse()?,
             "--match" => o.health = Some(value.parse()?),
-            "--supers" => o.supers = select::supers(&value)?,
+            "--supers" => o.supers = value,
+            "--awoken" => o.awoken = value,
             "--fighters" => {
                 o.fighters = value.split(',').map(fighter).collect::<Result<_, _>>()?;
             }
@@ -454,7 +458,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let mut o = o;
     if let Some(player) = o.fighters.first_mut() {
-        player.supers = std::mem::take(&mut o.supers);
+        player.others = OtherSkills::parse(&o.supers, &o.awoken)?;
     }
     let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
 

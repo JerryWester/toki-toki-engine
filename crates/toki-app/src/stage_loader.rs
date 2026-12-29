@@ -306,7 +306,7 @@ impl<'a> SkillList<'a> {
 
     fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, fighter: &Fighter) {
         let (models, preset) = (self.chara_model, fighter.preset as i16);
-        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &fighter.supers) {
+        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &fighter.others) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
     }
@@ -500,10 +500,12 @@ fn add_portraits(
             continue;
         };
         let path = CharaImages::texture_path(&chara.code);
+        let kinds = chara.form_kinds();
+        let ids = (cms_id, chara.costume);
         let added = cpk
             .read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|emb| art.read_portrait(*fighter_id, &images, (cms_id, chara.costume), &emb));
+            .and_then(|emb| art.read_portrait(*fighter_id, &images, ids, kinds, &emb));
         if let Err(e) = added {
             log::warn!("{path}: {e}");
         }
@@ -618,7 +620,10 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
     let skills = || chara.skills.iter().flatten();
     let bacs = [&chara.bac, &chara.cmn_bac].into_iter();
-    for bac in bacs.chain(skills().map(|s| &s.bac)).flatten() {
+    for bac in bacs
+        .chain(skills().flat_map(|s| [&s.bac, &s.form_bac]))
+        .flatten()
+    {
         let items = bac.entries.iter().flat_map(|e| &e.types);
         for item in items {
             if let BacTypeItems::Effect(effects) = item {
