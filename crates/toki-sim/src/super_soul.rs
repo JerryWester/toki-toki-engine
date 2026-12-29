@@ -171,7 +171,8 @@ fn is_about(effect: &SoulEffect, number: Option<i32>) -> bool {
 ///
 /// By that, only one of the two hits of a "Blazing Attack" would count: they
 /// are about 100 ticks apart, and SSG Vegeta's Super Soul (443) waits for 150.
-/// Jerry knows both to count in the game, so for it there is no pause.
+/// Both do count in the game at high frame rates, which upset its timer. Jerry
+/// chose to keep that here, so for it there is no pause.
 fn skill_hit_pause(effect: &SoulEffect, number: Option<i32>) -> Option<i32> {
     let names = |n: &i32| effect.values.iter().any(|v| *v as i32 == *n);
     if number.is_some_and(|n| BLAZING_ATTACKS.contains(&n) && names(&n)) {
