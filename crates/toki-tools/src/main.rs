@@ -67,8 +67,8 @@ use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
-    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset,
-    SkillNames, SkillOwner,
+    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, FormSkillSet, OtherSkills, SLOT_COUNT,
+    SkillAsset, SkillNames, SkillOwner,
 };
 use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
@@ -2039,6 +2039,17 @@ fn load_skills(
     costume: u32,
     others: &OtherSkills,
 ) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
+    load_skill_set(cpk, code, costume, 0, others)
+}
+
+/// The skills of one of the costume's sets, by slot.
+fn load_skill_set(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    costume: u32,
+    preset: i16,
+    others: &OtherSkills,
+) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
     let mut skills = Default::default();
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
     let cms = cpk.read(CHARA_MODEL_PATH)?;
@@ -2047,6 +2058,7 @@ fn load_skills(
         return Ok(skills);
     };
     let owner = SkillOwner {
+        preset,
         others,
         ..SkillOwner::new(model.id, code, costume, &bcs)
     };
@@ -2470,7 +2482,10 @@ fn load_fighter(
         let model = chara_model_spec(&cms, &code)?.ok_or("no such character")?;
         // Without a skill set it keeps the skills of the user.
         let skills = match form.skill_set {
-            Some(_) => load_skills(cpk, &code, form.part_set, &OtherSkills::NONE)?,
+            Some(FormSkillSet::Other(set)) => {
+                load_skill_set(cpk, &code, form.part_set, set, &OtherSkills::NONE)?
+            }
+            Some(FormSkillSet::User(set)) => load_skill_set(cpk, user, 0, set, &OtherSkills::NONE)?,
             None => load_skills(cpk, user, 0, &others)?,
         };
         let (bcm, bac) = load_moves(cpk, &code, skills)?;
