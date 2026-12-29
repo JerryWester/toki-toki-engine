@@ -47,6 +47,7 @@ pub mod scenario;
 pub mod scouter;
 pub mod script;
 pub mod shot;
+pub mod skill_level;
 pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;

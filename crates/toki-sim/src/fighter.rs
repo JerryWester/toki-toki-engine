@@ -30,6 +30,7 @@ use crate::mob_stats::{
 use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
+use crate::skill_level::SkillLevels;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
@@ -100,6 +101,8 @@ pub struct Fighter {
     /// The skills used in this battle, by slot and number
     /// (`Core::BtlStatsRecord::GetSkills`).
     pub(crate) used_skills: Vec<(i32, i32)>,
+    /// What skills have gained from others in this battle.
+    pub skill_levels: SkillLevels,
     /// `Mob` state machine (`Mob +0x15c0` and the share states).
     pub state: MobShareState,
     /// `Mob +0x54 & 0x10`: in the air (flying) rather than on the ground.
@@ -257,6 +260,7 @@ pub(crate) struct FighterMobView<'a> {
     target_air_damage: bool,
     target_health: Option<f32>,
     used_skills: &'a [(i32, i32)],
+    skill_levels: &'a SkillLevels,
     state: i32,
     /// The playing action as a share-state id (see `BacSet::share_base`).
     share_action: i32,
@@ -428,11 +432,15 @@ impl CommandMob for FighterMobView<'_> {
             return false;
         }
         let skill_slot = slot.skill_index().map_or(-1, |i| i as i32);
-        // Another ki blast has to wait until the last one of its size is gone.
-        const ONE_OF_A_SIZE: u16 = 3;
+        let skill = self.skill_of(slot);
+        if !self.skill_levels.allow(resolved, skill) {
+            return false;
+        }
+        // The next clock has another size than those that are set.
+        let sets_clocks = resolved.special() == BcmEntry::SETS_CLOCKS;
         if resolved.cancel_flags & 0x100_0000 == 0
-            && resolved.aux_22[6] == ONE_OF_A_SIZE
-            && self.shooting.has_live_like(resolved.bac_id)
+            && sets_clocks
+            && self.shooting.has_clock_like(skill_slot, resolved.bac_id)
         {
             return false;
         }
@@ -450,7 +458,7 @@ impl CommandMob for FighterMobView<'_> {
             hit_guarded: self.hit_guarded,
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
-            is_used: (self.skill_of(slot))
+            is_used: skill
                 .is_some_and(|skill| self.used_skills.contains(&(skill_slot, skill.number))),
             stamina_broken: self.stamina_broken,
             hit_by_skill: self.shooting.links.contains(&skill_slot),
@@ -462,9 +470,13 @@ impl CommandMob for FighterMobView<'_> {
                 && self
                     .action
                     .is_in_cancel_window(COUNTER_WINDOW, self.action.frame() >> 16),
-            shot_live: self.shooting.has_live(skill_slot),
+            shot_live: if sets_clocks {
+                self.shooting.clocks_ready(skill_slot) >= self.skill_levels.clocks(skill)
+            } else {
+                self.shooting.has_live(skill_slot)
+            },
             ki_blast_ready: self.shooting.ready,
-            form: FormContext::new(self.form, resolved, self.skill_of(slot)),
+            form: FormContext::new(self.form, resolved, skill),
         };
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
@@ -554,6 +566,7 @@ impl Fighter {
             target_air_damage: false,
             target_health: None,
             used_skills: Vec::new(),
+            skill_levels: SkillLevels::default(),
             state: MobShareState::default(),
             airborne: false,
             air_lock: false,
@@ -676,6 +689,7 @@ impl Fighter {
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             used_skills: &self.used_skills,
+            skill_levels: &self.skill_levels,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -787,6 +801,7 @@ impl Fighter {
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
             used_skills: &self.used_skills,
+            skill_levels: &self.skill_levels,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -1110,6 +1125,7 @@ impl Checksum for Fighter {
             target_air_damage,
             target_health,
             used_skills,
+            skill_levels,
             state,
             airborne,
             air_lock,
@@ -1188,6 +1204,7 @@ impl Checksum for Fighter {
             slot.checksum(h);
             number.checksum(h);
         }
+        skill_levels.checksum(h);
         state.checksum(h);
         airborne.checksum(h);
         air_lock.checksum(h);

@@ -27,6 +27,7 @@ use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
 use crate::shot::ShotTime;
+use crate::skill_level::LevelChange;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::taunt::Taunt;
 use crate::terrain::Terrain;
@@ -569,6 +570,9 @@ impl Fighter {
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
         /// The power-up of this number.
         const POWER_UP: u16 = 0x4c;
+        /// Raises the level of a skill, or clears it: its number and category,
+        /// by how much, and whether to clear it.
+        const SKILL_LEVEL: u16 = 0x4e;
         const IGNORE_HIT_CODE: u16 = 0x63;
         let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
@@ -656,6 +660,14 @@ impl Fighter {
                 {
                     self.start_power_up(id);
                 }
+            }
+            SKILL_LEVEL if starting => {
+                let [number, category, amount, clear, _] = item.params.map(|p| p as i32);
+                self.skill_levels.change(LevelChange {
+                    number,
+                    category,
+                    amount: (clear == 0).then_some(amount),
+                });
             }
             POWER_UP if starting => self.start_power_up(item.params[0] as i32),
             SET_HEAVY_MASS => match trigger {

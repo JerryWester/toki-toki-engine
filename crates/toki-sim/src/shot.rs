@@ -19,7 +19,7 @@
 //! `#FMP` files (row `CheckWaterSurface`): not the invisible walls.
 //!
 //! Not modeled: shots of skills the fighter does not have equipped,
-//! screen effects, skill levels, skills that reflect or counter shots, the
+//! screen effects, skills that reflect or counter shots, the
 //! effect volumes (item type 14), water, and the smaller or larger range
 //! of some modes. See `docs/PLACEHOLDERS.md`.
 
@@ -43,6 +43,7 @@ use crate::fighter::{Fighter, Team};
 use crate::hit::{BodyPart, HitShape, NO_TARGET, layer};
 use crate::mob_state::MobStateId;
 use crate::pose::SLOT_CHEST;
+use crate::skill_level::LevelChange;
 use crate::stage_mesh::Surface;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIXED_DT, math};
@@ -151,6 +152,15 @@ pub(crate) struct ShotTime {
     pub by_speed: bool,
 }
 
+/// What commands ask about a shot that is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveShot {
+    pub skill_slot: i32,
+    /// The entry of its `.bsa` file that it plays.
+    pub entry: usize,
+    pub in_list: bool,
+}
+
 /// What a fighter keeps about its shots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Shooting {
@@ -161,8 +171,8 @@ pub(crate) struct Shooting {
     /// Skill slots whose hits landed or were held off since the action began
     /// (`Mob +0x1d40`).
     pub links: Vec<i32>,
-    /// Skill slot and `.bsa` entry of its listed shots, one tick ago.
-    pub live: Vec<(i32, usize)>,
+    /// Its shots, one tick ago.
+    pub live: Vec<LiveShot>,
     /// `Mob +0x54 & 0x80000000`: a shot got as near as its file asks.
     pub near: bool,
     /// `Mob +0x54 & 0x40000000`: the action has caught a shot.
@@ -195,19 +205,25 @@ impl Shooting {
 
     /// Whether a shot of the skill in `slot` is still under way.
     pub fn has_live(&self, slot: i32) -> bool {
-        self.live.iter().any(|&(s, _)| s == slot)
+        self.live.iter().any(|s| s.in_list && s.skill_slot == slot)
     }
 
-    /// `Mob::vf57`: whether a shot as large as the ones of `bac_id` is.
-    /// Fighters have ki blasts of three sizes, by entry of `CMN.bsa`.
-    pub fn has_live_like(&self, bac_id: i16) -> bool {
+    /// `Mob::vf57`: whether a clock of Temporal Holy Ray is set that is as large
+    /// as the one that action `bac_id` sets. There are three sizes.
+    pub fn has_clock_like(&self, slot: i32, bac_id: i16) -> bool {
         let entries = match bac_id % 100 {
             60 | 65 => 201..=212,
             30 | 35 => 101..=112,
             0 | 5 => 1..=12,
             _ => return false,
         };
-        self.live.iter().any(|(_, entry)| entries.contains(entry))
+        (self.live.iter()).any(|s| s.skill_slot == slot && entries.contains(&s.entry))
+    }
+
+    /// The rays of the clocks that wait to be fired.
+    pub fn clocks_ready(&self, slot: i32) -> usize {
+        let waits = |s: &&LiveShot| s.skill_slot == slot && (21..=32).contains(&s.entry);
+        self.live.iter().filter(waits).count()
     }
 }
 
@@ -1490,6 +1506,20 @@ impl Shot {
                         }
                     }
                 }
+                BsaItems::Level(items) => {
+                    for l in items
+                        .iter()
+                        .filter(|l| self.is_due(l.frames.first, l.frames.last, true))
+                        .map(|l| &l.item)
+                    {
+                        let owner = &mut scene.world.fighters[self.owner];
+                        owner.skill_levels.change(LevelChange {
+                            number: i32::from(l.id),
+                            category: i32::from(l.kind),
+                            amount: (l.clear == 0).then_some(i32::from(l.amount)),
+                        });
+                    }
+                }
                 BsaItems::Time(items) => {
                     for t in items
                         .iter()
@@ -1951,14 +1981,15 @@ impl BattleWorld {
         let (volumes, lost) = (scene.volumes, scene.lost);
         self.shots = shots;
         for (i, f) in self.fighters.iter_mut().enumerate() {
-            let listed = |s: &&Shot| s.owner == i && s.in_list && !s.is_over();
+            let own = |s: &&Shot| s.owner == i && !s.is_over();
             f.shooting.live.clear();
-            f.shooting.live.extend(
-                self.shots
-                    .iter()
-                    .filter(listed)
-                    .map(|s| (s.skill_slot, s.entry)),
-            );
+            f.shooting
+                .live
+                .extend(self.shots.iter().filter(own).map(|s| LiveShot {
+                    skill_slot: s.skill_slot,
+                    entry: s.entry,
+                    in_list: s.in_list,
+                }));
         }
         (volumes, lost)
     }
@@ -2201,9 +2232,15 @@ impl Checksum for Shooting {
         }
         links.checksum(h);
         live.len().checksum(h);
-        for (slot, entry) in live {
-            slot.checksum(h);
+        for LiveShot {
+            skill_slot,
+            entry,
+            in_list,
+        } in live
+        {
+            skill_slot.checksum(h);
             entry.checksum(h);
+            in_list.checksum(h);
         }
         near.checksum(h);
         caught.checksum(h);
@@ -2658,6 +2695,62 @@ mod tests {
                 "{func_type:#x} {params:?}"
             );
         }
+    }
+
+    /// "Power of Time": function 0x4e of an action, and items of a shot.
+    #[test]
+    fn actions_and_shots_raise_the_level_of_a_skill() {
+        use crate::mob_action::SkillInfo;
+        use toki_formats::bsa::BsaLevel;
+
+        let skill = SkillInfo {
+            number: 2270,
+            ..SkillInfo::default()
+        };
+        let mut bac = demo_bac();
+        let hdr = BacItemHeader {
+            start_time: 1,
+            duration: 3,
+            unk04: 0,
+            cond_flags: 0,
+        };
+        let function = |params| BacFunction {
+            hdr,
+            func_type: 0x4e,
+            unk0a: 0,
+            params,
+        };
+        let items = vec![
+            function([2270.0, 0.0, 2.0, 0.0, 0.0]),
+            function([2270.0, 1.0, 9.0, 0.0, 0.0]),
+        ];
+        bac.entries[BALL].types.push(BacTypeItems::Function(items));
+        let reset = vec![function([2270.0, 0.0, 0.0, 1.0, 0.0])];
+        bac.entries[PLAIN].types.push(BacTypeItems::Function(reset));
+        let mut bsa = demo_bsa();
+        let ball = bsa.entries[demo_shot::BALL].as_mut().unwrap();
+        ball.sections.push(BsaItems::Level(vec![Timed {
+            frames: BsaFrames { first: 2, last: 9 },
+            item: BsaLevel {
+                id: 2270,
+                kind: 0,
+                amount: 1,
+                clear: 0,
+                unk07: 0,
+            },
+        }]));
+        let mut set = demo_bac_set();
+        set.slots[slot::CHARA] = Some(bac);
+        set.set_common_shots(bsa, set.common_shots.as_ref().unwrap().bdm.clone());
+        let mut w = duel(60.0, [set, demo_bac_set()]);
+        act(&mut w, 0, BALL);
+        until(&mut w, |w| !w.shots.is_empty());
+        assert_eq!(w.fighters[0].skill_levels.of(&skill), 2);
+        ticks(&mut w, 8);
+        assert_eq!(w.fighters[0].skill_levels.of(&skill), 3);
+        act(&mut w, 0, PLAIN);
+        ticks(&mut w, 5);
+        assert_eq!(w.fighters[0].skill_levels.of(&skill), 0);
     }
 
     #[test]
