@@ -16,10 +16,11 @@ use crate::menu::{
     ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, FIELD, GLOW_DISC, GUIDE,
     Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT,
     PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE,
-    SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, TITLE, VALUE, WINDOW,
-    WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
+    SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, VALUE, WINDOW, WINDOW_SIZE,
+    WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
 };
 use crate::menu_motion::{Moment, Moves, TITLE_DISC, TITLE_LINE, TITLE_RING};
+use crate::title;
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
 /// as the hints do.
@@ -34,10 +35,8 @@ const EMBLEM: [f32; 2] = [119.0, 73.7];
 /// which of them is the fast one was measured in footage).
 const ARCS_QUARTER: f32 = 400.0 / 60.0;
 const TICKS_QUARTER: f32 = 800.0 / 60.0;
-/// The left top corner of the line "Options", its size, and its share of the
-/// picture's height.
-const TITLE_PLACE: Rect = [158.7, 47.3, 670.7, 99.3];
-const TITLE_SHARE: [f32; 2] = [52.0 / 160.0, 104.0 / 160.0];
+/// The left top corner of the title's picture ([`title::SIZE`]).
+const TITLE_PLACE: [f32; 2] = [158.7, 47.3];
 /// The page's name under it.
 const SUBTITLE: [f32; 2] = [167.3, 106.0];
 const SUBTITLE_SIZE: f32 = 19.0;
@@ -277,7 +276,7 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub kind: Kind,
-    /// The line at the top instead of the game's "Options".
+    /// The line at the top instead of "Options": one of [`crate::title`].
     pub title: Option<&'static str>,
     /// The page's name.
     pub subtitle: &'static str,
@@ -919,16 +918,6 @@ fn line(line: &str, [x, y]: [f32; 2], align: Align, size: f32, color: [f32; 4]) 
     }
 }
 
-/// The line at the top, where no picture shows it.
-pub(crate) fn title_text(title: &str) -> HudText {
-    let place = [SUBTITLE[0], 74.0];
-    HudText {
-        has_outline: true,
-        max_width: None,
-        ..line(title, place, Align::Left, 34.0, SELECTED[0])
-    }
-}
-
 /// The page's name.
 pub(crate) fn subtitle_text(name: &str) -> HudText {
     HudText {
@@ -954,12 +943,13 @@ pub(crate) fn guide_sprites(size: (u32, u32), has_art: bool) -> Vec<Sprite> {
     picture(GUIDE, &columns, &part(GUIDE_ROWS, [0.0, 1.0]), SIDE, size)
 }
 
-/// The emblem and, if `has_line`, the line "Options".
+/// The title with this texture and, with the game's art, the emblem.
 pub(crate) fn title_sprites(
     size: (u32, u32),
     seconds: f32,
     moment: Moment,
-    has_line: bool,
+    title: Option<usize>,
+    has_art: bool,
 ) -> Vec<Sprite> {
     let still = |texture, [x, y]: [f32; 2], length| {
         picture(texture, &around(x, length), &around(y, length), SIDE, size)
@@ -969,6 +959,21 @@ pub(crate) fn title_sprites(
         pose.sprites(&mut sprites, EMBLEM, SIDE, size);
         sprites
     };
+    let mut line = vec![];
+    if has_art {
+        line = still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0);
+    }
+    if let Some(texture) = title {
+        let [left, top] = TITLE_PLACE;
+        let [width, height] = title::SIZE;
+        let columns = part([left, left + width], [0.0, 1.0]);
+        let rows = part([top, top + height], [0.0, 1.0]);
+        line.extend(picture(texture, &columns, &rows, SIDE, size));
+    }
+    let line = grow(line, TITLE_LINE);
+    if !has_art {
+        return line;
+    }
     let arcs = ring(ARCS, 128.0, seconds / ARCS_QUARTER, size);
     let mut disc = still(GLOW_DISC, EMBLEM, 512.0);
     disc.extend(arcs);
@@ -980,14 +985,7 @@ pub(crate) fn title_sprites(
         ..sprite
     }));
     sprites.extend(grow(rings, TITLE_RING));
-    let mut line = still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0);
-    if has_line {
-        let [left, top, right, bottom] = TITLE_PLACE;
-        let columns = part([left, right], [0.0, 1.0]);
-        let rows = part([top, bottom], TITLE_SHARE);
-        line.extend(picture(TITLE, &columns, &rows, SIDE, size));
-    }
-    sprites.extend(grow(line, TITLE_LINE));
+    sprites.extend(line);
     sprites
 }
 

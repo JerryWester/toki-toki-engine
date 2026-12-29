@@ -7,14 +7,13 @@
 use toki_audio::battle::MenuSound;
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Kind, Options, Pushed, Row, Target, Value};
+use toki_render::title::MODE_SELECT;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 use crate::address::{self, Of, TYPING};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
-
-const TITLE: &str = "Mode Select";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -230,7 +229,7 @@ impl ModeMenu {
                 Page::Direct => Kind::Values,
                 _ => Kind::Pages,
             },
-            title: Some(TITLE),
+            title: Some(MODE_SELECT),
             subtitle: self.page.name(),
             rows: self.page.lines().iter().map(row).collect(),
             selected: self.selected,
