@@ -394,6 +394,8 @@ impl AnimBanks {
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
+    /// `CharaAsset::bone_scales`.
+    bone_scales: Vec<(usize, [f32; 3])>,
     bind_world: Vec<Mat4>,
     banks: AnimBanks,
     /// For characters with a tail.
@@ -646,6 +648,7 @@ impl CharaGpu {
                         tiles: m.tiles.to_vec(),
                         mirrored: false,
                         fighter: true,
+                        tint: d.tint,
                         anim: Default::default(),
                     };
                     GameDraw::new(
@@ -759,6 +762,7 @@ impl CharaGpu {
         Self {
             skeleton: asset.skeleton.clone(),
             inv_bind: asset.inv_bind.clone(),
+            bone_scales: asset.bone_scales.clone(),
             bind_world,
             banks: AnimBanks {
                 ean,
@@ -1153,6 +1157,7 @@ impl CharaGpu {
                     blended,
                     EanComposition::Direct,
                     &layers,
+                    &self.bone_scales,
                     chest.map(|i| (i, bend)),
                 )
             } else {

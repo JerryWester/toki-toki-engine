@@ -138,6 +138,9 @@ pub struct PhysicsPart {
 pub struct PartSet {
     /// Indexed by [`PartType`].
     pub parts: [Option<BcsPart>; 10],
+    /// Colours for all parts, over those that each has of its own. The file
+    /// has none: they are what the player chose for a created character.
+    pub colors: Vec<ColorSelector>,
 }
 
 impl PartSet {
@@ -150,6 +153,7 @@ impl PartSet {
         let part = |i: usize| over.parts[i].as_ref().or(self.parts[i].as_ref()).cloned();
         PartSet {
             parts: std::array::from_fn(part),
+            colors: self.colors.clone(),
         }
     }
 

@@ -1194,6 +1194,7 @@ pub fn apply_pose_to_skeleton(
     pose: &AnimationPose,
     composition: EanComposition,
     layers: &[PoseLayer],
+    scales: &[(usize, [f32; 3])],
     bend: Option<(usize, Quat)>,
 ) -> Vec<Mat4> {
     let mut local = Vec::with_capacity(esk.bones.len());
@@ -1254,6 +1255,14 @@ pub fn apply_pose_to_skeleton(
                 mix_channels(&mut local[i], shared, &from.transforms[at], 1.0);
             }
             mix_channels(&mut local[i], mask, v, layer.weight);
+        }
+    }
+    // `CharaResourceBase::vf58`: the body of a created character.
+    for &(bone, scale) in scales {
+        if let Some(t) = local.get_mut(bone) {
+            for (own, factor) in t.scale.iter_mut().zip(scale) {
+                *own *= factor;
+            }
         }
     }
     if let Some((bone, turn)) = bend
@@ -1451,7 +1460,7 @@ mod tests {
             let layer = layer.map(|(pose, weight, from)| PoseLayer { pose, weight, from });
             let layers = layer.as_slice();
             let how = EanComposition::Direct;
-            let skin = apply_pose_to_skeleton(&esk, &inv_bind, &body, how, layers, None);
+            let skin = apply_pose_to_skeleton(&esk, &inv_bind, &body, how, layers, &[], None);
             assert_eq!(skin[0].w_axis.y, 1.0);
             assert_eq!(skin[1].w_axis.y, 1.0);
             Quat::from_mat4(&skin[1]).to_axis_angle().1

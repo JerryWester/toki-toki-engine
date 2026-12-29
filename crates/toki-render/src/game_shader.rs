@@ -20,8 +20,9 @@
 //! - DynToon light (`g_vColor0-2_PS` = PS `c94-96`, `g_vParam3-5_PS` =
 //!   `c113-115`): `LightingInterface` only gives this source a colour for
 //!   added point lights (effects), so diffuse, rim and specular are black.
-//! - Colour customisation (`g_vColor7-11_PS` = `c101-105`): the
-//!   "no customisation" values of `DynToonRenderingUnitEmtc::SetShaderParameter`.
+//! - Colour customisation (`g_vColor7-11_PS` = `c101-105`): the colours of
+//!   [`DrawMaterial::tint`], or the "no customisation" values of
+//!   `DynToonRenderingUnitEmtc::SetShaderParameter`.
 //! - Fade (`g_vFadeMulti/Rim/Add_PS`): `EmShaderContext` defaults.
 //!
 //! Anything else keeps the default stored in the shader, or zero.
@@ -927,6 +928,8 @@ pub struct DrawMaterial {
     pub mirrored: bool,
     /// See [`MaterialState::fighter`].
     pub fighter: bool,
+    /// Colours of the player's choice, instead of those of the toon ramp.
+    pub tint: Option<toki_formats::chara::Tint>,
     /// Animated `.mat.ema` color/UV overrides.
     pub anim: MaterialAnimOverrides,
 }
@@ -1067,7 +1070,7 @@ impl GameDraw {
                 continue;
             };
             slots.push(Some(match technique.cbuffer(b) {
-                Some(cb) if !is_material_cbuffer(cb) => {
+                Some(cb) if !is_material_cbuffer(cb) && !has_tint(cb, &material) => {
                     let index =
                         *shared
                             .by_key
@@ -1469,7 +1472,7 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vParam8" if !frame.skin.is_empty() => v4(frame.sub_buffer.fresnel),
         "g_vParam9" if !frame.skin.is_empty() => v4(frame.sub_buffer.slice),
         "g_vParam10" if !frame.skin.is_empty() => v4(frame.sub_buffer.skew_stripe),
-        // Colour customisation off.
+        // Colour customisation off; [`tint_value`] turns it on.
         "g_vColor7" => Some(vec![0.0; 4]),
         "g_vColor8" | "g_vColor9" | "g_vColor10" | "g_vColor11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
         // `Scene::PreRenderMain` uploads `sp.glare_chara` to PS c0x6a (`g_vColor12_PS`).
@@ -1481,6 +1484,16 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
         "g_vColor15" => v4(lit.height_fog.add),
         // Avoid dividing by zero where the shader quantises toon coordinates.
         "g_vParam11" => Some(vec![0.0, 0.0, 0.0, 1.0]),
+        _ => None,
+    }
+}
+
+/// Colour customisation (`CharaResourceBase::vf57`), for materials that have it.
+fn tint_value(name: &str, material: Option<&DrawMaterial>) -> Option<[f32; 4]> {
+    let tint = material?.tint.as_ref()?;
+    match base_name(name).strip_prefix("g_vColor")?.parse().ok()? {
+        7 => Some([1.0, 0.0, 0.0, 0.0]),
+        i @ 8..=11usize => Some(tint[i - 8]),
         _ => None,
     }
 }
@@ -1567,6 +1580,8 @@ fn fill_frame_values(
         let overridden = frame.overrides.iter().find(|(n, _)| *n == v.name);
         if let Some((_, values)) = overridden {
             put(bytes, v, values);
+        } else if let Some(values) = tint_value(&v.name, material) {
+            put(bytes, v, &values);
         } else if let Some(b) = bool_value(&v.name, frame, material) {
             if let Some(dst) = bytes.get_mut(v.offset as usize..v.offset as usize + 4) {
                 dst.copy_from_slice(&u32::from(b).to_le_bytes());
@@ -1575,6 +1590,12 @@ fn fill_frame_values(
             put(bytes, v, &values);
         }
     }
+}
+
+/// Whether the shader reads the colours of [`DrawMaterial::tint`] from a buffer.
+fn has_tint(cb: &ConstantBuffer, material: &DrawMaterial) -> bool {
+    let mut used = cb.variables.iter().filter(|v| v.used);
+    used.any(|v| tint_value(&v.name, Some(material)).is_some())
 }
 
 /// Whether the shader reads values that go with the material from a constant buffer (so each
@@ -1731,6 +1752,7 @@ mod tests {
             tiles: Vec::new(),
             mirrored: false,
             fighter: false,
+            tint: None,
             anim: MaterialAnimOverrides::default(),
         }
     }

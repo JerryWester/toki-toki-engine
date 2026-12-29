@@ -348,9 +348,8 @@ fn level_values(lcp: &[u8], level: u32) -> Result<[f32; 32]> {
 }
 
 /// The stats of a costume at a level. `None` if the character is not in the
-/// table. Attribute points (created fighters), equipment and Super Souls
-/// ([`crate::super_soul`]) would
-/// add to the costume's rates, and are not counted.
+/// table. For what attribute points and equipment add see [`avatar_stats`];
+/// Super Souls are in [`crate::super_soul`].
 pub fn chara_stats(
     psc: &[u8],
     lcp: &[u8],
@@ -363,6 +362,76 @@ pub fn chara_stats(
         return Ok(None);
     };
     stats_of(psc, spec, &of_level).map(Some)
+}
+
+/// Shares of the level's values that the stats of the character screen get on
+/// top: health, ki, stamina, basic attacks, strikes and ki blasts.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StatRates(pub [f32; 6]);
+
+impl StatRates {
+    /// As a change of all stats. Basic attacks are blows and ki blasts.
+    pub fn bonus(self) -> CharaStats {
+        let [health, ki, stamina, basic, strike, ki_blast] = self.0;
+        CharaStats {
+            health,
+            ki,
+            stamina,
+            attack: HitRates {
+                basic_melee: basic,
+                basic_ki_blast: basic,
+                strike_super: strike,
+                ki_blast_super: ki_blast,
+            },
+            ..CharaStats::ZERO
+        }
+    }
+}
+
+/// What each number of attribute points is worth.
+pub const ATTRIBUTE_PATH: &str = "data/system/parameter_spec_avater.psa";
+
+/// What the attribute points of a created character add
+/// (`SpecParamSystem::GetAttributeRates`, 0x140296d90). The order is that of
+/// [`crate::excac::Character::points`].
+pub fn attribute_rates(psa: &[u8], points: [i32; 6]) -> Result<StatRates> {
+    const ROW_SIZE: usize = 24;
+    expect_magic(psa, b"#PSA")?;
+    let start = u16_at(psa, 0x06)? as usize;
+    let last = u32_at(psa, 0x08)? as usize;
+    // As in the `.lcp`, the rows follow a table with an entry for each, and
+    // there is one row more than the count says.
+    let rows = start.saturating_add((last + 1).saturating_mul(LCP_ENTRY_SIZE));
+    let [health, ki, basic, strike, ki_blast, stamina] = points;
+    let mut rates = StatRates::default();
+    let columns = [health, ki, stamina, basic, strike, ki_blast];
+    for (i, (rate, points)) in rates.0.iter_mut().zip(columns).enumerate() {
+        let row = usize::try_from(points).unwrap_or(0).min(last);
+        *rate = f32_at(psa, rows + row * ROW_SIZE + 4 * i)?;
+    }
+    Ok(rates)
+}
+
+/// The stats of a created character. `extra` is what its attribute points and
+/// its clothes or QQ Bang add to the rates of its body.
+pub fn avatar_stats(
+    psc: &[u8],
+    lcp: &[u8],
+    chara: i32,
+    body: i32,
+    level: u32,
+    extra: &CharaStats,
+) -> Result<Option<CharaStats>> {
+    let Some(own) = chara_stats(psc, lcp, chara, body, level)? else {
+        return Ok(None);
+    };
+    let of_level = stats_of(&[0; PSC_SPEC_SIZE], 0, &level_values(lcp, level)?)?;
+    let sum = own.plus(of_level.zip(*extra, |value, share| value * share));
+    Ok(Some(CharaStats {
+        ki: sum.ki.clamp(0.0, GAUGE_LIMIT),
+        stamina: sum.stamina.clamp(0.0, GAUGE_LIMIT),
+        ..sum
+    }))
 }
 
 /// The stats of a character that is not in the table: all of its rates are 1
@@ -489,6 +558,26 @@ mod tests {
         );
         assert_eq!((s.ground_speed, s.boost_start_speed), (322.5, 327.0));
         assert_eq!((s.revive_health, s.revive_speed), (222.0, 224.0));
+        assert_eq!(s.stamina_break, 8.0);
+    }
+
+    #[test]
+    fn attribute_points_and_equipment_add_to_the_rates() {
+        let rows = 0x10 + 3 * LCP_ENTRY_SIZE;
+        let mut psa = header(b"#PSA", 0x10, 2, rows + 3 * 24);
+        for i in 0..18 {
+            put(&mut psa, rows + 4 * i, (i as f32).to_le_bytes());
+        }
+        // Health, ki, basic, strike, ki blast, stamina; there is no third row.
+        let rates = attribute_rates(&psa, [0, 1, 0, 1, 2, 9]).unwrap();
+        assert_eq!(rates.0, [0.0, 7.0, 14.0, 3.0, 10.0, 17.0]);
+
+        let extra = StatRates([0.5, 0.0, 0.0, 1.0, 0.0, 0.25]).bonus();
+        let s = avatar_stats(&psc(), &lcp(), 5, 3, 2, &extra);
+        let s = s.unwrap().unwrap();
+        assert_eq!((s.health, s.ki), (2.0 * 200.0, 1.5 * 201.0));
+        assert_eq!(s.attack.basic_melee, 2.5 * 207.0);
+        assert_eq!(s.attack.ki_blast_super, 1.75 * 210.0);
         assert_eq!(s.stamina_break, 8.0);
     }
 
