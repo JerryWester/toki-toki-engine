@@ -249,7 +249,7 @@ nobody has compared the result with the running game yet.
   - The second stage gives 5 ki and takes 0.8 of health per frame (item type 109, all three gauges), never the last point. It ends by itself (`Mob::Func0EAA10`): 11 seconds after its skill's action, which makes 12 with the action's second. The fighter is then in the first stage again.
   - Its action also seals the skill for 41 seconds (BAC function 0x4a, `MobSkillSeal`, `crates/toki-sim/src/skill_seal.rs`), so for 29 after the second stage. Any other action with that function seals its skill too. When the time is over, the box of the Super Souls says "... Charged!" (`BHD_MSG_00_007`); the end of the whole transformation frees the skill at once.
   - No command of the skill ends it.
-  - The player sees effect 0x29 of `BTL_CMN2` on their own fighter during the second stage (`Mob::SetEffect29`).
+  - The edges of the player's own screen glow during the second stage: effect 0x29 of `BTL_CMN2` (`Mob::SetEffect29`), whose shader `Vfx2D` takes places on the screen.
   - Checked on real files with `TOKI_AWOKEN=2320 toki-cpk moves HUM ...` (both skills). Not compared with footage. Left out: the message when the skill of another player's fighter is ready depends on the game mode; here it shows whenever that fighter's gauges do.
 - **Looks:** a part set of the character's `.bcs` goes over the costume (`CharaDef::forms`); most only have a new head. All looks of the fighters load with the battle. A form without a part set, such as Kaioken, keeps the costume.
 - **HUD:** the icon and the portrait of the form.

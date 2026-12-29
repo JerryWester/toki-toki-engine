@@ -92,7 +92,7 @@ const CANDY_ENDS: u32 = 0x4F;
 /// What bursts when a sealed awoken skill works again.
 const SEAL_ENDS: u32 = 0x15;
 
-/// What the player sees on their own fighter in the second stage of "The Power
+/// The edge of the player's screen in the second stage of "The Power
 /// to Overcome" (`Mob::SetEffect29`).
 const OVERCOME_EFFECT: u32 = 0x29;
 
@@ -1153,7 +1153,17 @@ impl BattleVfxObserver {
             && (fighter.form()).is_some_and(|f| f.kind() == kind::OVERCOME_TIMED);
         let was_overcoming = std::mem::replace(&mut w.overcome_effect_on, is_overcoming);
         if is_overcoming && !was_overcoming {
-            play(vfx, STATUS_PACKAGE, OVERCOME_EFFECT);
+            // Its material takes places on the screen, from -1 to 1, so it is at no place of the
+            // stage and turns nowhere.
+            let (bank, package_id) = STATUS_PACKAGE;
+            let params = PlayVfxParams {
+                bank,
+                package_id,
+                effect_id: OVERCOME_EFFECT,
+                owner_id: Some(fighter.id),
+                ..PlayVfxParams::default()
+            };
+            vfx.play(&params, owners, camera);
         }
         if was_overcoming && !is_overcoming {
             stop(vfx, (STATUS_PACKAGE, OVERCOME_EFFECT));
