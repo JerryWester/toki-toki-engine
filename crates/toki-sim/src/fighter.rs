@@ -13,7 +13,7 @@ use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
 use crate::damage::DamageState;
-use crate::forms::{Form, FormContext};
+use crate::forms::{Form, FormChara, FormContext};
 use crate::grab::GrabState;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_action::{BacSet, MobAction, SkillInfo};
@@ -170,6 +170,9 @@ pub struct Fighter {
     pub(crate) form: Option<Box<Form>>,
     /// See [`crate::super_soul`].
     pub(crate) super_soul: Option<Box<SoulState>>,
+    /// The other characters that its awoken skill can turn it into, by the
+    /// stage. Static data, not part of the checksum.
+    pub form_charas: Arc<Vec<(i16, FormChara)>>,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -501,6 +504,7 @@ impl Fighter {
             buffs: None,
             form: None,
             super_soul: None,
+            form_charas: Arc::default(),
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -1012,6 +1016,7 @@ impl Checksum for Fighter {
             form,
             super_soul,
             ai_data: _,
+            form_charas: _, // static data
             ai,
             ai_control,
         } = self;

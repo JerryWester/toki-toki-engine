@@ -419,6 +419,10 @@ pub struct CharaGpu {
     wardrobe: Vec<(Option<u32>, CharaGpu)>,
     /// Which one it has now.
     worn: Option<u32>,
+    /// The other characters that it can be, by the stage of its awoken skill
+    /// or `None` for itself, and which one it is now.
+    others: Vec<(Option<i16>, CharaGpu)>,
+    now: Option<i16>,
     _textures: Vec<wgpu::Texture>,
     _buffers: Vec<wgpu::Buffer>,
 }
@@ -446,6 +450,20 @@ impl CharaGpu {
                 dyn_toon_light,
             );
             wardrobe.push((Some(*set), form));
+        }
+        let mut others = Vec::with_capacity(asset.form_charas.len());
+        for (stage, chara) in &asset.form_charas {
+            let shaders = game_shaders.as_deref_mut();
+            let chara = Self::new(
+                device,
+                queue,
+                shared,
+                chara,
+                shaders,
+                environment_toon,
+                dyn_toon_light,
+            );
+            others.push((Some(*stage), chara));
         }
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
@@ -750,9 +768,33 @@ impl CharaGpu {
             skin: Vec::new(),
             wardrobe,
             worn: None,
+            others,
+            now: None,
             _textures: textures,
             _buffers: buffers,
         }
+    }
+
+    /// Turns it into another character with a body and animations of its own,
+    /// or back into itself. One that is not there changes nothing.
+    pub fn become_chara(&mut self, stage: Option<i16>) {
+        use std::mem::swap;
+        if stage == self.now {
+            return;
+        }
+        let Some(i) = self.others.iter().position(|(s, _)| *s == stage) else {
+            return;
+        };
+        let (_, mut other) = self.others.swap_remove(i);
+        let before = self.now;
+        swap(self, &mut other);
+        swap(&mut self.others, &mut other.others);
+        swap(&mut self.mouth, &mut other.mouth);
+        self.model = other.model;
+        self.now = stage;
+        // Its clip starts anew, without a blend from what it did last.
+        self.action_clip = None;
+        self.others.push((before, other));
     }
 
     /// Puts on the part set of a transformation, or the costume. One that is
@@ -770,6 +812,8 @@ impl CharaGpu {
         swap(self, &mut other);
         // What it does goes on, and only the costume has the animations.
         swap(&mut self.wardrobe, &mut other.wardrobe);
+        swap(&mut self.others, &mut other.others);
+        swap(&mut self.now, &mut other.now);
         swap(&mut self.banks, &mut other.banks);
         swap(&mut self.tail, &mut other.tail);
         swap(&mut self.mouth, &mut other.mouth);
@@ -953,13 +997,11 @@ impl CharaGpu {
             && let Some((owner_id, b_ean)) = borrowed
         {
             let key = (owner_id, ean_type);
-            if self
-                .banks
-                .borrowed_ean
-                .as_ref()
-                .map(|(id, ty, _)| (*id, *ty))
-                != Some(key)
-            {
+            // The owner can have turned into someone with other animations.
+            let is_same = |(id, ty, ean): &(u32, i16, Arc<Ean>)| {
+                (*id, *ty) == key && Arc::ptr_eq(ean, &b_ean)
+            };
+            if !self.banks.borrowed_ean.as_ref().is_some_and(is_same) {
                 self.banks.borrowed_sequencer = Some(AnimationSequencer::new(&b_ean));
                 self.banks.borrowed_ean = Some((owner_id, ean_type, b_ean));
             }

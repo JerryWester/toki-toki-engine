@@ -55,7 +55,7 @@ use toki_formats::camera::{
 use toki_formats::chara::{CMN_BSA_PATH, CMN_SHOT_BDM_PATH};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH,
-    SUPER_SOUL_PATH, chara_stats, costumes,
+    SUPER_SOUL_PATH, chara_stats, costumes, unlisted_stats,
 };
 use toki_formats::cpk::CpkReader;
 use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
@@ -65,11 +65,12 @@ use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
-    CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
+    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset,
+    SkillNames, SkillOwner,
 };
 use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
-use toki_sim::{BacSet, BcmSet};
+use toki_sim::{BacSet, BcmSet, Body, FormChara};
 
 const DEFAULT_CPK: &str = "orig/data.cpk";
 
@@ -1939,7 +1940,8 @@ fn battle_stats(
 ) -> Result<(CharaStats, BattleSetting), Box<dyn std::error::Error>> {
     let specs = cpk.read(CHARA_SPEC_PATH)?;
     let levels = cpk.read(LEVEL_PARAM_PATH)?;
-    let stats = chara_stats(&specs, &levels, chara, 0, FIGHTER_LEVEL)?.ok_or("no stats")?;
+    let stats = chara_stats(&specs, &levels, chara, 0, FIGHTER_LEVEL)?
+        .ok_or_else(|| format!("no stats for character {chara}"))?;
     let setting = BattleSetting::parse(&cpk.read(BATTLE_SETTING_PATH)?)?;
     Ok((stats, setting))
 }
@@ -2350,10 +2352,64 @@ fn report_shots(
     Ok(())
 }
 
+/// What [`load_fighter`] finds: commands, moves, and the characters that the
+/// awoken skill turns it into.
+type LoadedFighter = (Arc<BcmSet>, Arc<BacSet>, Arc<Vec<(i16, FormChara)>>);
+
 /// A character's commands and moves.
 fn load_fighter(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
+) -> Result<LoadedFighter, Box<dyn std::error::Error>> {
+    let [supers, awoken] =
+        ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
+    let others = OtherSkills::parse(&supers, &awoken)?;
+    let user = code;
+    let skills = load_skills(cpk, user, 0, &others)?;
+    let form = skills[AWOKEN_SLOT]
+        .as_ref()
+        .and_then(|s| s.def.spec.transformation);
+    let (bcm, bac) = load_moves(cpk, code, skills)?;
+    let mut form_charas = Vec::new();
+    for (stage, form) in form.iter().flat_map(|t| t.charas()) {
+        let cms = cpk.read(CHARA_MODEL_PATH)?;
+        let code = chara_model_code(&cms, form.chara)?.ok_or("no such character")?;
+        let model = chara_model_spec(&cms, &code)?.ok_or("no such character")?;
+        // Without a skill set it keeps the skills of the user.
+        let skills = match form.skill_set {
+            Some(_) => load_skills(cpk, &code, form.part_set, &OtherSkills::NONE)?,
+            None => load_skills(cpk, user, 0, &others)?,
+        };
+        let (bcm, bac) = load_moves(cpk, &code, skills)?;
+        let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&cms, &code).bcs)?)?;
+        let levels = cpk.read(LEVEL_PARAM_PATH)?;
+        let stats = match battle_stats(cpk, model.id) {
+            Ok((stats, _)) => stats,
+            Err(_) => unlisted_stats(&levels, FIGHTER_LEVEL)?,
+        };
+        let chara = FormChara {
+            bcm,
+            bac,
+            stats: Some(stats),
+            body: Body {
+                height: bcs.body_height,
+                radius: bcs.body_radius,
+            },
+            view_height: bcs.view_height,
+            reach: bcs.reach,
+            size_class: model.size,
+            camera: None,
+        };
+        form_charas.push((stage, chara));
+    }
+    Ok((bcm, bac, Arc::new(form_charas)))
+}
+
+/// The commands and moves of a character with these skills.
+fn load_moves(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    skills: [Option<SkillAsset>; SLOT_COUNT],
 ) -> Result<(Arc<BcmSet>, Arc<BacSet>), Box<dyn std::error::Error>> {
     use toki_formats::{bac::BacFile, bcm::BcmFile, bdm::BdmFile, ean::Ean, esk::Esk};
     use toki_sim::Rig;
@@ -2384,12 +2440,9 @@ fn load_fighter(
     let shot_bdm = bdm(CMN_SHOT_BDM_PATH)?;
     bac.set_common_shots(BsaFile::parse(&cpk.read(CMN_BSA_PATH)?)?, shot_bdm);
     let mut bcm = BcmSet::with_base(bcm);
-    let [supers, awoken] =
-        ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
-    let others = OtherSkills::parse(&supers, &awoken)?;
     // The awoken skill is the last.
     let mut forms = (None, None);
-    for (slot, skill) in load_skills(cpk, code, 0, &others)?.into_iter().enumerate() {
+    for (slot, skill) in skills.into_iter().enumerate() {
         if let Some(skill) = skill {
             bac.set_skill(slot, &skill, Some(&rig));
             bcm.skills[slot] = skill.bcm;
@@ -2443,13 +2496,14 @@ fn report_fight(
     for (i, code) in [one, two].into_iter().enumerate() {
         let is_idle = code == "-";
         let code = if is_idle { "GOK" } else { code };
-        let (bcm, bac) = load_fighter(cpk, code)?;
+        let (bcm, bac, form_charas) = load_fighter(cpk, code)?;
         let model = chara_model_spec(&models, code)?.ok_or("no such character")?;
         let (stats, setting) = battle_stats(cpk, model.id)?;
         let own = AiRules::parse(&cpk.read(&CharaFiles::find(&models, code).bai)?)?;
         let f = &mut world.fighters[i];
         f.set_bcm(bcm);
         f.set_bac(bac);
+        f.form_charas = form_charas;
         f.set_stats(&stats, &setting);
         f.ai_data = Some(Arc::new(AiData {
             own,
@@ -2581,7 +2635,7 @@ fn report_moves(
         FlickAssist, Homebrew, PadLayout, script,
     };
 
-    let (bcm, bac) = load_fighter(cpk, code)?;
+    let (bcm, bac, form_charas) = load_fighter(cpk, code)?;
     let mut world = BattleWorld::new_training_arena();
     world.init_positions(false, |_| None);
     world.arena_radius = 1000.0;
@@ -2594,6 +2648,7 @@ fn report_moves(
     for f in &mut world.fighters {
         f.set_bcm(Arc::clone(&bcm));
         f.set_bac(Arc::clone(&bac));
+        f.form_charas = Arc::clone(&form_charas);
         f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
         f.position = Vec3::Y * f.position.y;
         f.facing = Vec3::Z;

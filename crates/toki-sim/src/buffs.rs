@@ -321,6 +321,23 @@ impl Fighter {
             .unwrap_or_else(|| self.chara_stats())
     }
 
+    /// The fighter is another character from now on. [`Self::apply_bonuses`]
+    /// has to follow.
+    pub(crate) fn set_base_stats(&mut self, base: CharaStats) {
+        if let Some(buffs) = &mut self.buffs {
+            buffs.base = base;
+        }
+        if let Some(form) = &mut self.form {
+            form.base = base;
+        }
+        if let Some(soul) = &mut self.super_soul {
+            soul.base = base;
+        }
+        if self.buffs.is_none() && self.form.is_none() {
+            self.change_stats(&base);
+        }
+    }
+
     /// Works the stats out again from those of the character (0x140057b20).
     pub(crate) fn apply_bonuses(&mut self, base: &CharaStats) {
         let buffs = self.buffs().map_or(StatBonus::ZERO, Buffs::bonus);

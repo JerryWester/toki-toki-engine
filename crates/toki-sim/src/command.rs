@@ -702,6 +702,15 @@ impl Command {
         }
     }
 
+    /// The commands of another character. It has the same awoken skill (slot 8),
+    /// which goes on.
+    pub(crate) fn swap_all(&mut self, bcm: Arc<BcmSet>) {
+        self.bcm = bcm;
+        if self.cur_slot != Some(BcmSlot::Skill(8)) {
+            self.reset_bcm_state();
+        }
+    }
+
     // ------------------------------------------------------------------
     // Per-tick driver
     // ------------------------------------------------------------------

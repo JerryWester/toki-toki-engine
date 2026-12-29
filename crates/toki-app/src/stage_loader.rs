@@ -16,13 +16,14 @@ use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
-    chara_model_spec,
+    chara_model_code, chara_model_spec,
 };
 use toki_formats::chara::{CharaAsset, CharaDef};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::chara_select::{SelectCostume, SelectTable};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
+    unlisted_stats,
 };
 use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul};
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,7 +43,7 @@ use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
-use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
+use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, FormCharaRef};
 use toki_formats::spm::Spm;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::spm::stage_spm_path;
@@ -121,8 +122,9 @@ pub struct BattleBundle {
     pub aura_setting: Option<AurFile>,
     /// Stage VFX ID in `vfx_spec.ers` group `1`, or `-1`.
     pub stage_vfx_id: i32,
-    /// `(fighter_id, cms_id, costume, chara_vfx_id)` for each loaded character.
-    pub fighter_vfx: Vec<(u32, u32, u32, i32)>,
+    /// `(fighter_id, stage, cms_id, costume, chara_vfx_id)` for each loaded character. Those
+    /// with a stage are what that stage of its awoken skill turns the fighter into.
+    pub fighter_vfx: Vec<(u32, Option<i16>, u32, u32, i32)>,
     /// The effect package of each skill, by the skill's id.
     pub skill_vfx: Vec<(i32, (i16, i32))>,
     /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
@@ -211,6 +213,18 @@ impl CameraFiles {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()??;
         Some((model.size, CameraParams::from_table(&self.table, ids)?))
+    }
+
+    /// The same as [`Self::chara`] and [`Self::stats`] for a character that a
+    /// form turns someone into. Not all of them have values of their own: the
+    /// game takes the first camera records then, and its usual stats.
+    pub fn form(&self, code: &str, costume: u32) -> Option<(usize, CameraParams, CharaStats)> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()?;
+        let params = CameraParams::from_table(&self.table, ids.unwrap_or_default())?;
+        let stats = self.stats(code, costume);
+        let stats = stats.or_else(|| unlisted_stats(&self.levels, FIGHTER_LEVEL).ok())?;
+        Some((model.size, params, stats))
     }
 
     /// What a character's costume starts a battle with.
@@ -352,6 +366,39 @@ impl<'a> SkillList<'a> {
             log::warn!("{}: no skills: {e}", chara.code);
         }
     }
+
+    /// The other characters that the awoken skill turns this one into: the
+    /// code and the `.bcs` of each, for [`Self::add_form`].
+    fn forms_of(&self, chara: &CharaDef) -> Vec<((i16, FormCharaRef), String, String)> {
+        let forms = chara.form_chara_refs().into_iter();
+        let found = forms.filter_map(|form| {
+            let code = chara_model_code(self.chara_model, form.1.chara).ok()??;
+            let bcs = CharaFiles::find(self.chara_model, &code).bcs;
+            Some((form, code, bcs))
+        });
+        found.collect()
+    }
+
+    fn add_form(
+        &self,
+        chara: &mut CharaDef,
+        toc: &CpkToc,
+        form: (i16, FormCharaRef),
+        code: &str,
+        bcs: Result<Vec<u8>, String>,
+    ) {
+        let bcs = bcs.and_then(|b| Bcs::parse(&b).map_err(|e| e.to_string()));
+        let added = bcs.and_then(|bcs| {
+            chara
+                .add_form_chara(toc, &self.list, self.chara_model, form, code, &bcs)
+                .map_err(|e| e.to_string())
+        });
+        match added {
+            Ok(true) => {}
+            Ok(false) => log::warn!("{}: its form {code} is not in the archive", chara.code),
+            Err(e) => log::warn!("{}: no form {code}: {e}", chara.code),
+        }
+    }
 }
 
 /// Opens `data1.cpk`, which lies beside `data.cpk` and has the game's texts and
@@ -457,7 +504,7 @@ struct VfxTargets {
     packages: Vec<((i16, i32), String)>,
     stage_vfx_id: i32,
     /// [`BattleBundle::fighter_vfx`].
-    fighters: Vec<(u32, u32, u32, i32)>,
+    fighters: Vec<(u32, Option<i16>, u32, u32, i32)>,
     /// [`BattleBundle::skill_vfx`].
     skills: Vec<(i32, (i16, i32))>,
 }
@@ -599,8 +646,17 @@ fn collect_vfx_targets(
         }
     }
 
+    // Whoever a fighter can be in this battle.
+    let all: Vec<(u32, Option<i16>, &CharaAsset)> = characters
+        .iter()
+        .flat_map(|(id, chara)| {
+            let forms = chara.form_charas.iter();
+            let forms = forms.map(|(stage, form)| (*id, Some(*stage), form));
+            std::iter::once((*id, None, chara)).chain(forms)
+        })
+        .collect();
     let mut fighter_vfx = Vec::new();
-    for (fighter_id, chara) in characters {
+    for &(fighter_id, stage, chara) in &all {
         let cms_id = camera.and_then(|c| c.cms_id(&chara.code)).unwrap_or(0);
         let chara_entry = ers
             .and_then(|e| e.find(2, cms_id as u16))
@@ -614,15 +670,12 @@ fn collect_vfx_targets(
         } else {
             -1
         };
-        fighter_vfx.push((*fighter_id, cms_id, chara.costume, chara_vfx_id));
+        fighter_vfx.push((fighter_id, stage, cms_id, chara.costume, chara_vfx_id));
     }
 
     // Skills bring their own.
     let mut skill_vfx = Vec::new();
-    for skill in characters
-        .iter()
-        .flat_map(|(_, c)| c.skills.iter().flatten())
-    {
+    for skill in all.iter().flat_map(|(.., c)| c.skills.iter().flatten()) {
         let Some(path) = &skill.def.eepk else {
             continue;
         };
@@ -636,7 +689,7 @@ fn collect_vfx_targets(
 
     // Other packages that the moves name.
     if let Some(ers) = ers {
-        for (_, chara) in characters {
+        for (.., chara) in &all {
             for (bank, id) in named_packages(chara) {
                 let key = (bank, i32::from(id));
                 if let Some(entry) = ers.find(bank as usize, id)
@@ -993,6 +1046,9 @@ fn load_characters(
         };
         if let Some(skills) = &skills {
             skills.add_to(&mut def, &cpk.toc, &bcs, fighter);
+            for (form, code, path) in skills.forms_of(&def) {
+                skills.add_form(&mut def, &cpk.toc, form, &code, read(&path));
+            }
         }
         let files = required_files(cpk, def.required_paths())?;
         match build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice)) {
@@ -1317,6 +1373,10 @@ pub async fn load_battle_from_web_file(
         };
         if let Some(skills) = &skills {
             skills.add_to(&mut cdef, &toc, &bcs, fighter);
+            for (form, code, path) in skills.forms_of(&cdef) {
+                let bcs = read_web_entry(file, &toc, &path).await;
+                skills.add_form(&mut cdef, &toc, form, &code, bcs);
+            }
         }
         let mut cfiles = HashMap::new();
         for path in cdef.required_paths() {

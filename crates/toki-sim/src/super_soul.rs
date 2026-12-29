@@ -999,6 +999,18 @@ mod tests {
     }
 
     #[test]
+    fn a_soul_stays_when_the_fighter_becomes_another_character() {
+        let mut w = world(vec![effect(condition::ALWAYS, -1.0)]);
+        let f = &mut w.fighters[0];
+        let mut base = f.base_stats();
+        base.attack.basic_melee *= 2.0;
+        f.set_base_stats(base);
+        let base = f.base_stats();
+        f.apply_bonuses(&base);
+        assert!((f.stats.attack_scale.basic_melee - 2.2).abs() < 1e-5);
+    }
+
+    #[test]
     fn souls_are_part_of_the_checksum() {
         let mut w = world(vec![effect(condition::HEALTH_BELOW, 25.0)]);
         w.fighters[0].health = 1.0;
