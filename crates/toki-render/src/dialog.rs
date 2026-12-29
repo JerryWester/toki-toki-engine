@@ -182,7 +182,8 @@ impl Dialog {
         let mut sprites = picture(DIALOG, &columns, &rows, SIDE, size);
         match self.answer {
             Some(answer) => sprites.extend(answers(answer, answered_for, size)),
-            None => sprites.extend(ring(seconds, size)),
+            None if self.is_waiting => sprites.extend(ring(seconds, size)),
+            None => {}
         }
         sprites
     }
@@ -285,6 +286,7 @@ mod tests {
     const QUESTION: Dialog = Dialog {
         text: "One line\nand another",
         answer: Some(Answer::Yes),
+        is_waiting: false,
     };
 
     #[test]

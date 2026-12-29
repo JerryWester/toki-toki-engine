@@ -627,7 +627,11 @@ impl OptionsMenu {
             ),
             Window::Reset(answer) => ("Would you like to reset to default settings?", Some(answer)),
         };
-        Some(Dialog { text, answer })
+        Some(Dialog {
+            text,
+            answer,
+            is_waiting: answer.is_none(),
+        })
     }
 
     fn hints(&self) -> Vec<Hint> {

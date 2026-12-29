@@ -2190,6 +2190,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2322,6 +2332,7 @@ dependencies = [
  "pollster",
  "toki-audio",
  "toki-formats",
+ "toki-matchmaker",
  "toki-net",
  "toki-render",
  "toki-sim",
@@ -2356,13 +2367,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "toki-matchmaker"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "env_logger",
+ "getrandom 0.4.4",
+ "log",
+ "serde",
+ "socket2",
+]
+
+[[package]]
 name = "toki-net"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "getrandom 0.4.4",
  "ggrs",
  "log",
  "serde",
+ "toki-matchmaker",
  "toki-sim",
  "web-time",
 ]

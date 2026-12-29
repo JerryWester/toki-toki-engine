@@ -7,7 +7,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use toki_net::{
-    Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, UdpTransport,
+    Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, Transport, UdpTransport,
 };
 use toki_sim::{BattleWorld, PlayerInput};
 
@@ -117,8 +117,11 @@ enum Phase {
 
 /// The online half of a battle, from the moment the stage has loaded.
 pub struct Online {
-    settings: OnlineSettings,
+    /// 0 or 1.
+    player: usize,
+    input_delay: usize,
     phase: Phase,
+    is_alone: bool,
 }
 
 impl Online {
@@ -141,10 +144,40 @@ impl Online {
             controls: controls.for_match(),
             seed_share,
         };
-        Ok(Self {
-            settings,
+        Ok(Self::over(transport, setup, settings.input_delay))
+    }
+
+    /// A battle over a connection that is there already.
+    pub fn over(
+        transport: impl Transport + 'static,
+        setup: MatchSetup,
+        input_delay: usize,
+    ) -> Self {
+        Self {
+            player: setup.player,
+            input_delay,
             phase: Phase::Lobby(Box::new(Lobby::new(transport, setup)), None),
-        })
+            is_alone: false,
+        }
+    }
+
+    /// Whether the other player has yet to load the battle.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.phase, Phase::Lobby(..))
+    }
+
+    /// Whether the session lost the other player.
+    pub fn is_alone(&self) -> bool {
+        self.is_alone
+    }
+
+    /// Goes on without the other player, who left.
+    pub fn drop_peer(&mut self) {
+        if let Phase::Match(session) = &mut self.phase
+            && !std::mem::replace(&mut self.is_alone, true)
+        {
+            session.drop_peer();
+        }
     }
 
     /// Runs one tick, or as much of it as the other player allows. Returns
@@ -175,6 +208,7 @@ impl Online {
                 ),
                 Event::Resumed => log::info!("online: the other player is back"),
                 Event::Disconnected => {
+                    self.is_alone = true;
                     log::warn!("online: the other player left; {:?}", session.stats())
                 }
                 Event::Desync { tick, ours, theirs } => log::error!(
@@ -191,7 +225,7 @@ impl Online {
             return;
         };
         let config = SessionConfig {
-            input_delay: self.settings.input_delay,
+            input_delay: self.input_delay,
             ..Default::default()
         };
         match lobby.start(world, config) {
@@ -219,11 +253,11 @@ impl Online {
     /// One line for the debug overlay.
     pub fn status(&self) -> String {
         match &self.phase {
-            Phase::Lobby(_, None) => format!("waiting for player {}", 2 - self.settings.player),
+            Phase::Lobby(_, None) => format!("waiting for player {}", 2 - self.player),
             Phase::Lobby(_, Some(e)) => e.to_string(),
             Phase::Match(session) => match session.ping() {
-                Some(ping) => format!("P{} ping {} ms", self.settings.player + 1, ping.as_millis()),
-                None => format!("P{}", self.settings.player + 1),
+                Some(ping) => format!("P{} ping {} ms", self.player + 1, ping.as_millis()),
+                None => format!("P{}", self.player + 1),
             },
             Phase::Failed => "failed".to_owned(),
         }

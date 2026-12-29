@@ -213,8 +213,9 @@ Jerry wants these eventually. Don't start them unasked.
 ### 3G. In-engine menu system
 - The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
   the panels of the options and over the loading screen, without music (Jerry).
-  It only has what works: training, a 1v1 against the computer, a direct connection to
-  another player, options and close.
+  It only has what works: training, a 1v1 against the computer, a quick match
+  ([MATCHMAKING.md](MATCHMAKING.md)), a direct connection to another player,
+  options and close.
 - Training and the offline battle go on to the game's character and stage select
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
   section 6. The browser version has no `data1.cpk`, so it has none.
@@ -273,8 +274,7 @@ Jerry wants these eventually. Don't start them unasked.
 
 Jerry put these aside. Don't start them unasked.
 
-- **Online play in the browser**, and a server for invite codes and
-  matchmaking.
+- **Online play in the browser**, and invite codes.
 - **A camera step per drawn frame.** The game does this; the engine stays at 60
   steps a second for now.
 

@@ -20,7 +20,7 @@ use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
-use crate::options::{self, Kind, Options};
+use crate::options::{self, Dialog, Kind, Options};
 use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
 
@@ -699,6 +699,14 @@ pub(crate) fn text_color(is_on: bool, is_selected: bool) -> [f32; 4] {
 pub enum Page {
     Menu(Menu),
     Options(Options),
+    Window(Window),
+}
+
+/// A window on its own, which says something or waits for something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    pub dialog: Dialog,
+    pub hints: Vec<Hint>,
 }
 
 impl Page {
@@ -706,6 +714,7 @@ impl Page {
         match self {
             Self::Menu(menu) => &menu.hints,
             Self::Options(options) => &options.hints,
+            Self::Window(window) => &window.hints,
         }
     }
 
@@ -723,6 +732,8 @@ impl Page {
                 Kind::Training => Some(TRAINING_DIM),
                 _ => Some(DIM),
             },
+            // The window has its own darkness.
+            Self::Window(_) => None,
         }
     }
 
@@ -731,6 +742,7 @@ impl Page {
         match self {
             Self::Menu(menu) => ("", menu.selected),
             Self::Options(options) => (options.subtitle, options.selected),
+            Self::Window(_) => ("window", 0),
         }
     }
 }
@@ -903,10 +915,13 @@ fn layers(
                 };
                 (sprites, options.side(), motion)
             }
+            // It is drawn below, like a window over a page.
+            Page::Window(_) => (vec![], Side::Center, &WINDOW_MOTION),
         };
         let text = match page {
             Page::Menu(menu) => menu.text(),
             Page::Options(options) => options.text(buttons),
+            Page::Window(_) => vec![],
         };
         add(&mut layers, sprites, text, side, moment.pose(motion));
     }
