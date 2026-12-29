@@ -9,7 +9,7 @@ use toki_formats::ems::Sprite;
 
 use crate::hud::{HudPlace, HudText, Side, layout_scale, to_screen};
 use crate::menu::{Hint, Page};
-use crate::options::{Dialog, Emblem, Kind, Pushed};
+use crate::options::{Dialog, Emblem, Kind, Name, Pushed};
 
 const FRAMES: f32 = 60.0;
 
@@ -311,16 +311,16 @@ pub(crate) struct MenuMotion {
     emblem: Layer<Emblem>,
     /// Whether the page is over a select screen ([`Options::is_in_select`]).
     is_in_select: bool,
-    subtitle: Layer<&'static str>,
-    hints: Layer<(&'static str, Vec<Hint>)>,
+    subtitle: Layer<Name>,
+    hints: Layer<(Name, Vec<Hint>)>,
     /// The description, and since when it is there.
-    description: (&'static str, f32),
+    description: (Name, f32),
     /// The window with a question over the page.
     dialog: Layer<Dialog>,
     /// Since when its answer is selected.
     answered: f32,
     /// The selected item, and since when.
-    selected: Option<((&'static str, usize), f32)>,
+    selected: Option<((Name, usize), f32)>,
     /// The arrow that was pushed last, and when.
     pushed: Option<(Pushed, f32)>,
 }
@@ -392,7 +392,7 @@ impl MenuMotion {
                 self.emblem = Layer::settled(options.emblem);
             }
         }
-        let subtitle = options.map(|options| options.subtitle);
+        let subtitle = options.map(|options| options.subtitle.clone());
         self.subtitle.update(subtitle, |a, b| a == b, seconds);
         let hints = page.map(|page| (page.name(), page.hints().to_vec()));
         self.hints.update(hints, |a, b| a.0 == b.0, seconds);
@@ -411,7 +411,7 @@ impl MenuMotion {
         if let Some(options) = options
             && (options.description != self.description.0 || self.title.is_leaving)
         {
-            self.description = (options.description, seconds);
+            self.description = (options.description.clone(), seconds);
         }
         if let Some(rows) = rows {
             if let Some(new) = rows.pushed
@@ -425,7 +425,8 @@ impl MenuMotion {
         if let Some((page, _)) = &self.page.shown
             && self
                 .selected
-                .is_none_or(|(item, _)| item != page.selected())
+                .as_ref()
+                .is_none_or(|(item, _)| *item != page.selected())
         {
             self.selected = Some((page.selected(), seconds));
         }
@@ -471,7 +472,7 @@ impl MenuMotion {
     }
 
     /// The page's name slides in with the title, but changes at its place.
-    pub fn subtitle(&self) -> Option<(&'static str, Pose)> {
+    pub fn subtitle(&self) -> Option<(&str, Pose)> {
         if !self.has_title() {
             return None;
         }
@@ -483,8 +484,8 @@ impl MenuMotion {
     }
 
     /// The description's text, and how much of it can be seen.
-    pub fn description(&self) -> Option<(&'static str, f32)> {
-        let (text, since) = self.description;
+    pub fn description(&self) -> Option<(&str, f32)> {
+        let (text, since) = &self.description;
         let strip = self.title()?.pose(&FADE).alpha;
         let alpha = at(TEXT_ALPHA, (self.seconds - since) * FRAMES);
         Some((text, alpha * strip))
@@ -499,7 +500,7 @@ impl MenuMotion {
         let since = |then: f32| self.seconds - then;
         Moves {
             seconds: self.seconds,
-            selected_for: self.selected.map_or(0.0, |(_, then)| since(then)),
+            selected_for: self.selected.as_ref().map_or(0.0, |(_, then)| since(*then)),
             pushed: (self.pushed).map(|(pushed, then)| (pushed, since(then) * FRAMES)),
         }
     }
@@ -520,19 +521,23 @@ mod tests {
     }
 
     fn options(subtitle: &'static str) -> Page {
-        Page::Options(Options {
+        Page::Options(Box::new(Options {
             kind: Kind::Values,
             title: None,
             emblem: None,
-            subtitle,
+            tab: None,
+            subtitle: subtitle.into(),
             rows: vec![],
             selected: 0,
             first: 0,
-            description: subtitle,
+            description: subtitle.into(),
             hints: vec![Hint::Return],
             pushed: None,
             dialog: None,
-        })
+            chart: None,
+            palette: None,
+            search: None,
+        }))
     }
 
     /// Runs the clock on by so many frames.
@@ -542,14 +547,14 @@ mod tests {
         }
     }
 
-    fn page_pose(motion: &MenuMotion) -> (&'static str, Pose) {
+    fn page_pose(motion: &MenuMotion) -> (String, Pose) {
         let (page, moment) = motion.page().unwrap();
         let kind = if matches!(page, Page::Menu(_)) {
             &WINDOW
         } else {
             &PAGE
         };
-        (page.name(), moment.pose(kind))
+        (page.name().into_owned(), moment.pose(kind))
     }
 
     #[test]
@@ -579,7 +584,7 @@ mod tests {
         assert_eq!(page_pose(&motion).0, menu().name());
         assert!(motion.title().is_none());
         run(&mut motion, Some(&options("One")), 30);
-        assert_eq!(page_pose(&motion), ("One", Pose::STILL));
+        assert_eq!(page_pose(&motion), ("One".into(), Pose::STILL));
         assert_eq!(motion.title().unwrap().title_pose(TITLE_DISC), Pose::STILL);
         assert_eq!(motion.description(), Some(("One", 1.0)));
 
@@ -589,7 +594,7 @@ mod tests {
         assert_eq!(motion.title().unwrap().title_pose(TITLE_DISC), Pose::STILL);
         assert_eq!(motion.dim(), Some((0.5, Pose::STILL)));
         run(&mut motion, Some(&options("Two")), 30);
-        assert_eq!(page_pose(&motion), ("Two", Pose::STILL));
+        assert_eq!(page_pose(&motion), ("Two".into(), Pose::STILL));
         run(&mut motion, None, 10);
         assert!(motion.title().is_none() && motion.subtitle().is_none());
     }
@@ -715,7 +720,7 @@ mod tests {
         assert!(motion.dialog().is_none());
         run(&mut motion, Some(&sure), 30);
         assert_eq!(motion.dialog().unwrap().0.text, "Sure?");
-        assert_eq!(page_pose(&motion), ("One", Pose::STILL));
+        assert_eq!(page_pose(&motion), ("One".into(), Pose::STILL));
         run(&mut motion, Some(&options("One")), 3);
         assert!(motion.dialog().unwrap().1.alpha < 1.0);
         run(&mut motion, Some(&options("One")), 6);

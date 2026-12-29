@@ -85,6 +85,14 @@ pub struct ColorSelector {
     pub color: u16,
 }
 
+/// A colour that is none of its [`PartColors`] group, which only this engine
+/// has: red, green and blue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixedColor {
+    pub group: u16,
+    pub rgb: [u8; 3],
+}
+
 /// Explicit file stems, relative to `data/chara/<code>/`, without extension.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PartFiles {
@@ -138,6 +146,11 @@ pub struct PhysicsPart {
 pub struct PartSet {
     /// Indexed by [`PartType`].
     pub parts: [Option<BcsPart>; 10],
+    /// Colours for all parts, over those that each has of its own. The file
+    /// has none: they are what the player chose for a created character.
+    pub colors: Vec<ColorSelector>,
+    /// Colours that take the place of the selected ones of their groups.
+    pub mixed: Vec<MixedColor>,
 }
 
 impl PartSet {
@@ -150,6 +163,8 @@ impl PartSet {
         let part = |i: usize| over.parts[i].as_ref().or(self.parts[i].as_ref()).cloned();
         PartSet {
             parts: std::array::from_fn(part),
+            colors: self.colors.clone(),
+            mixed: self.mixed.clone(),
         }
     }
 
@@ -167,6 +182,24 @@ pub struct PartColors {
     pub name: String,
     /// Four RGBA colours per choice.
     pub colors: Vec<[[f32; 4]; 4]>,
+}
+
+impl PartColors {
+    /// The four colours for one of the player's own, made as all of the game's
+    /// are: the middle two are half as bright, and half way to grey. Eyes only
+    /// have the last one.
+    pub fn mixed(&self, rgb: [u8; 3]) -> [[f32; 4]; 4] {
+        // The shaders leave the ramp as it is for a colour that is all black.
+        let rgb = if rgb == [0; 3] { [1; 3] } else { rgb };
+        let [r, g, b] = rgb.map(|c| f32::from(c) / 255.0);
+        let most = r.max(g).max(b);
+        let [x, y, z] = [r, g, b].map(|c| (c + most) / 4.0);
+        let (full, half) = ([r, g, b, 1.0], [x, y, z, 1.0]);
+        match self.name.starts_with("eye_") {
+            true => [[0.0; 4], [0.0; 4], [0.0; 4], full],
+            false => [full, half, half, full],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,6 +458,22 @@ mod tests {
         put32(&mut d, phys + 0x38, 0x50);
         d[phys + 0x50..phys + 0x5A].copy_from_slice(b"b_C_Pelvis");
         d
+    }
+
+    #[test]
+    fn mixed_colors_are_made_like_the_games() {
+        let group = |name: &str| PartColors {
+            name: name.into(),
+            colors: Vec::new(),
+        };
+        let [first, second, third, last] = group("HAIR_").mixed([255, 51, 0]);
+        assert_eq!((first, third), (last, second));
+        assert_eq!(first, [1.0, 0.2, 0.0, 1.0]);
+        assert_eq!(second, [0.5, 0.3, 0.25, 1.0]);
+        let eyes = group("eye_").mixed([255, 51, 0]);
+        assert_eq!((eyes[0], eyes[3]), ([0.0; 4], last));
+        // All black would leave the ramp as it is.
+        assert!(group("HAIR_").mixed([0; 3])[0][0] > 0.0);
     }
 
     #[test]

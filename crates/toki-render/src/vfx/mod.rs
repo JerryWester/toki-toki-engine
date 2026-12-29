@@ -1454,6 +1454,7 @@ fn build_cached_draw(
                 tiles: tiles.to_vec(),
                 mirrored: false,
                 fighter: false,
+                tint: None,
                 anim: MaterialAnimOverrides::default(),
             };
             GameDraw::new(

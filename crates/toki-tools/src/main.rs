@@ -2537,7 +2537,7 @@ fn load_moves(
         bcm.set_form_commands(commands);
     }
     if let Some(actions) = forms.1 {
-        bac.set_form_actions(actions);
+        bac.set_form_actions(actions, None);
     }
     Ok((Arc::new(bcm), Arc::new(bac)))
 }

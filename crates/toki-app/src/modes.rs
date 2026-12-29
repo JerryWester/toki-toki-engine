@@ -29,6 +29,7 @@ enum Action {
     Open(Page),
     Training,
     Battle,
+    Create,
     Options,
     CloseGame,
     Player,
@@ -51,7 +52,7 @@ const fn line(label: &'static str, description: &'static str, action: Action) ->
     }
 }
 
-const MODES: [Line; 4] = [
+const MODES: [Line; 5] = [
     line(
         "Training",
         "Practice on any stage, against an opponent of your choice.",
@@ -61,6 +62,11 @@ const MODES: [Line; 4] = [
         "Battle",
         "Fight a match, until one of you is down.",
         Action::Open(Page::Battle),
+    ),
+    line(
+        "Create Character",
+        "Make fighters of your own, change them, or bring them in from the game.",
+        Action::Create,
     ),
     line(
         "Options",
@@ -148,6 +154,8 @@ pub enum Choice {
     Online(OnlineSettings),
     /// The same as for training, and then the search for an opponent.
     QuickMatch,
+    /// On to the menu for created characters.
+    Create,
     Options,
     CloseGame,
 }
@@ -202,7 +210,7 @@ impl ModeMenu {
 
     fn value(&self, action: Action) -> Value {
         match action {
-            Action::Player => Value::Choice(["1", "2"][self.player]),
+            Action::Player => Value::Choice(["1", "2"][self.player].into()),
             Action::Address if self.is_typing => Value::Text(format!("{}_", self.address)),
             Action::Address if self.address.is_empty() => Value::Text("This Computer".to_owned()),
             Action::Address => Value::Text(self.address.clone()),
@@ -214,6 +222,7 @@ impl ModeMenu {
     fn emblem(&self) -> Emblem {
         match (self.page, self.line().action) {
             (Page::Modes, Action::Training) => Emblem::MeditatingFighter,
+            (Page::Modes, Action::Create) => Emblem::KanjiMartial,
             (Page::Modes, Action::Options) => Emblem::VoteBox,
             (Page::Modes, Action::CloseGame) => Emblem::TeleportArrow,
             // Battle, and the pages behind it.
@@ -242,20 +251,24 @@ impl ModeMenu {
             },
             title: Some(MODE_SELECT),
             emblem: Some(self.emblem()),
-            subtitle: self.page.name(),
+            subtitle: self.page.name().into(),
+            tab: None,
             rows: self.page.lines().iter().map(row).collect(),
             selected: self.selected,
             first: 0,
-            description,
+            description: description.into(),
             hints,
             pushed: self.pushed,
             dialog: None,
+            chart: None,
+            palette: None,
+            search: None,
         }
     }
 
     /// What to draw.
     pub fn view(&self) -> MenuPage {
-        MenuPage::Options(self.options())
+        MenuPage::Options(Box::new(self.options()))
     }
 
     /// A key went down, or `repeat`s because it is held. `text` is what it
@@ -393,6 +406,7 @@ impl ModeMenu {
             Action::QuickMatch => Some(Choice::QuickMatch),
             Action::Training => Some(Choice::Training),
             Action::Battle => Some(Choice::Battle),
+            Action::Create => Some(Choice::Create),
             Action::Options => Some(Choice::Options),
             Action::CloseGame => Some(Choice::CloseGame),
         };
@@ -460,6 +474,7 @@ mod tests {
         let wanted = [
             Some(Choice::Training),
             None,
+            Some(Choice::Create),
             Some(Choice::Options),
             Some(Choice::CloseGame),
         ];
@@ -478,6 +493,7 @@ mod tests {
         let wanted = [
             Emblem::MeditatingFighter,
             Emblem::Versus,
+            Emblem::KanjiMartial,
             Emblem::VoteBox,
             Emblem::TeleportArrow,
         ];
@@ -513,7 +529,7 @@ mod tests {
     fn an_address_can_be_typed() {
         let mut menu = direct();
         tap(&mut menu, KeyCode::KeyD);
-        assert_eq!(menu.options().rows[0].value, Value::Choice("2"));
+        assert_eq!(menu.options().rows[0].value, Value::Choice("2".into()));
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::Enter);
         type_all(&mut menu, "192.16 x8.1.57");
@@ -557,7 +573,11 @@ mod tests {
     fn a_pad_can_write_an_address() {
         let mut menu = direct();
         let press = |menu: &mut ModeMenu, pressed, direction| {
-            menu.press_pad(PadInput { pressed, direction })
+            menu.press_pad(PadInput {
+                pressed,
+                direction,
+                is_repeat: false,
+            })
         };
         press(&mut menu, 0, Some(Press::Down));
         press(&mut menu, pad::SOUTH, None);

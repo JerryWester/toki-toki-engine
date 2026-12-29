@@ -66,6 +66,8 @@ struct RigBone {
     /// Always an earlier bone.
     parent: Option<usize>,
     bind: BoneTransform,
+    /// How much larger than usual a created character has it.
+    scale: [f32; 3],
 }
 
 /// The bones of a skeleton that [`SLOT_BONES`] names, and their parents.
@@ -77,18 +79,24 @@ pub struct Rig {
 
 impl Rig {
     pub fn from_esk(esk: &Esk) -> Self {
+        Self::with_scales(esk, &[])
+    }
+
+    /// `scales` are bones by their index that are larger or smaller than in
+    /// the skeleton (`CharaResourceBase::vf58`).
+    pub fn with_scales(esk: &Esk, scales: &[(usize, [f32; 3])]) -> Self {
         let mut rig = Self {
             bones: Vec::new(),
             slots: [None; SLOT_BONES.len()],
         };
         for (slot, name) in SLOT_BONES.iter().enumerate() {
-            rig.slots[slot] = esk.find_bone_index(name).map(|i| rig.add(esk, i));
+            rig.slots[slot] = esk.find_bone_index(name).map(|i| rig.add(esk, scales, i));
         }
         rig
     }
 
     /// Adds bone `index` after its parents; returns its index in the rig.
-    fn add(&mut self, esk: &Esk, index: usize) -> usize {
+    fn add(&mut self, esk: &Esk, scales: &[(usize, [f32; 3])], index: usize) -> usize {
         // From the bone up to its root. A broken file could hold a cycle.
         let mut chain = vec![index];
         while let Some(p) = esk.bones[chain[chain.len() - 1]].parent {
@@ -100,11 +108,13 @@ impl Rig {
         let mut parent = None;
         for i in chain.into_iter().rev() {
             let bone = &esk.bones[i];
+            let scale = scales.iter().find(|(index, _)| *index == i);
             parent = Some(self.bone(&bone.name).unwrap_or_else(|| {
                 self.bones.push(RigBone {
                     name: bone.name.clone(),
                     parent,
                     bind: bone.relative,
+                    scale: scale.map_or([1.0; 3], |(_, scale)| *scale),
                 });
                 self.bones.len() - 1
             }));
@@ -164,6 +174,9 @@ impl Rig {
         let chest = self.slot(SLOT_CHEST);
         let bent = |i: usize| {
             let mut t = local(i);
+            for (own, factor) in t.scale.iter_mut().zip(self.bones[i].scale) {
+                *own *= factor;
+            }
             if chest == Some(i) && bend != Quat::IDENTITY {
                 t.rotation = (t.rot_quat() * bend).to_array();
             }
@@ -176,6 +189,19 @@ impl Rig {
             at = self.bones[i].parent;
         }
         out
+    }
+
+    /// How much larger than usual the bone at the fighter's feet is.
+    pub fn base_scale(&self) -> [f32; 3] {
+        self.slot(SLOT_BASE)
+            .map_or([1.0; 3], |bone| self.bones[bone].scale)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scale_base(&mut self, scale: [f32; 3]) {
+        if let Some(bone) = self.slot(SLOT_BASE) {
+            self.bones[bone].scale = scale;
+        }
     }
 
     /// Whether `bone` is `ancestor` or hangs on it.

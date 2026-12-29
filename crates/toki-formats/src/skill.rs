@@ -172,14 +172,17 @@ impl Transformation {
         }
     }
 
+    pub(crate) fn set_first_part_set(&mut self, set: i16) {
+        self.part_sets[0] = set;
+    }
+
     /// The other character that this stage turns the user into
-    /// (0x1400e7a00). Majins become a created one, which has no files that
-    /// could stand alone, so that is left out.
+    /// (0x1400e7a00). Created Majins become `MAP`.
     pub fn chara(&self, stage: i16) -> Option<FormCharaRef> {
         let i = usize::try_from(stage).ok().filter(|i| *i < FORM_STAGES)?;
         let chara = i32::from(self.charas[i]);
         let part_set = u32::try_from(self.part_sets[i]).ok()?;
-        (chara >= 0 && !is_created(chara)).then(|| FormCharaRef {
+        (chara >= 0).then(|| FormCharaRef {
             chara,
             part_set,
             skill_set: Some(self.skill_sets[i]).filter(|set| *set >= 0 && self.own_part_sets),
@@ -212,9 +215,10 @@ impl Transformation {
         i32::from(self.power_up) + i32::from(stage)
     }
 
-    /// Every part set that it can put on.
-    pub fn all_part_sets(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.stages.max(1)).filter_map(|stage| self.part_set(stage))
+    /// Every part set that it can put on, with the kind of its stage.
+    pub fn all_part_sets(&self) -> impl Iterator<Item = (u32, i16)> + '_ {
+        let stages = 0..self.stages.max(1);
+        stages.filter_map(|stage| Some((self.part_set(stage)?, self.first_kind + stage)))
     }
 }
 
@@ -354,7 +358,8 @@ impl CustomSkillFile {
         exists: &dyn Fn(&str) -> bool,
     ) -> Result<[Option<SkillDef>; SLOT_COUNT]> {
         let mut out: [Option<SkillDef>; SLOT_COUNT] = Default::default();
-        let Some(set) = self.set(owner.id, owner.costume as i32, owner.preset) else {
+        let set = self.set(owner.id, owner.costume as i32, owner.preset);
+        let Some(ids) = owner.others.ids.or(set.map(|s| s.skills)) else {
             return Ok(out);
         };
         for (slot, def) in out.iter_mut().enumerate() {
@@ -362,7 +367,7 @@ impl CustomSkillFile {
                 let skills = &self.skills[SLOT_CATEGORY[slot]];
                 skills.iter().find(|s| s.number == n)
             });
-            if let Some(spec) = other.or_else(|| self.skill(slot, set.skills[slot])) {
+            if let Some(spec) = other.or_else(|| self.skill(slot, ids[slot])) {
                 *def = Some(SkillDef::resolve(spec, cms, owner, exists)?);
             }
         }
@@ -392,6 +397,9 @@ pub struct OtherSkills {
     /// From the first slot on.
     pub supers: Vec<i16>,
     pub awoken: Option<i16>,
+    /// The skills of all slots, by their ids ([`SkillSpec::id`]), -1 for none.
+    /// Those of a created character.
+    pub ids: Option<[i16; SLOT_COUNT]>,
 }
 
 static NO_OTHERS: OtherSkills = OtherSkills::NONE;
@@ -400,6 +408,7 @@ impl OtherSkills {
     pub const NONE: Self = Self {
         supers: Vec::new(),
         awoken: None,
+        ids: None,
     };
 
     /// Reads numbers of supers, such as `204,1240` for "Fighting Pose K" and
@@ -415,6 +424,7 @@ impl OtherSkills {
         Ok(Self {
             supers: numbers(supers)?,
             awoken: numbers(awoken)?.first().copied(),
+            ids: None,
         })
     }
 
@@ -780,9 +790,9 @@ mod tests {
         // Without entries for each stage the user's skills stay.
         t.own_part_sets = false;
         assert_eq!(t.chara(0), Some(form(230, None)));
-        // Majins become a created character, which is left out.
+        // Majins become a created character.
         t.charas[0] = 108;
-        assert_eq!((t.chara(0), t.part_set(0)), (None, Some(0)));
+        assert_eq!((t.chara(0), t.part_set(0)), (Some(form(108, None)), None));
     }
 
     fn put(d: &mut [u8], o: usize, v: &[u8]) {
@@ -879,6 +889,7 @@ mod tests {
         let supers = |n| OtherSkills {
             supers: vec![n],
             awoken: None,
+            ids: None,
         };
         let owner = SkillOwner {
             others: &supers(1001),

@@ -66,7 +66,7 @@ impl Press {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
             Hint::Return | Hint::Cancel | Hint::Leave => Self::Back,
             Hint::Default | Hint::Skill => Self::Default,
-            Hint::Clear | Hint::Random | Hint::Music => Self::Clear,
+            Hint::Clear | Hint::Random | Hint::Music | Hint::Search => Self::Clear,
         }
     }
 }
@@ -217,7 +217,7 @@ impl PauseMenu {
     /// What to draw.
     pub fn view(&self) -> Page {
         if let Some(options) = &self.options {
-            return Page::Options(options.view(&self.settings));
+            return Page::Options(Box::new(options.view(&self.settings)));
         }
         Page::Menu(Menu {
             items: self.items.iter().map(|(_, item)| item.clone()).collect(),
@@ -380,7 +380,11 @@ impl PauseMenu {
                 (button.map_or(0, |(button, _)| *button), None)
             }
         };
-        self.press_pad(PadInput { pressed, direction })
+        self.press_pad(PadInput {
+            pressed,
+            direction,
+            is_repeat: false,
+        })
     }
 
     fn press_pad(&mut self, input: PadInput) -> Option<Choice> {
@@ -437,6 +441,8 @@ pub struct PadInput {
     pub pressed: u32,
     /// Where the D-pad or the stick moves the selection.
     pub direction: Option<Press>,
+    /// It has been held there for a while.
+    pub is_repeat: bool,
 }
 
 impl PadInput {
@@ -477,6 +483,7 @@ impl PadWatch {
             .filter(|&(_, tilt)| tilt > TILT)
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(press, _)| press);
+        let is_repeat = held == self.direction;
         let mut direction = None;
         if held != self.direction {
             (direction, self.wait) = (held, FIRST_REPEAT);
@@ -487,7 +494,11 @@ impl PadWatch {
             }
         }
         self.direction = held;
-        PadInput { pressed, direction }
+        PadInput {
+            pressed,
+            direction,
+            is_repeat,
+        }
     }
 
     /// Takes in the pad for a frame that lasts `seconds`. Says whether it
@@ -590,6 +601,7 @@ mod tests {
         let mut menu = PauseMenu::after_battle(offer, &Settings::default());
         assert_eq!(tap(&mut menu, KeyCode::Escape), None);
         let start = PadInput {
+            is_repeat: false,
             pressed: pad::START,
             direction: None,
         };
@@ -729,6 +741,7 @@ mod tests {
         // Start closes both at once.
         tap(&mut menu, KeyCode::Enter);
         let start = PadInput {
+            is_repeat: false,
             pressed: pad::START,
             direction: None,
         };

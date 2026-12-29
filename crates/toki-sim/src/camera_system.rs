@@ -23,7 +23,7 @@ use crate::default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 use crate::demo::{Demo, VIEW_LEAVE_TICKS, VIEW_LEAVES};
-use crate::mob_action::{Trigger, item_trigger};
+use crate::mob_action::Trigger;
 use crate::{BattleWorld, FIXED_DT};
 
 /// Frames the game usually takes to go from one camera to another.
@@ -406,7 +406,7 @@ impl CameraSystem {
             };
             let from = if is_new { -1 } else { action.prev_frame() };
             for item in entry.cameras() {
-                let trigger = item_trigger(from, action.raw_frame(), &item.hdr, action.end_frame());
+                let trigger = action.trigger_from(from, action.raw_frame(), &item.hdr);
                 if !trigger.is_active() {
                     continue;
                 }

@@ -41,6 +41,41 @@ const PACKS: &[(u32, &[u32])] = &[
     (49, &[FUTURE_SAGA_4]),
 ];
 
+/// The conditions of items (0x1402b9d50) that ask for a pack. It is the one of
+/// the same version of the game, by the exe's tables of packs (0x14148dbc0) and
+/// of versions (0x1402ba640).
+const ITEM_PACKS: &[(u16, u32)] = &[
+    (0, PRE_ORDER),
+    (1, SUPER_PASS),
+    (2, PRE_ORDER),
+    (5, SUPER_1),
+    (6, SUPER_2),
+    (7, SUPER_3),
+    (8, SUPER_4),
+    (22, EXTRA_1),
+    (23, EXTRA_2),
+    (27, FIGHTERZ_BONUS),
+    (30, EXTRA_3),
+    (31, EXTRA_4),
+    (35, ULTRA_1),
+    (36, ULTRA_2),
+    (42, LEGENDARY_1),
+    (44, LEGENDARY_2),
+    (46, CONTON_CITY_VOTE),
+    (48, HERO_OF_JUSTICE_1),
+    (50, HERO_OF_JUSTICE_2),
+    (55, FUTURE_SAGA_1),
+    (57, FUTURE_SAGA_2),
+    (59, DAIMA),
+    (61, FUTURE_SAGA_3),
+    (64, FUTURE_SAGA_4),
+];
+
+/// Those that ask for some other pack or are never met. 13 to 17 ask for one
+/// too, but only skills have them that the instructors Cooler, Android 16, Gohan
+/// (Future), Bardock and Whis teach everybody.
+const CLOSED: &[u16] = &[18, 19, 20, 21, 26, 28, 39, 41, 53, 63];
+
 const SUPER_PASS: u32 = 507_510;
 const SUPER_1: u32 = 508_400;
 pub(crate) const SUPER_2: u32 = 508_401;
@@ -50,6 +85,8 @@ const FUTURE_TRUNKS: u32 = 508_404;
 const PRE_ORDER: u32 = 508_405;
 const EXTRA_1: u32 = 739_281;
 const EXTRA_2: u32 = 739_282;
+/// The clothes of Android 21.
+const FIGHTERZ_BONUS: u32 = 740_141;
 const EXTRA_3: u32 = 740_142;
 pub(crate) const EXTRA_4: u32 = 740_143;
 const ULTRA_1: u32 = 740_160;
@@ -78,7 +115,10 @@ impl OwnedDlc {
         let (_, list) = page.split_once("\"rgOwnedApps\"")?;
         let list = list.trim_start().strip_prefix(':')?.trim_start();
         let (list, _) = list.strip_prefix('[')?.split_once(']')?;
-        let is_pack = |app: &u32| PACKS.iter().any(|(_, packs)| packs.contains(app));
+        let is_pack = |app: &u32| {
+            (PACKS.iter()).any(|(_, packs)| packs.contains(app))
+                || ITEM_PACKS.iter().any(|(_, pack)| pack == app)
+        };
         let apps = list.split(',').filter_map(|app| app.trim().parse().ok());
         Some(Self {
             apps: apps.filter(is_pack).collect(),
@@ -93,6 +133,15 @@ impl OwnedDlc {
         packs.iter().any(|app| self.apps.contains(app))
     }
 
+    /// Whether the condition of an item is met. The others only ask for a version
+    /// of the game, and 29 for something that is 0.
+    pub fn meets(&self, condition: u16) -> bool {
+        match ITEM_PACKS.iter().find(|(c, _)| *c == condition) {
+            Some((_, pack)) => self.apps.contains(pack),
+            None => !CLOSED.contains(&condition),
+        }
+    }
+
     /// Whether one of the keys (one per bit) is there. Unknown ones are not.
     pub fn opens(&self, keys: u64) -> bool {
         let has = |key: u32| keys >> key & 1 != 0;
@@ -104,6 +153,18 @@ impl OwnedDlc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_ask_for_a_version_or_a_pack() {
+        let page = format!("{{\"rgOwnedApps\":[{DAIMA}]}}");
+        let owned = OwnedDlc::parse(&page).unwrap();
+        for condition in [9, 13, 16, 24, 29, 59, 66, 0x44, 0xFFFF] {
+            assert!(owned.meets(condition), "{condition}");
+        }
+        for condition in [5, 18, 39, 61, 63] {
+            assert!(!owned.meets(condition), "{condition}");
+        }
+    }
 
     #[test]
     fn only_owned_packs_open_something() {

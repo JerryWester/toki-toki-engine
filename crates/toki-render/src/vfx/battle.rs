@@ -19,7 +19,7 @@ use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
 use toki_formats::super_soul::EffectId;
-use toki_sim::mob_action::{Trigger, item_trigger};
+use toki_sim::mob_action::Trigger;
 use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
@@ -845,7 +845,6 @@ impl BattleVfxObserver {
     ) {
         let cur_action = fighter.mob_action.action_id();
         let cur_frame = fighter.mob_action.raw_frame();
-        let end_frame = fighter.mob_action.end_frame();
 
         let (prev_frame, aura_id) = {
             let w = self.watched.entry(fighter.id).or_default();
@@ -887,7 +886,8 @@ impl BattleVfxObserver {
         if cur_frame == prev_frame {
             return;
         }
-        let Some(entry) = fighter.mob_action.entry() else {
+        let action = &fighter.mob_action;
+        let Some(entry) = action.entry() else {
             return;
         };
 
@@ -897,7 +897,7 @@ impl BattleVfxObserver {
             match track {
                 BacTypeItems::Effect(items) => {
                     for item in items {
-                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }
@@ -908,7 +908,7 @@ impl BattleVfxObserver {
                 }
                 BacTypeItems::EffectHold(items) => {
                     for item in items {
-                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
                         if matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             self.trigger_bac_hold(world, fighter, item, vfx);
                         }
@@ -916,7 +916,7 @@ impl BattleVfxObserver {
                 }
                 BacTypeItems::AuraEffect(items) => {
                     for item in items {
-                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }

@@ -6,15 +6,17 @@
 //! was heard already is remembered, so nothing plays twice.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::aur::aura_type;
 use toki_formats::bac::{BacSound, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
-use toki_sim::mob_action::{MobAction, Trigger, item_trigger};
+use toki_sim::mob_action::{MobAction, Trigger};
 use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 
+use crate::bank::Bank;
 use crate::lips::MouthMix;
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
@@ -246,6 +248,17 @@ impl BattleSound {
             let how = MenuCue { category: None };
             self.player.play_in_menu(bank, cue, how);
         }
+    }
+
+    /// A voice of created characters is tried out. It cuts off the last one.
+    pub fn play_voice(&mut self, bank: &Arc<Bank>, cue: u32) {
+        if let Some(last) = self.voice_sample.take() {
+            last.stop(0.0);
+        }
+        let how = MenuCue {
+            category: Some(category::STORY_VOICE),
+        };
+        self.voice_sample = Some(self.player.play_in_menu(bank, cue, how));
     }
 
     /// How the mouths of the fighters are at the last tick, by
@@ -723,7 +736,7 @@ impl Watched {
             _ => None,
         });
         for item in items.flatten() {
-            let trigger = item_trigger(from, action.frame(), &item.hdr, action.end_frame());
+            let trigger = action.trigger_from(from, action.frame(), &item.hdr);
             if !matches!(trigger, Trigger::Enter | Trigger::EnterAndExit)
                 || from == action.frame()
                 || (action.replay_count() > 0 && item.flags & EACH_REPLAY == 0)
@@ -756,7 +769,7 @@ impl Watched {
             _ => None,
         });
         for item in items.flatten() {
-            let trigger = item_trigger(from, action.frame(), &item.hdr, action.end_frame());
+            let trigger = action.trigger_from(from, action.frame(), &item.hdr);
             if !trigger.is_active() || from == action.frame() {
                 continue;
             }

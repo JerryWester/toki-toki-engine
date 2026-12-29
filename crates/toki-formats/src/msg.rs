@@ -12,7 +12,7 @@ const LIST_SIZE: usize = 0x08;
 /// The first text of every name in a `.msg` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MsgFile {
-    entries: Vec<(String, String)>,
+    entries: Vec<(String, Option<String>)>,
 }
 
 impl MsgFile {
@@ -36,17 +36,23 @@ impl MsgFile {
             };
             let list = lists + i * LIST_SIZE;
             if u32_at(data, list)? == 0 {
+                entries.push((name, None));
                 continue;
             }
             let text = u32_at(data, list + 4)? as usize;
-            entries.push((name, utf16_at(data, u32_at(data, text)? as usize)?));
+            entries.push((name, Some(utf16_at(data, u32_at(data, text)? as usize)?)));
         }
         Ok(Self { entries })
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        let (_, text) = self.entries.iter().find(|(n, _)| n == name)?;
-        Some(text)
+        let mut named = self.entries.iter().filter(|(n, _)| n == name);
+        named.find_map(|(_, text)| text.as_deref())
+    }
+
+    /// The text at a place in the file, by which items name theirs.
+    pub fn nth(&self, index: usize) -> Option<&str> {
+        self.entries.get(index)?.1.as_deref()
     }
 }
 

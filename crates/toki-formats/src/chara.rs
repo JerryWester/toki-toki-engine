@@ -12,7 +12,11 @@ use std::collections::HashMap;
 
 use glam::Mat4;
 
-use crate::bcs::{Bcs, BcsPart, PartSet, PartType, PhysicsPart, part_flags, physics_flags};
+use crate::avatar::{AvatarLook, FormLook, mark_own_look};
+use crate::bcs::{
+    Bcs, BcsPart, BoneScale, ColorSelector, PartSet, PartType, PhysicsPart, part_flags,
+    physics_flags,
+};
 use crate::camera::{CharaFiles, chara_model_spec};
 use crate::cpk::CpkToc;
 use crate::dds::{self, DdsImage};
@@ -22,7 +26,7 @@ use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
 use crate::skill::{
     AWOKEN_SLOT, CustomSkillFile, FormCharaRef, OtherSkills, SkillAsset, SkillDef, SkillNames,
-    SkillOwner,
+    SkillOwner, is_created,
 };
 use crate::{FormatError, Result};
 
@@ -53,7 +57,14 @@ pub struct CharaPartDef {
     pub bone: Option<String>,
     /// Slots ([`PartType::mask`]) that hide this slot's `hide_` meshes.
     pub hidden_by: u32,
+    /// The entry of `dyt_emb` that a transformation picks, if there is one.
+    pub form_dyt: Option<usize>,
+    /// Colours for materials, by a part of their names. Later ones win.
+    pub tints: Vec<(String, Tint)>,
 }
+
+/// The four colours (RGBA) that take the place of a toon ramp's.
+pub type Tint = [[f32; 4]; 4];
 
 impl CharaPartDef {
     /// Whether another worn part hides the mesh `name`: names with `hide_` go
@@ -132,6 +143,12 @@ pub struct CharaDef {
     /// [`crate::skill::CustomSkillFile::resolve`] lists them.
     pub skills: [Option<SkillDef>; crate::skill::SLOT_COUNT],
     pub parts: Vec<CharaPartDef>,
+    /// What the parts were made from.
+    pub part_set: PartSet,
+    /// The look of a created character.
+    pub avatar: Option<AvatarLook>,
+    /// Bones that this body has larger or smaller.
+    pub body: Vec<BoneScale>,
     /// What the character looks like in the transformations of its skills, by
     /// the part set. These only have files that differ from the costume's, and
     /// the skeleton.
@@ -150,6 +167,36 @@ impl CharaDef {
         code: &str,
         files: CharaFiles,
         costume: u32,
+        bcs: &Bcs,
+    ) -> Option<Self> {
+        let set = bcs.part_set(costume)?.clone();
+        Self::resolve_set(toc, code, files, costume, set, bcs)
+    }
+
+    /// Lists the files of a created character. Its body counts as the costume,
+    /// by which the game has its stats.
+    pub fn resolve_avatar(
+        toc: &CpkToc,
+        code: &str,
+        files: CharaFiles,
+        look: &AvatarLook,
+        bcs: &Bcs,
+    ) -> Option<Self> {
+        let set = look.part_set(bcs);
+        let def = Self::resolve_set(toc, code, files, look.body, set, bcs)?;
+        Some(Self {
+            avatar: Some(look.clone()),
+            body: body(bcs, look.body),
+            ..def
+        })
+    }
+
+    fn resolve_set(
+        toc: &CpkToc,
+        code: &str,
+        files: CharaFiles,
+        costume: u32,
+        set: PartSet,
         bcs: &Bcs,
     ) -> Option<Self> {
         let exists = |p: &str| toc.find(p).is_some();
@@ -176,8 +223,7 @@ impl CharaDef {
         let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
         let cmn_cam_ean = format!("{CHARA_ROOT}/CMN/CMN.cam.ean");
 
-        let set = bcs.part_set(costume)?;
-        let parts = resolve_part_set(set, &exists);
+        let parts = resolve_part_set(&set, bcs, &exists);
         let usual_face_eans = [Some(face_ean), forehead_ean].map(|p| p.filter(|p| exists(p)));
 
         (!parts.is_empty()).then(|| Self {
@@ -195,8 +241,8 @@ impl CharaDef {
             cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
             tail_ean: exists(&tail_ean).then_some(tail_ean),
-            face_eans: face_eans(set, &usual_face_eans, &exists),
-            eye_scale: eye_scale(set),
+            face_eans: face_eans(&set, &usual_face_eans, &exists),
+            eye_scale: eye_scale(&set),
             usual_face_eans,
             bdm: exists(&bdm).then_some(bdm),
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
@@ -207,16 +253,35 @@ impl CharaDef {
             bai: exists(&bai).then_some(bai),
             skills: Default::default(),
             parts,
+            part_set: set,
+            avatar: None,
+            body: Vec::new(),
             forms: Vec::new(),
             form_charas: Vec::new(),
         })
     }
 
     /// The character in a transformation that puts on the part set `id`. It
-    /// goes over the costume: most only have a new head.
-    fn form(&self, bcs: &Bcs, id: u32, exists: &dyn Fn(&str) -> bool) -> Option<Self> {
-        let set = bcs.part_set(self.costume)?.with(bcs.part_set(id)?);
-        let parts = resolve_part_set(&set, exists);
+    /// goes over the costume: most only have a new head. `kind` is that of the
+    /// transformation, which also changes the colours of created characters.
+    fn form(
+        &self,
+        bcs: &Bcs,
+        (id, kind): (u32, i16),
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Option<Self> {
+        let over = bcs.part_set(id);
+        let (look, set) = if self.avatar.is_some() {
+            let look = FormLook::new(kind, &self.code);
+            let set = look.part_set(bcs, &self.part_set, over);
+            (look, set)
+        } else {
+            (FormLook::default(), self.part_set.with(over?))
+        };
+        let mut parts = resolve_part_set(&set, bcs, exists);
+        for part in &mut parts {
+            part.form_dyt = look.toon_table;
+        }
         (!parts.is_empty()).then(|| Self {
             code: self.code.clone(),
             costume: id,
@@ -230,6 +295,11 @@ impl CharaDef {
             eye_scale: eye_scale(&set),
             usual_face_eans: self.usual_face_eans.clone(),
             parts,
+            part_set: set,
+            avatar: self.avatar.clone(),
+            body: look
+                .body
+                .map_or_else(|| self.body.clone(), |id| body(bcs, id)),
             ean: None,
             bcm: None,
             bac: None,
@@ -270,12 +340,19 @@ impl CharaDef {
             };
             let exists = |p: &str| toc.find(p).is_some();
             self.skills = list.resolve(cms, &owner, &exists)?;
+            if self.avatar.is_some() {
+                for skill in self.skills.iter_mut().flatten() {
+                    if let Some(transformation) = &mut skill.spec.transformation {
+                        mark_own_look(transformation, &self.code);
+                    }
+                }
+            }
             let skills = self.skills.iter().flatten();
             let transformations = skills.filter_map(|s| s.spec.transformation.as_ref());
             let mut sets: Vec<_> = transformations.flat_map(|t| t.all_part_sets()).collect();
             sets.sort_unstable();
-            sets.dedup();
-            let form = |id| Some((id, self.form(bcs, id, &exists)?));
+            sets.dedup_by_key(|(id, _)| *id);
+            let form = |set: (u32, i16)| Some((set.0, self.form(bcs, set, &exists)?));
             self.forms = sets.into_iter().filter_map(form).collect();
         }
         Ok(())
@@ -303,7 +380,19 @@ impl CharaDef {
         bcs: &Bcs,
     ) -> Result<bool> {
         let files = CharaFiles::find(cms, code);
-        let Some(mut def) = Self::resolve(toc, code, files, form.part_set, bcs) else {
+        let def = match &self.avatar {
+            // It keeps its colours, and has the only body there is.
+            Some(look) if is_created(form.chara) => {
+                let look = AvatarLook {
+                    body: 0,
+                    parts: [form.part_set as i32; 10],
+                    ..look.clone()
+                };
+                Self::resolve_avatar(toc, code, files, &look, bcs)
+            }
+            _ => Self::resolve(toc, code, files, form.part_set, bcs),
+        };
+        let Some(mut def) = def else {
             return Ok(false);
         };
         def.skills = if let Some(preset) = form.skill_set {
@@ -396,6 +485,10 @@ fn face_eans(
     ]
 }
 
+fn body(bcs: &Bcs, id: u32) -> Vec<BoneScale> {
+    bcs.bodies.get(id as usize).cloned().unwrap_or_default()
+}
+
 fn eye_scale(set: &PartSet) -> [f32; 2] {
     set.part(PartType::FaceEye)
         .map_or([0.0; 2], |p| p.eye_scale)
@@ -405,7 +498,17 @@ fn eye_scale(set: &PartSet) -> [f32; 2] {
 ///
 /// Follows the part loaders in `DBXV2.exe` (body parts 0x14029c130, physics
 /// parts 0x14029aef0) and its rules for hidden parts (0x140288930).
-fn resolve_part_set(set: &PartSet, exists: &dyn Fn(&str) -> bool) -> Vec<CharaPartDef> {
+fn resolve_part_set(set: &PartSet, bcs: &Bcs, exists: &dyn Fn(&str) -> bool) -> Vec<CharaPartDef> {
+    // `CharaResourceBase::vf130` and `vf131`.
+    let tint = |s: &ColorSelector| {
+        let group = bcs.part_colors.get(usize::from(s.group))?.as_ref()?;
+        let mixed = set.mixed.iter().find(|m| m.group == s.group);
+        let colors = match mixed {
+            Some(mixed) => group.mixed(mixed.rgb),
+            None => *group.colors.get(usize::from(s.color))?,
+        };
+        Some((group.name.clone(), colors))
+    };
     // Parts for the accessory slot wait for an accessory; a costume skips them.
     let worn = |p: &&PhysicsPart| p.flags & physics_flags::ACCESSORY == 0;
 
@@ -429,8 +532,11 @@ fn resolve_part_set(set: &PartSet, exists: &dyn Fn(&str) -> bool) -> Vec<CharaPa
                     .any(|x| x.hide_parts & slot.mask() != 0)
         });
 
+        let colors = part.colors.iter().chain(&set.colors);
+        let tints: Vec<_> = colors.filter_map(tint).collect();
         let stems = PartStems::of_part(slot, part);
-        if !hidden && let Some(def) = stems.mesh_def(slot, part.texture, hidden_by, exists) {
+        if !hidden && let Some(mut def) = stems.mesh_def(slot, part.texture, hidden_by, exists) {
+            def.tints = tints.clone();
             out.push(def);
         }
         for x in part.physics.iter().filter(worn) {
@@ -442,6 +548,7 @@ fn resolve_part_set(set: &PartSet, exists: &dyn Fn(&str) -> bool) -> Vec<CharaPa
                 def.scd_esk = Some(format!("{}.esk", own.emd.as_deref().unwrap_or_default()))
                     .filter(|p| exists(p));
                 def.bone = x.bone.clone();
+                def.tints = tints.clone();
                 out.push(def);
             }
         }
@@ -522,6 +629,8 @@ impl PartStems {
             scd_esk: None,
             bone: None,
             hidden_by,
+            form_dyt: None,
+            tints: Vec::new(),
         })
     }
 }
@@ -654,6 +763,8 @@ pub struct CharaDraw {
     /// The `.emm` material as stored: its shader (technique) name and every
     /// parameter, for renderers that run the game's own shaders.
     pub emm: Option<crate::emb::EmmMaterial>,
+    /// Colours to have instead of those of the toon ramp.
+    pub tint: Option<Tint>,
 }
 
 #[derive(Debug, Clone)]
@@ -682,6 +793,8 @@ pub struct CharaAsset {
     pub body_radius: f32,
     pub skeleton: Esk,
     pub inv_bind: Vec<Mat4>,
+    /// How much larger or smaller than usual its bones are, by their index.
+    pub bone_scales: Vec<(usize, [f32; 3])>,
     /// Full character `#EAN` animation bank (all clips indexed by BAC `ean_index`).
     pub ean: Option<Ean>,
     /// Parsed `{code}_PLAYER.bcm` command tree.
@@ -742,6 +855,14 @@ impl CharaAsset {
         let skills = self.skills.iter().flatten();
         let transformations = skills.filter_map(|s| s.def.spec.transformation.as_ref());
         transformations.flat_map(|t| (0..t.stages.max(1)).map(|stage| t.first_kind + stage))
+    }
+
+    /// The part sets that its skills put on, with the kinds of these
+    /// transformations.
+    pub fn form_part_sets(&self) -> impl Iterator<Item = (u32, i16)> {
+        let skills = self.skills.iter().flatten();
+        let transformations = skills.filter_map(|s| s.def.spec.transformation.as_ref());
+        transformations.flat_map(|t| t.all_part_sets())
     }
 
     /// The character in its costume and in every form.
@@ -838,7 +959,7 @@ pub fn build_character<'a>(
     let mut textures: Vec<CharaTexture> = Vec::new();
     let mut draws: Vec<CharaDraw> = Vec::new();
     // Physics parts often share their parent's texture files: read each once.
-    let mut dyt_cache: HashMap<(&str, usize), Option<usize>> = HashMap::new();
+    let mut dyt_cache: HashMap<(&str, usize, Option<usize>), Option<usize>> = HashMap::new();
     let mut emb_cache: HashMap<(&str, u8, bool), Option<usize>> = HashMap::new();
 
     for part in &def.parts {
@@ -871,12 +992,16 @@ pub fn build_character<'a>(
 
         // The DYT entry the costume picks (toon color ramp, sRGB).
         let dyt_tex = part.dyt_emb.as_deref().and_then(|path| {
-            *dyt_cache.entry((path, part.dyt_index)).or_insert_with(|| {
+            let key = (path, part.dyt_index, part.form_dyt);
+            *dyt_cache.entry(key).or_insert_with(|| {
                 let entries = &dyt_emb.as_ref()?.entries;
-                let entry = entries.get(part.dyt_index).or_else(|| {
-                    warnings.push(format!("{path}: no entry {}", part.dyt_index));
-                    entries.first()
-                })?;
+                let of_form = part.form_dyt.and_then(|i| entries.get(i));
+                let entry = of_form
+                    .or_else(|| entries.get(part.dyt_index))
+                    .or_else(|| {
+                        warnings.push(format!("{path}: no entry {}", part.dyt_index));
+                        entries.first()
+                    })?;
                 let image = dds::read_dds(&entry.data).ok()?;
                 let tables = entries.iter().map(|e| dds::read_dds(&e.data).ok());
                 textures.push(CharaTexture {
@@ -897,6 +1022,19 @@ pub fn build_character<'a>(
             .unwrap_or(Mat4::IDENTITY);
         let part_normal_mat = glam::Mat3::from_mat4(part_offset).inverse().transpose();
 
+        // `CharaResourceBase::vf57`: a colour goes to a band of the toon ramp,
+        // and so to all materials of the part that use the same band.
+        let find = |name: &str| emm.as_ref().and_then(|e| e.find(name));
+        let bands = emd.submeshes();
+        let bands = bands.filter_map(|(_, _, sub)| find(&sub.name));
+        let mut tints: Vec<(f32, Tint)> = Vec::new();
+        for mat in bands {
+            let named = |(name, _): &&(String, Tint)| mat.name.contains(name.as_str());
+            if let Some((_, tint)) = part.tints.iter().rfind(named) {
+                tints.push((dyt_band_of(Some(mat)), *tint));
+            }
+        }
+
         for (model, mesh, sub) in emd.submeshes() {
             if [&model.name, &mesh.name, &sub.name]
                 .into_iter()
@@ -907,10 +1045,7 @@ pub fn build_character<'a>(
             let mat = emm.as_ref().and_then(|e| e.find(&sub.name));
             let shader = mat.map(|m| m.shader.as_str()).unwrap_or("");
             let is_eye = shader.to_ascii_uppercase().contains("EYE");
-            let dyt_band = mat
-                .and_then(|m| m.param("MatScale1X"))
-                .map(|p| p.as_f32())
-                .unwrap_or(0.0);
+            let dyt_band = dyt_band_of(mat);
             let lighting = CharaLightingParams::from_material(mat);
             let alpha_blend = mat
                 .and_then(|m| m.param("AlphaBlend"))
@@ -1039,6 +1174,10 @@ pub fn build_character<'a>(
                             lighting,
                         },
                         emm: mat.cloned(),
+                        tint: tints
+                            .iter()
+                            .rfind(|(band, _)| *band == dyt_band)
+                            .map(|(_, tint)| *tint),
                     });
                 }
             }
@@ -1125,7 +1264,15 @@ pub fn build_character<'a>(
         .map(|(stage, chara)| Ok((*stage, build_character(chara, files)?)))
         .collect::<Result<_>>()?;
 
+    let bone = |name: &String| bone_by_name.get(name).map(|i| *i as usize);
+    let bone_scales = def
+        .body
+        .iter()
+        .filter_map(|b| Some((bone(&b.bone)?, b.scale)));
+    let bone_scales = bone_scales.collect();
+
     Ok(CharaAsset {
+        bone_scales,
         forms,
         form_charas,
         code: def.code.clone(),
@@ -1157,6 +1304,12 @@ pub fn build_character<'a>(
         textures,
         warnings,
     })
+}
+
+/// Palette band (`MatScale1X`, 0..7) of a material.
+fn dyt_band_of(mat: Option<&crate::emb::EmmMaterial>) -> f32 {
+    let band = mat.and_then(|m| m.param("MatScale1X"));
+    band.map_or(0.0, |p| p.as_f32())
 }
 
 /// The body bone a part follows as a whole: the one its `.bcs` entry names,
@@ -1308,7 +1461,11 @@ mod tests {
         let mut belt = physics("ABC_001_obi_scd", physics_flags::DYT_FROM_PARENT);
         belt.files.emb = Some("ABC_001_Pants".into());
         pants.physics.push(belt);
-        let defs = resolve_part_set(&set(vec![(PartType::Pants, pants)]), &|_| true);
+        let defs = resolve_part_set(
+            &set(vec![(PartType::Pants, pants)]),
+            &Bcs::default(),
+            &|_| true,
+        );
         assert_eq!(defs.len(), 2);
         let belt = &defs[1];
         assert_eq!(belt.name, "ABC_001_obi_scd");
@@ -1335,7 +1492,11 @@ mod tests {
         let mut bust = part(2);
         bust.model2 = 5;
         let dyt = |bust: &BcsPart| {
-            let defs = resolve_part_set(&set(vec![(PartType::Bust, bust.clone())]), &|_| true);
+            let defs = resolve_part_set(
+                &set(vec![(PartType::Bust, bust.clone())]),
+                &Bcs::default(),
+                &|_| true,
+            );
             defs[0].dyt_emb.clone().unwrap()
         };
         assert_eq!(dyt(&bust), "data/chara/ABC/ABC_002_Bust.dyt.emb");
@@ -1356,6 +1517,7 @@ mod tests {
                 (PartType::Bust, bust),
                 (PartType::Pants, part(0)),
             ]),
+            &Bcs::default(),
             &|_| true,
         );
         let slots: Vec<_> = defs.iter().map(|d| d.slot).collect();

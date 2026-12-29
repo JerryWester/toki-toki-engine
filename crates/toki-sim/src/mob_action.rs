@@ -339,6 +339,10 @@ pub struct BacSet {
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
     /// set keeps its movement actions in the CMN slot instead.
     pub share_base: i32,
+    /// The id of a created character's race (`char_model_spec.cms`).
+    pub created: Option<i32>,
+    /// What the travel of its clips is multiplied with in the Giant Form.
+    pub root_scale: [f32; 3],
 }
 
 impl Default for BacSet {
@@ -364,6 +368,8 @@ impl Default for BacSet {
             power_ups: None,
             form: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
+            created: None,
+            root_scale: [1.0; 3],
         }
     }
 }
@@ -410,9 +416,14 @@ impl BacSet {
 
     /// Adds the character's actions for the time that its awoken skill has it
     /// transformed. They stand in the place of its own file, so everything
-    /// else has to be in the set already.
-    pub fn set_form_actions(&mut self, actions: BacFile) {
+    /// else has to be in the set already. `giant` has the bones of the Giant
+    /// Form.
+    pub fn set_form_actions(&mut self, actions: BacFile, giant: Option<Rig>) {
         let mut form = self.clone();
+        if let Some(rig) = giant {
+            form.root_scale = rig.base_scale();
+            form.rig = Some(rig);
+        }
         form.slots[slot::CHARA] = Some(actions);
         form.form = None;
         self.form = Some(Arc::new(form));
@@ -576,15 +587,30 @@ impl Trigger {
     }
 }
 
+/// Whether an item is for such a character.
+fn is_for(hdr: &BacItemHeader, is_created: bool) -> bool {
+    let other = match is_created {
+        true => cond_flags::SELF_FLAG_B0_CLEAR,
+        false => cond_flags::SELF_FLAG_B0_SET,
+    };
+    hdr.cond_flags & other == 0
+}
+
 /// `sub_1400bdc10`: where `[prev, cur]` (16.16 frames, `prev == -1` on an
 /// action's first tick) falls against the item's `[start, start + duration)`
 /// window. A window that reaches the action's end (`end`) never reports an
 /// exit. All comparisons are unsigned, as in the game.
 ///
-/// Items for created characters only (`CheckBacEntryCondition`, 0x1400ee660)
-/// are never active, since no fighter is one yet.
-pub fn item_trigger(prev: i32, cur: i32, hdr: &BacItemHeader, end: i32) -> Trigger {
-    if hdr.cond_flags & cond_flags::SELF_FLAG_B0_SET != 0 {
+/// Some items are only for created characters or only for everyone else
+/// (`CheckBacEntryCondition`, 0x1400ee660).
+pub fn item_trigger(
+    prev: i32,
+    cur: i32,
+    hdr: &BacItemHeader,
+    end: i32,
+    is_created: bool,
+) -> Trigger {
+    if !is_for(hdr, is_created) {
         return Trigger::Inactive;
     }
     let dur = hdr.duration as u16 as u32;
@@ -1381,7 +1407,11 @@ impl MobAction {
     /// `CheckBacEntryCondition` (0x1400ee660) for this tick. The conditions on
     /// the throw partner and the camera's focus are not modeled yet and pass.
     pub fn trigger(&self, hdr: &BacItemHeader) -> Trigger {
-        item_trigger(self.prev_frame, self.frame(), hdr, self.end_frame)
+        self.trigger_from(self.prev_frame, self.frame(), hdr)
+    }
+
+    pub fn trigger_from(&self, prev: i32, cur: i32, hdr: &BacItemHeader) -> Trigger {
+        item_trigger(prev, cur, hdr, self.end_frame, self.bac.created.is_some())
     }
 
     /// [`Self::trigger`] for items that [`Self::start_action`] puts on right
@@ -1392,7 +1422,7 @@ impl MobAction {
         } else {
             self.prev_frame
         };
-        item_trigger(prev, self.frame(), hdr, self.end_frame)
+        self.trigger_from(prev, self.frame(), hdr)
     }
 
     /// The active type 0x04 time scale, or 1, in a tick that is `speed` of the
@@ -1428,7 +1458,7 @@ impl MobAction {
             let (prev, next) = (self.prev_frame + step, self.frame() + step);
             for item in items {
                 let hdr = &item.hdr;
-                if item_trigger(prev, next, hdr, self.end_frame) == Trigger::EnterAndExit {
+                if self.trigger_from(prev, next, hdr) == Trigger::EnterAndExit {
                     scale = (hdr.start_time as f32 - now + hdr.duration as f32 * 0.1) / speed;
                 }
             }
@@ -1704,8 +1734,7 @@ impl MobAction {
         let shown = items.filter_map(|item| {
             let hdr = &item.hdr;
             let (start, stop) = (f32::from(hdr.start_time), hdr.end_time() as f32);
-            let created_only = hdr.cond_flags & cond_flags::SELF_FLAG_B0_SET != 0;
-            if created_only || hdr.duration <= 0 || now < start {
+            if !is_for(hdr, self.bac.created.is_some()) || hdr.duration <= 0 || now < start {
                 return None;
             }
             if now >= stop {
@@ -2157,11 +2186,12 @@ impl MobAction {
         let lap = clip.base_at(end) - clip.base_at(start_loop);
         let d = clip.base_at(now) - clip.base_at(prev) + lap * (now_laps - prev_laps);
         let keep = |bit: u32, v: f32| if mask & bit != 0 { v } else { 0.0 };
-        Vec3::new(
+        let kept = Vec3::new(
             keep(anim_flags::MOVE_X, d.x),
             keep(anim_flags::MOVE_Y, d.y),
             keep(anim_flags::MOVE_Z, d.z),
-        )
+        );
+        kept * Vec3::from(self.bac.root_scale)
     }
 
     /// How many action frames of an item's window this tick covers. An
@@ -2524,22 +2554,41 @@ mod tests {
     fn trigger_matches_the_game() {
         let h = hdr(5, 3); // frames [5, 8)
         let end = 40 * F;
-        assert_eq!(item_trigger(3 * F, 4 * F, &h, end), Trigger::Inactive);
-        assert_eq!(item_trigger(4 * F, 5 * F, &h, end), Trigger::Enter);
+        assert_eq!(
+            item_trigger(3 * F, 4 * F, &h, end, false),
+            Trigger::Inactive
+        );
+        assert_eq!(item_trigger(4 * F, 5 * F, &h, end, false), Trigger::Enter);
         let only = |cond_flags| BacItemHeader { cond_flags, ..h };
         let created = only(cond_flags::SELF_FLAG_B0_SET);
-        assert_eq!(item_trigger(4 * F, 5 * F, &created, end), Trigger::Inactive);
-        let others = only(cond_flags::SELF_FLAG_B0_CLEAR);
-        assert_eq!(item_trigger(4 * F, 5 * F, &others, end), Trigger::Enter);
-        assert_eq!(item_trigger(5 * F, 6 * F, &h, end), Trigger::Stay);
-        assert_eq!(item_trigger(7 * F, 8 * F, &h, end), Trigger::Exit);
-        assert_eq!(item_trigger(8 * F, 9 * F, &h, end), Trigger::Inactive);
-        assert_eq!(item_trigger(4 * F, 9 * F, &h, end), Trigger::EnterAndExit);
-        assert_eq!(item_trigger(-1, 5 * F, &h, end), Trigger::Enter);
-        // A window that reaches the action's end stays open.
-        assert_eq!(item_trigger(7 * F, 8 * F, &h, 8 * F), Trigger::Stay);
         assert_eq!(
-            item_trigger(4 * F, 5 * F, &hdr(5, 0), end),
+            item_trigger(4 * F, 5 * F, &created, end, false),
+            Trigger::Inactive
+        );
+        let others = only(cond_flags::SELF_FLAG_B0_CLEAR);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &others, end, false),
+            Trigger::Enter
+        );
+        let as_created = |hdr| item_trigger(4 * F, 5 * F, hdr, end, true);
+        assert_eq!(as_created(&created), Trigger::Enter);
+        assert_eq!(as_created(&others), Trigger::Inactive);
+        assert_eq!(as_created(&h), Trigger::Enter);
+        assert_eq!(item_trigger(5 * F, 6 * F, &h, end, false), Trigger::Stay);
+        assert_eq!(item_trigger(7 * F, 8 * F, &h, end, false), Trigger::Exit);
+        assert_eq!(
+            item_trigger(8 * F, 9 * F, &h, end, false),
+            Trigger::Inactive
+        );
+        assert_eq!(
+            item_trigger(4 * F, 9 * F, &h, end, false),
+            Trigger::EnterAndExit
+        );
+        assert_eq!(item_trigger(-1, 5 * F, &h, end, false), Trigger::Enter);
+        // A window that reaches the action's end stays open.
+        assert_eq!(item_trigger(7 * F, 8 * F, &h, 8 * F, false), Trigger::Stay);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &hdr(5, 0), end, false),
             Trigger::Inactive
         );
     }

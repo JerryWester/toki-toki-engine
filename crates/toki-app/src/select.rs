@@ -7,14 +7,18 @@
 use std::sync::Arc;
 
 use toki_audio::battle::MenuSound;
+use toki_formats::avatar::AvatarLook;
 use toki_formats::chara_select::{SelectCostume, SelectTable};
+use toki_formats::costume_item::Wardrobe;
+use toki_formats::excac::{Character, PRESET_COUNT, Preset};
 use toki_formats::msg::MsgFile;
 use toki_formats::music_list::Song;
 use toki_formats::skill::OtherSkills;
 use toki_render::menu::{Hint, Page};
 use toki_render::options::{self, Kind, Options, Row, Value};
 use toki_render::select::{
-    CHARACTER_COLUMNS, CharacterView, Face, ROWS, STAGE_COLUMNS, SelectView, StageView, Target,
+    CHARACTER_COLUMNS, CharacterView, Face, ROWS, STAGE_COLUMNS, SelectView, StageView, TO_CAST,
+    TO_CUSTOM, Target,
 };
 use toki_render::stat_chart::ChartValues;
 use toki_sim::input::pad;
@@ -40,6 +44,10 @@ pub enum Press {
     /// Opens the list of music.
     Music,
 }
+
+/// What the place that switches between the lists of characters is called.
+const CUSTOM_CHARACTERS: &str = "Custom Characters";
+const CAST_CHARACTERS: &str = "Cast Characters";
 
 /// The title of the list of music.
 const SONGS_TITLE: &str = "Battle Music";
@@ -97,6 +105,9 @@ pub struct Fighter {
     pub others: OtherSkills,
     /// The number of a Super Soul in the place of its own.
     pub super_soul: Option<u16>,
+    /// A created character. Then `preset` says what it wears, and `costume` is
+    /// its body.
+    pub created: Option<Arc<Character>>,
 }
 
 impl Fighter {
@@ -107,7 +118,27 @@ impl Fighter {
             preset: 0,
             others: OtherSkills::NONE,
             super_soul: None,
+            created: None,
         }
+    }
+
+    /// A created character in the clothes of a preset.
+    pub fn created(character: Arc<Character>, preset: usize) -> Self {
+        Self {
+            preset: preset.min(PRESET_COUNT - 1) as u32,
+            created: Some(character.clone()),
+            ..Self::new(character.race.code(), character.body)
+        }
+    }
+
+    /// What a created character wears and can do.
+    pub fn outfit(&self) -> Option<&Preset> {
+        self.created.as_ref()?.presets.get(self.preset as usize)
+    }
+
+    /// What a created character looks like.
+    pub fn look(&self, wardrobe: &Wardrobe) -> Option<AvatarLook> {
+        Some(wardrobe.look(self.created.as_ref()?, self.outfit()?))
     }
 }
 
@@ -199,11 +230,62 @@ pub struct Details {
     pub chart: Option<ChartValues>,
 }
 
+/// The characters of one list: each has a place, with its costumes.
+#[derive(Debug, Default)]
+struct Slots {
+    slots: Vec<Vec<Costume>>,
+    faces: Arc<Vec<Face>>,
+    /// With the place that leads to the other list before them.
+    faces_after_switch: Arc<Vec<Face>>,
+}
+
+impl Slots {
+    fn new(slots: Vec<Vec<Costume>>, switch: &str) -> Self {
+        let faces = slots.iter().filter_map(|slot| slot.first());
+        let faces: Vec<_> = faces.map(|c| face(&c.fighter)).collect();
+        let switch = (switch.to_owned(), 0);
+        Self {
+            slots,
+            faces_after_switch: Arc::new([vec![switch], faces.clone()].concat()),
+            faces: Arc::new(faces),
+        }
+    }
+}
+
+/// The created characters, with a costume for each preset that differs from
+/// the ones before it.
+#[derive(Debug)]
+pub struct CustomRoster(Slots);
+
+impl CustomRoster {
+    /// `details` is asked for each preset.
+    pub fn new(
+        characters: impl IntoIterator<Item = Arc<Character>>,
+        details: impl Fn(&Character, &Preset) -> Details,
+    ) -> Self {
+        let slot = |character: Arc<Character>| {
+            let presets = character.presets.iter().enumerate();
+            let presets = presets.filter(|(i, preset)| !character.presets[..*i].contains(preset));
+            let costume = |(i, preset): (usize, &Preset)| Costume {
+                fighter: Fighter::created(character.clone(), i),
+                name: character.name.clone(),
+                costume_name: format!("Preset {}", i + 1),
+                voices: Vec::new(),
+                details: details(&character, preset),
+            };
+            presets.map(costume).collect()
+        };
+        Self(Slots::new(
+            characters.into_iter().map(slot).collect(),
+            TO_CAST,
+        ))
+    }
+}
+
 /// Everything there is to choose from.
 #[derive(Debug)]
 pub struct Roster {
-    slots: Vec<Vec<Costume>>,
-    faces: Arc<Vec<Face>>,
+    cast: Slots,
     stages: Arc<Vec<(&'static str, usize)>>,
     stage_names: Vec<String>,
     /// Cues and names.
@@ -225,6 +307,7 @@ impl Roster {
                 preset: c.preset,
                 others: OtherSkills::NONE,
                 super_soul: None,
+                created: None,
             },
             name: names.character(&c.code, c.costume),
             costume_name: names.costume(c, i + 1),
@@ -234,15 +317,11 @@ impl Roster {
         let slots: Vec<Vec<_>> = (table.slots.iter())
             .map(|slot| slot.costumes.iter().enumerate().map(costume).collect())
             .collect();
-        let faces = (slots.iter())
-            .filter_map(|slot| slot.first().map(|c| face(&c.fighter)))
-            .collect();
         if slots.is_empty() || stages.is_empty() {
             return None;
         }
         Some(Self {
-            slots,
-            faces: Arc::new(faces),
+            cast: Slots::new(slots, TO_CUSTOM),
             stage_names: stages.iter().map(|(code, _)| names.stage(code)).collect(),
             stages: Arc::new(stages),
             songs: Vec::new(),
@@ -333,6 +412,26 @@ impl Grid {
     }
 }
 
+/// What one side has chosen.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    /// Whether the created characters are shown, instead of the cast.
+    is_custom: bool,
+    /// The places of the cast, and of the created characters.
+    grids: [Grid; 2],
+    costume: usize,
+}
+
+impl Side {
+    fn grid(&self) -> &Grid {
+        &self.grids[usize::from(self.is_custom)]
+    }
+
+    fn grid_mut(&mut self) -> &mut Grid {
+        &mut self.grids[usize::from(self.is_custom)]
+    }
+}
+
 /// Who chooses, or that the stage is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -352,11 +451,14 @@ struct SongList {
 #[derive(Debug, Clone)]
 pub struct SelectMenu {
     roster: Arc<Roster>,
+    /// The created characters. With them, the first place of the characters
+    /// switches between them and the cast.
+    custom: Option<Arc<CustomRoster>>,
     step: Step,
     /// Whether the player chooses the opponent too.
     has_opponent: bool,
     /// The choices of the player and of the opponent.
-    fighters: [(Grid, usize); 2],
+    fighters: [Side; 2],
     stage: Grid,
     shows_skills: bool,
     /// The row of the chosen music: 0 is that of the stage, then come the songs.
@@ -372,8 +474,16 @@ pub struct SelectMenu {
 
 impl SelectMenu {
     pub fn new(roster: Arc<Roster>) -> Self {
-        let fighter = (Grid::new(roster.slots.len(), CHARACTER_COLUMNS), 0);
+        let fighter = Side {
+            is_custom: false,
+            grids: [
+                Grid::new(roster.cast.slots.len(), CHARACTER_COLUMNS),
+                Grid::new(0, CHARACTER_COLUMNS),
+            ],
+            costume: 0,
+        };
         Self {
+            custom: None,
             step: Step::Fighter(0),
             has_opponent: true,
             fighters: [fighter; 2],
@@ -393,11 +503,58 @@ impl SelectMenu {
 
     /// Opens the screens again, with the last choices.
     pub fn reopen(&mut self, has_opponent: bool) {
+        // The other player of an online battle has no file of a created character.
+        let had_switch = self.has_switch();
         self.has_opponent = has_opponent;
+        self.fit_grids(had_switch);
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
         self.is_left = false;
+    }
+
+    /// Shows these created characters from now on.
+    pub fn set_custom(&mut self, custom: CustomRoster) {
+        let had_switch = self.has_switch();
+        self.custom = Some(Arc::new(custom));
+        self.fit_grids(had_switch);
+    }
+
+    /// Whether the first place of the characters is the one that switches
+    /// between the cast and the created ones.
+    fn has_switch(&self) -> bool {
+        self.has_opponent && self.custom.is_some()
+    }
+
+    /// Makes the lists as long as what is in them.
+    fn fit_grids(&mut self, had_switch: bool) {
+        let switch = usize::from(self.has_switch());
+        let custom = self
+            .custom
+            .as_ref()
+            .map_or(0, |custom| custom.0.slots.len());
+        let counts = [self.roster.cast.slots.len(), custom].map(|count| count + switch);
+        for side in &mut self.fighters {
+            side.is_custom &= switch == 1;
+            for (is_custom, (grid, count)) in [false, true]
+                .into_iter()
+                .zip(side.grids.iter_mut().zip(counts))
+            {
+                let place = (grid.selected + switch).saturating_sub(usize::from(had_switch));
+                let place = place.min(count.saturating_sub(1));
+                if is_custom == side.is_custom && (place, count) != (grid.selected, grid.count) {
+                    side.costume = 0;
+                }
+                grid.count = count;
+                grid.select(place);
+            }
+        }
+        // The presets of a created character can have become fewer.
+        for side in 0..self.fighters.len() {
+            if self.fighters[side].costume >= self.costumes(side).len() {
+                self.fighters[side].costume = 0;
+            }
+        }
     }
 
     /// The sounds since the last call.
@@ -415,20 +572,37 @@ impl SelectMenu {
         std::mem::take(&mut self.is_left)
     }
 
-    fn costumes(&self, side: usize) -> &[Costume] {
-        &self.roster.slots[self.fighters[side].0.selected]
+    fn slots(&self, side: usize) -> &Slots {
+        match &self.custom {
+            Some(custom) if self.fighters[side].is_custom => &custom.0,
+            _ => &self.roster.cast,
+        }
     }
 
-    fn chosen(&self, side: usize) -> &Costume {
-        &self.costumes(side)[self.fighters[side].1]
+    /// None on the place that switches between the lists.
+    fn costumes(&self, side: usize) -> &[Costume] {
+        let place = self.fighters[side].grid().selected;
+        let slot = place.checked_sub(usize::from(self.has_switch()));
+        let slot = slot.and_then(|slot| self.slots(side).slots.get(slot));
+        slot.map_or(&[], Vec::as_slice)
+    }
+
+    fn chosen(&self, side: usize) -> Option<&Costume> {
+        self.costumes(side).get(self.fighters[side].costume)
     }
 
     /// The fighter that is being chosen, if one is.
     pub fn fighter(&self) -> Option<&Fighter> {
         match self.step {
-            Step::Fighter(side) => Some(&self.chosen(side).fighter),
+            Step::Fighter(side) => Some(&self.chosen(side)?.fighter),
             Step::Stage => None,
         }
+    }
+
+    /// Whether the place is selected that switches between the cast and the
+    /// created characters.
+    pub fn is_on_switch(&self) -> bool {
+        matches!(self.step, Step::Fighter(side) if self.chosen(side).is_none())
     }
 
     /// What to draw.
@@ -442,27 +616,43 @@ impl SelectMenu {
                 list: self.song_list.map(|_| SONGS_TITLE),
             });
         };
-        let (grid, costume) = self.fighters[side];
+        let Side {
+            is_custom, costume, ..
+        } = self.fighters[side];
+        let grid = self.fighters[side].grid();
         let chosen = self.chosen(side);
-        let is_done = |other: usize| (other < side).then(|| face(&self.chosen(other).fighter));
+        let name = match (chosen, is_custom) {
+            (Some(chosen), _) => &chosen.name,
+            (None, false) => CUSTOM_CHARACTERS,
+            (None, true) => CAST_CHARACTERS,
+        };
+        let slots = self.slots(side);
+        let is_done = |other: usize| {
+            let chosen = (other < side).then(|| self.chosen(other)).flatten();
+            chosen.map(|chosen| face(&chosen.fighter))
+        };
+        let skills = || chosen.map_or(Vec::new(), |chosen| chosen.details.skills.clone());
         SelectView::Characters(CharacterView {
-            faces: self.roster.faces.clone(),
+            faces: match self.has_switch() {
+                true => slots.faces_after_switch.clone(),
+                false => slots.faces.clone(),
+            },
             first_column: grid.first_column,
             selected: grid.selected,
-            name: chosen.name.clone(),
-            costume_name: chosen.costume_name.clone(),
+            name: name.to_owned(),
+            costume_name: chosen.map_or(String::new(), |chosen| chosen.costume_name.clone()),
             costumes: self.costumes(side).len(),
             costume,
             side,
             chosen: [is_done(0), is_done(1)],
-            skills: self.shows_skills.then(|| chosen.details.skills.clone()),
-            chart: chosen.details.chart,
+            skills: self.shows_skills.then(skills),
+            chart: chosen.and_then(|chosen| chosen.details.chart),
         })
     }
 
     /// The list of music over the screen, if it is open.
     pub fn page(&self) -> Option<Page> {
-        self.song_page().map(Page::Options)
+        self.song_page().map(|page| Page::Options(Box::new(page)))
     }
 
     fn song_page(&self) -> Option<Options> {
@@ -477,7 +667,8 @@ impl SelectMenu {
             kind: Kind::Choices,
             title: None,
             emblem: None,
-            subtitle: SONGS_TITLE,
+            subtitle: SONGS_TITLE.into(),
+            tab: None,
             rows: ["Default"]
                 .into_iter()
                 .chain(songs)
@@ -486,10 +677,13 @@ impl SelectMenu {
                 .collect(),
             selected: list.selected,
             first: list.first,
-            description: "Change the background music for battles.",
+            description: "Change the background music for battles.".into(),
             hints: vec![Hint::Confirm, Hint::Return],
             pushed: None,
             dialog: None,
+            chart: None,
+            palette: None,
+            search: None,
         })
     }
 
@@ -568,7 +762,7 @@ impl SelectMenu {
 
     fn grid(&mut self) -> &mut Grid {
         match self.step {
-            Step::Fighter(side) => &mut self.fighters[side].0,
+            Step::Fighter(side) => self.fighters[side].grid_mut(),
             Step::Stage => &mut self.stage,
         }
     }
@@ -582,7 +776,7 @@ impl SelectMenu {
         if after.selected != before.selected
             && let Step::Fighter(side) = self.step
         {
-            self.fighters[side].1 = 0;
+            self.fighters[side].costume = 0;
         }
         if after != before {
             self.sounds.push(MenuSound::Move);
@@ -591,9 +785,9 @@ impl SelectMenu {
 
     fn set_costume(&mut self, costume: usize) {
         if let Step::Fighter(side) = self.step
-            && costume != self.fighters[side].1
+            && costume != self.fighters[side].costume
         {
-            self.fighters[side].1 = costume;
+            self.fighters[side].costume = costume;
             self.sounds.push(MenuSound::Move);
         }
     }
@@ -649,9 +843,11 @@ impl SelectMenu {
                 }
             }
             Press::Costume(by) => {
-                if let Step::Fighter(side) = self.step {
+                if let Step::Fighter(side) = self.step
+                    && !self.is_on_switch()
+                {
                     let count = self.costumes(side).len() as i32;
-                    let costume = self.fighters[side].1 as i32 + by;
+                    let costume = self.fighters[side].costume as i32 + by;
                     self.set_costume(costume.rem_euclid(count) as usize);
                 }
             }
@@ -670,12 +866,17 @@ impl SelectMenu {
 
     fn pick_any(&mut self) {
         let random = self.random();
+        // Not the place that switches between the lists.
+        let first = usize::from(self.step != Step::Stage && self.has_switch());
         self.change(|grid| {
-            if grid.count > 1 {
+            let count = grid.count - first;
+            let place = match grid.selected.checked_sub(first) {
                 // Another one than now.
-                let ahead = 1 + random % (grid.count - 1);
-                grid.select((grid.selected + ahead) % grid.count);
-            }
+                Some(now) if count > 1 => (now + 1 + random % (count - 1)) % count,
+                None if count > 0 => random % count,
+                _ => return,
+            };
+            grid.select(first + place);
         });
     }
 
@@ -683,7 +884,14 @@ impl SelectMenu {
         self.sounds.push(MenuSound::Confirm);
         if let Step::Fighter(side) = self.step {
             let random = self.random();
-            let voices = &self.chosen(side).voices;
+            let Some(chosen) = self.chosen(side) else {
+                // Its place in the other list is the first one too.
+                let side = &mut self.fighters[side];
+                side.is_custom = !side.is_custom;
+                side.grid_mut().select(0);
+                return None;
+            };
+            let voices = &chosen.voices;
             self.voice = voices.get(random % voices.len().max(1)).copied();
         }
         match self.step {
@@ -696,7 +904,7 @@ impl SelectMenu {
                 let sides = if self.has_opponent { 2 } else { 1 };
                 return Some(Match {
                     fighters: (0..sides)
-                        .map(|side| self.chosen(side).fighter.clone())
+                        .filter_map(|side| Some(self.chosen(side)?.fighter.clone()))
                         .collect(),
                     stage: self.roster.stages[self.stage.selected].0.to_owned(),
                     music: (self.song.checked_sub(1)).map(|song| self.roster.songs[song].0),
@@ -857,12 +1065,12 @@ mod tests {
     fn costumes_go_around_and_start_over() {
         let mut menu = menu(4);
         menu.press(Press::Costume(-1));
-        assert_eq!(menu.fighters[0].1, 2);
+        assert_eq!(menu.fighters[0].costume, 2);
         menu.press(Press::Costume(1));
-        assert_eq!(menu.fighters[0].1, 0);
+        assert_eq!(menu.fighters[0].costume, 0);
         menu.click(MouseButton::Left, Some(Target::Costume(1)), None);
         menu.press(Press::Down);
-        assert_eq!(menu.fighters[0].1, 0);
+        assert_eq!(menu.fighters[0].costume, 0);
     }
 
     #[test]
@@ -887,7 +1095,86 @@ mod tests {
         let sounds = menu.take_sounds();
         assert_eq!(sounds.last(), Some(&MenuSound::Confirm));
         menu.reopen(true);
-        assert_eq!(menu.fighters[0].1, 1);
+        assert_eq!(menu.fighters[0].costume, 1);
+    }
+
+    fn custom(names: &[&str]) -> CustomRoster {
+        let character = |name: &&str| {
+            let mut character = Character::new(name, toki_formats::avatar::Race::Namekian);
+            character.presets[3].skills[0] = 7;
+            Arc::new(character)
+        };
+        CustomRoster::new(names.iter().map(character), |_, _| Details::default())
+    }
+
+    fn name(menu: &SelectMenu) -> String {
+        match menu.view() {
+            SelectView::Characters(view) => view.name,
+            SelectView::Stages(view) => view.name,
+        }
+    }
+
+    #[test]
+    fn the_first_place_switches_to_the_created_characters_and_back() {
+        let mut menu = menu(4);
+        menu.press(Press::Down);
+        menu.set_custom(custom(&["Ann", "Ben"]));
+        // The choice stays the same, one place further on.
+        assert_eq!(name(&menu), "C01");
+        assert_eq!(selected(&menu).0, 2);
+        menu.press(Press::Up);
+        menu.press(Press::Up);
+        assert!(menu.is_on_switch());
+        assert_eq!(
+            (name(&menu), menu.fighter()),
+            (CUSTOM_CHARACTERS.into(), None)
+        );
+        assert_eq!(menu.press(Press::Costume(1)), None);
+
+        assert_eq!(menu.press(Press::Confirm), None);
+        assert_eq!(menu.step, Step::Fighter(0));
+        assert_eq!(name(&menu), CAST_CHARACTERS);
+        menu.press(Press::Down);
+        assert_eq!(name(&menu), "Ann");
+        // Of its eight presets only one differs from the first.
+        menu.press(Press::Costume(-1));
+        assert_eq!(menu.fighter().unwrap().preset, 3);
+        for _ in 0..20 {
+            menu.press(Press::Random);
+            assert!(!menu.is_on_switch());
+        }
+
+        // The opponent has a choice of its own.
+        menu.press(Press::Confirm);
+        assert_eq!(name(&menu), "C00");
+        menu.press(Press::Confirm);
+        let result = menu.press(Press::Confirm).unwrap();
+        assert!(result.fighters[0].created.is_some());
+        assert_eq!(result.fighters[1], Fighter::new("C00", 0));
+
+        // One of them was deleted meanwhile.
+        menu.reopen(true);
+        menu.set_custom(custom(&[]));
+        assert!(menu.is_on_switch());
+        menu.press(Press::Random);
+        menu.press(Press::Down);
+        assert!(menu.is_on_switch());
+        menu.press(Press::Confirm);
+        assert_eq!(name(&menu), CUSTOM_CHARACTERS);
+    }
+
+    #[test]
+    fn online_there_are_no_created_characters() {
+        let mut menu = menu(4);
+        menu.set_custom(custom(&["Ann"]));
+        menu.press(Press::Up);
+        menu.press(Press::Confirm);
+        menu.press(Press::Down);
+        assert_eq!(name(&menu), "Ann");
+        menu.reopen(false);
+        assert_eq!((name(&menu), selected(&menu).0), ("C00".into(), 0));
+        menu.reopen(true);
+        assert_eq!((name(&menu), selected(&menu).0), ("C00".into(), 1));
     }
 
     #[test]

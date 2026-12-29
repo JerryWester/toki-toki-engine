@@ -602,7 +602,7 @@ impl OptionsMenu {
                 .map(|(_, label, _)| row(label, Value::None))
                 .collect(),
             Page::Controls => {
-                let device = row("", Value::Choice(self.device.name()));
+                let device = row("", Value::Choice(self.device.name().into()));
                 let value = |c: &Control| self.device.value(c.function, &settings.bindings);
                 let controls = self.device.controls().iter();
                 let controls = controls.map(|c| row(c.label, value(c)));
@@ -614,10 +614,10 @@ impl OptionsMenu {
                 let mut line_row = |line: &Line| {
                     let value = match line.setting {
                         Setting::Switch(of, names) => {
-                            Value::Choice(names[usize::from(*of(&mut settings))])
+                            Value::Choice(names[usize::from(*of(&mut settings))].into())
                         }
-                        Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings))),
-                        Setting::Choice(names, of, _) => Value::Choice(names[of(&settings)]),
+                        Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings)).into()),
+                        Setting::Choice(names, of, _) => Value::Choice(names[of(&settings)].into()),
                         Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
                         Setting::Server => Value::Text(match &self.typed {
                             Some(typed) => format!("{typed}_"),
@@ -825,14 +825,18 @@ impl OptionsMenu {
             kind: self.page.kind(),
             title: None,
             emblem: None,
-            subtitle: self.page.subtitle(),
+            subtitle: self.page.subtitle().into(),
+            tab: None,
             rows: self.rows(settings),
             selected: self.selected,
             first: self.first,
-            description: self.description(),
+            description: self.description().into(),
             hints: self.hints(),
             pushed: self.pushed,
             dialog: self.dialog(),
+            chart: None,
+            palette: None,
+            search: None,
         }
     }
 
@@ -889,11 +893,12 @@ impl OptionsMenu {
                 let old = std::mem::replace(answer, new);
                 return (old != new).then_some(MenuSound::Move);
             }
-            (Target::Answer(_), _) | (_, Some(_)) => return None,
             (
                 Target::Row(row) | Target::Before(row) | Target::After(row) | Target::Parts(row, _),
                 None,
             ) => row,
+            // The rest is not on these pages.
+            _ => return None,
         };
         (self.selected != before).then_some(MenuSound::Move)
     }
@@ -922,6 +927,7 @@ impl OptionsMenu {
                 let before = std::mem::replace(of(settings), parts.max(least));
                 (*of(settings) != before).then_some(MenuSound::Move)
             }
+            _ => None,
         }
     }
 
@@ -1115,7 +1121,10 @@ mod tests {
         }
         use FlickAssist::{Lenient, Off, Original};
         assert_eq!(seen, [Lenient, Off, Original, Off]);
-        assert_eq!(menu.view(&settings).rows[3].value, Value::Choice("OFF"));
+        assert_eq!(
+            menu.view(&settings).rows[3].value,
+            Value::Choice("OFF".into())
+        );
         menu.press(Press::Default, &mut settings);
         assert_eq!(settings.flick_assist, Original);
     }
@@ -1206,13 +1215,13 @@ mod tests {
     fn controls_show_what_the_buttons_are() {
         let (mut menu, settings) = open(Page::Controls);
         let value = |menu: &OptionsMenu, row: usize| menu.view(&settings).rows[row].value.clone();
-        assert_eq!(value(&menu, 0), Value::Choice("Keyboard"));
+        assert_eq!(value(&menu, 0), Value::Choice("Keyboard".into()));
         assert_eq!(value(&menu, 1), Value::Button(1, "Left mouse".into()));
         assert_eq!(value(&menu, 3), Value::Button(81, "Q".into()));
         assert_eq!(value(&menu, 6), Value::Button(160, "ShiftLeft".into()));
         let mut later = settings.clone();
         menu.press(Press::Right, &mut later);
-        assert_eq!(value(&menu, 0), Value::Choice("Controller"));
+        assert_eq!(value(&menu, 0), Value::Choice("Controller".into()));
         assert_eq!(value(&menu, 1), Value::Button(402, "X".into()));
         assert_eq!(value(&menu, 6), Value::Button(410, "LT".into()));
     }

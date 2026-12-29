@@ -18,6 +18,8 @@ pub type ChartValues = [i32; 6];
 const SCALE: f32 = 0.56;
 /// `_CMN_CHART_root_charasele`.
 const PLACE: Matrix = [SCALE, 0.0, 0.0, SCALE, 753.0, 179.0];
+/// Between the pages of a created character and the character.
+const BESIDE_PAGES: Matrix = [SCALE, 0.0, 0.0, SCALE, 860.0, 260.0];
 const CHART: &str = "radarchart";
 /// The clip that holds the shape, moved with the chart but not grown.
 const SHAPE: &str = "radarchart.fill_dammy";
@@ -51,9 +53,18 @@ pub(crate) struct StatChart {
     shown: [f32; 6],
     /// Frames until the shape has the wanted values.
     left: u32,
+    place: Matrix,
 }
 
 impl StatChart {
+    /// The one between the pages of a created character and the character.
+    pub fn beside_pages(art: Arc<MovieArt>, values: ChartValues) -> Self {
+        Self {
+            place: BESIDE_PAGES,
+            ..Self::new(art, values)
+        }
+    }
+
     pub fn new(art: Arc<MovieArt>, values: ChartValues) -> Self {
         let mut player = Player::new(art);
         for icon in 1..=6 {
@@ -78,6 +89,7 @@ impl StatChart {
             wanted: values,
             shown: values.map(|v| v as f32),
             left: 0,
+            place: PLACE,
         }
     }
 
@@ -107,7 +119,7 @@ impl StatChart {
     }
 
     pub fn draw(&self, size: (u32, u32), to: &mut Drawing) {
-        self.player.draw(PLACE, Tint::NONE, size, to);
+        self.player.draw(self.place, Tint::NONE, size, to);
         let (Some((shape, _)), Some((plate, tint))) =
             (self.player.place(SHAPE), self.player.place(PLATE))
         else {
@@ -128,7 +140,7 @@ impl StatChart {
             let mut color = own.add;
             color[3] = own.scale[3] * tint.scale[3];
             let vertices = places.iter().map(|&place| Vertex {
-                place: to_screen(moved(&PLACE, moved(&shape, place)), Side::Center, size),
+                place: to_screen(moved(&self.place, moved(&shape, place)), Side::Center, size),
                 uv: [0.0; 2],
                 color,
                 add: [0.0; 4],

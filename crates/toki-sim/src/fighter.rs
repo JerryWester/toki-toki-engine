@@ -256,6 +256,8 @@ pub(crate) struct FighterMobView<'a> {
     /// Neither attacks nor skills nor boost dashes (`Mob +0x78`).
     is_barred: bool,
     awoken_sealed: bool,
+    /// [`crate::BacSet::created`].
+    created: Option<i32>,
     forbidden: u32,
     perks: Perks,
     ai_control: Option<AiControl>,
@@ -330,9 +332,19 @@ impl CommandMob for FighterMobView<'_> {
         self.to_target.is_some()
     }
     fn check_bcm_resources(&self, slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
-        // Entries for one character model: created characters (1) or the
-        // models 0x64..=0x6b (2..=9), none of which the sim has.
-        if resolved.model != 0 {
+        // Entries for created characters (1), or those of one race.
+        let is_right = match resolved.model {
+            0 => true,
+            1 => self.created.is_some(),
+            model => self.created == Some(i32::from(model) + 0x64 - 2),
+        };
+        if !is_right {
+            return false;
+        }
+        // Commands without a button that follow a special just guard (0x10)
+        // or need a quest's marker as the target (0x20). Neither exists here.
+        // Only created characters have them, in their own list.
+        if resolved.extra_flags & 0x30 != 0 {
             return false;
         }
         // Attacks with a partner, which a 1v1 never has (Guard + Heavy).
@@ -648,6 +660,7 @@ impl Fighter {
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
             awoken_sealed: self.statuses.is_sealed(),
+            created: self.mob_action.bac().created,
             forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
@@ -754,6 +767,7 @@ impl Fighter {
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
             awoken_sealed: self.statuses.is_sealed(),
+            created: self.mob_action.bac().created,
             forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
@@ -971,7 +985,7 @@ impl Fighter {
         self.position = moved.feet + to_feet;
         if on_path && !self.air_lock {
             // `UpdateGrounded` after a step along the path.
-            self.airborne = self.altitude() > GROUND_CONTACT;
+            self.airborne = self.altitude() > GROUND_CONTACT || self.is_on_pole();
         }
         self.keep_off_floor();
         if moved.feet.y <= moved.floor {

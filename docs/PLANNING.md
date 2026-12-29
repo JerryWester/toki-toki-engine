@@ -162,8 +162,7 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 
 ### 1J. Rendering leftovers
 Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
-- Costume colours, body scales, accessories and scouters. Created characters
-  need them; most of the roster does not.
+- Scouters.
 - Instanced grass, skinned stage parts, depth of field, face and eye animation.
 
 ---
@@ -255,19 +254,12 @@ Jerry wants these eventually. Don't start them unasked.
   `data1.cpk`, so it needs plain boxes.
 - **Done when** a battle can be set up and started without environment variables.
 
-### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)
-- Make created characters (CaCs) and use them in battle. The engine has none yet.
-- Looks: race, body type, colours, and costume parts and accessories chosen
-  piece by piece. The part sets come from `.bcs` files (1E).
-- Fighting: a choice of skills (today they come from the costume, 2B-1), and
-  attribute points and equipment, which 2F leaves out.
-- HUD portrait: the game draws a CaC's portrait live from the model
-  (`0x1402900c0` picks out character numbers 100 to 109). The rest of the roster
-  uses pictures from the game's files.
+### 3H. CaC builder: done, with leftovers
+Created characters can be made, imported and used in battle. What is missing is
+in `PLACEHOLDERS.md` 4.4.
 - Online, a CaC has to be sent to the other side before the battle.
+- Optional, off by default: an unrestricted mode, with skills that only the cast has.
 - Open: whether it should also read CaCs from the game's save file.
-- **Done when** a CaC made in the engine can fight a battle with its own look,
-  skills and stats.
 
 ---
 
