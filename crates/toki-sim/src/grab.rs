@@ -556,7 +556,7 @@ impl BattleWorld {
             if dmg.amount < 0.0 {
                 f.stats.apply_damage_without_ko(&mut f.health, damage, true);
             } else {
-                f.stats.apply_damage(&mut f.health, damage, 0.0, true);
+                f.take_damage(damage, 0.0, true);
             }
 
             // The number and the damage of the hits of a combo (`Mob::Damage`).

@@ -57,6 +57,11 @@ pub mod effect_kind {
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
     pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// Something that would knock the fighter out leaves it this much health
+    /// instead, at least 1.
+    pub const SURVIVE: i32 = 10;
+    /// The same as a share of the most there can be.
+    pub const SURVIVE_SHARE: i32 = 11;
     /// Charged ki blasts do more damage. Each of the six amounts is for the ki
     /// blast with the number in the value beside it, or for any if that is -1.
     pub const CHARGED_KI_BLAST: i32 = 71;

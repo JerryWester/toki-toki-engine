@@ -17,6 +17,8 @@ pub type EffectId = (u32, u32);
 /// say more.
 pub mod condition {
     pub const ALWAYS: i32 = 0;
+    /// The fighter is knocked out, or would be if it did not survive that.
+    pub const OWN_KO: i32 = 2;
     pub const ALLY_KO: i32 = 3;
     /// The fighter knocked someone out.
     pub const ENEMY_KO: i32 = 5;
@@ -40,6 +42,8 @@ pub mod condition {
     pub const HEALTH_BELOW: i32 = 24;
     pub const KI_BELOW: i32 = 25;
     pub const STAMINA_BELOW: i32 = 26;
+    /// Survived a knockout.
+    pub const SURVIVED: i32 = 27;
     /// Let go of a charged ki blast.
     pub const CHARGED_KI_BLAST: i32 = 30;
     /// The second value is how many frames have to pass before the next one

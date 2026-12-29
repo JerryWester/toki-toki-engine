@@ -1156,7 +1156,8 @@ impl BattleWorld {
             Some(value) => (value, skill_rate),
             None => (attacker.blow_attack(skill_slot), skill_rate),
         };
-        calc_damage(value, raw, victim.stats.defense) * rate
+        // Some Super Souls take off more than there is.
+        (calc_damage(value, raw, victim.stats.defense) * rate).max(0.0)
     }
 
     fn apply_hit_to_victim(
@@ -1232,9 +1233,7 @@ impl BattleWorld {
                 if sub.flags & hit_flags::SHARE_HP != 0 {
                     damage = (v.health - (1.0 - raw * 0.01) * v.max_health).max(0.0);
                 }
-                ko = v
-                    .stats
-                    .apply_damage(&mut v.health, damage, recover_rate, clears_recoverable);
+                ko = v.take_damage(damage, recover_rate, clears_recoverable);
             }
         }
 

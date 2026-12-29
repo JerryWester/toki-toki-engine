@@ -90,7 +90,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
     use effect_kind as kind;
     let has_condition = matches!(
         effect.condition,
-        ALWAYS | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT | AWOKEN | BATTLE_TIME..=STAMINA_BELOW
+        ALWAYS | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT | AWOKEN | BATTLE_TIME..=STAMINA_BELOW | SURVIVED
             | CHARGED_KI_BLAST | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
             | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
             | CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
@@ -104,7 +104,15 @@ pub fn supports(effect: &SoulEffect) -> bool {
             | kind::FREE_KI | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
             | kind::KI_ONCE..=kind::STAMINA_SHARE_ONCE
     );
-    has_condition && has_kind && is_own(effect)
+    // The game does not look at the condition of these.
+    is_own(effect) && (has_condition && has_kind || is_survival(effect))
+}
+
+fn is_survival(effect: &SoulEffect) -> bool {
+    matches!(
+        effect.kind,
+        effect_kind::SURVIVE | effect_kind::SURVIVE_SHARE
+    )
 }
 
 /// Allies would get the effects of the whole team as well, but there are none
@@ -247,6 +255,22 @@ impl SoulState {
         Some(&self.soul.effects[index])
     }
 
+    /// What it leaves a fighter that would be knocked out, if it still can
+    /// (0x1400535a0, 0x140052410). Only the first such effect counts.
+    fn survive(&mut self, max_health: f32) -> Option<f32> {
+        let effects = self.soul.effects.iter().zip(&mut self.effects);
+        let (effect, state) = effects.into_iter().find(|(e, _)| is_survival(e))?;
+        if state.times <= 0 {
+            return None;
+        }
+        state.times -= 1;
+        let health = match effect.kind {
+            effect_kind::SURVIVE => effect.amount(),
+            _ => effect.amount() * max_health,
+        };
+        Some(health.max(1.0).min(max_health))
+    }
+
     /// 0x140063760, 0x1401b7690.
     fn show(&mut self, index: usize) {
         self.starts += 1;
@@ -364,6 +388,32 @@ impl Fighter {
     /// Skills cost no ki.
     pub(crate) fn keeps_ki(&self) -> bool {
         self.perks.free_ki || self.super_soul().is_some_and(SoulState::has_free_ki)
+    }
+
+    /// Takes health off, and with the last of it knocks the fighter out
+    /// (returns `true`) unless its Super Soul stops that (`Mob::vf61`,
+    /// 0x1400c7000).
+    pub(crate) fn take_damage(
+        &mut self,
+        amount: f32,
+        recover_rate: f32,
+        clears_recoverable: bool,
+    ) -> bool {
+        let was_ko = self.stats.ko;
+        let is_ko =
+            self.stats
+                .apply_damage(&mut self.health, amount, recover_rate, clears_recoverable);
+        if !is_ko || was_ko {
+            return is_ko;
+        }
+        let soul = self.super_soul.as_mut();
+        let Some(health) = soul.and_then(|s| s.survive(self.max_health)) else {
+            return true;
+        };
+        self.stats.ko = false;
+        self.health = health;
+        self.soul_event(condition::SURVIVED, None);
+        false
     }
 
     /// Something happened to the fighter that can set its Super Soul off
@@ -1156,6 +1206,66 @@ mod tests {
         let base = f.base_stats();
         f.apply_bonuses(&base);
         assert!((f.stats.attack_scale.basic_melee - 2.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_fighter_survives_one_knockout() {
+        let mut survives = effect(condition::OWN_KO, -1.0);
+        (survives.kind, survives.times) = (effect_kind::SURVIVE, 1);
+        let mut after = effect(condition::SURVIVED, -1.0);
+        (after.times, after.frames) = (1, Some(600.0));
+        after.bonus = StatBonus {
+            defence: HitRates {
+                basic_melee: -10.0,
+                ..HitRates::ZERO
+            },
+            ..melee(0.1)
+        };
+        // An amount below 1 leaves 1 health, and no more than there can be.
+        for (kind, amount, left) in [
+            (effect_kind::SURVIVE, 0.0, 1.0),
+            (effect_kind::SURVIVE, 50.0, 50.0),
+            (effect_kind::SURVIVE_SHARE, 0.25, 0.25 * 4500.0),
+            (effect_kind::SURVIVE_SHARE, 9.0, 4500.0),
+        ] {
+            let mut survives = survives.clone();
+            (survives.kind, survives.amounts[0]) = (kind, amount);
+            let mut w = world(vec![survives, after.clone()]);
+            (w.fighters[0].health, w.fighters[0].max_health) = (10.0, 4500.0);
+            assert!(!w.fighters[0].take_damage(1e6, 0.0, false));
+            assert_eq!((w.fighters[0].health, tenths(&w)), (left, 1));
+            assert!(!w.fighters[0].stats.ko);
+        }
+
+        let mut w = world(vec![survives, after]);
+        w.fighters[0].health = 1.0;
+        let mut set = BacSet::clone(w.fighters[1].mob_action.bac());
+        set.chara_bdm = Some(build_bdm(64, |_, _, raw| {
+            let normal = damage_type::NORMAL;
+            write_sub(raw, normal, 100, 0, 0.0, 0.0, 0, 0, [0.0; 3], 0.0, 0);
+        }));
+        w.fighters[1].set_bac(Arc::new(set));
+        let hit_first = |w: &mut BattleWorld| {
+            w.fighters[1].change_state(crate::MobStateId::Fw);
+            wait(w, 1);
+            w.fighters[1].enter_skill(20, &Default::default());
+            for _ in 0..40 {
+                wait(w, 1);
+                if let Some(hit) = w.resolved_hits.first() {
+                    return hit.clone();
+                }
+            }
+            panic!("no hit");
+        };
+        assert!(!hit_first(&mut w).ko);
+        assert_eq!((w.fighters[0].health, soul(&w).starts().0), (1.0, 1));
+        // Nothing hurts for a while.
+        let next = hit_first(&mut w);
+        assert_eq!((next.damage, next.ko), (0.0, false));
+        assert_eq!(w.fighters[0].health, 1.0);
+        wait(&mut w, 600);
+        assert!(hit_first(&mut w).ko);
+        assert!(w.fighters[0].stats.ko);
     }
 
     #[test]

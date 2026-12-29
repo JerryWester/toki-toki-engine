@@ -1926,7 +1926,8 @@ const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, jump, descend,
 boost, guard, super1 to super4, ult1, ult2, evasive, awoken; \"ki\" is the ki blast. \"foe\"
-gives the step's buttons to the target, \"full\" fills the ki bar first, \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
+gives the step's buttons to the target, \"full\" fills the ki bar first,
+\"weak\" and \"dying\" leave a fifth and one point of the health, \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
@@ -2803,15 +2804,22 @@ fn print_soul(world: &toki_sim::BattleWorld, before: &mut u32) {
     if std::mem::replace(before, starts) != starts {
         println!("  {:4} the Super Soul starts, {starts} so far", world.tick);
     }
-    let foe = &world.fighters[1];
-    for hit in world.resolved_hits.iter().filter(|h| h.attacker == 0) {
+    for hit in &world.resolved_hits {
+        let foe = &world.fighters[hit.victim];
+        let who = if hit.attacker == 0 {
+            "hit"
+        } else {
+            "the target hits"
+        };
         println!(
-            "  {:4} hit for {:.1}{}, foe ki {:.0} stamina {:.0}",
+            "  {:4} {who} for {:.1}{}, leaves hp {:.1} ki {:.0} stamina {:.0}{}",
             world.tick,
             hit.damage,
             hit.special.map_or(String::new(), |s| format!(" by {s:?}")),
+            foe.health * toki_sim::HEALTH_SHOWN,
             foe.ki,
             foe.stamina,
+            if hit.ko { ", knocked out" } else { "" },
         );
     }
 }

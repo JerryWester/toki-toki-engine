@@ -15,10 +15,12 @@ pub struct Step {
     pub input: PlayerInput,
     /// The second fighter presses the buttons.
     pub by_foe: bool,
-    /// The first fighter's ki bar fills up.
+    /// The ki bar of who presses them fills up.
     pub full: bool,
-    /// Its health falls to a fifth.
+    /// The first fighter's health falls to a fifth.
     pub weak: bool,
+    /// It falls to the last point.
+    pub dying: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
 }
@@ -27,12 +29,16 @@ impl Step {
     /// What happens to the battle before the step.
     pub fn begin(&self, world: &mut BattleWorld) {
         let target = world.fighters[1].position;
-        let fighter = &mut world.fighters[0];
         if self.full {
+            let fighter = &mut world.fighters[usize::from(self.by_foe)];
             fighter.ki = fighter.max_ki;
         }
+        let fighter = &mut world.fighters[0];
         if self.weak {
             fighter.health = fighter.health.min(fighter.max_health / 5.0);
+        }
+        if self.dying {
+            fighter.health = fighter.health.min(1.0);
         }
         if self.away {
             let mut way = fighter.position - target;
@@ -82,6 +88,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
         by_foe: false,
         full: false,
         weak: false,
+        dying: false,
         away: false,
     };
     let input = &mut step.input;
@@ -111,6 +118,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "foe" => step.by_foe = true,
             "full" => step.full = true,
             "weak" => step.weak = true,
+            "dying" => step.dying = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
         }

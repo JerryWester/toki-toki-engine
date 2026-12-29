@@ -601,8 +601,7 @@ impl Fighter {
                     self.stats
                         .apply_damage_without_ko(&mut self.health, -amount, false);
                 } else {
-                    self.stats
-                        .apply_damage(&mut self.health, amount, 0.0, false);
+                    self.take_damage(amount, 0.0, false);
                 }
             }
             TRANSFORM if starting => self.transform(),
