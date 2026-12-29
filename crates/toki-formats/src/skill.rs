@@ -208,6 +208,13 @@ impl Transformation {
         })
     }
 
+    /// Which other of the user's skill sets it fights with, in a form that
+    /// stays the same character.
+    pub fn own_skill_set(&self) -> Option<i16> {
+        let set = self.skill_sets[0];
+        (set >= 0 && !self.own_part_sets && self.charas[0] < 0).then_some(set)
+    }
+
     /// All of [`Self::chara`], with their stages.
     pub fn charas(&self) -> impl Iterator<Item = (i16, FormCharaRef)> + '_ {
         (0..self.stages.max(1)).filter_map(|stage| Some((stage, self.chara(stage)?)))
@@ -416,6 +423,21 @@ impl CustomSkillFile {
         }
         Ok(out)
     }
+}
+
+/// The slots whose skills a form changes, with the skill or none.
+pub type SkillChanges<T> = Vec<(usize, Option<T>)>;
+
+/// What [`CustomSkillFile::resolve_form`] found that differs from the `users`
+/// skills.
+pub fn skill_changes(
+    users: &[Option<SkillDef>; SLOT_COUNT],
+    form: [Option<SkillDef>; SLOT_COUNT],
+) -> SkillChanges<SkillDef> {
+    let id = |skill: &Option<SkillDef>| skill.as_ref().map(|s| s.spec.id);
+    let all = form.into_iter().enumerate();
+    all.filter(|(slot, skill)| id(skill) != id(&users[*slot]))
+        .collect()
 }
 
 /// Whoever uses a skill: some skills have files for certain characters or
@@ -974,6 +996,25 @@ mod tests {
         // One less than -1, or than the last id before the ultimates.
         assert_eq!(form(-2, 4998), [Some(5), Some(5)]);
         assert_eq!(form(-1, 4999), [None, None]);
+    }
+
+    #[test]
+    fn a_form_only_lists_the_slots_that_change() {
+        let file = CustomSkillFile::parse(&list(0, "")).unwrap();
+        let of = |owner| file.resolve(&models(), &owner, &|_| true).unwrap();
+        let (users, other) = (of(GOKU), of(SkillOwner { id: 1, ..GOKU }));
+        assert_eq!(skill_changes(&users, users.clone()), []);
+        let changes = skill_changes(&users, other.clone());
+        assert_eq!(changes, [(0, other[0].clone())]);
+        assert_eq!(skill_changes(&users, Default::default()), [(0, None)]);
+
+        let mut t = Transformation::new(12, 1, 106, -1);
+        assert_eq!(t.own_skill_set(), None);
+        t.skill_sets[0] = 1;
+        assert_eq!(t.own_skill_set(), Some(1));
+        // That one is for the other character.
+        t.charas[0] = 108;
+        assert_eq!(t.own_skill_set(), None);
     }
 
     #[test]

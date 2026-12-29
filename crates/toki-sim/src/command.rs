@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::bcm::{BcmEntry, BcmFile, BcmHoldType};
+use toki_formats::skill::{SkillAsset, SkillChanges};
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::input::{PlayerInput, buttons as btn};
@@ -167,7 +168,7 @@ pub const SKILL_BAC_BASE: [i32; 9] = [1500, 1600, 1700, 1800, 1900, 2000, 2100, 
 
 /// A fighter's command trees: the character `_PLAYER.bcm` plus equipped
 /// skill BCMs. Static data loaded from `data.cpk`, shared between snapshots.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BcmSet {
     /// `m_baseBcmD50`.
     pub base: Option<BcmFile>,
@@ -182,6 +183,8 @@ pub struct BcmSet {
     /// What replaces this set while the awoken skill has the fighter
     /// transformed. Most have none.
     pub form: Option<Arc<BcmSet>>,
+    /// [`Self::set_form_skills`] was used for this one.
+    pub has_form_skills: bool,
 }
 
 impl Default for BcmSet {
@@ -191,6 +194,7 @@ impl Default for BcmSet {
             skills: Default::default(),
             skill_bac_base: SKILL_BAC_BASE,
             form: None,
+            has_form_skills: false,
         }
     }
 }
@@ -206,12 +210,29 @@ impl BcmSet {
     /// Adds the character's commands for the time that its awoken skill has it
     /// transformed. Everything else has to be in the set already.
     pub fn set_form_commands(&mut self, base: BcmFile) {
-        self.form = Some(Arc::new(Self {
-            base: Some(base),
-            skills: self.skills.clone(),
-            skill_bac_base: self.skill_bac_base,
-            form: None,
-        }));
+        let mut form = self.take_form();
+        form.base = Some(base);
+        self.form = Some(Arc::new(form));
+    }
+
+    /// The skills that change while the awoken skill has the character
+    /// transformed. The others have to be in the set already.
+    pub fn set_form_skills(&mut self, changes: &SkillChanges<SkillAsset>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut form = self.take_form();
+        for (slot, skill) in changes {
+            form.skills[*slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+        }
+        form.has_form_skills = true;
+        self.form = Some(Arc::new(form));
+    }
+
+    /// The set of the form so far, or one like this.
+    fn take_form(&mut self) -> Self {
+        let form = self.form.take();
+        form.map_or_else(|| self.clone(), |form| Self::clone(&form))
     }
 
     pub fn file(&self, slot: BcmSlot) -> Option<&BcmFile> {
@@ -693,8 +714,11 @@ impl Command {
     }
 
     /// `SetBaseBcm` (0x1401f7ba0): other commands of the character, in the
-    /// middle of a battle. The skills have to be the same.
+    /// middle of a battle. The awoken skill has to be the same.
     pub(crate) fn swap_base(&mut self, bcm: Arc<BcmSet>) {
+        if self.bcm.has_form_skills || bcm.has_form_skills {
+            return self.swap_all(bcm);
+        }
         self.bcm = bcm;
         // The game goes on in the old file, which a combo cannot do here.
         if self.cur_slot == Some(BcmSlot::Base) {
