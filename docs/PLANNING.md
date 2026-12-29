@@ -224,7 +224,7 @@ Jerry wants these eventually. Don't start them unasked.
   has resume, restart, the training settings, options, the ways back
   to the character select and to the mode select, and close.
   The options (`options.rs` in both crates) have the game's pages for controls,
-  camera and volumes, and save them. The homebrew options are set with
+  camera and volumes, and one for the matchmaking server, and save them. The homebrew options are set with
   environment variables.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.

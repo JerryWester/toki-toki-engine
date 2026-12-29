@@ -1,5 +1,8 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
+// The browser build can't play online.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod address;
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
 mod controls;
@@ -253,7 +256,7 @@ fn load_control_settings() -> ControlSettings {
 }
 
 /// The address of the matchmaking server: `TOKI_SERVER`, or what was typed in
-/// the mode select.
+/// the options.
 #[cfg(not(target_arch = "wasm32"))]
 fn matchmaking_server() -> String {
     let saved = || saved_settings::load().server().map(str::to_owned);
@@ -261,7 +264,14 @@ fn matchmaking_server() -> String {
         .or_else(saved)
         .map(|server| server.trim().to_owned())
         .filter(|server| !server.is_empty())
-        .unwrap_or_else(|| modes::DEFAULT_SERVER.to_owned())
+        .filter(|server| {
+            let is_good = address::server_address(server).is_some();
+            if !is_good {
+                log::warn!("`{server}` is no address of a matchmaking server");
+            }
+            is_good
+        })
+        .unwrap_or_else(|| address::DEFAULT_SERVER.to_owned())
 }
 
 /// A computer opponent shouldn't fight every battle alike.
@@ -447,7 +457,11 @@ impl App {
         let world = new_world(&controls);
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
-            settings: Settings::new(&controls, sound.volumes()),
+            settings: Settings {
+                #[cfg(not(target_arch = "wasm32"))]
+                server: matchmaking_server(),
+                ..Settings::new(&controls, sound.volumes())
+            },
             menu_scroll: 0.0,
             #[cfg(target_arch = "wasm32")]
             proxy,
@@ -744,9 +758,6 @@ impl App {
     fn note_modes(&mut self, chosen: Option<modes::Choice>, event_loop: &ActiveEventLoop) {
         if let Some(modes) = &mut self.modes {
             self.sound.play_menu(modes.take_sounds());
-            if let Some(server) = modes.take_server() {
-                saved_settings::save(&[(saved_settings::SERVER.to_owned(), server)]);
-            }
         }
         match chosen {
             None => {}
@@ -766,7 +777,8 @@ impl App {
                 self.stages.is_online = true;
                 self.stages.load();
             }
-            Some(modes::Choice::QuickMatch(server)) => {
+            Some(modes::Choice::QuickMatch) => {
+                let server = self.settings.server.clone();
                 let data = Archive::open(&self.stages.cpk_path).map(|cpk| cpk.checksum());
                 let data = data.inspect_err(|e| log::warn!("quick match: {e}"));
                 self.quick = Some(QuickMatch::new(server, data.unwrap_or_default()));
@@ -1128,6 +1140,18 @@ impl App {
         self.sound.battle.player().hold(is_paused);
     }
 
+    /// Whether keys write an address in a menu.
+    fn is_typing(&self) -> bool {
+        if let Some(menu) = &self.pause_menu {
+            return menu.is_typing();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(modes) = self.modes.as_ref().filter(|_| self.is_choosing_mode) {
+            return modes.is_typing();
+        }
+        false
+    }
+
     fn close_pause_menu(&mut self) {
         self.pause_menu = None;
         self.held_back.start();
@@ -1213,6 +1237,10 @@ impl App {
                     }
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(quick) = &mut self.quick {
+            quick.set_server(&now.server);
         }
         self.controls.bindings.clone_from(&now.bindings);
         if let Some(renderer) = &mut self.renderer {
@@ -2279,7 +2307,7 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
                 };
                 self.previews = Some(PreviewThread::new(self.stages.cpk_path.clone(), done));
-                self.modes = Some(ModeMenu::new(matchmaking_server()));
+                self.modes = Some(ModeMenu::new());
                 self.open_modes();
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2495,7 +2523,7 @@ impl ApplicationHandler<AppEvent> for App {
                         physical_key: PhysicalKey::Code(code),
                         state,
                         repeat,
-                        text: _text,
+                        text,
                         ..
                     },
                 is_synthetic: _is_synthetic,
@@ -2515,7 +2543,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     self.pressed_keys.insert(code);
                     self.sound.wake();
-                    if code == KeyCode::KeyM && !repeat {
+                    if code == KeyCode::KeyM && !repeat && !self.is_typing() {
                         self.sound.toggle_mute();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -2526,7 +2554,7 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     if let Some(menu) = &mut self.pause_menu {
-                        let choice = menu.press_key(code, repeat);
+                        let choice = menu.press_key(code, repeat, text.as_deref());
                         self.note_menu();
                         if let Some(choice) = choice {
                             self.choose(choice, event_loop);
@@ -2537,7 +2565,7 @@ impl ApplicationHandler<AppEvent> for App {
                     if self.is_choosing_mode {
                         let modes = self.modes.as_mut();
                         let chosen =
-                            modes.and_then(|modes| modes.press_key(code, repeat, _text.as_deref()));
+                            modes.and_then(|modes| modes.press_key(code, repeat, text.as_deref()));
                         self.note_modes(chosen, event_loop);
                         return;
                     }

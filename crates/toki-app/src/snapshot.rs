@@ -21,7 +21,7 @@ use toki_sim::{
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
 };
 
-use crate::modes::ModeMenu;
+use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
@@ -49,7 +49,7 @@ after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
---modes shows the mode select, with presses as in --menu.
+--modes shows the mode select and the options behind it, with presses as in --menu.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
@@ -218,9 +218,13 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
         renderer.set_menu_art(art);
     }
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let view = |menu: &ModeMenu, options: &Option<PauseMenu>| {
+        (options.as_ref()).map_or_else(|| menu.view(), PauseMenu::view)
+    };
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.modes.iter().enumerate() {
-        let mut menu = ModeMenu::new(crate::modes::DEFAULT_SERVER.to_owned());
+        let mut menu = ModeMenu::new();
+        let mut options: Option<PauseMenu> = None;
         let mut run = |page: Option<Page>, frames: u32| {
             for _ in 0..=frames {
                 renderer.set_menu(page.clone(), seconds);
@@ -229,10 +233,17 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
         };
         run(None, SETTLED);
         for press in presses {
-            run(Some(menu.view()), SETTLED);
-            menu.press(*press);
+            run(Some(view(&menu, &options)), SETTLED);
+            options = match &mut options {
+                Some(open) => match open.press(*press) {
+                    Some(_) => None,
+                    None => options,
+                },
+                None => (menu.press(*press) == Some(Choice::Options))
+                    .then(|| PauseMenu::only_options(&Settings::default())),
+            };
         }
-        run(Some(menu.view()), *frames);
+        run(Some(view(&menu, &options)), *frames);
         let picture = renderer.render_picture(&world, &camera, 0)?;
         let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
         let path = format!("{stem}_{i}.png");
