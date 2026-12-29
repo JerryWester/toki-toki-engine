@@ -13,11 +13,13 @@ use std::f32::consts::FRAC_PI_2;
 use toki_formats::ems::{Blend, Sprite};
 
 use crate::color_mix::{HSV_ENDS, rgb_of_hsv};
-use crate::hud::{Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, to_screen};
+use crate::hud::{
+    Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen,
+};
 use crate::menu::{
-    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, EMBLEM_DISC, EMBLEMS, FIELD,
-    GLOW_DISC, GUIDE, Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE,
-    PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED,
+    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, DETAILS, EMBLEM_DISC, EMBLEMS,
+    FIELD, GLOW_DISC, GUIDE, Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT,
+    PAGE_PLATE, PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED,
     SELECTED_PAGE_PLATE, SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, VALUE,
     WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
 };
@@ -162,11 +164,27 @@ const SEARCH_RISE: f32 = 26.0;
 /// The panel in which a skill is shown, the picture in it, the middles of the
 /// skill's name and of the first line below, and from one line to the next.
 const DEMONSTRATION: Rect = [800.0, 140.0, 1256.0, 588.0];
-const DISPLAY: Rect = [812.0, 152.0, 1244.0, 395.0];
+const DISPLAY: Rect = [820.0, 160.0, 1236.0, 394.0];
 const DEMONSTRATION_COLOR: Gradient = [[0.05, 0.07, 0.16, 0.96], [0.1, 0.15, 0.3, 0.96]];
 const DISPLAY_EMPTY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-const DEMONSTRATION_NAME: f32 = 417.0;
-const DEMONSTRATION_TEXT: f32 = 445.0;
+/// What is under the game's window, whose edge begins this far inside of its
+/// picture. The corners of the picture keep their size.
+const DEMONSTRATION_SHADE: Gradient = [[0.02, 0.03, 0.08, 0.9], [0.03, 0.06, 0.14, 0.9]];
+const DETAILS_EDGE: f32 = 13.0;
+const DETAILS_SIZE: f32 = 256.0;
+const DETAILS_STRETCH: [f32; 2] = [48.0, 208.0];
+/// The corners of the picture, and the line around it: how far outside of its
+/// edge, and the colour there.
+const DISPLAY_RADIUS: f32 = 14.0;
+const OUTLINE: [(f32, [f32; 4]); 5] = [
+    (-1.8, [0.96, 0.97, 0.9, 0.0]),
+    (-0.9, [0.96, 0.97, 0.9, 1.0]),
+    (0.9, [0.96, 0.97, 0.9, 1.0]),
+    (1.8, [0.45, 0.7, 0.85, 0.6]),
+    (6.0, [0.3, 0.55, 0.75, 0.0]),
+];
+const DEMONSTRATION_NAME: f32 = 418.0;
+const DEMONSTRATION_TEXT: f32 = 446.0;
 const DEMONSTRATION_LINE: f32 = 23.0;
 const DEMONSTRATION_TEXT_SIZE: f32 = 18.0;
 
@@ -464,25 +482,28 @@ impl Demonstration {
     }
 
     /// `display` is the texture of the picture, if it is there.
-    pub(crate) fn sprites(&self, display: Option<usize>, size: (u32, u32)) -> Vec<Sprite> {
-        let border = grown(DEMONSTRATION, [BORDER; 2]);
-        let mut sprites = cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], SIDE, size).to_vec();
-        sprites.extend(cut_box(
-            DEMONSTRATION,
-            PANEL_CUT,
-            DEMONSTRATION_COLOR,
-            SIDE,
-            size,
-        ));
-        let [left, top, right, bottom] = DISPLAY;
-        match display {
-            Some(texture) => {
-                let (columns, rows) =
-                    (part([left, right], [0.0, 1.0]), [(top, 0.0), (bottom, 1.0)]);
-                sprites.extend(picture(texture, &columns, &rows, SIDE, size));
-            }
-            None => sprites.extend(cut_box(DISPLAY, 0.0, [DISPLAY_EMPTY; 2], SIDE, size)),
+    pub(crate) fn sprites(
+        &self,
+        has_art: bool,
+        display: Option<usize>,
+        size: (u32, u32),
+    ) -> Vec<Sprite> {
+        let mut sprites = Vec::new();
+        if has_art {
+            // The picture lets through what is behind it.
+            sprites.extend(cut_box(DEMONSTRATION, 0.0, DEMONSTRATION_SHADE, SIDE, size));
+            let [left, top, right, bottom] = grown(DEMONSTRATION, [DETAILS_EDGE; 2]);
+            let columns = stretched(left, right - left, DETAILS_SIZE, DETAILS_STRETCH);
+            let rows = stretched(top, bottom - top, DETAILS_SIZE, DETAILS_STRETCH);
+            sprites.extend(picture(DETAILS, &columns, &rows, SIDE, size));
+        } else {
+            let border = grown(DEMONSTRATION, [BORDER; 2]);
+            sprites.extend(cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], SIDE, size));
+            let color = DEMONSTRATION_COLOR;
+            sprites.extend(cut_box(DEMONSTRATION, PANEL_CUT, color, SIDE, size));
         }
+        sprites.extend(rounded_picture(display, size));
+        sprites.extend(outline(size));
         sprites
     }
 
@@ -520,6 +541,74 @@ impl Demonstration {
         }
         text
     }
+}
+
+/// The picture of [`DISPLAY`] with round corners, or a black field. It is cut
+/// into rows of pixels where the corners are; [`outline`] hides the steps.
+fn rounded_picture(texture: Option<usize>, size: (u32, u32)) -> Vec<Sprite> {
+    let [left, top, right, bottom] = DISPLAY;
+    let steps = (DISPLAY_RADIUS * layout_scale(size)).ceil().max(1.0) as usize;
+    let depth = |i: usize| DISPLAY_RADIUS * i as f32 / steps as f32;
+    let mut rows = vec![(top + DISPLAY_RADIUS, bottom - DISPLAY_RADIUS, 0.0)];
+    for i in 0..steps {
+        let [from, to] = [depth(i), depth(i + 1)];
+        let up = DISPLAY_RADIUS - (from + to) / 2.0;
+        let inset = DISPLAY_RADIUS - (DISPLAY_RADIUS.powi(2) - up.powi(2)).sqrt();
+        rows.push((top + from, top + to, inset));
+        rows.push((bottom - to, bottom - from, inset));
+    }
+    let across = |x: f32| (x - left) / (right - left);
+    let down = |y: f32| (y - top) / (bottom - top);
+    let rows = rows.into_iter().map(|(from, to, inset)| {
+        let [start, end] = [left + inset, right - inset];
+        let corners = [[start, from], [end, from], [start, to], [end, to]];
+        let color = if texture.is_some() {
+            WHITE
+        } else {
+            DISPLAY_EMPTY
+        };
+        Sprite {
+            texture,
+            uv: [across(start), down(from), across(end), down(to)],
+            ..quad(corners.map(|c| to_screen(c, SIDE, size)), [color; 4])
+        }
+    });
+    rows.collect()
+}
+
+/// A line of light around [`DISPLAY`], like the edge of the game's window.
+fn outline(size: (u32, u32)) -> Vec<Sprite> {
+    const STEPS: usize = 8;
+    let [left, top, right, bottom] = grown(DISPLAY, [-DISPLAY_RADIUS; 2]);
+    let middles = [[right, bottom], [left, bottom], [left, top], [right, top]];
+    // The middle of the corner that a place belongs to, and the way out.
+    let mut around = Vec::new();
+    for (corner, middle) in middles.into_iter().enumerate() {
+        for step in 0..=STEPS {
+            let quarters = corner as f32 + step as f32 / STEPS as f32;
+            let (sin, cos) = (quarters * FRAC_PI_2).sin_cos();
+            around.push((middle, [cos, sin]));
+        }
+    }
+    around.push(around[0]);
+    let mut sprites = Vec::new();
+    for band in OUTLINE.windows(2) {
+        let [(inner, inside), (outer, outside)] = [band[0], band[1]];
+        for ends in around.windows(2) {
+            let at = |(middle, out): ([f32; 2], [f32; 2]), beyond: f32| {
+                let place = [0, 1].map(|i| middle[i] + out[i] * (DISPLAY_RADIUS + beyond));
+                to_screen(place, SIDE, size)
+            };
+            let corners = [
+                at(ends[0], outer),
+                at(ends[1], outer),
+                at(ends[0], inner),
+                at(ends[1], inner),
+            ];
+            sprites.push(quad(corners, [outside, outside, inside, inside]));
+        }
+    }
+    sprites
 }
 
 /// Breaks a text into lines that are no wider than `room`.
@@ -1751,6 +1840,19 @@ mod tests {
             search: None,
             demonstration: None,
         }
+    }
+
+    #[test]
+    fn the_display_has_round_corners() {
+        let sprites = rounded_picture(Some(3), (1280, 720));
+        let area: f32 = (sprites.iter())
+            .map(|s| (s.corners[1][0] - s.corners[0][0]) * (s.corners[2][1] - s.corners[0][1]))
+            .sum();
+        let [left, top, right, bottom] = DISPLAY;
+        // Four corners without their quarter of a circle.
+        let cut = (4.0 - std::f32::consts::PI) * DISPLAY_RADIUS.powi(2);
+        let whole = (right - left) * (bottom - top);
+        assert!((area - (whole - cut)).abs() < 5.0, "{area} of {whole}");
     }
 
     #[test]
