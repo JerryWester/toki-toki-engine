@@ -17,6 +17,8 @@ pub type EffectId = (u32, u32);
 /// say more.
 pub mod condition {
     pub const ALWAYS: i32 = 0;
+    /// The same, in items that are not Super Souls.
+    pub const FROM_START: i32 = 1;
     /// The fighter is knocked out, or would be if it did not survive that.
     pub const OWN_KO: i32 = 2;
     pub const ALLY_KO: i32 = 3;
@@ -40,6 +42,8 @@ pub mod condition {
     pub const REVIVED: i32 = 15;
     pub const ALLY_REVIVED: i32 = 16;
     pub const ENEMY_REVIVED: i32 = 17;
+    /// A hit of the fighter did at least as much damage as the first value.
+    pub const DID_DAMAGE: i32 = 18;
     /// Seconds since the battle began.
     pub const BATTLE_TIME: i32 = 20;
     /// As long as a gauge has at least a percentage.
