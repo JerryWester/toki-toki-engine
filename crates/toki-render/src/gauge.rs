@@ -122,11 +122,10 @@ struct Nodes {
     broken: usize,
     break_in: usize,
     break_out: usize,
-    /// The icons of what the fighter is under. The game shows none for an
-    /// opponent.
-    icons: Option<IconNodes>,
-    /// The name of the fighter's Super Soul; none for an opponent either.
-    notice: Option<NoticeNodes>,
+    /// The icons of what the fighter is under.
+    icons: IconNodes,
+    /// The name of the fighter's Super Soul.
+    notice: NoticeNodes,
 }
 
 #[derive(Debug, Clone)]
@@ -191,22 +190,31 @@ impl GaugeArt {
                 gain_place: find(&format!("{side}_BASE_{kind}_MAX"))?,
             })
         };
-        let icon = || {
+        let icon = |own: bool| {
             Ok::<_, String>(IconNodes {
                 form: find("STATES_1")?,
                 buff: find("STATES_2")?,
                 soul: find("STATES_3")?,
                 poison: find("STATES_4")?,
                 slow: find("STATES_5")?,
-                base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
+                base: if own {
+                    [find("OWN_BASE")?, find("STATES_BASE_OWN")?]
+                } else {
+                    [find("2P_BASE")?, find("STATES_BASE_2P")?]
+                },
                 blink: find("STATES_BASE_blink")?,
             })
         };
-        let notice = || {
+        let notice = |own: bool| {
+            let [plate, text, base, place] = if own {
+                ["CHAT_NOTICE", "SYS_CHAT", "OWN_BASE", "OWN_BASE_CHAT"]
+            } else {
+                ["CHAT_NOTICE_2P", "SYS_CHAT_2P", "2P_BASE", "2P_BASE_CHAT"]
+            };
             Ok::<_, String>(NoticeNodes {
-                plate: find("CHAT_NOTICE")?,
-                text: find("SYS_CHAT")?,
-                base: [find("OWN_BASE")?, find("OWN_BASE_CHAT")?],
+                plate: find(plate)?,
+                text: find(text)?,
+                base: [find(base)?, find(place)?],
             })
         };
         let side = |side: &str, inout: &str, breaks: &str| {
@@ -226,8 +234,8 @@ impl GaugeArt {
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
                 break_out: find(&format!("{breaks}_BREAK_OUT"))?,
-                icons: (side == "OWN").then(icon).transpose()?,
-                notice: (side == "OWN").then(notice).transpose()?,
+                icons: icon(side == "OWN")?,
+                notice: notice(side == "OWN")?,
             })
         };
         Ok(Self {
@@ -710,36 +718,36 @@ impl Gauge {
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
         }
-        if let Some(nodes) = &nodes.icons {
-            let places = nodes.base.map(|node| art.ems.place(node, 0.0).0);
-            let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
-            let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
-            let mut place = 0;
-            for (icon, node, picture, own_place) in [
-                (&self.form, nodes.form, FORM_ICON, FORM_PLACE),
-                (&self.buff, nodes.buff, BUFF_ICON, BUFF_PLACE),
-                (&self.soul, nodes.soul, self.soul_picture, SOUL_PLACE),
-                (&self.poison, nodes.poison, POISON_ICON, POISON_PLACE),
-                (&self.slow, nodes.slow, SLOW_ICON, SLOW_PLACE),
-            ] {
-                let Some(frame) = icon.frame else { continue };
-                let shift = ICON_SHIFT * (own_place - place) as f32;
-                place += 1;
-                draw(
-                    node,
-                    Pose {
-                        cell_frame: Some(picture),
-                        offset: [
-                            places[0][0] + places[1][0] + shift,
-                            places[0][1] + places[1][1],
-                        ],
-                        alpha: icon.blink.map_or(1.0, blink),
-                        ..Pose::at(frame)
-                    },
-                );
-            }
+        let icons = &nodes.icons;
+        let places = icons.base.map(|node| art.ems.place(node, 0.0).0);
+        let blinks = art.ems.frame_count(icons.blink).max(1) as f32;
+        let blink = |ticks| art.ems.place(icons.blink, ticks % blinks).1;
+        let mut place = 0;
+        for (icon, node, picture, own_place) in [
+            (&self.form, icons.form, FORM_ICON, FORM_PLACE),
+            (&self.buff, icons.buff, BUFF_ICON, BUFF_PLACE),
+            (&self.soul, icons.soul, self.soul_picture, SOUL_PLACE),
+            (&self.poison, icons.poison, POISON_ICON, POISON_PLACE),
+            (&self.slow, icons.slow, SLOW_ICON, SLOW_PLACE),
+        ] {
+            let Some(frame) = icon.frame else { continue };
+            let shift = ICON_SHIFT * (own_place - place) as f32;
+            place += 1;
+            draw(
+                node,
+                Pose {
+                    cell_frame: Some(picture),
+                    offset: [
+                        places[0][0] + places[1][0] + shift,
+                        places[0][1] + places[1][1],
+                    ],
+                    alpha: icon.blink.map_or(1.0, blink),
+                    ..Pose::at(frame)
+                },
+            );
         }
-        if let (Some(nodes), Some((frame, _))) = (&nodes.notice, self.notice()) {
+        if let Some((frame, _)) = self.notice() {
+            let nodes = &nodes.notice;
             let offset = notice_place(art, nodes);
             draw(
                 nodes.plate,
@@ -766,7 +774,7 @@ impl Gauge {
 
     /// The text in that box.
     fn notice_text(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<HudText> {
-        let nodes = art.sides[self.side as usize].notice.as_ref()?;
+        let nodes = &art.sides[self.side as usize].notice;
         let (frame, name) = self.notice()?;
         let base = notice_place(art, nodes);
         let (moved, alpha) = art.ems.place(nodes.plate, frame);
@@ -1103,7 +1111,8 @@ mod tests {
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
                       STATES_1 STATES_2 STATES_3 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink \
-                      CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT";
+                      CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT 2P_BASE STATES_BASE_2P \
+                      CHAT_NOTICE_2P SYS_CHAT_2P 2P_BASE_CHAT";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -1172,17 +1181,23 @@ mod tests {
                 bonus: StatBonus::ZERO,
             }],
         }));
-        let mut gauges = Gauges::new(empty_art());
+        let [mut gauges, mut other] = [(); 2].map(|()| Gauges::new(empty_art()));
         world.step(&[]);
         world.fighters[0].health = 1.0;
         let mut frame_after = |ticks: u32| {
             for _ in 0..ticks {
                 world.step(&[]);
                 gauges.update(&world, 0);
+                other.update(&world, 1);
             }
-            let gauge = gauges.player.as_ref().unwrap();
-            let frame = gauge.notice().map(|(frame, _)| frame);
-            (frame, gauge.soul.frame.is_some())
+            // The other player sees the same on the target's side.
+            let [own, target] = [&gauges.player, &other.target].map(|gauge| {
+                let gauge = gauge.as_ref().unwrap();
+                let frame = gauge.notice().map(|(frame, _)| frame);
+                (frame, gauge.soul.frame.is_some())
+            });
+            assert_eq!(own, target);
+            own
         };
         // The health has to stay low for a moment first.
         assert_eq!(frame_after(4), (None, false));
