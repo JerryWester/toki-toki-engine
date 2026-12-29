@@ -586,7 +586,7 @@ impl Play {
         let has_side_armor = is_using && matches!(self.slot, 4 | 5 | AWOKEN_SLOT);
         hit.guarded
             || was_countering && user.damage.hit_held_off
-            || !has_side_armor && hit.damage <= 0.0
+            || !has_side_armor && (hit.damage <= 0.0 || hit.super_armored)
     }
 
     fn new(mut world: BattleWorld, slot: usize, way: Way, start: &Start) -> Self {
