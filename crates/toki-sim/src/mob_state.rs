@@ -713,6 +713,8 @@ pub struct MobShareState {
     /// Jump `m_heldTime38`.
     held_time: f32,
     jump: JumpMotion,
+    /// The attack or skill began out of a jump (`Mob +0x1880`).
+    from_jump: bool,
     /// Grab follow-up actions `(attacker_action, victim_action)` from the
     /// active BCM entry's `aux_22[2..=3]` (absolute BAC action ids).
     pub(crate) skill_grab_actions: Option<(i32, i32)>,
@@ -784,6 +786,7 @@ impl Default for MobShareState {
             dash_ascend: false,
             held_time: 0.0,
             jump: JumpMotion::default(),
+            from_jump: false,
             skill_grab_actions: None,
         }
     }
@@ -838,6 +841,7 @@ impl Checksum for MobShareState {
             dash_ascend,
             held_time,
             jump,
+            from_jump,
             skill_grab_actions,
         } = self;
         id.checksum(h);
@@ -859,6 +863,7 @@ impl Checksum for MobShareState {
         dash_ascend.checksum(h);
         held_time.checksum(h);
         jump.checksum(h);
+        from_jump.checksum(h);
         skill_grab_actions.is_some().checksum(h);
         if let Some((a, v)) = skill_grab_actions {
             a.checksum(h);
@@ -1048,10 +1053,10 @@ impl Fighter {
             .is_some_and(|d| classify_relative_dir4(self.facing, d) == 1)
     }
 
-    /// Whether the attack carries a jump on (`Mob +0x1880`). Such an attack
-    /// turns to a target behind it, too.
-    pub(crate) fn attack_rides_jump(&self) -> bool {
-        self.state.id == MobStateId::Skill && self.state.jump.active
+    /// Whether the attack or skill began out of a jump (`Mob +0x1880`), until
+    /// it ends. Such a one turns to a target behind it, too.
+    pub(crate) fn began_from_jump(&self) -> bool {
+        self.state.id == MobStateId::Skill && self.state.from_jump
     }
 
     /// `Mob::DelayState` (0x1400e2980): with its back to the target, the
@@ -1440,7 +1445,9 @@ impl Fighter {
         });
         self.start_action(action_id);
         let states = result.resolved.map_or(0, |e| e.bac_entry_id_1c);
-        if states & FROM_JUMP != 0 && prev == MobStateId::Jump && action_id < FIRST_SKILL_ACTION {
+        // `Mob +0x1880`, for skills as well.
+        self.state.from_jump = states & FROM_JUMP != 0 && prev == MobStateId::Jump;
+        if self.state.from_jump && action_id < FIRST_SKILL_ACTION {
             // The attack rides on the jump.
             self.state.jump = jump;
             self.state.timer = time;
@@ -1496,6 +1503,7 @@ impl Fighter {
         self.state.timer = 0.0;
         self.move_velocity = Vec3::ZERO;
         self.state.jump = JumpMotion::default();
+        self.state.from_jump = false;
         self.turn_rate = TURN_RATE;
         // `Mob::ResetDamageState` when leaving damage states for neutral/action/guard.
         if self.state.prev_id.is_damage_state() && !next.is_damage_state() {
@@ -4407,6 +4415,50 @@ mod tests {
         assert!(!f.target_behind);
         tick(&mut f, 0, 0, target);
         assert!(f.target_behind);
+    }
+
+    #[test]
+    fn a_skill_begun_from_a_jump_turns_to_a_target_behind() {
+        use crate::mob_action::{SLOT_BASE_IDS, slot};
+        use toki_formats::bac::{BacItemHeader, BacTracking, BacTypeItems};
+        const ACTION: usize = 10;
+        let mut set = demo_bac_set();
+        let mut bac = crate::scenario::demo_bac();
+        bac.entries[ACTION]
+            .types
+            .push(BacTypeItems::Tracking(vec![BacTracking {
+                hdr: BacItemHeader {
+                    start_time: 0,
+                    duration: 10,
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                rate: 1.0,
+                mode: 0,
+                flags: 0,
+                pad0e: 0,
+            }]));
+        set.slots[slot::SKILL0] = Some(bac);
+        let mut entry = crate::scenario::demo_bcm().entries[1];
+        entry.bac_entry_id_1c = 0x60;
+        let result = CommandResult {
+            resolved: Some(entry),
+            ..Default::default()
+        };
+        let faces = |from: MobStateId| {
+            let mut f = fighter();
+            f.set_bac(Arc::new(set.clone()));
+            f.facing = Vec3::Z;
+            f.state.id = from;
+            f.enter_skill(SLOT_BASE_IDS[slot::SKILL0] + ACTION as i32, &result);
+            for _ in 0..3 {
+                tick(&mut f, 0, 0, at(0.0, -6.0));
+            }
+            assert_eq!(f.state.id, MobStateId::Skill);
+            f.facing.z
+        };
+        assert!(faces(MobStateId::Jump) < -0.99);
+        assert!(faces(MobStateId::Fall) > 0.99);
     }
 
     #[test]

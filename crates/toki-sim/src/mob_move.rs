@@ -698,7 +698,7 @@ impl Fighter {
         let Some(d) = self.to_target() else { return };
         let has = |flag| item.flags & flag != 0;
         let blocked = if self.target_behind {
-            !has(track_flags::FROM_BEHIND) && !self.attack_rides_jump()
+            !has(track_flags::FROM_BEHIND) && !self.began_from_jump()
         } else {
             has(track_flags::ONLY_BEHIND)
         };
