@@ -45,7 +45,8 @@ otherwise.
 ## Tell the game where it is
 
 The game asks `127.0.0.1:7777` unless told otherwise. The row **Matchmaking
-Server** on the Online page changes that, and the game remembers it.
+Server** in the options, under Online Settings, changes that, and the game
+remembers it.
 `TOKI_SERVER` goes before it. A name works as well as an IP address, and
 without a port it is 7777.
 

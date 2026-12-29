@@ -229,8 +229,20 @@ impl PauseMenu {
         })
     }
 
-    /// A key went down, or `repeat`s because it is held.
-    pub fn press_key(&mut self, code: KeyCode, repeat: bool) -> Option<Choice> {
+    /// Whether keys write an address.
+    pub fn is_typing(&self) -> bool {
+        self.options.as_ref().is_some_and(OptionsMenu::is_typing)
+    }
+
+    /// A key went down, or `repeat`s because it is held. `text` is what it
+    /// types.
+    pub fn press_key(&mut self, code: KeyCode, repeat: bool, text: Option<&str>) -> Option<Choice> {
+        if let Some(options) = &mut self.options
+            && options.is_typing()
+        {
+            let press = options.type_key(code, repeat, text)?;
+            return self.press(press);
+        }
         if let Some(options) = &mut self.options
             && options.waits_for_key()
             && code != KeyCode::Escape
@@ -537,7 +549,7 @@ mod tests {
     }
 
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {
-        menu.press_key(code, false)
+        menu.press_key(code, false, None)
     }
 
     fn holding(buttons: u32) -> DeviceState {
@@ -594,9 +606,9 @@ mod tests {
     fn a_held_key_only_moves() {
         let mut menu = pause_menu(true);
         for code in [KeyCode::Escape, KeyCode::Enter, KeyCode::Space] {
-            assert_eq!(menu.press_key(code, true), None);
+            assert_eq!(menu.press_key(code, true, None), None);
         }
-        menu.press_key(KeyCode::KeyS, true);
+        menu.press_key(KeyCode::KeyS, true, None);
         assert_eq!(menu.selected, 1);
     }
 
@@ -819,7 +831,7 @@ mod tests {
         use crate::controls::Function;
         let mut menu = waiting(false);
         // Still held from the row, and a pad has no say.
-        menu.press_key(KeyCode::Enter, true);
+        menu.press_key(KeyCode::Enter, true, None);
         let mut watch = PadWatch::default();
         watch.work(&holding(pad::WEST), 0.016, Some(&mut menu));
         assert!(is_asking(&menu) && menu.take_sounds().is_empty());
