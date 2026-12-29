@@ -48,7 +48,8 @@ impl Race {
 
     /// The item of `talisman_item.idb` that holds what the race can do by
     /// itself. Nothing in the files or the exe was found that names the race
-    /// of each: they are told apart by their effects.
+    /// of each: they are told apart by their effects, which fit what players
+    /// know of the races.
     pub fn trait_item(self) -> u16 {
         match self {
             // Ki comes by itself, and full ki makes normal attacks stronger.
@@ -60,7 +61,10 @@ impl Race {
             // Hits give stamina, and low health speed.
             Self::Frieza => 233,
             // Takes less damage with stamina, and more without.
-            Self::MajinMale | Self::MajinFemale => 234,
+            Self::MajinMale => 234,
+            // Does nothing: her guard break is shorter, which is one of the
+            // stats of her body (`parameter_spec_char.psc`).
+            Self::MajinFemale => 235,
         }
     }
 
@@ -322,6 +326,12 @@ pub(crate) fn mark_own_look(transformation: &mut Transformation, code: &str) {
 mod tests {
     use super::*;
     use crate::bcs::{PartColors, PhysicsPart};
+
+    #[test]
+    fn only_majins_differ_by_gender_in_their_trait() {
+        let traits = Race::ALL.map(Race::trait_item);
+        assert_eq!(traits, [230, 230, 231, 231, 232, 233, 234, 235]);
+    }
 
     fn part(model: i16, flags: u32) -> BcsPart {
         BcsPart {
