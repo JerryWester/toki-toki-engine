@@ -1153,9 +1153,8 @@ impl AnimLayerBlender {
 ///   `position` adds onto `bind.position`, `rotation` multiplies `bind.rotation * q`,
 ///   and `scale` multiplies `bind.scale * s`.
 ///
-/// `layer` is a second pose and its share: its bones move from where `pose`
-/// (or else the bind pose) has them towards it, as `Chara::vf02` lays the tail
-/// over the body. `bend` turns one more bone, in its own axes, on top of that.
+/// `layers` are laid over that in order, as `Chara::vf02` lays the tail and the
+/// face over the body. `bend` turns one more bone, in its own axes, on top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EanComposition {
     /// Direct channel replacement matching `XG::Eva::SkeletonAnimator::Visit`
@@ -1179,12 +1178,22 @@ fn mix_channels(t: &mut BoneTransform, mask: u32, to: &BoneTransform, weight: f3
     }
 }
 
+/// A pose that only has some of the bones, laid over the others.
+#[derive(Debug, Clone, Copy)]
+pub struct PoseLayer<'a> {
+    pub pose: &'a AnimationPose,
+    /// How far the bones are on the way to `pose`, from 0 to 1.
+    pub weight: f32,
+    /// Where they come from, if not from where the layers below have them.
+    pub from: Option<&'a AnimationPose>,
+}
+
 pub fn apply_pose_to_skeleton(
     esk: &Esk,
     inv_bind: &[Mat4],
     pose: &AnimationPose,
     composition: EanComposition,
-    layer: Option<(&AnimationPose, f32)>,
+    layers: &[PoseLayer],
     bend: Option<(usize, Quat)>,
 ) -> Vec<Mat4> {
     let mut local = Vec::with_capacity(esk.bones.len());
@@ -1231,15 +1240,20 @@ pub fn apply_pose_to_skeleton(
         }
         local.push(t);
     }
-    if let Some((pose, weight)) = layer {
-        for (name, (&mask, v)) in pose
-            .bone_names
-            .iter()
-            .zip(pose.flags.iter().zip(&pose.transforms))
-        {
-            if let Some(i) = esk.find_bone_index(name).filter(|_| mask != 0) {
-                mix_channels(&mut local[i], mask, v, weight);
+    for layer in layers {
+        let bones = layer.pose.bone_names.iter();
+        let values = layer.pose.flags.iter().zip(&layer.pose.transforms);
+        for (name, (&mask, v)) in bones.zip(values) {
+            let Some(i) = esk.find_bone_index(name).filter(|_| mask != 0) else {
+                continue;
+            };
+            if let Some(from) = layer.from.filter(|_| layer.weight < 1.0)
+                && let Some(at) = from.find_node(name)
+            {
+                let shared = mask & from.flags[at];
+                mix_channels(&mut local[i], shared, &from.transforms[at], 1.0);
             }
+            mix_channels(&mut local[i], mask, v, layer.weight);
         }
     }
     if let Some((bone, turn)) = bend
@@ -1433,16 +1447,23 @@ mod tests {
         tail.transforms[0].rotation = quat_from_euler(1.0, 0.0, 0.0);
 
         let inv_bind = [Mat4::IDENTITY; 2];
-        let turn = |layer| {
-            let skin =
-                apply_pose_to_skeleton(&esk, &inv_bind, &body, EanComposition::Direct, layer, None);
+        let turn = |layer: Option<(&AnimationPose, f32, Option<&AnimationPose>)>| {
+            let layer = layer.map(|(pose, weight, from)| PoseLayer { pose, weight, from });
+            let layers = layer.as_slice();
+            let how = EanComposition::Direct;
+            let skin = apply_pose_to_skeleton(&esk, &inv_bind, &body, how, layers, None);
             assert_eq!(skin[0].w_axis.y, 1.0);
             assert_eq!(skin[1].w_axis.y, 1.0);
             Quat::from_mat4(&skin[1]).to_axis_angle().1
         };
         assert!(turn(None).abs() < 1e-3);
-        assert!((turn(Some((&tail, 0.5))) - 0.5).abs() < 1e-3);
-        assert!((turn(Some((&tail, 1.0))) - 1.0).abs() < 1e-3);
+        assert!((turn(Some((&tail, 0.5, None))) - 0.5).abs() < 1e-3);
+        assert!((turn(Some((&tail, 1.0, None))) - 1.0).abs() < 1e-3);
+        // Coming from a pose of its own instead of the body's.
+        let mut before = tail.clone();
+        before.transforms[0].rotation = quat_from_euler(0.6, 0.0, 0.0);
+        assert!((turn(Some((&tail, 0.5, Some(&before)))) - 0.8).abs() < 1e-3);
+        assert!((turn(Some((&tail, 1.0, Some(&before)))) - 1.0).abs() < 1e-3);
     }
 
     #[test]

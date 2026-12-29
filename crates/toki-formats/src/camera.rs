@@ -234,6 +234,10 @@ pub struct CharaFiles {
     pub bcs: String,
     pub esk: String,
     pub ean: String,
+    /// The face (EAN type 10), and the forehead and brows of characters that
+    /// have these apart from it (type 11), as created characters do.
+    pub face_ean: String,
+    pub forehead_ean: Option<String>,
     pub cam_ean: String,
     pub bac: String,
     pub bcm: String,
@@ -262,19 +266,22 @@ impl CharaFiles {
                 None => format!("data/chara/{code}/{code}"),
             }
         };
-        let has_bdm = entry.is_some_and(|o| u32_at(cms, o + 0x50).is_ok_and(|at| at != 0));
+        let has =
+            |field: usize| entry.is_some_and(|o| u32_at(cms, o + field).is_ok_and(|at| at != 0));
         let body = base(0x20);
         Self {
             bcs: format!("{body}.bcs"),
             esk: format!("{body}_000.esk"),
             ean: base(0x24) + ".ean",
+            face_ean: base(0x2C) + ".fce.ean",
+            forehead_ean: has(0x30).then(|| base(0x30) + ".ean"),
             cam_ean: base(0x38) + ".cam.ean",
             bac: base(0x3C) + "_PLAYER.bac",
             bcm: base(0x40) + "_PLAYER.bcm",
             bai: base(0x44) + ".bai",
             // Not every entry names it. The one beside the actions is a guess
             // that fits where the files are.
-            bdm: base(if has_bdm { 0x50 } else { 0x3C }) + "_PLAYER.bdm",
+            bdm: base(if has(0x50) { 0x50 } else { 0x3C }) + "_PLAYER.bdm",
         }
     }
 }

@@ -30,11 +30,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use toki_formats::ai::AiRules;
 use toki_formats::bac::{
-    BacAnimation, BacEntry, BacFile, BacHitbox, BacItemHeader, BacProjectile, BacTypeItems,
-    cond_flags,
+    BacAnimation, BacEntry, BacEyeMovement, BacFile, BacHitbox, BacItemHeader, BacProjectile,
+    BacTypeItems, cond_flags,
 };
 use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
@@ -278,6 +278,9 @@ pub struct SkillInfo {
     pub ai_ranges: u16,
     pub ai_kind: i16,
     pub script: Option<Arc<AiRules>>,
+    /// Its animations were made for this character alone
+    /// (`SkillDef::own_ean`).
+    pub own_anims: bool,
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -292,6 +295,9 @@ pub struct BacSet {
     pub chara_anims: Option<AnimBank>,
     /// `CMN.tal.ean` (BAC EAN type 9), for the lengths of its clips.
     pub tail_anims: Option<AnimBank>,
+    /// The animations of the face and of the forehead (types 10 and 11), for
+    /// the same.
+    pub face_anims: [Option<AnimBank>; 2],
     /// Bones for hitboxes to attach to. Without it they sit at the feet.
     pub rig: Option<Rig>,
     /// `CMN.cam.ean` (camera item kind 3, `Mob +0x598`).
@@ -330,6 +336,7 @@ impl Default for BacSet {
             cmn_anims: None,
             chara_anims: None,
             tail_anims: None,
+            face_anims: [None, None],
             rig: None,
             cmn_cameras: None,
             chara_cameras: None,
@@ -370,6 +377,7 @@ impl BacSet {
             ai_ranges: skill.def.spec.ai_ranges,
             ai_kind: skill.def.spec.ai_kind,
             script: skill.bas.clone().map(Arc::new),
+            own_anims: skill.def.own_ean,
         });
         self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
             Arc::new(ShotBank {
@@ -445,9 +453,17 @@ impl BacSet {
         self.slots[at.0].as_ref()?.entries.get(at.1)
     }
 
+    /// The animations of a layer of [`LAYER_BANKS`].
+    fn layer_anims(&self, index: usize) -> Option<&AnimBank> {
+        match index {
+            TAIL => self.tail_anims.as_ref(),
+            _ => self.face_anims[index - 1].as_ref(),
+        }
+    }
+
     /// `ResolveEanBank` for the banks the sim loads: type 0 is `CMN.ean`,
-    /// type 5 the character's, and 12 to 20 are the skills'. Faces are not
-    /// loaded, and tails have [`Self::tail_anims`]. [`own_bank`] makes type -2 one of these.
+    /// type 5 the character's, and 12 to 20 are the skills'. Tails and faces
+    /// have [`Self::layer_anims`]. [`own_bank`] makes type -2 one of these.
     pub fn anim_bank(&self, ean_type: i16) -> Option<&AnimBank> {
         match ean_type {
             0 => self.cmn_anims.as_ref(),
@@ -648,7 +664,9 @@ pub struct MobAction {
     /// The action's [`Self::hold_loop`] goes on (`m_unk10c`).
     hold_loop_on: bool,
     blend: ClipBlend,
-    tail: TailLayer,
+    /// Of the banks [`LAYER_BANKS`].
+    layers: [SideLayer; 3],
+    gaze: Option<Gaze>,
     /// The fighter is in the air (`Mob +0x54 & 0x30`), as
     /// [`Self::set_in_air`] last said.
     in_air: bool,
@@ -692,38 +710,48 @@ struct ClipBlend {
     in_air: bool,
 }
 
-/// EAN type of the tail animations, `CMN.tal.ean`.
-const TAIL_BANK: i16 = 9;
+/// EAN types with a layer of their own: the tail (`CMN.tal.ean`), the face and
+/// the forehead (`.fce.ean`).
+const LAYER_BANKS: [i16; 3] = [9, 10, 11];
+/// Which of them is the tail.
+const TAIL: usize = 0;
 /// EAN type of the character's own animations. They move the tail themselves.
 const CHARA_BANK: i16 = 5;
+/// BAC flags of a layer's animation item: it stops the layer instead.
+const STOP_LAYER: u32 = 0x10000;
+/// The layer gives way to skill animations made for the character alone, which
+/// move the face themselves (`Chara::vf02`).
+const YIELDS_TO_OWN: u32 = 0x2000;
 
-/// The animation on the tail layer (`CharaAnimation` 9 of `Chara`). It has its
-/// own clock: it goes on while the action loops or (a guess) is slowed down by
-/// a time scale, and holds its last frame.
+/// The animation on a layer beside the body's (`CharaAnimation` 9 to 11 of
+/// `Chara`). It has its own clock: it goes on while the action loops or (a
+/// guess) is slowed down by a time scale, and holds its last frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct TailLayer {
+struct SideLayer {
+    playing: bool,
     clip: i16,
     frame: f32,
     /// Where the clip ends, and where it then goes on from if it loops.
     end: f32,
     loop_start: Option<f32>,
     speed: f32,
-    /// See [`ClipBlend`]. The rest is the pose of the body's clip, or the
-    /// tail at rest.
+    /// See [`ClipBlend`]. The rest is where the bones were before.
     weight: f32,
     rate: f32,
+    flags: u32,
     /// The clip and frame that were last seen.
     shown: Option<(i16, f32)>,
-    /// What the body's clip blends in from on the tail's bones, if not from
-    /// the clip before it.
+    /// What the bones come from while the clip blends in, or the body's clip
+    /// does. `None` leaves that to the body's clip.
     from: Option<(i16, f32)>,
 }
 
-impl Default for TailLayer {
+impl Default for SideLayer {
     /// What `Mob::PlayAction` (0x1400c3be0) starts with every action: clip 0,
     /// at once.
     fn default() -> Self {
         Self {
+            playing: true,
             clip: 0,
             frame: 0.0,
             end: f32::MAX,
@@ -731,13 +759,14 @@ impl Default for TailLayer {
             speed: 1.0,
             weight: 1.0,
             rate: 1.0,
+            flags: 0,
             shown: None,
             from: None,
         }
     }
 }
 
-impl TailLayer {
+impl SideLayer {
     /// `CharaAnimation::Update` (0x14028ba70).
     fn advance(&mut self, frames: f32) {
         self.frame += frames * self.speed;
@@ -752,18 +781,124 @@ impl TailLayer {
         }
         self.weight = (self.weight + self.rate * frames).min(1.0);
     }
+
+    /// Where a face goes when its item ends (`MobAction::vf04`): back to clip
+    /// 0, by a fifth per frame.
+    fn relax(self) -> Self {
+        let ClipBlend { weight, rate, .. } = ClipBlend::new(0.0, 0.2);
+        Self {
+            weight,
+            rate,
+            shown: self.shown,
+            from: self.shown,
+            ..Self::default()
+        }
+    }
 }
 
-/// How the tail is drawn over the body's clip, for the renderer. Clips are
-/// those of `CMN.tal.ean`, each with a frame.
+impl Checksum for SideLayer {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            playing,
+            clip,
+            frame,
+            end,
+            loop_start,
+            speed,
+            weight,
+            rate,
+            flags,
+            shown,
+            from,
+        } = self;
+        playing.checksum(h);
+        clip.checksum(h);
+        for v in [frame, end, speed, weight, rate] {
+            v.checksum(h);
+        }
+        flags.checksum(h);
+        loop_start.checksum(h);
+        for at in [shown, from] {
+            at.map(|(clip, _)| clip).checksum(h);
+            at.map(|(_, frame)| frame).checksum(h);
+        }
+    }
+}
+
+/// How a tail or a face is drawn over the body's clip, for the renderer. Clips
+/// are those of its own bank, each with a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TailPose {
+pub struct LayerPose {
     pub clip: (i16, f32),
     /// The clip's share, from 0 to 1.
     pub weight: f32,
-    /// Where the tail is taken to have been before the body's clip, while
-    /// that still blends in. `None`: where the clip before had it.
+    /// Where the bones were before. A tail is taken to have been there before
+    /// the body's clip, while that still blends in, and a face before its own.
+    /// `None`: where the body's clips have them.
     pub from: Option<(i16, f32)>,
+}
+
+/// Where the eyes look (`Common::CharaGaze`), by BAC type 0x15.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Gaze {
+    /// Directions of [`GAZE_U`], and how far the eyes turn there.
+    from: (u16, f32),
+    to: (u16, f32),
+    /// Frames that the turn takes, frames until it is over, and those since
+    /// the start.
+    turn: f32,
+    hold: f32,
+    elapsed: f32,
+}
+
+/// How far the pictures of the left and the right pupil move for each of nine
+/// directions: right, ahead and left in the picture, for up, level and down
+/// (`CharaGaze.cpp`).
+const GAZE_U: [[f32; 2]; 3] = [[-0.15, -0.04], [0.0, 0.0], [0.04, 0.15]];
+const GAZE_V: [[f32; 2]; 9] = [
+    [-0.03, -0.0015],
+    [-0.025, -0.025],
+    [-0.0015, -0.03],
+    [0.0, 0.0],
+    [0.0, 0.0],
+    [0.0, 0.0],
+    [0.07, 0.08],
+    [0.07, 0.07],
+    [0.08, 0.07],
+];
+
+impl Gaze {
+    fn new(item: &BacEyeMovement) -> Self {
+        Self {
+            from: (item.arg0c, item.arg18),
+            to: (item.arg0e, item.arg1c),
+            turn: item.arg10 as f32,
+            hold: item.arg14 as f32,
+            elapsed: 0.0,
+        }
+    }
+
+    /// `ApplyGaze` (0x1402a1fe0), without the size of the eyes.
+    fn offsets(&self) -> Option<[[f32; 2]; 2]> {
+        let at = |(direction, far): (u16, f32), eye: usize| {
+            let v = GAZE_V.get(usize::from(direction))?[eye];
+            let u = GAZE_U[usize::from(direction % 3)][eye];
+            Some(Vec2::new(u, v) * far)
+        };
+        let share = if self.turn > 0.0 {
+            (self.elapsed / self.turn).min(1.0)
+        } else {
+            1.0
+        };
+        let eye = |eye| {
+            Some(
+                at(self.from, eye)?
+                    .lerp(at(self.to, eye)?, share)
+                    .to_array(),
+            )
+        };
+        Some([eye(0)?, eye(1)?])
+    }
 }
 
 /// See [`MobAction::charge_window`]; frames are 16.16.
@@ -841,7 +976,8 @@ impl MobAction {
             charge: Charge::default(),
             hold_loop_on: false,
             blend: ClipBlend::default(),
-            tail: TailLayer::default(),
+            layers: Default::default(),
+            gaze: None,
             in_air: false,
         }
     }
@@ -1085,11 +1221,13 @@ impl MobAction {
         self.hold_loop_on = self.hold_loop().is_some();
         // The item that starts at once is put on right away.
         self.update_blend(0.0);
-        self.tail = TailLayer {
-            shown: self.tail.shown,
-            ..TailLayer::default()
-        };
-        self.update_tail(0.0);
+        self.layers = self.layers.map(|layer| SideLayer {
+            shown: layer.shown,
+            ..SideLayer::default()
+        });
+        self.update_layers(None);
+        self.gaze = None;
+        self.update_gaze(None);
         true
     }
 
@@ -1170,6 +1308,17 @@ impl MobAction {
         item_trigger(self.prev_frame, self.frame(), hdr, self.end_frame)
     }
 
+    /// [`Self::trigger`] for items that [`Self::start_action`] puts on right
+    /// away: the first tick does not start them again.
+    fn trigger_once(&self, hdr: &BacItemHeader, starting: bool) -> Trigger {
+        let prev = if self.prev_frame == -1 && !starting {
+            self.fallback_frame
+        } else {
+            self.prev_frame
+        };
+        item_trigger(prev, self.frame(), hdr, self.end_frame)
+    }
+
     /// The active type 0x04 time scale, or 1.
     fn time_scale(&self) -> f32 {
         let Some(e) = self.entry() else { return 1.0 };
@@ -1227,7 +1376,8 @@ impl MobAction {
         self.wrap_hold_loop();
         self.wrap_loop();
         self.update_blend(speed);
-        self.update_tail(speed);
+        self.update_layers(Some(speed));
+        self.update_gaze(Some(speed));
         first
     }
 
@@ -1282,49 +1432,74 @@ impl MobAction {
         self.blend = blend;
     }
 
-    /// Starts the action's tail animations that begin now (`MobAction::vf04`),
-    /// or else moves the running one on by `frames`.
-    fn update_tail(&mut self, frames: f32) {
-        let mut tail = self.tail;
-        let mut started = false;
-        // Not again when the action repeats a part of itself.
-        let items = self
-            .entry()
-            .filter(|_| self.replay_count <= 0)
-            .map_or(&[][..], |e| e.animations());
-        for a in items {
-            let trigger = self.trigger(&a.hdr);
-            if !matches!(trigger, Trigger::Enter | Trigger::EnterAndExit) {
+    /// Starts the action's tail and face animations that begin now, lets go of
+    /// the faces that end (`MobAction::vf04`), and moves the others on by
+    /// `frames`; `None` when the action starts.
+    fn update_layers(&mut self, frames: Option<f32>) {
+        let mut layers = self.layers;
+        let mut started = [false; LAYER_BANKS.len()];
+        // Those of the body and the tail do not start again when the action
+        // repeats a part of itself.
+        let repeats = self.replay_count > 0;
+        for a in self.entry().map_or(&[][..], |e| e.animations()) {
+            let trigger = self.trigger_once(&a.hdr, frames.is_none());
+            let begins = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit) && !repeats;
+            if is_main_layer(a) {
+                if begins {
+                    layers.iter_mut().for_each(|layer| layer.from = None);
+                }
                 continue;
             }
-            if is_main_layer(a) {
-                tail.from = None;
-            } else if a.ean_type == TAIL_BANK && a.ean_index >= 0 {
-                started = true;
-                tail = self.start_tail(a, tail.shown);
+            let Some(i) = LAYER_BANKS.iter().position(|&bank| bank == a.ean_type) else {
+                continue;
+            };
+            let layer = &mut layers[i];
+            *layer = match trigger {
+                _ if i == TAIL => {
+                    if !begins || a.ean_index < 0 {
+                        continue;
+                    }
+                    self.start_layer(i, a, *layer)
+                }
+                Trigger::Enter if a.flags & STOP_LAYER != 0 => SideLayer {
+                    playing: false,
+                    ..*layer
+                },
+                Trigger::Enter if a.ean_index >= 0 => self.start_layer(i, a, *layer),
+                Trigger::Exit | Trigger::EnterAndExit => layer.relax(),
+                _ => continue,
+            };
+            started[i] = true;
+        }
+        for (i, layer) in layers.iter_mut().enumerate() {
+            if !started[i] {
+                layer.advance(frames.unwrap_or(0.0));
+            }
+            if self.shows_layer(i, layer) {
+                layer.shown = Some((layer.clip, layer.frame));
             }
         }
-        if !started {
-            tail.advance(frames);
-        }
-        self.tail = tail;
-        if self.shows_tail_layer() {
-            self.tail.shown = Some((tail.clip, tail.frame));
-        }
+        self.layers = layers;
     }
 
     /// `Chara::vf20` (0x1402832e0) with the start frame of 0x1400bde60.
-    fn start_tail(&self, anim: &BacAnimation, shown: Option<(i16, f32)>) -> TailLayer {
+    fn start_layer(&self, index: usize, anim: &BacAnimation, old: SideLayer) -> SideLayer {
         let late = match anim.hdr.start_time {
             0 => 0,
             start => self.frame() - ((start as u16 as i32) << 16),
         };
-        let bank = self.active_bac().tail_anims.as_ref();
+        // A fighter who is grabbed makes faces of their own.
+        let bank = self.bac.layer_anims(index);
         let length = || Some(bank?.clip(anim.ean_index)?.frame_count as f32);
         let ClipBlend { weight, rate, .. } = ClipBlend::new(anim.blend_weight, anim.blend_time);
-        TailLayer {
+        SideLayer {
+            playing: true,
             clip: anim.ean_index,
-            frame: anim.frame_start as u16 as f32 + late as f32 / 65536.0,
+            frame: if anim.flags & anim_flags::KEEP_FRAME != 0 {
+                old.frame
+            } else {
+                anim.frame_start as u16 as f32 + late as f32 / 65536.0
+            },
             end: if anim.frame_end >= 0 {
                 anim.frame_end as f32
             } else {
@@ -1334,28 +1509,76 @@ impl MobAction {
             speed: anim.speed,
             weight: weight.min(1.0),
             rate,
-            shown,
-            from: shown,
+            flags: anim.flags,
+            shown: old.shown,
+            from: old.shown,
         }
     }
 
-    /// Whether the body's clip leaves the tail to the tail layer
-    /// (`Chara::vf02`, 0x140284ff0): all but the character's own do. A fighter
+    /// Whether the body's clip leaves these bones to the layer (`Chara::vf02`,
+    /// 0x140284ff0). The tail's: all but the character's own do, and a fighter
     /// who is grabbed plays a clip of the attacker's.
-    fn shows_tail_layer(&self) -> bool {
-        self.borrowed_bac.is_some()
-            || self
-                .current_clip()
-                .is_some_and(|(bank, ..)| bank != CHARA_BANK)
+    fn shows_layer(&self, index: usize, layer: &SideLayer) -> bool {
+        let grabbed = self.borrowed_bac.is_some();
+        let bank = self.current_clip().map(|(bank, ..)| bank);
+        let own_anims = || {
+            let skill = skill_bank_slot(bank?)?;
+            Some(self.bac.skill_info[skill].as_ref()?.own_anims)
+        };
+        let held = layer.flags & YIELDS_TO_OWN != 0 && !grabbed && own_anims() == Some(true);
+        let body_moves_it = index == TAIL && !grabbed && bank.is_none_or(|bank| bank == CHARA_BANK);
+        layer.playing && !held && !body_moves_it
+    }
+
+    fn layer_pose(&self, index: usize) -> Option<LayerPose> {
+        let layer = &self.layers[index];
+        self.shows_layer(index, layer).then_some(LayerPose {
+            clip: (layer.clip, layer.frame),
+            weight: layer.weight,
+            from: layer.from,
+        })
     }
 
     /// The tail animation to draw over [`Self::current_clip`], if any.
-    pub fn tail_pose(&self) -> Option<TailPose> {
-        self.shows_tail_layer().then_some(TailPose {
-            clip: (self.tail.clip, self.tail.frame),
-            weight: self.tail.weight,
-            from: self.tail.from,
-        })
+    pub fn tail_pose(&self) -> Option<LayerPose> {
+        self.layer_pose(TAIL)
+    }
+
+    /// The animations of the face and of the forehead to draw over it.
+    pub fn face_poses(&self) -> [Option<LayerPose>; 2] {
+        [self.layer_pose(1), self.layer_pose(2)]
+    }
+
+    /// Starts the action's eye movement that begins now (`MobAction::vf31`),
+    /// or else moves the running one on by `frames`; `None` when the
+    /// action starts.
+    fn update_gaze(&mut self, frames: Option<f32>) {
+        let mut gaze = self.gaze.map(|gaze| Gaze {
+            elapsed: gaze.elapsed + frames.unwrap_or(0.0),
+            ..gaze
+        });
+        gaze = gaze.filter(|gaze| gaze.elapsed < gaze.hold);
+        for t in self.entry().map_or(&[][..], |e| &e.types) {
+            let BacTypeItems::EyeMovement(items) = t else {
+                continue;
+            };
+            for item in items {
+                let begins = matches!(
+                    self.trigger_once(&item.hdr, frames.is_none()),
+                    Trigger::Enter | Trigger::EnterAndExit
+                );
+                if begins && (item.flags & 1 != 0 || self.replay_count <= 0) {
+                    gaze = Some(Gaze::new(item));
+                }
+            }
+        }
+        self.gaze = gaze;
+    }
+
+    /// How far the action moves the pictures of the left and the right pupil,
+    /// across and up, for eyes of the usual size.
+    pub fn gaze(&self) -> Option<[[f32; 2]; 2]> {
+        self.gaze?.offsets()
     }
 
     /// Blends the playing clip in from the start, by `rate` per frame
@@ -2019,7 +2242,8 @@ impl Checksum for MobAction {
             charge,
             hold_loop_on,
             blend,
-            tail,
+            layers,
+            gaze,
             in_air,
             chest_bend,
         } = self;
@@ -2034,25 +2258,25 @@ impl Checksum for MobAction {
             shift,
             in_air: clip_in_air,
         } = blend;
-        let TailLayer {
-            clip,
-            frame: tail_frame,
-            end: tail_end,
-            loop_start,
-            speed,
-            weight: tail_weight,
-            rate: tail_rate,
-            shown,
-            from,
-        } = tail;
-        clip.checksum(h);
-        for v in [tail_frame, tail_end, speed, tail_weight, tail_rate] {
-            v.checksum(h);
+        for layer in layers {
+            layer.checksum(h);
         }
-        loop_start.checksum(h);
-        for at in [shown, from] {
-            at.map(|(clip, _)| clip).checksum(h);
-            at.map(|(_, frame)| frame).checksum(h);
+        gaze.is_some().checksum(h);
+        if let Some(gaze) = gaze {
+            let Gaze {
+                from,
+                to,
+                turn,
+                hold,
+                elapsed,
+            } = gaze;
+            for (direction, far) in [from, to] {
+                direction.checksum(h);
+                far.checksum(h);
+            }
+            for v in [turn, hold, elapsed] {
+                v.checksum(h);
+            }
         }
         in_air.checksum(h);
         clip_in_air.checksum(h);
@@ -2403,7 +2627,7 @@ mod tests {
         };
         let item = |start: i16, clip: i16| BacAnimation {
             hdr: hdr(start, 1),
-            ean_type: TAIL_BANK,
+            ean_type: 9,
             ean_index: clip,
             flags: 0,
             frame_start: 7,
@@ -2420,7 +2644,7 @@ mod tests {
 
         // Every action starts with clip 0 at full weight.
         let mut a = run(0, vec![item(2, 3)]);
-        let whole = |frame| TailPose {
+        let whole = |frame| LayerPose {
             clip: (0, frame),
             weight: 1.0,
             from: None,
@@ -2442,6 +2666,123 @@ mod tests {
         // The next action's clip 0 is back at once.
         assert!(a.start_action(20));
         assert_eq!(a.tail_pose(), Some(whole(0.0)));
+    }
+
+    fn face_item(start: i16, duration: i16, clip: i16) -> BacAnimation {
+        BacAnimation {
+            hdr: hdr(start, duration),
+            ean_type: 10,
+            ean_index: clip,
+            flags: 0,
+            frame_start: 0,
+            frame_end: -1,
+            frame_loop: -1,
+            unk16: 0,
+            speed: 1.0,
+            blend_weight: 0.0,
+            blend_time: 0.5,
+        }
+    }
+
+    /// An action that plays a clip of `bank` with these faces.
+    fn with_faces(bank: i16, faces: Vec<BacAnimation>, own_anims: bool) -> MobAction {
+        let mut bac = crate::scenario::demo_bac();
+        let BacTypeItems::Animation(anims) = &mut bac.entries[20].types[0] else {
+            unreachable!()
+        };
+        anims[0].ean_type = bank;
+        anims.extend(faces);
+        let mut set = BacSet::with_chara(bac);
+        set.skill_info[0] = Some(SkillInfo {
+            name: String::new(),
+            is_ki_blast: false,
+            has_hold_effect: false,
+            own_anims,
+            ..Default::default()
+        });
+        let mut a = MobAction::new(Arc::new(set));
+        assert!(a.start_action(20));
+        a
+    }
+
+    #[test]
+    fn faces_blend_in_and_relax_when_their_item_ends() {
+        let mut a = with_faces(CHARA_BANK, vec![face_item(2, 3, 14)], false);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let face = a.face_poses()[0].unwrap();
+            seen.push((face.clip.0, face.weight, face.from.map(|f| f.0)));
+            // Nothing moves the forehead, so that stays as it is.
+            assert_eq!(a.face_poses()[1].unwrap().clip.0, 0);
+            a.advance();
+        }
+        let calm = (0, 1.0, None);
+        let expected = [
+            calm,
+            calm,
+            (14, 0.5, Some(0)),
+            (14, 1.0, Some(0)),
+            (14, 1.0, Some(0)),
+            (0, 0.2, Some(14)),
+            (0, 0.4, Some(14)),
+            (0, 0.6, Some(14)),
+        ];
+        assert_eq!(seen, expected);
+
+        // One that starts with the action blends from the last action's face.
+        let mut a = with_faces(CHARA_BANK, vec![face_item(0, 9, 14)], false);
+        a.advance();
+        assert!(a.start_action(20));
+        for weight in [0.5, 1.0] {
+            let face = a.face_poses()[0].unwrap();
+            assert_eq!((face.weight, face.from), (weight, Some((14, 1.0))));
+            a.advance();
+        }
+    }
+
+    #[test]
+    fn faces_yield_to_the_characters_own_skill_animations() {
+        let shows = |bank, flags, own| {
+            let face = BacAnimation {
+                flags,
+                ..face_item(0, 9, 14)
+            };
+            with_faces(bank, vec![face], own).face_poses()[0].is_some()
+        };
+        assert!(shows(12, 0, true));
+        assert!(!shows(12, YIELDS_TO_OWN, true));
+        assert!(shows(12, YIELDS_TO_OWN, false));
+        assert!(shows(CHARA_BANK, YIELDS_TO_OWN, true));
+        assert!(!shows(CHARA_BANK, STOP_LAYER, false));
+    }
+
+    #[test]
+    fn eyes_turn_and_go_back_when_the_time_is_up() {
+        let mut bac = crate::scenario::demo_bac();
+        bac.entries[20]
+            .types
+            .push(BacTypeItems::EyeMovement(vec![BacEyeMovement {
+                hdr: hdr(0, 1),
+                face_type: 0,
+                flags: 0,
+                arg0c: 4,
+                arg0e: 6,
+                arg10: 2,
+                arg14: 4,
+                arg18: 1.0,
+                arg1c: 1.0,
+            }]));
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+        assert!(a.start_action(20));
+        assert_eq!(a.gaze(), Some([[0.0; 2]; 2]));
+        a.advance();
+        let half = a.gaze().unwrap();
+        assert!((half[0][0] + 0.075).abs() < 1e-6 && (half[1][1] - 0.04).abs() < 1e-6);
+        a.advance();
+        assert_eq!(a.gaze(), Some([[-0.15, 0.07], [-0.04, 0.08]]));
+        a.advance();
+        a.advance();
+        assert_eq!(a.gaze(), None);
     }
 
     #[test]

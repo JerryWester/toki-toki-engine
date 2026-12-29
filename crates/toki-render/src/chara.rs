@@ -8,18 +8,19 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::DdsImage;
 use toki_formats::ean::{
-    AnimLayerBlender, AnimationPose, AnimationSequencer, Ean, EanComposition,
+    AnimLayerBlender, AnimationPose, AnimationSequencer, Ean, EanComposition, PoseLayer,
     apply_pose_to_skeleton,
 };
 use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
 use toki_sim::mob_action::anim_flags::pinned_axes;
-use toki_sim::mob_action::{TailPose, skill_bank_slot};
+use toki_sim::mob_action::{LayerPose, skill_bank_slot};
 use wgpu::util::DeviceExt;
 
 use crate::game_shader::{
     Blend, DrawMaterial, FadeColors, FrameConstants, GameDraw, GameShaderCache, GlareTarget,
-    MaterialState, SceneTextures, SharedCbuffers, TextureRole, VertexSource, texture_role,
+    MaterialAnimOverrides, MaterialState, SceneTextures, SharedCbuffers, TextureRole, VertexSource,
+    texture_role,
 };
 use crate::texture;
 
@@ -51,6 +52,13 @@ const PELVIS_BONE: &str = "b_C_Pelvis";
 const CHEST_BONE: &str = "b_C_Chest";
 /// The first bone of a tail.
 const TAIL_BONE: &str = "X_T_TAIL1";
+/// The bones of the left and the right pupil, which move its picture, and the
+/// materials with these pictures (`Chara::UpdateEyes`, 0x14028b290).
+const IRIS_BONES: [&str; 2] = ["f_L_EyeIris", "f_R_EyeIris"];
+const EYE_MATERIALS: [[&str; 4]; 2] = [
+    ["eye_l", "eye_l_sub", "eye_L_SS", "eye_L_SS3"],
+    ["eye_r", "eye_r_sub", "eye_R_SS", "eye_R_SS3"],
+];
 
 const FLAG_EYE: u32 = 1;
 const FLAG_HAS_DYT: u32 = 2;
@@ -282,18 +290,29 @@ pub struct ActionBlend {
     pub weight: f32,
     pub root_shift: Vec3,
     /// `MobAction::tail_pose`.
-    pub tail: Option<TailPose>,
+    pub tail: Option<LayerPose>,
+    /// `MobAction::face_poses`.
+    pub faces: [Option<LayerPose>; 2],
+    /// `MobAction::gaze`.
+    pub gaze: Option<[[f32; 2]; 2]>,
 }
 
-/// `CMN.tal.ean`, which moves the tail over clips that have none, and its
-/// player.
-struct TailBank {
+/// Animations of the tail or the face, which are laid over the body's, and
+/// their player.
+struct LayerBank {
     ean: Ean,
     sequencer: AnimationSequencer,
 }
 
-impl TailBank {
-    /// The tail as a clip has it at a frame.
+impl LayerBank {
+    fn new(ean: &Ean) -> Self {
+        Self {
+            sequencer: AnimationSequencer::new(ean),
+            ean: ean.clone(),
+        }
+    }
+
+    /// The bones as a clip has them at a frame.
     fn pose(&mut self, (clip, frame): (i16, f32)) -> Option<&AnimationPose> {
         self.sequencer
             .set_id(&self.ean, usize::try_from(clip).ok()?);
@@ -302,6 +321,30 @@ impl TailBank {
             .calculate(&self.ean)
             .then_some(&self.sequencer.pose)
     }
+}
+
+/// How far a pupil's picture moves with its bone (`Chara::UpdateEyes`).
+fn pupil_offset(moved: Vec3, eye_scale: [f32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let scale = if eye_scale[i] > 0.0 {
+            eye_scale[i]
+        } else {
+            1.0
+        };
+        -moved[i] * 7.5 * scale
+    })
+}
+
+/// How far it moves for `MobAction::gaze` (`ApplyGaze`).
+fn gaze_offset(gaze: [f32; 2], eye_scale: [f32; 2]) -> [f32; 2] {
+    [(0, 1.25), (1, 1.0 / 0.7)].map(|(i, unit)| {
+        let scale = if eye_scale[i] > 0.0 {
+            eye_scale[i] * unit
+        } else {
+            1.0
+        };
+        gaze[i] * scale
+    })
 }
 
 /// The animation banks of a character, each with its own player.
@@ -345,7 +388,13 @@ pub struct CharaGpu {
     bind_world: Vec<Mat4>,
     banks: AnimBanks,
     /// For characters with a tail.
-    tail: Option<TailBank>,
+    tail: Option<LayerBank>,
+    /// The face, and the forehead of those who have it apart.
+    faces: [Option<LayerBank>; 2],
+    /// `CharaDef::eye_scale`.
+    eye_scale: [f32; 2],
+    /// See [`Self::set_mouth`].
+    mouth: Vec<(i16, f32)>,
     /// The bank the last [`Self::play_action_clip`] picked: 0 = `CMN.ean`,
     /// 5 = the character's `.ean`, 12 to 20 = a skill's (or `borrowed_ean`
     /// when `use_borrowed`).
@@ -633,10 +682,8 @@ impl CharaGpu {
             .tail_ean
             .as_ref()
             .filter(|_| has_bone(TAIL_BONE))
-            .map(|ean| TailBank {
-                sequencer: AnimationSequencer::new(ean),
-                ean: ean.clone(),
-            });
+            .map(LayerBank::new);
+        let faces = [0, 1].map(|i| asset.face_eans[i].as_ref().map(LayerBank::new));
 
         log::info!(
             "Uploaded character {}_{:03}: {} bones, {} draws, {} tris, ean_clips={}, idle={:?}",
@@ -665,6 +712,9 @@ impl CharaGpu {
                 skills,
             },
             tail,
+            faces,
+            eye_scale: asset.eye_scale,
+            mouth: Vec::new(),
             active_bank: 5,
             use_borrowed: false,
             action_clip: None,
@@ -936,13 +986,48 @@ impl CharaGpu {
                 let tail = action
                     .and_then(|a| a.tail)
                     .and_then(|t| Some((t, self.tail.as_mut()?)));
-                let mut layer = None;
+                let mut layers = Vec::new();
                 if let Some((tail, bank)) = tail {
                     if let Some(pose) = tail.from.and_then(|from| bank.pose(from)) {
                         self.blender.overwrite_captured(pose);
                     }
-                    layer = bank.pose(tail.clip).map(|pose| (pose, tail.weight));
+                    layers.extend(bank.pose(tail.clip).map(|pose| PoseLayer {
+                        pose,
+                        weight: tail.weight,
+                        from: None,
+                    }));
                 }
+                // A mouth that speaks lies over the face (`Chara::vf02`), as the
+                // clips of the same bank that are mixed for it.
+                let mut mouth = Vec::new();
+                if let Some(bank) = &mut self.faces[0] {
+                    let mut sum = 1.0 - self.mouth.iter().map(|(_, share)| share).sum::<f32>();
+                    for &(clip, share) in &self.mouth {
+                        sum += share;
+                        let pose = bank.pose((clip, 0.0)).cloned();
+                        mouth.extend(pose.map(|pose| (pose, share / sum)));
+                    }
+                }
+                // Both poses of a face come from one player.
+                let faces = action.map(|a| a.faces).unwrap_or_default();
+                let mut before = [None, None];
+                for ((face, bank), before) in faces.iter().zip(&mut self.faces).zip(&mut before) {
+                    let (Some(face), Some(bank)) = (face, bank) else {
+                        continue;
+                    };
+                    let from = face.from.filter(|_| face.weight < 1.0);
+                    *before = from.and_then(|from| bank.pose(from)).cloned();
+                    layers.extend(bank.pose(face.clip).map(|pose| PoseLayer {
+                        pose,
+                        weight: face.weight,
+                        from: before.as_ref(),
+                    }));
+                }
+                layers.extend(mouth.iter().map(|(pose, weight)| PoseLayer {
+                    pose,
+                    weight: *weight,
+                    from: None,
+                }));
                 let blended = if let Some(blend) = action {
                     self.blender.evaluate_at(&seq.pose, blend.weight, ROOT_BONE)
                 } else {
@@ -953,7 +1038,7 @@ impl CharaGpu {
                     &self.inv_bind,
                     blended,
                     EanComposition::Direct,
-                    layer,
+                    &layers,
                     chest.map(|i| (i, bend)),
                 )
             } else {
@@ -982,7 +1067,55 @@ impl CharaGpu {
         queue.write_buffer(&self.pose_buffer, 0, bytemuck::bytes_of(&pose));
         self.model = model;
         self.skin = skin;
+        self.update_eyes();
         model
+    }
+
+    /// The clips of the face that a voice moves the mouth with, each with its
+    /// share (`toki_audio::lips::MouthMix`), until the next call.
+    pub fn set_mouth(&mut self, mix: &[(i16, f32)]) {
+        self.mouth.clear();
+        self.mouth.extend_from_slice(mix);
+    }
+
+    /// Moves the pictures of the pupils: with their bones, or where the action
+    /// makes the fighter look (`ApplyGaze`, 0x1402a1fe0).
+    fn update_eyes(&mut self) {
+        let gaze = self.action_clip.and(self.action_blend.gaze);
+        for (eye, materials) in EYE_MATERIALS.iter().enumerate() {
+            let offset = match gaze {
+                Some(gaze) => gaze_offset(gaze[eye], self.eye_scale),
+                None => {
+                    let Some(moved) = self.moved_from_bind(IRIS_BONES[eye]) else {
+                        continue;
+                    };
+                    pupil_offset(moved, self.eye_scale)
+                }
+            };
+            for game in self.draws.iter_mut().filter_map(|d| d.game.as_mut()) {
+                let name = game.material_name();
+                if materials.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+                    let mut anim = MaterialAnimOverrides::default();
+                    anim.uv_scrolls[0] = Some(offset);
+                    game.set_anim_overrides(anim);
+                }
+            }
+        }
+    }
+
+    /// How far a bone is from its place at rest, beside its parent.
+    fn moved_from_bind(&self, name: &str) -> Option<Vec3> {
+        let i = self.skeleton.find_bone_index(name)?;
+        let world = |i: usize| Some(*self.skin.get(i)? * *self.bind_world.get(i)?);
+        let parent = match self.skeleton.bones[i].parent {
+            Some(parent) => world(parent)?,
+            None => Mat4::IDENTITY,
+        };
+        let at = parent
+            .inverse()
+            .transform_point3(world(i)?.w_axis.truncate());
+        let [x, y, z, _] = self.skeleton.bones[i].relative.position;
+        Some(at - Vec3::new(x, y, z))
     }
 
     /// Draws the fighter into the shadow map (after [`Self::update_pose`]).

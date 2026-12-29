@@ -544,7 +544,7 @@ impl Fighter {
         const SET_HEAVY_MASS: u16 = 0x21;
         /// No hits until this many frames after the item's start.
         const INVINCIBLE: u16 = 0x37;
-        /// Damage in percent of full health, or healing if negative.
+        /// Damage in percent of full health. A negative one cannot knock out.
         const HEALTH_PERCENT: u16 = 0x44;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
@@ -554,6 +554,7 @@ impl Fighter {
             GRAB_DAMAGE if starting => {
                 self.grab.pending_damage = Some(PendingGrabDamage {
                     amount: item.params[0],
+                    no_combo: item.params[1] as i32 != 0,
                     kind: item.params[2] as i32,
                 });
             }
@@ -590,7 +591,8 @@ impl Fighter {
             HEALTH_PERCENT if starting => {
                 let amount = self.max_health * item.params[0] * 0.01;
                 if amount < 0.0 {
-                    self.stats.heal(&mut self.health, self.max_health, -amount);
+                    self.stats
+                        .apply_damage_without_ko(&mut self.health, -amount, false);
                 } else {
                     self.stats
                         .apply_damage(&mut self.health, amount, 0.0, false);
@@ -1059,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn functions_take_and_give_stamina_and_health() {
+    fn functions_take_stamina_and_health() {
         let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
         let after = |func_type, param| {
             let item = function(2, 3, func_type, param);
@@ -1076,7 +1078,11 @@ mod tests {
         assert_eq!(after(0x16, -4.0), (12.0, 0.5));
         assert_eq!(after(0x44, 30.0).0, 0.0);
         assert!((after(0x44, 30.0).1 - 0.2).abs() < 1e-5);
-        assert!((after(0x44, -30.0).1 - 0.8).abs() < 1e-5);
+        // A negative share is taken off as well, but leaves the fighter standing.
+        assert!((after(0x44, -30.0).1 - 0.2).abs() < 1e-5);
+        assert_eq!(after(0x44, 60.0).1, 0.0);
+        let left = after(0x44, -60.0).1;
+        assert!(left > 0.0 && left < 0.001, "{left}");
     }
 
     #[test]

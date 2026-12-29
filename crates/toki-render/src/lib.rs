@@ -580,6 +580,14 @@ impl Renderer {
         self.vfx_observer.note_tick(world);
     }
 
+    /// The mouths of the fighters that speak, by [`toki_sim::Fighter::id`]
+    /// ([`CharaGpu::set_mouth`]); those of all others are at rest.
+    pub fn set_mouths(&mut self, mouths: &HashMap<u32, Vec<(i16, f32)>>) {
+        for (id, chara) in &mut self.characters {
+            chara.set_mouth(mouths.get(id).map_or(&[], Vec::as_slice));
+        }
+    }
+
     /// Sets the active stage's code and VFX ID (in `vfx_spec.ers` group `1`) and resets active VFX.
     pub fn reset_vfx_for_stage(&mut self, stage_code: &str, stage_vfx_id: i32) {
         self.vfx.clear_active();
@@ -948,6 +956,8 @@ impl Renderer {
                         weight: fighter.mob_action.blend_weight(),
                         root_shift: fighter.mob_action.root_shift(),
                         tail: fighter.mob_action.tail_pose(),
+                        faces: fighter.mob_action.face_poses(),
+                        gaze: fighter.mob_action.gaze(),
                     };
                     let frame = match clip {
                         Some((ean_type, index, frame, flags))

@@ -102,6 +102,12 @@ pub struct CharaDef {
     /// `CMN/CMN.tal.ean`: how tails move while a clip without a tail plays
     /// (EAN type 9).
     pub tail_ean: Option<String>,
+    /// How the face moves (EAN type 10), and the forehead of characters that
+    /// have it apart (type 11). Parts of a costume can bring their own, as
+    /// those of created characters do.
+    pub face_eans: [Option<String>; 2],
+    /// [`crate::bcs::BcsPart::eye_scale`] of the eyes.
+    pub eye_scale: [f32; 2],
     /// `{code}_PLAYER.bdm`: what the character's hitboxes do (BDM bank 1).
     pub bdm: Option<String>,
     /// `CMN/CMN.bdm`: the same for shared hitboxes (BDM bank 0).
@@ -138,6 +144,8 @@ impl CharaDef {
         let CharaFiles {
             esk,
             ean,
+            face_ean,
+            forehead_ean,
             cam_ean,
             bac,
             bcm,
@@ -154,7 +162,19 @@ impl CharaDef {
         let cmn_bdm = format!("{CHARA_ROOT}/CMN/CMN.bdm");
         let cmn_cam_ean = format!("{CHARA_ROOT}/CMN/CMN.cam.ean");
 
-        let parts = resolve_part_set(bcs.part_set(costume)?, &exists);
+        let set = bcs.part_set(costume)?;
+        let parts = resolve_part_set(set, &exists);
+        // `Chara::SyncAnimation`: the animations of the part win.
+        let face = |slot: PartType, usual: Option<String>| {
+            let part = set.part(slot);
+            let own = part.and_then(|p| Some(chara_file(&p.code, p.files.ean.as_ref()?) + ".ean"));
+            own.filter(|p| exists(p)).or(usual).filter(|p| exists(p))
+        };
+        let face_eans = [
+            face(PartType::FaceBase, Some(face_ean)),
+            face(PartType::FaceForehead, forehead_ean),
+        ];
+        let eyes = set.part(PartType::FaceEye);
 
         (!parts.is_empty()).then(|| Self {
             code: code.to_owned(),
@@ -170,6 +190,8 @@ impl CharaDef {
             cmn_bac: exists(&cmn_bac).then_some(cmn_bac),
             cmn_ean: exists(&cmn_ean).then_some(cmn_ean),
             tail_ean: exists(&tail_ean).then_some(tail_ean),
+            face_eans,
+            eye_scale: eyes.map_or([0.0; 2], |p| p.eye_scale),
             bdm: exists(&bdm).then_some(bdm),
             cmn_bdm: exists(&cmn_bdm).then_some(cmn_bdm),
             cmn_bsa: exists(CMN_BSA_PATH).then(|| CMN_BSA_PATH.to_owned()),
@@ -214,6 +236,8 @@ impl CharaDef {
             &self.cmn_bac,
             &self.cmn_ean,
             &self.tail_ean,
+            &self.face_eans[0],
+            &self.face_eans[1],
             &self.bdm,
             &self.cmn_bdm,
             &self.cmn_bsa,
@@ -540,6 +564,10 @@ pub struct CharaAsset {
     pub cmn_ean: Option<Ean>,
     /// Parsed `CMN.tal.ean`.
     pub tail_ean: Option<Ean>,
+    /// Parsed [`CharaDef::face_eans`].
+    pub face_eans: [Option<Ean>; 2],
+    /// [`CharaDef::eye_scale`].
+    pub eye_scale: [f32; 2],
     /// Parsed `{code}_PLAYER.bdm`.
     pub bdm: Option<crate::bdm::BdmFile>,
     /// Parsed `CMN.bdm`.
@@ -911,6 +939,7 @@ pub fn build_character<'a>(
     };
     let cmn_ean = parse_ean(def.cmn_ean.as_deref());
     let tail_ean = parse_ean(def.tail_ean.as_deref());
+    let face_eans = [0, 1].map(|i| parse_ean(def.face_eans[i].as_deref()));
     let cam_ean = parse_ean(def.cam_ean.as_deref());
     let cmn_cam_ean = parse_ean(def.cmn_cam_ean.as_deref());
     let bai = def.bai.as_deref().and_then(|path| {
@@ -938,6 +967,8 @@ pub fn build_character<'a>(
         cmn_bac,
         cmn_ean,
         tail_ean,
+        face_eans,
+        eye_scale: def.eye_scale,
         bdm,
         cmn_bdm,
         cmn_bsa,
@@ -1061,6 +1092,7 @@ mod tests {
             flags: 0,
             hide_parts: 0,
             hide_mats: 0,
+            eye_scale: [0.0; 2],
             code: "ABC".into(),
             files: Default::default(),
             colors: Vec::new(),

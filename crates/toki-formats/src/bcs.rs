@@ -108,6 +108,9 @@ pub struct BcsPart {
     pub hide_parts: u32,
     /// Slots whose body (skin) materials this one hides.
     pub hide_mats: u32,
+    /// For the eyes: how far the pupils move with their bones, across and up;
+    /// 0 is as much as usual.
+    pub eye_scale: [f32; 2],
     /// Character folder and file prefix, which may be another character's.
     pub code: String,
     pub files: PartFiles,
@@ -308,6 +311,7 @@ fn read_part(d: &[u8], o: usize) -> Result<BcsPart> {
         flags: u32_at(d, o + 0x18)?,
         hide_parts: u32_at(d, o + 0x1C)?,
         hide_mats: u32_at(d, o + 0x20)?,
+        eye_scale: f32s_at(d, o + 0x24)?,
         code: fixed_str_at(d, o + 0x34, 4)?,
         files: read_files(d, o, 0x38)?,
         colors,

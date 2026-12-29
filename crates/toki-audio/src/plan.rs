@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use toki_formats::acf::Acf;
 use toki_formats::chara_sound::CharaSoundFile;
+use toki_formats::lips::{LipFile, lip_path};
 use toki_formats::skill::{SLOT_COUNT, SkillSpec};
 use toki_formats::sound_files::{self as files, VoiceLanguage};
 
@@ -31,6 +32,7 @@ struct FighterFiles {
     sound: Option<String>,
     voice: Option<String>,
     skills: [[Option<String>; 2]; SLOT_COUNT],
+    lips: Option<String>,
 }
 
 /// The names of the banks of a battle, as [`files::paths`] takes them.
@@ -85,6 +87,7 @@ impl SoundPlan {
                 sound: row.and_then(|r| files::chara_bank(&r.sound)),
                 voice: row.and_then(|r| files::voice_bank(&r.voice, language)),
                 skills: std::array::from_fn(skill),
+                lips: row.and_then(|r| lip_path(&r.lips)),
             }
         };
         Self {
@@ -110,11 +113,21 @@ impl SoundPlan {
         all
     }
 
+    /// The files with the mouths, each once.
+    pub fn lips(&self) -> Vec<&str> {
+        let all = self.fighters.iter().filter_map(|f| f.lips.as_deref());
+        let mut all: Vec<&str> = all.collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// Gives every bank that could be read its place.
     pub fn assign(
         &self,
         acf: Acf,
         banks: HashMap<String, Arc<Bank>>,
+        lips: HashMap<String, Arc<LipFile>>,
         music: Option<Arc<Bank>>,
     ) -> BattleBanks {
         let get = |name: &str| banks.get(name).cloned();
@@ -137,6 +150,7 @@ impl SoundPlan {
                         sound: own(&f.sound),
                         voice: own(&f.voice),
                         skills: std::array::from_fn(|i| f.skills[i].each_ref().map(own)),
+                        lips: f.lips.as_ref().and_then(|path| lips.get(path).cloned()),
                     };
                     (f.id, banks)
                 })

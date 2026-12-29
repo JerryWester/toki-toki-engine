@@ -15,6 +15,7 @@ use toki_formats::collision::layer;
 use toki_sim::mob_action::{MobAction, Trigger, item_trigger};
 use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 
+use crate::lips::MouthMix;
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
 use crate::plan::BattleBanks;
@@ -244,6 +245,16 @@ impl BattleSound {
         }
     }
 
+    /// How the mouths of the fighters are at the last tick, by
+    /// [`Fighter::id`]: only of those that speak.
+    pub fn mouths(&self) -> HashMap<u32, MouthMix> {
+        let mixes = self
+            .fighters
+            .iter()
+            .map(|(id, w)| (*id, w.sound.lips.mix()));
+        mixes.filter(|(_, mix)| !mix.is_empty()).collect()
+    }
+
     /// Where the camera is and looks, once per frame.
     pub fn listen(&self, eye: Vec3, look: Vec3) {
         // +X is to the right of +Z in the game's space.
@@ -287,8 +298,12 @@ impl BattleSound {
         if world.demo.as_ref().is_some_and(|d| d.clears_the_stage()) {
             self.fighters.values().for_each(Watched::silence);
         }
-        self.talker
-            .note_tick(world, listener, &self.banks, &self.player);
+        let mouths = (self.talker).note_tick(world, listener, &self.banks, &self.player);
+        for (id, line) in mouths {
+            if let Some(w) = self.fighters.get_mut(&id) {
+                w.sound.lips.speak(line);
+            }
+        }
     }
 
     /// `Mob::Func0E2620`: the sound of each hit that landed.
@@ -765,6 +780,7 @@ impl Watched {
     }
 
     fn update(&mut self, fighter: &Fighter) {
+        self.sound.lips.advance();
         let place = fighter.center();
         self.sound.update(place);
         self.trails.retain(|t| !t.is_over());
