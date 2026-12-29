@@ -115,8 +115,8 @@ pub struct BattleBundle {
     pub ai: Option<AiFiles>,
     /// What skills do to their user's stats; `None` leaves that out.
     pub power_ups: Option<Arc<PowerUps>>,
-    /// The Super Soul of each fighter that has one.
-    pub super_souls: Vec<(u32, Arc<SuperSoul>)>,
+    /// The Super Soul and the trait of each fighter that has either.
+    pub super_souls: Vec<(u32, Souls)>,
     /// What is known of the created characters.
     pub created: Vec<(u32, Created)>,
     /// How it gets around the scenery; only some stages have it.
@@ -165,6 +165,16 @@ pub struct Created {
     pub bonus: CharaStats,
     /// [`voice_code`].
     pub voice: String,
+}
+
+/// What works for a fighter by itself in a battle.
+#[derive(Debug, Clone)]
+pub struct Souls {
+    pub own: Option<Arc<SuperSoul>>,
+    /// What the race of a created character can do ([`Race::trait_item`]).
+    ///
+    /// [`Race::trait_item`]: toki_formats::avatar::Race::trait_item
+    pub race: Option<SuperSoul>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -367,7 +377,7 @@ fn super_souls(
     fighters: &[Fighter],
     camera: Option<&CameraFiles>,
     name: impl Fn(u16) -> Option<String>,
-) -> Vec<(u32, Arc<SuperSoul>)> {
+) -> Vec<(u32, Souls)> {
     let items = match items {
         Ok(items) => items,
         Err(e) => {
@@ -375,23 +385,31 @@ fn super_souls(
             return Vec::new();
         }
     };
-    let soul = |f: &Fighter| {
-        let own = || match f.outfit() {
-            Some(outfit) => outfit.super_soul,
-            None => camera?.super_soul(&f.code, f.costume),
-        };
-        let number = f.super_soul.or_else(own)?;
+    let item = |number| {
         let soul = SuperSoul::parse(&items, number, &name)
             .inspect_err(|e| log::warn!("{SUPER_SOUL_PATH}: {e}"))
             .ok()?;
         if soul.is_none() {
             log::warn!("there is no Super Soul {number}");
         }
-        soul.map(Arc::new)
+        soul
+    };
+    let souls = |f: &Fighter| {
+        let own = || match f.outfit() {
+            Some(outfit) => outfit.super_soul,
+            None => camera?.super_soul(&f.code, f.costume),
+        };
+        let number = f.super_soul.or_else(own);
+        let race = f.created.as_ref().map(|character| character.race);
+        let souls = Souls {
+            own: number.and_then(item).map(Arc::new),
+            race: race.and_then(|race| item(race.trait_item())),
+        };
+        (souls.own.is_some() || souls.race.is_some()).then_some(souls)
     };
     (0..)
-        .zip(fighters.iter().map(soul))
-        .filter_map(|(id, soul)| Some((id, soul?)))
+        .zip(fighters.iter().map(souls))
+        .filter_map(|(id, souls)| Some((id, souls?)))
         .collect()
 }
 

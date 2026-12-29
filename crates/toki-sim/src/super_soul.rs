@@ -4,6 +4,9 @@
 //! have this, so the rules come from `DBXV2.exe` (0x14004e100, 0x140056200 and
 //! what they call).
 //!
+//! The trait of a created character's race is an item of the same kind that
+//! works beside the Super Soul, so its effects are kept with those.
+//!
 //! `docs/PLACEHOLDERS.md` 1.13 lists what is left out. [`supports`] tells which
 //! effects do all that they should.
 
@@ -69,6 +72,9 @@ impl EffectState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoulState {
     soul: Arc<SuperSoul>,
+    /// The effects from here on are not the Super Soul's, but those of the
+    /// fighter's race. They have neither a name nor an icon.
+    own_effects: usize,
     /// The fighter's stats without any changes.
     pub(crate) base: CharaStats,
     effects: Vec<EffectState>,
@@ -144,7 +150,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
     use effect_kind as kind;
     let has_condition = matches!(
         effect.condition,
-        ALWAYS | OWN_KO | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT..=ENEMY_REVIVED
+        ALWAYS | FROM_START | OWN_KO | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT..=DID_DAMAGE
             | BATTLE_TIME..=STAMINA_BELOW | SURVIVED | KNOCKED_OUT
             | CHARGED_KI_BLAST | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
             | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
@@ -178,6 +184,10 @@ pub fn supports(effect: &SoulEffect) -> bool {
     );
     // The game does not look at the condition of these.
     has_condition && has_kind || is_survival(effect)
+}
+
+fn works_always(effect: &SoulEffect) -> bool {
+    matches!(effect.condition, condition::ALWAYS | condition::FROM_START)
 }
 
 fn is_survival(effect: &SoulEffect) -> bool {
@@ -412,15 +422,28 @@ impl SoulState {
         (self.starts, self.start_vfx)
     }
 
-    /// What shows on the fighter as long as an effect works.
-    pub fn lasting_vfx(&self) -> Option<EffectId> {
-        self.active().find_map(|(effect, _)| effect.lasting_vfx)
+    /// What shows on the fighter as long as an effect works, of the Super Soul
+    /// and of the race.
+    pub fn lasting_vfx(&self) -> [Option<EffectId>; 2] {
+        let effects = self.soul.effects.iter().zip(&self.effects);
+        let (own, race) = (0, 1);
+        let mut shown = [None; 2];
+        for (i, (effect, state)) in effects.enumerate() {
+            let place = if i < self.own_effects { own } else { race };
+            if state.count > 0 && is_own(effect) && shown[place].is_none() {
+                shown[place] = effect.lasting_vfx;
+            }
+        }
+        shown
     }
 
     /// 0x14005e190: the first effect that has a condition, or shows something.
     pub fn icon(&self) -> Option<SoulIcon> {
-        let mut shown = self.active().filter(|(effect, _)| {
-            effect.condition != condition::ALWAYS || effect.lasting_vfx.is_some()
+        let all = self.soul.effects.iter().zip(&self.effects);
+        let mut shown = all.take(self.own_effects).filter(|(effect, state)| {
+            state.count > 0
+                && is_own(effect)
+                && (!works_always(effect) || effect.lasting_vfx.is_some())
         });
         shown.next().map(|(effect, state)| SoulIcon {
             picture: effect.icon,
@@ -475,6 +498,13 @@ impl SoulState {
 
     /// 0x140063760, 0x1401b7690.
     fn show(&mut self, index: usize) {
+        if index >= self.own_effects {
+            if let vfx @ Some(_) = self.soul.effects[index].start_vfx {
+                self.starts += 1;
+                self.start_vfx = vfx;
+            }
+            return;
+        }
         self.starts += 1;
         // Of those that start together, the first is seen.
         if self.named != Some(0) || self.start_vfx.is_none() {
@@ -521,9 +551,28 @@ impl Fighter {
 
     /// Gives the fighter a Super Soul before a battle, after its stats.
     pub fn set_super_soul(&mut self, soul: Arc<SuperSoul>) {
+        self.set_souls(Some(soul), None);
+    }
+
+    /// The same with the trait of its race ([`Race::trait_item`]), which works
+    /// beside it. Either can be missing.
+    ///
+    /// [`Race::trait_item`]: toki_formats::avatar::Race::trait_item
+    pub fn set_souls(&mut self, soul: Option<Arc<SuperSoul>>, race: Option<&SuperSoul>) {
+        let own_effects = soul.as_ref().map_or(0, |s| s.effects.len());
+        let soul = match (soul, race) {
+            (Some(soul), None) => soul,
+            (Some(mut soul), Some(race)) => {
+                let effects = &mut Arc::make_mut(&mut soul).effects;
+                effects.extend_from_slice(&race.effects);
+                soul
+            }
+            (None, Some(race)) => Arc::new(race.clone()),
+            (None, None) => return,
+        };
         let effects = soul.effects.iter().map(|effect| EffectState {
             times: effect.times,
-            count: u32::from(effect.condition == condition::ALWAYS && is_own(effect)),
+            count: u32::from(works_always(effect) && is_own(effect)),
             frames_left: effect.frames.unwrap_or(0.0),
             settled: 0,
             pause: 0,
@@ -533,6 +582,7 @@ impl Fighter {
         self.super_soul = Some(Box::new(SoulState {
             effects: effects.collect(),
             soul,
+            own_effects,
             base,
             ticks: 0,
             named: None,
@@ -830,6 +880,13 @@ impl Fighter {
         };
         self.hit_event(condition_of(hit), |effect| {
             Some(waits.then_some(effect.values[1] as i32))
+        });
+    }
+
+    /// A hit of this fighter took health, guarded or not (0x14004e5f0).
+    fn did_damage(&mut self, damage: f32) {
+        self.hit_event(condition::DID_DAMAGE, |effect| {
+            (damage >= effect.values[0]).then_some(None)
         });
     }
 
@@ -1173,6 +1230,9 @@ impl Fighter {
             };
             if !holds {
                 state.settled = 0;
+                if i >= soul.own_effects && effect.kind == effect_kind::HEALTH_SHARE {
+                    state.pause = state.pause.max(i32::from(SETTLE_TICKS));
+                }
                 has_ended |= state.count > 0;
                 if state.count > 0 && is_on_others(effect) {
                     soul.stopping.push(i);
@@ -1183,8 +1243,10 @@ impl Fighter {
             state.settled = state.settled.saturating_add(1);
             let on_health = matches!(effect.condition, HEALTH_ABOVE | HEALTH_BELOW);
             let heals = matches!(effect.kind, effect_kind::HEALTH | effect_kind::HEALTH_SHARE);
+            // One that ended because it healed enough rests first (0x14005cb48).
+            let rests = i >= soul.own_effects && state.pause > 0;
             let is_settled = !on_health || heals || state.settled >= SETTLE_TICKS;
-            if state.count == 0 && is_settled && state.times != 0 {
+            if state.count == 0 && is_settled && !rests && state.times != 0 {
                 starting.push(i);
             }
         }
@@ -1281,7 +1343,7 @@ impl BattleWorld {
             }
             let hit = &self.resolved_hits[i];
             let (attacker, victim) = (hit.attacker, hit.victim);
-            let (special, slot) = (hit.special, hit.skill_slot);
+            let (special, slot, damage) = (hit.special, hit.skill_slot, hit.damage);
             let is_throw = hit.next_state == Some(MobStateId::LockSkillDamage);
             let by = &self.fighters[attacker];
             let skill = by.skill_of(slot).map(|(condition, number)| {
@@ -1293,6 +1355,7 @@ impl BattleWorld {
             self.impose_souls(victim, Some(attacker));
             let fighter = &mut self.fighters[attacker];
             fighter.skill_hit(slot);
+            fighter.did_damage(damage);
             if let Some(hit) = special {
                 fighter.special_hit(hit);
             }
@@ -1347,6 +1410,7 @@ impl Checksum for SoulState {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             soul,
+            own_effects,
             base,
             effects,
             ticks,
@@ -1366,6 +1430,7 @@ impl Checksum for SoulState {
             enemies,
         } = self;
         soul.id.checksum(h);
+        own_effects.checksum(h);
         hash_stats(base, h);
         for state in effects {
             let EffectState {
@@ -1514,7 +1579,7 @@ mod tests {
         hidden.lasting_vfx = Some((0, 71));
         let w = world(vec![hidden]);
         assert_eq!(soul(&w).shown_name(), None);
-        assert_eq!(soul(&w).lasting_vfx(), Some((0, 71)));
+        assert_eq!(soul(&w).lasting_vfx(), [Some((0, 71)), None]);
         let icon = SoulIcon {
             picture: 6,
             frames_left: None,
@@ -2778,6 +2843,92 @@ mod tests {
         w.fighters[1].stats.revival = 1e9;
         assert!(until_revived(&mut w, 1).is_some());
         assert_eq!(tenths(&w), 0);
+    }
+
+    /// The trait of a Namekian, whose numbers are the game's, beside a soul
+    /// with the effects.
+    fn namekian(own: Vec<SoulEffect>) -> BattleWorld {
+        let mut w = world(vec![]);
+        let heals = SoulEffect {
+            kind: effect_kind::HEALTH_SHARE,
+            amounts: [0.0001, 0.0, 0.0, 0.0, 0.0, 0.0],
+            start_vfx: None,
+            lasting_vfx: Some((1, 263)),
+            bonus: StatBonus::ZERO,
+            ..effect(condition::HEALTH_BELOW, 25.0)
+        };
+        assert!(supports(&heals));
+        let item = |id, effects| SuperSoul {
+            id,
+            name: "Go!".to_owned(),
+            effects,
+        };
+        let own = (!own.is_empty()).then(|| Arc::new(item(102, own)));
+        w.fighters[0].set_souls(own, Some(&item(232, vec![heals])));
+        w
+    }
+
+    #[test]
+    fn a_race_heals_at_low_health_without_a_super_soul() {
+        let mut w = namekian(vec![]);
+        let most = w.fighters[0].max_health;
+        w.fighters[0].health = most * 0.5;
+        wait(&mut w, 60);
+        assert_eq!(w.fighters[0].health, most * 0.5);
+
+        w.fighters[0].health = most * 0.2;
+        wait(&mut w, 110);
+        let share = w.fighters[0].health / most;
+        assert!((0.21..0.2111).contains(&share), "{share}");
+        assert_eq!(soul(&w).lasting_vfx(), [None, Some((1, 263))]);
+        assert_eq!(soul(&w).shown_name(), None);
+        assert_eq!(soul(&w).icon(), None);
+
+        // Only up to a quarter.
+        wait(&mut w, 600);
+        let share = w.fighters[0].health / most;
+        assert!((0.25..0.2502).contains(&share), "{share}");
+        assert_eq!(soul(&w).lasting_vfx(), [None; 2]);
+    }
+
+    #[test]
+    fn the_trait_of_a_race_works_beside_a_super_soul() {
+        let mut w = namekian(vec![effect(condition::HEALTH_BELOW, 25.0)]);
+        w.fighters[0].health = w.fighters[0].max_health * 0.2;
+        let before = w.fighters[0].health;
+        wait(&mut w, 60);
+        assert!(w.fighters[0].health > before);
+        assert_eq!(soul(&w).bonus(), melee(0.1));
+        assert_eq!(soul(&w).lasting_vfx(), [Some((0, 71)), Some((1, 263))]);
+        assert!(soul(&w).shown_name().is_some());
+        assert!(soul(&w).icon().is_some());
+    }
+
+    #[test]
+    fn hits_that_do_damage_are_an_event() {
+        let mut w = blow_world(vec![SoulEffect {
+            times: -1,
+            ..gain(condition::DID_DAMAGE, 0.1, effect_kind::STAMINA, 0.25, 0.25)
+        }]);
+        w.fighters[0].did_damage(0.0);
+        assert_eq!(soul(&w).starts().0, 0);
+        strike(&mut w, 460);
+        assert!(w.fighters[1].health < w.fighters[1].max_health);
+        assert_eq!(soul(&w).starts().0, 1);
+    }
+
+    #[test]
+    fn ki_can_come_by_itself_from_the_start() {
+        let mut w = world(vec![SoulEffect {
+            frames: None,
+            times: -1,
+            lasting_vfx: None,
+            ..gain(condition::FROM_START, -1.0, effect_kind::KI, 0.5, 1.0)
+        }]);
+        w.fighters[0].ki = 100.0;
+        wait(&mut w, 10);
+        assert!((w.fighters[0].ki - 105.0).abs() < 1e-3);
+        assert_eq!(soul(&w).icon(), None);
     }
 
     #[test]

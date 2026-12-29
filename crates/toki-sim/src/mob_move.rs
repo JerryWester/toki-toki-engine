@@ -557,6 +557,9 @@ impl Fighter {
         const INVINCIBLE: u16 = 0x37;
         /// Damage in percent of full health. A negative one cannot knock out.
         const HEALTH_PERCENT: u16 = 0x44;
+        /// Gives a percentage of full health back, spread over the item's
+        /// frames (Quick Sleep).
+        const HEAL: u16 = 0x31;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
         /// The power-up of this number.
@@ -611,6 +614,12 @@ impl Fighter {
                 } else {
                     self.take_damage(amount, 0.0, false);
                 }
+            }
+            HEAL => {
+                let passed = self.mob_action.passed_frames(&item.hdr, trigger).max(0.0);
+                let frames = f32::from(item.hdr.duration as u16).max(1.0);
+                let amount = self.max_health * item.params[0] * 0.01 * passed / frames;
+                self.stats.heal(&mut self.health, self.max_health, amount);
             }
             TAUNT_ALL | TAUNT => {
                 let is_on = matches!(trigger, Trigger::Enter | Trigger::Stay);
@@ -1137,6 +1146,24 @@ mod tests {
         assert_eq!(after(0x44, 60.0).1, 0.0);
         let left = after(0x44, -60.0).1;
         assert!(left > 0.0 && left < 0.001, "{left}");
+    }
+
+    #[test]
+    fn a_function_heals_over_its_frames() {
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        let healed = |health: f32, ticks: usize| {
+            let item = function(2, 10, 0x31, 5.0);
+            let mut f = attacker(vec![BacTypeItems::Function(vec![item])]);
+            f.health = f.max_health * health;
+            for _ in 0..ticks {
+                step(&mut f, target);
+            }
+            f.health / f.max_health
+        };
+        let half_way = healed(0.5, 7);
+        assert!(half_way > 0.51 && half_way < 0.545, "{half_way}");
+        assert!((healed(0.5, 20) - 0.55).abs() < 1e-4);
+        assert_eq!(healed(0.98, 20), 1.0);
     }
 
     #[test]

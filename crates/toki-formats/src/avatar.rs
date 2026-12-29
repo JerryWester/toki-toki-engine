@@ -46,6 +46,24 @@ impl Race {
         ["HUM", "HUF", "SYM", "SYF", "NMC", "FRI", "MAM", "MAF"][self as usize]
     }
 
+    /// The item of `talisman_item.idb` that holds what the race can do by
+    /// itself. Nothing in the files or the exe was found that names the race
+    /// of each: they are told apart by their effects.
+    pub fn trait_item(self) -> u16 {
+        match self {
+            // Ki comes by itself, and full ki makes normal attacks stronger.
+            Self::HumanMale | Self::HumanFemale => 230,
+            // Stronger once health is low, and after a revival.
+            Self::SaiyanMale | Self::SaiyanFemale => 231,
+            // Health comes back while it is low.
+            Self::Namekian => 232,
+            // Hits give stamina, and low health speed.
+            Self::Frieza => 233,
+            // Takes less damage with stamina, and more without.
+            Self::MajinMale | Self::MajinFemale => 234,
+        }
+    }
+
     /// The `char_model_spec.cms` id.
     pub fn chara(self) -> i32 {
         100 + self as i32
