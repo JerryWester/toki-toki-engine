@@ -7,6 +7,7 @@
 use toki_audio::battle::MenuSound;
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Kind, Options, Pushed, Row, Target, Value};
+use toki_render::title::MODE_SELECT;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
@@ -16,8 +17,6 @@ use crate::quick_match::server_address;
 
 /// The matchmaking server, unless the player names another one.
 pub const DEFAULT_SERVER: &str = "127.0.0.1:7777";
-
-const TITLE: &str = "Mode Select";
 
 /// Longer than any address with a port.
 const LONGEST_ADDRESS: usize = 48;
@@ -256,7 +255,7 @@ impl ModeMenu {
                 Page::Online | Page::Direct => Kind::Values,
                 _ => Kind::Pages,
             },
-            title: Some(TITLE),
+            title: Some(MODE_SELECT),
             subtitle: self.page.name(),
             rows: self.page.lines().iter().map(row).collect(),
             selected: self.selected,

@@ -6,12 +6,13 @@
 //! of the last change is over.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
-use toki_formats::iggy::{Area, Character, Command, Fill, Gradient, Movie, Tint};
+use toki_formats::iggy::{Area, Character, Command, Fill, Gradient, Movie, Picture, Tint};
 use toki_formats::iggytex::iggytex_textures;
 
 use crate::hud::{Side, to_screen};
@@ -19,6 +20,7 @@ use crate::menu::{Hint, with_straight_alpha};
 use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED, moved};
 use crate::sprite::SpritePass;
 use crate::stat_chart::{ChartValues, StatChart};
+use crate::title;
 
 pub const ROWS: usize = 3;
 /// Columns in the middle of each screen. One more on each side peeks out.
@@ -63,6 +65,16 @@ const STAGE_SHADES: [(f32, f32); 20] = [
     (1304.0, 0.0),
 ];
 const TITLE: &str = "menutitle01";
+/// The pictures of titles in the title's movie have these textures, each with
+/// titles of [`title::SIZE`] in columns and rows. They are drawn anew
+/// ([`crate::title`]).
+const TITLE_TEXTURES: RangeInclusive<usize> = 9..=13;
+/// The texture, column and row of the titles shown here.
+const TITLES: [([usize; 3], &str); 3] = [
+    ([10, 0, 0], title::SELECT_CHARACTER),
+    ([10, 1, 14], title::SELECT_STAGE),
+    ([9, 0, 1], title::OPTIONS),
+];
 /// The frames of the title's movie with "Select Character", "Select Stage" and
 /// "Options".
 const TITLE_FRAMES: [usize; 3] = [62, 71, 16];
@@ -174,9 +186,24 @@ impl SelectArt {
                     _ => {}
                 }
                 let first = images.len();
-                for texture in iggytex_textures(files[i + 1]).map_err(|e| e.to_string())? {
-                    let image = decode_dds(texture).map_err(|e| e.to_string())?;
-                    images.push(with_straight_alpha(image));
+                let is_title = Self::PATHS[i] == "data/ui/iggy/CMNTITLE.iggy";
+                let textures = iggytex_textures(files[i + 1]).map_err(|e| e.to_string())?;
+                for (number, texture) in textures.into_iter().enumerate() {
+                    images.push(match is_title && TITLE_TEXTURES.contains(&number) {
+                        true => RgbaImage {
+                            width: 1,
+                            height: 1,
+                            mips: vec![vec![0; 4]],
+                        },
+                        false => {
+                            let image = decode_dds(texture).map_err(|e| e.to_string())?;
+                            with_straight_alpha(image)
+                        }
+                    });
+                }
+                if is_title {
+                    draw_titles(&mut movie, images.len() - first)?;
+                    images.extend(TITLES.map(|(_, text)| title::picture(text)));
                 }
                 Ok(Arc::new(MovieArt::new(movie, first)))
             };
@@ -228,6 +255,48 @@ impl SelectArt {
             .or_else(|| find(&own))
             .or_else(|| find(&format!("{code}_")))
     }
+}
+
+/// Shows the pictures from texture `first` on instead of those of the
+/// [`TITLES`].
+fn draw_titles(movie: &mut Movie, first: usize) -> Result<(), String> {
+    for (i, ([texture, column, row], text)) in TITLES.iter().enumerate() {
+        let [width, height] = title::SIZE;
+        let place = [column * width as usize, row * height as usize].map(|v| -(v as f32));
+        let mut characters = movie.characters.iter();
+        let old = characters.find_map(|(&number, c)| match c {
+            Character::Picture(picture) if picture.texture == *texture => Some(number),
+            _ => None,
+        });
+        let new = movie.characters.keys().max().map_or(0, |last| last + 1);
+        let shapes = movie.characters.values_mut().filter_map(|c| match c {
+            Character::Shape(areas) => Some(areas),
+            _ => None,
+        });
+        let mut is_found = false;
+        for area in shapes.flatten() {
+            if let Fill::Picture {
+                picture, matrix, ..
+            } = &mut area.fill
+                && Some(*picture) == old
+                && (matrix[4] - place[0]).abs() < 1.0
+                && (matrix[5] - place[1]).abs() < 1.0
+            {
+                *picture = new;
+                (matrix[4], matrix[5]) = (0.0, 0.0);
+                is_found = true;
+            }
+        }
+        if !is_found {
+            return Err(format!("no title {text}"));
+        }
+        let picture = Picture {
+            texture: first + i,
+            size: title::SIZE.map(|v| v as u32),
+        };
+        movie.characters.insert(new, Character::Picture(picture));
+    }
+    Ok(())
 }
 
 fn name_second_plus(movie: &mut Movie) {
@@ -1105,5 +1174,69 @@ pub(crate) fn button_sprite(
         colors: [[1.0, 1.0, 1.0, button.alpha.clamp(0.0, 1.0)]; 4],
         fade: [0.0; 4],
         blend: Blend::Alpha,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use toki_formats::iggy::Timeline;
+
+    use super::*;
+
+    /// A shape that shows the title in this column and row of a picture.
+    fn shape(picture: u16, column: f32, row: f32) -> Character {
+        let [width, height] = title::SIZE;
+        Character::Shape(vec![Area {
+            outlines: vec![],
+            fill: Fill::Picture {
+                picture,
+                matrix: [1.0, 0.0, 0.0, 1.0, -column * width, -row * height],
+                repeats: false,
+            },
+        }])
+    }
+
+    #[test]
+    fn titles_show_the_drawn_pictures() {
+        let sheet = |texture| {
+            Character::Picture(Picture {
+                texture,
+                size: [1024; 2],
+            })
+        };
+        let mut movie = Movie {
+            size: [1280, 720],
+            characters: HashMap::from([
+                (10, sheet(9)),
+                (11, sheet(10)),
+                (20, shape(11, 0.0, 0.0)),
+                (21, shape(11, 1.0, 14.0)),
+                (22, shape(10, 0.0, 1.0)),
+                (23, shape(11, 0.0, 3.0)),
+            ]),
+            root: Timeline::default(),
+        };
+        let other = movie.characters[&23].clone();
+        draw_titles(&mut movie, 14).unwrap();
+        for (number, expected) in [(20, 14), (21, 15), (22, 16)] {
+            let Character::Shape(areas) = &movie.characters[&number] else {
+                panic!("{number} is a shape");
+            };
+            let Fill::Picture {
+                picture, matrix, ..
+            } = &areas[0].fill
+            else {
+                panic!("{number} shows a picture");
+            };
+            assert_eq!(matrix[4..], [0.0, 0.0]);
+            let Character::Picture(picture) = &movie.characters[picture] else {
+                panic!("{number} shows a picture");
+            };
+            assert_eq!((picture.texture, picture.size), (expected, [512, 52]));
+        }
+        assert_eq!(movie.characters[&23], other);
+
+        movie.characters.remove(&20);
+        assert!(draw_titles(&mut movie, 14).is_err());
     }
 }

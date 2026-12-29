@@ -37,6 +37,7 @@ pub mod stage_particles;
 pub mod stat_chart;
 pub mod sub_buffer;
 mod texture;
+pub mod title;
 pub mod vfx;
 
 #[cfg(test)]
