@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use toki_formats::avatar::{CLOTHES_COLOR_GROUP, COLOR_GROUPS, Race, own_colors, part_choices};
+use toki_formats::avatar::{CLOTHES_COLOR_GROUP, Race, own_colors, part_choices};
 use toki_formats::bcs::{Bcs, PartType};
 use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, CharaFiles};
 use toki_formats::chara_stats::{
@@ -62,6 +62,67 @@ const INFO_PATHS: [(&str, &str); 5] = [
     ("talisman_eff", "data/msg/proper_noun_talisman_info_en.msg"),
 ];
 const SUPER_SOUL_NAMES: &str = "data/msg/proper_noun_talisman_name_en.msg";
+
+/// What the game's creator starts with, from a table of `DBXV2.exe`
+/// (0x1410d6c20, bodies 0x1410d6f20).
+struct FirstLook {
+    body: u32,
+    /// By [`toki_formats::avatar::COLOR_GROUPS`].
+    colors: [u16; 9],
+    /// The part sets of face, forehead, eyes, nose, ears and hair.
+    parts: [i32; 6],
+}
+
+const fn first_look(body: u32, colors: [u16; 9], parts: [i32; 6]) -> FirstLook {
+    FirstLook {
+        body,
+        colors,
+        parts,
+    }
+}
+
+/// By race.
+const FIRST_LOOKS: [FirstLook; 8] = [
+    first_look(
+        6,
+        [20, 0, 0, 0, 10, 10, 0, 9, 13],
+        [86, 128, 132, 62, 50, 107],
+    ),
+    first_look(
+        4,
+        [103, 0, 0, 0, 76, 69, 13, 9, 11],
+        [50, 142, 142, 90, 50, 167],
+    ),
+    first_look(
+        11,
+        [108, 0, 0, 0, 14, 14, 0, 65, 13],
+        [80, 62, 64, 62, 56, 135],
+    ),
+    first_look(
+        4,
+        [107, 0, 0, 0, 70, 70, 26, 65, 11],
+        [118, 118, 119, 66, 58, 150],
+    ),
+    first_look(7, [58, 41, 12, 0, 0, 0, 0, 9, 0], [60, 60, 68, 50, 53, 54]),
+    first_look(
+        4,
+        [83, 79, 109, 87, 0, 9, 71, 71, 77],
+        [118, 85, 90, 118, 50, 101],
+    ),
+    first_look(
+        7,
+        [12, 0, 0, 0, 0, 1, 0, 9, 0],
+        [117, 115, 115, -1, 68, 102],
+    ),
+    first_look(
+        4,
+        [12, 0, 0, 0, 0, 11, 13, 9, 11],
+        [80, 135, 139, -1, 90, 125],
+    ),
+];
+/// The Time Patroller clothes of the first race, all four pieces. The others
+/// follow it.
+const FIRST_CLOTHES: i32 = 235;
 
 /// A skill, and the bits of the races that can have it.
 type Skill = (u32, Entry);
@@ -231,7 +292,8 @@ impl Catalog {
             .bcs(race)
             .and_then(|bcs| bcs.part_colors.get(usize::from(group))?.as_ref());
         let shown = |colors: &[[f32; 4]; 4]| {
-            let [r, g, b, _] = colors[0];
+            // Eyes only have the last one, and all others have it too.
+            let [r, g, b, _] = colors[3];
             [r, g, b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
         };
         group.map_or(Vec::new(), |group| group.colors.iter().map(shown).collect())
@@ -294,37 +356,43 @@ impl Catalog {
     pub fn wear(&self, race: Race, preset: &mut Preset, kind: usize, id: i32) {
         preset.clothes[kind] = id;
         preset.clothes_colors[kind] = self.clothes_colors(race, kind, id).0;
+        preset.clothes_mixed[kind] = [None; 4];
     }
 
-    /// A new character: the first of everything.
+    /// A new character as the game's creator starts with it: the race's own
+    /// Time Patroller clothes, face and colours. The skills are those of its
+    /// first preset; the game asks for a fighting style instead.
     pub fn fresh(&self, name: &str, race: Race) -> Character {
+        let first = &FIRST_LOOKS[race as usize];
         let mut character = Character::new(name, race);
+        character.body = first.body;
+        character.colors = first.colors;
         for part in PartType::ALL {
-            let first = self.parts(race, part).first().copied();
-            character.parts[part as usize] = first.map_or(-1, |set| set as i32);
-        }
-        // Its parts say which colours they are meant to have.
-        for part in PartType::ALL {
-            let set = u32::try_from(character.parts[part as usize]).ok();
-            let set = set.and_then(|set| self.bcs(race)?.part_set(set));
-            let own = own_colors(set.and_then(|set| set.part(part)), COLOR_GROUPS);
-            for (color, own) in character.colors.iter_mut().zip(own) {
-                if own != 0 {
-                    *color = own;
-                }
-            }
+            let all = self.parts(race, part);
+            let own = first.parts.get(part as usize).copied();
+            let is_there = |set: &i32| all.iter().any(|one| *one as i32 == *set);
+            let or_first = || all.first().map_or(-1, |set| *set as i32);
+            character.parts[part as usize] = own.filter(is_there).unwrap_or_else(or_first);
         }
         let mut preset = Preset {
             skills: self.first_skills[race as usize],
             ..Preset::default()
         };
         for kind in 0..preset.clothes.len() {
-            if let Some(first) = self.clothes(race, kind).first() {
-                self.wear(race, &mut preset, kind, first.id);
+            let all = self.clothes(race, kind);
+            let suit = FIRST_CLOTHES + race as i32;
+            let suit = all.iter().find(|item| item.id == suit).or(all.first());
+            if let Some(item) = suit {
+                self.wear(race, &mut preset, kind, item.id);
             }
         }
         character.presets = std::array::from_fn(|_| preset.clone());
         character
+    }
+
+    /// The colours that a race starts with.
+    pub fn first_colors(race: Race) -> [u16; 9] {
+        FIRST_LOOKS[race as usize].colors
     }
 
     /// What the character select shows of a preset.
@@ -397,5 +465,45 @@ impl Catalog {
             }
         }
         allowed
+    }
+}
+
+#[cfg(test)]
+impl Catalog {
+    /// One with colours and Super Souls, but without the game's files.
+    pub fn of_test() -> Self {
+        use toki_formats::bcs::PartColors;
+        let shade = |i: usize| [i as f32 * 20.0 / 255.0, 0.2, 0.4, 1.0];
+        let group = |i: usize| {
+            (!matches!(i, 1..=3)).then(|| PartColors {
+                name: ["SKIN_", "", "", "", "HAIR_", "eye_"][i].to_owned(),
+                colors: (0..13)
+                    .map(|c| match i {
+                        5 => [[0.0; 4], [0.0; 4], [0.0; 4], shade(c)],
+                        _ => [shade(c); 4],
+                    })
+                    .collect(),
+            })
+        };
+        let bcs = Bcs {
+            part_colors: (0..6).map(group).collect(),
+            ..Bcs::default()
+        };
+        let soul = |(id, name): (usize, &str)| Entry {
+            id: id as i32,
+            name: name.to_owned(),
+            info: String::new(),
+        };
+        let names = ["Big Bang", "Bang Again", "I'll Never Lose!", "Never Mind"];
+        Self {
+            bcs: vec![Some(Arc::new(bcs)); 8],
+            wardrobe: Wardrobe::default(),
+            clothes: vec![HashMap::new(); 5],
+            skills: Default::default(),
+            super_souls: names.into_iter().enumerate().map(soul).collect(),
+            first_skills: vec![[-1; 9]; 8],
+            chart_files: Default::default(),
+            owned: OwnedDlc::default(),
+        }
     }
 }

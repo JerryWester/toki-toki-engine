@@ -137,10 +137,12 @@ pub enum Hint {
     Random,
     /// Opens the list of music for the battle.
     Music,
+    /// Finds rows of a list by their names.
+    Search,
 }
 
 impl Hint {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
@@ -151,6 +153,7 @@ impl Hint {
         Self::Skill,
         Self::Random,
         Self::Music,
+        Self::Search,
     ];
 
     fn label(self) -> &'static str {
@@ -164,13 +167,14 @@ impl Hint {
             Self::Skill => "Skill",
             Self::Random => "Random",
             Self::Music => "Music Settings",
+            Self::Search => "Search",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
-            Self::Clear | Self::Random => "Y",
+            Self::Clear | Self::Random | Self::Search => "Y",
             Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
             Self::Music => "View",
@@ -182,7 +186,7 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
-            Self::Clear | Self::Random => 403,
+            Self::Clear | Self::Random | Self::Search => 403,
             Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
             Self::Music => 406,
@@ -705,7 +709,7 @@ pub(crate) fn text_color(is_on: bool, is_selected: bool) -> [f32; 4] {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
     Menu(Menu),
-    Options(Options),
+    Options(Box<Options>),
     Window(Window),
 }
 

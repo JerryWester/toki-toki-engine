@@ -652,7 +652,7 @@ impl SelectMenu {
 
     /// The list of music over the screen, if it is open.
     pub fn page(&self) -> Option<Page> {
-        self.song_page().map(Page::Options)
+        self.song_page().map(|page| Page::Options(Box::new(page)))
     }
 
     fn song_page(&self) -> Option<Options> {
@@ -682,6 +682,8 @@ impl SelectMenu {
             pushed: None,
             dialog: None,
             chart: None,
+            palette: None,
+            search: None,
         })
     }
 

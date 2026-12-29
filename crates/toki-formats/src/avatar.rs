@@ -5,7 +5,7 @@
 //! `FindAttachments`), what forms change `Mob::StartForm`. What the creator
 //! offers was worked out from the numbers it shows for a known character.
 
-use crate::bcs::{Bcs, BcsPart, ColorSelector, PartSet, PartType, physics_flags};
+use crate::bcs::{Bcs, BcsPart, ColorSelector, MixedColor, PartSet, PartType, physics_flags};
 use crate::skill::Transformation;
 
 /// The races of created characters, in the order of the save file.
@@ -116,6 +116,8 @@ pub struct AvatarLook {
     pub accessory: Option<i32>,
     /// Over the colours that the parts have of their own.
     pub colors: Vec<ColorSelector>,
+    /// Over those of the same groups.
+    pub mixed: Vec<MixedColor>,
 }
 
 impl AvatarLook {
@@ -144,6 +146,7 @@ impl AvatarLook {
         PartSet {
             parts: std::array::from_fn(part),
             colors: self.colors.clone(),
+            mixed: self.mixed.clone(),
         }
     }
 }
@@ -258,10 +261,11 @@ impl FormLook {
         }
         let mut set = own.with(&over);
         let group = |id: u16| bcs.part_colors.get(usize::from(id))?.as_ref();
-        let stays = |s: &ColorSelector| {
-            !group(s.group).is_some_and(|g| self.off.iter().any(|off| g.name.starts_with(off)))
-        };
+        let is_off =
+            |id: u16| group(id).is_some_and(|g| self.off.iter().any(|off| g.name.starts_with(off)));
+        let stays = |s: &ColorSelector| !is_off(s.group);
         set.colors.retain(stays);
+        set.mixed.retain(|m| !is_off(m.group));
         for part in set.parts.iter_mut().flatten() {
             part.colors.retain(stays);
         }
@@ -394,6 +398,9 @@ mod tests {
     fn gold_hair_takes_the_place_of_the_chosen_color() {
         let bcs = bcs();
         let mut look = look();
+        look.mixed = [0, 1]
+            .map(|group| MixedColor { group, rgb: [9; 3] })
+            .to_vec();
         look.colors = [(0, 7), (1, 8), (2, 9)]
             .map(|(group, color)| ColorSelector { group, color })
             .to_vec();
@@ -402,6 +409,7 @@ mod tests {
         let gold = form(0);
         assert_eq!(gold.colors, [ColorSelector { group: 0, color: 7 }]);
         assert!(gold.part(PartType::Hair).unwrap().colors.is_empty());
+        assert_eq!(gold.mixed.iter().map(|m| m.group).collect::<Vec<_>>(), [0]);
         // Super Saiyan God has colours of its own.
         let god = form(0x1a);
         let [_, hair, eyes] = god.colors[..] else {

@@ -2500,10 +2500,13 @@ impl ApplicationHandler<AppEvent> for App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::PreviewLoaded(preview) => {
-                // Unless another one was chosen meanwhile.
-                if self.previewed.as_ref() == Some(&preview.fighter)
-                    && let Some(renderer) = &mut self.renderer
-                {
+                // Unless another one was chosen meanwhile. A created character
+                // shows every step while something of it is changed.
+                let is_wanted = match self.creator {
+                    Some(_) => self.previewed.is_some(),
+                    None => self.previewed.as_ref() == Some(&preview.fighter),
+                };
+                if is_wanted && let Some(renderer) = &mut self.renderer {
                     match self.creator {
                         Some(_) => {
                             renderer.change_preview(&preview.asset, preview.beside_creator());
@@ -2595,6 +2598,9 @@ impl ApplicationHandler<AppEvent> for App {
                     if is_down {
                         self.click_in_creator(button);
                     } else if button == MouseButton::Left {
+                        if let Some(creator) = &mut self.creator {
+                            creator.release();
+                        }
                         self.stop_turning();
                     }
                     return;

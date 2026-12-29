@@ -4,6 +4,7 @@ mod builtin_shader;
 pub mod camera;
 pub mod chara;
 mod chara_shaders;
+pub mod color_mix;
 pub mod combo_counter;
 pub mod demo_text;
 mod dialog;

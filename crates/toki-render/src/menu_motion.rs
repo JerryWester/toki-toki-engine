@@ -521,7 +521,7 @@ mod tests {
     }
 
     fn options(subtitle: &'static str) -> Page {
-        Page::Options(Options {
+        Page::Options(Box::new(Options {
             kind: Kind::Values,
             title: None,
             emblem: None,
@@ -535,7 +535,9 @@ mod tests {
             pushed: None,
             dialog: None,
             chart: None,
-        })
+            palette: None,
+            search: None,
+        }))
     }
 
     /// Runs the clock on by so many frames.

@@ -7,7 +7,7 @@
 //! they were, and are zero in characters made by the engine.
 
 use crate::avatar::{COLOR_GROUPS, Race};
-use crate::bcs::ColorSelector;
+use crate::bcs::{ColorSelector, MixedColor};
 use crate::bin_util::*;
 use crate::skill::SLOT_COUNT;
 use crate::{FormatError, Result};
@@ -63,6 +63,8 @@ pub struct Preset {
     pub qq_bang: Option<QqBang>,
     /// Four colours of each piece of clothing.
     pub clothes_colors: [[u16; 4]; 4],
+    /// Colours of the player's own over those ([`Character::mixed`]).
+    pub clothes_mixed: [[Option<[u8; 3]>; 4]; 4],
     /// Skill ids by slot ([`crate::skill::SkillSpec::id`]), -1 for none.
     pub skills: [i16; SLOT_COUNT],
 }
@@ -75,6 +77,7 @@ impl Default for Preset {
             super_soul: None,
             qq_bang: None,
             clothes_colors: [[0; 4]; 4],
+            clothes_mixed: [[None; 4]; 4],
             skills: [-1; SLOT_COUNT],
         }
     }
@@ -92,6 +95,10 @@ pub struct Character {
     /// Skin (four), hair, eyes, make-up (three): one of each group of
     /// [`COLOR_GROUPS`].
     pub colors: [u16; 9],
+    /// Red, green and blue of the player's own over those. The game has no such
+    /// colours: they are in an element of the file that it does not read, and
+    /// `colors` has the game's nearest.
+    pub mixed: [Option<[u8; 3]>; 9],
     /// The part sets that the ten parts come from. The clothes' are not used:
     /// those come from the items.
     pub parts: [i32; 10],
@@ -119,6 +126,7 @@ impl Character {
             voice: 0,
             body: 4,
             colors: [0; 9],
+            mixed: [None; 9],
             parts: [0; 10],
             level: 1,
             points: [0; 6],
@@ -157,19 +165,64 @@ impl Character {
         for (i, value) in points.iter_mut().enumerate() {
             *value = int(POINTS + 4 * i)?.clamp(0, MAX_POINTS);
         }
-        Ok(Self {
+        let mut character = Self {
             name: String::from_utf8_lossy(name).into_owned(),
             race,
             voice: u8::try_from(i32_at(&base, VOICE)?).unwrap_or(0),
             body: u32::try_from(i32_at(&base, BODY)?).unwrap_or(0),
             colors,
+            mixed: [None; 9],
             parts,
             level: i32_at(&base, LEVEL)?,
             points,
             presets,
             dlc,
             base,
-        })
+        };
+        character.read_mixed(text);
+        Ok(character)
+    }
+
+    /// Where a colour of the player's own goes: by itself for the body, or
+    /// preset, kind of clothes and which of the four.
+    fn mixed_mut(&mut self, place: &str) -> Option<&mut Option<[u8; 3]>> {
+        let numbers: Option<Vec<usize>> = place.split('.').map(|n| n.parse().ok()).collect();
+        match numbers?[..] {
+            [i] => self.mixed.get_mut(i),
+            [preset, kind, i] => {
+                let preset = self.presets.get_mut(preset)?;
+                preset.clothes_mixed.get_mut(kind)?.get_mut(i)
+            }
+            _ => None,
+        }
+    }
+
+    fn read_mixed(&mut self, text: &str) {
+        let Some((_, rest)) = text.split_once(&format!("<{MIXED} colors=\"")) else {
+            return;
+        };
+        let all = rest.split('"').next().unwrap_or_default();
+        for (place, code) in all.split(',').filter_map(|one| one.split_once('=')) {
+            if let (Some(rgb), Some(mixed)) = (color_of_code(code), self.mixed_mut(place)) {
+                *mixed = Some(rgb);
+            }
+        }
+    }
+
+    /// The element with the player's own colours, if there are any.
+    fn mixed_element(&self) -> Option<String> {
+        let body = self.mixed.iter().enumerate();
+        let body = body.map(|(i, mixed)| (i.to_string(), *mixed));
+        let presets = self.presets.iter().enumerate();
+        let clothes = presets.flat_map(|(preset, p)| {
+            let all = p.clothes_mixed.iter().flatten().enumerate();
+            all.map(move |(i, mixed)| (format!("{preset}.{}.{}", i / 4, i % 4), *mixed))
+        });
+        let one = |(place, mixed): (String, Option<_>)| {
+            mixed.map(|rgb| format!("{place}={}", code_of_color(rgb)))
+        };
+        let all: Vec<_> = body.chain(clothes).filter_map(one).collect();
+        (!all.is_empty()).then(|| format!("  <{MIXED} colors=\"{}\" />\r\n", all.join(",")))
     }
 
     /// The character as an `.excac` file.
@@ -207,6 +260,7 @@ impl Character {
             let bytes: Vec<String> = bytes.iter().map(u8::to_string).collect();
             out.push_str(&format!("  <{tag} bytes=\"{}\" />\r\n", bytes.join(",")));
         }
+        out.extend(self.mixed_element());
         out.push_str("</CharacterExport>");
         out.into_bytes()
     }
@@ -220,6 +274,31 @@ impl Character {
             .map(|(group, color)| ColorSelector { group, color })
             .collect()
     }
+
+    /// Those of the player's own, for the same.
+    pub fn mixed_colors(&self, preset: &Preset) -> Vec<MixedColor> {
+        let own = COLOR_GROUPS.iter().copied().zip(self.mixed);
+        let clothes = preset.clothes_mixed.iter().flatten().copied();
+        let clothes = (crate::avatar::CLOTHES_COLOR_GROUP..).zip(clothes);
+        own.chain(clothes)
+            .filter_map(|(group, rgb)| Some(MixedColor { group, rgb: rgb? }))
+            .collect()
+    }
+}
+
+/// The element of the player's own colours.
+const MIXED: &str = "TokiTokiColors";
+
+/// A colour as six hexadecimal digits.
+pub fn code_of_color([r, g, b]: [u8; 3]) -> String {
+    format!("{r:02X}{g:02X}{b:02X}")
+}
+
+pub fn color_of_code(code: &str) -> Option<[u8; 3]> {
+    let is_code = code.len() == 6 && code.bytes().all(|b| b.is_ascii_hexdigit());
+    let all = u32::from_str_radix(code, 16).ok().filter(|_| is_code)?;
+    let [_, r, g, b] = all.to_be_bytes();
+    Some([r, g, b])
 }
 
 const BAD: FormatError = FormatError::Unsupported(".excac text");
@@ -318,6 +397,7 @@ mod tests {
             super_soul: Some(102),
             qq_bang: Some(QqBang([5, -5, 0, 1, 2, -3])),
             clothes_colors: [[5, 53, 0, 0], [6, 9, 97, 0], [69, 0, 0, 0], [52, 25, 33, 0]],
+            clothes_mixed: Default::default(),
             skills: [340, -1, 302, 5, 5101, -1, 10101, 21080, 25001],
         };
         c
@@ -333,6 +413,28 @@ mod tests {
         assert_eq!((read.colors, read.parts), (c.colors, c.parts));
         assert_eq!((read.points, read.voice, read.race), (c.points, 10, c.race));
         assert!(read.presets[0].qq_bang.is_none());
+    }
+
+    #[test]
+    fn keeps_mixed_colors_in_an_element_of_their_own() {
+        let mut c = sample();
+        assert!(!String::from_utf8(c.to_excac()).unwrap().contains(MIXED));
+        c.mixed[4] = Some([255, 128, 0]);
+        c.presets[7].clothes_mixed[3][2] = Some([1, 2, 3]);
+        let file = c.to_excac();
+        let text = std::str::from_utf8(&file).unwrap();
+        assert!(text.contains("<TokiTokiColors colors=\"4=FF8000,7.3.2=010203\" />"));
+        let read = Character::parse(&file).unwrap();
+        assert_eq!((read.mixed, &read.presets), (c.mixed, &c.presets));
+        let own = read.mixed_colors(&read.presets[7]);
+        assert_eq!(own.iter().map(|m| m.group).collect::<Vec<_>>(), [4, 20]);
+
+        // Nonsense is passed over.
+        let odd = text.replace("4=FF8000", "9=FF8000,4=+F8000,x,1.2=000000,0=00000a");
+        let read = Character::parse(odd.as_bytes()).unwrap();
+        assert_eq!(read.mixed[0], Some([0, 0, 10]));
+        assert!(read.mixed[1..].iter().all(Option::is_none));
+        assert_eq!(read.presets, c.presets);
     }
 
     #[test]

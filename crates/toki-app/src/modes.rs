@@ -261,12 +261,14 @@ impl ModeMenu {
             pushed: self.pushed,
             dialog: None,
             chart: None,
+            palette: None,
+            search: None,
         }
     }
 
     /// What to draw.
     pub fn view(&self) -> MenuPage {
-        MenuPage::Options(self.options())
+        MenuPage::Options(Box::new(self.options()))
     }
 
     /// A key went down, or `repeat`s because it is held. `text` is what it
@@ -571,7 +573,11 @@ mod tests {
     fn a_pad_can_write_an_address() {
         let mut menu = direct();
         let press = |menu: &mut ModeMenu, pressed, direction| {
-            menu.press_pad(PadInput { pressed, direction })
+            menu.press_pad(PadInput {
+                pressed,
+                direction,
+                is_repeat: false,
+            })
         };
         press(&mut menu, 0, Some(Press::Down));
         press(&mut menu, pad::SOUTH, None);

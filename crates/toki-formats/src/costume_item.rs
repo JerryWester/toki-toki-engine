@@ -168,6 +168,7 @@ impl Wardrobe {
             parts,
             accessory: accessory.map(|item| item.part_set),
             colors: character.color_selectors(preset),
+            mixed: character.mixed_colors(preset),
         }
     }
 

@@ -1390,9 +1390,12 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
     match base_name(name) {
         "g_mWVP" => Some(rows(frame.projection * frame.view * frame.model, 4)),
         "g_mWV" => Some(rows(frame.view * frame.model, 4)),
-        // `CharaMaterialController::PreProfileSettingMaterialCallback`: `ToonFlags` bitmask.
+        // `CharaMaterialController::PreProfileSettingMaterialCallback`: `ToonFlags` bitmask and
+        // the method of the colour customisation, 0 in every part of the created characters.
         "g_mWV_VS_padding" if !frame.skin.is_empty() => {
-            Some(vec![frame.sub_buffer.toon_flags as f32, 0.0, 0.0, 0.0])
+            let flags =
+                frame.sub_buffer.toon_flags | crate::sub_buffer::toon_flags::FLAG_CUSTOM_COLOR;
+            Some(vec![flags as f32, 0.0, 0.0, 0.0])
         }
         "g_mW" => Some(rows(frame.model, 4)),
         "g_mVP" => Some(rows(frame.projection * frame.view, 4)),

@@ -502,7 +502,12 @@ fn resolve_part_set(set: &PartSet, bcs: &Bcs, exists: &dyn Fn(&str) -> bool) -> 
     // `CharaResourceBase::vf130` and `vf131`.
     let tint = |s: &ColorSelector| {
         let group = bcs.part_colors.get(usize::from(s.group))?.as_ref()?;
-        Some((group.name.clone(), *group.colors.get(usize::from(s.color))?))
+        let mixed = set.mixed.iter().find(|m| m.group == s.group);
+        let colors = match mixed {
+            Some(mixed) => group.mixed(mixed.rgb),
+            None => *group.colors.get(usize::from(s.color))?,
+        };
+        Some((group.name.clone(), colors))
     };
     // Parts for the accessory slot wait for an accessory; a costume skips them.
     let worn = |p: &&PhysicsPart| p.flags & physics_flags::ACCESSORY == 0;

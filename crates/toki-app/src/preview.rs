@@ -41,6 +41,8 @@ pub struct PreviewLoader {
     models: Vec<u8>,
     cameras: Vec<u8>,
     wardrobe: Wardrobe,
+    /// Those of the character that was loaded last.
+    files: HashMap<String, Vec<u8>>,
 }
 
 impl PreviewLoader {
@@ -55,6 +57,7 @@ impl PreviewLoader {
             cpk,
             models,
             cameras,
+            files: HashMap::new(),
         })
     }
 
@@ -91,11 +94,15 @@ impl PreviewLoader {
             bai: None,
             ..def.ok_or("no such costume")?
         };
-        let mut files = HashMap::new();
-        for (path, file) in self.cpk.read_all(def.required_paths()) {
+        // Most of the last one's are the same while its colours are changed.
+        let paths = def.required_paths();
+        self.files.retain(|path, _| paths.contains(path));
+        let missing = paths.into_iter().filter(|p| !self.files.contains_key(p));
+        for (path, file) in self.cpk.read_all(missing.collect::<Vec<_>>()) {
             let file = file.map_err(|e| format!("{path}: {e}"))?;
-            files.insert(path, file);
+            self.files.insert(path, file);
         }
+        let files = &self.files;
         let asset = build_character(&def, &|path: &str| files.get(path).map(Vec::as_slice))
             .map_err(|e| e.to_string())?;
         Ok(Preview {

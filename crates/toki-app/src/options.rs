@@ -835,6 +835,8 @@ impl OptionsMenu {
             pushed: self.pushed,
             dialog: self.dialog(),
             chart: None,
+            palette: None,
+            search: None,
         }
     }
 
@@ -891,11 +893,12 @@ impl OptionsMenu {
                 let old = std::mem::replace(answer, new);
                 return (old != new).then_some(MenuSound::Move);
             }
-            (Target::Answer(_) | Target::Tab { .. }, _) | (_, Some(_)) => return None,
             (
                 Target::Row(row) | Target::Before(row) | Target::After(row) | Target::Parts(row, _),
                 None,
             ) => row,
+            // The rest is not on these pages.
+            _ => return None,
         };
         (self.selected != before).then_some(MenuSound::Move)
     }
@@ -914,7 +917,6 @@ impl OptionsMenu {
         }
         match target {
             Target::Answer(_) => self.answer(Press::Confirm, settings),
-            Target::Tab { .. } => None,
             Target::Row(_) => self.confirm(settings),
             Target::Before(_) => self.change(-1, settings),
             Target::After(_) => self.change(1, settings),
@@ -925,6 +927,7 @@ impl OptionsMenu {
                 let before = std::mem::replace(of(settings), parts.max(least));
                 (*of(settings) != before).then_some(MenuSound::Move)
             }
+            _ => None,
         }
     }
 

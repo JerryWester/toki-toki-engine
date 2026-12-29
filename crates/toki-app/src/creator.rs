@@ -8,16 +8,21 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use toki_audio::battle::MenuSound;
 use toki_formats::avatar::{BUILDS, COLOR_GROUPS, HEIGHTS, Race, VOICE_COUNT};
 use toki_formats::bcs::PartType;
 use toki_formats::costume_item::ACCESSORIES;
-use toki_formats::excac::{Character, MAX_POINTS, PRESET_COUNT, Preset, QqBang};
+use toki_formats::excac::{
+    Character, MAX_POINTS, PRESET_COUNT, Preset, QqBang, code_of_color, color_of_code,
+};
 use toki_formats::skill::AWOKEN_SLOT;
+use toki_render::color_mix::{HSV_ENDS, hsv_of_rgb, rgb_of_hsv};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{
-    Answer, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Pushed, Row, Target, Value,
+    Answer, CODE_ROW, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Palette, Pushed, Row,
+    Search, Target, Value,
 };
 use toki_render::stat_chart::ChartValues;
 use toki_render::title::CREATE_CHARACTER;
@@ -36,6 +41,17 @@ const LONGEST_NAME: usize = 16;
 const PAD_LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.'!";
 const TYPING: &str =
     "Type the name. On a controller, up and down change a letter, right adds one, left removes it.";
+/// The same for what is searched, and for the code of a colour.
+const SEARCH_LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -'";
+const CODE_LETTERS: &str = "0123456789ABCDEF";
+const LONGEST_SEARCH: usize = 30;
+const CODE_LENGTH: usize = 6;
+const TYPING_POINTS: &str =
+    "Type a number. Up and down change it by 10, left and right by 1. There are 200 at most.";
+const SEARCHING: &str = "Type a part of the name. Return clears the search.";
+const NO_MATCH: &str = "Nothing in the list has that name.";
+const PRESETS_INFO: &str = "Choose one of the game's colors, or go to Custom Color to mix one.";
+const MIXER_INFO: &str = "Move the sliders, or select the code to type one, such as FF8800.";
 const NEW_NAME: &str = "New Character";
 
 const PEOPLES: [&str; 5] = ["Earthling", "Saiyan", "Namekian", "Frieza Race", "Majin"];
@@ -46,19 +62,17 @@ const GENDERS: [&str; 2] = ["Male", "Female"];
 enum Tab {
     Character,
     Appearance,
-    Colors,
     Equipment,
-    EquipmentColors,
+    Colors,
     Skills,
     Attributes,
 }
 
-const TABS: [Tab; 7] = [
+const TABS: [Tab; 6] = [
     Tab::Character,
     Tab::Appearance,
-    Tab::Colors,
     Tab::Equipment,
-    Tab::EquipmentColors,
+    Tab::Colors,
     Tab::Skills,
     Tab::Attributes,
 ];
@@ -70,11 +84,20 @@ impl Tab {
             Self::Appearance => "Appearance",
             Self::Colors => "Colors",
             Self::Equipment => "Equipment",
-            Self::EquipmentColors => "Equipment Colors",
             Self::Skills => "Skills",
             Self::Attributes => "Attributes",
         }
     }
+}
+
+/// Rows with up to four colours beside each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorRow {
+    Skin,
+    Hair,
+    Eyes,
+    Makeup,
+    Clothes(usize),
 }
 
 /// What a row changes or does.
@@ -89,6 +112,7 @@ enum What {
     Height,
     BodyType,
     Part(PartType),
+    Colors(ColorRow),
     /// One of [`COLOR_GROUPS`].
     Color(usize),
     Preset,
@@ -178,18 +202,16 @@ impl What {
                 PartType::FaceEar => "Ears",
                 _ => "Mouth/Jaw",
             },
-            Self::Color(0) => "Skin Tone",
-            Self::Color(i @ 1..=3) => return format!("Skin Tone {}", i + 1),
-            Self::Color(4) => "Hair Color",
-            Self::Color(5) => "Eye Color",
-            Self::Color(i) => return format!("Makeup Color {}", i - 5),
+            Self::Colors(ColorRow::Skin) | Self::Color(0..=3) => "Skin Tone",
+            Self::Colors(ColorRow::Hair) | Self::Color(4) => "Hair Color",
+            Self::Colors(ColorRow::Eyes) | Self::Color(5) => "Eye Color",
+            Self::Colors(ColorRow::Makeup) | Self::Color(_) => "Makeup Color",
             Self::Preset => "Preset",
             Self::CopyPreset => "Copy to All Presets",
-            Self::Clothes(kind) | Self::ClothesColor(kind, 0) => {
+            Self::Clothes(kind)
+            | Self::ClothesColor(kind, _)
+            | Self::Colors(ColorRow::Clothes(kind)) => {
                 ["Upper Body", "Lower Body", "Hands", "Feet", "Accessory"][kind]
-            }
-            Self::ClothesColor(kind, i) => {
-                return format!("{} {}", Self::Clothes(kind).label(), i + 1);
             }
             Self::SuperSoul => "Super Soul",
             Self::QqBang => "QQ Bang",
@@ -218,14 +240,16 @@ impl What {
             Self::Delete => "Remove the character for good.",
             Self::Height | Self::BodyType => "The body also changes health, speed and strength.",
             Self::Part(_) => "Select it to see all types.",
-            Self::Color(_) => "Select it to see all colors.",
+            Self::Colors(ColorRow::Clothes(_)) | Self::ClothesColor(..) => {
+                "Press X for the color that the piece comes with."
+            }
+            Self::Colors(_) | Self::Color(_) => "Select it to see all colors.",
             Self::Preset => "A character has eight sets of equipment and skills.",
             Self::CopyPreset => "Give all presets the equipment, colors and skills of this one.",
             Self::Clothes(_) => "Changes the stats, unless a QQ Bang is equipped.",
             Self::SuperSoul => "Has an effect of its own in battle.",
             Self::QqBang => "Its bonuses take the place of those of the clothes.",
             Self::QqBangBonus(_) => "From -5 to +5.",
-            Self::ClothesColor(..) => "Press X for the color that the piece comes with.",
             Self::Skill(_) => "Select it to see all skills that this race can learn.",
             Self::Points(i) => POINTS_INFO[i],
         }
@@ -233,7 +257,11 @@ impl What {
 
     /// Whether the camera goes near the face.
     fn is_on_face(self) -> bool {
-        matches!(self, Self::Part(_) | Self::Color(4..=8))
+        use ColorRow::{Eyes, Hair, Makeup};
+        matches!(
+            self,
+            Self::Part(_) | Self::Color(4..=8) | Self::Colors(Hair | Eyes | Makeup)
+        )
     }
 }
 
@@ -297,18 +325,126 @@ struct Open {
     tab: usize,
     /// The selected row of each page, and the first in view.
     rows: [(usize, usize); TABS.len()],
-    typed: Option<String>,
+    /// The selected one of a row with colours.
+    cell: usize,
+    typed: Option<Typed>,
     /// The open list of what a row can have.
     list: Option<List>,
 }
 
+/// A name or a number while it is typed.
+struct Typed {
+    what: What,
+    text: String,
+    /// The number that was there, and the most that there can be.
+    before: i32,
+    most: i32,
+}
+
+/// Also the window with the colours.
 struct List {
     what: What,
-    picks: Vec<Pick>,
+    all: Vec<Pick>,
+    /// Those of them that the search leaves.
+    found: Vec<usize>,
+    /// Of those found.
     selected: usize,
     first: usize,
+    /// What the player chose last. The search comes back to it.
+    chosen: i32,
     /// The character without the choice, and the preset that was open.
     before: (Box<Character>, usize),
+    /// What is searched for, in lists that are long enough.
+    search: Option<String>,
+    is_searching: bool,
+    /// The sliders, while they are in the place of the game's colours.
+    mixer: Option<Mixer>,
+}
+
+impl List {
+    fn picked(&self) -> Option<&Pick> {
+        self.all.get(*self.found.get(self.selected)?)
+    }
+
+    fn is_palette(&self) -> bool {
+        matches!(self.what, What::Color(_) | What::ClothesColor(..))
+    }
+
+    /// Finds those with all words of the search in their names, and selects
+    /// what the player chose, or else the first.
+    fn find(&mut self) {
+        let text = self.search.as_deref().unwrap_or_default().to_lowercase();
+        let words: Vec<_> = text.split_whitespace().collect();
+        let fits = |pick: &Pick| {
+            let name = pick.label.to_lowercase();
+            words.is_empty() || (pick.value != NONE && words.iter().all(|w| name.contains(w)))
+        };
+        self.found = (0..self.all.len())
+            .filter(|i| fits(&self.all[*i]))
+            .collect();
+        let chosen = (self.found.iter()).position(|i| self.all[*i].value == self.chosen);
+        self.selected = chosen.unwrap_or(0);
+        self.first = Kind::List.first_shown(0, self.selected, self.found.len());
+    }
+}
+
+/// A colour that is mixed with sliders.
+struct Mixer {
+    rgb: [u8; 3],
+    hsv: [u16; 3],
+    /// One of the sliders, or [`CODE_ROW`].
+    selected: usize,
+    /// The code while it is typed.
+    typed: Option<String>,
+}
+
+impl Mixer {
+    fn new(rgb: [u8; 3]) -> Self {
+        Self {
+            rgb,
+            hsv: hsv_of_rgb(rgb, [0; 3]),
+            selected: 0,
+            typed: None,
+        }
+    }
+}
+
+/// How long a direction has been held.
+struct Held {
+    since: Instant,
+    last: Instant,
+    /// How far a number should go.
+    steps: f32,
+}
+
+impl Held {
+    /// Numbers go up one by one for so long, and then by so many in a second.
+    const SPEEDS: [(Duration, f32); 2] = [
+        (Duration::from_millis(1000), 50.0),
+        (Duration::from_millis(2000), 120.0),
+    ];
+    /// Between two repeats. The first one takes longer to come.
+    const LONGEST: f32 = 0.15;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            last: now,
+            steps: 1.0,
+        }
+    }
+
+    fn repeat(&mut self, now: Instant) {
+        let mut speeds = Self::SPEEDS.into_iter().rev();
+        let speed = speeds.find(|(after, _)| now - self.since >= *after);
+        let seconds = (now - self.last).as_secs_f32().min(Self::LONGEST);
+        self.steps = match speed {
+            // What was left over from the last time counts too.
+            Some((_, speed)) => self.steps.fract() + speed * seconds,
+            None => 1.0,
+        };
+        self.last = now;
+    }
 }
 
 /// A question over the page.
@@ -345,6 +481,9 @@ pub struct Creator {
     /// Who stands beside the menu.
     shown: Option<Fighter>,
     is_done: bool,
+    held: Option<Held>,
+    /// The slider that the mouse holds.
+    dragged: Option<usize>,
 }
 
 const NOT_SAVED: &str = "The file could not be written. The log says why.";
@@ -365,6 +504,8 @@ impl Creator {
             voice: None,
             shown: None,
             is_done: false,
+            held: None,
+            dragged: None,
         };
         creator.selected = usize::from(!creator.all.is_empty());
         creator.show();
@@ -380,8 +521,41 @@ impl Creator {
         self.voice.take()
     }
 
+    /// Whether letters are written somewhere.
     pub fn is_typing(&self) -> bool {
+        self.is_searching() || self.is_filling_in()
+    }
+
+    fn list(&self) -> Option<&List> {
+        self.open.as_ref()?.list.as_ref()
+    }
+
+    fn is_searching(&self) -> bool {
+        self.list().is_some_and(|list| list.is_searching)
+    }
+
+    /// Whether a name, a number or a code is typed, which has to end before
+    /// something else can be done.
+    fn is_filling_in(&self) -> bool {
+        let mixer = self.list().and_then(|list| list.mixer.as_ref());
         self.open.as_ref().is_some_and(|open| open.typed.is_some())
+            || mixer.is_some_and(|mixer| mixer.typed.is_some())
+    }
+
+    /// Takes note of a press of a direction, for how far it changes a number.
+    fn hold(&mut self, is_repeat: bool) {
+        let now = Instant::now();
+        match &mut self.held {
+            Some(held) if is_repeat => held.repeat(now),
+            held => *held = Some(Held::new(now)),
+        }
+    }
+
+    fn steps(&self) -> i32 {
+        self.held
+            .as_ref()
+            .map_or(1, |held| held.steps as i32)
+            .max(1)
     }
 
     /// Whether the player went back from the first page.
@@ -485,13 +659,18 @@ impl Creator {
                     .collect()
             }
             Tab::Colors => {
-                let has = |i: &usize| match i {
-                    0..=3 => *i < race.skin_colors(),
-                    4 => race.has_hair_color(),
-                    _ => !self.catalog.colors(race, COLOR_GROUPS[*i]).is_empty(),
-                };
-                let colors = 0..COLOR_GROUPS.len();
-                colors.filter(has).map(What::Color).collect()
+                let clothes = (0..ACCESSORIES).map(ColorRow::Clothes);
+                let body = [
+                    ColorRow::Skin,
+                    ColorRow::Hair,
+                    ColorRow::Eyes,
+                    ColorRow::Makeup,
+                ];
+                let has = |row: &ColorRow| !self.cells(open, *row).is_empty();
+                (body.into_iter().filter(has).map(What::Colors))
+                    .chain([What::Preset])
+                    .chain(clothes.filter(has).map(What::Colors))
+                    .collect()
             }
             Tab::Equipment => {
                 let mut rows = vec![What::Preset];
@@ -503,15 +682,6 @@ impl Creator {
                 rows.push(What::CopyPreset);
                 rows
             }
-            Tab::EquipmentColors => {
-                let mut rows = vec![What::Preset];
-                for (kind, id) in preset.clothes.into_iter().enumerate() {
-                    let (_, has) = self.catalog.clothes_colors(race, kind, id);
-                    let has = (0..4).filter(|i| has[*i]);
-                    rows.extend(has.map(|i| What::ClothesColor(kind, i)));
-                }
-                rows
-            }
             Tab::Skills => {
                 let mut rows = vec![What::Preset];
                 rows.extend((0..=6).chain([AWOKEN_SLOT]).map(What::Skill));
@@ -521,10 +691,59 @@ impl Creator {
         }
     }
 
-    /// What the selected row changes.
+    /// The selected row.
     fn what(&self, open: &Open) -> What {
         let rows = self.rows(open);
         rows[open.rows[open.tab].0.min(rows.len() - 1)]
+    }
+
+    /// What the selected row changes: of its colours, the selected one.
+    fn aim(&self, open: &Open) -> What {
+        let what = self.what(open);
+        let What::Colors(row) = what else {
+            return what;
+        };
+        let cells = self.cells(open, row);
+        let cell = open.cell.min(cells.len().saturating_sub(1));
+        cells.get(cell).copied().unwrap_or(what)
+    }
+
+    /// The colours of a row.
+    fn cells(&self, open: &Open, row: ColorRow) -> Vec<What> {
+        let race = open.character.race;
+        let has = |i: &usize| !self.catalog.colors(race, COLOR_GROUPS[*i]).is_empty();
+        let own = |range: std::ops::Range<usize>| range.filter(has).map(What::Color).collect();
+        match row {
+            ColorRow::Skin => own(0..race.skin_colors()),
+            ColorRow::Hair if race.has_hair_color() => own(4..5),
+            ColorRow::Hair => Vec::new(),
+            ColorRow::Eyes => own(5..6),
+            ColorRow::Makeup => own(6..9),
+            ColorRow::Clothes(kind) => {
+                let id = open.character.presets[open.preset].clothes[kind];
+                let (_, has) = self.catalog.clothes_colors(race, kind, id);
+                let has = (0..4).filter(|i| has[*i]);
+                has.map(|i| What::ClothesColor(kind, i)).collect()
+            }
+        }
+    }
+
+    /// The colour that one of them has now.
+    fn color(&self, open: &Open, what: What) -> [u8; 3] {
+        let c = &open.character;
+        let mixed = match what {
+            What::Color(i) => c.mixed[i],
+            What::ClothesColor(kind, i) => c.presets[open.preset].clothes_mixed[kind][i],
+            _ => None,
+        };
+        let now = Self::now(open, what) as usize;
+        let preset = || self.colors(open, what).get(now).copied();
+        mixed.or_else(preset).unwrap_or_default()
+    }
+
+    /// The most points that an attribute can have now.
+    fn most_points(open: &Open, i: usize) -> i32 {
+        (open.character.points[i] + points_left(&open.character)).min(MAX_POINTS)
     }
 
     /// The colours that a row can have.
@@ -582,11 +801,12 @@ impl Creator {
                 .map(|i| Pick::new(i, format!("{i:+}").replace("+0", "0")))
                 .collect(),
             What::Skill(slot) => with_nothing(self.catalog.skills(race, slot)),
-            What::Points(i) => (0..=(open.character.points[i] + points_left(&open.character))
-                .min(MAX_POINTS))
-                .map(|i| Pick::new(i, i.to_string()))
-                .collect(),
-            What::Name | What::Copy | What::Delete | What::CopyPreset => Vec::new(),
+            What::Name
+            | What::Copy
+            | What::Delete
+            | What::CopyPreset
+            | What::Points(_)
+            | What::Colors(_) => Vec::new(),
         }
     }
 
@@ -614,7 +834,7 @@ impl Creator {
             What::ClothesColor(kind, i) => i32::from(preset.clothes_colors[kind][i]),
             What::Skill(slot) => i32::from(preset.skills[slot]),
             What::Points(i) => c.points[i],
-            What::Name | What::Copy | What::Delete | What::CopyPreset => 0,
+            What::Name | What::Copy | What::Delete | What::CopyPreset | What::Colors(_) => 0,
         }
     }
 
@@ -649,7 +869,7 @@ impl Creator {
             What::Height => c.body = value as u32 * BUILDS + c.body % BUILDS,
             What::BodyType => c.body = c.body / BUILDS * BUILDS + value as u32,
             What::Part(part) => c.parts[part as usize] = value,
-            What::Color(i) => c.colors[i] = value as u16,
+            What::Color(i) => (c.colors[i], c.mixed[i]) = (value as u16, None),
             What::Preset => open.preset = value as usize,
             What::Clothes(ACCESSORIES) => preset.accessory = Some(value).filter(|id| *id >= 0),
             What::Clothes(kind) => {
@@ -667,7 +887,10 @@ impl Creator {
                 bang.0[i] = value as i8;
                 preset.qq_bang = Some(bang);
             }
-            What::ClothesColor(kind, i) => preset.clothes_colors[kind][i] = value as u16,
+            What::ClothesColor(kind, i) => {
+                preset.clothes_colors[kind][i] = value as u16;
+                preset.clothes_mixed[kind][i] = None;
+            }
             What::Skill(slot) => {
                 let id = value as i16;
                 // A skill can be in one place only: they change places.
@@ -678,7 +901,34 @@ impl Creator {
                 preset.skills[slot] = id;
             }
             What::Points(i) => c.points[i] = value.clamp(0, MAX_POINTS),
-            What::Name | What::Copy | What::Delete | What::CopyPreset => {}
+            What::Name | What::Copy | What::Delete | What::CopyPreset | What::Colors(_) => {}
+        }
+    }
+
+    /// Gives a colour that is none of the game's. The nearest one of those goes
+    /// with it, for the game itself.
+    fn mix(&mut self, what: What, rgb: [u8; 3]) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let far = |color: &[u8; 3]| -> i32 {
+            let parts = color.iter().zip(rgb);
+            parts
+                .map(|(a, b)| (i32::from(*a) - i32::from(b)).pow(2))
+                .sum()
+        };
+        let colors = self.colors(open, what).into_iter().enumerate();
+        let nearest = colors.min_by_key(|(_, color)| far(color));
+        self.set(what, nearest.map_or(0, |(i, _)| i as i32));
+        if let Some(open) = &mut self.open {
+            let c = &mut open.character;
+            match what {
+                What::Color(i) => c.mixed[i] = Some(rgb),
+                What::ClothesColor(kind, i) => {
+                    c.presets[open.preset].clothes_mixed[kind][i] = Some(rgb);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -694,14 +944,18 @@ impl Creator {
     fn value(&self, open: &Open, what: What) -> Value {
         let now = Self::now(open, what);
         match what {
-            What::Name => match &open.typed {
-                Some(typed) => Value::Text(format!("{typed}_")),
-                None => Value::Text(open.character.name.clone()),
-            },
+            _ if open.typed.as_ref().is_some_and(|typed| typed.what == what) => {
+                let typed = open.typed.as_ref().map(|typed| typed.text.as_str());
+                Value::Text(format!("{}_", typed.unwrap_or_default()))
+            }
+            What::Name => Value::Text(open.character.name.clone()),
+            What::Points(_) => Value::Choice(now.to_string().into()),
             What::Copy | What::Delete | What::CopyPreset => Value::None,
-            What::Color(_) | What::ClothesColor(..) => {
-                let colors = self.colors(open, what);
-                Value::Color(colors.get(now as usize).copied().unwrap_or_default())
+            What::Colors(row) => {
+                let cells = self.cells(open, row);
+                let colors = cells.iter().map(|cell| self.color(open, *cell));
+                let selected = open.cell.min(cells.len().saturating_sub(1));
+                Value::Colors(colors.collect(), selected)
             }
             _ => {
                 let picks = self.picks(open, what);
@@ -741,6 +995,8 @@ impl Creator {
             pushed: self.pushed,
             dialog,
             chart: self.chart(),
+            palette: None,
+            search: None,
         };
         let row = |label: String, value| Row {
             label,
@@ -764,41 +1020,39 @@ impl Creator {
                 ..base
             };
         };
-        if let Some(list) = &open.list {
-            let colors = self.colors(open, list.what);
-            let picked = &list.picks[list.selected];
-            let info = match picked.info.is_empty() {
-                true => Name::from(list.what.description()),
-                false => picked.info.clone().into(),
+        if let Some(list) = open.list.as_ref().filter(|list| !list.is_palette()) {
+            let info = match list.picked() {
+                _ if list.is_searching && !list.found.is_empty() => SEARCHING.into(),
+                None => NO_MATCH.into(),
+                Some(picked) if picked.info.is_empty() => Name::from(list.what.description()),
+                Some(picked) => picked.info.clone().into(),
             };
-            let page = Options {
-                subtitle: list.what.label().into(),
-                selected: list.selected,
-                first: list.first,
-                description: info,
-                ..base
-            };
-            if !colors.is_empty() {
-                let color = |color| row(String::new(), Value::Color(color));
-                return Options {
-                    kind: Kind::Palette,
-                    rows: colors.into_iter().map(color).collect(),
-                    description: "The character shows the selected color.".into(),
-                    ..page
-                };
-            }
             let before = Self::get(&list.before.0, list.before.1, list.what);
-            let rows = list.picks.iter().map(|pick| {
+            let rows = list.found.iter().map(|i| {
+                let pick = &list.all[*i];
                 let is_worn = pick.value == before;
                 row(pick.label.clone(), Value::Check(is_worn))
             });
+            let mut hints = vec![Hint::Confirm];
+            hints.extend(list.search.as_ref().map(|_| Hint::Search));
+            hints.push(Hint::Return);
             return Options {
+                subtitle: list.what.label().into(),
                 rows: rows.collect(),
-                ..page
+                selected: list.selected,
+                first: list.first,
+                description: info,
+                hints,
+                search: list.search.as_ref().map(|text| Search {
+                    text: text.clone(),
+                    is_active: list.is_searching,
+                }),
+                ..base
             };
         }
-        let what = self.what(open);
+        let what = self.aim(open);
         let rows = self.rows(open).into_iter();
+        let palette = open.list.as_ref().map(|list| self.palette(open, list));
         let mut hints = vec![Hint::Confirm];
         if !self.is_typing() {
             if self.default_of(open, what).is_some() {
@@ -824,16 +1078,57 @@ impl Creator {
                 .collect(),
             selected: open.rows[open.tab].0,
             first: open.rows[open.tab].1,
-            description: match self.is_typing() {
-                true => TYPING.into(),
-                false => match self.problem {
-                    Some(problem) => problem.into(),
-                    None => self.explain(open, what),
-                },
+            description: match (&palette, &open.typed, self.problem) {
+                (Some(Palette::Presets { .. }), ..) => PRESETS_INFO.into(),
+                (Some(Palette::Mixer { .. }), ..) => MIXER_INFO.into(),
+                (_, Some(typed), _) if typed.what == What::Name => TYPING.into(),
+                (_, Some(_), _) => TYPING_POINTS.into(),
+                (.., Some(problem)) => problem.into(),
+                _ => self.explain(open, what),
             },
             hints,
+            palette,
             ..base
         }
+    }
+
+    /// The window with the colours.
+    fn palette(&self, open: &Open, list: &List) -> Palette {
+        match &list.mixer {
+            Some(mixer) => Palette::Mixer {
+                rgb: mixer.rgb,
+                hsv: mixer.hsv,
+                before: self.color_before(open, list),
+                selected: mixer.selected,
+                code: match &mixer.typed {
+                    Some(typed) => format!("{typed}_"),
+                    None => code_of_color(mixer.rgb),
+                },
+            },
+            None => {
+                let colors = self.colors(open, list.what);
+                // None of them, if it was the player's own.
+                let before = self.color_before(open, list);
+                let index = Self::get(&list.before.0, list.before.1, list.what) as usize;
+                Palette::Presets {
+                    current: (colors.get(index) == Some(&before)).then_some(index),
+                    colors,
+                    selected: list.selected,
+                }
+            }
+        }
+    }
+
+    fn color_before(&self, open: &Open, list: &List) -> [u8; 3] {
+        let (character, preset) = &list.before;
+        let mixed = match list.what {
+            What::Color(i) => character.mixed[i],
+            What::ClothesColor(kind, i) => character.presets[*preset].clothes_mixed[kind][i],
+            _ => None,
+        };
+        let index = Self::get(character, *preset, list.what) as usize;
+        let own = || self.colors(open, list.what).get(index).copied();
+        mixed.or_else(own).unwrap_or_default()
     }
 
     /// The stats, while a page is open that changes them.
@@ -859,29 +1154,31 @@ impl Creator {
     }
 
     pub fn view(&self) -> MenuPage {
-        MenuPage::Options(self.page())
+        MenuPage::Options(Box::new(self.page()))
     }
 
     pub fn press_key(&mut self, code: KeyCode, repeat: bool, text: Option<&str>) {
+        self.hold(repeat);
+        let text = text.unwrap_or_default();
         if self.is_typing() {
-            let press = match code {
-                KeyCode::ArrowUp => Press::Up,
-                KeyCode::ArrowDown => Press::Down,
-                KeyCode::ArrowLeft | KeyCode::Backspace => Press::Left,
-                KeyCode::ArrowRight => Press::Right,
-                KeyCode::Enter | KeyCode::NumpadEnter if !repeat => Press::Confirm,
-                KeyCode::Escape if !repeat => Press::Back,
-                _ => {
-                    self.type_text(text.unwrap_or_default());
-                    return;
-                }
-            };
-            self.type_press(press);
+            self.press_typing(code, repeat, text);
+            self.show();
             return;
         }
+        let can_type = self.can_type_points();
         match code {
+            KeyCode::KeyF | KeyCode::Slash | KeyCode::Tab if self.can_search() => {
+                if !repeat {
+                    self.start_search();
+                }
+            }
             KeyCode::KeyQ | KeyCode::PageUp => self.turn_page(-1),
             KeyCode::KeyE | KeyCode::PageDown => self.turn_page(1),
+            _ if can_type && !repeat && text.starts_with(|c: char| c.is_ascii_digit()) => {
+                self.press(Press::Confirm);
+                self.type_text(text);
+                self.show();
+            }
             _ => {
                 if let Some(press) = Press::of_key(code, repeat) {
                     self.press(press);
@@ -890,7 +1187,32 @@ impl Creator {
         }
     }
 
+    /// A key while something is typed.
+    fn press_typing(&mut self, code: KeyCode, repeat: bool, text: &str) {
+        let press = match code {
+            KeyCode::ArrowUp => Press::Up,
+            KeyCode::ArrowDown => Press::Down,
+            KeyCode::ArrowLeft => Press::Left,
+            KeyCode::ArrowRight => Press::Right,
+            KeyCode::Enter | KeyCode::NumpadEnter if !repeat => Press::Confirm,
+            KeyCode::Escape if !repeat => Press::Back,
+            KeyCode::Backspace => return self.erase(),
+            _ => return self.type_text(text),
+        };
+        // With a keyboard, the list still moves while its search is typed.
+        match press {
+            Press::Up | Press::Down | Press::Confirm if self.is_searching() => {
+                self.press_in_list(press);
+            }
+            Press::Left | Press::Right if self.is_searching() => {}
+            _ => self.press(press),
+        }
+    }
+
     pub fn press_pad(&mut self, input: PadInput) {
+        if input.direction.is_some() {
+            self.hold(input.is_repeat);
+        }
         for press in input.presses() {
             self.press(press);
         }
@@ -901,20 +1223,161 @@ impl Creator {
         }
     }
 
-    fn type_text(&mut self, text: &str) {
-        let typed = self.open.as_mut().and_then(|open| open.typed.as_mut());
-        if let Some(typed) = typed {
-            let room = LONGEST_NAME.saturating_sub(typed.chars().count());
-            typed.extend(text.chars().filter(|c| !c.is_control()).take(room));
+    /// Whether the selected row takes a number that is typed.
+    fn can_type_points(&self) -> bool {
+        self.question.is_none()
+            && (self.open.as_ref()).is_some_and(|open| matches!(self.what(open), What::Points(_)))
+    }
+
+    fn can_search(&self) -> bool {
+        self.list().is_some_and(|list| list.search.is_some())
+    }
+
+    fn start_search(&mut self) {
+        let list = self.open.as_mut().and_then(|open| open.list.as_mut());
+        if let Some(list) = list.filter(|list| list.search.is_some() && !list.is_searching) {
+            list.is_searching = true;
+            self.sounds.push(MenuSound::Confirm);
         }
     }
 
-    /// A press while the name is typed.
-    fn type_press(&mut self, press: Press) {
+    /// Changes what is searched, and shows what is found first.
+    fn search(&mut self, change: impl FnOnce(&mut String)) {
         let Some(open) = &mut self.open else {
             return;
         };
-        let Some(typed) = &mut open.typed else {
+        let Some(list) = &mut open.list else {
+            return;
+        };
+        let Some(search) = &mut list.search else {
+            return;
+        };
+        let before = search.clone();
+        change(search);
+        if *search == before {
+            return;
+        }
+        list.find();
+        self.show_picked();
+    }
+
+    /// Puts what is selected in the open list on the character.
+    fn show_picked(&mut self) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(list) = &open.list else {
+            return;
+        };
+        let picked = list.picked().map(|pick| pick.value);
+        let what = list.what;
+        // Skills that changed places go back first.
+        open.character = (*list.before.0).clone();
+        if let Some(value) = picked {
+            self.set(what, value);
+        }
+    }
+
+    /// Takes the last letter away.
+    fn erase(&mut self) {
+        if self.is_searching() {
+            self.search(|text| {
+                text.pop();
+            });
+        } else if let Some(typed) = self.typed_mut() {
+            typed.pop();
+            self.take_typed();
+        }
+    }
+
+    /// The name, number or code that is typed.
+    fn typed_mut(&mut self) -> Option<&mut String> {
+        let open = self.open.as_mut()?;
+        if let Some(typed) = &mut open.typed {
+            return Some(&mut typed.text);
+        }
+        open.list.as_mut()?.mixer.as_mut()?.typed.as_mut()
+    }
+
+    /// Numbers and codes count as soon as they are typed.
+    fn take_typed(&mut self) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if let Some(typed) = &mut open.typed {
+            if let What::Points(_) = typed.what {
+                let number: Option<i32> = typed.text.parse().ok();
+                let number = number.map(|number| number.min(typed.most));
+                if let Some(number) = number {
+                    typed.text = number.to_string();
+                }
+                let (what, before) = (typed.what, typed.before);
+                self.set(what, number.unwrap_or(before));
+            }
+            return;
+        }
+        let Some(list) = &mut open.list else {
+            return;
+        };
+        let what = list.what;
+        if let Some(mixer) = &mut list.mixer
+            && let Some(rgb) = mixer.typed.as_deref().and_then(color_of_code)
+        {
+            (mixer.rgb, mixer.hsv) = (rgb, hsv_of_rgb(rgb, mixer.hsv));
+            self.mix(what, rgb);
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        let add = |typed: &mut String, longest: usize, is_right: fn(&char) -> bool| {
+            let room = longest.saturating_sub(typed.chars().count());
+            typed.extend(text.chars().filter(is_right).take(room));
+        };
+        if self.is_searching() {
+            self.search(|typed| add(typed, LONGEST_SEARCH, |c| !c.is_control()));
+            return;
+        }
+        let typed = self.open.as_ref().and_then(|open| open.typed.as_ref());
+        let what = typed.map(|typed| typed.what);
+        let Some(typed) = self.typed_mut() else {
+            return;
+        };
+        match what {
+            Some(What::Name) => add(typed, LONGEST_NAME, |c| !c.is_control()),
+            // The highest is taken for all numbers past it.
+            Some(_) => add(typed, 4, char::is_ascii_digit),
+            None => {
+                add(typed, CODE_LENGTH, char::is_ascii_hexdigit);
+                typed.make_ascii_uppercase();
+            }
+        }
+        self.take_typed();
+    }
+
+    /// Another letter in the place of the last one, as on a pad.
+    fn turn_letter(typed: &mut String, by: i32, letters: &str) {
+        let all = letters.len() as i32;
+        let last = typed.pop();
+        let last = last.and_then(|c| letters.find(c.to_ascii_uppercase()).or(letters.find(c)));
+        let next = last.map_or(0, |at| (at as i32 + by).rem_euclid(all));
+        typed.extend(letters.chars().nth(next as usize));
+    }
+
+    /// A press while a name, a number or a code is typed.
+    fn type_press(&mut self, press: Press) {
+        let typed = self.open.as_ref().and_then(|open| open.typed.as_ref());
+        match typed.map(|typed| typed.what) {
+            Some(What::Name) => self.type_name(press),
+            Some(_) => self.type_points(press),
+            None => self.type_code(press),
+        }
+    }
+
+    fn type_name(&mut self, press: Press) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(Typed { text: typed, .. }) = &mut open.typed else {
             return;
         };
         let mut turn = |by: i32| {
@@ -946,13 +1409,99 @@ impl Creator {
         }
     }
 
+    fn type_points(&mut self, press: Press) {
+        let steps = self.steps();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let Some(typed) = &mut open.typed else {
+            return;
+        };
+        let by = match press {
+            Press::Up => 10,
+            Press::Down => -10,
+            Press::Left => -steps,
+            Press::Right => steps,
+            Press::Default => i32::MIN,
+            Press::Clear => return,
+            Press::Confirm => {
+                open.typed = None;
+                self.sounds.push(MenuSound::Confirm);
+                return;
+            }
+            Press::Back => {
+                let (what, before) = (typed.what, typed.before);
+                open.typed = None;
+                self.set(what, before);
+                self.sounds.push(MenuSound::Cancel);
+                return;
+            }
+        };
+        let now = Self::get(&open.character, open.preset, typed.what);
+        typed.text = now.saturating_add(by).clamp(0, typed.most).to_string();
+        self.take_typed();
+        self.sounds.push(MenuSound::Move);
+    }
+
+    fn type_code(&mut self, press: Press) {
+        let Some(typed) = self.typed_mut() else {
+            return;
+        };
+        match press {
+            Press::Up => Self::turn_letter(typed, 1, CODE_LETTERS),
+            Press::Down => Self::turn_letter(typed, -1, CODE_LETTERS),
+            Press::Left => return self.erase(),
+            Press::Right => return self.type_text("0"),
+            Press::Confirm | Press::Back => {
+                let list = self.open.as_mut().and_then(|open| open.list.as_mut());
+                if let Some(mixer) = list.and_then(|list| list.mixer.as_mut()) {
+                    mixer.typed = None;
+                }
+                self.sounds.push(match press {
+                    Press::Confirm => MenuSound::Confirm,
+                    _ => MenuSound::Cancel,
+                });
+            }
+            Press::Default | Press::Clear => {}
+        }
+        self.take_typed();
+    }
+
+    /// A press while the search is typed, as on a pad.
+    fn type_search(&mut self, press: Press) {
+        match press {
+            Press::Up => self.search(|text| Self::turn_letter(text, 1, SEARCH_LETTERS)),
+            Press::Down => self.search(|text| Self::turn_letter(text, -1, SEARCH_LETTERS)),
+            Press::Left => self.erase(),
+            Press::Right => self.type_text("A"),
+            Press::Confirm | Press::Clear => self.end_search(),
+            Press::Back => {
+                self.search(String::clear);
+                self.end_search();
+                self.sounds.push(MenuSound::Cancel);
+            }
+            Press::Default => {}
+        }
+    }
+
+    /// The list has the controls again.
+    fn end_search(&mut self) {
+        if let Some(list) = self.open.as_mut().and_then(|open| open.list.as_mut()) {
+            list.is_searching = false;
+        }
+    }
+
     pub fn press(&mut self, press: Press) {
         self.problem = None;
         if let Some((question, answer)) = self.question {
             self.press_answer(question, answer, press);
-        } else if self.is_typing() {
+        } else if self.is_searching() {
+            self.type_search(press);
+        } else if self.is_filling_in() {
             self.type_press(press);
-        } else if self.open.as_ref().is_some_and(|open| open.list.is_some()) {
+        } else if self.list().is_some_and(|list| list.mixer.is_some()) {
+            self.press_in_mixer(press);
+        } else if self.list().is_some() {
             self.press_in_list(press);
         } else if self.open.is_some() {
             self.press_in_page(press);
@@ -1068,6 +1617,7 @@ impl Creator {
             preset: 0,
             tab: 0,
             rows: Default::default(),
+            cell: 0,
             typed: None,
             list: None,
         });
@@ -1076,6 +1626,10 @@ impl Creator {
     /// Goes to the page before or after the open one.
     fn turn_page(&mut self, by: i32) {
         if self.question.is_some() || self.is_typing() {
+            return;
+        }
+        if self.list().is_some_and(List::is_palette) {
+            self.turn_palette();
             return;
         }
         if let Some(open) = &mut self.open
@@ -1087,6 +1641,25 @@ impl Creator {
             self.sounds.push(MenuSound::Move);
             self.keep_in_view();
         }
+    }
+
+    /// Goes from the game's colours to the sliders, and back.
+    fn turn_palette(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(list) = &open.list else {
+            return;
+        };
+        let (rgb, now) = (self.color(open, list.what), Self::now(open, list.what));
+        if let Some(list) = self.open.as_mut().and_then(|open| open.list.as_mut()) {
+            list.mixer = match list.mixer {
+                Some(_) => None,
+                None => Some(Mixer::new(rgb)),
+            };
+            list.selected = (now.max(0) as usize).min(list.found.len().saturating_sub(1));
+        }
+        self.sounds.push(MenuSound::Move);
     }
 
     /// The rows of a page can become fewer or more.
@@ -1113,7 +1686,7 @@ impl Creator {
         let Some(open) = &self.open else {
             return;
         };
-        let what = self.what(open);
+        let what = self.aim(open);
         let (count, row) = (self.rows(open).len(), open.rows[open.tab].0);
         match press {
             Press::Up | Press::Down => {
@@ -1148,6 +1721,10 @@ impl Creator {
     /// What the X button sets a row to.
     fn default_of(&self, open: &Open, what: What) -> Option<i32> {
         match what {
+            What::Color(i) => {
+                let first = Catalog::first_colors(open.character.race);
+                Some(i32::from(first[i]))
+            }
             What::ClothesColor(kind, i) => {
                 let c = &open.character;
                 let id = c.presets[open.preset].clothes[kind];
@@ -1160,26 +1737,39 @@ impl Creator {
         }
     }
 
-    /// The next value of a row, around the ends.
+    /// The next value of a row, around the ends, or the next of its colours.
     fn change(&mut self, what: What, by: i32) {
+        let steps = by * self.steps();
         let Some(open) = &self.open else {
             return;
         };
-        let picks = self.picks(open, what);
-        if picks.is_empty() {
-            return;
-        }
-        let now = Self::now(open, what);
         let row = open.rows[open.tab].0;
-        let next = match picks.iter().position(|pick| pick.value == now) {
-            // Holding the button should not go from none to all.
-            Some(at) if matches!(what, What::Points(_)) => {
-                at.saturating_add_signed(by as isize).min(picks.len() - 1)
+        if let What::Colors(colors) = self.what(open) {
+            let count = self.cells(open, colors).len();
+            if count < 2 {
+                return;
             }
-            Some(at) => Self::stepped(at, by, picks.len()),
-            None => 0,
-        };
-        self.set(what, picks[next].value);
+            let cell = Self::stepped(open.cell.min(count - 1), by, count);
+            if let Some(open) = &mut self.open {
+                open.cell = cell;
+            }
+        } else if let What::Points(i) = what {
+            // Holding the button should not go from none to all.
+            let most = Self::most_points(open, i);
+            let next = (Self::now(open, what) + steps).clamp(0, most);
+            self.set(what, next);
+        } else {
+            let picks = self.picks(open, what);
+            if picks.is_empty() {
+                return;
+            }
+            let now = Self::now(open, what);
+            let next = match picks.iter().position(|pick| pick.value == now) {
+                Some(at) => Self::stepped(at, by, picks.len()),
+                None => 0,
+            };
+            self.set(what, picks[next].value);
+        }
         self.pushed = Some(Pushed {
             row,
             is_after: by > 0,
@@ -1200,7 +1790,22 @@ impl Creator {
                 if let Some(open) = &mut self.open {
                     let is_new = open.character.name == NEW_NAME;
                     let name = open.character.name.clone();
-                    open.typed = Some(if is_new { String::new() } else { name });
+                    open.typed = Some(Typed {
+                        what,
+                        text: if is_new { String::new() } else { name },
+                        before: 0,
+                        most: 0,
+                    });
+                }
+            }
+            What::Points(i) => {
+                if let Some(open) = &mut self.open {
+                    open.typed = Some(Typed {
+                        what,
+                        text: String::new(),
+                        before: Self::now(open, what),
+                        most: Self::most_points(open, i),
+                    });
                 }
             }
             What::Copy => {
@@ -1230,31 +1835,69 @@ impl Creator {
         let Some(open) = &self.open else {
             return;
         };
-        let picks = self.picks(open, what);
-        let now = Self::now(open, what);
-        let selected = picks.iter().position(|pick| pick.value == now).unwrap_or(0);
-        let first = Kind::List.first_shown(0, selected, picks.len());
-        let before = (Box::new(open.character.clone()), open.preset);
+        let all = self.picks(open, what);
+        let has_search = matches!(what, What::Clothes(_) | What::SuperSoul | What::Skill(_));
+        let color = self.color(open, what);
+        let mut list = List {
+            what,
+            all,
+            found: Vec::new(),
+            selected: 0,
+            first: 0,
+            chosen: Self::now(open, what),
+            before: (Box::new(open.character.clone()), open.preset),
+            search: has_search.then(String::new),
+            is_searching: false,
+            mixer: None,
+        };
+        list.find();
+        // A colour of the player's own is none of the others.
+        let is_mixed =
+            list.is_palette() && self.colors(open, what).get(list.selected) != Some(&color);
+        list.mixer = is_mixed.then(|| Mixer::new(color));
         if let Some(open) = &mut self.open {
-            open.list = Some(List {
-                what,
-                picks,
-                selected,
-                first,
-                before,
-            });
+            open.list = Some(list);
         }
     }
 
+    /// Closes the open list with what is selected.
+    fn take(&mut self) {
+        let Some(list) = self.list() else {
+            return;
+        };
+        // Nothing was found.
+        let Some(picked) = list.picked() else {
+            return;
+        };
+        let (what, value) = (list.what, picked.value);
+        let is_own = list.mixer.is_some();
+        if list.is_palette() && !is_own {
+            // It may still have a colour of the player's own.
+            self.set(what, value);
+        }
+        if let Some(open) = &mut self.open {
+            open.list = None;
+        }
+        self.sounds.push(MenuSound::Confirm);
+    }
+
+    /// Closes the open list as if it had not been opened.
+    fn leave_list(&mut self) {
+        if let Some(open) = &mut self.open
+            && let Some(list) = open.list.take()
+        {
+            (open.character, open.preset) = (*list.before.0, list.before.1);
+        }
+        self.sounds.push(MenuSound::Cancel);
+    }
+
     fn press_in_list(&mut self, press: Press) {
-        let Some(open) = &mut self.open else {
+        let Some(list) = self.list() else {
             return;
         };
-        let Some(list) = &mut open.list else {
-            return;
-        };
-        let is_palette = matches!(list.what, What::Color(_) | What::ClothesColor(..));
+        let is_palette = list.is_palette();
         let row = PALETTE_COLUMNS as i32;
+        let after = list.found.len().saturating_sub(1 + list.selected);
         let by = match press {
             Press::Up if is_palette => -row,
             Press::Down if is_palette => row,
@@ -1264,53 +1907,133 @@ impl Creator {
             Press::Right if is_palette => 1,
             // A page of the list at once.
             Press::Left => -(8.min(list.selected as i32)),
-            Press::Right => 8.min((list.picks.len() - 1 - list.selected) as i32),
-            Press::Confirm => {
-                open.list = None;
+            Press::Right => 8.min(after as i32),
+            Press::Confirm => return self.take(),
+            Press::Back => return self.leave_list(),
+            Press::Default if is_palette => return self.pick_default(),
+            Press::Clear => return self.start_search(),
+            Press::Default => return,
+        };
+        let selected = Self::stepped(list.selected, by, list.found.len());
+        self.pick(selected);
+    }
+
+    /// The colour that the race or the piece of clothing comes with.
+    fn pick_default(&mut self) {
+        let Some((open, list)) = (self.open.as_ref()).and_then(|o| Some((o, o.list.as_ref()?)))
+        else {
+            return;
+        };
+        let what = list.what;
+        let Some(value) = self.default_of(open, what) else {
+            return;
+        };
+        self.set(what, value);
+        let color = self.open.as_ref().map(|open| self.color(open, what));
+        if let Some(list) = self.open.as_mut().and_then(|open| open.list.as_mut()) {
+            list.selected = (value as usize).min(list.found.len().saturating_sub(1));
+            if let (Some(mixer), Some(color)) = (&mut list.mixer, color) {
+                (mixer.rgb, mixer.hsv) = (color, hsv_of_rgb(color, mixer.hsv));
+            }
+        }
+        self.sounds.push(MenuSound::Confirm);
+    }
+
+    fn press_in_mixer(&mut self, press: Press) {
+        let steps = self.steps();
+        let list = self.open.as_mut().and_then(|open| open.list.as_mut());
+        let Some(mixer) = list.and_then(|list| list.mixer.as_mut()) else {
+            return;
+        };
+        let row = mixer.selected;
+        let by = match press {
+            Press::Up | Press::Down => {
+                let by = if press == Press::Up { -1 } else { 1 };
+                mixer.selected = Self::stepped(row, by, CODE_ROW + 1);
+                self.sounds.push(MenuSound::Move);
+                return;
+            }
+            Press::Left => -steps,
+            Press::Right => steps,
+            Press::Confirm if row == CODE_ROW => {
+                mixer.typed = Some(String::new());
                 self.sounds.push(MenuSound::Confirm);
                 return;
             }
-            Press::Back => {
-                if let Some(list) = open.list.take() {
-                    (open.character, open.preset) = (*list.before.0, list.before.1);
-                }
-                self.sounds.push(MenuSound::Cancel);
-                return;
-            }
-            Press::Default | Press::Clear => return,
+            Press::Confirm => return self.take(),
+            Press::Back => return self.leave_list(),
+            Press::Default => return self.pick_default(),
+            Press::Clear => return,
         };
-        let selected = Self::stepped(list.selected, by, list.picks.len());
-        self.pick(selected);
+        if row == CODE_ROW {
+            return;
+        }
+        let end = i32::from(HSV_ENDS[row]);
+        let next = i32::from(mixer.hsv[row]) + by;
+        // The hues go around in a circle.
+        let next = if row == 0 {
+            next.rem_euclid(end)
+        } else {
+            next.clamp(0, end)
+        };
+        self.slide(row, next as u16);
+        self.sounds.push(MenuSound::Move);
+    }
+
+    /// Moves a slider of the open mixer.
+    fn slide(&mut self, slider: usize, value: u16) {
+        let Some(list) = self.open.as_mut().and_then(|open| open.list.as_mut()) else {
+            return;
+        };
+        let what = list.what;
+        let Some(mixer) = &mut list.mixer else {
+            return;
+        };
+        mixer.selected = slider;
+        if mixer.hsv[slider] == value {
+            return;
+        }
+        mixer.hsv[slider] = value;
+        mixer.rgb = rgb_of_hsv(mixer.hsv);
+        let rgb = mixer.rgb;
+        self.mix(what, rgb);
     }
 
     /// Selects a row of the open list, and shows it on the character.
     fn pick(&mut self, selected: usize) {
-        let Some(open) = &mut self.open else {
+        let list = self.open.as_mut().and_then(|open| open.list.as_mut());
+        let Some(list) = list.filter(|list| list.selected != selected) else {
             return;
         };
-        let Some(list) = &mut open.list else {
-            return;
-        };
-        if list.selected == selected {
+        if selected >= list.found.len() {
             return;
         }
         list.selected = selected;
-        list.first = Kind::List.first_shown(list.first, selected, list.picks.len());
-        let (what, value) = (list.what, list.picks[selected].value);
-        // Skills that changed places go back first.
-        open.character = (*list.before.0).clone();
-        self.set(what, value);
+        list.first = Kind::List.first_shown(list.first, selected, list.found.len());
+        if let Some(value) = list.picked().map(|pick| pick.value) {
+            list.chosen = value;
+        }
+        self.show_picked();
         self.sounds.push(MenuSound::Move);
     }
 
     /// The mouse moved to this place of a screen of `size` pixels.
     pub fn point(&mut self, place: [f32; 2], size: (u32, u32)) {
-        if !self.is_typing()
+        if let Some(slider) = self.dragged {
+            let value = self.page().slider_at(slider, place[0], size);
+            self.slide(slider, value);
+            self.show();
+        } else if !self.is_filling_in()
             && let Some(target) = self.page().target_at(place, size)
         {
             self.hover(target);
             self.show();
         }
+    }
+
+    /// The left mouse button was let go.
+    pub fn release(&mut self) {
+        self.dragged = None;
     }
 
     fn hover(&mut self, target: Target) {
@@ -1333,18 +2056,38 @@ impl Creator {
                     return;
                 };
                 if open.list.is_some() {
-                    // The colour changes only with a click, so that the mouse can
-                    // leave the palette without another one.
-                    if self.page().kind != Kind::Palette {
-                        self.pick(row);
-                    }
+                    self.pick(row);
                 } else if open.rows[open.tab].0 != row {
                     self.select_row(row);
                     self.problem = None;
                     self.sounds.push(MenuSound::Move);
                 }
             }
-            Target::Parts(..) | Target::Tab { .. } => {}
+            Target::Color(row, cell) => {
+                let is_there = self.open.as_ref().is_some_and(|open| open.cell == cell);
+                let sounds = self.sounds.len();
+                self.hover(Target::Row(row));
+                if let Some(open) = self.open.as_mut().filter(|_| !is_there) {
+                    open.cell = cell;
+                    if self.sounds.len() == sounds {
+                        self.sounds.push(MenuSound::Move);
+                    }
+                }
+            }
+            Target::Preset(index) => self.pick(index),
+            Target::Slider(row, _) => self.select_slider(row),
+            Target::Code => self.select_slider(CODE_ROW),
+            Target::Parts(..) | Target::Tab { .. } | Target::Search => {}
+        }
+    }
+
+    fn select_slider(&mut self, row: usize) {
+        let list = self.open.as_mut().and_then(|open| open.list.as_mut());
+        if let Some(mixer) = list.and_then(|list| list.mixer.as_mut())
+            && mixer.selected != row
+        {
+            mixer.selected = row;
+            self.sounds.push(MenuSound::Move);
         }
     }
 
@@ -1357,6 +2100,7 @@ impl Creator {
         size: (u32, u32),
         hint: Option<Hint>,
     ) -> bool {
+        self.held = None;
         match button {
             MouseButton::Left => {}
             MouseButton::Right => {
@@ -1373,12 +2117,23 @@ impl Creator {
         let Some(target) = page.target_at(place, size) else {
             return false;
         };
-        if self.is_typing() {
-            if target == Target::Row(page.selected) {
+        if self.is_filling_in() {
+            let is_code = self.list().is_some();
+            let same = if is_code {
+                Target::Code
+            } else {
+                Target::Row(page.selected)
+            };
+            if target == same {
                 return true;
             }
             self.type_press(Press::Confirm);
         }
+        if target == Target::Search {
+            self.start_search();
+            return true;
+        }
+        self.end_search();
         // One click makes one sound.
         let sounds = self.sounds.len();
         self.hover(target);
@@ -1387,9 +2142,9 @@ impl Creator {
             Target::Tab { is_after } => self.turn_page(if is_after { 1 } else { -1 }),
             Target::Before(_) => self.press(Press::Left),
             Target::After(_) => self.press(Press::Right),
-            // The first click shows a colour, the second one takes it.
-            Target::Row(row) if page.kind == Kind::Palette && row != page.selected => {
-                self.pick(row);
+            Target::Slider(row, value) => {
+                self.slide(row, value);
+                self.dragged = Some(row);
             }
             _ => self.press(Press::Confirm),
         }
@@ -1399,7 +2154,8 @@ impl Creator {
 
     /// The mouse wheel turned: moves the list by this many rows.
     pub fn scroll(&mut self, by: i32) {
-        if self.question.is_some() || self.is_typing() {
+        let is_palette = self.list().is_some_and(List::is_palette);
+        if self.question.is_some() || self.is_filling_in() || is_palette {
             return;
         }
         let page = self.page();
@@ -1425,5 +2181,241 @@ impl Creator {
             Some(open) => open.rows[open.tab] = (selected, first),
         }
         self.show();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (u32, u32) = (1280, 720);
+
+    /// The menu with a new character that is on this page.
+    fn creator(tab: Tab) -> Creator {
+        let folder = std::env::temp_dir().join("toki-no-characters");
+        let mut creator = Creator::new(Arc::new(Catalog::of_test()), Characters::at(folder));
+        creator.press(Press::Confirm);
+        while TABS[creator.open.as_ref().unwrap().tab] != tab {
+            creator.turn_page(1);
+        }
+        creator
+    }
+
+    fn character(creator: &Creator) -> &Character {
+        &creator.open.as_ref().unwrap().character
+    }
+
+    /// Letters and digits, or `<` and `>` for backspace and enter.
+    fn write(creator: &mut Creator, text: &str) {
+        for letter in text.chars() {
+            let code = match letter {
+                '<' => KeyCode::Backspace,
+                '>' => KeyCode::Enter,
+                _ => KeyCode::F24,
+            };
+            creator.press_key(code, false, Some(&letter.to_string()));
+        }
+    }
+
+    fn press(creator: &mut Creator, presses: &[Press]) {
+        for one in presses {
+            creator.press(*one);
+        }
+    }
+
+    fn click(creator: &mut Creator, place: [f32; 2]) {
+        creator.click_at(MouseButton::Left, place, SIZE, None);
+        creator.release();
+    }
+
+    #[test]
+    fn attribute_points_are_typed() {
+        let mut c = creator(Tab::Attributes);
+        // A digit starts at once.
+        write(&mut c, "15");
+        assert_eq!(character(&c).points[0], 15);
+        assert!(c.is_typing());
+        write(&mut c, "0>");
+        assert_eq!((character(&c).points[0], c.is_typing()), (150, false));
+        // No more than 200.
+        press(&mut c, &[Press::Confirm]);
+        write(&mut c, "999>");
+        assert_eq!(character(&c).points[0], 200);
+        // Letters do nothing, and what was there comes back.
+        press(&mut c, &[Press::Confirm]);
+        write(&mut c, "x4<");
+        assert_eq!(character(&c).points[0], 200);
+        write(&mut c, "7");
+        c.press_key(KeyCode::Escape, false, None);
+        assert_eq!(character(&c).points[0], 200);
+        // With a pad.
+        press(&mut c, &[Press::Confirm, Press::Down, Press::Down]);
+        press(&mut c, &[Press::Right, Press::Confirm]);
+        assert_eq!(character(&c).points[0], 181);
+    }
+
+    #[test]
+    fn no_more_points_than_there_are() {
+        let mut c = creator(Tab::Attributes);
+        for _ in 0..3 {
+            write(&mut c, "190>");
+            press(&mut c, &[Press::Down]);
+        }
+        write(&mut c, "200>");
+        assert_eq!(character(&c).points.iter().sum::<i32>(), ALL_POINTS);
+        press(&mut c, &[Press::Right]);
+        assert_eq!(character(&c).points.iter().sum::<i32>(), ALL_POINTS);
+    }
+
+    #[test]
+    fn numbers_go_faster_while_held() {
+        // As a keyboard repeats, and a pad.
+        for (every, wait) in [(33, 500), (100, 400)] {
+            let start = Instant::now();
+            let mut held = Held::new(start);
+            let (mut number, mut seconds) = (1, Vec::new());
+            for i in 0.. {
+                let at = wait + i * every;
+                held.repeat(start + Duration::from_millis(at));
+                let before = number;
+                number += (held.steps as i32).max(1);
+                if before / 50 != number / 50 {
+                    seconds.push(at as f32 / 1000.0);
+                }
+                if number >= 200 {
+                    break;
+                }
+            }
+            assert!(seconds[0] > 1.0, "{seconds:?}");
+            assert!((2.0..4.0).contains(&seconds[3]), "{seconds:?}");
+        }
+    }
+
+    fn found(creator: &Creator) -> Vec<String> {
+        let rows = creator.page().rows.into_iter();
+        rows.map(|row| row.label).collect()
+    }
+
+    fn soul(creator: &Creator) -> Option<u16> {
+        character(creator).presets[0].super_soul
+    }
+
+    fn souls() -> Creator {
+        let mut c = creator(Tab::Equipment);
+        let open = c.open.as_ref().unwrap();
+        let rows = c.rows(open);
+        let row = rows.iter().position(|w| *w == What::SuperSoul).unwrap();
+        c.select_row(row);
+        c.press(Press::Confirm);
+        c
+    }
+
+    #[test]
+    fn a_list_shrinks_with_every_letter() {
+        let mut c = souls();
+        assert_eq!(found(&c).len(), 5);
+        // Letters of the arrow keys only count while searching.
+        c.press_key(KeyCode::KeyF, false, Some("f"));
+        write(&mut c, "b");
+        assert_eq!(found(&c), ["Big Bang", "Bang Again"]);
+        assert_eq!(soul(&c), Some(0));
+        write(&mut c, "ang ag");
+        assert_eq!(found(&c), ["Bang Again"]);
+        assert_eq!(soul(&c), Some(1));
+        write(&mut c, "x");
+        assert!(found(&c).is_empty());
+        assert_eq!(soul(&c), None);
+        // There is nothing to take.
+        write(&mut c, ">");
+        assert!(c.list().is_some());
+        write(&mut c, "<<<<<<<<<");
+        assert_eq!((found(&c).len(), soul(&c)), (5, None));
+        write(&mut c, "NEVER");
+        assert_eq!(found(&c), ["I'll Never Lose!", "Never Mind"]);
+        c.press_key(KeyCode::ArrowDown, false, None);
+        write(&mut c, ">");
+        assert!(c.list().is_none() && !c.is_typing());
+        assert_eq!(soul(&c), Some(3));
+    }
+
+    #[test]
+    fn a_pad_can_search_too() {
+        let mut c = souls();
+        press(&mut c, &[Press::Clear, Press::Right, Press::Up, Press::Up]);
+        assert_eq!(c.list().unwrap().search.as_deref(), Some("C"));
+        press(&mut c, &[Press::Down, Press::Confirm]);
+        assert!(!c.is_typing());
+        assert_eq!(found(&c).len(), 2);
+        press(&mut c, &[Press::Down, Press::Confirm]);
+        assert_eq!(soul(&c), Some(1));
+
+        let mut c = souls();
+        press(&mut c, &[Press::Clear, Press::Right, Press::Back]);
+        assert_eq!((found(&c).len(), c.is_typing()), (5, false));
+        press(&mut c, &[Press::Back]);
+        assert!(c.list().is_none());
+    }
+
+    #[test]
+    fn the_games_colors_are_chosen_from_a_palette() {
+        let mut c = creator(Tab::Colors);
+        press(&mut c, &[Press::Down, Press::Confirm]);
+        assert_eq!(character(&c).colors[4], 10);
+        press(&mut c, &[Press::Left]);
+        assert_eq!(character(&c).colors[4], 9);
+        press(&mut c, &[Press::Up]);
+        assert_eq!(character(&c).colors[4], 2);
+        press(&mut c, &[Press::Back]);
+        assert_eq!(character(&c).colors[4], 10);
+        // The mouse shows a colour, and a click takes it.
+        press(&mut c, &[Press::Confirm]);
+        c.point([480.0, 217.0], SIZE);
+        assert_eq!(character(&c).colors[4], 1);
+        click(&mut c, [530.0, 217.0]);
+        assert_eq!(character(&c).colors[4], 2);
+        assert!(c.list().is_none());
+        press(&mut c, &[Press::Default]);
+        assert_eq!(character(&c).colors[4], 10);
+    }
+
+    #[test]
+    fn a_color_can_be_mixed() {
+        let mut c = creator(Tab::Colors);
+        press(&mut c, &[Press::Down, Press::Confirm]);
+        c.press_key(KeyCode::KeyE, false, None);
+        assert_eq!(character(&c).mixed[4], None);
+        press(&mut c, &[Press::Up, Press::Confirm]);
+        write(&mut c, "#29356");
+        assert_eq!(character(&c).mixed[4], None);
+        write(&mut c, "6>");
+        // The nearest of the game's: 40, 51, 102.
+        assert_eq!(character(&c).mixed[4], Some([0x29, 0x35, 0x66]));
+        assert_eq!(character(&c).colors[4], 2);
+        // It opens with the sliders again.
+        press(&mut c, &[Press::Down, Press::Confirm, Press::Confirm]);
+        assert!(c.list().unwrap().mixer.is_some());
+        // Dragging goes on beside the slider.
+        c.click_at(MouseButton::Left, [420.0, 257.0], SIZE, None);
+        c.point([552.0, 600.0], SIZE);
+        assert_eq!(c.list().unwrap().mixer.as_ref().unwrap().hsv[0], 180);
+        c.release();
+        c.point([420.0, 257.0], SIZE);
+        assert_eq!(c.list().unwrap().mixer.as_ref().unwrap().hsv[0], 180);
+        press(&mut c, &[Press::Back]);
+        assert_eq!(character(&c).mixed[4], Some([0x29, 0x35, 0x66]));
+        // One of the game's takes its place.
+        press(&mut c, &[Press::Confirm]);
+        c.press_key(KeyCode::KeyQ, false, None);
+        press(&mut c, &[Press::Confirm]);
+        assert_eq!((character(&c).mixed[4], character(&c).colors[4]), (None, 2));
+    }
+
+    #[test]
+    fn new_characters_start_as_in_the_game() {
+        let catalog = Catalog::of_test();
+        let new = catalog.fresh("", Race::SaiyanMale);
+        assert_eq!(new.body, 11);
+        assert_eq!(new.colors, [108, 0, 0, 0, 14, 14, 0, 65, 13]);
+        assert_eq!(new.presets[0].skills, [-1; 9]);
     }
 }
