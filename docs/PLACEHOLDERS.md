@@ -244,6 +244,7 @@ nobody has compared the result with the running game yet.
   - That the icon of a buff moves up beside that of a form is concluded from how the exe walks the icons, not seen.
   - Of the items' effects, left out are those that wait for something else (conditions 14, 49 and 138) and types 78, 94 and 109.
   - What only created characters have: colours of hair and eyes, the size of the Giant Form, the skills of a form, the guard dash of kind 11. So are the screen effects that some auras bring, the lasting auras of costumes, the presets for villains, the voices of a form before and after a fight, and Beast's timer.
+  - Forms that turn the fighter into another character with its own files and skills (`custom_skill.cus` +0x46 and +0x4C: `MB1`, `SSB`, `MAP`): only their stats, drains and auras work.
   - The computer does not think of its form (its conditions about transformations never hold).
 
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
