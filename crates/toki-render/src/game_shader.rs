@@ -1450,6 +1450,8 @@ fn variable_value(name: &str, frame: &FrameConstants) -> Option<Vec<f32>> {
             v4(crate::scene_depth::decode_parameter(frame.projection))
         }
         "g_vParam1" if frame.skin.is_empty() => Some(vec![0.5, 0.5, 0.0, 0.0]),
+        // The ripples of enhanced water; plain water does not read it.
+        "g_vParam3" if frame.skin.is_empty() => Some(crate::water_noise::RIPPLES.to_vec()),
         "g_vParam3" => Some(vec![
             frame.dyn_toon.base_alpha,
             frame.dyn_toon.blend_alpha,
@@ -1638,6 +1640,8 @@ pub enum StageTextureRole {
     /// `Texture_SamplerProjectionMap`: the game's refraction image. Water
     /// reads only its alpha, where empty means no change.
     Refraction,
+    /// `Texture_ImageSamplerTemp13`: the height map of enhanced water.
+    WaterNoise,
 }
 
 /// `None` for textures the engine cannot provide, which leaves the draw to the engine's shader.
@@ -1654,6 +1658,9 @@ pub fn stage_texture_role(name: Option<&str>) -> Option<StageTextureRole> {
     }
     if name.ends_with("SamplerProjectionMap") {
         return Some(StageTextureRole::Refraction);
+    }
+    if name.ends_with("SamplerTemp13") {
+        return Some(StageTextureRole::WaterNoise);
     }
     image_sampler_index(name).map(StageTextureRole::Slot)
 }

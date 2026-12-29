@@ -38,6 +38,7 @@ pub mod stat_chart;
 pub mod sub_buffer;
 mod texture;
 pub mod vfx;
+pub mod water_noise;
 
 #[cfg(test)]
 mod shader_tests;
@@ -70,10 +71,11 @@ use crate::low_rez::{LowRezPass, SubScene};
 use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::preview::Preview;
-use crate::reflection::ReflectionMap;
+use crate::reflection::{MirrorImage, ReflectionMap};
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
 use crate::screen_reflection::ScreenReflection;
+use crate::water_noise::WaterNoise;
 use crate::select::{SelectArt, SelectPass, SelectView};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
@@ -86,6 +88,14 @@ use crate::vfx::effect::{VfxCamera, VfxOwnerState, quat_from_basis};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+
+/// Whether water is drawn as with the game's "Enhanced Graphics" on: ripples
+/// from a moving height map ([`water_noise`]) and a longer search for what the
+/// ground mirrors. Off until it is decided which one the engine keeps; set
+/// `TOKI_ENHANCED_WATER=1` to try it.
+pub fn enhanced_water() -> bool {
+    std::env::var("TOKI_ENHANCED_WATER").is_ok_and(|v| v == "1")
+}
 
 /// Main WebGPU renderer owning the swapchain surface, device, loading screen,
 /// stage geometry, and skinned character pipelines.
@@ -103,6 +113,8 @@ pub struct Renderer {
     scene_depth: SceneDepth,
     sspl: SsplPass,
     screen_reflection: ScreenReflection,
+    /// Only with the game's enhanced water.
+    water_noise: Option<WaterNoise>,
     camera_buffer: wgpu::Buffer,
     camera_bgl: wgpu::BindGroupLayout,
     camera_bind_group: wgpu::BindGroup,
@@ -319,8 +331,20 @@ impl Renderer {
         let white = SpritePass::new(&device, &queue, gamma_format, &[]);
         let hud_edge = HudEdgePass::new(&device, gamma_format);
         let shadow = ShadowMap::new(&device);
-        let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH_FORMAT);
-        let screen_reflection = ScreenReflection::new(&device);
+        let mirror_image = if enhanced_water() {
+            MirrorImage::game((width, height))
+        } else {
+            MirrorImage::default()
+        };
+        let reflection = ReflectionMap::new(
+            &device,
+            &camera_bgl,
+            SCENE_FORMAT,
+            DEPTH_FORMAT,
+            mirror_image,
+        );
+        let screen_reflection = ScreenReflection::new(&device, enhanced_water());
+        let water_noise = enhanced_water().then(|| WaterNoise::new(&device));
         let scene_depth = SceneDepth::new(&device);
         let sspl = SsplPass::new(&device, SCENE_FORMAT, DEPTH_FORMAT, &scene_depth);
         let scene_targets = SceneTargets {
@@ -330,6 +354,7 @@ impl Renderer {
             shadow: &shadow,
             reflection: &reflection,
             depth: &scene_depth,
+            water_noise: water_noise.as_ref(),
         };
         let chara_pipeline = CharaPipeline::new(&device, &scene_targets);
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
@@ -349,6 +374,7 @@ impl Renderer {
             scene_depth,
             sspl,
             screen_reflection,
+            water_noise,
             camera_buffer,
             camera_bgl,
             camera_bind_group,
@@ -412,6 +438,7 @@ impl Renderer {
                 shadow: &self.shadow,
                 reflection: &self.reflection,
                 depth: &self.scene_depth,
+                water_noise: self.water_noise.as_ref(),
             },
             stage,
             self.game_shaders.as_mut(),
@@ -1069,6 +1096,11 @@ impl Renderer {
             drop(pass);
 
             stage.draw_reflection(&self.queue, &mut encoder, &self.reflection, &scene);
+            if let Some(noise) = &self.water_noise
+                && stage.needs_scene_depth()
+            {
+                noise.draw(&self.queue, &mut encoder, scene.time);
+            }
 
             let sky = wgpu::Color {
                 r: 0.964,

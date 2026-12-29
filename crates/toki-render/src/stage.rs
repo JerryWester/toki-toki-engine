@@ -420,6 +420,7 @@ impl StageGpu {
                             Some(&targets.depth.view)
                         }
                         (StageTextureRole::Refraction, _) => Some(&scene_textures.empty),
+                        (StageTextureRole::WaterNoise, _) => targets.water_noise.map(|n| &n.view),
                         // Slot 0 of glass materials holds the cubemap itself.
                         (StageTextureRole::Slot(_), ResourceKind::Texture { dim, .. })
                             if *dim == toki_formats::dxbc::wgsl::TextureDim::Cube =>
@@ -439,6 +440,7 @@ impl StageGpu {
                         | StageTextureRole::SceneDepth
                         | StageTextureRole::Refraction => None,
                         StageTextureRole::Reflection => Some(&targets.reflection.sampler),
+                        StageTextureRole::WaterNoise => targets.water_noise.map(|n| &n.sampler),
                     },
                 )
             });
