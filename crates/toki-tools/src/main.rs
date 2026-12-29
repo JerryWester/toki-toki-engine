@@ -3085,7 +3085,7 @@ fn report_moves(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
                      ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way} \
-                     | foe speed {:.4}, ki {:.0}, stamina {:.0}, awoken skill {}{statuses}{foe_lock}",
+                     | foe at {to:.2} speed {:.4}, ki {:.0}, stamina {:.0}, awoken skill {}{statuses}{foe_lock}",
                     world.tick,
                     now.0.name(),
                     now.1,

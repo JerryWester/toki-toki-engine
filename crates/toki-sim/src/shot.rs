@@ -697,7 +697,7 @@ impl Shot {
     fn add_predicted(&mut self, world: &BattleWorld, offset: Vec3) {
         let owner = &world.fighters[self.owner];
         let Some(target) = self.target.map(|t| &world.fighters[t]) else {
-            self.base += self.bone_point(owner, offset) + owner.forward() * 5.0;
+            self.base += self.bone_point(owner, offset) + owner.facing * 5.0;
             return;
         };
         let step = target.velocity * FIXED_DT;
@@ -724,7 +724,7 @@ impl Shot {
                 0 | 2 | 3 => self.base += self.bone_point(owner, offset),
                 1 => match self.target {
                     Some(t) => self.base += self.bone_point(&world.fighters[t], offset),
-                    None => self.base += self.bone_point(owner, offset) + owner.forward() * 5.0,
+                    None => self.base += self.bone_point(owner, offset) + owner.facing * 5.0,
                 },
                 4 => self.add_predicted(world, offset),
                 5 => {
@@ -749,7 +749,8 @@ impl Shot {
                 0 => Some(owner.slot_world(item.bone).1 * Vec3::NEG_Z),
                 1 => Some(match self.target {
                     Some(t) => world.fighters[t].center() - self.base,
-                    None => owner.forward(),
+                    // Level, however the fighter leans (`Mob +0x1cd0`).
+                    None => owner.facing,
                 }),
                 3 => {
                     let [x, y, z] = item.angles;
@@ -2535,6 +2536,46 @@ mod tests {
         ticks(&mut w, 20);
         assert!(w.shots[0].velocity.x > 3.0, "{}", w.shots[0].velocity);
         assert!((w.shots[0].velocity.length() - 25.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn homing_gives_up_for_good_on_a_target_outside_its_cone() {
+        let mut w = duel(20.0, [demo_bac_set(), demo_bac_set()]);
+        act(&mut w, 0, BALL);
+        until(&mut w, |w| !w.shots.is_empty());
+        let (way, ahead) = (w.shots[0].direction, w.fighters[1].position);
+        // Behind the one who threw it.
+        w.fighters[1].position.z = w.fighters[0].position.z + 5.0;
+        ticks(&mut w, 10);
+        assert!(w.shots[0].direction.distance(way) < 1e-4);
+        w.fighters[1].position = ahead + Vec3::X * 3.0;
+        ticks(&mut w, 5);
+        assert!(w.shots[0].direction.distance(way) < 1e-4);
+    }
+
+    #[test]
+    fn aimed_without_a_target_a_shot_leaves_level() {
+        let mut bac = demo_bac();
+        for t in &mut bac.entries[BALL].types {
+            if let BacTypeItems::Projectile(items) = t {
+                items.iter_mut().for_each(|s| s.direction_mode = 1);
+            }
+        }
+        let mut set = demo_bac_set();
+        set.slots[slot::CHARA] = Some(bac);
+        let mut w = duel(20.0, [set, demo_bac_set()]);
+        w.fighters[0].lock_on = None;
+        act(&mut w, 0, BALL);
+        for _ in 0..120 {
+            if !w.shots.is_empty() {
+                break;
+            }
+            (w.fighters[0].pitch, w.fighters[0].pitch_to) = (0.5, 0.5);
+            ticks(&mut w, 1);
+        }
+        // The ball spreads by up to five degrees.
+        let way = w.shots[0].direction;
+        assert!(way.y.abs() < 0.1 && way.z < -0.99, "{way}");
     }
 
     #[test]
