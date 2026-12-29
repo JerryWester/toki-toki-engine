@@ -8,7 +8,7 @@ use winit::keyboard::KeyCode;
 use crate::pause::Press;
 
 /// The matchmaking server, unless the player names another one.
-pub const DEFAULT_SERVER: &str = "127.0.0.1:7777";
+pub const DEFAULT_SERVER: &str = "195.252.199.200:7777";
 /// The one of `toki-matchmaker`, which the browser build does without.
 const SERVER_PORT: u16 = 7777;
 
