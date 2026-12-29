@@ -226,6 +226,8 @@ pub(crate) struct FighterMobView<'a> {
     stamina_cost_rate: f32,
     hit_landed: bool,
     hit_guarded: bool,
+    hit_held_off: bool,
+    blow_caught: bool,
     in_hitstop: bool,
     cancel_locked: bool,
     shot_just_guarded: bool,
@@ -257,6 +259,9 @@ pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
     let is_evasive = entry.button_mask == buttons::EVASIVE;
     entry.stamina_cost as f32 * if is_evasive { 1.0 } else { rate }
 }
+
+/// The cancel window in which an action may answer a hit that it held off.
+const COUNTER_WINDOW: u32 = 0x10;
 
 impl CommandMob for FighterMobView<'_> {
     /// `Mob::GetControlKind`: 0 a player, 1 a computer.
@@ -396,6 +401,12 @@ impl CommandMob for FighterMobView<'_> {
             hit_by_skill: self.shooting.links.contains(&skill_slot),
             shot_near: self.shooting.near,
             shot_caught: self.shooting.caught,
+            shot_met_ground: self.shooting.met_ground,
+            blow_caught: self.blow_caught,
+            can_answer: self.hit_held_off
+                && self
+                    .action
+                    .is_in_cancel_window(COUNTER_WINDOW, self.action.frame() >> 16),
             shot_live: self.shooting.has_live(skill_slot),
             ki_blast_ready: self.shooting.ready,
             form: FormContext::new(self.form, resolved, self.skill_of(slot)),
@@ -590,6 +601,8 @@ impl Fighter {
             stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
+            hit_held_off: self.damage.hit_held_off,
+            blow_caught: self.damage.blow_caught,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
             shot_just_guarded: self.damage.shot_just_guarded,
@@ -691,6 +704,8 @@ impl Fighter {
             stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
+            hit_held_off: self.damage.hit_held_off,
+            blow_caught: self.damage.blow_caught,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
             shot_just_guarded: self.damage.shot_just_guarded,

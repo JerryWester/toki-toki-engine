@@ -3056,6 +3056,14 @@ fn print_bac_items(t: &toki_formats::bac::BacTypeItems) {
                 i.unk30
             )
         }),
+        Invulnerability(v) => v.iter().for_each(|i| {
+            println!(
+                "    armor    {} kind={:#x} flags={:#x}",
+                span(&i.hdr),
+                i.invuln_type,
+                i.invuln_flags
+            )
+        }),
         ChargeA(v) | ChargeB(v) => v.iter().for_each(|i| {
             println!(
                 "    charge{} {} mode={} param={} ticks={}",

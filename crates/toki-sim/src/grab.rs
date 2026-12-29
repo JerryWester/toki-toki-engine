@@ -372,6 +372,10 @@ impl BattleWorld {
             if sub.damage_type != damage_type::GRAB {
                 continue;
             }
+            // Some armour cannot be grabbed, that of counters above all.
+            if !victim.reacts_to(sub.damage_type, sub.flags) {
+                continue;
+            }
             if !candidates[victim_idx]
                 .iter()
                 .any(|(a, _)| *a == attacker_idx)
@@ -1297,6 +1301,45 @@ mod tests {
             w2.step(&[in0, PlayerInput::default()]);
             assert!(!w2.fighters[0].state.id.is_lock_skill());
             assert!(!w2.fighters[1].state.id.is_lock_skill());
+        }
+    }
+
+    #[test]
+    fn a_counter_cannot_be_grabbed_but_catches_the_grab() {
+        use toki_formats::bac::{BacInvulnerability, BacItemHeader, BacTypeItems};
+        // Kind 2 is armour against blows alone.
+        for (kind, holds) in [(2, false), (3, true), (6, true), (7, true)] {
+            let mut w = setup_grab_world(60.0);
+            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], 60.0)).clone();
+            let own = bac.slots[slot::CHARA].as_mut().unwrap();
+            own.entries[10].types = vec![
+                anim(40),
+                BacTypeItems::Invulnerability(vec![BacInvulnerability {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: 40,
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    invuln_type: kind,
+                    invuln_flags: 0,
+                }]),
+            ];
+            w.fighters[1].set_bac(Arc::new(bac));
+            w.fighters[1].enter_skill(10, &Default::default());
+            let mut grabbed = false;
+            let mut caught = false;
+            for tick in 0..20 {
+                let mut in0 = PlayerInput::default();
+                if tick == 2 {
+                    in0.buttons = buttons::GUARD | buttons::KIBLAST;
+                }
+                w.step(&[in0, PlayerInput::default()]);
+                grabbed |= w.fighters[1].state.id.is_lock_skill();
+                caught |= w.fighters[1].damage.blow_caught;
+            }
+            assert_eq!(grabbed, !holds, "{kind}");
+            assert_eq!(caught, kind >= 6, "{kind}");
         }
     }
 
