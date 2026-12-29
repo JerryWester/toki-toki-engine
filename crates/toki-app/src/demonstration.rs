@@ -543,21 +543,15 @@ impl Play {
     /// Runs the battle until the skill hits the opponent, or nothing happens
     /// any more.
     fn outcome(&mut self) -> Outcome {
-        let mut idle = 0;
-        let (mut counters, mut catches) = (false, false);
+        let (mut idle, mut catches, mut was_countering) = (0, false, false);
         for _ in 0..LONGEST {
             self.tick();
             let mut hits = self.world.resolved_hits.iter();
             if hits.any(|hit| hit.victim == FOE_ID as usize) {
                 return Outcome::Hits;
             }
-            let user = &self.world.fighters[USER_ID as usize];
-            let is_using = user.mob_action.active_skill_slot() == self.slot as i32;
-            let mut hits = self.world.resolved_hits.iter();
-            catches |= counters && user.damage.hit_held_off
-                || is_using && hits.any(|h| h.victim == USER_ID as usize && h.guarded)
-                || self.world.shots.iter().any(|shot| shot.is_absorbed());
-            counters = user.is_countering();
+            catches |= self.is_attack_held_off(was_countering);
+            was_countering = self.world.fighters[USER_ID as usize].is_countering();
             idle = if self.is_busy() { 0 } else { idle + 1 };
             if idle > IDLE {
                 break;
@@ -567,6 +561,32 @@ impl Play {
             true => Outcome::Catches,
             false => Outcome::Nothing,
         }
+    }
+
+    /// Whether the skill has just kept an attack of the opponent from the user.
+    /// `was_countering`: in the tick before.
+    fn is_attack_held_off(&self, was_countering: bool) -> bool {
+        let mut shots = self.world.shots.iter();
+        if shots.any(|shot| shot.is_absorbed()) {
+            return true;
+        }
+        let mut hits = self.world.hits.iter();
+        if !hits.any(|h| h.victim == USER_ID as usize && !h.by_itself) {
+            return false;
+        }
+        let mut results = self.world.resolved_hits.iter();
+        let Some(hit) = results.find(|h| h.victim == USER_ID as usize) else {
+            // It was dodged.
+            return true;
+        };
+        let user = &self.world.fighters[USER_ID as usize];
+        // Ultimates and transformations often have armour while they begin, which
+        // is not what they are for.
+        let is_using = user.mob_action.active_skill_slot() == self.slot as i32;
+        let has_side_armor = is_using && matches!(self.slot, 4 | 5 | AWOKEN_SLOT);
+        hit.guarded
+            || was_countering && user.damage.hit_held_off
+            || !has_side_armor && hit.damage <= 0.0
     }
 
     fn new(mut world: BattleWorld, slot: usize, way: Way, start: &Start) -> Self {
@@ -636,7 +656,7 @@ impl Play {
                 if step.by_foe {
                     let foe = &mut self.world.fighters[FOE_ID as usize];
                     foe.command.inject_buttons(input.buttons);
-                    self.world.step(&[]);
+                    self.world.step(&[step.held]);
                 } else {
                     self.world.step(&[input]);
                 }
@@ -741,7 +761,7 @@ const TRIGGERED: [Way; 4] = [
 const FIRST_TRIGGERED: usize = 100;
 
 /// The ways to use a skill.
-const WAYS: [Way; 10] = [
+const WAYS: [Way; 12] = [
     (6.0, "25 20:SKILL"),
     // Those that only reach a little.
     (2.0, "25 20:SKILL"),
@@ -761,6 +781,16 @@ const WAYS: [Way; 10] = [
     // Those that hit who is behind the user. A fighter that stands longer
     // turns to its target.
     (2.0, "4:away 20:away+SKILL"),
+    // Counters that strike back if the button is held.
+    (
+        1.5,
+        "25 13:SKILL 4:foe+light+hold 6:SKILL 4:foe+light+hold 6:SKILL 4:foe+light+hold 60:SKILL",
+    ),
+    // Those that protect the user afterwards.
+    (
+        1.5,
+        "25 8:SKILL 220 4:foe+light 6 4:foe+light 6 4:foe+light",
+    ),
 ];
 
 /// Sees both fighters from the side.
