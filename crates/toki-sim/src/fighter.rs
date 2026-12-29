@@ -397,6 +397,7 @@ impl CommandMob for FighterMobView<'_> {
             hit_by_skill: self.shooting.links.contains(&skill_slot),
             shot_near: self.shooting.near,
             shot_caught: self.shooting.caught,
+            shot_met_ground: self.shooting.met_ground,
             blow_caught: self.blow_caught,
             can_answer: self.hit_held_off
                 && self

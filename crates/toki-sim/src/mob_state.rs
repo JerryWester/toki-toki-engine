@@ -473,6 +473,8 @@ pub(crate) struct ActivatorContext {
     pub shot_near: bool,
     /// The action has caught a shot.
     pub shot_caught: bool,
+    /// A shot of the fighter met the ground during the action.
+    pub shot_met_ground: bool,
     /// The armour of the action has caught a blow.
     pub blow_caught: bool,
     /// It has caught a hit of either kind, and is in a cancel window.
@@ -491,12 +493,13 @@ pub(crate) struct ActivatorContext {
 /// target airborne damage (`0x100000`), lock target (`0x400000`), and not
 /// stamina-broken (`0x2000000`). Of counters: a hit (`0x1000`) or a blow
 /// (`0x10000`) held off by the action's armour. Of projectiles: ki blasts ready (`0x200`), a
-/// shot caught (`0x20000`), and shots of the skill under way (`0x1000000`).
+/// shot caught (`0x20000`), one that met the ground (`0x200000`), and shots of the
+/// skill under way (`0x1000000`).
 /// Still-unmodeled bits (once-only skills) fail safely.
 ///
 /// `0x40000000` narrows the hit conditions to hits of the skill of the entry.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x200000 | 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
+    const UNMODELED: u32 = 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
     if bits & UNMODELED != 0 {
         return false;
     }
@@ -525,6 +528,7 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
         || (bits & 0x1000 != 0 && !ctx.can_answer)
         || (bits & 0x10000 != 0 && !ctx.blow_caught)
         || (bits & 0x20000 != 0 && !ctx.shot_caught)
+        || (bits & 0x200000 != 0 && !ctx.shot_met_ground)
         || (bits & 0x1000000 != 0 && !ctx.shot_live)
     {
         return false;
@@ -3727,6 +3731,7 @@ mod tests {
             hit_by_skill: false,
             shot_near: false,
             shot_caught: false,
+            shot_met_ground: false,
             blow_caught: false,
             can_answer: false,
             shot_live: false,
@@ -3781,6 +3786,10 @@ mod tests {
         for bit in [0x1000, 0x10000] {
             assert!(activator_conditions_allow(bit, &counter_ctx));
         }
+        let mut ground_ctx = at(3.0);
+        assert!(!activator_conditions_allow(0x200000, &ground_ctx));
+        ground_ctx.shot_met_ground = true;
+        assert!(activator_conditions_allow(0x200000, &ground_ctx));
         let mut blk_ctx = at(3.0);
         blk_ctx.hit_guarded = true;
         assert!(!activator_conditions_allow(0x8, &blk_ctx));
