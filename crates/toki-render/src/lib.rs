@@ -8,6 +8,8 @@ pub mod color_mix;
 pub mod combo_counter;
 pub mod demo_text;
 mod dialog;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod display;
 pub mod game_shader;
 pub mod gauge;
 pub mod grip_pictures;
@@ -152,6 +154,8 @@ pub struct Renderer {
     hud_edge: HudEdgePass,
     /// The format of the views that the bars are drawn on.
     gamma_format: wgpu::TextureFormat,
+    /// Leaves out everything that lies over the battle.
+    is_bare: bool,
 }
 
 /// The formats besides `format` that the views of a target have.
@@ -280,7 +284,39 @@ impl Renderer {
         if let Some(surface) = &surface {
             surface.configure(&device, &config);
         }
+        Ok(Self::with_device(
+            surface,
+            device,
+            queue,
+            config,
+            gamma_format,
+        ))
+    }
 
+    /// Another one on the same graphics card, which draws battles without the
+    /// HUD ([`display::Display`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn beside(&self, width: u32, height: u32) -> Self {
+        let config = wgpu::SurfaceConfiguration {
+            width: width.max(1),
+            height: height.max(1),
+            ..self.config.clone()
+        };
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        Self {
+            is_bare: true,
+            ..Self::with_device(None, device, queue, config, self.gamma_format)
+        }
+    }
+
+    fn with_device(
+        surface: Option<wgpu::Surface<'static>>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        config: wgpu::SurfaceConfiguration,
+        gamma_format: wgpu::TextureFormat,
+    ) -> Self {
+        let (width, height) = (config.width, config.height);
         let (depth_view, depth_only_view) = create_depth_views(&device, width, height);
 
         let lighting = SceneLighting::default();
@@ -340,7 +376,7 @@ impl Renderer {
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
 
-        Ok(Self {
+        Self {
             surface,
             device,
             queue,
@@ -387,7 +423,8 @@ impl Renderer {
             scouter_filter: None,
             hud_edge,
             gamma_format,
-        })
+            is_bare: false,
+        }
     }
 
     /// Uploads a stage assembled from game data and takes over its lighting.
@@ -575,6 +612,13 @@ impl Renderer {
     /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
     pub fn set_aura_setting(&mut self, aur: toki_formats::aur::AurFile) {
         self.vfx_observer.set_aur(aur);
+    }
+
+    /// Lets go of all effect packages but those to `keep`, with all effects
+    /// that are on screen.
+    pub fn unload_vfx_packages(&mut self, keep: impl Fn((i16, i32)) -> bool) {
+        self.vfx.clear_active();
+        self.vfx.unload_packages(keep);
     }
 
     /// Tells which effect package belongs to the skill with the id `skill_id`.
@@ -784,6 +828,22 @@ impl Renderer {
         self.characters.insert(fighter_id, gpu);
     }
 
+    /// Gives a fighter that has a model already the skills of `asset`, and what
+    /// they turn it into.
+    pub fn set_skills(&mut self, fighter_id: u32, asset: &CharaAsset) {
+        if let Some(chara) = self.characters.get_mut(&fighter_id) {
+            chara.set_skills(
+                &self.device,
+                &self.queue,
+                &self.chara_pipeline,
+                asset,
+                self.game_shaders.as_mut(),
+                self.environment_toon.as_ref(),
+                self.dyn_toon_light.as_ref(),
+            );
+        }
+    }
+
     pub fn is_battle_ready(&self) -> bool {
         self.stage.is_some()
     }
@@ -849,6 +909,41 @@ impl Renderer {
         }
     }
 
+    /// A picture to draw on, as large as the renderer's.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn create_picture(&self, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        let (width, height) = self.size();
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("picture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+            view_formats: &self.config.view_formats,
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    /// The picture that the menu shows in the panel of a demonstration, or none
+    /// while it is not there yet.
+    pub fn show_display(&mut self, picture: Option<&wgpu::Texture>) {
+        // The menu mixes its colours in gamma space.
+        let view = picture.map(|picture| {
+            picture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.gamma_format),
+                usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                ..Default::default()
+            })
+        });
+        self.menu_pass.show_display(&self.device, view.as_ref());
+    }
+
     /// Draws a frame of its own and reads it back as RGBA with 8 bits each, row by row.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn render_picture(
@@ -857,23 +952,7 @@ impl Renderer {
         camera: &BattleCamera,
         player: usize,
     ) -> Result<Vec<u8>, String> {
-        let (width, height) = self.size();
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let picture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("picture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &self.config.view_formats,
-            texture_binding_view_dimension: None,
-        });
+        let picture = self.create_picture(wgpu::TextureUsages::COPY_SRC);
         self.draw(&picture, world, camera, player, LoadingTime::default());
 
         read_texture(&self.device, &self.queue, &picture)
@@ -1206,6 +1285,10 @@ impl Renderer {
             }
 
             self.post.draw(&mut encoder, view);
+            if self.is_bare {
+                self.queue.submit([encoder.finish()]);
+                return;
+            }
             let size = (self.config.width, self.config.height);
             let gamma_view = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.gamma_format),

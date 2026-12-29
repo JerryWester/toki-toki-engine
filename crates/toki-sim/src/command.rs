@@ -167,7 +167,7 @@ pub const SKILL_BAC_BASE: [i32; 9] = [1500, 1600, 1700, 1800, 1900, 2000, 2100, 
 
 /// A fighter's command trees: the character `_PLAYER.bcm` plus equipped
 /// skill BCMs. Static data loaded from `data.cpk`, shared between snapshots.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BcmSet {
     /// `m_baseBcmD50`.
     pub base: Option<BcmFile>,

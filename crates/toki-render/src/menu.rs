@@ -765,6 +765,9 @@ pub struct MenuPass {
     buttons: Option<Buttons>,
     /// The texture of the first of the [`TITLES`].
     first_title: usize,
+    /// Whether there is a picture for the panel of a demonstration. Its texture
+    /// comes after the titles.
+    has_display: bool,
     motion: MenuMotion,
 }
 
@@ -778,11 +781,26 @@ impl MenuPass {
         let mut textures = art.map_or(vec![], |art| art.textures.clone());
         let first_title = textures.len();
         textures.extend(TITLES.map(title::picture));
+        textures.push(RgbaImage {
+            width: 1,
+            height: 1,
+            mips: vec![vec![0, 0, 0, 255]],
+        });
         Self {
             sprites: SpritePass::new(device, queue, format, &textures),
             buttons: art.map(Buttons::new),
             first_title,
+            has_display: false,
             motion: MenuMotion::default(),
+        }
+    }
+
+    /// See [`crate::Renderer::show_display`].
+    pub(crate) fn show_display(&mut self, device: &wgpu::Device, view: Option<&wgpu::TextureView>) {
+        self.has_display = view.is_some();
+        if let Some(view) = view {
+            let index = self.first_title + TITLES.len();
+            self.sprites.set_texture(device, index, view);
         }
     }
 
@@ -806,7 +824,15 @@ impl MenuPass {
     /// size is.
     pub fn layers(&self, size: (u32, u32), width: impl Fn(&str, f32) -> f32) -> Vec<MenuLayer> {
         let buttons = self.buttons.as_ref();
-        layers(&self.motion, buttons, self.first_title, size, width)
+        let display = self.has_display.then_some(self.first_title + TITLES.len());
+        layers(
+            &self.motion,
+            buttons,
+            self.first_title,
+            display,
+            size,
+            width,
+        )
     }
 
     /// The hints of a screen of its own, and these buttons.
@@ -863,6 +889,7 @@ fn layers(
     motion: &MenuMotion,
     buttons: Option<&Buttons>,
     first_title: usize,
+    display: Option<usize>,
     size: (u32, u32),
     width: impl Fn(&str, f32) -> f32,
 ) -> Vec<MenuLayer> {
@@ -914,7 +941,7 @@ fn layers(
         );
     }
     if let Some((page, moment)) = motion.page() {
-        let (sprites, side, motion) = match page {
+        let (mut sprites, side, motion) = match page {
             Page::Menu(menu) => {
                 let sprites = match buttons {
                     Some(_) => menu.art_sprites(size, moves.selected_for),
@@ -936,11 +963,17 @@ fn layers(
             // It is drawn below, like a window over a page.
             Page::Window(_) => (vec![], Side::Center, &WINDOW_MOTION),
         };
-        let text = match page {
+        let mut text = match page {
             Page::Menu(menu) => menu.text(),
             Page::Options(options) => options.text(buttons),
             Page::Window(_) => vec![],
         };
+        if let Page::Options(options) = page
+            && let Some(demonstration) = &options.demonstration
+        {
+            sprites.extend(demonstration.sprites(display, size));
+            text.extend(demonstration.text(display.is_some(), &width));
+        }
         add(&mut layers, sprites, text, side, moment.pose(motion));
     }
     if let Some((dialog, pose, answered_for)) = motion.dialog() {

@@ -263,6 +263,7 @@ impl ModeMenu {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         }
     }
 

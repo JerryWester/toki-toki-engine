@@ -537,6 +537,7 @@ mod tests {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         }))
     }
 

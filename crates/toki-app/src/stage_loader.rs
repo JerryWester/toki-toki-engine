@@ -88,8 +88,8 @@ use crate::select::Fighter;
 use crate::select::{Details, Roster, SelectNames};
 use crate::sound_loader::{self, voice_language};
 
-const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
-const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
+pub const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
+pub const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
 
 /// Who fights when nobody was chosen: Goku and Vegeta.
 pub fn default_fighters() -> Vec<Fighter> {
@@ -168,7 +168,7 @@ pub struct Created {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn created(fighters: &[Fighter], wardrobe: &Wardrobe) -> Vec<(u32, Created)> {
+pub fn created(fighters: &[Fighter], wardrobe: &Wardrobe) -> Vec<(u32, Created)> {
     let created = |(id, fighter): (u32, &Fighter)| {
         let character = fighter.created.as_ref()?;
         let created = Created {
@@ -220,7 +220,7 @@ pub struct CameraFiles {
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    const PATHS: [&str; 5] = [
+    pub const PATHS: [&str; 5] = [
         CAMERA_PATH,
         CHARA_SPEC_PATH,
         CHARA_MODEL_PATH,
@@ -228,7 +228,7 @@ impl CameraFiles {
         BATTLE_SETTING_PATH,
     ];
 
-    fn new(files: [Result<Vec<u8>, String>; 5]) -> Option<Self> {
+    pub fn new(files: [Result<Vec<u8>, String>; 5]) -> Option<Self> {
         let load = || {
             let [table, chara_spec, chara_model, levels, setting] = files;
             Ok::<_, String>(Self {
@@ -352,7 +352,7 @@ impl AiFiles {
 }
 
 /// In the order of [`power_up::PATHS`].
-fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<PowerUps>> {
+pub fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<PowerUps>> {
     let load = || PowerUps::parse(&list?, &items?).map_err(|e| format!("{POWER_UP_PATH}: {e}"));
     load()
         .inspect_err(|e| log::warn!("skills give no buffs: {e}"))
@@ -396,27 +396,29 @@ fn super_souls(
 }
 
 /// Which skills each costume has.
-struct SkillList<'a> {
+pub struct SkillList {
     list: CustomSkillFile,
-    chara_model: &'a [u8],
+    chara_model: Vec<u8>,
 }
 
-impl<'a> SkillList<'a> {
-    fn new(list: Result<Vec<u8>, String>, chara_model: &'a [u8]) -> Option<Self> {
+impl SkillList {
+    pub fn new(list: Result<Vec<u8>, String>, chara_model: &[u8]) -> Option<Self> {
         let load = || {
             Ok::<_, String>(Self {
                 list: CustomSkillFile::parse(&list?)
                     .map_err(|e| format!("{CUSTOM_SKILL_PATH}: {e}"))?,
-                chara_model,
+                chara_model: chara_model.to_vec(),
             })
         };
         load().inspect_err(|e| log::warn!("no skills: {e}")).ok()
     }
 
     fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, fighter: &Fighter) {
-        let (models, preset) = (self.chara_model, fighter.preset as i16);
+        let (models, preset) = (&self.chara_model, fighter.preset as i16);
         let mut others = fighter.others.clone();
-        others.ids = fighter.outfit().map(|outfit| outfit.skills);
+        if let Some(outfit) = fighter.outfit() {
+            others.ids = Some(outfit.skills);
+        }
         if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &others) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
@@ -427,8 +429,8 @@ impl<'a> SkillList<'a> {
     fn forms_of(&self, chara: &CharaDef) -> Vec<((i16, FormCharaRef), String, String)> {
         let forms = chara.form_chara_refs().into_iter();
         let found = forms.filter_map(|form| {
-            let code = chara_model_code(self.chara_model, form.1.chara).ok()??;
-            let bcs = CharaFiles::find(self.chara_model, &code).bcs;
+            let code = chara_model_code(&self.chara_model, form.1.chara).ok()??;
+            let bcs = CharaFiles::find(&self.chara_model, &code).bcs;
             Some((form, code, bcs))
         });
         found.collect()
@@ -445,7 +447,7 @@ impl<'a> SkillList<'a> {
         let bcs = bcs.and_then(|b| Bcs::parse(&b).map_err(|e| e.to_string()));
         let added = bcs.and_then(|bcs| {
             chara
-                .add_form_chara(toc, &self.list, self.chara_model, form, code, &bcs)
+                .add_form_chara(toc, &self.list, &self.chara_model, form, code, &bcs)
                 .map_err(|e| e.to_string())
         });
         match added {
@@ -597,14 +599,14 @@ fn gauge_art(cpk: &Archive) -> Option<GaugeArt> {
 }
 
 /// What [`collect_vfx_targets`] finds.
-struct VfxTargets {
+pub struct VfxTargets {
     /// Bank and id of each package, and its `.eepk`.
-    packages: Vec<((i16, i32), String)>,
-    stage_vfx_id: i32,
+    pub packages: Vec<((i16, i32), String)>,
+    pub stage_vfx_id: i32,
     /// [`BattleBundle::fighter_vfx`].
-    fighters: Vec<(u32, Option<i16>, u32, u32, i32)>,
+    pub fighters: Vec<(u32, Option<i16>, u32, u32, i32)>,
     /// [`BattleBundle::skill_vfx`].
-    skills: Vec<(i32, (i16, i32))>,
+    pub skills: Vec<(i32, (i16, i32))>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -734,9 +736,9 @@ fn add_portraits(
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
 /// active stage `BG_*` and what its objects show, any character `.eepk` listed in
 /// `vfx_spec.ers`, and those of the skills).
-fn collect_vfx_targets(
+pub fn collect_vfx_targets(
     ers: Option<&ErsFile>,
-    stage: &StageAsset,
+    stage: Option<&StageAsset>,
     characters: &[(u32, CharaAsset)],
     camera: Option<&CameraFiles>,
 ) -> VfxTargets {
@@ -754,15 +756,18 @@ fn collect_vfx_targets(
     targets.push(((0, 1), aura_path));
 
     let mut stage_vfx_id = -1i32;
-    if let Some(entry) = ers.and_then(|e| e.find_by_name(1, &stage.code)) {
+    if let Some(stage) = stage
+        && let Some(entry) = ers.and_then(|e| e.find_by_name(1, &stage.code))
+    {
         stage_vfx_id = entry.id as i32;
         targets.push(((1, stage_vfx_id), entry.cpk_path()));
     }
     // What the objects of the stage show: mist, spray, fireflies.
-    for stage_effect in &stage.effects {
+    let stage_effects = stage.map_or(&[][..], |stage| &stage.effects);
+    for stage_effect in stage_effects {
         let entry = ers.and_then(|e| match stage_effect.effect.package {
             Some(id) => e.find(STAGE_OBJECT_BANK as usize, id),
-            None => e.find_by_name(STAGE_OBJECT_BANK as usize, &stage.code),
+            None => e.find_by_name(STAGE_OBJECT_BANK as usize, &stage?.code),
         });
         let Some(entry) = entry else {
             continue;
@@ -897,7 +902,7 @@ pub struct StageSetup {
     pub camera: CameraStage,
 }
 
-fn prepare(asset: &StageAsset) -> StageSetup {
+pub fn prepare(asset: &StageAsset) -> StageSetup {
     let solid = asset
         .collision
         .triangles
@@ -1059,7 +1064,7 @@ pub fn load_battle_from_cpk(
                 Some(art)
             });
             let stage = joined(stage)?;
-            let vfx = collect_vfx_targets(ers.as_ref(), &stage, characters, camera);
+            let vfx = collect_vfx_targets(ers.as_ref(), Some(&stage), characters, camera);
             let load = |(key, path): &((i16, i32), String)| load_vfx_package(cpk, *key, path);
             let (setup, packages) = std::thread::scope(|scope| {
                 let setup = scope.spawn(|| prepare(&stage));
@@ -1118,7 +1123,7 @@ fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
+pub fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
     use toki_formats::fmp::Fmp;
     use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
 
@@ -1152,7 +1157,10 @@ fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
 
 /// Reads files that all have to be there.
 #[cfg(not(target_arch = "wasm32"))]
-fn required_files(cpk: &Archive, paths: Vec<String>) -> Result<HashMap<String, Vec<u8>>, String> {
+pub fn required_files(
+    cpk: &Archive,
+    paths: Vec<String>,
+) -> Result<HashMap<String, Vec<u8>>, String> {
     let files = cpk.read_all(paths).into_iter();
     files
         .map(|(path, file)| match file {
@@ -1162,9 +1170,41 @@ fn required_files(cpk: &Archive, paths: Vec<String>) -> Result<HashMap<String, V
         .collect()
 }
 
+/// Lists the files of a fighter and its skills. None if it is not there.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_fighter(
+    cpk: &Archive,
+    models: &[u8],
+    skills: Option<&SkillList>,
+    wardrobe: &Wardrobe,
+    fighter: &Fighter,
+) -> Option<CharaDef> {
+    let (code, costume) = (fighter.code.as_str(), fighter.costume);
+    let files = CharaFiles::find(models, code);
+    let bcs_path = files.bcs.clone();
+    let bcs = cpk.read(&bcs_path).and_then(|b| Ok(Bcs::parse(&b)?));
+    let bcs = bcs.inspect_err(|e| log::warn!("{bcs_path}: {e}")).ok()?;
+    let def = match fighter.look(wardrobe) {
+        Some(look) => CharaDef::resolve_avatar(&cpk.toc, code, files, &look, &bcs),
+        None => CharaDef::resolve(&cpk.toc, code, files, costume, &bcs),
+    };
+    let Some(mut def) = def else {
+        log::warn!("Character {code}_{costume:03} not found in CPK");
+        return None;
+    };
+    if let Some(skills) = skills {
+        skills.add_to(&mut def, &cpk.toc, &bcs, fighter);
+        for (form, code, path) in skills.forms_of(&def) {
+            let bcs = cpk.read(&path).map_err(|e| e.to_string());
+            skills.add_form(&mut def, &cpk.toc, form, &code, bcs);
+        }
+    }
+    Some(def)
+}
+
 /// The fighters with their number. Leaves out those that cannot be built.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_characters(
+pub fn load_characters(
     cpk: &Archive,
     ui_cpk: Option<&Archive>,
     wardrobe: &Wardrobe,
@@ -1178,29 +1218,9 @@ fn load_characters(
     let skill_names = ui_cpk.map(skill_names).unwrap_or_default();
     let load = |fighter: &Fighter| {
         let (code, costume) = (fighter.code.as_str(), fighter.costume);
-        let files = CharaFiles::find(&models, code);
-        let bcs_path = files.bcs.clone();
-        let bcs = match cpk.read(&bcs_path).and_then(|b| Ok(Bcs::parse(&b)?)) {
-            Ok(bcs) => bcs,
-            Err(err) => {
-                log::warn!("{bcs_path}: {err}");
-                return Ok(None);
-            }
-        };
-        let def = match fighter.look(wardrobe) {
-            Some(look) => CharaDef::resolve_avatar(&cpk.toc, code, files, &look, &bcs),
-            None => CharaDef::resolve(&cpk.toc, code, files, costume, &bcs),
-        };
-        let Some(mut def) = def else {
-            log::warn!("Character {code}_{costume:03} not found in CPK");
+        let Some(def) = resolve_fighter(cpk, &models, skills.as_ref(), wardrobe, fighter) else {
             return Ok(None);
         };
-        if let Some(skills) = &skills {
-            skills.add_to(&mut def, &cpk.toc, &bcs, fighter);
-            for (form, code, path) in skills.forms_of(&def) {
-                skills.add_form(&mut def, &cpk.toc, form, &code, read(&path));
-            }
-        }
         let files = required_files(cpk, def.required_paths())?;
         match build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice)) {
             Ok(mut asset) => {
@@ -1219,7 +1239,7 @@ fn load_characters(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_vfx_package(cpk: &Archive, key: (i16, i32), path: &str) -> Option<VfxPackageAsset> {
+pub fn load_vfx_package(cpk: &Archive, key: (i16, i32), path: &str) -> Option<VfxPackageAsset> {
     let Ok(eepk) = cpk.read(path) else {
         log::warn!("VFX package not found: {path}");
         return None;
@@ -1607,7 +1627,7 @@ pub async fn load_battle_from_web_file(
         .await
         .ok()
         .and_then(|b| Spm::parse(&b).ok());
-    let vfx = collect_vfx_targets(ers.as_ref(), &stage, &characters, camera.as_ref());
+    let vfx = collect_vfx_targets(ers.as_ref(), Some(&stage), &characters, camera.as_ref());
     let mut vfx_packages = Vec::new();
     for (key, eepk_path) in vfx.packages {
         let Ok(eepk_bytes) = read_web_entry(file, &toc, &eepk_path).await else {

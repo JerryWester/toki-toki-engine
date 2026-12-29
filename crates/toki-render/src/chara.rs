@@ -372,6 +372,17 @@ struct AnimBanks {
 }
 
 impl AnimBanks {
+    /// [`Self::skills`] of a character.
+    fn of_skills(
+        asset: &CharaAsset,
+    ) -> [Option<(Arc<Ean>, AnimationSequencer)>; toki_formats::skill::SLOT_COUNT] {
+        std::array::from_fn(|slot| {
+            let ean = asset.skills[slot].as_ref()?.ean.clone()?;
+            let sequencer = AnimationSequencer::new(&ean);
+            Some((Arc::new(ean), sequencer))
+        })
+    }
+
     /// An animation bank and its player.
     fn bank(&mut self, ean_type: i16, borrowed: bool) -> Option<(&Ean, &mut AnimationSequencer)> {
         match ean_type {
@@ -441,7 +452,69 @@ pub struct CharaGpu {
     _buffers: Vec<wgpu::Buffer>,
 }
 
+/// [`CharaGpu::wardrobe`] and [`CharaGpu::others`].
+type Forms = (Vec<(Option<u32>, CharaGpu)>, Vec<(Option<i16>, CharaGpu)>);
+
 impl CharaGpu {
+    /// Uploads what the skills of a character turn it into.
+    fn forms_of(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &CharaPipeline,
+        asset: &CharaAsset,
+        mut game_shaders: Option<&mut GameShaderCache>,
+        environment_toon: Option<&DdsImage>,
+        dyn_toon_light: Option<&DdsImage>,
+    ) -> Forms {
+        let mut upload = |asset: &CharaAsset| {
+            Self::new(
+                device,
+                queue,
+                shared,
+                asset,
+                game_shaders.as_deref_mut(),
+                environment_toon,
+                dyn_toon_light,
+            )
+        };
+        let forms = asset.forms.iter();
+        let forms = forms
+            .map(|(set, form)| (Some(*set), upload(form)))
+            .collect();
+        let charas = asset.form_charas.iter();
+        let charas = charas.map(|(stage, chara)| (Some(*stage), upload(chara)));
+        (forms, charas.collect())
+    }
+
+    /// Turns it back into itself, with the skills of `asset` in the place of
+    /// those it had. Its model stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_skills(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &CharaPipeline,
+        asset: &CharaAsset,
+        game_shaders: Option<&mut GameShaderCache>,
+        environment_toon: Option<&DdsImage>,
+        dyn_toon_light: Option<&DdsImage>,
+    ) {
+        self.become_chara(None);
+        self.wear(None);
+        self.set_toon_table(device, queue, None);
+        (self.wardrobe, self.others) = Self::forms_of(
+            device,
+            queue,
+            shared,
+            asset,
+            game_shaders,
+            environment_toon,
+            dyn_toon_light,
+        );
+        self.banks.skills = AnimBanks::of_skills(asset);
+        self.action_clip = None;
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -451,34 +524,16 @@ impl CharaGpu {
         environment_toon: Option<&DdsImage>,
         dyn_toon_light: Option<&DdsImage>,
     ) -> Self {
-        let mut wardrobe = Vec::with_capacity(asset.forms.len());
-        for (set, form) in &asset.forms {
-            let shaders = game_shaders.as_deref_mut();
-            let form = Self::new(
-                device,
-                queue,
-                shared,
-                form,
-                shaders,
-                environment_toon,
-                dyn_toon_light,
-            );
-            wardrobe.push((Some(*set), form));
-        }
-        let mut others = Vec::with_capacity(asset.form_charas.len());
-        for (stage, chara) in &asset.form_charas {
-            let shaders = game_shaders.as_deref_mut();
-            let chara = Self::new(
-                device,
-                queue,
-                shared,
-                chara,
-                shaders,
-                environment_toon,
-                dyn_toon_light,
-            );
-            others.push((Some(*stage), chara));
-        }
+        let shaders = game_shaders.as_deref_mut();
+        let (wardrobe, others) = Self::forms_of(
+            device,
+            queue,
+            shared,
+            asset,
+            shaders,
+            environment_toon,
+            dyn_toon_light,
+        );
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
             model: identity,
@@ -732,11 +787,7 @@ impl CharaGpu {
         });
         let cmn_ean = asset.cmn_ean.clone();
         let cmn_sequencer = cmn_ean.as_ref().map(AnimationSequencer::new);
-        let skills = std::array::from_fn(|slot| {
-            let ean = asset.skills[slot].as_ref()?.ean.clone()?;
-            let sequencer = AnimationSequencer::new(&ean);
-            Some((Arc::new(ean), sequencer))
-        });
+        let skills = AnimBanks::of_skills(asset);
         let blender = AnimLayerBlender::new(&asset.skeleton);
         let has_bone = |name: &str| asset.skeleton.find_bone_index(name).is_some();
         let tail = asset

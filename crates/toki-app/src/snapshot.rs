@@ -8,13 +8,16 @@
 //! would play.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glam::Vec3;
+use toki_formats::avatar::Race;
 use toki_formats::excac::Character;
 use toki_formats::png;
-use toki_formats::skill::OtherSkills;
+use toki_formats::skill::{AWOKEN_SLOT, OtherSkills, SLOT_COUNT};
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
+use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
 use toki_sim::{
@@ -26,6 +29,7 @@ use winit::keyboard::KeyCode;
 use crate::catalog::Catalog;
 use crate::characters::Characters;
 use crate::creator::Creator;
+use crate::demonstration::{self, DemonstrationLoader, Wish};
 use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
@@ -57,7 +61,10 @@ shows the character and stage select instead, after these presses: as above, q a
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select and the options behind it, with presses as in --menu.
 --creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
---menu, and q and e for LB and RB. TEXT in brackets is typed.
+--menu, and q and e for LB and RB. TEXT in brackets is typed. With --ticks, there is a picture for each of these ticks
+after a skill was selected, out_N_TICK.png.
+       toki-battle-snap <data.cpk> <out.csv> --skills RACE
+tries how each skill of a race (HUM, HUF, SYM, ...) is demonstrated in that menu, without pictures.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights, CODE:COSTUME:PRESET another of its skill sets, and
 FILE.excac:PRESET a created character. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
@@ -88,6 +95,8 @@ struct Options {
     modes: Vec<(Vec<Press>, u32)>,
     /// The same for the menu for created characters, as they were typed.
     creators: Vec<String>,
+    /// Tries the skills of all created characters of this race.
+    race: Option<Race>,
     /// The select screens of a quick match.
     is_quick: bool,
     /// The same for the character and stage select.
@@ -210,6 +219,8 @@ fn picture_creators(o: &Options) -> Result<(), Error> {
     } = open_menus(o)?;
     let catalog = catalog.ok_or("no created characters")?;
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let mut demonstrations: Option<DemonstrationLoader> = None;
+    let mut display: Option<Display> = None;
     let mut seconds = 0.0;
     let mut run = |renderer: &mut Renderer, page: Option<Page>, frames: u32| {
         for _ in 0..=frames {
@@ -248,10 +259,145 @@ fn picture_creators(o: &Options) -> Result<(), Error> {
             run(&mut renderer, Some(creator.view()), 6);
             renderer.render_picture(&world, &camera, 0)?;
         }
+        if let Some(wish) = creator.demonstrated().filter(|_| !o.ticks.is_empty()) {
+            let demonstrations = match &mut demonstrations {
+                Some(loader) => loader,
+                None => demonstrations.insert(DemonstrationLoader::open(o.cpk.as_ref())?),
+            };
+            let start = std::time::Instant::now();
+            let loaded = demonstrations.load(wish)?;
+            let read = start.elapsed();
+            let display = display.get_or_insert_with(|| Display::new(&renderer));
+            let mut play = display.with(&mut renderer, |renderer| loaded.upload(renderer));
+            log::info!(
+                "skill read in {read:.1?}, ready after {:.1?}",
+                start.elapsed()
+            );
+            let last = o.ticks.iter().max().copied().unwrap_or_default();
+            for tick in 0..=last {
+                let is_wanted = o.ticks.contains(&tick);
+                if is_wanted || tick % 4 == 0 {
+                    display.draw(&mut renderer, &play.world, play.camera());
+                }
+                if is_wanted {
+                    run(&mut renderer, Some(creator.view()), 1);
+                    let picture = renderer.render_picture(&world, &camera, 0)?;
+                    let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
+                    let path = format!("{stem}_{i}_{tick}.png");
+                    std::fs::write(&path, png::encode(o.size.0, o.size.1, &picture))?;
+                    log::info!("wrote {path}");
+                }
+                play.tick();
+                display.with(&mut renderer, |renderer| {
+                    renderer.note_vfx_tick(&play.world)
+                });
+            }
+            renderer.show_display(None);
+            continue;
+        }
         let picture = renderer.render_picture(&world, &camera, 0)?;
         save_picture(o, i, &picture)?;
     }
     Ok(())
+}
+
+/// Says for each skill of a race what its demonstration shows.
+fn try_skills(o: &Options, race: Race) -> Result<(), Error> {
+    const THREADS: usize = 3;
+    /// Ticks that a skill can take.
+    const LONGEST: u32 = 900;
+    let catalog = stage_loader::load_select_from_cpk(o.cpk.as_ref())?.catalog;
+    let catalog = catalog.ok_or("no created characters")?;
+    let user = Fighter::created(Arc::new(catalog.fresh("Test", race)), 0);
+    let user = demonstration::with_skills(&user, [-1; SLOT_COUNT]);
+    let slots = [0, 4, 6, AWOKEN_SLOT].into_iter();
+    let skills: Vec<_> = slots
+        .flat_map(|slot| {
+            catalog
+                .skills(race, slot)
+                .into_iter()
+                .map(move |s| (slot, s))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<Vec<(usize, String)>, String> {
+        let mut loader = DemonstrationLoader::open(o.cpk.as_ref())?;
+        let mut lines = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some((slot, skill)) = skills.get(index) else {
+                return Ok(lines);
+            };
+            let wish = Wish {
+                user: user.clone(),
+                slot: *slot,
+                skill: skill.id as i16,
+            };
+            let start = std::time::Instant::now();
+            let found = match loader.load(wish) {
+                Ok(loaded) => {
+                    let read = start.elapsed().as_millis();
+                    let way = loaded.play.way;
+                    format!("{},{read},{way}", try_skill(loaded.play, LONGEST))
+                }
+                Err(e) => format!("failed: {e}"),
+            };
+            lines.push((
+                index,
+                format!("{slot},{},{:?},{found}\n", skill.id, skill.name),
+            ));
+        }
+    };
+    let lines = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(work)).collect();
+        let lines = threads.into_iter().map(|t| t.join().expect("no panic"));
+        lines.collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut lines = lines.concat();
+    lines.sort_unstable();
+    let head = "slot,id,name,start,hits,damage,first_hit,last_hit,end,form,widest,read_ms,way\n";
+    let lines: String = lines.into_iter().map(|(_, line)| line).collect();
+    std::fs::write(&o.out, format!("{head}{lines}"))?;
+    Ok(())
+}
+
+/// The ticks of the first action of the skill, of the hits, and of the end,
+/// with how far the camera went.
+fn try_skill(mut play: demonstration::Play, longest: u32) -> String {
+    let (mut start, mut end, mut hits, mut damage) = (None, 0, Vec::new(), 0.0);
+    let (mut form, mut widest) = (None, 0.0f32);
+    for tick in 0..longest {
+        play.tick();
+        let [user, foe] = &play.world.fighters[..] else {
+            continue;
+        };
+        if user.mob_action.is_active() && user.mob_action.active_skill_slot() >= 0 {
+            start.get_or_insert(tick);
+            end = tick;
+        }
+        if !play.world.shots.is_empty() {
+            end = tick;
+        }
+        for hit in play.world.resolved_hits.iter().filter(|h| h.victim == 1) {
+            hits.push(tick);
+            damage += hit.damage;
+        }
+        form = form.or(user.form().map(|form| form.kind()));
+        widest = widest.max(user.position.distance(foe.position));
+        // Nothing happens any more.
+        if tick > end + 120 && tick > hits.last().map_or(0, |h| h + 60) && tick > 120 {
+            break;
+        }
+    }
+    let number = |tick: Option<u32>| tick.map_or(String::new(), |t| t.to_string());
+    format!(
+        "{},{},{damage:.0},{},{},{end},{},{widest:.0}",
+        number(start),
+        hits.len(),
+        number(hits.first().copied()),
+        number(hits.last().copied()),
+        form.map_or(String::new(), |f| f.to_string()),
+    )
 }
 
 /// Saves pictures of the select screens.
@@ -403,6 +549,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         menus: Vec::new(),
         modes: Vec::new(),
         creators: Vec::new(),
+        race: None,
         is_quick: false,
         selects: Vec::new(),
     };
@@ -438,6 +585,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, menu_press);
                 o.modes = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
+            "--skills" => {
+                let race = Race::from_code(&value);
+                o.race = Some(race.ok_or("no such race")?);
+            }
             "--creator" => o.creators = value.split(',').map(str::to_owned).collect(),
             "--select" | "--quick" => {
                 o.is_quick = arg == "--quick";
@@ -456,6 +607,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         o.modes.is_empty(),
         o.creators.is_empty(),
     ];
+    if o.race.is_some() {
+        return Ok(o);
+    }
     let has_pictures = !(o.ticks.is_empty() && menus == [true; 3]);
     if !has_pictures || o.view.is_none() && (eye.is_some() || look.is_some()) {
         return Err(USAGE.into());
@@ -596,6 +750,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     if !o.creators.is_empty() {
         return picture_creators(&o);
+    }
+    if let Some(race) = o.race {
+        return try_skills(&o, race);
     }
     let mut o = o;
     if let Some(player) = o.fighters.first_mut() {

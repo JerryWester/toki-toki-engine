@@ -489,7 +489,7 @@ impl Catalog {
             part_colors: (0..6).map(group).collect(),
             ..Bcs::default()
         };
-        let soul = |(id, name): (usize, &str)| Entry {
+        let entry = |(id, name): (usize, &str)| Entry {
             id: id as i32,
             name: name.to_owned(),
             info: String::new(),
@@ -499,8 +499,13 @@ impl Catalog {
             bcs: vec![Some(Arc::new(bcs)); 8],
             wardrobe: Wardrobe::default(),
             clothes: vec![HashMap::new(); 5],
-            skills: Default::default(),
-            super_souls: names.into_iter().enumerate().map(soul).collect(),
+            skills: [
+                vec![(!0, entry((3, "Kamehameha"))), (!0, entry((8, "Masenko")))],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            super_souls: names.into_iter().enumerate().map(entry).collect(),
             first_skills: vec![[-1; 9]; 8],
             chart_files: Default::default(),
             owned: OwnedDlc::default(),

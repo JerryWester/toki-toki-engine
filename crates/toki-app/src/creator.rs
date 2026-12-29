@@ -21,8 +21,8 @@ use toki_formats::skill::AWOKEN_SLOT;
 use toki_render::color_mix::{HSV_ENDS, hsv_of_rgb, rgb_of_hsv};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{
-    Answer, CODE_ROW, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Palette, Pushed, Row,
-    Search, Target, Value,
+    Answer, CODE_ROW, Demonstration, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Palette,
+    Pushed, Row, Search, Target, Value,
 };
 use toki_render::stat_chart::ChartValues;
 use toki_render::title::CREATE_CHARACTER;
@@ -32,6 +32,7 @@ use winit::keyboard::KeyCode;
 
 use crate::catalog::{Catalog, Entry};
 use crate::characters::{Characters, Saved};
+use crate::demonstration::Wish;
 use crate::pause::{PadInput, Press};
 use crate::select::Fighter;
 
@@ -129,6 +130,7 @@ enum What {
 }
 
 /// One of the things that a row can have.
+#[derive(Clone)]
 struct Pick {
     value: i32,
     label: String,
@@ -568,6 +570,41 @@ impl Creator {
         self.shown.as_ref()
     }
 
+    /// The skill to demonstrate: the one that is selected on the open page or
+    /// in the open list.
+    pub fn demonstrated(&self) -> Option<Wish> {
+        let (slot, _) = self.skill()?;
+        let open = self.open.as_ref()?;
+        let skill = Self::now(open, What::Skill(slot));
+        Some(Wish {
+            user: self.shown.clone()?,
+            slot,
+            skill: skill as i16,
+        })
+    }
+
+    /// Its slot, name and description.
+    fn skill(&self) -> Option<(usize, Demonstration)> {
+        let open = self.open.as_ref()?;
+        let (what, pick) = match &open.list {
+            Some(list) => (list.what, list.picked()?.clone()),
+            None => {
+                let what = self.what(open);
+                let now = Self::now(open, what);
+                let picks = matches!(what, What::Skill(_)).then(|| self.picks(open, what));
+                (what, picks?.into_iter().find(|pick| pick.value == now)?)
+            }
+        };
+        let What::Skill(slot) = what else {
+            return None;
+        };
+        let demonstration = Demonstration {
+            name: pick.label,
+            description: pick.info,
+        };
+        (pick.value != NONE).then_some((slot, demonstration))
+    }
+
     /// Whether the camera shows the face from near.
     pub fn is_on_face(&self) -> bool {
         self.open.as_ref().is_some_and(|open| match &open.list {
@@ -997,6 +1034,7 @@ impl Creator {
             chart: self.chart(),
             palette: None,
             search: None,
+            demonstration: self.skill().map(|(_, demonstration)| demonstration),
         };
         let row = |label: String, value| Row {
             label,
@@ -1021,10 +1059,14 @@ impl Creator {
             };
         };
         if let Some(list) = open.list.as_ref().filter(|list| !list.is_palette()) {
+            let is_skill = matches!(list.what, What::Skill(_));
             let info = match list.picked() {
                 _ if list.is_searching && !list.found.is_empty() => SEARCHING.into(),
                 None => NO_MATCH.into(),
-                Some(picked) if picked.info.is_empty() => Name::from(list.what.description()),
+                // The panel beside the list says what a skill does.
+                Some(picked) if picked.info.is_empty() || is_skill => {
+                    Name::from(list.what.description())
+                }
                 Some(picked) => picked.info.clone().into(),
             };
             let before = Self::get(&list.before.0, list.before.1, list.what);
@@ -1142,7 +1184,7 @@ impl Creator {
     /// The line under the page: what a skill or a Super Soul does, or what the
     /// row is for.
     fn explain(&self, open: &Open, what: What) -> Name {
-        if matches!(what, What::Skill(_) | What::SuperSoul) {
+        if what == What::SuperSoul {
             let now = Self::now(open, what);
             let picks = self.picks(open, what);
             let picked = picks.into_iter().find(|pick| pick.value == now);
@@ -2226,6 +2268,24 @@ mod tests {
     fn click(creator: &mut Creator, place: [f32; 2]) {
         creator.click_at(MouseButton::Left, place, SIZE, None);
         creator.release();
+    }
+
+    #[test]
+    fn the_selected_skill_is_demonstrated() {
+        let mut c = creator(Tab::Skills);
+        let wish = |c: &Creator| c.demonstrated().map(|wish| (wish.slot, wish.skill));
+        press(&mut c, &[Press::Down]);
+        // The first super is empty.
+        assert_eq!(wish(&c), None);
+        // Whatever is selected in the list, before it is chosen.
+        press(&mut c, &[Press::Confirm, Press::Down]);
+        assert_eq!(wish(&c), Some((0, 3)));
+        press(&mut c, &[Press::Down]);
+        assert_eq!(wish(&c), Some((0, 8)));
+        press(&mut c, &[Press::Confirm]);
+        assert_eq!(wish(&c), Some((0, 8)));
+        press(&mut c, &[Press::Down]);
+        assert_eq!(wish(&c), None);
     }
 
     #[test]

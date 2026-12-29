@@ -541,6 +541,14 @@ impl VfxSystem {
         );
     }
 
+    /// Lets go of all packages but those to `keep`. Nothing of the others may
+    /// still be active.
+    pub fn unload_packages(&mut self, keep: impl Fn((i16, i32)) -> bool) {
+        self.packages.retain(|key, _| keep(*key));
+        self.draw_cache.retain(|draw, _| keep(draw.package_key));
+        self.prepared.retain(|draw| keep(draw.key.package_key));
+    }
+
     /// Clears all active VFX instances (e.g. on stage reload or battle reset).
     pub fn clear_active(&mut self) {
         self.particles.clear();

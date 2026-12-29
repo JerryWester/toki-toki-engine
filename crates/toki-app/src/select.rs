@@ -684,6 +684,7 @@ impl SelectMenu {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         })
     }
 

@@ -159,6 +159,17 @@ const SEARCH_TEXT: f32 = 211.0;
 /// The window begins this much higher with it.
 const SEARCH_RISE: f32 = 26.0;
 
+/// The panel in which a skill is shown, the picture in it, the middles of the
+/// skill's name and of the first line below, and from one line to the next.
+const DEMONSTRATION: Rect = [800.0, 140.0, 1256.0, 588.0];
+const DISPLAY: Rect = [812.0, 152.0, 1244.0, 395.0];
+const DEMONSTRATION_COLOR: Gradient = [[0.05, 0.07, 0.16, 0.96], [0.1, 0.15, 0.3, 0.96]];
+const DISPLAY_EMPTY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const DEMONSTRATION_NAME: f32 = 417.0;
+const DEMONSTRATION_TEXT: f32 = 445.0;
+const DEMONSTRATION_LINE: f32 = 23.0;
+const DEMONSTRATION_TEXT_SIZE: f32 = 18.0;
+
 /// The mark of what is chosen in a list.
 const CHECK_PLACE: [f32; 2] = [186.0, -4.0];
 const CHECK_SIZE: f32 = 32.0;
@@ -431,6 +442,107 @@ pub struct Options {
     pub palette: Option<Palette>,
     /// What the rows of a list are searched for.
     pub search: Option<Search>,
+    /// The panel with what the selected skill does.
+    pub demonstration: Option<Demonstration>,
+}
+
+/// A panel beside the page, over the character, that shows a skill in use. The
+/// picture is a [`crate::display::Display`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Demonstration {
+    pub name: String,
+    pub description: String,
+}
+
+impl Demonstration {
+    /// How large the picture is on a screen of `size` pixels.
+    pub fn picture_size(size: (u32, u32)) -> (u32, u32) {
+        let [left, top, right, bottom] = DISPLAY;
+        let [from, to] = [[left, top], [right, bottom]].map(|c| to_screen(c, SIDE, size));
+        let length = |i: usize| ((to[i] - from[i]).round() as u32).max(1);
+        (length(0), length(1))
+    }
+
+    /// `display` is the texture of the picture, if it is there.
+    pub(crate) fn sprites(&self, display: Option<usize>, size: (u32, u32)) -> Vec<Sprite> {
+        let border = grown(DEMONSTRATION, [BORDER; 2]);
+        let mut sprites = cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], SIDE, size).to_vec();
+        sprites.extend(cut_box(
+            DEMONSTRATION,
+            PANEL_CUT,
+            DEMONSTRATION_COLOR,
+            SIDE,
+            size,
+        ));
+        let [left, top, right, bottom] = DISPLAY;
+        match display {
+            Some(texture) => {
+                let (columns, rows) =
+                    (part([left, right], [0.0, 1.0]), [(top, 0.0), (bottom, 1.0)]);
+                sprites.extend(picture(texture, &columns, &rows, SIDE, size));
+            }
+            None => sprites.extend(cut_box(DISPLAY, 0.0, [DISPLAY_EMPTY; 2], SIDE, size)),
+        }
+        sprites
+    }
+
+    /// `width` says how wide a line of a size is.
+    pub(crate) fn text(&self, has_display: bool, width: impl Fn(&str, f32) -> f32) -> Vec<HudText> {
+        let [left, top, right, bottom] = DISPLAY;
+        let room = right - left;
+        let mut text = vec![HudText {
+            max_width: Some(room),
+            ..line(
+                &self.name,
+                [left, DEMONSTRATION_NAME],
+                Align::Left,
+                TEXT_SIZE,
+                FRAME_COLOR,
+            )
+        }];
+        if !has_display {
+            let middle = [(left + right) / 2.0, (top + bottom) / 2.0];
+            text.push(line("Loading...", middle, Align::Center, TEXT_SIZE, WHITE));
+        }
+        let lines = wrapped(&self.description, room, |line| {
+            width(line, DEMONSTRATION_TEXT_SIZE)
+        });
+        for (i, words) in lines.iter().enumerate() {
+            let y = DEMONSTRATION_TEXT + i as f32 * DEMONSTRATION_LINE;
+            let place = [left, y];
+            text.push(line(
+                words,
+                place,
+                Align::Left,
+                DEMONSTRATION_TEXT_SIZE,
+                WHITE,
+            ));
+        }
+        text
+    }
+}
+
+/// Breaks a text into lines that are no wider than `room`.
+fn wrapped(text: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let longer = match line.is_empty() {
+                true => word.to_owned(),
+                false => format!("{line} {word}"),
+            };
+            if !line.is_empty() && width(&longer) > room {
+                lines.push(std::mem::replace(&mut line, word.to_owned()));
+            } else {
+                line = longer;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// How a colour is chosen.
@@ -1637,7 +1749,26 @@ mod tests {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         }
+    }
+
+    #[test]
+    fn descriptions_break_between_words() {
+        let width = |line: &str| line.len() as f32;
+        let text = "A wave of energy.\nHold the button to charge it.";
+        assert_eq!(
+            wrapped(text, 12.0, width),
+            [
+                "A wave of",
+                "energy.",
+                "Hold the",
+                "button to",
+                "charge it."
+            ]
+        );
+        assert_eq!(wrapped("Kamehameha x", 5.0, width), ["Kamehameha", "x"]);
+        assert!(wrapped("", 5.0, width).is_empty());
     }
 
     #[test]
