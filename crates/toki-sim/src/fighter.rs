@@ -93,6 +93,11 @@ pub struct Fighter {
     pub grab: GrabState,
     /// Whether the current lock-on target is in an airborne damage state (`Mob::vf57` bit `0x100000`).
     pub(crate) target_air_damage: bool,
+    /// The share of its health that the lock-on target has left.
+    pub(crate) target_health: Option<f32>,
+    /// The skills used in this battle, by slot and number
+    /// (`Core::BtlStatsRecord::GetSkills`).
+    pub(crate) used_skills: Vec<(i32, i32)>,
     /// `Mob` state machine (`Mob +0x15c0` and the share states).
     pub state: MobShareState,
     /// `Mob +0x54 & 0x10`: in the air (flying) rather than on the ground.
@@ -231,6 +236,7 @@ pub(crate) struct FighterMobView<'a> {
     to_target: Option<Vec3>,
     airborne: bool,
     heights: Heights,
+    touches_ground: bool,
     health: f32,
     max_health: f32,
     ki: f32,
@@ -247,6 +253,8 @@ pub(crate) struct FighterMobView<'a> {
     shot_just_guarded: bool,
     vanish_lock: f32,
     target_air_damage: bool,
+    target_health: Option<f32>,
+    used_skills: &'a [(i32, i32)],
     state: i32,
     /// The playing action as a share-state id (see `BacSet::share_base`).
     share_action: i32,
@@ -427,6 +435,7 @@ impl CommandMob for FighterMobView<'_> {
             airborne: self
                 .heights
                 .acts_in_air(resolved.bac_id as i32 + slot.action_base(), self.action),
+            touches_ground: self.touches_ground,
             to_target: self.to_target,
             near: params.near,
             contact: params.contact,
@@ -434,6 +443,9 @@ impl CommandMob for FighterMobView<'_> {
             hit_landed: self.hit_landed,
             hit_guarded: self.hit_guarded,
             target_air_damage: self.target_air_damage,
+            target_health: self.target_health,
+            is_used: (self.skill_of(slot))
+                .is_some_and(|skill| self.used_skills.contains(&(skill_slot, skill.number))),
             stamina_broken: self.stamina_broken,
             hit_by_skill: self.shooting.links.contains(&skill_slot),
             shot_near: self.shooting.near,
@@ -534,6 +546,8 @@ impl Fighter {
             damage: DamageState::new(id),
             grab: GrabState::default(),
             target_air_damage: false,
+            target_health: None,
+            used_skills: Vec::new(),
             state: MobShareState::default(),
             airborne: false,
             air_lock: false,
@@ -637,6 +651,7 @@ impl Fighter {
             to_target: self.to_target(),
             airborne: self.in_air(),
             heights: self.heights(),
+            touches_ground: self.altitude() <= GROUND_CONTACT,
             health: self.health,
             max_health: self.max_health,
             ki: self.ki,
@@ -653,6 +668,8 @@ impl Fighter {
             shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
+            target_health: self.target_health,
+            used_skills: &self.used_skills,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -744,6 +761,7 @@ impl Fighter {
             to_target: self.to_target(),
             airborne: self.in_air(),
             heights: self.heights(),
+            touches_ground: self.altitude() <= GROUND_CONTACT,
             health: self.health,
             max_health: self.max_health,
             ki: self.ki,
@@ -760,6 +778,8 @@ impl Fighter {
             shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
+            target_health: self.target_health,
+            used_skills: &self.used_skills,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
@@ -1080,6 +1100,8 @@ impl Checksum for Fighter {
             damage,
             grab,
             target_air_damage,
+            target_health,
+            used_skills,
             state,
             airborne,
             air_lock,
@@ -1153,6 +1175,11 @@ impl Checksum for Fighter {
         damage.checksum(h);
         grab.checksum(h);
         target_air_damage.checksum(h);
+        target_health.checksum(h);
+        for (slot, number) in used_skills {
+            slot.checksum(h);
+            number.checksum(h);
+        }
         state.checksum(h);
         airborne.checksum(h);
         air_lock.checksum(h);

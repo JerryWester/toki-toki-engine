@@ -555,6 +555,8 @@ impl Fighter {
         const SET_HEAVY_MASS: u16 = 0x21;
         /// No hits until this many frames after the item's start.
         const INVINCIBLE: u16 = 0x37;
+        /// Tells the shots of a skill to go on.
+        const SHOT_TIME: u16 = 0x26;
         /// Damage in percent of full health. A negative one cannot knock out.
         const HEALTH_PERCENT: u16 = 0x44;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
@@ -603,6 +605,7 @@ impl Fighter {
                     self.damage.set_invincible(left);
                 }
             }
+            SHOT_TIME if starting => self.request_shot_time(&item.params),
             HEALTH_PERCENT if starting => {
                 let amount = self.max_health * item.params[0] * 0.01;
                 if amount < 0.0 {
@@ -651,6 +654,8 @@ impl Fighter {
     fn run_air_flags(&mut self, item: &BacTargetColFlags, trigger: Trigger) {
         let on = matches!(trigger, Trigger::Enter | Trigger::Stay);
         if item.flags & air_flags::HOLD != 0 {
+            // A body that is let go high up stays in the air.
+            self.airborne |= self.air_lock && !on && self.altitude() > GROUND_CONTACT;
             self.air_lock = on;
         }
         if item.flags & air_flags::AIRBORNE != 0 {
@@ -1335,6 +1340,26 @@ mod tests {
         set.slots[slot::CMN] = Some(demo_cmn_bac());
         assert_eq!(set.resolve(7), Some((slot::CMN, 7)));
         assert_eq!(set.resolve(8), Some((slot::CHARA, 8)));
+    }
+
+    #[test]
+    fn a_body_that_is_let_go_high_up_stays_in_the_air() {
+        let airborne_after = |height: f32| {
+            let mut f = attacker(vec![BacTypeItems::TargetColFlags(vec![
+                BacTargetColFlags {
+                    hdr: hdr(0, 3),
+                    flags: air_flags::HOLD,
+                },
+            ])]);
+            f.position.y += height;
+            for _ in 0..5 {
+                step(&mut f, Vec3::Z.into());
+            }
+            assert!(!f.air_lock);
+            f.airborne
+        };
+        assert!(airborne_after(5.0));
+        assert!(!airborne_after(0.0));
     }
 
     /// Runs a tracking item for ten ticks on a fighter facing +Z.

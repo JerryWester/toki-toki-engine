@@ -342,6 +342,12 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
             })
             .collect();
+        let target_healths: Vec<Option<f32>> = (0..self.fighters.len())
+            .map(|i| {
+                let target = &self.fighters[self.lock_target_of(i)?];
+                Some(target.health / target.max_health)
+            })
+            .collect();
         let soul_targets: Vec<_> = (0..self.fighters.len())
             .map(|i| self.soul_target_of(i))
             .collect();
@@ -364,6 +370,7 @@ impl BattleWorld {
             fighter.tick_imposed();
             fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
+            fighter.target_health = target_healths[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
             let from = fighter.position;

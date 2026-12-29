@@ -471,6 +471,8 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
 /// The `Mob` facts [`activator_conditions_allow`] reads.
 pub(crate) struct ActivatorContext {
     pub airborne: bool,
+    /// `Mob::IsTouchingGround`.
+    pub touches_ground: bool,
     /// From this fighter to its lock-on target.
     pub to_target: Option<Vec3>,
     /// The character's close range and touching range
@@ -485,6 +487,10 @@ pub(crate) struct ActivatorContext {
     pub hit_guarded: bool,
     /// Target is currently in an airborne damage state (`Mob::vf57` bit `0x100000`).
     pub target_air_damage: bool,
+    /// The share of its health that the target has left, if there is one.
+    pub target_health: Option<f32>,
+    /// The skill of the entry has been used in this battle.
+    pub is_used: bool,
     /// Fighter is currently stamina-broken (`Mob::Func0CFFE0`, bit `0x2000000`).
     pub stamina_broken: bool,
     /// The skill's hits landed or were held off in this action (`Mob +0x1d40`).
@@ -508,25 +514,37 @@ pub(crate) struct ActivatorContext {
 
 /// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
 /// entry's `+0x18` mask (XV2-Tools' `PrimaryActivatorConditions`) must
-/// hold. Evaluates ground/air (`0x1`/`0x2`), attack hit/blocked (`0x8`/`0x10`),
+/// hold. Evaluates ground/air (`0x1`/`0x2`), feet on the ground (`0x4`/`0x40000`), attack hit/blocked (`0x8`/`0x10`),
 /// target distance (`0x20`/`0x40`/`0x80000`), base vs transformed (`0x80`/`0x100`),
 /// target airborne damage (`0x100000`), lock target (`0x400000`), and not
 /// stamina-broken (`0x2000000`). Of counters: a hit (`0x1000`) or a blow
 /// (`0x10000`) held off by the action's armour. Of projectiles: ki blasts ready (`0x200`), a
 /// shot caught (`0x20000`), one that met the ground (`0x200000`), and shots of the
-/// skill under way (`0x1000000`).
-/// Still-unmodeled bits (once-only skills) fail safely.
+/// skill under way (`0x1000000`). Also a skill that works once only
+/// (`0x10000000`), and a target with at most a quarter of its health
+/// (`0x20000000`). The status that `0x80000000` wants of the target is unmodeled
+/// and fails safely.
 ///
 /// `0x40000000` narrows the hit conditions to hits of the skill of the entry.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
+    const UNMODELED: u32 = 0x8000_0000;
+    const ALMOST_BEATEN: f32 = 0.25;
     if bits & UNMODELED != 0 {
+        return false;
+    }
+    if bits & 0x1000_0000 != 0 && ctx.is_used {
+        return false;
+    }
+    if bits & 0x2000_0000 != 0 && ctx.target_health.is_none_or(|h| h > ALMOST_BEATEN) {
         return false;
     }
     if bits & 0x1 != 0 && ctx.airborne && !ctx.looping {
         return false;
     }
     if bits & 0x2 != 0 && !ctx.airborne && !ctx.looping {
+        return false;
+    }
+    if bits & 0x4_0004 != 0 && !ctx.touches_ground {
         return false;
     }
     // `Mob::vf57` lines 14079..14089: hit (`0x8`), guarded (`0x10`), or either (`0x18`).
@@ -902,6 +920,19 @@ impl Fighter {
         self.mob_action.start_action(action_id);
         if turned {
             self.mob_action.skip_blend();
+        }
+        self.note_skill_use();
+    }
+
+    /// `MobRecordSkillUsage` (0x1400d26b0), the part that commands ask about.
+    fn note_skill_use(&mut self) {
+        let slot = self.mob_action.active_skill_slot();
+        let info = usize::try_from(slot).ok();
+        let info = info.and_then(|i| self.mob_action.bac().skill_info.get(i)?.as_ref());
+        if let Some(info) = info
+            && !self.used_skills.contains(&(slot, info.number))
+        {
+            self.used_skills.push((slot, info.number));
         }
     }
 
@@ -3944,6 +3975,7 @@ mod tests {
     fn bcm_activator_conditions_follow_the_exe() {
         let at = |z| ActivatorContext {
             airborne: false,
+            touches_ground: true,
             to_target: Some(Vec3::new(0.0, 0.0, z)),
             near: 4.5,
             contact: 1.75,
@@ -3951,6 +3983,8 @@ mod tests {
             hit_landed: false,
             hit_guarded: false,
             target_air_damage: false,
+            target_health: Some(0.5),
+            is_used: false,
             stamina_broken: false,
             hit_by_skill: false,
             shot_near: false,
@@ -3983,6 +4017,20 @@ mod tests {
         assert!(activator_conditions_allow(0x8, &hit_ctx));
         assert!(!activator_conditions_allow(0x10, &hit_ctx));
         assert!(activator_conditions_allow(0x18, &hit_ctx));
+        // Feet on the ground.
+        assert!(activator_conditions_allow(0x4_0004, &near));
+        let mut high_ctx = at(3.0);
+        high_ctx.touches_ground = false;
+        assert!(!activator_conditions_allow(0x4, &high_ctx));
+        assert!(!activator_conditions_allow(0x4_0000, &high_ctx));
+        // Once only, and against a target that is almost beaten.
+        assert!(activator_conditions_allow(0x1000_0000, &near));
+        assert!(!activator_conditions_allow(0x2000_0000, &near));
+        let mut weak_ctx = at(3.0);
+        weak_ctx.target_health = Some(0.25);
+        assert!(activator_conditions_allow(0x3000_0000, &weak_ctx));
+        weak_ctx.is_used = true;
+        assert!(!activator_conditions_allow(0x3000_0000, &weak_ctx));
         // Hits of the skill in use.
         assert!(!activator_conditions_allow(0x4000_0018, &near));
         assert!(!activator_conditions_allow(0x4000_0018, &hit_ctx));

@@ -145,6 +145,8 @@ pub(crate) struct ShotRequest {
 pub(crate) struct Shooting {
     /// Shots to start; taken within the tick.
     pub requests: Vec<ShotRequest>,
+    /// What the action asks of its shots; taken within the tick.
+    times: Vec<TimeChange>,
     /// Skill slots whose hits landed or were held off since the action began
     /// (`Mob +0x1d40`).
     pub links: Vec<i32>,
@@ -388,8 +390,9 @@ pub struct Shot {
     lost_to_shot: Option<(i16, Vec3)>,
 }
 
-/// What a shot asks of the others.
-struct TimeChange {
+/// What a shot or its fighter's action asks of the shots.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TimeChange {
     owner: usize,
     category: i32,
     id: i32,
@@ -635,6 +638,11 @@ impl Shot {
         self.prev_frame = -FRAME;
         self.loops = 0;
         self.flags = (self.flags & run::SWEPT) | run::FIRST;
+    }
+
+    /// Whether a fighter has absorbed it.
+    pub fn is_absorbed(&self) -> bool {
+        self.absorbed
     }
 
     /// `BsaRunner::SetTimeScale`.
@@ -1869,6 +1877,20 @@ impl Fighter {
         });
     }
 
+    /// BAC type 0x0f, function 0x26 (`MobAction::vf21`): tells the fighter's
+    /// shots of a skill to go on, by a number that their conditions wait for.
+    pub(crate) fn request_shot_time(&mut self, params: &[f32; 5]) {
+        let [scale, category, id, by_speed, duration] = *params;
+        self.shooting.times.push(TimeChange {
+            owner: 0, // filled in by `update_shots`
+            category: category as i32,
+            id: id as i32,
+            scale,
+            duration,
+            by_speed: by_speed >= 1.0,
+        });
+    }
+
     /// `Mob::GetCenterPos`: the chest.
     pub fn center(&self) -> Vec3 {
         if self.mob_action.slot_transform(SLOT_CHEST).is_some() {
@@ -1893,6 +1915,10 @@ impl BattleWorld {
         for owner in 0..self.fighters.len() {
             for request in std::mem::take(&mut self.fighters[owner].shooting.requests) {
                 self.start_shots(owner, &request);
+            }
+            for change in std::mem::take(&mut self.fighters[owner].shooting.times) {
+                let change = TimeChange { owner, ..change };
+                change.apply(&mut self.shots);
             }
         }
         let mut shots = std::mem::take(&mut self.shots);
@@ -2156,6 +2182,7 @@ impl Checksum for Shooting {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             requests,
+            times: _, // empty between ticks
             links,
             live,
             near,
@@ -2476,6 +2503,42 @@ mod tests {
         until(&mut w, |w| w.shots[0].entry == demo_shot::BLAST);
         until(&mut w, |w| w.shots.is_empty());
         assert!(w.shot_events.contains(&ShotEvent::Over { shot: 1 }));
+    }
+
+    #[test]
+    fn an_action_tells_its_shots_to_go_on() {
+        let mut set = demo_bac_set();
+        let mut bank = (**set.common_shots.as_ref().unwrap()).clone();
+        let ball = bank.bsa.entries[demo_shot::BALL].as_mut().unwrap();
+        let waits = toki_formats::bsa::Timed {
+            frames: (ball.sections.iter())
+                .find_map(|s| match s {
+                    BsaItems::Hit(v) => Some(v[0].frames),
+                    _ => None,
+                })
+                .unwrap(),
+            item: BsaCondition {
+                kind: 5,
+                flags: condition_flags::EXACT_SPEED,
+                next: demo_shot::BLAST as i16,
+                frame: 0,
+                value: 1.0,
+                metric: 0.0,
+            },
+        };
+        ball.sections.push(BsaItems::Condition(vec![waits]));
+        set.common_shots = Some(Arc::new(bank));
+        let mut w = duel(30.0, [set, demo_bac_set()]);
+        act(&mut w, 0, BALL);
+        until(&mut w, |w| !w.shots.is_empty());
+        let common = f32::from(BacProjectile::COMMON);
+        // Not the number that the ball waits for.
+        w.fighters[0].request_shot_time(&[2.0, common, 0.0, 0.0, 0.0]);
+        ticks(&mut w, 1);
+        assert_eq!(w.shots[0].entry, demo_shot::BALL);
+        w.fighters[0].request_shot_time(&[1.0, common, 0.0, 0.0, 0.0]);
+        ticks(&mut w, 1);
+        assert_eq!(w.shots[0].entry, demo_shot::BLAST);
     }
 
     #[test]
