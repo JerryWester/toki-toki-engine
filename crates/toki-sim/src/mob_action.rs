@@ -41,7 +41,7 @@ use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::power_up::PowerUps;
-use toki_formats::skill::{SkillAsset, Transformation};
+use toki_formats::skill::{AwokenNames, SkillAsset, Transformation};
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
@@ -267,6 +267,8 @@ pub mod functions {
 pub struct SkillInfo {
     /// The name to show for it.
     pub name: String,
+    /// The names of an awoken skill's stages, for the skill palette.
+    pub awoken_names: Option<AwokenNames>,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
     /// A ki blast that shows an effect while its button is held.
@@ -381,6 +383,7 @@ impl BacSet {
         self.skill_cameras[index] = skill.cam_ean.as_ref().map(CameraBank::from_ean);
         self.skill_info[index] = Some(SkillInfo {
             name: skill.display_name().to_owned(),
+            awoken_names: skill.awoken_names.clone(),
             is_ki_blast: skill.is_ki_blast,
             has_hold_effect: skill.has_hold_effect,
             number: i32::from(skill.def.spec.number),

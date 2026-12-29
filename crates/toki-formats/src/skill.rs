@@ -554,6 +554,7 @@ impl SkillDef {
         }
         SkillAsset {
             title: None,
+            awoken_names: None,
             is_ki_blast: matches!(self.spec.kind, 1 | 10),
             has_hold_effect: self.spec.flags & flags::HOLD_EFFECT != 0,
             bcm: part(&self.bcm, files, BcmFile::parse, warnings),
@@ -577,6 +578,8 @@ pub struct SkillAsset {
     pub def: SkillDef,
     /// What the game calls it, from [`SkillNames`].
     pub title: Option<String>,
+    /// [`SkillNames::awoken`].
+    pub awoken_names: Option<AwokenNames>,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
     /// A ki blast that shows an effect while its button is held.
@@ -595,6 +598,14 @@ pub struct SkillAsset {
     pub bas: Option<AiRules>,
 }
 
+/// What the skill palette calls an awoken skill: each stage has a name, and
+/// so has going back to normal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwokenNames {
+    pub stages: [Option<String>; FORM_STAGES],
+    pub release: Option<String>,
+}
+
 impl SkillAsset {
     /// The name to show: the game's, or the archive's without its number.
     pub fn display_name(&self) -> &str {
@@ -605,19 +616,20 @@ impl SkillAsset {
 /// The names that the game shows for skills, in English.
 #[derive(Debug, Clone, Default)]
 pub struct SkillNames {
-    files: [Option<MsgFile>; 4],
+    files: [Option<MsgFile>; 5],
 }
 
 impl SkillNames {
     /// In the order [`SkillNames::new`] takes them. They are in `data1.cpk`.
-    pub const PATHS: [&str; 4] = [
+    pub const PATHS: [&str; 5] = [
         "data/msg/proper_noun_skill_spa_name_en.msg",
         "data/msg/proper_noun_skill_ult_name_en.msg",
         "data/msg/proper_noun_skill_esc_name_en.msg",
         "data/msg/proper_noun_skill_met_name_en.msg",
+        "data/msg/quest_btlhud_en.msg",
     ];
 
-    pub fn new(files: [Option<MsgFile>; 4]) -> Self {
+    pub fn new(files: [Option<MsgFile>; 5]) -> Self {
         Self { files }
     }
 
@@ -632,6 +644,20 @@ impl SkillNames {
         };
         let name = format!("{prefix}_{:04}", skill.spec.number);
         self.files[file].as_ref()?.get(&name)
+    }
+
+    /// What the skill palette calls an awoken skill (0x1401c1d80).
+    pub fn awoken(&self, skill: &SkillDef) -> Option<AwokenNames> {
+        if KIND_FOLDERS[skill.kind_index] != "MET" {
+            return None;
+        }
+        let file = self.files[4].as_ref()?;
+        let get = |name: &str| file.get(name).map(str::to_owned);
+        let number = skill.spec.number;
+        Some(AwokenNames {
+            stages: std::array::from_fn(|stage| get(&format!("BHD_MET_{number:04}_{stage}"))),
+            release: get("BHD_MET_RELEASE"),
+        })
     }
 
     /// The name of a skill in this slot.
@@ -843,7 +869,7 @@ mod tests {
     fn skills_show_the_games_name_or_their_code() {
         let def = first(&list(0, ""), &GOKU, &|_| true);
         let text = crate::msg::tests::msg(&[("spe_skill_0000", "Kamehameha")]);
-        let names = SkillNames::new([Some(MsgFile::parse(&text).unwrap()), None, None, None]);
+        let names = SkillNames::new([Some(MsgFile::parse(&text).unwrap()), None, None, None, None]);
         assert_eq!(names.get(&def), Some("Kamehameha"));
 
         let mut skill = def.load(&|_| None, &mut Vec::new());
@@ -851,5 +877,25 @@ mod tests {
         assert_eq!(skill.display_name(), "KMH");
         skill.title = Some("Kamehameha".into());
         assert_eq!(skill.display_name(), "Kamehameha");
+    }
+
+    #[test]
+    fn awoken_skills_have_a_name_for_each_stage() {
+        let mut def = first(&list(0, ""), &GOKU, &|_| true);
+        let text = crate::msg::tests::msg(&[
+            ("BHD_MET_RELEASE", "Back"),
+            ("BHD_MET_0040_0", "One"),
+            ("BHD_MET_0040_2", "Three"),
+        ]);
+        let hud = Some(MsgFile::parse(&text).unwrap());
+        let names = SkillNames::new([None, None, None, None, hud]);
+        assert_eq!(names.awoken(&def), None);
+
+        def.kind_index = KIND_FOLDERS.iter().position(|k| *k == "MET").unwrap();
+        def.spec.number = 40;
+        let awoken = names.awoken(&def).unwrap();
+        let stages = awoken.stages.each_ref().map(Option::as_deref);
+        assert_eq!(stages, [Some("One"), None, Some("Three")]);
+        assert_eq!(awoken.release.as_deref(), Some("Back"));
     }
 }

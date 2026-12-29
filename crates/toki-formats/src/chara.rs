@@ -666,6 +666,7 @@ impl CharaAsset {
     pub fn name_skills(&mut self, names: &SkillNames) {
         for skill in self.skills.iter_mut().flatten() {
             skill.title = names.get(&skill.def).map(str::to_owned);
+            skill.awoken_names = names.awoken(&skill.def);
         }
     }
 

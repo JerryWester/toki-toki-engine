@@ -2096,7 +2096,7 @@ fn report_skills(
     let mut names = SkillNames::default();
     if let Ok(file) = File::open(&texts) {
         let mut cpk = CpkReader::open(BufReader::new(file))?;
-        let mut files = [const { None }; 4];
+        let mut files = [const { None }; 5];
         for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
             *file = Some(MsgFile::parse(&cpk.read(path)?)?);
         }

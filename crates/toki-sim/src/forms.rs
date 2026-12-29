@@ -224,6 +224,62 @@ impl Fighter {
         self.apply_bonuses(&base);
     }
 
+    /// What the skill palette calls the awoken skill: the stage that using it
+    /// now would lead to, or the end of the transformation.
+    pub fn awoken_skill_name(&self) -> Option<&str> {
+        let skill = self.mob_action.bac().skill_info[AWOKEN_SLOT as usize].as_ref()?;
+        let name = skill
+            .awoken_names
+            .as_ref()
+            .and_then(|names| match self.offered_stage(skill) {
+                Some(stage) => names.stages.get(stage as usize)?.as_deref(),
+                None => names.release.as_deref(),
+            });
+        Some(name.unwrap_or(&skill.name))
+    }
+
+    /// The stage whose name the palette shows, `None` for the way back. Part of
+    /// `MainSystem`'s frame in the decomp's `Core/MainSystem.cpp`. The game
+    /// doesn't look at the skill's commands here: the ki that each stage takes
+    /// is in the code.
+    fn offered_stage(&self, skill: &SkillInfo) -> Option<i16> {
+        const NEVER: f32 = f32::INFINITY;
+        // -1 while not transformed.
+        let current = self.form.as_ref().map_or(-1, |f| f.stage);
+        let stages = skill.transformation.as_ref()?.stages;
+        // Some go up one stage at a time, however much ki there is.
+        let (costs, is_stepwise) = match skill.number {
+            // Kaioken.
+            5 => ([100.0, 300.0, 500.0], false),
+            // Super Saiyan of GT, which leaves out the second stage.
+            40 => ([100.0, NEVER, 500.0], false),
+            // Super Saiyan Blue Kaioken and Ultra Instinct.
+            800 | 1350 => ([500.0, 500.0, 500.0], true),
+            // Broly (DB Super) goes straight to the last stage.
+            2260 if current >= 0 => return None,
+            // These have their own order.
+            2320 | 2321 => {
+                return match current {
+                    -1 => Some(0),
+                    0 | 1 => Some(1),
+                    2 => Some(2),
+                    _ => None,
+                };
+            }
+            _ => ([300.0, 400.0, 500.0], false),
+        };
+        if current + 1 >= stages {
+            return None;
+        }
+        let stage = (0..stages.min(costs.len() as i16))
+            .filter(|&stage| self.ki >= costs[stage as usize])
+            .filter(|&stage| !is_stepwise || stage <= current + 1)
+            .max();
+        // Someone who is not transformed always sees a stage.
+        let stage = stage.or((current < 0).then_some(0))?;
+        (stage > current).then_some(stage)
+    }
+
     /// Some skills replace the character's own commands and actions: Dyspo's
     /// "Supersonic Mode" has faster attacks and other combos. The game loads
     /// them for the first stage only (0x1400e7a00).
@@ -327,7 +383,7 @@ mod tests {
     use toki_formats::bac::{BacFunction, BacItemHeader, BacTypeItems};
     use toki_formats::chara_stats::HitRates;
     use toki_formats::power_up::{ALWAYS, ItemEffect, PowerUp, PowerUpItem, PowerUps, effect_kind};
-    use toki_formats::skill::Transformation;
+    use toki_formats::skill::{AwokenNames, Transformation};
 
     use super::*;
     use crate::damage::tests::{build_bdm, combat_world};
@@ -347,6 +403,51 @@ mod tests {
             },
             ..StatBonus::ZERO
         }
+    }
+
+    #[test]
+    fn the_palette_names_the_stage_that_comes_next() {
+        let mut w = world(0);
+        let mut name = |number, stages, stage: Option<i16>, ki| {
+            let f = &mut w.fighters[0];
+            let mut set = BacSet::clone(f.mob_action.bac());
+            let info = set.skill_info[AWOKEN_SLOT as usize].as_mut().unwrap();
+            info.number = number;
+            info.transformation = Some(Transformation::new(0, stages, 100, 0));
+            info.awoken_names = Some(AwokenNames {
+                stages: ["1", "2", "3"].map(|s| Some(s.to_owned())),
+                release: Some("back".to_owned()),
+            });
+            f.set_bac(set.into());
+            f.revert_form();
+            if let Some(stage) = stage {
+                f.start_form(stage, stage, None, STAGE_1);
+            }
+            f.ki = ki;
+            f.awoken_skill_name().unwrap().to_owned()
+        };
+        // Super Saiyan to Super Saiyan 3.
+        let mut goku = |stage, ki| name(9, 3, stage, ki);
+        assert_eq!(goku(None, 0.0), "1");
+        assert_eq!(goku(None, 399.0), "1");
+        assert_eq!(goku(None, 400.0), "2");
+        assert_eq!(goku(None, 500.0), "3");
+        assert_eq!(goku(Some(0), 399.0), "back");
+        assert_eq!(goku(Some(0), 400.0), "2");
+        assert_eq!(goku(Some(1), 400.0), "back");
+        assert_eq!(goku(Some(1), 500.0), "3");
+        assert_eq!(goku(Some(2), 700.0), "back");
+        // With one stage there is only the way back.
+        assert_eq!(name(7, 1, None, 700.0), "1");
+        assert_eq!(name(7, 1, Some(0), 700.0), "back");
+        // No second stage in GT.
+        assert_eq!(name(40, 3, None, 499.0), "1");
+        assert_eq!(name(40, 3, Some(0), 499.0), "back");
+        // One stage at a time.
+        assert_eq!(name(800, 2, None, 700.0), "1");
+        assert_eq!(name(800, 2, Some(0), 499.0), "back");
+        assert_eq!(name(800, 2, Some(0), 500.0), "2");
+        assert_eq!(name(2260, 2, Some(1), 700.0), "back");
     }
 
     /// The first fighter has a transformation of two stages from `kind` on.
