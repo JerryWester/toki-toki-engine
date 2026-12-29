@@ -410,7 +410,7 @@ const IDLE: u32 = 60;
 
 /// The ways to use a skill: how many metres the fighters are apart, and what
 /// they do ([`script`]).
-const WAYS: [(f32, &str); 9] = [
+const WAYS: [(f32, &str); 10] = [
     (6.0, "25 20:SKILL"),
     // Those that only reach a little.
     (2.0, "25 20:SKILL"),
@@ -427,6 +427,9 @@ const WAYS: [(f32, &str); 9] = [
     (6.0, "25 5:SKILL"),
     (6.0, "25 100:SKILL"),
     (12.0, "25 20:SKILL"),
+    // Those that hit who is behind the user. A fighter that stands longer
+    // turns to its target.
+    (2.0, "4:away 20:away+SKILL"),
 ];
 
 /// Sees both fighters from the side.
