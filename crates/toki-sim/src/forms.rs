@@ -14,14 +14,17 @@
 //! Left out: what only created characters or quests have (the colours of the
 //! hair, the skills of a form, the timer of Beast's kind).
 
+use std::sync::Arc;
+
 use toki_formats::bcm::BcmEntry;
 use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::StatBonus;
 
 use crate::buffs::{ItemEffects, hash_stats};
 use crate::checksum::{Checksum, StateHasher};
+use crate::command::BcmSet;
 use crate::fighter::Fighter;
-use crate::mob_action::SkillInfo;
+use crate::mob_action::{BacSet, SkillInfo};
 use crate::mob_state::MobStateId;
 
 /// Skill slot of the awoken skill.
@@ -49,6 +52,22 @@ pub struct Form {
     pub(crate) base: CharaStats,
     bonus: StatBonus,
     pub(crate) items: ItemEffects,
+    /// The fighter's own commands and actions, if the form has others.
+    own_moves: Option<OwnMoves>,
+}
+
+/// What a fighter goes back to at the end of a form with moves of its own.
+#[derive(Debug, Clone, Default)]
+struct OwnMoves {
+    bcm: Option<Arc<BcmSet>>,
+    bac: Option<Arc<BacSet>>,
+}
+
+/// They are files, which never change.
+impl PartialEq for OwnMoves {
+    fn eq(&self, other: &Self) -> bool {
+        self.bcm.is_some() == other.bcm.is_some() && self.bac.is_some() == other.bac.is_some()
+    }
 }
 
 impl Form {
@@ -182,6 +201,11 @@ impl Fighter {
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
     fn start_form(&mut self, kind: i16, stage: i16, part_set: Option<u32>, power_up: i32) {
         let base = self.base_stats();
+        let own_moves = match self.form.as_mut().and_then(|f| f.own_moves.take()) {
+            Some(moves) => Some(moves),
+            None if stage == 0 => self.take_form_moves(),
+            None => None,
+        };
         let mut form = Form {
             kind,
             stage,
@@ -189,6 +213,7 @@ impl Fighter {
             base,
             bonus: StatBonus::ZERO,
             items: ItemEffects::new(),
+            own_moves,
         };
         let all = self.mob_action.bac().power_ups.clone();
         if let Some(power_up) = all.as_ref().and_then(|all| all.get(power_up)) {
@@ -199,15 +224,42 @@ impl Fighter {
         self.apply_bonuses(&base);
     }
 
+    /// Some skills replace the character's own commands and actions: Dyspo's
+    /// "Supersonic Mode" has faster attacks and other combos. The game loads
+    /// them for the first stage only (0x1400e7a00).
+    fn take_form_moves(&mut self) -> Option<OwnMoves> {
+        let bcm = self.command.bcm().form.clone().map(|form| {
+            let own = Arc::clone(self.command.bcm());
+            self.command.swap_base(form);
+            own
+        });
+        let bac = self.mob_action.bac().form.clone().map(|form| {
+            let own = Arc::clone(self.mob_action.bac());
+            self.mob_action.swap_bac(form);
+            own
+        });
+        (bcm.is_some() || bac.is_some()).then_some(OwnMoves { bcm, bac })
+    }
+
     /// `Mob::RevertForm` (0x1400c9a20).
     pub(crate) fn revert_form(&mut self) {
         let Some(form) = self.form.take() else { return };
         self.apply_bonuses(&form.base);
+        if let Some(OwnMoves { bcm, bac }) = form.own_moves.clone() {
+            if let Some(bcm) = bcm {
+                self.command.swap_base(bcm);
+            }
+            if let Some(bac) = bac {
+                self.mob_action.swap_bac(bac);
+            }
+        }
         let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
         if matches!(self.state.id, MobStateId::Fw | MobStateId::ShootingFw)
             && form.idles().is_some_and(|ids| ids.contains(&action))
         {
             self.change_state(self.state.id);
+        } else if self.state.id == MobStateId::Run {
+            self.play(action);
         }
     }
 
@@ -256,6 +308,7 @@ impl Checksum for Form {
             base,
             bonus,
             items,
+            own_moves,
         } = self;
         kind.checksum(h);
         stage.checksum(h);
@@ -263,6 +316,7 @@ impl Checksum for Form {
         hash_stats(base, h);
         hash_stats(bonus, h);
         items.checksum(h);
+        own_moves.is_some().checksum(h);
     }
 }
 
@@ -279,7 +333,7 @@ mod tests {
     use crate::damage::tests::{build_bdm, combat_world};
     use crate::fighter::stamina_cost;
     use crate::mob_action::{BacSet, slot};
-    use crate::scenario::demo_bac;
+    use crate::scenario::{demo_bac, demo_bcm};
     use crate::{BattleWorld, PlayerInput, Simulation};
 
     /// The power-up of the first stage; the second one's is the next.
@@ -361,6 +415,50 @@ mod tests {
         let form = w.fighters[0].form().unwrap();
         assert_eq!((form.kind(), form.part_set()), (0, Some(40)));
         assert!((power(&w) - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_form_can_have_moves_of_its_own() {
+        const ATTACK: i32 = 200;
+        let mut w = world(0);
+        let mut commands = BcmSet::with_base(demo_bcm());
+        commands.set_form_commands(demo_bcm());
+        w.fighters[0].set_bcm(Arc::new(commands));
+        // The form's file has an attack that the own one lacks.
+        let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+        let mut actions = demo_bac();
+        let mut nothing = actions.entries[30].clone();
+        nothing.types.clear();
+        actions.entries.resize(ATTACK as usize, nothing);
+        actions.entries.push(demo_bac().entries[30].clone());
+        set.set_form_actions(actions);
+        w.fighters[0].set_bac(Arc::new(set));
+        let own = w.fighters[0].command.bcm().clone();
+        let has = |w: &BattleWorld| {
+            let found = w.fighters[0].mob_action.bac().resolve(ATTACK);
+            found.is_some_and(|(file, _)| file == slot::CHARA)
+        };
+        assert!(!has(&w));
+
+        enter(&mut w, 0, 0);
+        assert!(has(&w));
+        assert!(!Arc::ptr_eq(w.fighters[0].command.bcm(), &own));
+        // A later stage keeps them.
+        enter(&mut w, 0, 1);
+        assert!(has(&w));
+
+        // An attack that is under way goes on, but it cannot start again.
+        w.fighters[0].start_action(ATTACK);
+        w.fighters[0].revert_form();
+        assert!(!has(&w));
+        assert!(w.fighters[0].mob_action.entry().is_some());
+        w.fighters[0].change_state(MobStateId::Fw);
+        assert!(!has(&w));
+        assert!(Arc::ptr_eq(w.fighters[0].command.bcm(), &own));
+
+        // The game loads them for the first stage only.
+        enter(&mut w, 0, 1);
+        assert!(!has(&w));
     }
 
     #[test]

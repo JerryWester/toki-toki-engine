@@ -2359,16 +2359,25 @@ fn load_fighter(
     let [supers, awoken] =
         ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
     let others = OtherSkills::parse(&supers, &awoken)?;
+    // The awoken skill is the last.
+    let mut forms = (None, None);
     for (slot, skill) in load_skills(cpk, code, 0, &others)?.into_iter().enumerate() {
         if let Some(skill) = skill {
             bac.set_skill(slot, &skill, Some(&rig));
             bcm.skills[slot] = skill.bcm;
+            forms = (skill.form_bcm, skill.form_bac);
         }
     }
     let [list, items] = toki_formats::power_up::PATHS;
     let power_ups = PowerUps::parse(&cpk.read(list)?, &cpk.read(items)?)?;
     bac.power_ups = Some(Arc::new(power_ups));
     bac.rig = Some(rig);
+    if let Some(commands) = forms.0 {
+        bcm.set_form_commands(commands);
+    }
+    if let Some(actions) = forms.1 {
+        bac.set_form_actions(actions);
+    }
     Ok((Arc::new(bcm), Arc::new(bac)))
 }
 

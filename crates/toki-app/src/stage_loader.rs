@@ -620,7 +620,10 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
     let skills = || chara.skills.iter().flatten();
     let bacs = [&chara.bac, &chara.cmn_bac].into_iter();
-    for bac in bacs.chain(skills().map(|s| &s.bac)).flatten() {
+    for bac in bacs
+        .chain(skills().flat_map(|s| [&s.bac, &s.form_bac]))
+        .flatten()
+    {
         let items = bac.entries.iter().flat_map(|e| &e.types);
         for item in items {
             if let BacTypeItems::Effect(effects) = item {

@@ -1719,6 +1719,7 @@ fn set_up_battle(
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
+        let awoken = chara.skills[toki_formats::skill::AWOKEN_SLOT].as_ref();
         match &chara.bcm {
             Some(bcm) => {
                 log::info!(
@@ -1730,6 +1731,9 @@ fn set_up_battle(
                 let mut bcm = BcmSet::with_base(bcm.clone());
                 for (slot, skill) in chara.skills.iter().enumerate() {
                     bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+                }
+                if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
+                    bcm.set_form_commands(form);
                 }
                 fighter.set_bcm(Arc::new(bcm));
             }
@@ -1783,6 +1787,9 @@ fn set_up_battle(
                 fighter.name,
                 chara.code
             );
+        }
+        if let Some(form) = awoken.and_then(|s| s.form_bac.clone()) {
+            bac.set_form_actions(form);
         }
         fighter.set_bac(Arc::new(bac));
         fighter.ai_data = bundle.ai.as_ref().map(|ai| Arc::new(ai.of(chara)));

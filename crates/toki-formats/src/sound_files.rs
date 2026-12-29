@@ -194,6 +194,8 @@ mod tests {
             camera: None,
             sound: None,
             voice: None,
+            form_bac: None,
+            form_bcm: None,
             kind: 0,
             ai_side: 0,
             ai_ranges: 0,

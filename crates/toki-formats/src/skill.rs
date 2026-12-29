@@ -28,7 +28,7 @@ pub const SLOT_COUNT: usize = 9;
 const SLOT_CATEGORY: [usize; SLOT_COUNT] = [0, 0, 0, 0, 1, 1, 2, 4, 5];
 const CATEGORY_COUNT: usize = 6;
 const SUPER_SLOTS: usize = 4;
-const AWOKEN_SLOT: usize = 8;
+pub const AWOKEN_SLOT: usize = 8;
 
 const SET_SIZE: usize = 0x20;
 const SPEC_SIZE: usize = 0x5C;
@@ -60,6 +60,10 @@ mod flags {
     /// Some characters have animations, or cameras, of their own.
     pub const EAN_PER_CHARA: u32 = 0x800_0000;
     pub const CAMERA_PER_CHARA: u32 = 0x1000_0000;
+    /// Actions and commands that take the place of the character's own while
+    /// it is transformed.
+    pub const FORM_BAC: u32 = 0x2000_0000;
+    pub const FORM_BCM: u32 = 0x4000_0000;
     /// A ki blast whose button shows an effect while it is held.
     pub const HOLD_EFFECT: u32 = 0x8000_0000;
 }
@@ -80,6 +84,10 @@ pub struct SkillSpec {
     /// Another skill's sounds and voice lines, by the names of their banks.
     pub sound: Option<String>,
     pub voice: Option<String>,
+    /// The character's actions and commands while it is transformed, by their
+    /// paths below `data/skill/` without the ending.
+    pub form_bac: Option<String>,
+    pub form_bcm: Option<String>,
     /// 1 and 10: its hits count as ki blasts, not as blows (`Mob::vf28`).
     pub kind: u16,
     /// Whom the AI uses it on: 0 not on allies, 1 not on enemies.
@@ -219,6 +227,8 @@ impl CustomSkillFile {
                     camera: path(0x18)?,
                     sound: path(0x20)?,
                     voice: path(0x24)?,
+                    form_bac: path(0x28)?,
+                    form_bcm: path(0x2C)?,
                     kind: u16_at(data, o + 0x36)?,
                     ai_side: u16_at(data, o + 0x30)?,
                     ai_ranges: u16_at(data, o + 0x32)?,
@@ -386,6 +396,9 @@ pub struct SkillDef {
     /// What its shots do, and the damage of these.
     pub bsa: Option<String>,
     pub shot_bdm: Option<String>,
+    /// Actions and commands for the time that it transforms its user.
+    pub form_bac: Option<String>,
+    pub form_bcm: Option<String>,
     /// How the AI uses it.
     pub bas: Option<String>,
     /// Its effect package. [`Self::paths`] leaves it out, because only a
@@ -462,6 +475,11 @@ impl SkillDef {
                 .unwrap_or_else(|| format!("{stem}.cam.ean"))
         });
 
+        let form_file = |flag: u32, path: &Option<String>, ending: &str| {
+            let path = path.as_ref().filter(|_| has(flag))?;
+            Some(format!("data/skill/{path}.{ending}"))
+        };
+
         // Every shot also has a package of its own (flag 0x1000000, else the one of
         // `CMN`) with a model that nothing draws; it only names the nodes.
         let mut missing = Vec::new();
@@ -485,6 +503,8 @@ impl SkillDef {
             shot_bdm: has(flags::BSA)
                 .then(|| format!("{stem}_PLAYER.shot.bdm"))
                 .filter(|path| exists(path)),
+            form_bac: found(form_file(flags::FORM_BAC, &spec.form_bac, "bac")),
+            form_bcm: found(form_file(flags::FORM_BCM, &spec.form_bcm, "bcm")),
             bas: Some(format!("{stem}.bas")).filter(|path| exists(path)),
             eepk: found(has(flags::EEPK).then(|| format!("{stem}.eepk"))),
             name,
@@ -503,6 +523,8 @@ impl SkillDef {
             &self.cam_ean,
             &self.bsa,
             &self.shot_bdm,
+            &self.form_bac,
+            &self.form_bcm,
             &self.bas,
         ]
         .into_iter()
@@ -541,6 +563,8 @@ impl SkillDef {
             cam_ean: part(&self.cam_ean, files, Ean::parse, warnings),
             bsa: part(&self.bsa, files, BsaFile::parse, warnings),
             shot_bdm: part(&self.shot_bdm, files, BdmFile::parse, warnings),
+            form_bac: part(&self.form_bac, files, BacFile::parse, warnings),
+            form_bcm: part(&self.form_bcm, files, BcmFile::parse, warnings),
             bas: part(&self.bas, files, AiRules::parse_skill, warnings),
             def: self.clone(),
         }
@@ -564,6 +588,10 @@ pub struct SkillAsset {
     pub cam_ean: Option<Ean>,
     pub bsa: Option<BsaFile>,
     pub shot_bdm: Option<BdmFile>,
+    /// What the character does with its own commands while this skill has it
+    /// transformed.
+    pub form_bac: Option<BacFile>,
+    pub form_bcm: Option<BcmFile>,
     pub bas: Option<AiRules>,
 }
 
@@ -757,6 +785,19 @@ mod tests {
         });
         assert_eq!(def.missing, [format!("{stem}.ean")]);
         assert_eq!((def.paths().count(), def.bcm), (1, None));
+        // The moves of a form are where the skill says, and only if it has them.
+        let mut spec = CustomSkillFile::parse(&list(flags::FORM_BAC, ""))
+            .unwrap()
+            .skills[0][0]
+            .clone();
+        spec.form_bac = Some("MET/A/A_AFTER".to_owned());
+        spec.form_bcm = Some("MET/A/A_AFTER_PLAYER".to_owned());
+        let def = SkillDef::resolve(&spec, &models(), &GOKU, &|_| true).unwrap();
+        assert_eq!(
+            def.form_bac.as_deref(),
+            Some("data/skill/MET/A/A_AFTER.bac")
+        );
+        assert_eq!(def.form_bcm, None);
         // Number 1001 belongs to a created character.
         let vegeta = SkillOwner { id: 1, ..GOKU };
         assert_eq!(first(&list(0, ""), &vegeta, &|_| true).name, "1001_CMN_TST");
