@@ -40,6 +40,7 @@ use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
+use toki_formats::power_up::PowerUps;
 use toki_formats::skill::SkillAsset;
 
 use crate::camera_motion::CameraBank;
@@ -277,6 +278,8 @@ pub struct SkillInfo {
     pub ai_side: u16,
     pub ai_ranges: u16,
     pub ai_kind: i16,
+    /// The power-up that it gives (`toki_formats::power_up`).
+    pub power_up: Option<i32>,
     pub script: Option<Arc<AiRules>>,
     /// Its animations were made for this character alone
     /// (`SkillDef::own_ean`).
@@ -321,6 +324,8 @@ pub struct BacSet {
     pub skill_shots: [Option<Arc<ShotBank>>; 9],
     /// Everyone's shots, ki blasts mostly (`data/skill/CMN/CMN.bsa`).
     pub common_shots: Option<Arc<ShotBank>>,
+    /// Everything that skills can do to their user's stats.
+    pub power_ups: Option<Arc<PowerUps>>,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
@@ -348,6 +353,7 @@ impl Default for BacSet {
             skill_info: Default::default(),
             skill_shots: Default::default(),
             common_shots: None,
+            power_ups: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
         }
     }
@@ -376,6 +382,7 @@ impl BacSet {
             ai_side: skill.def.spec.ai_side,
             ai_ranges: skill.def.spec.ai_ranges,
             ai_kind: skill.def.spec.ai_kind,
+            power_up: skill.def.spec.power_up,
             script: skill.bas.clone().map(Arc::new),
             own_anims: skill.def.own_ean,
         });

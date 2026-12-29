@@ -36,6 +36,7 @@ use toki_formats::hci::CharaImages;
 use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::owned_dlc::OwnedDlc;
+use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
@@ -100,6 +101,8 @@ pub struct BattleBundle {
     pub camera: Option<CameraFiles>,
     /// How the computer plays; `None` leaves it standing.
     pub ai: Option<AiFiles>,
+    /// What skills do to their user's stats; `None` leaves that out.
+    pub power_ups: Option<Arc<PowerUps>>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
     /// when the stage and characters are uploaded. `None` keeps the engine's own shaders.
     pub shaders: Option<Arc<ShaderArchive>>,
@@ -263,6 +266,15 @@ impl AiFiles {
     }
 }
 
+/// In the order of [`power_up::PATHS`].
+fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<PowerUps>> {
+    let load = || PowerUps::parse(&list?, &items?).map_err(|e| format!("{POWER_UP_PATH}: {e}"));
+    load()
+        .inspect_err(|e| log::warn!("skills give no buffs: {e}"))
+        .ok()
+        .map(Arc::new)
+}
+
 /// Which skills each costume has.
 struct SkillList<'a> {
     list: CustomSkillFile,
@@ -281,8 +293,9 @@ impl<'a> SkillList<'a> {
         load().inspect_err(|e| log::warn!("no skills: {e}")).ok()
     }
 
-    fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, preset: i16) {
-        if let Err(e) = chara.add_skills(toc, &self.list, self.chara_model, bcs, preset) {
+    fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, fighter: &Fighter) {
+        let (models, preset) = (self.chara_model, fighter.preset as i16);
+        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &fighter.supers) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
     }
@@ -763,6 +776,7 @@ pub fn load_battle_from_cpk(
         let read = |p| cpk.read(p).map_err(|e| format!("{p}: {e}"));
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
         let ai = AiFiles::new(AiFiles::PATHS.map(read));
+        let power_ups = power_ups(power_up::PATHS.map(read));
 
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
@@ -802,6 +816,7 @@ pub fn load_battle_from_cpk(
             names: joined(names).unwrap_or_default(),
             camera,
             ai,
+            power_ups,
             shaders: joined(shaders),
             saved_shaders: crate::shader_store::load(),
             vfx_packages: vfx_packages.into_iter().flatten().collect(),
@@ -905,7 +920,7 @@ fn load_characters(
             return Ok(None);
         };
         if let Some(skills) = &skills {
-            skills.add_to(&mut def, &cpk.toc, &bcs, fighter.preset as i16);
+            skills.add_to(&mut def, &cpk.toc, &bcs, fighter);
         }
         let files = required_files(cpk, def.required_paths())?;
         match build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice)) {
@@ -1229,7 +1244,7 @@ pub async fn load_battle_from_web_file(
             continue;
         };
         if let Some(skills) = &skills {
-            skills.add_to(&mut cdef, &toc, &bcs, fighter.preset as i16);
+            skills.add_to(&mut cdef, &toc, &bcs, fighter);
         }
         let mut cfiles = HashMap::new();
         for path in cdef.required_paths() {
@@ -1261,6 +1276,11 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, common).await,
         read_web_entry(file, &toc, modes).await,
         read_web_entry(file, &toc, settings).await,
+    ]);
+    let [list, items] = power_up::PATHS;
+    let power_ups = power_ups([
+        read_web_entry(file, &toc, list).await,
+        read_web_entry(file, &toc, items).await,
     ]);
 
     let mut shader_files = Vec::new();
@@ -1324,6 +1344,7 @@ pub async fn load_battle_from_web_file(
         names: Vec::new(),
         camera,
         ai,
+        power_ups,
         shaders,
         saved_shaders: crate::shader_store::load().await,
         vfx_packages,

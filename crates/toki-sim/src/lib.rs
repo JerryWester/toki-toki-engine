@@ -15,6 +15,7 @@
 
 pub mod ai;
 mod aim;
+pub mod buffs;
 pub mod camera;
 pub mod camera_effects;
 pub mod camera_motion;
@@ -328,6 +329,7 @@ impl BattleWorld {
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.is_played |= input.is_touched() && fighter.ai.is_none();
+            fighter.tick_buffs();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));

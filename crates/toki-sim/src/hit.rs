@@ -525,7 +525,7 @@ fn bdm_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> us
 fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> usize {
     let flat = Vec3::new(direction.x, 0.0, direction.z).normalize_or_zero();
     let from_behind = flat.dot(victim.facing) > FROM_BEHIND;
-    match victim.mob_action.active_invulnerability() {
+    match victim.armor() {
         Some(0x0D) => return state_index::GUARD,
         Some(5 | 0x15) if !ignore_guard_status => return state_index::GUARD,
         _ => {}

@@ -71,6 +71,8 @@ const CHARGE_EFFECT_FRAME: i32 = 6;
 /// `Mob`'s update: the effect while the button of a ki blast is held, and its package.
 const HOLD_EFFECT: u32 = 0x11;
 const HOLD_PACKAGE: (i16, i32) = (0, 2);
+/// `BTL_CMN`, the package of the effects of buffs.
+const BUFF_PACKAGE: (i16, i32) = (0, 0);
 
 /// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
 const SKILL_BANK: i16 = 3;
@@ -99,6 +101,8 @@ struct WatchedFighter {
     charge_shown: bool,
     /// The effect of a held ki blast button is on (`Mob +0x1a50`).
     hold_effect_on: bool,
+    /// The effect of a buff that is on (`MobObj11A8`, `Mob +0x11a8`).
+    buff_effect: Option<u32>,
     /// How often the state had changed (`MobShareState::changes`), for the last ticks.
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
@@ -117,6 +121,7 @@ impl Default for WatchedFighter {
             boost_aura_on: false,
             charge_shown: false,
             hold_effect_on: false,
+            buff_effect: None,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
             effects_end: false,
@@ -415,6 +420,7 @@ impl BattleVfxObserver {
             w.boost_aura_on = false;
             w.charge_shown = false;
             w.hold_effect_on = false;
+            w.buff_effect = None;
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
@@ -658,6 +664,7 @@ impl BattleVfxObserver {
             && std::mem::take(&mut w.effects_end)
         {
             w.hold_effect_on = false;
+            w.buff_effect = None;
             vfx.stop_effect(fighter.id, None, None, -1);
         }
 
@@ -733,6 +740,7 @@ impl BattleVfxObserver {
         }
 
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
+        self.observe_buff(fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
 
         // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
@@ -804,6 +812,44 @@ impl BattleVfxObserver {
                 bank: HOLD_PACKAGE.0,
                 package_id: HOLD_PACKAGE.1,
                 effect_id: HOLD_EFFECT,
+                owner_id: Some(fighter.id),
+                place: owner.map_or(fighter.position, |o| o.position),
+                direction: owner.map_or(fighter.facing, |o| o.forward),
+                ground_height: owner.map_or(0.0, |o| o.ground_height),
+                ..PlayVfxParams::default()
+            },
+            owners,
+            camera,
+        );
+    }
+
+    /// The effect that shows while a buff lasts (0x14011ced0). A new buff with
+    /// the same effect leaves it as it is.
+    ///
+    /// In the game it belongs to an owner of its own, so what ends all other
+    /// effects of the fighter does not end it. Here it starts again.
+    fn observe_buff(
+        &mut self,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let effect = fighter.buffs().and_then(|b| b.vfx());
+        let watched = self.watched.entry(fighter.id).or_default();
+        if effect == watched.buff_effect {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut watched.buff_effect, effect) {
+            vfx.stop_effect(fighter.id, Some(BUFF_PACKAGE), Some(old), -1);
+        }
+        let Some(effect_id) = effect else { return };
+        let owner = owners.get(&fighter.id);
+        vfx.play(
+            &PlayVfxParams {
+                bank: BUFF_PACKAGE.0,
+                package_id: BUFF_PACKAGE.1,
+                effect_id,
                 owner_id: Some(fighter.id),
                 place: owner.map_or(fighter.position, |o| o.position),
                 direction: owner.map_or(fighter.facing, |o| o.forward),

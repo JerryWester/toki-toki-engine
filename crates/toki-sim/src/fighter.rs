@@ -6,6 +6,7 @@ use toki_formats::collision::layer;
 
 use crate::ai::{AiControl, AiData, BattleAi};
 use crate::aim::Aim;
+use crate::buffs::Buffs;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::{
@@ -159,6 +160,8 @@ pub struct Fighter {
     pub scouter: Scouter,
     /// What training mode gives it.
     pub(crate) perks: Perks,
+    /// What skills such as fighting poses have changed for a while.
+    pub(crate) buffs: Option<Box<Buffs>>,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -405,6 +408,7 @@ impl Fighter {
         self.max_stamina = stats.stamina;
         self.stamina = stats.stamina;
         self.stats.set_chara(stats, setting);
+        self.buffs = None;
     }
 
     pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
@@ -465,6 +469,7 @@ impl Fighter {
             sub_buffer: CharaSubBuffer::default(),
             scouter: Scouter::default(),
             perks: Perks::default(),
+            buffs: None,
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -967,6 +972,7 @@ impl Checksum for Fighter {
             sub_buffer,
             scouter,
             perks,
+            buffs,
             ai_data: _,
             ai,
             ai_control,
@@ -1030,6 +1036,9 @@ impl Checksum for Fighter {
             perks.checksum(h);
         }
         // The same.
+        if let Some(buffs) = buffs {
+            buffs.checksum(h);
+        }
         if let Some(ai) = ai {
             ai.checksum(h);
             ai_control.checksum(h);

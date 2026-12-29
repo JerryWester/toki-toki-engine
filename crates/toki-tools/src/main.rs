@@ -62,6 +62,7 @@ use toki_formats::emb::{Emb, Emm};
 use toki_formats::emo::EmoFile;
 use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
+use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
     CUSTOM_SKILL_PATH, CustomSkillFile, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
 };
@@ -1923,7 +1924,8 @@ boost, guard, super1 to super4, ult1, ult2, evasive, awoken; \"ki\" is the ki bl
 gives the step's buttons to the target, \"full\" fills the ki bar first, \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
-\"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick.";
+\"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
+TOKI_SUPERS=204,1240 gives both fighters these supers.";
 
 /// The stats of a character's first costume, and the settings of a battle.
 fn battle_stats(
@@ -1959,11 +1961,13 @@ fn report_stats(
     Ok(())
 }
 
-/// The skills of a character's costume, by slot.
+/// The skills of a character's costume, by slot, with other `supers` in the
+/// first ones ([`SkillOwner::supers`]).
 fn load_skills(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
     costume: u32,
+    supers: &[i16],
 ) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
     let mut skills = Default::default();
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
@@ -1972,7 +1976,10 @@ fn load_skills(
     let Some(model) = chara_model_spec(&cms, code)? else {
         return Ok(skills);
     };
-    let owner = SkillOwner::new(model.id, code, costume, &bcs);
+    let owner = SkillOwner {
+        supers,
+        ..SkillOwner::new(model.id, code, costume, &bcs)
+    };
     let defs = list.resolve(&cms, &owner, &|p| cpk.toc.find(p).is_some())?;
     for (skill, def) in skills.iter_mut().zip(defs) {
         let Some(def) = def else { continue };
@@ -2006,7 +2013,7 @@ fn report_functions(
     for code in codes {
         let path = CharaFiles::find(&cms, code).bac;
         files.push((code.clone(), BacFile::parse(&cpk.read(&path)?)?));
-        for skill in load_skills(cpk, code, 0)?.into_iter().flatten() {
+        for skill in load_skills(cpk, code, 0, &[])?.into_iter().flatten() {
             let name = format!("{code} {}", skill.display_name());
             files.extend(skill.bac.map(|bac| (name, bac)));
         }
@@ -2075,7 +2082,7 @@ fn report_skills(
             "super 1", "super 2", "super 3", "super 4", "ult 1", "ult 2", "evasive", "ki blast",
             "awoken",
         ];
-        for (slot, skill) in slots.iter().zip(load_skills(cpk, code, costume)?) {
+        for (slot, skill) in slots.iter().zip(load_skills(cpk, code, costume, &[])?) {
             let Some(skill) = skill else {
                 println!("{slot:9} none");
                 continue;
@@ -2110,7 +2117,7 @@ fn report_skills(
         }
         let costume = u32::try_from(set.costume).unwrap_or(0);
         costumes += 1;
-        for skill in load_skills(cpk, &code, costume)?.into_iter().flatten() {
+        for skill in load_skills(cpk, &code, costume, &[])?.into_iter().flatten() {
             loaded += 1;
             match names.get(&skill.def) {
                 Some(name) => signs.extend(name.chars().filter(|c| !c.is_ascii_alphanumeric())),
@@ -2170,7 +2177,7 @@ fn report_shots(
 
     if let Some(code) = args.first() {
         let costume = args.get(1).map_or(Ok(0), |s| s.parse())?;
-        for skill in load_skills(cpk, code, costume)?.into_iter().flatten() {
+        for skill in load_skills(cpk, code, costume, &[])?.into_iter().flatten() {
             println!(
                 "{} id {}, shots {:?}, damage {:?}, effects {:?}",
                 skill.def.name,
@@ -2214,7 +2221,7 @@ fn report_shots(
             continue;
         }
         let costume = u32::try_from(set.costume).unwrap_or(0);
-        for skill in load_skills(cpk, &code, costume)?.into_iter().flatten() {
+        for skill in load_skills(cpk, &code, costume, &[])?.into_iter().flatten() {
             if !seen.insert(skill.def.name.clone()) {
                 continue;
             }
@@ -2304,12 +2311,18 @@ fn load_fighter(
     let shot_bdm = bdm(CMN_SHOT_BDM_PATH)?;
     bac.set_common_shots(BsaFile::parse(&cpk.read(CMN_BSA_PATH)?)?, shot_bdm);
     let mut bcm = BcmSet::with_base(bcm);
-    for (slot, skill) in load_skills(cpk, code, 0)?.into_iter().enumerate() {
+    let supers = std::env::var("TOKI_SUPERS").unwrap_or_default();
+    let supers = supers.split(',').filter(|n| !n.is_empty());
+    let supers: Vec<i16> = supers.map(str::parse).collect::<Result<_, _>>()?;
+    for (slot, skill) in load_skills(cpk, code, 0, &supers)?.into_iter().enumerate() {
         if let Some(skill) = skill {
             bac.set_skill(slot, &skill, Some(&rig));
             bcm.skills[slot] = skill.bcm;
         }
     }
+    let [list, items] = toki_formats::power_up::PATHS;
+    let power_ups = PowerUps::parse(&cpk.read(list)?, &cpk.read(items)?)?;
+    bac.power_ups = Some(Arc::new(power_ups));
     bac.rig = Some(rig);
     Ok((Arc::new(bcm), Arc::new(bac)))
 }
@@ -2517,14 +2530,19 @@ fn report_moves(
                 }
             });
             let action = f.mob_action.action_id();
-            let now = (f.state.id, action, f.in_air(), foe, usable);
+            let buff = f.buffs().map(|b| b.id());
+            let now = (f.state.id, action, f.in_air(), foe, usable, buff);
             if last != Some(now) || every_tick {
                 last = Some(now);
+                let buff = f.buffs().map_or(String::new(), |b| {
+                    let left = b.frames_left();
+                    format!(" buff {} for {left}, armour {:?}", b.id(), f.armor())
+                });
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
-                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{way}",
+                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{way}",
                     world.tick,
                     now.0.name(),
                     now.1,

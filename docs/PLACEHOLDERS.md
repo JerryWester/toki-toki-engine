@@ -105,7 +105,8 @@ nobody has compared the result with the running game yet.
   - Slot 0 is the character's `_PLAYER.bac` and slot 1 `CMN.bac`: BCM action ids and the share states' ids are `_PLAYER.bac` entries (the exe compares `m_actionIdB8` with 0x0e for a forward step, and `ResolveBacFile` falls back to slot 0, entry 0). In the game `CMN.bac` is slot 0 and `_PLAYER.bac` slot 4, both with base 0 (`Mob::SetCharacterFiles`), which finds the same actions.
   - Item condition flags (`m_flagsB0`, throw partner, camera focus) pass unconditionally.
   - **Item types that run:** animation (0x00), hitbox (0x01), movement (0x02), invulnerability (0x03), time scale (0x04), tracking (0x05), charge A (0x06), cancel windows (0x07), air flags (0x0c), throws (0x11) and homing (0x14) and vanish slicing (0x17) in the sim; projectiles (0x09, see 1.5) and aiming up or down (0x0e); camera (0x0a), effects (0x08) and auras (0x13) beside it. Of the type 0x0f functions, these: 0x00 and 0x22 (repeat while the button is held), 0x02, 0x04 (ki per frame), 0x06, 0x07, 0x0b, 0x16 (stamina per frame), 0x17 (attacks do not turn after the fighter: side steps and vanishes), 0x21, 0x28 (hides the others), 0x37 (invincible), 0x44 (percent of full health), 0x48, 0x49 and 0x63. `toki-cpk functions CODE...` lists the ones a character uses.
-  - Goku and Vegeta also carry functions that do nothing here: 0x23 and 0x24 (darken the stage), 0x26 (time scale of their shots), 0x12 and 0x2b (let go of the target, lock on to the nearest), 0x29, 0x3f (Limit Burst), 0x41 (revive), 0x4c, 0x60 and 0x66 (events), and 0x51. Of these only 0x23, 0x24 and 0x26 matter in a 1v1 today.
+  - Functions 0x1b (the power-up of the skill) and 0x4c (one by its number) start a buff, see 1.10.
+  - Goku and Vegeta also carry functions that do nothing here: 0x23 and 0x24 (darken the stage), 0x26 (time scale of their shots), 0x12 and 0x2b (let go of the target, lock on to the nearest), 0x29, 0x3f (Limit Burst), 0x41 (revive), 0x60 and 0x66 (events), and 0x51. Of these only 0x23, 0x24 and 0x26 matter in a 1v1 today.
   - **Not run:** part invisibility (0x0d), the status flags (0x0e) that are not about shots or the target, all other functions, screen effects (0x10), physics (0x12), 0x16, 0x18, charge B (0x19) and 0x1e. Type 0x1b, which holds effects in place, runs beside the sim (3.3).
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
@@ -216,6 +217,19 @@ nobody has compared the result with the running game yet.
 
 ---
 
+### 1.10 Buffs and Stat Changes
+- **Current state:** skills such as the fighting poses change their user's stats and give it armour for a while (`crates/toki-sim/src/buffs.rs`). `toki_formats::power_up` reads what each power-up does from `powerup_parameter.pup` and the items of `talisman_item.idb` that it names. The skill list says which one a skill gives, and functions 0x1b and 0x4c of an action start it.
+- **The rules** are from `DBXV2.exe` (start 0x1400687b0, stats 0x140057b20, countdown 0x14006de90), because the decomp lacks most of them:
+  - There is one timed power-up with one timer. A new one replaces the stats and the effect of the last, but not what the last one's items do, and all of it ends with the new timer. So "Fighting Pose K" (8 s) and then "Do or Die" (20 s) give super armour and 10% less damage for 20 s, and the 50% more damage of the pose ends early. The other way round, everything ends after 8 s.
+  - Using a buff again starts its time again. Hitstop and a KO do not stop the time.
+  - Bonuses add up before they multiply the fighter's own stats. Ki and stamina stop at 1500.
+  - One armour replaces another. That of the playing action and that of the buff are weighed as in `Mob::vf77` (`Fighter::armor`).
+- **Checked on real files** with `TOKI_SUPERS=204,1240 toki-cpk moves GOK ...`, which prints the buff, its time and the armour: the case above. Not compared with footage: the times and the damage.
+- **Stand-ins and gaps:**
+  - Of what the items do, only the stats and the armour kinds (types 18 to 20). Left out: blocking by itself (16, 17: "Fighting Pose A"), no skills (24), no bad statuses (34), no change of the lock-on (47), stronger ultimates (62), dodging (85, 90), and ki or stamina at once (3, 5: "Meditation", "Phantom Fist").
+  - The effect on the fighter is taken from `BTL_CMN`; the exe does not say so plainly. It starts again when a hit ends all effects of the fighter, where the game's stays.
+- **Room for later:** transformations and Super Souls add rows to the same sum of stats. A timer for each buff, as a homebrew option, needs the time on each entry of `Buffs` instead of one for all.
+
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
 
 - **Ported:** `DefaultCamera` follows the decomp's `CameraDefault` and `CameraBase::vf02`/`vf30`-`vf34`: the near and far view sets blended by distance and height, the angle kept to the target line (with the swing-out while attacking and the mirroring when fighters pass each other), pitch limits, lock-on and release, stick and mouse look without a target, walls (side switch, sliding along them), ground and hover sway. It is local to each machine; only its yaw reaches the sim, in `PlayerInput`. `Tab` goes on to the shared-screen camera and the debug flycam (`BattleCamera`).
@@ -325,7 +339,7 @@ nobody has compared the result with the running game yet.
 - **Not checked** against the running game. The tests use made-up files.
 - **Remaining follow-ups:**
   - Screen flashes.
-  - Speed lines (`BTL_CMN:40/41`), limb trails, effects that last as long as a status, footprints and other flat decals, grass, the camera effect of a guard break, effects during pauses, and the limit on how many effects of a kind may run.
+  - Speed lines (`BTL_CMN:40/41`), limb trails, effects that last as long as a status other than a buff, footprints and other flat decals, grass, the camera effect of a guard break, effects during pauses, and the limit on how many effects of a kind may run.
   - Of shots: the hold that waits for the fighter (`Effect::vf10`), the two skills whose effects take another up direction, and hiding them with their fighter.
   - Of the flags of a BAC effect: tilting (0x2), the versus screen (0x20), and who is in the recorded camera's view (0x10, 0x40). Effects of the stage also play over a void.
 
@@ -421,8 +435,9 @@ nobody has compared the result with the running game yet.
     - Always the Xbox pad's buttons, also on a keyboard; the game has pictures for keys and other pads.
     - The awoken skill shows its own name; the game shows the name of the form that the ki is enough for (`quest_btlhud_en.msg`).
     - Not in: narrowing a name that is too long for its row, the pages for items, chat, team orders and endless battles, and the flash of a used row, which never plays for skills (Jerry). `CanUseSkill` lacks sealed skills, those that need a partner, and those that a mission or a transformation forbids.
+  - The icon of a buff under the player's stamina bar: node `STATES_2` with picture 7, read from `DBXV2.exe` (0x1401e7160, 0x1401e4cf0). Its place and look match a screenshot of the game. It blinks in the last three seconds; the blinking is not compared with footage. As in the game, the target shows none.
   - Approximated: screens that are not 16:9 (each side keeps to its edge).
-  - Not started: the player number, the shake of a hit gauge, status icons, bosses' and allies' gauges, the training mode's damage display, the timer, Ready/Go.
+  - Not started: the player number, the shake of a hit gauge, the status icons other than that of a buff, bosses' and allies' gauges, the training mode's damage display, the timer, Ready/Go.
 - **Training settings (`toki-app/src/options.rs`, drawn by `toki-render/src/options.rs`):** second in the game's pause menu, with places, steps and darkness from `POPUP_TRAINING.iggy`, compared with `orig/training_settings.mkv`. The rows, values and their order are the game's; what is left out is in 1.8. Different: the light rim around the letters of the title is missing, and A changes a value too. Guesses: the settings are kept when another battle starts, and the page is grey online and with replays.
 - **Options menu (`toki-app/src/options.rs`, drawn by `toki-render/src/options.rs`):** the pages Control, Camera and Game Settings with the texts and art of the game, compared with `orig/training_pause_menu.mkv`. The camera's direction and speed and the volumes of music, effects and voices work and are saved (`saved_settings.rs`). Not in the game: Stamina Break Flick.
   - Left out, because the engine has nothing for them: the page Music Settings with the choice of battle music, and of Game Settings all rows after Voice Volume (Video Volume, Display Name, Cutscene Subtitles, Join, Change Display Name, Voice Language, Promotion Display, Launcher Screen Display, Add-On Quest Difficulty, Brightness, Lobby Items). The renderer still draws the game's window for lists (`Kind::Choices`), for menus to come.

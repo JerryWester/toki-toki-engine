@@ -27,6 +27,7 @@ pub const SLOT_COUNT: usize = 9;
 /// Which of the list's six tables a slot's skill is in.
 const SLOT_CATEGORY: [usize; SLOT_COUNT] = [0, 0, 0, 0, 1, 1, 2, 4, 5];
 const CATEGORY_COUNT: usize = 6;
+const SUPER_SLOTS: usize = 4;
 
 const SET_SIZE: usize = 0x20;
 const SPEC_SIZE: usize = 0x5C;
@@ -87,6 +88,9 @@ pub struct SkillSpec {
     pub ai_ranges: u16,
     /// What the AI takes it for, 0 an attack.
     pub ai_kind: i16,
+    /// The buff that it gives ([`crate::power_up`]). `None` for a
+    /// transformation, which names its first stage in the same place.
+    pub power_up: Option<i32>,
 }
 
 impl SkillSpec {
@@ -164,6 +168,10 @@ impl CustomSkillFile {
                     ai_side: u16_at(data, o + 0x30)?,
                     ai_ranges: u16_at(data, o + 0x32)?,
                     ai_kind: i16_at(data, o + 0x34)?,
+                    power_up: match (i16_at(data, o + 0x38)?, i16_at(data, o + 0x3A)?) {
+                        (id @ 0.., ..0) => Some(i32::from(id)),
+                        _ => None,
+                    },
                 });
             }
         }
@@ -196,7 +204,9 @@ impl CustomSkillFile {
             return Ok(out);
         };
         for (slot, def) in out.iter_mut().enumerate() {
-            if let Some(spec) = self.skill(slot, set.skills[slot]) {
+            let other = owner.supers.get(slot).filter(|_| slot < SUPER_SLOTS);
+            let other = other.and_then(|n| self.skills[0].iter().find(|s| s.number == *n));
+            if let Some(spec) = other.or_else(|| self.skill(slot, set.skills[slot])) {
                 *def = Some(SkillDef::resolve(spec, cms, owner, exists)?);
             }
         }
@@ -216,6 +226,10 @@ pub struct SkillOwner<'a> {
     pub preset: i16,
     pub race: u8,
     pub gender: u8,
+    /// Supers to have in the place of the costume's own, from the first slot
+    /// on, by the numbers in their file names. Those that don't exist change
+    /// nothing.
+    pub supers: &'a [i16],
 }
 
 impl<'a> SkillOwner<'a> {
@@ -227,6 +241,7 @@ impl<'a> SkillOwner<'a> {
             preset: 0,
             race: bcs.race,
             gender: bcs.gender,
+            supers: &[],
         }
     }
 
@@ -531,6 +546,9 @@ mod tests {
             put(&mut d, o + 0x0A, &number.to_le_bytes());
             put(&mut d, o + 0x0C, &(flags | 0x100).to_le_bytes());
             put(&mut d, o + 0x36, &1u16.to_le_bytes());
+            // The second one gives a buff, the first one transforms.
+            put(&mut d, o + 0x38, &12i16.to_le_bytes());
+            put(&mut d, o + 0x3A, &(-(i as i16)).to_le_bytes());
         }
         if !borrowed.is_empty() {
             put(&mut d, skills + 0x14, &(text as u32).to_le_bytes());
@@ -561,6 +579,7 @@ mod tests {
         preset: 0,
         race: 0,
         gender: 0,
+        supers: &[],
     };
 
     fn first(list: &[u8], owner: &SkillOwner, exists: &dyn Fn(&str) -> bool) -> SkillDef {
@@ -582,6 +601,22 @@ mod tests {
         assert_eq!(file.skill(3, 7).unwrap().code, "TST");
         assert_eq!(file.skill(4, 7), None);
         assert!(CustomSkillFile::parse(&list(0, "")[..0x80]).is_err());
+    }
+
+    #[test]
+    fn other_supers_can_take_the_place_of_the_costumes_own() {
+        let owner = SkillOwner {
+            supers: &[1001],
+            ..GOKU
+        };
+        let other = first(&list(0, ""), &owner, &|_| true);
+        assert_eq!((other.spec.number, other.spec.power_up), (1001, Some(12)));
+        let unknown = SkillOwner {
+            supers: &[999],
+            ..GOKU
+        };
+        let own = first(&list(0, ""), &unknown, &|_| true);
+        assert_eq!((own.spec.number, own.spec.power_up), (0, None));
     }
 
     #[test]

@@ -339,9 +339,7 @@ impl BattleSound {
                 w.sound.stop_all_100();
             }
             const SILENT_GUARDS: [Option<i16>; 2] = [Some(6), Some(7)];
-            if resolved.guarded
-                && SILENT_GUARDS.contains(&victim.mob_action.active_invulnerability())
-            {
+            if resolved.guarded && SILENT_GUARDS.contains(&victim.armor()) {
                 continue;
             }
             let entry = world

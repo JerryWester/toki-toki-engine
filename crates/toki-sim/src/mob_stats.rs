@@ -107,6 +107,8 @@ pub struct MobStats {
     pub air_speed: f32,
     pub boost_speed: f32,
     pub boost_start_speed: f32,
+    /// How long buffs last on it, as a share of their own time.
+    pub buff_time: f32,
 }
 
 impl Default for MobStats {
@@ -137,6 +139,7 @@ impl Default for MobStats {
             air_speed: 1.0,
             boost_speed: 1.0,
             boost_start_speed: 1.0,
+            buff_time: 1.0,
         }
     }
 }
@@ -164,6 +167,7 @@ impl MobStats {
         self.air_speed = stats.air_speed;
         self.boost_speed = stats.boost_speed;
         self.boost_start_speed = stats.boost_start_speed;
+        self.buff_time = stats.buff_time;
     }
 
     /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
@@ -337,7 +341,12 @@ impl Checksum for MobStats {
             air_speed,
             boost_speed,
             boost_start_speed,
+            buff_time,
         } = self;
+        // Recordings made before buffs existed still match.
+        if *buff_time != 1.0 {
+            buff_time.checksum(h);
+        }
         ground_speed.checksum(h);
         air_speed.checksum(h);
         boost_speed.checksum(h);
