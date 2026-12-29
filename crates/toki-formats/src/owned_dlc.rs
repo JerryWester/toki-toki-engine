@@ -71,9 +71,10 @@ const ITEM_PACKS: &[(u16, u32)] = &[
     (64, FUTURE_SAGA_4),
 ];
 
-/// Those that ask for some other pack, such as a bonus of a single shop, or that
-/// are never met.
-const CLOSED: &[u16] = &[13, 14, 15, 16, 17, 18, 19, 20, 21, 26, 28, 39, 41, 53, 63];
+/// Those that ask for some other pack or are never met. 13 to 17 ask for one
+/// too, but only skills have them that the instructors Cooler, Android 16, Gohan
+/// (Future), Bardock and Whis teach everybody.
+const CLOSED: &[u16] = &[18, 19, 20, 21, 26, 28, 39, 41, 53, 63];
 
 const SUPER_PASS: u32 = 507_510;
 const SUPER_1: u32 = 508_400;
@@ -157,10 +158,10 @@ mod tests {
     fn items_ask_for_a_version_or_a_pack() {
         let page = format!("{{\"rgOwnedApps\":[{DAIMA}]}}");
         let owned = OwnedDlc::parse(&page).unwrap();
-        for condition in [9, 24, 29, 59, 66, 0x44, 0xFFFF] {
+        for condition in [9, 13, 16, 24, 29, 59, 66, 0x44, 0xFFFF] {
             assert!(owned.meets(condition), "{condition}");
         }
-        for condition in [5, 13, 39, 61, 63] {
+        for condition in [5, 18, 39, 61, 63] {
             assert!(!owned.meets(condition), "{condition}");
         }
     }
