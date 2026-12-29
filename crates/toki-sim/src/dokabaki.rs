@@ -10,6 +10,7 @@ use glam::Vec3;
 use crate::checksum::{Checksum, StateHasher};
 use crate::damage::DamageState;
 use crate::fighter::{Fighter, Team};
+use crate::forms::Form;
 use crate::mob_state::{MobStateId, cmn};
 use crate::pose::SLOT_CHEST;
 use crate::stage_mesh::GROUND_CONTACT;
@@ -147,6 +148,7 @@ impl Fighter {
             && self.state.id != MobStateId::Dokabaki
             && self.state.prev_id != MobStateId::LockSkillDamage
             && self.mob_action.active_skill_slot() < 0
+            && self.form().is_none_or(Form::may_clash)
     }
 }
 

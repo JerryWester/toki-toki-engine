@@ -75,6 +75,11 @@ impl Form {
         self.kind
     }
 
+    /// `Mob::TryClash`: blows of these forms never clash.
+    pub(crate) fn may_clash(&self) -> bool {
+        !matches!(self.kind, kind::ENDS_WHEN_HIT | kind::GIANT)
+    }
+
     pub fn stage(&self) -> i16 {
         self.stage
     }
