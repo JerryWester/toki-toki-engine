@@ -149,8 +149,12 @@ pub struct DamageState {
     /// `Mob +0x54 & 0x20000000`: that hit was a blow. For shots see
     /// [`crate::shot::Shooting::caught`].
     pub blow_caught: bool,
-    /// `Mob +0x54 & 0x100`: cancel lockout (e.g. Just Guard attacker stagger).
+    /// `Mob +0x54 & 0x100`: a blow of this action was just guarded, so it
+    /// neither hits nor goes on into another attack. The next action ends it.
     pub cancel_locked: bool,
+    /// `Mob +0x60 & 0x100000`: a shot of this action was just guarded, which
+    /// closes the cancel windows with flag 0x40000. The next action ends it.
+    pub shot_just_guarded: bool,
 
     // Push physics (`Mob +0x54 & 0x4000`, standing hitstun / guard / JG push)
     pub push_active: bool,
@@ -247,6 +251,7 @@ impl DamageState {
             hit_held_off: false,
             blow_caught: false,
             cancel_locked: false,
+            shot_just_guarded: false,
             push_active: false,
             push_vel: Vec3::ZERO,
             push_decay: 1.0,
@@ -386,6 +391,7 @@ impl Checksum for DamageState {
             hit_held_off,
             blow_caught,
             cancel_locked,
+            shot_just_guarded,
             push_active,
             push_vel,
             push_decay,
@@ -445,6 +451,7 @@ impl Checksum for DamageState {
         hit_held_off.checksum(h);
         blow_caught.checksum(h);
         cancel_locked.checksum(h);
+        shot_just_guarded.checksum(h);
         push_active.checksum(h);
         push_vel.checksum(h);
         push_decay.checksum(h);
@@ -948,11 +955,6 @@ impl Fighter {
         } else if self.state.id != MobStateId::Guard {
             self.damage.guard_time = 0.0;
         }
-
-        // Release Just Guard cancel lockout once the rate override ends.
-        if self.damage.cancel_locked && !self.mob_action.has_rate_override() {
-            self.damage.cancel_locked = false;
-        }
     }
 
     /// Passive stamina regen or stamina-break recovery (`Mob::Func0EA5A0`),
@@ -1359,7 +1361,7 @@ impl BattleWorld {
                     .damage
                     .raise_hitstop(f32::from(frames));
             }
-            return self.apply_just_guard(attacker_idx, victim_idx, hit.hit_id, bdm_entry_id);
+            return self.apply_just_guard(hit, bdm_entry_id);
         }
 
         // The damage and the number of the hits of a combo.
@@ -1456,24 +1458,22 @@ impl BattleWorld {
     }
 
     /// `Mob::Func0E7460` + `Mob::Func0D9390` + `MobShareStateJustGuard`:
-    /// resolves a Just Guard on `victim_idx` against `attacker_idx`.
-    fn apply_just_guard(
-        &mut self,
-        attacker_idx: usize,
-        victim_idx: usize,
-        hit_id: u32,
-        bdm_entry_id: i32,
-    ) -> ResolvedHit {
+    /// resolves a Just Guard of the victim of `hit` against its attacker.
+    fn apply_just_guard(&mut self, hit: &HitResult, bdm_entry_id: i32) -> ResolvedHit {
+        let (attacker_idx, victim_idx) = (hit.attacker, hit.victim);
         let victim_pos = self.fighters[victim_idx].position;
         let attacker_pos = self.fighters[attacker_idx].position;
         let self_guards_again = self.fighters[victim_idx].state.id == MobStateId::JustGuard;
 
         // Attacker first (`Mob::Func0D9390`), unless an earlier one still slows it: slow for 30
         // frames, except in the moves 360 to 362, pushed back from up to 3 m, 100 stamina less.
+        // One that shot is spared all of it, and some armour keeps the stamina.
         let mut attacker_guard_broken = false;
         let a = &mut self.fighters[attacker_idx];
         if self_guards_again {
             // The defender is still in the state of the last one.
+        } else if hit.shot.is_some() {
+            a.damage.shot_just_guarded = true;
         } else if !(a.damage.cancel_locked && a.mob_action.has_rate_override()) {
             let rate = if matches!(a.mob_action.action_id(), 360..=362) {
                 1.0
@@ -1487,6 +1487,7 @@ impl BattleWorld {
                 a.damage.set_push(away.normalize_or_zero() * 0.5, 0.6);
             }
             if !a.stats.is_stamina_broken()
+                && !matches!(a.armor(), Some(0x11..=0x13))
                 && a.stats
                     .drain_stamina(&mut a.stamina, JUST_GUARD_ATTACKER_STAMINA_LOSS)
             {
@@ -1504,7 +1505,7 @@ impl BattleWorld {
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
-            hit_id,
+            hit_id: hit.hit_id,
             bdm_entry_id,
             damage: 0.0,
             guarded: true,
@@ -2156,6 +2157,93 @@ pub(crate) mod tests {
             attacker_broke,
             "Just Guard draining attacker's last 100 stamina should guard-break attacker"
         );
+    }
+
+    /// A fight in which the second fighter just guards what the first does.
+    fn just_guard_world() -> BattleWorld {
+        let bdm = build_bdm(64, |_, k, raw| {
+            let dt = if k == state_index::GUARD {
+                damage_type::GUARD
+            } else {
+                damage_type::NORMAL
+            };
+            write_sub(raw, dt, 500, 100, 0.2, 0.8, 3, 3, [0.0; 3], 0.0, 0x82);
+        });
+        combat_world(bdm, |_| {})
+    }
+
+    /// Attacks and has it just guarded, up to the tick of the hit.
+    fn attack_into_just_guard(w: &mut BattleWorld) {
+        w.fighters[0].enter_skill(20, &Default::default());
+        for tick in 0..25 {
+            let guard = if tick >= 2 { btn::GUARD } else { 0 };
+            w.step(&[PlayerInput::default(), held(guard)]);
+            if w.resolved_hits.iter().any(|r| r.just_guarded) {
+                return;
+            }
+        }
+        panic!("nothing was just guarded");
+    }
+
+    fn held(buttons: u32) -> PlayerInput {
+        PlayerInput {
+            buttons,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_just_guard_ends_the_attack_until_the_next_action() {
+        let mut w = just_guard_world();
+        attack_into_just_guard(&mut w);
+        let action = w.fighters[0].mob_action.starts();
+        let mut ticks = 0;
+        // Also past the slow motion, which ends sooner.
+        while w.fighters[0].mob_action.starts() == action {
+            assert!(w.fighters[0].damage.cancel_locked, "tick {ticks}");
+            let light = if ticks % 2 == 0 { btn::LIGHT } else { 0 };
+            w.step(&[held(light), PlayerInput::default()]);
+            assert!(w.hits.is_empty(), "the attack no longer hits");
+            ticks += 1;
+            assert!(ticks < 300);
+        }
+        assert!(ticks > JUST_GUARD_ATTACKER_SLOW_FRAMES as u32);
+        assert_ne!(w.fighters[0].mob_action.action_id(), 20);
+        assert!(!w.fighters[0].damage.cancel_locked);
+    }
+
+    #[test]
+    fn a_just_guarded_shot_costs_its_owner_nothing() {
+        let mut w = just_guard_world();
+        attack_into_just_guard(&mut w);
+        let blow = w.hits[0].clone();
+        let shot = |is_shot: bool| {
+            let mut w = just_guard_world();
+            w.fighters[0].enter_skill(20, &Default::default());
+            let hit = HitResult {
+                shot: is_shot.then(|| crate::hit::ShotHit {
+                    id: 1,
+                    bank: Arc::new(crate::shot::ShotBank {
+                        category: 0,
+                        number: 0,
+                        skill_id: 0,
+                        bsa: Default::default(),
+                        bdm: None,
+                    }),
+                    attack: 100.0,
+                }),
+                ..blow.clone()
+            };
+            let stamina = w.fighters[0].stamina;
+            let result = w.apply_just_guard(&hit, 0);
+            assert!(result.just_guarded);
+            assert_eq!(w.fighters[1].state.id, MobStateId::JustGuard);
+            let a = &w.fighters[0];
+            let is_slowed = a.mob_action.has_rate_override();
+            (stamina - a.stamina, a.damage.cancel_locked, is_slowed)
+        };
+        assert_eq!(shot(true), (0.0, false, false));
+        assert_eq!(shot(false), (JUST_GUARD_ATTACKER_STAMINA_LOSS, true, true));
     }
 
     #[test]
