@@ -769,6 +769,13 @@ impl Command {
         self.cur_node.and_then(|n| self.bcm.entry(n))
     }
 
+    /// The first command that can follow the current one.
+    pub(crate) fn next_entry(&self) -> Option<&BcmEntry> {
+        let node = self.cur_node?;
+        self.bcm
+            .entry(NodeRef::link(node.slot, self.current_entry()?.child)?)
+    }
+
     pub fn active_cancel_mask(&self) -> u32 {
         self.active_cancel_mask
     }
@@ -3083,6 +3090,68 @@ mod tests {
             assert_eq!(charge(skill, 25), [20, 21], "{skill:?}: past half");
             assert_eq!(charge(skill, 60), [20, 22], "{skill:?}: held all the way");
         }
+    }
+
+    /// As [`charge`], of a skill whose charge (type 0x19) leads to one of the
+    /// commands after it (actions 21 to 23).
+    fn command_charge(held: usize) -> Vec<i32> {
+        use toki_formats::bac::{BacCharge, BacItemHeader, BacTypeItems};
+
+        let next = |bac, sibling| Spec {
+            receiver: 1,
+            bac,
+            sibling,
+            ..Default::default()
+        };
+        let mut tree = bcm(&[
+            Spec {
+                child: Some(1),
+                ..Default::default()
+            },
+            Spec {
+                child: Some(2),
+                ..next(20, None)
+            },
+            next(21, Some(3)),
+            next(22, Some(4)),
+            next(23, None),
+        ]);
+        // One more than the action at full charge.
+        tree.entries[1].aux_22[0] = 23;
+        let mut bac = demo_bac();
+        bac.entries[20]
+            .types
+            .push(BacTypeItems::ChargeB(vec![BacCharge {
+                hdr: BacItemHeader {
+                    start_time: 4,
+                    duration: 6,
+                    unk04: 0,
+                    cond_flags: 0,
+                },
+                mode: 0,
+                param: 0,
+                loop_frame: 30,
+                unk0e: 0,
+            }]));
+        let mut f = skill_fighter(SKILL, tree, bac);
+        let mut seen = Vec::new();
+        for tick in 0..60 {
+            let on = tick < held;
+            f.update_command(&press(if on { skill_buttons(SKILL) } else { 0 }), None);
+            let id = f.mob_action.action_id() - SKILL_BASE;
+            if (20..=23).contains(&id) && seen.last() != Some(&id) {
+                seen.push(id);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn some_skills_charge_up_to_the_command_that_follows() {
+        assert_eq!(command_charge(1), [20, 21], "a tap");
+        assert_eq!(command_charge(12), [20, 21], "let go early");
+        assert_eq!(command_charge(28), [20, 22], "past half");
+        assert_eq!(command_charge(60), [20, 23], "held all the way");
     }
 
     /// The slot of the made-up skill, and where its actions start.

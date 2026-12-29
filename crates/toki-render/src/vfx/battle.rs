@@ -621,6 +621,10 @@ impl BattleVfxObserver {
             ) else {
                 continue;
             };
+            // `Mob::Func0E2620`: a counter catches a hit without an effect.
+            if resolved.super_armored && victim.is_countering() {
+                continue;
+            }
             let data = world
                 .hit_bdm(hit)
                 .and_then(|bdm| bdm.find(resolved.bdm_entry_id))
