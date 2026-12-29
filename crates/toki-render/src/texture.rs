@@ -97,6 +97,30 @@ fn upload_layers(
     texture
 }
 
+/// Puts another image of the same size and format into a texture of [`upload`]. Returns whether
+/// it could.
+pub(crate) fn replace(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    image: &DdsImage,
+) -> bool {
+    let known = gpu_format(device, image);
+    let format = known.unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
+    let fits = texture.width() == image.width.max(1)
+        && texture.height() == image.height.max(1)
+        && texture.mip_level_count() as usize == image.mips.len().max(1)
+        && texture.format().remove_srgb_suffix() == format;
+    if fits {
+        let image = match known {
+            Some(_) => Cow::Borrowed(image),
+            None => Cow::Owned(image.decode().into()),
+        };
+        write_mips(queue, texture, 0, &image);
+    }
+    fits
+}
+
 fn write_mips(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: u32, image: &DdsImage) {
     let block_bytes = image.format.block_bytes() as u32;
     for (level, texels) in image.mips.iter().enumerate() {

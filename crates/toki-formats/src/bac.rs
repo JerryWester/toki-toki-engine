@@ -45,7 +45,7 @@ pub mod bac_type {
     pub const DUAL_SKILL: u16 = 0x18;
     pub const CHARGE_B: u16 = 0x19;
     pub const EFFECT_HOLD: u16 = 0x1B;
-    pub const EXT_1C: u16 = 0x1C;
+    pub const TOON_COLORS: u16 = 0x1C;
     pub const EXT_1D: u16 = 0x1D;
     pub const MOB_PARAM_1E: u16 = 0x1E;
     pub const EXT_1F: u16 = 0x1F;
@@ -225,6 +225,37 @@ impl BacEffectHold {
             return (0, 0);
         }
         ((self.flags >> 2) & 7, self.frames)
+    }
+}
+
+/// Type `0x1C`: switches the character to other colour tables of its `.dyt.emb` files (`0x24`
+/// bytes, `MobAction::vf37`, DBXV2.exe 0x140100980).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacToonColors {
+    pub hdr: BacItemHeader,
+    /// While it runs; the share goes from this one's to that of `end`.
+    pub start: ToonColors,
+    /// After it, until the action ends.
+    pub end: ToonColors,
+}
+
+/// Two colour tables, by their number in the `.dyt.emb`, and the share of the second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ToonColors {
+    pub main: i16,
+    pub blend: i16,
+    pub ratio: f32,
+}
+
+impl ToonColors {
+    /// The table that shows. The game doesn't mix the two for `.dyt.emb` files
+    /// (`DynToonRenderingUnitEmtcSimplified`).
+    pub fn table(&self) -> i16 {
+        if self.ratio >= 0.5 {
+            self.blend
+        } else {
+            self.main
+        }
     }
 }
 
@@ -542,6 +573,7 @@ pub enum BacTypeItems {
     ChargeB(Vec<BacCharge>),
     MobParam(Vec<BacMobParam>),
     EffectHold(Vec<BacEffectHold>),
+    ToonColors(Vec<BacToonColors>),
     Other(BacRawList),
 }
 
@@ -574,6 +606,7 @@ impl BacTypeItems {
             Self::ChargeB(_) => bac_type::CHARGE_B,
             Self::MobParam(_) => bac_type::MOB_PARAM_1E,
             Self::EffectHold(_) => bac_type::EFFECT_HOLD,
+            Self::ToonColors(_) => bac_type::TOON_COLORS,
             Self::Other(r) => r.type_id,
         }
     }
@@ -606,6 +639,7 @@ impl BacTypeItems {
             Self::ChargeB(v) => v.len(),
             Self::MobParam(v) => v.len(),
             Self::EffectHold(v) => v.len(),
+            Self::ToonColors(v) => v.len(),
             Self::Other(r) => r.count as usize,
         }
     }
@@ -740,6 +774,7 @@ pub fn known_item_stride(type_id: u16) -> Option<usize> {
         bac_type::CHARGE_B => Some(0x10),
         bac_type::MOB_PARAM_1E => Some(0x30),
         bac_type::EFFECT_HOLD => Some(0x18),
+        bac_type::TOON_COLORS => Some(0x24),
         _ => None,
     }
 }
@@ -1211,6 +1246,25 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
             }
             Ok(BacTypeItems::EffectHold(out))
         }
+        bac_type::TOON_COLORS => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = base + i * 0x24;
+                let colors = |tables: usize, ratio: usize| -> Result<ToonColors> {
+                    Ok(ToonColors {
+                        main: i16_at(d, o + tables)?,
+                        blend: i16_at(d, o + tables + 2)?,
+                        ratio: f32_at(d, o + ratio)?,
+                    })
+                };
+                out.push(BacToonColors {
+                    hdr: BacItemHeader::parse(d, o)?,
+                    start: colors(0x08, 0x10)?,
+                    end: colors(0x0C, 0x14)?,
+                });
+            }
+            Ok(BacTypeItems::ToonColors(out))
+        }
         _ => {
             // Preserve extended/unknown BAC types without failing the whole file.
             Ok(BacTypeItems::Other(BacRawList {
@@ -1251,6 +1305,7 @@ fn empty_type_items(type_id: u16, count: u16, data_off: u64) -> BacTypeItems {
         bac_type::CHARGE_B => BacTypeItems::ChargeB(Vec::new()),
         bac_type::MOB_PARAM_1E => BacTypeItems::MobParam(Vec::new()),
         bac_type::EFFECT_HOLD => BacTypeItems::EffectHold(Vec::new()),
+        bac_type::TOON_COLORS => BacTypeItems::ToonColors(Vec::new()),
         _ => BacTypeItems::Other(BacRawList {
             type_id,
             count,
