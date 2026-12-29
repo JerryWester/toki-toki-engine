@@ -137,6 +137,10 @@ pub struct Fighter {
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
+    /// Whether that floor is an invisible one or the ground around a ring,
+    /// which nobody stands on: the
+    /// fighter keeps hovering where it touches it.
+    pub no_footing: bool,
     /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the fighter,
     /// refreshed each tick in [`Self::constrain`].
     pub ceiling_height: f32,
@@ -202,7 +206,7 @@ pub struct Fighter {
 /// entry.
 #[derive(Clone, Copy)]
 struct Heights {
-    /// This fighter is at least 0.5 m up.
+    /// This fighter is at least 0.5 m up, or has nothing to stand on below.
     up: bool,
     /// Its target is in the air, at least 1 m up and not thrown there by a
     /// hit.
@@ -538,6 +542,7 @@ impl Fighter {
             is_played: false,
             target: None,
             floor: 0.0,
+            no_footing: false,
             ceiling_height: 200.0,
             home: position,
             command: Self::default_command(),
@@ -794,7 +799,7 @@ impl Fighter {
 
     fn heights(&self) -> Heights {
         Heights {
-            up: self.altitude() >= 0.5,
+            up: self.no_footing || self.altitude() >= 0.5,
             target_up: !self.target_air_damage
                 && self.target.is_some_and(|t| t.airborne && t.altitude >= 1.0),
         }
@@ -962,6 +967,7 @@ impl Fighter {
         }
         let moved = terrain.move_body(from - to_feet, to - to_feet, self.body, in_air);
         self.floor = moved.floor;
+        self.no_footing = moved.no_footing;
         self.position = moved.feet + to_feet;
         if on_path && !self.air_lock {
             // `UpdateGrounded` after a step along the path.
@@ -1080,6 +1086,7 @@ impl Checksum for Fighter {
             is_played,
             target,
             floor,
+            no_footing,
             ceiling_height,
             home,
             command,
@@ -1153,6 +1160,7 @@ impl Checksum for Fighter {
         is_played.checksum(h);
         target.checksum(h);
         floor.checksum(h);
+        no_footing.checksum(h);
         ceiling_height.checksum(h);
         home.checksum(h);
         command.checksum(h);

@@ -12,7 +12,7 @@
 use std::ops::Range;
 
 use glam::Vec3;
-use toki_formats::collision::layer;
+use toki_formats::collision::{layer, material};
 
 use crate::checksum::{Checksum, StateHasher};
 
@@ -38,6 +38,15 @@ const EPSILON: f32 = 1e-4;
 /// pieces of a stage meet only up to rounding, so without this a ray can fall
 /// through the seam (Havok rounds shapes off by the same 1 cm).
 const SEAM: f32 = 0.01;
+
+/// How low a fighter gets outside the ring. The ground there is at -1.5.
+const RING_OUT_FLOOR: f32 = -1.0;
+
+/// Whether a floor is the ground around a ring, whose top is at 0.
+fn is_around_ring(y: f32, material: u32) -> bool {
+    const GRASS: u32 = 1;
+    material == GRASS || y < -0.1
+}
 
 /// A fighter's collision size, from the `.bcs` header.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +80,9 @@ pub struct Moved {
     pub feet: Vec3,
     /// Height of the floor below, or [`RAY_REACH`] below the feet if none.
     pub floor: f32,
+    /// Whether that floor is one to hover over ([`material::is_hovered_over`]),
+    /// or the ground outside a ring.
+    pub no_footing: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +181,7 @@ struct Node {
 pub struct StageMesh {
     triangles: Vec<Triangle>,
     nodes: Vec<Node>,
+    ring_out: bool,
 }
 
 impl StageMesh {
@@ -220,7 +233,30 @@ impl StageMesh {
         let mut nodes = Vec::new();
         let all = 0..triangles.len();
         build_node(&mut triangles, all, &mut nodes);
-        Some(Self { triangles, nodes })
+        Some(Self {
+            triangles,
+            nodes,
+            ring_out: false,
+        })
+    }
+
+    /// Makes fighters float over the ground around the ring
+    /// ([`toki_formats::stage_list::has_ring_out`]).
+    pub fn with_ring_out(self, ring_out: bool) -> Self {
+        Self { ring_out, ..self }
+    }
+
+    pub fn has_ring_out(&self) -> bool {
+        self.ring_out
+    }
+
+    /// `BattleUtil::IsOverVoid` (`0x1402793e0`): whether the floor under a
+    /// body is the ground around the ring.
+    pub fn is_out_of_ring(&self, feet: Vec3, body: Body) -> bool {
+        let half = body.height * 0.5;
+        self.ring_out
+            && (self.floor_triangle(feet + Vec3::Y * half, half + RAY_REACH))
+                .is_some_and(|(y, t)| is_around_ring(y, t.material))
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -260,15 +296,20 @@ impl StageMesh {
     /// Highest surface on the vertical line through `p`, between `p` and
     /// `reach` below it.
     pub fn floor_below(&self, p: Vec3, reach: f32) -> Option<f32> {
+        self.floor_triangle(p, reach).map(|(y, _)| y)
+    }
+
+    /// [`Self::floor_below`] with the triangle.
+    fn floor_triangle(&self, p: Vec3, reach: f32) -> Option<(f32, Triangle)> {
         let area = column(p, -reach);
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, Triangle)> = None;
         self.for_each_near(&area, |t| {
             if let Some(y) = t.height_at(p.x, p.z)
                 && y <= p.y
                 && y >= p.y - reach
-                && best.is_none_or(|b| y > b)
+                && best.is_none_or(|(b, _)| y > b)
             {
-                best = Some(y);
+                best = Some((y, *t));
             }
         });
         best
@@ -291,11 +332,20 @@ impl StageMesh {
     }
 
     /// The game's floor test: a ray from the middle of the body to
-    /// [`RAY_REACH`] below the feet.
-    pub fn floor_under(&self, feet: Vec3, body: Body) -> f32 {
+    /// [`RAY_REACH`] below the feet. Returns the height, and whether it is
+    /// a floor to hover over ([`material::is_hovered_over`]). Around a ring
+    /// it is the height that fighters float at.
+    pub fn floor_under(&self, feet: Vec3, body: Body) -> (f32, bool) {
         let half = body.height * 0.5;
-        self.floor_below(feet + Vec3::Y * half, half + RAY_REACH)
-            .unwrap_or(feet.y - RAY_REACH)
+        self.floor_triangle(feet + Vec3::Y * half, half + RAY_REACH)
+            .map_or((feet.y - RAY_REACH, false), |(y, t)| {
+                if self.ring_out && is_around_ring(y, t.material) {
+                    // `PhysChar::vf07` keeps the body above this height.
+                    (y.max(RING_OUT_FLOOR), true)
+                } else {
+                    (y, material::is_hovered_over(t.material))
+                }
+            })
     }
 
     /// Moves a sphere from `from` to `to` and returns where it first touches
@@ -363,12 +413,13 @@ impl StageMesh {
         let step = delta / steps;
         let mut feet = from;
         let mut floor = from.y;
+        let mut no_footing = false;
         for _ in 0..steps as u32 {
             let start = feet;
             feet += step;
             self.push_out(&mut feet, start, body, airborne);
 
-            floor = self.floor_under(feet, body);
+            (floor, no_footing) = self.floor_under(feet, body);
             let walked = Vec3::new(feet.x - start.x, 0.0, feet.z - start.z).length();
             let follows = GROUND_CONTACT + walked * MAX_SLOPE_TAN;
             if feet.y < floor || (!airborne && feet.y - floor <= follows) {
@@ -382,7 +433,11 @@ impl StageMesh {
                 }
             }
         }
-        Moved { feet, floor }
+        Moved {
+            feet,
+            floor,
+            no_footing,
+        }
     }
 
     /// Pushes the capsule at `feet` out of the walls and ceilings it
@@ -729,7 +784,11 @@ pub(crate) mod tests {
             let moved = m.move_body(feet, feet + step, BODY, airborne);
             (feet, floor) = (moved.feet, moved.floor);
         }
-        Moved { feet, floor }
+        Moved {
+            feet,
+            floor,
+            no_footing: false,
+        }
     }
 
     #[test]
@@ -766,13 +825,13 @@ pub(crate) mod tests {
     fn floor_is_the_surface_below_not_the_roof() {
         let roof = ground(10.0).map(|t| t.map(|v| v + Vec3::Y * 5.0));
         let m = mesh(&[ground(60.0), roof]);
-        assert_eq!(m.floor_under(Vec3::ZERO, BODY), 0.0);
-        assert_eq!(m.floor_under(Vec3::Y * 6.0, BODY), 5.0);
+        assert_eq!(m.floor_under(Vec3::ZERO, BODY), (0.0, false));
+        assert_eq!(m.floor_under(Vec3::Y * 6.0, BODY), (5.0, false));
         // Flying up inside stops with the head at the roof.
         let end = walk(&m, Vec3::Y, Vec3::Y * 0.3, 30, true).feet;
         assert!((end.y - 3.0).abs() < 0.01, "{end}");
         // Nothing below: the ray's end.
-        assert_eq!(m.floor_under(Vec3::X * 100.0, BODY), -RAY_REACH);
+        assert_eq!(m.floor_under(Vec3::X * 100.0, BODY), (-RAY_REACH, false));
     }
 
     #[test]

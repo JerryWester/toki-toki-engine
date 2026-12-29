@@ -746,6 +746,8 @@ pub fn calc_throw_velocity(
         && velocity.normalize_or_zero().y.abs() <= 0.5
     {
         let from = victim.feet() + Vec3::Y * 0.25;
+        // Throws look further ahead where they could leave the ring.
+        let ahead = pull_time * if terrain.has_ring_out() { 1.3 } else { 1.0 };
         let mut best_dist_sq = -1.0f32;
         let mut best_vel = velocity;
         for &deg in &THROW_ANGLES_DEG {
@@ -757,7 +759,7 @@ pub fn calc_throw_velocity(
                 velocity.y,
                 -s * velocity.x + c * velocity.z,
             );
-            let to = from + turned * pull_time;
+            let to = from + turned * ahead;
             let (dist_sq, blocked) = if let Some(hit) = terrain.cast_sphere(from, to, 0.05) {
                 if hit.normal.y <= -0.9 && velocity.normalize_or_zero().y.abs() < 0.5 {
                     velocity.y = -velocity.y.abs();

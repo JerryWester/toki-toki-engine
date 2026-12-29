@@ -78,6 +78,20 @@ pub mod layer {
     }
 }
 
+/// What collision surfaces are made of ([`CollisionTriangle::material`]).
+pub mod material {
+    /// Material 16: the floors nobody sees, such as those of the sky and
+    /// space stages, and a few surfaces of objects.
+    const NO_FOOTING: u32 = 0x10;
+
+    /// Whether a fighter above such a surface hovers even where it touches it
+    /// (`Mob::Func0C8B00() & 0x10`). The collision layer has no say in this.
+    pub fn is_hovered_over(material: u32) -> bool {
+        // `PhysChar::vf07` takes "none" for 0.
+        material != u32::MAX && material & NO_FOOTING != 0
+    }
+}
+
 /// Objects the game only switches on in one mode: split-screen, and two
 /// kinds of online raid.
 const MODE_OBJECTS: [&str; 3] = ["LOCALBATTLE", "GBBBATTLE", "ORERAID"];

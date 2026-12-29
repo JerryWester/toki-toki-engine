@@ -731,6 +731,7 @@ impl BattleWorld {
                         true,
                     );
                     moved.floor = constrained.floor;
+                    moved.no_footing = constrained.no_footing;
                     let mut pos = constrained.feet + to_feet;
                     if pos.y > self.ceiling {
                         pos.y = self.ceiling;
@@ -759,6 +760,7 @@ impl BattleWorld {
                     let to = from + horiz_push;
                     let constrained = terrain.move_body(from, to, leader.body, leader.in_air());
                     leader.floor = constrained.floor;
+                    leader.no_footing = constrained.no_footing;
                     let mut lpos = constrained.feet + to_feet;
                     if lpos.y > self.ceiling {
                         lpos.y = self.ceiling;
