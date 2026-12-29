@@ -67,8 +67,19 @@ pub(crate) mod forbidden {
     }
 }
 
-/// What an effect of a Super Soul keeps away and forbids, as [`immune`] and
-/// [`forbidden`] bits (0x1400554a0, 0x14005f9b0).
+/// What commands do not cost a fighter (also `Mob +0x58`).
+pub(crate) mod free {
+    pub const KI: u32 = 0x2_0000;
+    pub const HEALTH: u32 = 0x4_0000;
+    pub const STAMINA: u32 = 0x8_0000;
+    pub const ALL: u32 = KI | HEALTH | STAMINA;
+}
+
+/// The entry of the common hits that freezes a fighter without an attacker.
+const FREEZE_HIT: i32 = 178;
+
+/// What an effect of a Super Soul keeps away and forbids, as [`immune`] bits and
+/// as [`forbidden`] and [`free`] bits (0x1400554a0, 0x14005f9b0).
 pub(crate) fn limits_of(kind: i32) -> (u32, u32) {
     use effect_kind::*;
     match kind {
@@ -80,6 +91,11 @@ pub(crate) fn limits_of(kind: i32) -> (u32, u32) {
             immune::BLIND | immune::SHOCK | immune::PARALYSIS | immune::STOP,
             0,
         ),
+        NO_SLEEP => (immune::SLEEP, 0),
+        FREE_KI => (0, free::KI),
+        FREE_HEALTH => (0, free::HEALTH),
+        FREE_STAMINA => (0, free::STAMINA),
+        FREE_COSTS => (0, free::ALL),
         NO_GUARD => (0, forbidden::GUARD),
         NO_SUPERS => (0, forbidden::SUPERS),
         NO_ULTIMATES => (0, forbidden::ULTIMATES),
@@ -128,8 +144,11 @@ pub struct Statuses {
     waking: bool,
     /// [`immune`] bits.
     immune: u32,
-    /// [`forbidden`] bits.
+    /// [`forbidden`] and [`free`] bits.
     forbidden: u32,
+    /// The entry of the common hits that hits the fighter next, without an
+    /// attacker.
+    own_hit: Option<i32>,
 }
 
 impl Statuses {
@@ -164,7 +183,7 @@ impl Statuses {
 
     /// Whether any skills cannot be used now because of a Super Soul.
     pub fn forbids_skills(&self) -> bool {
-        self.forbids(!forbidden::GUARD)
+        self.forbids(!(forbidden::GUARD | free::ALL))
     }
 
     pub(crate) fn forbidden(&self) -> u32 {
@@ -254,6 +273,30 @@ impl Fighter {
         }
     }
 
+    /// Puts the fighter to sleep or freezes it, for the Super Souls that do so
+    /// ([`effect_kind::SLEEP`], [`effect_kind::FREEZE`]): the game has a hit
+    /// without an attacker do it (0x140063400).
+    pub(crate) fn hit_itself(&mut self, kind: i32) {
+        let (kept_away_by, entry) = match kind {
+            effect_kind::SLEEP => (immune::SLEEP, self.stats.break_setting.sleep_hit),
+            effect_kind::FREEZE => (immune::STOP, FREEZE_HIT),
+            _ => return,
+        };
+        if !self.statuses.is_immune(kept_away_by) {
+            self.statuses.own_hit = Some(entry);
+        }
+    }
+
+    /// The hit that waits because of [`Self::hit_itself`].
+    pub(crate) fn take_own_hit(&mut self) -> Option<i32> {
+        self.statuses.own_hit.take()
+    }
+
+    /// Whether commands cost nothing of a kind ([`free`]).
+    pub(crate) fn is_free(&self, what: u32) -> bool {
+        self.perks.has_free(what) || self.statuses.forbids(what)
+    }
+
     pub(crate) fn poison(&mut self) {
         if self.statuses.is_immune(immune::POISON) {
             return;
@@ -288,7 +331,7 @@ impl Fighter {
         self.statuses.forbidden = if self.state.id == MobStateId::Skill {
             // A skill or an attack that plays can still be followed up, and
             // awoken skills stay forbidden until it is over (0x140120790).
-            (forbidden & (before | forbidden::GUARD)) | (before & forbidden::AWOKEN)
+            (forbidden & (before | forbidden::GUARD | free::ALL)) | (before & forbidden::AWOKEN)
         } else {
             forbidden
         };
@@ -594,6 +637,7 @@ impl Checksum for Statuses {
             waking,
             immune,
             forbidden,
+            own_hit,
         } = self;
         for value in [candy, stun, poison, slow, seal, mash] {
             value.checksum(h);
@@ -605,6 +649,9 @@ impl Checksum for Statuses {
         if (*immune, *forbidden) != (0, 0) {
             immune.checksum(h);
             forbidden.checksum(h);
+        }
+        if own_hit.is_some() {
+            own_hit.checksum(h);
         }
     }
 }
@@ -679,6 +726,65 @@ mod tests {
             }
         }
         panic!("{} does not end", state.name());
+    }
+
+    #[test]
+    fn a_soul_can_put_its_owner_to_sleep_or_freeze_it() {
+        use effect_kind::{FREEZE, NO_SLEEP, SLEEP};
+        let after = |kinds: &[i32]| {
+            let bdm = build_bdm(200, |entry, _, raw| {
+                let code = match entry {
+                    177 => damage_type::SLEEP,
+                    178 => damage_type::STOP,
+                    _ => return,
+                };
+                write_sub(raw, code, 100, 0, 0.0, 0.0, 0, 0, [0.0; 3], 0.0, 0);
+                raw[0x5C..0x60].copy_from_slice(&60.0f32.to_le_bytes());
+            });
+            let mut w = combat_world(build_bdm(64, |_, _, _| {}), |_| {});
+            let mut set = (**w.fighters[1].mob_action.bac()).clone();
+            set.cmn_bdm = Some(bdm);
+            w.fighters[1].set_bac(Arc::new(set));
+            let effects = kinds.iter().map(|&kind| SoulEffect {
+                kind,
+                condition: if kind == NO_SLEEP {
+                    condition::ALWAYS
+                } else {
+                    condition::BATTLE_TIME
+                },
+                times: 1,
+                stacks: false,
+                frames: (kind != NO_SLEEP).then_some(0.0),
+                values: [if kind == NO_SLEEP { -1.0 } else { 0.1 }; 6],
+                chance: None,
+                amounts: [0.0; 6],
+                target: target::OWN,
+                start_vfx: None,
+                lasting_vfx: None,
+                icon: 0,
+                bonus: StatBonus::ZERO,
+            });
+            let effects: Vec<_> = effects.collect();
+            assert!(effects.iter().all(crate::super_soul::supports));
+            w.fighters[1].set_super_soul(Arc::new(SuperSoul {
+                id: 159,
+                name: String::new(),
+                effects,
+            }));
+            // It cannot be avoided.
+            w.fighters[1].damage.invincible_frames = 100.0;
+            let health = victim(&w).health;
+            for _ in 0..20 {
+                step(&mut w, 0);
+            }
+            assert_eq!(victim(&w).health, health, "no damage");
+            assert_eq!(victim(&w).stats.last_attacker, None);
+            victim(&w).state.id
+        };
+        assert_eq!(after(&[SLEEP]), MobStateId::SleepDamage);
+        assert_eq!(after(&[FREEZE]), MobStateId::StopDamage);
+        assert_eq!(after(&[FREEZE, NO_SLEEP]), MobStateId::StopDamage);
+        assert!(after(&[SLEEP, NO_SLEEP]).is_idle());
     }
 
     #[test]

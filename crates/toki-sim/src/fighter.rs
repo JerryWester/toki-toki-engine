@@ -31,7 +31,7 @@ use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
-use crate::status::{Statuses, forbidden};
+use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::super_soul::SoulState;
 use crate::taunt::Taunts;
@@ -270,6 +270,13 @@ pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
 /// The cancel window in which an action may answer a hit that it held off.
 const COUNTER_WINDOW: u32 = 0x10;
 
+impl FighterMobView<'_> {
+    /// [`Fighter::is_free`].
+    fn has_free(&self, what: u32) -> bool {
+        self.perks.has_free(what) || self.forbidden & what != 0
+    }
+}
+
 impl CommandMob for FighterMobView<'_> {
     /// `Mob::GetControlKind`: 0 a player, 1 a computer.
     fn training(&self) -> i32 {
@@ -332,7 +339,7 @@ impl CommandMob for FighterMobView<'_> {
         if is_awoken && self.awoken_sealed {
             return false;
         }
-        let pays_ki = !self.perks.free_ki || is_awoken;
+        let pays_ki = !self.has_free(free::KI) || is_awoken;
         let ki_cost = resolved.ki_cost();
         if pays_ki && ki_cost != 0 && f32::from(ki_cost) > self.ki {
             return false;
@@ -347,7 +354,7 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Health cost & threshold (`Mob::vf57`, lines 14003..14027).
-        let pays_health = !self.perks.free_health;
+        let pays_health = !self.has_free(free::HEALTH);
         let health_cost = resolved.health_cost();
         if pays_health && health_cost != 0 && f32::from(health_cost) >= self.health {
             return false;
@@ -376,7 +383,7 @@ impl CommandMob for FighterMobView<'_> {
         }
         // Stamina cost (`Mob::vf57`, lines 14030..14045).
         let stamina_cost = stamina_cost(resolved, self.stamina_cost_rate);
-        if !self.perks.free_stamina
+        if !self.has_free(free::STAMINA)
             && stamina_cost > 0.0
             && (stamina_cost > self.stamina || self.stamina_broken)
         {

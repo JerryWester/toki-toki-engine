@@ -15,6 +15,7 @@ use crate::hit::FROM_BEHIND;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_state::MobStateId;
 use crate::mob_stats::{GAUGE_BAR, MobStats};
+use crate::status::free;
 use crate::{BattleWorld, math};
 
 /// What auto-recovery gives per tick, and what unlimited does.
@@ -432,12 +433,12 @@ impl Fighter {
 
     /// What the opponent presses next, and for how many ticks (`TRN.bai`).
     fn next_press(&self, status: CpuStatus) -> Option<(u32, u16)> {
-        let has_ki = |bars: f32| self.perks.free_ki || self.ki >= bars * GAUGE_BAR;
+        let has_ki = |bars: f32| self.is_free(free::KI) || self.ki >= bars * GAUGE_BAR;
         // In a combo, with the stamina to get out.
         let escapes = |bars: f32| {
             self.state.id.is_damage_state()
                 && !self.stats.is_stamina_broken()
-                && (self.perks.free_stamina || self.stamina >= bars * GAUGE_BAR)
+                && (self.is_free(free::STAMINA) || self.stamina >= bars * GAUGE_BAR)
         };
         match status {
             CpuStatus::Super(slot) => {
@@ -477,6 +478,17 @@ impl Fighter {
                 Some(5 | 0x15) => is_guarded,
                 _ => true,
             }
+    }
+}
+
+impl Perks {
+    /// Whether commands cost nothing of a kind ([`free`]).
+    pub(crate) fn has_free(&self, what: u32) -> bool {
+        match what {
+            free::KI => self.free_ki,
+            free::HEALTH => self.free_health,
+            _ => self.free_stamina,
+        }
     }
 }
 

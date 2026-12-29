@@ -41,6 +41,13 @@ pub mod effect_kind {
     pub const HEALTH_SHARE: i32 = 2;
     pub const KI_SHARE: i32 = 4;
     pub const STAMINA_SHARE: i32 = 6;
+    /// [`KI`] and [`STAMINA`] in one, both with the first amount, and the same
+    /// as shares.
+    pub const KI_AND_STAMINA: i32 = 68;
+    pub const KI_AND_STAMINA_SHARE: i32 = 69;
+    /// [`HEALTH`], [`KI`] and [`STAMINA`], with the first, third and fifth
+    /// amount.
+    pub const ALL_GAUGES: i32 = 109;
     /// Armour as that of an action: hits hurt, but do not interrupt.
     pub const SUPER_ARMOR: i32 = 18;
     /// The same, and hits do no damage.
@@ -51,6 +58,11 @@ pub mod effect_kind {
     pub const STAMINA_COST: i32 = 85;
     /// Nothing takes ki.
     pub const FREE_KI: i32 = 25;
+    /// Commands cost no health, or no stamina.
+    pub const FREE_HEALTH: i32 = 26;
+    pub const FREE_STAMINA: i32 = 27;
+    /// [`FREE_KI`], [`FREE_HEALTH`] and [`FREE_STAMINA`] in one.
+    pub const FREE_COSTS: i32 = 28;
     /// Gets a fighter that is out back up with a share of its health. The only
     /// Super Soul with it (69) has it once it is up already, so it does nothing.
     pub const GET_UP: i32 = 9;
@@ -78,6 +90,11 @@ pub mod effect_kind {
     pub const NO_STATUSES: i32 = 34;
     /// Keeps blinding, electric shocks, paralysis and being frozen away.
     pub const NO_HOLDS: i32 = 60;
+    /// Keeps only sleep away.
+    pub const NO_SLEEP: i32 = 55;
+    /// The fighter falls asleep, or freezes.
+    pub const SLEEP: i32 = 54;
+    pub const FREEZE: i32 = 58;
     /// All enemies have to target the fighter as long as it lasts.
     pub const TAUNT: i32 = 47;
     /// The fighter can neither let go of its target nor take one.

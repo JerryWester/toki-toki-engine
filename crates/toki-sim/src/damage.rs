@@ -1107,7 +1107,7 @@ impl BattleWorld {
                 if !victim.in_air() && victim.stats.ko && sub.damage_type <= damage_type::NORMAL {
                     continue;
                 }
-                if victim.damage.ignores(sub.damage_type) {
+                if !hit.by_itself && victim.damage.ignores(sub.damage_type) {
                     continue;
                 }
                 let mut taken = TakenHit {
@@ -1117,12 +1117,14 @@ impl BattleWorld {
                     armored: false,
                     clears_recoverable,
                 };
-                apply_armor(
-                    &self.fighters[victim_idx],
-                    sub.flags,
-                    hit.shot.is_some(),
-                    &mut taken,
-                );
+                if !hit.by_itself {
+                    apply_armor(
+                        &self.fighters[victim_idx],
+                        sub.flags,
+                        hit.shot.is_some(),
+                        &mut taken,
+                    );
+                }
                 // A grab that took nobody does nothing, unless a counter caught it.
                 if sub.damage_type == damage_type::GRAB && !taken.armored {
                     continue;
@@ -1163,6 +1165,10 @@ impl BattleWorld {
 
     /// The damage of a hit. It stays that of the first entry when another table replaces it.
     fn provisional_damage(&self, hit: &HitResult, victim_idx: usize) -> Option<f32> {
+        if hit.by_itself {
+            // Without an attacker there is no attack value.
+            return Some(0.0);
+        }
         let sub = self.first_sub_entry(hit)?;
         let raw = Self::raw_hit_amount(hit, &sub, hit.bdm_state as usize);
         let attacker = self.fighters.get(hit.attacker)?;
@@ -1299,7 +1305,7 @@ impl BattleWorld {
                 v.damage.vanish_lock = f32::from(sub.vanish_lock());
             }
             v.damage.note_blow(hit.skill_slot, hit.shot.is_some());
-            v.stats.last_attacker = Some(attacker_idx);
+            v.stats.last_attacker = (!hit.by_itself).then_some(attacker_idx);
         }
 
         // Just Guard: a guard hit in the first twelve frames of putting the guard up.
@@ -1352,8 +1358,11 @@ impl BattleWorld {
         // Attacker Ki gain (`Mob::vf75` line 8459: normal attacks only, skill_slot < 0).
         // Shots: unless their fighter is in a super or ultimate by now.
         let a = &mut self.fighters[attacker_idx];
-        a.shooting.links.push(hit.skill_slot);
+        if !hit.by_itself {
+            a.shooting.links.push(hit.skill_slot);
+        }
         let gains = match hit.shot {
+            _ if hit.by_itself => false,
             Some(_) => !(0..=5).contains(&a.mob_action.active_skill_slot()),
             None => hit.skill_slot < 0,
         };
@@ -1365,7 +1374,9 @@ impl BattleWorld {
         // What the attacker learns: its hit was held off, or it landed.
         let held_off =
             kind == state_index::GUARD || next_state == Some(MobStateId::DamageGuard) || armored;
-        if held_off {
+        if hit.by_itself {
+            // Nobody to learn it.
+        } else if held_off {
             self.fighters[attacker_idx].damage.hit_guarded = true;
         } else if code > 0 {
             self.fighters[attacker_idx].damage.hit_landed = true;
@@ -1429,12 +1440,14 @@ impl BattleWorld {
         // A counter of kind 7 ends any instead, so that its answer comes at once.
         let stops = invuln != Some(invuln_type::COUNTER_NO_STOP);
         if stops {
-            let attacker = &mut self.fighters[attacker_idx].damage;
-            attacker.raise_hitstop(f32::from(sub.hit_stop));
-            attacker.raise_slow(
-                f32::from(sub.attacker_slow_frames()),
-                sub.attacker_slow_rate(),
-            );
+            if !hit.by_itself {
+                let attacker = &mut self.fighters[attacker_idx].damage;
+                attacker.raise_hitstop(f32::from(sub.hit_stop));
+                attacker.raise_slow(
+                    f32::from(sub.attacker_slow_frames()),
+                    sub.attacker_slow_rate(),
+                );
+            }
             self.fighters[victim_idx]
                 .damage
                 .raise_hitstop(f32::from(sub.remote_time));
@@ -1794,6 +1807,7 @@ pub(crate) mod tests {
         };
         let setting = BattleSetting {
             max_stamina: 1500.0,
+            sleep_hit: 0,
             break_rate: 1.5,
             slow: -0.2,
             candy_seconds: 5.0,

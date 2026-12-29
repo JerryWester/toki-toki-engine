@@ -21,6 +21,7 @@ use crate::fighter::Fighter;
 use crate::hit::SpecialHit;
 use crate::imposed::{self, is_on_others};
 use crate::mob_action::slot;
+use crate::status::free;
 use crate::taunt::Taunt;
 use crate::{BattleWorld, EmRandom};
 
@@ -135,11 +136,11 @@ pub fn supports(effect: &SoulEffect) -> bool {
     }
     let has_kind = matches!(
         effect.kind,
-        0..=6 | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
-            | kind::FREE_KI | kind::AGAINST_POISONED | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
+        0..=6 | kind::KI_AND_STAMINA | kind::KI_AND_STAMINA_SHARE | kind::ALL_GAUGES | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
+            | kind::FREE_KI..=kind::FREE_COSTS | kind::AGAINST_POISONED | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
             | kind::TAUNT | kind::KEEPS_TARGET | kind::KI_BACK | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
             | kind::NO_GUARD | kind::NO_SUPERS..=kind::NO_SKILLS | kind::NO_AWOKEN
-            | kind::NO_STATUSES | kind::NO_HOLDS
+            | kind::NO_STATUSES | kind::NO_HOLDS | kind::NO_SLEEP | kind::SLEEP | kind::FREEZE
     );
     // The game does not look at the condition of these.
     has_condition && has_kind || is_survival(effect)
@@ -164,6 +165,28 @@ fn condition_of(hit: SpecialHit) -> i32 {
         SpecialHit::HeavySmash => condition::HEAVY_SMASH_HIT,
         SpecialHit::ChargedAttack => condition::CHARGED_ATTACK_HIT,
     }
+}
+
+/// The health, ki and stamina that an effect gives in each frame of its time,
+/// if it is of that sort. `most` is how much the fighter can have.
+pub(crate) fn gain_per_frame(
+    effect: &SoulEffect,
+    [health, ki, stamina]: [f32; 3],
+) -> Option<[f32; 3]> {
+    use effect_kind::*;
+    let amount = effect.amount();
+    Some(match effect.kind {
+        HEALTH => [amount, 0.0, 0.0],
+        HEALTH_SHARE => [amount * health, 0.0, 0.0],
+        KI => [0.0, amount, 0.0],
+        KI_SHARE => [0.0, amount * ki, 0.0],
+        STAMINA => [0.0, 0.0, amount],
+        STAMINA_SHARE => [0.0, 0.0, amount * stamina],
+        KI_AND_STAMINA => [0.0, amount, amount],
+        KI_AND_STAMINA_SHARE => [0.0, amount * ki, amount * stamina],
+        ALL_GAUGES => [effect.amounts[0], effect.amounts[2], effect.amounts[4]],
+        _ => return None,
+    })
 }
 
 /// Works as long as something is so. That does not use up the times.
@@ -253,10 +276,6 @@ impl SoulState {
             .any(|(e, _)| e.kind == effect_kind::KEEPS_TARGET)
     }
 
-    fn has_free_ki(&self) -> bool {
-        self.active().any(|(e, _)| e.kind == effect_kind::FREE_KI)
-    }
-
     /// The name to show and for how many ticks it has been there. Effects that
     /// always work never show it.
     pub fn shown_name(&self) -> Option<(&str, u32)> {
@@ -336,7 +355,7 @@ impl SoulState {
 
     /// What the effects give in this tick, for the most there can be. Those
     /// whose time is over end; returns whether any did.
-    fn tick_effects(&mut self, [health, ki, stamina]: [f32; 3]) -> ([f32; 3], bool) {
+    fn tick_effects(&mut self, most: [f32; 3]) -> ([f32; 3], bool) {
         let mut gains = [0.0; 3];
         let mut has_ended = false;
         for (effect, state) in self.soul.effects.iter().zip(&mut self.effects) {
@@ -344,15 +363,9 @@ impl SoulState {
             if state.count == 0 {
                 continue;
             }
-            let amount = effect.amount() * state.count as f32;
-            match effect.kind {
-                effect_kind::HEALTH => gains[0] += amount,
-                effect_kind::HEALTH_SHARE => gains[0] += amount * health,
-                effect_kind::KI => gains[1] += amount,
-                effect_kind::KI_SHARE => gains[1] += amount * ki,
-                effect_kind::STAMINA => gains[2] += amount,
-                effect_kind::STAMINA_SHARE => gains[2] += amount * stamina,
-                _ => {}
+            let gain = gain_per_frame(effect, most).unwrap_or_default();
+            for (sum, gain) in gains.iter_mut().zip(gain) {
+                *sum += gain * state.count as f32;
             }
             if effect.frames.is_some() {
                 state.frames_left -= 1.0;
@@ -501,7 +514,7 @@ impl Fighter {
 
     /// Skills cost no ki.
     pub(crate) fn keeps_ki(&self) -> bool {
-        self.perks.free_ki || self.super_soul().is_some_and(SoulState::has_free_ki)
+        self.is_free(free::KI)
     }
 
     /// Takes health off, and with the last of it knocks the fighter out
@@ -650,6 +663,7 @@ impl Fighter {
                     });
                 }
                 effect_kind::GUARD_BREAK_TIME => self.stats.stamina_break_extra += amount,
+                effect_kind::SLEEP | effect_kind::FREEZE => self.hit_itself(kind),
                 _ => {}
             }
         }
@@ -1171,6 +1185,56 @@ mod tests {
     }
 
     #[test]
+    fn some_give_ki_and_stamina_or_all_three() {
+        let give = |kind, amounts, seconds| {
+            let mut e = gain(condition::BATTLE_TIME, 0.0, kind, 0.0, seconds);
+            e.amounts = amounts;
+            let mut w = world(vec![e]);
+            let f = &mut w.fighters[0];
+            f.start_effects(&[0]);
+            let most = [5000.0, 700.0, 300.0];
+            let soul = f.super_soul.as_mut().unwrap();
+            let mut sum = [0.0; 3];
+            for _ in 0..100 {
+                let (gains, _) = soul.tick_effects(most);
+                for (s, g) in sum.iter_mut().zip(gains) {
+                    *s += g;
+                }
+            }
+            sum.map(|s: f32| (s * 10.0).round() / 10.0)
+        };
+        use effect_kind::*;
+        let two = [5.0, 7.0, 7.0, 7.0, 7.0, 7.0];
+        // Without a time they give it once.
+        assert_eq!(give(KI_AND_STAMINA, two, 0.0), [0.0, 5.0, 5.0]);
+        assert_eq!(give(KI_AND_STAMINA, two, 0.5), [0.0, 150.0, 150.0]);
+        let share = [0.1, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(give(KI_AND_STAMINA_SHARE, share, 0.0), [0.0, 70.0, 30.0]);
+        let three = [1.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+        assert_eq!(give(ALL_GAUGES, three, 1.0), [60.0, 120.0, 180.0]);
+    }
+
+    #[test]
+    fn commands_can_cost_nothing_for_a_while() {
+        let e = gain(
+            condition::BATTLE_TIME,
+            0.0,
+            effect_kind::FREE_COSTS,
+            0.0,
+            0.5,
+        );
+        let mut w = world(vec![e]);
+        let is_free = |w: &BattleWorld| {
+            [free::KI, free::HEALTH, free::STAMINA].map(|what| w.fighters[0].is_free(what))
+        };
+        wait(&mut w, 2);
+        assert_eq!(is_free(&w), [true; 3]);
+        assert!(!w.fighters[0].statuses.forbids_skills());
+        wait(&mut w, 40);
+        assert_eq!(is_free(&w), [false; 3]);
+    }
+
+    #[test]
     fn some_wait_for_the_battle_s_time() {
         let mut w = world(vec![
             effect(condition::BATTLE_TIME, 0.0),
@@ -1256,7 +1320,8 @@ mod tests {
         (cost.kind, cost.amounts[0]) = (effect_kind::STAMINA_COST, 0.5);
         let mut free = effect(condition::ALWAYS, -1.0);
         free.kind = effect_kind::FREE_KI;
-        let w = world(vec![armor, cost, free]);
+        let mut w = world(vec![armor, cost, free]);
+        wait(&mut w, 1);
         let f = &w.fighters[0];
         assert_eq!(f.armor(), Some(invuln_type::SUPER_ARMOR));
         assert_eq!(f.stamina_cost_rate(), 0.5);

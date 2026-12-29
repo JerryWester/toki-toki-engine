@@ -12,7 +12,7 @@ use crate::buffs::hash_stats;
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::status::limits_of;
-use crate::super_soul::is_held;
+use crate::super_soul::{gain_per_frame, is_held};
 
 /// What the Super Souls of others do to a fighter.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +66,13 @@ pub(crate) fn supports(effect: &SoulEffect) -> bool {
     use effect_kind::*;
     let is_event = effect.condition != condition::ALWAYS && !is_held(effect.condition);
     let has_kind = match effect.kind {
-        0..=6 | GUARD_BREAK_TIME | HEALTH_ONCE..=STAMINA_SHARE_ONCE | PARALYSIS_TIME => true,
+        0..=6
+        | KI_AND_STAMINA
+        | KI_AND_STAMINA_SHARE
+        | ALL_GAUGES
+        | GUARD_BREAK_TIME
+        | HEALTH_ONCE..=STAMINA_SHARE_ONCE
+        | PARALYSIS_TIME => true,
         NO_GUARD | NO_SUPERS..=NO_SKILLS | NO_AWOKEN => true,
         // Their amounts would be a time and a factor. No soul has any.
         SLOW | POISON | POISON_HIT => effect.amounts[..2] == [0.0; 2],
@@ -77,8 +83,7 @@ pub(crate) fn supports(effect: &SoulEffect) -> bool {
 
 /// Gives something for each frame of its time, or only once if it has none.
 fn is_each_frame(effect: &SoulEffect) -> bool {
-    use effect_kind::{HEALTH, STAMINA_SHARE};
-    (HEALTH..=STAMINA_SHARE).contains(&effect.kind) && effect.frames.is_some_and(|f| f >= 1.0)
+    gain_per_frame(effect, [0.0; 3]).is_some() && effect.frames.is_some_and(|f| f >= 1.0)
 }
 
 impl Fighter {
@@ -88,13 +93,14 @@ impl Fighter {
         use effect_kind::*;
         let amount = effect.amount();
         match effect.kind {
-            HEALTH | HEALTH_ONCE => [amount, 0.0, 0.0],
-            HEALTH_SHARE | HEALTH_SHARE_ONCE => [amount * self.max_health, 0.0, 0.0],
-            KI | KI_ONCE => [0.0, amount, 0.0],
-            KI_SHARE | KI_SHARE_ONCE => [0.0, amount * self.max_ki, 0.0],
-            STAMINA | STAMINA_ONCE => [0.0, 0.0, amount],
-            STAMINA_SHARE | STAMINA_SHARE_ONCE => [0.0, 0.0, amount * self.max_stamina],
-            _ => [0.0; 3],
+            HEALTH_ONCE => [amount, 0.0, 0.0],
+            HEALTH_SHARE_ONCE => [amount * self.max_health, 0.0, 0.0],
+            KI_ONCE => [0.0, amount, 0.0],
+            KI_SHARE_ONCE => [0.0, amount * self.max_ki, 0.0],
+            STAMINA_ONCE => [0.0, 0.0, amount],
+            STAMINA_SHARE_ONCE => [0.0, 0.0, amount * self.max_stamina],
+            _ => gain_per_frame(effect, [self.max_health, self.max_ki, self.max_stamina])
+                .unwrap_or_default(),
         }
     }
 

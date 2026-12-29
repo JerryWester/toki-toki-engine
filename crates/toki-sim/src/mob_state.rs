@@ -42,7 +42,7 @@ use crate::input::buttons as btn;
 use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
 use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
-use crate::status::forbidden;
+use crate::status::{forbidden, free};
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
 /// `MobStateId` values (`MobStateShareBase.h`).
@@ -1369,11 +1369,11 @@ impl Fighter {
                 self.use_ki(f32::from(ki_cost));
             }
             let stamina_cost = stamina_cost(&entry, self.stamina_cost_rate());
-            if stamina_cost > 0.0 {
+            if stamina_cost > 0.0 && !self.is_free(free::STAMINA) {
                 self.stamina = (self.stamina - stamina_cost).max(0.0);
             }
             let hp_cost = entry.health_cost();
-            if hp_cost != 0 {
+            if hp_cost != 0 && !self.is_free(free::HEALTH) {
                 self.health = (self.health - f32::from(hp_cost)).max(1.0);
             }
             // An attack that costs nothing gives some ki, hit or miss (`Mob::ChangeState`).

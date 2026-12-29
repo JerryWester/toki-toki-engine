@@ -186,6 +186,9 @@ pub struct BattleSetting {
     pub poison: f32,
     /// `+0x24`: the most stamina a fighter can have.
     pub max_stamina: f32,
+    /// `+0x68`: the entry of the common hits that puts a fighter to sleep
+    /// without an attacker.
+    pub sleep_hit: i32,
     /// `+0xec`: how much longer a stamina break lasts with that much stamina
     /// than with 300.
     pub break_rate: f32,
@@ -202,6 +205,7 @@ impl BattleSetting {
             candy_seconds: f32_at(d, 0x18)?,
             poison: f32_at(d, 0x1C)?,
             max_stamina: f32_at(d, 0x24)?,
+            sleep_hit: u32_at(d, 0x68)? as i32,
             break_rate: f32_at(d, 0xEC)?,
         })
     }
