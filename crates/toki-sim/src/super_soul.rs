@@ -25,6 +25,9 @@ use crate::mob_action::slot;
 /// Conditions on health have to be true for this many ticks before stats
 /// change (0x14005c3d0).
 const SETTLE_TICKS: u8 = 5;
+/// Skills of which every hit counts for an effect that names them, see
+/// [`skill_hit_pause`].
+const BLAZING_ATTACKS: [i32; 2] = [1580, 1583];
 /// How long a name is on screen, with some to spare.
 const NAME_TICKS: u32 = 330;
 
@@ -44,11 +47,11 @@ struct EffectState {
 
 impl EffectState {
     /// Whether an event counts, for the conditions where some do not
-    /// (0x14004ce00). If so, the next ones have to wait.
-    fn take_turn(&mut self, effect: &SoulEffect) -> bool {
+    /// (0x14004ce00). If so, the next ones have to wait for `pause` frames.
+    fn take_turn(&mut self, pause: i32) -> bool {
         let is_over = self.pause <= 0;
         if is_over {
-            self.pause = effect.values[1] as i32;
+            self.pause = pause;
         }
         is_over
     }
@@ -95,6 +98,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
             | CHARGED_KI_BLAST | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
             | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
             | CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
+            | SUPER_HIT..=EVASIVE_HIT
     );
     if is_on_opponent(effect) {
         return true;
@@ -103,7 +107,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
         effect.kind,
         0..=6 | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
             | kind::FREE_KI | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
-            | kind::KI_ONCE..=kind::STAMINA_SHARE_ONCE
+            | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
     );
     // The game does not look at the condition of these.
     is_own(effect) && (has_condition && has_kind || is_survival(effect))
@@ -130,7 +134,7 @@ fn is_on_opponent(effect: &SoulEffect) -> bool {
     effect.target == target::OPPONENT
         && matches!(
             effect.condition,
-            CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
+            CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT | SUPER_HIT..=EVASIVE_HIT
         )
         && matches!(effect.kind, KI | STAMINA | GUARD_BREAK_TIME)
 }
@@ -160,6 +164,23 @@ fn is_held(condition: i32) -> bool {
 fn is_about(effect: &SoulEffect, number: Option<i32>) -> bool {
     let mut asked = effect.values.iter().filter(|v| **v >= 0.0).peekable();
     asked.peek().is_none() || asked.any(|v| Some(*v as i32) == number)
+}
+
+/// Frames until the next hit of the skill counts, by the fraction of the value
+/// with its number or of one that means any skill (0x14004cf14).
+///
+/// By that, only one of the two hits of a "Blazing Attack" would count: they
+/// are about 100 ticks apart, and SSG Vegeta's Super Soul (443) waits for 150.
+/// Jerry knows both to count in the game, so for it there is no pause.
+fn skill_hit_pause(effect: &SoulEffect, number: Option<i32>) -> Option<i32> {
+    let names = |n: &i32| effect.values.iter().any(|v| *v as i32 == *n);
+    if number.is_some_and(|n| BLAZING_ATTACKS.contains(&n) && names(&n)) {
+        return None;
+    }
+    let about = |v: &&f32| **v < 0.0 || Some(**v as i32) == number;
+    let mut fractions = effect.values.iter().filter(about).map(|v| v.abs().fract());
+    let last = fractions.rfind(|f| *f > 0.0)?;
+    Some((last * 10.0 * 60.0) as i32)
 }
 
 impl SoulState {
@@ -442,7 +463,9 @@ impl Fighter {
             .filter(|(_, (effect, _))| effect.condition == condition)
             // The values of the others are not about skills.
             .filter(|(_, (effect, _))| value.is_none() || is_about(effect, value))
-            .filter_map(|(i, (effect, state))| (!waits || state.take_turn(effect)).then_some(i))
+            .filter_map(|(i, (effect, state))| {
+                (!waits || state.take_turn(effect.values[1] as i32)).then_some(i)
+            })
             .collect();
         self.start_effects(&starting);
     }
@@ -455,6 +478,33 @@ impl Fighter {
             SpecialHit::HeavySmash => false,
             SpecialHit::ChargedAttack => true,
         };
+        self.hit_event(condition_of(hit), |effect| {
+            Some(waits.then_some(effect.values[1] as i32))
+        })
+    }
+
+    /// The same if the skill in `slot` hit someone, guarded or not.
+    fn skill_hit(&mut self, slot: i32) -> [f32; 3] {
+        let condition = match slot {
+            0..=3 => condition::SUPER_HIT,
+            4 | 5 => condition::ULTIMATE_HIT,
+            6 => condition::EVASIVE_HIT,
+            _ => return [0.0; 3],
+        };
+        let info = self.mob_action.bac().skill_info[slot as usize].as_ref();
+        let number = info.map(|i| i.number);
+        self.hit_event(condition, |effect| {
+            is_about(effect, number).then(|| skill_hit_pause(effect, number))
+        })
+    }
+
+    /// An event of hitting someone. `pause` tells whether it is about an
+    /// effect, and if that then waits, for how many frames.
+    fn hit_event(
+        &mut self,
+        condition: i32,
+        pause: impl Fn(&SoulEffect) -> Option<Option<i32>>,
+    ) -> [f32; 3] {
         let mut losses = [0.0; 3];
         let Some(soul) = &mut self.super_soul else {
             return losses;
@@ -463,10 +513,13 @@ impl Fighter {
         for i in 0..soul.effects.len() {
             let effect = &soul.soul.effects[i];
             let state = &mut soul.effects[i];
-            if effect.condition != condition_of(hit) {
+            if effect.condition != condition {
                 continue;
             }
-            if waits && !state.take_turn(effect) {
+            let Some(pause) = pause(effect) else {
+                continue;
+            };
+            if pause.is_some_and(|frames| !state.take_turn(frames)) {
                 continue;
             }
             if !is_on_opponent(effect) {
@@ -498,6 +551,10 @@ impl Fighter {
                 continue;
             }
             match kind {
+                effect_kind::HEALTH_ONCE => self.gain([amount, 0.0, 0.0]),
+                effect_kind::HEALTH_SHARE_ONCE => {
+                    self.gain([amount * self.max_health, 0.0, 0.0]);
+                }
                 effect_kind::KI_ONCE => self.gain([0.0, amount, 0.0]),
                 effect_kind::KI_SHARE_ONCE => self.gain([0.0, amount * self.max_ki, 0.0]),
                 effect_kind::STAMINA_ONCE => self.gain([0.0, 0.0, amount]),
@@ -695,9 +752,12 @@ impl BattleWorld {
                 let victim = hit.victim;
                 self.fighters[victim].soul_event(condition::JUST_GUARD, None);
             }
-            if let Some(special) = hit.special {
-                let (attacker, victim) = (hit.attacker, hit.victim);
-                let [ki, stamina, longer] = self.fighters[attacker].special_hit(special);
+            let (attacker, victim) = (hit.attacker, hit.victim);
+            let (special, slot) = (hit.special, hit.skill_slot);
+            let attacker = &mut self.fighters[attacker];
+            let by_skill = attacker.skill_hit(slot);
+            let by_kind = special.map_or([0.0; 3], |hit| attacker.special_hit(hit));
+            for [ki, stamina, longer] in [by_skill, by_kind] {
                 let victim = &mut self.fighters[victim];
                 if !victim.stats.ko {
                     victim.gain([0.0, ki, stamina]);
@@ -1248,6 +1308,105 @@ mod tests {
                 }
                 assert_eq!(tenths(&w), expected);
             }
+        }
+    }
+
+    /// The first fighter's super hits this many ticks after the last time.
+    fn beam_hits(w: &mut BattleWorld, ticks: u32) {
+        wait(w, ticks);
+        let [ki, ..] = w.fighters[0].skill_hit(0);
+        w.fighters[1].gain([0.0, ki, 0.0]);
+    }
+
+    #[test]
+    fn hits_of_a_skill_count_again_after_a_while() {
+        // 2.5 seconds.
+        let mut stacks = effect(condition::SUPER_HIT, BEAM as f32 + 0.25);
+        (stacks.stacks, stacks.times) = (true, 3);
+        let mut other = stacks.clone();
+        other.values[0] += 1.0;
+        let mut w = world(vec![stacks.clone(), other]);
+        for (ticks, expected) in [(0, 1), (149, 1), (1, 2), (150, 3), (150, 3)] {
+            beam_hits(&mut w, ticks);
+            assert_eq!(tenths(&w), expected);
+        }
+        // Any skill, with the pause in another value.
+        (stacks.values[0], stacks.values[5]) = (-1.0, -1.5);
+        let mut w = world(vec![stacks.clone()]);
+        for (ticks, expected) in [(0, 1), (299, 1), (1, 2)] {
+            beam_hits(&mut w, ticks);
+            assert_eq!(tenths(&w), expected);
+        }
+        // Without one, every hit counts.
+        stacks.values[5] = -1.0;
+        let mut w = world(vec![stacks]);
+        for expected in 1..=3 {
+            beam_hits(&mut w, 0);
+            assert_eq!(tenths(&w), expected);
+        }
+    }
+
+    #[test]
+    fn both_hits_of_a_blazing_attack_count() {
+        let mut stacks = effect(condition::SUPER_HIT, 1580.25);
+        (stacks.stacks, stacks.times, stacks.values[1]) = (true, 3, 1583.25);
+        for number in BLAZING_ATTACKS {
+            let mut w = world(vec![stacks.clone()]);
+            let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+            set.skill_info[0].as_mut().unwrap().number = number;
+            w.fighters[0].set_bac(Arc::new(set));
+            for expected in [1, 2, 3, 3] {
+                beam_hits(&mut w, 100);
+                assert_eq!(tenths(&w), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn hits_of_a_skill_take_health_and_ki() {
+        let hit = condition::SUPER_HIT;
+        let hurts = gain(hit, BEAM as f32, effect_kind::HEALTH_SHARE_ONCE, -0.1, 0.01);
+        let mut drain = gain(hit, BEAM as f32, effect_kind::KI, -200.0, 0.01);
+        (drain.times, drain.target) = (-1, target::OPPONENT);
+        let mut w = world(vec![hurts, drain]);
+        w.fighters[1].ki = 300.0;
+        let (health, most) = (w.fighters[0].health, w.fighters[0].max_health);
+        beam_hits(&mut w, 0);
+        assert_eq!(w.fighters[0].health, health - most * 0.1);
+        assert_eq!(w.fighters[1].ki, 100.0);
+    }
+
+    #[test]
+    fn a_blocked_skill_counts_but_a_plain_blow_does_not() {
+        for (slot, is_guarding, expected) in [(0, false, 1), (0, true, 1), (-1, false, 0)] {
+            let mut w = blow_world(vec![effect(condition::SUPER_HIT, -1.0)]);
+            if slot == 0 {
+                let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+                set.skill_bdm[0] = set.chara_bdm.clone();
+                w.fighters[0].set_bac(Arc::new(set));
+            }
+            let guard = PlayerInput {
+                buttons: if is_guarding {
+                    crate::buttons::GUARD
+                } else {
+                    0
+                },
+                ..Default::default()
+            };
+            let inputs = [PlayerInput::default(), guard];
+            for _ in 0..20 {
+                w.step(&inputs);
+            }
+            let bases = w.fighters[0].mob_action.bac().base_ids;
+            let id = if slot == 0 { bases[slot::SKILL0] } else { 330 };
+            w.fighters[0].enter_skill(id, &Default::default());
+            while w.resolved_hits.is_empty() {
+                assert!(w.tick < 80, "no hit");
+                w.step(&inputs);
+            }
+            assert_eq!(w.resolved_hits[0].guarded, is_guarding);
+            assert_eq!(w.resolved_hits[0].skill_slot, slot);
+            assert_eq!(tenths(&w), expected);
         }
     }
 

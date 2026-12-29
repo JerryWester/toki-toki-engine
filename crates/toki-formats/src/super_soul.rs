@@ -53,6 +53,12 @@ pub mod condition {
     /// The second value is how many frames have to pass before the next one
     /// counts.
     pub const JUST_GUARD: i32 = 33;
+    /// A skill hit someone, guarded or not: any, or one with a number in the
+    /// values. Their fraction is how many tens of seconds have to pass before
+    /// the next hit counts.
+    pub const SUPER_HIT: i32 = 38;
+    pub const ULTIMATE_HIT: i32 = 39;
+    pub const EVASIVE_HIT: i32 = 40;
     /// A charged ki blast hit someone who did not guard. The second value is
     /// how many frames have to pass between hits of [`RAPID_KI_BLAST`].
     ///

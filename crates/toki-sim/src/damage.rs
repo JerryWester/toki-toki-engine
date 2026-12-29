@@ -90,6 +90,9 @@ pub struct ResolvedHit {
     pub next_state: Option<MobStateId>,
     /// What landed, unless guarded.
     pub special: Option<SpecialHit>,
+    /// Slot of the attacker's skill, guarded or not, or -1 if it is none or
+    /// does not count for Super Souls.
+    pub skill_slot: i32,
 }
 
 impl Checksum for ResolvedHit {
@@ -107,6 +110,7 @@ impl Checksum for ResolvedHit {
             ko,
             next_state,
             special,
+            skill_slot,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -120,6 +124,7 @@ impl Checksum for ResolvedHit {
         ko.checksum(h);
         next_state.checksum(h);
         special.map_or(0, |s| s as u32).checksum(h);
+        skill_slot.checksum(h);
     }
 }
 
@@ -1313,7 +1318,10 @@ impl BattleWorld {
                     .damage
                     .raise_hitstop(f32::from(frames));
             }
-            return self.apply_just_guard(attacker_idx, victim_idx, hit.hit_id, bdm_entry_id);
+            return ResolvedHit {
+                skill_slot: hit.skill_slot,
+                ..self.apply_just_guard(attacker_idx, victim_idx, hit.hit_id, bdm_entry_id)
+            };
         }
 
         // The damage and the number of the hits of a combo.
@@ -1388,6 +1396,10 @@ impl BattleWorld {
             .damage
             .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
 
+        let has_reaction = !matches!(
+            sub.damage_type,
+            damage_type::NONE | damage_type::NO_REACTION_1D
+        );
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
@@ -1400,14 +1412,11 @@ impl BattleWorld {
             super_armored: armored,
             ko,
             next_state,
-            // 0x14004f0e0: neither guarded nor without any reaction.
-            special: hit.special.filter(|_| {
-                kind != state_index::GUARD
-                    && !matches!(
-                        sub.damage_type,
-                        damage_type::NONE | damage_type::NO_REACTION_1D
-                    )
-            }),
+            // 0x14004f0e0.
+            special: hit
+                .special
+                .filter(|_| has_reaction && kind != state_index::GUARD),
+            skill_slot: if has_reaction { hit.skill_slot } else { -1 },
         }
     }
 
@@ -1470,6 +1479,7 @@ impl BattleWorld {
             ko: false,
             next_state: Some(MobStateId::JustGuard),
             special: None,
+            skill_slot: -1,
         }
     }
 }

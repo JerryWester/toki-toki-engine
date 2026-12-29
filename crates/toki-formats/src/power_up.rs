@@ -57,8 +57,10 @@ pub mod effect_kind {
     /// The revival gauge of a fighter that is out fills by itself, at this
     /// share of the speed that it would revive an ally with.
     pub const REVIVES_ITSELF: i32 = 87;
-    /// Ki and stamina once each time that the effect starts, as an amount and
-    /// as a share.
+    /// Health, ki and stamina once each time that the effect starts, as an
+    /// amount and as a share.
+    pub const HEALTH_ONCE: i32 = 96;
+    pub const HEALTH_SHARE_ONCE: i32 = 97;
     pub const KI_ONCE: i32 = 98;
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
