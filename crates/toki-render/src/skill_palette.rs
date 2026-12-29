@@ -355,6 +355,7 @@ impl SkillPalette {
                 color: [r, g, b, alpha],
                 has_outline: true,
                 max_width: None,
+                accent: None,
             })
         };
         let rows = self.rows.iter().zip(&self.art.names);

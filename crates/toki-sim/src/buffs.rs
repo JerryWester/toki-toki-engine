@@ -9,10 +9,12 @@
 //! Die" gives super armour for the 20 seconds of "Do or Die".
 //!
 //! Transformations ([`crate::forms`]) add to the same sum of stats, in a row of
-//! their own that this timer does not end. Super Souls will too.
+//! their own that this timer does not end. Super Souls ([`crate::super_soul`])
+//! do too.
 
 use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::{ALWAYS, ITEM_COUNT, ItemEffect, PowerUp, StatBonus, effect_kind};
+use toki_formats::super_soul::condition;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::damage::invuln_type;
@@ -166,7 +168,7 @@ impl ItemEffects {
 }
 
 /// The armour of an item's effect, as a kind of an action's (BAC type 0x03).
-fn armor_of(kind: i32) -> Option<i16> {
+pub(crate) fn armor_of(kind: i32) -> Option<i16> {
     match kind {
         effect_kind::SUPER_ARMOR => Some(invuln_type::SUPER_ARMOR),
         effect_kind::UNBREAKABLE_ARMOR => Some(invuln_type::UNBREAKABLE_ARMOR),
@@ -188,6 +190,7 @@ impl Fighter {
         let own = self.mob_action.active_invulnerability();
         let buff = self.buffs().and_then(|b| b.items.armor());
         let buff = buff.or_else(|| self.form().and_then(|f| f.items.armor()));
+        let buff = buff.or_else(|| self.super_soul().and_then(|s| s.armor()));
         let broken = self.stats.is_stamina_broken();
         let keeps_own = match buff {
             Some(SUPER_ARMOR) => {
@@ -224,6 +227,7 @@ impl Fighter {
             return;
         };
         self.apply_power_up(power_up);
+        self.soul_event(condition::REINFORCEMENT, None);
     }
 
     fn apply_power_up(&mut self, power_up: &PowerUp) {
@@ -285,7 +289,11 @@ impl Fighter {
                 *sum += gain;
             }
         }
-        let [health, ki, stamina] = gains;
+        self.gain(gains);
+    }
+
+    /// Gives or takes health, ki and stamina without a KO.
+    pub(crate) fn gain(&mut self, [health, ki, stamina]: [f32; 3]) {
         if health != 0.0 {
             self.health = (self.health + health).min(self.max_health).max(1.0);
         }
@@ -300,14 +308,17 @@ impl Fighter {
     /// The factor on the stamina that commands cost.
     pub(crate) fn stamina_cost_rate(&self) -> f32 {
         let buffs = self.buffs().map_or(1.0, |b| b.items.stamina_cost());
-        buffs * self.form().map_or(1.0, |f| f.items.stamina_cost())
+        let form = self.form().map_or(1.0, |f| f.items.stamina_cost());
+        buffs * form * self.super_soul().map_or(1.0, |s| s.stamina_cost())
     }
 
-    /// The stats without buffs and transformations.
+    /// The stats without buffs, transformations and the Super Soul.
     pub(crate) fn base_stats(&self) -> CharaStats {
         let buffs = self.buffs().map(|b| b.base);
         buffs
             .or_else(|| self.form().map(|f| f.base))
+            .or_else(|| self.super_soul().map(|s| s.base))
+            .or_else(|| self.imposed.as_ref().map(|i| i.base))
             .unwrap_or_else(|| self.chara_stats())
     }
 
@@ -320,6 +331,12 @@ impl Fighter {
         if let Some(form) = &mut self.form {
             form.base = base;
         }
+        if let Some(soul) = &mut self.super_soul {
+            soul.base = base;
+        }
+        if let Some(imposed) = &mut self.imposed {
+            imposed.base = base;
+        }
         if self.buffs.is_none() && self.form.is_none() {
             self.change_stats(&base);
         }
@@ -329,7 +346,10 @@ impl Fighter {
     pub(crate) fn apply_bonuses(&mut self, base: &CharaStats) {
         let buffs = self.buffs().map_or(StatBonus::ZERO, Buffs::bonus);
         let form = self.form().map_or(StatBonus::ZERO, |f| f.bonus());
-        self.change_stats(&base.with_bonus(buffs.plus(form)));
+        let soul = self.super_soul().map_or(StatBonus::ZERO, |s| s.bonus());
+        let imposed = self.imposed.as_ref().map_or(StatBonus::ZERO, |i| i.bonus());
+        let sum = buffs.plus(form).plus(soul).plus(imposed);
+        self.change_stats(&base.with_bonus(sum));
     }
 
     /// The stats that the fighter has now.
@@ -353,6 +373,9 @@ impl Fighter {
             boost_start_speed: s.boost_start_speed,
             stamina_break: s.break_base_seconds,
             buff_time: s.buff_time,
+            revive_health: s.revive_health,
+            revive_energy: s.revive_energy,
+            revive_speed: s.revive_speed,
         }
     }
 
@@ -427,6 +450,9 @@ pub(crate) fn hash_stats(stats: &CharaStats, h: &mut StateHasher) {
         boost_start_speed,
         stamina_break,
         buff_time,
+        revive_health,
+        revive_energy,
+        revive_speed,
     } = stats;
     health.checksum(h);
     ki.checksum(h);
@@ -449,6 +475,9 @@ pub(crate) fn hash_stats(stats: &CharaStats, h: &mut StateHasher) {
     boost_start_speed.checksum(h);
     stamina_break.checksum(h);
     buff_time.checksum(h);
+    revive_health.checksum(h);
+    revive_energy.checksum(h);
+    revive_speed.checksum(h);
 }
 
 #[cfg(test)]

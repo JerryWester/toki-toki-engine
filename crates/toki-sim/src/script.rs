@@ -19,6 +19,12 @@ pub struct Step {
     pub by_both: bool,
     /// The ki bar of whoever presses them fills up first.
     pub full: bool,
+    /// The health of who presses them falls to a fifth.
+    pub weak: bool,
+    /// It falls to the last point.
+    pub dying: bool,
+    /// Their revival gauge is full.
+    pub revived: bool,
     /// The stamina of whoever presses them breaks first.
     pub broken: bool,
     /// The first fighter looks away from the target, as after flying off.
@@ -47,6 +53,17 @@ impl Step {
                         .start_stamina_break(-1.0, &mut mover.stamina, most);
                 }
             }
+        }
+        if self.revived {
+            let stats = &mut world.fighters[usize::from(self.by_foe)].stats;
+            stats.revival = stats.revive_energy;
+        }
+        let fighter = &mut world.fighters[usize::from(self.by_foe)];
+        if self.weak {
+            fighter.health = fighter.health.min(fighter.max_health / 5.0);
+        }
+        if self.dying {
+            fighter.health = fighter.health.min(1.0);
         }
         let fighter = &mut world.fighters[0];
         if self.away {
@@ -99,6 +116,9 @@ fn parse_step(step: &str) -> Result<Step, String> {
         by_foe: false,
         by_both: false,
         full: false,
+        weak: false,
+        dying: false,
+        revived: false,
         broken: false,
         away: false,
     };
@@ -129,6 +149,9 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "foe" => step.by_foe = true,
             "both" => step.by_both = true,
             "full" => step.full = true,
+            "weak" => step.weak = true,
+            "dying" => step.dying = true,
+            "revived" => step.revived = true,
             "broken" => step.broken = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
@@ -143,8 +166,9 @@ mod tests {
 
     #[test]
     fn steps_hold_buttons_for_frames() {
-        let steps = parse("10:full 8:up+super1 3:foe+guard 200").unwrap();
+        let steps = parse("10:full+weak 8:up+super1 3:foe+guard 200").unwrap();
         assert_eq!(steps.len(), 4);
+        assert!(steps[0].weak && !steps[1].weak);
         assert!(steps[0].full && steps[0].input.buttons == 0);
         assert_eq!((steps[1].frames, steps[1].input.stick_y), (8, 127));
         assert_eq!(steps[1].input.buttons, buttons::SKILL_MOD | buttons::LIGHT);

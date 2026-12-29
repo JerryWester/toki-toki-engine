@@ -65,6 +65,7 @@ pub mod slot {
     pub const CHARA2: usize = 2;
     /// First of the nine equipped skill BACs (5..=13).
     pub const SKILL0: usize = 5;
+    pub const KI_BLAST: usize = SKILL0 + 7;
 }
 
 /// `header_floats` indices of the character's `_PLAYER.bac` (file `+0x20`,
