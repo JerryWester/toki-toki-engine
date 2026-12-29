@@ -13,6 +13,7 @@
 //! and every function that advances it must be bit-for-bit deterministic. The
 //! rules are in `docs/DETERMINISM.md`; [`rollback::SyncTest`] enforces them.
 
+pub mod ai;
 mod aim;
 pub mod camera;
 pub mod camera_effects;
@@ -51,6 +52,7 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
+pub use ai::{AiChoice, AiData, BattleAi};
 pub use camera::{BattleCamera, FreeCamInput};
 pub use camera_motion::{CameraBank, CameraClip};
 pub use camera_system::{BLEND_FRAMES, CameraIndex, CameraOptions, CameraSystem, interpolate};
@@ -78,7 +80,7 @@ pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
 pub use stage_mesh::{Body, SphereHit, StageMesh, Surface};
 pub use sub_buffer::CharaSubBuffer;
 pub use terrain::{Heightfield, Terrain};
-pub use training::{CpuStatus, HealthRule, Refill, Training, TrainingSettings};
+pub use training::{AiStrength, CpuStatus, HealthRule, Refill, Training, TrainingSettings};
 
 /// Xenoverse 2 battle frame data (`.bac`) runs at 60 ticks per second.
 pub const TICK_RATE_HZ: f32 = 60.0;
@@ -116,6 +118,8 @@ pub struct BattleWorld {
     /// The ground and walls around the fighters. Static stage data, shared between
     /// snapshots; never mutate it during a battle.
     pub terrain: Arc<Terrain>,
+    /// Where the AI goes when it is stuck. Static stage data as well.
+    pub ai_markers: Arc<[Vec3]>,
     /// Horizontal battle boundary radius around the origin. On stages with
     /// collision data the walls come first; this only catches escapes.
     pub arena_radius: f32,
@@ -162,6 +166,7 @@ impl BattleWorld {
             player_index: 0,
             rng: EmRandom::new(DEFAULT_SEED),
             terrain: Arc::new(Terrain::flat(0.0)),
+            ai_markers: Arc::default(),
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
             hits: Vec::new(),
@@ -270,6 +275,10 @@ impl BattleWorld {
         self.terrain = Arc::new(terrain);
         self.arena_radius = arena_radius;
         self.ceiling = ceiling;
+        self.ai_markers = (0..100)
+            .filter_map(|i| find_marker(&format!("AI_MOVE_{i:02}")))
+            .map(|marker| marker.position)
+            .collect();
         self.init_positions(false, find_marker);
     }
 
@@ -297,6 +306,13 @@ impl BattleWorld {
             }
             None => inputs,
         };
+        let played;
+        let inputs = if self.fighters.iter().any(|f| f.ai.is_some()) {
+            played = self.update_ai(inputs, has_controls);
+            &played
+        } else {
+            inputs
+        };
 
         let ground_terrain = Arc::clone(&self.terrain);
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
@@ -311,7 +327,7 @@ impl BattleWorld {
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
-            fighter.is_played |= input.is_touched();
+            fighter.is_played |= input.is_touched() && fighter.ai.is_none();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
@@ -359,11 +375,12 @@ impl BattleWorld {
         for i in 0..self.fighters.len() {
             let fighter = &self.fighters[i];
             let pressed = fighter.command.is_lock_on_triggered();
-            // Stand-in for `BattleAI`: a fighter that nobody controls takes a
-            // new target once it has recovered from the hit that cost it the
-            // last one.
+            // A fighter that nobody controls takes a new target once it has
+            // recovered from the hit that cost it the last one. The AI looks
+            // for its own.
             let by_itself = i != self.player_index
                 && !fighter.is_played
+                && fighter.ai.is_none()
                 && fighter.lock_on.is_none()
                 && !fighter.state.id.is_damage_state();
             if pressed || by_itself {
@@ -415,6 +432,7 @@ impl Checksum for BattleWorld {
             rng,
             // Static stage data that both peers load from the same files.
             terrain: _,
+            ai_markers: _,
             arena_radius,
             ceiling,
             hits,

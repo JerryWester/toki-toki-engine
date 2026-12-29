@@ -65,6 +65,7 @@ impl PreviewLoader {
             cmn_shot_bdm: None,
             cam_ean: None,
             cmn_cam_ean: None,
+            bai: None,
             ..def.ok_or("no such costume")?
         };
         let mut files = HashMap::new();

@@ -63,9 +63,9 @@ use toki_render::{Renderer, menu};
 use toki_sim::Simulation;
 use toki_sim::demo::Step;
 use toki_sim::{
-    BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams, CameraPose,
-    CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FreeCamInput, HEALTH_SHOWN, Homebrew,
-    PlayerInput, SpawnTransform, interpolate,
+    AiChoice, BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
+    CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FreeCamInput,
+    HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, interpolate,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -230,6 +230,24 @@ fn load_control_settings() -> ControlSettings {
         log::info!("loaded control settings");
     }
     settings
+}
+
+/// A computer opponent shouldn't fight every battle alike.
+fn new_seed() -> u32 {
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH);
+    now.map_or(0, |t| t.as_millis() as u32)
+}
+
+/// How the game has a computer fight outside of quests and training: the
+/// character's own rules get stronger with the level of its opponent.
+const OPPONENT: AiChoice = AiChoice::Mode(0);
+
+/// Gives the battle a beginning and an end, and the computer its fighters.
+fn begin_match(world: &mut BattleWorld, is_cpu: impl Fn(usize) -> bool) {
+    world.begin_demo(Ending::Full);
+    for index in 0..world.fighters.len() {
+        world.set_ai(index, is_cpu(index).then_some(OPPONENT));
+    }
 }
 
 /// A fresh battle with player 1's control settings.
@@ -469,6 +487,8 @@ impl App {
         let (camera_params, camera_stage) =
             set_up_battle(&mut self.world, &bundle, self.local_player);
 
+        // Online the machines agree on another one.
+        self.world.reseed(new_seed());
         #[cfg(not(target_arch = "wasm32"))]
         if self.online_settings.is_none()
             && let Some(replay) = &mut self.replay
@@ -476,7 +496,7 @@ impl App {
             replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
         }
         if self.owns_battle() && !self.is_training {
-            self.world.begin_demo(Ending::Full);
+            begin_match(&mut self.world, |index| index != self.local_player);
         }
         self.first_world = Some(Box::new(self.world.clone()));
         if self.trains() {
@@ -575,6 +595,7 @@ impl App {
             return;
         };
         self.world = first.clone();
+        self.world.reseed(new_seed());
         if self.trains() {
             self.world.set_training(self.settings.training);
         }
@@ -1748,6 +1769,7 @@ fn set_up_battle(
             );
         }
         fighter.set_bac(Arc::new(bac));
+        fighter.ai_data = bundle.ai.as_ref().map(|ai| Arc::new(ai.of(chara)));
     }
     (camera_params, setup.camera)
 }

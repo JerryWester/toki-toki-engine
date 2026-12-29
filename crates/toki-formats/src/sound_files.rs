@@ -195,6 +195,9 @@ mod tests {
             sound: None,
             voice: None,
             kind: 0,
+            ai_side: 0,
+            ai_ranges: 0,
+            ai_kind: 0,
         }
     }
 

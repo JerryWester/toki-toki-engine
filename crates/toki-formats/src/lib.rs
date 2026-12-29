@@ -5,6 +5,7 @@
 
 pub mod acb;
 pub mod acf;
+pub mod ai;
 pub mod aur;
 pub mod bac;
 pub mod bcm;

@@ -1808,7 +1808,7 @@ pub(crate) mod tests {
                 name: String::new(),
                 is_ki_blast,
                 has_hold_effect: false,
-                own_anims: false,
+                ..Default::default()
             });
         }
         f.set_bac(Arc::new(set));
@@ -1829,7 +1829,7 @@ pub(crate) mod tests {
                 name: String::new(),
                 is_ki_blast: true,
                 has_hold_effect,
-                own_anims: false,
+                ..Default::default()
             });
             f.set_bac(Arc::new(set));
             let mut step = |buttons| {

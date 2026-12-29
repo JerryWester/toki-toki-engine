@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 
 use toki_audio::plan::BattleBanks;
+use toki_formats::ai::{
+    AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRules, AiSettings, COMMON_RULES_PATH,
+};
 use toki_formats::aur::AurFile;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
@@ -62,7 +65,8 @@ use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
-use toki_sim::{CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
+use toki_sim::ai::festival_mode;
+use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::{Archive, in_parallel};
@@ -94,6 +98,8 @@ pub struct BattleBundle {
     pub names: Vec<(u32, String)>,
     /// The game's camera framing; `None` keeps the engine's own.
     pub camera: Option<CameraFiles>,
+    /// How the computer plays; `None` leaves it standing.
+    pub ai: Option<AiFiles>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
     /// when the stage and characters are uploaded. `None` keeps the engine's own shaders.
     pub shaders: Option<Arc<ShaderArchive>>,
@@ -214,6 +220,46 @@ impl CameraFiles {
     pub fn cms_id(&self, code: &str) -> Option<u32> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         (model.id >= 0).then_some(model.id as u32)
+    }
+}
+
+/// The AI files that all characters share.
+pub struct AiFiles {
+    common: Arc<AiRules>,
+    modes: Arc<AiModes>,
+    settings: Arc<AiSettings>,
+}
+
+impl AiFiles {
+    /// In the order [`AiFiles::new`] takes them.
+    const PATHS: [&str; 3] = [COMMON_RULES_PATH, AI_TABLE_PATH, AI_SETTING_PATH];
+
+    fn new(files: [Result<Vec<u8>, String>; 3]) -> Option<Self> {
+        let load = || {
+            let [common, modes, settings] = files;
+            let common = AiRules::parse(&common?);
+            let modes = AiModes::parse(&modes?);
+            let settings = AiSettings::parse(&settings?);
+            Ok::<_, String>(Self {
+                common: Arc::new(common.map_err(|e| format!("{COMMON_RULES_PATH}: {e}"))?),
+                modes: Arc::new(modes.map_err(|e| format!("{AI_TABLE_PATH}: {e}"))?),
+                settings: Arc::new(settings.map_err(|e| format!("{AI_SETTING_PATH}: {e}"))?),
+            })
+        };
+        load()
+            .inspect_err(|e| log::warn!("the opponent has no AI: {e}"))
+            .ok()
+    }
+
+    /// What it takes to play this character.
+    pub fn of(&self, chara: &CharaAsset) -> AiData {
+        AiData {
+            own: chara.bai.clone().unwrap_or_default(),
+            common: self.common.clone(),
+            modes: self.modes.clone(),
+            settings: self.settings.clone(),
+            festival: festival_mode(&chara.code),
+        }
     }
 }
 
@@ -716,6 +762,7 @@ pub fn load_battle_from_cpk(
         let characters = load_characters(cpk, ui_cpk, fighters)?;
         let read = |p| cpk.read(p).map_err(|e| format!("{p}: {e}"));
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
+        let ai = AiFiles::new(AiFiles::PATHS.map(read));
 
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
@@ -754,6 +801,7 @@ pub fn load_battle_from_cpk(
             characters,
             names: joined(names).unwrap_or_default(),
             camera,
+            ai,
             shaders: joined(shaders),
             saved_shaders: crate::shader_store::load(),
             vfx_packages: vfx_packages.into_iter().flatten().collect(),
@@ -1208,6 +1256,13 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, setting).await,
     ]);
 
+    let [common, modes, settings] = AiFiles::PATHS;
+    let ai = AiFiles::new([
+        read_web_entry(file, &toc, common).await,
+        read_web_entry(file, &toc, modes).await,
+        read_web_entry(file, &toc, settings).await,
+    ]);
+
     let mut shader_files = Vec::new();
     for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
         shader_files.push((path, read_web_entry(file, &toc, path).await));
@@ -1268,6 +1323,7 @@ pub async fn load_battle_from_web_file(
         characters,
         names: Vec::new(),
         camera,
+        ai,
         shaders,
         saved_shaders: crate::shader_store::load().await,
         vfx_packages,

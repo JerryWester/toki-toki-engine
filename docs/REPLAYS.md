@@ -33,8 +33,9 @@ PageUp and PageDown do nothing while `TOKI_REPLAY` is set.
 ## How it works
 
 The sim is deterministic ([DETERMINISM.md](DETERMINISM.md)), so a replay is the
-match setup (stage, random seed, whose view it is, both players' `toki_net::Controls`) and each
-tick's inputs. Playing it back runs the battle again. That is 41 bytes a tick,
+match setup (stage, random seed, whose view it is, both players' `toki_net::Controls`, and which
+fighters a computer plays) and each tick's inputs. A computer player decides again in a playback;
+its own inputs are not used. Playing it back runs the battle again. That is 41 bytes a tick,
 about 9 MB an hour, in `toki_net::replay`. Each tick has:
 
 - both players' `PlayerInput`;
@@ -43,7 +44,8 @@ about 9 MB an hour, in `toki_net::replay`. Each tick has:
 
 The entrance is not in the file. It takes no input, so a playback runs it
 anyway, and does not count its time. Files from before battles had an entrance
-(format version 3) still open and play without one.
+(format version 3) still open and play without one, and those from before there
+were computer players (version 4) play with an opponent that does nothing.
 
 The 30-second snapshots are copies of the battle and its cameras in memory,
 taken as the playback reaches them. They are not in the file, so one can only

@@ -6,7 +6,7 @@ use toki_net::replay::{
 };
 use toki_sim::demo::INTRO_TICKS;
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
-use toki_sim::{BattleWorld, CameraStick, Ending, FlickAssist, PlayerInput, Simulation};
+use toki_sim::{AiChoice, BattleWorld, CameraStick, Ending, FlickAssist, PlayerInput, Simulation};
 
 const SECOND: usize = 60;
 
@@ -20,6 +20,7 @@ fn setup() -> ReplaySetup {
         player: 1,
         controls,
         ending: None,
+        ai: [None; 2],
     }
 }
 
@@ -161,20 +162,33 @@ fn the_entrance_is_not_in_the_file() {
     }
 }
 
-/// Files from before battles had a beginning and an end.
+/// Files from before battles had computer players (4), and before they had a
+/// beginning and an end (3).
 #[test]
-fn version_3_still_plays() {
-    let (mut file, checksums) = record(SECOND);
+fn older_versions_still_play() {
+    let (file, checksums) = record(SECOND);
     let size = u32::from_le_bytes(file[10..14].try_into().unwrap());
-    file[8] = 3;
-    file[10..14].copy_from_slice(&(size - 1).to_le_bytes());
-    file.remove(13 + size as usize);
-    let replay = Replay::decode(&file).unwrap();
-    assert_eq!(replay.setup, setup());
-    let mut world = start(&replay.setup);
-    let mut playback = Playback::new(replay);
-    play(&mut playback, &mut world, SECOND);
-    assert_eq!(world.checksum(), *checksums.last().unwrap());
+    for (version, missing) in [(4, 10), (3, 11)] {
+        let mut file = file.clone();
+        file[8] = version;
+        file[10..14].copy_from_slice(&(size - missing).to_le_bytes());
+        let end = 14 + size as usize;
+        file.drain(end - missing as usize..end);
+        let replay = Replay::decode(&file).unwrap();
+        assert_eq!(replay.setup, setup());
+        let mut world = start(&replay.setup);
+        let mut playback = Playback::new(replay);
+        play(&mut playback, &mut world, SECOND);
+        assert_eq!(world.checksum(), *checksums.last().unwrap());
+    }
+}
+
+#[test]
+fn the_computer_players_are_in_the_file() {
+    let ai = [Some(AiChoice::Mode(0)), Some(AiChoice::Section(155))];
+    let setup = ReplaySetup { ai, ..setup() };
+    let (file, _) = record_fight(start(&setup), &setup, 5, 0);
+    assert_eq!(Replay::decode(&file).unwrap().setup, setup);
 }
 
 /// Going back to a time with projectiles in the air.
@@ -219,7 +233,7 @@ fn cut_off_and_foreign_files() {
     }
     let mut newer = file.clone();
     newer[8] += 1;
-    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(5)));
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(6)));
     let mut other_sim = file;
     other_sim[14] ^= 1;
     assert!(!Replay::decode(&other_sim).unwrap().same_sim);

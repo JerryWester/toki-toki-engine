@@ -4,6 +4,7 @@ use glam::Vec3;
 use toki_formats::chara_stats::{BattleSetting, CharaStats};
 use toki_formats::collision::layer;
 
+use crate::ai::{AiControl, AiData, BattleAi};
 use crate::aim::Aim;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
@@ -158,6 +159,13 @@ pub struct Fighter {
     pub scouter: Scouter,
     /// What training mode gives it.
     pub(crate) perks: Perks,
+    /// The files that a computer plays the character by. Static data, not
+    /// part of the checksum.
+    pub ai_data: Option<Arc<AiData>>,
+    /// The computer that plays it, if one does.
+    pub ai: Option<Box<BattleAi>>,
+    /// What that means for its commands.
+    pub(crate) ai_control: Option<AiControl>,
 }
 
 /// What `Mob::IsAirborne(entry)` (0x1400cf600) knows before it looks at the
@@ -208,9 +216,20 @@ pub(crate) struct FighterMobView<'a> {
     shooting: &'a Shooting,
     scouter: bool,
     perks: Perks,
+    ai_control: Option<AiControl>,
 }
 
 impl CommandMob for FighterMobView<'_> {
+    /// `Mob::GetControlKind`: 0 a player, 1 a computer.
+    fn training(&self) -> i32 {
+        i32::from(self.ai_control.is_some())
+    }
+    fn status_hook_214(&self) -> i32 {
+        i32::from(self.ai_control.is_some_and(|ai| ai.interrupts))
+    }
+    fn func_120030(&self) -> i32 {
+        self.share_action
+    }
     /// `Mob::IsOutOfKi`.
     fn hold_loop_end_0cffc0(&self) -> bool {
         self.ki <= 0.0
@@ -446,6 +465,9 @@ impl Fighter {
             sub_buffer: CharaSubBuffer::default(),
             scouter: Scouter::default(),
             perks: Perks::default(),
+            ai_data: None,
+            ai: None,
+            ai_control: None,
         }
     }
 
@@ -514,6 +536,7 @@ impl Fighter {
             shooting: &self.shooting,
             scouter: self.scouter.is_open(),
             perks: self.perks,
+            ai_control: self.ai_control,
         }
     }
 
@@ -573,7 +596,7 @@ impl Fighter {
 
     /// Whether one of the skill's commands may start in this state, and the
     /// fighter can pay for it.
-    fn meets_skill_conditions(&self, slot: usize) -> bool {
+    pub(crate) fn meets_skill_conditions(&self, slot: usize) -> bool {
         let slot = BcmSlot::Skill(slot as u8);
         let mob = self.mob_view();
         self.command.bcm().file(slot).is_some_and(|file| {
@@ -610,6 +633,7 @@ impl Fighter {
             shooting: &self.shooting,
             scouter: self.scouter.is_open(),
             perks: self.perks,
+            ai_control: self.ai_control,
         };
         (&mut self.command, view)
     }
@@ -943,6 +967,9 @@ impl Checksum for Fighter {
             sub_buffer,
             scouter,
             perks,
+            ai_data: _,
+            ai,
+            ai_control,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -1001,6 +1028,11 @@ impl Checksum for Fighter {
         // Recordings made before training mode existed still match.
         if *perks != Perks::default() {
             perks.checksum(h);
+        }
+        // The same.
+        if let Some(ai) = ai {
+            ai.checksum(h);
+            ai_control.checksum(h);
         }
         shooting.checksum(h);
         aim.checksum(h);

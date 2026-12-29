@@ -98,6 +98,7 @@ impl ReplayMode {
                     player: 0,
                     controls: [controls.for_match(), Controls::default()],
                     ending: Some(Ending::Full),
+                    ai: [None, Some(crate::OPPONENT)],
                 };
                 setup.apply(world);
                 self.start(&setup);

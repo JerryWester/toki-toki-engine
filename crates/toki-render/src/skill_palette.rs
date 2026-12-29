@@ -420,7 +420,7 @@ mod tests {
                 name: name.to_owned(),
                 is_ki_blast: false,
                 has_hold_effect: false,
-                own_anims: false,
+                ..Default::default()
             });
         }
         f.set_bac(bac.into());
