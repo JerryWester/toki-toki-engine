@@ -256,7 +256,8 @@ nobody has compared the result with the running game yet.
   - Health, ki and stamina are given for each frame of the effect's time, so 0.1 seconds are 6 times the amount. Health never falls below 1 that way.
   - Stats are another row in the sum of 1.10.
   - When an effect starts, its effect of `BTL_CMN` or `BTL_AURA` plays once and the name slides in under the bars for 5 seconds (0x1401e6d10, 0x1401e7718), for the player's own fighter only. Effects that always work do neither.
-  - The icon (picture 5 or 6 of `STATES_3`) and a lasting effect show as long as an effect works. An effect that always works has an icon only if it has a lasting effect too (0x14005e190).
+  - The icon (picture 5 or 6 of `STATES_3`) and a lasting effect show as long as an effect works. An effect that always works has an icon only if it has a lasting effect too (0x14005e190): 40 of the 116 such souls.
+  - Pictures of Goku's "Time to go all out!" match a recording of the game: place and size of the name, pillar of light, icon.
 - **Conditions that work:** always; 3 an ally and 5 an enemy is knocked out; 6 health falls to a share, once; 7, 8 and 9 using a super, an ultimate or an evasive skill, any or certain ones; 13 a reinforcement skill; 14 an awoken skill; 20 seconds of battle; 21 to 26 health, ki or stamina above or below a share; 33 just guard; 46 broken guard; 48 to 50 while using a skill; 95 and 96 more or less ki than the target.
 - **Effects that work:** stats; 1 to 6 health, ki and stamina; 18 to 20 armour; 25 skills cost no ki; 85 the stamina that commands cost; 98 to 101 ki and stamina at once.
 - **Stand-ins and gaps:**

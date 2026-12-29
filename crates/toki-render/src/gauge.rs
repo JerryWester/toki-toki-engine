@@ -71,6 +71,7 @@ const NAME_STANDS: u32 = 100;
 const NAME_TICKS: u32 = 300;
 /// `BHD_MSG_00_003` of the game's `quest_btlhud_en.msg`, and the name's colour.
 const SOUL_TEXT: &str = "Super Soul activated! ";
+/// Measured against a recording of the game.
 const NOTICE_SIZE: f32 = 18.0;
 const SOUL_COLOR: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
 
