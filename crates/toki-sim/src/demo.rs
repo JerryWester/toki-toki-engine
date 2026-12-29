@@ -107,17 +107,16 @@ pub enum Verdict {
     Draw,
 }
 
-/// Which of the game's endings a battle has.
+/// Who is in control after the hit that decided the fight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
-    /// The hit freezes, then the fighters show themselves where they started.
+    /// The players, until the screen is white, as in the game.
     Full,
-    /// Online: the fight goes on for two seconds, without slow motion.
+    /// Nobody. The game online only lets the fight go on for two seconds;
+    /// Jerry wants to see the full ending there too. Without controls, no late
+    /// input can take back a step of it.
     Online,
 }
-
-/// Two seconds of [`Step::Ko`] in the online ending.
-const ONLINE_KO: u16 = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Demo {
@@ -156,9 +155,11 @@ impl Demo {
 
     /// Whether the controls move the fighters.
     fn has_controls(&self) -> bool {
-        // Online nobody is put back, and they stay in control.
-        let is_reset = self.step >= Step::White && self.ending == Ending::Full;
-        !self.is_intro() && !is_reset
+        let end = match self.ending {
+            Ending::Full => Step::White,
+            Ending::Online => Step::Ko,
+        };
+        !self.is_intro() && self.step < end
     }
 
     /// How white the screen is, 0 to 1.
@@ -224,17 +225,12 @@ impl Demo {
 
     /// Goes on by a tick. Says whether the fighters do too.
     fn advance(&mut self) -> bool {
-        let length = match (self.step, self.ending) {
-            (Step::Fight | Step::Over, _) => return true,
-            (Step::Ko, Ending::Online) => ONLINE_KO,
-            (step, _) => step.ticks(),
-        };
+        if matches!(self.step, Step::Fight | Step::Over) {
+            return true;
+        }
         self.ticks += 1;
-        if self.ticks > length {
-            self.step = match (self.step, self.ending) {
-                (Step::Ko, Ending::Online) => Step::Result,
-                (step, _) => step.next(),
-            };
+        if self.ticks > self.step.ticks() {
+            self.step = self.step.next();
             self.ticks = 1;
         }
         match self.step {
@@ -570,13 +566,33 @@ mod tests {
         assert!(world.fighters[0].state.id.is_idle());
         assert_eq!(world.fighters[1].state.id, MobStateId::Dead);
 
-        let mut world = fight(Ending::Online);
-        world.step(&[]);
-        knock_out(&mut world, 0);
-        world.step(&[]);
-        assert_eq!(steps(&mut world), [(Step::Ko, 120), (Step::Result, 183)]);
-        let demo = world.demo.as_ref().unwrap();
+        let mut online = fight(Ending::Online);
+        online.step(&[]);
+        knock_out(&mut online, 0);
+        online.step(&[]);
+        assert_eq!(steps(&mut online), expected);
+        let demo = online.demo.as_ref().unwrap();
         assert_eq!(demo.verdict(Team::Beta), Verdict::Won);
+    }
+
+    #[test]
+    fn online_nobody_moves_after_the_last_hit() {
+        let after_ko = |ending, stick_y| {
+            let mut world = fight(ending);
+            world.step(&[]);
+            knock_out(&mut world, 1);
+            let input = PlayerInput {
+                stick_y,
+                ..Default::default()
+            };
+            while step(&world) < Step::White {
+                world.step(&[input]);
+            }
+            world.fighters[0].position
+        };
+        let moves = |ending| after_ko(ending, 127) != after_ko(ending, 0);
+        assert!(moves(Ending::Full));
+        assert!(!moves(Ending::Online));
     }
 
     #[test]
