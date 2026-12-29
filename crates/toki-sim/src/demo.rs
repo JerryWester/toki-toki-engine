@@ -308,6 +308,7 @@ impl BattleWorld {
         if demo.clears_the_stage() {
             self.shots.clear();
             for fighter in &mut self.fighters {
+                fighter.statuses.barrier = None;
                 fighter.change_state(MobStateId::Fw);
             }
         }
@@ -351,6 +352,7 @@ impl BattleWorld {
     fn place_for_result(&mut self, demo: &Demo) {
         self.shots.clear();
         for (fighter, &(position, facing)) in self.fighters.iter_mut().zip(&demo.starts) {
+            fighter.statuses.barrier = None;
             let feet = position - Vec3::Y * FIGHTER_HALF_HEIGHT;
             fighter.floor = (self.terrain)
                 .move_body(feet, feet, fighter.body, false)

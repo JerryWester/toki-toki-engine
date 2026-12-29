@@ -2150,6 +2150,7 @@ mod tests {
                 just_guarded: false,
                 guard_broken: false,
                 super_armored: false,
+                reflected: false,
                 ko: false,
                 next_state: None,
                 special: None,

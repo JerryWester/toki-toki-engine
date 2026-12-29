@@ -262,7 +262,9 @@ impl Fighter {
             ),
             _ => true,
         };
-        if keeps_own { own } else { buff }
+        let armor = if keeps_own { own } else { buff };
+        // A barrier gives way to all others.
+        armor.or_else(|| self.statuses.barrier.map(|_| BARRIER))
     }
 
     /// Starts the power-up `id` for as long as it lasts (0x1400687b0 and what
