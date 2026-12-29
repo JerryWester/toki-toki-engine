@@ -52,11 +52,18 @@ pub mod condition {
     pub const STAMINA_BELOW: i32 = 26;
     /// Survived a knockout.
     pub const SURVIVED: i32 = 27;
+    /// Used an awoken skill, whatever it does.
+    pub const AWOKEN_SKILL: i32 = 28;
+    /// A charged ki blast hit the fighter, who did not guard.
+    pub const HIT_BY_CHARGED_KI_BLAST: i32 = 29;
     /// Let go of a charged ki blast.
     pub const CHARGED_KI_BLAST: i32 = 30;
     /// The second value is how many frames have to pass before the next one
     /// counts.
     pub const JUST_GUARD: i32 = 33;
+    /// As long as the fighter is transformed and has a buff.
+    pub const AWOKEN_AND_BUFFED: i32 = 35;
+    pub const HIT_BY_HEAVY_SMASH: i32 = 36;
     /// A skill hit someone, guarded or not: any, or one with a number in the
     /// values. Their fraction is how many tens of seconds have to pass before
     /// the next hit counts.
@@ -71,13 +78,53 @@ pub mod condition {
     pub const HEAVY_SMASH_HIT: i32 = 42;
     /// Waits like [`JUST_GUARD`].
     pub const CHARGED_ATTACK_HIT: i32 = 44;
+    pub const HIT_BY_CHARGED_ATTACK: i32 = 45;
     pub const GUARD_BROKEN: i32 = 46;
+    /// Used an afterimage skill.
+    pub const AFTERIMAGE: i32 = 47;
     /// As long as the skill plays.
     pub const DURING_SUPER: i32 = 48;
     pub const DURING_ULTIMATE: i32 = 49;
     pub const DURING_EVASIVE: i32 = 50;
+    /// As long as the fighter is in the form with a number.
+    pub const IN_FORM: i32 = 52;
     /// While knocked out.
     pub const KNOCKED_OUT: i32 = 53;
+    /// The same as [`HIT_BY_SUPER`] and the two after it.
+    pub const STRUCK_BY_SUPER: i32 = 58;
+    pub const STRUCK_BY_ULTIMATE: i32 = 59;
+    pub const STRUCK_BY_EVASIVE: i32 = 60;
+    /// The same as [`ALLY_KO`], but also for a fighter that is out.
+    pub const ANY_ALLY_KO: i32 = 61;
+    /// Used a skill that strikes a pose.
+    pub const POSE: i32 = 62;
+    /// As long as a throw goes on.
+    pub const THROWING: i32 = 64;
+    /// The same as [`SUPER`], [`ULTIMATE`] and [`EVASIVE`].
+    pub const SUPER_USED: i32 = 65;
+    pub const ULTIMATE_USED: i32 = 66;
+    pub const EVASIVE_USED: i32 = 67;
+    /// An ally knocked an enemy out.
+    pub const ENEMY_KO_BY_ALLY: i32 = 70;
+    /// An enemy used a skill that gives a buff.
+    pub const ENEMY_REINFORCEMENT: i32 = 71;
+    /// Caught someone with a throw.
+    pub const THREW: i32 = 72;
+    /// As long as the fighter's health is at most a percentage.
+    pub const HEALTH_LOW: i32 = 80;
+    /// A skill of one kind hit the fighter: one that strikes, or a ki blast.
+    pub const HIT_BY_STRIKE_SUPER: i32 = 82;
+    pub const HIT_BY_KI_SUPER: i32 = 83;
+    pub const HIT_BY_STRIKE_ULTIMATE: i32 = 84;
+    pub const HIT_BY_KI_ULTIMATE: i32 = 85;
+    /// The same as [`HIT_BY_SUPER`] and the two after it, for a fighter whose
+    /// guard is not broken.
+    pub const HELD_AGAINST_SUPER: i32 = 86;
+    pub const HELD_AGAINST_ULTIMATE: i32 = 87;
+    pub const HELD_AGAINST_EVASIVE: i32 = 88;
+    /// Started an action with one of the numbers in the values, those of the
+    /// vanishes that follow an attack.
+    pub const ACTION: i32 = 89;
     /// The ki has come up to a percentage.
     pub const KI_FULL: i32 = 92;
     /// Locked on to an enemy.
@@ -87,12 +134,33 @@ pub mod condition {
     pub const LESS_KI_THAN_TARGET: i32 = 96;
     /// Used at least this much ki at once.
     pub const KI_USED: i32 = 98;
+    /// Any skill that strikes hit the fighter, or any ki blast skill. The
+    /// second value is how many frames have to pass before the next hit counts.
+    pub const HIT_BY_STRIKE_SKILL: i32 = 102;
+    pub const HIT_BY_KI_SKILL: i32 = 103;
     /// The target used a skill.
     pub const TARGET_SUPER: i32 = 109;
     pub const TARGET_ULTIMATE: i32 = 110;
     pub const TARGET_EVASIVE: i32 = 111;
+    /// As long as the target has at least a percentage of its ki.
+    pub const TARGET_KI_ABOVE: i32 = 115;
+    /// Used a skill while the health was at most a percentage, which is the
+    /// second value here. The numbers of skills come after it.
+    pub const LOW_HEALTH_ULTIMATE: i32 = 121;
+    pub const LOW_HEALTH_EVASIVE: i32 = 122;
+    /// As long as the fighter, or its target, boost dashes.
+    pub const BOOST_DASHING: i32 = 124;
+    pub const TARGET_BOOST_DASHING: i32 = 125;
     /// The target's health is at most a percentage.
     pub const TARGET_HEALTH_BELOW: i32 = 130;
+    /// The number of enemies has changed.
+    pub const ENEMY_COUNT: i32 = 133;
+    /// As long as one of the skills in the values plays. Tenths tell what it
+    /// is: 0 a super, 1 an ultimate, 2 an evasive and 3 an awoken skill.
+    pub const DURING_LISTED: i32 = 134;
+    /// As long as the guard is not broken, or is.
+    pub const GUARD_WHOLE: i32 = 136;
+    pub const DURING_GUARD_BREAK: i32 = 137;
 }
 
 /// Who gets the effect ([`SoulEffect::target`]).
@@ -109,6 +177,37 @@ pub mod target {
     pub const OPPONENT: i32 = 5;
     /// The same, or the target if there was no hit.
     pub const ENEMY: i32 = 6;
+    /// The fighter's allies without itself.
+    pub const ALLIES: i32 = 9;
+}
+
+/// Skills that conditions are about, by their numbers (0x14006b0c0,
+/// 0x14006b1e0, 0x14006b2e0, 0x14006b340, 0x14006b390 and 0x14006b590).
+pub mod skills {
+    pub const KAMEHAMEHA_SUPERS: &[i32] = &[
+        0, 1, 8, 21, 40, 53, 370, 510, 511, 751, 801, 1113, 1512, 1514, 1544,
+    ];
+    pub const KAMEHAMEHA_ULTIMATES: &[i32] = &[
+        0, 5, 6, 20, 21, 70, 101, 310, 391, 510, 800, 860, 862, 863, 1310, 1311, 1391, 1440, 1511,
+        1540, 2080, 2240,
+    ];
+    /// Supers that charge ki.
+    pub const CHARGES: &[i32] = &[
+        591, 592, 593, 598, 599, 1105, 1123, 1252, 1423, 1511, 1564, 2321,
+    ];
+    pub const SUPER_SAIYANS: &[i32] = &[
+        0, 7, 8, 9, 30, 31, 40, 70, 160, 161, 162, 800, 801, 860, 861, 1160, 1570,
+    ];
+    /// Those of the Gods of Destruction.
+    pub const DESTRUCTION_SUPERS: &[i32] = &[410, 411, 412, 1370, 2210, 2211];
+    pub const DESTRUCTION_ULTIMATES: &[i32] = &[1370, 2210];
+    pub const AFTERIMAGE_SUPERS: &[i32] = &[20, 22, 115, 391, 623, 1392, 2031];
+    pub const AFTERIMAGE_ULTIMATES: &[i32] = &[1450, 1451];
+    pub const POSE_SUPERS: &[i32] = &[
+        82, 182, 183, 184, 190, 191, 202, 203, 204, 212, 213, 220, 223, 672, 675, 1562,
+    ];
+    pub const POSE_ULTIMATES: &[i32] = &[1561];
+    pub const POSE_EVASIVES: &[i32] = &[200];
 }
 
 /// The ki blast whose charged version is many small shots (`1081_CMN_RSH`).

@@ -164,6 +164,10 @@ impl CharaStats {
         self.zip(other, |a, b| a + b)
     }
 
+    pub fn times(self, factor: f32) -> Self {
+        self.zip(self, |a, _| a * factor)
+    }
+
     /// These stats changed by the sum of all bonuses (0x140057b20 in the exe).
     pub fn with_bonus(self, bonus: Self) -> Self {
         let changed = self.zip(bonus, |own, share| own * (1.0 + share));

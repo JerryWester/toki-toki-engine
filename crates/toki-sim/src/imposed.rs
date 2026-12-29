@@ -1,5 +1,6 @@
 //! Effects of a Super Soul that work on others than its owner: the opponent it
-//! is about, all enemies or everyone. They end with their time, or never.
+//! is about, all enemies, everyone or its allies. They end with their time or
+//! their condition, or never.
 
 use std::sync::Arc;
 
@@ -57,14 +58,19 @@ impl Imposed {
 pub(crate) fn is_on_others(effect: &SoulEffect) -> bool {
     matches!(
         effect.target,
-        target::ENEMIES | target::OTHERS | target::EVERYONE | target::OPPONENT | target::ENEMY
+        target::ENEMIES
+            | target::OTHERS
+            | target::EVERYONE
+            | target::OPPONENT
+            | target::ENEMY
+            | target::ALLIES
     )
 }
 
 /// Whether the sim does all that the effect should do to others.
 pub(crate) fn supports(effect: &SoulEffect) -> bool {
     use effect_kind::*;
-    let is_event = effect.condition != condition::ALWAYS && !is_held(effect.condition);
+    let can_start = effect.condition != condition::ALWAYS;
     let has_kind = match effect.kind {
         0..=6
         | KI_AND_STAMINA
@@ -78,12 +84,14 @@ pub(crate) fn supports(effect: &SoulEffect) -> bool {
         SLOW | POISON | POISON_HIT => effect.amounts[..2] == [0.0; 2],
         _ => false,
     };
-    is_event && has_kind
+    can_start && has_kind
 }
 
-/// Gives something for each frame of its time, or only once if it has none.
+/// Gives something for each frame of its time or as long as its condition is
+/// so, or only once if it has neither.
 fn is_each_frame(effect: &SoulEffect) -> bool {
-    gain_per_frame(effect, [0.0; 3]).is_some() && effect.frames.is_some_and(|f| f >= 1.0)
+    let lasts = is_held(effect.condition) || effect.frames.is_some_and(|f| f >= 1.0);
+    gain_per_frame(effect, [0.0; 3]).is_some() && lasts
 }
 
 impl Fighter {
@@ -148,6 +156,24 @@ impl Fighter {
         self.apply_bonuses(&base);
     }
 
+    /// The condition of an effect of fighter `from` is over.
+    fn stop_imposed(&mut self, from: usize, index: usize) {
+        let Some(imposed) = &mut self.imposed else {
+            return;
+        };
+        let before = imposed.effects.len();
+        imposed
+            .effects
+            .retain(|e| (e.from, e.index) != (from, index));
+        let (base, left) = (imposed.base, imposed.effects.len());
+        if left == 0 {
+            self.imposed = None;
+        }
+        if left < before {
+            self.apply_bonuses(&base);
+        }
+    }
+
     pub(crate) fn tick_imposed(&mut self) {
         let Some(mut imposed) = self.imposed.take() else {
             return;
@@ -175,15 +201,21 @@ impl BattleWorld {
     /// Starts what the soul of fighter `from` does to others. `opponent` is who
     /// the event was about; otherwise it is the target.
     pub(crate) fn impose_souls(&mut self, from: usize, opponent: Option<usize>) {
-        let Some((soul, starting)) = self.fighters[from].take_imposing() else {
+        let Some((soul, starting, stopping)) = self.fighters[from].take_imposing() else {
             return;
         };
+        for index in stopping {
+            for other in &mut self.fighters {
+                other.stop_imposed(from, index);
+            }
+        }
         let opponent = opponent.or_else(|| self.lock_target_of(from));
         let team = self.fighters[from].team;
         for index in starting {
             for (i, other) in self.fighters.iter_mut().enumerate() {
                 let is_meant = match soul.effects[index].target {
                     target::ENEMIES => other.team != team,
+                    target::ALLIES => i != from && other.team == team,
                     target::OTHERS | target::EVERYONE => i != from,
                     _ => Some(i) == opponent,
                 };

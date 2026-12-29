@@ -123,6 +123,23 @@ pub mod effect_kind {
     /// The guard break runs down more slowly, or faster if the amount is
     /// negative.
     pub const GUARD_BREAK_TIME: i32 = 79;
+    /// Changes the damage that Kamehamehas do to the fighter, with values like
+    /// [`CHARGED_KI_BLAST`].
+    pub const KAMEHAMEHA_TAKEN: i32 = 74;
+    /// More damage to opponents of the same gender, or of the other one.
+    pub const AGAINST_SAME_GENDER: i32 = 75;
+    pub const AGAINST_OTHER_GENDER: i32 = 76;
+    /// More damage from ki blasts that are not charged.
+    pub const PLAIN_KI_BLAST: i32 = 84;
+    /// Nobody can lock on to the fighter.
+    pub const UNSEEN: i32 = 118;
+    /// Hits do nothing until as many as the amount have come.
+    pub const HOLDS_HITS: i32 = 119;
+    /// Multiplies the effect's stats by the amount for the number of enemies.
+    pub const PER_ENEMY: i32 = 121;
+    /// Gives a share of the health, and with the third and the fifth amount ki
+    /// and stamina, once.
+    pub const ALL_ONCE: i32 = 124;
 }
 
 /// The [`ItemEffect::condition`] of effects that work all the time.

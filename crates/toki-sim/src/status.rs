@@ -75,6 +75,9 @@ pub(crate) mod free {
     pub const ALL: u32 = KI | HEALTH | STAMINA;
 }
 
+/// Nobody can lock on to the fighter (`Mob +0x58` as well).
+pub(crate) const UNSEEN_BIT: u32 = 0x10_0000;
+
 /// The entry of the common hits that freezes a fighter without an attacker.
 const FREEZE_HIT: i32 = 178;
 
@@ -96,6 +99,7 @@ pub(crate) fn limits_of(kind: i32) -> (u32, u32) {
         FREE_HEALTH => (0, free::HEALTH),
         FREE_STAMINA => (0, free::STAMINA),
         FREE_COSTS => (0, free::ALL),
+        UNSEEN => (0, UNSEEN_BIT),
         NO_GUARD => (0, forbidden::GUARD),
         NO_SUPERS => (0, forbidden::SUPERS),
         NO_ULTIMATES => (0, forbidden::ULTIMATES),
@@ -183,7 +187,7 @@ impl Statuses {
 
     /// Whether any skills cannot be used now because of a Super Soul.
     pub fn forbids_skills(&self) -> bool {
-        self.forbids(!(forbidden::GUARD | free::ALL))
+        self.forbids(!(forbidden::GUARD | free::ALL | UNSEEN_BIT))
     }
 
     pub(crate) fn forbidden(&self) -> u32 {
@@ -331,7 +335,8 @@ impl Fighter {
         self.statuses.forbidden = if self.state.id == MobStateId::Skill {
             // A skill or an attack that plays can still be followed up, and
             // awoken skills stay forbidden until it is over (0x140120790).
-            (forbidden & (before | forbidden::GUARD | free::ALL)) | (before & forbidden::AWOKEN)
+            (forbidden & (before | forbidden::GUARD | free::ALL | UNSEEN_BIT))
+                | (before & forbidden::AWOKEN)
         } else {
             forbidden
         };

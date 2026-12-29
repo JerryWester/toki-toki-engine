@@ -28,6 +28,7 @@ use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
 use crate::status::immune;
+use crate::super_soul::SoulHit;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, DEFAULT_SEED, FIXED_DT, math};
 
@@ -1179,10 +1180,12 @@ impl BattleWorld {
             hit.skill_slot,
             hit.shot.as_ref().map(|s| s.attack),
         );
-        let is_charged = hit.special == Some(SpecialHit::ChargedKiBlast)
-            && hit.bdm_state as usize != state_index::GUARD;
-        let is_poisoned = self.fighters[victim_idx].statuses.is_poisoned();
-        Some(damage * attacker.special_damage_rate(is_charged, is_poisoned))
+        let what = SoulHit {
+            slot: hit.skill_slot,
+            is_charged: hit.special == Some(SpecialHit::ChargedKiBlast),
+            is_guarded: hit.bdm_state as usize == state_index::GUARD,
+        };
+        Some(damage * self.soul_damage_rate(hit.attacker, victim_idx, what))
     }
 
     /// The BDM version that counts for `hit`: another table of the file takes over for the last
@@ -1329,6 +1332,7 @@ impl BattleWorld {
                     damage = (v.health - (1.0 - raw * 0.01) * v.max_health).max(0.0);
                 }
                 ko = v.take_damage(damage, recover_rate, clears_recoverable);
+                v.soul_held_hit();
             }
         }
 

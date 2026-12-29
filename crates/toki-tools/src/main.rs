@@ -2744,8 +2744,11 @@ fn report_moves(
     let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
     let spec = cpk.read(CHARA_SPEC_PATH)?;
     let (stats, setting) = battle_stats(cpk, model.id)?;
+    let files = CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code);
+    let bcs = Bcs::parse(&cpk.read(&files.bcs)?)?;
     for f in &mut world.fighters {
         f.set_stats(&stats, &setting);
+        f.kin = Some((bcs.race, bcs.gender));
     }
 
     // The options the app reads from the environment work here too.

@@ -70,6 +70,10 @@ pub struct Fighter {
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
     pub size_class: usize,
+    /// Race and gender of the `.bcs` header, for Super Souls.
+    pub kin: Option<(u8, u8)>,
+    /// Used a skill that gives a buff in this tick.
+    pub(crate) powered_up: bool,
     pub velocity: Vec3,
     pub facing: Vec3,
     /// Current and maximum HP.
@@ -500,6 +504,8 @@ impl Fighter {
             view_height: 1.0,
             reach: 1.0,
             size_class: 2,
+            kin: None,
+            powered_up: false,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             health: DEFAULT_MAX_HEALTH,
@@ -1040,6 +1046,8 @@ impl Checksum for Fighter {
             view_height,
             reach,
             size_class,
+            kin,
+            powered_up: _, // false between ticks
             velocity,
             facing,
             health,
@@ -1110,6 +1118,8 @@ impl Checksum for Fighter {
         view_height.checksum(h);
         reach.checksum(h);
         size_class.checksum(h);
+        kin.map(|(race, gender)| u32::from(race) << 8 | u32::from(gender))
+            .checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
         health.checksum(h);

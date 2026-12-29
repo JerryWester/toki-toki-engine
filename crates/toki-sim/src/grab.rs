@@ -25,6 +25,7 @@ use crate::damage::ResolvedHit;
 use crate::hit::{HitResult, item_flags};
 use crate::mob_state::MobStateId;
 use crate::mob_stats::calc_damage;
+use crate::super_soul::SoulHit;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, FIXED_DT};
 
@@ -551,10 +552,19 @@ impl BattleWorld {
                 let attack = if is_ki { s.attack_ki } else { s.attack_melee };
                 (attack, rate(&s.attack_scale, slot))
             });
+            let what = SoulHit {
+                slot,
+                is_charged: false,
+                is_guarded: false,
+            };
+            let soul_rate = attacker.map_or(1.0, |a| self.soul_damage_rate(a, i, what));
             let f = &mut self.fighters[i];
             let defence_rate = rate(&f.stats.defense_scale, slot);
-            let damage =
-                calc_damage(attack, dmg.amount.abs(), f.stats.defense) * attack_rate * defence_rate;
+            let damage = (calc_damage(attack, dmg.amount.abs(), f.stats.defense)
+                * attack_rate
+                * defence_rate
+                * soul_rate)
+                .max(0.0);
             if damage <= 0.0 {
                 continue;
             }

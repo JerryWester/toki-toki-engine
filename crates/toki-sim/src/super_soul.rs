@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::{StatBonus, effect_kind};
+use toki_formats::skill::AWOKEN_SLOT;
 use toki_formats::super_soul::{
-    EffectId, RAPID_KI_BLAST, SoulEffect, SuperSoul, condition, target,
+    EffectId, RAPID_KI_BLAST, SoulEffect, SuperSoul, condition, skills, target,
 };
 
 use crate::buffs::{armor_of, hash_stats};
@@ -21,6 +22,7 @@ use crate::fighter::Fighter;
 use crate::hit::SpecialHit;
 use crate::imposed::{self, is_on_others};
 use crate::mob_action::slot;
+use crate::mob_state::MobStateId;
 use crate::status::free;
 use crate::taunt::Taunt;
 use crate::{BattleWorld, EmRandom};
@@ -28,6 +30,10 @@ use crate::{BattleWorld, EmRandom};
 /// Conditions on health have to be true for this many ticks before stats
 /// change (0x14005c3d0).
 const SETTLE_TICKS: u8 = 5;
+/// The first actions of throws (`MobGrab`), from 600 on (0x14005899d).
+const THROWS: [i32; 8] = [600, 601, 605, 610, 620, 621, 630, 631];
+/// Actions of a boost dash that count as one (0x14005c9f0).
+const DASHES: [i32; 3] = [8, 11, 455];
 /// How long a name is on screen, with some to spare.
 const NAME_TICKS: u32 = 330;
 
@@ -43,6 +49,8 @@ struct EffectState {
     settled: u8,
     /// Frames until the next event counts, for those that wait.
     pause: i32,
+    /// Hits that it still holds, if that is what it does.
+    hits: i32,
 }
 
 impl EffectState {
@@ -86,8 +94,13 @@ pub struct SoulState {
     /// already for the skill that plays.
     used_ki: f32,
     ki_counted: bool,
-    /// Effects on others that started in this tick.
+    /// Effects on others that started in this tick, or ended.
     imposing: Vec<usize>,
+    stopping: Vec<usize>,
+    /// How many actions the fighter had started a tick ago.
+    last_action: u32,
+    /// How many enemies there were when that last changed.
+    enemies: usize,
 }
 
 /// The condition of using a skill as long as it plays, and its number.
@@ -100,7 +113,19 @@ pub(crate) struct SoulTarget {
     /// In percent.
     health: f32,
     ki: f32,
+    ki_share: f32,
+    is_dashing: bool,
     skill: Option<SkillInUse>,
+}
+
+/// What the damage bonuses of Super Souls look at in a hit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SoulHit {
+    /// Slot of the attacker's skill, or -1.
+    pub slot: i32,
+    /// It is a charged ki blast.
+    pub is_charged: bool,
+    pub is_guarded: bool,
 }
 
 /// What the HUD shows by the stamina bar.
@@ -127,6 +152,13 @@ pub fn supports(effect: &SoulEffect) -> bool {
             | SUPER_HIT..=EVASIVE_HIT | HIT_BY_SUPER..=HIT_BY_EVASIVE
             | TARGET_SUPER..=TARGET_EVASIVE | KI_FULL | LOCKED_ON | KI_USED
             | TARGET_HEALTH_BELOW
+            | AWOKEN_SKILL | HIT_BY_CHARGED_KI_BLAST | AWOKEN_AND_BUFFED | HIT_BY_HEAVY_SMASH
+            | HIT_BY_CHARGED_ATTACK | AFTERIMAGE | IN_FORM | STRUCK_BY_SUPER..=POSE | THROWING
+            | SUPER_USED..=EVASIVE_USED | ENEMY_KO_BY_ALLY..=THREW | HEALTH_LOW
+            | HIT_BY_STRIKE_SUPER..=ACTION | HIT_BY_STRIKE_SKILL | HIT_BY_KI_SKILL
+            | TARGET_KI_ABOVE | LOW_HEALTH_ULTIMATE | LOW_HEALTH_EVASIVE
+            | BOOST_DASHING | TARGET_BOOST_DASHING | ENEMY_COUNT | DURING_LISTED
+            | GUARD_WHOLE | DURING_GUARD_BREAK
     );
     if is_on_others(effect) && !(has_condition && imposed::supports(effect)) {
         return false;
@@ -141,6 +173,8 @@ pub fn supports(effect: &SoulEffect) -> bool {
             | kind::TAUNT | kind::KEEPS_TARGET | kind::KI_BACK | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
             | kind::NO_GUARD | kind::NO_SUPERS..=kind::NO_SKILLS | kind::NO_AWOKEN
             | kind::NO_STATUSES | kind::NO_HOLDS | kind::NO_SLEEP | kind::SLEEP | kind::FREEZE
+            | kind::KAMEHAMEHA_TAKEN | kind::AGAINST_SAME_GENDER | kind::AGAINST_OTHER_GENDER
+            | kind::PLAIN_KI_BLAST | kind::UNSEEN | kind::HOLDS_HITS | kind::PER_ENEMY | kind::ALL_ONCE
     );
     // The game does not look at the condition of these.
     has_condition && has_kind || is_survival(effect)
@@ -198,14 +232,95 @@ pub(crate) fn is_held(condition: i32) -> bool {
             | DURING_SUPER..=DURING_EVASIVE
             | MORE_KI_THAN_TARGET
             | LESS_KI_THAN_TARGET
+            | AWOKEN_AND_BUFFED
+            | IN_FORM
+            | THROWING
+            | HEALTH_LOW
+            | TARGET_KI_ABOVE
+            | BOOST_DASHING
+            | TARGET_BOOST_DASHING
+            | DURING_LISTED
+            | GUARD_WHOLE
+            | DURING_GUARD_BREAK
     )
 }
 
+/// Skills that stand for each other in the values of a condition
+/// (0x14005a6d0).
+fn groups_of(condition: i32) -> &'static [&'static [i32]] {
+    use condition::*;
+    match condition {
+        SUPER | HIT_BY_SUPER | SUPER_HIT | DURING_SUPER | STRUCK_BY_SUPER | SUPER_USED
+        | HELD_AGAINST_SUPER | TARGET_SUPER => &[skills::KAMEHAMEHA_SUPERS, skills::CHARGES],
+        ULTIMATE
+        | HIT_BY_ULTIMATE
+        | ULTIMATE_HIT
+        | DURING_ULTIMATE
+        | STRUCK_BY_ULTIMATE
+        | ULTIMATE_USED
+        | HELD_AGAINST_ULTIMATE
+        | TARGET_ULTIMATE
+        | LOW_HEALTH_ULTIMATE => &[skills::KAMEHAMEHA_ULTIMATES],
+        AWOKEN | AWOKEN_SKILL => &[skills::SUPER_SAIYANS],
+        _ => &[],
+    }
+}
+
 /// Whether the effect is about the skill with this number: one of its values,
-/// or any if it has none.
+/// or any if it has none. If all six values belong to one group, any skill of
+/// that is meant.
 fn is_about(effect: &SoulEffect, number: Option<i32>) -> bool {
-    let mut asked = effect.values.iter().filter(|v| **v >= 0.0).peekable();
-    asked.peek().is_none() || asked.any(|v| Some(*v as i32) == number)
+    let values = match effect.condition {
+        // The health comes first.
+        condition::LOW_HEALTH_ULTIMATE | condition::LOW_HEALTH_EVASIVE => &effect.values[2..],
+        _ => &effect.values[..],
+    };
+    if values.iter().all(|v| *v < 0.0) {
+        return true;
+    }
+    let Some(number) = number else {
+        return false;
+    };
+    let has = |group: &&&[i32]| {
+        group.contains(&number) && values.iter().all(|v| group.contains(&(*v as i32)))
+    };
+    groups_of(effect.condition).iter().any(|group| has(&group))
+        || values.iter().any(|v| *v >= 0.0 && *v as i32 == number)
+}
+
+/// Whether a skill is one of those in the values, whose tenths tell what sort
+/// it is (0x140059850). Those of a group stand for each other here as well, if
+/// all values of the sort belong to it.
+fn is_listed(effect: &SoulEffect, sort: usize, number: i32) -> bool {
+    let groups: &[&[i32]] = match sort {
+        0 => &[
+            skills::KAMEHAMEHA_SUPERS,
+            skills::DESTRUCTION_SUPERS,
+            skills::CHARGES,
+        ],
+        1 => &[skills::KAMEHAMEHA_ULTIMATES, skills::DESTRUCTION_ULTIMATES],
+        3 => &[skills::SUPER_SAIYANS],
+        _ => &[],
+    };
+    let sort_of = |v: &&f32| **v >= 0.0 && (v.fract() * 10.0).round() as usize == sort;
+    let listed: Vec<i32> = (effect.values.iter().filter(sort_of))
+        .map(|v| *v as i32)
+        .collect();
+    let is_in = |group: &&[i32]| {
+        !listed.is_empty() && group.contains(&number) && listed.iter().all(|n| group.contains(n))
+    };
+    listed.contains(&number) || groups.iter().any(is_in)
+}
+
+/// Whether the skill strikes a pose, or is an afterimage.
+fn is_special(condition: i32, sort: usize, number: i32) -> bool {
+    use skills::*;
+    let lists: [&[i32]; 3] = match condition {
+        condition::POSE => [POSE_SUPERS, POSE_ULTIMATES, POSE_EVASIVES],
+        condition::AFTERIMAGE => [AFTERIMAGE_SUPERS, AFTERIMAGE_ULTIMATES, &[]],
+        _ => return false,
+    };
+    lists.get(sort).is_some_and(|list| list.contains(&number))
 }
 
 /// Frames until the next hit of the skill counts, by the fraction of the value
@@ -224,7 +339,8 @@ impl SoulState {
 
     fn active(&self) -> impl Iterator<Item = (&SoulEffect, &EffectState)> {
         let all = self.soul.effects.iter().zip(&self.effects);
-        all.filter(|(_, state)| state.count > 0)
+        // Those that only work on others have a count for as long as they do.
+        all.filter(|(effect, state)| state.count > 0 && is_own(effect))
     }
 
     /// The kinds of the effects that work now.
@@ -234,7 +350,16 @@ impl SoulState {
 
     pub(crate) fn bonus(&self) -> StatBonus {
         self.active()
-            .flat_map(|(effect, state)| (0..state.count).map(|_| effect.bonus))
+            .flat_map(|(effect, state)| {
+                let bonus = match effect.kind {
+                    effect_kind::PER_ENEMY => {
+                        let place = self.enemies.clamp(1, effect.amounts.len()) - 1;
+                        effect.bonus.times(effect.amounts[place])
+                    }
+                    _ => effect.bonus,
+                };
+                (0..state.count).map(move |_| bonus)
+            })
             .fold(StatBonus::ZERO, |sum, bonus| sum.plus(bonus))
     }
 
@@ -318,8 +443,13 @@ impl SoulState {
             self.imposing.push(index);
         }
         if !is_own(effect) {
+            state.count = u32::from(is_held(effect.condition));
             self.show(index);
             return None;
+        }
+        if effect.kind == effect_kind::HOLDS_HITS {
+            let left = if is_active { state.hits } else { 0 };
+            state.hits = left + effect.amount() as i32;
         }
         state.count = if effect.stacks { state.count + 1 } else { 1 };
         state.frames_left = effect.frames.unwrap_or(0.0);
@@ -360,7 +490,12 @@ impl SoulState {
         let mut has_ended = false;
         for (effect, state) in self.soul.effects.iter().zip(&mut self.effects) {
             state.pause = (state.pause - 1).max(0);
-            if state.count == 0 {
+            if state.count == 0 || !is_own(effect) {
+                continue;
+            }
+            if effect.kind == effect_kind::HOLDS_HITS && state.hits <= 0 {
+                (state.count, state.hits) = (0, 0);
+                has_ended = true;
                 continue;
             }
             let gain = gain_per_frame(effect, most).unwrap_or_default();
@@ -392,6 +527,7 @@ impl Fighter {
             frames_left: effect.frames.unwrap_or(0.0),
             settled: 0,
             pause: 0,
+            hits: effect.amount() as i32,
         });
         let base = self.base_stats();
         self.super_soul = Some(Box::new(SoulState {
@@ -409,6 +545,9 @@ impl Fighter {
             used_ki: 0.0,
             ki_counted: false,
             imposing: Vec::new(),
+            stopping: Vec::new(),
+            last_action: self.mob_action.starts(),
+            enemies: 0,
             was_broken: false,
         }));
         let is_full = (
@@ -451,20 +590,38 @@ impl Fighter {
         Some(skills[slot::KI_BLAST - slot::SKILL0].as_ref()?.number)
     }
 
-    /// The factor on the damage of a hit from what its Super Soul has against
-    /// it. The bonuses add up (0x140064490, 0x1400646f0).
-    pub(crate) fn special_damage_rate(&self, is_charged: bool, is_poisoned: bool) -> f32 {
-        let Some(soul) = self.super_soul() else {
-            return 1.0;
+    /// One of the hits that an effect holds has come (0x14004eed0).
+    pub(crate) fn soul_held_hit(&mut self) {
+        let Some(soul) = &mut self.super_soul else {
+            return;
         };
-        let mut rate = 1.0;
-        if is_charged {
-            rate += soul.damage_bonus(effect_kind::CHARGED_KI_BLAST, self.ki_blast_number());
+        for (effect, state) in soul.soul.effects.iter().zip(&mut soul.effects) {
+            if effect.kind == effect_kind::HOLDS_HITS {
+                state.hits = (state.hits - 1).max(0);
+            }
         }
-        if is_poisoned {
-            rate += soul.damage_bonus(effect_kind::AGAINST_POISONED, None);
+    }
+
+    /// Whether both fighters have the same gender. Namekians, the Frieza Race
+    /// and some others have none (0x14006b510).
+    fn has_gender_of(&self, other: &Self) -> Option<bool> {
+        let gender = |f: &Self| {
+            f.kin
+                .filter(|(race, g)| !matches!(race, 2 | 3) && *g != 0xff)
+        };
+        Some(gender(self)?.1 == gender(other)?.1)
+    }
+
+    /// Whether the skill in `slot` is a Kamehameha (0x14006b390).
+    fn uses_kamehameha(&self, slot: i32) -> bool {
+        let Some((condition, Some(number))) = self.skill_of(slot) else {
+            return false;
+        };
+        match condition {
+            condition::SUPER_HIT => skills::KAMEHAMEHA_SUPERS.contains(&number),
+            condition::ULTIMATE_HIT => skills::KAMEHAMEHA_ULTIMATES.contains(&number),
+            _ => false,
         }
-        rate
     }
 
     /// The lock-on button does nothing.
@@ -496,9 +653,7 @@ impl Fighter {
             if !is_asked || std::mem::replace(&mut soul.ki_counted, true) {
                 continue;
             }
-            // The game's own rounding: 20 is 21 of 100.
-            let is_lucky = |chance| (rng.next_u32() % 100) as i32 <= chance;
-            if effect.chance.is_none_or(is_lucky) {
+            if effect.chance.is_none_or(|c| is_lucky(rng, c)) {
                 starting.push(i);
             }
         }
@@ -547,7 +702,12 @@ impl Fighter {
     /// (0x14004e100). `value` is the number of the skill, if it is about one.
     pub(crate) fn soul_event(&mut self, condition: i32, value: Option<i32>) {
         // Most do not count for a fighter that is out.
-        if self.stats.ko && !matches!(condition, condition::OWN_KO | condition::KNOCKED_OUT) {
+        if self.stats.ko
+            && !matches!(
+                condition,
+                condition::OWN_KO | condition::KNOCKED_OUT | condition::ANY_ALLY_KO
+            )
+        {
             return;
         }
         let Some(soul) = &mut self.super_soul else {
@@ -563,6 +723,101 @@ impl Fighter {
                 (!waits || state.take_turn(effect.values[1] as i32)).then_some(i)
             })
             .collect();
+        self.start_effects(&starting);
+    }
+
+    /// Starts the effects that `is_meant` is true for.
+    fn start_where(&mut self, is_meant: impl Fn(&SoulEffect) -> bool) {
+        let Some(soul) = &self.super_soul else {
+            return;
+        };
+        if self.stats.ko {
+            return;
+        }
+        let effects = soul.soul.effects.iter().enumerate();
+        let starting: Vec<usize> = effects
+            .filter(|(_, effect)| is_meant(effect))
+            .map(|(i, _)| i)
+            .collect();
+        self.start_effects(&starting);
+    }
+
+    /// A skill of this fighter starts (0x140058480). `sort` is 0 for a super, 1
+    /// for an ultimate, 2 for an evasive and 3 for an awoken skill.
+    fn skill_started(&mut self, sort: usize, number: Option<i32>) {
+        use condition::*;
+        const USED: [&[i32]; 4] = [
+            &[SUPER, SUPER_USED],
+            &[ULTIMATE, ULTIMATE_USED],
+            &[EVASIVE, EVASIVE_USED],
+            &[AWOKEN_SKILL],
+        ];
+        let health = self.health / self.max_health * 100.0;
+        self.start_where(|effect| match effect.condition {
+            POSE | AFTERIMAGE => {
+                number.is_some_and(|number| is_special(effect.condition, sort, number))
+            }
+            LOW_HEALTH_ULTIMATE | LOW_HEALTH_EVASIVE => {
+                let asked = (effect.condition - LOW_HEALTH_ULTIMATE) as usize + 1;
+                asked == sort && health <= effect.values[1] && is_about(effect, number)
+            }
+            condition => USED[sort].contains(&condition) && is_about(effect, number),
+        });
+    }
+
+    /// The skill in `slot` of the attacker hit this fighter, guarded or not,
+    /// and `special` is what else the hit was (0x1400504d0).
+    fn hit_by(
+        &mut self,
+        skill: Option<(usize, Option<i32>, u16)>,
+        special: Option<SpecialHit>,
+        rng: &mut EmRandom,
+    ) {
+        use condition::*;
+        let mut events = Vec::new();
+        if let Some((sort, _, kind)) = skill {
+            let at = sort as i32;
+            events.extend([HIT_BY_SUPER + at, STRUCK_BY_SUPER + at]);
+            if !self.stats.is_stamina_broken() {
+                events.push(HELD_AGAINST_SUPER + at);
+            }
+            // `SkillSpec::kind`: 0 and 9 strike, 1 and 10 are ki blasts.
+            events.extend(match (sort, kind) {
+                (0, 0) => vec![HIT_BY_STRIKE_SUPER, HIT_BY_STRIKE_SKILL],
+                (0, 1) => vec![HIT_BY_KI_SUPER, HIT_BY_KI_SKILL],
+                (1, 0) => vec![HIT_BY_STRIKE_ULTIMATE, HIT_BY_STRIKE_SKILL],
+                (1, 1) => vec![HIT_BY_KI_ULTIMATE, HIT_BY_KI_SKILL],
+                (2, 9) => vec![HIT_BY_STRIKE_SKILL],
+                (2, 10) => vec![HIT_BY_KI_SKILL],
+                _ => vec![],
+            });
+        }
+        events.extend(special.map(|hit| match hit {
+            SpecialHit::ChargedKiBlast => HIT_BY_CHARGED_KI_BLAST,
+            SpecialHit::HeavySmash => HIT_BY_HEAVY_SMASH,
+            SpecialHit::ChargedAttack => HIT_BY_CHARGED_ATTACK,
+        }));
+        let number = skill.and_then(|(_, number, _)| number);
+        let Some(soul) = self.super_soul.as_mut().filter(|_| !self.stats.ko) else {
+            return;
+        };
+        let mut starting = Vec::new();
+        let effects = soul.soul.effects.iter().zip(&mut soul.effects);
+        for (i, (effect, state)) in effects.enumerate() {
+            let is_asked = events.contains(&effect.condition);
+            if !is_asked || skill.is_some() && !is_about(effect, number) {
+                continue;
+            }
+            let waits = matches!(
+                effect.condition,
+                HIT_BY_KI_SUPER | HIT_BY_KI_ULTIMATE | HIT_BY_STRIKE_SKILL | HIT_BY_KI_SKILL
+            );
+            // It waits even if it does not start by chance.
+            let counts = !waits || state.take_turn(effect.values[1] as i32);
+            if counts && effect.chance.is_none_or(|c| is_lucky(rng, c)) {
+                starting.push(i);
+            }
+        }
         self.start_effects(&starting);
     }
 
@@ -625,11 +880,14 @@ impl Fighter {
         self.start_effects(&starting);
     }
 
-    /// The effects on others that have started, and their soul.
-    pub(crate) fn take_imposing(&mut self) -> Option<(Arc<SuperSoul>, Vec<usize>)> {
+    /// The effects on others that have started and that have ended, and their
+    /// soul.
+    pub(crate) fn take_imposing(&mut self) -> Option<(Arc<SuperSoul>, Vec<usize>, Vec<usize>)> {
         let soul = self.super_soul.as_mut()?;
         let starting = std::mem::take(&mut soul.imposing);
-        (!starting.is_empty()).then(|| (Arc::clone(&soul.soul), starting))
+        let stopping = std::mem::take(&mut soul.stopping);
+        let is_any = !starting.is_empty() || !stopping.is_empty();
+        is_any.then(|| (Arc::clone(&soul.soul), starting, stopping))
     }
 
     fn start_effects(&mut self, which: &[usize]) {
@@ -640,6 +898,7 @@ impl Fighter {
             };
             has_started = true;
             let (kind, amount) = (effect.kind, effect.amount());
+            let [_, _, ki, _, stamina, _] = effect.amounts;
             let frames = effect.frames.unwrap_or(0.0);
             if self.stats.ko {
                 continue;
@@ -655,6 +914,7 @@ impl Fighter {
                 effect_kind::STAMINA_SHARE_ONCE => {
                     self.gain([0.0, 0.0, amount * self.max_stamina]);
                 }
+                effect_kind::ALL_ONCE => self.gain([amount * self.max_health, ki, stamina]),
                 effect_kind::TAUNT => {
                     self.taunts.own = Some(Taunt {
                         everyone: true,
@@ -690,8 +950,13 @@ impl Fighter {
     }
 
     /// One tick of the Super Soul (0x140056200). `is_fighting` is false before
-    /// and after the fight.
-    pub(crate) fn tick_super_soul(&mut self, is_fighting: bool, target: Option<SoulTarget>) {
+    /// and after the fight, and `enemies` is how many are not out.
+    pub(crate) fn tick_super_soul(
+        &mut self,
+        is_fighting: bool,
+        target: Option<SoulTarget>,
+        enemies: usize,
+    ) {
         let slot = self.mob_action.active_skill_slot();
         let is_broken = self.stats.is_stamina_broken();
         let Some(soul) = &mut self.super_soul else {
@@ -710,8 +975,21 @@ impl Fighter {
         soul.ki_counted &= slot >= 0;
         let is_newly_broken = !std::mem::replace(&mut soul.was_broken, is_broken) && is_broken;
 
-        if let Some((during, number)) = self.skill_in_use().filter(|_| new_slot) {
-            self.soul_event(used(during), number);
+        let starts = self.mob_action.starts();
+        let new_action = std::mem::replace(&mut soul.last_action, starts) != starts;
+        // Without any left it stays as it was.
+        let new_count = enemies > 0 && std::mem::replace(&mut soul.enemies, enemies) != enemies;
+
+        if let Some((sort, number)) = self.sort_of_skill(slot).filter(|_| new_slot) {
+            self.skill_started(sort, number);
+        }
+        if new_action {
+            let id = self.mob_action.action_id();
+            self.start_where(|e| e.condition == condition::ACTION && is_about(e, Some(id)));
+        }
+        if new_count {
+            self.soul_event(condition::ENEMY_COUNT, None);
+            self.update_soul_stats();
         }
         if let Some((_, (during, number))) = new_target_skill {
             let kind = used(during) - condition::SUPER;
@@ -769,6 +1047,25 @@ impl Fighter {
         }
     }
 
+    /// What sort of skill is in `slot`, as in [`Self::skill_started`], and its
+    /// number.
+    fn sort_of_skill(&self, slot: i32) -> Option<(usize, Option<i32>)> {
+        const AWOKEN: i32 = AWOKEN_SLOT as i32;
+        let sort = match slot {
+            0..=3 => 0,
+            4 | 5 => 1,
+            6 => 2,
+            AWOKEN => 3,
+            _ => return None,
+        };
+        let info = self.mob_action.active_bac().skill_info[slot as usize].as_ref();
+        Some((sort, info.map(|i| i.number)))
+    }
+
+    fn is_boost_dashing(&self) -> bool {
+        self.state.id == MobStateId::BoostDash && DASHES.contains(&self.mob_action.action_id())
+    }
+
     /// The condition of using the skill that plays, and the skill's number.
     fn skill_in_use(&self) -> Option<SkillInUse> {
         let slot = self.mob_action.active_skill_slot();
@@ -797,6 +1094,12 @@ impl Fighter {
         let stamina = self.stamina / self.max_stamina * 100.0;
         let own_ki = self.ki;
         let skill = self.skill_in_use();
+        let listed = self.sort_of_skill(self.mob_action.active_skill_slot());
+        let is_broken = self.stats.is_stamina_broken();
+        let is_dashing = self.is_boost_dashing();
+        let is_throwing = THROWS.contains(&self.mob_action.action_id());
+        let form = self.form().map(|f| f32::from(f.kind()));
+        let has_both = form.is_some() && self.buffs().is_some();
         let mut starting = Vec::new();
         let mut has_ended = false;
         let Some(soul) = &mut self.super_soul else {
@@ -841,7 +1144,18 @@ impl Fighter {
                 HEALTH_ABOVE => health >= value,
                 KI_ABOVE => ki >= value,
                 STAMINA_ABOVE => unbroken && stamina >= value,
-                HEALTH_BELOW => alive && health <= value,
+                HEALTH_BELOW | HEALTH_LOW => alive && health <= value,
+                AWOKEN_AND_BUFFED => has_both,
+                IN_FORM => form == Some(value),
+                THROWING => is_throwing,
+                TARGET_KI_ABOVE => target.is_some_and(|t| t.ki_share >= value),
+                BOOST_DASHING => is_dashing,
+                TARGET_BOOST_DASHING => target.is_some_and(|t| t.is_dashing),
+                DURING_LISTED => {
+                    listed.is_some_and(|(sort, n)| n.is_some_and(|n| is_listed(effect, sort, n)))
+                }
+                GUARD_WHOLE => alive && !is_broken,
+                DURING_GUARD_BREAK => alive && is_broken,
                 KI_BELOW => ki <= value,
                 STAMINA_BELOW => stamina <= value,
                 MORE_KI_THAN_TARGET => target_ki.is_some_and(|ki| own_ki > ki),
@@ -854,6 +1168,9 @@ impl Fighter {
             if !holds {
                 state.settled = 0;
                 has_ended |= state.count > 0;
+                if state.count > 0 && is_on_others(effect) {
+                    soul.stopping.push(i);
+                }
                 state.count = 0;
                 continue;
             }
@@ -861,12 +1178,17 @@ impl Fighter {
             let on_health = matches!(effect.condition, HEALTH_ABOVE | HEALTH_BELOW);
             let heals = matches!(effect.kind, effect_kind::HEALTH | effect_kind::HEALTH_SHARE);
             let is_settled = !on_health || heals || state.settled >= SETTLE_TICKS;
-            if state.count == 0 && is_settled && state.times != 0 && is_own(effect) {
+            if state.count == 0 && is_settled && state.times != 0 {
                 starting.push(i);
             }
         }
         (starting, has_ended)
     }
+}
+
+/// The game's own rounding: 20 is 21 of 100.
+fn is_lucky(rng: &mut EmRandom, chance: i32) -> bool {
+    (rng.next_u32() % 100) as i32 <= chance
 }
 
 /// The condition of having started what `during` is about.
@@ -886,8 +1208,43 @@ impl BattleWorld {
             index,
             health: target.health / target.max_health * 100.0,
             ki: target.ki,
+            ki_share: target.ki / target.max_ki * 100.0,
+            is_dashing: target.is_boost_dashing(),
             skill: target.skill_in_use(),
         })
+    }
+
+    /// The factor on the damage of a hit from what the Super Souls of both have
+    /// for it. The bonuses add up (0x140064490, 0x1400646f0).
+    pub(crate) fn soul_damage_rate(&self, attacker: usize, victim: usize, hit: SoulHit) -> f32 {
+        use effect_kind::*;
+        const KI_BLAST: i32 = (slot::KI_BLAST - slot::SKILL0) as i32;
+        let (attacker, victim) = (&self.fighters[attacker], &self.fighters[victim]);
+        let number = match hit.slot {
+            KI_BLAST => attacker.ki_blast_number(),
+            slot => attacker.skill_of(slot).and_then(|(_, number)| number),
+        };
+        let mut rate = 1.0;
+        if let Some(soul) = attacker.super_soul() {
+            let same_gender = attacker.has_gender_of(victim);
+            let kinds = [
+                (CHARGED_KI_BLAST, hit.is_charged && !hit.is_guarded),
+                (PLAIN_KI_BLAST, hit.slot == KI_BLAST && !hit.is_charged),
+                (AGAINST_POISONED, victim.statuses.is_poisoned()),
+                (AGAINST_SAME_GENDER, same_gender == Some(true)),
+                (AGAINST_OTHER_GENDER, same_gender == Some(false)),
+            ];
+            for (kind, _) in kinds.into_iter().filter(|(_, is_so)| *is_so) {
+                rate += soul.damage_bonus(kind, number);
+            }
+        }
+        if let Some(soul) = victim
+            .super_soul()
+            .filter(|_| attacker.uses_kamehameha(hit.slot))
+        {
+            rate += soul.damage_bonus(KAMEHAMEHA_TAKEN, number);
+        }
+        rate.max(0.0)
     }
 
     /// Tells the Super Souls what this tick's hits did, and who got back up.
@@ -895,6 +1252,14 @@ impl BattleWorld {
     pub(crate) fn tell_super_souls(&mut self, was_ko: &[bool]) {
         for fighter in &mut self.fighters {
             fighter.soul_used_ki(&mut self.rng);
+        }
+        for i in 0..self.fighters.len() {
+            if std::mem::take(&mut self.fighters[i].powered_up) {
+                let team = self.fighters[i].team;
+                for enemy in self.fighters.iter_mut().filter(|f| f.team != team) {
+                    enemy.soul_event(condition::ENEMY_REINFORCEMENT, None);
+                }
+            }
         }
         for i in 0..self.fighters.len() {
             self.impose_souls(i, None);
@@ -908,16 +1273,24 @@ impl BattleWorld {
             let hit = &self.resolved_hits[i];
             let (attacker, victim) = (hit.attacker, hit.victim);
             let (special, slot) = (hit.special, hit.skill_slot);
-            // 0x1400504d0.
-            if let Some((condition, number)) = self.fighters[attacker].skill_of(slot) {
-                let kind = condition - condition::SUPER_HIT;
-                self.fighters[victim].soul_event(condition::HIT_BY_SUPER + kind, number);
-            }
+            let is_throw = hit.next_state == Some(MobStateId::LockSkillDamage);
+            let by = &self.fighters[attacker];
+            let skill = by.skill_of(slot).map(|(condition, number)| {
+                let info = by.mob_action.bac().skill_info[slot as usize].as_ref();
+                let sort = (condition - condition::SUPER_HIT) as usize;
+                (sort, number, info.map_or(0, |i| i.kind))
+            });
+            self.fighters[victim].hit_by(skill, special, &mut self.rng);
             self.impose_souls(victim, Some(attacker));
             let fighter = &mut self.fighters[attacker];
             fighter.skill_hit(slot);
             if let Some(hit) = special {
                 fighter.special_hit(hit);
+            }
+            // 0x1400c7350: throws of this kind are something else.
+            let command = fighter.command.buffered_result().resolved;
+            if is_throw && command.is_none_or(|c| c.receiver_type != 5) {
+                fighter.soul_event(condition::THREW, None);
             }
             self.impose_souls(attacker, Some(victim));
         }
@@ -941,13 +1314,17 @@ impl BattleWorld {
                 continue;
             }
             self.fighters[out].soul_event(condition::OWN_KO, None);
+            let winners = winner.map(|w| self.fighters[w].team).filter(|t| *t != team);
             for (i, other) in self.fighters.iter_mut().enumerate() {
                 if i == out {
                     continue;
                 } else if other.team == team {
                     other.soul_event(condition::ALLY_KO, None);
+                    other.soul_event(condition::ANY_ALLY_KO, None);
                 } else if winner == Some(i) {
                     other.soul_event(condition::ENEMY_KO, None);
+                } else if winners == Some(other.team) {
+                    other.soul_event(condition::ENEMY_KO_BY_ALLY, None);
                 }
             }
         }
@@ -975,6 +1352,9 @@ impl Checksum for SoulState {
             used_ki,
             ki_counted,
             imposing: _, // empty between ticks
+            stopping: _,
+            last_action,
+            enemies,
         } = self;
         soul.id.checksum(h);
         hash_stats(base, h);
@@ -985,12 +1365,14 @@ impl Checksum for SoulState {
                 frames_left,
                 settled,
                 pause,
+                hits,
             } = state;
             times.checksum(h);
             count.checksum(h);
             frames_left.checksum(h);
             u32::from(*settled).checksum(h);
             pause.checksum(h);
+            hits.checksum(h);
         }
         ticks.checksum(h);
         named.checksum(h);
@@ -1008,6 +1390,8 @@ impl Checksum for SoulState {
         was_full.checksum(h);
         used_ki.checksum(h);
         ki_counted.checksum(h);
+        last_action.checksum(h);
+        enemies.checksum(h);
     }
 }
 
@@ -1020,7 +1404,7 @@ mod tests {
     use crate::damage::tests::{build_bdm, combat_world, write_sub};
     use crate::mob_action::{BacSet, SkillInfo, slot};
     use crate::scenario::demo_bac;
-    use crate::{PlayerInput, Simulation};
+    use crate::{PlayerInput, ResolvedHit, Simulation};
     use toki_formats::bdm::damage_type;
 
     const BEAM: i32 = 104;
@@ -1546,9 +1930,314 @@ mod tests {
         let mut more = effect(condition::ALWAYS, -1.0);
         (more.kind, more.amounts[0]) = (effect_kind::AGAINST_POISONED, 0.1);
         more.values = [-1.0; 6];
-        let w = world(vec![more]);
-        let rate = |is_poisoned| w.fighters[0].special_damage_rate(true, is_poisoned);
-        assert_eq!((rate(false), rate(true)), (1.0, 1.1));
+        let mut w = world(vec![more]);
+        assert_eq!(w.soul_damage_rate(0, 1, BLOW), 1.0);
+        w.fighters[1].poison();
+        assert_eq!(w.soul_damage_rate(0, 1, BLOW), 1.1);
+    }
+
+    const BLOW: SoulHit = SoulHit {
+        slot: -1,
+        is_charged: false,
+        is_guarded: false,
+    };
+
+    /// Always changes damage by a tenth.
+    fn damage(kind: i32) -> SoulEffect {
+        SoulEffect {
+            kind,
+            values: [-1.0; 6],
+            amounts: [0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+            bonus: StatBonus::ZERO,
+            ..effect(condition::ALWAYS, -1.0)
+        }
+    }
+
+    #[test]
+    fn some_do_more_damage_to_one_gender() {
+        let mut w = world(vec![damage(effect_kind::AGAINST_SAME_GENDER)]);
+        for (kin, other, expected) in [
+            (None, None, 1.0),
+            (Some((0, 0)), Some((1, 0)), 1.1),
+            (Some((0, 0)), Some((1, 1)), 1.0),
+            // Namekians have none.
+            (Some((0, 0)), Some((2, 0)), 1.0),
+            (Some((0, 0xff)), Some((0, 0xff)), 1.0),
+        ] {
+            (w.fighters[0].kin, w.fighters[1].kin) = (kin, other);
+            assert_eq!(w.soul_damage_rate(0, 1, BLOW), expected);
+            // It does not matter to who is hit.
+            assert_eq!(w.soul_damage_rate(1, 0, BLOW), 1.0);
+        }
+    }
+
+    /// Puts a skill with this number in the slot of both fighters.
+    fn give_skill(w: &mut BattleWorld, slot: usize, number: i32, kind: u16) {
+        for f in &mut w.fighters {
+            let mut set = BacSet::clone(f.mob_action.bac());
+            set.slots[slot::SKILL0 + slot] = Some(demo_bac());
+            set.skill_info[slot] = Some(SkillInfo {
+                number,
+                kind,
+                ..Default::default()
+            });
+            f.set_bac(Arc::new(set));
+        }
+    }
+
+    #[test]
+    fn kamehamehas_can_do_nothing() {
+        let mut none = damage(effect_kind::KAMEHAMEHA_TAKEN);
+        none.amounts[0] = -1.0;
+        let mut w = world(vec![none]);
+        let beam = SoulHit { slot: 0, ..BLOW };
+        give_skill(&mut w, 0, 1, 1);
+        assert_eq!(w.soul_damage_rate(1, 0, beam), 0.0);
+        assert_eq!(w.soul_damage_rate(1, 0, BLOW), 1.0);
+        assert_eq!(w.soul_damage_rate(0, 1, beam), 1.0);
+        give_skill(&mut w, 0, BEAM, 1);
+        assert_eq!(w.soul_damage_rate(1, 0, beam), 1.0);
+    }
+
+    #[test]
+    fn plain_and_charged_ki_blasts_are_apart() {
+        let w = world(vec![damage(effect_kind::PLAIN_KI_BLAST)]);
+        let blast = SoulHit { slot: 7, ..BLOW };
+        let charged = SoulHit {
+            is_charged: true,
+            ..blast
+        };
+        assert_eq!(w.soul_damage_rate(0, 1, blast), 1.1);
+        assert_eq!(w.soul_damage_rate(0, 1, charged), 1.0);
+    }
+
+    #[test]
+    fn six_skills_of_a_group_stand_for_all_of_it() {
+        let mut six = effect(condition::SUPER, 0.0);
+        six.values = [0.0, 1.0, 8.0, 21.0, 53.0, 370.0];
+        assert!(is_about(&six, Some(1544)));
+        assert!(!is_about(&six, Some(591)));
+        six.condition = condition::ULTIMATE;
+        assert!(!is_about(&six, Some(1540)));
+        (six.condition, six.values[5]) = (condition::SUPER, -1.0);
+        assert!(is_about(&six, Some(53)) && !is_about(&six, Some(1544)));
+
+        let mut gods = effect(condition::DURING_LISTED, 0.0);
+        gods.values = [410.0, 411.0, 412.0, 1370.0, 1370.1, 2210.1];
+        for (sort, number, expected) in [
+            (0, 410, true),
+            (0, 2211, true),
+            (1, 2210, true),
+            (1, 410, false),
+            (3, 1370, false),
+            (0, BEAM, false),
+        ] {
+            assert_eq!(is_listed(&gods, sort, number), expected, "{sort} {number}");
+        }
+    }
+
+    #[test]
+    fn poses_and_skills_at_low_health_are_events() {
+        let mut last = effect(condition::LOW_HEALTH_ULTIMATE, -1.0);
+        last.values[1] = 25.0;
+        let pose = effect(condition::POSE, -1.0);
+        let awoken = effect(condition::AWOKEN_SKILL, 80.0);
+        let started = |sort, number, health: f32| {
+            let mut w = world(vec![last.clone(), pose.clone(), awoken.clone()]);
+            w.fighters[0].health *= health;
+            w.fighters[0].skill_started(sort, Some(number));
+            [0, 1, 2].map(|i| soul(&w).effects[i].count)
+        };
+        assert_eq!(started(1, 7, 0.2), [1, 0, 0]);
+        assert_eq!(started(1, 7, 0.3), [0, 0, 0]);
+        assert_eq!(started(0, 82, 0.2), [0, 1, 0]);
+        assert_eq!(started(1, 82, 1.0), [0, 0, 0]);
+        assert_eq!(started(3, 80, 1.0), [0, 0, 1]);
+    }
+
+    #[test]
+    fn hits_of_one_kind_of_skill_are_events() {
+        use condition::*;
+        let hit = |condition, slot, kind, broken: bool| {
+            let mut w = world(vec![effect(condition, -1.0)]);
+            give_skill(&mut w, slot, BEAM, kind);
+            if broken {
+                let f = &mut w.fighters[0];
+                f.stats
+                    .start_stamina_break(1.0, &mut f.stamina, f.max_stamina);
+            }
+            w.resolved_hits.push(ResolvedHit {
+                attacker: 1,
+                victim: 0,
+                hit_id: 1,
+                bdm_entry_id: 0,
+                damage: 1.0,
+                guarded: false,
+                just_guarded: false,
+                guard_broken: false,
+                super_armored: false,
+                ko: false,
+                next_state: None,
+                special: None,
+                skill_slot: slot as i32,
+            });
+            w.tell_super_souls(&[false; 2]);
+            soul(&w).effects[0].count == 1
+        };
+        assert!(hit(HIT_BY_KI_ULTIMATE, 4, 1, false));
+        assert!(!hit(HIT_BY_KI_ULTIMATE, 4, 0, false));
+        assert!(!hit(HIT_BY_KI_ULTIMATE, 0, 1, false));
+        assert!(hit(HIT_BY_KI_SKILL, 0, 1, false) && hit(HIT_BY_KI_SKILL, 6, 10, false));
+        assert!(hit(STRUCK_BY_ULTIMATE, 4, 1, true));
+        assert!(hit(HELD_AGAINST_ULTIMATE, 4, 1, false));
+        assert!(!hit(HELD_AGAINST_ULTIMATE, 4, 1, true));
+    }
+
+    #[test]
+    fn some_hold_a_few_hits() {
+        let mut holds = effect(condition::GUARD_BROKEN, -1.0);
+        (holds.kind, holds.amounts[0]) = (effect_kind::HOLDS_HITS, 2.0);
+        let mut w = world(vec![holds]);
+        let armor = |w: &BattleWorld| w.fighters[0].armor();
+        for _ in 0..2 {
+            w.fighters[0].soul_event(condition::GUARD_BROKEN, None);
+            wait(&mut w, 2);
+            assert_eq!(armor(&w), Some(invuln_type::UNBREAKABLE_ARMOR));
+            w.fighters[0].soul_held_hit();
+            wait(&mut w, 2);
+            assert_eq!(armor(&w), Some(invuln_type::UNBREAKABLE_ARMOR));
+            w.fighters[0].soul_held_hit();
+            wait(&mut w, 1);
+            assert_eq!((armor(&w), tenths(&w)), (None, 0));
+        }
+    }
+
+    #[test]
+    fn nobody_locks_on_to_the_unseen() {
+        let mut unseen = effect(condition::BATTLE_TIME, 0.0);
+        (unseen.kind, unseen.frames) = (effect_kind::UNSEEN, Some(30.0));
+        let mut w = world(vec![unseen]);
+        w.fighters[1].lock_on = Some(0);
+        wait(&mut w, 5);
+        assert_eq!((w.fighters[1].lock_on, w.nearest_enemy(1)), (None, None));
+        assert!(!w.fighters[0].statuses.forbids_skills());
+        wait(&mut w, 40);
+        assert_eq!(w.nearest_enemy(1), Some(0));
+    }
+
+    #[test]
+    fn some_grow_with_the_number_of_enemies() {
+        let mut each = effect(condition::ENEMY_COUNT, -1.0);
+        (each.kind, each.amounts) = (effect_kind::PER_ENEMY, [1.0, 2.0, 3.0, 3.0, 3.0, 3.0]);
+        let mut w = world(vec![each]);
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 1);
+        w.fighters.push(w.fighters[1].clone());
+        for _ in 0..2 {
+            w.step(&[PlayerInput::default(); 3]);
+        }
+        assert_eq!(tenths(&w), 2);
+        w.fighters[2].stats.ko = true;
+        w.step(&[PlayerInput::default(); 3]);
+        assert_eq!(tenths(&w), 1);
+    }
+
+    #[test]
+    fn low_health_can_drain_the_others_until_it_is_over() {
+        let drain = on_others(
+            target::OTHERS,
+            condition::HEALTH_LOW,
+            effect_kind::HEALTH,
+            -5.0,
+        );
+        let mut low = drain.clone();
+        (low.values[0], low.times) = (25.0, -1);
+        let mut w = world(vec![low]);
+        let full = w.fighters[1].health;
+        wait(&mut w, 5);
+        assert_eq!(w.fighters[1].health, full);
+        w.fighters[0].health *= 0.2;
+        let own = w.fighters[0].health;
+        wait(&mut w, 10);
+        let lost = full - w.fighters[1].health;
+        assert!((40.0..=50.0).contains(&lost), "{lost}");
+        assert_eq!(w.fighters[0].health, own);
+        w.fighters[0].health = w.fighters[0].max_health;
+        wait(&mut w, 2);
+        let left = w.fighters[1].health;
+        wait(&mut w, 5);
+        assert_eq!(w.fighters[1].health, left);
+        assert_eq!(w.fighters[1].imposed, None);
+    }
+
+    #[test]
+    fn an_enemy_s_buff_and_an_ally_are_known() {
+        let stacks = SoulEffect {
+            stacks: true,
+            times: 10,
+            ..effect(condition::ENEMY_REINFORCEMENT, 1.0)
+        };
+        let ki = on_others(
+            target::ALLIES,
+            condition::GUARD_BROKEN,
+            effect_kind::KI_ONCE,
+            50.0,
+        );
+        let mut w = world(vec![stacks, ki]);
+        for expected in 1..=2 {
+            w.fighters[1].powered_up = true;
+            wait(&mut w, 1);
+            assert_eq!(tenths(&w), expected);
+        }
+        w.fighters[0].powered_up = true;
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 2);
+
+        let mut ally = w.fighters[1].clone();
+        ally.team = w.fighters[0].team;
+        w.fighters.push(ally);
+        for f in &mut w.fighters {
+            f.ki = 100.0;
+        }
+        w.fighters[0].soul_event(condition::GUARD_BROKEN, None);
+        w.impose_souls(0, None);
+        let ki = [0, 1, 2].map(|i| w.fighters[i].ki);
+        assert_eq!(ki, [100.0, 100.0, 150.0]);
+    }
+
+    #[test]
+    fn the_guard_and_the_target_s_ki_can_be_watched() {
+        let mut w = world(vec![
+            effect(condition::GUARD_WHOLE, -1.0),
+            effect(condition::TARGET_KI_ABOVE, 80.0),
+        ]);
+        w.fighters[0].lock_on = Some(1);
+        w.fighters[1].ki = 0.0;
+        wait(&mut w, 2);
+        assert_eq!(tenths(&w), 1);
+        w.fighters[1].ki = w.fighters[1].max_ki;
+        wait(&mut w, 2);
+        assert_eq!(tenths(&w), 2);
+        let f = &mut w.fighters[0];
+        f.stats
+            .start_stamina_break(1.0, &mut f.stamina, f.max_stamina);
+        wait(&mut w, 2);
+        assert_eq!(tenths(&w), 1);
+    }
+
+    #[test]
+    fn some_give_shares_of_all_gauges_at_once() {
+        let mut all = effect(condition::JUST_GUARD, -1.0);
+        (all.kind, all.bonus) = (effect_kind::ALL_ONCE, StatBonus::ZERO);
+        all.amounts = [0.1, 0.0, 30.0, 0.0, 20.0, 0.0];
+        let mut w = world(vec![all]);
+        let f = &mut w.fighters[0];
+        (f.health, f.ki, f.stamina) = (1.0, 0.0, 0.0);
+        f.soul_event(condition::JUST_GUARD, None);
+        assert_eq!(
+            (f.health, f.ki, f.stamina),
+            (1.0 + f.max_health * 0.1, 30.0, 20.0)
+        );
     }
 
     #[test]

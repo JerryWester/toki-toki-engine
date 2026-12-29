@@ -1977,6 +1977,7 @@ fn set_up_battle(
         fighter.body = own.0;
         fighter.view_height = own.1;
         fighter.reach = own.2;
+        fighter.kin = Some(chara.kin);
         let camera = bundle.camera.as_ref();
         match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
             Some((size, params)) => {
