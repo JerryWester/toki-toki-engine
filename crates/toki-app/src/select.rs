@@ -95,6 +95,8 @@ pub struct Fighter {
     pub preset: u32,
     /// Skills in the place of its own.
     pub others: OtherSkills,
+    /// The number of a Super Soul in the place of its own.
+    pub super_soul: Option<u16>,
 }
 
 impl Fighter {
@@ -104,6 +106,7 @@ impl Fighter {
             costume,
             preset: 0,
             others: OtherSkills::NONE,
+            super_soul: None,
         }
     }
 }
@@ -221,6 +224,7 @@ impl Roster {
                 costume: c.costume,
                 preset: c.preset,
                 others: OtherSkills::NONE,
+                super_soul: None,
             },
             name: names.character(&c.code, c.costume),
             costume_name: names.costume(c, i + 1),

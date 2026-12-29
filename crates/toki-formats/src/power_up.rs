@@ -17,8 +17,8 @@ pub const PATHS: [&str; 2] = [POWER_UP_PATH, SUPER_SOUL_PATH];
 
 const ROW_START: usize = 0x10;
 const ROW_SIZE: usize = 0x98;
-const EFFECT_START: usize = 0x40;
-const EFFECT_SIZE: usize = 0xF0;
+pub(crate) const EFFECT_START: usize = 0x40;
+pub(crate) const EFFECT_SIZE: usize = 0xF0;
 
 /// Effects of an item.
 pub const EFFECT_COUNT: usize = 3;
@@ -37,6 +37,10 @@ pub mod effect_kind {
     pub const KI: i32 = 3;
     /// The same with stamina.
     pub const STAMINA: i32 = 5;
+    /// [`HEALTH`], [`KI`] and [`STAMINA`] as shares of the most there can be.
+    pub const HEALTH_SHARE: i32 = 2;
+    pub const KI_SHARE: i32 = 4;
+    pub const STAMINA_SHARE: i32 = 6;
     /// Armour as that of an action: hits hurt, but do not interrupt.
     pub const SUPER_ARMOR: i32 = 18;
     /// The same, and hits do no damage.
@@ -45,6 +49,14 @@ pub mod effect_kind {
     pub const STAMINA_ARMOR: i32 = 20;
     /// A factor on the stamina that commands cost.
     pub const STAMINA_COST: i32 = 85;
+    /// Nothing takes ki.
+    pub const FREE_KI: i32 = 25;
+    /// Ki and stamina once each time that the effect starts, as an amount and
+    /// as a share.
+    pub const KI_ONCE: i32 = 98;
+    pub const KI_SHARE_ONCE: i32 = 99;
+    pub const STAMINA_ONCE: i32 = 100;
+    pub const STAMINA_SHARE_ONCE: i32 = 101;
 }
 
 /// The [`ItemEffect::condition`] of effects that work all the time.
@@ -146,6 +158,30 @@ fn power_up(d: &[u8], o: usize, items: &[u8]) -> Result<PowerUp> {
     })
 }
 
+/// The stats that an item's effect, which starts at `o`, changes.
+pub(crate) fn item_bonus(d: &[u8], o: usize) -> Result<StatBonus> {
+    let recovery = f32_at(d, o + 0x80)?;
+    Ok(StatBonus {
+        health: f32_at(d, o + 0x70)?,
+        ki: f32_at(d, o + 0x74)?,
+        ki_gain: f32_at(d, o + 0x78)?,
+        stamina: f32_at(d, o + 0x7C)?,
+        stamina_recovery_move: recovery,
+        stamina_recovery_air: recovery,
+        stamina_recovery_ground: recovery,
+        stamina_attack: f32_at(d, o + 0x84)?,
+        stamina_defence: f32_at(d, o + 0x88)?,
+        ground_speed: f32_at(d, o + 0x8C)?,
+        air_speed: f32_at(d, o + 0x90)?,
+        boost_speed: f32_at(d, o + 0x94)?,
+        boost_start_speed: f32_at(d, o + 0x98)?,
+        attack: hit_rates(d, o + 0x9C)?,
+        defence: hit_rates(d, o + 0xAC)?,
+        stamina_break: 0.0,
+        buff_time: 0.0,
+    })
+}
+
 fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
     let Some(start) = find_super_soul(d, id)? else {
         return Ok(None);
@@ -156,26 +192,7 @@ fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
         if kind < 0 {
             return Ok(None);
         }
-        let recovery = f32_at(d, o + 0x80)?;
-        let bonus = StatBonus {
-            health: f32_at(d, o + 0x70)?,
-            ki: f32_at(d, o + 0x74)?,
-            ki_gain: f32_at(d, o + 0x78)?,
-            stamina: f32_at(d, o + 0x7C)?,
-            stamina_recovery_move: recovery,
-            stamina_recovery_air: recovery,
-            stamina_recovery_ground: recovery,
-            stamina_attack: f32_at(d, o + 0x84)?,
-            stamina_defence: f32_at(d, o + 0x88)?,
-            ground_speed: f32_at(d, o + 0x8C)?,
-            air_speed: f32_at(d, o + 0x90)?,
-            boost_speed: f32_at(d, o + 0x94)?,
-            boost_start_speed: f32_at(d, o + 0x98)?,
-            attack: hit_rates(d, o + 0x9C)?,
-            defence: hit_rates(d, o + 0xAC)?,
-            stamina_break: 0.0,
-            buff_time: 0.0,
-        };
+        let bonus = item_bonus(d, o)?;
         Ok(Some(ItemEffect {
             kind,
             condition: i32_at(d, o + 0x04)?,

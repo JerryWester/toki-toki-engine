@@ -47,6 +47,7 @@ pub mod script;
 pub mod shot;
 pub mod stage_mesh;
 pub mod sub_buffer;
+pub mod super_soul;
 pub mod terrain;
 pub mod training;
 
@@ -333,6 +334,10 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
             })
             .collect();
+        let target_ki: Vec<Option<f32>> = (0..self.fighters.len())
+            .map(|i| Some(self.fighters[self.lock_target_of(i)?].ki))
+            .collect();
+        let was_ko: Vec<bool> = self.fighters.iter().map(|f| f.stats.ko).collect();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
@@ -340,6 +345,7 @@ impl BattleWorld {
             fighter.tick_buffs();
             fighter.tick_items();
             fighter.tick_form();
+            fighter.tick_super_soul(has_controls, target_ki[i]);
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
@@ -359,6 +365,7 @@ impl BattleWorld {
             let held = f.command.pad_output().scouter;
             f.scouter.update(held, f.state.id);
         }
+        self.tell_super_souls(&was_ko);
         self.update_lock_on();
         self.watch_for_ko();
     }

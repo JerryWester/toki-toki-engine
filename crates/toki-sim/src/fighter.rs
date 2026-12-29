@@ -30,6 +30,7 @@ use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::sub_buffer::CharaSubBuffer;
+use crate::super_soul::SoulState;
 use crate::terrain::Terrain;
 use crate::training::Perks;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
@@ -167,6 +168,8 @@ pub struct Fighter {
     pub(crate) buffs: Option<Box<Buffs>>,
     /// What a transformation has turned it into.
     pub(crate) form: Option<Box<Form>>,
+    /// See [`crate::super_soul`].
+    pub(crate) super_soul: Option<Box<SoulState>>,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -433,6 +436,7 @@ impl Fighter {
         self.stats.set_chara(stats, setting);
         self.buffs = None;
         self.form = None;
+        self.super_soul = None;
     }
 
     pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
@@ -496,6 +500,7 @@ impl Fighter {
             perks: Perks::default(),
             buffs: None,
             form: None,
+            super_soul: None,
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -1005,6 +1010,7 @@ impl Checksum for Fighter {
             perks,
             buffs,
             form,
+            super_soul,
             ai_data: _,
             ai,
             ai_control,
@@ -1074,6 +1080,9 @@ impl Checksum for Fighter {
         }
         if let Some(form) = form {
             form.checksum(h);
+        }
+        if let Some(soul) = super_soul {
+            soul.checksum(h);
         }
         if let Some(ai) = ai {
             ai.checksum(h);

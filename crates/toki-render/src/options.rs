@@ -915,6 +915,7 @@ fn line(line: &str, [x, y]: [f32; 2], align: Align, size: f32, color: [f32; 4]) 
         color,
         has_outline: false,
         max_width: None,
+        accent: None,
     }
 }
 

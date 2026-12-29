@@ -595,6 +595,7 @@ fn hint_text(hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
             color: WHITE,
             has_outline: !has_art,
             max_width: None,
+            accent: None,
         }
     };
     hints.iter().map(line).collect()
@@ -680,6 +681,7 @@ impl Menu {
                 color: text_color(item.is_on, index == self.selected),
                 has_outline: false,
                 max_width: None,
+                accent: None,
             }
         });
         items.collect()

@@ -17,6 +17,8 @@ pub struct Step {
     pub by_foe: bool,
     /// The first fighter's ki bar fills up.
     pub full: bool,
+    /// Its health falls to a fifth.
+    pub weak: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
 }
@@ -28,6 +30,9 @@ impl Step {
         let fighter = &mut world.fighters[0];
         if self.full {
             fighter.ki = fighter.max_ki;
+        }
+        if self.weak {
+            fighter.health = fighter.health.min(fighter.max_health / 5.0);
         }
         if self.away {
             let mut way = fighter.position - target;
@@ -76,6 +81,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
         input: PlayerInput::default(),
         by_foe: false,
         full: false,
+        weak: false,
         away: false,
     };
     let input = &mut step.input;
@@ -104,6 +110,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "lock" => input.buttons |= buttons::LOCK_ON,
             "foe" => step.by_foe = true,
             "full" => step.full = true,
+            "weak" => step.weak = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
         }
@@ -117,8 +124,9 @@ mod tests {
 
     #[test]
     fn steps_hold_buttons_for_frames() {
-        let steps = parse("10:full 8:up+super1 3:foe+guard 200").unwrap();
+        let steps = parse("10:full+weak 8:up+super1 3:foe+guard 200").unwrap();
         assert_eq!(steps.len(), 4);
+        assert!(steps[0].weak && !steps[1].weak);
         assert!(steps[0].full && steps[0].input.buttons == 0);
         assert_eq!((steps[1].frames, steps[1].input.stick_y), (8, 127));
         assert_eq!(steps[1].input.buttons, buttons::SKILL_MOD | buttons::LIGHT);

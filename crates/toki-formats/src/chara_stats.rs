@@ -230,14 +230,19 @@ pub fn super_soul(psc: &[u8], chara: i32, costume: i32) -> Result<Option<u16>> {
 /// `talisman_item.idb`, which lists the Super Souls.
 pub const SUPER_SOUL_PATH: &str = "data/system/item/talisman_item.idb";
 
-/// Where a Super Soul is in `talisman_item.idb`.
-pub(crate) fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
+/// Where each Super Soul is in `talisman_item.idb`.
+pub(crate) fn super_soul_starts(idb: &[u8]) -> Result<impl Iterator<Item = usize> + use<>> {
     const ITEM_SIZE: usize = 0x310;
     expect_magic(idb, b"#IDB")?;
     let count = u32_at(idb, 0x08)? as usize;
     let start = u32_at(idb, 0x0C)? as usize;
     check(idb, start, count.saturating_mul(ITEM_SIZE))?;
-    let mut items = (0..count).map(|i| start + i * ITEM_SIZE);
+    Ok((0..count).map(move |i| start + i * ITEM_SIZE))
+}
+
+/// Where the one with this number is.
+pub(crate) fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
+    let mut items = super_soul_starts(idb)?;
     Ok(items.find(|&at| u16_at(idb, at).is_ok_and(|number| number == item)))
 }
 
@@ -313,7 +318,8 @@ fn level_values(lcp: &[u8], level: u32) -> Result<[f32; 32]> {
 }
 
 /// The stats of a costume at a level. `None` if the character is not in the
-/// table. Attribute points (created fighters), equipment and Super Souls would
+/// table. Attribute points (created fighters), equipment and Super Souls
+/// ([`crate::super_soul`]) would
 /// add to the costume's rates, and are not counted.
 pub fn chara_stats(
     psc: &[u8],

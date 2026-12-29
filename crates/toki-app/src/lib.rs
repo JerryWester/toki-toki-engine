@@ -330,6 +330,8 @@ struct StageCycler {
     /// character on the select screen has: the settings `TOKI_SUPERS` and
     /// `TOKI_AWOKEN`.
     others: OtherSkills,
+    /// The same from `TOKI_SUPER_SOUL`.
+    super_soul: Option<u16>,
     is_online: bool,
     loading: bool,
 }
@@ -349,6 +351,7 @@ impl StageCycler {
             fighters: stage_loader::default_fighters(),
             music: None,
             others: OtherSkills::NONE,
+            super_soul: None,
             is_online: false,
             loading: false,
         }
@@ -360,6 +363,7 @@ impl StageCycler {
         let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
         if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
             player.others = self.others.clone();
+            player.super_soul = self.super_soul;
         }
         let music = self.music;
         std::thread::spawn(move || {
@@ -1905,6 +1909,17 @@ fn set_up_battle(
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
+        if let Some((_, soul)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
+            let missing = (soul.effects.iter())
+                .filter(|e| !toki_sim::super_soul::supports(e))
+                .map(|e| format!("type {} on condition {}", e.kind, e.condition))
+                .collect::<Vec<_>>();
+            log::info!("{}: Super Soul {} {:?}", fighter.name, soul.id, soul.name);
+            if !missing.is_empty() {
+                log::warn!("not all of it works yet: {}", missing.join(", "));
+            }
+            fighter.set_super_soul(soul.clone());
+        }
         let awoken = chara.skills[toki_formats::skill::AWOKEN_SLOT].as_ref();
         match &chara.bcm {
             Some(bcm) => {
@@ -2660,6 +2675,11 @@ pub fn run_native() {
             log::error!("TOKI_SUPERS or TOKI_AWOKEN: {e}");
             OtherSkills::NONE
         });
+        if let Ok(number) = std::env::var("TOKI_SUPER_SOUL") {
+            stages.super_soul = (number.trim().parse())
+                .inspect_err(|e| log::error!("TOKI_SUPER_SOUL: {e}"))
+                .ok();
+        }
     }
     if cpk_path.exists() && has_choice {
         stages.load_select();

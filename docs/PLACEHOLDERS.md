@@ -53,13 +53,13 @@ nobody has compared the result with the running game yet.
 ### 1.1 Mobs (`XG::Game::Battle::Mob`)
 - **Current state:** `Fighter` (`crates/toki-sim/src/fighter.rs`) runs `Mob`'s update order: advance the action, sample input, evaluate the BCM tree (a match enters the skill state), else run the current share state; then run the action's body items, ease the turn, and move. `mob_state.rs` ports `MobStateShareBase` and the Fw, Run, Jump, Rise, Fall, BoostDash (with the tap-to-step branch), Guard and Skill states from the decomp. `mob_move.rs` ports how the body moves: `Mob::ApplyMovement` (local, world, stick and warp movement), the homing path (`Mob::StartPath` and 0x1400e8ec0), warps (0x1400e2f80), target tracking, and the eased yaw and pitch. States play their actions from the character's `<CODE>_PLAYER.bac` (slot 0, ids from 0; `BacSet::share_base`).
   - **Ground vs. air:** a locked-on fighter flies around its target within 5 m and runs on the ground beyond that (`SelectMoveBac`).
-  - **Speed:** movement items are scaled by the fighter's own speeds on the ground, in the air and in a boost dash: the costume's rate in the `.psc` plus one, times the factor of its level in `data/system/level_character_parameter.lcp` (`SpecParamSystem::SetupStats`, `Mob::ApplyMovement`). Not covered: what Super Souls add, and the linked attacks (`IsLinkedMove`, `0x140120d30`) that use these speeds outside a run.
+  - **Speed:** movement items are scaled by the fighter's own speeds on the ground, in the air and in a boost dash: the costume's rate in the `.psc` plus one, times the factor of its level in `data/system/level_character_parameter.lcp` (`SpecParamSystem::SetupStats`, `Mob::ApplyMovement`). Not covered: the linked attacks (`IsLinkedMove`, `0x140120d30`) that use these speeds outside a run.
   - **Stats:** health, ki, stamina, their recovery, attack, defence and the stamina break are the game's (`SpecParamSystem::SetupStats`, `crates/toki-formats/src/chara_stats.rs`): the costume's rates in the `.psc` plus one, times the values of the level in the `.lcp`. How much longer a stamina break lasts with more stamina is in `data/system/setting.stg`. `toki-cpk stats` prints them, and `toki-cpk hitboxes` what each attack takes off. Every fighter is level 199 (`FIGHTER_LEVEL`), the last in the file. Health and damage are kept in the game's own units and shown times ten (`HEALTH_SHOWN`), as its HUD does, so a bar of 1000 reads as 10,000. Read from the exe: basic attack 100 and defence 0 for everyone before those rates. An attack that costs nothing gives a little ki when it starts (`Mob::ChangeState`). Stamina comes back fastest while standing still, slower while moving, slowest while hovering still, and not at all in attacks or while guarding (`Mob::Func0EA5A0`).
     - The health and ki of Goku (49,950 and 1194) and Vegeta (44,100 and 1500) at level 199 are exactly what the game's scouter shows (Jerry, December 26). So is the damage of Goku's light string (221, 221, 443, 443, 665), and the stamina segments in a screenshot fit 1295 for Goku and 1130 for Vegeta.
     - The `.psc` has two groups of values. The game picks one by the battle mode (0x140850b50), and only the second fits those numbers, so the engine always uses it (`PSC_GROUP`). Which modes use the first is not known.
     - Ki and stamina stop at 1500 (`EventMobSpec::ApplyStats`).
     - Fighters start without ki, because Jerry sees that in most of the game's battles. `SetupStats` fills it, and what empties it was not found, nor when it stays full.
-    - Left out: Super Souls (each costume has a default one, `.psc` `+0xb8`), and attribute points and equipment, which only created fighters have. Both add to the costume's rates.
+    - Left out: attribute points and equipment, which only created fighters have. Both add to the costume's rates. Super Souls: 1.12.
     - A costume that is not in the `.psc` gets the character's first one; the game gives it a rate of 1 for everything.
     - Attacks of skills count as strike supers, those of skills with a kind of 1 or 10 as ki blast supers (`Mob::vf28`).
   - **Lean:** a running or dashing body leans into its turns, by up to 10 degrees in the air, 25 on the ground and 45 in a boost dash (`Mob +0x1cc0`).
@@ -227,7 +227,7 @@ nobody has compared the result with the running game yet.
 - **Stand-ins and gaps:**
   - Of what the items do, only the stats and the armour kinds (types 18 to 20). Left out: blocking by itself (16, 17: "Fighting Pose A"), no skills (24), no bad statuses (34), no change of the lock-on (47), stronger ultimates (62), and dodging (90).
   - The effect on the fighter is taken from `BTL_CMN`; the exe does not say so plainly. It starts again when a hit ends all effects of the fighter, where the game's stays.
-- **Room for later:** Super Souls add another row to the same sum of stats, as transformations do. A timer for each buff, as a homebrew option, needs the time on each entry of `Buffs` instead of one for all.
+- **Room for later:** a timer for each buff, as a homebrew option, needs the time on each entry of `Buffs` instead of one for all.
 
 ### 1.11 Transformations
 - **Current state:** awoken skills transform their user (`crates/toki-sim/src/forms.rs`): the stages of a skill, which commands need or forbid a form, the stats of its power-up, what it lives on, its end, and its own way to stand. The decomp has these rules (`Mob::StartForm`, `RevertForm`, `Func0EAA10`, `vf57`). The first stage's kind, the stages, the power-ups and the part sets come from `custom_skill.cus`; `toki-cpk skills forms` lists all of them.
@@ -247,6 +247,25 @@ nobody has compared the result with the running game yet.
   - What only created characters have: colours of hair and eyes, the size of the Giant Form, the skills of a form, the guard dash of kind 11. So are the screen effects that some auras bring, the lasting auras of costumes, the presets for villains, the voices of a form before and after a fight, and Beast's timer.
   - Forms that turn the fighter into another character with its own files and skills (`custom_skill.cus` +0x46 and +0x4C: `MB1`, `SSB`, `MAP`): only their stats, drains and auras work.
   - The computer does not think of its form (its conditions about transformations never hold).
+
+### 1.12 Super Souls
+- **Current state:** each fighter brings the default Super Soul of its costume (`.psc` `+0xb8`), read from `talisman_item.idb` (`toki-formats/src/super_soul.rs`), with up to three effects (`toki-sim/src/super_soul.rs`). `TOKI_SUPER_SOUL=N` and `toki-battle-snap --super-soul N` give the player any other. `toki-cpk souls` lists all of them, with what is missing from each.
+- **Read from the exe**, because the decomp lacks it (0x14004e100, 0x14004ce00, 0x140056200, 0x14005bf80, 0x14005c3d0, 0x140060350):
+  - An effect starts on an event, or works as long as something is so. Events use up its number of times. An effect with a time starts over when its event comes again, one without does not, and some stack.
+  - Effects on low or high health need the health to stay there for 5 frames first, unless they give health. The others start and end at once.
+  - Health, ki and stamina are given for each frame of the effect's time, so 0.1 seconds are 6 times the amount. Health never falls below 1 that way.
+  - Stats are another row in the sum of 1.10.
+  - When an effect starts, its effect of `BTL_CMN` or `BTL_AURA` plays once and the name slides in under the bars for 5 seconds (0x1401e6d10, 0x1401e7718), for the player's own fighter only. Effects that always work do neither.
+  - The icon (picture 5 or 6 of `STATES_3`) and a lasting effect show as long as an effect works. An effect that always works has an icon only if it has a lasting effect too (0x14005e190).
+- **Conditions that work:** always; 3 an ally and 5 an enemy is knocked out; 6 health falls to a share, once; 7, 8 and 9 using a super, an ultimate or an evasive skill, any or certain ones; 13 a reinforcement skill; 14 an awoken skill; 20 seconds of battle; 21 to 26 health, ki or stamina above or below a share; 33 just guard; 46 broken guard; 48 to 50 while using a skill; 95 and 96 more or less ki than the target.
+- **Effects that work:** stats; 1 to 6 health, ki and stamina; 18 to 20 armour; 25 skills cost no ki; 85 the stamina that commands cost; 98 to 101 ki and stamina at once.
+- **Stand-ins and gaps:**
+  - All other conditions and kinds of effects, and those for the opponent. Of an effect whose kind is missing, the stats and the looks still work. The log names what is missing when a battle loads.
+  - Effects for the whole team only reach the fighter itself: there are no allies yet.
+  - That a fighter whose Super Soul always gives more health starts with all of it is assumed.
+  - A skill counts as used from the tick after it starts, and once until another action.
+  - The game takes the lasting effect away while the fighter begins to charge ki, and keeps an icon for up to 3 seconds in some cases.
+  - On the page there are no names, as they are in `data1.cpk`.
 
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
 

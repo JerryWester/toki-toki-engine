@@ -57,6 +57,7 @@ pub mod sound_files;
 pub mod spm;
 pub mod stage;
 pub mod stage_list;
+pub mod super_soul;
 pub mod types;
 pub mod utf;
 pub mod wgsl_cache;

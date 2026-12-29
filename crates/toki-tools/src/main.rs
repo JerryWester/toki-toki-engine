@@ -25,6 +25,7 @@
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume]]
+//! toki-cpk souls
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
 //! toki-cpk functions <CODE>...
@@ -53,8 +54,8 @@ use toki_formats::camera::{
 };
 use toki_formats::chara::{CMN_BSA_PATH, CMN_SHOT_BDM_PATH};
 use toki_formats::chara_stats::{
-    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
-    costumes,
+    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH,
+    SUPER_SOUL_PATH, chara_stats, costumes,
 };
 use toki_formats::cpk::CpkReader;
 use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
@@ -66,6 +67,8 @@ use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
     CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
 };
+use toki_formats::super_soul::SuperSoul;
+use toki_sim::super_soul::supports;
 use toki_sim::{BacSet, BcmSet};
 
 const DEFAULT_CPK: &str = "orig/data.cpk";
@@ -726,6 +729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => check_sounds(&mut cpk)?,
         },
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
+        Some("souls") => report_souls(&mut cpk, &cpk_path)?,
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("functions") => report_functions(&mut cpk, &args[1..])?,
@@ -2056,6 +2060,29 @@ fn report_functions(
     for (flag, uses) in flags {
         println!("animation flag {flag:#x}, {} actions", uses.len());
         uses.iter().take(12).for_each(|u| println!("  {u}"));
+    }
+    Ok(())
+}
+
+/// Lists the Super Souls, and what the sim leaves out of them.
+fn report_souls(
+    cpk: &mut CpkReader<BufReader<File>>,
+    cpk_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let idb = cpk.read(SUPER_SOUL_PATH)?;
+    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
+    let mut texts = CpkReader::open(BufReader::new(File::open(texts)?))?;
+    let names = MsgFile::parse(&texts.read("data/msg/proper_noun_talisman_name_en.msg")?)?;
+    for number in SuperSoul::numbers(&idb)? {
+        let name = |text: u16| Some(names.get(&format!("talisman_{text:03}"))?.to_owned());
+        let Some(soul) = SuperSoul::parse(&idb, number, name)? else {
+            continue;
+        };
+        let missing = soul.effects.iter().filter(|e| !supports(e));
+        let missing: Vec<_> = missing
+            .map(|e| format!("type {} on condition {}", e.kind, e.condition))
+            .collect();
+        println!("{number:4} {}  {}", soul.name, missing.join(", "));
     }
     Ok(())
 }
