@@ -1867,18 +1867,16 @@ fn report_collision(
     let start = std::time::Instant::now();
     let fmp = Fmp::parse(&map)?;
     let mut def = StageDef::from_fmp(code, &fmp);
-    let mut layers = BTreeMap::new();
-    let mut materials = BTreeMap::new();
+    let mut kinds = BTreeMap::new();
     for t in &def.collision.triangles {
-        *layers.entry(t.layer).or_insert(0) += 1;
-        *materials.entry(t.material).or_insert(0) += 1;
+        *kinds.entry((t.layer, t.material)).or_insert(0) += 1;
     }
-    let mesh = StageMesh::new(
-        def.collision
-            .on_layers(toki_formats::collision::layer::is_solid),
-    );
+    let solid = (def.collision.triangles.iter())
+        .filter(|t| toki_formats::collision::layer::is_solid(t.layer))
+        .map(|t| (t.vertices, t.layer, t.material));
+    let mesh = StageMesh::with_materials(solid);
     println!(
-        "{code}: triangles by layer {layers:?}, by material {materials:?}, loaded in {:?}",
+        "{code}: triangles by (layer, material) {kinds:?}, loaded in {:?}",
         start.elapsed()
     );
     for w in &def.collision.warnings {

@@ -1232,7 +1232,7 @@ impl Fighter {
                 allow_held = false;
             }
             if let Some(next) = self.check_movement_transition(true, false)
-                && (next != Jump || !self.in_air())
+                && (next != Jump || !(self.in_air() || self.no_footing))
             {
                 return Some(next);
             }
@@ -1253,7 +1253,10 @@ impl Fighter {
                 if self.super_chord_held() {
                     allow_held = false;
                 }
-                if (allow_held && self.can_enter_jump_held()) || self.can_enter_jump_pressed() {
+                // `CanEnterJumpBlock` (0x14011c310).
+                if !self.no_footing
+                    && ((allow_held && self.can_enter_jump_held()) || self.can_enter_jump_pressed())
+                {
                     return Some(Jump);
                 }
             }
@@ -1409,6 +1412,10 @@ impl Fighter {
         }
         self.state.prev_id = self.state.id;
         self.state.id = next;
+        // `Mob::SetupState`, ahead of the state's own `OnEnter`.
+        if self.no_footing {
+            self.set_airborne();
+        }
         self.state.timer = 0.0;
         self.move_velocity = Vec3::ZERO;
         self.state.jump = JumpMotion::default();
@@ -1635,7 +1642,7 @@ impl Fighter {
             self.play(self.idle_id());
             self.state.pending_end_bac = -1;
         }
-        let on_ground = self.on_ground();
+        let on_ground = self.on_ground() && !self.no_footing;
         if self.in_air() && on_ground {
             let tilted = self.pitch.abs() > LANDING_TILT;
             self.set_grounded();
@@ -1773,7 +1780,7 @@ impl Fighter {
         // Homebrew: a target keeps the fighter facing it all through the air.
         let bound = self.homebrew.keep_strafing
             && self.target.is_some()
-            && (self.state.rising || (self.in_air() && !self.on_ground()));
+            && (self.state.rising || (self.in_air() && (self.no_footing || !self.on_ground())));
         let free = !self.target_in_range() && !bound;
         if free && (self.target.is_none() || !self.in_air() || settled) {
             self.state.free_run = true;
@@ -1785,7 +1792,8 @@ impl Fighter {
 
         let dir = self.move_input_dir();
         let bac = if self.state.free_run {
-            if self.state.rising || self.state.falling || !self.on_ground() {
+            let in_air = self.no_footing || !self.on_ground();
+            if self.state.rising || self.state.falling || in_air {
                 self.set_airborne();
                 cmn::MOVE_AIR
             } else {
@@ -1947,7 +1955,7 @@ impl Fighter {
             self.state.jump.time += dt;
         }
         if let Some(next) = self.check_cancel_transition()
-            && (next != MobStateId::Jump || self.on_ground())
+            && (next != MobStateId::Jump || (self.on_ground() && !self.no_footing))
         {
             return Some(next);
         }
@@ -2038,6 +2046,9 @@ impl Fighter {
             return None;
         }
         if self.on_ground() {
+            if self.no_footing {
+                return Some(MobStateId::ShootingFw);
+            }
             self.set_grounded();
             self.play(landing);
             return None;
@@ -3436,6 +3447,7 @@ impl Fighter {
         const HOVER: f32 = GROUND_CONTACT - 0.001;
         if self.state.id == MobStateId::Run
             && self.in_air()
+            && !self.no_footing
             && self.velocity.y <= 0.0
             && self.altitude() < HOVER
         {
@@ -3491,6 +3503,78 @@ mod tests {
         for _ in 0..n {
             tick(f, buttons, stick_y, None);
         }
+    }
+
+    /// A level floor of this layer and material.
+    fn floor_of(layer: u32, material: u32) -> Terrain {
+        let quad = crate::stage_mesh::tests::quad(
+            Vec3::new(-50.0, 0.0, -50.0),
+            Vec3::Z * 100.0,
+            Vec3::X * 100.0,
+        );
+        let quad = quad.map(|t| (t, layer, material));
+        Terrain::Mesh(crate::stage_mesh::StageMesh::with_materials(quad).unwrap())
+    }
+
+    #[test]
+    fn hovers_on_an_invisible_floor() {
+        use toki_formats::collision::layer;
+        let run = |floor: &Terrain, buttons: &[(usize, u32, i8)]| {
+            let mut f = fighter();
+            f.facing = Vec3::Z;
+            for &(n, buttons, stick_y) in buttons {
+                for _ in 0..n {
+                    let input = PlayerInput {
+                        buttons,
+                        stick_y,
+                        ..Default::default()
+                    };
+                    f.update_command(&input, None);
+                    let from = f.position;
+                    f.apply_input(&input, FIXED_DT);
+                    f.constrain(from, floor, 1000.0, 100.0);
+                }
+            }
+            f
+        };
+        let (rock, void) = (
+            floor_of(layer::GROUND, 4),
+            floor_of(layer::INVISIBLE_WALL, 16),
+        );
+        let idle = &[(20, 0, 0)][..];
+        let up_and_down = &[
+            (60, btn::JUMP | btn::ASCEND, 0),
+            (240, btn::DESCEND, 0),
+            (60, 0, 0),
+        ][..];
+        let forward = &[(20, 0, 0), (30, 0, 127)][..];
+        for (inputs, on_foot, hovering) in [
+            (idle, cmn::IDLE_GROUND, cmn::IDLE_AIR),
+            (up_and_down, cmn::IDLE_GROUND, cmn::IDLE_AIR),
+            (forward, cmn::MOVE_GROUND, cmn::MOVE_AIR),
+        ] {
+            let f = run(&rock, inputs);
+            assert_eq!((f.cur_action(), f.in_air()), (on_foot, false));
+            let f = run(&void, inputs);
+            assert_eq!((f.cur_action(), f.in_air()), (hovering, true));
+            assert!(f.altitude() <= GROUND_CONTACT, "it touches the floor");
+        }
+        // Up from there is a rise, not a jump.
+        let f = run(&void, &[(20, 0, 0), (3, btn::JUMP | btn::ASCEND, 0)]);
+        assert_eq!(f.state.id, MobStateId::Rise);
+    }
+
+    #[test]
+    fn lies_and_gets_up_afloat_on_an_invisible_floor() {
+        let mut f = fighter();
+        f.no_footing = true;
+        f.damage.posture = 1;
+        // The landing puts it on the ground for the moment.
+        f.set_grounded();
+        f.change_state(MobStateId::Down);
+        assert_eq!((f.cur_action(), f.in_air()), (0xc8, true));
+        f.change_state(MobStateId::Wakeup);
+        assert_eq!(f.cur_action(), 0xca);
     }
 
     #[test]

@@ -44,6 +44,7 @@ impl Terrain {
                 Moved {
                     feet: Vec3::new(to.x, y, to.z),
                     floor,
+                    no_footing: false,
                 }
             }
             Self::Mesh(m) => m.move_body(from, to, body, airborne),
