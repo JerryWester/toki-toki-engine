@@ -55,6 +55,15 @@ const ICON_SHIFT: f32 = -26.0;
 const BUFF_ICON: f32 = 7.0;
 /// The picture of a transformation.
 const FORM_ICON: f32 = 4.0;
+/// Those of poison and slowness, which have the fourth and fifth place in the
+/// layout.
+const POISON_ICON: f32 = 0.0;
+const SLOW_ICON: f32 = 2.0;
+/// The layout's place for each kind of icon.
+const FORM_PLACE: usize = 0;
+const BUFF_PLACE: usize = 1;
+const POISON_PLACE: usize = 3;
+const SLOW_PLACE: usize = 4;
 /// The frames in which an icon appears, and those in which it goes.
 const ICON_SHOWN: f32 = 10.0;
 const ICON_GOES: f32 = 100.0;
@@ -108,6 +117,8 @@ struct Nodes {
 struct IconNodes {
     buff: usize,
     form: usize,
+    poison: usize,
+    slow: usize,
     /// Two nodes whose places add up to that of the first icon.
     base: [usize; 2],
     blink: usize,
@@ -159,6 +170,8 @@ impl GaugeArt {
             Ok::<_, String>(IconNodes {
                 form: find("STATES_1")?,
                 buff: find("STATES_2")?,
+                poison: find("STATES_4")?,
+                slow: find("STATES_5")?,
                 base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
                 blink: find("STATES_BASE_blink")?,
             })
@@ -268,6 +281,8 @@ struct Values {
     buff: Option<f32>,
     /// The kind of transformation it is in.
     form: Option<i16>,
+    is_poisoned: bool,
+    is_slowed: bool,
 }
 
 impl Values {
@@ -284,6 +299,8 @@ impl Values {
             broken: f.stats.is_stamina_broken(),
             buff: f.buffs().map(|b| b.frames_left()),
             form: f.form().map(|f| f.kind()),
+            is_poisoned: f.statuses.is_poisoned(),
+            is_slowed: f.statuses.is_slowed(),
         }
     }
 }
@@ -364,6 +381,8 @@ struct Gauge {
     break_out: Effect,
     buff: Icon,
     form: Icon,
+    poison: Icon,
+    slow: Icon,
     /// Ticks since the fighter was knocked out.
     ko: f32,
     /// Frame of the sliding in and out.
@@ -459,6 +478,8 @@ impl Gauge {
             break_out: None,
             buff: Icon::default(),
             form: Icon::default(),
+            poison: Icon::default(),
+            slow: Icon::default(),
             ko: 0.0,
             inout: 0.0,
             leaving: false,
@@ -513,6 +534,9 @@ impl Gauge {
         self.buff.update(ticks, new.buff);
         // Nothing shows when it ends.
         self.form.update(ticks, new.form.map(|_| f32::INFINITY));
+        let endless = |on: bool| on.then_some(f32::INFINITY);
+        self.poison.update(ticks, endless(new.is_poisoned));
+        self.slow.update(ticks, endless(new.is_slowed));
         self.values = new;
     }
 
@@ -620,13 +644,16 @@ impl Gauge {
             let places = nodes.base.map(|node| art.ems.place(node, 0.0).0);
             let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
             let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
-            let is_first = self.form.frame.is_none();
-            let buff_shift = if is_first { ICON_SHIFT } else { 0.0 };
-            for (icon, node, picture, shift) in [
-                (&self.form, nodes.form, FORM_ICON, 0.0),
-                (&self.buff, nodes.buff, BUFF_ICON, buff_shift),
+            let mut place = 0;
+            for (icon, node, picture, own_place) in [
+                (&self.form, nodes.form, FORM_ICON, FORM_PLACE),
+                (&self.buff, nodes.buff, BUFF_ICON, BUFF_PLACE),
+                (&self.poison, nodes.poison, POISON_ICON, POISON_PLACE),
+                (&self.slow, nodes.slow, SLOW_ICON, SLOW_PLACE),
             ] {
                 let Some(frame) = icon.frame else { continue };
+                let shift = ICON_SHIFT * (own_place - place) as f32;
+                place += 1;
                 draw(
                     node,
                     Pose {
@@ -945,7 +972,7 @@ mod tests {
             .collect();
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
-                      STATES_1 STATES_2 STATES_BASE_OWN STATES_BASE_blink";
+                      STATES_1 STATES_2 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];

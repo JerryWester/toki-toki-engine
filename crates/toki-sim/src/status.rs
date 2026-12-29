@@ -73,6 +73,11 @@ impl Statuses {
         self.slow.is_some()
     }
 
+    /// Puts all lasting statuses but the candy on, to show them in pictures.
+    pub fn start_test_statuses(&mut self) {
+        (self.poison, self.slow, self.seal) = (Some(0.0), Some(0.0), Some(0.0));
+    }
+
     /// Whether the awoken skill is sealed.
     pub fn is_sealed(&self) -> bool {
         self.seal.is_some()
@@ -109,7 +114,7 @@ impl MobStateId {
 
     /// A state that a status effect holds the fighter in, which another hit
     /// with the same effect does not start again (`Mob::vf76`).
-    fn holds(self) -> bool {
+    pub fn holds(self) -> bool {
         matches!(
             self,
             Self::ShockDamage

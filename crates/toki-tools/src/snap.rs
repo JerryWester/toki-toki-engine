@@ -15,7 +15,8 @@
 //! shows both fighters just after they dropped to these shares of their health,
 //! ki and stamina; without stamina they are in a stamina break.
 //!
-//! `--hud-buff` gives the player a buff, whose icon shows under the bars.
+//! `--hud-buff` gives the player a buff, poison and slowness, whose icons show under the
+//! bars.
 //!
 //! `--combo 12` adds the hits of a combo next to the cursor of `--lock-on`.
 //!
@@ -871,6 +872,7 @@ fn main() -> Result<(), Error> {
                 }
                 if hud_buff {
                     world.fighters[0].start_test_buff();
+                    world.fighters[0].statuses.start_test_statuses();
                     wait(&mut world, 1);
                     wait(&mut world, 12);
                 }

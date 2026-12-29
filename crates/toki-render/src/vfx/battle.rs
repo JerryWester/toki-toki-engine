@@ -19,6 +19,8 @@ use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
 use toki_sim::mob_action::{Trigger, item_trigger};
+use toki_sim::mob_state::MobStateId;
+use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
@@ -74,6 +76,47 @@ const HOLD_PACKAGE: (i16, i32) = (0, 2);
 /// `BTL_CMN`, the package of the effects of buffs.
 const BUFF_PACKAGE: (i16, i32) = (0, 0);
 
+/// The common effects, and those for the statuses of Super Souls and skills.
+const COMMON: (i16, i32) = (0, 0);
+const STATUS_PACKAGE: (i16, i32) = (0, 6);
+
+/// The candy that a fighter is turned into, and the puffs before and after
+/// (`MobPlayStatusVfx` and `BadStatusCandy::End`).
+const CANDY: u32 = 0x4D;
+const CANDY_BEGINS: u32 = 0x4E;
+const CANDY_ENDS: u32 = 0x4F;
+
+/// What bursts when a sealed awoken skill works again.
+const SEAL_ENDS: u32 = 0x15;
+
+/// Ticks that each of several marks over a head shows.
+const MARK_TICKS: u64 = 128;
+
+/// The marks over the head for what lasts, in turn (`MobObj11A8::Func11D720`).
+/// That of a sealed skill goes before all others.
+fn mark_of(statuses: &Statuses, ticks: u64) -> Option<((i16, i32), u32)> {
+    if statuses.is_sealed() {
+        return Some((STATUS_PACKAGE, 0x14));
+    }
+    let marks = [(statuses.is_poisoned(), 0x42), (statuses.is_slowed(), 0x4B)];
+    let on = || marks.iter().filter(|(on, _)| *on);
+    let turn = (ticks / MARK_TICKS) as usize % on().count().max(1);
+    on().nth(turn).map(|&(_, effect)| (COMMON, effect))
+}
+
+/// The state that keeps the effects of a hit of this kind on
+/// (the table at 0x140f6c450).
+fn holding_state(damage_type: u16) -> Option<MobStateId> {
+    Some(match damage_type {
+        0x0E => MobStateId::ShockDamage,
+        0x0F => MobStateId::SleepDamage,
+        0x10 => MobStateId::ParalysisDamage,
+        0x11 => MobStateId::StopDamage,
+        0x1F => MobStateId::TimeStopDamage,
+        _ => return None,
+    })
+}
+
 /// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
 const SKILL_BANK: i16 = 3;
 
@@ -101,7 +144,12 @@ struct ShownAura {
 }
 
 /// The aura of a fighter that has `own` as its preset.
+///
+/// The states that a status holds it in have none (0x140102810).
 fn aura_of(fighter: &Fighter, own: u32) -> Option<ShownAura> {
+    if fighter.state.id.holds() {
+        return None;
+    }
     let is_boost = fighter.has_boost_aura();
     (is_boost || fighter.form().is_some()).then(|| ShownAura {
         is_boost,
@@ -155,6 +203,18 @@ struct WatchedFighter {
     hold_effect_on: bool,
     /// The effect of a buff that is on (`MobObj11A8`, `Mob +0x11a8`).
     buff_effect: Option<u32>,
+    /// The state now, and the effects of hits that go on while it lasts
+    /// (`Mob +0x28d0`).
+    state: Option<MobStateId>,
+    held_effects: Vec<((i16, i32), u32)>,
+    held_in: Option<MobStateId>,
+    /// It is candy, and the effect for it is on.
+    is_candy: bool,
+    candy_effect_on: bool,
+    /// The mark over the head, and since when there have been any.
+    mark: Option<((i16, i32), u32)>,
+    marks_since: Option<u64>,
+    is_sealed: bool,
     /// How often the state had changed (`MobShareState::changes`), for the last ticks.
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
@@ -174,6 +234,14 @@ impl Default for WatchedFighter {
             charge_shown: false,
             hold_effect_on: false,
             buff_effect: None,
+            state: None,
+            held_effects: Vec::new(),
+            held_in: None,
+            is_candy: false,
+            candy_effect_on: false,
+            mark: None,
+            marks_since: None,
+            is_sealed: false,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
             effects_end: false,
@@ -473,6 +541,12 @@ impl BattleVfxObserver {
             w.charge_shown = false;
             w.hold_effect_on = false;
             w.buff_effect = None;
+            w.held_effects.clear();
+            w.held_in = None;
+            w.is_candy = false;
+            w.candy_effect_on = false;
+            w.mark = None;
+            w.is_sealed = false;
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
@@ -551,6 +625,7 @@ impl BattleVfxObserver {
         for fighter in &world.fighters {
             let state = &fighter.state;
             let w = self.watched.entry(fighter.id).or_default();
+            w.state = Some(state.id);
             w.state_changes
                 .retain(|&(t, _)| t < tick && t + ROLLBACK_TICKS >= tick);
             w.ended_ticks.retain(|t| t + ROLLBACK_TICKS >= tick);
@@ -717,6 +792,10 @@ impl BattleVfxObserver {
         {
             w.hold_effect_on = false;
             w.buff_effect = None;
+            w.held_effects.clear();
+            w.held_in = None;
+            w.candy_effect_on = false;
+            w.mark = None;
             // A transformation's comes back at once.
             w.aura = w.aura.filter(|a| a.is_boost);
             vfx.stop_effect(fighter.id, None, None, -1);
@@ -725,6 +804,7 @@ impl BattleVfxObserver {
         let aura_id = self.observe_aura(fighter, aura_id, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
+        self.observe_statuses(world.tick, fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
 
         // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
@@ -888,6 +968,76 @@ impl BattleVfxObserver {
             owners,
             camera,
         );
+    }
+
+    /// What shows for as long as a status lasts: the effects of the hit that
+    /// began it, the candy, and a mark over the head.
+    fn observe_statuses(
+        &mut self,
+        tick: u64,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let owner = owners.get(&fighter.id);
+        let play = |vfx: &mut VfxSystem, (bank, package_id): (i16, i32), effect_id| {
+            let params = PlayVfxParams {
+                bank,
+                package_id,
+                effect_id,
+                owner_id: Some(fighter.id),
+                place: owner.map_or(fighter.position, |o| o.position),
+                direction: owner.map_or(fighter.facing, |o| o.forward),
+                ground_height: owner.map_or(0.0, |o| o.ground_height),
+                ..PlayVfxParams::default()
+            };
+            vfx.play(&params, owners, camera);
+        };
+        let stop = |vfx: &mut VfxSystem, (package, effect_id)| {
+            vfx.stop_effect(fighter.id, Some(package), Some(effect_id), -1);
+        };
+        let w = self.watched.entry(fighter.id).or_default();
+        let statuses = &fighter.statuses;
+
+        if w.held_in.is_some_and(|state| state != fighter.state.id) {
+            w.held_in = None;
+            for effect in w.held_effects.drain(..) {
+                stop(vfx, effect);
+            }
+        }
+
+        let is_candy = statuses.is_candy();
+        let was_candy = std::mem::replace(&mut w.is_candy, is_candy);
+        let effect_was_on = std::mem::replace(&mut w.candy_effect_on, is_candy);
+        if is_candy && !effect_was_on {
+            play(vfx, COMMON, CANDY);
+        }
+        if is_candy && !was_candy {
+            play(vfx, COMMON, CANDY_BEGINS);
+        }
+        if was_candy && !is_candy {
+            stop(vfx, (COMMON, CANDY));
+            play(vfx, COMMON, CANDY_ENDS);
+        }
+
+        let since = *w.marks_since.get_or_insert(tick);
+        let mark = mark_of(statuses, tick.saturating_sub(since));
+        if mark.is_none() {
+            w.marks_since = None;
+        }
+        let old = std::mem::replace(&mut w.mark, mark);
+        if old != mark {
+            if let Some(old) = old {
+                stop(vfx, old);
+            }
+            if let Some((package, effect)) = mark {
+                play(vfx, package, effect);
+            }
+        }
+        if std::mem::replace(&mut w.is_sealed, statuses.is_sealed()) && !statuses.is_sealed() {
+            play(vfx, STATUS_PACKAGE, SEAL_ENDS);
+        }
     }
 
     /// `MobCharge::Step` (0x140105a40): one effect at a bone, once an attack has been held for a
@@ -1181,6 +1331,14 @@ impl BattleVfxObserver {
                 continue;
             };
             let chara_vfx_id = self.watched.get(&hit.victim).map_or(-1, |w| w.chara_vfx_id);
+            // A state that is on already keeps the effects that it has.
+            let holding = hit.data.and_then(|data| holding_state(data.damage_type));
+            let mut holds = holding.is_some_and(|state| {
+                let w = self.watched.entry(hit.victim).or_default();
+                w.state == Some(state) && w.held_in.replace(state) != Some(state)
+            });
+            // The states of statuses do without the effects of armour.
+            holds &= !hit.armored;
             let [at_point, at_feet] = hit.ground;
             let mut play =
                 |(bank, package_id), effect_id, place, direction, ground, replace_near| {
@@ -1205,6 +1363,7 @@ impl BattleVfxObserver {
             // `Mob::Func0E2620` and `Mob::Func0E1C30`.
             if let Some(data) = hit.data {
                 let place = hit_effect_place(hit.point, owner.ground_height, camera, &mut self.rng);
+                let mut held = Vec::new();
                 for slot in data.hit_effects() {
                     let Ok(mut effect_id) = u32::try_from(slot.effect_id) else {
                         continue;
@@ -1229,8 +1388,13 @@ impl BattleVfxObserver {
                         }
                     }
                     match data.damage_type {
-                        // Only the effects that go on with the status.
-                        0x0E..=0x11 | 0x1F => {}
+                        0x0E..=0x11 | 0x1F => {
+                            if holds {
+                                let package = self.package(bank, package_id, chara_vfx_id);
+                                play(package, effect_id, place, hit.direction, at_point, false);
+                                held.push((package, effect_id));
+                            }
+                        }
                         // 0x33 when a skill answers the hit (`Mob::IsAnswered`); none does yet.
                         0x20 => play((0, 6), 0x32, place, hit.direction, at_point, replace_near),
                         0x21 => play((0, 6), 0x46, place, hit.direction, at_point, replace_near),
@@ -1243,6 +1407,9 @@ impl BattleVfxObserver {
                             replace_near,
                         ),
                     }
+                }
+                if holds && let Some(w) = self.watched.get_mut(&hit.victim) {
+                    w.held_effects = held;
                 }
             }
 
@@ -1344,7 +1511,14 @@ fn hit_effect_place(point: Vec3, ground: f32, camera: &VfxCamera, rng: &mut VfxR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toki_sim::mob_state::MobStateId;
+
+    #[test]
+    fn a_sealed_skill_shows_before_other_marks() {
+        let mut statuses = Statuses::default();
+        assert_eq!(mark_of(&statuses, 0), None);
+        statuses.start_test_statuses();
+        assert_eq!(mark_of(&statuses, MARK_TICKS), Some((STATUS_PACKAGE, 0x14)));
+    }
 
     #[test]
     fn banks_choose_their_package() {

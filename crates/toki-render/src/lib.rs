@@ -1050,7 +1050,9 @@ impl Renderer {
                 })
                 .map(|(_, f)| f.id)
                 .collect();
-            let is_drawn = |f: &Fighter| !f.mob_action.is_hidden() && !hidden.contains(&f.id);
+            let is_drawn = |f: &Fighter| {
+                !f.mob_action.is_hidden() && !f.statuses.is_candy() && !hidden.contains(&f.id)
+            };
             self.vfx.prepare(
                 &self.device,
                 &self.queue,
