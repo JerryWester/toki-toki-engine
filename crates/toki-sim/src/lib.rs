@@ -52,6 +52,7 @@ pub mod training;
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
+use toki_formats::nav::NavMesh;
 
 pub use ai::{AiChoice, AiData, BattleAi};
 pub use camera::{BattleCamera, FreeCamInput};
@@ -121,6 +122,9 @@ pub struct BattleWorld {
     pub terrain: Arc<Terrain>,
     /// Where the AI goes when it is stuck. Static stage data as well.
     pub ai_markers: Arc<[Vec3]>,
+    /// How the AI gets around scenery; only some stages have it. Static stage
+    /// data as well.
+    pub nav_mesh: Option<Arc<NavMesh>>,
     /// Horizontal battle boundary radius around the origin. On stages with
     /// collision data the walls come first; this only catches escapes.
     pub arena_radius: f32,
@@ -168,6 +172,7 @@ impl BattleWorld {
             rng: EmRandom::new(DEFAULT_SEED),
             terrain: Arc::new(Terrain::flat(0.0)),
             ai_markers: Arc::default(),
+            nav_mesh: None,
             arena_radius: ARENA_RADIUS,
             ceiling: 30.0,
             hits: Vec::new(),
@@ -264,6 +269,7 @@ impl BattleWorld {
     }
 
     /// Swaps in a loaded stage's ground and boundary, then spawns fighters via [`Self::init_positions`].
+    /// The AI goes straight until [`Self::nav_mesh`] is set.
     pub fn apply_stage<F>(
         &mut self,
         terrain: Terrain,
@@ -280,6 +286,7 @@ impl BattleWorld {
             .filter_map(|i| find_marker(&format!("AI_MOVE_{i:02}")))
             .map(|marker| marker.position)
             .collect();
+        self.nav_mesh = None;
         self.init_positions(false, find_marker);
     }
 
@@ -435,6 +442,7 @@ impl Checksum for BattleWorld {
             // Static stage data that both peers load from the same files.
             terrain: _,
             ai_markers: _,
+            nav_mesh: _,
             arena_radius,
             ceiling,
             hits,

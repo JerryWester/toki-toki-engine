@@ -34,6 +34,7 @@ use toki_formats::ers::ErsFile;
 use toki_formats::hci::CharaImages;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
+use toki_formats::nav::{NavMesh, nav_path};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::owned_dlc::OwnedDlc;
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
@@ -103,6 +104,8 @@ pub struct BattleBundle {
     pub ai: Option<AiFiles>,
     /// What skills do to their user's stats; `None` leaves that out.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// How it gets around the scenery; only some stages have it.
+    pub nav_mesh: Option<Arc<NavMesh>>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
     /// when the stage and characters are uploaded. `None` keeps the engine's own shaders.
     pub shaders: Option<Arc<ShaderArchive>>,
@@ -224,6 +227,14 @@ impl CameraFiles {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         (model.id >= 0).then_some(model.id as u32)
     }
+}
+
+/// The file at [`nav_path`]. Without it the AI goes straight.
+fn parse_nav_mesh(file: Result<Vec<u8>, String>) -> Option<Arc<NavMesh>> {
+    file.and_then(|file| NavMesh::parse(&file).map_err(|e| e.to_string()))
+        .inspect_err(|e| log::warn!("the stage has no navigation mesh: {e}"))
+        .map(Arc::new)
+        .ok()
 }
 
 /// The AI files that all characters share.
@@ -807,6 +818,10 @@ pub fn load_battle_from_cpk(
             Ok::<_, String>((joined(sounds), art, (stage, setup), (vfx, packages)))
         })?;
         let (vfx, vfx_packages) = vfx;
+        let nav_path = nav_path(code);
+        let nav_mesh = (cpk.has(&nav_path))
+            .then(|| cpk.read(&nav_path).map_err(|e| format!("{nav_path}: {e}")))
+            .and_then(parse_nav_mesh);
         let aura_setting = cpk.read(AURA_SETTING_PATH).ok();
         let common_lighting = cpk.read(scouter::FILTER_PATH).ok();
         let bundle = BattleBundle {
@@ -817,6 +832,7 @@ pub fn load_battle_from_cpk(
             camera,
             ai,
             power_ups,
+            nav_mesh,
             shaders: joined(shaders),
             saved_shaders: crate::shader_store::load(),
             vfx_packages: vfx_packages.into_iter().flatten().collect(),
@@ -1283,6 +1299,13 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, items).await,
     ]);
 
+    let nav_path = nav_path(code);
+    let nav_mesh = if toc.find(&nav_path).is_some() {
+        parse_nav_mesh(read_web_entry(file, &toc, &nav_path).await)
+    } else {
+        None
+    };
+
     let mut shader_files = Vec::new();
     for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
         shader_files.push((path, read_web_entry(file, &toc, path).await));
@@ -1345,6 +1368,7 @@ pub async fn load_battle_from_web_file(
         camera,
         ai,
         power_ups,
+        nav_mesh,
         shaders,
         saved_shaders: crate::shader_store::load().await,
         vfx_packages,

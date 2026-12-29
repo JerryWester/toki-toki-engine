@@ -54,6 +54,11 @@ pub mod layer {
         )
     }
 
+    /// The layers that have the AI look for a way around (layer 28).
+    pub fn hides_goal(layer: u32) -> bool {
+        matches!(layer, GROUND | WALL | BG_OBJECT | BG_OBJECT_BIG)
+    }
+
     /// The layers where effects look for the ground (`CheckWaterSurface`, layer 27).
     pub fn stops_effects(layer: u32) -> bool {
         matches!(layer, GROUND | WALL | BG_OBJECT | WATER | 7 | BG_OBJECT_BIG)

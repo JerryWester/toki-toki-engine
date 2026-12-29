@@ -1,7 +1,5 @@
 //! Getting around: towards the target, aside, up and down, and dashes that end
 //! in an attack (`AIBehaviorMove`).
-//!
-//! The game's path finder is not ported; the way goes straight to the goal.
 
 use glam::Vec3;
 
@@ -19,7 +17,7 @@ const SPEEDS: [i32; 2] = [40, 40];
 
 const HEIGHTS: usize = 20;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Move {
     has_dashed: bool,
     is_reversed: bool,
@@ -40,6 +38,34 @@ pub(super) struct Move {
     last_place: Vec3,
     /// The marker of the stage that it goes to.
     marker: Option<Vec3>,
+    /// Looks for the way from the goal, and how long it has done so.
+    from_goal: bool,
+    since: u32,
+}
+
+/// Ticks until it looks for the way from the other end: 12 of what the game
+/// takes for seconds are 24.
+const OTHER_END: u32 = 24 * 60;
+
+impl Default for Move {
+    fn default() -> Self {
+        Self {
+            has_dashed: false,
+            is_reversed: false,
+            step: 0,
+            phase: 0,
+            index: 0,
+            height: 0.0,
+            heights: [0.0; HEIGHTS],
+            has_hit: false,
+            frames: 0,
+            place: Vec3::ZERO,
+            last_place: Vec3::ZERO,
+            marker: None,
+            from_goal: true,
+            since: 0,
+        }
+    }
 }
 
 /// To the right of this way, on the ground.
@@ -138,11 +164,19 @@ impl Move {
                         body.press(buttons);
                     }
                 }
+                let goal = target.map_or(m.goal, |t| body.feet(t));
+                let Some(goal) = body.way_toward(goal, self.from_goal) else {
+                    return Outcome::Over;
+                };
                 m.elapsed += 1.0;
                 if m.elapsed > LONGEST {
                     return Outcome::Over;
                 }
-                let goal = target.map_or(m.goal, |t| body.feet(t));
+                self.since += 1;
+                if self.since >= OTHER_END {
+                    self.from_goal = false;
+                    self.since = 0;
+                }
                 let way = goal - body.own_feet();
                 let mut buttons = self.climb(way.y, body);
                 if way.normalize_or_zero().y.abs() > 0.75 {
@@ -205,7 +239,15 @@ impl Move {
             };
             found.unwrap_or(Vec3::ZERO)
         });
-        let way = marker - feet;
+        let Some(next) = body.way_toward(marker, self.from_goal) else {
+            return Outcome::Over;
+        };
+        self.since += 1;
+        if self.since >= OTHER_END {
+            self.from_goal = !self.from_goal;
+            self.since = 0;
+        }
+        let way = next - feet;
         body.tilt(way);
         if farthest {
             let eyes = feet + Vec3::Y * EYES;
@@ -220,7 +262,7 @@ impl Move {
         } else {
             m.elapsed = 0.0;
         }
-        let climb = if way.y > 0.0 { ASCEND } else { DESCEND };
+        let climb = if marker.y > feet.y { ASCEND } else { DESCEND };
         let speed = choose_speed(m.ints[0], body);
         let dash = self.dash_button(speed);
         body.press(climb | dash);
@@ -520,6 +562,8 @@ impl Checksum for Move {
             place,
             last_place,
             marker,
+            from_goal,
+            since,
         } = self;
         has_dashed.checksum(h);
         is_reversed.checksum(h);
@@ -533,5 +577,7 @@ impl Checksum for Move {
         place.checksum(h);
         last_place.checksum(h);
         marker.checksum(h);
+        from_goal.checksum(h);
+        since.checksum(h);
     }
 }
