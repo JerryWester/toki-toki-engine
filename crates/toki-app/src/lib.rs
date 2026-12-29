@@ -2179,16 +2179,18 @@ fn set_up_battle(
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
-        if let Some((_, soul)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
-            let missing = (soul.effects.iter())
-                .filter(|e| !toki_sim::super_soul::supports(e))
-                .map(|e| format!("type {} on condition {}", e.kind, e.condition))
-                .collect::<Vec<_>>();
-            log::info!("{}: Super Soul {} {:?}", fighter.name, soul.id, soul.name);
-            if !missing.is_empty() {
-                log::warn!("not all of it works yet: {}", missing.join(", "));
+        if let Some((_, souls)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
+            for soul in souls.own.as_deref().into_iter().chain(&souls.race) {
+                let missing = (soul.effects.iter())
+                    .filter(|e| !toki_sim::super_soul::supports(e))
+                    .map(|e| format!("type {} on condition {}", e.kind, e.condition))
+                    .collect::<Vec<_>>();
+                log::info!("{}: Super Soul {} {:?}", fighter.name, soul.id, soul.name);
+                if !missing.is_empty() {
+                    log::warn!("not all of it works yet: {}", missing.join(", "));
+                }
             }
-            fighter.set_super_soul(soul.clone());
+            fighter.set_souls(souls.own.clone(), souls.race.as_ref());
         }
         if let Some(bcm) = bcm_set(chara) {
             fighter.set_bcm(Arc::new(bcm));

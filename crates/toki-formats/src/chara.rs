@@ -25,8 +25,8 @@ use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
 use crate::skill::{
-    AWOKEN_SLOT, CustomSkillFile, FormCharaRef, OtherSkills, SkillAsset, SkillDef, SkillNames,
-    SkillOwner, is_created,
+    AWOKEN_SLOT, CustomSkillFile, FormCharaRef, FormSkillSet, OtherSkills, SkillAsset, SkillDef,
+    SkillNames, SkillOwner, is_created,
 };
 use crate::{FormatError, Result};
 
@@ -395,15 +395,32 @@ impl CharaDef {
         let Some(mut def) = def else {
             return Ok(false);
         };
-        def.skills = if let Some(preset) = form.skill_set {
-            let owner = SkillOwner {
+        let owner = match form.skill_set {
+            Some(FormSkillSet::Other(preset)) => Some(SkillOwner {
                 preset,
                 ..SkillOwner::new(form.chara, code, form.part_set, bcs)
-            };
-            list.resolve(cms, &owner, &|p| toc.find(p).is_some())?
-        } else {
-            // The user's skills stay, with the files made for the user.
-            self.skills.clone()
+            }),
+            // With the files made for the user's body (0x14016dbf0).
+            Some(FormSkillSet::User(preset)) => {
+                chara_model_spec(cms, &self.code)?.map(|model| SkillOwner {
+                    preset,
+                    race: self.kin.0,
+                    gender: self.kin.1,
+                    // The sets of created characters know no bodies.
+                    costume: if self.avatar.is_some() {
+                        0
+                    } else {
+                        self.costume
+                    },
+                    ..SkillOwner::new(model.id, &self.code, self.costume, bcs)
+                })
+            }
+            None => None,
+        };
+        let exists = |p: &str| toc.find(p).is_some();
+        def.skills = match owner {
+            Some(owner) => list.resolve_form(cms, &owner, &self.skills, &exists)?,
+            None => self.skills.clone(),
         };
         self.form_charas.push((stage, def));
         Ok(true)

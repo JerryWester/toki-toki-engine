@@ -13,10 +13,10 @@
 //!
 //! Some forms turn the fighter into another character with its own body, moves,
 //! stats and skills ([`FormChara`]): "Super Saiyan" of Broly (Restrained) and
-//! of Broly (DB Super).
+//! of Broly (DB Super), and "Purification" of created Majins.
 //!
-//! Left out: what only quests have (the skills of a form, the timer of Beast's
-//! kind). The colours of a created character's hair are drawn, and do not count
+//! Left out: the skill sets of forms that keep their character, and what only
+//! quests have (the timer of Beast's kind). The colours of a created character's hair are drawn, and do not count
 //! here.
 
 use std::sync::Arc;
@@ -281,7 +281,13 @@ impl Fighter {
     }
 
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
-    fn start_form(&mut self, kind: i16, stage: i16, part_set: Option<u32>, power_up: i32) {
+    pub(crate) fn start_form(
+        &mut self,
+        kind: i16,
+        stage: i16,
+        part_set: Option<u32>,
+        power_up: i32,
+    ) {
         let before = self.form.as_mut();
         let (own_moves, own_body) = before.map_or((None, None), |f| (f.own_moves.take(), f.chara));
         let (own_moves, chara) = if let Some(chara) = self.form_chara_of(stage).cloned() {

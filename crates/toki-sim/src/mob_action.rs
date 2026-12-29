@@ -261,7 +261,18 @@ pub mod functions {
     pub const HOLD_LOOP_SKIP: u16 = 0x22;
     /// Hides the other fighters while the recorded camera runs.
     pub const ALONE: u16 = 0x28;
+    /// Dodges basic attacks for some stamina.
+    pub const DODGE: u16 = 0x43;
+    /// The same with little health left.
+    pub const DODGE_LOW_HEALTH: u16 = 0x5f;
+    /// The same in one kind of form.
+    pub const DODGE_IN_FORM: u16 = 0x65;
 }
+
+/// Codes of the ki blast skills whose throws `Mob::vf71` lets through.
+const CATCHES_DODGERS: [&str; 8] = [
+    "_BUL2", "_PSS", "_PSA", "_PSM", "_GGG", "_BCG", "_HAI", "_ESP",
+];
 
 /// An equipped skill, apart from its files.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -289,6 +300,8 @@ pub struct SkillInfo {
     /// Its animations were made for this character alone
     /// (`SkillDef::own_ean`).
     pub own_anims: bool,
+    /// Its throw catches fighters that dodge basic attacks by themselves.
+    pub catches_dodgers: bool,
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -402,6 +415,7 @@ impl BacSet {
             transformation: skill.def.spec.transformation,
             script: skill.bas.clone().map(Arc::new),
             own_anims: skill.def.own_ean,
+            catches_dodgers: CATCHES_DODGERS.iter().any(|c| skill.def.name.ends_with(c)),
         });
         self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
             Arc::new(ShotBank {
@@ -1916,11 +1930,15 @@ impl MobAction {
 
     /// Whether the action is inside a type 0x0f item of this function.
     fn runs_function(&self, func_type: u16) -> bool {
-        self.entry().is_some_and(|e| {
-            e.functions().iter().any(|i| {
-                i.func_type == func_type
-                    && matches!(self.trigger(&i.hdr), Trigger::Enter | Trigger::Stay)
-            })
+        self.running_functions(func_type).next().is_some()
+    }
+
+    /// The type 0x0f items of this function that the action is inside of.
+    pub(crate) fn running_functions(&self, func_type: u16) -> impl Iterator<Item = &BacFunction> {
+        let items = self.entry().map_or(&[][..], |e| e.functions());
+        items.iter().filter(move |i| {
+            i.func_type == func_type
+                && matches!(self.trigger(&i.hdr), Trigger::Enter | Trigger::Stay)
         })
     }
 
@@ -2851,8 +2869,6 @@ mod tests {
 
     #[test]
     fn hide_functions_and_side_layers() {
-        use toki_formats::bac::BacFunction;
-
         let mut bac = crate::scenario::demo_bac();
         let types = &mut bac.entries[20].types;
         types.push(BacTypeItems::Function(vec![BacFunction {

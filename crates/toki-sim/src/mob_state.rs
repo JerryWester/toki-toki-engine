@@ -69,6 +69,11 @@ pub enum MobStateId {
     YorokeDamage = 0x17,
     /// Dodges a blow by itself ("Data Input").
     SwaySkill = 0x1a,
+    /// Dodges a basic attack for stamina: Goku (Ultra Instinct), fighters with
+    /// little health left, and created characters in Ultra Instinct.
+    SwayGks = 0x1b,
+    SwayFok = 0x1c,
+    SwayAvater = 0x1d,
     FloatDown = 0x1f,
     BlowDown = 0x20,
     SpinDown = 0x21,
@@ -118,6 +123,9 @@ impl MobStateId {
             MobStateId::GuardBreak => "GuardBreak",
             MobStateId::YorokeDamage => "YorokeDamage",
             MobStateId::SwaySkill => "SwaySkill",
+            MobStateId::SwayGks => "SwayGks",
+            MobStateId::SwayFok => "SwayFok",
+            MobStateId::SwayAvater => "SwayAvater",
             MobStateId::FloatDown => "FloatDown",
             MobStateId::BlowDown => "BlowDown",
             MobStateId::SpinDown => "SpinDown",
@@ -263,6 +271,13 @@ pub mod cmn {
         [0x2fe, 0x300],
         [0x2fd, 0x2ff],
     ];
+    /// The same for the dodges that cost stamina.
+    pub const SWAY: [[i32; 2]; 4] = [
+        [0x302, 0x303],
+        [0x304, 0x305],
+        [0x303, 0x305],
+        [0x302, 0x304],
+    ];
     pub const RISE: i32 = 0x15;
     pub const FALL: i32 = 0x17;
     /// `g_actionTableNormal` (0x141487bd0): the jump actions, by
@@ -403,7 +418,7 @@ const RISE_HOVER_ALT: f32 = 1.0;
 /// `Mob` vf58 (0x1400c6120, `Mob::IsBusy` in the decomp): whether a BCM
 /// entry's `+0x1c` mask lets it start from mob state `state` playing share
 /// action `action`. Any matching bit is enough; 0 allows every state.
-/// Damage (0x10) and the bits from 0x1000 up are not modeled and never
+/// Damage (0x10) and the bits from 0x2000 up are not modeled and never
 /// match. The Idle bit also holds in an open movement cancel window, which
 /// the caller checks.
 pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool {
@@ -443,6 +458,9 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
         return true;
     }
     if bits & 0x80 != 0 && state == 0x15 {
+        return true;
+    }
+    if bits & 0x1000 != 0 && (0x302..=0x305).contains(&action) {
         return true;
     }
     if state == MobStateId::Jump as i32 {
@@ -679,6 +697,8 @@ pub struct MobShareState {
     free_run: bool,
     /// Run `m_sinceTurn48`, seconds.
     since_turn: f32,
+    /// The dodge took the last of the stamina.
+    pub(crate) sway_exhausts: bool,
     /// Fw `m_hoverTiltTimer28`, seconds.
     hover_timer: f32,
     /// BoostDash `m_dashDir30`.
@@ -755,6 +775,7 @@ impl Default for MobShareState {
             falling: false,
             free_run: false,
             since_turn: 0.0,
+            sway_exhausts: false,
             hover_timer: 0.0,
             dash_dir: Vec3::ZERO,
             entry_action: -1,
@@ -808,6 +829,7 @@ impl Checksum for MobShareState {
             falling,
             free_run,
             since_turn,
+            sway_exhausts,
             hover_timer,
             dash_dir,
             entry_action,
@@ -828,6 +850,7 @@ impl Checksum for MobShareState {
         falling.checksum(h);
         free_run.checksum(h);
         since_turn.checksum(h);
+        sway_exhausts.checksum(h);
         hover_timer.checksum(h);
         dash_dir.checksum(h);
         entry_action.checksum(h);
@@ -1499,7 +1522,10 @@ impl Fighter {
             MobStateId::GuardBreak => self.guard_break_enter(),
             MobStateId::YorokeDamage => self.yoroke_damage_enter(),
             // Fighter::dodge picks the action.
-            MobStateId::SwaySkill => {}
+            MobStateId::SwaySkill
+            | MobStateId::SwayGks
+            | MobStateId::SwayFok
+            | MobStateId::SwayAvater => {}
             MobStateId::FloatDown => self.float_down_enter(),
             MobStateId::BlowDown => self.blow_down_enter(),
             MobStateId::SpinDown => self.spin_down_enter(),
@@ -1548,6 +1574,9 @@ impl Fighter {
             MobStateId::GuardBreak => self.guard_break_update(),
             MobStateId::YorokeDamage => self.yoroke_damage_update(),
             MobStateId::SwaySkill => self.sway_skill_update(),
+            MobStateId::SwayGks | MobStateId::SwayFok | MobStateId::SwayAvater => {
+                self.sway_update()
+            }
             MobStateId::FloatDown => self.float_down_update(dt),
             MobStateId::BlowDown => self.blow_down_update(dt),
             MobStateId::SpinDown => self.spin_down_update(dt),
@@ -3604,6 +3633,13 @@ mod tests {
         );
         let quad = quad.map(|t| (t, layer, material));
         Terrain::Mesh(crate::stage_mesh::StageMesh::with_materials(quad).unwrap())
+    }
+
+    #[test]
+    fn some_commands_only_follow_a_dodge() {
+        let sway = MobStateId::SwayAvater as i32;
+        assert!(activator_state_allows(0x1000, sway, cmn::SWAY[0][0]));
+        assert!(!activator_state_allows(0x1000, 1, 0));
     }
 
     #[test]

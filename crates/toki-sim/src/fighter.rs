@@ -255,6 +255,7 @@ pub(crate) struct FighterMobView<'a> {
     form: Option<&'a Form>,
     /// Neither attacks nor skills nor boost dashes (`Mob +0x78`).
     is_barred: bool,
+    is_swaying: bool,
     awoken_sealed: bool,
     /// [`crate::BacSet::created`].
     created: Option<i32>,
@@ -345,6 +346,9 @@ impl CommandMob for FighterMobView<'_> {
         // or need a quest's marker as the target (0x20). Neither exists here.
         // Only created characters have them, in their own list.
         if resolved.extra_flags & 0x30 != 0 {
+            return false;
+        }
+        if resolved.receiver_type == 5 && self.is_swaying {
             return false;
         }
         // Attacks with a partner, which a 1v1 never has (Guard + Heavy).
@@ -659,6 +663,7 @@ impl Fighter {
             shooting: &self.shooting,
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
+            is_swaying: self.is_swaying(),
             awoken_sealed: self.statuses.is_sealed(),
             created: self.mob_action.bac().created,
             forbidden: self.statuses.forbidden(),
@@ -766,6 +771,7 @@ impl Fighter {
             shooting: &self.shooting,
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
+            is_swaying: self.is_swaying(),
             awoken_sealed: self.statuses.is_sealed(),
             created: self.mob_action.bac().created,
             forbidden: self.statuses.forbidden(),

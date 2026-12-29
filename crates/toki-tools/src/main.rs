@@ -27,10 +27,10 @@
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
 //! toki-cpk holds [WORD [distance]]
-//! toki-cpk souls
+//! toki-cpk souls [NUMBER]
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
-//! toki-cpk functions <CODE>...
+//! toki-cpk functions <CODE | path.bac>...
 //! toki-cpk sounds [bank]
 //! toki-cpk ems <path.ems> [node [frame]]
 //! toki-cpk effects <path.eepk> [effect_id]...
@@ -49,6 +49,7 @@ use toki_formats::ai::{
     AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRule, AiRules, AiSettings, COMMON_RULES_PATH,
     COMMON_SECTION,
 };
+use toki_formats::avatar::Race;
 use toki_formats::bcs::Bcs;
 use toki_formats::bsa::BsaFile;
 use toki_formats::camera::{
@@ -67,8 +68,8 @@ use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
-    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset,
-    SkillNames, SkillOwner,
+    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, FormSkillSet, OtherSkills, SLOT_COUNT,
+    SkillAsset, SkillNames, SkillOwner,
 };
 use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
@@ -734,7 +735,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
         Some("holds") => report_holds(&mut cpk, &cpk_path, &args[1..])?,
-        Some("souls") => report_souls(&mut cpk, &cpk_path)?,
+        Some("souls") => match args.get(1) {
+            Some(number) => {
+                let idb = cpk.read(SUPER_SOUL_PATH)?;
+                let soul = SuperSoul::parse(&idb, number.parse()?, |_| None)?;
+                println!("{soul:#?}");
+            }
+            None => report_souls(&mut cpk, &cpk_path)?,
+        },
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("functions") => report_functions(&mut cpk, &args[1..])?,
@@ -1987,6 +1995,7 @@ camera instead, whose direction is printed after \"camera\", and the movement's 
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
 TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
 TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.
+TOKI_HEALTH=20 starts it with 20% of its health. Codes of races, such as NMC, have the trait of theirs.
 TOKI_FOE_SOUL=58 gives the target one.";
 
 /// The stats of a character's first costume, and the settings of a battle.
@@ -2032,6 +2041,17 @@ fn load_skills(
     costume: u32,
     others: &OtherSkills,
 ) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
+    load_skill_set(cpk, code, costume, 0, others)
+}
+
+/// The skills of one of the costume's sets, by slot.
+fn load_skill_set(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    costume: u32,
+    preset: i16,
+    others: &OtherSkills,
+) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
     let mut skills = Default::default();
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
     let cms = cpk.read(CHARA_MODEL_PATH)?;
@@ -2040,6 +2060,7 @@ fn load_skills(
         return Ok(skills);
     };
     let owner = SkillOwner {
+        preset,
         others,
         ..SkillOwner::new(model.id, code, costume, &bcs)
     };
@@ -2074,6 +2095,10 @@ fn report_functions(
     )];
     let cms = cpk.read(CHARA_MODEL_PATH)?;
     for code in codes {
+        if code.ends_with(".bac") {
+            files.push((code.clone(), BacFile::parse(&cpk.read(code)?)?));
+            continue;
+        }
         let path = CharaFiles::find(&cms, code).bac;
         files.push((code.clone(), BacFile::parse(&cpk.read(&path)?)?));
         for skill in load_skills(cpk, code, 0, &OtherSkills::NONE)?
@@ -2600,7 +2625,10 @@ fn load_fighter(
         let model = chara_model_spec(&cms, &code)?.ok_or("no such character")?;
         // Without a skill set it keeps the skills of the user.
         let skills = match form.skill_set {
-            Some(_) => load_skills(cpk, &code, form.part_set, &OtherSkills::NONE)?,
+            Some(FormSkillSet::Other(set)) => {
+                load_skill_set(cpk, &code, form.part_set, set, &OtherSkills::NONE)?
+            }
+            Some(FormSkillSet::User(set)) => load_skill_set(cpk, user, 0, set, &OtherSkills::NONE)?,
             None => load_skills(cpk, user, 0, &others)?,
         };
         let (bcm, bac) = load_moves(cpk, &code, skills)?;
@@ -2897,11 +2925,23 @@ fn report_moves(
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
+    let mut soul = |number| {
+        let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number, |_| None)?;
+        Ok::<_, Box<dyn std::error::Error>>(soul.ok_or("no such Super Soul")?)
+    };
+    // The codes of the races stand for created characters.
+    let race = Race::ALL.into_iter().find(|race| race.code() == code);
+    let race = race.map(|race| soul(race.trait_item())).transpose()?;
     for (i, name) in ["TOKI_SUPER_SOUL", "TOKI_FOE_SOUL"].into_iter().enumerate() {
-        if let Ok(number) = std::env::var(name) {
-            let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number.parse()?, |_| None)?;
-            world.fighters[i].set_super_soul(Arc::new(soul.ok_or("no such Super Soul")?));
-        }
+        let own = match std::env::var(name) {
+            Ok(number) => Some(Arc::new(soul(number.parse()?)?)),
+            Err(_) => None,
+        };
+        world.fighters[i].set_souls(own, race.as_ref());
+    }
+    if let Ok(percent) = std::env::var("TOKI_HEALTH") {
+        let f = &mut world.fighters[0];
+        f.health = f.max_health * percent.parse::<f32>()? / 100.0;
     }
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;

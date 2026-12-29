@@ -458,6 +458,15 @@ pub struct ShotHit {
     pub bank: Arc<ShotBank>,
     /// Attack value of its fighter when it started.
     pub attack: f32,
+    /// `BsaHit::power` of the item that hit.
+    pub power: i16,
+}
+
+impl HitResult {
+    /// From a basic attack or a ki blast, not from another skill.
+    pub(crate) fn is_basic(&self) -> bool {
+        !(0..=6).contains(&self.skill_slot) && self.skill_slot != 8
+    }
 }
 
 /// One volume of a fighter's body: a capsule, or a sphere if `a == b`.
@@ -845,6 +854,7 @@ impl BattleWorld {
                         id: shot.id,
                         bank: Arc::clone(&shot.bank),
                         attack: shot.attack,
+                        power: item.power,
                     }),
                 });
             }
@@ -1078,10 +1088,12 @@ impl Checksum for HitResult {
             id: _,
             bank,
             attack,
+            power,
         }) = shot
         {
             bank.checksum(h);
             attack.checksum(h);
+            power.checksum(h);
         }
     }
 }
