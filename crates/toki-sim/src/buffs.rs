@@ -701,8 +701,8 @@ mod tests {
         let mut w = world();
         use_super(&mut w, 0);
         assert!(!attack(&mut w, STAMINA_BREAK).1);
-        assert!(w.fighters[1].reacts_to(damage_type::GRAB));
-        assert!(!w.fighters[1].reacts_to(damage_type::NORMAL));
+        assert!(w.fighters[1].reacts_to(damage_type::GRAB, 0));
+        assert!(!w.fighters[1].reacts_to(damage_type::NORMAL, 0));
     }
 
     #[test]

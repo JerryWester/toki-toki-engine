@@ -177,7 +177,7 @@ impl BattleWorld {
             .resolved_hits
             .iter()
             .any(|r| r.victim == victim && f.damage.last_bdm_type >= code);
-        if invincible || outdone || f.damage.ignores(code) || !f.reacts_to(code) {
+        if invincible || outdone || f.damage.ignores(code) || !f.reacts_to(code, 0) {
             return true;
         }
         f.damage.hit_dir = way.normalize_or_zero();
