@@ -25,10 +25,11 @@ impl Step {
     /// What happens to the battle before the step.
     pub fn begin(&self, world: &mut BattleWorld) {
         let target = world.fighters[1].position;
-        let fighter = &mut world.fighters[0];
         if self.full {
-            fighter.ki = fighter.max_ki;
+            let mover = &mut world.fighters[usize::from(self.by_foe)];
+            mover.ki = mover.max_ki;
         }
+        let fighter = &mut world.fighters[0];
         if self.away {
             let mut way = fighter.position - target;
             way.y = 0.0;
