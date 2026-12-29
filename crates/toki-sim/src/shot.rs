@@ -140,13 +140,24 @@ pub(crate) struct ShotRequest {
     pub is_charged: bool,
 }
 
+/// Has shots run at another speed, which their entries can wait for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShotTime {
+    /// Category and id of their file, all of them without it.
+    pub bank: Option<(i32, i32)>,
+    pub scale: f32,
+    pub duration: f32,
+    /// Only the shots that wait for the largest speed.
+    pub by_speed: bool,
+}
+
 /// What a fighter keeps about its shots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Shooting {
     /// Shots to start; taken within the tick.
     pub requests: Vec<ShotRequest>,
     /// What the action asks of its shots; taken within the tick.
-    times: Vec<TimeChange>,
+    pub times: Vec<ShotTime>,
     /// Skill slots whose hits landed or were held off since the action began
     /// (`Mob +0x1d40`).
     pub links: Vec<i32>,
@@ -391,15 +402,9 @@ pub struct Shot {
 }
 
 /// What a shot or its fighter's action asks of the shots.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TimeChange {
+struct TimeChange {
     owner: usize,
-    category: i32,
-    id: i32,
-    scale: f32,
-    duration: f32,
-    /// Only the shots that wait for the largest speed.
-    by_speed: bool,
+    time: ShotTime,
 }
 
 /// What the shots see of the battle while they run.
@@ -1488,11 +1493,12 @@ impl Shot {
                     {
                         scene.times.push(TimeChange {
                             owner: self.owner,
-                            category: t.category,
-                            id: t.id,
-                            scale: t.scale,
-                            duration: t.duration,
-                            by_speed: t.mode >= 1,
+                            time: ShotTime {
+                                bank: Some((t.category, t.id)),
+                                scale: t.scale,
+                                duration: t.duration,
+                                by_speed: t.mode >= 1,
+                            },
                         });
                     }
                 }
@@ -1877,20 +1883,6 @@ impl Fighter {
         });
     }
 
-    /// BAC type 0x0f, function 0x26 (`MobAction::vf21`): tells the fighter's
-    /// shots of a skill to go on, by a number that their conditions wait for.
-    pub(crate) fn request_shot_time(&mut self, params: &[f32; 5]) {
-        let [scale, category, id, by_speed, duration] = *params;
-        self.shooting.times.push(TimeChange {
-            owner: 0, // filled in by `update_shots`
-            category: category as i32,
-            id: id as i32,
-            scale,
-            duration,
-            by_speed: by_speed >= 1.0,
-        });
-    }
-
     /// `Mob::GetCenterPos`: the chest.
     pub fn center(&self) -> Vec3 {
         if self.mob_action.slot_transform(SLOT_CHEST).is_some() {
@@ -1913,12 +1905,11 @@ impl BattleWorld {
         self.shot_events.clear();
         self.shot_sounds.clear();
         for owner in 0..self.fighters.len() {
+            for time in std::mem::take(&mut self.fighters[owner].shooting.times) {
+                TimeChange { owner, time }.apply(&mut self.shots);
+            }
             for request in std::mem::take(&mut self.fighters[owner].shooting.requests) {
                 self.start_shots(owner, &request);
-            }
-            for change in std::mem::take(&mut self.fighters[owner].shooting.times) {
-                let change = TimeChange { owner, ..change };
-                change.apply(&mut self.shots);
             }
         }
         let mut shots = std::mem::take(&mut self.shots);
@@ -2159,20 +2150,26 @@ impl BattleWorld {
 impl TimeChange {
     /// `Shot::Runtime::SetTimeScale` and `SetSpeedScale`.
     fn apply(&self, shots: &mut [Shot]) {
-        let item = BacProjectile {
-            category: self.category as i8,
-            skill_id: self.id,
+        let ShotTime {
+            bank,
+            scale,
+            duration,
+            by_speed,
+        } = self.time;
+        let item = bank.map(|(category, skill_id)| BacProjectile {
+            category: category as i8,
+            skill_id,
             ..Default::default()
-        };
-        let mine = |s: &Shot| s.owner == self.owner && s.bank.has(&item);
+        });
+        let mine = |s: &Shot| s.owner == self.owner && item.as_ref().is_none_or(|i| s.bank.has(i));
         let best = shots
             .iter()
             .filter(|s| mine(s))
-            .map(|s| s.speed_metric(self.scale))
+            .map(|s| s.speed_metric(scale))
             .fold(0.0, f32::max);
         for s in shots.iter_mut().filter(|s| mine(s)) {
-            if !self.by_speed || s.speed_metric(self.scale) == best {
-                s.set_time_scale(self.scale, self.duration);
+            if !by_speed || s.speed_metric(scale) == best {
+                s.set_time_scale(scale, duration);
             }
         }
     }
@@ -2182,7 +2179,8 @@ impl Checksum for Shooting {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             requests,
-            times: _, // empty between ticks
+            // Always taken by now.
+            times: _,
             links,
             live,
             near,
@@ -2411,7 +2409,8 @@ impl Checksum for Shot {
 #[cfg(test)]
 mod tests {
     use crate::StageMesh;
-    use toki_formats::bac::{BacFile, BacHitbox, BacTypeItems};
+    use toki_formats::bac::{BacFile, BacFunction, BacHitbox, BacItemHeader, BacTypeItems};
+    use toki_formats::bsa::{BsaCondition, BsaFrames, Timed};
 
     use super::*;
     use crate::hit::{BdmBank, item_flags};
@@ -2506,42 +2505,6 @@ mod tests {
     }
 
     #[test]
-    fn an_action_tells_its_shots_to_go_on() {
-        let mut set = demo_bac_set();
-        let mut bank = (**set.common_shots.as_ref().unwrap()).clone();
-        let ball = bank.bsa.entries[demo_shot::BALL].as_mut().unwrap();
-        let waits = toki_formats::bsa::Timed {
-            frames: (ball.sections.iter())
-                .find_map(|s| match s {
-                    BsaItems::Hit(v) => Some(v[0].frames),
-                    _ => None,
-                })
-                .unwrap(),
-            item: BsaCondition {
-                kind: 5,
-                flags: condition_flags::EXACT_SPEED,
-                next: demo_shot::BLAST as i16,
-                frame: 0,
-                value: 1.0,
-                metric: 0.0,
-            },
-        };
-        ball.sections.push(BsaItems::Condition(vec![waits]));
-        set.common_shots = Some(Arc::new(bank));
-        let mut w = duel(30.0, [set, demo_bac_set()]);
-        act(&mut w, 0, BALL);
-        until(&mut w, |w| !w.shots.is_empty());
-        let common = f32::from(BacProjectile::COMMON);
-        // Not the number that the ball waits for.
-        w.fighters[0].request_shot_time(&[2.0, common, 0.0, 0.0, 0.0]);
-        ticks(&mut w, 1);
-        assert_eq!(w.shots[0].entry, demo_shot::BALL);
-        w.fighters[0].request_shot_time(&[1.0, common, 0.0, 0.0, 0.0]);
-        ticks(&mut w, 1);
-        assert_eq!(w.shots[0].entry, demo_shot::BLAST);
-    }
-
-    #[test]
     fn homing_follows_a_target_that_moves_aside() {
         let mut w = duel(20.0, [demo_bac_set(), demo_bac_set()]);
         act(&mut w, 0, BALL);
@@ -2569,6 +2532,69 @@ mod tests {
         }
         // First, next and last hit of four.
         assert_eq!(ids, [50, 51, 51, 52]);
+    }
+
+    /// Final Shine Attack and others: functions 0x26 and 0x10 of the action
+    /// tell the beam to go on with another entry.
+    #[test]
+    fn an_action_sends_its_beam_on_to_another_entry() {
+        const FROM: i16 = 25;
+        let common = f32::from(BacProjectile::COMMON);
+        for (func_type, params, changes) in [
+            (0x26, [2.0, common, 0.0, 0.0, 0.0], true),
+            (0x26, [2.0, 6.0, 170.0, 0.0, 0.0], false),
+            (0x26, [3.0, common, 0.0, 0.0, 0.0], false),
+            (0x10, [2.0, 0.0, 0.0, 0.0, 0.0], true),
+        ] {
+            let mut bac = demo_bac();
+            let hdr = BacItemHeader {
+                start_time: FROM,
+                duration: 1,
+                unk04: 0,
+                cond_flags: 0,
+            };
+            bac.entries[BEAM]
+                .types
+                .push(BacTypeItems::Function(vec![BacFunction {
+                    hdr,
+                    func_type,
+                    unk0a: 0,
+                    params,
+                }]));
+            let mut bsa = demo_bsa();
+            let held = BsaCondition {
+                kind: 5,
+                flags: 8,
+                next: demo_shot::BLAST as i16,
+                frame: 0,
+                value: 2.0,
+                metric: 0.0,
+            };
+            bsa.entries[demo_shot::BEAM]
+                .as_mut()
+                .unwrap()
+                .sections
+                .push(BsaItems::Condition(vec![Timed {
+                    frames: BsaFrames { first: 0, last: 50 },
+                    item: held,
+                }]));
+            let mut set = demo_bac_set();
+            set.slots[slot::CHARA] = Some(bac);
+            set.set_common_shots(bsa, set.common_shots.as_ref().unwrap().bdm.clone());
+            let mut w = duel(60.0, [set, demo_bac_set()]);
+            act(&mut w, 0, BEAM);
+            until(&mut w, |w| {
+                w.fighters[0].mob_action.frame() >> 16 == i32::from(FROM) - 1
+            });
+            assert_eq!(w.shots[0].entry, demo_shot::BEAM);
+            ticks(&mut w, 3);
+            let entry = w.shots[0].entry;
+            assert_eq!(
+                entry == demo_shot::BLAST,
+                changes,
+                "{func_type:#x} {params:?}"
+            );
+        }
     }
 
     #[test]
