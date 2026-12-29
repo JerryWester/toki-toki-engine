@@ -12,16 +12,19 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use glam::Vec3;
 use toki_audio::plan::BattleBanks;
 use toki_formats::aur::AurFile;
+use toki_formats::bcm::{BcmEntry, BcmFile};
 use toki_formats::camera::CHARA_MODEL_PATH;
 use toki_formats::chara::CharaAsset;
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::ers::ErsFile;
 use toki_formats::power_up::{self, PowerUps};
-use toki_formats::skill::{CUSTOM_SKILL_PATH, SLOT_COUNT};
+use toki_formats::skill::{AWOKEN_SLOT, CUSTOM_SKILL_PATH, SLOT_COUNT};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::vfx::VfxPackageAsset;
+use toki_sim::command::BcmSlot;
+use toki_sim::input::{PlayerInput, buttons};
 use toki_sim::script::{self, Step};
 use toki_sim::training::{CpuStatus, HealthRule, Refill, TrainingSettings};
 use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT, FlickAssist, PadLayout};
@@ -193,15 +196,29 @@ impl DemonstrationLoader {
 
         let mut ids = [-1; SLOT_COUNT];
         *ids.get_mut(wish.slot).ok_or("no such slot")? = wish.skill;
-        let fighter = with_skills(&wish.user, ids);
-        let (cpk, skills) = (&self.cpk, Some(&self.skills));
-        let def =
-            stage_loader::resolve_fighter(cpk, &self.models, skills, &self.wardrobe, &fighter)
+        let cpk = &self.cpk;
+        let read = |ids| {
+            let fighter = with_skills(&wish.user, ids);
+            let (skills, wardrobe) = (Some(&self.skills), &self.wardrobe);
+            let def = stage_loader::resolve_fighter(cpk, &self.models, skills, wardrobe, &fighter)
                 .ok_or("no such character")?;
-        let files = stage_loader::required_files(cpk, def.skill_paths())?;
-        let mut skilled = user.asset.clone();
-        let file = |path: &str| files.get(path).map(Vec::as_slice);
-        skilled.set_skills(&def, &file).map_err(|e| e.to_string())?;
+            let files = stage_loader::required_files(cpk, def.skill_paths())?;
+            let mut skilled = user.asset.clone();
+            let file = |path: &str| files.get(path).map(Vec::as_slice);
+            skilled.set_skills(&def, &file).map_err(|e| e.to_string())?;
+            Ok::<_, String>(skilled)
+        };
+        let mut skilled = read(ids)?;
+        let commands = |skilled: &CharaAsset| {
+            let skill = skilled.skills.get(wish.slot)?.as_ref()?;
+            skill.bcm.clone()
+        };
+        let commands = commands(&skilled).ok_or("no commands")?;
+        let start = Start::of(&commands);
+        if start.transformed && wish.slot != AWOKEN_SLOT {
+            ids[AWOKEN_SLOT] = AWOKEN;
+            skilled = read(ids)?;
+        }
 
         let shown = [(USER_ID, skilled)];
         let (ers, camera) = (self.ers.as_ref(), self.camera.as_ref());
@@ -229,7 +246,7 @@ impl DemonstrationLoader {
             power_ups: self.power_ups.as_ref(),
         };
         crate::set_up_forms(fighter, &skilled, files);
-        let play = Play::find(&world, wish.slot);
+        let play = Play::find(&world, wish.slot, &commands, &start);
 
         self.uploaded.clone_from(&needed);
         Ok(Loaded {
@@ -298,31 +315,174 @@ pub struct Play {
     at: (usize, u32),
     /// The number of the way in which the skill is used.
     pub way: usize,
+    /// Ticks of the transformation that comes first, if there has to be one.
+    transforming: Option<u32>,
+    slot: usize,
+    /// What is pressed whenever a command waits for it, and for how many ticks
+    /// one has.
+    answer: Option<Answer>,
+    waiting: u32,
     view: SideView,
 }
 
-impl Play {
-    /// Tries the ways to use a skill until one hits the opponent. Skills that
-    /// never do are used in the first way.
-    fn find(world: &BattleWorld, slot: usize) -> Self {
-        let ways = 0..WAYS.len();
-        let mut plays = ways.map(|way| Self::new(world.clone(), slot, way));
-        let first = Self::new(world.clone(), slot, 0);
-        plays.find(|play| play.clone().hits()).unwrap_or(first)
+/// What has to be so for a skill to start. This is what all of its first
+/// commands ask for (`Mob::vf57`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Start {
+    /// The most health that the user may have, in points or as a share.
+    health: Option<Health>,
+    /// The opponent has little health left.
+    foe_is_weak: bool,
+    /// The user's awoken skill is active.
+    transformed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Health {
+    Points(f32),
+    Share(f32),
+}
+
+impl Start {
+    fn of(skill: &BcmFile) -> Self {
+        const NOT_TRANSFORMED: u32 = 0x80;
+        const TRANSFORMED: u32 = 0x100;
+        const FOE_IS_WEAK: u32 = 0x2000_0000;
+        let all = |asks: &dyn Fn(&BcmEntry) -> bool| {
+            let mut commands = skill.children_of(0).peekable();
+            commands.peek().is_some() && commands.all(asks)
+        };
+        let flag = |flag| all(&|c| c.cancel_flags & flag != 0);
+        let limits = |c: &BcmEntry| match (c.health_limit(), c.health_rate()) {
+            (points, _) if points < 0 => Some(Health::Points(f32::from(-points))),
+            (0, share) if share < 0.0 => Some(Health::Share(-share)),
+            _ => None,
+        };
+        let is_limited = all(&|c| limits(c).is_some());
+        let health = skill.children_of(0).find_map(limits);
+        Self {
+            health: health.filter(|_| is_limited),
+            foe_is_weak: flag(FOE_IS_WEAK),
+            transformed: flag(TRANSFORMED) && !flag(NOT_TRANSFORMED),
+        }
+    }
+}
+
+/// A button that a skill waits for once it has begun.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Answer {
+    /// As the commands name it.
+    mask: u32,
+    /// As it is pressed.
+    buttons: u32,
+}
+
+impl Answer {
+    /// Condition of commands that go on with the skill's shots under way.
+    const SHOTS_LIVE: u32 = 0x100_0000;
+
+    /// All that the skill's commands wait for.
+    fn all(skill: &BcmFile, slot: usize) -> Vec<Self> {
+        let step = script::parse(&format!("1:{}", BUTTONS[slot])).expect("a right script");
+        let own = step[0].input.buttons;
+        let face = own & (buttons::LIGHT | buttons::HEAVY | buttons::KIBLAST | buttons::JUMP);
+        let first: Vec<_> = skill.children_of(0).collect();
+        let mut found: Vec<Self> = Vec::new();
+        for command in skill.entries.iter().skip(1) {
+            let is_first = first.iter().any(|c| std::ptr::eq(*c, command));
+            let mask = command.button_mask;
+            if (is_first && command.cancel_flags & Self::SHOTS_LIVE == 0)
+                || mask == 0
+                || found.iter().any(|a| a.mask == mask)
+            {
+                continue;
+            }
+            let buttons = match mask {
+                buttons::ACTIVE_FACE => face,
+                _ if mask & !buttons::PAD_MASK == 0 => mask,
+                _ => own,
+            };
+            found.push(Self { mask, buttons });
+        }
+        found
     }
 
-    /// Runs the battle until the skill hits the opponent. Returns false once
-    /// nothing happens any more.
-    fn hits(&mut self) -> bool {
+    /// Whether a command waits for it now.
+    fn is_wanted(&self, world: &BattleWorld, slot: usize) -> bool {
+        let user = &world.fighters[USER_ID as usize];
+        let slot = BcmSlot::Skill(slot as u8);
+        let Some(skill) = user.command.bcm().file(slot) else {
+            return false;
+        };
+        let node = user.command.current_node().filter(|n| n.slot == slot);
+        let is_running = user.mob_action.is_active() && user.mob_action.active_skill_slot() >= 0;
+        let next = node.filter(|_| is_running);
+        let mut next = next.into_iter().flat_map(|n| skill.children_of(n.index));
+        let has_shots = world.shots.iter().any(|s| s.owner == USER_ID as usize);
+        let mut first = skill.children_of(0);
+        next.any(|c| c.button_mask == self.mask)
+            || has_shots
+                && first
+                    .any(|c| c.button_mask == self.mask && c.cancel_flags & Self::SHOTS_LIVE != 0)
+    }
+}
+
+/// What a way to use a skill leads to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outcome {
+    Hits,
+    /// It holds off an attack, as counters, dodges and barriers do.
+    Catches,
+    Nothing,
+}
+
+impl Play {
+    /// Tries the ways to use a skill until one hits the opponent. For a skill
+    /// that never does this is one in which it holds off an attack, or the first.
+    fn find(world: &BattleWorld, slot: usize, skill: &BcmFile, start: &Start) -> Self {
+        let answers = Answer::all(skill, slot).into_iter();
+        let answered = answers.flat_map(|a| ANSWERED.map(|way| (way, Some(a))));
+        let ways = WAYS.map(|way| (way, None)).into_iter().chain(answered);
+        let mut plays = ways.enumerate().map(|(number, (way, answer))| Self {
+            way: number,
+            answer,
+            ..Self::new(world.clone(), slot, way, start)
+        });
+        let first = plays.next().expect("a way");
+        let (mut hits, mut catches) = (None, None);
+        for play in std::iter::once(first.clone()).chain(plays) {
+            match play.clone().outcome() {
+                Outcome::Hits => {
+                    hits = Some(play);
+                    break;
+                }
+                Outcome::Catches => catches = catches.or(Some(play)),
+                Outcome::Nothing => {}
+            }
+        }
+        hits.or(catches).unwrap_or(first)
+    }
+
+    /// Runs the battle until the skill hits the opponent, or nothing happens
+    /// any more.
+    fn outcome(&mut self) -> Outcome {
         let mut idle = 0;
+        let (mut counters, mut catches) = (false, false);
         for _ in 0..LONGEST {
             self.tick();
             let mut hits = self.world.resolved_hits.iter();
             if hits.any(|hit| hit.victim == FOE_ID as usize) {
-                return true;
+                return Outcome::Hits;
             }
             let user = &self.world.fighters[USER_ID as usize];
-            let is_busy = self.at.0 < self.script.len()
+            let is_using = user.mob_action.active_skill_slot() == self.slot as i32;
+            let mut hits = self.world.resolved_hits.iter();
+            catches |= counters && user.damage.hit_held_off
+                || is_using && hits.any(|h| h.victim == USER_ID as usize && h.guarded)
+                || self.world.shots.iter().any(|shot| shot.is_absorbed());
+            counters = user.is_countering();
+            let is_busy = self.transforming.is_some()
+                || self.at.0 < self.script.len()
                 || user.mob_action.is_active()
                 || !self.world.shots.is_empty();
             idle = if is_busy { 0 } else { idle + 1 };
@@ -330,14 +490,23 @@ impl Play {
                 break;
             }
         }
-        false
+        match catches {
+            true => Outcome::Catches,
+            false => Outcome::Nothing,
+        }
     }
 
-    fn new(mut world: BattleWorld, slot: usize, way: usize) -> Self {
-        let (distance, script) = WAYS[way];
+    fn new(mut world: BattleWorld, slot: usize, way: Way, start: &Start) -> Self {
+        /// Of the health that a skill allows its user, and of the opponent's.
+        const LITTLE: f32 = 0.8;
+        const WEAK: f32 = 0.2;
+        let (distance, script) = way;
         let script = script.replace("SKILL", BUTTONS[slot]);
         world.set_training(TrainingSettings {
-            health: HealthRule::Refill(Refill::Unlimited),
+            health: HealthRule::Refill(match start.health.is_some() || start.foe_is_weak {
+                true => Refill::Normal,
+                false => Refill::Unlimited,
+            }),
             stamina: Refill::Unlimited,
             ki: Refill::Unlimited,
             cpu: CpuStatus::Standing,
@@ -347,6 +516,14 @@ impl Play {
             unreachable!("a battle of two");
         };
         user.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+        user.health = match start.health {
+            Some(Health::Points(most)) => (most * LITTLE).min(user.max_health),
+            Some(Health::Share(most)) => user.max_health * most * LITTLE,
+            None => user.health,
+        };
+        if start.foe_is_weak {
+            foe.health = foe.max_health * WEAK;
+        }
         let ahead = (foe.position - user.position).with_y(0.0);
         let ahead = ahead.normalize_or(Vec3::X);
         let middle = (user.position + foe.position) / 2.0;
@@ -360,13 +537,22 @@ impl Play {
             view: SideView::new(&world, ahead),
             script: script::parse(&script).expect("a script that is right"),
             at: (0, 0),
-            way,
+            way: 0,
+            transforming: start.transformed.then_some(0),
+            slot,
+            answer: None,
+            waiting: 0,
             world,
         }
     }
 
     /// Runs a tick of the battle.
     pub fn tick(&mut self) {
+        if let Some(ticks) = self.transforming {
+            self.transform(ticks);
+            self.view.follow(&self.world);
+            return;
+        }
         match self.script.get(self.at.0).copied() {
             Some(step) => {
                 if self.at.1 == 0 {
@@ -385,9 +571,33 @@ impl Play {
                     self.at = (self.at.0 + 1, 0);
                 }
             }
-            None => self.world.step(&[]),
+            None => {
+                let answer = self.answer.filter(|a| a.is_wanted(&self.world, self.slot));
+                self.waiting = answer.map_or(0, |_| self.waiting + 1);
+                let is_pressed = self.waiting % (PRESSED + RELEASED) >= RELEASED;
+                let buttons = answer.filter(|_| is_pressed).map_or(0, |a| a.buttons);
+                self.world.step(&[PlayerInput {
+                    buttons,
+                    ..Default::default()
+                }]);
+            }
         }
         self.view.follow(&self.world);
+    }
+
+    /// Uses the awoken skill, and waits until the user can move again.
+    fn transform(&mut self, ticks: u32) {
+        const PRESSED: std::ops::Range<u32> = 25..33;
+        const LONGEST: u32 = 400;
+        let mut input = PlayerInput::default();
+        if PRESSED.contains(&ticks) {
+            input.buttons = buttons::SKILL_MOD | buttons::ULT_MOD | buttons::KIBLAST;
+        }
+        self.world.step(&[input]);
+        let user = &self.world.fighters[USER_ID as usize];
+        let is_busy = user.mob_action.is_active() && user.mob_action.active_skill_slot() >= 0;
+        let is_over = user.form().is_some() && !is_busy;
+        self.transforming = Some(ticks + 1).filter(|t| !is_over && *t < LONGEST);
     }
 
     pub fn camera(&self) -> &BattleCamera {
@@ -395,6 +605,9 @@ impl Play {
     }
 }
 
+/// An awoken skill that every race can use ("Potential Unleashed"), for skills
+/// that only work while one is active.
+const AWOKEN: i16 = 25006;
 /// The slot of ki blasts.
 const KI_BLAST_SLOT: usize = 7;
 
@@ -408,9 +621,18 @@ const LONGEST: u32 = 900;
 /// Ticks without anything after which it is over.
 const IDLE: u32 = 60;
 
-/// The ways to use a skill: how many metres the fighters are apart, and what
-/// they do ([`script`]).
-const WAYS: [(f32, &str); 10] = [
+/// How long an [`Answer`] is held, and the pause before the next one.
+const PRESSED: u32 = 8;
+const RELEASED: u32 = 4;
+
+/// How many metres the fighters are apart, and what they do ([`script`]).
+type Way = (f32, &'static str);
+
+/// The ways to use a skill that waits for an [`Answer`].
+const ANSWERED: [Way; 2] = [(6.0, "25 8:SKILL"), (2.0, "25 8:SKILL")];
+
+/// The ways to use a skill.
+const WAYS: [Way; 10] = [
     (6.0, "25 20:SKILL"),
     // Those that only reach a little.
     (2.0, "25 20:SKILL"),
@@ -645,5 +867,84 @@ impl Loaded {
             shader_store::save(blob);
         }
         self.play
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command: its button, conditions, share of health, next and first
+    /// follow-up.
+    type Command = (u32, u32, f32, Option<usize>, Option<usize>);
+
+    fn skill(commands: &[Command]) -> BcmFile {
+        const HEAD: usize = 0x10;
+        const SIZE: usize = 0x70;
+        let place = |index: Option<usize>| index.map_or(0, |i| (HEAD + i * SIZE) as u32);
+        let mut file = b"#BCM".to_vec();
+        file.extend([0; 4]);
+        file.extend((commands.len() as u32).to_le_bytes());
+        file.extend((HEAD as u32).to_le_bytes());
+        for &(button, conditions, health, next, child) in commands {
+            let mut entry = [0; SIZE];
+            let mut put = |at: usize, value: u32| {
+                entry[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            };
+            put(0x8, button);
+            put(0x18, conditions);
+            put(0x30, place(next));
+            put(0x34, place(child));
+            put(0x60, health.to_bits());
+            file.extend(entry);
+        }
+        BcmFile::parse(&file).expect("a file that is right")
+    }
+
+    const ROOT: Command = (0, 0, 0.0, None, Some(1));
+
+    #[test]
+    fn a_skill_says_what_it_needs_to_start() {
+        let start = |commands: &[Command]| Start::of(&skill(commands));
+        let plain = (buttons::SUPER1, 0xc00, 0.0, None, None);
+        assert_eq!(start(&[ROOT, plain]), Start::default());
+        // Both ways to start it ask for little health.
+        let first = (buttons::SUPER1, 0x1010_0c00, -0.25, Some(2), None);
+        let second = (buttons::SUPER1, 0x1000_0c00, -0.25, None, None);
+        let needs = start(&[ROOT, first, second]);
+        assert_eq!(needs.health, Some(Health::Share(0.25)));
+        assert!(!needs.foe_is_weak && !needs.transformed);
+        // One of them doesn't.
+        assert_eq!(start(&[ROOT, first, plain]), Start::default());
+        let weak = start(&[ROOT, (buttons::ULT1, 0x3000_0c00, 0.0, None, None)]);
+        assert!(weak.foe_is_weak);
+        let form = start(&[ROOT, (buttons::ULT1, 0xd00, 0.0, None, None)]);
+        assert!(form.transformed);
+        assert_eq!(start(&[(0, 0, 0.0, None, None)]), Start::default());
+    }
+
+    #[test]
+    fn a_skill_says_which_buttons_it_waits_for() {
+        let commands = [
+            ROOT,
+            // Throws the shots that the second one has made.
+            (buttons::ACTIVE_SUPER, 0x100_0c00, 0.0, Some(2), None),
+            (buttons::SUPER1, 0xc00, 0.0, None, Some(3)),
+            (buttons::ACTIVE_FACE, 0xc00, 0.0, Some(4), None),
+            (0, 0xc00, 0.0, Some(5), None),
+            (buttons::HEAVY, 0xc00, 0.0, Some(6), None),
+            (buttons::HEAVY, 0xc02, 0.0, None, None),
+        ];
+        let answers = Answer::all(&skill(&commands), 0);
+        let own = buttons::SKILL_MOD | buttons::LIGHT;
+        let expected = [
+            (buttons::ACTIVE_SUPER, own),
+            (buttons::ACTIVE_FACE, buttons::LIGHT),
+            (buttons::HEAVY, buttons::HEAVY),
+        ];
+        assert_eq!(
+            answers,
+            expected.map(|(mask, buttons)| Answer { mask, buttons })
+        );
     }
 }
