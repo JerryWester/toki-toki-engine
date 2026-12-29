@@ -299,11 +299,12 @@ mod tests {
 
     use toki_formats::bac::{BacFunction, BacItemHeader, BacTypeItems};
     use toki_formats::chara_stats::HitRates;
-    use toki_formats::power_up::{PowerUp, PowerUps};
+    use toki_formats::power_up::{ALWAYS, ItemEffect, PowerUp, PowerUpItem, PowerUps, effect_kind};
     use toki_formats::skill::Transformation;
 
     use super::*;
     use crate::damage::tests::{build_bdm, combat_world};
+    use crate::fighter::stamina_cost;
     use crate::mob_action::{BacSet, slot};
     use crate::scenario::demo_bac;
     use crate::{BattleWorld, PlayerInput, Simulation};
@@ -453,6 +454,74 @@ mod tests {
         wait(&mut w, 30);
         assert!(w.fighters[0].form().is_some());
         assert!(w.fighters[0].stamina > 0.0);
+    }
+
+    /// An item with one effect.
+    fn item(kind: i32, condition: i32, times: i32, amount: f32) -> Option<PowerUpItem> {
+        let bonus = StatBonus::ZERO;
+        let effect = ItemEffect {
+            kind,
+            condition,
+            times,
+            amount,
+            bonus,
+        };
+        Some(PowerUpItem {
+            id: 203,
+            effects: [Some(effect), None, None],
+        })
+    }
+
+    /// Enters a form whose power-up has `items`.
+    fn enter_with(w: &mut BattleWorld, items: [Option<PowerUpItem>; 2]) {
+        let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+        let mut all = PowerUps::clone(set.power_ups.as_ref().unwrap());
+        all.rows[0].items = items;
+        set.power_ups = Some(Arc::new(all));
+        w.fighters[0].mob_action.set_bac(Arc::new(set));
+        enter(w, 0, 0);
+    }
+
+    #[test]
+    fn items_drain_until_the_form_ends_and_never_ko() {
+        let mut w = world(0);
+        let drain = item(effect_kind::HEALTH, ALWAYS, -1, -0.5);
+        let once = item(effect_kind::KI, ALWAYS, 1, 20.0);
+        let once = once.map(|i| PowerUpItem { id: 204, ..i });
+        enter_with(&mut w, [drain, once]);
+        w.fighters[0].health = 100.0;
+        w.fighters[0].ki = 0.0;
+        wait(&mut w, 10);
+        assert_eq!((w.fighters[0].health, w.fighters[0].ki), (95.0, 20.0));
+        w.fighters[0].health = 2.0;
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, 1.0);
+        w.fighters[0].health = 50.0;
+        w.fighters[0].revert_form();
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, 50.0);
+
+        // One that waits for something else does nothing.
+        enter_with(&mut w, [item(effect_kind::HEALTH, 138, -1, -0.5), None]);
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, 50.0);
+    }
+
+    #[test]
+    fn commands_cost_less_stamina_except_evasive_skills() {
+        let mut w = world(0);
+        enter_with(
+            &mut w,
+            [item(effect_kind::STAMINA_COST, ALWAYS, -1, 0.5), None],
+        );
+        let rate = w.fighters[0].stamina_cost_rate();
+        let mut entry = crate::scenario::demo_bcm().entries[1];
+        entry.stamina_cost = 100;
+        assert_eq!(stamina_cost(&entry, rate), 50.0);
+        entry.button_mask = toki_formats::bcm::button_bits::EVASIVE;
+        assert_eq!(stamina_cost(&entry, rate), 100.0);
+        w.fighters[0].revert_form();
+        assert_eq!(w.fighters[0].stamina_cost_rate(), 1.0);
     }
 
     #[test]

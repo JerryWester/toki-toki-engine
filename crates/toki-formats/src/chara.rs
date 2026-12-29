@@ -20,7 +20,7 @@ use crate::ean::{Ean, EanClip};
 use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
-use crate::skill::{CustomSkillFile, SkillAsset, SkillDef, SkillNames, SkillOwner};
+use crate::skill::{CustomSkillFile, OtherSkills, SkillAsset, SkillDef, SkillNames, SkillOwner};
 use crate::{FormatError, Result};
 
 /// The shots that every character has, and their damage.
@@ -204,8 +204,8 @@ impl CharaDef {
         })
     }
 
-    /// Adds the files of the costume's skills, but for the `supers` that take
-    /// the places of its own ([`SkillOwner::supers`]). `cms` is
+    /// Adds the files of the costume's skills, but for the `others` that take
+    /// the places of its own ([`SkillOwner::others`]). `cms` is
     /// [`crate::camera::CHARA_MODEL_PATH`].
     pub fn add_skills(
         &mut self,
@@ -214,12 +214,12 @@ impl CharaDef {
         cms: &[u8],
         bcs: &Bcs,
         preset: i16,
-        supers: &[i16],
+        others: &OtherSkills,
     ) -> Result<()> {
         if let Some(model) = chara_model_spec(cms, &self.code)? {
             let owner = SkillOwner {
                 preset,
-                supers,
+                others,
                 ..SkillOwner::new(model.id, &self.code, self.costume, bcs)
             };
             self.skills = list.resolve(cms, &owner, &|p| toc.find(p).is_some())?;

@@ -338,6 +338,7 @@ impl BattleWorld {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.is_played |= input.is_touched() && fighter.ai.is_none();
             fighter.tick_buffs();
+            fighter.tick_items();
             fighter.tick_form();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;

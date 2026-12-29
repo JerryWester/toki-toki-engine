@@ -28,6 +28,7 @@ pub const SLOT_COUNT: usize = 9;
 const SLOT_CATEGORY: [usize; SLOT_COUNT] = [0, 0, 0, 0, 1, 1, 2, 4, 5];
 const CATEGORY_COUNT: usize = 6;
 const SUPER_SLOTS: usize = 4;
+const AWOKEN_SLOT: usize = 8;
 
 const SET_SIZE: usize = 0x20;
 const SPEC_SIZE: usize = 0x5C;
@@ -272,8 +273,10 @@ impl CustomSkillFile {
             return Ok(out);
         };
         for (slot, def) in out.iter_mut().enumerate() {
-            let other = owner.supers.get(slot).filter(|_| slot < SUPER_SLOTS);
-            let other = other.and_then(|n| self.skills[0].iter().find(|s| s.number == *n));
+            let other = owner.others.number(slot).and_then(|n| {
+                let skills = &self.skills[SLOT_CATEGORY[slot]];
+                skills.iter().find(|s| s.number == n)
+            });
             if let Some(spec) = other.or_else(|| self.skill(slot, set.skills[slot])) {
                 *def = Some(SkillDef::resolve(spec, cms, owner, exists)?);
             }
@@ -294,10 +297,49 @@ pub struct SkillOwner<'a> {
     pub preset: i16,
     pub race: u8,
     pub gender: u8,
-    /// Supers to have in the place of the costume's own, from the first slot
-    /// on, by the numbers in their file names. Those that don't exist change
-    /// nothing.
-    pub supers: &'a [i16],
+    pub others: &'a OtherSkills,
+}
+
+/// Skills to have in the place of the costume's own, by the numbers in their
+/// file names. Those that don't exist change nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtherSkills {
+    /// From the first slot on.
+    pub supers: Vec<i16>,
+    pub awoken: Option<i16>,
+}
+
+static NO_OTHERS: OtherSkills = OtherSkills::NONE;
+
+impl OtherSkills {
+    pub const NONE: Self = Self {
+        supers: Vec::new(),
+        awoken: None,
+    };
+
+    /// Reads numbers of supers, such as `204,1240` for "Fighting Pose K" and
+    /// "Do or Die", and the number of an awoken skill.
+    pub fn parse(supers: &str, awoken: &str) -> std::result::Result<Self, String> {
+        let number = |n: &str| n.parse().map_err(|_| format!("{n} is not a skill"));
+        let numbers = |text: &'_ str| {
+            let numbers = text.split(',').map(str::trim).filter(|n| !n.is_empty());
+            numbers
+                .map(number)
+                .collect::<std::result::Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            supers: numbers(supers)?,
+            awoken: numbers(awoken)?.first().copied(),
+        })
+    }
+
+    fn number(&self, slot: usize) -> Option<i16> {
+        match slot {
+            AWOKEN_SLOT => self.awoken,
+            0..SUPER_SLOTS => self.supers.get(slot).copied(),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> SkillOwner<'a> {
@@ -309,7 +351,7 @@ impl<'a> SkillOwner<'a> {
             preset: 0,
             race: bcs.race,
             gender: bcs.gender,
-            supers: &[],
+            others: &NO_OTHERS,
         }
     }
 
@@ -647,7 +689,7 @@ mod tests {
         preset: 0,
         race: 0,
         gender: 0,
-        supers: &[],
+        others: &NO_OTHERS,
     };
 
     fn first(list: &[u8], owner: &SkillOwner, exists: &dyn Fn(&str) -> bool) -> SkillDef {
@@ -673,14 +715,18 @@ mod tests {
 
     #[test]
     fn other_supers_can_take_the_place_of_the_costumes_own() {
+        let supers = |n| OtherSkills {
+            supers: vec![n],
+            awoken: None,
+        };
         let owner = SkillOwner {
-            supers: &[1001],
+            others: &supers(1001),
             ..GOKU
         };
         let other = first(&list(0, ""), &owner, &|_| true);
         assert_eq!((other.spec.number, other.spec.power_up), (1001, Some(12)));
         let unknown = SkillOwner {
-            supers: &[999],
+            others: &supers(999),
             ..GOKU
         };
         let own = first(&list(0, ""), &unknown, &|_| true);

@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use toki_formats::aur::{AurFile, aura_type};
+use toki_formats::aur::{AurFile, aura_type, form_aura};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
@@ -92,11 +92,63 @@ const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NUL
 /// How far a rollback goes back at most, in ticks, with room to spare.
 const ROLLBACK_TICKS: u64 = 16;
 
+/// The aura of a boost or, without one, of a transformation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShownAura {
+    is_boost: bool,
+    /// The preset of `aura_setting.aur`.
+    preset: u32,
+}
+
+/// The aura of a fighter that has `own` as its preset.
+fn aura_of(fighter: &Fighter, own: u32) -> Option<ShownAura> {
+    let is_boost = fighter.has_boost_aura();
+    (is_boost || fighter.form().is_some()).then(|| ShownAura {
+        is_boost,
+        preset: aura_preset(fighter, own),
+    })
+}
+
+fn aura_preset(fighter: &Fighter, own: u32) -> u32 {
+    let form = fighter.form().and_then(|f| form_aura(f.kind()));
+    form.unwrap_or(own)
+}
+
+/// The effects to stop and those to start when one aura takes the place of
+/// another, as kinds of `aura_type` with their presets (0x1401023a0,
+/// 0x1401025c0, 0x1401028a0, 0x140102950).
+fn aura_change(old: Option<ShownAura>, new: Option<ShownAura>) -> [Vec<(u32, usize)>; 2] {
+    use aura_type::*;
+    let (mut stops, mut starts) = (Vec::new(), Vec::new());
+    if let Some(ShownAura { is_boost, preset }) = old {
+        if is_boost {
+            stops.extend([(preset, BOOST_LOOP), (preset, BOOST_START)]);
+        } else {
+            stops.extend([(preset, HENSHIN_START), (preset, KIAI_CHARGE)]);
+        }
+        let boosts = new.is_some_and(|n| n.is_boost);
+        if is_boost {
+            starts.push((preset, BOOST_END));
+        } else if !boosts {
+            starts.push((preset, HENSHIN_END));
+        }
+    }
+    if let Some(ShownAura { is_boost, preset }) = new {
+        if is_boost {
+            starts.extend([(preset, BOOST_START), (preset, BOOST_LOOP)]);
+        } else {
+            starts.push((preset, HENSHIN_START));
+        }
+    }
+    [stops, starts]
+}
+
 #[derive(Debug, Clone)]
 struct WatchedFighter {
     action_id: i32,
     last_frame: i32,
-    boost_aura_on: bool,
+    /// The aura that is on (the class at `Mob +0xa00`).
+    aura: Option<ShownAura>,
     /// The effect of the current charge has been shown (`MobCharge::m_isEffectDue30`).
     charge_shown: bool,
     /// The effect of a held ki blast button is on (`Mob +0x1a50`).
@@ -118,7 +170,7 @@ impl Default for WatchedFighter {
         Self {
             action_id: -1,
             last_frame: -1,
-            boost_aura_on: false,
+            aura: None,
             charge_shown: false,
             hold_effect_on: false,
             buff_effect: None,
@@ -417,7 +469,7 @@ impl BattleVfxObserver {
         for w in self.watched.values_mut() {
             w.action_id = -1;
             w.last_frame = -1;
-            w.boost_aura_on = false;
+            w.aura = None;
             w.charge_shown = false;
             w.hold_effect_on = false;
             w.buff_effect = None;
@@ -646,7 +698,7 @@ impl BattleVfxObserver {
         let cur_frame = fighter.mob_action.raw_frame();
         let end_frame = fighter.mob_action.end_frame();
 
-        let (prev_frame, aura_id, prev_boost_aura) = {
+        let (prev_frame, aura_id) = {
             let w = self.watched.entry(fighter.id).or_default();
             let prev = if w.action_id != cur_action {
                 w.action_id = cur_action;
@@ -657,7 +709,7 @@ impl BattleVfxObserver {
                 w.last_frame
             };
             w.last_frame = cur_frame;
-            (prev, w.aura_id, w.boost_aura_on)
+            (prev, w.aura_id)
         };
 
         if let Some(w) = self.watched.get_mut(&fighter.id)
@@ -665,80 +717,12 @@ impl BattleVfxObserver {
         {
             w.hold_effect_on = false;
             w.buff_effect = None;
+            // A transformation's comes back at once.
+            w.aura = w.aura.filter(|a| a.is_boost);
             vfx.stop_effect(fighter.id, None, None, -1);
         }
 
-        // --- Boost Dash / Burst Dash Aura (`MobShareStateBoostDash`) ---
-        let want_boost_aura = fighter.has_boost_aura();
-        if want_boost_aura != prev_boost_aura {
-            if let Some(w) = self.watched.get_mut(&fighter.id) {
-                w.boost_aura_on = want_boost_aura;
-            }
-            if let Some(aur) = self.aur.as_ref().and_then(|a| a.aura(aura_id)) {
-                let owner_state = owners.get(&fighter.id);
-                let place = owner_state.map_or(fighter.position, |o| o.position);
-                let dir = owner_state.map_or(fighter.facing, |o| o.forward);
-                let ground = owner_state.map_or(0.0, |o| o.ground_height);
-                if want_boost_aura {
-                    if let Some(start_id) = aur.effect_id(aura_type::BOOST_START) {
-                        vfx.play(
-                            &PlayVfxParams {
-                                bank: 0,
-                                package_id: 1,
-                                effect_id: start_id,
-                                owner_id: Some(fighter.id),
-                                place,
-                                direction: dir,
-                                ground_height: ground,
-                                ..PlayVfxParams::default()
-                            },
-                            owners,
-                            camera,
-                        );
-                    }
-                    if let Some(loop_id) = aur.effect_id(aura_type::BOOST_LOOP) {
-                        vfx.play(
-                            &PlayVfxParams {
-                                bank: 0,
-                                package_id: 1,
-                                effect_id: loop_id,
-                                owner_id: Some(fighter.id),
-                                place,
-                                direction: dir,
-                                ground_height: ground,
-                                ..PlayVfxParams::default()
-                            },
-                            owners,
-                            camera,
-                        );
-                    }
-                } else {
-                    if let Some(loop_id) = aur.effect_id(aura_type::BOOST_LOOP) {
-                        vfx.stop_effect(fighter.id, Some((0, 1)), Some(loop_id), -1);
-                    }
-                    if let Some(start_id) = aur.effect_id(aura_type::BOOST_START) {
-                        vfx.stop_effect(fighter.id, Some((0, 1)), Some(start_id), -1);
-                    }
-                    if let Some(end_id) = aur.effect_id(aura_type::BOOST_END) {
-                        vfx.play(
-                            &PlayVfxParams {
-                                bank: 0,
-                                package_id: 1,
-                                effect_id: end_id,
-                                owner_id: Some(fighter.id),
-                                place,
-                                direction: dir,
-                                ground_height: ground,
-                                ..PlayVfxParams::default()
-                            },
-                            owners,
-                            camera,
-                        );
-                    }
-                }
-            }
-        }
-
+        let aura_id = self.observe_aura(fighter, aura_id, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
@@ -823,11 +807,55 @@ impl BattleVfxObserver {
         );
     }
 
+    /// Starts and ends the auras of boosts and transformations. Returns the
+    /// preset that the fighter has now, given its costume's.
+    fn observe_aura(
+        &mut self,
+        fighter: &Fighter,
+        own: u32,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) -> u32 {
+        let preset = aura_preset(fighter, own);
+        let watched = self.watched.entry(fighter.id).or_default();
+        let aura = aura_of(fighter, own);
+        let old = std::mem::replace(&mut watched.aura, aura);
+        if old == aura {
+            return preset;
+        }
+        let Some(aur) = &self.aur else { return preset };
+        let effect = |(preset, kind)| aur.aura(preset)?.effect_id(kind);
+        let [stops, starts] = aura_change(old, aura);
+        for effect_id in stops.into_iter().filter_map(effect) {
+            vfx.stop_effect(fighter.id, Some((0, 1)), Some(effect_id), -1);
+        }
+        let owner = owners.get(&fighter.id);
+        for effect_id in starts.into_iter().filter_map(effect) {
+            vfx.play(
+                &PlayVfxParams {
+                    bank: 0,
+                    package_id: 1,
+                    effect_id,
+                    owner_id: Some(fighter.id),
+                    place: owner.map_or(fighter.position, |o| o.position),
+                    direction: owner.map_or(fighter.facing, |o| o.forward),
+                    ground_height: owner.map_or(0.0, |o| o.ground_height),
+                    ..PlayVfxParams::default()
+                },
+                owners,
+                camera,
+            );
+        }
+        preset
+    }
+
     /// The effect that shows while a buff lasts (0x14011ced0). A new buff with
     /// the same effect leaves it as it is.
     ///
     /// In the game it belongs to an owner of its own, so what ends all other
-    /// effects of the fighter does not end it. Here it starts again.
+    /// effects of the fighter does not end it. Here it starts again. It is off
+    /// while the fighter is transformed.
     fn observe_buff(
         &mut self,
         fighter: &Fighter,
@@ -835,7 +863,8 @@ impl BattleVfxObserver {
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
     ) {
-        let effect = fighter.buffs().and_then(|b| b.vfx());
+        let is_plain = fighter.form().is_none();
+        let effect = fighter.buffs().filter(|_| is_plain).and_then(|b| b.vfx());
         let watched = self.watched.entry(fighter.id).or_default();
         if effect == watched.buff_effect {
             return;
@@ -1346,6 +1375,23 @@ mod tests {
     }
 
     #[test]
+    fn a_boost_takes_the_place_of_a_transformations_aura() {
+        use aura_type::*;
+        let aura = |is_boost, preset| Some(ShownAura { is_boost, preset });
+        let (form, boost) = (aura(false, 5), aura(true, 5));
+        assert_eq!(aura_change(None, form), [vec![], vec![(5, HENSHIN_START)]]);
+        let [stops, starts] = aura_change(form, boost);
+        assert!(stops.contains(&(5, HENSHIN_START)));
+        assert_eq!(starts, [(5, BOOST_START), (5, BOOST_LOOP)]);
+        let [_, starts] = aura_change(boost, form);
+        assert_eq!(starts, [(5, BOOST_END), (5, HENSHIN_START)]);
+        // The next stage, and the end.
+        let [_, starts] = aura_change(form, aura(false, 6));
+        assert_eq!(starts, [(5, HENSHIN_END), (6, HENSHIN_START)]);
+        assert_eq!(aura_change(form, None)[1], [(5, HENSHIN_END)]);
+    }
+
+    #[test]
     fn a_charge_shows_its_effect_once() {
         let mut shown = false;
         let mut run = |times: &[Option<i32>]| {
@@ -1462,13 +1508,16 @@ mod tests {
             seen.note_tick(&world);
             assert!(!seen.all_end);
             for w in seen.watched.values_mut() {
-                w.boost_aura_on = true;
+                w.aura = Some(ShownAura {
+                    is_boost: true,
+                    preset: 0,
+                });
             }
             world.step(&[Default::default(); 2]);
         }
         seen.note_tick(&world);
         assert!(seen.all_end);
-        assert!(seen.watched.values().all(|w| !w.boost_aura_on));
+        assert!(seen.watched.values().all(|w| w.aura.is_none()));
         assert!(seen.shots.is_empty() && seen.in_flight.0.is_empty());
     }
 

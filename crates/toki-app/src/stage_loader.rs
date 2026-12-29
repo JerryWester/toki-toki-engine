@@ -306,7 +306,7 @@ impl<'a> SkillList<'a> {
 
     fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, fighter: &Fighter) {
         let (models, preset) = (self.chara_model, fighter.preset as i16);
-        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &fighter.supers) {
+        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &fighter.others) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
     }

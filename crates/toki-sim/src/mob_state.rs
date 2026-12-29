@@ -35,7 +35,7 @@ use crate::command::{CommandResult, dir};
 use crate::damage::{
     JUST_GUARD_INVINCIBLE_FRAMES, JUST_GUARD_KI_BONUS, adjust_damage_reaction_flags,
 };
-use crate::fighter::Fighter;
+use crate::fighter::{Fighter, stamina_cost};
 use crate::forms::FormContext;
 use crate::grab::{end_state as grab_end, step_flags as grab_step};
 use crate::input::buttons as btn;
@@ -1253,8 +1253,9 @@ impl Fighter {
             if ki_cost != 0 && !self.perks.free_ki {
                 self.ki = (self.ki - f32::from(ki_cost)).max(0.0);
             }
-            if entry.stamina_cost != 0 {
-                self.stamina = (self.stamina - entry.stamina_cost as f32).max(0.0);
+            let stamina_cost = stamina_cost(&entry, self.stamina_cost_rate());
+            if stamina_cost > 0.0 {
+                self.stamina = (self.stamina - stamina_cost).max(0.0);
             }
             let hp_cost = entry.health_cost();
             if hp_cost != 0 {

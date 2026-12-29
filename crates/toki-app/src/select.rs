@@ -10,6 +10,7 @@ use toki_audio::battle::MenuSound;
 use toki_formats::chara_select::{SelectCostume, SelectTable};
 use toki_formats::msg::MsgFile;
 use toki_formats::music_list::Song;
+use toki_formats::skill::OtherSkills;
 use toki_render::menu::{Hint, Page};
 use toki_render::options::{self, Kind, Options, Row, Value};
 use toki_render::select::{
@@ -92,17 +93,8 @@ pub struct Fighter {
     pub costume: u32,
     /// Which of the skill sets for this costume.
     pub preset: u32,
-    /// Supers in the place of its own ([`supers`]).
-    pub supers: Vec<i16>,
-}
-
-/// The setting `TOKI_SUPERS`: numbers of supers, such as `204,1240` for
-/// "Fighting Pose K" and "Do or Die", that the player has from the first slot
-/// on. A way to try skills that no character on the select screen has.
-pub fn supers(text: &str) -> Result<Vec<i16>, String> {
-    let numbers = text.split(',').map(str::trim).filter(|n| !n.is_empty());
-    let numbers = numbers.map(|n| n.parse().map_err(|_| format!("{n} is not a super")));
-    numbers.collect()
+    /// Skills in the place of its own.
+    pub others: OtherSkills,
 }
 
 impl Fighter {
@@ -111,7 +103,7 @@ impl Fighter {
             code: code.to_owned(),
             costume,
             preset: 0,
-            supers: Vec::new(),
+            others: OtherSkills::NONE,
         }
     }
 }
@@ -228,7 +220,7 @@ impl Roster {
                 code: c.code.clone(),
                 costume: c.costume,
                 preset: c.preset,
-                supers: Vec::new(),
+                others: OtherSkills::NONE,
             },
             name: names.character(&c.code, c.costume),
             costume_name: names.costume(c, i + 1),

@@ -48,6 +48,44 @@ impl AurEntry {
     }
 }
 
+/// The preset of a transformation of this kind (`Mob +0x22ec`), read from
+/// `DBXV2.exe` (0x1401038e0). `None` where the fighter keeps its own.
+pub fn form_aura(kind: i16) -> Option<u32> {
+    Some(match kind {
+        0x00 => 5,
+        0x01 => 6,
+        0x02 => 7,
+        0x03 | 0x0a => 15,
+        0x04..=0x06 => 13,
+        0x07 => 14,
+        0x08 => 18,
+        0x09 => 19,
+        0x0b => 24,
+        0x0c => 25,
+        0x0d => 20,
+        0x0f | 0x11 | 0x12 => 22,
+        0x10 => 23,
+        0x13 => 30,
+        0x14 | 0x15 => 33,
+        0x18 => 21,
+        0x19 => 39,
+        0x1a => 48,
+        0x1b => 52,
+        0x1c => 53,
+        0x1d => 55,
+        0x1e => 36,
+        0x1f => 56,
+        0x20 => 58,
+        0x21 => 59,
+        0x22 => 60,
+        0x26 => 66,
+        0x27 => 67,
+        0x28 | 0x29 => 70,
+        0x2a => 71,
+        _ => return None,
+    })
+}
+
 /// Character-to-aura assignment (`chara_id` matches `CMS` character ID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AurChara {

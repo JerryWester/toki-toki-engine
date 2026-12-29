@@ -209,6 +209,7 @@ pub(crate) struct FighterMobView<'a> {
     max_ki: f32,
     stamina: f32,
     stamina_broken: bool,
+    stamina_cost_rate: f32,
     hit_landed: bool,
     hit_guarded: bool,
     in_hitstop: bool,
@@ -231,6 +232,13 @@ impl FighterMobView<'_> {
         let info = &self.action.bac().skill_info;
         info.get(slot.skill_index()?)?.as_ref()
     }
+}
+
+/// The stamina that a command costs at the rate of the fighter's buffs, which
+/// that of evasive skills does not follow.
+pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
+    let is_evasive = entry.button_mask == buttons::EVASIVE;
+    entry.stamina_cost as f32 * if is_evasive { 1.0 } else { rate }
 }
 
 impl CommandMob for FighterMobView<'_> {
@@ -332,9 +340,10 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Stamina cost (`Mob::vf57`, lines 14030..14045).
+        let stamina_cost = stamina_cost(resolved, self.stamina_cost_rate);
         if !self.perks.free_stamina
-            && resolved.stamina_cost > 0
-            && (resolved.stamina_cost as f32 > self.stamina || self.stamina_broken)
+            && stamina_cost > 0.0
+            && (stamina_cost > self.stamina || self.stamina_broken)
         {
             return false;
         }
@@ -543,6 +552,7 @@ impl Fighter {
             max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
+            stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
@@ -641,6 +651,7 @@ impl Fighter {
             max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
+            stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
