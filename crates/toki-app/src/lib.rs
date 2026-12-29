@@ -2077,6 +2077,7 @@ fn bac_set(
 ) -> BacSet {
     let mut bac = BacSet {
         created: created.map(|c| c.chara),
+        chara_code: chara.code.clone(),
         ..BacSet::default()
     };
     bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();

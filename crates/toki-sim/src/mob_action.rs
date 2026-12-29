@@ -47,7 +47,7 @@ use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
 use crate::hit::BdmBank;
 use crate::math;
-use crate::pose::{Rig, SLOT_CHEST, SLOT_PELVIS};
+use crate::pose::{Rig, SLOT_BASE, SLOT_CHEST, SLOT_PELVIS};
 use crate::shot::ShotBank;
 
 /// `m_bacSlots28` indices.
@@ -289,6 +289,8 @@ pub struct SkillInfo {
     /// Its animations were made for this character alone
     /// (`SkillDef::own_ean`).
     pub own_anims: bool,
+    /// So were its recorded cameras (`SkillDef::own_camera`).
+    pub own_camera: bool,
 }
 
 /// A fighter's BAC files and the animation banks they play. Static data,
@@ -341,6 +343,8 @@ pub struct BacSet {
     pub share_base: i32,
     /// The id of a created character's race (`char_model_spec.cms`).
     pub created: Option<i32>,
+    /// The character's code, such as `GOK`. A few have rules of their own.
+    pub chara_code: String,
     /// What the travel of its clips is multiplied with in the Giant Form.
     pub root_scale: [f32; 3],
 }
@@ -369,6 +373,7 @@ impl Default for BacSet {
             form: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
             created: None,
+            chara_code: String::new(),
             root_scale: [1.0; 3],
         }
     }
@@ -402,6 +407,7 @@ impl BacSet {
             transformation: skill.def.spec.transformation,
             script: skill.bas.clone().map(Arc::new),
             own_anims: skill.def.own_ean,
+            own_camera: skill.def.own_camera,
         });
         self.skill_shots[index] = skill.bsa.as_ref().map(|bsa| {
             Arc::new(ShotBank {
@@ -555,6 +561,12 @@ const SKILL_BANK0: i16 = 12;
 pub fn skill_bank_slot(ean_type: i16) -> Option<usize> {
     let index = usize::try_from(ean_type.checked_sub(SKILL_BANK0)?).ok()?;
     (index < 9).then_some(index)
+}
+
+/// `Chara::vf106`: whether the clips of an EAN type were made for a body of
+/// the usual size and are played by all.
+pub(crate) fn is_shared_bank(ean_type: i16) -> bool {
+    matches!(ean_type, 0..=3 | 12..=20 | 40..=43 | 66..=94 | 96..=98)
 }
 
 /// Type -2 means the bank of the skill in use.
@@ -720,6 +732,7 @@ pub struct MobAction {
     /// The action's [`Self::hold_loop`] goes on (`m_unk10c`).
     hold_loop_on: bool,
     blend: ClipBlend,
+    pelvis: PelvisHeight,
     /// Of the banks [`LAYER_BANKS`].
     layers: [SideLayer; 3],
     gaze: Option<Gaze>,
@@ -767,6 +780,18 @@ struct ClipBlend {
     shift: Vec3,
     /// The fighter was in the air when the clip started.
     in_air: bool,
+}
+
+/// How high the shared clips have the pelvis, for [`Fighter::raise`]; 0 in
+/// clips that were made for the character. It outlasts the action, because the
+/// next one blends in from there.
+///
+/// [`Fighter::raise`]: crate::Fighter::raise
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct PelvisHeight {
+    shown: f32,
+    /// Where the playing clip started to blend in.
+    from: f32,
 }
 
 /// EAN types with a layer of their own: the tail (`CMN.tal.ean`), the face and
@@ -1039,6 +1064,7 @@ impl MobAction {
             charge: Charge::default(),
             hold_loop_on: false,
             blend: ClipBlend::default(),
+            pelvis: PelvisHeight::default(),
             layers: Default::default(),
             gaze: None,
             in_air: false,
@@ -1155,6 +1181,11 @@ impl MobAction {
     pub fn current_bac_base_id(&self) -> i32 {
         self.entry
             .map_or(0, |(s, _)| self.active_bac().base_ids[s as usize])
+    }
+
+    /// `MobAction::GetCurrentBacSlotIndex`.
+    pub(crate) fn current_bac_slot(&self) -> Option<usize> {
+        self.entry.map(|(s, _)| s as usize)
     }
 
     /// Replaces the BAC files and stops the current action.
@@ -1553,6 +1584,7 @@ impl MobAction {
                 in_air: self.in_air,
                 ..ClipBlend::new(anim.blend_weight, anim.blend_time)
             };
+            self.pelvis.from = self.pelvis.shown;
         }
         let flags = self.play_flags(index, &anim);
         let mut blend = self.blend;
@@ -1571,6 +1603,30 @@ impl MobAction {
             blend.shift = Vec3::ZERO;
         }
         self.blend = blend;
+        let height = self.shared_pelvis_height();
+        self.pelvis.shown = self.pelvis.from + (height - self.pelvis.from) * blend.weight;
+    }
+
+    /// How high the playing clip has the pelvis above the root, if it is a
+    /// shared one, else 0.
+    fn shared_pelvis_height(&self) -> f32 {
+        let own = |bank| {
+            let skill = skill_bank_slot(bank)?;
+            Some(self.active_bac().skill_info[skill].as_ref()?.own_anims)
+        };
+        let shared = self
+            .current_clip()
+            .is_some_and(|(bank, ..)| is_shared_bank(bank) && own(bank) != Some(true));
+        let height = |slot| Some(self.slot_pose(slot, Quat::IDENTITY)?.pos_vec3().y);
+        match (height(SLOT_PELVIS), height(SLOT_BASE)) {
+            (Some(pelvis), Some(base)) if shared => pelvis - base,
+            _ => 0.0,
+        }
+    }
+
+    /// [`Self::shared_pelvis_height`], blended from one clip to the next.
+    pub(crate) fn pelvis_height(&self) -> f32 {
+        self.pelvis.shown
     }
 
     /// Starts the action's tail and face animations that begin now, lets go of
@@ -1763,6 +1819,7 @@ impl MobAction {
             holding: true,
             ..self.blend
         };
+        self.pelvis.from = self.pelvis.shown;
     }
 
     /// The playing clip takes over at once: the last one left the body turned
@@ -1801,6 +1858,7 @@ impl MobAction {
             new.weight = old.weight + (new.weight - old.weight) * share;
             new.shift = old.shift.lerp(new.shift, share);
         }
+        self.pelvis.shown = old.pelvis.shown + (self.pelvis.shown - old.pelvis.shown) * share;
     }
 
     /// Where the clip has `b_C_Base` now.
@@ -2429,6 +2487,7 @@ impl Checksum for MobAction {
             charge,
             hold_loop_on,
             blend,
+            pelvis,
             layers,
             gaze,
             in_air,
@@ -2445,6 +2504,9 @@ impl Checksum for MobAction {
             shift,
             in_air: clip_in_air,
         } = blend;
+        let PelvisHeight { shown, from } = pelvis;
+        shown.checksum(h);
+        from.checksum(h);
         for layer in layers {
             layer.checksum(h);
         }
@@ -2915,6 +2977,80 @@ mod tests {
         let mut a = MobAction::new(Arc::new(set));
         assert!(a.start_action(20));
         a
+    }
+
+    #[test]
+    fn shared_clips_raise_the_body_by_its_size() {
+        use toki_formats::esk::{Bone, Esk};
+        let bone = |name: &str, parent, y| Bone {
+            name: name.to_owned(),
+            parent,
+            child: None,
+            sibling: None,
+            relative: BoneTransform {
+                position: [0.0, y, 0.0, 1.0],
+                ..Default::default()
+            },
+            inv_bind: None,
+        };
+        let esk = Esk {
+            bones: vec![
+                bone("b_C_Base", None, 0.5),
+                bone("b_C_Pelvis", Some(0), 0.8),
+            ],
+            ..Default::default()
+        };
+        // Action 20 plays a clip of `bank`, action 21 one of the character's.
+        let action = |bank, own_anims| {
+            let mut set = (**with_faces(bank, Vec::new(), own_anims).bac()).clone();
+            let bac = set.slots[slot::CHARA].as_mut().unwrap();
+            let mut entry = bac.entries[20].clone();
+            for (entry, bank) in [(&mut bac.entries[20], bank), (&mut entry, CHARA_BANK)] {
+                let BacTypeItems::Animation(anims) = &mut entry.types[0] else {
+                    unreachable!()
+                };
+                (
+                    anims[0].ean_type,
+                    anims[0].blend_weight,
+                    anims[0].blend_time,
+                ) = (bank, 0.0, 0.25);
+            }
+            bac.entries[21] = entry;
+            set.rig = Some(Rig::from_esk(&esk));
+            let mut a = MobAction::new(Arc::new(set));
+            assert!(a.start_action(20));
+            a
+        };
+        let after = |a: &mut MobAction, ticks| {
+            for _ in 0..ticks {
+                a.advance();
+            }
+            a.pelvis_height()
+        };
+        for bank in [0, SKILL_BANK0] {
+            let mut a = action(bank, false);
+            assert!((a.pelvis_height() - 0.2).abs() < 1e-5);
+            assert!((after(&mut a, 1) - 0.4).abs() < 1e-5);
+            assert!((after(&mut a, 3) - 0.8).abs() < 1e-5);
+            // The next clip takes over from there.
+            assert!(a.start_action(21));
+            assert!((a.pelvis_height() - 0.6).abs() < 1e-5);
+            assert!(after(&mut a, 4).abs() < 1e-5);
+        }
+        // Clips that were made for the character.
+        assert_eq!(after(&mut action(SKILL_BANK0, true), 5), 0.0);
+        assert_eq!(after(&mut action(CHARA_BANK, false), 5), 0.0);
+
+        let mut w = crate::BattleWorld::new_training_arena();
+        let f = &mut w.fighters[0];
+        f.mob_action = action(0, false);
+        after(&mut f.mob_action, 5);
+        let pelvis = |f: &crate::Fighter| f.slot_world(SLOT_PELVIS).0.y - f.feet().y;
+        assert!((pelvis(f) - 1.3).abs() < 1e-5);
+        f.reach = 1.25;
+        assert!((f.raise() - 0.2).abs() < 1e-5 && (pelvis(f) - 1.5).abs() < 1e-5);
+        f.reach = 0.75;
+        assert!((f.raise() + 0.2).abs() < 1e-5 && (pelvis(f) - 1.1).abs() < 1e-5);
     }
 
     #[test]

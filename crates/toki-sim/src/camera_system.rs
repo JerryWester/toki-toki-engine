@@ -506,6 +506,11 @@ impl CameraSystem {
                 let clip = action
                     .bac()
                     .camera_bank(item.kind, action.active_skill_slot());
+                let own_camera = item.kind == kind::MOTION_SKILL
+                    && usize::try_from(action.active_skill_slot())
+                        .ok()
+                        .and_then(|slot| action.bac().skill_info.get(slot)?.as_ref())
+                        .is_some_and(|skill| skill.own_camera);
                 if let Some(clip) = clip.and_then(|b| b.clip(item.ean_index)) {
                     let blend =
                         subject != world.player_index || item.flags & camera_flags::BLEND != 0;
@@ -513,7 +518,7 @@ impl CameraSystem {
                         self.set_camera(CameraIndex::Default, BLEND_FRAMES);
                     }
                     let walls_end = self.walls_end;
-                    self.motion.start(clip, item, subject, world);
+                    self.motion.start(clip, item, subject, own_camera, world);
                     self.set_camera(CameraIndex::Motion, if blend { BLEND_FRAMES } else { 0 });
                     self.walls_end = walls_end;
                 }
