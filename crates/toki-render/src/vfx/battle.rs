@@ -74,6 +74,9 @@ const HOLD_PACKAGE: (i16, i32) = (0, 2);
 /// `BTL_CMN`, the package of the effects of buffs.
 const BUFF_PACKAGE: (i16, i32) = (0, 0);
 
+/// The spark of two blows that clash, one of the common effects.
+const CLASH_EFFECT: u32 = 5;
+
 /// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
 const SKILL_BANK: i16 = 3;
 
@@ -159,6 +162,10 @@ struct WatchedFighter {
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
     ended_ticks: VecDeque<u64>,
+    /// The last spark of a clash that was shown: the state it belongs to, and its number there.
+    clash_spark: Option<(u32, u32)>,
+    /// Where one is to show with the next frame that is drawn.
+    clash_due: Option<Vec3>,
     /// The effects end with the next frame that is drawn.
     effects_end: bool,
     aura_id: u32,
@@ -189,6 +196,8 @@ impl Default for WatchedFighter {
             buff_effect: None,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
+            clash_spark: None,
+            clash_due: None,
             effects_end: false,
             aura_id: 0,
             chara_vfx_id: -1,
@@ -493,6 +502,8 @@ impl BattleVfxObserver {
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
+            w.clash_spark = None;
+            w.clash_due = None;
         }
     }
 
@@ -572,11 +583,20 @@ impl BattleVfxObserver {
             w.state_changes
                 .retain(|&(t, _)| t < tick && t + ROLLBACK_TICKS >= tick);
             w.ended_ticks.retain(|t| t + ROLLBACK_TICKS >= tick);
+            let was_seen = !w.state_changes.is_empty();
             let changed = (w.state_changes.back()).is_some_and(|&(_, n)| n != state.changes);
             w.state_changes.push_back((tick, state.changes));
             if changed && state.id.ends_effects(state.prev_id) && !w.ended_ticks.contains(&tick) {
                 w.ended_ticks.push_back(tick);
                 w.effects_end = true;
+            }
+            if let Some(clash) = fighter.clash() {
+                let spark = Some((state.changes, clash.sparks));
+                if w.clash_spark < spark {
+                    w.clash_spark = spark;
+                    // After a jump into a clash its spark is over.
+                    w.clash_due = was_seen.then_some(clash.spark_at);
+                }
             }
         }
     }
@@ -689,6 +709,7 @@ impl BattleVfxObserver {
 
             // 2. Observe hit sparks, guard flashes, and stamina breaks (`Mob::Func0E2620` / `0E1C30`)
             self.play_hits(owners, camera, vfx);
+            self.play_clash_sparks(owners, camera, vfx);
             self.play_shots(owners, camera, vfx);
 
             self.owed += delta_ticks as f32;
@@ -1188,6 +1209,32 @@ impl BattleVfxObserver {
         }
     }
 
+    /// `SpawnClashSpark`: both fighters of a clash make one, at the same place.
+    fn play_clash_sparks(
+        &mut self,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let due = (self.watched.iter_mut()).filter_map(|(id, w)| Some((*id, w.clash_due.take()?)));
+        for (id, place) in due {
+            vfx.play(
+                &PlayVfxParams {
+                    bank: 0,
+                    package_id: 0,
+                    effect_id: CLASH_EFFECT,
+                    owner_id: Some(id),
+                    place,
+                    direction: Vec3::ZERO,
+                    ground_height: owners.get(&id).map_or(0.0, |o| o.ground_height),
+                    ..PlayVfxParams::default()
+                },
+                owners,
+                camera,
+            );
+        }
+    }
+
     fn play_hits(
         &mut self,
         owners: &HashMap<u32, VfxOwnerState>,
@@ -1422,6 +1469,33 @@ mod tests {
         // Frames that are not drawn may skip the exact one.
         assert_eq!(run(&[Some(0), Some(5), Some(7), Some(8), Some(29)]), 1);
         assert_eq!(run(&[None, Some(0), Some(6)]), 1, "the next charge");
+    }
+
+    #[test]
+    fn both_fighters_of_a_clash_make_one_spark() {
+        let mut seen = BattleVfxObserver::default();
+        let mut world = toki_sim::scenario::demo_trade();
+        let mut sparks = Vec::new();
+        for _ in 0..60 {
+            let before = world.clone();
+            world.step(&[]);
+            seen.note_tick(&world);
+            let due = |seen: &mut BattleVfxObserver| {
+                (seen.watched.values_mut())
+                    .filter_map(|w| w.clash_due.take())
+                    .count()
+            };
+            let count = due(&mut seen);
+            if count > 0 {
+                sparks.push((world.fighters[0].clash().unwrap().sparks, count));
+            }
+            // A rollback runs the tick again.
+            world = before;
+            world.step(&[]);
+            seen.note_tick(&world);
+            assert_eq!(due(&mut seen), 0);
+        }
+        assert_eq!(sparks, [(1, 2), (2, 1)], "the Alpha side makes one more");
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::pose::Rig;
 use crate::rng::EmRandom;
 use crate::stage_mesh::StageMesh;
 use crate::terrain::Terrain;
-use crate::{BattleWorld, BcmSet, SpawnTransform};
+use crate::{BattleWorld, BcmSet, FIGHTER_HALF_HEIGHT, SpawnTransform};
 
 /// Pad buttons the scenario presses at random, through the default layout
 /// ([`crate::pad::PadLayout::xv2_default`]): LT is tapped and held (step,
@@ -479,6 +479,27 @@ pub fn demo_bdm() -> BdmFile {
         }
     }
     BdmFile::parse(&b).expect("synthetic BDM must parse")
+}
+
+/// Two fighters close to each other that swing at the same time.
+pub fn demo_trade() -> BattleWorld {
+    let mut world = BattleWorld::new_training_arena();
+    let mut set = demo_bac_set();
+    let bdm = set.chara_bdm.as_mut().expect("the demo has hits");
+    for sub in bdm.entries.iter_mut().flat_map(|e| &mut e.sub_entries) {
+        // The others only do damage.
+        sub.damage_type = 3;
+        sub.damage_amount = 100;
+    }
+    let bac = Arc::new(set);
+    for (i, f) in world.fighters.iter_mut().enumerate() {
+        f.position = Vec3::new(3.0, FIGHTER_HALF_HEIGHT, -4.0 - 1.1 * i as f32);
+        f.facing = if i == 0 { Vec3::NEG_Z } else { Vec3::Z };
+        f.set_bac(Arc::clone(&bac));
+        f.lock_on = Some(1 - i);
+        f.enter_skill(20, &Default::default());
+    }
+    world
 }
 
 /// A pelvis with one arm held out in front.

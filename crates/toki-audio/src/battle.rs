@@ -26,6 +26,7 @@ mod cue {
     pub const JUST_GUARD: i32 = 0x35;
     pub const KNOCKED_FAR: u32 = 0x36;
     pub const GUARD_BREAK: i32 = 0x44;
+    pub const CLASH: i32 = 0x4d;
     pub const RISE: i32 = 0x57;
     pub const FALL: i32 = 0x58;
     pub const STRAFE: u32 = 0x59;
@@ -568,6 +569,10 @@ impl Watched {
                 GuardBreak => self.play(cue::GUARD_BREAK, 0, scene),
                 BoostDash => self.trail_timer = 0,
                 LockSkill => self.sound.stop_all_100(),
+                Dokabaki => {
+                    self.play(cue::CLASH, 0, scene);
+                    self.sound.stop_all_100();
+                }
                 Run => self.action = -1,
                 _ => {}
             }

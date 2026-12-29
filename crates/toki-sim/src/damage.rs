@@ -215,6 +215,8 @@ pub struct DamageState {
     pub float_back_hit: bool,
     /// `MobShareStateStun::m_stunDurationFixed28` in 60 Hz frames.
     pub stun_duration_frames: f32,
+    /// `Mob +0x2720`: the last hit was a blow, neither of a skill nor a shot.
+    pub last_was_blow: bool,
     /// Per-fighter RNG (`Mob +0x90`) used by damage BAC selection.
     pub rng: EmRandom,
 }
@@ -273,6 +275,7 @@ impl DamageState {
             float_delayed: false,
             float_back_hit: false,
             stun_duration_frames: 90.0,
+            last_was_blow: false,
             rng: EmRandom::new(DEFAULT_SEED ^ fighter_id.wrapping_mul(0x9e37_79b9)),
         }
     }
@@ -408,6 +411,9 @@ impl Checksum for DamageState {
             float_delayed,
             float_back_hit,
             stun_duration_frames,
+            // Follows from the hits, which are part of the checksum.
+            // Recordings made before it existed still match.
+            last_was_blow: _,
             rng,
         } = self;
         hitstop_frames.checksum(h);
@@ -814,9 +820,10 @@ fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> 
 impl Fighter {
     /// `Mob::IsInvincible` (`0x1400e2d50`): ignores incoming hits while
     /// post-hit/wakeup/Just-Guard i-frames or BAC Type `0x03 == 0` are active,
-    /// or while already in `Dead`.
+    /// or while already in `Dead`. Nothing hits a fighter in a clash either
+    /// (`Mob::IgnoresHit`, `0x1400e2e10`).
     pub fn is_invincible(&self) -> bool {
-        self.state.id == MobStateId::Dead
+        matches!(self.state.id, MobStateId::Dead | MobStateId::Dokabaki)
             || self.damage.invincible_frames > 0.0
             || self.armor() == Some(invuln_type::FULL)
     }
@@ -1197,6 +1204,7 @@ impl BattleWorld {
                 v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
                 v.damage.vanish_lock = f32::from(sub.vanish_lock());
             }
+            v.damage.note_blow(hit.skill_slot, hit.shot.is_some());
             v.stats.last_attacker = Some(attacker_idx);
         }
 
