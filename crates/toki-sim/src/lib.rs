@@ -70,6 +70,7 @@ pub use default_camera::{
 pub use demo::{Demo, Ending, Verdict};
 pub use dokabaki::Clash;
 pub use fighter::{Fighter, Team};
+pub use forms::FormChara;
 pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};

@@ -77,6 +77,8 @@ struct Heard {
 #[derive(Debug)]
 struct Watched {
     sound: MobSound,
+    /// The stage of the awoken skill whose character it is ([`BattleBanks::forms`]).
+    form: Option<i16>,
     actions: VecDeque<Heard>,
     /// How often the state changed, and what it is.
     state: Option<(u32, MobStateId)>,
@@ -285,6 +287,17 @@ impl BattleSound {
             let Some(w) = self.fighters.get_mut(&fighter.id) else {
                 continue;
             };
+            let form = fighter.form().and_then(|f| f.chara());
+            if w.form != form {
+                w.form = form;
+                let banks = match form {
+                    Some(stage) => self.banks.forms.get(&(fighter.id, stage)),
+                    None => self.banks.fighters.get(&fighter.id),
+                };
+                if let Some(banks) = banks {
+                    w.sound.change_banks(banks.clone());
+                }
+            }
             w.note_state(fighter, &scene(fighter));
             w.note_action(fighter, online, &scene(fighter), &mut self.random);
         }
@@ -487,6 +500,7 @@ fn is_strafing(action: i32) -> bool {
 impl Watched {
     fn new(sound: MobSound) -> Self {
         Self {
+            form: None,
             sound,
             actions: VecDeque::new(),
             state: None,

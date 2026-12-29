@@ -170,6 +170,19 @@ struct WatchedFighter {
     effects_end: bool,
     aura_id: u32,
     chara_vfx_id: i32,
+    /// Both for each character that the fighter can be, by the stage of its
+    /// awoken skill or `None` for itself.
+    charas: Vec<(Option<i16>, u32, i32)>,
+}
+
+impl WatchedFighter {
+    /// Takes the effects of the character that the fighter is now.
+    fn become_chara(&mut self, stage: Option<i16>) {
+        let found = self.charas.iter().find(|(s, ..)| *s == stage);
+        if let Some(&(_, aura_id, chara_vfx_id)) = found {
+            (self.aura_id, self.chara_vfx_id) = (aura_id, chara_vfx_id);
+        }
+    }
 }
 
 impl Default for WatchedFighter {
@@ -188,6 +201,7 @@ impl Default for WatchedFighter {
             effects_end: false,
             aura_id: 0,
             chara_vfx_id: -1,
+            charas: Vec::new(),
         }
     }
 }
@@ -437,10 +451,12 @@ impl BattleVfxObserver {
     }
 
     /// Configures a fighter's aura preset (looked up via `aura_setting.aur`) and
-    /// optional character `.eepk` ID in `vfx_spec.ers` group `2`.
+    /// optional character `.eepk` ID in `vfx_spec.ers` group `2`: its own, or those of the
+    /// character that `stage` of its awoken skill turns it into.
     pub fn register_fighter(
         &mut self,
         fighter_id: u32,
+        stage: Option<i16>,
         chara_cms_id: u32,
         costume: u32,
         chara_vfx_id: i32,
@@ -451,8 +467,9 @@ impl BattleVfxObserver {
             .and_then(|a| a.aura_id_for_chara(chara_cms_id, costume))
             .unwrap_or(0);
         let entry = self.watched.entry(fighter_id).or_default();
-        entry.aura_id = aura_id;
-        entry.chara_vfx_id = chara_vfx_id;
+        entry.charas.retain(|(s, ..)| *s != stage);
+        entry.charas.push((stage, aura_id, chara_vfx_id));
+        entry.become_chara(None);
     }
 
     /// Tells which package belongs to the skill with the id `skill_id`.
@@ -562,6 +579,7 @@ impl BattleVfxObserver {
         for fighter in &world.fighters {
             let state = &fighter.state;
             let w = self.watched.entry(fighter.id).or_default();
+            w.become_chara(fighter.form().and_then(|f| f.chara()));
             w.state_changes
                 .retain(|&(t, _)| t < tick && t + ROLLBACK_TICKS >= tick);
             w.ended_ticks.retain(|t| t + ROLLBACK_TICKS >= tick);

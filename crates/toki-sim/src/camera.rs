@@ -47,6 +47,9 @@ pub struct BattleCamera {
     pub fov_y_radians: f32,
     /// Turn around the view direction, in radians.
     pub roll: f32,
+    /// The game takes these from the stage's `.map` (+0x80 and +0x84 of its
+    /// settings, 0x140170f90): 0.1 on most stages. Close-ups of recorded
+    /// cameras need the near one as small as that.
     pub near: f32,
     pub far: f32,
     /// Hides every other fighter, by index in `BattleWorld::fighters`
@@ -73,7 +76,7 @@ impl Default for BattleCamera {
             up: Vec3::Y,
             fov_y_radians: 50.0_f32.to_radians(),
             roll: 0.0,
-            near: 0.25,
+            near: 0.1,
             far: 6000.0,
             alone: None,
             inside: None,

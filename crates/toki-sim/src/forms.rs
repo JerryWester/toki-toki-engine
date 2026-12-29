@@ -11,6 +11,10 @@
 //! to `+0x44`). Nothing was found in `DBXV2.exe` that makes them differ from 1,
 //! so they are not here.
 //!
+//! Some forms turn the fighter into another character with its own body, moves,
+//! stats and skills ([`FormChara`]): "Super Saiyan" of Broly (Restrained) and
+//! of Broly (DB Super).
+//!
 //! Left out: what only created characters or quests have (the colours of the
 //! hair, the skills of a form, the timer of Beast's kind).
 
@@ -23,9 +27,11 @@ use toki_formats::power_up::StatBonus;
 use crate::buffs::{ItemEffects, hash_stats};
 use crate::checksum::{Checksum, StateHasher};
 use crate::command::BcmSet;
+use crate::default_camera::CameraParams;
 use crate::fighter::Fighter;
 use crate::mob_action::{BacSet, SkillInfo};
 use crate::mob_state::MobStateId;
+use crate::stage_mesh::Body;
 
 /// Skill slot of the awoken skill.
 const AWOKEN_SLOT: i32 = 8;
@@ -54,6 +60,34 @@ pub struct Form {
     pub(crate) items: ItemEffects,
     /// The fighter's own commands and actions, if the form has others.
     own_moves: Option<OwnMoves>,
+    /// The stage whose [`FormChara`] it is, and what it was before.
+    chara: Option<(i16, OwnBody)>,
+}
+
+/// Another character that a stage of an awoken skill turns a fighter into.
+#[derive(Debug, Clone)]
+pub struct FormChara {
+    pub bcm: Arc<BcmSet>,
+    pub bac: Arc<BacSet>,
+    /// Without any it keeps those of the fighter.
+    pub stats: Option<CharaStats>,
+    pub body: Body,
+    /// See the same fields of [`Fighter`].
+    pub view_height: f32,
+    pub reach: f32,
+    pub size_class: usize,
+    /// How the camera frames it.
+    pub camera: Option<CameraParams>,
+}
+
+/// What a fighter goes back to after it was another character.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OwnBody {
+    base: CharaStats,
+    body: Body,
+    view_height: f32,
+    reach: f32,
+    size_class: usize,
 }
 
 /// What a fighter goes back to at the end of a form with moves of its own.
@@ -86,6 +120,11 @@ impl Form {
 
     pub fn part_set(&self) -> Option<u32> {
         self.part_set
+    }
+
+    /// The stage whose character ([`Fighter::form_charas`]) the fighter is.
+    pub fn chara(&self) -> Option<i16> {
+        self.chara.map(|(stage, _)| stage)
     }
 
     pub(crate) fn bonus(&self) -> StatBonus {
@@ -180,6 +219,17 @@ impl Fighter {
         self.form.as_deref()
     }
 
+    /// The other character that it is while transformed, if it is one.
+    pub fn form_chara(&self) -> Option<&FormChara> {
+        let stage = self.form()?.chara()?;
+        self.form_chara_of(stage)
+    }
+
+    fn form_chara_of(&self, stage: i16) -> Option<&FormChara> {
+        let mut all = self.form_charas.iter();
+        all.find(|(s, _)| *s == stage).map(|(_, chara)| chara)
+    }
+
     pub(crate) fn form_stops_recovery(&self) -> bool {
         self.form().is_some_and(Form::lives_on_stamina)
     }
@@ -205,12 +255,22 @@ impl Fighter {
 
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
     fn start_form(&mut self, kind: i16, stage: i16, part_set: Option<u32>, power_up: i32) {
-        let base = self.base_stats();
-        let own_moves = match self.form.as_mut().and_then(|f| f.own_moves.take()) {
-            Some(moves) => Some(moves),
-            None if stage == 0 => self.take_form_moves(),
-            None => None,
+        let before = self.form.as_mut();
+        let (own_moves, own_body) = before.map_or((None, None), |f| (f.own_moves.take(), f.chara));
+        let (own_moves, chara) = if let Some(chara) = self.form_chara_of(stage).cloned() {
+            let own_moves = own_moves.unwrap_or_else(|| OwnMoves {
+                bcm: Some(Arc::clone(self.command.bcm())),
+                bac: Some(Arc::clone(self.mob_action.bac())),
+            });
+            let own_body = own_body.map_or_else(|| self.own_body(), |(_, own)| own);
+            self.become_chara(&chara, &own_body);
+            (Some(own_moves), Some((stage, own_body)))
+        } else if own_moves.is_none() && stage == 0 {
+            (self.take_form_moves(), None)
+        } else {
+            (own_moves, own_body)
         };
+        let base = self.base_stats();
         let mut form = Form {
             kind,
             stage,
@@ -219,6 +279,7 @@ impl Fighter {
             bonus: StatBonus::ZERO,
             items: ItemEffects::new(),
             own_moves,
+            chara,
         };
         let all = self.mob_action.bac().power_ups.clone();
         if let Some(power_up) = all.as_ref().and_then(|all| all.get(power_up)) {
@@ -302,9 +363,68 @@ impl Fighter {
         (bcm.is_some() || bac.is_some()).then_some(OwnMoves { bcm, bac })
     }
 
+    fn own_body(&self) -> OwnBody {
+        OwnBody {
+            base: self.base_stats(),
+            body: self.body,
+            view_height: self.view_height,
+            reach: self.reach,
+            size_class: self.size_class,
+        }
+    }
+
+    /// Turns the fighter into another character (`Mob::Func0E7A00`,
+    /// 0x1400e7a00). The size of its gauges stays, as what is in them does.
+    fn become_chara(&mut self, chara: &FormChara, own: &OwnBody) {
+        let base = chara.stats.map_or(own.base, |stats| CharaStats {
+            health: own.base.health,
+            ki: own.base.ki,
+            stamina: own.base.stamina,
+            ..stats
+        });
+        self.set_own_body(&OwnBody {
+            base,
+            body: chara.body,
+            view_height: chara.view_height,
+            reach: chara.reach,
+            size_class: chara.size_class,
+        });
+        self.command.swap_all(Arc::clone(&chara.bcm));
+        self.swap_character(Arc::clone(&chara.bac));
+    }
+
+    fn set_own_body(&mut self, own: &OwnBody) {
+        // The feet stay, and so does the place, which is measured from them.
+        self.body = own.body;
+        self.view_height = own.view_height;
+        self.reach = own.reach;
+        self.size_class = own.size_class;
+        self.set_base_stats(own.base);
+    }
+
+    fn swap_character(&mut self, bac: Arc<BacSet>) {
+        if !self.mob_action.swap_character(bac) {
+            self.play(0);
+        }
+    }
+
     /// `Mob::RevertForm` (0x1400c9a20).
     pub(crate) fn revert_form(&mut self) {
         let Some(form) = self.form.take() else { return };
+        if let Some((_, own)) = form.chara {
+            self.set_own_body(&own);
+            let base = own.base;
+            self.apply_bonuses(&base);
+            if let Some(OwnMoves { bcm, bac }) = form.own_moves {
+                if let Some(bcm) = bcm {
+                    self.command.swap_all(bcm);
+                }
+                if let Some(bac) = bac {
+                    self.swap_character(bac);
+                }
+            }
+            return;
+        }
         self.apply_bonuses(&form.base);
         if let Some(OwnMoves { bcm, bac }) = form.own_moves.clone() {
             if let Some(bcm) = bcm {
@@ -371,6 +491,7 @@ impl Checksum for Form {
             bonus,
             items,
             own_moves,
+            chara,
         } = self;
         kind.checksum(h);
         stage.checksum(h);
@@ -379,6 +500,10 @@ impl Checksum for Form {
         hash_stats(bonus, h);
         items.checksum(h);
         own_moves.is_some().checksum(h);
+        chara.map(|(stage, _)| stage).checksum(h);
+        if let Some((_, own)) = chara {
+            hash_stats(&own.base, h);
+        }
     }
 }
 
@@ -566,6 +691,90 @@ mod tests {
         // The game loads them for the first stage only.
         enter(&mut w, 0, 1);
         assert!(!has(&w));
+    }
+
+    /// A world whose first fighter turns into someone else in each stage. The
+    /// second one lacks the skills.
+    fn world_with_charas() -> BattleWorld {
+        let mut w = world(0x23);
+        let f = &mut w.fighters[0];
+        let mut stats = f.base_stats();
+        stats.attack.basic_melee *= 2.0;
+        stats.health *= 2.0;
+        let mut chara = FormChara {
+            bcm: Arc::new(BcmSet::with_base(demo_bcm())),
+            bac: Arc::clone(f.mob_action.bac()),
+            stats: Some(stats),
+            body: Body {
+                height: 3.0,
+                radius: 1.0,
+            },
+            view_height: 2.5,
+            reach: 1.5,
+            size_class: 5,
+            camera: None,
+        };
+        let first = chara.clone();
+        let mut bac = BacSet::clone(&chara.bac);
+        bac.slots[slot::SKILL0 + AWOKEN_SLOT as usize] = None;
+        (chara.bac, chara.reach) = (Arc::new(bac), 1.7);
+        f.form_charas = Arc::new(vec![(0, first), (1, chara)]);
+        w
+    }
+
+    #[test]
+    fn a_form_can_be_another_character() {
+        let mut w = world_with_charas();
+        let plain = Simulation::checksum(&w);
+        let before = w.fighters[0].clone();
+        let forms = Arc::clone(&before.form_charas);
+        w.fighters[0].health = 300.0;
+
+        enter(&mut w, 0x23, 0);
+        let f = &w.fighters[0];
+        assert_eq!(f.form().unwrap().chara(), Some(0));
+        assert_eq!((f.body, f.size_class), (forms[0].1.body, 5));
+        assert_eq!((f.view_height, f.reach), (2.5, 1.5));
+        assert!(Arc::ptr_eq(f.command.bcm(), &forms[0].1.bcm));
+        assert!(Arc::ptr_eq(f.mob_action.bac(), &forms[0].1.bac));
+        // Its attack, with the bonus of the form; its own gauges.
+        let own = before.base_stats();
+        assert_eq!(
+            f.base_stats().attack.basic_melee,
+            2.0 * own.attack.basic_melee
+        );
+        assert_eq!((f.health, f.base_stats().health), (300.0, own.health));
+
+        enter(&mut w, 0x23, 1);
+        assert_eq!(w.fighters[0].reach, 1.7);
+        assert!(Arc::ptr_eq(w.fighters[0].mob_action.bac(), &forms[1].1.bac));
+
+        // It goes back to what it was at first, not to the first stage.
+        w.fighters[0].revert_form();
+        let f = &w.fighters[0];
+        assert_eq!((f.body, f.reach), (before.body, before.reach));
+        assert_eq!(f.size_class, before.size_class);
+        assert_eq!(f.base_stats(), own);
+        assert!(Arc::ptr_eq(f.command.bcm(), before.command.bcm()));
+        assert!(Arc::ptr_eq(f.mob_action.bac(), before.mob_action.bac()));
+        w.fighters[0].health = before.health;
+        assert_eq!(Simulation::checksum(&w), plain);
+    }
+
+    #[test]
+    fn the_action_goes_on_in_the_other_character() {
+        let mut w = world_with_charas();
+        let skill = w.fighters[0].mob_action.bac().base_ids[slot::SKILL0 + AWOKEN_SLOT as usize];
+        w.fighters[0].enter_skill(skill, &Default::default());
+        wait(&mut w, 6);
+        let f = &w.fighters[0];
+        assert_eq!(f.form_chara().unwrap().reach, 1.5);
+        assert_eq!(f.mob_action.action_id(), skill);
+        assert!(f.mob_action.frame() > 0);
+        // One that the other character lacks makes it stand.
+        enter(&mut w, 0x23, 1);
+        let action = &w.fighters[0].mob_action;
+        assert_eq!(action.action_id(), action.bac().share_base);
     }
 
     #[test]

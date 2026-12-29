@@ -326,6 +326,23 @@ pub fn chara_stats(
     let Some(spec) = costume_spec(psc, chara, costume)? else {
         return Ok(None);
     };
+    stats_of(psc, spec, &of_level).map(Some)
+}
+
+/// The stats of a character that is not in the table: all of its rates are 1
+/// (0x140294640), so it has twice the values of the level. The only one is the
+/// first stage of Broly (DB Super), which no command of the skill starts.
+pub fn unlisted_stats(lcp: &[u8], level: u32) -> Result<CharaStats> {
+    let mut spec = [0; PSC_SPEC_SIZE];
+    for rate in spec[0x18..0xB8].as_chunks_mut().0 {
+        *rate = 1f32.to_le_bytes();
+    }
+    spec[0xC4..].copy_from_slice(&8f32.to_le_bytes());
+    stats_of(&spec, 0, &level_values(lcp, level)?)
+}
+
+/// The stats from the values that start at `spec`.
+fn stats_of(psc: &[u8], spec: usize, of_level: &[f32; 32]) -> Result<CharaStats> {
     // The rates count from 0 in the file.
     let stat = |rate: usize, value: usize| -> Result<f32> {
         Ok((f32_at(psc, spec + rate)? + 1.0) * of_level[value])
@@ -340,7 +357,7 @@ pub fn chara_stats(
             ki_blast_super: stat(rate + 12, value + 3)?,
         })
     };
-    Ok(Some(CharaStats {
+    Ok(CharaStats {
         health: stat(0x18, 0)?,
         ki: stat(0x20, 1)?.min(GAUGE_LIMIT),
         ki_gain: stat(0x24, 2)?,
@@ -358,7 +375,7 @@ pub fn chara_stats(
         boost_start_speed: stat(0x7C, 18)?,
         stamina_break: f32_at(psc, spec + 0xC4)?,
         buff_time: f32_at(psc, spec + 0x84)? + 1.0,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -406,6 +423,15 @@ mod tests {
             put(&mut d, values + i * 4, v.to_le_bytes());
         }
         d
+    }
+
+    #[test]
+    fn a_character_without_values_has_twice_those_of_the_level() {
+        let of_level = level_values(&lcp(), 2).unwrap();
+        let s = unlisted_stats(&lcp(), 2).unwrap();
+        assert_eq!(s.attack.strike_super, 2.0 * of_level[9]);
+        assert_eq!(s.boost_start_speed, 2.0 * of_level[18]);
+        assert_eq!((s.stamina_break, s.buff_time), (8.0, 2.0));
     }
 
     #[test]
