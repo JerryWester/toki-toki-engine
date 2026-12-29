@@ -1668,6 +1668,7 @@ fn set_up_battle(
             forward: Vec3::from(m.forward),
         })
     });
+    world.nav_mesh = bundle.nav_mesh.clone();
     for (fighter_id, name) in &bundle.names {
         if let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) {
             fighter.name = name.as_str().into();

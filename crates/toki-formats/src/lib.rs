@@ -46,6 +46,7 @@ pub mod lips;
 pub mod menu_camera;
 pub mod msg;
 pub mod music_list;
+pub mod nav;
 pub mod owned_dlc;
 pub mod png;
 pub mod sds;
