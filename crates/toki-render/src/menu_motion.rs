@@ -9,7 +9,7 @@ use toki_formats::ems::Sprite;
 
 use crate::hud::{HudPlace, HudText, Side, layout_scale, to_screen};
 use crate::menu::{Hint, Page};
-use crate::options::{Dialog, Kind, Pushed};
+use crate::options::{Dialog, Emblem, Kind, Pushed};
 
 const FRAMES: f32 = 60.0;
 
@@ -92,6 +92,22 @@ pub(crate) const FADE: Motion = Motion {
         alpha: FADE_OUT,
         x: &[0.0],
         scale: &[1.0],
+    },
+};
+
+/// The emblem when another one takes its place. The game has no menu that
+/// changes it; this is how the title grows and shrinks, in the time that the
+/// other parts take.
+pub(crate) const EMBLEM: Motion = Motion {
+    enter: Steps {
+        alpha: FADE_IN,
+        x: &[0.0],
+        scale: &[0.5, 0.571, 0.643, 0.714, 0.786, 0.857, 0.929, 1.0],
+    },
+    leave: Steps {
+        alpha: FADE_OUT,
+        x: &[0.0],
+        scale: &[1.0, 0.9, 0.8, 0.7, 0.6, 0.5],
     },
 };
 
@@ -226,6 +242,14 @@ impl<T> Default for Layer<T> {
 }
 
 impl<T> Layer<T> {
+    /// What is there without having come in.
+    fn settled(shown: Option<T>) -> Self {
+        Self {
+            shown: shown.map(|new| (new, f32::NEG_INFINITY)),
+            is_leaving: false,
+        }
+    }
+
     fn update(&mut self, wanted: Option<T>, is_same: impl Fn(&T, &T) -> bool, seconds: f32) {
         let turned = |frame: f32, from: f32, to: f32| {
             // As much of it can be seen before as after.
@@ -283,6 +307,8 @@ pub(crate) struct MenuMotion {
     /// The title and the strip of the description, which stay while the pages
     /// of the options change.
     title: Layer<Option<&'static str>>,
+    /// The emblem of the title that is shown.
+    emblem: Layer<Emblem>,
     /// Whether the page is over a select screen ([`Options::is_in_select`]).
     is_in_select: bool,
     subtitle: Layer<&'static str>,
@@ -354,7 +380,18 @@ impl MenuMotion {
         let dim = page.and_then(|page| Some((is_options(page), page.dim()?)));
         self.dim.update(dim, |a, b| a == b, seconds);
         let title = options.map(|options| options.title);
+        let shown_title = |layer: &Layer<_>| layer.shown.as_ref().map(|(title, _)| *title);
+        let before = shown_title(&self.title);
         self.title.update(title, |a, b| a == b, seconds);
+        // The emblem of a title that leaves goes with it, and that of a new
+        // title comes with it.
+        if let Some(options) = options.filter(|_| !self.title.is_leaving) {
+            if shown_title(&self.title) == before {
+                self.emblem.update(options.emblem, |a, b| a == b, seconds);
+            } else {
+                self.emblem = Layer::settled(options.emblem);
+            }
+        }
         let subtitle = options.map(|options| options.subtitle);
         self.subtitle.update(subtitle, |a, b| a == b, seconds);
         let hints = page.map(|page| (page.name(), page.hints().to_vec()));
@@ -392,6 +429,12 @@ impl MenuMotion {
         {
             self.selected = Some((page.selected(), seconds));
         }
+    }
+
+    /// The emblem beside the title. None for the clouds of the options.
+    pub fn emblem(&self) -> Option<(Emblem, Pose)> {
+        let (emblem, moment) = self.emblem.get(self.seconds)?;
+        Some((*emblem, moment.pose(&EMBLEM)))
     }
 
     pub fn page(&self) -> Option<(&Page, Moment)> {
@@ -480,6 +523,7 @@ mod tests {
         Page::Options(Options {
             kind: Kind::Values,
             title: None,
+            emblem: None,
             subtitle,
             rows: vec![],
             selected: 0,
@@ -579,6 +623,45 @@ mod tests {
                 last = alpha;
             }
         }
+    }
+
+    #[test]
+    fn another_emblem_takes_the_place_of_the_last() {
+        let page = |emblem| {
+            let mut page = options("One");
+            if let Page::Options(options) = &mut page {
+                options.title = Some("Title");
+                options.emblem = Some(emblem);
+            }
+            page
+        };
+        let (first, second) = (Emblem::MeditatingFighter, Emblem::Versus);
+        let mut motion = MenuMotion::default();
+        // It comes as a part of the title, not on its own.
+        run(&mut motion, Some(&page(first)), 1);
+        assert_eq!(motion.emblem(), Some((first, Pose::STILL)));
+        run(&mut motion, Some(&page(first)), 30);
+
+        run(&mut motion, Some(&page(second)), 4);
+        let (emblem, pose) = motion.emblem().unwrap();
+        assert!(emblem == first && pose.scale < 0.8 && pose.alpha < 0.5);
+        run(&mut motion, Some(&page(second)), 5);
+        let (emblem, pose) = motion.emblem().unwrap();
+        assert!(emblem == second && pose.scale < 0.8 && pose.alpha < 0.6);
+        run(&mut motion, Some(&page(second)), 10);
+        assert_eq!(motion.emblem(), Some((second, Pose::STILL)));
+        // The title and the rings stay.
+        assert_eq!(motion.title().unwrap().title_pose(TITLE_DISC), Pose::STILL);
+
+        // The options have the clouds, once this title and its emblem are gone.
+        run(&mut motion, Some(&options("One")), 3);
+        assert_eq!(motion.emblem(), Some((second, Pose::STILL)));
+        run(&mut motion, Some(&options("One")), 30);
+        assert_eq!(motion.emblem(), None);
+        run(&mut motion, Some(&page(first)), 3);
+        assert_eq!(motion.emblem(), None);
+        run(&mut motion, Some(&page(first)), 30);
+        assert_eq!(motion.emblem(), Some((first, Pose::STILL)));
     }
 
     #[test]

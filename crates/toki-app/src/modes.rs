@@ -6,7 +6,7 @@
 
 use toki_audio::battle::MenuSound;
 use toki_render::menu::{Hint, Page as MenuPage};
-use toki_render::options::{Kind, Options, Pushed, Row, Target, Value};
+use toki_render::options::{Emblem, Kind, Options, Pushed, Row, Target, Value};
 use toki_render::title::MODE_SELECT;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
@@ -210,6 +210,17 @@ impl ModeMenu {
         }
     }
 
+    /// Jerry chose them. Quests, once there are some, get [`Emblem::Scroll`].
+    fn emblem(&self) -> Emblem {
+        match (self.page, self.line().action) {
+            (Page::Modes, Action::Training) => Emblem::MeditatingFighter,
+            (Page::Modes, Action::Options) => Emblem::VoteBox,
+            (Page::Modes, Action::CloseGame) => Emblem::TeleportArrow,
+            // Battle, and the pages behind it.
+            _ => Emblem::Versus,
+        }
+    }
+
     fn options(&self) -> Options {
         let row = |line: &Line| Row {
             label: line.label.to_owned(),
@@ -230,6 +241,7 @@ impl ModeMenu {
                 _ => Kind::Pages,
             },
             title: Some(MODE_SELECT),
+            emblem: Some(self.emblem()),
             subtitle: self.page.name(),
             rows: self.page.lines().iter().map(row).collect(),
             selected: self.selected,
@@ -453,6 +465,25 @@ mod tests {
         ];
         assert_eq!(chosen, wanted);
         assert_eq!(menu.selected, 0);
+    }
+
+    #[test]
+    fn the_emblem_follows_the_selected_mode() {
+        let mut menu = ModeMenu::new();
+        let mut emblems = Vec::new();
+        for _ in 0..MODES.len() {
+            emblems.push(menu.options().emblem);
+            tap(&mut menu, KeyCode::ArrowDown);
+        }
+        let wanted = [
+            Emblem::MeditatingFighter,
+            Emblem::Versus,
+            Emblem::VoteBox,
+            Emblem::TeleportArrow,
+        ];
+        assert_eq!(emblems, wanted.map(Some));
+        // The pages behind Battle keep its emblem.
+        assert_eq!(direct().options().emblem, Some(Emblem::Versus));
     }
 
     #[test]
