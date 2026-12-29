@@ -610,6 +610,7 @@ impl App {
 
         self.battle_cameras
             .set_stage(camera_params, Arc::new(camera_stage));
+        self.battle_cameras.set_scenes(bundle.camera_scenes());
         self.reset_cameras();
         self.sound.wake();
         self.sound.battle.begin(bundle.sounds.clone());
@@ -2078,6 +2079,12 @@ fn bac_set(
 ) -> BacSet {
     let mut bac = BacSet {
         created: created.map(|c| c.chara),
+        chara_code: chara.code.clone(),
+        chara_id: match (created, &bundle.camera) {
+            (Some(created), _) => u32::try_from(created.chara).ok(),
+            (None, Some(files)) => files.cms_id(&chara.code),
+            (None, None) => None,
+        },
         ..BacSet::default()
     };
     bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();

@@ -543,6 +543,8 @@ pub struct SkillDef {
     /// [`Self::ean`] was made for this character alone, and moves the face too.
     pub own_ean: bool,
     pub cam_ean: Option<String>,
+    /// [`Self::cam_ean`] was made for this character alone (0x140262ca0).
+    pub own_camera: bool,
     /// What its shots do, and the damage of these.
     pub bsa: Option<String>,
     pub shot_bdm: Option<String>,
@@ -611,11 +613,14 @@ impl SkillDef {
             };
             format!("{stem}{body}.ean")
         });
+        let mut own_camera = false;
         let cam_ean = has(flags::CAMERA).then(|| {
             let stem = borrowed(&spec.camera);
             let mut own = Vec::new();
             if has(flags::CAMERA_PER_CHARA) {
-                own.push(format!("{stem}_{}.cam.ean", owner.file_code()));
+                let path = format!("{stem}_{}.cam.ean", owner.file_code());
+                own_camera = !CREATED.contains(&owner.id) && exists(&path);
+                own.push(path);
                 if owner.is_female() {
                     own.push(format!("{stem}_F.cam.ean"));
                 }
@@ -647,6 +652,7 @@ impl SkillDef {
             bdm: found(has(flags::BDM).then(|| format!("{stem}_PLAYER.bdm"))),
             ean: found(ean),
             own_ean,
+            own_camera,
             cam_ean: found(cam_ean),
             bsa: found(has(flags::BSA).then(|| format!("{stem}.bsa"))),
             // No flag tells whether there is one.
@@ -1127,6 +1133,33 @@ mod tests {
         // Another skill's, one of them written with a slash too many.
         let def = first(&list(flags::EAN, "SPA//A/A"), &GOKU, &|_| true);
         assert_eq!(def.ean.unwrap(), "data/skill/SPA/A/A.ean");
+    }
+
+    #[test]
+    fn some_users_have_cameras_of_their_own() {
+        let camera = |flags, owner, ending: &str| {
+            let exists = |p: &str| p.ends_with(ending) || p.ends_with("KMH.cam.ean");
+            let def = first(&list(flags, ""), &owner, &exists);
+            let path = def.cam_ean.unwrap();
+            (
+                path.rsplit_once("KMH").unwrap().1.to_owned(),
+                def.own_camera,
+            )
+        };
+        let every = flags::CAMERA | flags::CAMERA_PER_CHARA;
+        let woman = SkillOwner { gender: 1, ..GOKU };
+        let own = |ending: &str, own| (ending.to_owned(), own);
+        assert_eq!(
+            camera(every, GOKU, "_GOK.cam.ean"),
+            own("_GOK.cam.ean", true)
+        );
+        assert_eq!(camera(every, GOKU, "-"), own(".cam.ean", false));
+        // Those of all women do not count.
+        assert_eq!(camera(every, woman, "_F.cam.ean"), own("_F.cam.ean", false));
+        assert_eq!(
+            camera(flags::CAMERA, GOKU, "_GOK.cam.ean"),
+            own(".cam.ean", false)
+        );
     }
 
     #[test]

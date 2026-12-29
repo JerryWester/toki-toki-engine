@@ -15,6 +15,7 @@ pub mod bdm;
 pub mod bin_util;
 pub mod bsa;
 pub mod camera;
+pub mod camera_scene;
 pub mod chara;
 pub mod chara_select;
 pub mod chara_sound;

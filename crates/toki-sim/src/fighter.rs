@@ -65,7 +65,9 @@ pub struct Fighter {
     pub phys_mass: f32,
     /// Size the battle camera follows the fighter by (`.bcs` header `+0x34`).
     pub view_height: f32,
-    /// The other size of the `.bcs` header (`+0x30`), which decides who leads in some grabs.
+    /// The other size of the `.bcs` header (`+0x30`), which decides who leads
+    /// in some grabs, and how much shared clips raise the body
+    /// ([`Self::raise`]).
     pub reach: f32,
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.

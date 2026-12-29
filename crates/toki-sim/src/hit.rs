@@ -597,6 +597,14 @@ impl Fighter {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
     }
 
+    /// How much higher than its feet the body is drawn, with all its bones
+    /// (`Chara::CalcBodyHeight`, 0x140287300). Shared clips place the pelvis
+    /// for a body of the usual size, so a taller one would sink into the ground
+    /// and a smaller one float.
+    pub fn raise(&self) -> f32 {
+        (self.reach - 1.0) * self.mob_action.pelvis_height()
+    }
+
     /// The body's axes in the world: yaw and pitch included (`sub_140096150`).
     pub(crate) fn orientation(&self) -> Mat3 {
         Mat3::from_cols(
@@ -617,7 +625,7 @@ impl Fighter {
                     * Mat3::from_quat(math::axis_angle(Vec3::Z, self.lean));
                 let bone = Mat3::from_quat(t.rot_quat().normalize());
                 (
-                    self.feet() + stand * t.pos_vec3(),
+                    self.feet() + Vec3::Y * self.raise() + stand * t.pos_vec3(),
                     stand * bone * Mat3::from_diagonal(t.scale_vec3()),
                 )
             }

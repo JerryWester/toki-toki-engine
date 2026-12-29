@@ -2924,6 +2924,7 @@ fn report_moves(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use glam::Vec3;
     use toki_formats::camera::{CAMERA_PATH, CameraTable, camera_ids};
+    use toki_formats::camera_scene::{CAMERA_SCENE_PATH, CameraScenes};
     use toki_sim::{
         BattleWorld, CameraOptions, CameraParams, CameraStage, CameraStick, CameraSystem,
         FlickAssist, Homebrew, PadLayout, script,
@@ -3001,6 +3002,8 @@ fn report_moves(
         }
         let mut c = CameraSystem::new(CameraOptions::default());
         c.set_stage(params, Arc::new(CameraStage::default()));
+        let scenes = CameraScenes::parse(&cpk.read(CAMERA_SCENE_PATH)?)?;
+        c.set_scenes(Arc::new(scenes));
         c.reset(&world);
         camera = Some(c);
     }
