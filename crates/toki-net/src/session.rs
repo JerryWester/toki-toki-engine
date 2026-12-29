@@ -137,6 +137,9 @@ pub struct Session {
     /// The last ticks as simulated so far, oldest first. The checksum of the
     /// newest one comes with the next save.
     recent: VecDeque<FinalTick>,
+    /// How many ticks of the match came before those. The clock of the battle
+    /// can't say, because it stands still for a moment after a KO.
+    taken: usize,
     events: Vec<Event>,
     desynced: bool,
     stats: Stats,
@@ -167,6 +170,7 @@ impl Session {
             setup,
             max_rollback: config.max_rollback,
             recent: VecDeque::new(),
+            taken: 0,
             events: Vec::new(),
             desynced: false,
             stats: Stats::default(),
@@ -190,6 +194,7 @@ impl Session {
         // The newest tick has no checksum yet, even without rollbacks.
         let open = self.max_rollback.max(1);
         let ready = self.recent.len().saturating_sub(open);
+        self.taken += ready;
         self.recent.drain(..ready).collect()
     }
 
@@ -238,8 +243,6 @@ impl Session {
     ) {
         let mut rolled_back = false;
         let mut steps = 0u64;
-        // The ticks before the ones in `recent`.
-        let taken = world.tick - self.recent.len() as u64;
         for request in requests {
             match request {
                 GgrsRequest::SaveGameState { cell, frame } => {
@@ -249,9 +252,9 @@ impl Session {
                     }
                     cell.save(frame, Some(world.clone()), Some(checksum.into()));
                 }
-                GgrsRequest::LoadGameState { cell, .. } => {
+                GgrsRequest::LoadGameState { cell, frame } => {
                     *world = cell.load().expect("every saved tick has its world");
-                    self.recent.truncate((world.tick - taken) as usize);
+                    self.recent.truncate(frame as usize - self.taken);
                     rolled_back = true;
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {

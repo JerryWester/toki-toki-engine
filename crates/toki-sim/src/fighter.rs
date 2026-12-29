@@ -142,6 +142,8 @@ pub struct Fighter {
     /// How far the last action's clip had turned the body when this action
     /// took that turn over, in radians.
     pub(crate) root_turn: f32,
+    /// The body took over such a turn before the action after it started.
+    pub(crate) turned_early: bool,
     /// `Mob +0x2878`: the target was more than 105 degrees off the facing
     /// at the start of the tick. An action that starts in the tick and
     /// takes over a clip's turn does not change it.
@@ -491,6 +493,7 @@ impl Fighter {
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
             root_turn: 0.0,
+            turned_early: false,
             target_behind: false,
             pending: None,
             homebrew: Homebrew::default(),
@@ -1012,6 +1015,7 @@ impl Checksum for Fighter {
             command,
             mob_action,
             root_turn,
+            turned_early,
             target_behind,
             pending,
             homebrew,
@@ -1077,6 +1081,7 @@ impl Checksum for Fighter {
         command.checksum(h);
         mob_action.checksum(h);
         root_turn.checksum(h);
+        turned_early.checksum(h);
         target_behind.checksum(h);
         pending.checksum(h);
         homebrew.checksum(h);
