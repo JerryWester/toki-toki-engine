@@ -363,6 +363,8 @@ pub mod camera_flags {
     pub const CUT_AT_END: u16 = 0x2;
     /// Shows the target instead.
     pub const AT_TARGET: u16 = 0x4;
+    /// A recorded camera is not fitted to the fighter's size.
+    pub const MOVE_ONLY: u16 = 0x8;
     /// Shakes and views run only while the player turns the camera.
     pub const WAIT_FOR_INPUT: u16 = 0x20;
     /// Only in a combo of ten hits or more.

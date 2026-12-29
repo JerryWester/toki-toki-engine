@@ -627,6 +627,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let mut cameras = CameraSystem::new(CameraOptions::default());
     cameras.set_stage(camera_params, Arc::new(camera_stage));
+    cameras.set_scenes(bundle.camera_scenes());
     cameras.reset(&world);
 
     if o.out.ends_with(".wav") {
