@@ -193,7 +193,8 @@ impl ScreenEffects {
     pub fn update(&mut self, step: f32, speeds: &HashMap<u32, f32>) {
         let Some(file) = &self.file else { return };
         let effect = |actor: &Actor| file.effect(actor.effect);
-        let playing = self.actors.len();
+        let mut has_ended = false;
+        let edges = &mut self.edges;
         self.actors.retain_mut(|actor| {
             if !std::mem::take(&mut actor.is_new) {
                 actor.time += step * speeds.get(&actor.owner).copied().unwrap_or(1.0);
@@ -202,13 +203,19 @@ impl ScreenEffects {
             if actor.time > length && actor.is_loop {
                 actor.time = 0.0;
             }
-            actor.time <= length
+            let plays = actor.time <= length;
+            if !plays {
+                // `Pe::Player::Reset`
+                edges.remove(&actor.owner);
+                has_ended = true;
+            }
+            plays
         });
-        if self.actors.len() < playing {
+        if has_ended {
             self.fill = None;
         }
-        // The one that started last wins.
-        self.edges.clear();
+        // The one that started last wins. What was set stays when a track is over, so a loop has
+        // no gap in the frame before it starts again.
         for actor in &mut self.actors {
             let Some(effect) = file.effect(actor.effect) else {
                 continue;
@@ -412,5 +419,43 @@ mod tests {
         assert!((edge.strength(15.0) - 0.4).abs() < 1e-3);
         assert!(edge.strength(30.0) < 1e-5);
         assert_eq!(actor(30.0, true, false).edge(&track), None);
+    }
+
+    /// A file whose effect 0 is a loop of 30 frames with an outline.
+    fn looping_outline() -> BpeFile {
+        let mut d = b"#BPE".to_vec();
+        d.resize(0x5C + 0x24, 0);
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0x12, &1u16.to_le_bytes());
+        put(0x14, &0x18u32.to_le_bytes());
+        put(0x18, &0x1Cu32.to_le_bytes());
+        // The effect: a loop, its length, one track right behind.
+        put(0x1C, &1u32.to_le_bytes());
+        put(0x20, &30i16.to_le_bytes());
+        put(0x26, &1u16.to_le_bytes());
+        put(0x28, &0x10u32.to_le_bytes());
+        // The track: its type, end, count of keys and their place.
+        put(0x2C, &9u16.to_le_bytes());
+        put(0x32, &30u16.to_le_bytes());
+        put(0x56, &1u16.to_le_bytes());
+        put(0x58, &0x30u32.to_le_bytes());
+        BpeFile::parse(&d).unwrap()
+    }
+
+    #[test]
+    fn a_looping_outline_has_no_gap() {
+        let mut effects = ScreenEffects::default();
+        effects.set_file(looping_outline());
+        effects.play_aura(0, 7);
+        let speeds = HashMap::new();
+        for frame in 0..100 {
+            effects.update(1.0, &speeds);
+            assert!(effects.edge(7).is_some(), "frame {frame}");
+        }
+        effects.stop_aura(7);
+        for _ in 0..31 {
+            effects.update(1.0, &speeds);
+        }
+        assert_eq!(effects.edge(7), None);
     }
 }
