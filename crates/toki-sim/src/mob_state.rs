@@ -86,6 +86,7 @@ pub enum MobStateId {
     LockSkill = 0x33,
     LockSkillDamage = 0x34,
     Dead = 0x3d,
+    Recovery = 0x3e,
     JustGuard = 0x3f,
     JustGuardDamage = 0x40,
     /// Two blows that hit at once: the clash.
@@ -131,6 +132,7 @@ impl MobStateId {
             MobStateId::LockSkill => "LockSkill",
             MobStateId::LockSkillDamage => "LockSkillDamage",
             MobStateId::Dead => "Dead",
+            MobStateId::Recovery => "Recovery",
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
             MobStateId::Dokabaki => "Dokabaki",
@@ -220,6 +222,9 @@ impl MobStateId {
     }
 }
 
+/// How long `Recovery` rests (`setting.stg` `+0x38`).
+const REST_FRAMES: f32 = 180.0;
+
 /// Action ids the share states play, entries of `_PLAYER.bac`.
 pub mod cmn {
     pub const IDLE_GROUND: i32 = 0x00;
@@ -262,6 +267,10 @@ pub mod cmn {
     pub const DAMAGE_GUARD_HEAVY: i32 = 0x40;
     /// Guard break (ground, air).
     pub const GUARD_BREAK: [i32; 2] = [0x42, 0x43];
+    /// Back up after a revival: start, loop, end (ground, air).
+    pub const REST_START: [i32; 2] = [0x44, 0x47];
+    pub const REST_LOOP: [i32; 2] = [0x45, 0x48];
+    pub const REST_END: [i32; 2] = [0x46, 0x49];
     /// Stun start, loop, end (ground, air).
     pub const STUN_START: [i32; 2] = [0x44, 0x47];
     pub const STUN_LOOP: [i32; 2] = [0x45, 0x48];
@@ -1449,6 +1458,7 @@ impl Fighter {
             MobStateId::LockSkill => self.lock_skill_enter(),
             MobStateId::LockSkillDamage => self.lock_skill_damage_enter(),
             MobStateId::Dead => self.dead_enter(),
+            MobStateId::Recovery => self.play_or_finish(pick(cmn::REST_START, self.in_air())),
             MobStateId::JustGuard => self.just_guard_enter(),
             MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
             // The body keeps the pose of the hit until the freeze is over.
@@ -1495,6 +1505,7 @@ impl Fighter {
             MobStateId::LockSkill => self.lock_skill_update(),
             MobStateId::LockSkillDamage => self.lock_skill_damage_update(dt),
             MobStateId::Dead => None,
+            MobStateId::Recovery => self.recovery_update(dt),
             MobStateId::JustGuard => self.just_guard_update(dt),
             MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
             MobStateId::Dokabaki => self.dokabaki_update(),
@@ -3080,7 +3091,7 @@ impl Fighter {
         } else if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
             idx += 4;
         }
-        if self.stats.ko && self.perks.gets_up {
+        if self.gets_up() {
             idx += 6;
         }
         let bac_id = TABLE[idx];
@@ -3092,7 +3103,7 @@ impl Fighter {
     }
 
     fn down_update(&mut self, dt: f32) -> Option<MobStateId> {
-        if self.stats.ko && !self.perks.gets_up {
+        if self.stats.ko && !self.gets_up() {
             return Some(MobStateId::Dead);
         }
         if let Some(next) = self.check_cancel_transition() {
@@ -3128,10 +3139,14 @@ impl Fighter {
             return Some(next);
         }
         if self.mob_action.is_current_anim_finished() {
-            // `MobExBehaviorDefault::vf09` (0x1400be0f0): `Stun` in training mode.
-            if self.stats.ko && self.perks.gets_up {
+            if self.gets_up() {
                 self.revive();
-                return Some(MobStateId::Stun);
+                // `MobExBehaviorDefault::vf09` (0x1400be0f0).
+                return Some(if self.perks.gets_up {
+                    MobStateId::Stun
+                } else {
+                    MobStateId::Recovery
+                });
             }
             if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK
                 || self.statuses.is_stunned()
@@ -3401,6 +3416,28 @@ impl Fighter {
         } else {
             return Some(self.check_movement_or_idle());
         }
+        None
+    }
+
+    // Recovery (MobShareStateRecovery.cpp: 0x140131c00 / 0x140131c60) -----
+
+    fn recovery_update(&mut self, dt: f32) -> Option<MobStateId> {
+        let air = self.in_air();
+        let [start, rest, end] =
+            [cmn::REST_START, cmn::REST_LOOP, cmn::REST_END].map(|pair| pick(pair, air));
+        let cur = self.cur_action();
+        let is_over = self.mob_action.is_current_anim_finished();
+        if cur == end {
+            return is_over.then(|| self.check_movement_or_idle());
+        } else if cur == start && is_over {
+            self.play_or_finish(rest);
+        } else if cur == rest && self.state.timer * TICK_RATE_HZ >= REST_FRAMES {
+            self.play_or_finish(end);
+        } else if cur != start && cur != rest {
+            // It went from the ground to the air, or back.
+            return Some(self.check_movement_or_idle());
+        }
+        self.state.timer += dt;
         None
     }
 

@@ -32,6 +32,10 @@ pub mod condition {
     pub const REINFORCEMENT: i32 = 13;
     /// Transformed. Without a time it lasts as long as the transformation.
     pub const AWOKEN: i32 = 14;
+    /// Got back up after a knockout, or an ally or an enemy did.
+    pub const REVIVED: i32 = 15;
+    pub const ALLY_REVIVED: i32 = 16;
+    pub const ENEMY_REVIVED: i32 = 17;
     /// Seconds since the battle began.
     pub const BATTLE_TIME: i32 = 20;
     /// As long as a gauge has at least a percentage.
@@ -62,6 +66,8 @@ pub mod condition {
     pub const DURING_SUPER: i32 = 48;
     pub const DURING_ULTIMATE: i32 = 49;
     pub const DURING_EVASIVE: i32 = 50;
+    /// While knocked out.
+    pub const KNOCKED_OUT: i32 = 53;
     /// As long as the target has less ki, or more.
     pub const MORE_KI_THAN_TARGET: i32 = 95;
     pub const LESS_KI_THAN_TARGET: i32 = 96;

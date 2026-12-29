@@ -23,6 +23,8 @@ pub struct Step {
     pub weak: bool,
     /// It falls to the last point.
     pub dying: bool,
+    /// The revival gauge of who presses them is full.
+    pub revived: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
 }
@@ -41,6 +43,10 @@ impl Step {
             for mover in &mut world.fighters[movers] {
                 mover.ki = mover.max_ki;
             }
+        }
+        if self.revived {
+            let stats = &mut world.fighters[usize::from(self.by_foe)].stats;
+            stats.revival = stats.revive_energy;
         }
         let fighter = &mut world.fighters[0];
         if self.weak {
@@ -101,6 +107,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
         full: false,
         weak: false,
         dying: false,
+        revived: false,
         away: false,
     };
     let input = &mut step.input;
@@ -132,6 +139,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "full" => step.full = true,
             "weak" => step.weak = true,
             "dying" => step.dying = true,
+            "revived" => step.revived = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
         }

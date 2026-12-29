@@ -90,7 +90,8 @@ pub fn supports(effect: &SoulEffect) -> bool {
     use effect_kind as kind;
     let has_condition = matches!(
         effect.condition,
-        ALWAYS | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT | AWOKEN | BATTLE_TIME..=STAMINA_BELOW | SURVIVED
+        ALWAYS | OWN_KO | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT..=ENEMY_REVIVED
+            | BATTLE_TIME..=STAMINA_BELOW | SURVIVED | KNOCKED_OUT
             | CHARGED_KI_BLAST | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
             | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
             | CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
@@ -100,7 +101,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
     }
     let has_kind = matches!(
         effect.kind,
-        0..=6 | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
+        0..=6 | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
             | kind::FREE_KI | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
             | kind::KI_ONCE..=kind::STAMINA_SHARE_ONCE
     );
@@ -202,6 +203,15 @@ impl SoulState {
                     .map(|(_, amount)| amount * state.count as f32)
             })
             .sum()
+    }
+
+    /// What share of the fighter's own speed fills its revival gauge
+    /// (0x140061b74).
+    fn revives_itself(&self) -> Option<f32> {
+        let mut active = self.active();
+        let (effect, _) = active.find(|(e, _)| e.kind == effect_kind::REVIVES_ITSELF)?;
+        let share = effect.amount();
+        Some(if share == 0.0 { 1.0 } else { share })
     }
 
     fn has_free_ki(&self) -> bool {
@@ -419,6 +429,10 @@ impl Fighter {
     /// Something happened to the fighter that can set its Super Soul off
     /// (0x14004e100). `value` is the number of the skill, if it is about one.
     pub(crate) fn soul_event(&mut self, condition: i32, value: Option<i32>) {
+        // Most do not count for a fighter that is out.
+        if self.stats.ko && !matches!(condition, condition::OWN_KO | condition::KNOCKED_OUT) {
+            return;
+        }
         let Some(soul) = &mut self.super_soul else {
             return;
         };
@@ -537,6 +551,9 @@ impl Fighter {
         if is_newly_broken {
             self.soul_event(condition::GUARD_BROKEN, None);
         }
+        if self.stats.ko {
+            self.stay_out();
+        }
         let (starting, has_ended) = self.watch_conditions(is_fighting, target_ki);
         self.start_effects(&starting);
 
@@ -545,11 +562,35 @@ impl Fighter {
             return;
         };
         let (gains, is_over) = soul.tick_effects(most);
+        let rate = soul.revives_itself().filter(|_| is_fighting);
         if !self.stats.ko {
             self.gain(gains);
+        } else if let Some(rate) = rate {
+            // 0x1400eb3b0: allies near it would add to this.
+            let stats = &mut self.stats;
+            stats.revival = (stats.revival + rate * stats.revive_speed).min(stats.revive_energy);
         }
         if has_ended || is_over {
             self.update_soul_stats();
+        }
+    }
+
+    /// What works while the fighter is out. The game fires this event all the
+    /// time, so an effect with a time only runs down once it has no times left.
+    fn stay_out(&mut self) {
+        let Some(soul) = &mut self.super_soul else {
+            return;
+        };
+        for (effect, state) in soul.soul.effects.iter().zip(&mut soul.effects) {
+            let goes_on = state.count > 0 && state.times < 0;
+            if effect.condition == condition::KNOCKED_OUT && goes_on {
+                state.frames_left = effect.frames.unwrap_or(0.0);
+            }
+        }
+        if !(soul.soul.effects.iter().zip(&soul.effects))
+            .any(|(e, s)| e.condition == condition::KNOCKED_OUT && s.count > 0)
+        {
+            self.soul_event(condition::KNOCKED_OUT, None);
         }
     }
 
@@ -645,8 +686,8 @@ fn used(during: i32) -> i32 {
 }
 
 impl BattleWorld {
-    /// Tells the Super Souls what this tick's hits did. `was_ko` is who was out
-    /// before them.
+    /// Tells the Super Souls what this tick's hits did, and who got back up.
+    /// `was_ko` is who was out before it.
     pub(crate) fn tell_super_souls(&mut self, was_ko: &[bool]) {
         for i in 0..self.resolved_hits.len() {
             let hit = &self.resolved_hits[i];
@@ -666,10 +707,24 @@ impl BattleWorld {
         }
         for (out, &was_ko) in was_ko.iter().enumerate() {
             let fighter = &self.fighters[out];
-            if was_ko || !fighter.stats.ko {
+            let is_ko = fighter.stats.ko;
+            if was_ko == is_ko {
                 continue;
             }
             let (team, winner) = (fighter.team, fighter.stats.last_attacker);
+            if was_ko {
+                // 0x1400660c0.
+                for (i, other) in self.fighters.iter_mut().enumerate() {
+                    let event = match other.team == team {
+                        _ if i == out => condition::REVIVED,
+                        true => condition::ALLY_REVIVED,
+                        false => condition::ENEMY_REVIVED,
+                    };
+                    other.soul_event(event, None);
+                }
+                continue;
+            }
+            self.fighters[out].soul_event(condition::OWN_KO, None);
             for (i, other) in self.fighters.iter_mut().enumerate() {
                 if i == out {
                     continue;
@@ -1266,6 +1321,109 @@ mod tests {
         wait(&mut w, 600);
         assert!(hit_first(&mut w).ko);
         assert!(w.fighters[0].stats.ko);
+    }
+
+    /// Knocks a fighter out where it stands.
+    fn knock_out(w: &mut BattleWorld, who: usize) {
+        let was_ko: Vec<bool> = w.fighters.iter().map(|f| f.stats.ko).collect();
+        w.fighters[who].take_damage(1e9, 0.0, false);
+        w.fighters[who].change_state(crate::MobStateId::Down);
+        w.resolved_hits.clear();
+        w.tell_super_souls(&was_ko);
+    }
+
+    /// Ticks until a fighter that is out has got up.
+    fn until_revived(w: &mut BattleWorld, who: usize) -> Option<u32> {
+        (1..2000).find(|_| {
+            wait(w, 1);
+            !w.fighters[who].stats.ko
+        })
+    }
+
+    #[test]
+    fn a_full_gauge_revives() {
+        use crate::MobStateId::*;
+        let mut once_up = effect(condition::REVIVED, -1.0);
+        once_up.times = 1;
+        let mut better = effect(condition::OWN_KO, -1.0);
+        better.bonus = StatBonus {
+            revive_health: 0.15,
+            ..StatBonus::ZERO
+        };
+        let mut w = world(vec![once_up, better]);
+        let most = w.fighters[0].max_health;
+        for _ in 0..2 {
+            let before = tenths(&w);
+            knock_out(&mut w, 0);
+            wait(&mut w, 300);
+            // It stays down, and what waits for a revival waits.
+            assert!(w.fighters[0].stats.ko);
+            assert_eq!((w.fighters[0].state.id, tenths(&w)), (Dead, before));
+            w.fighters[0].stats.revival = 1e9;
+            assert!(until_revived(&mut w, 0).is_some_and(|ticks| ticks < 200));
+            let f = &w.fighters[0];
+            assert!((f.health / most - 0.345).abs() < 1e-4, "{}", f.health);
+            assert_eq!((f.ki, f.stats.revival), (0.0, 0.0));
+            assert_eq!(f.stamina, f.max_stamina);
+            assert_eq!((f.state.id, f.is_invincible()), (Recovery, true));
+            assert_eq!(tenths(&w), 1, "once, and it stays");
+            wait(&mut w, 600);
+            assert!(w.fighters[0].state.id.is_idle());
+            assert!(!w.fighters[0].is_invincible());
+        }
+    }
+
+    #[test]
+    fn a_soul_can_fill_its_own_gauge() {
+        let mut fills = effect(condition::KNOCKED_OUT, -1.0);
+        fills.kind = effect_kind::REVIVES_ITSELF;
+        fills.amounts[0] = 0.4;
+        fills.frames = Some(22.0 * 60.0);
+        fills.bonus = StatBonus {
+            revive_health: -0.3,
+            ..StatBonus::ZERO
+        };
+        for times in [-1, 1] {
+            fills.times = times;
+            let mut w = world(vec![fills.clone()]);
+            for ko in 1..=2 {
+                let starts = soul(&w).starts().0;
+                knock_out(&mut w, 0);
+                let ticks = until_revived(&mut w, 0);
+                if times == 1 && ko == 2 {
+                    assert_eq!(ticks, None);
+                    break;
+                }
+                // 1440 at 0.4 times 3 for each frame, and the getting up.
+                assert!(
+                    ticks.is_some_and(|t| (1200..1400).contains(&t)),
+                    "{ticks:?}"
+                );
+                assert_eq!(soul(&w).starts().0, starts + 1);
+                let f = &w.fighters[0];
+                assert!((f.health / f.max_health - 0.21).abs() < 1e-4);
+                wait(&mut w, 1400);
+                assert_eq!(soul(&w).icon(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn souls_hear_of_revived_enemies() {
+        let mut w = world(vec![effect(condition::ENEMY_REVIVED, -1.0)]);
+        knock_out(&mut w, 1);
+        wait(&mut w, 100);
+        assert_eq!(tenths(&w), 0);
+        w.fighters[1].stats.revival = 1e9;
+        assert!(until_revived(&mut w, 1).is_some());
+        assert_eq!(tenths(&w), 1);
+        // One that is out itself does not.
+        let mut w = world(vec![effect(condition::ENEMY_REVIVED, -1.0)]);
+        knock_out(&mut w, 0);
+        knock_out(&mut w, 1);
+        w.fighters[1].stats.revival = 1e9;
+        assert!(until_revived(&mut w, 1).is_some());
+        assert_eq!(tenths(&w), 0);
     }
 
     #[test]

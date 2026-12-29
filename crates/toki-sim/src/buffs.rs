@@ -367,6 +367,9 @@ impl Fighter {
             boost_start_speed: s.boost_start_speed,
             stamina_break: s.break_base_seconds,
             buff_time: s.buff_time,
+            revive_health: s.revive_health,
+            revive_energy: s.revive_energy,
+            revive_speed: s.revive_speed,
         }
     }
 
@@ -441,6 +444,9 @@ pub(crate) fn hash_stats(stats: &CharaStats, h: &mut StateHasher) {
         boost_start_speed,
         stamina_break,
         buff_time,
+        revive_health,
+        revive_energy,
+        revive_speed,
     } = stats;
     health.checksum(h);
     ki.checksum(h);
@@ -463,6 +469,9 @@ pub(crate) fn hash_stats(stats: &CharaStats, h: &mut StateHasher) {
     boost_start_speed.checksum(h);
     stamina_break.checksum(h);
     buff_time.checksum(h);
+    revive_health.checksum(h);
+    revive_energy.checksum(h);
+    revive_speed.checksum(h);
 }
 
 #[cfg(test)]

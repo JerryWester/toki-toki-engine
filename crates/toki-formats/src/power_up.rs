@@ -51,6 +51,12 @@ pub mod effect_kind {
     pub const STAMINA_COST: i32 = 85;
     /// Nothing takes ki.
     pub const FREE_KI: i32 = 25;
+    /// Gets a fighter that is out back up with a share of its health. The only
+    /// Super Soul with it (69) has it once it is up already, so it does nothing.
+    pub const GET_UP: i32 = 9;
+    /// The revival gauge of a fighter that is out fills by itself, at this
+    /// share of the speed that it would revive an ally with.
+    pub const REVIVES_ITSELF: i32 = 87;
     /// Ki and stamina once each time that the effect starts, as an amount and
     /// as a share.
     pub const KI_ONCE: i32 = 98;
@@ -163,6 +169,9 @@ fn power_up(d: &[u8], o: usize, items: &[u8]) -> Result<PowerUp> {
             boost_start_speed: f32_at(d, o + 0x60)?,
             stamina_break: 0.0,
             buff_time: 0.0,
+            revive_health: 0.0,
+            revive_energy: 0.0,
+            revive_speed: 0.0,
         },
         frames: f32_at(d, o + 0x68)?,
     })
@@ -189,6 +198,9 @@ pub(crate) fn item_bonus(d: &[u8], o: usize) -> Result<StatBonus> {
         defence: hit_rates(d, o + 0xAC)?,
         stamina_break: 0.0,
         buff_time: 0.0,
+        revive_health: f32_at(d, o + 0xC8)?,
+        revive_energy: f32_at(d, o + 0xCC)?,
+        revive_speed: f32_at(d, o + 0xD0)?,
     })
 }
 

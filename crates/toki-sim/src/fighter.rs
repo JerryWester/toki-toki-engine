@@ -795,6 +795,9 @@ impl Fighter {
             }
         }
         if self.state.id == MobStateId::Dead {
+            if self.gets_up() {
+                self.change_state(MobStateId::Wakeup);
+            }
             return;
         }
         self.target_behind = self.is_target_behind();

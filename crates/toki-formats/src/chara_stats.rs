@@ -100,6 +100,13 @@ pub struct CharaStats {
     /// How long power-ups last on it, as a share of their own time
     /// (`SpecParamSystem::GetPowerUp`). Only one character has more than 1.
     pub buff_time: f32,
+    /// `+0xe8`: percentage of the health that a revival gives.
+    pub revive_health: f32,
+    /// `+0xec`: what the revival gauge takes to fill up.
+    pub revive_energy: f32,
+    /// `+0xf0`: how much of that the fighter gives in a frame, to an ally or
+    /// itself.
+    pub revive_speed: f32,
 }
 
 impl CharaStats {
@@ -121,6 +128,9 @@ impl CharaStats {
         boost_start_speed: 0.0,
         stamina_break: 0.0,
         buff_time: 0.0,
+        revive_health: 0.0,
+        revive_energy: 0.0,
+        revive_speed: 0.0,
     };
 
     fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
@@ -143,6 +153,9 @@ impl CharaStats {
             boost_start_speed: by(|s| s.boost_start_speed),
             stamina_break: by(|s| s.stamina_break),
             buff_time: by(|s| s.buff_time),
+            revive_health: by(|s| s.revive_health),
+            revive_energy: by(|s| s.revive_energy),
+            revive_speed: by(|s| s.revive_speed),
         }
     }
 
@@ -390,6 +403,9 @@ fn stats_of(psc: &[u8], spec: usize, of_level: &[f32; 32]) -> Result<CharaStats>
         boost_start_speed: stat(0x7C, 18)?,
         stamina_break: f32_at(psc, spec + 0xC4)?,
         buff_time: f32_at(psc, spec + 0x84)? + 1.0,
+        revive_health: stat(0x8C, 22)?,
+        revive_energy: stat(0x90, 23)?,
+        revive_speed: stat(0x94, 24)?,
     })
 }
 
@@ -464,6 +480,7 @@ mod tests {
             (316.5, 321.0)
         );
         assert_eq!((s.ground_speed, s.boost_start_speed), (322.5, 327.0));
+        assert_eq!((s.revive_health, s.revive_speed), (222.0, 224.0));
         assert_eq!(s.stamina_break, 8.0);
     }
 

@@ -838,10 +838,11 @@ fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> 
 impl Fighter {
     /// `Mob::IsInvincible` (`0x1400e2d50`): ignores incoming hits while
     /// post-hit/wakeup/Just-Guard i-frames or BAC Type `0x03 == 0` are active,
-    /// or while already in `Dead`. Nothing hits a fighter in a clash either
+    /// or while already in `Dead`, and while it recovers from being revived. Nothing hits a fighter in a clash either
     /// (`Mob::IgnoresHit`, `0x1400e2e10`).
     pub fn is_invincible(&self) -> bool {
-        matches!(self.state.id, MobStateId::Dead | MobStateId::Dokabaki)
+        use MobStateId::{Dead, Dokabaki, Recovery};
+        matches!(self.state.id, Dead | Dokabaki | Recovery)
             || self.damage.invincible_frames > 0.0
             || self.statuses.is_candy()
             || self.armor() == Some(invuln_type::FULL)
@@ -1701,6 +1702,9 @@ pub(crate) mod tests {
             air_speed: 1.0,
             boost_speed: 1.0,
             boost_start_speed: 1.0,
+            revive_health: 30.0,
+            revive_energy: 1440.0,
+            revive_speed: 3.0,
             stamina_break: 8.0,
             buff_time: 1.0,
         };
