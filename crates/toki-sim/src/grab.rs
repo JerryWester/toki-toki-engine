@@ -1256,6 +1256,50 @@ mod tests {
         assert!(w.fighters[1].chara_collision);
     }
 
+    /// Bardock's Revenge Assault goes on with more blows after its throw.
+    #[test]
+    fn a_skill_goes_on_after_its_throw() {
+        let mut w = setup_grab_world(60.0);
+        let mut file = grab_bcm().base.clone().unwrap();
+        file.entries[1].child = Some(2);
+        let mut next = file.entries[1];
+        next.index = 2;
+        next.button_mask = 0;
+        next.bac_entry_id_1c = 0;
+        next.bac_id = 605;
+        next.aux_22 = [0, 0, 0, 0, u16::MAX, u16::MAX, 0];
+        next.child = None;
+        next.receiver_type = 3;
+        file.entries.push(next);
+        w.fighters[0].set_bcm(Arc::new(BcmSet::with_base(file)));
+
+        let mut bac = grab_bac([0.0, 1.5, -0.6], [0.0, 0.1, 0.0], 60.0);
+        let set = Arc::get_mut(&mut bac).unwrap();
+        let entries = &mut set.slots.iter_mut().flatten().next().unwrap().entries;
+        entries[605].types = vec![anim(20)];
+        entries[601].types.push(BacTypeItems::BcmCallback(vec![
+            toki_formats::bac::BacBcmCallback {
+                hdr: hdr(18, 4),
+                cancel_flags: 0x404,
+            },
+        ]));
+        w.fighters[0].set_bac(bac);
+
+        let mut played = Vec::new();
+        for tick in 0..60 {
+            let mut input = PlayerInput::default();
+            if tick == 2 {
+                input.buttons = buttons::GUARD | buttons::KIBLAST;
+            }
+            w.step(&[input]);
+            let action = w.fighters[0].mob_action.action_id();
+            if action >= 600 && played.last() != Some(&action) {
+                played.push(action);
+            }
+        }
+        assert_eq!(played, [600, 601, 605]);
+    }
+
     #[test]
     fn both_face_the_same_way_even_if_they_were_turning() {
         let mut w = setup_grab_world(60.0);
