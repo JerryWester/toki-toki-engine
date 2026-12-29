@@ -237,6 +237,9 @@ nobody has compared the result with the running game yet.
   - The aura (0x1401038e0, 0x140102950, 0x1401028a0, 0x1401023a0, 0x1401025c0): each kind has a preset of `aura_setting.aur`, with effects for the start, the end and the boost dash. The glow of a timed buff is off meanwhile.
   - Moves of a form (0x1400e7a00, `Mob::Func0E7A00`): a skill can name a `_AFTER.bac` and a `_AFTER_PLAYER.bcm` that take the place of the character's own files from the first stage until the form ends (`BacSet::form`, `BcmSet::form`). Among the characters only Dyspo's "Supersonic Mode" does: its light and heavy attacks play at twice the speed, and its combos differ. The other such skills belong to created characters.
   - The skill palette names the stage that the awoken skill would lead to now, or "Deactivate Awoken Skill" (`MainSystem`'s frame in the decomp, 0x1401c1110, 0x1401c1d80; texts `BHD_MET_*` of `quest_btlhud_en.msg`). The ki that a stage takes for this is in the game's code, not read from the skill's commands (`Fighter::awoken_skill_name`).
+  - Forms that turn the fighter into another character (`custom_skill.cus` +0x46 and +0x40, `Mob::Func0E7A00`, `MainSystem::LoadForms`; `FormChara`): "Super Saiyan" of Broly (Restrained) (`EIB` becomes `EIM`) and of Broly (DB Super) (`XAB` becomes `XAM`). Body, moves, stats, camera values, effects and sounds are the other character's; the gauges keep their size and content, and the action goes on at the same frame. With a skill set (+0x4C) its skills change too (0x14016dbf0), else those of the user stay.
+  - The commands of Broly (DB Super)'s skill all start the second stage, so nothing in a battle turns it into `XAN`. That one has no entry in `parameter_spec_char.psc` either: the exe would take a rate of 1 for everything (0x140294640), which makes twice the values of the level.
+  - A negative time scale (BAC type 4, 0x1400f5110) counts as positive and stops at the item's end. Broly (DB Super) has no others, and froze in most attacks before.
   - The four extra multipliers that count while transformed (`MobStatsB0 +0x38` to `+0x44`: speed of actions, ki, stamina, damage taken) are 1: every fighter starts with a copy of a template in the exe (0x1414877f0) that holds 1 in all four, and a search of the exe found nothing that writes another value. What a form changes about ki, stamina and damage is in its power-up's row.
 - **Looks:** a part set of the character's `.bcs` goes over the costume (`CharaDef::forms`); most only have a new head. All looks of the fighters load with the battle. A form without a part set, such as Kaioken, keeps the costume.
 - **HUD:** the icon and the portrait of the form.
@@ -245,7 +248,8 @@ nobody has compared the result with the running game yet.
   - That the icon of a buff moves up beside that of a form is concluded from how the exe walks the icons, not seen.
   - Of the items' effects, left out are those that wait for something else (conditions 14, 49 and 138) and types 78, 94 and 109.
   - What only created characters have: colours of hair and eyes, the size of the Giant Form, the skills of a form, the guard dash of kind 11. So are the screen effects that some auras bring, the lasting auras of costumes, the presets for villains, the voices of a form before and after a fight, and Beast's timer.
-  - Forms that turn the fighter into another character with its own files and skills (`custom_skill.cus` +0x46 and +0x4C: `MB1`, `SSB`, `MAP`): only their stats, drains and auras work.
+  - "Purification" (`MAP`) turns created Majins into another created character: only its stats and aura work.
+  - The exe seems to drop the hitboxes of the user's own skills in "Super Saiyan" of Broly (Restrained) (`Mob::SetCharacterFiles` takes them from files that have none). The engine keeps them.
   - The computer does not think of its form (its conditions about transformations never hold).
 
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial

@@ -60,6 +60,7 @@ use stage_loader::SelectBundle;
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
+use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::OtherSkills;
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,7 +77,7 @@ use toki_sim::Simulation;
 use toki_sim::demo::Step;
 use toki_sim::{
     AiChoice, BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
-    CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FreeCamInput,
+    CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FormChara, FreeCamInput,
     HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, interpolate,
 };
 use web_time::Instant;
@@ -1848,6 +1849,95 @@ fn slow_motion_from(
     matches!(step, Step::KoStop | Step::KoSlow).then(|| Box::new((world.clone(), cameras.pose())))
 }
 
+/// The size of a character's body, how tall the camera takes it for, and its
+/// reach. What its file does not say stays as `fighter` has it.
+fn default_body(chara: &CharaAsset, fighter: &toki_sim::Fighter) -> (toki_sim::Body, f32, f32) {
+    let or = |value: f32, usual: f32| if value > 0.0 { value } else { usual };
+    let body = if chara.body_height > 0.0 && chara.body_radius > 0.0 {
+        toki_sim::Body {
+            height: chara.body_height,
+            radius: chara.body_radius,
+        }
+    } else {
+        fighter.body
+    };
+    (
+        body,
+        or(chara.view_height, fighter.view_height),
+        or(chara.reach, fighter.reach),
+    )
+}
+
+/// The commands of a character and its skills.
+fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
+    let Some(bcm) = &chara.bcm else {
+        log::warn!("no {}_PLAYER.bcm; commands disabled", chara.code);
+        return None;
+    };
+    log::info!(
+        "{}_PLAYER.bcm with {} command entries",
+        chara.code,
+        bcm.entries.len()
+    );
+    let mut bcm = BcmSet::with_base(bcm.clone());
+    for (slot, skill) in chara.skills.iter().enumerate() {
+        bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+    }
+    let awoken = chara.skills[toki_formats::skill::AWOKEN_SLOT].as_ref();
+    if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
+        bcm.set_form_commands(form);
+    }
+    Some(bcm)
+}
+
+/// The moves of a character and its skills, with all that they need.
+fn bac_set(chara: &CharaAsset, bundle: &BattleBundle) -> BacSet {
+    let mut bac = BacSet::default();
+    bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
+    bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
+    let rig = toki_sim::Rig::from_esk(&chara.skeleton);
+    let bank = |ean: &Option<toki_formats::ean::Ean>| {
+        ean.as_ref()
+            .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
+    };
+    bac.cmn_anims = bank(&chara.cmn_ean);
+    bac.chara_anims = bank(&chara.ean);
+    bac.tail_anims = bank(&chara.tail_ean);
+    bac.face_anims = [0, 1].map(|i| {
+        let ean = chara.face_eans[i].as_ref()?;
+        Some(toki_sim::mob_action::AnimBank::from_ean(ean, None))
+    });
+    for (slot, skill) in chara.skills.iter().enumerate() {
+        if let Some(skill) = skill {
+            bac.set_skill(slot, skill, Some(&rig));
+        }
+    }
+    if let Some(bsa) = &chara.cmn_bsa {
+        bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
+    }
+    bac.power_ups = bundle.power_ups.clone();
+    bac.rig = Some(rig);
+    let cameras =
+        |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
+    bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
+    bac.chara_cameras = cameras(&chara.cam_ean);
+    bac.cmn_bdm = chara.cmn_bdm.clone();
+    bac.chara_bdm = chara.bdm.clone();
+    if bac.chara_bdm.is_none() {
+        log::warn!("no {}_PLAYER.bdm; its own hitboxes do nothing", chara.code);
+    }
+    if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
+        log::warn!("no {}_PLAYER.bac; commands start no actions", chara.code);
+    }
+    if let Some(form) = chara.skills[toki_formats::skill::AWOKEN_SLOT]
+        .as_ref()
+        .and_then(|s| s.form_bac.clone())
+    {
+        bac.set_form_actions(form);
+    }
+    bac
+}
+
 /// Gives the fighters of a new battle their files and puts them on the stage. Returns what the
 /// camera of the fighter `local_player` needs.
 fn set_up_battle(
@@ -1874,18 +1964,10 @@ fn set_up_battle(
         let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
             continue;
         };
-        if chara.body_height > 0.0 && chara.body_radius > 0.0 {
-            fighter.body = toki_sim::Body {
-                height: chara.body_height,
-                radius: chara.body_radius,
-            };
-        }
-        if chara.view_height > 0.0 {
-            fighter.view_height = chara.view_height;
-        }
-        if chara.reach > 0.0 {
-            fighter.reach = chara.reach;
-        }
+        let own = default_body(chara, fighter);
+        fighter.body = own.0;
+        fighter.view_height = own.1;
+        fighter.reach = own.2;
         let camera = bundle.camera.as_ref();
         match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
             Some((size, params)) => {
@@ -1900,79 +1982,27 @@ fn set_up_battle(
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
-        let awoken = chara.skills[toki_formats::skill::AWOKEN_SLOT].as_ref();
-        match &chara.bcm {
-            Some(bcm) => {
-                log::info!(
-                    "{}: {}_PLAYER.bcm with {} command entries",
-                    fighter.name,
-                    chara.code,
-                    bcm.entries.len()
-                );
-                let mut bcm = BcmSet::with_base(bcm.clone());
-                for (slot, skill) in chara.skills.iter().enumerate() {
-                    bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
-                }
-                if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
-                    bcm.set_form_commands(form);
-                }
-                fighter.set_bcm(Arc::new(bcm));
-            }
-            None => log::warn!(
-                "{}: no {}_PLAYER.bcm; commands disabled",
-                fighter.name,
-                chara.code
-            ),
+        if let Some(bcm) = bcm_set(chara) {
+            fighter.set_bcm(Arc::new(bcm));
         }
-        let mut bac = BacSet::default();
-        bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
-        bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
-        let rig = toki_sim::Rig::from_esk(&chara.skeleton);
-        let bank = |ean: &Option<toki_formats::ean::Ean>| {
-            ean.as_ref()
-                .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
-        };
-        bac.cmn_anims = bank(&chara.cmn_ean);
-        bac.chara_anims = bank(&chara.ean);
-        bac.tail_anims = bank(&chara.tail_ean);
-        bac.face_anims = [0, 1].map(|i| {
-            let ean = chara.face_eans[i].as_ref()?;
-            Some(toki_sim::mob_action::AnimBank::from_ean(ean, None))
+        fighter.set_bac(Arc::new(bac_set(chara, bundle)));
+        let forms = chara.form_charas.iter();
+        let forms = forms.filter_map(|(stage, form)| {
+            let shown = camera.and_then(|c| c.form(&form.code, form.costume));
+            let (body, view_height, reach) = default_body(form, fighter);
+            let form = FormChara {
+                bcm: Arc::new(bcm_set(form)?),
+                bac: Arc::new(bac_set(form, bundle)),
+                stats: shown.map(|(.., stats)| stats),
+                body,
+                view_height,
+                reach,
+                size_class: shown.map_or(fighter.size_class, |(size, ..)| size),
+                camera: shown.map(|(_, params, _)| params),
+            };
+            Some((*stage, form))
         });
-        for (slot, skill) in chara.skills.iter().enumerate() {
-            if let Some(skill) = skill {
-                bac.set_skill(slot, skill, Some(&rig));
-            }
-        }
-        if let Some(bsa) = &chara.cmn_bsa {
-            bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
-        }
-        bac.power_ups = bundle.power_ups.clone();
-        bac.rig = Some(rig);
-        let cameras =
-            |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
-        bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
-        bac.chara_cameras = cameras(&chara.cam_ean);
-        bac.cmn_bdm = chara.cmn_bdm.clone();
-        bac.chara_bdm = chara.bdm.clone();
-        if bac.chara_bdm.is_none() {
-            log::warn!(
-                "{}: no {}_PLAYER.bdm; its own hitboxes do nothing",
-                fighter.name,
-                chara.code
-            );
-        }
-        if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
-            log::warn!(
-                "{}: no {}_PLAYER.bac; commands start no actions",
-                fighter.name,
-                chara.code
-            );
-        }
-        if let Some(form) = awoken.and_then(|s| s.form_bac.clone()) {
-            bac.set_form_actions(form);
-        }
-        fighter.set_bac(Arc::new(bac));
+        fighter.form_charas = Arc::new(forms.collect());
         fighter.ai_data = bundle.ai.as_ref().map(|ai| Arc::new(ai.of(chara)));
     }
     (camera_params, setup.camera)
@@ -2026,8 +2056,8 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
     }
-    for &(fighter_id, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
-        renderer.register_vfx_fighter(fighter_id, cms_id, costume, chara_vfx_id);
+    for &(fighter_id, stage, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
+        renderer.register_vfx_fighter(fighter_id, stage, cms_id, costume, chara_vfx_id);
     }
     for &(skill_id, package) in &bundle.skill_vfx {
         renderer.register_vfx_skill(skill_id, package);

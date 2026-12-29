@@ -119,6 +119,22 @@ pub struct Transformation {
     part_sets: [i16; FORM_STAGES],
     /// Each stage has its own entry of `part_sets`.
     own_part_sets: bool,
+    /// The characters that the stages turn the user into, by their
+    /// `char_model_spec.cms` ids, and which of their skill sets they get; -1
+    /// for none.
+    charas: [i16; FORM_STAGES],
+    skill_sets: [i16; FORM_STAGES],
+}
+
+/// Another character that a transformation turns its user into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormCharaRef {
+    /// The `char_model_spec.cms` id.
+    pub chara: i32,
+    pub part_set: u32,
+    /// Which of its skill sets it fights with. Without one the user's skills
+    /// stay.
+    pub skill_set: Option<i16>,
 }
 
 impl Transformation {
@@ -130,11 +146,36 @@ impl Transformation {
             power_up,
             part_sets: [part_set, -1, -1],
             own_part_sets: false,
+            charas: [-1; FORM_STAGES],
+            skill_sets: [-1; FORM_STAGES],
         }
     }
 
-    /// The character's part set in this stage, counted from 0.
+    /// The other character that this stage turns the user into
+    /// (0x1400e7a00). Majins become a created one, which has no files that
+    /// could stand alone, so that is left out.
+    pub fn chara(&self, stage: i16) -> Option<FormCharaRef> {
+        let i = usize::try_from(stage).ok().filter(|i| *i < FORM_STAGES)?;
+        let chara = i32::from(self.charas[i]);
+        let part_set = u32::try_from(self.part_sets[i]).ok()?;
+        (chara >= 0 && !is_created(chara)).then(|| FormCharaRef {
+            chara,
+            part_set,
+            skill_set: Some(self.skill_sets[i]).filter(|set| *set >= 0 && self.own_part_sets),
+        })
+    }
+
+    /// All of [`Self::chara`], with their stages.
+    pub fn charas(&self) -> impl Iterator<Item = (i16, FormCharaRef)> + '_ {
+        (0..self.stages.max(1)).filter_map(|stage| Some((stage, self.chara(stage)?)))
+    }
+
+    /// The character's part set in this stage, counted from 0. A stage that
+    /// turns it into another character has none.
     pub fn part_set(&self, stage: i16) -> Option<u32> {
+        if self.chara(stage).is_some() {
+            return None;
+        }
         let set = if self.own_part_sets {
             *self.part_sets.get(usize::try_from(stage).ok()?)?
         } else {
@@ -248,6 +289,16 @@ impl CustomSkillFile {
                                 i16_at(data, o + 0x44)?,
                             ],
                             own_part_sets: u32_at(data, o + 0x58)? & 4 != 0,
+                            charas: [
+                                i16_at(data, o + 0x46)?,
+                                i16_at(data, o + 0x48)?,
+                                i16_at(data, o + 0x4A)?,
+                            ],
+                            skill_sets: [
+                                i16_at(data, o + 0x4C)?,
+                                i16_at(data, o + 0x4E)?,
+                                i16_at(data, o + 0x50)?,
+                            ],
                         }),
                         _ => None,
                     },
@@ -677,6 +728,31 @@ impl SkillNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn some_stages_turn_into_another_character() {
+        let mut t = Transformation::new(0x23, 2, 130, 0);
+        t.part_sets = [0, 0, -1];
+        t.charas = [230, 231, -1];
+        t.skill_sets = [0, 1, -1];
+        t.own_part_sets = true;
+        let form = |chara, skill_set| FormCharaRef {
+            chara,
+            part_set: 0,
+            skill_set,
+        };
+        let all: Vec<_> = t.charas().collect();
+        assert_eq!(all, [(0, form(230, Some(0))), (1, form(231, Some(1)))]);
+        // They wear no part set of the user's.
+        assert_eq!(t.part_set(0), None);
+
+        // Without entries for each stage the user's skills stay.
+        t.own_part_sets = false;
+        assert_eq!(t.chara(0), Some(form(230, None)));
+        // Majins become a created character, which is left out.
+        t.charas[0] = 108;
+        assert_eq!((t.chara(0), t.part_set(0)), (None, Some(0)));
+    }
 
     fn put(d: &mut [u8], o: usize, v: &[u8]) {
         d[o..o + v.len()].copy_from_slice(v);
