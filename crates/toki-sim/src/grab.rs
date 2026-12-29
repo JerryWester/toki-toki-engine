@@ -373,6 +373,14 @@ impl BattleWorld {
             if sub.damage_type != damage_type::GRAB {
                 continue;
             }
+            // Ultra Instinct dodges the throws of everyone's own moves.
+            let catches_dodgers = usize::try_from(hit.skill_slot)
+                .ok()
+                .and_then(|slot| attacker.mob_action.bac().skill_info[slot].as_ref())
+                .is_some_and(|skill| skill.catches_dodgers);
+            if hit.is_basic() && !catches_dodgers && victim.ready_dodge().is_some() {
+                continue;
+            }
             // Some armour cannot be grabbed, that of counters above all.
             if !victim.reacts_to(sub.damage_type, sub.flags) {
                 continue;
@@ -1332,6 +1340,41 @@ mod tests {
             w2.step(&[in0, PlayerInput::default()]);
             assert!(!w2.fighters[0].state.id.is_lock_skill());
             assert!(!w2.fighters[1].state.id.is_lock_skill());
+        }
+    }
+
+    #[test]
+    fn ultra_instinct_dodges_throws_until_the_stamina_breaks() {
+        use crate::mob_action::functions;
+        use toki_formats::bac::{BacFunction, BacTypeItems};
+        for is_broken in [false, true] {
+            let mut w = setup_grab_world(60.0);
+            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], 60.0)).clone();
+            for entry in bac.slots.iter_mut().flatten().flat_map(|b| &mut b.entries) {
+                entry.types.push(BacTypeItems::Function(vec![BacFunction {
+                    hdr: hdr(0, 1000),
+                    func_type: functions::DODGE,
+                    unk0a: 0,
+                    params: [100.0, 0.0, 0.0, 0.0, 0.0],
+                }]));
+            }
+            let f = &mut w.fighters[1];
+            f.set_bac(Arc::new(bac));
+            if is_broken {
+                f.stats
+                    .start_stamina_break(-1.0, &mut f.stamina, f.max_stamina);
+            }
+            let (mut grabbed, mut dodged) = (false, false);
+            for tick in 0..20 {
+                let mut in0 = PlayerInput::default();
+                if tick == 2 {
+                    in0.buttons = buttons::GUARD | buttons::KIBLAST;
+                }
+                w.step(&[in0, PlayerInput::default()]);
+                grabbed |= w.fighters[1].state.id.is_lock_skill();
+                dodged |= w.fighters[1].state.id == MobStateId::SwayGks;
+            }
+            assert_eq!((grabbed, dodged), (is_broken, !is_broken));
         }
     }
 

@@ -281,7 +281,13 @@ impl Fighter {
     }
 
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
-    fn start_form(&mut self, kind: i16, stage: i16, part_set: Option<u32>, power_up: i32) {
+    pub(crate) fn start_form(
+        &mut self,
+        kind: i16,
+        stage: i16,
+        part_set: Option<u32>,
+        power_up: i32,
+    ) {
         let before = self.form.as_mut();
         let (own_moves, own_body) = before.map_or((None, None), |f| (f.own_moves.take(), f.chara));
         let (own_moves, chara) = if let Some(chara) = self.form_chara_of(stage).cloned() {

@@ -10,6 +10,7 @@
 //! missions (hypnosis, catching the attack of a giant).
 
 use glam::Vec3;
+use toki_formats::bac::BacFunction;
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::power_up::effect_kind;
 use toki_formats::skill::AWOKEN_SLOT;
@@ -19,6 +20,7 @@ use crate::TICK_RATE_HZ;
 use crate::checksum::{Checksum, StateHasher};
 use crate::damage::calc_throw_velocity;
 use crate::fighter::Fighter;
+use crate::mob_action::functions;
 use crate::mob_state::{MobStateId, classify_relative_dir4, cmn, pick};
 
 /// `BdmSubEntry::status` bits.
@@ -29,6 +31,13 @@ pub mod status_flags {
     pub const SLOW: u32 = 0x4_0000;
     /// The awoken skill cannot be used.
     pub const SEAL: u32 = 0x10_0000;
+}
+
+/// A dodge that the playing action gives, and the stamina that it takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AutoDodge {
+    pub state: MobStateId,
+    pub stamina: f32,
 }
 
 /// Statuses that a fighter is immune to (`Mob +0x6c`).
@@ -323,16 +332,92 @@ impl Fighter {
             && (self.item_kinds()).any(|k| k == effect_kind::DODGES)
     }
 
-    /// `MobShareStateSwaySkill` (0x1401379e0): two moves for each side that a
-    /// blow can come from. `second` picks one, but not the one that plays.
+    /// `MobShareStateSwaySkill` (0x1401379e0).
     pub(crate) fn dodge(&mut self, second: bool) {
+        self.sway(MobStateId::SwaySkill, &cmn::SWAY_SKILL, second);
+    }
+
+    /// Two moves for each side that a blow can come from. `second` picks one,
+    /// but not the one that plays.
+    fn sway(&mut self, state: MobStateId, moves: &[[i32; 2]; 4], second: bool) {
         let side = classify_relative_dir4(self.facing, -self.damage.hit_dir);
-        let moves = cmn::SWAY_SKILL[usize::from(side)];
         let last = self.cur_action();
-        let is_dodging = cmn::SWAY_SKILL.iter().flatten().any(|m| *m == last);
+        let is_dodging = moves.iter().flatten().any(|m| *m == last);
+        let moves = moves[usize::from(side)];
         let place = if is_dodging { last == moves[0] } else { second };
-        self.change_state(MobStateId::SwaySkill);
+        self.change_state(state);
         self.play_or_finish(moves[usize::from(place)]);
+    }
+
+    /// The dodge of basic attacks that the action has on, as with Ultra
+    /// Instinct (functions 0x43, 0x5f and 0x65; `MobAction.cpp`).
+    fn auto_dodge(&self) -> Option<AutoDodge> {
+        use MobStateId::{SwayAvater, SwayFok, SwayGks};
+        let running = |function| self.mob_action.running_functions(function).last();
+        let has_health = |percent: f32| {
+            let most = percent.clamp(0.0, 100.0) * 0.01 * self.max_health;
+            self.health > 0.0 && self.health <= most
+        };
+        let form = self.form().map(|f| f32::from(f.kind()));
+        let dodge = |state, item: &BacFunction| AutoDodge {
+            state,
+            stamina: item.params[0],
+        };
+        let always = running(functions::DODGE).map(|i| dodge(SwayGks, i));
+        let when_low = || {
+            running(functions::DODGE_LOW_HEALTH)
+                .filter(|i| has_health(i.params[1]))
+                .map(|i| dodge(SwayFok, i))
+        };
+        let in_form = || {
+            running(functions::DODGE_IN_FORM)
+                .filter(|i| form == Some(i.params[2]) && has_health(i.params[1]))
+                .map(|i| dodge(SwayAvater, i))
+        };
+        always.or_else(when_low).or_else(in_form)
+    }
+
+    /// [`Self::auto_dodge`] while nothing keeps the fighter from it
+    /// (0x1400c3ae0).
+    pub(crate) fn ready_dodge(&self) -> Option<AutoDodge> {
+        let state = self.state.id;
+        let statuses = &self.statuses;
+        let is_held = state.is_damage_state()
+            || matches!(state, MobStateId::StopDamage | MobStateId::TimeStopDamage)
+            || statuses.stun.is_some()
+            || statuses.is_poisoned()
+            || statuses.is_slowed()
+            || self.stats.is_stamina_broken();
+        self.auto_dodge().filter(|_| !is_held)
+    }
+
+    /// `MobShareStateSwayGKS`, `FOK` and `Avater` (0x140137890, 0x140137740,
+    /// 0x1401375a0).
+    pub(crate) fn dodge_for_stamina(&mut self, dodge: AutoDodge, second: bool) {
+        self.sway(dodge.state, &cmn::SWAY, second);
+        self.state.sway_exhausts = (self.stats).drain_stamina(&mut self.stamina, dodge.stamina);
+    }
+
+    /// The last of the stamina is gone: the guard breaks after the dodge.
+    pub(crate) fn sway_update(&mut self) -> Option<MobStateId> {
+        if let Some(next) = self.check_cancel_transition() {
+            return Some(next);
+        }
+        let next = self.idle_once_finished()?;
+        Some(if self.state.sway_exhausts {
+            MobStateId::GuardBreak
+        } else {
+            next
+        })
+    }
+
+    /// `Mob::vf57`: during a dodge, commands of receiver type 5 are refused
+    /// for as long as another one could follow.
+    pub(crate) fn is_swaying(&self) -> bool {
+        match self.state.id {
+            MobStateId::SwaySkill => self.item_kinds().any(|k| k == effect_kind::DODGES),
+            state => self.auto_dodge().is_some_and(|d| d.state == state),
+        }
     }
 
     pub(crate) fn sway_skill_update(&mut self) -> Option<MobStateId> {
