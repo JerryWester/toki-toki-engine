@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_formats::excac::Character;
 use toki_formats::png;
+use toki_formats::skill::OtherSkills;
 use toki_formats::stage_list::DEFAULT_STAGE;
 use toki_render::Renderer;
 use toki_render::menu::{Hint, Page};
@@ -19,13 +21,17 @@ use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
 };
+use winit::keyboard::KeyCode;
 
-use crate::modes::ModeMenu;
+use crate::catalog::Catalog;
+use crate::characters::Characters;
+use crate::creator::Creator;
+use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::quick_match;
-use crate::select::{self, Fighter, SelectMenu};
+use crate::select::{self, Fighter, Roster, SelectMenu};
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
@@ -46,11 +52,16 @@ a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. Wit
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
+       toki-battle-snap <data.cpk> <out.png> --creator PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
---modes shows the mode select, with presses as in --menu.
---fighters CODE:COSTUME,CODE:COSTUME picks who fights. --supers N,N gives the first one these
-supers, by the numbers in their file names. --match HEALTH gives the battle its beginning and end,
+--modes shows the mode select and the options behind it, with presses as in --menu.
+--creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
+--menu, and q and e for LB and RB. TEXT in brackets is typed.
+--fighters CODE:COSTUME,CODE:COSTUME picks who fights, CODE:COSTUME:PRESET another of its skill sets, and
+FILE.excac:PRESET a created character. --supers N,N gives the first one these
+supers, by the numbers in their file names, and --awoken N this awoken skill.
+--super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
 and the target that share of its health. The ticks then also count while time stands still after a KO.
 --cpu 1 does so too, and has the computer play the target as in an offline battle; --cpu 2 has it play both.";
 
@@ -61,7 +72,9 @@ struct Options {
     ticks: Vec<u64>,
     stage: String,
     fighters: Vec<Fighter>,
-    supers: Vec<i16>,
+    supers: String,
+    awoken: String,
+    super_soul: Option<u16>,
     size: (u32, u32),
     distance: Option<f32>,
     height: Option<f32>,
@@ -73,6 +86,8 @@ struct Options {
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
     modes: Vec<(Vec<Press>, u32)>,
+    /// The same for the menu for created characters, as they were typed.
+    creators: Vec<String>,
     /// The select screens of a quick match.
     is_quick: bool,
     /// The same for the character and stage select.
@@ -128,12 +143,30 @@ fn select_press(letter: char) -> Option<select::Press> {
 }
 
 fn fighter(text: &str) -> Result<Fighter, Error> {
-    let (code, costume) = text.split_once(':').unwrap_or((text, "0"));
-    Ok(Fighter::new(code, costume.parse()?))
+    // A path may have a colon of its own.
+    if let Some(end) = text.find(".excac") {
+        let (path, preset) = text.split_at(end + ".excac".len());
+        let preset = preset.strip_prefix(':').map_or(Ok(0), str::parse)?;
+        let character = Character::parse(&std::fs::read(path)?)?;
+        return Ok(Fighter::created(Arc::new(character), preset));
+    }
+    let mut parts = text.split(':');
+    let code = parts.next().unwrap_or_default();
+    let mut number = || parts.next().map_or(Ok(0), str::parse);
+    let mut fighter = Fighter::new(code, number()?);
+    fighter.preset = number()?;
+    Ok(fighter)
 }
 
-/// Saves pictures of the select screens.
-fn picture_selects(o: &Options) -> Result<(), Error> {
+/// What the menus need: the renderer with their art, and what can be chosen.
+struct Menus {
+    renderer: Renderer,
+    roster: Arc<Roster>,
+    catalog: Option<Arc<Catalog>>,
+    previews: PreviewLoader,
+}
+
+fn open_menus(o: &Options) -> Result<Menus, Error> {
     let bundle = stage_loader::load_select_from_cpk(o.cpk.as_ref())?;
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
@@ -151,12 +184,91 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
         log::info!("Character shaders ready after {:.1?}", start.elapsed());
     }
     renderer.set_preview_lighting(bundle.lighting);
-    let mut previews = PreviewLoader::open(o.cpk.as_ref())?;
-    let roster = Arc::new(bundle.roster);
+    Ok(Menus {
+        renderer,
+        roster: Arc::new(bundle.roster),
+        catalog: bundle.catalog,
+        previews: PreviewLoader::open(o.cpk.as_ref())?,
+    })
+}
+
+fn save_picture(o: &Options, i: usize, picture: &[u8]) -> Result<(), Error> {
+    let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
+    let path = format!("{stem}_{i}.png");
+    std::fs::write(&path, png::encode(o.size.0, o.size.1, picture))?;
+    log::info!("wrote {path}");
+    Ok(())
+}
+
+/// Saves pictures of the menu for created characters.
+fn picture_creators(o: &Options) -> Result<(), Error> {
+    let Menus {
+        mut renderer,
+        catalog,
+        mut previews,
+        ..
+    } = open_menus(o)?;
+    let catalog = catalog.ok_or("no created characters")?;
+    let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let mut seconds = 0.0;
+    let mut run = |renderer: &mut Renderer, page: Option<Page>, frames: u32| {
+        for _ in 0..=frames {
+            renderer.set_menu(page.clone(), seconds);
+            seconds += 1.0 / 60.0;
+        }
+    };
+    for (i, presses) in o.creators.iter().enumerate() {
+        let mut creator = Creator::new(catalog.clone(), Characters::of_player());
+        renderer.set_preview(None);
+        run(&mut renderer, None, SETTLED);
+        let mut is_typed = false;
+        for letter in presses.chars() {
+            run(&mut renderer, Some(creator.view()), SETTLED);
+            match letter {
+                '[' | ']' => is_typed = letter == '[',
+                _ if is_typed => {
+                    creator.press_key(KeyCode::F24, false, Some(&letter.to_string()));
+                }
+                '-' => {}
+                'q' => creator.press_key(KeyCode::KeyQ, false, None),
+                'e' => creator.press_key(KeyCode::KeyE, false, None),
+                _ => {
+                    let press = menu_press(letter);
+                    creator.press(press.ok_or(format!("{letter} is not a press"))?);
+                }
+            }
+        }
+        if let Some(fighter) = creator.fighter() {
+            let preview = previews.load(fighter.clone())?;
+            renderer.set_preview(Some((&preview.asset, preview.beside_creator())));
+        }
+        renderer.look_at_face(creator.is_on_face());
+        // The camera takes some frames to get there.
+        for _ in 0..12 {
+            run(&mut renderer, Some(creator.view()), 6);
+            renderer.render_picture(&world, &camera, 0)?;
+        }
+        let picture = renderer.render_picture(&world, &camera, 0)?;
+        save_picture(o, i, &picture)?;
+    }
+    Ok(())
+}
+
+/// Saves pictures of the select screens.
+fn picture_selects(o: &Options) -> Result<(), Error> {
+    let Menus {
+        mut renderer,
+        roster,
+        catalog,
+        mut previews,
+    } = open_menus(o)?;
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.selects.iter().enumerate() {
         let mut menu = SelectMenu::new(roster.clone());
+        if let Some(catalog) = &catalog {
+            menu.set_custom(catalog.roster(&Characters::of_player().load()));
+        }
         menu.reopen(!o.is_quick);
         renderer.set_preview(None);
         let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
@@ -194,10 +306,7 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
             log::info!("{fighter:?} read after {read:.1?}, ready after {ready:.1?}");
         }
         let picture = renderer.render_picture(&world, &camera, 0)?;
-        let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
-        let path = format!("{stem}_{i}.png");
-        std::fs::write(&path, png::encode(width, height, &picture))?;
-        log::info!("wrote {path}");
+        save_picture(o, i, &picture)?;
     }
     Ok(())
 }
@@ -214,9 +323,13 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
         renderer.set_menu_art(art);
     }
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let view = |menu: &ModeMenu, options: &Option<PauseMenu>| {
+        (options.as_ref()).map_or_else(|| menu.view(), PauseMenu::view)
+    };
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.modes.iter().enumerate() {
-        let mut menu = ModeMenu::new(crate::modes::DEFAULT_SERVER.to_owned());
+        let mut menu = ModeMenu::new();
+        let mut options: Option<PauseMenu> = None;
         let mut run = |page: Option<Page>, frames: u32| {
             for _ in 0..=frames {
                 renderer.set_menu(page.clone(), seconds);
@@ -225,15 +338,19 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
         };
         run(None, SETTLED);
         for press in presses {
-            run(Some(menu.view()), SETTLED);
-            menu.press(*press);
+            run(Some(view(&menu, &options)), SETTLED);
+            options = match &mut options {
+                Some(open) => match open.press(*press) {
+                    Some(_) => None,
+                    None => options,
+                },
+                None => (menu.press(*press) == Some(Choice::Options))
+                    .then(|| PauseMenu::only_options(&Settings::default())),
+            };
         }
-        run(Some(menu.view()), *frames);
+        run(Some(view(&menu, &options)), *frames);
         let picture = renderer.render_picture(&world, &camera, 0)?;
-        let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
-        let path = format!("{stem}_{i}.png");
-        std::fs::write(&path, png::encode(width, height, &picture))?;
-        log::info!("wrote {path}");
+        save_picture(o, i, &picture)?;
     }
     Ok(())
 }
@@ -274,7 +391,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         ticks: Vec::new(),
         stage: DEFAULT_STAGE.to_owned(),
         fighters: stage_loader::default_fighters(),
-        supers: Vec::new(),
+        supers: String::new(),
+        awoken: String::new(),
+        super_soul: None,
         size: (1280, 720),
         distance: None,
         height: None,
@@ -283,6 +402,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
+        creators: Vec::new(),
         is_quick: false,
         selects: Vec::new(),
     };
@@ -304,7 +424,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--height" => o.height = Some(value.parse()?),
             "--cpu" => o.cpus = value.parse()?,
             "--match" => o.health = Some(value.parse()?),
-            "--supers" => o.supers = select::supers(&value)?,
+            "--supers" => o.supers = value,
+            "--awoken" => o.awoken = value,
+            "--super-soul" => o.super_soul = Some(value.parse()?),
             "--fighters" => {
                 o.fighters = value.split(',').map(fighter).collect::<Result<_, _>>()?;
             }
@@ -316,6 +438,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, menu_press);
                 o.modes = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
+            "--creator" => o.creators = value.split(',').map(str::to_owned).collect(),
             "--select" | "--quick" => {
                 o.is_quick = arg == "--quick";
                 let menu = |text| presses(text, select_press);
@@ -328,7 +451,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     }
     o.view = eye.zip(look);
     [o.cpk, o.out] = files.try_into().map_err(|_| USAGE)?;
-    let has_pictures = !(o.ticks.is_empty() && o.selects.is_empty() && o.modes.is_empty());
+    let menus = [
+        o.selects.is_empty(),
+        o.modes.is_empty(),
+        o.creators.is_empty(),
+    ];
+    let has_pictures = !(o.ticks.is_empty() && menus == [true; 3]);
     if !has_pictures || o.view.is_none() && (eye.is_some() || look.is_some()) {
         return Err(USAGE.into());
     }
@@ -344,6 +472,17 @@ fn place_target(world: &mut BattleWorld, distance: f32) {
     let target = &mut world.fighters[1];
     target.position = feet.with_y(height + FIGHTER_HALF_HEIGHT);
     target.facing = -ahead;
+}
+
+/// Says which form each fighter is in now, if that has changed since `forms`.
+fn log_forms(world: &BattleWorld, forms: &mut Vec<Option<(i16, Option<u32>)>>) {
+    let now = world.fighters.iter();
+    let now = now.map(|f| f.form().map(|form| (form.kind(), form.part_set())));
+    let now: Vec<_> = now.collect();
+    if now != *forms {
+        log::info!("tick {}: forms (kind, part set) {now:?}", world.tick);
+        *forms = now;
+    }
 }
 
 /// Once a second, what the fighters do that a computer plays.
@@ -385,6 +524,7 @@ fn record(
     sound.begin(bundle.sounds.clone());
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut samples = Vec::new();
+    let mut forms = Vec::new();
     let mut ticks = 0;
     let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
     let steps = o
@@ -404,6 +544,7 @@ fn record(
         step.tick(&mut world, input);
         if world.tick != before {
             log_cpus(&world);
+            log_forms(&world, &mut forms);
             cameras.update(&world, &CameraStick::default());
         }
         let mut camera = BattleCamera::default();
@@ -415,7 +556,8 @@ fn record(
         samples.extend(tick_samples.iter().map(|s| (s * 32767.0) as i16));
     }
     std::fs::write(&o.out, wav(&samples))?;
-    log::info!("wrote {}: {ticks} ticks", o.out);
+    let form = world.fighters[0].form().map(|f| f.kind());
+    log::info!("wrote {}: {ticks} ticks, form {form:?}", o.out);
     Ok(())
 }
 
@@ -452,9 +594,13 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if !o.modes.is_empty() {
         return picture_modes(&o);
     }
+    if !o.creators.is_empty() {
+        return picture_creators(&o);
+    }
     let mut o = o;
     if let Some(player) = o.fighters.first_mut() {
-        player.supers = std::mem::take(&mut o.supers);
+        player.others = OtherSkills::parse(&o.supers, &o.awoken)?;
+        player.super_soul = o.super_soul;
     }
     let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
 
@@ -508,6 +654,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut ticks = 0;
     let mut slow_from = None;
+    let mut forms = Vec::new();
     for step in &o.script {
         step.begin(&mut world);
         for _ in 0..step.frames {
@@ -525,6 +672,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             renderer.set_mouths(&mouths);
             if world.tick != before {
                 log_cpus(&world);
+                log_forms(&world, &mut forms);
                 cameras.update(&world, &CameraStick::default());
                 slow_from = from;
             }
@@ -576,7 +724,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 std::fs::write(&path, png::encode(width, height, &picture))?;
                 log::info!("wrote {path}");
             }
-            log::info!("tick {ticks}: {} shots", world.shots.len());
+            let form = world.fighters[0].form().map(|f| f.kind());
+            log::info!("tick {ticks}: {} shots, form {form:?}", world.shots.len());
         }
     }
     Err(format!("the script ends before tick {last}").into())

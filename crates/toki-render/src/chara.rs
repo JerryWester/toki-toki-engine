@@ -297,6 +297,15 @@ pub struct ActionBlend {
     pub gaze: Option<[[f32; 2]; 2]>,
 }
 
+/// A toon ramp that actions can change.
+struct ToonRamp {
+    texture: wgpu::Texture,
+    /// The costume's table.
+    own: DdsImage,
+    /// [`toki_formats::chara::CharaTexture::tables`].
+    tables: Vec<Option<DdsImage>>,
+}
+
 /// Animations of the tail or the face, which are laid over the body's, and
 /// their player.
 struct LayerBank {
@@ -385,6 +394,8 @@ impl AnimBanks {
 pub struct CharaGpu {
     skeleton: Esk,
     inv_bind: Vec<Mat4>,
+    /// `CharaAsset::bone_scales`.
+    bone_scales: Vec<(usize, [f32; 3])>,
     bind_world: Vec<Mat4>,
     banks: AnimBanks,
     /// For characters with a tail.
@@ -405,6 +416,9 @@ pub struct CharaGpu {
     action_clip: Option<(i16, usize, Option<u32>)>,
     pin_axes: u32,
     action_blend: ActionBlend,
+    toon_ramps: Vec<ToonRamp>,
+    /// The table that they show instead of the costume's.
+    toon_table: Option<i16>,
     blender: AnimLayerBlender,
     pose_buffer: wgpu::Buffer,
     pose_bind_group: wgpu::BindGroup,
@@ -414,6 +428,15 @@ pub struct CharaGpu {
     shared_cbuffers: SharedCbuffers,
     model: Mat4,
     skin: Vec<Mat4>,
+    /// The other looks of the character, by the part set of a transformation
+    /// or `None` for the costume.
+    wardrobe: Vec<(Option<u32>, CharaGpu)>,
+    /// Which one it has now.
+    worn: Option<u32>,
+    /// The other characters that it can be, by the stage of its awoken skill
+    /// or `None` for itself, and which one it is now.
+    others: Vec<(Option<i16>, CharaGpu)>,
+    now: Option<i16>,
     _textures: Vec<wgpu::Texture>,
     _buffers: Vec<wgpu::Buffer>,
 }
@@ -428,6 +451,34 @@ impl CharaGpu {
         environment_toon: Option<&DdsImage>,
         dyn_toon_light: Option<&DdsImage>,
     ) -> Self {
+        let mut wardrobe = Vec::with_capacity(asset.forms.len());
+        for (set, form) in &asset.forms {
+            let shaders = game_shaders.as_deref_mut();
+            let form = Self::new(
+                device,
+                queue,
+                shared,
+                form,
+                shaders,
+                environment_toon,
+                dyn_toon_light,
+            );
+            wardrobe.push((Some(*set), form));
+        }
+        let mut others = Vec::with_capacity(asset.form_charas.len());
+        for (stage, chara) in &asset.form_charas {
+            let shaders = game_shaders.as_deref_mut();
+            let chara = Self::new(
+                device,
+                queue,
+                shared,
+                chara,
+                shaders,
+                environment_toon,
+                dyn_toon_light,
+            );
+            others.push((Some(*stage), chara));
+        }
         let identity = Mat4::IDENTITY.to_cols_array_2d();
         let initial_pose = PoseUniform {
             model: identity,
@@ -454,6 +505,15 @@ impl CharaGpu {
             .textures
             .iter()
             .map(|t| upload(&t.image, t.srgb))
+            .collect();
+        let ramps = asset.textures.iter().zip(&textures);
+        let toon_ramps = ramps
+            .filter(|(t, _)| t.tables.len() > 1)
+            .map(|(t, texture)| ToonRamp {
+                texture: texture.clone(),
+                own: t.image.clone(),
+                tables: t.tables.clone(),
+            })
             .collect();
         // Fallback neutral linear DATA texture (zero ink/shadow) + white sRGB DYT fallback.
         let neutral_data = upload(&texture::plain([0, 0, 0, 128]), false);
@@ -588,6 +648,7 @@ impl CharaGpu {
                         tiles: m.tiles.to_vec(),
                         mirrored: false,
                         fighter: true,
+                        tint: d.tint,
                         anim: Default::default(),
                     };
                     GameDraw::new(
@@ -701,6 +762,7 @@ impl CharaGpu {
         Self {
             skeleton: asset.skeleton.clone(),
             inv_bind: asset.inv_bind.clone(),
+            bone_scales: asset.bone_scales.clone(),
             bind_world,
             banks: AnimBanks {
                 ean,
@@ -720,6 +782,8 @@ impl CharaGpu {
             action_clip: None,
             pin_axes: 0,
             action_blend: ActionBlend::default(),
+            toon_ramps,
+            toon_table: None,
             blender,
             pose_buffer,
             pose_bind_group,
@@ -729,9 +793,65 @@ impl CharaGpu {
             shared_cbuffers,
             model: Mat4::IDENTITY,
             skin: Vec::new(),
+            wardrobe,
+            worn: None,
+            others,
+            now: None,
             _textures: textures,
             _buffers: buffers,
         }
+    }
+
+    /// Turns it into another character with a body and animations of its own,
+    /// or back into itself. One that is not there changes nothing.
+    pub fn become_chara(&mut self, stage: Option<i16>) {
+        use std::mem::swap;
+        if stage == self.now {
+            return;
+        }
+        let Some(i) = self.others.iter().position(|(s, _)| *s == stage) else {
+            return;
+        };
+        let (_, mut other) = self.others.swap_remove(i);
+        let before = self.now;
+        swap(self, &mut other);
+        swap(&mut self.others, &mut other.others);
+        swap(&mut self.mouth, &mut other.mouth);
+        self.model = other.model;
+        self.now = stage;
+        // Its clip starts anew, without a blend from what it did last.
+        self.action_clip = None;
+        self.others.push((before, other));
+    }
+
+    /// Puts on the part set of a transformation, or the costume. One that is
+    /// not there leaves the character as it is.
+    pub fn wear(&mut self, set: Option<u32>) {
+        use std::mem::swap;
+        if set == self.worn {
+            return;
+        }
+        let Some(i) = self.wardrobe.iter().position(|(s, _)| *s == set) else {
+            return;
+        };
+        let (_, mut other) = self.wardrobe.swap_remove(i);
+        let before = self.worn;
+        swap(self, &mut other);
+        // What it does goes on, and only the costume has the animations.
+        swap(&mut self.wardrobe, &mut other.wardrobe);
+        swap(&mut self.others, &mut other.others);
+        swap(&mut self.now, &mut other.now);
+        swap(&mut self.banks, &mut other.banks);
+        swap(&mut self.tail, &mut other.tail);
+        swap(&mut self.mouth, &mut other.mouth);
+        swap(&mut self.active_bank, &mut other.active_bank);
+        swap(&mut self.use_borrowed, &mut other.use_borrowed);
+        swap(&mut self.action_clip, &mut other.action_clip);
+        swap(&mut self.pin_axes, &mut other.pin_axes);
+        swap(&mut self.action_blend, &mut other.action_blend);
+        self.model = other.model;
+        self.worn = set;
+        self.wardrobe.push((before, other));
     }
 
     /// Shared reference to one of this character's own `#EAN` animation banks
@@ -904,13 +1024,11 @@ impl CharaGpu {
             && let Some((owner_id, b_ean)) = borrowed
         {
             let key = (owner_id, ean_type);
-            if self
-                .banks
-                .borrowed_ean
-                .as_ref()
-                .map(|(id, ty, _)| (*id, *ty))
-                != Some(key)
-            {
+            // The owner can have turned into someone with other animations.
+            let is_same = |(id, ty, ean): &(u32, i16, Arc<Ean>)| {
+                (*id, *ty) == key && Arc::ptr_eq(ean, &b_ean)
+            };
+            if !self.banks.borrowed_ean.as_ref().is_some_and(is_same) {
                 self.banks.borrowed_sequencer = Some(AnimationSequencer::new(&b_ean));
                 self.banks.borrowed_ean = Some((owner_id, ean_type, b_ean));
             }
@@ -1039,6 +1157,7 @@ impl CharaGpu {
                     blended,
                     EanComposition::Direct,
                     &layers,
+                    &self.bone_scales,
                     chest.map(|i| (i, bend)),
                 )
             } else {
@@ -1076,6 +1195,33 @@ impl CharaGpu {
     pub fn set_mouth(&mut self, mix: &[(i16, f32)]) {
         self.mouth.clear();
         self.mouth.extend_from_slice(mix);
+    }
+
+    /// Colours the character with another table of its toon ramps, or the
+    /// costume's. A ramp without that table keeps the colours it has.
+    pub fn set_toon_table(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        table: Option<i16>,
+    ) {
+        if table == self.toon_table {
+            return;
+        }
+        self.toon_table = table;
+        for ramp in &self.toon_ramps {
+            let image = match table {
+                None => Some(&ramp.own),
+                Some(i) => usize::try_from(i)
+                    .ok()
+                    .and_then(|i| ramp.tables.get(i)?.as_ref()),
+            };
+            if let Some(image) = image
+                && !texture::replace(device, queue, &ramp.texture, image)
+            {
+                log::warn!("toon table {table:?} differs in size or format");
+            }
+        }
     }
 
     /// Moves the pictures of the pupils: with their bones, or where the action

@@ -403,6 +403,9 @@ pub(crate) const NO_TARGET: i16 = 0xe;
 pub struct HitResult {
     /// Indices in [`BattleWorld::fighters`].
     pub attacker: usize,
+    /// A hit without an attacker, from the fighter's own Super Soul. It cannot
+    /// be blocked or avoided, and `attacker` is the victim.
+    pub by_itself: bool,
     pub victim: usize,
     pub hit_id: u32,
     /// Index of the hitbox item in the attacker's BAC entry, or of the hit in
@@ -432,8 +435,20 @@ pub struct HitResult {
     pub guard_damage_bac: u16,
     /// `BacHitbox::ki_damage()` (`MobHitRecord::m_ki8c`).
     pub ki_bac: u16,
+    /// What Super Souls ask for.
+    pub special: Option<SpecialHit>,
     /// The shot that hit, if one did.
     pub shot: Option<ShotHit>,
+}
+
+/// Hits that Super Souls ask for (0x140064490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpecialHit {
+    ChargedKiBlast = 1,
+    /// The blow that breaks the guard.
+    HeavySmash,
+    ChargedAttack,
 }
 
 /// What a hit needs to know of its shot, which may be gone by then.
@@ -533,10 +548,11 @@ fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> u
     match victim.state.id {
         MobStateId::Bound => state_index::BOUND,
         MobStateId::Down => state_index::DOWN,
-        // The states 0x27 to 0x2d, for which `Stun` stands in.
-        MobStateId::Stun if matches!(victim.damage.last_bdm_type, 0x0C | 0x0E..=0x11 | 0x1F) => {
-            state_index::DISABLED
-        }
+        MobStateId::Taiyou
+        | MobStateId::ShockDamage
+        | MobStateId::ParalysisDamage
+        | MobStateId::StopDamage
+        | MobStateId::TimeStopDamage => state_index::DISABLED,
         state if state.is_stagger_state() => state_index::DISABLED,
         MobStateId::DamageAir
         | MobStateId::BlowDown
@@ -626,6 +642,10 @@ impl BattleWorld {
     fn attack_volumes(&mut self, owner: usize) -> Vec<AttackVolume> {
         let target = self.lock_target_of(owner);
         let mut out = Vec::new();
+        let f = &self.fighters[owner];
+        if f.state.id.is_frozen() || f.damage.cancel_locked {
+            return out;
+        }
         // The game does not switch back to the attacker's body for the items
         // after one that sits on the target.
         let mut body = owner;
@@ -727,6 +747,46 @@ impl BattleWorld {
                 self.action_meets_shot(v, s);
             }
         }
+        for victim in 0..self.fighters.len() {
+            self.hit_by_itself(victim);
+        }
+    }
+
+    /// The hit that a Super Soul has its owner take (0x140063400).
+    fn hit_by_itself(&mut self, victim: usize) {
+        let f = &mut self.fighters[victim];
+        let Some(entry) = f.take_own_hit().filter(|_| !f.stats.ko) else {
+            return;
+        };
+        let point = f.position + Vec3::Y * 0.5;
+        let bdm_state = match pose_state(f, Vec3::Y, true) {
+            state_index::GUARD => state_index::DEFAULT,
+            state => state,
+        };
+        let team = f.team;
+        self.hits.push(HitResult {
+            attacker: victim,
+            by_itself: true,
+            victim,
+            hit_id: Self::alloc_hit_id(&mut self.last_hit_id),
+            item: 0,
+            priority: -1,
+            attacker_layer: layer::BODY_BETA,
+            victim_layer: body_layer(team),
+            flags: 0,
+            point,
+            direction: Vec3::Y,
+            origin: point,
+            bank: BdmBank::Cmn,
+            bdm_entry_id: entry as u16,
+            skill_slot: -1,
+            bdm_state: bdm_state as u8,
+            damage_bac: 0,
+            guard_damage_bac: 0,
+            ki_bac: 0,
+            special: None,
+            shot: None,
+        });
     }
 
     /// The hits of a shot's volume on fighters, and what they do to the shot.
@@ -759,6 +819,7 @@ impl BattleWorld {
             {
                 self.hits.push(HitResult {
                     attacker: v.owner,
+                    by_itself: false,
                     victim,
                     hit_id: v.hit_id,
                     item: v.item as u16,
@@ -775,6 +836,7 @@ impl BattleWorld {
                     bank: BdmBank::Shot,
                     bdm_entry_id: id as u16,
                     skill_slot: shot.skill_slot,
+                    special: shot.is_charged.then_some(SpecialHit::ChargedKiBlast),
                     bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
                     damage_bac: 0,
                     guard_damage_bac: 0,
@@ -904,6 +966,7 @@ impl BattleWorld {
         let direction = (f.position - attacker.position).normalize_or_zero();
         Some(HitResult {
             attacker: v.owner,
+            by_itself: false,
             victim,
             hit_id: v.hit_id,
             item: v.item,
@@ -917,6 +980,7 @@ impl BattleWorld {
             bank: v.bank,
             bdm_entry_id: v.bdm_entry_id,
             skill_slot: v.skill_slot,
+            special: self.fighters[v.owner].special_blow(),
             bdm_state: bdm_state(f, direction, ignores_guard(entry)) as u8,
             damage_bac: v.damage_bac,
             guard_damage_bac: v.guard_damage_bac,
@@ -966,6 +1030,7 @@ impl Checksum for HitResult {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             attacker,
+            by_itself,
             victim,
             hit_id,
             item,
@@ -983,9 +1048,13 @@ impl Checksum for HitResult {
             damage_bac,
             guard_damage_bac,
             ki_bac,
+            special,
             shot,
         } = self;
         attacker.checksum(h);
+        if *by_itself {
+            by_itself.checksum(h);
+        }
         victim.checksum(h);
         hit_id.checksum(h);
         item.checksum(h);
@@ -1003,6 +1072,7 @@ impl Checksum for HitResult {
         damage_bac.checksum(h);
         guard_damage_bac.checksum(h);
         ki_bac.checksum(h);
+        special.map_or(0, |s| s as u32).checksum(h);
         shot.as_ref().map(|s| s.id).checksum(h);
         if let Some(ShotHit {
             id: _,

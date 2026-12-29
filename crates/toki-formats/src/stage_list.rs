@@ -75,6 +75,14 @@ const COMPANION_SUFFIXES: &[&str] = &["_CMB", "_EVE", "_QST", "_GBB", "_BTL"];
 /// Maps that are not stages: an empty template and maps without any model.
 const NOT_STAGES: &[&str] = &["template", "CHR", "LBY", "NLBY_Cls"];
 
+/// Whether fighters float over the ground around a stage's ring instead of
+/// setting foot on it, as leaving the ring loses the match in the story. The
+/// game asks for stage 24 of its table (`BattleUtil::IsEvent24`,
+/// `0x140279600`), the World Tournament Stage.
+pub fn has_ring_out(code: &str) -> bool {
+    code == "BFten"
+}
+
 /// The stage screen's order, and which picture of its movie each stage has
 /// (from 0). Both from `DBXV2.exe`: the picture table is by the movie's stage
 /// numbers (0x140fa8020).

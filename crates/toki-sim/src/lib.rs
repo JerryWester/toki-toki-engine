@@ -27,9 +27,12 @@ pub mod command;
 pub mod damage;
 pub mod default_camera;
 pub mod demo;
+pub mod dokabaki;
 pub mod fighter;
+pub mod forms;
 pub mod grab;
 pub mod hit;
+mod imposed;
 pub mod input;
 pub mod math;
 pub mod mob_action;
@@ -45,7 +48,10 @@ pub mod scouter;
 pub mod script;
 pub mod shot;
 pub mod stage_mesh;
+pub mod status;
 pub mod sub_buffer;
+pub mod super_soul;
+mod taunt;
 pub mod terrain;
 pub mod training;
 
@@ -53,6 +59,8 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use toki_formats::nav::NavMesh;
+
+use crate::status::UNSEEN_BIT;
 
 pub use ai::{AiChoice, AiData, BattleAi};
 pub use camera::{BattleCamera, FreeCamInput};
@@ -66,7 +74,9 @@ pub use default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 pub use demo::{Demo, Ending, Verdict};
+pub use dokabaki::Clash;
 pub use fighter::{Fighter, Team};
+pub use forms::FormChara;
 pub use grab::{GrabHold, GrabState};
 pub use hit::{BdmBank, HitResult, HitShape};
 pub use input::{PlayerInput, buttons, pad as pad_buttons};
@@ -332,11 +342,27 @@ impl BattleWorld {
                     .is_some_and(|t| self.fighters[t].state.id.is_air_damage_state())
             })
             .collect();
+        let soul_targets: Vec<_> = (0..self.fighters.len())
+            .map(|i| self.soul_target_of(i))
+            .collect();
+        let enemies: Vec<_> = (self.fighters.iter())
+            .map(|f| {
+                let others = self.fighters.iter();
+                others.filter(|o| o.team != f.team && !o.stats.ko).count()
+            })
+            .collect();
+        let was_ko: Vec<bool> = self.fighters.iter().map(|f| f.stats.ko).collect();
+        let stances = self.begin_clashes();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.is_played |= input.is_touched() && fighter.ai.is_none();
             fighter.tick_buffs();
+            fighter.tick_items();
+            fighter.tick_form();
+            fighter.tick_super_soul(has_controls, soul_targets[i], enemies[i]);
+            fighter.tick_imposed();
+            fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
@@ -345,17 +371,23 @@ impl BattleWorld {
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.place_clashes(&stances, &from_positions, &ground_terrain);
         self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);
         self.update_aims();
         let (shot_volumes, lost_shots) = self.update_shots();
         self.update_hits(&shot_volumes);
+        let chests = self.chests_at_hits();
         self.resolve_hits();
+        self.try_clashes(&chests);
         self.update_clashes(&lost_shots);
         for f in &mut self.fighters {
             let held = f.command.pad_output().scouter;
             f.scouter.update(held, f.state.id);
         }
+        self.tell_super_souls(&was_ko);
+        self.update_taunts();
+        self.update_provocations();
         self.update_lock_on();
         self.watch_for_ko();
     }
@@ -382,6 +414,14 @@ impl BattleWorld {
     /// rest of the game's search: see `PLACEHOLDERS.md` 1.7.
     fn update_lock_on(&mut self) {
         for i in 0..self.fighters.len() {
+            if self.fighters[i].statuses.is_provoked() {
+                continue;
+            }
+            let is_lost = (self.lock_target_of(i))
+                .is_some_and(|target| self.fighters[target].statuses.forbids(UNSEEN_BIT));
+            if is_lost {
+                self.fighters[i].lock_on = None;
+            }
             let fighter = &self.fighters[i];
             let pressed = fighter.command.is_lock_on_triggered();
             // A fighter that nobody controls takes a new target once it has
@@ -392,7 +432,7 @@ impl BattleWorld {
                 && fighter.ai.is_none()
                 && fighter.lock_on.is_none()
                 && !fighter.state.id.is_damage_state();
-            if pressed || by_itself {
+            if (pressed || by_itself) && !fighter.keeps_target() && !fighter.is_taunted() {
                 self.fighters[i].lock_on = match fighter.lock_on {
                     Some(_) => None,
                     None => self.nearest_enemy(i),
@@ -406,7 +446,7 @@ impl BattleWorld {
         let fighter = &self.fighters[index];
         let distance = |f: &Fighter| f.center().distance_squared(fighter.center());
         (self.fighters.iter().enumerate())
-            .filter(|(_, f)| f.team != fighter.team)
+            .filter(|(_, f)| f.team != fighter.team && !f.statuses.forbids(UNSEEN_BIT))
             .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
             .map(|(i, _)| i)
     }

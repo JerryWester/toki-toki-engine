@@ -13,14 +13,18 @@
 use std::collections::{HashMap, VecDeque};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use toki_formats::aur::{AurFile, aura_type};
+use toki_formats::aur::{AurFile, aura_type, form_aura};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
-use toki_sim::mob_action::{Trigger, item_trigger};
+use toki_formats::super_soul::EffectId;
+use toki_sim::mob_action::Trigger;
+use toki_sim::mob_state::MobStateId;
+use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
+use crate::vfx::STAGE_BANK;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
 
@@ -74,6 +78,56 @@ const HOLD_PACKAGE: (i16, i32) = (0, 2);
 /// `BTL_CMN`, the package of the effects of buffs.
 const BUFF_PACKAGE: (i16, i32) = (0, 0);
 
+/// The common effects, and those for the statuses of Super Souls and skills.
+const COMMON: (i16, i32) = (0, 0);
+const STATUS_PACKAGE: (i16, i32) = (0, 6);
+
+/// The candy that a fighter is turned into, and the puffs before and after
+/// (`MobPlayStatusVfx` and `BadStatusCandy::End`).
+const CANDY: u32 = 0x4D;
+const CANDY_BEGINS: u32 = 0x4E;
+const CANDY_ENDS: u32 = 0x4F;
+
+/// What bursts when a sealed awoken skill works again.
+const SEAL_ENDS: u32 = 0x15;
+
+/// Ticks that each of several marks over a head shows.
+const MARK_TICKS: u64 = 128;
+
+/// The marks over the head for what lasts, in turn (`MobObj11A8::Func11D720`).
+/// That of a sealed skill goes before all others.
+fn mark_of(statuses: &Statuses, ticks: u64) -> Option<((i16, i32), u32)> {
+    if statuses.is_sealed() {
+        return Some((STATUS_PACKAGE, 0x14));
+    }
+    let marks = [
+        (statuses.is_poisoned(), 0x42),
+        (statuses.is_immune_to_poison(), 0x41),
+        (statuses.is_slowed(), 0x4B),
+        (statuses.is_immune_to_slowness(), 0x4C),
+        (statuses.is_provoked(), 0x49),
+    ];
+    let on = || marks.iter().filter(|(on, _)| *on);
+    let turn = (ticks / MARK_TICKS) as usize % on().count().max(1);
+    on().nth(turn).map(|&(_, effect)| (COMMON, effect))
+}
+
+/// The state that keeps the effects of a hit of this kind on
+/// (the table at 0x140f6c450).
+fn holding_state(damage_type: u16) -> Option<MobStateId> {
+    Some(match damage_type {
+        0x0E => MobStateId::ShockDamage,
+        0x0F => MobStateId::SleepDamage,
+        0x10 => MobStateId::ParalysisDamage,
+        0x11 => MobStateId::StopDamage,
+        0x1F => MobStateId::TimeStopDamage,
+        _ => return None,
+    })
+}
+
+/// The spark of two blows that clash, one of the common effects.
+const CLASH_EFFECT: u32 = 5;
+
 /// The bank that names a skill by its id (`Vfx::Manager::FindEntry`).
 const SKILL_BANK: i16 = 3;
 
@@ -92,25 +146,115 @@ const SHOT_NODES: [&str; 6] = ["ROOT", "TRS", "NULL_0", "NULL_1", "NULL_2", "NUL
 /// How far a rollback goes back at most, in ticks, with room to spare.
 const ROLLBACK_TICKS: u64 = 16;
 
+/// The aura of a boost or, without one, of a transformation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShownAura {
+    is_boost: bool,
+    /// The preset of `aura_setting.aur`.
+    preset: u32,
+}
+
+/// The aura of a fighter that has `own` as its preset.
+///
+/// The states that a status holds it in have none (0x140102810).
+fn aura_of(fighter: &Fighter, own: u32) -> Option<ShownAura> {
+    if fighter.state.id.holds() {
+        return None;
+    }
+    let is_boost = fighter.has_boost_aura();
+    (is_boost || fighter.form().is_some()).then(|| ShownAura {
+        is_boost,
+        preset: aura_preset(fighter, own),
+    })
+}
+
+fn aura_preset(fighter: &Fighter, own: u32) -> u32 {
+    let form = fighter.form().and_then(|f| form_aura(f.kind()));
+    form.unwrap_or(own)
+}
+
+/// The effects to stop and those to start when one aura takes the place of
+/// another, as kinds of `aura_type` with their presets (0x1401023a0,
+/// 0x1401025c0, 0x1401028a0, 0x140102950).
+fn aura_change(old: Option<ShownAura>, new: Option<ShownAura>) -> [Vec<(u32, usize)>; 2] {
+    use aura_type::*;
+    let (mut stops, mut starts) = (Vec::new(), Vec::new());
+    if let Some(ShownAura { is_boost, preset }) = old {
+        if is_boost {
+            stops.extend([(preset, BOOST_LOOP), (preset, BOOST_START)]);
+        } else {
+            stops.extend([(preset, HENSHIN_START), (preset, KIAI_CHARGE)]);
+        }
+        let boosts = new.is_some_and(|n| n.is_boost);
+        if is_boost {
+            starts.push((preset, BOOST_END));
+        } else if !boosts {
+            starts.push((preset, HENSHIN_END));
+        }
+    }
+    if let Some(ShownAura { is_boost, preset }) = new {
+        if is_boost {
+            starts.extend([(preset, BOOST_START), (preset, BOOST_LOOP)]);
+        } else {
+            starts.push((preset, HENSHIN_START));
+        }
+    }
+    [stops, starts]
+}
+
 #[derive(Debug, Clone)]
 struct WatchedFighter {
     action_id: i32,
     last_frame: i32,
-    boost_aura_on: bool,
+    /// The aura that is on (the class at `Mob +0xa00`).
+    aura: Option<ShownAura>,
     /// The effect of the current charge has been shown (`MobCharge::m_isEffectDue30`).
     charge_shown: bool,
     /// The effect of a held ki blast button is on (`Mob +0x1a50`).
     hold_effect_on: bool,
     /// The effect of a buff that is on (`MobObj11A8`, `Mob +0x11a8`).
     buff_effect: Option<u32>,
+    /// The same of its Super Soul, and how many of that's effects have
+    /// started.
+    soul_effect: Option<EffectId>,
+    soul_starts: u32,
+    /// The state now, and the effects of hits that go on while it lasts
+    /// (`Mob +0x28d0`).
+    state: Option<MobStateId>,
+    held_effects: Vec<((i16, i32), u32)>,
+    held_in: Option<MobStateId>,
+    /// It is candy, and the effect for it is on.
+    is_candy: bool,
+    candy_effect_on: bool,
+    /// The mark over the head, and since when there have been any.
+    mark: Option<((i16, i32), u32)>,
+    marks_since: Option<u64>,
+    is_sealed: bool,
     /// How often the state had changed (`MobShareState::changes`), for the last ticks.
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
     ended_ticks: VecDeque<u64>,
+    /// The last spark of a clash that was shown: the state it belongs to, and its number there.
+    clash_spark: Option<(u32, u32)>,
+    /// Where one is to show with the next frame that is drawn.
+    clash_due: Option<Vec3>,
     /// The effects end with the next frame that is drawn.
     effects_end: bool,
     aura_id: u32,
     chara_vfx_id: i32,
+    /// Both for each character that the fighter can be, by the stage of its
+    /// awoken skill or `None` for itself.
+    charas: Vec<(Option<i16>, u32, i32)>,
+}
+
+impl WatchedFighter {
+    /// Takes the effects of the character that the fighter is now.
+    fn become_chara(&mut self, stage: Option<i16>) {
+        let found = self.charas.iter().find(|(s, ..)| *s == stage);
+        if let Some(&(_, aura_id, chara_vfx_id)) = found {
+            (self.aura_id, self.chara_vfx_id) = (aura_id, chara_vfx_id);
+        }
+    }
 }
 
 impl Default for WatchedFighter {
@@ -118,15 +262,28 @@ impl Default for WatchedFighter {
         Self {
             action_id: -1,
             last_frame: -1,
-            boost_aura_on: false,
+            aura: None,
             charge_shown: false,
             hold_effect_on: false,
             buff_effect: None,
+            soul_effect: None,
+            soul_starts: 0,
+            state: None,
+            held_effects: Vec::new(),
+            held_in: None,
+            is_candy: false,
+            candy_effect_on: false,
+            mark: None,
+            marks_since: None,
+            is_sealed: false,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
+            clash_spark: None,
+            clash_due: None,
             effects_end: false,
             aura_id: 0,
             chara_vfx_id: -1,
+            charas: Vec::new(),
         }
     }
 }
@@ -376,10 +533,12 @@ impl BattleVfxObserver {
     }
 
     /// Configures a fighter's aura preset (looked up via `aura_setting.aur`) and
-    /// optional character `.eepk` ID in `vfx_spec.ers` group `2`.
+    /// optional character `.eepk` ID in `vfx_spec.ers` group `2`: its own, or those of the
+    /// character that `stage` of its awoken skill turns it into.
     pub fn register_fighter(
         &mut self,
         fighter_id: u32,
+        stage: Option<i16>,
         chara_cms_id: u32,
         costume: u32,
         chara_vfx_id: i32,
@@ -390,8 +549,9 @@ impl BattleVfxObserver {
             .and_then(|a| a.aura_id_for_chara(chara_cms_id, costume))
             .unwrap_or(0);
         let entry = self.watched.entry(fighter_id).or_default();
-        entry.aura_id = aura_id;
-        entry.chara_vfx_id = chara_vfx_id;
+        entry.charas.retain(|(s, ..)| *s != stage);
+        entry.charas.push((stage, aura_id, chara_vfx_id));
+        entry.become_chara(None);
     }
 
     /// Tells which package belongs to the skill with the id `skill_id`.
@@ -406,6 +566,9 @@ impl BattleVfxObserver {
         self.noted_tick = None;
         self.all_end = false;
         self.forget_effects();
+        for w in self.watched.values_mut() {
+            w.soul_starts = 0;
+        }
     }
 
     /// Forgets which effects the fighters and their shots have.
@@ -417,13 +580,22 @@ impl BattleVfxObserver {
         for w in self.watched.values_mut() {
             w.action_id = -1;
             w.last_frame = -1;
-            w.boost_aura_on = false;
+            w.aura = None;
             w.charge_shown = false;
             w.hold_effect_on = false;
             w.buff_effect = None;
+            w.soul_effect = None;
+            w.held_effects.clear();
+            w.held_in = None;
+            w.is_candy = false;
+            w.candy_effect_on = false;
+            w.mark = None;
+            w.is_sealed = false;
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
+            w.clash_spark = None;
+            w.clash_due = None;
         }
     }
 
@@ -467,6 +639,10 @@ impl BattleVfxObserver {
             ) else {
                 continue;
             };
+            // `Mob::Func0E2620`: a counter catches a hit without an effect.
+            if resolved.super_armored && victim.is_countering() {
+                continue;
+            }
             let data = world
                 .hit_bdm(hit)
                 .and_then(|bdm| bdm.find(resolved.bdm_entry_id))
@@ -499,14 +675,25 @@ impl BattleVfxObserver {
         for fighter in &world.fighters {
             let state = &fighter.state;
             let w = self.watched.entry(fighter.id).or_default();
+            w.state = Some(state.id);
+            w.become_chara(fighter.form().and_then(|f| f.chara()));
             w.state_changes
                 .retain(|&(t, _)| t < tick && t + ROLLBACK_TICKS >= tick);
             w.ended_ticks.retain(|t| t + ROLLBACK_TICKS >= tick);
+            let was_seen = !w.state_changes.is_empty();
             let changed = (w.state_changes.back()).is_some_and(|&(_, n)| n != state.changes);
             w.state_changes.push_back((tick, state.changes));
             if changed && state.id.ends_effects(state.prev_id) && !w.ended_ticks.contains(&tick) {
                 w.ended_ticks.push_back(tick);
                 w.effects_end = true;
+            }
+            if let Some(clash) = fighter.clash() {
+                let spark = Some((state.changes, clash.sparks));
+                if w.clash_spark < spark {
+                    w.clash_spark = spark;
+                    // After a jump into a clash its spark is over.
+                    w.clash_due = was_seen.then_some(clash.spark_at);
+                }
             }
         }
     }
@@ -535,6 +722,19 @@ impl BattleVfxObserver {
             | ShotEvent::Over { shot }) = event;
             let shot = world.shots.iter().find(|s| s.id == *shot);
             let fighter = shot.and_then(|s| world.fighters.get(s.owner));
+            // `ShotVfxOwner`: as for actions, no ground effects around a ring.
+            if let ShotEvent::EffectStart {
+                effect,
+                flags,
+                on_fighter: true,
+                ..
+            } = event
+                && effect.bank == STAGE_BANK
+                && flags & 1 == 0
+                && fighter.is_some_and(|f| world.terrain.is_out_of_ring(f.feet(), f.body))
+            {
+                continue;
+            }
             let ground = match event {
                 ShotEvent::EffectStart { effect, .. } | ShotEvent::Contact { effect, .. } => {
                     ground_below(world, effect.position)
@@ -619,6 +819,7 @@ impl BattleVfxObserver {
 
             // 2. Observe hit sparks, guard flashes, and stamina breaks (`Mob::Func0E2620` / `0E1C30`)
             self.play_hits(owners, camera, vfx);
+            self.play_clash_sparks(owners, camera, vfx);
             self.play_shots(owners, camera, vfx);
 
             self.owed += delta_ticks as f32;
@@ -644,9 +845,8 @@ impl BattleVfxObserver {
     ) {
         let cur_action = fighter.mob_action.action_id();
         let cur_frame = fighter.mob_action.raw_frame();
-        let end_frame = fighter.mob_action.end_frame();
 
-        let (prev_frame, aura_id, prev_boost_aura) = {
+        let (prev_frame, aura_id) = {
             let w = self.watched.entry(fighter.id).or_default();
             let prev = if w.action_id != cur_action {
                 w.action_id = cur_action;
@@ -657,7 +857,7 @@ impl BattleVfxObserver {
                 w.last_frame
             };
             w.last_frame = cur_frame;
-            (prev, w.aura_id, w.boost_aura_on)
+            (prev, w.aura_id)
         };
 
         if let Some(w) = self.watched.get_mut(&fighter.id)
@@ -665,89 +865,29 @@ impl BattleVfxObserver {
         {
             w.hold_effect_on = false;
             w.buff_effect = None;
+            w.soul_effect = None;
+            w.held_effects.clear();
+            w.held_in = None;
+            w.candy_effect_on = false;
+            w.mark = None;
+            // A transformation's comes back at once.
+            w.aura = w.aura.filter(|a| a.is_boost);
             vfx.stop_effect(fighter.id, None, None, -1);
         }
 
-        // --- Boost Dash / Burst Dash Aura (`MobShareStateBoostDash`) ---
-        let want_boost_aura = fighter.has_boost_aura();
-        if want_boost_aura != prev_boost_aura {
-            if let Some(w) = self.watched.get_mut(&fighter.id) {
-                w.boost_aura_on = want_boost_aura;
-            }
-            if let Some(aur) = self.aur.as_ref().and_then(|a| a.aura(aura_id)) {
-                let owner_state = owners.get(&fighter.id);
-                let place = owner_state.map_or(fighter.position, |o| o.position);
-                let dir = owner_state.map_or(fighter.facing, |o| o.forward);
-                let ground = owner_state.map_or(0.0, |o| o.ground_height);
-                if want_boost_aura {
-                    if let Some(start_id) = aur.effect_id(aura_type::BOOST_START) {
-                        vfx.play(
-                            &PlayVfxParams {
-                                bank: 0,
-                                package_id: 1,
-                                effect_id: start_id,
-                                owner_id: Some(fighter.id),
-                                place,
-                                direction: dir,
-                                ground_height: ground,
-                                ..PlayVfxParams::default()
-                            },
-                            owners,
-                            camera,
-                        );
-                    }
-                    if let Some(loop_id) = aur.effect_id(aura_type::BOOST_LOOP) {
-                        vfx.play(
-                            &PlayVfxParams {
-                                bank: 0,
-                                package_id: 1,
-                                effect_id: loop_id,
-                                owner_id: Some(fighter.id),
-                                place,
-                                direction: dir,
-                                ground_height: ground,
-                                ..PlayVfxParams::default()
-                            },
-                            owners,
-                            camera,
-                        );
-                    }
-                } else {
-                    if let Some(loop_id) = aur.effect_id(aura_type::BOOST_LOOP) {
-                        vfx.stop_effect(fighter.id, Some((0, 1)), Some(loop_id), -1);
-                    }
-                    if let Some(start_id) = aur.effect_id(aura_type::BOOST_START) {
-                        vfx.stop_effect(fighter.id, Some((0, 1)), Some(start_id), -1);
-                    }
-                    if let Some(end_id) = aur.effect_id(aura_type::BOOST_END) {
-                        vfx.play(
-                            &PlayVfxParams {
-                                bank: 0,
-                                package_id: 1,
-                                effect_id: end_id,
-                                owner_id: Some(fighter.id),
-                                place,
-                                direction: dir,
-                                ground_height: ground,
-                                ..PlayVfxParams::default()
-                            },
-                            owners,
-                            camera,
-                        );
-                    }
-                }
-            }
-        }
-
+        let aura_id = self.observe_aura(fighter, aura_id, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
+        self.observe_super_soul(fighter, owners, camera, vfx);
+        self.observe_statuses(world.tick, fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
 
         // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
         if cur_frame == prev_frame {
             return;
         }
-        let Some(entry) = fighter.mob_action.entry() else {
+        let action = &fighter.mob_action;
+        let Some(entry) = action.entry() else {
             return;
         };
 
@@ -757,7 +897,7 @@ impl BattleVfxObserver {
             match track {
                 BacTypeItems::Effect(items) => {
                     for item in items {
-                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }
@@ -768,7 +908,7 @@ impl BattleVfxObserver {
                 }
                 BacTypeItems::EffectHold(items) => {
                     for item in items {
-                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
                         if matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             self.trigger_bac_hold(world, fighter, item, vfx);
                         }
@@ -776,7 +916,7 @@ impl BattleVfxObserver {
                 }
                 BacTypeItems::AuraEffect(items) => {
                     for item in items {
-                        let trig = item_trigger(prev_frame, cur_frame, &item.hdr, end_frame);
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
                         if !matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
                             continue;
                         }
@@ -823,11 +963,55 @@ impl BattleVfxObserver {
         );
     }
 
+    /// Starts and ends the auras of boosts and transformations. Returns the
+    /// preset that the fighter has now, given its costume's.
+    fn observe_aura(
+        &mut self,
+        fighter: &Fighter,
+        own: u32,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) -> u32 {
+        let preset = aura_preset(fighter, own);
+        let watched = self.watched.entry(fighter.id).or_default();
+        let aura = aura_of(fighter, own);
+        let old = std::mem::replace(&mut watched.aura, aura);
+        if old == aura {
+            return preset;
+        }
+        let Some(aur) = &self.aur else { return preset };
+        let effect = |(preset, kind)| aur.aura(preset)?.effect_id(kind);
+        let [stops, starts] = aura_change(old, aura);
+        for effect_id in stops.into_iter().filter_map(effect) {
+            vfx.stop_effect(fighter.id, Some((0, 1)), Some(effect_id), -1);
+        }
+        let owner = owners.get(&fighter.id);
+        for effect_id in starts.into_iter().filter_map(effect) {
+            vfx.play(
+                &PlayVfxParams {
+                    bank: 0,
+                    package_id: 1,
+                    effect_id,
+                    owner_id: Some(fighter.id),
+                    place: owner.map_or(fighter.position, |o| o.position),
+                    direction: owner.map_or(fighter.facing, |o| o.forward),
+                    ground_height: owner.map_or(0.0, |o| o.ground_height),
+                    ..PlayVfxParams::default()
+                },
+                owners,
+                camera,
+            );
+        }
+        preset
+    }
+
     /// The effect that shows while a buff lasts (0x14011ced0). A new buff with
     /// the same effect leaves it as it is.
     ///
     /// In the game it belongs to an owner of its own, so what ends all other
-    /// effects of the fighter does not end it. Here it starts again.
+    /// effects of the fighter does not end it. Here it starts again. It is off
+    /// while the fighter is transformed.
     fn observe_buff(
         &mut self,
         fighter: &Fighter,
@@ -835,7 +1019,8 @@ impl BattleVfxObserver {
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
     ) {
-        let effect = fighter.buffs().and_then(|b| b.vfx());
+        let is_plain = fighter.form().is_none();
+        let effect = fighter.buffs().filter(|_| is_plain).and_then(|b| b.vfx());
         let watched = self.watched.entry(fighter.id).or_default();
         if effect == watched.buff_effect {
             return;
@@ -844,21 +1029,117 @@ impl BattleVfxObserver {
             vfx.stop_effect(fighter.id, Some(BUFF_PACKAGE), Some(old), -1);
         }
         let Some(effect_id) = effect else { return };
+        play_on(
+            fighter,
+            (BUFF_PACKAGE.1 as u32, effect_id),
+            owners,
+            camera,
+            vfx,
+        );
+    }
+
+    /// The effect that shows once when a Super Soul starts (0x140063760), and
+    /// the one that shows as long as it works (0x14011d51d). That is off while
+    /// the fighter is out.
+    ///
+    /// The game also has it off while the fighter begins to charge ki.
+    fn observe_super_soul(
+        &mut self,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let soul = fighter.super_soul();
+        let (starts, start_effect) = soul.map_or((0, None), |s| s.starts());
+        let lasting = soul.filter(|_| !fighter.stats.ko);
+        let lasting = lasting.and_then(|s| s.lasting_vfx());
+        let watched = self.watched.entry(fighter.id).or_default();
+        let has_started = starts > watched.soul_starts;
+        watched.soul_starts = starts;
+        if let Some(effect) = start_effect.filter(|_| has_started) {
+            play_on(fighter, effect, owners, camera, vfx);
+        }
+        if lasting == watched.soul_effect {
+            return;
+        }
+        if let Some((package, id)) = std::mem::replace(&mut watched.soul_effect, lasting) {
+            let package = Some((BUFF_PACKAGE.0, package as i32));
+            vfx.stop_effect(fighter.id, package, Some(id), -1);
+        }
+        if let Some(effect) = lasting {
+            play_on(fighter, effect, owners, camera, vfx);
+        }
+    }
+
+    /// What shows for as long as a status lasts: the effects of the hit that
+    /// began it, the candy, and a mark over the head.
+    fn observe_statuses(
+        &mut self,
+        tick: u64,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
         let owner = owners.get(&fighter.id);
-        vfx.play(
-            &PlayVfxParams {
-                bank: BUFF_PACKAGE.0,
-                package_id: BUFF_PACKAGE.1,
+        let play = |vfx: &mut VfxSystem, (bank, package_id): (i16, i32), effect_id| {
+            let params = PlayVfxParams {
+                bank,
+                package_id,
                 effect_id,
                 owner_id: Some(fighter.id),
                 place: owner.map_or(fighter.position, |o| o.position),
                 direction: owner.map_or(fighter.facing, |o| o.forward),
                 ground_height: owner.map_or(0.0, |o| o.ground_height),
                 ..PlayVfxParams::default()
-            },
-            owners,
-            camera,
-        );
+            };
+            vfx.play(&params, owners, camera);
+        };
+        let stop = |vfx: &mut VfxSystem, (package, effect_id)| {
+            vfx.stop_effect(fighter.id, Some(package), Some(effect_id), -1);
+        };
+        let w = self.watched.entry(fighter.id).or_default();
+        let statuses = &fighter.statuses;
+
+        if w.held_in.is_some_and(|state| state != fighter.state.id) {
+            w.held_in = None;
+            for effect in w.held_effects.drain(..) {
+                stop(vfx, effect);
+            }
+        }
+
+        let is_candy = statuses.is_candy();
+        let was_candy = std::mem::replace(&mut w.is_candy, is_candy);
+        let effect_was_on = std::mem::replace(&mut w.candy_effect_on, is_candy);
+        if is_candy && !effect_was_on {
+            play(vfx, COMMON, CANDY);
+        }
+        if is_candy && !was_candy {
+            play(vfx, COMMON, CANDY_BEGINS);
+        }
+        if was_candy && !is_candy {
+            stop(vfx, (COMMON, CANDY));
+            play(vfx, COMMON, CANDY_ENDS);
+        }
+
+        let since = *w.marks_since.get_or_insert(tick);
+        let mark = mark_of(statuses, tick.saturating_sub(since));
+        if mark.is_none() {
+            w.marks_since = None;
+        }
+        let old = std::mem::replace(&mut w.mark, mark);
+        if old != mark {
+            if let Some(old) = old {
+                stop(vfx, old);
+            }
+            if let Some((package, effect)) = mark {
+                play(vfx, package, effect);
+            }
+        }
+        if std::mem::replace(&mut w.is_sealed, statuses.is_sealed()) && !statuses.is_sealed() {
+            play(vfx, STATUS_PACKAGE, SEAL_ENDS);
+        }
     }
 
     /// `MobCharge::Step` (0x140105a40): one effect at a bone, once an attack has been held for a
@@ -923,7 +1204,11 @@ impl BattleVfxObserver {
         }
         // Left out: 0x02 tilts the direction by `Mob::m_effectTilt22d8`, 0x10 and 0x40 ask the
         // recorded cameras who is in view, 0x20 picks a side of the versus screen and 0x80 is
-        // for the players of this machine. Effects of the stage are also skipped over a void.
+        // for the players of this machine.
+        let on_stage = item.bank == STAGE_BANK && (item.flags & 0x01) == 0;
+        if on_stage && (world.terrain).is_out_of_ring(fighter.feet(), fighter.body) {
+            return;
+        }
         let owner_id = if (item.flags & 0x04) != 0 {
             target_id.unwrap_or(fighter.id)
         } else {
@@ -1141,6 +1426,32 @@ impl BattleVfxObserver {
         }
     }
 
+    /// `SpawnClashSpark`: both fighters of a clash make one, at the same place.
+    fn play_clash_sparks(
+        &mut self,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let due = (self.watched.iter_mut()).filter_map(|(id, w)| Some((*id, w.clash_due.take()?)));
+        for (id, place) in due {
+            vfx.play(
+                &PlayVfxParams {
+                    bank: 0,
+                    package_id: 0,
+                    effect_id: CLASH_EFFECT,
+                    owner_id: Some(id),
+                    place,
+                    direction: Vec3::ZERO,
+                    ground_height: owners.get(&id).map_or(0.0, |o| o.ground_height),
+                    ..PlayVfxParams::default()
+                },
+                owners,
+                camera,
+            );
+        }
+    }
+
     fn play_hits(
         &mut self,
         owners: &HashMap<u32, VfxOwnerState>,
@@ -1152,6 +1463,14 @@ impl BattleVfxObserver {
                 continue;
             };
             let chara_vfx_id = self.watched.get(&hit.victim).map_or(-1, |w| w.chara_vfx_id);
+            // A state that is on already keeps the effects that it has.
+            let holding = hit.data.and_then(|data| holding_state(data.damage_type));
+            let mut holds = holding.is_some_and(|state| {
+                let w = self.watched.entry(hit.victim).or_default();
+                w.state == Some(state) && w.held_in.replace(state) != Some(state)
+            });
+            // The states of statuses do without the effects of armour.
+            holds &= !hit.armored;
             let [at_point, at_feet] = hit.ground;
             let mut play =
                 |(bank, package_id), effect_id, place, direction, ground, replace_near| {
@@ -1176,6 +1495,7 @@ impl BattleVfxObserver {
             // `Mob::Func0E2620` and `Mob::Func0E1C30`.
             if let Some(data) = hit.data {
                 let place = hit_effect_place(hit.point, owner.ground_height, camera, &mut self.rng);
+                let mut held = Vec::new();
                 for slot in data.hit_effects() {
                     let Ok(mut effect_id) = u32::try_from(slot.effect_id) else {
                         continue;
@@ -1200,8 +1520,13 @@ impl BattleVfxObserver {
                         }
                     }
                     match data.damage_type {
-                        // Only the effects that go on with the status.
-                        0x0E..=0x11 | 0x1F => {}
+                        0x0E..=0x11 | 0x1F => {
+                            if holds {
+                                let package = self.package(bank, package_id, chara_vfx_id);
+                                play(package, effect_id, place, hit.direction, at_point, false);
+                                held.push((package, effect_id));
+                            }
+                        }
                         // 0x33 when a skill answers the hit (`Mob::IsAnswered`); none does yet.
                         0x20 => play((0, 6), 0x32, place, hit.direction, at_point, replace_near),
                         0x21 => play((0, 6), 0x46, place, hit.direction, at_point, replace_near),
@@ -1214,6 +1539,9 @@ impl BattleVfxObserver {
                             replace_near,
                         ),
                     }
+                }
+                if holds && let Some(w) = self.watched.get_mut(&hit.victim) {
+                    w.held_effects = held;
                 }
             }
 
@@ -1312,10 +1640,42 @@ fn hit_effect_place(point: Vec3, ground: f32, camera: &VfxCamera, rng: &mut VfxR
     place + way
 }
 
+/// Plays an effect of the common packages on a fighter.
+fn play_on(
+    fighter: &Fighter,
+    (package, effect_id): EffectId,
+    owners: &HashMap<u32, VfxOwnerState>,
+    camera: &VfxCamera,
+    vfx: &mut VfxSystem,
+) {
+    let owner = owners.get(&fighter.id);
+    vfx.play(
+        &PlayVfxParams {
+            bank: BUFF_PACKAGE.0,
+            package_id: package as i32,
+            effect_id,
+            owner_id: Some(fighter.id),
+            place: owner.map_or(fighter.position, |o| o.position),
+            direction: owner.map_or(fighter.facing, |o| o.forward),
+            ground_height: owner.map_or(0.0, |o| o.ground_height),
+            ..PlayVfxParams::default()
+        },
+        owners,
+        camera,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toki_sim::mob_state::MobStateId;
+
+    #[test]
+    fn a_sealed_skill_shows_before_other_marks() {
+        let mut statuses = Statuses::default();
+        assert_eq!(mark_of(&statuses, 0), None);
+        statuses.start_test_statuses();
+        assert_eq!(mark_of(&statuses, MARK_TICKS), Some((STATUS_PACKAGE, 0x14)));
+    }
 
     #[test]
     fn banks_choose_their_package() {
@@ -1346,6 +1706,23 @@ mod tests {
     }
 
     #[test]
+    fn a_boost_takes_the_place_of_a_transformations_aura() {
+        use aura_type::*;
+        let aura = |is_boost, preset| Some(ShownAura { is_boost, preset });
+        let (form, boost) = (aura(false, 5), aura(true, 5));
+        assert_eq!(aura_change(None, form), [vec![], vec![(5, HENSHIN_START)]]);
+        let [stops, starts] = aura_change(form, boost);
+        assert!(stops.contains(&(5, HENSHIN_START)));
+        assert_eq!(starts, [(5, BOOST_START), (5, BOOST_LOOP)]);
+        let [_, starts] = aura_change(boost, form);
+        assert_eq!(starts, [(5, BOOST_END), (5, HENSHIN_START)]);
+        // The next stage, and the end.
+        let [_, starts] = aura_change(form, aura(false, 6));
+        assert_eq!(starts, [(5, HENSHIN_END), (6, HENSHIN_START)]);
+        assert_eq!(aura_change(form, None)[1], [(5, HENSHIN_END)]);
+    }
+
+    #[test]
     fn a_charge_shows_its_effect_once() {
         let mut shown = false;
         let mut run = |times: &[Option<i32>]| {
@@ -1358,6 +1735,33 @@ mod tests {
         // Frames that are not drawn may skip the exact one.
         assert_eq!(run(&[Some(0), Some(5), Some(7), Some(8), Some(29)]), 1);
         assert_eq!(run(&[None, Some(0), Some(6)]), 1, "the next charge");
+    }
+
+    #[test]
+    fn both_fighters_of_a_clash_make_one_spark() {
+        let mut seen = BattleVfxObserver::default();
+        let mut world = toki_sim::scenario::demo_trade();
+        let mut sparks = Vec::new();
+        for _ in 0..60 {
+            let before = world.clone();
+            world.step(&[]);
+            seen.note_tick(&world);
+            let due = |seen: &mut BattleVfxObserver| {
+                (seen.watched.values_mut())
+                    .filter_map(|w| w.clash_due.take())
+                    .count()
+            };
+            let count = due(&mut seen);
+            if count > 0 {
+                sparks.push((world.fighters[0].clash().unwrap().sparks, count));
+            }
+            // A rollback runs the tick again.
+            world = before;
+            world.step(&[]);
+            seen.note_tick(&world);
+            assert_eq!(due(&mut seen), 0);
+        }
+        assert_eq!(sparks, [(1, 2), (2, 1)], "the Alpha side makes one more");
     }
 
     #[test]
@@ -1462,13 +1866,16 @@ mod tests {
             seen.note_tick(&world);
             assert!(!seen.all_end);
             for w in seen.watched.values_mut() {
-                w.boost_aura_on = true;
+                w.aura = Some(ShownAura {
+                    is_boost: true,
+                    preset: 0,
+                });
             }
             world.step(&[Default::default(); 2]);
         }
         seen.note_tick(&world);
         assert!(seen.all_end);
-        assert!(seen.watched.values().all(|w| !w.boost_aura_on));
+        assert!(seen.watched.values().all(|w| w.aura.is_none()));
         assert!(seen.shots.is_empty() && seen.in_flight.0.is_empty());
     }
 

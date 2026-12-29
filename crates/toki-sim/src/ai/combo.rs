@@ -180,7 +180,7 @@ impl Combo {
         use MobStateId::*;
         if matches!(
             body.state(),
-            Damage | DamageAir | DamageGuard | GuardBreak | YorokeDamage
+            Damage | DamageAir | DamageGuard | GuardBreak | YorokeDamage | Dokabaki
         ) {
             return Outcome::Abort;
         }

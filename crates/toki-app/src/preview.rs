@@ -7,6 +7,7 @@ use std::sync::mpsc::{Sender, channel};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles, chara_model_spec};
 use toki_formats::chara::{CharaAsset, CharaDef, build_character};
+use toki_formats::costume_item::Wardrobe;
 use toki_formats::menu_camera::{MENU_CAMERA_PATH, MenuCamera};
 
 use crate::archive::Archive;
@@ -19,11 +20,29 @@ pub struct Preview {
     pub camera: MenuCamera,
 }
 
+/// How far right of the middle the character stands beside the creator's
+/// pages, on a screen 1280 pixels wide.
+const BESIDE_CREATOR: f32 = 385.0;
+
+impl Preview {
+    /// The camera for the menu in which characters are created.
+    pub fn beside_creator(&self) -> MenuCamera {
+        let [_, down] = self.camera.offset;
+        MenuCamera {
+            offset: [BESIDE_CREATOR, down],
+            ..self.camera
+        }
+    }
+}
+
 /// Reads characters without what only a fight needs.
 pub struct PreviewLoader {
     cpk: Archive,
     models: Vec<u8>,
     cameras: Vec<u8>,
+    wardrobe: Wardrobe,
+    /// Those of the character that was loaded last.
+    files: HashMap<String, Vec<u8>>,
 }
 
 impl PreviewLoader {
@@ -32,10 +51,13 @@ impl PreviewLoader {
         let cpk = Archive::open(cpk_path)?;
         let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
         let (models, cameras) = (read(CHARA_MODEL_PATH)?, read(MENU_CAMERA_PATH)?);
+        let wardrobe = Wardrobe::load(|path| read(path).ok()).map_err(|e| e.to_string())?;
         Ok(Self {
+            wardrobe,
             cpk,
             models,
             cameras,
+            files: HashMap::new(),
         })
     }
 
@@ -51,7 +73,11 @@ impl PreviewLoader {
         let paths = CharaFiles::find(&self.models, code);
         let bcs = read(&paths.bcs)?;
         let bcs = Bcs::parse(&bcs).map_err(|e| e.to_string())?;
-        let def = CharaDef::resolve(&self.cpk.toc, code, paths, fighter.costume, &bcs);
+        let toc = &self.cpk.toc;
+        let def = match fighter.look(&self.wardrobe) {
+            Some(look) => CharaDef::resolve_avatar(toc, code, paths, &look, &bcs),
+            None => CharaDef::resolve(toc, code, paths, fighter.costume, &bcs),
+        };
         let def = CharaDef {
             bcm: None,
             bac: None,
@@ -68,11 +94,15 @@ impl PreviewLoader {
             bai: None,
             ..def.ok_or("no such costume")?
         };
-        let mut files = HashMap::new();
-        for (path, file) in self.cpk.read_all(def.required_paths()) {
+        // Most of the last one's are the same while its colours are changed.
+        let paths = def.required_paths();
+        self.files.retain(|path, _| paths.contains(path));
+        let missing = paths.into_iter().filter(|p| !self.files.contains_key(p));
+        for (path, file) in self.cpk.read_all(missing.collect::<Vec<_>>()) {
             let file = file.map_err(|e| format!("{path}: {e}"))?;
-            files.insert(path, file);
+            self.files.insert(path, file);
         }
+        let files = &self.files;
         let asset = build_character(&def, &|path: &str| files.get(path).map(Vec::as_slice))
             .map_err(|e| e.to_string())?;
         Ok(Preview {

@@ -396,6 +396,7 @@ impl StageGpu {
                     tiles: g.slots.iter().map(|s| s.tile).collect(),
                     mirrored,
                     fighter: false,
+                    tint: None,
                     anim: Default::default(),
                 };
                 GameDraw::new(

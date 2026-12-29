@@ -13,11 +13,11 @@ use toki_audio::talk::Talks;
 use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
 use toki_formats::chara_sound::{CHARA_SOUND_PATH, CharaSoundFile};
-use toki_formats::event_voice::{EVENT_VOICE_PATH, EventVoiceFile, Who};
+use toki_formats::event_voice::{self, EVENT_VOICE_PATH, EventVoiceFile};
 use toki_formats::lips::LipFile;
 use toki_formats::sound_files::{self, VoiceLanguage};
 
-use crate::stage_loader::CameraFiles;
+use crate::stage_loader::{CameraFiles, Created};
 
 /// The archives to read from. The browser can only read with a wait.
 pub trait Source {
@@ -39,29 +39,50 @@ pub fn voice_language() -> VoiceLanguage {
     }
 }
 
+/// Whose sounds to read.
+#[derive(Clone, Copy)]
+pub struct Who<'a> {
+    pub characters: &'a [(u32, CharaAsset)],
+    pub created: &'a [(u32, Created)],
+    pub camera: Option<&'a CameraFiles>,
+}
+
 /// `music` is a cue to play instead of the stage's own.
 pub async fn load(
     source: &mut impl Source,
     stage: &str,
-    characters: &[(u32, CharaAsset)],
-    camera: Option<&CameraFiles>,
+    who: Who<'_>,
     language: VoiceLanguage,
     music: Option<u32>,
 ) -> BattleBanks {
     let start = web_time::Instant::now();
+    let Who {
+        characters,
+        created,
+        camera,
+    } = who;
     let names = source.read(CHARA_SOUND_PATH).await.and_then(|b| {
         CharaSoundFile::parse(&b)
             .inspect_err(|e| log::warn!("{CHARA_SOUND_PATH}: {e}"))
             .ok()
     });
-    let fighters: Vec<Contestant> = (characters.iter())
-        .map(|(id, c)| Contestant {
+    let all = characters.iter().flat_map(|(id, chara)| {
+        let forms = chara.form_charas.iter();
+        let forms = forms.map(move |(stage, form)| (id, Some(*stage), form));
+        std::iter::once((id, None, chara)).chain(forms)
+    });
+    let fighters: Vec<Contestant> = all
+        .map(|(id, form, c)| Contestant {
             id: *id,
+            form,
             chara: camera
                 .and_then(|f| f.cms_id(&c.code))
                 .map_or(-1, |id| id as i32),
             code: &c.code,
             costume: c.costume as i32,
+            voice: (created.iter())
+                .find(|(fighter, _)| fighter == id)
+                .map(|(_, created)| &created.voice[..]),
             skills: std::array::from_fn(|i| {
                 let def = &c.skills[i].as_ref()?.def;
                 Some((&def.spec, def.kind_folder()))
@@ -102,7 +123,8 @@ pub async fn load(
     );
     let sample = sound_files::voice_sample(language);
     let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
-    let who = fighters.iter().map(|f| (f.id, (f.chara, f.costume)));
+    let own = fighters.iter().filter(|f| f.form.is_none());
+    let who = own.map(|f| (f.id, (f.chara, f.costume)));
     let talks = read_talks(source, who.collect(), language).await;
     BattleBanks {
         voice_sample: sample.map(Arc::new),
@@ -133,6 +155,17 @@ pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> Bat
     }
 }
 
+/// Everything that a created character with this voice says of its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn load_voice(
+    source: &mut impl Source,
+    code: &str,
+    language: VoiceLanguage,
+) -> Option<Bank> {
+    let name = sound_files::voice_bank(&format!("CAR_BTL_{code}_VOX"), language)?;
+    read_bank(source, &name).await
+}
+
 /// Many skills have no voice in some language, so a missing bank is no error.
 async fn read_bank(source: &mut impl Source, name: &str) -> Option<Bank> {
     let [acb, awb] = sound_files::paths(name);
@@ -149,7 +182,7 @@ async fn read_bank(source: &mut impl Source, name: &str) -> Option<Bank> {
 /// What these fighters say to each other before and after the fight.
 async fn read_talks(
     source: &mut impl Source,
-    fighters: HashMap<u32, Who>,
+    fighters: HashMap<u32, event_voice::Who>,
     language: VoiceLanguage,
 ) -> Option<Talks> {
     let file = source.read(EVENT_VOICE_PATH).await?;

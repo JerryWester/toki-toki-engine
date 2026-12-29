@@ -171,6 +171,7 @@ pub fn text(world: &BattleWorld, player: usize) -> Option<HudText> {
         color: [1.0, 0.8, 0.2, 1.0],
         has_outline: true,
         max_width: None,
+        accent: None,
     })
 }
 

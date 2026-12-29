@@ -177,7 +177,7 @@ impl BattleWorld {
             .resolved_hits
             .iter()
             .any(|r| r.victim == victim && f.damage.last_bdm_type >= code);
-        if invincible || outdone || f.damage.ignores(code) || !f.reacts_to(code) {
+        if invincible || outdone || f.damage.ignores(code) || !f.reacts_to(code, 0) {
             return true;
         }
         f.damage.hit_dir = way.normalize_or_zero();
@@ -186,6 +186,7 @@ impl BattleWorld {
         f.damage.last_bdm_launch = Vec3::from(LAUNCH);
         f.damage.last_bdm_gravity = 0.0;
         f.damage.last_bdm_status_time = 0.0;
+        f.damage.last_bdm_mash = 0.0;
         f.damage.last_bdm_flight_frames = 0.0;
         f.damage.last_bdm_steer_weight = 0.0;
         f.damage.knockback_delay = 0.0;

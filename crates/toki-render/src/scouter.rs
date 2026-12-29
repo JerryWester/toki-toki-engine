@@ -460,6 +460,7 @@ impl Part<'_> {
             color: [r, g, b, rect.colors[0][3]],
             has_outline: false,
             max_width: None,
+            accent: None,
         });
     }
 
@@ -559,6 +560,7 @@ fn plain_text(f: &Fighter, reading: &Reading) -> HudText {
         color: [r, g, b, 1.0],
         has_outline: true,
         max_width: None,
+        accent: None,
     }
 }
 

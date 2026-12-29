@@ -15,8 +15,18 @@ pub struct Step {
     pub input: PlayerInput,
     /// The second fighter presses the buttons.
     pub by_foe: bool,
-    /// The first fighter's ki bar fills up.
+    /// Both fighters press them.
+    pub by_both: bool,
+    /// The ki bar of whoever presses them fills up first.
     pub full: bool,
+    /// The health of who presses them falls to a fifth.
+    pub weak: bool,
+    /// It falls to the last point.
+    pub dying: bool,
+    /// Their revival gauge is full.
+    pub revived: bool,
+    /// The stamina of whoever presses them breaks first.
+    pub broken: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
 }
@@ -25,10 +35,37 @@ impl Step {
     /// What happens to the battle before the step.
     pub fn begin(&self, world: &mut BattleWorld) {
         let target = world.fighters[1].position;
-        let fighter = &mut world.fighters[0];
-        if self.full {
-            fighter.ki = fighter.max_ki;
+        if self.full || self.broken {
+            let movers = if self.by_both {
+                0..2
+            } else {
+                let mover = usize::from(self.by_foe);
+                mover..mover + 1
+            };
+            for mover in &mut world.fighters[movers] {
+                if self.full {
+                    mover.ki = mover.max_ki;
+                }
+                if self.broken {
+                    let most = mover.max_stamina;
+                    mover
+                        .stats
+                        .start_stamina_break(-1.0, &mut mover.stamina, most);
+                }
+            }
         }
+        if self.revived {
+            let stats = &mut world.fighters[usize::from(self.by_foe)].stats;
+            stats.revival = stats.revive_energy;
+        }
+        let fighter = &mut world.fighters[usize::from(self.by_foe)];
+        if self.weak {
+            fighter.health = fighter.health.min(fighter.max_health / 5.0);
+        }
+        if self.dying {
+            fighter.health = fighter.health.min(1.0);
+        }
+        let fighter = &mut world.fighters[0];
         if self.away {
             let mut way = fighter.position - target;
             way.y = 0.0;
@@ -50,7 +87,9 @@ impl Step {
 
     /// Runs a tick of the battle with `input`.
     pub fn tick(&self, world: &mut BattleWorld, input: PlayerInput) {
-        if self.by_foe {
+        if self.by_both {
+            world.step(&[input, input]);
+        } else if self.by_foe {
             world.step(&[PlayerInput::default(), input]);
         } else {
             world.step(&[input]);
@@ -75,7 +114,12 @@ fn parse_step(step: &str) -> Result<Step, String> {
         frames: frames.parse().map_err(|_| frames.to_owned())?,
         input: PlayerInput::default(),
         by_foe: false,
+        by_both: false,
         full: false,
+        weak: false,
+        dying: false,
+        revived: false,
+        broken: false,
         away: false,
     };
     let input = &mut step.input;
@@ -103,7 +147,12 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "scouter" => input.buttons |= buttons::SCOUTER,
             "lock" => input.buttons |= buttons::LOCK_ON,
             "foe" => step.by_foe = true,
+            "both" => step.by_both = true,
             "full" => step.full = true,
+            "weak" => step.weak = true,
+            "dying" => step.dying = true,
+            "revived" => step.revived = true,
+            "broken" => step.broken = true,
             "away" => step.away = true,
             _ => return Err(name.to_owned()),
         }
@@ -117,13 +166,15 @@ mod tests {
 
     #[test]
     fn steps_hold_buttons_for_frames() {
-        let steps = parse("10:full 8:up+super1 3:foe+guard 200").unwrap();
+        let steps = parse("10:full+weak 8:up+super1 3:foe+guard 200").unwrap();
         assert_eq!(steps.len(), 4);
+        assert!(steps[0].weak && !steps[1].weak);
         assert!(steps[0].full && steps[0].input.buttons == 0);
         assert_eq!((steps[1].frames, steps[1].input.stick_y), (8, 127));
         assert_eq!(steps[1].input.buttons, buttons::SKILL_MOD | buttons::LIGHT);
         assert!(steps[2].by_foe);
         assert_eq!((steps[3].frames, steps[3].by_foe), (200, false));
+        assert!(parse("8:both+light").unwrap()[0].by_both);
         assert_eq!(parse("8:light+jab"), Err("jab".to_owned()));
         assert_eq!(parse("8:jab"), Err("jab".to_owned()));
         assert_eq!(parse("light"), Err("light".to_owned()));

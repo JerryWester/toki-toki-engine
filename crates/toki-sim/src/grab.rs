@@ -25,6 +25,7 @@ use crate::damage::ResolvedHit;
 use crate::hit::{HitResult, item_flags};
 use crate::mob_state::MobStateId;
 use crate::mob_stats::calc_damage;
+use crate::super_soul::SoulHit;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, FIXED_DT};
 
@@ -372,6 +373,10 @@ impl BattleWorld {
             if sub.damage_type != damage_type::GRAB {
                 continue;
             }
+            // Some armour cannot be grabbed, that of counters above all.
+            if !victim.reacts_to(sub.damage_type, sub.flags) {
+                continue;
+            }
             if !candidates[victim_idx]
                 .iter()
                 .any(|(a, _)| *a == attacker_idx)
@@ -462,7 +467,10 @@ impl BattleWorld {
             // Set up victim grab state, borrow attacker's BAC/EAN, match
             // footing and facing, and enter `LockSkillDamage` (`0x34`).
             {
+                // Only now, because starting the throw ended the attacker's turn.
+                let facing = self.fighters[attacker_idx].facing;
                 let vic = &mut self.fighters[victim_idx];
+                vic.borrow_bac(Some(attacker_bac));
                 let start_dir = vic.facing;
                 vic.grab = GrabState {
                     attacker_idx: Some(attacker_idx),
@@ -480,12 +488,12 @@ impl BattleWorld {
                 vic.chara_collision = false;
                 vic.airborne = attacker_airborne;
                 vic.air_lock = false;
-                vic.facing = attacker_facing;
-                vic.turn = 0.0;
                 vic.pitch = 0.0;
                 vic.pitch_to = 0.0;
-                vic.mob_action.set_borrowed_bac(Some(attacker_bac));
                 vic.change_state(MobStateId::LockSkillDamage);
+                // Both clips are made for bodies that face the same way.
+                vic.facing = facing;
+                vic.turn = 0.0;
                 vic.run_body_items(Some(&self.terrain));
             }
 
@@ -503,6 +511,8 @@ impl BattleWorld {
                 super_armored: false,
                 ko: false,
                 next_state: Some(MobStateId::LockSkillDamage),
+                special: None,
+                skill_slot: hit.skill_slot,
             });
         }
 
@@ -542,17 +552,26 @@ impl BattleWorld {
                 let attack = if is_ki { s.attack_ki } else { s.attack_melee };
                 (attack, rate(&s.attack_scale, slot))
             });
+            let what = SoulHit {
+                slot,
+                is_charged: false,
+                is_guarded: false,
+            };
+            let soul_rate = attacker.map_or(1.0, |a| self.soul_damage_rate(a, i, what));
             let f = &mut self.fighters[i];
             let defence_rate = rate(&f.stats.defense_scale, slot);
-            let damage =
-                calc_damage(attack, dmg.amount.abs(), f.stats.defense) * attack_rate * defence_rate;
+            let damage = (calc_damage(attack, dmg.amount.abs(), f.stats.defense)
+                * attack_rate
+                * defence_rate
+                * soul_rate)
+                .max(0.0);
             if damage <= 0.0 {
                 continue;
             }
             if dmg.amount < 0.0 {
                 f.stats.apply_damage_without_ko(&mut f.health, damage, true);
             } else {
-                f.stats.apply_damage(&mut f.health, damage, 0.0, true);
+                f.take_damage(damage, 0.0, true);
             }
 
             // The number and the damage of the hits of a combo (`Mob::Damage`).
@@ -712,6 +731,7 @@ impl BattleWorld {
                         true,
                     );
                     moved.floor = constrained.floor;
+                    moved.no_footing = constrained.no_footing;
                     let mut pos = constrained.feet + to_feet;
                     if pos.y > self.ceiling {
                         pos.y = self.ceiling;
@@ -740,6 +760,7 @@ impl BattleWorld {
                     let to = from + horiz_push;
                     let constrained = terrain.move_body(from, to, leader.body, leader.in_air());
                     leader.floor = constrained.floor;
+                    leader.no_footing = constrained.no_footing;
                     let mut lpos = constrained.feet + to_feet;
                     if lpos.y > self.ceiling {
                         lpos.y = self.ceiling;
@@ -932,6 +953,8 @@ mod tests {
             stamina_cost: 0,
             ki_limit: 0,
             health_rate_bits: 0,
+            form_stage: 0,
+            form: -1,
             extra_flags: 0,
             model: 0,
         };
@@ -960,6 +983,8 @@ mod tests {
             stamina_cost: 0,
             ki_limit: 0,
             health_rate_bits: 0,
+            form_stage: 0,
+            form: -1,
             extra_flags: 0,
             model: 0,
         };
@@ -1111,6 +1136,25 @@ mod tests {
     }
 
     #[test]
+    fn commands_after_a_special_just_guard_do_not_start_by_themselves() {
+        let starts = |extra_flags: u8| {
+            let mut w = setup_grab_world(60.0);
+            let mut file = grab_bcm().base.clone().unwrap();
+            let entry = &mut file.entries[1];
+            entry.button_mask = 0;
+            entry.receiver_type = 1;
+            entry.extra_flags = extra_flags;
+            w.fighters[0].set_bcm(Arc::new(BcmSet::with_base(file)));
+            (0..5).any(|_| {
+                w.step(&[PlayerInput::default(); 2]);
+                w.fighters[0].mob_action.action_id() == 600
+            })
+        };
+        assert!(starts(0));
+        assert!(!starts(0x10) && !starts(0x20) && !starts(0x30));
+    }
+
+    #[test]
     fn negative_grab_damage_hurts_but_does_not_knock_out() {
         let hit = |health: f32, amount: f32, no_combo: bool| {
             let mut w = setup_grab_world(60.0);
@@ -1205,6 +1249,27 @@ mod tests {
     }
 
     #[test]
+    fn both_face_the_same_way_even_if_they_were_turning() {
+        let mut w = setup_grab_world(60.0);
+        let grab = PlayerInput {
+            buttons: buttons::GUARD | buttons::KIBLAST,
+            ..Default::default()
+        };
+        for tick in 0..40 {
+            // Whoever fights a moving opponent is always about to turn.
+            w.fighters[0].turn = 0.3;
+            w.fighters[1].turn = -0.8;
+            w.step(&[if tick == 2 { grab } else { Default::default() }]);
+            if w.fighters[1].state.id == MobStateId::LockSkillDamage {
+                let [own, other] = [0, 1].map(|i| w.fighters[i].facing);
+                assert!(own.distance(other) < 1e-6, "{own} {other}");
+                return;
+            }
+        }
+        panic!("the grab missed");
+    }
+
+    #[test]
     fn mutual_grab_on_same_tick_cancels_both() {
         let mut w = setup_grab_world(60.0);
         let hp0 = w.fighters[0].health;
@@ -1267,6 +1332,45 @@ mod tests {
             w2.step(&[in0, PlayerInput::default()]);
             assert!(!w2.fighters[0].state.id.is_lock_skill());
             assert!(!w2.fighters[1].state.id.is_lock_skill());
+        }
+    }
+
+    #[test]
+    fn a_counter_cannot_be_grabbed_but_catches_the_grab() {
+        use toki_formats::bac::{BacInvulnerability, BacItemHeader, BacTypeItems};
+        // Kind 2 is armour against blows alone.
+        for (kind, holds) in [(2, false), (3, true), (6, true), (7, true)] {
+            let mut w = setup_grab_world(60.0);
+            let mut bac = (*grab_bac([0.0, 1.5, -0.6], [0.0, 0.2, 0.0], 60.0)).clone();
+            let own = bac.slots[slot::CHARA].as_mut().unwrap();
+            own.entries[10].types = vec![
+                anim(40),
+                BacTypeItems::Invulnerability(vec![BacInvulnerability {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: 40,
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    invuln_type: kind,
+                    invuln_flags: 0,
+                }]),
+            ];
+            w.fighters[1].set_bac(Arc::new(bac));
+            w.fighters[1].enter_skill(10, &Default::default());
+            let mut grabbed = false;
+            let mut caught = false;
+            for tick in 0..20 {
+                let mut in0 = PlayerInput::default();
+                if tick == 2 {
+                    in0.buttons = buttons::GUARD | buttons::KIBLAST;
+                }
+                w.step(&[in0, PlayerInput::default()]);
+                grabbed |= w.fighters[1].state.id.is_lock_skill();
+                caught |= w.fighters[1].damage.blow_caught;
+            }
+            assert_eq!(grabbed, !holds, "{kind}");
+            assert_eq!(caught, kind >= 6, "{kind}");
         }
     }
 

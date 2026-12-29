@@ -65,7 +65,7 @@ The first plan's Tier 1 is done, apart from the leftovers named here.
 | 1G Rollback sessions | Merged for desktop | No record of a try between two machines; web on hold |
 | 2A Damage, reactions, grabs | Merged and corrected (PR 45), not playtested | See "Finish first", then 2G |
 | 2D Effects | Merged and reworked (PR 45), not playtested | See "Finish first"; leftovers in `PLACEHOLDERS.md` 3.3 |
-| 2F Character stats | Ported, level 199 only, matches the game for Goku and Vegeta (Jerry) | Super Souls, equipment, choosing a level; buffs of skills are in, see `PLACEHOLDERS.md` 1.10 |
+| 2F Character stats | Ported, level 199 only, matches the game for Goku and Vegeta (Jerry) | Equipment, choosing a level; buffs of skills are in, see `PLACEHOLDERS.md` 1.10, and the simpler Super Souls, see 1.13 |
 
 The decomp has moved too. The game code behind projectiles (2B), secondary
 physics (2E), character stats (2F), the CPU opponent (3B, ported) and the
@@ -112,7 +112,8 @@ These touch code that most later items build on.
 
 ### 2F. Character stats
 - Done from the game's files, at level 199: gauges, recovery, attack, defence
-  (`PLACEHOLDERS.md` 1.1). Super Souls, equipment and a level to choose are left.
+  (`PLACEHOLDERS.md` 1.1). Equipment and a level to choose are left; Super Souls
+  have the simpler conditions and effects (1.13).
 - Buffs that skills give for a while are in (`PLACEHOLDERS.md` 1.10), and are
   what transformations (2H) and Super Souls build on.
 - Health, ki, stamina and Goku's light string damage agree with the game
@@ -161,8 +162,7 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 
 ### 1J. Rendering leftovers
 Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
-- Costume colours, body scales, accessories and scouters. Created characters
-  need them; most of the roster does not.
+- Scouters.
 - Instanced grass, skinned stage parts, depth of field, face and eye animation.
 
 ---
@@ -173,8 +173,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 - The recorded cameras of skills (kind 5) are loaded and run since 2B-1; compare
   them with the game. Then camera scenes for finishers.
 
-### 2G. Remaining reactions and clashes (needs the 2A corrections)
-- Two attacks meeting, Dokabaki, throw techs, and the missing states
+### 2G. Remaining reactions (needs the 2A corrections)
+- Throw techs and the missing states
   (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop` and the rest in
   `PLACEHOLDERS.md` 1.1). Skills that cause the status effects can be
   used since 2B-1.
@@ -197,8 +197,8 @@ Independent of each other. Details in `PLACEHOLDERS.md` 3.1, 3.2, 3.4 and 4.2.
 
 ## Tier 3: needs most of Tier 2
 
-- **2H. Transformations** (needs 2B-1 and 2F): awoken skills, part swaps, stat
-  changes, auras, and guard dash and guard run (states 0x0b and 0x0c), which
+- **2H. Transformations**: in, see `PLACEHOLDERS.md` 1.11 for what is left. Of these
+  the largest are the guard dash and guard run (states 0x0b and 0x0c), which
   only the running transformation of kind 11 has.
 - **3E. Online 1v1, full battles** (needs 2B-3 and 3A): try it between
   two real machines early, since that needs nothing new. Then rematches
@@ -223,7 +223,7 @@ Jerry wants these eventually. Don't start them unasked.
   has resume, restart, the training settings, options, the ways back
   to the character select and to the mode select, and close.
   The options (`options.rs` in both crates) have the game's pages for controls,
-  camera and volumes, and save them. The homebrew options are set with
+  camera and volumes, and one for the matchmaking server, and save them. The homebrew options are set with
   environment variables.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.
@@ -254,19 +254,12 @@ Jerry wants these eventually. Don't start them unasked.
   `data1.cpk`, so it needs plain boxes.
 - **Done when** a battle can be set up and started without environment variables.
 
-### 3H. CaC builder (needs 3G, and the costume colours, body scales and accessories of 1J)
-- Make created characters (CaCs) and use them in battle. The engine has none yet.
-- Looks: race, body type, colours, and costume parts and accessories chosen
-  piece by piece. The part sets come from `.bcs` files (1E).
-- Fighting: a choice of skills (today they come from the costume, 2B-1), and
-  attribute points, equipment and Super Souls, which 2F leaves out.
-- HUD portrait: the game draws a CaC's portrait live from the model
-  (`0x1402900c0` picks out character numbers 100 to 109). The rest of the roster
-  uses pictures from the game's files.
+### 3H. CaC builder: done, with leftovers
+Created characters can be made, imported and used in battle. What is missing is
+in `PLACEHOLDERS.md` 4.4.
 - Online, a CaC has to be sent to the other side before the battle.
+- Optional, off by default: an unrestricted mode, with skills that only the cast has.
 - Open: whether it should also read CaCs from the game's save file.
-- **Done when** a CaC made in the engine can fight a battle with its own look,
-  skills and stats.
 
 ---
 

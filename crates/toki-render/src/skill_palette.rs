@@ -165,7 +165,12 @@ fn rows(f: &Fighter, page: Page, own: Option<&ButtonMap>) -> [SkillRow; 4] {
             f.can_use_skill(slot)
         };
         SkillRow {
-            name: skill.as_ref().map_or(NO_SKILL, |s| &s.name).to_owned(),
+            name: match skill {
+                Some(_) if slot == AWOKEN_SLOT => f.awoken_skill_name(),
+                skill => skill.as_ref().map(|s| s.name.as_str()),
+            }
+            .unwrap_or(NO_SKILL)
+            .to_owned(),
             is_usable: skill.is_some() && can_use,
             button: hud::pad_button(f, action, own),
         }
@@ -350,6 +355,7 @@ impl SkillPalette {
                 color: [r, g, b, alpha],
                 has_outline: true,
                 max_width: None,
+                accent: None,
             })
         };
         let rows = self.rows.iter().zip(&self.art.names);

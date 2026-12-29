@@ -2,10 +2,8 @@
 //! battle itself. The player chooses a character and a stage first; then the
 //! server finds somebody. See `docs/MATCHMAKING.md`.
 
-use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use toki_matchmaker::DEFAULT_PORT;
 use toki_net::{Agreed, Chosen, Connection, ConnectionTransport, Search, Status};
 use toki_render::menu::{Hint, Page, Window};
 use toki_render::options::Dialog;
@@ -56,25 +54,6 @@ pub struct QuickMatch {
     notice: Option<&'static str>,
 }
 
-/// The address of a matchmaking server from what somebody typed: a name or an
-/// IP address, with a port or without. None if it can't be one.
-pub fn server_address(text: &str) -> Option<String> {
-    let text = text.trim();
-    if text.parse::<SocketAddr>().is_ok() {
-        return Some(text.to_owned());
-    }
-    if let Ok(ip) = text.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, DEFAULT_PORT).to_string());
-    }
-    let (name, port) = match text.split_once(':') {
-        Some((name, port)) => (name, port.parse().ok()?),
-        None => (text, DEFAULT_PORT),
-    };
-    let is_name = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
-    let is_number = name.chars().all(|c| c.is_ascii_digit() || c == '.');
-    (!is_number && name.chars().all(is_name)).then(|| format!("{name}:{port}"))
-}
-
 fn random_number() -> u32 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(Instant::now()) as u32
@@ -110,7 +89,7 @@ fn waiting_text(status: Status) -> &'static str {
         Status::Connecting => "Found an opponent.\nConnecting.",
         Status::NoServer => "The matchmaking server does not answer.\nStill trying.",
         Status::BadAddress => {
-            "The matchmaking server can't be found.\nIts address is on the page with the online modes."
+            "The matchmaking server can't be found.\nIts address is in the options, under Online Settings."
         }
         Status::Outdated => "The matchmaking server has another version than this game.",
     }
@@ -138,6 +117,11 @@ impl QuickMatch {
             phase: Phase::Choosing(None),
             notice: None,
         }
+    }
+
+    /// The next search asks the server at this address.
+    pub fn set_server(&mut self, server: &str) {
+        server.clone_into(&mut self.server);
     }
 
     /// The player chose a character and a stage.
@@ -304,20 +288,6 @@ impl QuickMatch {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_server_may_leave_out_the_port() {
-        let read = |text| server_address(text).unwrap_or_default();
-        assert_eq!(read(" 127.0.0.1 "), "127.0.0.1:7777");
-        assert_eq!(read("127.0.0.1:9"), "127.0.0.1:9");
-        assert_eq!(read("2001:db8::1"), "[2001:db8::1]:7777");
-        assert_eq!(read("[2001:db8::1]:9"), "[2001:db8::1]:9");
-        assert_eq!(read("toki.example.org"), "toki.example.org:7777");
-        assert_eq!(read("localhost:9"), "localhost:9");
-        for wrong in ["", "192.168", "300.1.1.1", "a b", "name:port", "name:70000"] {
-            assert_eq!(server_address(wrong), None, "{wrong}");
-        }
-    }
-
     fn battle(code: &str, stage: &str) -> Match {
         Match {
             fighters: vec![Fighter::new(code, 1)],
@@ -442,6 +412,10 @@ mod tests {
             set_up_battle(&mut world, &bundle, player);
             // Each machine has its own until they agree.
             world.reseed(player as u32);
+            // So that it comes to a KO.
+            for fighter in &mut world.fighters {
+                fighter.health = fighter.max_health * 0.1;
+            }
             let setup = MatchSetup {
                 player,
                 stage: agreed.stage().to_owned(),
@@ -473,7 +447,7 @@ mod tests {
                 fighter.name, fighter.health, fighter.max_health
             );
         }
-        assert!(a.1.fighters.iter().any(|f| f.health < f.max_health));
+        assert!(a.1.is_over() && b.1.is_over());
     }
 
     #[test]

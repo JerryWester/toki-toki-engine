@@ -2,7 +2,7 @@
 //! stage, to compare the game's translated shaders with the engine's own.
 //!
 //! ```text
-//! toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine]
+//! toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--excac FILE] [--engine]
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
@@ -15,7 +15,8 @@
 //! shows both fighters just after they dropped to these shares of their health,
 //! ki and stamina; without stamina they are in a stamina break.
 //!
-//! `--hud-buff` gives the player a buff, whose icon shows under the bars.
+//! `--hud-buff` gives the player a buff, poison and slowness, whose icons show under the
+//! bars.
 //!
 //! `--combo 12` adds the hits of a combo next to the cursor of `--lock-on`.
 //!
@@ -42,10 +43,12 @@ use toki_formats::bac::BacFile;
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles};
 use toki_formats::chara::{CharaDef, build_character};
+use toki_formats::costume_item::Wardrobe;
 use toki_formats::cpk::{CpkEntry, CpkReader};
 use toki_formats::dds;
 use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
+use toki_formats::excac::{Character, PRESET_COUNT};
 use toki_formats::fmp::Fmp;
 use toki_formats::hci::CharaImages;
 use toki_formats::png;
@@ -161,7 +164,7 @@ fn gauge_art(cpk_path: &Path) -> Result<GaugeArt, Error> {
     }
     // The player is Goku in his first costume.
     let emb = cpk.read(&CharaImages::texture_path("GOK"))?;
-    art.read_portrait(0, &images, (0, 0), &emb)?;
+    art.read_portrait(0, &images, (0, 0), [], &emb)?;
     Ok(art)
 }
 
@@ -229,6 +232,7 @@ fn main() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
     let mut positional = Vec::new();
     let mut overrides: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut excac = None;
     let (mut chara, mut costume, mut engine, mut size, mut yaw, mut frame) = (
         "GOK".to_owned(),
         0u32,
@@ -265,6 +269,7 @@ fn main() -> Result<(), Error> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--chara" => chara = args.next().ok_or("--chara")?,
+            "--excac" => excac = Some(args.next().ok_or("--excac FILE")?),
             "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
@@ -353,10 +358,27 @@ fn main() -> Result<(), Error> {
         game.add_loose(Path::new(dir), "data")?;
         log::info!("{} files replaced or added by {dir}", game.loose.len());
     }
+    let character = excac
+        .map(|path| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(Character::parse(&std::fs::read(path)?)?)
+        })
+        .transpose()?;
+    if let Some(character) = &character {
+        chara = character.race.code().to_owned();
+    }
     let paths = CharaFiles::find(&game.read(CHARA_MODEL_PATH)?, &chara);
     let bcs = Bcs::parse(&game.read(&paths.bcs)?)?;
-    let def = CharaDef::resolve(&game.cpk.toc, &chara, paths, costume, &bcs)
-        .ok_or("character or part set not found")?;
+    let def = if let Some(character) = &character {
+        let wardrobe = Wardrobe::load(|path| game.read(path).ok())?;
+        let look = wardrobe.look(
+            character,
+            &character.presets[costume as usize % PRESET_COUNT],
+        );
+        CharaDef::resolve_avatar(&game.cpk.toc, &chara, paths, &look, &bcs)
+    } else {
+        CharaDef::resolve(&game.cpk.toc, &chara, paths, costume, &bcs)
+    };
+    let def = def.ok_or("character or part set not found")?;
     let mut files = HashMap::new();
     for path in def.required_paths() {
         files.insert(path.clone(), game.read(&path)?);
@@ -895,6 +917,7 @@ fn main() -> Result<(), Error> {
                 }
                 if hud_buff {
                     world.fighters[0].start_test_buff();
+                    world.fighters[0].statuses.start_test_statuses();
                     wait(&mut world, 1);
                     wait(&mut world, 12);
                 }

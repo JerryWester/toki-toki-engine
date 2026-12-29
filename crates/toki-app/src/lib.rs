@@ -1,8 +1,17 @@
 //! Cross-platform runner bridging `winit`, `toki-sim`, `toki-render`, and `toki-formats`.
 
+// The browser build can't play online.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod address;
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
+#[cfg(not(target_arch = "wasm32"))]
+mod catalog;
+#[cfg(not(target_arch = "wasm32"))]
+mod characters;
 mod controls;
+#[cfg(not(target_arch = "wasm32"))]
+mod creator;
 #[cfg(not(target_arch = "wasm32"))]
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,7 +44,13 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use archive::Archive;
+#[cfg(not(target_arch = "wasm32"))]
+use catalog::Catalog;
+#[cfg(not(target_arch = "wasm32"))]
+use characters::Characters;
 use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
+#[cfg(not(target_arch = "wasm32"))]
+use creator::Creator;
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use modes::ModeMenu;
@@ -55,11 +70,18 @@ use select::{Match, SelectMenu};
 use sound::{GameSound, volumes_from_env};
 use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
-use stage_loader::SelectBundle;
+use stage_loader::{SelectBundle, VoiceThread};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_audio::bank::Bank;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::avatar::voice_code;
+use toki_formats::chara::CharaAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::skill::OtherSkills;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
@@ -74,7 +96,7 @@ use toki_sim::Simulation;
 use toki_sim::demo::Step;
 use toki_sim::{
     AiChoice, BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
-    CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FreeCamInput,
+    CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FormChara, FreeCamInput,
     HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, interpolate,
 };
 use web_time::Instant;
@@ -113,6 +135,8 @@ enum AppEvent {
     SelectError(String),
     #[cfg(not(target_arch = "wasm32"))]
     PreviewLoaded(Box<Preview>),
+    #[cfg(not(target_arch = "wasm32"))]
+    VoiceLoaded(Arc<Bank>),
 }
 
 struct App {
@@ -141,6 +165,18 @@ struct App {
     /// Whether it is shown instead of a battle.
     #[cfg(not(target_arch = "wasm32"))]
     is_choosing_mode: bool,
+    /// What created characters can have.
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog: Option<Arc<Catalog>>,
+    /// The menu for created characters, over the mode select.
+    #[cfg(not(target_arch = "wasm32"))]
+    creator: Option<Creator>,
+    /// Reads the voices that are tried out there.
+    #[cfg(not(target_arch = "wasm32"))]
+    voices: Option<VoiceThread>,
+    /// How many were heard so far.
+    #[cfg(not(target_arch = "wasm32"))]
+    voices_heard: u32,
     /// The character and stage select, with the last choices.
     select: Option<SelectMenu>,
     /// Whether it is shown instead of a battle.
@@ -225,6 +261,11 @@ const TURN_SPEED: f32 = 3.0;
 /// of the frame; this is that at 60 frames per second.
 const TURN_PER_PIXEL: f32 = 0.3 / 60.0;
 
+/// The spoken lines among the cues of a created character's voice: from which
+/// one on, and how many.
+#[cfg(not(target_arch = "wasm32"))]
+const SPOKEN: (u32, u32) = (72, 18);
+
 /// How long the music of the select screens takes to fade, once they have left,
 /// in milliseconds.
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,7 +291,7 @@ fn load_control_settings() -> ControlSettings {
 }
 
 /// The address of the matchmaking server: `TOKI_SERVER`, or what was typed in
-/// the mode select.
+/// the options.
 #[cfg(not(target_arch = "wasm32"))]
 fn matchmaking_server() -> String {
     let saved = || saved_settings::load().server().map(str::to_owned);
@@ -258,7 +299,14 @@ fn matchmaking_server() -> String {
         .or_else(saved)
         .map(|server| server.trim().to_owned())
         .filter(|server| !server.is_empty())
-        .unwrap_or_else(|| modes::DEFAULT_SERVER.to_owned())
+        .filter(|server| {
+            let is_good = address::server_address(server).is_some();
+            if !is_good {
+                log::warn!("`{server}` is no address of a matchmaking server");
+            }
+            is_good
+        })
+        .unwrap_or_else(|| address::DEFAULT_SERVER.to_owned())
 }
 
 /// A computer opponent shouldn't fight every battle alike.
@@ -324,8 +372,12 @@ struct StageCycler {
     fighters: Vec<Fighter>,
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
-    /// What the player's fighter gets offline ([`select::supers`]).
-    supers: Vec<i16>,
+    /// What the player's fighter gets offline, to try skills that no
+    /// character on the select screen has: the settings `TOKI_SUPERS` and
+    /// `TOKI_AWOKEN`.
+    others: OtherSkills,
+    /// The same from `TOKI_SUPER_SOUL`.
+    super_soul: Option<u16>,
     is_online: bool,
     loading: bool,
 }
@@ -344,7 +396,8 @@ impl StageCycler {
             code,
             fighters: stage_loader::default_fighters(),
             music: None,
-            supers: Vec::new(),
+            others: OtherSkills::NONE,
+            super_soul: None,
             is_online: false,
             loading: false,
         }
@@ -355,7 +408,8 @@ impl StageCycler {
         let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
         let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
         if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
-            player.supers = self.supers.clone();
+            player.others = self.others.clone();
+            player.super_soul = self.super_soul;
         }
         let music = self.music;
         std::thread::spawn(move || {
@@ -438,7 +492,11 @@ impl App {
         let world = new_world(&controls);
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
-            settings: Settings::new(&controls, sound.volumes()),
+            settings: Settings {
+                #[cfg(not(target_arch = "wasm32"))]
+                server: matchmaking_server(),
+                ..Settings::new(&controls, sound.volumes())
+            },
             menu_scroll: 0.0,
             #[cfg(target_arch = "wasm32")]
             proxy,
@@ -453,6 +511,14 @@ impl App {
             pause_menu: None,
             #[cfg(not(target_arch = "wasm32"))]
             modes: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            creator: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            voices: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            voices_heard: 0,
             #[cfg(not(target_arch = "wasm32"))]
             is_choosing_mode: false,
             select: None,
@@ -735,9 +801,6 @@ impl App {
     fn note_modes(&mut self, chosen: Option<modes::Choice>, event_loop: &ActiveEventLoop) {
         if let Some(modes) = &mut self.modes {
             self.sound.play_menu(modes.take_sounds());
-            if let Some(server) = modes.take_server() {
-                saved_settings::save(&[(saved_settings::SERVER.to_owned(), server)]);
-            }
         }
         match chosen {
             None => {}
@@ -757,7 +820,8 @@ impl App {
                 self.stages.is_online = true;
                 self.stages.load();
             }
-            Some(modes::Choice::QuickMatch(server)) => {
+            Some(modes::Choice::QuickMatch) => {
+                let server = self.settings.server.clone();
                 let data = Archive::open(&self.stages.cpk_path).map(|cpk| cpk.checksum());
                 let data = data.inspect_err(|e| log::warn!("quick match: {e}"));
                 self.quick = Some(QuickMatch::new(server, data.unwrap_or_default()));
@@ -765,11 +829,66 @@ impl App {
                 self.is_choosing_mode = false;
                 self.open_select();
             }
+            Some(modes::Choice::Create) => self.open_creator(),
             Some(modes::Choice::Options) => {
                 self.pause_menu = Some(PauseMenu::only_options(&self.settings));
             }
             Some(modes::Choice::CloseGame) => event_loop.exit(),
         }
+    }
+
+    /// Shows the menu for created characters. The music of the character select
+    /// goes with it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_creator(&mut self) {
+        let Some(catalog) = self.catalog.clone() else {
+            log::warn!("characters can't be created: some of the game's files are missing");
+            return;
+        };
+        self.creator = Some(Creator::new(catalog, Characters::of_player()));
+        self.sound.battle.begin(self.select_sounds.clone());
+        if let Some(window) = &self.window {
+            window.set_title("Toki-Toki Engine — Create Character");
+        }
+    }
+
+    /// Plays the sounds of that menu, and leaves it when the player is done.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_creator(&mut self) {
+        let Some(creator) = &mut self.creator else {
+            return;
+        };
+        self.sound.play_menu(creator.take_sounds());
+        if let (Some((race, voice)), Some(voices)) = (creator.take_voice(), &self.voices) {
+            voices.load(voice_code(race, voice));
+        }
+        if creator.is_done() {
+            self.stop_turning();
+            self.creator = None;
+            self.previewed = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_preview(None);
+                renderer.look_at_face(false);
+            }
+            self.open_modes();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn click_in_creator(&mut self, button: MouseButton) {
+        let Some((place, size)) = self.cursor() else {
+            return;
+        };
+        let renderer = self.renderer.as_ref();
+        let hint = renderer.and_then(|renderer| renderer.hint_at(place));
+        let is_near = renderer.is_some_and(|renderer| renderer.is_near_preview(place));
+        let Some(creator) = &mut self.creator else {
+            return;
+        };
+        if !creator.click_at(button, place, size, hint) && button == MouseButton::Left && is_near {
+            self.start_turning();
+        }
+        self.note_creator();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -787,6 +906,10 @@ impl App {
         let Some(select) = &mut self.select else {
             return;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(catalog) = &self.catalog {
+            select.set_custom(catalog.roster(&Characters::of_player().load()));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         select.reopen(self.quick.is_none());
         #[cfg(target_arch = "wasm32")]
@@ -926,11 +1049,31 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     fn change_preview(&mut self) {
         let select = self.select.as_ref().filter(|_| self.is_selecting);
-        if let Some(fighter) = select.and_then(SelectMenu::fighter)
+        let fighter = match &self.creator {
+            Some(creator) => creator.fighter(),
+            None => select.and_then(SelectMenu::fighter),
+        };
+        if let (Some(creator), Some(renderer)) = (&self.creator, &mut self.renderer) {
+            renderer.look_at_face(creator.is_on_face());
+        }
+        let is_empty = match &self.creator {
+            Some(_) => fighter.is_none(),
+            None => select.is_some_and(SelectMenu::is_on_switch),
+        };
+        if is_empty
+            && self.previewed.take().is_some()
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.set_preview(None);
+        }
+        if let Some(fighter) = fighter
             && self.previewed.as_ref() != Some(fighter)
         {
             self.previewed = Some(fighter.clone());
-            if let Some(renderer) = &mut self.renderer {
+            // A created character changes under one's eyes.
+            if let Some(renderer) = &mut self.renderer
+                && self.creator.is_none()
+            {
                 renderer.set_preview(None);
             }
             if let Some(previews) = &self.previews {
@@ -1004,9 +1147,7 @@ impl App {
             && (target.is_none() && hint.is_none())
             && self.is_near_preview()
         {
-            self.turned_from = self.last_cursor_pos;
-            self.pending_mouse_delta = (0.0, 0.0);
-            self.update_cursor_capture();
+            self.start_turning();
             return;
         }
         let chosen = match &mut self.select {
@@ -1027,6 +1168,13 @@ impl App {
         is_choosing && near.is_some_and(|((place, _), renderer)| renderer.is_near_preview(place))
     }
 
+    /// Takes hold of the character with the mouse.
+    fn start_turning(&mut self) {
+        self.turned_from = self.last_cursor_pos;
+        self.pending_mouse_delta = (0.0, 0.0);
+        self.update_cursor_capture();
+    }
+
     /// Lets the character go, and the cursor with it.
     fn stop_turning(&mut self) {
         let Some(place) = self.turned_from.take() else {
@@ -1043,7 +1191,11 @@ impl App {
 
     /// Turns the character of the character select, once per frame.
     fn turn_preview(&mut self, pad: &DeviceState, seconds: f32) {
-        if !self.is_selecting || self.pause_menu.is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_creating = self.creator.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let is_creating = false;
+        if !(self.is_selecting || is_creating) || self.pause_menu.is_some() {
             return;
         }
         let mut by = pad.look.0 * TURN_SPEED * seconds;
@@ -1117,6 +1269,22 @@ impl App {
         // The menu after a fight lets the winner finish the sentence.
         let is_paused = self.is_paused() && !self.world.is_over();
         self.sound.battle.player().hold(is_paused);
+    }
+
+    /// Whether keys write an address in a menu.
+    fn is_typing(&self) -> bool {
+        if let Some(menu) = &self.pause_menu {
+            return menu.is_typing();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(creator) = &self.creator {
+            return creator.is_typing();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(modes) = self.modes.as_ref().filter(|_| self.is_choosing_mode) {
+            return modes.is_typing();
+        }
+        false
     }
 
     fn close_pause_menu(&mut self) {
@@ -1205,6 +1373,10 @@ impl App {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(quick) = &mut self.quick {
+            quick.set_server(&now.server);
+        }
         self.controls.bindings.clone_from(&now.bindings);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_pad_buttons(now.bindings.buttons);
@@ -1274,6 +1446,13 @@ impl App {
         self.note_menu();
         match result {
             PadResult::Nothing => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            PadResult::Pressed(input) if self.creator.is_some() => {
+                if let Some(creator) = &mut self.creator {
+                    creator.press_pad(input);
+                }
+                self.note_creator();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             PadResult::Pressed(input) if self.is_choosing_mode => {
                 let chosen = (self.modes.as_mut()).and_then(|modes| modes.press_pad(input));
@@ -1630,6 +1809,8 @@ impl App {
     /// stands still for a moment.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn step_world(&mut self, input: PlayerInput, look: CameraStick, camera_reset: bool) -> bool {
+        let tick = self.world.tick;
+        let slow_from = slow_motion_from(&self.world, &self.battle_cameras);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &mut self.online {
             let stepped = online.advance(&mut self.world, input);
@@ -1637,16 +1818,19 @@ impl App {
                 let look = stepped.then_some((look, camera_reset));
                 replay.record_online(session, &self.world, look);
             }
-            if stepped {
-                self.log_hits();
-                self.note_tick();
+            if !stepped {
+                return true;
             }
+            if self.world.tick == tick {
+                return false;
+            }
+            self.slow_from = slow_from;
+            self.log_hits();
+            self.note_tick();
             return true;
         }
         let mut inputs = [PlayerInput::default(); 2];
         inputs[self.local_player] = input;
-        let tick = self.world.tick;
-        let slow_from = slow_motion_from(&self.world, &self.battle_cameras);
         self.world.step(&inputs);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(replay) = &mut self.replay
@@ -1844,6 +2028,106 @@ fn slow_motion_from(
     matches!(step, Step::KoStop | Step::KoSlow).then(|| Box::new((world.clone(), cameras.pose())))
 }
 
+/// The size of a character's body, how tall the camera takes it for, and its
+/// reach. What its file does not say stays as `fighter` has it.
+fn default_body(chara: &CharaAsset, fighter: &toki_sim::Fighter) -> (toki_sim::Body, f32, f32) {
+    let or = |value: f32, usual: f32| if value > 0.0 { value } else { usual };
+    let body = if chara.body_height > 0.0 && chara.body_radius > 0.0 {
+        toki_sim::Body {
+            height: chara.body_height,
+            radius: chara.body_radius,
+        }
+    } else {
+        fighter.body
+    };
+    (
+        body,
+        or(chara.view_height, fighter.view_height),
+        or(chara.reach, fighter.reach),
+    )
+}
+
+/// The commands of a character and its skills.
+fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
+    let Some(bcm) = &chara.bcm else {
+        log::warn!("no {}_PLAYER.bcm; commands disabled", chara.code);
+        return None;
+    };
+    log::info!(
+        "{}_PLAYER.bcm with {} command entries",
+        chara.code,
+        bcm.entries.len()
+    );
+    let mut bcm = BcmSet::with_base(bcm.clone());
+    for (slot, skill) in chara.skills.iter().enumerate() {
+        bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+    }
+    let awoken = chara.skills[toki_formats::skill::AWOKEN_SLOT].as_ref();
+    if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
+        bcm.set_form_commands(form);
+    }
+    Some(bcm)
+}
+
+/// The moves of a character and its skills, with all that they need.
+fn bac_set(
+    chara: &CharaAsset,
+    bundle: &BattleBundle,
+    created: Option<&stage_loader::Created>,
+) -> BacSet {
+    let mut bac = BacSet {
+        created: created.map(|c| c.chara),
+        ..BacSet::default()
+    };
+    bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
+    bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
+    let rig = toki_sim::Rig::with_scales(&chara.skeleton, &chara.bone_scales);
+    let bank = |ean: &Option<toki_formats::ean::Ean>| {
+        ean.as_ref()
+            .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
+    };
+    bac.cmn_anims = bank(&chara.cmn_ean);
+    bac.chara_anims = bank(&chara.ean);
+    bac.tail_anims = bank(&chara.tail_ean);
+    bac.face_anims = [0, 1].map(|i| {
+        let ean = chara.face_eans[i].as_ref()?;
+        Some(toki_sim::mob_action::AnimBank::from_ean(ean, None))
+    });
+    for (slot, skill) in chara.skills.iter().enumerate() {
+        if let Some(skill) = skill {
+            bac.set_skill(slot, skill, Some(&rig));
+        }
+    }
+    if let Some(bsa) = &chara.cmn_bsa {
+        bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
+    }
+    bac.power_ups = bundle.power_ups.clone();
+    bac.rig = Some(rig);
+    let cameras =
+        |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
+    bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
+    bac.chara_cameras = cameras(&chara.cam_ean);
+    bac.cmn_bdm = chara.cmn_bdm.clone();
+    bac.chara_bdm = chara.bdm.clone();
+    if bac.chara_bdm.is_none() {
+        log::warn!("no {}_PLAYER.bdm; its own hitboxes do nothing", chara.code);
+    }
+    if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
+        log::warn!("no {}_PLAYER.bac; commands start no actions", chara.code);
+    }
+    if let Some(skill) = &chara.skills[toki_formats::skill::AWOKEN_SLOT]
+        && let Some(form) = skill.form_bac.clone()
+    {
+        let kind = (skill.def.spec.transformation.as_ref()).map(|t| t.first_kind);
+        let giant = chara.forms.first();
+        let giant = giant.filter(|_| kind == Some(toki_sim::forms::kind::GIANT));
+        let rig =
+            giant.map(|(_, giant)| toki_sim::Rig::with_scales(&giant.skeleton, &giant.bone_scales));
+        bac.set_form_actions(form, rig);
+    }
+    bac
+}
+
 /// Gives the fighters of a new battle their files and puts them on the stage. Returns what the
 /// camera of the fighter `local_player` needs.
 fn set_up_battle(
@@ -1870,18 +2154,11 @@ fn set_up_battle(
         let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
             continue;
         };
-        if chara.body_height > 0.0 && chara.body_radius > 0.0 {
-            fighter.body = toki_sim::Body {
-                height: chara.body_height,
-                radius: chara.body_radius,
-            };
-        }
-        if chara.view_height > 0.0 {
-            fighter.view_height = chara.view_height;
-        }
-        if chara.reach > 0.0 {
-            fighter.reach = chara.reach;
-        }
+        let own = default_body(chara, fighter);
+        fighter.body = own.0;
+        fighter.view_height = own.1;
+        fighter.reach = own.2;
+        fighter.kin = Some(chara.kin);
         let camera = bundle.camera.as_ref();
         match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
             Some((size, params)) => {
@@ -1892,76 +2169,48 @@ fn set_up_battle(
             }
             None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
         }
-        match camera.and_then(|c| Some((c.stats(&chara.code, chara.costume)?, c.setting))) {
+        let created = bundle.created.iter().find(|(id, _)| id == fighter_id);
+        let created = created.map(|(_, created)| created);
+        let stats = |c: &stage_loader::CameraFiles| match created {
+            Some(created) => c.created_stats(created, chara.costume),
+            None => c.stats(&chara.code, chara.costume),
+        };
+        match camera.and_then(|c| Some((stats(c)?, c.setting))) {
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
-        match &chara.bcm {
-            Some(bcm) => {
-                log::info!(
-                    "{}: {}_PLAYER.bcm with {} command entries",
-                    fighter.name,
-                    chara.code,
-                    bcm.entries.len()
-                );
-                let mut bcm = BcmSet::with_base(bcm.clone());
-                for (slot, skill) in chara.skills.iter().enumerate() {
-                    bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
-                }
-                fighter.set_bcm(Arc::new(bcm));
+        if let Some((_, soul)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
+            let missing = (soul.effects.iter())
+                .filter(|e| !toki_sim::super_soul::supports(e))
+                .map(|e| format!("type {} on condition {}", e.kind, e.condition))
+                .collect::<Vec<_>>();
+            log::info!("{}: Super Soul {} {:?}", fighter.name, soul.id, soul.name);
+            if !missing.is_empty() {
+                log::warn!("not all of it works yet: {}", missing.join(", "));
             }
-            None => log::warn!(
-                "{}: no {}_PLAYER.bcm; commands disabled",
-                fighter.name,
-                chara.code
-            ),
+            fighter.set_super_soul(soul.clone());
         }
-        let mut bac = BacSet::default();
-        bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
-        bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
-        let rig = toki_sim::Rig::from_esk(&chara.skeleton);
-        let bank = |ean: &Option<toki_formats::ean::Ean>| {
-            ean.as_ref()
-                .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
-        };
-        bac.cmn_anims = bank(&chara.cmn_ean);
-        bac.chara_anims = bank(&chara.ean);
-        bac.tail_anims = bank(&chara.tail_ean);
-        bac.face_anims = [0, 1].map(|i| {
-            let ean = chara.face_eans[i].as_ref()?;
-            Some(toki_sim::mob_action::AnimBank::from_ean(ean, None))
+        if let Some(bcm) = bcm_set(chara) {
+            fighter.set_bcm(Arc::new(bcm));
+        }
+        fighter.set_bac(Arc::new(bac_set(chara, bundle, created)));
+        let forms = chara.form_charas.iter();
+        let forms = forms.filter_map(|(stage, form)| {
+            let shown = camera.and_then(|c| c.form(&form.code, form.costume));
+            let (body, view_height, reach) = default_body(form, fighter);
+            let form = FormChara {
+                bcm: Arc::new(bcm_set(form)?),
+                bac: Arc::new(bac_set(form, bundle, created)),
+                stats: shown.map(|(.., stats)| stats),
+                body,
+                view_height,
+                reach,
+                size_class: shown.map_or(fighter.size_class, |(size, ..)| size),
+                camera: shown.map(|(_, params, _)| params),
+            };
+            Some((*stage, form))
         });
-        for (slot, skill) in chara.skills.iter().enumerate() {
-            if let Some(skill) = skill {
-                bac.set_skill(slot, skill, Some(&rig));
-            }
-        }
-        if let Some(bsa) = &chara.cmn_bsa {
-            bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
-        }
-        bac.power_ups = bundle.power_ups.clone();
-        bac.rig = Some(rig);
-        let cameras =
-            |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
-        bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
-        bac.chara_cameras = cameras(&chara.cam_ean);
-        bac.cmn_bdm = chara.cmn_bdm.clone();
-        bac.chara_bdm = chara.bdm.clone();
-        if bac.chara_bdm.is_none() {
-            log::warn!(
-                "{}: no {}_PLAYER.bdm; its own hitboxes do nothing",
-                fighter.name,
-                chara.code
-            );
-        }
-        if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
-            log::warn!(
-                "{}: no {}_PLAYER.bac; commands start no actions",
-                fighter.name,
-                chara.code
-            );
-        }
-        fighter.set_bac(Arc::new(bac));
+        fighter.form_charas = Arc::new(forms.collect());
         fighter.ai_data = bundle.ai.as_ref().map(|ai| Arc::new(ai.of(chara)));
     }
     (camera_params, setup.camera)
@@ -1986,7 +2235,25 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     }
     renderer.reset_vfx_for_stage(&bundle.stage.code, bundle.stage_vfx_id);
     if let Some(art) = &bundle.gauge_art {
-        renderer.set_gauge_art(art.clone());
+        #[cfg(target_arch = "wasm32")]
+        let art = art.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut art = art.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        for (fighter, shot) in &bundle.portraits {
+            let Some((_, chara)) = bundle.characters.iter().find(|(id, _)| id == fighter) else {
+                continue;
+            };
+            let forms = chara
+                .form_part_sets()
+                .map(|(set, kind)| (Some(set), Some(kind)));
+            for (set, kind) in std::iter::once((None, None)).chain(forms) {
+                if let Some(picture) = renderer.take_portrait(*fighter, chara, set, shot) {
+                    art.set_portrait(*fighter, kind, picture);
+                }
+            }
+        }
+        renderer.set_gauge_art(art);
     }
     if let Some(art) = &bundle.lock_cursor_art {
         renderer.set_lock_cursor_art(art.clone());
@@ -2015,8 +2282,8 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
     }
-    for &(fighter_id, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
-        renderer.register_vfx_fighter(fighter_id, cms_id, costume, chara_vfx_id);
+    for &(fighter_id, stage, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
+        renderer.register_vfx_fighter(fighter_id, stage, cms_id, costume, chara_vfx_id);
     }
     for &(skill_id, package) in &bundle.skill_vfx {
         renderer.register_vfx_skill(skill_id, package);
@@ -2217,7 +2484,13 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = proxy.send_event(AppEvent::PreviewLoaded(Box::new(preview)));
                 };
                 self.previews = Some(PreviewThread::new(self.stages.cpk_path.clone(), done));
-                self.modes = Some(ModeMenu::new(matchmaking_server()));
+                self.catalog = bundle.catalog;
+                let proxy = self.stages.proxy.clone();
+                let done = move |bank| {
+                    let _ = proxy.send_event(AppEvent::VoiceLoaded(bank));
+                };
+                self.voices = Some(VoiceThread::new(self.stages.cpk_path.clone(), done));
+                self.modes = Some(ModeMenu::new());
                 self.open_modes();
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2227,14 +2500,31 @@ impl ApplicationHandler<AppEvent> for App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             AppEvent::PreviewLoaded(preview) => {
-                // Unless another one was chosen meanwhile.
-                if self.previewed.as_ref() == Some(&preview.fighter)
-                    && let Some(renderer) = &mut self.renderer
-                {
-                    renderer.set_preview(Some((&preview.asset, preview.camera)));
+                // Unless another one was chosen meanwhile. A created character
+                // shows every step while something of it is changed.
+                let is_wanted = match self.creator {
+                    Some(_) => self.previewed.is_some(),
+                    None => self.previewed.as_ref() == Some(&preview.fighter),
+                };
+                if is_wanted && let Some(renderer) = &mut self.renderer {
+                    match self.creator {
+                        Some(_) => {
+                            renderer.change_preview(&preview.asset, preview.beside_creator());
+                        }
+                        None => renderer.set_preview(Some((&preview.asset, preview.camera))),
+                    }
                     if let Some(blob) = renderer.take_unsaved_shaders() {
                         shader_store::save(blob);
                     }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AppEvent::VoiceLoaded(bank) => {
+                if self.creator.is_some() {
+                    let (first, count) = SPOKEN;
+                    let cue = first + self.voices_heard % count;
+                    self.voices_heard += 1;
+                    self.sound.battle.play_voice(&bank, cue);
                 }
             }
             AppEvent::BattleError(err) => {
@@ -2304,6 +2594,18 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                if self.creator.is_some() {
+                    if is_down {
+                        self.click_in_creator(button);
+                    } else if button == MouseButton::Left {
+                        if let Some(creator) = &mut self.creator {
+                            creator.release();
+                        }
+                        self.stop_turning();
+                    }
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.is_choosing_mode {
                     if is_down {
                         self.click_in_modes(button, event_loop);
@@ -2340,7 +2642,26 @@ impl ApplicationHandler<AppEvent> for App {
                 self.point_in_menu();
             }
             #[cfg(not(target_arch = "wasm32"))]
-            WindowEvent::CursorMoved { position, .. } if self.is_choosing_mode => {
+            WindowEvent::DroppedFile(path) => {
+                if let Some(creator) = self.creator.as_mut().filter(|_| self.pause_menu.is_none()) {
+                    creator.import(&path);
+                    self.note_creator();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::CursorMoved { position, .. }
+                if self.creator.is_some() && self.turned_from.is_none() =>
+            {
+                self.last_cursor_pos = Some(position);
+                if let (Some((place, size)), Some(creator)) = (self.cursor(), &mut self.creator) {
+                    creator.point(place, size);
+                }
+                self.note_creator();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::CursorMoved { position, .. }
+                if self.is_choosing_mode && self.creator.is_none() =>
+            {
                 self.last_cursor_pos = Some(position);
                 if let (Some((place, size)), Some(modes)) = (self.cursor(), &mut self.modes) {
                     modes.point(place, size);
@@ -2383,7 +2704,11 @@ impl ApplicationHandler<AppEvent> for App {
                     .any(|key| self.pressed_keys.contains(key));
                 // Some systems turn the wheel sideways with Shift.
                 let y = if has_shift && y == 0.0 { x } else { y };
-                if self.pause_menu.is_some() || self.is_selecting {
+                #[cfg(not(target_arch = "wasm32"))]
+                let is_creating = self.creator.is_some();
+                #[cfg(target_arch = "wasm32")]
+                let is_creating = false;
+                if self.pause_menu.is_some() || self.is_selecting || is_creating {
                     // A touchpad sends small parts of a row.
                     self.menu_scroll -= y;
                     let rows = self.menu_scroll.trunc();
@@ -2394,7 +2719,15 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(menu) = &mut self.pause_menu {
                         menu.scroll(rows as i32);
                         self.point_in_menu();
-                    } else if let Some(select) = &mut self.select {
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(creator) = &mut self.creator {
+                        creator.scroll(rows as i32);
+                        self.note_creator();
+                        return;
+                    }
+                    if let Some(select) = &mut self.select {
                         if has_shift {
                             select.scroll_costumes(rows as i32);
                         } else {
@@ -2433,7 +2766,7 @@ impl ApplicationHandler<AppEvent> for App {
                         physical_key: PhysicalKey::Code(code),
                         state,
                         repeat,
-                        text: _text,
+                        text,
                         ..
                     },
                 is_synthetic: _is_synthetic,
@@ -2453,7 +2786,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     self.pressed_keys.insert(code);
                     self.sound.wake();
-                    if code == KeyCode::KeyM && !repeat {
+                    if code == KeyCode::KeyM && !repeat && !self.is_typing() {
                         self.sound.toggle_mute();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -2464,7 +2797,7 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     if let Some(menu) = &mut self.pause_menu {
-                        let choice = menu.press_key(code, repeat);
+                        let choice = menu.press_key(code, repeat, text.as_deref());
                         self.note_menu();
                         if let Some(choice) = choice {
                             self.choose(choice, event_loop);
@@ -2472,10 +2805,16 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                     #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(creator) = &mut self.creator {
+                        creator.press_key(code, repeat, text.as_deref());
+                        self.note_creator();
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if self.is_choosing_mode {
                         let modes = self.modes.as_mut();
                         let chosen =
-                            modes.and_then(|modes| modes.press_key(code, repeat, _text.as_deref()));
+                            modes.and_then(|modes| modes.press_key(code, repeat, text.as_deref()));
                         self.note_modes(chosen, event_loop);
                         return;
                     }
@@ -2564,6 +2903,8 @@ impl ApplicationHandler<AppEvent> for App {
                     let page = page.or_else(|| select?.page());
                     // It waits until the select screens have left.
                     #[cfg(not(target_arch = "wasm32"))]
+                    let page = page.or_else(|| Some(self.creator.as_ref()?.view()));
+                    #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {
                         let is_shown = self.is_choosing_mode && !renderer.is_selecting();
                         Some(self.modes.as_ref().filter(|_| is_shown)?.view())
@@ -2637,13 +2978,18 @@ pub fn run_native() {
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
     // The other player and a replay don't know of them.
     stages.is_online = online.is_some();
-    if replay.is_none()
-        && let Ok(supers) = std::env::var("TOKI_SUPERS")
-    {
-        stages.supers = select::supers(&supers).unwrap_or_else(|e| {
-            log::error!("TOKI_SUPERS: {e}");
-            Vec::new()
+    if replay.is_none() {
+        let [supers, awoken] =
+            ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
+        stages.others = OtherSkills::parse(&supers, &awoken).unwrap_or_else(|e| {
+            log::error!("TOKI_SUPERS or TOKI_AWOKEN: {e}");
+            OtherSkills::NONE
         });
+        if let Ok(number) = std::env::var("TOKI_SUPER_SOUL") {
+            stages.super_soul = (number.trim().parse())
+                .inspect_err(|e| log::error!("TOKI_SUPER_SOUL: {e}"))
+                .ok();
+        }
     }
     if cpk_path.exists() && has_choice {
         stages.load_select();

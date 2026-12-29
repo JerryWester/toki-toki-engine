@@ -100,6 +100,13 @@ pub struct CharaStats {
     /// How long power-ups last on it, as a share of their own time
     /// (`SpecParamSystem::GetPowerUp`). Only one character has more than 1.
     pub buff_time: f32,
+    /// `+0xe8`: percentage of the health that a revival gives.
+    pub revive_health: f32,
+    /// `+0xec`: what the revival gauge takes to fill up.
+    pub revive_energy: f32,
+    /// `+0xf0`: how much of that the fighter gives in a frame, to an ally or
+    /// itself.
+    pub revive_speed: f32,
 }
 
 impl CharaStats {
@@ -121,6 +128,9 @@ impl CharaStats {
         boost_start_speed: 0.0,
         stamina_break: 0.0,
         buff_time: 0.0,
+        revive_health: 0.0,
+        revive_energy: 0.0,
+        revive_speed: 0.0,
     };
 
     fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
@@ -143,12 +153,19 @@ impl CharaStats {
             boost_start_speed: by(|s| s.boost_start_speed),
             stamina_break: by(|s| s.stamina_break),
             buff_time: by(|s| s.buff_time),
+            revive_health: by(|s| s.revive_health),
+            revive_energy: by(|s| s.revive_energy),
+            revive_speed: by(|s| s.revive_speed),
         }
     }
 
     /// Two changes together.
     pub fn plus(self, other: Self) -> Self {
         self.zip(other, |a, b| a + b)
+    }
+
+    pub fn times(self, factor: f32) -> Self {
+        self.zip(self, |a, _| a * factor)
     }
 
     /// These stats changed by the sum of all bonuses (0x140057b20 in the exe).
@@ -165,8 +182,17 @@ impl CharaStats {
 /// The part of `setting.stg` that the engine uses (0x1402f5220 in the exe).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BattleSetting {
+    /// `+0x14`: what being slowed adds to the speeds, as a share of them.
+    pub slow: f32,
+    /// `+0x18`: the seconds that a fighter stays candy.
+    pub candy_seconds: f32,
+    /// `+0x1c`: how fast poison takes health.
+    pub poison: f32,
     /// `+0x24`: the most stamina a fighter can have.
     pub max_stamina: f32,
+    /// `+0x68`: the entry of the common hits that puts a fighter to sleep
+    /// without an attacker.
+    pub sleep_hit: i32,
     /// `+0xec`: how much longer a stamina break lasts with that much stamina
     /// than with 300.
     pub break_rate: f32,
@@ -179,7 +205,11 @@ impl BattleSetting {
             return Err(FormatError::Unsupported("#STG version"));
         }
         Ok(Self {
+            slow: f32_at(d, 0x14)?,
+            candy_seconds: f32_at(d, 0x18)?,
+            poison: f32_at(d, 0x1C)?,
             max_stamina: f32_at(d, 0x24)?,
+            sleep_hit: u32_at(d, 0x68)? as i32,
             break_rate: f32_at(d, 0xEC)?,
         })
     }
@@ -230,14 +260,19 @@ pub fn super_soul(psc: &[u8], chara: i32, costume: i32) -> Result<Option<u16>> {
 /// `talisman_item.idb`, which lists the Super Souls.
 pub const SUPER_SOUL_PATH: &str = "data/system/item/talisman_item.idb";
 
-/// Where a Super Soul is in `talisman_item.idb`.
-pub(crate) fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
+/// Where each Super Soul is in `talisman_item.idb`.
+pub(crate) fn super_soul_starts(idb: &[u8]) -> Result<impl Iterator<Item = usize> + use<>> {
     const ITEM_SIZE: usize = 0x310;
     expect_magic(idb, b"#IDB")?;
     let count = u32_at(idb, 0x08)? as usize;
     let start = u32_at(idb, 0x0C)? as usize;
     check(idb, start, count.saturating_mul(ITEM_SIZE))?;
-    let mut items = (0..count).map(|i| start + i * ITEM_SIZE);
+    Ok((0..count).map(move |i| start + i * ITEM_SIZE))
+}
+
+/// Where the one with this number is.
+pub(crate) fn find_super_soul(idb: &[u8], item: u16) -> Result<Option<usize>> {
+    let mut items = super_soul_starts(idb)?;
     Ok(items.find(|&at| u16_at(idb, at).is_ok_and(|number| number == item)))
 }
 
@@ -258,6 +293,45 @@ pub fn stat_chart(
     costume: i32,
     level: u32,
 ) -> Result<Option<[i32; 6]>> {
+    let Some(spec) = costume_spec(psc, chara, costume)? else {
+        return Ok(None);
+    };
+    let soul = u16::try_from(i32_at(psc, spec + 0xB8)?).ok();
+    let files = [psc, lcp, setting, super_souls];
+    chart(files, spec, level, soul, &CharaStats::ZERO).map(Some)
+}
+
+/// The chart of a created character. `extra` is as for [`avatar_stats`]. That
+/// the game adds it up the same way is a guess.
+pub fn avatar_chart(
+    files: [&[u8]; 4],
+    chara: i32,
+    body: i32,
+    level: u32,
+    extra: &CharaStats,
+    super_soul: Option<u16>,
+) -> Result<Option<[i32; 6]>> {
+    let spec = costume_spec(files[0], chara, body)?;
+    spec.map(|spec| chart(files, spec, level, super_soul, extra))
+        .transpose()
+}
+
+/// Of the values that start at `spec`.
+fn chart(
+    [psc, lcp, setting, super_souls]: [&[u8]; 4],
+    spec: usize,
+    level: u32,
+    super_soul: Option<u16>,
+    extra: &CharaStats,
+) -> Result<[i32; 6]> {
+    let extra = [
+        extra.health,
+        extra.ki,
+        extra.stamina,
+        extra.attack.basic_melee,
+        extra.attack.strike_super,
+        extra.attack.ki_blast_super,
+    ];
     /// How much of the ki and stamina is left out: every fighter has it.
     const LEFT_OUT: [f32; 6] = [0.0, 200.0, 200.0, 0.0, 0.0, 0.0];
     const END: f32 = 200.0;
@@ -274,20 +348,15 @@ pub fn stat_chart(
     let of_level = level_values(lcp, level)?;
     BattleSetting::parse(setting)?;
     let ends: [f32; 6] = f32s_at(setting, 0x20)?;
-    let Some(spec) = costume_spec(psc, chara, costume)? else {
-        return Ok(None);
-    };
-    let soul = match u16::try_from(i32_at(psc, spec + 0xB8)?) {
-        Ok(item) => find_super_soul(super_souls, item)?,
-        Err(_) => None,
-    };
+    let soul = super_soul.map(|item| find_super_soul(super_souls, item));
+    let soul = soul.transpose()?.flatten();
     let mut values = [0; 6];
     for (i, (rate, bonus, value)) in PARTS.into_iter().enumerate() {
         let bonus = soul.map_or(Ok(0.0), |at| f32_at(super_souls, at + bonus))?;
-        let sum = (f32_at(psc, spec + rate)? + 1.0 + bonus) * of_level[value];
+        let sum = (f32_at(psc, spec + rate)? + 1.0 + extra[i] + bonus) * of_level[value];
         values[i] = ((sum - LEFT_OUT[i]) / (ends[i] - LEFT_OUT[i]) * END) as i32;
     }
-    Ok(Some(values))
+    Ok(values)
 }
 
 /// The costumes that have values of their own.
@@ -313,8 +382,8 @@ fn level_values(lcp: &[u8], level: u32) -> Result<[f32; 32]> {
 }
 
 /// The stats of a costume at a level. `None` if the character is not in the
-/// table. Attribute points (created fighters), equipment and Super Souls would
-/// add to the costume's rates, and are not counted.
+/// table. For what attribute points and equipment add see [`avatar_stats`];
+/// Super Souls are in [`crate::super_soul`].
 pub fn chara_stats(
     psc: &[u8],
     lcp: &[u8],
@@ -326,6 +395,93 @@ pub fn chara_stats(
     let Some(spec) = costume_spec(psc, chara, costume)? else {
         return Ok(None);
     };
+    stats_of(psc, spec, &of_level).map(Some)
+}
+
+/// Shares of the level's values that the stats of the character screen get on
+/// top: health, ki, stamina, basic attacks, strikes and ki blasts.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StatRates(pub [f32; 6]);
+
+impl StatRates {
+    /// As a change of all stats. Basic attacks are blows and ki blasts.
+    pub fn bonus(self) -> CharaStats {
+        let [health, ki, stamina, basic, strike, ki_blast] = self.0;
+        CharaStats {
+            health,
+            ki,
+            stamina,
+            attack: HitRates {
+                basic_melee: basic,
+                basic_ki_blast: basic,
+                strike_super: strike,
+                ki_blast_super: ki_blast,
+            },
+            ..CharaStats::ZERO
+        }
+    }
+}
+
+/// What each number of attribute points is worth.
+pub const ATTRIBUTE_PATH: &str = "data/system/parameter_spec_avater.psa";
+
+/// What the attribute points of a created character add
+/// (`SpecParamSystem::GetAttributeRates`, 0x140296d90). The order is that of
+/// [`crate::excac::Character::points`].
+pub fn attribute_rates(psa: &[u8], points: [i32; 6]) -> Result<StatRates> {
+    const ROW_SIZE: usize = 24;
+    expect_magic(psa, b"#PSA")?;
+    let start = u16_at(psa, 0x06)? as usize;
+    let last = u32_at(psa, 0x08)? as usize;
+    // As in the `.lcp`, the rows follow a table with an entry for each, and
+    // there is one row more than the count says.
+    let rows = start.saturating_add((last + 1).saturating_mul(LCP_ENTRY_SIZE));
+    let [health, ki, basic, strike, ki_blast, stamina] = points;
+    let mut rates = StatRates::default();
+    let columns = [health, ki, stamina, basic, strike, ki_blast];
+    for (i, (rate, points)) in rates.0.iter_mut().zip(columns).enumerate() {
+        let row = usize::try_from(points).unwrap_or(0).min(last);
+        *rate = f32_at(psa, rows + row * ROW_SIZE + 4 * i)?;
+    }
+    Ok(rates)
+}
+
+/// The stats of a created character. `extra` is what its attribute points and
+/// its clothes or QQ Bang add to the rates of its body.
+pub fn avatar_stats(
+    psc: &[u8],
+    lcp: &[u8],
+    chara: i32,
+    body: i32,
+    level: u32,
+    extra: &CharaStats,
+) -> Result<Option<CharaStats>> {
+    let Some(own) = chara_stats(psc, lcp, chara, body, level)? else {
+        return Ok(None);
+    };
+    let of_level = stats_of(&[0; PSC_SPEC_SIZE], 0, &level_values(lcp, level)?)?;
+    let sum = own.plus(of_level.zip(*extra, |value, share| value * share));
+    Ok(Some(CharaStats {
+        ki: sum.ki.clamp(0.0, GAUGE_LIMIT),
+        stamina: sum.stamina.clamp(0.0, GAUGE_LIMIT),
+        ..sum
+    }))
+}
+
+/// The stats of a character that is not in the table: all of its rates are 1
+/// (0x140294640), so it has twice the values of the level. The only one is the
+/// first stage of Broly (DB Super), which no command of the skill starts.
+pub fn unlisted_stats(lcp: &[u8], level: u32) -> Result<CharaStats> {
+    let mut spec = [0; PSC_SPEC_SIZE];
+    for rate in spec[0x18..0xB8].as_chunks_mut().0 {
+        *rate = 1f32.to_le_bytes();
+    }
+    spec[0xC4..].copy_from_slice(&8f32.to_le_bytes());
+    stats_of(&spec, 0, &level_values(lcp, level)?)
+}
+
+/// The stats from the values that start at `spec`.
+fn stats_of(psc: &[u8], spec: usize, of_level: &[f32; 32]) -> Result<CharaStats> {
     // The rates count from 0 in the file.
     let stat = |rate: usize, value: usize| -> Result<f32> {
         Ok((f32_at(psc, spec + rate)? + 1.0) * of_level[value])
@@ -340,7 +496,7 @@ pub fn chara_stats(
             ki_blast_super: stat(rate + 12, value + 3)?,
         })
     };
-    Ok(Some(CharaStats {
+    Ok(CharaStats {
         health: stat(0x18, 0)?,
         ki: stat(0x20, 1)?.min(GAUGE_LIMIT),
         ki_gain: stat(0x24, 2)?,
@@ -358,7 +514,10 @@ pub fn chara_stats(
         boost_start_speed: stat(0x7C, 18)?,
         stamina_break: f32_at(psc, spec + 0xC4)?,
         buff_time: f32_at(psc, spec + 0x84)? + 1.0,
-    }))
+        revive_health: stat(0x8C, 22)?,
+        revive_energy: stat(0x90, 23)?,
+        revive_speed: stat(0x94, 24)?,
+    })
 }
 
 #[cfg(test)]
@@ -409,6 +568,15 @@ mod tests {
     }
 
     #[test]
+    fn a_character_without_values_has_twice_those_of_the_level() {
+        let of_level = level_values(&lcp(), 2).unwrap();
+        let s = unlisted_stats(&lcp(), 2).unwrap();
+        assert_eq!(s.attack.strike_super, 2.0 * of_level[9]);
+        assert_eq!(s.boost_start_speed, 2.0 * of_level[18]);
+        assert_eq!((s.stamina_break, s.buff_time), (8.0, 2.0));
+    }
+
+    #[test]
     fn stats_are_the_costumes_rates_times_the_levels_values() {
         let s = chara_stats(&psc(), &lcp(), 5, 3, 2).unwrap().unwrap();
         assert_eq!((s.health, s.ki, s.ki_gain), (300.0, 301.5, 303.0));
@@ -423,6 +591,27 @@ mod tests {
             (316.5, 321.0)
         );
         assert_eq!((s.ground_speed, s.boost_start_speed), (322.5, 327.0));
+        assert_eq!((s.revive_health, s.revive_speed), (222.0, 224.0));
+        assert_eq!(s.stamina_break, 8.0);
+    }
+
+    #[test]
+    fn attribute_points_and_equipment_add_to_the_rates() {
+        let rows = 0x10 + 3 * LCP_ENTRY_SIZE;
+        let mut psa = header(b"#PSA", 0x10, 2, rows + 3 * 24);
+        for i in 0..18 {
+            put(&mut psa, rows + 4 * i, (i as f32).to_le_bytes());
+        }
+        // Health, ki, basic, strike, ki blast, stamina; there is no third row.
+        let rates = attribute_rates(&psa, [0, 1, 0, 1, 2, 9]).unwrap();
+        assert_eq!(rates.0, [0.0, 7.0, 14.0, 3.0, 10.0, 17.0]);
+
+        let extra = StatRates([0.5, 0.0, 0.0, 1.0, 0.0, 0.25]).bonus();
+        let s = avatar_stats(&psc(), &lcp(), 5, 3, 2, &extra);
+        let s = s.unwrap().unwrap();
+        assert_eq!((s.health, s.ki), (2.0 * 200.0, 1.5 * 201.0));
+        assert_eq!(s.attack.basic_melee, 2.5 * 207.0);
+        assert_eq!(s.attack.ki_blast_super, 1.75 * 210.0);
         assert_eq!(s.stamina_break, 8.0);
     }
 

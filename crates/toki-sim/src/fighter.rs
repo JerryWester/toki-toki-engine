@@ -13,9 +13,12 @@ use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
 use crate::damage::DamageState;
+use crate::dokabaki::Clash;
+use crate::forms::{Form, FormChara, FormContext};
 use crate::grab::GrabState;
+use crate::imposed::Imposed;
 use crate::input::{PlayerInput, buttons};
-use crate::mob_action::{BacSet, MobAction};
+use crate::mob_action::{BacSet, MobAction, SkillInfo};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE, rotate_y};
 use crate::mob_state::{
     ActivatorContext, Homebrew, MobShareState, MobStateId, PendingState,
@@ -28,7 +31,10 @@ use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
+use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
+use crate::super_soul::SoulState;
+use crate::taunt::Taunts;
 use crate::terrain::Terrain;
 use crate::training::Perks;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
@@ -64,6 +70,10 @@ pub struct Fighter {
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
     pub size_class: usize,
+    /// Race and gender of the `.bcs` header, for Super Souls.
+    pub kin: Option<(u8, u8)>,
+    /// Used a skill that gives a buff in this tick.
+    pub(crate) powered_up: bool,
     pub velocity: Vec3,
     pub facing: Vec3,
     /// Current and maximum HP.
@@ -127,6 +137,10 @@ pub struct Fighter {
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
     pub floor: f32,
+    /// Whether that floor is an invisible one or the ground around a ring,
+    /// which nobody stands on: the
+    /// fighter keeps hovering where it touches it.
+    pub no_footing: bool,
     /// `PhysChar::m_ceilingHeightb4`: lowest ceiling above the fighter,
     /// refreshed each tick in [`Self::constrain`].
     pub ceiling_height: f32,
@@ -140,6 +154,8 @@ pub struct Fighter {
     /// How far the last action's clip had turned the body when this action
     /// took that turn over, in radians.
     pub(crate) root_turn: f32,
+    /// The body took over such a turn before the action after it started.
+    pub(crate) turned_early: bool,
     /// `Mob +0x2878`: the target was more than 105 degrees off the facing
     /// at the start of the tick. An action that starts in the tick and
     /// takes over a clip's turn does not change it.
@@ -162,6 +178,21 @@ pub struct Fighter {
     pub(crate) perks: Perks,
     /// What skills such as fighting poses have changed for a while.
     pub(crate) buffs: Option<Box<Buffs>>,
+    /// What a transformation has turned it into.
+    pub(crate) form: Option<Box<Form>>,
+    /// See [`crate::super_soul`].
+    pub(crate) super_soul: Option<Box<SoulState>>,
+    /// What the Super Souls of others do to it.
+    pub(crate) imposed: Option<Box<Imposed>>,
+    /// Poison and the like, and what a status effect's state counts.
+    pub statuses: Statuses,
+    /// Who it forces to target it, and who does that to it.
+    pub(crate) taunts: Taunts,
+    /// The clash of two blows that it is in.
+    pub(crate) clash: Option<Clash>,
+    /// The other characters that its awoken skill can turn it into, by the
+    /// stage. Static data, not part of the checksum.
+    pub form_charas: Arc<Vec<(i16, FormChara)>>,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -175,7 +206,7 @@ pub struct Fighter {
 /// entry.
 #[derive(Clone, Copy)]
 struct Heights {
-    /// This fighter is at least 0.5 m up.
+    /// This fighter is at least 0.5 m up, or has nothing to stand on below.
     up: bool,
     /// Its target is in the air, at least 1 m up and not thrown there by a
     /// hit.
@@ -206,10 +237,14 @@ pub(crate) struct FighterMobView<'a> {
     max_ki: f32,
     stamina: f32,
     stamina_broken: bool,
+    stamina_cost_rate: f32,
     hit_landed: bool,
     hit_guarded: bool,
+    hit_held_off: bool,
+    blow_caught: bool,
     in_hitstop: bool,
     cancel_locked: bool,
+    shot_just_guarded: bool,
     vanish_lock: f32,
     target_air_damage: bool,
     state: i32,
@@ -217,9 +252,39 @@ pub(crate) struct FighterMobView<'a> {
     share_action: i32,
     action: &'a MobAction,
     shooting: &'a Shooting,
-    scouter: bool,
+    form: Option<&'a Form>,
+    /// Neither attacks nor skills nor boost dashes (`Mob +0x78`).
+    is_barred: bool,
+    awoken_sealed: bool,
+    /// [`crate::BacSet::created`].
+    created: Option<i32>,
+    forbidden: u32,
     perks: Perks,
     ai_control: Option<AiControl>,
+}
+
+impl FighterMobView<'_> {
+    fn skill_of(&self, slot: BcmSlot) -> Option<&SkillInfo> {
+        let info = &self.action.bac().skill_info;
+        info.get(slot.skill_index()?)?.as_ref()
+    }
+}
+
+/// The stamina that a command costs at the rate of the fighter's buffs, which
+/// that of evasive skills does not follow.
+pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
+    let is_evasive = entry.button_mask == buttons::EVASIVE;
+    entry.stamina_cost as f32 * if is_evasive { 1.0 } else { rate }
+}
+
+/// The cancel window in which an action may answer a hit that it held off.
+const COUNTER_WINDOW: u32 = 0x10;
+
+impl FighterMobView<'_> {
+    /// [`Fighter::is_free`].
+    fn has_free(&self, what: u32) -> bool {
+        self.perks.has_free(what) || self.forbidden & what != 0
+    }
 }
 
 impl CommandMob for FighterMobView<'_> {
@@ -244,8 +309,11 @@ impl CommandMob for FighterMobView<'_> {
     fn action_id(&self) -> i32 {
         self.action.action_id()
     }
+    fn flags_58(&self) -> u32 {
+        self.forbidden
+    }
     fn flags_78(&self) -> u32 {
-        if self.scouter { scouter::FLAGS_78 } else { 0 }
+        if self.is_barred { scouter::FLAGS_78 } else { 0 }
     }
     fn action_frame(&self) -> u32 {
         if self.action.is_active() {
@@ -264,9 +332,19 @@ impl CommandMob for FighterMobView<'_> {
         self.to_target.is_some()
     }
     fn check_bcm_resources(&self, slot: BcmSlot, resolved: &BcmEntry, _hold: bool) -> bool {
-        // Entries for one character model: created characters (1) or the
-        // models 0x64..=0x6b (2..=9), none of which the sim has.
-        if resolved.model != 0 {
+        // Entries for created characters (1), or those of one race.
+        let is_right = match resolved.model {
+            0 => true,
+            1 => self.created.is_some(),
+            model => self.created == Some(i32::from(model) + 0x64 - 2),
+        };
+        if !is_right {
+            return false;
+        }
+        // Commands without a button that follow a special just guard (0x10)
+        // or need a quest's marker as the target (0x20). Neither exists here.
+        // Only created characters have them, in their own list.
+        if resolved.extra_flags & 0x30 != 0 {
             return false;
         }
         // Attacks with a partner, which a 1v1 never has (Guard + Heavy).
@@ -278,7 +356,10 @@ impl CommandMob for FighterMobView<'_> {
             Some(index) => index == 8,
             None => resolved.button_mask & buttons::AWOKEN != 0,
         };
-        let pays_ki = !self.perks.free_ki || is_awoken;
+        if is_awoken && self.awoken_sealed {
+            return false;
+        }
+        let pays_ki = !self.has_free(free::KI) || is_awoken;
         let ki_cost = resolved.ki_cost();
         if pays_ki && ki_cost != 0 && f32::from(ki_cost) > self.ki {
             return false;
@@ -293,7 +374,7 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Health cost & threshold (`Mob::vf57`, lines 14003..14027).
-        let pays_health = !self.perks.free_health;
+        let pays_health = !self.has_free(free::HEALTH);
         let health_cost = resolved.health_cost();
         if pays_health && health_cost != 0 && f32::from(health_cost) >= self.health {
             return false;
@@ -321,9 +402,10 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Stamina cost (`Mob::vf57`, lines 14030..14045).
-        if !self.perks.free_stamina
-            && resolved.stamina_cost > 0
-            && (resolved.stamina_cost as f32 > self.stamina || self.stamina_broken)
+        let stamina_cost = stamina_cost(resolved, self.stamina_cost_rate);
+        if !self.has_free(free::STAMINA)
+            && stamina_cost > 0.0
+            && (stamina_cost > self.stamina || self.stamina_broken)
         {
             return false;
         }
@@ -356,8 +438,15 @@ impl CommandMob for FighterMobView<'_> {
             hit_by_skill: self.shooting.links.contains(&skill_slot),
             shot_near: self.shooting.near,
             shot_caught: self.shooting.caught,
+            shot_met_ground: self.shooting.met_ground,
+            blow_caught: self.blow_caught,
+            can_answer: self.hit_held_off
+                && self
+                    .action
+                    .is_in_cancel_window(COUNTER_WINDOW, self.action.frame() >> 16),
             shot_live: self.shooting.has_live(skill_slot),
             ki_blast_ready: self.shooting.ready,
+            form: FormContext::new(self.form, resolved, self.skill_of(slot)),
         };
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
@@ -371,6 +460,9 @@ impl CommandMob for FighterMobView<'_> {
     }
     fn action_state(&self) -> i32 {
         self.state
+    }
+    fn flags_60(&self) -> u32 {
+        if self.shot_just_guarded { 0x10_0000 } else { 0 }
     }
     fn flags_54(&self) -> u32 {
         let mut f = 0u32;
@@ -409,6 +501,11 @@ impl Fighter {
         self.stamina = stats.stamina;
         self.stats.set_chara(stats, setting);
         self.buffs = None;
+        self.form = None;
+        self.super_soul = None;
+        self.imposed = None;
+        self.statuses = Statuses::default();
+        self.taunts = Taunts::default();
     }
 
     pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
@@ -423,6 +520,8 @@ impl Fighter {
             view_height: 1.0,
             reach: 1.0,
             size_class: 2,
+            kin: None,
+            powered_up: false,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             health: DEFAULT_MAX_HEALTH,
@@ -455,11 +554,13 @@ impl Fighter {
             is_played: false,
             target: None,
             floor: 0.0,
+            no_footing: false,
             ceiling_height: 200.0,
             home: position,
             command: Self::default_command(),
             mob_action: MobAction::new(Arc::new(BacSet::default())),
             root_turn: 0.0,
+            turned_early: false,
             target_behind: false,
             pending: None,
             homebrew: Homebrew::default(),
@@ -470,6 +571,13 @@ impl Fighter {
             scouter: Scouter::default(),
             perks: Perks::default(),
             buffs: None,
+            form: None,
+            super_soul: None,
+            imposed: None,
+            statuses: Statuses::default(),
+            taunts: Taunts::default(),
+            clash: None,
+            form_charas: Arc::default(),
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -517,6 +625,12 @@ impl Fighter {
         rotate_y(self.facing, self.mob_action.root_yaw())
     }
 
+    /// Looking through the scouter and being candy leave a fighter only its
+    /// own two feet.
+    pub(crate) fn is_barred(&self) -> bool {
+        self.scouter.is_open() || self.statuses.is_candy()
+    }
+
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
         FighterMobView {
             body_facing: self.body_facing(),
@@ -529,17 +643,25 @@ impl Fighter {
             max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
+            stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
+            hit_held_off: self.damage.hit_held_off,
+            blow_caught: self.damage.blow_caught,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
+            shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
             shooting: &self.shooting,
-            scouter: self.scouter.is_open(),
+            form: self.form.as_deref(),
+            is_barred: self.is_barred(),
+            awoken_sealed: self.statuses.is_sealed(),
+            created: self.mob_action.bac().created,
+            forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
         }
@@ -550,8 +672,7 @@ impl Fighter {
     /// conditions. The HUD shows it.
     ///
     /// Left out, because the sim has none of it: skills that a mission or a
-    /// transformation forbids (`Mob +0x58`), sealed ones, and those that need
-    /// a partner.
+    /// transformation forbids, and those that need a partner.
     pub fn can_use_skill(&self, slot: usize) -> bool {
         let same_file = self.waits_for_skill(slot);
         let cancels = match slot {
@@ -602,6 +723,9 @@ impl Fighter {
     /// Whether one of the skill's commands may start in this state, and the
     /// fighter can pay for it.
     pub(crate) fn meets_skill_conditions(&self, slot: usize) -> bool {
+        if self.statuses.forbids(forbidden::skill(slot)) {
+            return false;
+        }
         let slot = BcmSlot::Skill(slot as u8);
         let mob = self.mob_view();
         self.command.bcm().file(slot).is_some_and(|file| {
@@ -626,17 +750,25 @@ impl Fighter {
             max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
+            stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
+            hit_held_off: self.damage.hit_held_off,
+            blow_caught: self.damage.blow_caught,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
+            shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
             shooting: &self.shooting,
-            scouter: self.scouter.is_open(),
+            form: self.form.as_deref(),
+            is_barred: self.is_barred(),
+            awoken_sealed: self.statuses.is_sealed(),
+            created: self.mob_action.bac().created,
+            forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
         };
@@ -681,7 +813,7 @@ impl Fighter {
 
     fn heights(&self) -> Heights {
         Heights {
-            up: self.altitude() >= 0.5,
+            up: self.no_footing || self.altitude() >= 0.5,
             target_up: !self.target_air_damage
                 && self.target.is_some_and(|t| t.airborne && t.altitude >= 1.0),
         }
@@ -727,9 +859,16 @@ impl Fighter {
         self.tick_combat_timers();
         if self.mob_action.is_active() {
             self.mob_action.set_in_air(self.in_air());
-            self.mob_action.advance_by(self.damage.speed());
+            if self.state.id.is_frozen() {
+                self.mob_action.hold();
+            } else {
+                self.mob_action.advance_by(self.damage.speed());
+            }
         }
         if self.state.id == MobStateId::Dead {
+            if self.gets_up() {
+                self.change_state(MobStateId::Wakeup);
+            }
             return;
         }
         self.target_behind = self.is_target_behind();
@@ -842,10 +981,11 @@ impl Fighter {
         }
         let moved = terrain.move_body(from - to_feet, to - to_feet, self.body, in_air);
         self.floor = moved.floor;
+        self.no_footing = moved.no_footing;
         self.position = moved.feet + to_feet;
         if on_path && !self.air_lock {
             // `UpdateGrounded` after a step along the path.
-            self.airborne = self.altitude() > GROUND_CONTACT;
+            self.airborne = self.altitude() > GROUND_CONTACT || self.is_on_pole();
         }
         self.keep_off_floor();
         if moved.feet.y <= moved.floor {
@@ -926,6 +1066,8 @@ impl Checksum for Fighter {
             view_height,
             reach,
             size_class,
+            kin,
+            powered_up: _, // false between ticks
             velocity,
             facing,
             health,
@@ -958,11 +1100,13 @@ impl Checksum for Fighter {
             is_played,
             target,
             floor,
+            no_footing,
             ceiling_height,
             home,
             command,
             mob_action,
             root_turn,
+            turned_early,
             target_behind,
             pending,
             homebrew,
@@ -973,7 +1117,14 @@ impl Checksum for Fighter {
             scouter,
             perks,
             buffs,
+            form,
+            super_soul,
+            imposed,
+            statuses,
+            taunts,
+            clash,
             ai_data: _,
+            form_charas: _, // static data
             ai,
             ai_control,
         } = self;
@@ -988,6 +1139,8 @@ impl Checksum for Fighter {
         view_height.checksum(h);
         reach.checksum(h);
         size_class.checksum(h);
+        kin.map(|(race, gender)| u32::from(race) << 8 | u32::from(gender))
+            .checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
         health.checksum(h);
@@ -1021,11 +1174,13 @@ impl Checksum for Fighter {
         is_played.checksum(h);
         target.checksum(h);
         floor.checksum(h);
+        no_footing.checksum(h);
         ceiling_height.checksum(h);
         home.checksum(h);
         command.checksum(h);
         mob_action.checksum(h);
         root_turn.checksum(h);
+        turned_early.checksum(h);
         target_behind.checksum(h);
         pending.checksum(h);
         homebrew.checksum(h);
@@ -1038,6 +1193,24 @@ impl Checksum for Fighter {
         // The same.
         if let Some(buffs) = buffs {
             buffs.checksum(h);
+        }
+        if let Some(form) = form {
+            form.checksum(h);
+        }
+        if let Some(soul) = super_soul {
+            soul.checksum(h);
+        }
+        if let Some(imposed) = imposed {
+            imposed.checksum(h);
+        }
+        if *statuses != Statuses::default() {
+            statuses.checksum(h);
+        }
+        if *taunts != Taunts::default() {
+            taunts.checksum(h);
+        }
+        if let Some(clash) = clash {
+            clash.checksum(h);
         }
         if let Some(ai) = ai {
             ai.checksum(h);

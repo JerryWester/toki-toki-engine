@@ -16,6 +16,7 @@ use toki_formats::bac::{
     BacFunction, BacHomingMovement, BacItemHeader, BacTargetColFlags, BacThrowHandler, BacTracking,
     BacTypeItems,
 };
+use toki_formats::chara_stats::CharaStats;
 
 use crate::chara_collision::{DEFAULT_PHYS_MASS, HEAVY_PHYS_MASS};
 use crate::checksum::{Checksum, StateHasher};
@@ -26,6 +27,7 @@ use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
+use crate::taunt::Taunt;
 use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 
@@ -538,9 +540,16 @@ impl Fighter {
         /// Ki for every frame: spent, or given if negative.
         const KI: u16 = 0x04;
         const TURN_AROUND: u16 = 0x07;
+        /// The transformation of the skill that plays, and the end of it.
+        const TRANSFORM: u16 = 0x0d;
+        const REVERT: u16 = 0x0e;
         const SET_GRAB_STUN: u16 = 0x0b;
         /// Stamina for every frame: taken, or given if negative.
         const STAMINA: u16 = 0x16;
+        /// For the frames in the first parameter, all enemies have to target
+        /// the fighter, or only the one that it targets.
+        const TAUNT_ALL: u16 = 0x19;
+        const TAUNT: u16 = 0x1a;
         /// The power-up of the skill that plays.
         const SKILL_POWER_UP: u16 = 0x1b;
         const SET_HEAVY_MASS: u16 = 0x21;
@@ -564,7 +573,9 @@ impl Fighter {
             }
             KI => {
                 let ki = self.mob_action.passed_frames(&item.hdr, trigger) * item.params[0];
-                if ki < 0.0 || !self.perks.free_ki {
+                if ki > 0.0 && !self.keeps_ki() {
+                    self.use_ki(ki);
+                } else if ki < 0.0 {
                     MobStats::add_ki(&mut self.ki, self.max_ki, -ki);
                 }
             }
@@ -581,8 +592,8 @@ impl Fighter {
                 let taken = passed * item.params[0];
                 if taken > 0.0 {
                     self.stats.drain_stamina(&mut self.stamina, taken);
-                } else if self.stats.stamina_regen_move > 0.0 {
-                    self.stamina = (self.stamina - taken).min(self.max_stamina);
+                } else {
+                    self.gain_stamina_from_action(-taken);
                 }
             }
             INVINCIBLE if starting => {
@@ -598,10 +609,19 @@ impl Fighter {
                     self.stats
                         .apply_damage_without_ko(&mut self.health, -amount, false);
                 } else {
-                    self.stats
-                        .apply_damage(&mut self.health, amount, 0.0, false);
+                    self.take_damage(amount, 0.0, false);
                 }
             }
+            TAUNT_ALL | TAUNT => {
+                let is_on = matches!(trigger, Trigger::Enter | Trigger::Stay);
+                self.taunts.own = is_on.then_some(Taunt {
+                    everyone: item.func_type == TAUNT_ALL,
+                    frames: item.params[0],
+                    once: false,
+                });
+            }
+            TRANSFORM if starting => self.transform(),
+            REVERT if starting => self.revert_form(),
             SKILL_POWER_UP if starting => {
                 let slot = usize::try_from(self.mob_action.active_skill_slot());
                 let info = slot.map(|i| self.mob_action.bac().skill_info.get(i));
@@ -809,10 +829,17 @@ impl Fighter {
         });
     }
 
-    /// `Mob::Func0E8EC0` (`0x1400e8ec0`): this tick's step along the path, or
-    /// `None` once there is no path (any more).
+    /// This tick's step along the path, or `None` without a path. A path that
+    /// ends takes up its last tick: `Mob::Func0E04D0` (`0x1400e04d0`) drops the
+    /// action's own movement before it asks the path for a step.
     fn follow_path(&mut self) -> Option<Vec3> {
-        let mut path = self.path.take()?;
+        let path = self.path.take()?;
+        Some(self.path_step(path).unwrap_or_default())
+    }
+
+    /// `Mob::Func0E8EC0` (`0x1400e8ec0`): a step along `path`, or `None` once
+    /// it is over.
+    fn path_step(&mut self, mut path: HomingPath) -> Option<Vec3> {
         let t = self.target?;
         let constant = path.flags & path_flags::CONSTANT_SPEED != 0;
         if t.move_velocity != Vec3::ZERO {
@@ -904,17 +931,30 @@ impl Fighter {
 
     /// The fighter's own speed for the movement items of its action
     /// (`Mob::ApplyMovement`, 0x1400d2470). Attacks move everyone alike.
-    fn move_speed(&self) -> f32 {
+    pub(crate) fn move_speed(&self) -> f32 {
         let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
         match self.state.id {
-            MobStateId::Run if !self.in_air() => self.stats.ground_speed,
+            MobStateId::Run if !self.in_air() => self.slowed(|s| s.ground_speed),
             MobStateId::Run | MobStateId::Jump | MobStateId::Rise | MobStateId::Fall => {
-                self.stats.air_speed
+                self.slowed(|s| s.air_speed)
             }
-            MobStateId::BoostDash if (0xd..=0x14).contains(&action) => self.stats.boost_start_speed,
-            MobStateId::BoostDash => self.stats.boost_speed,
+            MobStateId::BoostDash if (0xd..=0x14).contains(&action) => {
+                self.slowed(|s| s.boost_start_speed)
+            }
+            MobStateId::BoostDash => self.slowed(|s| s.boost_speed),
             _ => 1.0,
         }
+    }
+
+    /// One of the fighter's speeds. What slows it counts from the speed it has
+    /// without buffs, like the buffs themselves.
+    fn slowed(&self, speed: impl Fn(&CharaStats) -> f32) -> f32 {
+        let now = speed(&self.chara_stats());
+        let rate = self.statuses.slow_rate();
+        if rate == 0.0 {
+            return now;
+        }
+        (now + speed(&self.base_stats()) * rate).max(0.0)
     }
 
     /// `Mob::Move` for one item.
@@ -1210,6 +1250,36 @@ mod tests {
         assert!((0.5..0.9).contains(&moved), "{moved}");
     }
 
+    /// As in the last blow of Super Dragon Fist: the path ends on the first
+    /// frame of the hitbox, and the lunge of the clip must not carry the fist
+    /// past the target on that frame.
+    #[test]
+    fn the_tick_a_path_ends_on_has_no_other_movement() {
+        let BacTypeItems::HomingMovement(mut items) = homing(f32::from_bits(5)) else {
+            unreachable!()
+        };
+        items[0].hdr = hdr(2, 1);
+        items[0].flags = 0;
+        let lunge = BacTypeItems::Movement(vec![BacMovement {
+            hdr: hdr(0, 100),
+            flags: move_flags::MODE_LOCAL,
+            vel: [0.0, 0.0, -1.0],
+            accel: [0.0; 3],
+        }]);
+        let mut f = attacker(vec![BacTypeItems::HomingMovement(items), lunge]);
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 15.0));
+        while f.path.is_none() {
+            step(&mut f, target);
+        }
+        while f.path.is_some() {
+            step(&mut f, target);
+        }
+        let end = target.position + Vec3::NEG_Z;
+        assert!(f.position.distance(end) < 1e-3, "{} {end}", f.position);
+        step(&mut f, target);
+        assert!(f.position.distance(end) > 0.5, "{} {end}", f.position);
+    }
+
     #[test]
     fn a_warp_along_the_line_ends_behind_the_target() {
         let mut f = attacker(vec![BacTypeItems::Movement(vec![BacMovement {
@@ -1253,6 +1323,7 @@ mod tests {
         };
         assert!((rush(None) - 4.0).abs() < 1e-3);
         assert!((rush(Some(0.5)) - 4.0).abs() < 1e-3);
+        assert!((rush(Some(-3.0)) - 4.0).abs() < 1e-3);
     }
 
     #[test]

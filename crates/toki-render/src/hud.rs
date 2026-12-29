@@ -150,6 +150,8 @@ pub struct HudText {
     pub has_outline: bool,
     /// Longer lines are squeezed to this many pixels of the layout.
     pub max_width: Option<f32>,
+    /// Another colour from this letter of each line on.
+    pub accent: Option<(usize, [f32; 4])>,
 }
 
 pub const WHITE: [f32; 4] = [1.0; 4];
@@ -165,6 +167,7 @@ pub fn battle_text(world: &BattleWorld, player: usize) -> Vec<HudText> {
             color: WHITE,
             has_outline: true,
             max_width: None,
+            accent: None,
         })
     };
     let target = world.lock_target_of(player);
@@ -199,6 +202,7 @@ pub fn skill_menu(f: &Fighter, own: Option<&ButtonMap>) -> Option<HudText> {
         color: WHITE,
         has_outline: true,
         max_width: None,
+        accent: None,
     })
 }
 
@@ -316,8 +320,11 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
                 }
             };
             let squeeze = squeeze(line);
-            for c in line.chars() {
-                let color = block.color;
+            for (i, c) in line.chars().enumerate() {
+                let color = match block.accent {
+                    Some((from, accent)) if i >= from => accent,
+                    _ => block.color,
+                };
                 letters.push(Placed {
                     c,
                     size,
@@ -720,6 +727,7 @@ mod tests {
             color: WHITE,
             has_outline: true,
             max_width: None,
+            accent: None,
         };
         let font = HudFont::new();
         let start = |align| layout(&[place(align)], 1280, 720, &font)[0];
@@ -727,5 +735,11 @@ mod tests {
         assert_eq!((start(Align::Left).x, start(Align::Left).y), (640.0, 367.0));
         assert_eq!(start(Align::Center).x, 640.0 - width / 2.0);
         assert_eq!(start(Align::Right).x, 640.0 - width);
+
+        let mut two_colors = place(Align::Left);
+        two_colors.accent = Some((1, [1.0, 1.0, 0.0, 1.0]));
+        let colors = layout(&[two_colors], 1280, 720, &font);
+        let blues: Vec<f32> = colors.iter().map(|l| l.color[2]).collect();
+        assert_eq!(blues, [1.0, 0.0, 0.0]);
     }
 }

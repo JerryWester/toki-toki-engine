@@ -12,15 +12,21 @@ use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
 use toki_sim::input::pad;
 use toki_sim::{CameraOptions, CpuStatus, FlickAssist, HealthRule, Refill, TrainingSettings};
+use winit::keyboard::KeyCode;
 
+use crate::address::{self, DEFAULT_SERVER, Of, TYPING, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
+use crate::saved_settings::SERVER;
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
 const VOLUME_STEPS: u8 = 10;
 const DEFAULT_VOLUME: u8 = 5;
 /// Steps of the camera's speed.
 const SPEED_STEPS: u8 = 10;
+
+const BAD_SERVER: &str = "That is no address of a server. One looks like 127.0.0.1:7777.";
+
 /// What the options change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -31,6 +37,8 @@ pub struct Settings {
     pub voices: u8,
     pub flick_assist: FlickAssist,
     pub bindings: Bindings,
+    /// The address of the matchmaking server.
+    pub server: String,
     /// Not saved: each start of the game begins with the defaults.
     pub training: TrainingSettings,
 }
@@ -45,6 +53,7 @@ impl Settings {
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
+            server: DEFAULT_SERVER.to_owned(),
             training: TrainingSettings::default(),
         }
     }
@@ -73,6 +82,7 @@ impl Settings {
                 ("sfx_volume", percent(s.effects)),
                 ("voice_volume", percent(s.voices)),
                 ("flick_assist", flick_name(s.flick_assist).to_owned()),
+                (SERVER, s.server.clone()),
             ]
         };
         let options = all(self).into_iter().zip(all(before));
@@ -97,6 +107,7 @@ impl Default for Settings {
             voices: DEFAULT_VOLUME,
             flick_assist: FlickAssist::default(),
             bindings: Bindings::default(),
+            server: DEFAULT_SERVER.to_owned(),
             training: TrainingSettings::default(),
         }
     }
@@ -108,12 +119,13 @@ enum Page {
     Controls,
     Camera,
     Game,
+    Online,
     /// On its own, not behind the first page.
     Training,
 }
 
 /// The pages in the order of the first one, with their labels and texts.
-const PAGES: [(Page, &str, &str); 3] = [
+const PAGES: [(Page, &str, &str); 4] = [
     (Page::Controls, "Control Settings", "Select Input Settings."),
     (
         Page::Camera,
@@ -121,14 +133,26 @@ const PAGES: [(Page, &str, &str); 3] = [
         "Select camera operation settings.",
     ),
     (Page::Game, "Game Settings", "Adjust in-game settings."),
+    // The game has no such page.
+    (
+        Page::Online,
+        "Online Settings",
+        "Adjust settings for matches over the internet.",
+    ),
 ];
+
+/// The browser build can't play online, so it goes without the last page.
+fn pages() -> &'static [(Page, &'static str, &'static str)] {
+    let count = PAGES.len() - usize::from(cfg!(target_arch = "wasm32"));
+    &PAGES[..count]
+}
 
 impl Page {
     fn kind(self) -> Kind {
         match self {
             Self::Pages => Kind::Pages,
             Self::Controls => Kind::Buttons,
-            Self::Camera | Self::Game => Kind::Values,
+            Self::Camera | Self::Game | Self::Online => Kind::Values,
             Self::Training => Kind::Training,
         }
     }
@@ -139,6 +163,7 @@ impl Page {
             Self::Controls => "Control Settings",
             Self::Camera => "Camera Settings",
             Self::Game => "Game Settings",
+            Self::Online => "Online Settings",
             Self::Training => "Training Settings",
         }
     }
@@ -148,6 +173,7 @@ impl Page {
             Self::Pages => vec![Hint::Confirm, Hint::Return],
             Self::Controls => vec![Hint::Rebind, Hint::Clear, Hint::Return, Hint::Default],
             Self::Camera | Self::Game => vec![Hint::Return, Hint::Default],
+            Self::Online => vec![Hint::Confirm, Hint::Return, Hint::Default],
             Self::Training => vec![Hint::Return],
         }
     }
@@ -166,6 +192,8 @@ enum Setting {
     ),
     /// A bar from the first number to the second.
     Level(fn(&mut Settings) -> &mut u8, u8, u8),
+    /// The address of the matchmaking server, which is typed.
+    Server,
 }
 
 struct Line {
@@ -224,6 +252,12 @@ const GAME: [Line; 4] = [
         Setting::Flick(|s| &mut s.flick_assist),
     ),
 ];
+
+const ONLINE: [Line; 1] = [line(
+    "Matchmaking Server",
+    "The server that finds opponents for a quick match.",
+    Setting::Server,
+)];
 
 const REFILLS: [&str; 3] = ["Normal", "Unlimited", "Auto-Recovery"];
 
@@ -507,6 +541,10 @@ pub struct OptionsMenu {
     /// Whose controls are listed.
     device: Device,
     window: Option<Window>,
+    /// The address while it is typed.
+    typed: Option<String>,
+    /// It could not be used, until the next press.
+    is_refused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,6 +564,8 @@ impl OptionsMenu {
             first: 0,
             device: Device::Keyboard,
             window: None,
+            typed: None,
+            is_refused: false,
         }
     }
 
@@ -545,6 +585,7 @@ impl OptionsMenu {
         match self.page {
             Page::Camera => &CAMERA,
             Page::Game => &GAME,
+            Page::Online => &ONLINE,
             Page::Training => &TRAINING,
             _ => &[],
         }
@@ -557,27 +598,31 @@ impl OptionsMenu {
             is_on: true,
         };
         match self.page {
-            Page::Pages => (PAGES.iter())
+            Page::Pages => (pages().iter())
                 .map(|(_, label, _)| row(label, Value::None))
                 .collect(),
             Page::Controls => {
-                let device = row("", Value::Choice(self.device.name()));
+                let device = row("", Value::Choice(self.device.name().into()));
                 let value = |c: &Control| self.device.value(c.function, &settings.bindings);
                 let controls = self.device.controls().iter();
                 let controls = controls.map(|c| row(c.label, value(c)));
                 [device].into_iter().chain(controls).collect()
             }
-            Page::Camera | Page::Game | Page::Training => {
+            Page::Camera | Page::Game | Page::Online | Page::Training => {
                 // The rows only know how to reach what they change.
                 let mut settings = settings.clone();
                 let mut line_row = |line: &Line| {
                     let value = match line.setting {
                         Setting::Switch(of, names) => {
-                            Value::Choice(names[usize::from(*of(&mut settings))])
+                            Value::Choice(names[usize::from(*of(&mut settings))].into())
                         }
-                        Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings))),
-                        Setting::Choice(names, of, _) => Value::Choice(names[of(&settings)]),
+                        Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings)).into()),
+                        Setting::Choice(names, of, _) => Value::Choice(names[of(&settings)].into()),
                         Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
+                        Setting::Server => Value::Text(match &self.typed {
+                            Some(typed) => format!("{typed}_"),
+                            None => settings.server.clone(),
+                        }),
                     };
                     row(line.label, value)
                 };
@@ -588,12 +633,16 @@ impl OptionsMenu {
 
     fn description(&self) -> &'static str {
         match self.page {
+            _ if self.is_refused => BAD_SERVER,
+            _ if self.typed.is_some() => TYPING,
             Page::Pages => PAGES[self.selected].2,
             Page::Controls => match self.control() {
                 Some(control) => control.description,
                 None => "Switch device type.",
             },
-            Page::Camera | Page::Game | Page::Training => self.lines()[self.selected].description,
+            Page::Camera | Page::Game | Page::Online | Page::Training => {
+                self.lines()[self.selected].description
+            }
         }
     }
 
@@ -636,6 +685,7 @@ impl OptionsMenu {
 
     fn hints(&self) -> Vec<Hint> {
         match self.window {
+            None if self.typed.is_some() => vec![Hint::Confirm],
             None => self.page.hints(),
             // The buttons themselves are what it waits for.
             Some(Window::Press { .. }) if self.device == Device::Controller => {
@@ -644,6 +694,48 @@ impl OptionsMenu {
             Some(Window::Press { .. }) => vec![Hint::Return],
             Some(_) => vec![Hint::Confirm, Hint::Return],
         }
+    }
+
+    /// Whether keys write an address.
+    pub fn is_typing(&self) -> bool {
+        self.typed.is_some()
+    }
+
+    /// A key went down while an address is typed. Returns the press if it is
+    /// one.
+    pub fn type_key(&mut self, code: KeyCode, repeat: bool, text: Option<&str>) -> Option<Press> {
+        self.is_refused = false;
+        address::press_key(self.typed.as_mut()?, Of::Server, code, repeat, text)
+    }
+
+    /// Takes the typed address over. Nothing at all means the default. Leaves
+    /// the setting alone and returns false if it is no address.
+    fn take_typed(&mut self, settings: &mut Settings) -> bool {
+        let typed = self.typed.take().unwrap_or_default();
+        if typed.is_empty() {
+            settings.server = DEFAULT_SERVER.to_owned();
+        } else if server_address(&typed).is_some() {
+            settings.server = typed;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// A press while an address is typed.
+    fn press_typing(&mut self, press: Press, settings: &mut Settings) -> Option<MenuSound> {
+        let typed = self.typed.as_mut()?;
+        if !address::press(typed, press) {
+            return None;
+        }
+        let kept = typed.clone();
+        if !self.take_typed(settings) && press == Press::Confirm {
+            // To correct it. Back gives it up.
+            self.typed = Some(kept);
+            self.is_refused = true;
+            return None;
+        }
+        Some(MenuSound::Confirm)
     }
 
     /// Whether the next key or button is for the selected function, and which
@@ -722,6 +814,7 @@ impl OptionsMenu {
                 Setting::Flick(of) => *of(settings) = *of(&mut default.clone()),
                 Setting::Choice(_, of, set) => set(settings, of(&default)),
                 Setting::Level(of, ..) => *of(settings) = *of(&mut default.clone()),
+                Setting::Server => settings.server.clone_from(&default.server),
             }
         }
     }
@@ -731,14 +824,19 @@ impl OptionsMenu {
         Options {
             kind: self.page.kind(),
             title: None,
-            subtitle: self.page.subtitle(),
+            emblem: None,
+            subtitle: self.page.subtitle().into(),
+            tab: None,
             rows: self.rows(settings),
             selected: self.selected,
             first: self.first,
-            description: self.description(),
+            description: self.description().into(),
             hints: self.hints(),
             pushed: self.pushed,
             dialog: self.dialog(),
+            chart: None,
+            palette: None,
+            search: None,
         }
     }
 
@@ -746,6 +844,10 @@ impl OptionsMenu {
     pub fn press(&mut self, press: Press, settings: &mut Settings) -> (Outcome, Option<MenuSound>) {
         if self.window.is_some() {
             return (Outcome::Open, self.answer(press, settings));
+        }
+        self.is_refused = false;
+        if self.typed.is_some() {
+            return (Outcome::Open, self.press_typing(press, settings));
         }
         let sound = match press {
             Press::Up => self.step(-1, settings),
@@ -782,23 +884,33 @@ impl OptionsMenu {
 
     /// The mouse is over this.
     pub fn hover(&mut self, target: Target) -> Option<MenuSound> {
+        if self.typed.is_some() {
+            return None;
+        }
         let before = self.selected;
         self.selected = match (target, &mut self.window) {
             (Target::Answer(new), Some(Window::Reassign(_, answer) | Window::Reset(answer))) => {
                 let old = std::mem::replace(answer, new);
                 return (old != new).then_some(MenuSound::Move);
             }
-            (Target::Answer(_), _) | (_, Some(_)) => return None,
             (
                 Target::Row(row) | Target::Before(row) | Target::After(row) | Target::Parts(row, _),
                 None,
             ) => row,
+            // The rest is not on these pages.
+            _ => return None,
         };
         (self.selected != before).then_some(MenuSound::Move)
     }
 
     /// The left mouse button went down on this.
     pub fn click(&mut self, target: Target, settings: &mut Settings) -> Option<MenuSound> {
+        if self.typed.is_some() {
+            if target == Target::Row(self.selected) {
+                return None;
+            }
+            self.take_typed(settings);
+        }
         self.hover(target);
         if self.window.is_some() && !matches!(target, Target::Answer(_)) {
             return None;
@@ -815,6 +927,7 @@ impl OptionsMenu {
                 let before = std::mem::replace(of(settings), parts.max(least));
                 (*of(settings) != before).then_some(MenuSound::Move)
             }
+            _ => None,
         }
     }
 
@@ -874,6 +987,7 @@ impl OptionsMenu {
                     // A bar has no arrows to push.
                     return (*value != before).then_some(MenuSound::Move);
                 }
+                Setting::Server => return None,
             }
         }
         self.pushed = Some(Pushed {
@@ -899,12 +1013,16 @@ impl OptionsMenu {
                 return Some(MenuSound::Open);
             }
             Page::Controls => return self.change(1, settings),
-            Page::Camera | Page::Game | Page::Training => {
+            Page::Camera | Page::Game | Page::Online | Page::Training => {
                 return match self.lines().get(self.selected)?.setting {
                     Setting::Switch(..) | Setting::Flick(_) | Setting::Choice(..) => {
                         self.change(1, settings)
                     }
                     Setting::Level(..) => None,
+                    Setting::Server => {
+                        self.typed = Some(settings.server.clone());
+                        Some(MenuSound::Confirm)
+                    }
                 };
             }
         }
@@ -914,8 +1032,6 @@ impl OptionsMenu {
 
 #[cfg(test)]
 mod tests {
-    use winit::keyboard::KeyCode;
-
     use super::*;
     use crate::controls::Key;
 
@@ -1005,9 +1121,77 @@ mod tests {
         }
         use FlickAssist::{Lenient, Off, Original};
         assert_eq!(seen, [Lenient, Off, Original, Off]);
-        assert_eq!(menu.view(&settings).rows[3].value, Value::Choice("OFF"));
+        assert_eq!(
+            menu.view(&settings).rows[3].value,
+            Value::Choice("OFF".into())
+        );
         menu.press(Press::Default, &mut settings);
         assert_eq!(settings.flick_assist, Original);
+    }
+
+    fn type_all(menu: &mut OptionsMenu, text: &str) {
+        for c in text.chars() {
+            let press = menu.type_key(KeyCode::KeyW, false, Some(&c.to_string()));
+            assert_eq!(press, None);
+        }
+    }
+
+    /// As the pause menu does it.
+    fn end(menu: &mut OptionsMenu, code: KeyCode, settings: &mut Settings) -> Option<MenuSound> {
+        let press = menu.type_key(code, false, None).unwrap();
+        menu.press(press, settings).1
+    }
+
+    #[test]
+    fn the_server_can_be_typed_and_reset() {
+        let (mut menu, mut settings) = open(Page::Online);
+        menu.press(Press::Confirm, &mut settings);
+        for _ in 0..DEFAULT_SERVER.len() {
+            menu.type_key(KeyCode::Backspace, false, None);
+        }
+        type_all(&mut menu, "my-server.org");
+        let shown =
+            |menu: &OptionsMenu, settings: &Settings| menu.view(settings).rows[0].value.clone();
+        assert_eq!(
+            shown(&menu, &settings),
+            Value::Text("my-server.org_".into())
+        );
+        // It counts, and is saved, once it is complete.
+        assert_eq!(settings, Settings::default());
+        let sound = end(&mut menu, KeyCode::Enter, &mut settings);
+        assert_eq!(sound, Some(MenuSound::Confirm));
+        assert!(!menu.is_typing());
+        assert_eq!(shown(&menu, &settings), Value::Text("my-server.org".into()));
+        assert_eq!(
+            settings.changes_since(&Settings::default()),
+            [(SERVER.to_owned(), "my-server.org".to_owned())]
+        );
+        menu.press(Press::Default, &mut settings);
+        assert_eq!(settings, Settings::default());
+
+        // Nothing at all means the default too.
+        settings.server = "x".to_owned();
+        menu.press(Press::Confirm, &mut settings);
+        menu.type_key(KeyCode::Backspace, false, None);
+        end(&mut menu, KeyCode::Escape, &mut settings);
+        assert_eq!(settings, Settings::default());
+        assert_eq!(menu.page, Page::Online);
+    }
+
+    #[test]
+    fn a_bad_server_is_explained_and_not_taken() {
+        let (mut menu, mut settings) = open(Page::Online);
+        menu.click(Target::Row(0), &mut settings);
+        type_all(&mut menu, "0");
+        assert_eq!(menu.view(&settings).description, TYPING);
+        assert_eq!(end(&mut menu, KeyCode::Enter, &mut settings), None);
+        assert!(menu.is_typing());
+        assert_eq!(menu.view(&settings).description, BAD_SERVER);
+        type_all(&mut menu, "0");
+        assert_eq!(menu.view(&settings).description, TYPING);
+        end(&mut menu, KeyCode::Escape, &mut settings);
+        assert!(!menu.is_typing());
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]
@@ -1031,13 +1215,13 @@ mod tests {
     fn controls_show_what_the_buttons_are() {
         let (mut menu, settings) = open(Page::Controls);
         let value = |menu: &OptionsMenu, row: usize| menu.view(&settings).rows[row].value.clone();
-        assert_eq!(value(&menu, 0), Value::Choice("Keyboard"));
+        assert_eq!(value(&menu, 0), Value::Choice("Keyboard".into()));
         assert_eq!(value(&menu, 1), Value::Button(1, "Left mouse".into()));
         assert_eq!(value(&menu, 3), Value::Button(81, "Q".into()));
         assert_eq!(value(&menu, 6), Value::Button(160, "ShiftLeft".into()));
         let mut later = settings.clone();
         menu.press(Press::Right, &mut later);
-        assert_eq!(value(&menu, 0), Value::Choice("Controller"));
+        assert_eq!(value(&menu, 0), Value::Choice("Controller".into()));
         assert_eq!(value(&menu, 1), Value::Button(402, "X".into()));
         assert_eq!(value(&menu, 6), Value::Button(410, "LT".into()));
     }

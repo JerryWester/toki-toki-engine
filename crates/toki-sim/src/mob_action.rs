@@ -34,14 +34,14 @@ use glam::{Quat, Vec2, Vec3};
 use toki_formats::ai::AiRules;
 use toki_formats::bac::{
     BacAnimation, BacEntry, BacEyeMovement, BacFile, BacHitbox, BacItemHeader, BacProjectile,
-    BacTypeItems, cond_flags,
+    BacTypeItems, ToonColors, cond_flags,
 };
 use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
 use toki_formats::power_up::PowerUps;
-use toki_formats::skill::SkillAsset;
+use toki_formats::skill::{AwokenNames, SkillAsset, Transformation};
 
 use crate::camera_motion::CameraBank;
 use crate::checksum::{Checksum, StateHasher};
@@ -65,6 +65,7 @@ pub mod slot {
     pub const CHARA2: usize = 2;
     /// First of the nine equipped skill BACs (5..=13).
     pub const SKILL0: usize = 5;
+    pub const KI_BLAST: usize = SKILL0 + 7;
 }
 
 /// `header_floats` indices of the character's `_PLAYER.bac` (file `+0x20`,
@@ -267,6 +268,8 @@ pub mod functions {
 pub struct SkillInfo {
     /// The name to show for it.
     pub name: String,
+    /// The names of an awoken skill's stages, for the skill palette.
+    pub awoken_names: Option<AwokenNames>,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
     /// A ki blast that shows an effect while its button is held.
@@ -280,6 +283,8 @@ pub struct SkillInfo {
     pub ai_kind: i16,
     /// The power-up that it gives (`toki_formats::power_up`).
     pub power_up: Option<i32>,
+    /// What it turns its user into.
+    pub transformation: Option<Transformation>,
     pub script: Option<Arc<AiRules>>,
     /// Its animations were made for this character alone
     /// (`SkillDef::own_ean`).
@@ -326,11 +331,18 @@ pub struct BacSet {
     pub common_shots: Option<Arc<ShotBank>>,
     /// Everything that skills can do to their user's stats.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// What replaces this set while the awoken skill has the fighter
+    /// transformed. Most have none.
+    pub form: Option<Arc<BacSet>>,
     /// Where the share states' action ids (`MobPlayAction`) resolve. In the
     /// game they are entries of the character's `_PLAYER.bac` (0 idle, 2
     /// run, 7 boost start, ...), so this is that slot's base, 0. The demo
     /// set keeps its movement actions in the CMN slot instead.
     pub share_base: i32,
+    /// The id of a created character's race (`char_model_spec.cms`).
+    pub created: Option<i32>,
+    /// What the travel of its clips is multiplied with in the Giant Form.
+    pub root_scale: [f32; 3],
 }
 
 impl Default for BacSet {
@@ -354,7 +366,10 @@ impl Default for BacSet {
             skill_shots: Default::default(),
             common_shots: None,
             power_ups: None,
+            form: None,
             share_base: SLOT_BASE_IDS[slot::CHARA],
+            created: None,
+            root_scale: [1.0; 3],
         }
     }
 }
@@ -375,6 +390,7 @@ impl BacSet {
         self.skill_cameras[index] = skill.cam_ean.as_ref().map(CameraBank::from_ean);
         self.skill_info[index] = Some(SkillInfo {
             name: skill.display_name().to_owned(),
+            awoken_names: skill.awoken_names.clone(),
             is_ki_blast: skill.is_ki_blast,
             has_hold_effect: skill.has_hold_effect,
             number: i32::from(skill.def.spec.number),
@@ -383,6 +399,7 @@ impl BacSet {
             ai_ranges: skill.def.spec.ai_ranges,
             ai_kind: skill.def.spec.ai_kind,
             power_up: skill.def.spec.power_up,
+            transformation: skill.def.spec.transformation,
             script: skill.bas.clone().map(Arc::new),
             own_anims: skill.def.own_ean,
         });
@@ -395,6 +412,21 @@ impl BacSet {
                 bdm: skill.shot_bdm.clone(),
             })
         });
+    }
+
+    /// Adds the character's actions for the time that its awoken skill has it
+    /// transformed. They stand in the place of its own file, so everything
+    /// else has to be in the set already. `giant` has the bones of the Giant
+    /// Form.
+    pub fn set_form_actions(&mut self, actions: BacFile, giant: Option<Rig>) {
+        let mut form = self.clone();
+        if let Some(rig) = giant {
+            form.root_scale = rig.base_scale();
+            form.rig = Some(rig);
+        }
+        form.slots[slot::CHARA] = Some(actions);
+        form.form = None;
+        self.form = Some(Arc::new(form));
     }
 
     /// Everyone's shots.
@@ -555,15 +587,30 @@ impl Trigger {
     }
 }
 
+/// Whether an item is for such a character.
+fn is_for(hdr: &BacItemHeader, is_created: bool) -> bool {
+    let other = match is_created {
+        true => cond_flags::SELF_FLAG_B0_CLEAR,
+        false => cond_flags::SELF_FLAG_B0_SET,
+    };
+    hdr.cond_flags & other == 0
+}
+
 /// `sub_1400bdc10`: where `[prev, cur]` (16.16 frames, `prev == -1` on an
 /// action's first tick) falls against the item's `[start, start + duration)`
 /// window. A window that reaches the action's end (`end`) never reports an
 /// exit. All comparisons are unsigned, as in the game.
 ///
-/// Items for created characters only (`CheckBacEntryCondition`, 0x1400ee660)
-/// are never active, since no fighter is one yet.
-pub fn item_trigger(prev: i32, cur: i32, hdr: &BacItemHeader, end: i32) -> Trigger {
-    if hdr.cond_flags & cond_flags::SELF_FLAG_B0_SET != 0 {
+/// Some items are only for created characters or only for everyone else
+/// (`CheckBacEntryCondition`, 0x1400ee660).
+pub fn item_trigger(
+    prev: i32,
+    cur: i32,
+    hdr: &BacItemHeader,
+    end: i32,
+    is_created: bool,
+) -> Trigger {
+    if !is_for(hdr, is_created) {
         return Trigger::Inactive;
     }
     let dur = hdr.duration as u16 as u32;
@@ -632,6 +679,8 @@ pub struct MobAction {
     /// Borrowed `BacSet` while playing another fighter's throw-victim actions
     /// (`MobAction::m_borrowedSet0a0` during `LockSkillDamage`).
     borrowed_bac: Option<Arc<BacSet>>,
+    /// The files from the next action on, if they are others.
+    next_bac: Option<Arc<BacSet>>,
     action_id: i32,                        // m_actionIdB8
     prev_action_id: i32,                   // m_prevActionIdBC
     entry: Option<(u8, u16)>,              // m_curBacFileB0 / m_curBacEntryC0
@@ -679,8 +728,9 @@ pub struct MobAction {
     in_air: bool,
 }
 
-/// `Mob +0x9f0`: an attack held back while its button stays down. Set up by
-/// a type 0x06 item (`vf11`, 0x1400f8930); all times are 16.16.
+/// `Mob +0x9f0` and `+0x9f8`: an attack held back while its button stays down.
+/// Set up by a type 0x06 item (`vf11`, 0x1400f8930) or a type 0x19 item (`vf35`,
+/// 0x1400f8820); no action has both. All times are 16.16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Charge {
     /// The frames the action crosses while charging.
@@ -690,6 +740,8 @@ struct Charge {
     ticks: i32,
     /// Item mode 1: the action keeps its speed.
     full_speed: bool,
+    /// Type 0x19: goes on with another command (`MobCancelCharge`).
+    to_command: bool,
     active: bool,
     elapsed: i32,
 }
@@ -726,9 +778,10 @@ const TAIL: usize = 0;
 const CHARA_BANK: i16 = 5;
 /// BAC flags of a layer's animation item: it stops the layer instead.
 const STOP_LAYER: u32 = 0x10000;
-/// The layer gives way to skill animations made for the character alone, which
-/// move the face themselves (`Chara::vf02`).
-const YIELDS_TO_OWN: u32 = 0x2000;
+/// The layer also lies over skill animations made for the character alone.
+/// Those move the face themselves, so any other layer gives way to them
+/// (0x140285899 in `Chara::vf02`).
+const OVER_OWN: u32 = 0x2000;
 
 /// The animation on a layer beside the body's (`CharaAnimation` 9 to 11 of
 /// `Chara`). It has its own clock: it goes on while the action loops or (a
@@ -914,6 +967,8 @@ pub(crate) struct ChargeWindow {
     pub start: i32,
     pub end: i32,
     pub stops_at_end: bool,
+    /// Ends in another command, not in another action of the same one.
+    pub to_command: bool,
 }
 
 /// One movement item's share of this tick.
@@ -957,6 +1012,7 @@ impl MobAction {
         Self {
             bac,
             borrowed_bac: None,
+            next_bac: None,
             action_id: -1,
             prev_action_id: -1,
             entry: None,
@@ -1039,8 +1095,42 @@ impl MobAction {
         None
     }
 
+    /// The fighter's files, in which its next action is looked up.
     pub fn bac(&self) -> &Arc<BacSet> {
-        &self.bac
+        self.next_bac.as_ref().unwrap_or(&self.bac)
+    }
+
+    /// Other files for the actions to come. The current one goes on in its
+    /// own file, as in the game.
+    pub(crate) fn swap_bac(&mut self, bac: Arc<BacSet>) {
+        self.next_bac = Some(bac);
+    }
+
+    /// The files of another character, at once (0x1400e7a00). The action goes
+    /// on where it is, in the new file. Returns false if that lacks it.
+    pub(crate) fn swap_character(&mut self, bac: Arc<BacSet>) -> bool {
+        self.bac = bac;
+        self.next_bac = None;
+        if self.is_borrowing_bac() || !self.is_active() {
+            return true;
+        }
+        let Some((s, i)) = self.bac.resolve(self.action_id) else {
+            return false;
+        };
+        self.entry = Some((s as u8, i as u16));
+        let anims = self.entry().map_or(&[][..], |e| e.animations());
+        let first = anims.iter().position(is_main_layer).map(|i| i as u16);
+        let last = anims.iter().rposition(is_main_layer).map(|i| i as u16);
+        self.first_anim = first;
+        self.last_anim = last;
+        self.end_frame = self.compute_end_frame();
+        self.build_cancel_windows();
+        true
+    }
+
+    /// Where an action that starts now is looked up.
+    fn next_active_bac(&self) -> &Arc<BacSet> {
+        self.borrowed_bac.as_ref().unwrap_or(self.bac())
     }
 
     /// The `BacSet` currently resolving actions and animation clips: the
@@ -1049,9 +1139,11 @@ impl MobAction {
         self.borrowed_bac.as_ref().unwrap_or(&self.bac)
     }
 
-    /// Sets or clears a borrowed `BacSet` (`MobAction::m_borrowedSet0a0`).
-    pub fn set_borrowed_bac(&mut self, bac: Option<Arc<BacSet>>) {
+    /// Sets or clears a borrowed `BacSet` (`MobAction::m_borrowedSet0a0`). The
+    /// action so far is over, because its number means another one there.
+    pub(crate) fn set_borrowed_bac(&mut self, bac: Option<Arc<BacSet>>) {
         self.borrowed_bac = bac;
+        self.prev_frame = -1;
     }
 
     pub fn is_borrowing_bac(&self) -> bool {
@@ -1180,6 +1272,9 @@ impl MobAction {
                 Some(self.local_anim_frame(i, a, cur))
             })
             .flatten();
+        if let Some(bac) = self.next_bac.take() {
+            self.bac = bac;
+        }
         self.reset();
         self.starts = self.starts.wrapping_add(1);
         self.prev_action_id = prev;
@@ -1312,7 +1407,11 @@ impl MobAction {
     /// `CheckBacEntryCondition` (0x1400ee660) for this tick. The conditions on
     /// the throw partner and the camera's focus are not modeled yet and pass.
     pub fn trigger(&self, hdr: &BacItemHeader) -> Trigger {
-        item_trigger(self.prev_frame, self.frame(), hdr, self.end_frame)
+        self.trigger_from(self.prev_frame, self.frame(), hdr)
+    }
+
+    pub fn trigger_from(&self, prev: i32, cur: i32, hdr: &BacItemHeader) -> Trigger {
+        item_trigger(prev, cur, hdr, self.end_frame, self.bac.created.is_some())
     }
 
     /// [`Self::trigger`] for items that [`Self::start_action`] puts on right
@@ -1323,19 +1422,44 @@ impl MobAction {
         } else {
             self.prev_frame
         };
-        item_trigger(prev, self.frame(), hdr, self.end_frame)
+        self.trigger_from(prev, self.frame(), hdr)
     }
 
-    /// The active type 0x04 time scale, or 1.
-    fn time_scale(&self) -> f32 {
+    /// The active type 0x04 time scale, or 1, in a tick that is `speed` of the
+    /// normal one long (0x1400f5110). A negative one counts as positive, but
+    /// its last tick stops at its end. Left out: an item that a tick enters
+    /// after its start gets a little slower to last as long.
+    fn time_scale(&self, speed: f32) -> f32 {
         let Some(e) = self.entry() else { return 1.0 };
+        let now = self.frame().max(0) as f32 / 65536.0;
         let mut scale = 1.0;
         for t in &e.types {
-            if let BacTypeItems::TimeScale(items) = t {
-                for item in items {
-                    if self.trigger(&item.hdr).is_active() {
-                        scale = item.time_scale;
+            let BacTypeItems::TimeScale(items) = t else {
+                continue;
+            };
+            for item in items {
+                match self.trigger(&item.hdr) {
+                    Trigger::Inactive => {}
+                    Trigger::Enter | Trigger::Stay => {
+                        scale = item.time_scale.abs();
+                        if item.time_scale < 0.0 && speed > 0.0 {
+                            let end = item.hdr.start_time as f32 + item.hdr.duration as f32;
+                            scale = scale.min((end - now).max(0.0) / speed);
+                        }
                     }
+                    Trigger::Exit | Trigger::EnterAndExit => scale = 1.0,
+                }
+            }
+            // The next tick must not leap over an item.
+            if self.prev_frame == -1 || speed <= 0.0 {
+                continue;
+            }
+            let step = (scale * speed * 65536.0) as i32;
+            let (prev, next) = (self.prev_frame + step, self.frame() + step);
+            for item in items {
+                let hdr = &item.hdr;
+                if self.trigger_from(prev, next, hdr) == Trigger::EnterAndExit {
+                    scale = (hdr.start_time as f32 - now + hdr.duration as f32 * 0.1) / speed;
                 }
             }
         }
@@ -1362,7 +1486,7 @@ impl MobAction {
         }
         let charge = self.charge;
         let slowed = charge.active && !charge.full_speed;
-        let scale = self.time_scale() * self.anim_speed * speed;
+        let scale = self.time_scale(speed) * self.anim_speed * speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
         let base = if first {
@@ -1386,6 +1510,16 @@ impl MobAction {
         self.update_layers(Some(speed));
         self.update_gaze(Some(speed));
         first
+    }
+
+    /// A tick in which time stands still for the fighter. An action that has
+    /// not begun yet shows its first frame.
+    pub(crate) fn hold(&mut self) {
+        if self.frame == -1 {
+            self.advance();
+        } else {
+            self.prev_frame = self.frame;
+        }
     }
 
     /// Whether the fighter is in the air, for clips that start from now on.
@@ -1532,7 +1666,7 @@ impl MobAction {
             let skill = skill_bank_slot(bank?)?;
             Some(self.bac.skill_info[skill].as_ref()?.own_anims)
         };
-        let held = layer.flags & YIELDS_TO_OWN != 0 && !grabbed && own_anims() == Some(true);
+        let held = layer.flags & OVER_OWN == 0 && !grabbed && own_anims() == Some(true);
         let body_moves_it = index == TAIL && !grabbed && bank.is_none_or(|bank| bank == CHARA_BANK);
         layer.playing && !held && !body_moves_it
     }
@@ -1586,6 +1720,38 @@ impl MobAction {
     /// across and up, for eyes of the usual size.
     pub fn gaze(&self) -> Option<[[f32; 2]; 2]> {
         self.gaze?.offsets()
+    }
+
+    /// The colour table of the character that the action shows instead of the
+    /// costume's (`MobAction::vf37`). The next action starts without one.
+    pub fn toon_table(&self) -> Option<i16> {
+        let now = self.frame().max(0) as f32 / 65536.0;
+        let types = self.entry()?.types.iter();
+        let items = types.flat_map(|t| match t {
+            BacTypeItems::ToonColors(items) => &items[..],
+            _ => &[],
+        });
+        let shown = items.filter_map(|item| {
+            let hdr = &item.hdr;
+            let (start, stop) = (f32::from(hdr.start_time), hdr.end_time() as f32);
+            if !is_for(hdr, self.bac.created.is_some()) || hdr.duration <= 0 || now < start {
+                return None;
+            }
+            if now >= stop {
+                return Some((stop, item.end));
+            }
+            let done = (now - start) / f32::from(hdr.duration);
+            let ratio = item.start.ratio + (item.end.ratio - item.start.ratio) * done;
+            Some((
+                start,
+                ToonColors {
+                    ratio,
+                    ..item.start
+                },
+            ))
+        });
+        let last = shown.max_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some(last.1.table())
     }
 
     /// Blends the playing clip in from the start, by `rate` per frame
@@ -1645,21 +1811,26 @@ impl MobAction {
         clip.base_at(self.local_anim_frame(index, anim, self.frame()))
     }
 
-    /// The charge frames set by the action's type 0x06 items, if any: from
-    /// which frame the button must be held, and where the charge ends.
+    /// The charge frames set by the action's type 0x06 or 0x19 items, if any:
+    /// from which frame the button must be held, and where the charge ends.
     pub(crate) fn charge_window(&mut self) -> Option<ChargeWindow> {
         let set = self.entry().and_then(|e| {
-            e.types.iter().find_map(|t| match t {
-                BacTypeItems::ChargeA(items) => items
+            e.types.iter().find_map(|t| {
+                let (items, to_command) = match t {
+                    BacTypeItems::ChargeA(items) => (items, false),
+                    BacTypeItems::ChargeB(items) => (items, true),
+                    _ => return None,
+                };
+                let item = items
                     .iter()
-                    .find(|i| i.hdr.duration != 0 && self.trigger(&i.hdr).is_active())
-                    .copied(),
-                _ => None,
+                    .find(|i| i.hdr.duration != 0 && self.trigger(&i.hdr).is_active())?;
+                Some((*item, to_command))
             })
         });
-        if let Some(item) = set {
+        if let Some((item, to_command)) = set {
             let start = item.hdr.start_time as i32;
             self.charge.full_speed |= item.mode == 1;
+            self.charge.to_command = to_command;
             self.charge.start = start << 16;
             self.charge.end = (start + item.hdr.duration as i32) << 16;
             self.charge.ticks = (item.loop_frame as i32) << 16;
@@ -1669,12 +1840,15 @@ impl MobAction {
             start: c.start,
             end: c.end,
             stops_at_end: !c.full_speed,
+            to_command: c.to_command,
         })
     }
 
     /// One tick of `MobCharge` (0x140105950): `held` and `at_end` are what
     /// `Command::update_hold_release_cancel` reports for the window. Once
-    /// the charge is let go or full, returns the share of it reached.
+    /// the charge is let go or full, returns the share of it reached. One
+    /// that leads to a command ends within its frames even if it never began
+    /// (`MobCancelCharge::Update`, 0x140105840).
     pub(crate) fn update_charge(&mut self, mut held: bool, mut at_end: bool) -> Option<f32> {
         if held && !self.charge.active {
             self.charge.active = true;
@@ -1687,11 +1861,15 @@ impl MobAction {
                 held = false;
             }
         }
-        if held || !self.charge.active {
+        let c = &self.charge;
+        let ends_unbegun = c.to_command && (c.start..=c.end).contains(&self.frame);
+        if held || !(c.active || ends_unbegun) {
             return None;
         }
         self.charge.active = false;
-        self.frame = self.frame.min(self.charge.end);
+        if !self.charge.to_command {
+            self.frame = self.frame.min(self.charge.end);
+        }
         Some(if at_end {
             1.0
         } else {
@@ -1888,13 +2066,13 @@ impl MobAction {
 
     /// `HasActionEntry` (0x1400ef470): some loaded BAC holds `action_id`.
     pub fn has_action(&self, action_id: i32) -> bool {
-        self.active_bac().resolve(action_id).is_some()
+        self.next_active_bac().resolve(action_id).is_some()
     }
 
     /// `HasType0EFlag2`: `action_id` picks its ground or air version without
     /// looking at the target.
     pub fn ignores_target_height(&self, action_id: i32) -> bool {
-        let bac = self.active_bac();
+        let bac = self.next_active_bac();
         let Some(entry) = bac.resolve(action_id).and_then(|at| bac.entry(at)) else {
             return false;
         };
@@ -2008,11 +2186,12 @@ impl MobAction {
         let lap = clip.base_at(end) - clip.base_at(start_loop);
         let d = clip.base_at(now) - clip.base_at(prev) + lap * (now_laps - prev_laps);
         let keep = |bit: u32, v: f32| if mask & bit != 0 { v } else { 0.0 };
-        Vec3::new(
+        let kept = Vec3::new(
             keep(anim_flags::MOVE_X, d.x),
             keep(anim_flags::MOVE_Y, d.y),
             keep(anim_flags::MOVE_Z, d.z),
-        )
+        );
+        kept * Vec3::from(self.bac.root_scale)
     }
 
     /// How many action frames of an item's window this tick covers. An
@@ -2224,6 +2403,7 @@ impl Checksum for MobAction {
         let Self {
             bac: _, // static data
             borrowed_bac,
+            next_bac,
             action_id,
             prev_action_id,
             entry,
@@ -2293,6 +2473,10 @@ impl Checksum for MobAction {
         holding.checksum(h);
         shift.checksum(h);
         borrowed_bac.is_some().checksum(h);
+        // Only while it waits, so that fighters without a form hash as before.
+        if next_bac.is_some() {
+            true.checksum(h);
+        }
         action_id.checksum(h);
         prev_action_id.checksum(h);
         entry.map(|(s, i)| (s as u32) << 16 | i as u32).checksum(h);
@@ -2327,6 +2511,7 @@ impl Checksum for MobAction {
             end,
             ticks,
             full_speed,
+            to_command,
             active,
             elapsed,
         } = charge;
@@ -2334,6 +2519,7 @@ impl Checksum for MobAction {
         end.checksum(h);
         ticks.checksum(h);
         full_speed.checksum(h);
+        to_command.checksum(h);
         active.checksum(h);
         elapsed.checksum(h);
     }
@@ -2368,22 +2554,41 @@ mod tests {
     fn trigger_matches_the_game() {
         let h = hdr(5, 3); // frames [5, 8)
         let end = 40 * F;
-        assert_eq!(item_trigger(3 * F, 4 * F, &h, end), Trigger::Inactive);
-        assert_eq!(item_trigger(4 * F, 5 * F, &h, end), Trigger::Enter);
+        assert_eq!(
+            item_trigger(3 * F, 4 * F, &h, end, false),
+            Trigger::Inactive
+        );
+        assert_eq!(item_trigger(4 * F, 5 * F, &h, end, false), Trigger::Enter);
         let only = |cond_flags| BacItemHeader { cond_flags, ..h };
         let created = only(cond_flags::SELF_FLAG_B0_SET);
-        assert_eq!(item_trigger(4 * F, 5 * F, &created, end), Trigger::Inactive);
-        let others = only(cond_flags::SELF_FLAG_B0_CLEAR);
-        assert_eq!(item_trigger(4 * F, 5 * F, &others, end), Trigger::Enter);
-        assert_eq!(item_trigger(5 * F, 6 * F, &h, end), Trigger::Stay);
-        assert_eq!(item_trigger(7 * F, 8 * F, &h, end), Trigger::Exit);
-        assert_eq!(item_trigger(8 * F, 9 * F, &h, end), Trigger::Inactive);
-        assert_eq!(item_trigger(4 * F, 9 * F, &h, end), Trigger::EnterAndExit);
-        assert_eq!(item_trigger(-1, 5 * F, &h, end), Trigger::Enter);
-        // A window that reaches the action's end stays open.
-        assert_eq!(item_trigger(7 * F, 8 * F, &h, 8 * F), Trigger::Stay);
         assert_eq!(
-            item_trigger(4 * F, 5 * F, &hdr(5, 0), end),
+            item_trigger(4 * F, 5 * F, &created, end, false),
+            Trigger::Inactive
+        );
+        let others = only(cond_flags::SELF_FLAG_B0_CLEAR);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &others, end, false),
+            Trigger::Enter
+        );
+        let as_created = |hdr| item_trigger(4 * F, 5 * F, hdr, end, true);
+        assert_eq!(as_created(&created), Trigger::Enter);
+        assert_eq!(as_created(&others), Trigger::Inactive);
+        assert_eq!(as_created(&h), Trigger::Enter);
+        assert_eq!(item_trigger(5 * F, 6 * F, &h, end, false), Trigger::Stay);
+        assert_eq!(item_trigger(7 * F, 8 * F, &h, end, false), Trigger::Exit);
+        assert_eq!(
+            item_trigger(8 * F, 9 * F, &h, end, false),
+            Trigger::Inactive
+        );
+        assert_eq!(
+            item_trigger(4 * F, 9 * F, &h, end, false),
+            Trigger::EnterAndExit
+        );
+        assert_eq!(item_trigger(-1, 5 * F, &h, end, false), Trigger::Enter);
+        // A window that reaches the action's end stays open.
+        assert_eq!(item_trigger(7 * F, 8 * F, &h, 8 * F, false), Trigger::Stay);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &hdr(5, 0), end, false),
             Trigger::Inactive
         );
     }
@@ -2756,10 +2961,13 @@ mod tests {
             };
             with_faces(bank, vec![face], own).face_poses()[0].is_some()
         };
-        assert!(shows(12, 0, true));
-        assert!(!shows(12, YIELDS_TO_OWN, true));
-        assert!(shows(12, YIELDS_TO_OWN, false));
-        assert!(shows(CHARA_BANK, YIELDS_TO_OWN, true));
+        assert!(!shows(12, 0, true));
+        assert!(shows(12, OVER_OWN, true));
+        assert!(shows(12, 0, false));
+        assert!(shows(CHARA_BANK, 0, true));
+        // The face that every action starts with gives way too.
+        let rests = |own| with_faces(12, Vec::new(), own).face_poses()[0].is_none();
+        assert!(rests(true) && !rests(false));
         assert!(!shows(CHARA_BANK, STOP_LAYER, false));
     }
 
@@ -2790,6 +2998,68 @@ mod tests {
         a.advance();
         a.advance();
         assert_eq!(a.gaze(), None);
+    }
+
+    #[test]
+    fn colour_tables_change_with_their_items_and_stay_until_the_action_ends() {
+        let colors = |main, blend, ratio| ToonColors { main, blend, ratio };
+        let item = |start, frames, a, b| toki_formats::bac::BacToonColors {
+            hdr: hdr(start, frames),
+            start: a,
+            end: b,
+        };
+        let mut bac = crate::scenario::demo_bac();
+        bac.entries[20].types.push(BacTypeItems::ToonColors(vec![
+            item(1, 1, colors(2, 0, 0.0), colors(2, 0, 0.0)),
+            item(2, 4, colors(0, 1, 0.0), colors(0, 1, 1.0)),
+        ]));
+        let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+        assert!(a.start_action(20));
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(a.toon_table());
+            a.advance();
+        }
+        let expected = [
+            None,
+            Some(2),
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+        ];
+        assert_eq!(seen, expected);
+        assert!(a.start_action(20));
+        assert_eq!(a.toon_table(), None);
+    }
+
+    /// Broly (DB Super) has negative ones only.
+    #[test]
+    fn a_negative_time_scale_stops_at_its_end() {
+        let frames = |time_scale: f32| {
+            let mut bac = crate::scenario::demo_bac();
+            let hdr = BacItemHeader {
+                start_time: 3,
+                duration: 3,
+                unk04: 0,
+                cond_flags: 0,
+            };
+            let item = toki_formats::bac::BacTimeScale { hdr, time_scale };
+            bac.entries[20]
+                .types
+                .push(BacTypeItems::TimeScale(vec![item]));
+            let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+            assert!(a.start_action(20));
+            std::array::from_fn::<_, 6, _>(|_| {
+                a.advance();
+                a.frame() >> 16
+            })
+        };
+        assert_eq!(frames(2.0), [1, 2, 3, 5, 7, 8]);
+        assert_eq!(frames(-2.0), [1, 2, 3, 5, 6, 7]);
+        assert_eq!(frames(-0.5), frames(0.5));
     }
 
     #[test]

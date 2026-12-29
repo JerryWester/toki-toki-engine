@@ -11,7 +11,7 @@ use crate::controls::ControlSettings;
 
 const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
 
-/// The name of the matchmaking server's address, which the mode select changes.
+/// The name of the matchmaking server's address.
 pub const SERVER: &str = "matchmaking_server";
 
 /// The lines `name = value`, in the order they were first saved. Names that

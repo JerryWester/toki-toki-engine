@@ -28,6 +28,7 @@ pub const SLOT_COUNT: usize = 9;
 const SLOT_CATEGORY: [usize; SLOT_COUNT] = [0, 0, 0, 0, 1, 1, 2, 4, 5];
 const CATEGORY_COUNT: usize = 6;
 const SUPER_SLOTS: usize = 4;
+pub const AWOKEN_SLOT: usize = 8;
 
 const SET_SIZE: usize = 0x20;
 const SPEC_SIZE: usize = 0x5C;
@@ -59,6 +60,10 @@ mod flags {
     /// Some characters have animations, or cameras, of their own.
     pub const EAN_PER_CHARA: u32 = 0x800_0000;
     pub const CAMERA_PER_CHARA: u32 = 0x1000_0000;
+    /// Actions and commands that take the place of the character's own while
+    /// it is transformed.
+    pub const FORM_BAC: u32 = 0x2000_0000;
+    pub const FORM_BCM: u32 = 0x4000_0000;
     /// A ki blast whose button shows an effect while it is held.
     pub const HOLD_EFFECT: u32 = 0x8000_0000;
 }
@@ -76,9 +81,15 @@ pub struct SkillSpec {
     /// Another skill's animations or cameras, below `data/skill/`.
     pub ean: Option<String>,
     pub camera: Option<String>,
+    /// Another skill's effects, as `SPA/000_GOK_KMH`.
+    pub effects: Option<String>,
     /// Another skill's sounds and voice lines, by the names of their banks.
     pub sound: Option<String>,
     pub voice: Option<String>,
+    /// The character's actions and commands while it is transformed, by their
+    /// paths below `data/skill/` without the ending.
+    pub form_bac: Option<String>,
+    pub form_bcm: Option<String>,
     /// 1 and 10: its hits count as ki blasts, not as blows (`Mob::vf28`).
     pub kind: u16,
     /// Whom the AI uses it on: 0 not on allies, 1 not on enemies.
@@ -89,8 +100,126 @@ pub struct SkillSpec {
     /// What the AI takes it for, 0 an attack.
     pub ai_kind: i16,
     /// The buff that it gives ([`crate::power_up`]). `None` for a
-    /// transformation, which names its first stage in the same place.
+    /// transformation, whose stages have one each.
     pub power_up: Option<i32>,
+    pub transformation: Option<Transformation>,
+}
+
+/// Stages of a transformation that can have a part set of their own.
+const FORM_STAGES: usize = 3;
+
+/// What a skill, mostly an awoken one, turns its user into (`SkillData` in the decomp's
+/// `MobStatsB0.h`, +0x38 to +0x58).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transformation {
+    /// The kind of the first stage (`Mob +0x22ec`). The later ones follow it.
+    pub first_kind: i16,
+    pub stages: i16,
+    /// The power-up of the first stage, which the others follow too.
+    pub power_up: i16,
+    /// The part sets that the stages put on, -1 for none.
+    part_sets: [i16; FORM_STAGES],
+    /// Each stage has its own entry of `part_sets`.
+    own_part_sets: bool,
+    /// The characters that the stages turn the user into, by their
+    /// `char_model_spec.cms` ids, and which of their skill sets they get; -1
+    /// for none.
+    charas: [i16; FORM_STAGES],
+    skill_sets: [i16; FORM_STAGES],
+}
+
+/// Another character that a transformation turns its user into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormCharaRef {
+    /// The `char_model_spec.cms` id.
+    pub chara: i32,
+    pub part_set: u32,
+    /// Which of its skill sets it fights with. Without one the user's skills
+    /// stay.
+    pub skill_set: Option<i16>,
+}
+
+/// The kind of a transformation whose skill names none: `Mob::StartForm`
+/// (0x1400ca320) goes by the part set and, for a few skills, by their short
+/// name. The festival versions of some ultimates are like that: Goku's "Super
+/// Spirit Bomb" makes him a Super Saiyan for a moment.
+///
+/// Left out: skills without a part set either (three old versions of Kaioken),
+/// Super Saiyan 3 of Gohan and Gogeta, who get kind 3 for part set 102, and
+/// that kinds 0x11 and 0x12 stay when they are on already. No fighter has a
+/// skill that would need them.
+fn kind_of_part_set(part_set: i16, code: &str) -> Option<i16> {
+    let is_evolved = matches!(code, "EVL" | "EVS1" | "EVS2");
+    match part_set {
+        100 => Some(if is_evolved { 8 } else { 0 }),
+        101 => Some(if is_evolved { 9 } else { 1 }),
+        102 => Some(2),
+        _ => None,
+    }
+}
+
+impl Transformation {
+    /// One whose part sets follow each other from `part_set` on.
+    pub fn new(first_kind: i16, stages: i16, power_up: i16, part_set: i16) -> Self {
+        Self {
+            first_kind,
+            stages,
+            power_up,
+            part_sets: [part_set, -1, -1],
+            own_part_sets: false,
+            charas: [-1; FORM_STAGES],
+            skill_sets: [-1; FORM_STAGES],
+        }
+    }
+
+    pub(crate) fn set_first_part_set(&mut self, set: i16) {
+        self.part_sets[0] = set;
+    }
+
+    /// The other character that this stage turns the user into
+    /// (0x1400e7a00). Created Majins become `MAP`.
+    pub fn chara(&self, stage: i16) -> Option<FormCharaRef> {
+        let i = usize::try_from(stage).ok().filter(|i| *i < FORM_STAGES)?;
+        let chara = i32::from(self.charas[i]);
+        let part_set = u32::try_from(self.part_sets[i]).ok()?;
+        (chara >= 0).then(|| FormCharaRef {
+            chara,
+            part_set,
+            skill_set: Some(self.skill_sets[i]).filter(|set| *set >= 0 && self.own_part_sets),
+        })
+    }
+
+    /// All of [`Self::chara`], with their stages.
+    pub fn charas(&self) -> impl Iterator<Item = (i16, FormCharaRef)> + '_ {
+        (0..self.stages.max(1)).filter_map(|stage| Some((stage, self.chara(stage)?)))
+    }
+
+    /// The character's part set in this stage, counted from 0. A stage that
+    /// turns it into another character has none.
+    pub fn part_set(&self, stage: i16) -> Option<u32> {
+        if self.chara(stage).is_some() {
+            return None;
+        }
+        let set = if self.own_part_sets {
+            *self.part_sets.get(usize::try_from(stage).ok()?)?
+        } else {
+            match self.part_sets[0] {
+                first @ 0.. => first + stage,
+                none => none,
+            }
+        };
+        u32::try_from(set).ok()
+    }
+
+    pub fn power_up_of(&self, stage: i16) -> i32 {
+        i32::from(self.power_up) + i32::from(stage)
+    }
+
+    /// Every part set that it can put on, with the kind of its stage.
+    pub fn all_part_sets(&self) -> impl Iterator<Item = (u32, i16)> + '_ {
+        let stages = 0..self.stages.max(1);
+        stages.filter_map(|stage| Some((self.part_set(stage)?, self.first_kind + stage)))
+    }
 }
 
 impl SkillSpec {
@@ -155,22 +284,51 @@ impl CustomSkillFile {
                     0 => Ok(None),
                     text => cstr_at(data, text).map(|s| (!s.is_empty()).then_some(s)),
                 };
+                let code = fixed_str_at(data, o, 8)?;
+                let part_set = i16_at(data, o + 0x40)?;
+                let form_kind = match i16_at(data, o + 0x3A)? {
+                    kind @ 0.. => Some(kind),
+                    _ => kind_of_part_set(part_set, &code),
+                };
                 skills.push(SkillSpec {
-                    code: fixed_str_at(data, o, 8)?,
+                    code,
                     id: i16_at(data, o + 0x08)?,
                     number: i16_at(data, o + 0x0A)?,
                     flags: u32_at(data, o + 0x0C)?,
                     ean: path(0x14)?,
                     camera: path(0x18)?,
+                    effects: path(0x1C)?,
                     sound: path(0x20)?,
                     voice: path(0x24)?,
+                    form_bac: path(0x28)?,
+                    form_bcm: path(0x2C)?,
                     kind: u16_at(data, o + 0x36)?,
                     ai_side: u16_at(data, o + 0x30)?,
                     ai_ranges: u16_at(data, o + 0x32)?,
                     ai_kind: i16_at(data, o + 0x34)?,
-                    power_up: match (i16_at(data, o + 0x38)?, i16_at(data, o + 0x3A)?) {
-                        (id @ 0.., ..0) => Some(i32::from(id)),
+                    power_up: match (i16_at(data, o + 0x38)?, form_kind) {
+                        (id @ 0.., None) => Some(i32::from(id)),
                         _ => None,
+                    },
+                    transformation: match form_kind {
+                        Some(first_kind) => Some(Transformation {
+                            first_kind,
+                            stages: i16_at(data, o + 0x3C)?,
+                            power_up: i16_at(data, o + 0x38)?,
+                            part_sets: [part_set, i16_at(data, o + 0x42)?, i16_at(data, o + 0x44)?],
+                            own_part_sets: u32_at(data, o + 0x58)? & 4 != 0,
+                            charas: [
+                                i16_at(data, o + 0x46)?,
+                                i16_at(data, o + 0x48)?,
+                                i16_at(data, o + 0x4A)?,
+                            ],
+                            skill_sets: [
+                                i16_at(data, o + 0x4C)?,
+                                i16_at(data, o + 0x4E)?,
+                                i16_at(data, o + 0x50)?,
+                            ],
+                        }),
+                        None => None,
                     },
                 });
             }
@@ -200,13 +358,16 @@ impl CustomSkillFile {
         exists: &dyn Fn(&str) -> bool,
     ) -> Result<[Option<SkillDef>; SLOT_COUNT]> {
         let mut out: [Option<SkillDef>; SLOT_COUNT] = Default::default();
-        let Some(set) = self.set(owner.id, owner.costume as i32, owner.preset) else {
+        let set = self.set(owner.id, owner.costume as i32, owner.preset);
+        let Some(ids) = owner.others.ids.or(set.map(|s| s.skills)) else {
             return Ok(out);
         };
         for (slot, def) in out.iter_mut().enumerate() {
-            let other = owner.supers.get(slot).filter(|_| slot < SUPER_SLOTS);
-            let other = other.and_then(|n| self.skills[0].iter().find(|s| s.number == *n));
-            if let Some(spec) = other.or_else(|| self.skill(slot, set.skills[slot])) {
+            let other = owner.others.number(slot).and_then(|n| {
+                let skills = &self.skills[SLOT_CATEGORY[slot]];
+                skills.iter().find(|s| s.number == n)
+            });
+            if let Some(spec) = other.or_else(|| self.skill(slot, ids[slot])) {
                 *def = Some(SkillDef::resolve(spec, cms, owner, exists)?);
             }
         }
@@ -226,10 +387,54 @@ pub struct SkillOwner<'a> {
     pub preset: i16,
     pub race: u8,
     pub gender: u8,
-    /// Supers to have in the place of the costume's own, from the first slot
-    /// on, by the numbers in their file names. Those that don't exist change
-    /// nothing.
-    pub supers: &'a [i16],
+    pub others: &'a OtherSkills,
+}
+
+/// Skills to have in the place of the costume's own, by the numbers in their
+/// file names. Those that don't exist change nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtherSkills {
+    /// From the first slot on.
+    pub supers: Vec<i16>,
+    pub awoken: Option<i16>,
+    /// The skills of all slots, by their ids ([`SkillSpec::id`]), -1 for none.
+    /// Those of a created character.
+    pub ids: Option<[i16; SLOT_COUNT]>,
+}
+
+static NO_OTHERS: OtherSkills = OtherSkills::NONE;
+
+impl OtherSkills {
+    pub const NONE: Self = Self {
+        supers: Vec::new(),
+        awoken: None,
+        ids: None,
+    };
+
+    /// Reads numbers of supers, such as `204,1240` for "Fighting Pose K" and
+    /// "Do or Die", and the number of an awoken skill.
+    pub fn parse(supers: &str, awoken: &str) -> std::result::Result<Self, String> {
+        let number = |n: &str| n.parse().map_err(|_| format!("{n} is not a skill"));
+        let numbers = |text: &'_ str| {
+            let numbers = text.split(',').map(str::trim).filter(|n| !n.is_empty());
+            numbers
+                .map(number)
+                .collect::<std::result::Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            supers: numbers(supers)?,
+            awoken: numbers(awoken)?.first().copied(),
+            ids: None,
+        })
+    }
+
+    fn number(&self, slot: usize) -> Option<i16> {
+        match slot {
+            AWOKEN_SLOT => self.awoken,
+            0..SUPER_SLOTS => self.supers.get(slot).copied(),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> SkillOwner<'a> {
@@ -241,7 +446,7 @@ impl<'a> SkillOwner<'a> {
             preset: 0,
             race: bcs.race,
             gender: bcs.gender,
-            supers: &[],
+            others: &NO_OTHERS,
         }
     }
 
@@ -276,6 +481,9 @@ pub struct SkillDef {
     /// What its shots do, and the damage of these.
     pub bsa: Option<String>,
     pub shot_bdm: Option<String>,
+    /// Actions and commands for the time that it transforms its user.
+    pub form_bac: Option<String>,
+    pub form_bcm: Option<String>,
     /// How the AI uses it.
     pub bas: Option<String>,
     /// Its effect package. [`Self::paths`] leaves it out, because only a
@@ -352,6 +560,11 @@ impl SkillDef {
                 .unwrap_or_else(|| format!("{stem}.cam.ean"))
         });
 
+        let form_file = |flag: u32, path: &Option<String>, ending: &str| {
+            let path = path.as_ref().filter(|_| has(flag))?;
+            Some(format!("data/skill/{path}.{ending}"))
+        };
+
         // Every shot also has a package of its own (flag 0x1000000, else the one of
         // `CMN`) with a model that nothing draws; it only names the nodes.
         let mut missing = Vec::new();
@@ -375,8 +588,17 @@ impl SkillDef {
             shot_bdm: has(flags::BSA)
                 .then(|| format!("{stem}_PLAYER.shot.bdm"))
                 .filter(|path| exists(path)),
+            form_bac: found(form_file(flags::FORM_BAC, &spec.form_bac, "bac")),
+            form_bcm: found(form_file(flags::FORM_BCM, &spec.form_bcm, "bcm")),
             bas: Some(format!("{stem}.bas")).filter(|path| exists(path)),
-            eepk: found(has(flags::EEPK).then(|| format!("{stem}.eepk"))),
+            // The folder is named like the file (`ResourceContainer::BuildPath`).
+            eepk: found(has(flags::EEPK).then(|| match &spec.effects {
+                Some(path) => {
+                    let file = path.get(4..).unwrap_or_default();
+                    format!("data/skill/{path}/{file}.eepk")
+                }
+                None => format!("{stem}.eepk"),
+            })),
             name,
             spec: spec.clone(),
             kind_index: kind,
@@ -393,6 +615,8 @@ impl SkillDef {
             &self.cam_ean,
             &self.bsa,
             &self.shot_bdm,
+            &self.form_bac,
+            &self.form_bcm,
             &self.bas,
         ]
         .into_iter()
@@ -422,6 +646,7 @@ impl SkillDef {
         }
         SkillAsset {
             title: None,
+            awoken_names: None,
             is_ki_blast: matches!(self.spec.kind, 1 | 10),
             has_hold_effect: self.spec.flags & flags::HOLD_EFFECT != 0,
             bcm: part(&self.bcm, files, BcmFile::parse, warnings),
@@ -431,6 +656,8 @@ impl SkillDef {
             cam_ean: part(&self.cam_ean, files, Ean::parse, warnings),
             bsa: part(&self.bsa, files, BsaFile::parse, warnings),
             shot_bdm: part(&self.shot_bdm, files, BdmFile::parse, warnings),
+            form_bac: part(&self.form_bac, files, BacFile::parse, warnings),
+            form_bcm: part(&self.form_bcm, files, BcmFile::parse, warnings),
             bas: part(&self.bas, files, AiRules::parse_skill, warnings),
             def: self.clone(),
         }
@@ -443,6 +670,8 @@ pub struct SkillAsset {
     pub def: SkillDef,
     /// What the game calls it, from [`SkillNames`].
     pub title: Option<String>,
+    /// [`SkillNames::awoken`].
+    pub awoken_names: Option<AwokenNames>,
     /// Its hits use the attack and defence values of ki blast supers.
     pub is_ki_blast: bool,
     /// A ki blast that shows an effect while its button is held.
@@ -454,7 +683,19 @@ pub struct SkillAsset {
     pub cam_ean: Option<Ean>,
     pub bsa: Option<BsaFile>,
     pub shot_bdm: Option<BdmFile>,
+    /// What the character does with its own commands while this skill has it
+    /// transformed.
+    pub form_bac: Option<BacFile>,
+    pub form_bcm: Option<BcmFile>,
     pub bas: Option<AiRules>,
+}
+
+/// What the skill palette calls an awoken skill: each stage has a name, and
+/// so has going back to normal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwokenNames {
+    pub stages: [Option<String>; FORM_STAGES],
+    pub release: Option<String>,
 }
 
 impl SkillAsset {
@@ -467,19 +708,20 @@ impl SkillAsset {
 /// The names that the game shows for skills, in English.
 #[derive(Debug, Clone, Default)]
 pub struct SkillNames {
-    files: [Option<MsgFile>; 4],
+    files: [Option<MsgFile>; 5],
 }
 
 impl SkillNames {
     /// In the order [`SkillNames::new`] takes them. They are in `data1.cpk`.
-    pub const PATHS: [&str; 4] = [
+    pub const PATHS: [&str; 5] = [
         "data/msg/proper_noun_skill_spa_name_en.msg",
         "data/msg/proper_noun_skill_ult_name_en.msg",
         "data/msg/proper_noun_skill_esc_name_en.msg",
         "data/msg/proper_noun_skill_met_name_en.msg",
+        "data/msg/quest_btlhud_en.msg",
     ];
 
-    pub fn new(files: [Option<MsgFile>; 4]) -> Self {
+    pub fn new(files: [Option<MsgFile>; 5]) -> Self {
         Self { files }
     }
 
@@ -494,6 +736,20 @@ impl SkillNames {
         };
         let name = format!("{prefix}_{:04}", skill.spec.number);
         self.files[file].as_ref()?.get(&name)
+    }
+
+    /// What the skill palette calls an awoken skill (0x1401c1d80).
+    pub fn awoken(&self, skill: &SkillDef) -> Option<AwokenNames> {
+        if KIND_FOLDERS[skill.kind_index] != "MET" {
+            return None;
+        }
+        let file = self.files[4].as_ref()?;
+        let get = |name: &str| file.get(name).map(str::to_owned);
+        let number = skill.spec.number;
+        Some(AwokenNames {
+            stages: std::array::from_fn(|stage| get(&format!("BHD_MET_{number:04}_{stage}"))),
+            release: get("BHD_MET_RELEASE"),
+        })
     }
 
     /// The name of a skill in this slot.
@@ -513,6 +769,31 @@ impl SkillNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn some_stages_turn_into_another_character() {
+        let mut t = Transformation::new(0x23, 2, 130, 0);
+        t.part_sets = [0, 0, -1];
+        t.charas = [230, 231, -1];
+        t.skill_sets = [0, 1, -1];
+        t.own_part_sets = true;
+        let form = |chara, skill_set| FormCharaRef {
+            chara,
+            part_set: 0,
+            skill_set,
+        };
+        let all: Vec<_> = t.charas().collect();
+        assert_eq!(all, [(0, form(230, Some(0))), (1, form(231, Some(1)))]);
+        // They wear no part set of the user's.
+        assert_eq!(t.part_set(0), None);
+
+        // Without entries for each stage the user's skills stay.
+        t.own_part_sets = false;
+        assert_eq!(t.chara(0), Some(form(230, None)));
+        // Majins become a created character.
+        t.charas[0] = 108;
+        assert_eq!((t.chara(0), t.part_set(0)), (Some(form(108, None)), None));
+    }
 
     fn put(d: &mut [u8], o: usize, v: &[u8]) {
         d[o..o + v.len()].copy_from_slice(v);
@@ -579,7 +860,7 @@ mod tests {
         preset: 0,
         race: 0,
         gender: 0,
-        supers: &[],
+        others: &NO_OTHERS,
     };
 
     fn first(list: &[u8], owner: &SkillOwner, exists: &dyn Fn(&str) -> bool) -> SkillDef {
@@ -605,18 +886,47 @@ mod tests {
 
     #[test]
     fn other_supers_can_take_the_place_of_the_costumes_own() {
+        let supers = |n| OtherSkills {
+            supers: vec![n],
+            awoken: None,
+            ids: None,
+        };
         let owner = SkillOwner {
-            supers: &[1001],
+            others: &supers(1001),
             ..GOKU
         };
         let other = first(&list(0, ""), &owner, &|_| true);
         assert_eq!((other.spec.number, other.spec.power_up), (1001, Some(12)));
         let unknown = SkillOwner {
-            supers: &[999],
+            others: &supers(999),
             ..GOKU
         };
         let own = first(&list(0, ""), &unknown, &|_| true);
         assert_eq!((own.spec.number, own.spec.power_up), (0, None));
+    }
+
+    #[test]
+    fn a_skill_without_a_kind_transforms_by_its_part_set() {
+        let parse = |code: &str, part_set: i16| {
+            let mut list = list(0, "");
+            let skill = CustomSkillFile::parse(&list).unwrap().skills[0][1].clone();
+            assert_eq!((skill.transformation, skill.power_up), (None, Some(12)));
+            let o = u32_at(&list, 0x28).unwrap() as usize + SPEC_SIZE;
+            put(&mut list, o, code.as_bytes());
+            put(&mut list, o + 0x3C, &1i16.to_le_bytes());
+            put(&mut list, o + 0x40, &part_set.to_le_bytes());
+            put(&mut list, o + 0x42, &[0xFF; 0x10]);
+            let mut file = CustomSkillFile::parse(&list).unwrap();
+            file.skills[0].remove(1)
+        };
+        // "Super Spirit Bomb (Festival)" makes a Super Saiyan of Goku.
+        let goku = parse("GOKS", 100);
+        let form = goku.transformation.unwrap();
+        assert_eq!((form.first_kind, form.part_set(0)), (0, Some(100)));
+        assert_eq!((form.power_up_of(0), goku.power_up), (12, None));
+        assert_eq!(parse("GHMS", 101).transformation.unwrap().first_kind, 1);
+        assert_eq!(parse("EVS2", 101).transformation.unwrap().first_kind, 9);
+        assert_eq!(parse("3XK", -1).transformation, None);
     }
 
     #[test]
@@ -643,6 +953,19 @@ mod tests {
         });
         assert_eq!(def.missing, [format!("{stem}.ean")]);
         assert_eq!((def.paths().count(), def.bcm), (1, None));
+        // The moves of a form are where the skill says, and only if it has them.
+        let mut spec = CustomSkillFile::parse(&list(flags::FORM_BAC, ""))
+            .unwrap()
+            .skills[0][0]
+            .clone();
+        spec.form_bac = Some("MET/A/A_AFTER".to_owned());
+        spec.form_bcm = Some("MET/A/A_AFTER_PLAYER".to_owned());
+        let def = SkillDef::resolve(&spec, &models(), &GOKU, &|_| true).unwrap();
+        assert_eq!(
+            def.form_bac.as_deref(),
+            Some("data/skill/MET/A/A_AFTER.bac")
+        );
+        assert_eq!(def.form_bcm, None);
         // Number 1001 belongs to a created character.
         let vegeta = SkillOwner { id: 1, ..GOKU };
         assert_eq!(first(&list(0, ""), &vegeta, &|_| true).name, "1001_CMN_TST");
@@ -654,6 +977,16 @@ mod tests {
         let shoots = list(flags::BSA | flags::EEPK, "");
         let def = first(&shoots, &GOKU, &|_| true);
         assert_eq!(def.eepk, Some(format!("{stem}.eepk")));
+        // Some use the effects of another skill.
+        let mut spec = def.spec.clone();
+        spec.effects = Some("SPA/001_GOK_KMC".to_owned());
+        assert_eq!(
+            (SkillDef::resolve(&spec, &models(), &GOKU, &|_| true)
+                .unwrap()
+                .eepk)
+                .as_deref(),
+            Some("data/skill/SPA/001_GOK_KMC/001_GOK_KMC.eepk")
+        );
         assert_eq!(
             def.paths().cloned().collect::<Vec<_>>(),
             [".bsa", "_PLAYER.shot.bdm", ".bas"].map(|end| format!("{stem}{end}"))
@@ -688,7 +1021,7 @@ mod tests {
     fn skills_show_the_games_name_or_their_code() {
         let def = first(&list(0, ""), &GOKU, &|_| true);
         let text = crate::msg::tests::msg(&[("spe_skill_0000", "Kamehameha")]);
-        let names = SkillNames::new([Some(MsgFile::parse(&text).unwrap()), None, None, None]);
+        let names = SkillNames::new([Some(MsgFile::parse(&text).unwrap()), None, None, None, None]);
         assert_eq!(names.get(&def), Some("Kamehameha"));
 
         let mut skill = def.load(&|_| None, &mut Vec::new());
@@ -696,5 +1029,25 @@ mod tests {
         assert_eq!(skill.display_name(), "KMH");
         skill.title = Some("Kamehameha".into());
         assert_eq!(skill.display_name(), "Kamehameha");
+    }
+
+    #[test]
+    fn awoken_skills_have_a_name_for_each_stage() {
+        let mut def = first(&list(0, ""), &GOKU, &|_| true);
+        let text = crate::msg::tests::msg(&[
+            ("BHD_MET_RELEASE", "Back"),
+            ("BHD_MET_0040_0", "One"),
+            ("BHD_MET_0040_2", "Three"),
+        ]);
+        let hud = Some(MsgFile::parse(&text).unwrap());
+        let names = SkillNames::new([None, None, None, None, hud]);
+        assert_eq!(names.awoken(&def), None);
+
+        def.kind_index = KIND_FOLDERS.iter().position(|k| *k == "MET").unwrap();
+        def.spec.number = 40;
+        let awoken = names.awoken(&def).unwrap();
+        let stages = awoken.stages.each_ref().map(Option::as_deref);
+        assert_eq!(stages, [Some("One"), None, Some("Three")]);
+        assert_eq!(awoken.release.as_deref(), Some("Back"));
     }
 }

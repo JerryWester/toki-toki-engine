@@ -7,6 +7,7 @@
 //! amounts are those of `MobStateUtil::GetHealthPerFrame` and its siblings.
 
 use glam::Vec3;
+use toki_formats::power_up::effect_kind;
 
 use crate::ai::AiChoice;
 use crate::checksum::{Checksum, StateHasher};
@@ -15,6 +16,7 @@ use crate::hit::FROM_BEHIND;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_state::MobStateId;
 use crate::mob_stats::{GAUGE_BAR, MobStats};
+use crate::status::{forbidden, free};
 use crate::{BattleWorld, math};
 
 /// What auto-recovery gives per tick, and what unlimited does.
@@ -22,10 +24,8 @@ const RECOVERY: f32 = 10.0;
 const REFILL: f32 = 9999.0;
 /// The share of the full health that Danger leaves.
 const DANGER: f32 = 0.24;
-/// The share of the health a fighter gets up with after a KO, and the seconds
-/// it then staggers (`MobExBehaviorDefault::vf10`, 0x1400be0e0).
+/// The share of the health a fighter gets up with after a KO.
 const REVIVED_HEALTH: f32 = 0.2;
-const REVIVED_STUN: f32 = 3.0;
 
 /// Ticks that a skill's buttons are held.
 const SKILL_PRESS: u16 = 20;
@@ -390,17 +390,32 @@ impl Fighter {
         }
     }
 
+    /// Is out, but gets up again (`MobExBehaviorDefault::vf09`): always in
+    /// training, else once the revival gauge is full.
+    pub(crate) fn gets_up(&self) -> bool {
+        self.stats.ko && self.perks.gets_up || self.stats.is_revived()
+    }
+
     /// The end of getting up after a KO (`MobShareStateWakeup::OnUpdate`,
     /// `Mob::vf60`).
     pub(crate) fn revive(&mut self) {
+        let share = if self.stats.is_revived() {
+            // `+0xe8` counts in percent, and 0 gives all of it.
+            match self.stats.revive_health * 0.01 {
+                share if share > 0.0 => share.min(1.0),
+                _ => 1.0,
+            }
+        } else {
+            REVIVED_HEALTH
+        };
         self.stats.ko = false;
-        self.health = self.max_health * REVIVED_HEALTH;
+        self.stats.revival = 0.0;
+        self.health = self.max_health * share;
         self.stats.recoverable_hp = 0.0;
         self.ki = 0.0;
         self.stamina = self.max_stamina;
         self.stats.stamina_break_frames = 0.0;
         self.stats.reset_combo();
-        self.damage.last_bdm_status_time = REVIVED_STUN;
     }
 
     /// Knocked down and able to recover (0x140075c02 to 0x140075d55).
@@ -419,12 +434,12 @@ impl Fighter {
 
     /// What the opponent presses next, and for how many ticks (`TRN.bai`).
     fn next_press(&self, status: CpuStatus) -> Option<(u32, u16)> {
-        let has_ki = |bars: f32| self.perks.free_ki || self.ki >= bars * GAUGE_BAR;
+        let has_ki = |bars: f32| self.is_free(free::KI) || self.ki >= bars * GAUGE_BAR;
         // In a combo, with the stamina to get out.
         let escapes = |bars: f32| {
             self.state.id.is_damage_state()
                 && !self.stats.is_stamina_broken()
-                && (self.perks.free_stamina || self.stamina >= bars * GAUGE_BAR)
+                && (self.is_free(free::STAMINA) || self.stamina >= bars * GAUGE_BAR)
         };
         match status {
             CpuStatus::Super(slot) => {
@@ -447,7 +462,12 @@ impl Fighter {
     /// `MobStateUtil::GuardsByItself` (for a hit from the front).
     pub(crate) fn guards_by_itself(&self) -> bool {
         use MobStateId::*;
-        self.perks.auto_guard
+        let is_on = self.perks.auto_guard
+            || (self.item_kinds())
+                .any(|k| matches!(k, effect_kind::AUTO_GUARD | effect_kind::AUTO_JUST_GUARD));
+        is_on
+            && !self.statuses.forbids(forbidden::GUARD)
+            && self.effect_armor().is_none()
             && !self.stats.is_stamina_broken()
             && (self.damage.cancel_locked
                 || matches!(self.state.id, Fw | Run | ShootingFw | DamageGuard))
@@ -456,7 +476,7 @@ impl Fighter {
     /// Whether a hit it can guard becomes a just guard by itself (`Mob::vf75`).
     pub(crate) fn just_guards_by_itself(&self, is_guarded: bool) -> bool {
         use MobStateId::*;
-        self.perks.auto_just_guard
+        (self.perks.auto_just_guard || self.item_kinds().any(|k| k == effect_kind::AUTO_JUST_GUARD))
             && self.guards_by_itself()
             && !matches!(self.state.id, Guard | DamageGuard)
             && match self.armor() {
@@ -464,6 +484,17 @@ impl Fighter {
                 Some(5 | 0x15) => is_guarded,
                 _ => true,
             }
+    }
+}
+
+impl Perks {
+    /// Whether commands cost nothing of a kind ([`free`]).
+    pub(crate) fn has_free(&self, what: u32) -> bool {
+        match what {
+            free::KI => self.free_ki,
+            free::HEALTH => self.free_health,
+            _ => self.free_stamina,
+        }
     }
 }
 

@@ -39,12 +39,21 @@ pub const DEFAULT_MAX_STAMINA: f32 = 500.0;
 const BASE_STAMINA_FOR_BREAK: f32 = 300.0;
 /// Stand-ins for `setting.stg`.
 const DEFAULT_BREAK_SETTING: BattleSetting = BattleSetting {
+    slow: -0.2,
+    candy_seconds: 5.0,
+    poison: 0.15,
     max_stamina: 1000.0,
+    sleep_hit: 177,
     break_rate: 2.0,
 };
 
 /// Default base stamina-break duration in seconds (`MobStatsB0::m_factor2fc`).
 pub const DEFAULT_BREAK_SECONDS: f32 = 4.0;
+
+/// What every level gives for reviving (`level_character_parameter.lcp`).
+const DEFAULT_REVIVE_ENERGY: f32 = 1440.0;
+const DEFAULT_REVIVE_HEALTH: f32 = 30.0;
+const DEFAULT_REVIVE_SPEED: f32 = 3.0;
 
 /// Default passive stamina regeneration per 60 Hz frame (`MobStatsB0`).
 /// - Moving / attacking (`m_factor0c4`): ~27 stamina/s
@@ -62,6 +71,8 @@ pub struct MobStats {
     /// Remaining stamina-break duration in 60 Hz frames (`m_breakTime2f8`).
     /// `> 0.0` means the fighter is stamina-broken (cannot guard or vanish).
     pub stamina_break_frames: f32,
+    /// Its time runs down slower by this share (0x140064e60).
+    pub stamina_break_extra: f32,
     /// Initial stamina-break duration in 60 Hz frames (`m_breakTotal2fc`),
     /// used to linearly refill the stamina gauge while broken.
     pub stamina_break_total: f32,
@@ -109,6 +120,13 @@ pub struct MobStats {
     pub boost_start_speed: f32,
     /// How long buffs last on it, as a share of their own time.
     pub buff_time: f32,
+    /// The gauge that has to fill up before a fighter that is out gets up
+    /// again (`m_stamina338`, `Mob::GetBoostedFactor`), the percentage of the
+    /// health that it then has, and what it gives to such a gauge in a frame.
+    pub revival: f32,
+    pub revive_energy: f32,
+    pub revive_health: f32,
+    pub revive_speed: f32,
 }
 
 impl Default for MobStats {
@@ -116,6 +134,7 @@ impl Default for MobStats {
         Self {
             recoverable_hp: 0.0,
             stamina_break_frames: 0.0,
+            stamina_break_extra: 0.0,
             stamina_break_total: 0.0,
             break_base_seconds: DEFAULT_BREAK_SECONDS,
             break_setting: DEFAULT_BREAK_SETTING,
@@ -140,6 +159,10 @@ impl Default for MobStats {
             boost_speed: 1.0,
             boost_start_speed: 1.0,
             buff_time: 1.0,
+            revival: 0.0,
+            revive_energy: DEFAULT_REVIVE_ENERGY,
+            revive_health: DEFAULT_REVIVE_HEALTH,
+            revive_speed: DEFAULT_REVIVE_SPEED,
         }
     }
 }
@@ -168,11 +191,25 @@ impl MobStats {
         self.boost_speed = stats.boost_speed;
         self.boost_start_speed = stats.boost_start_speed;
         self.buff_time = stats.buff_time;
+        self.revive_energy = stats.revive_energy;
+        self.revive_health = stats.revive_health;
+        self.revive_speed = stats.revive_speed;
+    }
+
+    /// The revival gauge is full (`+0x2310`).
+    pub fn is_revived(&self) -> bool {
+        self.ko && self.revival > 0.0 && self.revival >= self.revive_energy
     }
 
     /// `Mob::Func0CFFE0` / `Mob::HasBreak`: whether the fighter is currently stamina-broken.
     pub fn is_stamina_broken(&self) -> bool {
         self.stamina_break_frames > 0.0
+    }
+
+    /// `Mob::IsStaminaBreakStarting` (`0x1400d01d0`), a misnomer: the stamina
+    /// is broken for less than the fighter's own time.
+    pub(crate) fn breaks_briefly(&self) -> bool {
+        self.is_stamina_broken() && self.break_base_seconds * 60.0 > self.stamina_break_total
     }
 
     /// `Mob::StartStaminaBreak` (`0x1400d8f50`): starts a stamina break.
@@ -284,7 +321,11 @@ impl MobStats {
         airborne: bool,
         is_idle: bool,
     ) {
+        if !self.is_stamina_broken() {
+            self.stamina_break_extra = 0.0;
+        }
         if self.stamina_break_frames > 0.0 {
+            let frames = frames / (1.0 + self.stamina_break_extra).max(0.01);
             self.stamina_break_frames = (self.stamina_break_frames - frames).max(0.0);
             if self.stamina_break_frames <= 0.0 {
                 self.stamina_break_frames = 0.0;
@@ -318,6 +359,7 @@ impl Checksum for MobStats {
         let Self {
             recoverable_hp,
             stamina_break_frames,
+            stamina_break_extra,
             stamina_break_total,
             break_base_seconds,
             break_setting,
@@ -342,22 +384,39 @@ impl Checksum for MobStats {
             boost_speed,
             boost_start_speed,
             buff_time,
+            revival,
+            revive_energy,
+            revive_health,
+            revive_speed,
+            // Set for the whole battle, and only counts together with `Form`.
         } = self;
         // Recordings made before buffs existed still match.
         if *buff_time != 1.0 {
             buff_time.checksum(h);
         }
+        if *ko {
+            revival.checksum(h);
+        }
+        revive_energy.checksum(h);
+        revive_health.checksum(h);
+        revive_speed.checksum(h);
         ground_speed.checksum(h);
         air_speed.checksum(h);
         boost_speed.checksum(h);
         boost_start_speed.checksum(h);
         recoverable_hp.checksum(h);
         stamina_break_frames.checksum(h);
+        stamina_break_extra.checksum(h);
         stamina_break_total.checksum(h);
         break_base_seconds.checksum(h);
         let BattleSetting {
             max_stamina,
             break_rate,
+            // `Statuses` keeps and hashes what it makes of them.
+            slow: _,
+            candy_seconds: _,
+            poison: _,
+            sleep_hit: _,
         } = break_setting;
         max_stamina.checksum(h);
         break_rate.checksum(h);

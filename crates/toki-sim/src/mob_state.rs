@@ -35,12 +35,14 @@ use crate::command::{CommandResult, dir};
 use crate::damage::{
     JUST_GUARD_INVINCIBLE_FRAMES, JUST_GUARD_KI_BONUS, adjust_damage_reaction_flags,
 };
-use crate::fighter::Fighter;
+use crate::fighter::{Fighter, stamina_cost};
+use crate::forms::FormContext;
 use crate::grab::{end_state as grab_end, step_flags as grab_step};
 use crate::input::buttons as btn;
 use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
 use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
+use crate::status::{forbidden, free};
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
 /// `MobStateId` values (`MobStateShareBase.h`).
@@ -65,17 +67,33 @@ pub enum MobStateId {
     DamageGuard = 0x15,
     GuardBreak = 0x16,
     YorokeDamage = 0x17,
+    /// Dodges a blow by itself ("Data Input").
+    SwaySkill = 0x1a,
     FloatDown = 0x1f,
     BlowDown = 0x20,
     SpinDown = 0x21,
     WallDown = 0x22,
     KuzureDown = 0x23,
+    SquashDown = 0x24,
+    LargeShotDamage = 0x25,
     Stun = 0x26,
+    /// Blinded, as by a Solar Flare (Taiyo-ken).
+    Taiyou = 0x27,
+    ShockDamage = 0x28,
+    SleepDamage = 0x29,
+    ParalysisDamage = 0x2a,
+    StopDamage = 0x2b,
+    TimeStopDamage = 0x2c,
+    /// Plays the action that the hit names.
+    CmnReaction = 0x2e,
     LockSkill = 0x33,
     LockSkillDamage = 0x34,
     Dead = 0x3d,
+    Recovery = 0x3e,
     JustGuard = 0x3f,
     JustGuardDamage = 0x40,
+    /// Two blows that hit at once: the clash.
+    Dokabaki = 0x41,
 }
 
 impl MobStateId {
@@ -99,17 +117,29 @@ impl MobStateId {
             MobStateId::DamageGuard => "DamageGuard",
             MobStateId::GuardBreak => "GuardBreak",
             MobStateId::YorokeDamage => "YorokeDamage",
+            MobStateId::SwaySkill => "SwaySkill",
             MobStateId::FloatDown => "FloatDown",
             MobStateId::BlowDown => "BlowDown",
             MobStateId::SpinDown => "SpinDown",
             MobStateId::WallDown => "WallDown",
             MobStateId::KuzureDown => "KuzureDown",
+            MobStateId::SquashDown => "SquashDown",
+            MobStateId::LargeShotDamage => "LargeShotDamage",
             MobStateId::Stun => "Stun",
+            MobStateId::Taiyou => "Taiyou",
+            MobStateId::ShockDamage => "ShockDamage",
+            MobStateId::SleepDamage => "SleepDamage",
+            MobStateId::ParalysisDamage => "ParalysisDamage",
+            MobStateId::StopDamage => "StopDamage",
+            MobStateId::TimeStopDamage => "TimeStopDamage",
+            MobStateId::CmnReaction => "CmnReaction",
             MobStateId::LockSkill => "LockSkill",
             MobStateId::LockSkillDamage => "LockSkillDamage",
             MobStateId::Dead => "Dead",
+            MobStateId::Recovery => "Recovery",
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
+            MobStateId::Dokabaki => "Dokabaki",
         }
     }
 
@@ -133,18 +163,34 @@ impl MobStateId {
                 | Self::SpinDown
                 | Self::WallDown
                 | Self::KuzureDown
+                | Self::SquashDown
+                | Self::LargeShotDamage
                 | Self::Stun
+                | Self::Taiyou
+                | Self::ShockDamage
+                | Self::SleepDamage
+                | Self::ParalysisDamage
         )
     }
 
     /// Whether the fighter's effects end when this state follows `prev`
-    /// (`Mob::SetupState`).
+    /// (`Mob::SetupState`). A clash follows a damage state of the same tick.
     pub fn ends_effects(self, prev: Self) -> bool {
         let is_hurt = |s: Self| s.is_damage_state() || s == Self::LockSkillDamage;
         is_hurt(self) && !is_hurt(prev)
             || matches!(
                 self,
-                Self::Jump | Self::Guard | Self::DamageGuard | Self::JustGuard
+                Self::Jump
+                    | Self::Guard
+                    | Self::DamageGuard
+                    | Self::JustGuard
+                    | Self::ShockDamage
+                    | Self::SleepDamage
+                    | Self::ParalysisDamage
+                    | Self::StopDamage
+                    | Self::TimeStopDamage
+                    | Self::CmnReaction
+                    | Self::Dokabaki
             )
     }
 
@@ -170,6 +216,7 @@ impl MobStateId {
                 | Self::YorokeDamage
                 | Self::WallDown
                 | Self::KuzureDown
+                | Self::SquashDown
         )
     }
 
@@ -178,6 +225,9 @@ impl MobStateId {
         matches!(self, Self::LockSkill | Self::LockSkillDamage)
     }
 }
+
+/// How long `Recovery` rests (`setting.stg` `+0x38`).
+const REST_FRAMES: f32 = 180.0;
 
 /// Action ids the share states play, entries of `_PLAYER.bac`.
 pub mod cmn {
@@ -206,6 +256,13 @@ pub mod cmn {
     /// Idle in the air, looking up or down at the target.
     pub const HOVER_UP: i32 = 0xbe;
     pub const HOVER_DOWN: i32 = 0xbf;
+    /// Dodging a blow from the front, the back and the two sides.
+    pub const SWAY_SKILL: [[i32; 2]; 4] = [
+        [0x2fd, 0x2fe],
+        [0x2ff, 0x300],
+        [0x2fe, 0x300],
+        [0x2fd, 0x2ff],
+    ];
     pub const RISE: i32 = 0x15;
     pub const FALL: i32 = 0x17;
     /// `g_actionTableNormal` (0x141487bd0): the jump actions, by
@@ -221,6 +278,10 @@ pub mod cmn {
     pub const DAMAGE_GUARD_HEAVY: i32 = 0x40;
     /// Guard break (ground, air).
     pub const GUARD_BREAK: [i32; 2] = [0x42, 0x43];
+    /// Back up after a revival: start, loop, end (ground, air).
+    pub const REST_START: [i32; 2] = [0x44, 0x47];
+    pub const REST_LOOP: [i32; 2] = [0x45, 0x48];
+    pub const REST_END: [i32; 2] = [0x46, 0x49];
     /// Stun start, loop, end (ground, air).
     pub const STUN_START: [i32; 2] = [0x44, 0x47];
     pub const STUN_LOOP: [i32; 2] = [0x45, 0x48];
@@ -244,6 +305,22 @@ pub mod cmn {
     pub const RECOVER_BACK_HIGH: i32 = 0xc7;
     /// Collapse (`KuzureDown`, finite collapse into `Down`).
     pub const KUZURE_DOWN: i32 = 0xaf;
+    /// What status effects play. Pairs are for the ground and the air.
+    pub const BLINDED: [i32; 2] = [0xb0, 0xb1];
+    pub const SHOCKED: i32 = 0xb3;
+    pub const SQUASHED: i32 = 0xb4;
+    pub const ASLEEP: [i32; 2] = [0xb5, 0xb6];
+    pub const WAKE: i32 = 0x53;
+    pub const PARALYZED: i32 = 0xb7;
+    pub const PARALYZED_END: i32 = 0xb8;
+    /// The common reaction that ends on the ground.
+    pub const REACTION_FALL: i32 = 0xc2;
+    pub const LARGE_SHOT: i32 = 0x126;
+    /// The clash of two blows: one side's part, the other's, and how both
+    /// spring apart.
+    pub const CLASH_ALPHA: i32 = 0xd7;
+    pub const CLASH_BETA: i32 = 0xd8;
+    pub const CLASH_END: i32 = 0xd9;
 }
 
 /// The turn-around, an entry of `CMN.bac` (absolute id).
@@ -314,6 +391,8 @@ const LANDING_TILT: f32 = FRAC_PI_6;
 const BOOST_MAX_PITCH: f32 = FRAC_PI_4;
 /// `MobShareStateBoostDash::UpdatePitchInput`'s pitch step.
 const BOOST_PITCH_STEP: f32 = 0.4;
+/// `MobShareStateBoostDash::OnUpdate`: the stamina that the loop takes.
+const BOOST_STAMINA_PER_FRAME: f32 = 0.16;
 /// `MobShareStateBoostDash::OnEnter`: a dash away from a near target turns
 /// after this many frames.
 const BACK_DASH_TURN_FRAMES: u8 = 5;
@@ -351,8 +430,15 @@ pub(crate) fn activator_state_allows(bits: u32, state: i32, action: i32) -> bool
     if bits & 0x10 != 0
         && matches!(
             state,
-            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x26
+            0x0e | 0x0f | 0x13 | 0x14 | 0x16 | 0x17 | 0x1f..=0x23 | 0x25..=0x2a
         )
+    {
+        return true;
+    }
+    // Some of the reactions that a hit names.
+    if bits & 0x10 != 0
+        && state == MobStateId::CmnReaction as i32
+        && matches!(action, 0xc0 | 0xc2 | 0xdb | 0x2f3..=0x2fa)
     {
         return true;
     }
@@ -407,10 +493,17 @@ pub(crate) struct ActivatorContext {
     pub shot_near: bool,
     /// The action has caught a shot.
     pub shot_caught: bool,
+    /// A shot of the fighter met the ground during the action.
+    pub shot_met_ground: bool,
+    /// The armour of the action has caught a blow.
+    pub blow_caught: bool,
+    /// It has caught a hit of either kind, and is in a cancel window.
+    pub can_answer: bool,
     /// The skill has shots under way.
     pub shot_live: bool,
     /// `Mob +0x64 & 1`.
     pub ki_blast_ready: bool,
+    pub form: FormContext,
 }
 
 /// `Mob` vf57 (0x1400c4bf0), the condition part: every bit set in a BCM
@@ -418,13 +511,15 @@ pub(crate) struct ActivatorContext {
 /// hold. Evaluates ground/air (`0x1`/`0x2`), attack hit/blocked (`0x8`/`0x10`),
 /// target distance (`0x20`/`0x40`/`0x80000`), base vs transformed (`0x80`/`0x100`),
 /// target airborne damage (`0x100000`), lock target (`0x400000`), and not
-/// stamina-broken (`0x2000000`). Of projectiles: ki blasts ready (`0x200`), a
-/// shot caught (`0x20000`), and shots of the skill under way (`0x1000000`).
+/// stamina-broken (`0x2000000`). Of counters: a hit (`0x1000`) or a blow
+/// (`0x10000`) held off by the action's armour. Of projectiles: ki blasts ready (`0x200`), a
+/// shot caught (`0x20000`), one that met the ground (`0x200000`), and shots of the
+/// skill under way (`0x1000000`).
 /// Still-unmodeled bits (once-only skills) fail safely.
 ///
 /// `0x40000000` narrows the hit conditions to hits of the skill of the entry.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x1000 | 0x10000 | 0x200000 | 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
+    const UNMODELED: u32 = 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
     if bits & UNMODELED != 0 {
         return false;
     }
@@ -450,7 +545,10 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
         return false;
     }
     if (bits & 0x200 != 0 && !ctx.ki_blast_ready)
+        || (bits & 0x1000 != 0 && !ctx.can_answer)
+        || (bits & 0x10000 != 0 && !ctx.blow_caught)
         || (bits & 0x20000 != 0 && !ctx.shot_caught)
+        || (bits & 0x200000 != 0 && !ctx.shot_met_ground)
         || (bits & 0x1000000 != 0 && !ctx.shot_live)
     {
         return false;
@@ -461,9 +559,11 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
     if bits & 0x2000000 != 0 && ctx.stamina_broken {
         return false;
     }
-    // Base form: 0x80 holds, 0x100 does not; both together are ignored.
-    if bits & 0x180 == 0x100 {
-        return false;
+    // Only while not transformed, or only while so; both together are ignored.
+    match bits & 0x180 {
+        0x80 if ctx.form.kind.is_some() => return false,
+        0x100 if !ctx.form.allows_next() => return false,
+        _ => {}
     }
     if bits & 0x400000 != 0 && ctx.to_target.is_none() {
         return false;
@@ -745,7 +845,7 @@ impl Checksum for MobShareState {
 }
 
 /// Which of a (ground, air) pair applies.
-fn pick(pair: [i32; 2], airborne: bool) -> i32 {
+pub(crate) fn pick(pair: [i32; 2], airborne: bool) -> i32 {
     pair[airborne as usize]
 }
 
@@ -776,7 +876,12 @@ impl Fighter {
         self.aim.start_action();
         self.damage.hit_landed = false;
         self.damage.hit_guarded = false;
+        self.damage.hit_held_off = false;
+        self.damage.blow_caught = false;
+        self.damage.cancel_locked = false;
+        self.damage.shot_just_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
+        self.end_taunt_move();
         self.path = None;
         self.preview_move = false;
         self.strafing = false;
@@ -792,7 +897,7 @@ impl Fighter {
             self.lean = 0.0;
         }
         self.max_lean = self.state_max_lean();
-        let turned = self.turn_to_root();
+        let turned = self.turn_to_root() | std::mem::take(&mut self.turned_early);
         self.mob_action.set_in_air(self.in_air());
         self.mob_action.start_action(action_id);
         if turned {
@@ -828,6 +933,13 @@ impl Fighter {
         turned
     }
 
+    /// Plays the actions of another fighter from now on, or its own again. The
+    /// turn of the clip so far counts first, as the new files don't know it.
+    pub(crate) fn borrow_bac(&mut self, bac: Option<std::sync::Arc<crate::BacSet>>) {
+        self.turned_early = self.turn_to_root();
+        self.mob_action.set_borrowed_bac(bac);
+    }
+
     // ------------------------------------------------------------------
     // Charged attacks
     // ------------------------------------------------------------------
@@ -850,6 +962,10 @@ impl Fighter {
     /// `MobCharge` (0x140105950): an attack whose button stays down is held
     /// back, and goes on as a stronger one: halfway through the charge as
     /// the action after it, at full charge as the one its entry names.
+    ///
+    /// `MobCancelCharge` (0x140105840, 0x140105bf0) goes on with a command
+    /// that follows instead, which the next tick starts: the one of the action
+    /// after this one, or of a later one the longer the charge was.
     pub(crate) fn update_charge(&mut self) {
         let Some(window) = self.mob_action.charge_window() else {
             return;
@@ -870,6 +986,14 @@ impl Fighter {
             .buffered_result()
             .resolved
             .map_or(0, |e| e.aux_22[0] as i16 as i32);
+        if window.to_command {
+            let steps = charged - 1 - cur;
+            if charged > 0 && steps != 0 {
+                self.command
+                    .set_forced_command((steps as f32 * ratio) as i32);
+            }
+            return;
+        }
         if charged <= 0 || charged == cur {
             return;
         }
@@ -915,6 +1039,9 @@ impl Fighter {
     /// through. Any other one replaces an attack that waits, and is lost
     /// if a run does (its button press can still count after the turn).
     fn delay_state(&mut self, next: PendingState) -> bool {
+        if self.is_on_pole() {
+            return false;
+        }
         let input = self.command.head_frame();
         let toward_back = input.dir & dir::CHARA_BACK != 0;
         let wanted = match &next {
@@ -986,7 +1113,7 @@ impl Fighter {
     }
 
     /// Whether a share-state action id exists (see [`Fighter::play`]).
-    fn has_share_action(&self, action_id: i32) -> bool {
+    pub(crate) fn has_share_action(&self, action_id: i32) -> bool {
         let base = self.mob_action.bac().share_base;
         self.mob_action.has_action(action_id + base)
     }
@@ -996,11 +1123,14 @@ impl Fighter {
     }
 
     fn set_grounded(&mut self) {
+        if self.is_on_pole() {
+            return;
+        }
         self.airborne = false;
         self.air_lock = false;
     }
 
-    fn cur_action(&self) -> i32 {
+    pub(crate) fn cur_action(&self) -> i32 {
         self.mob_action.action_id() - self.mob_action.bac().share_base
     }
 
@@ -1038,6 +1168,7 @@ impl Fighter {
     /// fighter was last constrained to, and not on the way up.
     pub(crate) fn on_ground(&self) -> bool {
         !self.air_lock
+            && !self.is_on_pole()
             && self.altitude() <= GROUND_CONTACT
             && !(self.airborne && self.velocity.y > 0.0)
     }
@@ -1056,10 +1187,11 @@ impl Fighter {
     // MobStateShareBase
     // ------------------------------------------------------------------
 
-    /// `CanEnterBoostDash` (0x140118640).
+    /// `CanEnterBoostDash` (0x140118640): not while stamina-broken.
     fn can_enter_boost_dash(&self) -> bool {
         !self.held(btn::SKILL_MOD)
-            && !self.scouter.is_open()
+            && !self.stats.is_stamina_broken()
+            && !self.is_barred()
             && self.command.is_boost_held()
             && self.stick_tilted(RUN_TILT)
     }
@@ -1081,6 +1213,7 @@ impl Fighter {
     /// `CanEnterGuard` (0x140118940): cannot guard while stamina-broken.
     fn can_enter_guard(&self) -> bool {
         !self.stats.is_stamina_broken()
+            && !self.statuses.forbids(forbidden::GUARD)
             && !self.ai_control.is_some_and(|ai| ai.blocks_guard())
             && self.has_share_action(pick(cmn::GUARD_START, self.in_air()))
             && self.command.is_guard_held()
@@ -1132,7 +1265,7 @@ impl Fighter {
     }
 
     /// `CheckMovementOrIdle` (0x14011b7b0).
-    fn check_movement_or_idle(&self) -> MobStateId {
+    pub(crate) fn check_movement_or_idle(&self) -> MobStateId {
         self.check_movement_transition(false, false)
             .unwrap_or(if self.shooting.ready {
                 MobStateId::ShootingFw
@@ -1143,7 +1276,7 @@ impl Fighter {
 
     /// `CheckCancelTransition` (0x14011b170): what the current action's
     /// cancel windows let the player switch to.
-    fn check_cancel_transition(&mut self) -> Option<MobStateId> {
+    pub(crate) fn check_cancel_transition(&mut self) -> Option<MobStateId> {
         use MobStateId::*;
         let st = self.state.id;
         let mut allow_held = !matches!(st, Jump | Rise | Fall | BoostDash);
@@ -1153,7 +1286,7 @@ impl Fighter {
                 allow_held = false;
             }
             if let Some(next) = self.check_movement_transition(true, false)
-                && (next != Jump || !self.in_air())
+                && (next != Jump || !(self.in_air() || self.no_footing))
             {
                 return Some(next);
             }
@@ -1174,7 +1307,10 @@ impl Fighter {
                 if self.super_chord_held() {
                     allow_held = false;
                 }
-                if (allow_held && self.can_enter_jump_held()) || self.can_enter_jump_pressed() {
+                // `CanEnterJumpBlock` (0x14011c310).
+                if !self.no_footing
+                    && ((allow_held && self.can_enter_jump_held()) || self.can_enter_jump_pressed())
+                {
                     return Some(Jump);
                 }
             }
@@ -1186,7 +1322,7 @@ impl Fighter {
             if !matches!(st, Jump | Rise | Fall) && self.can_enter_boost_dash() {
                 return Some(BoostDash);
             }
-            if !self.held(btn::SKILL_MOD) && !self.scouter.is_open() {
+            if !self.held(btn::SKILL_MOD) && !self.is_barred() {
                 let triggered = if self.command.is_boost_pressed_buffered() {
                     self.stick_tilted(RUN_TILT)
                 } else if self.command.is_boost_held() {
@@ -1194,7 +1330,7 @@ impl Fighter {
                 } else {
                     false
                 };
-                if triggered {
+                if triggered && !self.stats.is_stamina_broken() {
                     return Some(BoostDash);
                 }
             }
@@ -1211,11 +1347,20 @@ impl Fighter {
     }
 
     fn idle_id(&self) -> i32 {
-        if self.in_air() {
-            cmn::IDLE_AIR
-        } else {
-            cmn::IDLE_GROUND
+        self.idle_of(self.in_air())
+    }
+
+    /// `Mob::PlayAction`: some transformations stand and hover their own way,
+    /// and the poisoned stagger.
+    fn idle_of(&self, in_air: bool) -> i32 {
+        if self.statuses.is_poisoned() {
+            return pick(cmn::STUN_START, in_air);
         }
+        let usual = pick([cmn::IDLE_GROUND, cmn::IDLE_AIR], in_air);
+        let own = self.form().and_then(|form| form.idles());
+        own.map(|ids| pick(ids, in_air))
+            .filter(|id| self.has_share_action(*id))
+            .unwrap_or(usual)
     }
 
     /// Whether share action `id` is playing and has run out.
@@ -1240,14 +1385,15 @@ impl Fighter {
         // Deduct BCM resource costs (`ki_cost`, `stamina_cost`, `health_cost`).
         if let Some(entry) = result.resolved {
             let ki_cost = entry.ki_cost();
-            if ki_cost != 0 && !self.perks.free_ki {
-                self.ki = (self.ki - f32::from(ki_cost)).max(0.0);
+            if ki_cost != 0 && !self.keeps_ki() {
+                self.use_ki(f32::from(ki_cost));
             }
-            if entry.stamina_cost != 0 {
-                self.stamina = (self.stamina - entry.stamina_cost as f32).max(0.0);
+            let stamina_cost = stamina_cost(&entry, self.stamina_cost_rate());
+            if stamina_cost > 0.0 && !self.is_free(free::STAMINA) {
+                self.stamina = (self.stamina - stamina_cost).max(0.0);
             }
             let hp_cost = entry.health_cost();
-            if hp_cost != 0 {
+            if hp_cost != 0 && !self.is_free(free::HEALTH) {
                 self.health = (self.health - f32::from(hp_cost)).max(1.0);
             }
             // An attack that costs nothing gives some ki, hit or miss (`Mob::ChangeState`).
@@ -1286,6 +1432,7 @@ impl Fighter {
             return;
         }
         self.pending = None;
+        self.statuses.on_state_change(next);
         self.sub_buffer.clear();
         self.state.changes = self.state.changes.wrapping_add(1);
         self.damage.clear_slow();
@@ -1304,17 +1451,25 @@ impl Fighter {
             }
             MobStateId::LockSkillDamage => {
                 self.chara_collision = true;
-                self.mob_action.set_borrowed_bac(None);
+                self.borrow_bac(None);
                 if !self.grab.released {
                     self.facing = self.grab.start_dir;
                     self.turn = 0.0;
                 }
                 self.grab.clear_on_exit();
             }
+            MobStateId::Dokabaki => {
+                self.phys_mass = DEFAULT_PHYS_MASS;
+                self.clash = None;
+            }
             _ => {}
         }
         self.state.prev_id = self.state.id;
         self.state.id = next;
+        // `Mob::SetupState`, ahead of the state's own `OnEnter`.
+        if self.no_footing {
+            self.set_airborne();
+        }
         self.state.timer = 0.0;
         self.move_velocity = Vec3::ZERO;
         self.state.jump = JumpMotion::default();
@@ -1343,17 +1498,30 @@ impl Fighter {
             MobStateId::DamageGuard => self.damage_guard_enter(),
             MobStateId::GuardBreak => self.guard_break_enter(),
             MobStateId::YorokeDamage => self.yoroke_damage_enter(),
+            // Fighter::dodge picks the action.
+            MobStateId::SwaySkill => {}
             MobStateId::FloatDown => self.float_down_enter(),
             MobStateId::BlowDown => self.blow_down_enter(),
             MobStateId::SpinDown => self.spin_down_enter(),
             MobStateId::WallDown => self.wall_down_enter(),
             MobStateId::KuzureDown => self.kuzure_down_enter(),
+            MobStateId::SquashDown => self.squash_down_enter(),
+            MobStateId::LargeShotDamage => self.large_shot_damage_enter(),
             MobStateId::Stun => self.stun_enter(),
+            MobStateId::Taiyou => self.taiyou_enter(),
+            MobStateId::ShockDamage => self.shock_damage_enter(),
+            MobStateId::SleepDamage => self.sleep_damage_enter(),
+            MobStateId::ParalysisDamage => self.paralysis_damage_enter(),
+            MobStateId::StopDamage | MobStateId::TimeStopDamage => self.stop_enter(),
+            MobStateId::CmnReaction => self.cmn_reaction_enter(),
             MobStateId::LockSkill => self.lock_skill_enter(),
             MobStateId::LockSkillDamage => self.lock_skill_damage_enter(),
             MobStateId::Dead => self.dead_enter(),
+            MobStateId::Recovery => self.play_or_finish(pick(cmn::REST_START, self.in_air())),
             MobStateId::JustGuard => self.just_guard_enter(),
             MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
+            // The body keeps the pose of the hit until the freeze is over.
+            MobStateId::Dokabaki => {}
         }
     }
 
@@ -1379,20 +1547,38 @@ impl Fighter {
             MobStateId::DamageGuard => self.damage_guard_update(),
             MobStateId::GuardBreak => self.guard_break_update(),
             MobStateId::YorokeDamage => self.yoroke_damage_update(),
+            MobStateId::SwaySkill => self.sway_skill_update(),
             MobStateId::FloatDown => self.float_down_update(dt),
             MobStateId::BlowDown => self.blow_down_update(dt),
             MobStateId::SpinDown => self.spin_down_update(dt),
             MobStateId::WallDown => self.wall_down_update(dt),
             MobStateId::KuzureDown => self.kuzure_down_update(),
+            MobStateId::SquashDown => self.squash_down_update(),
+            MobStateId::LargeShotDamage => self.large_shot_damage_update(),
             MobStateId::Stun => self.stun_update(dt),
+            MobStateId::Taiyou => self.taiyou_update(),
+            MobStateId::ShockDamage => self.shock_damage_update(),
+            MobStateId::SleepDamage => self.sleep_damage_update(),
+            MobStateId::ParalysisDamage => self.paralysis_damage_update(),
+            MobStateId::StopDamage | MobStateId::TimeStopDamage => self.stop_update(),
+            MobStateId::CmnReaction => self.cmn_reaction_update(),
             MobStateId::LockSkill => self.lock_skill_update(),
             MobStateId::LockSkillDamage => self.lock_skill_damage_update(dt),
             MobStateId::Dead => None,
+            MobStateId::Recovery => self.recovery_update(dt),
             MobStateId::JustGuard => self.just_guard_update(dt),
             MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
+            MobStateId::Dokabaki => self.dokabaki_update(),
         };
         if let Some(next) = next {
+            let from = self.state.id;
             self.change_state(next);
+            // Hits that throw their victim have set the way of the fall.
+            let had_no_throw = from.is_idle()
+                || matches!(from, MobStateId::LargeShotDamage | MobStateId::CmnReaction);
+            if next == MobStateId::FloatDown && had_no_throw {
+                self.start_fall();
+            }
         }
     }
 
@@ -1469,6 +1655,14 @@ impl Fighter {
     }
 
     fn fw_update(&mut self, dt: f32) -> Option<MobStateId> {
+        // A fighter without health left, as after a clash, goes down.
+        if self.stats.ko {
+            return Some(if self.in_air() {
+                MobStateId::KuzureDown
+            } else {
+                MobStateId::FloatDown
+            });
+        }
         if let Some(next) = self.check_movement_transition(false, false) {
             return Some(next);
         }
@@ -1497,22 +1691,28 @@ impl Fighter {
                 self.play(self.idle_id());
                 self.state.pending_end_bac = -1;
             }
+        } else if cmn::STUN_START.contains(&self.cur_action()) && finished {
+            self.play(pick(cmn::STUN_LOOP, self.in_air()));
+        } else if cmn::STUN_LOOP.contains(&self.cur_action()) {
+            if !self.statuses.is_poisoned() {
+                self.play(pick(cmn::STUN_END, self.in_air()));
+            }
         } else if finished {
             self.play(self.idle_id());
             self.state.pending_end_bac = -1;
         }
-        let on_ground = self.on_ground();
+        let on_ground = self.on_ground() && !self.no_footing;
         if self.in_air() && on_ground {
             let tilted = self.pitch.abs() > LANDING_TILT;
             self.set_grounded();
             self.play(if tilted {
                 cmn::JUMP + jump::LAND
             } else {
-                cmn::IDLE_GROUND
+                self.idle_of(false)
             });
         } else if !self.in_air() && !on_ground {
             self.set_airborne();
-            self.play(cmn::IDLE_AIR);
+            self.play(self.idle_of(true));
         }
     }
 
@@ -1531,9 +1731,11 @@ impl Fighter {
                 self.state.pending_end_bac = end;
             }
         }
-        if bac == cmn::IDLE_AIR {
-            // The pitch the body is on its way to: `Mob +0x1cbc`.
-            bac = self.hover_id(self.pitch_to);
+        if bac == self.idle_of(true) {
+            if bac == cmn::IDLE_AIR {
+                // The pitch the body is on its way to: `Mob +0x1cbc`.
+                bac = self.hover_id(self.pitch_to);
+            }
             self.set_airborne();
         }
         if bac != self.cur_action() {
@@ -1544,6 +1746,10 @@ impl Fighter {
     /// Unlike Fw, this never tilts the body to a target above or below, and
     /// a held jump button does not lift it: it takes a new press.
     fn shooting_fw_update(&mut self) -> Option<MobStateId> {
+        // The other way round than in Fw.
+        if let Some(next) = self.ko_fall() {
+            return Some(next);
+        }
         if self.is_turning_around() {
             return None;
         }
@@ -1633,7 +1839,7 @@ impl Fighter {
         // Homebrew: a target keeps the fighter facing it all through the air.
         let bound = self.homebrew.keep_strafing
             && self.target.is_some()
-            && (self.state.rising || (self.in_air() && !self.on_ground()));
+            && (self.state.rising || (self.in_air() && (self.no_footing || !self.on_ground())));
         let free = !self.target_in_range() && !bound;
         if free && (self.target.is_none() || !self.in_air() || settled) {
             self.state.free_run = true;
@@ -1645,7 +1851,8 @@ impl Fighter {
 
         let dir = self.move_input_dir();
         let bac = if self.state.free_run {
-            if self.state.rising || self.state.falling || !self.on_ground() {
+            let in_air = self.no_footing || !self.on_ground();
+            if self.state.rising || self.state.falling || in_air {
                 self.set_airborne();
                 cmn::MOVE_AIR
             } else {
@@ -1807,7 +2014,7 @@ impl Fighter {
             self.state.jump.time += dt;
         }
         if let Some(next) = self.check_cancel_transition()
-            && (next != MobStateId::Jump || self.on_ground())
+            && (next != MobStateId::Jump || (self.on_ground() && !self.no_footing))
         {
             return Some(next);
         }
@@ -1898,6 +2105,9 @@ impl Fighter {
             return None;
         }
         if self.on_ground() {
+            if self.no_footing {
+                return Some(MobStateId::ShootingFw);
+            }
             self.set_grounded();
             self.play(landing);
             return None;
@@ -1989,9 +2199,20 @@ impl Fighter {
                 self.face_dir(self.state.dash_dir, true);
             }
         }
-        if self.cur_action() == cmn::BOOST_LOOP && !self.stick_tilted(RUN_TILT) {
+        let broken = self.stats.is_stamina_broken();
+        let exhausted = self.stamina <= 0.0 && !broken;
+        if exhausted {
+            self.stats
+                .start_stamina_break(-1.0, &mut self.stamina, self.max_stamina);
+        }
+        let looping = self.cur_action() == cmn::BOOST_LOOP;
+        if exhausted || (looping && (broken || !self.stick_tilted(RUN_TILT))) {
             self.boost_dash_ground_if_low();
             self.play(cmn::BOOST_STOP);
+        }
+        if self.cur_action() == cmn::BOOST_LOOP {
+            self.stats
+                .drain_stamina(&mut self.stamina, BOOST_STAMINA_PER_FRAME);
         }
         self.boost_dash_steer();
         if !(self.is_step_action() && self.super_chord_held()) {
@@ -2945,7 +3166,7 @@ impl Fighter {
         } else if self.damage.last_bdm_flags & hit_flags::NO_BOUNCE != 0 {
             idx += 4;
         }
-        if self.stats.ko && self.perks.gets_up {
+        if self.gets_up() {
             idx += 6;
         }
         let bac_id = TABLE[idx];
@@ -2957,7 +3178,7 @@ impl Fighter {
     }
 
     fn down_update(&mut self, dt: f32) -> Option<MobStateId> {
-        if self.stats.ko && !self.perks.gets_up {
+        if self.stats.ko && !self.gets_up() {
             return Some(MobStateId::Dead);
         }
         if let Some(next) = self.check_cancel_transition() {
@@ -2993,12 +3214,18 @@ impl Fighter {
             return Some(next);
         }
         if self.mob_action.is_current_anim_finished() {
-            // `MobExBehaviorDefault::vf09` (0x1400be0f0): `Stun` in training mode.
-            if self.stats.ko && self.perks.gets_up {
+            if self.gets_up() {
                 self.revive();
-                return Some(MobStateId::Stun);
+                // `MobExBehaviorDefault::vf09` (0x1400be0f0).
+                return Some(if self.perks.gets_up {
+                    MobStateId::Stun
+                } else {
+                    MobStateId::Recovery
+                });
             }
-            if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK {
+            if self.damage.last_bdm_type == damage_type::HEAVY_STAMINA_BREAK
+                || self.statuses.is_stunned()
+            {
                 return Some(MobStateId::Stun);
             }
             return Some(self.check_movement_or_idle());
@@ -3234,12 +3461,7 @@ impl Fighter {
     // Stun (MobShareStateStun.cpp: 0x140136e20 / 0x140136ed0) -------------
 
     fn stun_enter(&mut self) {
-        let frames = if self.damage.last_bdm_status_time > 0.0 {
-            self.damage.last_bdm_status_time * TICK_RATE_HZ
-        } else {
-            90.0
-        };
-        self.damage.stun_duration_frames = frames;
+        self.damage.stun_duration_frames = self.statuses.stun_frames();
         let bac_id = pick(cmn::STUN_START, self.in_air());
         self.play_or_finish(bac_id);
     }
@@ -3272,6 +3494,28 @@ impl Fighter {
         None
     }
 
+    // Recovery (MobShareStateRecovery.cpp: 0x140131c00 / 0x140131c60) -----
+
+    fn recovery_update(&mut self, dt: f32) -> Option<MobStateId> {
+        let air = self.in_air();
+        let [start, rest, end] =
+            [cmn::REST_START, cmn::REST_LOOP, cmn::REST_END].map(|pair| pick(pair, air));
+        let cur = self.cur_action();
+        let is_over = self.mob_action.is_current_anim_finished();
+        if cur == end {
+            return is_over.then(|| self.check_movement_or_idle());
+        } else if cur == start && is_over {
+            self.play_or_finish(rest);
+        } else if cur == rest && self.state.timer * TICK_RATE_HZ >= REST_FRAMES {
+            self.play_or_finish(end);
+        } else if cur != start && cur != rest {
+            // It went from the ground to the air, or back.
+            return Some(self.check_movement_or_idle());
+        }
+        self.state.timer += dt;
+        None
+    }
+
     // Dead (MobShareStateDead.cpp: 0x140128fe0) ---------------------------
 
     fn dead_enter(&mut self) {
@@ -3286,12 +3530,18 @@ impl Fighter {
     pub(crate) fn keep_off_floor(&mut self) {
         // Within ground contact, so that free movement lands.
         const HOVER: f32 = GROUND_CONTACT - 0.001;
-        if self.state.id == MobStateId::Run
+        /// How high the user of Power Pole Pro is.
+        const ON_POLE: f32 = 0.8;
+        let is_on_pole = self.is_on_pole();
+        self.airborne |= is_on_pole;
+        let hover = if is_on_pole { ON_POLE } else { HOVER };
+        if (self.state.id == MobStateId::Run || is_on_pole)
             && self.in_air()
+            && !self.no_footing
             && self.velocity.y <= 0.0
-            && self.altitude() < HOVER
+            && self.altitude() < hover
         {
-            self.position.y = self.floor + FIGHTER_HALF_HEIGHT + HOVER;
+            self.position.y = self.floor + FIGHTER_HALF_HEIGHT + hover;
         }
     }
 }
@@ -3343,6 +3593,151 @@ mod tests {
         for _ in 0..n {
             tick(f, buttons, stick_y, None);
         }
+    }
+
+    /// A level floor of this layer and material.
+    fn floor_of(layer: u32, material: u32) -> Terrain {
+        let quad = crate::stage_mesh::tests::quad(
+            Vec3::new(-50.0, 0.0, -50.0),
+            Vec3::Z * 100.0,
+            Vec3::X * 100.0,
+        );
+        let quad = quad.map(|t| (t, layer, material));
+        Terrain::Mesh(crate::stage_mesh::StageMesh::with_materials(quad).unwrap())
+    }
+
+    #[test]
+    fn hovers_on_an_invisible_floor() {
+        use toki_formats::collision::layer;
+        let run = |floor: &Terrain, buttons: &[(usize, u32, i8)]| {
+            let mut f = fighter();
+            f.facing = Vec3::Z;
+            for &(n, buttons, stick_y) in buttons {
+                for _ in 0..n {
+                    let input = PlayerInput {
+                        buttons,
+                        stick_y,
+                        ..Default::default()
+                    };
+                    f.update_command(&input, None);
+                    let from = f.position;
+                    f.apply_input(&input, FIXED_DT);
+                    f.constrain(from, floor, 1000.0, 100.0);
+                }
+            }
+            f
+        };
+        let (rock, void) = (
+            floor_of(layer::GROUND, 4),
+            floor_of(layer::INVISIBLE_WALL, 16),
+        );
+        let idle = &[(20, 0, 0)][..];
+        let up_and_down = &[
+            (60, btn::JUMP | btn::ASCEND, 0),
+            (240, btn::DESCEND, 0),
+            (60, 0, 0),
+        ][..];
+        let forward = &[(20, 0, 0), (30, 0, 127)][..];
+        for (inputs, on_foot, hovering) in [
+            (idle, cmn::IDLE_GROUND, cmn::IDLE_AIR),
+            (up_and_down, cmn::IDLE_GROUND, cmn::IDLE_AIR),
+            (forward, cmn::MOVE_GROUND, cmn::MOVE_AIR),
+        ] {
+            let f = run(&rock, inputs);
+            assert_eq!((f.cur_action(), f.in_air()), (on_foot, false));
+            let f = run(&void, inputs);
+            assert_eq!((f.cur_action(), f.in_air()), (hovering, true));
+            assert!(f.altitude() <= GROUND_CONTACT, "it touches the floor");
+        }
+        // Up from there is a rise, not a jump.
+        let f = run(&void, &[(20, 0, 0), (3, btn::JUMP | btn::ASCEND, 0)]);
+        assert_eq!(f.state.id, MobStateId::Rise);
+    }
+
+    /// The World Tournament Stage: a ring with its top at 0 in grass at -1.5.
+    #[test]
+    fn floats_over_the_grass_around_a_ring() {
+        use crate::stage_mesh::{StageMesh, tests::quad};
+        use toki_formats::collision::layer;
+        let square = |half: f32, y: f32, material| {
+            let corner = Vec3::new(-half, y, -half);
+            quad(corner, Vec3::Z * 2.0 * half, Vec3::X * 2.0 * half)
+                .map(|t| (t, layer::GROUND, material))
+        };
+        let stage = |ring_out| {
+            let parts = square(17.5, 0.0, 3)
+                .into_iter()
+                .chain(square(42.0, -1.5, 1));
+            Terrain::Mesh(
+                StageMesh::with_materials(parts)
+                    .unwrap()
+                    .with_ring_out(ring_out),
+            )
+        };
+        let run = |stage: &Terrain, ticks: &[(usize, i8)]| {
+            let mut f = fighter();
+            f.facing = Vec3::Z;
+            f.position.z = 16.0;
+            for &(n, stick_y) in ticks {
+                for _ in 0..n {
+                    let input = PlayerInput {
+                        stick_y,
+                        ..Default::default()
+                    };
+                    f.update_command(&input, None);
+                    let from = f.position;
+                    f.apply_input(&input, FIXED_DT);
+                    f.constrain(from, stage, 1000.0, 100.0);
+                }
+            }
+            f
+        };
+        let f = run(&stage(true), &[(20, 0)]);
+        assert_eq!((f.cur_action(), f.in_air()), (cmn::IDLE_GROUND, false));
+        assert_eq!(f.feet().y, 0.0, "on the ring");
+
+        // Off the ring and then down as far as it goes.
+        let settle = |stage: &Terrain| {
+            let mut f = run(stage, &[(60, 127), (30, 0)]);
+            assert!(f.feet().z > 18.0, "{}", f.position);
+            for _ in 0..240 {
+                let from = f.position;
+                let input = PlayerInput {
+                    buttons: btn::DESCEND,
+                    ..Default::default()
+                };
+                f.update_command(&input, None);
+                f.apply_input(&input, FIXED_DT);
+                f.constrain(from, stage, 1000.0, 100.0);
+            }
+            for _ in 0..60 {
+                let from = f.position;
+                f.update_command(&PlayerInput::default(), None);
+                f.apply_input(&PlayerInput::default(), FIXED_DT);
+                f.constrain(from, stage, 1000.0, 100.0);
+            }
+            f
+        };
+        let f = settle(&stage(true));
+        assert_eq!((f.cur_action(), f.in_air()), (cmn::IDLE_AIR, true));
+        assert!((-1.0..-0.8).contains(&f.feet().y), "{}", f.feet().y);
+        assert!(stage(true).is_out_of_ring(f.feet(), f.body));
+        let f = settle(&stage(false));
+        assert_eq!((f.cur_action(), f.in_air()), (cmn::IDLE_GROUND, false));
+        assert_eq!(f.feet().y, -1.5, "other stages have no such rule");
+    }
+
+    #[test]
+    fn lies_and_gets_up_afloat_on_an_invisible_floor() {
+        let mut f = fighter();
+        f.no_footing = true;
+        f.damage.posture = 1;
+        // The landing puts it on the ground for the moment.
+        f.set_grounded();
+        f.change_state(MobStateId::Down);
+        assert_eq!((f.cur_action(), f.in_air()), (0xc8, true));
+        f.change_state(MobStateId::Wakeup);
+        assert_eq!(f.cur_action(), 0xca);
     }
 
     #[test]
@@ -3560,8 +3955,12 @@ mod tests {
             hit_by_skill: false,
             shot_near: false,
             shot_caught: false,
+            shot_met_ground: false,
+            blow_caught: false,
+            can_answer: false,
             shot_live: false,
             ki_blast_ready: false,
+            form: FormContext::default(),
         };
         let (touching, near, far) = (at(1.0), at(3.0), at(30.0));
         assert!(activator_conditions_allow(0, &far));
@@ -3601,6 +4000,20 @@ mod tests {
         for bit in [0x200, 0x20000, 0x1000000, 0x8] {
             assert!(activator_conditions_allow(bit, &shot_ctx));
         }
+        // Counters.
+        let mut counter_ctx = at(3.0);
+        for bit in [0x1000, 0x10000] {
+            assert!(!activator_conditions_allow(bit, &counter_ctx));
+        }
+        counter_ctx.can_answer = true;
+        counter_ctx.blow_caught = true;
+        for bit in [0x1000, 0x10000] {
+            assert!(activator_conditions_allow(bit, &counter_ctx));
+        }
+        let mut ground_ctx = at(3.0);
+        assert!(!activator_conditions_allow(0x200000, &ground_ctx));
+        ground_ctx.shot_met_ground = true;
+        assert!(activator_conditions_allow(0x200000, &ground_ctx));
         let mut blk_ctx = at(3.0);
         blk_ctx.hit_guarded = true;
         assert!(!activator_conditions_allow(0x8, &blk_ctx));
@@ -3646,6 +4059,59 @@ mod tests {
         ticks(&mut f, 1, btn::BOOST, 0);
         assert_eq!(f.cur_action(), cmn::BOOST_STOP);
         assert!(!f.has_boost_aura(), "it ends as the stop begins");
+    }
+
+    #[test]
+    fn a_broken_fighter_neither_steps_nor_dashes() {
+        let broken = || {
+            let mut f = fighter();
+            ticks(&mut f, 2, 0, 0);
+            f.stats
+                .start_stamina_break(-1.0, &mut f.stamina, f.max_stamina);
+            f
+        };
+        // A tap, a hold, and boost held before the stick tilts, which goes
+        // through the cancel windows.
+        for (first, stick) in [(btn::BOOST, 127), (0, 127), (btn::BOOST, 0)] {
+            let mut f = broken();
+            ticks(&mut f, 3, first, stick);
+            for _ in 0..20 {
+                ticks(&mut f, 1, btn::BOOST, 127);
+                assert_ne!(f.state.id, MobStateId::BoostDash);
+            }
+            ticks(&mut f, 1, 0, 127);
+            assert_eq!(f.state.id, MobStateId::Run, "it can still run");
+        }
+        // It can again once the break is over.
+        let mut f = broken();
+        f.stats.stamina_break_frames = 1.0;
+        ticks(&mut f, 2, 0, 0);
+        ticks(&mut f, 3, btn::BOOST, 127);
+        assert_eq!(f.state.id, MobStateId::BoostDash);
+    }
+
+    #[test]
+    fn a_boost_dash_takes_stamina_until_it_breaks() {
+        let mut f = fighter();
+        ticks(&mut f, 2, 0, 0);
+        ticks(&mut f, 20, btn::BOOST, 127);
+        assert_eq!(f.cur_action(), cmn::BOOST_LOOP);
+        let before = f.stamina;
+        ticks(&mut f, 10, btn::BOOST, 127);
+        assert!((before - f.stamina - 10.0 * BOOST_STAMINA_PER_FRAME).abs() < 1e-3);
+        f.stamina = BOOST_STAMINA_PER_FRAME;
+        ticks(&mut f, 2, btn::BOOST, 127);
+        assert!(f.stats.is_stamina_broken());
+        assert_eq!(f.cur_action(), cmn::BOOST_STOP);
+
+        // A break from elsewhere stops the dash too.
+        let mut f = fighter();
+        ticks(&mut f, 2, 0, 0);
+        ticks(&mut f, 20, btn::BOOST, 127);
+        f.stats
+            .start_stamina_break(-1.0, &mut f.stamina, f.max_stamina);
+        ticks(&mut f, 1, btn::BOOST, 127);
+        assert_eq!(f.cur_action(), cmn::BOOST_STOP);
     }
 
     #[test]

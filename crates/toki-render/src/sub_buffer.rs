@@ -29,6 +29,9 @@ use crate::post::SCENE_FORMAT;
 
 /// `ToonFlags` bitmask constants (`Chara::SetSubBufferFlags`, `Chara.cpp` `0x1402895e0`).
 pub mod toon_flags {
+    /// The shader recolours the toon ramp with `g_vColor7_PS` to `g_vColor11_PS`, which leave it
+    /// as it is where nobody chose colours (`ModelResourceBase::SetDefaultToonFlags`).
+    pub const FLAG_CUSTOM_COLOR: u32 = 1 << 0;
     /// Translucent sub-buffer mode (`CharaAttach::BuildMaterialGroups` routes to `GROUP_SUB_COLOR`).
     pub const FLAG_TRANSLUCENT: u32 = 1 << 3;
     /// Screen-space scanline pixel discard (`g_vParam9_PS` / `g_vParam10_PS`).
@@ -44,7 +47,7 @@ pub mod toon_flags {
     pub const TYPE_TRANSLUCENT: u32 = FLAG_TRANSLUCENT | FLAG_TINT_DESAT | FLAG_FRESNEL;
     /// `Chara::SetSubBufferFlags` (`type == 2`): `0x73`.
     pub const TYPE_SCANLINE: u32 =
-        (1 << 0) | (1 << 1) | FLAG_SCANLINE_DISCARD | FLAG_TINT_DESAT | FLAG_FRESNEL;
+        FLAG_CUSTOM_COLOR | (1 << 1) | FLAG_SCANLINE_DISCARD | FLAG_TINT_DESAT | FLAG_FRESNEL;
     /// `Chara::SetSubBufferFlags` (`type == 3`): `0xF3`.
     pub const TYPE_SCANLINE_STRIPE: u32 = TYPE_SCANLINE | FLAG_STRIPE_DIM;
 }

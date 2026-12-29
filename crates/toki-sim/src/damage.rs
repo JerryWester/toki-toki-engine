@@ -23,10 +23,12 @@ use toki_formats::chara_stats::HitRates;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
-use crate::hit::HitResult;
+use crate::hit::{HitResult, SpecialHit};
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
+use crate::status::immune;
+use crate::super_soul::SoulHit;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, DEFAULT_SEED, FIXED_DT, math};
 
@@ -38,6 +40,11 @@ pub mod invuln_type {
     pub const SUPER_ARMOR: i16 = 2;
     /// Neither damage nor reaction nor ki.
     pub const UNBREAKABLE_ARMOR: i16 = 3;
+    /// Counters: as above, but only against the kind of hit (blow or shot)
+    /// that the next command answers, and without effects or sounds.
+    pub const COUNTER: i16 = 6;
+    /// The same without hitstop.
+    pub const COUNTER_NO_STOP: i16 = 7;
     /// Loses stamina instead of health, until it breaks.
     pub const STAMINA_ARMOR: i16 = 5;
     /// Takes every hit without damage or reaction.
@@ -88,6 +95,11 @@ pub struct ResolvedHit {
     pub super_armored: bool,
     pub ko: bool,
     pub next_state: Option<MobStateId>,
+    /// What landed, unless guarded.
+    pub special: Option<SpecialHit>,
+    /// Slot of the attacker's skill, guarded or not, or -1 if it is none or
+    /// does not count for Super Souls.
+    pub skill_slot: i32,
 }
 
 impl Checksum for ResolvedHit {
@@ -104,6 +116,8 @@ impl Checksum for ResolvedHit {
             super_armored,
             ko,
             next_state,
+            special,
+            skill_slot,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -116,6 +130,8 @@ impl Checksum for ResolvedHit {
         super_armored.checksum(h);
         ko.checksum(h);
         next_state.checksum(h);
+        special.map_or(0, |s| s as u32).checksum(h);
+        skill_slot.checksum(h);
     }
 }
 
@@ -139,8 +155,17 @@ pub struct DamageState {
     pub hit_landed: bool,
     /// `Mob +0x54 & 0x20000`: attacker's current action was guarded/blocked.
     pub hit_guarded: bool,
-    /// `Mob +0x54 & 0x100`: cancel lockout (e.g. Just Guard attacker stagger).
+    /// `Mob +0x54 & 0x80000`: the current action's armour held off a hit.
+    pub hit_held_off: bool,
+    /// `Mob +0x54 & 0x20000000`: that hit was a blow. For shots see
+    /// [`crate::shot::Shooting::caught`].
+    pub blow_caught: bool,
+    /// `Mob +0x54 & 0x100`: a blow of this action was just guarded, so it
+    /// neither hits nor goes on into another attack. The next action ends it.
     pub cancel_locked: bool,
+    /// `Mob +0x60 & 0x100000`: a shot of this action was just guarded, which
+    /// closes the cancel windows with flag 0x40000. The next action ends it.
+    pub shot_just_guarded: bool,
 
     // Push physics (`Mob +0x54 & 0x4000`, standing hitstun / guard / JG push)
     pub push_active: bool,
@@ -177,6 +202,8 @@ pub struct DamageState {
     pub last_bdm_launch: Vec3,
     pub last_bdm_gravity: f32,
     pub last_bdm_status_time: f32,
+    /// `Mob +0x1df4` (`BDM +0x60`).
+    pub last_bdm_mash: f32,
     /// `Mob::m_hitSteer1dce * 0.01` (`BDM +0x3A`).
     pub last_bdm_steer_weight: f32,
     /// `Mob::m_hitTime1de2` (`BDM +0x4E`): frames of the flight that must be free of walls.
@@ -215,6 +242,8 @@ pub struct DamageState {
     pub float_back_hit: bool,
     /// `MobShareStateStun::m_stunDurationFixed28` in 60 Hz frames.
     pub stun_duration_frames: f32,
+    /// `Mob +0x2720`: the last hit was a blow, neither of a skill nor a shot.
+    pub last_was_blow: bool,
     /// Per-fighter RNG (`Mob +0x90`) used by damage BAC selection.
     pub rng: EmRandom,
 }
@@ -230,7 +259,10 @@ impl DamageState {
             guard_time: 0.0,
             hit_landed: false,
             hit_guarded: false,
+            hit_held_off: false,
+            blow_caught: false,
             cancel_locked: false,
+            shot_just_guarded: false,
             push_active: false,
             push_vel: Vec3::ZERO,
             push_decay: 1.0,
@@ -252,6 +284,7 @@ impl DamageState {
             last_bdm_launch: Vec3::ZERO,
             last_bdm_gravity: 0.0,
             last_bdm_status_time: 0.0,
+            last_bdm_mash: 0.0,
             last_bdm_steer_weight: 0.0,
             last_bdm_flight_frames: 0.0,
             ignored_code: -1,
@@ -273,6 +306,7 @@ impl DamageState {
             float_delayed: false,
             float_back_hit: false,
             stun_duration_frames: 90.0,
+            last_was_blow: false,
             rng: EmRandom::new(DEFAULT_SEED ^ fighter_id.wrapping_mul(0x9e37_79b9)),
         }
     }
@@ -365,7 +399,10 @@ impl Checksum for DamageState {
             guard_time,
             hit_landed,
             hit_guarded,
+            hit_held_off,
+            blow_caught,
             cancel_locked,
+            shot_just_guarded,
             push_active,
             push_vel,
             push_decay,
@@ -387,6 +424,7 @@ impl Checksum for DamageState {
             last_bdm_launch,
             last_bdm_gravity,
             last_bdm_status_time,
+            last_bdm_mash,
             last_bdm_steer_weight,
             last_bdm_flight_frames,
             ignored_code,
@@ -408,6 +446,9 @@ impl Checksum for DamageState {
             float_delayed,
             float_back_hit,
             stun_duration_frames,
+            // Follows from the hits, which are part of the checksum.
+            // Recordings made before it existed still match.
+            last_was_blow: _,
             rng,
         } = self;
         hitstop_frames.checksum(h);
@@ -418,7 +459,10 @@ impl Checksum for DamageState {
         guard_time.checksum(h);
         hit_landed.checksum(h);
         hit_guarded.checksum(h);
+        hit_held_off.checksum(h);
+        blow_caught.checksum(h);
         cancel_locked.checksum(h);
+        shot_just_guarded.checksum(h);
         push_active.checksum(h);
         push_vel.checksum(h);
         push_decay.checksum(h);
@@ -440,6 +484,10 @@ impl Checksum for DamageState {
         last_bdm_launch.checksum(h);
         last_bdm_gravity.checksum(h);
         last_bdm_status_time.checksum(h);
+        // Recordings made before status effects existed still match.
+        if *last_bdm_mash != 0.0 {
+            last_bdm_mash.checksum(h);
+        }
         last_bdm_steer_weight.checksum(h);
         last_bdm_flight_frames.checksum(h);
         ignored_code.checksum(h);
@@ -561,6 +609,17 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
             MobStateId::KuzureDown
         }
     };
+    let immunity = match code {
+        damage_type::BLIND => immune::BLIND,
+        damage_type::SHOCK => immune::SHOCK,
+        damage_type::SLEEP => immune::SLEEP,
+        damage_type::PARALYSIS => immune::PARALYSIS,
+        damage_type::STOP => immune::STOP,
+        _ => 0,
+    };
+    if victim.statuses.is_immune(immunity) {
+        return victim.stats.ko.then(ko_state);
+    }
     match code {
         damage_type::NONE | damage_type::NO_REACTION_1D | 0x20..=0x22 => {
             victim.stats.ko.then(ko_state)
@@ -594,16 +653,22 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
         | damage_type::BLOW_C
         | damage_type::BLOW_D => Some(MobStateId::BlowDown),
         damage_type::SPIN_DOWN => Some(MobStateId::SpinDown),
-        // Stand-in for the state 0x25.
-        damage_type::LARGE_SHOT => Some(MobStateId::BlowDown),
+        damage_type::LARGE_SHOT => Some(MobStateId::LargeShotDamage),
         damage_type::KUZURE_DOWN => Some(if victim.stats.ko {
             ko_state()
         } else {
             MobStateId::KuzureDown
         }),
-        // Stands in for the states 0x27 to 0x2c.
-        0x0C | 0x0E..=0x11 | 0x1F => Some(MobStateId::Stun),
-        // The states of 0x0d, 0x12, 0x13, 0x16, 0x17 and 0x1e are not there yet.
+        damage_type::BLIND => Some(MobStateId::Taiyou),
+        damage_type::SQUASH => Some(MobStateId::SquashDown),
+        damage_type::SHOCK => Some(MobStateId::ShockDamage),
+        damage_type::SLEEP => Some(MobStateId::SleepDamage),
+        damage_type::PARALYSIS => Some(MobStateId::ParalysisDamage),
+        damage_type::STOP => Some(MobStateId::StopDamage),
+        damage_type::TIME_STOP => Some(MobStateId::TimeStopDamage),
+        damage_type::REACTION => Some(MobStateId::CmnReaction),
+        // No hit has 0x13. The states of 0x16, 0x17 and 0x1e, which only missions use, are not
+        // there.
         _ => victim.stats.ko.then(ko_state),
     }
 }
@@ -681,6 +746,8 @@ pub fn calc_throw_velocity(
         && velocity.normalize_or_zero().y.abs() <= 0.5
     {
         let from = victim.feet() + Vec3::Y * 0.25;
+        // Throws look further ahead where they could leave the ring.
+        let ahead = pull_time * if terrain.has_ring_out() { 1.3 } else { 1.0 };
         let mut best_dist_sq = -1.0f32;
         let mut best_vel = velocity;
         for &deg in &THROW_ANGLES_DEG {
@@ -692,7 +759,7 @@ pub fn calc_throw_velocity(
                 velocity.y,
                 -s * velocity.x + c * velocity.z,
             );
-            let to = from + turned * pull_time;
+            let to = from + turned * ahead;
             let (dist_sq, blocked) = if let Some(hit) = terrain.cast_sphere(from, to, 0.05) {
                 if hit.normal.y <= -0.9 && velocity.normalize_or_zero().y.abs() < 0.5 {
                     velocity.y = -velocity.y.abs();
@@ -741,7 +808,7 @@ struct TakenHit {
 
 /// `Mob::Func0DF7B0` (`0x1400df7b0`): what the armour of the victim's action (BAC type `0x03`)
 /// makes of a hit. The kinds that answer shots (0x16 to 0x18) and those of giants are left out.
-fn apply_armor(victim: &Fighter, flags: u32, hit: &mut TakenHit) {
+fn apply_armor(victim: &Fighter, flags: u32, is_shot: bool, hit: &mut TakenHit) {
     use invuln_type::*;
     if matches!(hit.code, 0x16 | 0x17 | 0x18 | 0x1C | 0x1E) {
         return;
@@ -756,6 +823,20 @@ fn apply_armor(victim: &Fighter, flags: u32, hit: &mut TakenHit) {
         hit.armored = true;
         hit.clears_recoverable = true;
         return;
+    }
+    if matches!(kind, COUNTER | COUNTER_NO_STOP)
+        && let Some(next) = victim.command.next_entry()
+    {
+        const ANSWERS_BLOWS: u32 = 0x10000;
+        const ANSWERS_SHOTS: u32 = 0x20000;
+        let other_kind = if is_shot {
+            ANSWERS_BLOWS
+        } else {
+            ANSWERS_SHOTS
+        };
+        if next.cancel_flags & other_kind != 0 {
+            return;
+        }
     }
     if flags & hit_flags::BREAKS_ARMOR != 0
         && matches!(
@@ -814,15 +895,26 @@ fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> 
 impl Fighter {
     /// `Mob::IsInvincible` (`0x1400e2d50`): ignores incoming hits while
     /// post-hit/wakeup/Just-Guard i-frames or BAC Type `0x03 == 0` are active,
-    /// or while already in `Dead`.
+    /// or while already in `Dead`, and while it recovers from being revived. Nothing hits a fighter in a clash either
+    /// (`Mob::IgnoresHit`, `0x1400e2e10`).
     pub fn is_invincible(&self) -> bool {
-        self.state.id == MobStateId::Dead
+        use MobStateId::{Dead, Dokabaki, Recovery};
+        matches!(self.state.id, Dead | Dokabaki | Recovery)
             || self.damage.invincible_frames > 0.0
+            || self.statuses.is_candy()
             || self.armor() == Some(invuln_type::FULL)
     }
 
-    /// Whether a hit of this kind without damage or flags gets past the armour.
-    pub(crate) fn reacts_to(&self, code: u16) -> bool {
+    /// Whether the action is a counter that waits for a hit.
+    pub fn is_countering(&self) -> bool {
+        matches!(
+            self.armor(),
+            Some(invuln_type::COUNTER | invuln_type::COUNTER_NO_STOP)
+        )
+    }
+
+    /// Whether a blow of this kind with these flags of its BDM entry gets past the armour.
+    pub(crate) fn reacts_to(&self, code: u16, flags: u32) -> bool {
         let mut hit = TakenHit {
             code,
             damage: 0.0,
@@ -830,7 +922,7 @@ impl Fighter {
             armored: false,
             clears_recoverable: true,
         };
-        apply_armor(self, 0, &mut hit);
+        apply_armor(self, flags, false, &mut hit);
         !hit.armored
     }
 
@@ -888,11 +980,6 @@ impl Fighter {
         } else if self.state.id != MobStateId::Guard {
             self.damage.guard_time = 0.0;
         }
-
-        // Release Just Guard cancel lockout once the rate override ends.
-        if self.damage.cancel_locked && !self.mob_action.has_rate_override() {
-            self.damage.cancel_locked = false;
-        }
     }
 
     /// Passive stamina regen or stamina-break recovery (`Mob::Func0EA5A0`),
@@ -917,7 +1004,7 @@ impl Fighter {
 
     /// Whether passive stamina regeneration runs this tick (`Mob::Func0EA5A0`).
     fn can_regen_stamina(&self) -> bool {
-        if self.stats.ko || self.state.id.is_guard_state() {
+        if self.stats.ko || self.state.id.is_guard_state() || self.form_stops_recovery() {
             return false;
         }
         if matches!(
@@ -1013,8 +1100,9 @@ impl BattleWorld {
                 let Some(sub) = self.resolve_sub_entry(hit, victim_idx) else {
                     continue;
                 };
-                // A grab that took nobody does nothing.
-                if sub.damage_type == damage_type::GRAB {
+                if sub.damage_type == damage_type::GRAB
+                    && !self.fighters[victim_idx].is_countering()
+                {
                     continue;
                 }
                 let victim = &mut self.fighters[victim_idx];
@@ -1022,7 +1110,7 @@ impl BattleWorld {
                 if !victim.in_air() && victim.stats.ko && sub.damage_type <= damage_type::NORMAL {
                     continue;
                 }
-                if victim.damage.ignores(sub.damage_type) {
+                if !hit.by_itself && victim.damage.ignores(sub.damage_type) {
                     continue;
                 }
                 let mut taken = TakenHit {
@@ -1032,7 +1120,18 @@ impl BattleWorld {
                     armored: false,
                     clears_recoverable,
                 };
-                apply_armor(&self.fighters[victim_idx], sub.flags, &mut taken);
+                if !hit.by_itself {
+                    apply_armor(
+                        &self.fighters[victim_idx],
+                        sub.flags,
+                        hit.shot.is_some(),
+                        &mut taken,
+                    );
+                }
+                // A grab that took nobody does nothing, unless a counter caught it.
+                if sub.damage_type == damage_type::GRAB && !taken.armored {
+                    continue;
+                }
                 clears_recoverable = taken.clears_recoverable;
                 if best.is_none_or(|(_, _, b)| {
                     b.code == damage_type::NO_REACTION_1D || b.code < taken.code
@@ -1048,6 +1147,15 @@ impl BattleWorld {
                 continue;
             };
             taken.clears_recoverable = clears_recoverable;
+            let is_blow = hit.shot.is_none() && !hit.by_itself;
+            if is_blow && self.fighters[victim_idx].dodges_blows() {
+                let second = self.rng.next_u32() & 1 != 0;
+                let victim = &mut self.fighters[victim_idx];
+                victim.damage.hit_dir = hit.direction;
+                victim.stats.last_attacker = Some(hit.attacker);
+                victim.dodge(second);
+                continue;
+            }
             let resolved = self.apply_hit_to_victim(hit, sub, taken);
             if let Some(hit) = &hit.shot
                 && let Some(shot) = self.shots.iter_mut().find(|s| s.id == hit.id)
@@ -1069,15 +1177,26 @@ impl BattleWorld {
 
     /// The damage of a hit. It stays that of the first entry when another table replaces it.
     fn provisional_damage(&self, hit: &HitResult, victim_idx: usize) -> Option<f32> {
+        if hit.by_itself {
+            // Without an attacker there is no attack value.
+            return Some(0.0);
+        }
         let sub = self.first_sub_entry(hit)?;
         let raw = Self::raw_hit_amount(hit, &sub, hit.bdm_state as usize);
-        Some(Self::compute_hit_damage(
-            self.fighters.get(hit.attacker)?,
+        let attacker = self.fighters.get(hit.attacker)?;
+        let damage = Self::compute_hit_damage(
+            attacker,
             self.fighters.get(victim_idx)?,
             raw,
             hit.skill_slot,
             hit.shot.as_ref().map(|s| s.attack),
-        ))
+        );
+        let what = SoulHit {
+            slot: hit.skill_slot,
+            is_charged: hit.special == Some(SpecialHit::ChargedKiBlast),
+            is_guarded: hit.bdm_state as usize == state_index::GUARD,
+        };
+        Some(damage * self.soul_damage_rate(hit.attacker, victim_idx, what))
     }
 
     /// The BDM version that counts for `hit`: another table of the file takes over for the last
@@ -1144,7 +1263,8 @@ impl BattleWorld {
             Some(value) => (value, skill_rate),
             None => (attacker.blow_attack(skill_slot), skill_rate),
         };
-        calc_damage(value, raw, victim.stats.defense) * rate
+        // Some Super Souls take off more than there is.
+        (calc_damage(value, raw, victim.stats.defense) * rate).max(0.0)
     }
 
     fn apply_hit_to_victim(
@@ -1188,6 +1308,7 @@ impl BattleWorld {
             v.damage.last_bdm_launch = Vec3::from(sub.launch);
             v.damage.last_bdm_gravity = sub.launch_accel_y;
             v.damage.last_bdm_status_time = sub.status_time;
+            v.damage.last_bdm_mash = sub.mash;
             v.damage.last_bdm_flight_frames = f32::from(sub.knockback_delay());
             v.damage.last_bdm_steer_weight = f32::from(sub.throw_steer_weight()) * 0.01;
             if code != damage_type::NONE {
@@ -1197,7 +1318,8 @@ impl BattleWorld {
                 v.damage.ground_bounce_lock = f32::from(sub.ground_bounce_lock());
                 v.damage.vanish_lock = f32::from(sub.vanish_lock());
             }
-            v.stats.last_attacker = Some(attacker_idx);
+            v.damage.note_blow(hit.skill_slot, hit.shot.is_some());
+            v.stats.last_attacker = (!hit.by_itself).then_some(attacker_idx);
         }
 
         // Just Guard: a guard hit in the first twelve frames of putting the guard up.
@@ -1220,9 +1342,8 @@ impl BattleWorld {
                 if sub.flags & hit_flags::SHARE_HP != 0 {
                     damage = (v.health - (1.0 - raw * 0.01) * v.max_health).max(0.0);
                 }
-                ko = v
-                    .stats
-                    .apply_damage(&mut v.health, damage, recover_rate, clears_recoverable);
+                ko = v.take_damage(damage, recover_rate, clears_recoverable);
+                v.soul_held_hit();
             }
         }
 
@@ -1252,8 +1373,11 @@ impl BattleWorld {
         // Attacker Ki gain (`Mob::vf75` line 8459: normal attacks only, skill_slot < 0).
         // Shots: unless their fighter is in a super or ultimate by now.
         let a = &mut self.fighters[attacker_idx];
-        a.shooting.links.push(hit.skill_slot);
+        if !hit.by_itself {
+            a.shooting.links.push(hit.skill_slot);
+        }
         let gains = match hit.shot {
+            _ if hit.by_itself => false,
             Some(_) => !(0..=5).contains(&a.mob_action.active_skill_slot()),
             None => hit.skill_slot < 0,
         };
@@ -1265,10 +1389,22 @@ impl BattleWorld {
         // What the attacker learns: its hit was held off, or it landed.
         let held_off =
             kind == state_index::GUARD || next_state == Some(MobStateId::DamageGuard) || armored;
-        if held_off {
+        if hit.by_itself {
+            // Nobody to learn it.
+        } else if held_off {
             self.fighters[attacker_idx].damage.hit_guarded = true;
         } else if code > 0 {
             self.fighters[attacker_idx].damage.hit_landed = true;
+        }
+
+        if armored && sub.flags & hit_flags::NO_COUNTER == 0 {
+            let v = &mut self.fighters[victim_idx];
+            v.damage.hit_held_off = true;
+            if hit.shot.is_some() {
+                v.shooting.caught = true;
+            } else {
+                v.damage.blow_caught = true;
+            }
         }
 
         if just_guards {
@@ -1277,7 +1413,10 @@ impl BattleWorld {
                     .damage
                     .raise_hitstop(f32::from(frames));
             }
-            return self.apply_just_guard(attacker_idx, victim_idx, hit.hit_id, bdm_entry_id);
+            return ResolvedHit {
+                skill_slot: hit.skill_slot,
+                ..self.apply_just_guard(hit, bdm_entry_id)
+            };
         }
 
         // The damage and the number of the hits of a combo.
@@ -1306,24 +1445,31 @@ impl BattleWorld {
                 next_state = Some(MobStateId::GuardBreak);
             }
         }
+        if next_state.is_some_and(|state| self.fighters[victim_idx].keeps_state(state, &sub)) {
+            next_state = None;
+        }
         let guard_broken = next_state == Some(MobStateId::GuardBreak);
         let guarded = held_off && !armored;
 
         // Hitstop & slow-motion (`Mob::vf75` & `Mob::vf76`).
-        if sub.hit_stop > 0 {
-            self.fighters[attacker_idx]
-                .damage
-                .raise_hitstop(f32::from(sub.hit_stop));
-        }
-        if sub.remote_time > 0 {
+        // A counter of kind 7 ends any instead, so that its answer comes at once.
+        let stops = invuln != Some(invuln_type::COUNTER_NO_STOP);
+        if stops {
+            if !hit.by_itself {
+                let attacker = &mut self.fighters[attacker_idx].damage;
+                attacker.raise_hitstop(f32::from(sub.hit_stop));
+                attacker.raise_slow(
+                    f32::from(sub.attacker_slow_frames()),
+                    sub.attacker_slow_rate(),
+                );
+            }
             self.fighters[victim_idx]
                 .damage
                 .raise_hitstop(f32::from(sub.remote_time));
+        } else {
+            self.fighters[attacker_idx].damage.hitstop_frames = 0.0;
+            self.fighters[attacker_idx].damage.clear_slow();
         }
-        self.fighters[attacker_idx].damage.raise_slow(
-            f32::from(sub.attacker_slow_frames()),
-            sub.attacker_slow_rate(),
-        );
 
         // Some hits make the victim lose its lock-on target (`Mob::vf76`).
         if sub.flags & hit_flags::CLEAR_LOCK != 0 {
@@ -1342,11 +1488,21 @@ impl BattleWorld {
                 terrain,
             );
         }
+        let can_be_candy = !matches!(invuln, Some(0x11..=0x13));
+        self.fighters[victim_idx].apply_hit_status(&sub, can_be_candy);
         // After the change of state, which ends the slow motion of earlier hits.
-        self.fighters[victim_idx]
-            .damage
-            .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
+        if stops {
+            self.fighters[victim_idx]
+                .damage
+                .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
+        } else {
+            self.fighters[victim_idx].damage.clear_slow();
+        }
 
+        let has_reaction = !matches!(
+            sub.damage_type,
+            damage_type::NONE | damage_type::NO_REACTION_1D
+        );
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
@@ -1359,28 +1515,31 @@ impl BattleWorld {
             super_armored: armored,
             ko,
             next_state,
+            // 0x14004f0e0.
+            special: hit
+                .special
+                .filter(|_| has_reaction && kind != state_index::GUARD),
+            skill_slot: if has_reaction { hit.skill_slot } else { -1 },
         }
     }
 
     /// `Mob::Func0E7460` + `Mob::Func0D9390` + `MobShareStateJustGuard`:
-    /// resolves a Just Guard on `victim_idx` against `attacker_idx`.
-    fn apply_just_guard(
-        &mut self,
-        attacker_idx: usize,
-        victim_idx: usize,
-        hit_id: u32,
-        bdm_entry_id: i32,
-    ) -> ResolvedHit {
+    /// resolves a Just Guard of the victim of `hit` against its attacker.
+    fn apply_just_guard(&mut self, hit: &HitResult, bdm_entry_id: i32) -> ResolvedHit {
+        let (attacker_idx, victim_idx) = (hit.attacker, hit.victim);
         let victim_pos = self.fighters[victim_idx].position;
         let attacker_pos = self.fighters[attacker_idx].position;
         let self_guards_again = self.fighters[victim_idx].state.id == MobStateId::JustGuard;
 
         // Attacker first (`Mob::Func0D9390`), unless an earlier one still slows it: slow for 30
         // frames, except in the moves 360 to 362, pushed back from up to 3 m, 100 stamina less.
+        // One that shot is spared all of it, and some armour keeps the stamina.
         let mut attacker_guard_broken = false;
         let a = &mut self.fighters[attacker_idx];
         if self_guards_again {
             // The defender is still in the state of the last one.
+        } else if hit.shot.is_some() {
+            a.damage.shot_just_guarded = true;
         } else if !(a.damage.cancel_locked && a.mob_action.has_rate_override()) {
             let rate = if matches!(a.mob_action.action_id(), 360..=362) {
                 1.0
@@ -1394,6 +1553,7 @@ impl BattleWorld {
                 a.damage.set_push(away.normalize_or_zero() * 0.5, 0.6);
             }
             if !a.stats.is_stamina_broken()
+                && !matches!(a.armor(), Some(0x11..=0x13))
                 && a.stats
                     .drain_stamina(&mut a.stamina, JUST_GUARD_ATTACKER_STAMINA_LOSS)
             {
@@ -1411,7 +1571,7 @@ impl BattleWorld {
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
-            hit_id,
+            hit_id: hit.hit_id,
             bdm_entry_id,
             damage: 0.0,
             guarded: true,
@@ -1420,6 +1580,8 @@ impl BattleWorld {
             super_armored: false,
             ko: false,
             next_state: Some(MobStateId::JustGuard),
+            special: None,
+            skill_slot: -1,
         }
     }
 }
@@ -1652,12 +1814,19 @@ pub(crate) mod tests {
             air_speed: 1.0,
             boost_speed: 1.0,
             boost_start_speed: 1.0,
+            revive_health: 30.0,
+            revive_energy: 1440.0,
+            revive_speed: 3.0,
             stamina_break: 8.0,
             buff_time: 1.0,
         };
         let setting = BattleSetting {
             max_stamina: 1500.0,
+            sleep_hit: 0,
             break_rate: 1.5,
+            slow: -0.2,
+            candy_seconds: 5.0,
+            poison: 0.15,
         };
         let bdm = build_bdm(64, |_, _, raw| {
             let normal = damage_type::NORMAL;
@@ -2060,6 +2229,93 @@ pub(crate) mod tests {
             attacker_broke,
             "Just Guard draining attacker's last 100 stamina should guard-break attacker"
         );
+    }
+
+    /// A fight in which the second fighter just guards what the first does.
+    fn just_guard_world() -> BattleWorld {
+        let bdm = build_bdm(64, |_, k, raw| {
+            let dt = if k == state_index::GUARD {
+                damage_type::GUARD
+            } else {
+                damage_type::NORMAL
+            };
+            write_sub(raw, dt, 500, 100, 0.2, 0.8, 3, 3, [0.0; 3], 0.0, 0x82);
+        });
+        combat_world(bdm, |_| {})
+    }
+
+    /// Attacks and has it just guarded, up to the tick of the hit.
+    fn attack_into_just_guard(w: &mut BattleWorld) {
+        w.fighters[0].enter_skill(20, &Default::default());
+        for tick in 0..25 {
+            let guard = if tick >= 2 { btn::GUARD } else { 0 };
+            w.step(&[PlayerInput::default(), held(guard)]);
+            if w.resolved_hits.iter().any(|r| r.just_guarded) {
+                return;
+            }
+        }
+        panic!("nothing was just guarded");
+    }
+
+    fn held(buttons: u32) -> PlayerInput {
+        PlayerInput {
+            buttons,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_just_guard_ends_the_attack_until_the_next_action() {
+        let mut w = just_guard_world();
+        attack_into_just_guard(&mut w);
+        let action = w.fighters[0].mob_action.starts();
+        let mut ticks = 0;
+        // Also past the slow motion, which ends sooner.
+        while w.fighters[0].mob_action.starts() == action {
+            assert!(w.fighters[0].damage.cancel_locked, "tick {ticks}");
+            let light = if ticks % 2 == 0 { btn::LIGHT } else { 0 };
+            w.step(&[held(light), PlayerInput::default()]);
+            assert!(w.hits.is_empty(), "the attack no longer hits");
+            ticks += 1;
+            assert!(ticks < 300);
+        }
+        assert!(ticks > JUST_GUARD_ATTACKER_SLOW_FRAMES as u32);
+        assert_ne!(w.fighters[0].mob_action.action_id(), 20);
+        assert!(!w.fighters[0].damage.cancel_locked);
+    }
+
+    #[test]
+    fn a_just_guarded_shot_costs_its_owner_nothing() {
+        let mut w = just_guard_world();
+        attack_into_just_guard(&mut w);
+        let blow = w.hits[0].clone();
+        let shot = |is_shot: bool| {
+            let mut w = just_guard_world();
+            w.fighters[0].enter_skill(20, &Default::default());
+            let hit = HitResult {
+                shot: is_shot.then(|| crate::hit::ShotHit {
+                    id: 1,
+                    bank: Arc::new(crate::shot::ShotBank {
+                        category: 0,
+                        number: 0,
+                        skill_id: 0,
+                        bsa: Default::default(),
+                        bdm: None,
+                    }),
+                    attack: 100.0,
+                }),
+                ..blow.clone()
+            };
+            let stamina = w.fighters[0].stamina;
+            let result = w.apply_just_guard(&hit, 0);
+            assert!(result.just_guarded);
+            assert_eq!(w.fighters[1].state.id, MobStateId::JustGuard);
+            let a = &w.fighters[0];
+            let is_slowed = a.mob_action.has_rate_override();
+            (stamina - a.stamina, a.damage.cancel_locked, is_slowed)
+        };
+        assert_eq!(shot(true), (0.0, false, false));
+        assert_eq!(shot(false), (JUST_GUARD_ATTACKER_STAMINA_LOSS, true, true));
     }
 
     #[test]
@@ -2467,8 +2723,8 @@ pub(crate) mod tests {
                 -0.02,
                 0x82,
             );
-            // Status time = 0.5s (30 frames stun loop).
-            raw[0x5C..0x60].copy_from_slice(&0.5f32.to_le_bytes());
+            raw[0x54..0x58].copy_from_slice(&0x1_0000u32.to_le_bytes());
+            raw[0x5C..0x60].copy_from_slice(&30f32.to_le_bytes());
         });
         let mut w = combat_world(bdm, |_| {});
         w.fighters[0].enter_skill(20, &Default::default());
@@ -2588,8 +2844,113 @@ pub(crate) mod tests {
             armored: false,
             clears_recoverable: true,
         };
-        apply_armor(victim, flags, &mut hit);
+        apply_armor(victim, flags, false, &mut hit);
         hit
+    }
+
+    /// A counter: fighter 1 plays action 10 with this armour, which a
+    /// command with these conditions follows (action 11), and is hit.
+    fn counter(kind: i16, conditions: u32, code: u16, flags: u32) -> (BattleWorld, ResolvedHit) {
+        let bdm = build_bdm(64, |_, _, raw| {
+            write_sub(raw, code, 500, 0, 0.0, 0.0, 9, 8, [0.0; 3], 0.0, flags);
+        });
+        let hdr = BacItemHeader {
+            start_time: 0,
+            duration: 30,
+            unk04: 0,
+            cond_flags: 0,
+        };
+        let mut w = combat_world(bdm, |bac| {
+            for t in &mut bac.entries[10].types {
+                if let BacTypeItems::BcmCallback(windows) = t {
+                    windows[0].cancel_flags |= 0x10;
+                }
+            }
+            bac.entries[10]
+                .types
+                .push(BacTypeItems::Invulnerability(vec![BacInvulnerability {
+                    hdr,
+                    invuln_type: kind,
+                    invuln_flags: 0,
+                }]));
+        });
+        let mut tree = build_bcm(&[
+            BcmSpec {
+                child: Some(1),
+                ..Default::default()
+            },
+            BcmSpec {
+                buttons: btn::LIGHT,
+                receiver: 1,
+                bac: 10,
+                child: Some(2),
+                ..Default::default()
+            },
+            BcmSpec {
+                receiver: 1,
+                bac: 11,
+                ..Default::default()
+            },
+        ]);
+        tree.entries[2].cancel_flags = conditions;
+        w.fighters[1].set_bcm(Arc::new(BcmSet::with_base(tree)));
+        w.fighters[0].enter_skill(20, &Default::default());
+        let light = PlayerInput {
+            buttons: btn::LIGHT,
+            ..Default::default()
+        };
+        w.step(&[PlayerInput::default(), light]);
+        let before = w.fighters[1].health;
+        while w.resolved_hits.is_empty() {
+            assert!(w.tick < 40, "no hit");
+            w.fighters[0].damage.raise_slow(5.0, 1.0);
+            w.step(&[PlayerInput::default(); 2]);
+        }
+        let hit = w.resolved_hits[0].clone();
+        assert_eq!(w.fighters[1].health == before, hit.super_armored);
+        (w, hit)
+    }
+
+    const ANY: u32 = 0x1000;
+    const BLOW: u32 = 0x10000;
+    const SHOT: u32 = 0x20000;
+
+    #[test]
+    fn a_counter_answers_the_hit_that_it_catches() {
+        let answers = |kind, conditions, flags| {
+            let (mut w, hit) = counter(kind, conditions, damage_type::NORMAL, flags);
+            for _ in 0..34 {
+                w.step(&[PlayerInput::default(); 2]);
+                if w.fighters[1].mob_action.action_id() == 11 {
+                    assert!(!w.fighters[1].damage.blow_caught);
+                    return (hit.super_armored, true);
+                }
+            }
+            (hit.super_armored, false)
+        };
+        for kind in [6, 7] {
+            assert_eq!(answers(kind, BLOW, 0), (true, true), "{kind}");
+            // One for shots does not stop blows.
+            assert_eq!(answers(kind, SHOT, 0), (false, false), "{kind}");
+            // Some hits cannot be answered.
+            let flags = hit_flags::NO_COUNTER;
+            assert_eq!(answers(kind, BLOW, flags), (true, false), "{kind}");
+        }
+        assert_eq!(answers(3, BLOW, 0), (true, true));
+        // The cancel window of the action is open for an answer to any hit.
+        assert_eq!(answers(6, ANY, 0), (true, true));
+        assert_eq!(answers(6, ANY, hit_flags::NO_COUNTER), (true, false));
+    }
+
+    #[test]
+    fn only_one_kind_of_counter_goes_without_hitstop() {
+        let (w, _) = counter(6, BLOW, damage_type::NORMAL, 0);
+        assert_eq!(w.fighters[0].damage.hitstop_frames, 9.0);
+        assert_eq!(w.fighters[1].damage.hitstop_frames, 8.0);
+        let (w, _) = counter(7, BLOW, damage_type::NORMAL, 0);
+        assert_eq!(w.fighters[0].damage.hitstop_frames, 0.0);
+        assert_eq!(w.fighters[0].damage.slow_frames, 0.0);
+        assert_eq!(w.fighters[1].damage.hitstop_frames, 0.0);
     }
 
     #[test]

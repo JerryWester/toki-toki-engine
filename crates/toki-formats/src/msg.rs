@@ -3,7 +3,7 @@
 //! Layout from `Common::Message::MsgData` in the decomp. The game keeps them in
 //! `data1.cpk`, not in `data.cpk`.
 
-use crate::bin_util::{check, expect_magic, u8_at, u16_at, u32_at};
+use crate::bin_util::{check, cstr_at, expect_magic, u8_at, u16_at, u32_at};
 use crate::{FormatError, Result};
 
 const NAME_SIZE: usize = 0x10;
@@ -12,7 +12,7 @@ const LIST_SIZE: usize = 0x08;
 /// The first text of every name in a `.msg` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MsgFile {
-    entries: Vec<(String, String)>,
+    entries: Vec<(String, Option<String>)>,
 }
 
 impl MsgFile {
@@ -22,25 +22,37 @@ impl MsgFile {
         if u8_at(data, 0x06)? == 0 {
             return Err(FormatError::Unsupported("8-bit .msg text"));
         }
+        let has_wide_names = u8_at(data, 0x05)? != 0;
         let count = u32_at(data, 0x08)? as usize;
         let names = u32_at(data, 0x0C)? as usize;
         let lists = u32_at(data, 0x14)? as usize;
         let mut entries = Vec::new();
         for i in 0..count {
-            let name = utf16_at(data, u32_at(data, names + i * NAME_SIZE)? as usize)?;
+            let name = u32_at(data, names + i * NAME_SIZE)? as usize;
+            let name = if has_wide_names {
+                utf16_at(data, name)?
+            } else {
+                cstr_at(data, name)?
+            };
             let list = lists + i * LIST_SIZE;
             if u32_at(data, list)? == 0 {
+                entries.push((name, None));
                 continue;
             }
             let text = u32_at(data, list + 4)? as usize;
-            entries.push((name, utf16_at(data, u32_at(data, text)? as usize)?));
+            entries.push((name, Some(utf16_at(data, u32_at(data, text)? as usize)?)));
         }
         Ok(Self { entries })
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        let (_, text) = self.entries.iter().find(|(n, _)| n == name)?;
-        Some(text)
+        let mut named = self.entries.iter().filter(|(n, _)| n == name);
+        named.find_map(|(_, text)| text.as_deref())
+    }
+
+    /// The text at a place in the file, by which items name theirs.
+    pub fn nth(&self, index: usize) -> Option<&str> {
+        self.entries.get(index)?.1.as_deref()
     }
 }
 
@@ -67,7 +79,7 @@ pub(crate) mod tests {
         let texts = lists + n * LIST_SIZE;
         let mut d = vec![0; texts + n * NAME_SIZE];
         d[..4].copy_from_slice(b"#MSG");
-        d[6] = 1;
+        (d[5], d[6]) = (1, 1);
         let put = |d: &mut Vec<u8>, o: usize, v: usize| {
             d[o..o + 4].copy_from_slice(&(v as u32).to_le_bytes());
         };
@@ -91,6 +103,14 @@ pub(crate) mod tests {
         let file = MsgFile::parse(&msg(&[("a_0000", "First"), ("a_0002", "Zweiter Ü")])).unwrap();
         assert_eq!(file.get("a_0002"), Some("Zweiter Ü"));
         assert_eq!(file.get("a_0001"), None);
+    }
+
+    #[test]
+    fn names_can_be_8_bit() {
+        let mut data = msg(&[("a", "First")]);
+        // "a" and its zeros read the same in both.
+        data[5] = 0;
+        assert_eq!(MsgFile::parse(&data).unwrap().get("a"), Some("First"));
     }
 
     #[test]

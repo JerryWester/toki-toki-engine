@@ -192,13 +192,17 @@ mod tests {
             flags,
             ean: None,
             camera: None,
+            effects: None,
             sound: None,
             voice: None,
+            form_bac: None,
+            form_bcm: None,
             kind: 0,
             ai_side: 0,
             ai_ranges: 0,
             ai_kind: 0,
             power_up: None,
+            transformation: None,
         }
     }
 

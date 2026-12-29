@@ -12,21 +12,27 @@ use toki_formats::ai::{
     AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRules, AiSettings, COMMON_RULES_PATH,
 };
 use toki_formats::aur::AurFile;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::avatar::voice_code;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
-    chara_model_spec,
+    chara_model_code, chara_model_spec,
 };
 use toki_formats::chara::{CharaAsset, CharaDef};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::chara_select::{SelectCostume, SelectTable};
 use toki_formats::chara_stats::{
-    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
+    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, avatar_stats,
+    chara_stats, unlisted_stats,
 };
+use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul};
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::chara_stats::{SUPER_SOUL_PATH, stat_chart, super_soul, super_soul_text};
+use toki_formats::chara_stats::{stat_chart, super_soul_text};
 use toki_formats::collision::layer;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::costume_item::Wardrobe;
 use toki_formats::cpk::CpkToc;
 use toki_formats::eepk::EepkFile;
 use toki_formats::ers::ErsFile;
@@ -37,11 +43,13 @@ use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
 use toki_formats::nav::{NavMesh, nav_path};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::owned_dlc::OwnedDlc;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::portrait::{PORTRAIT_PATH, PortraitShot};
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ENHANCED_WATER_FILE, ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
-use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile};
+use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, FormCharaRef};
 use toki_formats::spm::Spm;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::spm::stage_spm_path;
@@ -53,6 +61,7 @@ use toki_formats::stage::{
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::select_stages;
 use toki_formats::stage_list::{StageChoice, available_stages};
+use toki_formats::super_soul::SuperSoul;
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
 use toki_render::demo_text::DemoTextArt;
@@ -72,6 +81,8 @@ use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Terrai
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::{Archive, in_parallel};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::catalog::Catalog;
 use crate::select::Fighter;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::select::{Details, Roster, SelectNames};
@@ -104,6 +115,10 @@ pub struct BattleBundle {
     pub ai: Option<AiFiles>,
     /// What skills do to their user's stats; `None` leaves that out.
     pub power_ups: Option<Arc<PowerUps>>,
+    /// The Super Soul of each fighter that has one.
+    pub super_souls: Vec<(u32, Arc<SuperSoul>)>,
+    /// What is known of the created characters.
+    pub created: Vec<(u32, Created)>,
     /// How it gets around the scenery; only some stages have it.
     pub nav_mesh: Option<Arc<NavMesh>>,
     /// The game's shader library (`adam_shader/*.emz`), translated to WGSL
@@ -117,13 +132,17 @@ pub struct BattleBundle {
     pub aura_setting: Option<AurFile>,
     /// Stage VFX ID in `vfx_spec.ers` group `1`, or `-1`.
     pub stage_vfx_id: i32,
-    /// `(fighter_id, cms_id, costume, chara_vfx_id)` for each loaded character.
-    pub fighter_vfx: Vec<(u32, u32, u32, i32)>,
+    /// `(fighter_id, stage, cms_id, costume, chara_vfx_id)` for each loaded character. Those
+    /// with a stage are what that stage of its awoken skill turns the fighter into.
+    pub fighter_vfx: Vec<(u32, Option<i16>, u32, u32, i32)>,
     /// The effect package of each skill, by the skill's id.
     pub skill_vfx: Vec<(i32, (i16, i32))>,
     /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
     /// the numbers alone.
     pub gauge_art: Option<GaugeArt>,
+    /// How to take the pictures that the bars show of created characters.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub portraits: Vec<(u32, PortraitShot)>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
     pub demo_text_art: Option<DemoTextArt>,
@@ -136,6 +155,30 @@ pub struct BattleBundle {
     pub hud_font: Option<HudFont>,
     /// Voices are in `data0.cpk`, everything else in `data.cpk`.
     pub sounds: BattleBanks,
+}
+
+/// What a battle needs of a created character besides its looks and skills.
+pub struct Created {
+    /// The id of its race (`char_model_spec.cms`).
+    pub chara: i32,
+    /// What its attribute points and its clothes add ([`Wardrobe::bonus`]).
+    pub bonus: CharaStats,
+    /// [`voice_code`].
+    pub voice: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn created(fighters: &[Fighter], wardrobe: &Wardrobe) -> Vec<(u32, Created)> {
+    let created = |(id, fighter): (u32, &Fighter)| {
+        let character = fighter.created.as_ref()?;
+        let created = Created {
+            chara: character.race.chara(),
+            bonus: wardrobe.bonus(character, fighter.outfit()?),
+            voice: voice_code(character.race, character.voice),
+        };
+        Some((id, created))
+    };
+    (0..).zip(fighters).filter_map(created).collect()
 }
 
 /// Whether to run the game's own shaders. On by default; set
@@ -209,6 +252,31 @@ impl CameraFiles {
         Some((model.size, CameraParams::from_table(&self.table, ids)?))
     }
 
+    /// The same as [`Self::chara`] and [`Self::stats`] for a character that a
+    /// form turns someone into. Not all of them have values of their own: the
+    /// game takes the first camera records then, and its usual stats.
+    pub fn form(&self, code: &str, costume: u32) -> Option<(usize, CameraParams, CharaStats)> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        let ids = camera_ids(&self.chara_spec, model.id, costume as i32).ok()?;
+        let params = CameraParams::from_table(&self.table, ids.unwrap_or_default())?;
+        let stats = self.stats(code, costume);
+        let stats = stats.or_else(|| unlisted_stats(&self.levels, FIGHTER_LEVEL).ok())?;
+        Some((model.size, params, stats))
+    }
+
+    /// The same as [`Self::stats`] for a created character.
+    pub fn created_stats(&self, created: &Created, body: u32) -> Option<CharaStats> {
+        avatar_stats(
+            &self.chara_spec,
+            &self.levels,
+            created.chara,
+            body as i32,
+            FIGHTER_LEVEL,
+            &created.bonus,
+        )
+        .ok()?
+    }
+
     /// What a character's costume starts a battle with.
     pub fn stats(&self, code: &str, costume: u32) -> Option<CharaStats> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
@@ -220,6 +288,12 @@ impl CameraFiles {
             FIGHTER_LEVEL,
         )
         .ok()?
+    }
+
+    /// The number of the Super Soul that a costume comes with.
+    fn super_soul(&self, code: &str, costume: u32) -> Option<u16> {
+        let model = chara_model_spec(&self.chara_model, code).ok()??;
+        super_soul(&self.chara_spec, model.id, costume as i32).ok()?
     }
 
     /// Character CMS ID (`char_model_spec.cms`), used by `aura_setting.aur` and `vfx_spec.ers`.
@@ -286,6 +360,41 @@ fn power_ups([list, items]: [Result<Vec<u8>, String>; 2]) -> Option<Arc<PowerUps
         .map(Arc::new)
 }
 
+/// The Super Souls of the fighters. `items` is the file at [`SUPER_SOUL_PATH`],
+/// and `name` finds the text for a number.
+fn super_souls(
+    items: Result<Vec<u8>, String>,
+    fighters: &[Fighter],
+    camera: Option<&CameraFiles>,
+    name: impl Fn(u16) -> Option<String>,
+) -> Vec<(u32, Arc<SuperSoul>)> {
+    let items = match items {
+        Ok(items) => items,
+        Err(e) => {
+            log::warn!("no Super Souls: {e}");
+            return Vec::new();
+        }
+    };
+    let soul = |f: &Fighter| {
+        let own = || match f.outfit() {
+            Some(outfit) => outfit.super_soul,
+            None => camera?.super_soul(&f.code, f.costume),
+        };
+        let number = f.super_soul.or_else(own)?;
+        let soul = SuperSoul::parse(&items, number, &name)
+            .inspect_err(|e| log::warn!("{SUPER_SOUL_PATH}: {e}"))
+            .ok()?;
+        if soul.is_none() {
+            log::warn!("there is no Super Soul {number}");
+        }
+        soul.map(Arc::new)
+    };
+    (0..)
+        .zip(fighters.iter().map(soul))
+        .filter_map(|(id, soul)| Some((id, soul?)))
+        .collect()
+}
+
 /// Which skills each costume has.
 struct SkillList<'a> {
     list: CustomSkillFile,
@@ -306,8 +415,43 @@ impl<'a> SkillList<'a> {
 
     fn add_to(&self, chara: &mut CharaDef, toc: &CpkToc, bcs: &Bcs, fighter: &Fighter) {
         let (models, preset) = (self.chara_model, fighter.preset as i16);
-        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &fighter.supers) {
+        let mut others = fighter.others.clone();
+        others.ids = fighter.outfit().map(|outfit| outfit.skills);
+        if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &others) {
             log::warn!("{}: no skills: {e}", chara.code);
+        }
+    }
+
+    /// The other characters that the awoken skill turns this one into: the
+    /// code and the `.bcs` of each, for [`Self::add_form`].
+    fn forms_of(&self, chara: &CharaDef) -> Vec<((i16, FormCharaRef), String, String)> {
+        let forms = chara.form_chara_refs().into_iter();
+        let found = forms.filter_map(|form| {
+            let code = chara_model_code(self.chara_model, form.1.chara).ok()??;
+            let bcs = CharaFiles::find(self.chara_model, &code).bcs;
+            Some((form, code, bcs))
+        });
+        found.collect()
+    }
+
+    fn add_form(
+        &self,
+        chara: &mut CharaDef,
+        toc: &CpkToc,
+        form: (i16, FormCharaRef),
+        code: &str,
+        bcs: Result<Vec<u8>, String>,
+    ) {
+        let bcs = bcs.and_then(|b| Bcs::parse(&b).map_err(|e| e.to_string()));
+        let added = bcs.and_then(|bcs| {
+            chara
+                .add_form_chara(toc, &self.list, self.chara_model, form, code, &bcs)
+                .map_err(|e| e.to_string())
+        });
+        match added {
+            Ok(true) => {}
+            Ok(false) => log::warn!("{}: its form {code} is not in the archive", chara.code),
+            Err(e) => log::warn!("{}: no form {code}: {e}", chara.code),
         }
     }
 }
@@ -330,11 +474,54 @@ fn open_beside(cpk_path: &std::path::Path, name: &str, what: &str) -> Option<Arc
 }
 
 /// The archives that sounds are read from.
+/// Reads the voices of created characters on a thread of its own, to try them
+/// out.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct VoiceThread {
+    wishes: std::sync::mpsc::Sender<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VoiceThread {
+    pub fn new(
+        cpk_path: std::path::PathBuf,
+        done: impl Fn(Arc<toki_audio::bank::Bank>) + Send + 'static,
+    ) -> Self {
+        let (wishes, wished) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut archives = Archives::of_voices(&cpk_path);
+            while let Ok(code) = wished.recv() {
+                let code = wished.try_iter().last().unwrap_or(code);
+                let bank = sound_loader::load_voice(&mut archives, &code, voice_language());
+                if let Some(bank) = pollster::block_on(bank) {
+                    done(Arc::new(bank));
+                }
+            }
+        });
+        Self { wishes }
+    }
+
+    /// By [`voice_code`].
+    pub fn load(&self, code: String) {
+        // Fails only if the thread is gone.
+        let _ = self.wishes.send(code);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct Archives(Vec<Archive>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Archives {
+    /// Those with the voices.
+    fn of_voices(cpk_path: &std::path::Path) -> Self {
+        Self(
+            open_beside(cpk_path, "data0.cpk", "voices")
+                .into_iter()
+                .collect(),
+        )
+    }
+
     fn with(&self, path: &str) -> Option<&Archive> {
         self.0.iter().find(|cpk| cpk.has(path))
     }
@@ -415,7 +602,7 @@ struct VfxTargets {
     packages: Vec<((i16, i32), String)>,
     stage_vfx_id: i32,
     /// [`BattleBundle::fighter_vfx`].
-    fighters: Vec<(u32, u32, u32, i32)>,
+    fighters: Vec<(u32, Option<i16>, u32, u32, i32)>,
     /// [`BattleBundle::skill_vfx`].
     skills: Vec<(i32, (i16, i32))>,
 }
@@ -480,12 +667,41 @@ fn scouter_art(cpk: &Archive) -> Option<ScouterArt> {
         .ok()
 }
 
+/// How the pictures of created characters are taken.
+#[cfg(not(target_arch = "wasm32"))]
+fn portraits(
+    file: Result<Vec<u8>, String>,
+    characters: &[(u32, CharaAsset)],
+    created: &[(u32, Created)],
+    camera: Option<&CameraFiles>,
+) -> Vec<(u32, PortraitShot)> {
+    let Some(camera) = camera.filter(|_| !created.is_empty()) else {
+        return Vec::new();
+    };
+    let shot = |file: &[u8], code: &str| {
+        let model = chara_model_spec(&camera.chara_model, code).ok()??;
+        PortraitShot::parse(file, model.portrait).ok()?
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => {
+            log::warn!("no pictures of created characters: {e}");
+            return Vec::new();
+        }
+    };
+    let characters = characters.iter();
+    let characters = characters.filter(|(id, _)| created.iter().any(|(c, _)| c == id));
+    let shots = characters.filter_map(|(id, c)| Some((*id, shot(&file, &c.code)?)));
+    shots.collect()
+}
+
 /// Adds the pictures of the fighters to the bars.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_portraits(
     art: &mut GaugeArt,
     cpk: &Archive,
     characters: &[(u32, CharaAsset)],
+    created: &[(u32, Created)],
     camera: Option<&CameraFiles>,
 ) {
     let mut images = CharaImages::default();
@@ -495,15 +711,20 @@ fn add_portraits(
         }
     }
     for (fighter_id, chara) in characters {
+        if created.iter().any(|(id, _)| id == fighter_id) {
+            continue;
+        }
         let Some(cms_id) = camera.and_then(|c| c.cms_id(&chara.code)) else {
             log::warn!("no portrait for {}: its number is unknown", chara.code);
             continue;
         };
         let path = CharaImages::texture_path(&chara.code);
+        let kinds = chara.form_kinds();
+        let ids = (cms_id, chara.costume);
         let added = cpk
             .read(&path)
             .map_err(|e| e.to_string())
-            .and_then(|emb| art.read_portrait(*fighter_id, &images, (cms_id, chara.costume), &emb));
+            .and_then(|emb| art.read_portrait(*fighter_id, &images, ids, kinds, &emb));
         if let Err(e) = added {
             log::warn!("{path}: {e}");
         }
@@ -555,8 +776,17 @@ fn collect_vfx_targets(
         }
     }
 
+    // Whoever a fighter can be in this battle.
+    let all: Vec<(u32, Option<i16>, &CharaAsset)> = characters
+        .iter()
+        .flat_map(|(id, chara)| {
+            let forms = chara.form_charas.iter();
+            let forms = forms.map(|(stage, form)| (*id, Some(*stage), form));
+            std::iter::once((*id, None, chara)).chain(forms)
+        })
+        .collect();
     let mut fighter_vfx = Vec::new();
-    for (fighter_id, chara) in characters {
+    for &(fighter_id, stage, chara) in &all {
         let cms_id = camera.and_then(|c| c.cms_id(&chara.code)).unwrap_or(0);
         let chara_entry = ers
             .and_then(|e| e.find(2, cms_id as u16))
@@ -570,15 +800,12 @@ fn collect_vfx_targets(
         } else {
             -1
         };
-        fighter_vfx.push((*fighter_id, cms_id, chara.costume, chara_vfx_id));
+        fighter_vfx.push((fighter_id, stage, cms_id, chara.costume, chara_vfx_id));
     }
 
     // Skills bring their own.
     let mut skill_vfx = Vec::new();
-    for skill in characters
-        .iter()
-        .flat_map(|(_, c)| c.skills.iter().flatten())
-    {
+    for skill in all.iter().flat_map(|(.., c)| c.skills.iter().flatten()) {
         let Some(path) = &skill.def.eepk else {
             continue;
         };
@@ -592,7 +819,7 @@ fn collect_vfx_targets(
 
     // Other packages that the moves name.
     if let Some(ers) = ers {
-        for (_, chara) in characters {
+        for (.., chara) in &all {
             for (bank, id) in named_packages(chara) {
                 let key = (bank, i32::from(id));
                 if let Some(entry) = ers.find(bank as usize, id)
@@ -618,7 +845,10 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
     let skills = || chara.skills.iter().flatten();
     let bacs = [&chara.bac, &chara.cmn_bac].into_iter();
-    for bac in bacs.chain(skills().map(|s| &s.bac)).flatten() {
+    for bac in bacs
+        .chain(skills().flat_map(|s| [&s.bac, &s.form_bac]))
+        .flatten()
+    {
         let items = bac.entries.iter().flat_map(|e| &e.types);
         for item in items {
             if let BacTypeItems::Effect(effects) = item {
@@ -677,6 +907,7 @@ fn prepare(asset: &StageAsset) -> StageSetup {
     let camera = StageMesh::new(asset.collision.on_layers(layer::stops_camera));
     let camera = CameraStage::new(&asset.code, camera);
     if let Some(mesh) = StageMesh::with_materials(solid) {
+        let mesh = mesh.with_ring_out(toki_formats::stage_list::has_ring_out(&asset.code));
         log::info!("Stage collision: {} triangles", mesh.triangle_count());
         // The map's own walls bound the arena; these only catch escapes.
         let (min, max) = mesh.bounds();
@@ -790,14 +1021,31 @@ pub fn load_battle_from_cpk(
         let gauge_art = scope.spawn(|| ui_cpk.and_then(gauge_art));
         let names = scope.spawn(|| {
             let names = ui_cpk.map(select_names)?;
-            let name = |f: &Fighter| names.character(&f.code, f.costume);
-            Some((0..).zip(fighters.iter().map(name)).collect())
+            let name = |f: &Fighter| match &f.created {
+                Some(character) => character.name.clone(),
+                None => names.character(&f.code, f.costume),
+            };
+            let shown = (0..).zip(fighters.iter().map(name)).collect();
+            Some((shown, names))
         });
-        let characters = load_characters(cpk, ui_cpk, fighters)?;
         let read = |p| cpk.read(p).map_err(|e| format!("{p}: {e}"));
+        let wardrobe = match fighters.iter().any(|f| f.created.is_some()) {
+            true => Wardrobe::load(|path| cpk.read(path).ok()).map_err(|e| e.to_string())?,
+            false => Wardrobe::default(),
+        };
+        let created = &created(fighters, &wardrobe);
+        let characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
+        let portraits = portraits(read(PORTRAIT_PATH), &characters, created, camera.as_ref());
         let ai = AiFiles::new(AiFiles::PATHS.map(read));
         let power_ups = power_ups(power_up::PATHS.map(read));
+        let (names, texts) = joined(names).unzip();
+        let soul_name = |number| {
+            texts
+                .as_ref()
+                .and_then(|t: &SelectNames| t.super_soul(number))
+        };
+        let super_souls = super_souls(read(SUPER_SOUL_PATH), fighters, camera.as_ref(), soul_name);
 
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
@@ -807,13 +1055,17 @@ pub fn load_battle_from_cpk(
             let (characters, camera) = (&characters, camera.as_ref());
             let sounds = scope.spawn(move || {
                 let language = voice_language();
-                let sounds =
-                    sound_loader::load(&mut archives, code, characters, camera, language, music);
+                let who = sound_loader::Who {
+                    characters,
+                    created,
+                    camera,
+                };
+                let sounds = sound_loader::load(&mut archives, code, who, language, music);
                 pollster::block_on(sounds)
             });
             let gauge_art = scope.spawn(move || {
                 let mut art = joined(gauge_art)?;
-                add_portraits(&mut art, ui_cpk?, characters, camera);
+                add_portraits(&mut art, ui_cpk?, characters, created, camera);
                 Some(art)
             });
             let stage = joined(stage)?;
@@ -838,10 +1090,12 @@ pub fn load_battle_from_cpk(
             stage,
             setup,
             characters,
-            names: joined(names).unwrap_or_default(),
+            names: names.unwrap_or_default(),
             camera,
             ai,
             power_ups,
+            super_souls,
+            created: self::created(fighters, &wardrobe),
             nav_mesh,
             shaders: joined(shaders),
             saved_shaders: crate::shader_store::load(),
@@ -851,6 +1105,7 @@ pub fn load_battle_from_cpk(
             fighter_vfx: vfx.fighters,
             skill_vfx: vfx.skills,
             gauge_art,
+            portraits,
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
             demo_text_art: joined(demo_text_art),
@@ -922,6 +1177,7 @@ fn required_files(cpk: &Archive, paths: Vec<String>) -> Result<HashMap<String, V
 fn load_characters(
     cpk: &Archive,
     ui_cpk: Option<&Archive>,
+    wardrobe: &Wardrobe,
     fighters: &[Fighter],
 ) -> Result<Vec<(u32, CharaAsset)>, String> {
     use toki_formats::chara::build_character;
@@ -941,12 +1197,19 @@ fn load_characters(
                 return Ok(None);
             }
         };
-        let Some(mut def) = CharaDef::resolve(&cpk.toc, code, files, costume, &bcs) else {
+        let def = match fighter.look(wardrobe) {
+            Some(look) => CharaDef::resolve_avatar(&cpk.toc, code, files, &look, &bcs),
+            None => CharaDef::resolve(&cpk.toc, code, files, costume, &bcs),
+        };
+        let Some(mut def) = def else {
             log::warn!("Character {code}_{costume:03} not found in CPK");
             return Ok(None);
         };
         if let Some(skills) = &skills {
             skills.add_to(&mut def, &cpk.toc, &bcs, fighter);
+            for (form, code, path) in skills.forms_of(&def) {
+                skills.add_form(&mut def, &cpk.toc, form, &code, read(&path));
+            }
         }
         let files = required_files(cpk, def.required_paths())?;
         match build_character(&def, &|p: &str| files.get(p).map(Vec::as_slice)) {
@@ -1026,6 +1289,9 @@ fn owned_dlc(cpk_path: &std::path::Path) -> OwnedDlc {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SelectBundle {
     pub roster: Roster,
+    /// What created characters can have. None if a file is missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub catalog: Option<Arc<Catalog>>,
     pub art: SelectArt,
     pub menu_art: Option<MenuArt>,
     pub hud_font: Option<HudFont>,
@@ -1043,7 +1309,7 @@ const MENU_LIGHTING: &str = "CHR";
 /// The slots of the skills in the order of the character screen: RT with Y, X,
 /// B and A, then both triggers with Y, X, A and B.
 #[cfg(not(target_arch = "wasm32"))]
-const SKILL_ROWS: [usize; 8] = [1, 0, 2, 3, 5, 4, 6, 8];
+pub const SKILL_ROWS: [usize; 8] = [1, 0, 2, 3, 5, 4, 6, 8];
 
 /// Reads the select screens out of `data.cpk` and `data1.cpk` beside it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1054,7 +1320,7 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
 
     let table = read(&cpk, SelectTable::PATH)?;
     let table = SelectTable::parse(&table).map_err(|e| format!("{}: {e}", SelectTable::PATH))?;
-    // Created characters are not in the engine.
+    // Created characters come from the player's folder instead.
     let owned = owned_dlc(cpk_path);
     let models = read(&cpk, CHARA_MODEL_PATH)?;
     let table = table.filtered(|c| {
@@ -1116,12 +1382,22 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
     let menu_art = menu_art(&ui);
     let shaders = game_shaders(&cpk);
     let lighting = menu_lighting(&cpk);
+    let start = web_time::Instant::now();
+    let catalog = Catalog::load(|path| read(&cpk, path), |path| read(&ui, path), owned)
+        .inspect_err(|e| log::warn!("no created characters: {e}"))
+        .ok()
+        .map(Arc::new);
+    log::info!(
+        "What characters can wear and learn read in {:.1?}",
+        start.elapsed()
+    );
     let mut archives = Archives(vec![cpk, ui]);
     archives
         .0
         .extend(open_beside(cpk_path, "data0.cpk", "voices"));
     Ok(SelectBundle {
         roster,
+        catalog,
         art,
         menu_art,
         hud_font: toki_render::hud_font::own_font(cpk_path),
@@ -1271,6 +1547,10 @@ pub async fn load_battle_from_web_file(
         };
         if let Some(skills) = &skills {
             skills.add_to(&mut cdef, &toc, &bcs, fighter);
+            for (form, code, path) in skills.forms_of(&cdef) {
+                let bcs = read_web_entry(file, &toc, &path).await;
+                skills.add_form(&mut cdef, &toc, form, &code, bcs);
+            }
         }
         let mut cfiles = HashMap::new();
         for path in cdef.required_paths() {
@@ -1308,6 +1588,9 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, list).await,
         read_web_entry(file, &toc, items).await,
     ]);
+    // The names are in `data1.cpk`, which the page does not have.
+    let items = read_web_entry(file, &toc, SUPER_SOUL_PATH).await;
+    let super_souls = super_souls(items, &default_fighters(), camera.as_ref(), |_| None);
 
     let nav_path = nav_path(code);
     let nav_mesh = if toc.find(&nav_path).is_some() {
@@ -1363,8 +1646,11 @@ pub async fn load_battle_from_web_file(
     let sounds = sound_loader::load(
         &mut WebArchive { file, toc: &toc },
         code,
-        &characters,
-        camera.as_ref(),
+        sound_loader::Who {
+            characters: &characters,
+            created: &[],
+            camera: camera.as_ref(),
+        },
         voice_language(),
         None,
     )
@@ -1378,6 +1664,8 @@ pub async fn load_battle_from_web_file(
         camera,
         ai,
         power_ups,
+        super_souls,
+        created: Vec::new(),
         nav_mesh,
         shaders,
         saved_shaders: crate::shader_store::load().await,

@@ -18,10 +18,15 @@ use crate::talk::Talks;
 pub struct Contestant<'a> {
     /// [`toki_sim::Fighter::id`].
     pub id: u32,
+    /// The stage of the fighter's awoken skill that turns it into this one.
+    pub form: Option<i16>,
     /// The id of the character, and its code.
     pub chara: i32,
     pub code: &'a str,
     pub costume: i32,
+    /// The code of the voice that a created character has
+    /// ([`toki_formats::avatar::voice_code`]).
+    pub voice: Option<&'a str>,
     /// Its skills by slot, each with the folder of its kind.
     pub skills: [Option<(&'a SkillSpec, &'static str)>; SLOT_COUNT],
 }
@@ -29,6 +34,7 @@ pub struct Contestant<'a> {
 #[derive(Debug, Clone, Default)]
 struct FighterFiles {
     id: u32,
+    form: Option<i16>,
     sound: Option<String>,
     voice: Option<String>,
     skills: [[Option<String>; 2]; SLOT_COUNT],
@@ -59,6 +65,9 @@ pub struct BattleBanks {
     /// What the fighters say to each other before and after the fight.
     pub talks: Option<Arc<Talks>>,
     pub fighters: HashMap<u32, FighterBanks>,
+    /// Those of the other characters that fighters turn into, by the stage of
+    /// the awoken skill.
+    pub forms: HashMap<(u32, i16), FighterBanks>,
 }
 
 /// Sounds of the menus and the HUD.
@@ -74,7 +83,11 @@ impl SoundPlan {
         let fighter = |f: &Contestant| {
             let row = names.and_then(|n| n.find(f.chara, f.costume));
             let skill_voice = row.map_or("", |r| r.skill_voice.as_str());
-            let code = files::skill_voice_code(f.chara, f.code, skill_voice);
+            let code = match f.voice {
+                Some(voice) => voice.to_owned(),
+                None => files::skill_voice_code(f.chara, f.code, skill_voice),
+            };
+            let created_voice = f.voice.map(|voice| format!("CAR_BTL_{voice}_VOX"));
             let skill = |slot: usize| match f.skills[slot] {
                 Some((skill, kind)) => [
                     files::skill_bank(skill, kind),
@@ -84,8 +97,12 @@ impl SoundPlan {
             };
             FighterFiles {
                 id: f.id,
+                form: f.form,
                 sound: row.and_then(|r| files::chara_bank(&r.sound)),
-                voice: row.and_then(|r| files::voice_bank(&r.voice, language)),
+                voice: created_voice
+                    .as_ref()
+                    .or(row.map(|r| &r.voice))
+                    .and_then(|name| files::voice_bank(name, language)),
                 skills: std::array::from_fn(skill),
                 lips: row.and_then(|r| lip_path(&r.lips)),
             }
@@ -132,6 +149,12 @@ impl SoundPlan {
     ) -> BattleBanks {
         let get = |name: &str| banks.get(name).cloned();
         let own = |name: &Option<String>| get(name.as_deref()?);
+        let banks_of = |f: &FighterFiles| FighterBanks {
+            sound: own(&f.sound),
+            voice: own(&f.voice),
+            skills: std::array::from_fn(|i| f.skills[i].each_ref().map(own)),
+            lips: f.lips.as_ref().and_then(|path| lips.get(path).cloned()),
+        };
         BattleBanks {
             acf: Arc::new(acf),
             common: CommonBanks {
@@ -145,15 +168,11 @@ impl SoundPlan {
             select_voices: None,
             talks: None,
             fighters: (self.fighters.iter())
-                .map(|f| {
-                    let banks = FighterBanks {
-                        sound: own(&f.sound),
-                        voice: own(&f.voice),
-                        skills: std::array::from_fn(|i| f.skills[i].each_ref().map(own)),
-                        lips: f.lips.as_ref().and_then(|path| lips.get(path).cloned()),
-                    };
-                    (f.id, banks)
-                })
+                .filter(|f| f.form.is_none())
+                .map(|f| (f.id, banks_of(f)))
+                .collect(),
+            forms: (self.fighters.iter())
+                .filter_map(|f| Some(((f.id, f.form?), banks_of(f))))
                 .collect(),
         }
     }

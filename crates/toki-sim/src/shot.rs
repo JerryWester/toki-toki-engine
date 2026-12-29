@@ -137,6 +137,7 @@ impl Checksum for ShotBank {
 pub(crate) struct ShotRequest {
     pub item: BacProjectile,
     pub skill_slot: i32,
+    pub is_charged: bool,
 }
 
 /// What a fighter keeps about its shots.
@@ -153,6 +154,8 @@ pub(crate) struct Shooting {
     pub near: bool,
     /// `Mob +0x54 & 0x40000000`: the action has caught a shot.
     pub caught: bool,
+    /// `Mob +0x58 & 0x1000000`: a shot of the fighter met the ground.
+    pub met_ground: bool,
     /// `Mob +0x64 & 1`: ki blasts can be fired.
     pub ready: bool,
     ready_count: i32,
@@ -164,6 +167,7 @@ impl Shooting {
         self.links.clear();
         self.near = false;
         self.caught = false;
+        self.met_ground = false;
     }
 
     /// The counter `m_sub1fd0 +0x2f0`: ki blasts have to wait at first.
@@ -325,6 +329,8 @@ pub struct Shot {
     pub entry: usize,
     /// Skill slot of the action that started it, or -1.
     pub skill_slot: i32,
+    /// Of a ki blast that was charged.
+    pub is_charged: bool,
     /// In the fighter's list of shots of the skill (`Mob +0x18a0`).
     in_list: bool,
     /// How it was started; `None` for a shot that was sent back.
@@ -483,6 +489,7 @@ impl Shot {
             target,
             entry,
             skill_slot: fighter.mob_action.active_skill_slot(),
+            is_charged: false,
             in_list: false,
             spawn: None,
             pending: true,
@@ -979,6 +986,7 @@ impl Shot {
         }
         if surface.layer == stage_layer::GROUND {
             self.flags |= run::MET_GROUND;
+            scene.world.fighters[self.owner].shooting.met_ground = true;
             if self.entry_flags & entry_flags::END_ON_GROUND != 0 {
                 return true;
             }
@@ -1857,6 +1865,7 @@ impl Fighter {
         self.shooting.requests.push(ShotRequest {
             item: *item,
             skill_slot: self.mob_action.active_skill_slot(),
+            is_charged: self.fires_charged_ki_blast(),
         });
     }
 
@@ -2002,6 +2011,7 @@ impl BattleWorld {
             &self.fighters[owner],
         );
         shot.skill_slot = request.skill_slot;
+        shot.is_charged = request.is_charged;
         shot.base = start;
         shot.spawn = Some(item);
         if item.flags & projectile_flags::HAS_HP != 0 && item.hp_or_lead > 0.0 {
@@ -2150,12 +2160,14 @@ impl Checksum for Shooting {
             live,
             near,
             caught,
+            met_ground,
             ready,
             ready_count,
         } = self;
         for r in requests {
             hash_spawn(&Some(r.item), h);
             r.skill_slot.checksum(h);
+            r.is_charged.checksum(h);
         }
         links.checksum(h);
         live.len().checksum(h);
@@ -2165,6 +2177,7 @@ impl Checksum for Shooting {
         }
         near.checksum(h);
         caught.checksum(h);
+        met_ground.checksum(h);
         ready.checksum(h);
         ready_count.checksum(h);
     }
@@ -2263,6 +2276,7 @@ impl Checksum for Shot {
             target,
             entry,
             skill_slot,
+            is_charged,
             in_list,
             spawn,
             pending,
@@ -2312,6 +2326,7 @@ impl Checksum for Shot {
         target.checksum(h);
         entry.checksum(h);
         skill_slot.checksum(h);
+        is_charged.checksum(h);
         in_list.checksum(h);
         hash_spawn(spawn, h);
         pending.checksum(h);
@@ -2368,6 +2383,7 @@ impl Checksum for Shot {
 
 #[cfg(test)]
 mod tests {
+    use crate::StageMesh;
     use toki_formats::bac::{BacFile, BacHitbox, BacTypeItems};
 
     use super::*;
@@ -2501,6 +2517,34 @@ mod tests {
         w.shots[0].velocity = Vec3::new(0.0, -20.0, -5.0);
         until(&mut w, |w| w.shots[0].entry == demo_shot::BLAST);
         assert!(w.shots[0].position.y.abs() < 1.0);
+        // Its fighter knows until the next action, the other one does not.
+        assert!(w.fighters[0].shooting.met_ground);
+        assert!(!w.fighters[1].shooting.met_ground);
+        w.fighters[0].start_action(BALL as i32);
+        assert!(!w.fighters[0].shooting.met_ground);
+    }
+
+    #[test]
+    fn an_invisible_floor_is_no_ground_for_shots() {
+        let floor = |layer| {
+            let [a, b, c, d] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .map(|(x, z)| Vec3::new(x, 0.0, z) * 100.0);
+            StageMesh::new_with_layers([([a, c, b], layer), ([a, d, c], layer)]).unwrap()
+        };
+        for (layer, meets) in [
+            (stage_layer::GROUND, true),
+            (stage_layer::INVISIBLE_WALL, false),
+            (stage_layer::INVISIBLE_WALL_CAMERA, false),
+        ] {
+            let mut w = duel(30.0, [demo_bac_set(), demo_bac_set()]);
+            w.terrain = Arc::new(Terrain::Mesh(floor(layer)));
+            act(&mut w, 0, BALL);
+            until(&mut w, |w| !w.shots.is_empty());
+            w.shots[0].flags &= !run::HOMING;
+            w.shots[0].velocity = Vec3::new(0.0, -20.0, -5.0);
+            ticks(&mut w, 20);
+            assert_eq!(w.fighters[0].shooting.met_ground, meets, "{layer}");
+        }
     }
 
     #[test]

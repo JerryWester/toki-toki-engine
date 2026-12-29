@@ -6,15 +6,17 @@
 //! was heard already is remembered, so nothing plays twice.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::aur::aura_type;
 use toki_formats::bac::{BacSound, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
-use toki_sim::mob_action::{MobAction, Trigger, item_trigger};
+use toki_sim::mob_action::{MobAction, Trigger};
 use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 
+use crate::bank::Bank;
 use crate::lips::MouthMix;
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
@@ -26,6 +28,7 @@ mod cue {
     pub const JUST_GUARD: i32 = 0x35;
     pub const KNOCKED_FAR: u32 = 0x36;
     pub const GUARD_BREAK: i32 = 0x44;
+    pub const CLASH: i32 = 0x4d;
     pub const RISE: i32 = 0x57;
     pub const FALL: i32 = 0x58;
     pub const STRAFE: u32 = 0x59;
@@ -76,6 +79,8 @@ struct Heard {
 #[derive(Debug)]
 struct Watched {
     sound: MobSound,
+    /// The stage of the awoken skill whose character it is ([`BattleBanks::forms`]).
+    form: Option<i16>,
     actions: VecDeque<Heard>,
     /// How often the state changed, and what it is.
     state: Option<(u32, MobStateId)>,
@@ -245,6 +250,17 @@ impl BattleSound {
         }
     }
 
+    /// A voice of created characters is tried out. It cuts off the last one.
+    pub fn play_voice(&mut self, bank: &Arc<Bank>, cue: u32) {
+        if let Some(last) = self.voice_sample.take() {
+            last.stop(0.0);
+        }
+        let how = MenuCue {
+            category: Some(category::STORY_VOICE),
+        };
+        self.voice_sample = Some(self.player.play_in_menu(bank, cue, how));
+    }
+
     /// How the mouths of the fighters are at the last tick, by
     /// [`Fighter::id`]: only of those that speak.
     pub fn mouths(&self) -> HashMap<u32, MouthMix> {
@@ -284,6 +300,17 @@ impl BattleSound {
             let Some(w) = self.fighters.get_mut(&fighter.id) else {
                 continue;
             };
+            let form = fighter.form().and_then(|f| f.chara());
+            if w.form != form {
+                w.form = form;
+                let banks = match form {
+                    Some(stage) => self.banks.forms.get(&(fighter.id, stage)),
+                    None => self.banks.fighters.get(&fighter.id),
+                };
+                if let Some(banks) = banks {
+                    w.sound.change_banks(banks.clone());
+                }
+            }
             w.note_state(fighter, &scene(fighter));
             w.note_action(fighter, online, &scene(fighter), &mut self.random);
         }
@@ -338,8 +365,7 @@ impl BattleSound {
             {
                 w.sound.stop_all_100();
             }
-            const SILENT_GUARDS: [Option<i16>; 2] = [Some(6), Some(7)];
-            if resolved.guarded && SILENT_GUARDS.contains(&victim.armor()) {
+            if resolved.super_armored && victim.is_countering() {
                 continue;
             }
             let entry = world
@@ -486,6 +512,7 @@ fn is_strafing(action: i32) -> bool {
 impl Watched {
     fn new(sound: MobSound) -> Self {
         Self {
+            form: None,
             sound,
             actions: VecDeque::new(),
             state: None,
@@ -554,6 +581,10 @@ impl Watched {
                 GuardBreak => self.play(cue::GUARD_BREAK, 0, scene),
                 BoostDash => self.trail_timer = 0,
                 LockSkill => self.sound.stop_all_100(),
+                Dokabaki => {
+                    self.play(cue::CLASH, 0, scene);
+                    self.sound.stop_all_100();
+                }
                 Run => self.action = -1,
                 _ => {}
             }
@@ -705,7 +736,7 @@ impl Watched {
             _ => None,
         });
         for item in items.flatten() {
-            let trigger = item_trigger(from, action.frame(), &item.hdr, action.end_frame());
+            let trigger = action.trigger_from(from, action.frame(), &item.hdr);
             if !matches!(trigger, Trigger::Enter | Trigger::EnterAndExit)
                 || from == action.frame()
                 || (action.replay_count() > 0 && item.flags & EACH_REPLAY == 0)
@@ -738,7 +769,7 @@ impl Watched {
             _ => None,
         });
         for item in items.flatten() {
-            let trigger = item_trigger(from, action.frame(), &item.hdr, action.end_frame());
+            let trigger = action.trigger_from(from, action.frame(), &item.hdr);
             if !trigger.is_active() || from == action.frame() {
                 continue;
             }

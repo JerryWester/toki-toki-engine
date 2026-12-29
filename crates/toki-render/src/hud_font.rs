@@ -207,7 +207,12 @@ impl HudFont {
 
 /// A soft shadow on all sides that is dark close to the letter.
 fn halo(inside: &[f32], width: usize, reach: usize) -> Vec<f32> {
-    let sigma = reach as f32 / 3.1;
+    let all = blurred(inside, width, reach, reach as f32 / 3.1);
+    all.iter().map(|v| (v * HALO_STRENGTH).min(1.0)).collect()
+}
+
+/// A picture of this width, blurred up to `reach` texels away.
+pub(crate) fn blurred(inside: &[f32], width: usize, reach: usize, sigma: f32) -> Vec<f32> {
     let mut weights: Vec<f32> = (0..=2 * reach)
         .map(|i| (-(i as f32 - reach as f32).powi(2) / (2.0 * sigma * sigma)).exp())
         .collect();
@@ -230,8 +235,7 @@ fn halo(inside: &[f32], width: usize, reach: usize) -> Vec<f32> {
             .collect::<Vec<f32>>()
     };
     let rows = blur(inside, 1, &|i| (i % width, width));
-    let all = blur(&rows, width, &|i| (i / width, height));
-    all.iter().map(|v| (v * HALO_STRENGTH).min(1.0)).collect()
+    blur(&rows, width, &|i| (i / width, height))
 }
 
 /// How dark the blurred letter makes its surroundings.

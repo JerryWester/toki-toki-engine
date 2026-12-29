@@ -66,7 +66,7 @@ impl Press {
             Hint::Confirm | Hint::Rebind => Self::Confirm,
             Hint::Return | Hint::Cancel | Hint::Leave => Self::Back,
             Hint::Default | Hint::Skill => Self::Default,
-            Hint::Clear | Hint::Random | Hint::Music => Self::Clear,
+            Hint::Clear | Hint::Random | Hint::Music | Hint::Search => Self::Clear,
         }
     }
 }
@@ -217,7 +217,7 @@ impl PauseMenu {
     /// What to draw.
     pub fn view(&self) -> Page {
         if let Some(options) = &self.options {
-            return Page::Options(options.view(&self.settings));
+            return Page::Options(Box::new(options.view(&self.settings)));
         }
         Page::Menu(Menu {
             items: self.items.iter().map(|(_, item)| item.clone()).collect(),
@@ -229,8 +229,20 @@ impl PauseMenu {
         })
     }
 
-    /// A key went down, or `repeat`s because it is held.
-    pub fn press_key(&mut self, code: KeyCode, repeat: bool) -> Option<Choice> {
+    /// Whether keys write an address.
+    pub fn is_typing(&self) -> bool {
+        self.options.as_ref().is_some_and(OptionsMenu::is_typing)
+    }
+
+    /// A key went down, or `repeat`s because it is held. `text` is what it
+    /// types.
+    pub fn press_key(&mut self, code: KeyCode, repeat: bool, text: Option<&str>) -> Option<Choice> {
+        if let Some(options) = &mut self.options
+            && options.is_typing()
+        {
+            let press = options.type_key(code, repeat, text)?;
+            return self.press(press);
+        }
         if let Some(options) = &mut self.options
             && options.waits_for_key()
             && code != KeyCode::Escape
@@ -368,7 +380,11 @@ impl PauseMenu {
                 (button.map_or(0, |(button, _)| *button), None)
             }
         };
-        self.press_pad(PadInput { pressed, direction })
+        self.press_pad(PadInput {
+            pressed,
+            direction,
+            is_repeat: false,
+        })
     }
 
     fn press_pad(&mut self, input: PadInput) -> Option<Choice> {
@@ -425,6 +441,8 @@ pub struct PadInput {
     pub pressed: u32,
     /// Where the D-pad or the stick moves the selection.
     pub direction: Option<Press>,
+    /// It has been held there for a while.
+    pub is_repeat: bool,
 }
 
 impl PadInput {
@@ -465,6 +483,7 @@ impl PadWatch {
             .filter(|&(_, tilt)| tilt > TILT)
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(press, _)| press);
+        let is_repeat = held == self.direction;
         let mut direction = None;
         if held != self.direction {
             (direction, self.wait) = (held, FIRST_REPEAT);
@@ -475,7 +494,11 @@ impl PadWatch {
             }
         }
         self.direction = held;
-        PadInput { pressed, direction }
+        PadInput {
+            pressed,
+            direction,
+            is_repeat,
+        }
     }
 
     /// Takes in the pad for a frame that lasts `seconds`. Says whether it
@@ -537,7 +560,7 @@ mod tests {
     }
 
     fn tap(menu: &mut PauseMenu, code: KeyCode) -> Option<Choice> {
-        menu.press_key(code, false)
+        menu.press_key(code, false, None)
     }
 
     fn holding(buttons: u32) -> DeviceState {
@@ -578,6 +601,7 @@ mod tests {
         let mut menu = PauseMenu::after_battle(offer, &Settings::default());
         assert_eq!(tap(&mut menu, KeyCode::Escape), None);
         let start = PadInput {
+            is_repeat: false,
             pressed: pad::START,
             direction: None,
         };
@@ -594,9 +618,9 @@ mod tests {
     fn a_held_key_only_moves() {
         let mut menu = pause_menu(true);
         for code in [KeyCode::Escape, KeyCode::Enter, KeyCode::Space] {
-            assert_eq!(menu.press_key(code, true), None);
+            assert_eq!(menu.press_key(code, true, None), None);
         }
-        menu.press_key(KeyCode::KeyS, true);
+        menu.press_key(KeyCode::KeyS, true, None);
         assert_eq!(menu.selected, 1);
     }
 
@@ -717,6 +741,7 @@ mod tests {
         // Start closes both at once.
         tap(&mut menu, KeyCode::Enter);
         let start = PadInput {
+            is_repeat: false,
             pressed: pad::START,
             direction: None,
         };
@@ -819,7 +844,7 @@ mod tests {
         use crate::controls::Function;
         let mut menu = waiting(false);
         // Still held from the row, and a pad has no say.
-        menu.press_key(KeyCode::Enter, true);
+        menu.press_key(KeyCode::Enter, true, None);
         let mut watch = PadWatch::default();
         watch.work(&holding(pad::WEST), 0.016, Some(&mut menu));
         assert!(is_asking(&menu) && menu.take_sounds().is_empty());

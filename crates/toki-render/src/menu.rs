@@ -20,9 +20,10 @@ use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
-use crate::options::{self, Dialog, Kind, Options};
+use crate::options::{self, Dialog, Kind, Name, Options};
 use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
+use crate::title;
 
 /// In pixels of the game's layout.
 const ITEM_WIDTH: f32 = 352.0;
@@ -136,10 +137,12 @@ pub enum Hint {
     Random,
     /// Opens the list of music for the battle.
     Music,
+    /// Finds rows of a list by their names.
+    Search,
 }
 
 impl Hint {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
@@ -150,6 +153,7 @@ impl Hint {
         Self::Skill,
         Self::Random,
         Self::Music,
+        Self::Search,
     ];
 
     fn label(self) -> &'static str {
@@ -163,13 +167,14 @@ impl Hint {
             Self::Skill => "Skill",
             Self::Random => "Random",
             Self::Music => "Music Settings",
+            Self::Search => "Search",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
-            Self::Clear | Self::Random => "Y",
+            Self::Clear | Self::Random | Self::Search => "Y",
             Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
             Self::Music => "View",
@@ -181,7 +186,7 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
-            Self::Clear | Self::Random => 403,
+            Self::Clear | Self::Random | Self::Search => 403,
             Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
             Self::Music => 406,
@@ -215,7 +220,7 @@ pub fn hint_at(hints: &[PlacedHint], [x, y]: [f32; 2], size: (u32, u32)) -> Opti
 /// The game's pictures of its menus.
 #[derive(Debug, Clone)]
 pub struct MenuArt {
-    /// In the order of the constants from [`WINDOW`] to [`WAIT_RING`], then the
+    /// In the order of the constants from [`WINDOW`] to [`EMBLEM_DISC`], then the
     /// buttons.
     textures: Vec<RgbaImage>,
     /// The textures of the pictures of buttons and keys, by their number.
@@ -255,27 +260,29 @@ pub(crate) const HEADER: usize = 12;
 const STRIP: usize = 13;
 /// Bars of ten and of five parts, each empty and full.
 pub(crate) const BARS: usize = 14;
-/// The parts of the title's emblem from back to front, then the title.
+/// The parts of the title's emblem from back to front.
 pub(crate) const GLOW_DISC: usize = 15;
 pub(crate) const ARCS: usize = 16;
 pub(crate) const TICKS: usize = 17;
 pub(crate) const RING: usize = 18;
 pub(crate) const CLOUDS: usize = 19;
-/// Its second line is "Options".
-pub(crate) const TITLE: usize = 20;
 /// The strip behind the description.
-pub(crate) const GUIDE: usize = 21;
+pub(crate) const GUIDE: usize = 20;
 /// The mark of what is chosen in a list.
-pub(crate) const CHECK: usize = 22;
+pub(crate) const CHECK: usize = 21;
 /// `cmn_plt_cmnwin`: the window of a question.
-pub(crate) const DIALOG: usize = 23;
+pub(crate) const DIALOG: usize = 22;
 /// The ring of light of a window that waits: the ring, its shadow and its
 /// outline below each other.
-pub(crate) const WAIT_RING: usize = 24;
+pub(crate) const WAIT_RING: usize = 23;
+/// Two textures with emblems ([`crate::options::Emblem`]), and the Capsule
+/// Corporation's disc behind them.
+pub(crate) const EMBLEMS: usize = 24;
+pub(crate) const EMBLEM_DISC: usize = 26;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
-    pub const PATHS: [&'static str; 8] = [
+    pub const PATHS: [&'static str; 9] = [
         "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
         "data/ui/iggy/BTNGUIDE.iggytex",
         "data/ui/iggy/OPTION.iggytex",
@@ -283,21 +290,23 @@ impl MenuArt {
         "data/ui/iggy/GUIDEWINDOW.iggytex",
         "data/ui/iggy/OPTION_LIST.iggytex",
         "data/ui/iggy/CMNWIN.iggytex",
+        "data/ui/iggy/CMNTITLE_en.iggytex",
         "data/ui/sprite/COMMAND_en.emb",
     ];
     /// The textures of the movies' files, in the order of the constants.
-    const MOVIE_TEXTURES: [&'static [usize]; 7] = [
+    const MOVIE_TEXTURES: [&'static [usize]; 8] = [
         &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21, 16],
         &[0],
         &[12],
-        &[7, 5, 6, 8, 3, 9],
+        &[7, 5, 6, 8, 3],
         &[0],
         &[0],
         &[0, 1],
+        &[0, 1, 4],
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 8]) -> Result<Self, String> {
+    pub fn parse(files: [&[u8]; 9]) -> Result<Self, String> {
         let [movies @ .., command] = files;
         let mut textures = Vec::new();
         for ((file, indices), path) in movies.iter().zip(Self::MOVIE_TEXTURES).zip(Self::PATHS) {
@@ -305,7 +314,7 @@ impl MenuArt {
             textures.extend(part);
         }
         let mut buttons = HashMap::new();
-        let failed = |e: String| format!("{}: {e}", Self::PATHS[7]);
+        let failed = |e: String| format!("{}: {e}", Self::PATHS[8]);
         let command = Emb::parse(command).map_err(|e| failed(e.to_string()))?;
         for entry in &command.entries {
             if let Some(number) = entry.name.as_deref().and_then(button_number) {
@@ -595,6 +604,7 @@ fn hint_text(hints: &[PlacedHint], has_art: bool) -> Vec<HudText> {
             color: WHITE,
             has_outline: !has_art,
             max_width: None,
+            accent: None,
         }
     };
     hints.iter().map(line).collect()
@@ -680,6 +690,7 @@ impl Menu {
                 color: text_color(item.is_on, index == self.selected),
                 has_outline: false,
                 max_width: None,
+                accent: None,
             }
         });
         items.collect()
@@ -698,7 +709,7 @@ pub(crate) fn text_color(is_on: bool, is_selected: bool) -> [f32; 4] {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
     Menu(Menu),
-    Options(Options),
+    Options(Box<Options>),
     Window(Window),
 }
 
@@ -719,7 +730,7 @@ impl Page {
     }
 
     /// Pages with different names take each other's place.
-    pub(crate) fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> Name {
         self.selected().0
     }
 
@@ -738,11 +749,11 @@ impl Page {
     }
 
     /// Changes when something else is selected.
-    pub(crate) fn selected(&self) -> (&'static str, usize) {
+    pub(crate) fn selected(&self) -> (Name, usize) {
         match self {
-            Self::Menu(menu) => ("", menu.selected),
-            Self::Options(options) => (options.subtitle, options.selected),
-            Self::Window(_) => ("window", 0),
+            Self::Menu(menu) => ("".into(), menu.selected),
+            Self::Options(options) => (options.subtitle.clone(), options.selected),
+            Self::Window(_) => ("window".into(), 0),
         }
     }
 }
@@ -752,6 +763,8 @@ pub struct MenuPass {
     sprites: SpritePass,
     /// The pictures of buttons and keys. None without the game's art.
     buttons: Option<Buttons>,
+    /// The texture of the first of the [`TITLES`].
+    first_title: usize,
     motion: MenuMotion,
 }
 
@@ -762,10 +775,13 @@ impl MenuPass {
         format: wgpu::TextureFormat,
         art: Option<&MenuArt>,
     ) -> Self {
-        let textures = art.map_or(&[][..], |art| &art.textures[..]);
+        let mut textures = art.map_or(vec![], |art| art.textures.clone());
+        let first_title = textures.len();
+        textures.extend(TITLES.map(title::picture));
         Self {
-            sprites: SpritePass::new(device, queue, format, textures),
+            sprites: SpritePass::new(device, queue, format, &textures),
             buttons: art.map(Buttons::new),
+            first_title,
             motion: MenuMotion::default(),
         }
     }
@@ -776,6 +792,11 @@ impl MenuPass {
         self.motion.update(page, seconds);
     }
 
+    /// The clock of the menu.
+    pub fn seconds(&self) -> f32 {
+        self.motion.moves().seconds
+    }
+
     /// Whether nothing is left to draw.
     pub fn is_empty(&self) -> bool {
         self.motion.page().is_none()
@@ -784,7 +805,8 @@ impl MenuPass {
     /// The menu's layers from back to front. `width` says how wide a line of a
     /// size is.
     pub fn layers(&self, size: (u32, u32), width: impl Fn(&str, f32) -> f32) -> Vec<MenuLayer> {
-        layers(&self.motion, self.buttons.as_ref(), size, width)
+        let buttons = self.buttons.as_ref();
+        layers(&self.motion, buttons, self.first_title, size, width)
     }
 
     /// The hints of a screen of its own, and these buttons.
@@ -833,10 +855,14 @@ pub struct MenuLayer {
     pub text: Vec<HudText>,
 }
 
+/// The titles of the pages drawn here.
+const TITLES: [&str; 3] = [title::OPTIONS, title::MODE_SELECT, title::CREATE_CHARACTER];
+
 /// The menu, and over it the window of a question and the hints.
 fn layers(
     motion: &MenuMotion,
     buttons: Option<&Buttons>,
+    first_title: usize,
     size: (u32, u32),
     width: impl Fn(&str, f32) -> f32,
 ) -> Vec<MenuLayer> {
@@ -863,25 +889,17 @@ fn layers(
             pose,
         );
     }
+    // A character can stand between the dark and the menu.
+    layers.push(MenuLayer::default());
     if let Some(moment) = motion.title() {
-        let line = motion.title_line();
-        let has_picture = line.is_none() && buttons.is_some();
-        let title = match buttons {
-            Some(_) if motion.has_title() => {
-                options::title_sprites(size, moves.seconds, moment, has_picture)
-            }
-            _ => vec![],
-        };
-        add(&mut layers, title, vec![], Side::Top, Pose::STILL);
-        if motion.has_title() && !has_picture {
-            let pose = moment.pose(&FADE);
-            add(
-                &mut layers,
-                vec![],
-                vec![options::title_text(line.unwrap_or("Options"))],
-                Side::Top,
-                pose,
-            );
+        if motion.has_title() {
+            let title = motion.title_line().unwrap_or(title::OPTIONS);
+            let texture = TITLES.iter().position(|t| *t == title);
+            debug_assert!(texture.is_some(), "no picture of the title {title}");
+            let texture = texture.map(|i| first_title + i);
+            let emblem = buttons.map(|_| motion.emblem());
+            let title = options::title_sprites(size, moves.seconds, moment, texture, emblem);
+            add(&mut layers, title, vec![], Side::Top, Pose::STILL);
         }
         let strip = options::guide_sprites(size, buttons.is_some());
         add(&mut layers, strip, vec![], Side::Top, moment.pose(&FADE));
