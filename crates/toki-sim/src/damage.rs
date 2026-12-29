@@ -38,6 +38,11 @@ pub mod invuln_type {
     pub const SUPER_ARMOR: i16 = 2;
     /// Neither damage nor reaction nor ki.
     pub const UNBREAKABLE_ARMOR: i16 = 3;
+    /// Counters: as above, but only against the kind of hit (blow or shot)
+    /// that the next command answers, and without effects or sounds.
+    pub const COUNTER: i16 = 6;
+    /// The same without hitstop.
+    pub const COUNTER_NO_STOP: i16 = 7;
     /// Loses stamina instead of health, until it breaks.
     pub const STAMINA_ARMOR: i16 = 5;
     /// Takes every hit without damage or reaction.
@@ -139,6 +144,11 @@ pub struct DamageState {
     pub hit_landed: bool,
     /// `Mob +0x54 & 0x20000`: attacker's current action was guarded/blocked.
     pub hit_guarded: bool,
+    /// `Mob +0x54 & 0x80000`: the current action's armour held off a hit.
+    pub hit_held_off: bool,
+    /// `Mob +0x54 & 0x20000000`: that hit was a blow. For shots see
+    /// [`crate::shot::Shooting::caught`].
+    pub blow_caught: bool,
     /// `Mob +0x54 & 0x100`: cancel lockout (e.g. Just Guard attacker stagger).
     pub cancel_locked: bool,
 
@@ -234,6 +244,8 @@ impl DamageState {
             guard_time: 0.0,
             hit_landed: false,
             hit_guarded: false,
+            hit_held_off: false,
+            blow_caught: false,
             cancel_locked: false,
             push_active: false,
             push_vel: Vec3::ZERO,
@@ -371,6 +383,8 @@ impl Checksum for DamageState {
             guard_time,
             hit_landed,
             hit_guarded,
+            hit_held_off,
+            blow_caught,
             cancel_locked,
             push_active,
             push_vel,
@@ -428,6 +442,8 @@ impl Checksum for DamageState {
         guard_time.checksum(h);
         hit_landed.checksum(h);
         hit_guarded.checksum(h);
+        hit_held_off.checksum(h);
+        blow_caught.checksum(h);
         cancel_locked.checksum(h);
         push_active.checksum(h);
         push_vel.checksum(h);
@@ -761,7 +777,7 @@ struct TakenHit {
 
 /// `Mob::Func0DF7B0` (`0x1400df7b0`): what the armour of the victim's action (BAC type `0x03`)
 /// makes of a hit. The kinds that answer shots (0x16 to 0x18) and those of giants are left out.
-fn apply_armor(victim: &Fighter, flags: u32, hit: &mut TakenHit) {
+fn apply_armor(victim: &Fighter, flags: u32, is_shot: bool, hit: &mut TakenHit) {
     use invuln_type::*;
     if matches!(hit.code, 0x16 | 0x17 | 0x18 | 0x1C | 0x1E) {
         return;
@@ -776,6 +792,20 @@ fn apply_armor(victim: &Fighter, flags: u32, hit: &mut TakenHit) {
         hit.armored = true;
         hit.clears_recoverable = true;
         return;
+    }
+    if matches!(kind, COUNTER | COUNTER_NO_STOP)
+        && let Some(next) = victim.command.next_entry()
+    {
+        const ANSWERS_BLOWS: u32 = 0x10000;
+        const ANSWERS_SHOTS: u32 = 0x20000;
+        let other_kind = if is_shot {
+            ANSWERS_BLOWS
+        } else {
+            ANSWERS_SHOTS
+        };
+        if next.cancel_flags & other_kind != 0 {
+            return;
+        }
     }
     if flags & hit_flags::BREAKS_ARMOR != 0
         && matches!(
@@ -843,8 +873,16 @@ impl Fighter {
             || self.armor() == Some(invuln_type::FULL)
     }
 
-    /// Whether a hit of this kind without damage or flags gets past the armour.
-    pub(crate) fn reacts_to(&self, code: u16) -> bool {
+    /// Whether the action is a counter that waits for a hit.
+    pub fn is_countering(&self) -> bool {
+        matches!(
+            self.armor(),
+            Some(invuln_type::COUNTER | invuln_type::COUNTER_NO_STOP)
+        )
+    }
+
+    /// Whether a blow of this kind with these flags of its BDM entry gets past the armour.
+    pub(crate) fn reacts_to(&self, code: u16, flags: u32) -> bool {
         let mut hit = TakenHit {
             code,
             damage: 0.0,
@@ -852,7 +890,7 @@ impl Fighter {
             armored: false,
             clears_recoverable: true,
         };
-        apply_armor(self, 0, &mut hit);
+        apply_armor(self, flags, false, &mut hit);
         !hit.armored
     }
 
@@ -1035,8 +1073,9 @@ impl BattleWorld {
                 let Some(sub) = self.resolve_sub_entry(hit, victim_idx) else {
                     continue;
                 };
-                // A grab that took nobody does nothing.
-                if sub.damage_type == damage_type::GRAB {
+                if sub.damage_type == damage_type::GRAB
+                    && !self.fighters[victim_idx].is_countering()
+                {
                     continue;
                 }
                 let victim = &mut self.fighters[victim_idx];
@@ -1054,7 +1093,16 @@ impl BattleWorld {
                     armored: false,
                     clears_recoverable,
                 };
-                apply_armor(&self.fighters[victim_idx], sub.flags, &mut taken);
+                apply_armor(
+                    &self.fighters[victim_idx],
+                    sub.flags,
+                    hit.shot.is_some(),
+                    &mut taken,
+                );
+                // A grab that took nobody does nothing, unless a counter caught it.
+                if sub.damage_type == damage_type::GRAB && !taken.armored {
+                    continue;
+                }
                 clears_recoverable = taken.clears_recoverable;
                 if best.is_none_or(|(_, _, b)| {
                     b.code == damage_type::NO_REACTION_1D || b.code < taken.code
@@ -1295,6 +1343,16 @@ impl BattleWorld {
             self.fighters[attacker_idx].damage.hit_landed = true;
         }
 
+        if armored && sub.flags & hit_flags::NO_COUNTER == 0 {
+            let v = &mut self.fighters[victim_idx];
+            v.damage.hit_held_off = true;
+            if hit.shot.is_some() {
+                v.shooting.caught = true;
+            } else {
+                v.damage.blow_caught = true;
+            }
+        }
+
         if just_guards {
             for (fighter, frames) in [(attacker_idx, sub.hit_stop), (victim_idx, sub.remote_time)] {
                 self.fighters[fighter]
@@ -1337,20 +1395,22 @@ impl BattleWorld {
         let guarded = held_off && !armored;
 
         // Hitstop & slow-motion (`Mob::vf75` & `Mob::vf76`).
-        if sub.hit_stop > 0 {
-            self.fighters[attacker_idx]
-                .damage
-                .raise_hitstop(f32::from(sub.hit_stop));
-        }
-        if sub.remote_time > 0 {
+        // A counter of kind 7 ends any instead, so that its answer comes at once.
+        let stops = invuln != Some(invuln_type::COUNTER_NO_STOP);
+        if stops {
+            let attacker = &mut self.fighters[attacker_idx].damage;
+            attacker.raise_hitstop(f32::from(sub.hit_stop));
+            attacker.raise_slow(
+                f32::from(sub.attacker_slow_frames()),
+                sub.attacker_slow_rate(),
+            );
             self.fighters[victim_idx]
                 .damage
                 .raise_hitstop(f32::from(sub.remote_time));
+        } else {
+            self.fighters[attacker_idx].damage.hitstop_frames = 0.0;
+            self.fighters[attacker_idx].damage.clear_slow();
         }
-        self.fighters[attacker_idx].damage.raise_slow(
-            f32::from(sub.attacker_slow_frames()),
-            sub.attacker_slow_rate(),
-        );
 
         // Some hits make the victim lose its lock-on target (`Mob::vf76`).
         if sub.flags & hit_flags::CLEAR_LOCK != 0 {
@@ -1372,9 +1432,13 @@ impl BattleWorld {
         let can_be_candy = !matches!(invuln, Some(0x11..=0x13));
         self.fighters[victim_idx].apply_hit_status(&sub, can_be_candy);
         // After the change of state, which ends the slow motion of earlier hits.
-        self.fighters[victim_idx]
-            .damage
-            .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
+        if stops {
+            self.fighters[victim_idx]
+                .damage
+                .raise_slow(f32::from(sub.victim_slow_frames()), sub.victim_slow_rate());
+        } else {
+            self.fighters[victim_idx].damage.clear_slow();
+        }
 
         ResolvedHit {
             attacker: attacker_idx,
@@ -2620,8 +2684,113 @@ pub(crate) mod tests {
             armored: false,
             clears_recoverable: true,
         };
-        apply_armor(victim, flags, &mut hit);
+        apply_armor(victim, flags, false, &mut hit);
         hit
+    }
+
+    /// A counter: fighter 1 plays action 10 with this armour, which a
+    /// command with these conditions follows (action 11), and is hit.
+    fn counter(kind: i16, conditions: u32, code: u16, flags: u32) -> (BattleWorld, ResolvedHit) {
+        let bdm = build_bdm(64, |_, _, raw| {
+            write_sub(raw, code, 500, 0, 0.0, 0.0, 9, 8, [0.0; 3], 0.0, flags);
+        });
+        let hdr = BacItemHeader {
+            start_time: 0,
+            duration: 30,
+            unk04: 0,
+            cond_flags: 0,
+        };
+        let mut w = combat_world(bdm, |bac| {
+            for t in &mut bac.entries[10].types {
+                if let BacTypeItems::BcmCallback(windows) = t {
+                    windows[0].cancel_flags |= 0x10;
+                }
+            }
+            bac.entries[10]
+                .types
+                .push(BacTypeItems::Invulnerability(vec![BacInvulnerability {
+                    hdr,
+                    invuln_type: kind,
+                    invuln_flags: 0,
+                }]));
+        });
+        let mut tree = build_bcm(&[
+            BcmSpec {
+                child: Some(1),
+                ..Default::default()
+            },
+            BcmSpec {
+                buttons: btn::LIGHT,
+                receiver: 1,
+                bac: 10,
+                child: Some(2),
+                ..Default::default()
+            },
+            BcmSpec {
+                receiver: 1,
+                bac: 11,
+                ..Default::default()
+            },
+        ]);
+        tree.entries[2].cancel_flags = conditions;
+        w.fighters[1].set_bcm(Arc::new(BcmSet::with_base(tree)));
+        w.fighters[0].enter_skill(20, &Default::default());
+        let light = PlayerInput {
+            buttons: btn::LIGHT,
+            ..Default::default()
+        };
+        w.step(&[PlayerInput::default(), light]);
+        let before = w.fighters[1].health;
+        while w.resolved_hits.is_empty() {
+            assert!(w.tick < 40, "no hit");
+            w.fighters[0].damage.raise_slow(5.0, 1.0);
+            w.step(&[PlayerInput::default(); 2]);
+        }
+        let hit = w.resolved_hits[0].clone();
+        assert_eq!(w.fighters[1].health == before, hit.super_armored);
+        (w, hit)
+    }
+
+    const ANY: u32 = 0x1000;
+    const BLOW: u32 = 0x10000;
+    const SHOT: u32 = 0x20000;
+
+    #[test]
+    fn a_counter_answers_the_hit_that_it_catches() {
+        let answers = |kind, conditions, flags| {
+            let (mut w, hit) = counter(kind, conditions, damage_type::NORMAL, flags);
+            for _ in 0..34 {
+                w.step(&[PlayerInput::default(); 2]);
+                if w.fighters[1].mob_action.action_id() == 11 {
+                    assert!(!w.fighters[1].damage.blow_caught);
+                    return (hit.super_armored, true);
+                }
+            }
+            (hit.super_armored, false)
+        };
+        for kind in [6, 7] {
+            assert_eq!(answers(kind, BLOW, 0), (true, true), "{kind}");
+            // One for shots does not stop blows.
+            assert_eq!(answers(kind, SHOT, 0), (false, false), "{kind}");
+            // Some hits cannot be answered.
+            let flags = hit_flags::NO_COUNTER;
+            assert_eq!(answers(kind, BLOW, flags), (true, false), "{kind}");
+        }
+        assert_eq!(answers(3, BLOW, 0), (true, true));
+        // The cancel window of the action is open for an answer to any hit.
+        assert_eq!(answers(6, ANY, 0), (true, true));
+        assert_eq!(answers(6, ANY, hit_flags::NO_COUNTER), (true, false));
+    }
+
+    #[test]
+    fn only_one_kind_of_counter_goes_without_hitstop() {
+        let (w, _) = counter(6, BLOW, damage_type::NORMAL, 0);
+        assert_eq!(w.fighters[0].damage.hitstop_frames, 9.0);
+        assert_eq!(w.fighters[1].damage.hitstop_frames, 8.0);
+        let (w, _) = counter(7, BLOW, damage_type::NORMAL, 0);
+        assert_eq!(w.fighters[0].damage.hitstop_frames, 0.0);
+        assert_eq!(w.fighters[0].damage.slow_frames, 0.0);
+        assert_eq!(w.fighters[1].damage.hitstop_frames, 0.0);
     }
 
     #[test]

@@ -70,6 +70,8 @@ pub mod hit_flags {
     pub const IGNORE_GUARD_STATUS: u32 = 1 << 27;
     /// The same bit in the version that applies: armour does not hold it (`Mob::Func0DF7B0`).
     pub const BREAKS_ARMOR: u32 = 1 << 27;
+    /// No counter answers it (`Mob::vf70`).
+    pub const NO_COUNTER: u32 = 1 << 25;
     /// Forces front-facing blowdown reaction even if hit from behind (`MobShareStateBlowDown`).
     pub const FORCE_FRONT: u32 = 1 << 28;
     /// Unblockable / cannot be Just-Guarded (`Mob::vf70`).

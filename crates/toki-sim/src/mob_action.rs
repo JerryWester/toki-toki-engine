@@ -701,8 +701,9 @@ pub struct MobAction {
     in_air: bool,
 }
 
-/// `Mob +0x9f0`: an attack held back while its button stays down. Set up by
-/// a type 0x06 item (`vf11`, 0x1400f8930); all times are 16.16.
+/// `Mob +0x9f0` and `+0x9f8`: an attack held back while its button stays down.
+/// Set up by a type 0x06 item (`vf11`, 0x1400f8930) or a type 0x19 item (`vf35`,
+/// 0x1400f8820); no action has both. All times are 16.16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Charge {
     /// The frames the action crosses while charging.
@@ -712,6 +713,8 @@ struct Charge {
     ticks: i32,
     /// Item mode 1: the action keeps its speed.
     full_speed: bool,
+    /// Type 0x19: goes on with another command (`MobCancelCharge`).
+    to_command: bool,
     active: bool,
     elapsed: i32,
 }
@@ -937,6 +940,8 @@ pub(crate) struct ChargeWindow {
     pub start: i32,
     pub end: i32,
     pub stops_at_end: bool,
+    /// Ends in another command, not in another action of the same one.
+    pub to_command: bool,
 }
 
 /// One movement item's share of this tick.
@@ -1776,21 +1781,26 @@ impl MobAction {
         clip.base_at(self.local_anim_frame(index, anim, self.frame()))
     }
 
-    /// The charge frames set by the action's type 0x06 items, if any: from
-    /// which frame the button must be held, and where the charge ends.
+    /// The charge frames set by the action's type 0x06 or 0x19 items, if any:
+    /// from which frame the button must be held, and where the charge ends.
     pub(crate) fn charge_window(&mut self) -> Option<ChargeWindow> {
         let set = self.entry().and_then(|e| {
-            e.types.iter().find_map(|t| match t {
-                BacTypeItems::ChargeA(items) => items
+            e.types.iter().find_map(|t| {
+                let (items, to_command) = match t {
+                    BacTypeItems::ChargeA(items) => (items, false),
+                    BacTypeItems::ChargeB(items) => (items, true),
+                    _ => return None,
+                };
+                let item = items
                     .iter()
-                    .find(|i| i.hdr.duration != 0 && self.trigger(&i.hdr).is_active())
-                    .copied(),
-                _ => None,
+                    .find(|i| i.hdr.duration != 0 && self.trigger(&i.hdr).is_active())?;
+                Some((*item, to_command))
             })
         });
-        if let Some(item) = set {
+        if let Some((item, to_command)) = set {
             let start = item.hdr.start_time as i32;
             self.charge.full_speed |= item.mode == 1;
+            self.charge.to_command = to_command;
             self.charge.start = start << 16;
             self.charge.end = (start + item.hdr.duration as i32) << 16;
             self.charge.ticks = (item.loop_frame as i32) << 16;
@@ -1800,12 +1810,15 @@ impl MobAction {
             start: c.start,
             end: c.end,
             stops_at_end: !c.full_speed,
+            to_command: c.to_command,
         })
     }
 
     /// One tick of `MobCharge` (0x140105950): `held` and `at_end` are what
     /// `Command::update_hold_release_cancel` reports for the window. Once
-    /// the charge is let go or full, returns the share of it reached.
+    /// the charge is let go or full, returns the share of it reached. One
+    /// that leads to a command ends within its frames even if it never began
+    /// (`MobCancelCharge::Update`, 0x140105840).
     pub(crate) fn update_charge(&mut self, mut held: bool, mut at_end: bool) -> Option<f32> {
         if held && !self.charge.active {
             self.charge.active = true;
@@ -1818,11 +1831,15 @@ impl MobAction {
                 held = false;
             }
         }
-        if held || !self.charge.active {
+        let c = &self.charge;
+        let ends_unbegun = c.to_command && (c.start..=c.end).contains(&self.frame);
+        if held || !(c.active || ends_unbegun) {
             return None;
         }
         self.charge.active = false;
-        self.frame = self.frame.min(self.charge.end);
+        if !self.charge.to_command {
+            self.frame = self.frame.min(self.charge.end);
+        }
         Some(if at_end {
             1.0
         } else {
@@ -2463,6 +2480,7 @@ impl Checksum for MobAction {
             end,
             ticks,
             full_speed,
+            to_command,
             active,
             elapsed,
         } = charge;
@@ -2470,6 +2488,7 @@ impl Checksum for MobAction {
         end.checksum(h);
         ticks.checksum(h);
         full_speed.checksum(h);
+        to_command.checksum(h);
         active.checksum(h);
         elapsed.checksum(h);
     }

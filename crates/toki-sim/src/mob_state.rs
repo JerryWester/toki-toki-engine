@@ -471,6 +471,10 @@ pub(crate) struct ActivatorContext {
     pub shot_near: bool,
     /// The action has caught a shot.
     pub shot_caught: bool,
+    /// The armour of the action has caught a blow.
+    pub blow_caught: bool,
+    /// It has caught a hit of either kind, and is in a cancel window.
+    pub can_answer: bool,
     /// The skill has shots under way.
     pub shot_live: bool,
     /// `Mob +0x64 & 1`.
@@ -483,13 +487,14 @@ pub(crate) struct ActivatorContext {
 /// hold. Evaluates ground/air (`0x1`/`0x2`), attack hit/blocked (`0x8`/`0x10`),
 /// target distance (`0x20`/`0x40`/`0x80000`), base vs transformed (`0x80`/`0x100`),
 /// target airborne damage (`0x100000`), lock target (`0x400000`), and not
-/// stamina-broken (`0x2000000`). Of projectiles: ki blasts ready (`0x200`), a
+/// stamina-broken (`0x2000000`). Of counters: a hit (`0x1000`) or a blow
+/// (`0x10000`) held off by the action's armour. Of projectiles: ki blasts ready (`0x200`), a
 /// shot caught (`0x20000`), and shots of the skill under way (`0x1000000`).
 /// Still-unmodeled bits (once-only skills) fail safely.
 ///
 /// `0x40000000` narrows the hit conditions to hits of the skill of the entry.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x1000 | 0x10000 | 0x200000 | 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
+    const UNMODELED: u32 = 0x200000 | 0x1000_0000 | 0x2000_0000 | 0x8000_0000;
     if bits & UNMODELED != 0 {
         return false;
     }
@@ -515,6 +520,8 @@ pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> b
         return false;
     }
     if (bits & 0x200 != 0 && !ctx.ki_blast_ready)
+        || (bits & 0x1000 != 0 && !ctx.can_answer)
+        || (bits & 0x10000 != 0 && !ctx.blow_caught)
         || (bits & 0x20000 != 0 && !ctx.shot_caught)
         || (bits & 0x1000000 != 0 && !ctx.shot_live)
     {
@@ -843,6 +850,8 @@ impl Fighter {
         self.aim.start_action();
         self.damage.hit_landed = false;
         self.damage.hit_guarded = false;
+        self.damage.hit_held_off = false;
+        self.damage.blow_caught = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
         self.path = None;
         self.preview_move = false;
@@ -924,6 +933,10 @@ impl Fighter {
     /// `MobCharge` (0x140105950): an attack whose button stays down is held
     /// back, and goes on as a stronger one: halfway through the charge as
     /// the action after it, at full charge as the one its entry names.
+    ///
+    /// `MobCancelCharge` (0x140105840, 0x140105bf0) goes on with a command
+    /// that follows instead, which the next tick starts: the one of the action
+    /// after this one, or of a later one the longer the charge was.
     pub(crate) fn update_charge(&mut self) {
         let Some(window) = self.mob_action.charge_window() else {
             return;
@@ -944,6 +957,14 @@ impl Fighter {
             .buffered_result()
             .resolved
             .map_or(0, |e| e.aux_22[0] as i16 as i32);
+        if window.to_command {
+            let steps = charged - 1 - cur;
+            if charged > 0 && steps != 0 {
+                self.command
+                    .set_forced_command((steps as f32 * ratio) as i32);
+            }
+            return;
+        }
         if charged <= 0 || charged == cur {
             return;
         }
@@ -3692,6 +3713,8 @@ mod tests {
             hit_by_skill: false,
             shot_near: false,
             shot_caught: false,
+            blow_caught: false,
+            can_answer: false,
             shot_live: false,
             ki_blast_ready: false,
             form: FormContext::default(),
@@ -3733,6 +3756,16 @@ mod tests {
         shot_ctx.shot_near = true;
         for bit in [0x200, 0x20000, 0x1000000, 0x8] {
             assert!(activator_conditions_allow(bit, &shot_ctx));
+        }
+        // Counters.
+        let mut counter_ctx = at(3.0);
+        for bit in [0x1000, 0x10000] {
+            assert!(!activator_conditions_allow(bit, &counter_ctx));
+        }
+        counter_ctx.can_answer = true;
+        counter_ctx.blow_caught = true;
+        for bit in [0x1000, 0x10000] {
+            assert!(activator_conditions_allow(bit, &counter_ctx));
         }
         let mut blk_ctx = at(3.0);
         blk_ctx.hit_guarded = true;
