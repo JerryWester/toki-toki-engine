@@ -1333,7 +1333,7 @@ impl Fighter {
         if let Some(entry) = result.resolved {
             let ki_cost = entry.ki_cost();
             if ki_cost != 0 && !self.keeps_ki() {
-                self.ki = (self.ki - f32::from(ki_cost)).max(0.0);
+                self.use_ki(f32::from(ki_cost));
             }
             let stamina_cost = stamina_cost(&entry, self.stamina_cost_rate());
             if stamina_cost > 0.0 {

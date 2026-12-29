@@ -19,11 +19,11 @@ pub struct Step {
     pub by_both: bool,
     /// The ki bar of whoever presses them fills up first.
     pub full: bool,
-    /// The first fighter's health falls to a fifth.
+    /// The health of who presses them falls to a fifth.
     pub weak: bool,
     /// It falls to the last point.
     pub dying: bool,
-    /// The revival gauge of who presses them is full.
+    /// Their revival gauge is full.
     pub revived: bool,
     /// The first fighter looks away from the target, as after flying off.
     pub away: bool,
@@ -48,13 +48,14 @@ impl Step {
             let stats = &mut world.fighters[usize::from(self.by_foe)].stats;
             stats.revival = stats.revive_energy;
         }
-        let fighter = &mut world.fighters[0];
+        let fighter = &mut world.fighters[usize::from(self.by_foe)];
         if self.weak {
             fighter.health = fighter.health.min(fighter.max_health / 5.0);
         }
         if self.dying {
             fighter.health = fighter.health.min(1.0);
         }
+        let fighter = &mut world.fighters[0];
         if self.away {
             let mut way = fighter.position - target;
             way.y = 0.0;

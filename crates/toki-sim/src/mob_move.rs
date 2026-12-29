@@ -568,7 +568,9 @@ impl Fighter {
             }
             KI => {
                 let ki = self.mob_action.passed_frames(&item.hdr, trigger) * item.params[0];
-                if ki < 0.0 || !self.keeps_ki() {
+                if ki > 0.0 && !self.keeps_ki() {
+                    self.use_ki(ki);
+                } else if ki < 0.0 {
                     MobStats::add_ki(&mut self.ki, self.max_ki, -ki);
                 }
             }

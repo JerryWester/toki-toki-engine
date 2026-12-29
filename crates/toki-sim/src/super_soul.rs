@@ -15,12 +15,12 @@ use toki_formats::super_soul::{
     EffectId, RAPID_KI_BLAST, SoulEffect, SuperSoul, condition, target,
 };
 
-use crate::BattleWorld;
 use crate::buffs::{armor_of, hash_stats};
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::hit::SpecialHit;
 use crate::mob_action::slot;
+use crate::{BattleWorld, EmRandom};
 
 /// Conditions on health have to be true for this many ticks before stats
 /// change (0x14005c3d0).
@@ -75,6 +75,14 @@ pub struct SoulState {
     /// The last skill seen from a target. It counts once, even if the fighter
     /// looks away in the meantime.
     target_skill: Option<(usize, SkillInUse)>,
+    /// Who the fighter was locked on to a tick ago.
+    last_target: Option<usize>,
+    /// The ki has not been below full since [`condition::KI_FULL`] came.
+    was_full: bool,
+    /// The most ki used at once in this tick, and whether that counted
+    /// already for the skill that plays.
+    used_ki: f32,
+    ki_counted: bool,
 }
 
 /// The condition of using a skill as long as it plays, and its number.
@@ -84,6 +92,8 @@ type SkillInUse = (i32, Option<i32>);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SoulTarget {
     index: usize,
+    /// In percent.
+    health: f32,
     ki: f32,
     skill: Option<SkillInUse>,
 }
@@ -110,7 +120,8 @@ pub fn supports(effect: &SoulEffect) -> bool {
             | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
             | CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
             | SUPER_HIT..=EVASIVE_HIT | HIT_BY_SUPER..=HIT_BY_EVASIVE
-            | TARGET_SUPER..=TARGET_EVASIVE
+            | TARGET_SUPER..=TARGET_EVASIVE | KI_FULL | LOCKED_ON | KI_USED
+            | TARGET_HEALTH_BELOW
     );
     if is_on_opponent(effect) {
         return true;
@@ -119,7 +130,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
         effect.kind,
         0..=6 | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
             | kind::FREE_KI | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
-            | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
+            | kind::KEEPS_TARGET | kind::KI_BACK | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
     );
     // The game does not look at the condition of these.
     is_own(effect) && (has_condition && has_kind || is_survival(effect))
@@ -237,6 +248,11 @@ impl SoulState {
         let (effect, _) = active.find(|(e, _)| e.kind == effect_kind::REVIVES_ITSELF)?;
         let share = effect.amount();
         Some(if share == 0.0 { 1.0 } else { share })
+    }
+
+    fn keeps_target(&self) -> bool {
+        self.active()
+            .any(|(e, _)| e.kind == effect_kind::KEEPS_TARGET)
     }
 
     fn has_free_ki(&self) -> bool {
@@ -373,6 +389,10 @@ impl Fighter {
             start_vfx: None,
             last_slot: -1,
             target_skill: None,
+            last_target: None,
+            was_full: false,
+            used_ki: 0.0,
+            ki_counted: false,
             was_broken: false,
         }));
         let is_full = (
@@ -419,6 +439,51 @@ impl Fighter {
     pub(crate) fn charged_ki_blast_rate(&self) -> f32 {
         let soul = self.super_soul();
         1.0 + soul.map_or(0.0, |s| s.charged_ki_blast_bonus(self.ki_blast_number()))
+    }
+
+    /// The lock-on button does nothing.
+    pub(crate) fn keeps_target(&self) -> bool {
+        self.super_soul().is_some_and(SoulState::keeps_target)
+    }
+
+    /// Ki that a skill or another action costs (`Mob::UseKi`, 0x1400df0c0).
+    pub(crate) fn use_ki(&mut self, ki: f32) {
+        self.ki = (self.ki - ki).max(0.0);
+        if let Some(soul) = &mut self.super_soul {
+            soul.used_ki = soul.used_ki.max(ki);
+        }
+    }
+
+    /// Whether what asks for used ki starts. It gets one chance for each use
+    /// of a skill (0x140052ab0, 0x14004d2aa).
+    fn soul_used_ki(&mut self, rng: &mut EmRandom) {
+        let Some(soul) = &mut self.super_soul else {
+            return;
+        };
+        let used = std::mem::take(&mut soul.used_ki);
+        if used <= 0.0 || self.stats.ko {
+            return;
+        }
+        let mut starting = Vec::new();
+        for (i, effect) in soul.soul.effects.iter().enumerate() {
+            let is_asked = effect.condition == condition::KI_USED && used >= effect.values[0];
+            if !is_asked || std::mem::replace(&mut soul.ki_counted, true) {
+                continue;
+            }
+            // The game's own rounding: 20 is 21 of 100.
+            let is_lucky = |chance| (rng.next_u32() % 100) as i32 <= chance;
+            if effect.chance.is_none_or(is_lucky) {
+                starting.push(i);
+            }
+        }
+        let back = |i: &usize| {
+            let effect = &soul.soul.effects[*i];
+            let gives = effect.kind == effect_kind::KI_BACK;
+            effect.amounts[0] * used * f32::from(u8::from(gives))
+        };
+        let back = starting.iter().map(back).sum();
+        self.start_effects(&starting);
+        self.gain([0.0, back, 0.0]);
     }
 
     /// Skills cost no ki.
@@ -616,6 +681,9 @@ impl Fighter {
         let new_target_skill = seen
             .filter(|seen| *seen != std::mem::replace(&mut soul.target_skill, *seen))
             .flatten();
+        let seen = target.map(|t| t.index).filter(|_| is_fighting);
+        let is_newly_locked = std::mem::replace(&mut soul.last_target, seen) != seen;
+        soul.ki_counted &= slot >= 0;
         let is_newly_broken = !std::mem::replace(&mut soul.was_broken, is_broken) && is_broken;
 
         if let Some((during, number)) = self.skill_in_use().filter(|_| new_slot) {
@@ -624,6 +692,9 @@ impl Fighter {
         if let Some((_, (during, number))) = new_target_skill {
             let kind = used(during) - condition::SUPER;
             self.soul_event(condition::TARGET_SUPER + kind, number);
+        }
+        if is_newly_locked && seen.is_some() {
+            self.soul_event(condition::LOCKED_ON, None);
         }
         if new_slot && self.fires_charged_ki_blast() {
             self.soul_event(condition::CHARGED_KI_BLAST, None);
@@ -634,7 +705,7 @@ impl Fighter {
         if self.stats.ko {
             self.stay_out();
         }
-        let (starting, has_ended) = self.watch_conditions(is_fighting, target.map(|t| t.ki));
+        let (starting, has_ended) = self.watch_conditions(is_fighting, target);
         self.start_effects(&starting);
 
         let most = [self.max_health, self.max_ki, self.max_stamina];
@@ -692,7 +763,7 @@ impl Fighter {
     fn watch_conditions(
         &mut self,
         is_fighting: bool,
-        target_ki: Option<f32>,
+        target: Option<SoulTarget>,
     ) -> (Vec<usize>, bool) {
         use condition::*;
         let alive = !self.stats.ko;
@@ -708,6 +779,8 @@ impl Fighter {
             return (starting, has_ended);
         };
         let ticks = soul.ticks;
+        let target_ki = target.map(|t| t.ki);
+        let was_full = soul.was_full;
         for (i, (effect, state)) in (soul.soul.effects.iter().zip(&mut soul.effects)).enumerate() {
             let value = effect.values[0];
             let holds = match effect.condition {
@@ -723,6 +796,22 @@ impl Fighter {
                     if alive && health <= value && state.count == 0 && is_fighting {
                         starting.push(i);
                     }
+                    continue;
+                }
+                TARGET_HEALTH_BELOW => {
+                    let is_low = target.is_some_and(|t| t.health <= value);
+                    if alive && is_low && state.count == 0 && is_fighting {
+                        starting.push(i);
+                    }
+                    continue;
+                }
+                // 0x140058b3a. Counts again once the ki was below that.
+                KI_FULL => {
+                    let is_full = ki >= value;
+                    if alive && is_full && !was_full {
+                        starting.push(i);
+                    }
+                    soul.was_full = is_full && (was_full || alive);
                     continue;
                 }
                 HEALTH_ABOVE => health >= value,
@@ -771,6 +860,7 @@ impl BattleWorld {
         let target = &self.fighters[index];
         Some(SoulTarget {
             index,
+            health: target.health / target.max_health * 100.0,
             ki: target.ki,
             skill: target.skill_in_use(),
         })
@@ -779,6 +869,9 @@ impl BattleWorld {
     /// Tells the Super Souls what this tick's hits did, and who got back up.
     /// `was_ko` is who was out before it.
     pub(crate) fn tell_super_souls(&mut self, was_ko: &[bool]) {
+        for fighter in &mut self.fighters {
+            fighter.soul_used_ki(&mut self.rng);
+        }
         for i in 0..self.resolved_hits.len() {
             let hit = &self.resolved_hits[i];
             if hit.just_guarded {
@@ -849,6 +942,10 @@ impl Checksum for SoulState {
             last_slot,
             was_broken,
             target_skill,
+            last_target,
+            was_full,
+            used_ki,
+            ki_counted,
         } = self;
         soul.id.checksum(h);
         hash_stats(base, h);
@@ -878,6 +975,10 @@ impl Checksum for SoulState {
         let skill = target_skill.map(|(_, skill)| skill);
         skill.map(|(during, _)| during).checksum(h);
         skill.and_then(|(_, number)| number).checksum(h);
+        last_target.checksum(h);
+        was_full.checksum(h);
+        used_ki.checksum(h);
+        ki_counted.checksum(h);
     }
 }
 
@@ -914,6 +1015,7 @@ mod tests {
             stacks: false,
             frames: None,
             values: [value, -1.0, -1.0, -1.0, -1.0, -1.0],
+            chance: None,
             amounts: [0.0; 6],
             target: target::OWN,
             start_vfx: Some((0, 70)),
@@ -1514,6 +1616,88 @@ mod tests {
         w.fighters[0].lock_on = Some(1);
         wait(&mut w, 2);
         assert_eq!(tenths(&w), 2);
+    }
+
+    #[test]
+    fn a_weak_target_is_an_event() {
+        let mut w = world(vec![effect(condition::TARGET_HEALTH_BELOW, 25.0)]);
+        w.fighters[0].lock_on = Some(1);
+        w.fighters[1].health = w.fighters[1].max_health * 0.26;
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 0);
+        w.fighters[1].health = w.fighters[1].max_health * 0.25;
+        w.fighters[0].lock_on = None;
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 0);
+        w.fighters[0].lock_on = Some(1);
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 1);
+        // It goes on even if the target gets better.
+        w.fighters[1].health = w.fighters[1].max_health;
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 1);
+    }
+
+    #[test]
+    fn ki_filling_up_is_an_event_each_time() {
+        let mut full = effect(condition::KI_FULL, 100.0);
+        full.frames = Some(10.0);
+        let mut w = world(vec![full]);
+        w.fighters[0].ki = 0.0;
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 0);
+        for _ in 0..2 {
+            w.fighters[0].ki = w.fighters[0].max_ki;
+            wait(&mut w, 5);
+            assert_eq!(tenths(&w), 1);
+            // Staying full does not start it over.
+            wait(&mut w, 20);
+            assert_eq!(tenths(&w), 0);
+            w.fighters[0].ki -= 1.0;
+            wait(&mut w, 1);
+        }
+    }
+
+    #[test]
+    fn locking_on_is_an_event_and_can_last() {
+        let mut keeps = effect(condition::LOCKED_ON, -1.0);
+        (keeps.kind, keeps.times) = (effect_kind::KEEPS_TARGET, 1);
+        keeps.frames = Some(30.0);
+        let mut w = world(vec![keeps]);
+        w.fighters[0].lock_on = None;
+        wait(&mut w, 1);
+        assert_eq!(tenths(&w), 0);
+        let press = |w: &mut BattleWorld| {
+            let lock_on = PlayerInput {
+                buttons: crate::buttons::LOCK_ON,
+                ..Default::default()
+            };
+            w.step(&[lock_on]);
+            wait(w, 1);
+            w.fighters[0].lock_on
+        };
+        assert_eq!(press(&mut w), Some(1));
+        assert_eq!(tenths(&w), 1);
+        assert_eq!(press(&mut w), Some(1));
+        wait(&mut w, 30);
+        assert_eq!(tenths(&w), 0);
+        assert_eq!(press(&mut w), None);
+    }
+
+    #[test]
+    fn used_ki_comes_back_by_chance() {
+        let mut back = gain(condition::KI_USED, 1.0, effect_kind::KI_BACK, 1.0, 0.0);
+        (back.times, back.frames, back.chance) = (-1, None, Some(20));
+        let mut w = world(vec![back]);
+        w.fighters[0].ki = 300.0;
+        let mut lucky = 0;
+        for _ in 0..1000 {
+            w.fighters[0].use_ki(100.0);
+            wait(&mut w, 2);
+            lucky += u32::from(w.fighters[0].ki >= 300.0);
+            w.fighters[0].ki = 300.0;
+        }
+        assert!((150..270).contains(&lucky), "{lucky}");
     }
 
     #[test]

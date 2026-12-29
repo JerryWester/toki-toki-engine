@@ -65,6 +65,10 @@ pub mod effect_kind {
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
     pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// The fighter can neither let go of its target nor take one.
+    pub const KEEPS_TARGET: i32 = 104;
+    /// Gives back a share of the ki that was just used.
+    pub const KI_BACK: i32 = 115;
     /// Something that would knock the fighter out leaves it this much health
     /// instead, at least 1.
     pub const SURVIVE: i32 = 10;

@@ -78,13 +78,21 @@ pub mod condition {
     pub const DURING_EVASIVE: i32 = 50;
     /// While knocked out.
     pub const KNOCKED_OUT: i32 = 53;
+    /// The ki has come up to a percentage.
+    pub const KI_FULL: i32 = 92;
+    /// Locked on to an enemy.
+    pub const LOCKED_ON: i32 = 94;
     /// As long as the target has less ki, or more.
     pub const MORE_KI_THAN_TARGET: i32 = 95;
     pub const LESS_KI_THAN_TARGET: i32 = 96;
+    /// Used at least this much ki at once.
+    pub const KI_USED: i32 = 98;
     /// The target used a skill.
     pub const TARGET_SUPER: i32 = 109;
     pub const TARGET_ULTIMATE: i32 = 110;
     pub const TARGET_EVASIVE: i32 = 111;
+    /// The target's health is at most a percentage.
+    pub const TARGET_HEALTH_BELOW: i32 = 130;
 }
 
 /// Who gets the effect ([`SoulEffect::target`]).
@@ -114,6 +122,8 @@ pub struct SoulEffect {
     pub frames: Option<f32>,
     /// -1 for those that are not used.
     pub values: [f32; 6],
+    /// In how many of 100 cases it starts, if not in all.
+    pub chance: Option<i32>,
     /// How much of it. Most kinds use the first one alone.
     pub amounts: [f32; 6],
     /// See [`target`].
@@ -184,6 +194,7 @@ fn effect(d: &[u8], o: usize) -> Result<Option<SoulEffect>> {
         stacks: i32_at(d, o + 0x0C)? != 0,
         frames: (seconds > 0.0).then_some(seconds * 60.0),
         values: f32s_at(d, o + 0x14)?,
+        chance: Some(i32_at(d, o + 0x2C)?).filter(|c| (1..100).contains(c)),
         amounts: f32s_at(d, o + 0x3C)?,
         target: i32_at(d, o + 0x6C)?,
         start_vfx: vfx(0x54)?,
@@ -217,6 +228,7 @@ mod tests {
         put(at(1) + 0x9C, 0.1f32.to_le_bytes());
         put(at(2), 3i32.to_le_bytes());
         put(at(2) + 0x10, 0.5f32.to_le_bytes());
+        put(at(2) + 0x2C, 20i32.to_le_bytes());
         put(at(2) + 0x3C, 0.2f32.to_le_bytes());
 
         let name = |text| (text == 33).then(|| "Go!".to_owned());
@@ -230,6 +242,7 @@ mod tests {
         assert_eq!((below.start_vfx, below.lasting_vfx), (Some((0, 70)), None));
         assert_eq!((below.icon, below.bonus.attack.basic_melee), (6, 0.1));
         assert_eq!((ki.kind, ki.frames, ki.amount()), (3, Some(30.0), 0.2));
+        assert_eq!((below.chance, ki.chance), (None, Some(20)));
         assert_eq!(SuperSoul::numbers(&idb).unwrap(), [102]);
         assert!(SuperSoul::parse(&idb, 7, name).unwrap().is_none());
         assert!(SuperSoul::parse(&idb[..0x100], 102, name).is_err());
