@@ -13,13 +13,13 @@ use toki_formats::ems::{Blend, Sprite};
 
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, to_screen};
 use crate::menu::{
-    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, FIELD, GLOW_DISC, GUIDE,
-    Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT,
-    PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED, SELECTED_PAGE_PLATE,
-    SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, VALUE, WINDOW, WINDOW_SIZE,
-    WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
+    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, EMBLEM_DISC, EMBLEMS, FIELD,
+    GLOW_DISC, GUIDE, Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE,
+    PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED,
+    SELECTED_PAGE_PLATE, SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, VALUE,
+    WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
 };
-use crate::menu_motion::{Moment, Moves, TITLE_DISC, TITLE_LINE, TITLE_RING};
+use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
 use crate::title;
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
@@ -31,6 +31,12 @@ const PAGE_STEP: f32 = 46.0;
 
 /// The middle of the emblem's rings.
 const EMBLEM: [f32; 2] = [119.0, 73.7];
+/// The middle of what is inside of them, and its size. An emblem is half as
+/// large as the disc behind it, or the clouds.
+const EMBLEM_INSIDE: [f32; 2] = [EMBLEM[0], EMBLEM[1] - 2.35];
+const EMBLEM_INSIDE_SIZE: f32 = 256.0;
+/// Emblems in a row and in a column of their texture.
+const EMBLEM_CELLS: f32 = 4.0;
 /// The rings turn clockwise, a quarter in this many seconds (the movie's steps;
 /// which of them is the fast one was measured in footage).
 const ARCS_QUARTER: f32 = 400.0 / 60.0;
@@ -272,12 +278,52 @@ pub struct Row {
     pub is_on: bool,
 }
 
+/// The small picture in the rings beside the title. The game has one for each
+/// kind of menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emblem {
+    MeditatingFighter,
+    Versus,
+    VoteBox,
+    TeleportArrow,
+    Scroll,
+}
+
+impl Emblem {
+    /// The texture, counted from [`EMBLEMS`], column and row.
+    fn cell(self) -> [usize; 3] {
+        match self {
+            Self::MeditatingFighter => [0, 3, 0],
+            Self::Versus => [0, 2, 3],
+            Self::VoteBox => [1, 2, 3],
+            Self::TeleportArrow => [0, 1, 3],
+            Self::Scroll => [0, 1, 1],
+        }
+    }
+
+    fn sprites(self, pose: Pose, size: (u32, u32)) -> Vec<Sprite> {
+        let [texture, column, row] = self.cell();
+        let half = EMBLEM_INSIDE_SIZE / 4.0;
+        let along = |middle: f32, cell: usize| {
+            let shares = [cell, cell + 1].map(|c| c as f32 / EMBLEM_CELLS);
+            part([middle - half, middle + half], shares)
+        };
+        let [x, y] = EMBLEM_INSIDE;
+        let (columns, rows) = (along(x, column), along(y, row));
+        let mut sprites = picture(EMBLEMS + texture, &columns, &rows, SIDE, size);
+        pose.sprites(&mut sprites, EMBLEM_INSIDE, SIDE, size);
+        sprites
+    }
+}
+
 /// What a page shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub kind: Kind,
     /// The line at the top instead of "Options": one of [`crate::title`].
     pub title: Option<&'static str>,
+    /// The picture beside it, instead of the clouds of the options.
+    pub emblem: Option<Emblem>,
     /// The page's name.
     pub subtitle: &'static str,
     pub rows: Vec<Row>,
@@ -949,7 +995,7 @@ pub(crate) fn title_sprites(
     seconds: f32,
     moment: Moment,
     title: Option<usize>,
-    has_art: bool,
+    emblem: Option<Option<(Emblem, Pose)>>,
 ) -> Vec<Sprite> {
     let still = |texture, [x, y]: [f32; 2], length| {
         picture(texture, &around(x, length), &around(y, length), SIDE, size)
@@ -960,8 +1006,13 @@ pub(crate) fn title_sprites(
         sprites
     };
     let mut line = vec![];
-    if has_art {
-        line = still(CLOUDS, [EMBLEM[0], EMBLEM[1] - 2.35], 256.0);
+    match emblem {
+        Some(Some((emblem, pose))) => {
+            line = still(EMBLEM_DISC, EMBLEM_INSIDE, EMBLEM_INSIDE_SIZE);
+            line.extend(emblem.sprites(pose, size));
+        }
+        Some(None) => line = still(CLOUDS, EMBLEM_INSIDE, EMBLEM_INSIDE_SIZE),
+        None => {}
     }
     if let Some(texture) = title {
         let [left, top] = TITLE_PLACE;
@@ -971,7 +1022,7 @@ pub(crate) fn title_sprites(
         line.extend(picture(texture, &columns, &rows, SIDE, size));
     }
     let line = grow(line, TITLE_LINE);
-    if !has_art {
+    if emblem.is_none() {
         return line;
     }
     let arcs = ring(ARCS, 128.0, seconds / ARCS_QUARTER, size);
@@ -1002,6 +1053,7 @@ mod tests {
         Options {
             kind,
             title: None,
+            emblem: None,
             subtitle: "Page",
             rows: (0..count).map(row).collect(),
             selected: 0,
