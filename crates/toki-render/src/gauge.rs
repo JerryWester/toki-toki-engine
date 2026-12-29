@@ -18,6 +18,7 @@ use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
 use toki_formats::hci::CharaImages;
+use toki_sim::forms::kind;
 use toki_sim::super_soul::{SoulIcon, SoulState};
 use toki_sim::{BattleWorld, Fighter};
 
@@ -125,6 +126,8 @@ struct Nodes {
     ko: usize,
     inout: usize,
     ki: SegmentNodes,
+    /// In place of `ki` in the second stage of "The Power to Overcome".
+    ki_boost: SegmentNodes,
     stamina: SegmentNodes,
     broken: usize,
     break_in: usize,
@@ -133,6 +136,17 @@ struct Nodes {
     icons: IconNodes,
     /// The name of the fighter's Super Soul.
     notice: NoticeNodes,
+}
+
+impl Nodes {
+    /// The ki bar turns teal for the kinds 0x28 and 0x29 (0x140120850, tables 0x141489390 and
+    /// 0x1414893a8).
+    fn ki_of(&self, form: Option<i16>) -> &SegmentNodes {
+        match form {
+            Some(kind::OVERCOME_TIMED..=kind::OVERCOME_LAST) => &self.ki_boost,
+            _ => &self.ki,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,8 +238,9 @@ impl GaugeArt {
                 base: [find(base)?, find(place)?],
             })
         };
-        let side = |side: &str, inout: &str, breaks: &str| {
+        let side = |side: &str, inout: &str, breaks: &str, boost: &str| {
             let node = |end: &str| find(&format!("{side}_{end}"));
+            let ki = segments(side, "MP")?;
             Ok::<_, String>(Nodes {
                 plate: node("PLT")?,
                 name: find(&format!("SYS_{side}_NAME"))?,
@@ -236,7 +251,13 @@ impl GaugeArt {
                 portrait: node("BASE").and_then(|n| Ok([n, node("MASK")?])).ok(),
                 ko: node("KO")?,
                 inout: find(inout)?,
-                ki: segments(side, "MP")?,
+                ki_boost: SegmentNodes {
+                    dim: find(&format!("{boost}_MP2"))?,
+                    full: find(&format!("{boost}_MP"))?,
+                    gain: find(&format!("{boost}_MP_MAX"))?,
+                    ..ki.clone()
+                },
+                ki,
                 stamina: segments(side, "GP")?,
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
@@ -247,8 +268,8 @@ impl GaugeArt {
         };
         Ok(Self {
             sides: [
-                side("OWN", "BASE_L_INOUT", "OWN")?,
-                side("TAR", "BASE_R_INOUT", "REV")?,
+                side("OWN", "BASE_L_INOUT", "OWN", "BOOST")?,
+                side("TAR", "BASE_R_INOUT", "REV", "TAR_BOOST")?,
             ],
             flash: find("HP_FLASH")?,
             ems,
@@ -613,7 +634,7 @@ impl Gauge {
             (self.inout + ticks).min(INOUT_IN)
         };
         advance(&mut self.flash, ticks, frames(art.flash));
-        advance(&mut self.ki.gain, ticks, frames(nodes.ki.gain));
+        advance(&mut self.ki.gain, ticks, frames(nodes.ki_of(new.form).gain));
         advance(&mut self.stamina.gain, ticks, frames(nodes.stamina.gain));
         advance(&mut self.break_in, ticks, frames(nodes.break_in));
         advance(&mut self.break_out, ticks, frames(nodes.break_out));
@@ -726,7 +747,7 @@ impl Gauge {
         }
 
         for (nodes, segments, value, max) in [
-            (&nodes.ki, &self.ki, v.ki, v.max_ki),
+            (nodes.ki_of(v.form), &self.ki, v.ki, v.max_ki),
             (&nodes.stamina, &self.stamina, v.stamina, v.max_stamina),
         ] {
             let is_broken = v.broken && std::ptr::eq(segments, &self.stamina);
@@ -1181,7 +1202,8 @@ mod tests {
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
                       STATES_1 STATES_2 STATES_3 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink \
                       CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT 2P_BASE STATES_BASE_2P \
-                      CHAT_NOTICE_2P SYS_CHAT_2P 2P_BASE_CHAT";
+                      CHAT_NOTICE_2P SYS_CHAT_2P 2P_BASE_CHAT BOOST_MP BOOST_MP2 BOOST_MP_MAX \
+                      TAR_BOOST_MP TAR_BOOST_MP2 TAR_BOOST_MP_MAX";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -1382,5 +1404,16 @@ mod tests {
         // Stamina that comes back after a break does not count.
         s.update(500.0, true);
         assert_eq!((s.full, s.gain), (5, None));
+    }
+
+    #[test]
+    fn the_ki_bar_changes_in_the_second_stage_of_the_power_to_overcome() {
+        let art = empty_art();
+        for (side, name) in art.sides.iter().zip(["BOOST_MP", "TAR_BOOST_MP"]) {
+            let full = |form| side.ki_of(form).full;
+            assert_eq!(Some(full(Some(0x28))), art.ems.find(name));
+            assert_eq!(full(Some(0x27)), side.ki.full);
+            assert_eq!(full(None), side.ki.full);
+        }
     }
 }
