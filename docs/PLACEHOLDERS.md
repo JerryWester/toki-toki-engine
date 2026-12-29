@@ -13,7 +13,7 @@ with the game for this audit.
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > Skills are loaded, and their blows, ki blasts and beams work, with their
-> effects. Moves, hits, voices and music can be heard. The computer plays the opponent. There are no transformations or round flow. The desktop version has a mode select and the game's character and stage select. Characters have their own stats, at level 199.
+> effects. Moves, hits, voices and music can be heard. The computer plays the opponent. There is no round flow. The desktop version has a mode select and the game's character and stage select. Characters have their own stats, at level 199.
 
 **Written does not mean checked.** The hit reactions (1.1, 1.4) and effects
 (3.3) were merged on December 25 and then compared with the decomp by reading
@@ -48,7 +48,7 @@ nobody has compared the result with the running game yet.
 
 ## 1. Combat System (`crates/toki-sim`) — Partly Ported
 
-`Command`, `MobAction`, movement/damage/guard/recovery share states, `MobStatsB0`, and `Hit` detection + damage resolution are ported from the decomp; melee grabs are too. Skills and projectiles are too (1.5); transformations are not implemented yet.
+`Command`, `MobAction`, movement/damage/guard/recovery share states, `MobStatsB0`, and `Hit` detection + damage resolution are ported from the decomp; melee grabs are too. Skills and projectiles are too (1.5); so are transformations (1.11).
 
 ### 1.1 Mobs (`XG::Game::Battle::Mob`)
 - **Current state:** `Fighter` (`crates/toki-sim/src/fighter.rs`) runs `Mob`'s update order: advance the action, sample input, evaluate the BCM tree (a match enters the skill state), else run the current share state; then run the action's body items, ease the turn, and move. `mob_state.rs` ports `MobStateShareBase` and the Fw, Run, Jump, Rise, Fall, BoostDash (with the tap-to-step branch), Guard and Skill states from the decomp. `mob_move.rs` ports how the body moves: `Mob::ApplyMovement` (local, world, stick and warp movement), the homing path (`Mob::StartPath` and 0x1400e8ec0), warps (0x1400e2f80), target tracking, and the eased yaw and pitch. States play their actions from the character's `<CODE>_PLAYER.bac` (slot 0, ids from 0; `BacSet::share_base`).
@@ -83,14 +83,13 @@ nobody has compared the result with the running game yet.
   - Homing: bone-to-bone paths, quest goals and paths of kind 3 are not ported. `StartPath`'s body cast to where the target will be sweeps a sphere of the body's radius instead of the body's own shape, and `CalcThrow` (used when the target has no velocity of its own) lacks its last step, which changes the climb near water and ceilings.
   - **Idle:** from the fifth frame on (`Mob +0x64 & 1`) a fighter idles in `ShootingFw` (0x0d), and passes through Fw only on the way there. Unlike Fw, it does not lean the body toward a target above or below, nor turn to it, and a held jump button does not lift it.
   - Guard dash and guard run (states 0x0b, 0x0c) are not ported: every way in asks for the running transformation of kind 11 (`0x1400c8bb0`), so they belong with transformations.
-  - Guard deflects, suite height, Limit Burst, Flash Revive, transformations and remote/replay modes are not modeled.
+  - Guard deflects, suite height, Limit Burst, Flash Revive and remote/replay modes are not modeled.
   - **Damage, guard & recovery states (2A):** `Damage`, `DamageAir`, `DamageGuard`, `JustGuard`, `JustGuardDamage`, `GuardBreak`, `YorokeDamage`, `FloatDown`, `BlowDown`, `WallDown`, `KuzureDown`, `Bound`, `Down`, `DownRecovery` (ukemi), `Wakeup`, `Stun`, and `Dead` are ported in `mob_state.rs`, backed by `MobStats` (`mob_stats.rs`) and `DamageState` (`damage.rs`). `HP`, `Ki`, `Stamina`, recoverable HP, stamina-break timers/refill, passive stamina regen, combo counters, and BCM resource costs are active state.
   - States 0x18, 0x24, 0x25, 0x27 to 0x2c, 0x2e to 0x30 and 0x51 do not exist here; see 1.4 for what their hit codes do.
   - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage (a negative amount in the file is damage that cannot knock out, as for the hits of Dragon Fist before the last), escapes and wall avoidance, from `MobGrab` and `HitCheck`. Missing: the second hold, giants, lifting taller victims, throw techs.
 - **Needs reimplementation & accuracy check:**
   - Slot & team architecture (`Core::MainSystem` up to 14 battle slots, teams, lock-on target resolution, ally/enemy queries).
   - Dokabaki clashes (`MobShareStateDokabaki`), status-effect states (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop`), and full `Skill` state features.
-  - Transformations / Awoken skills (part-set swaps, stat multipliers, aura/hair changes, drain rules).
 
 ### 1.2 Mob Actions (`XG::Game::Battle::MobAction`, `#BAC`)
 - **Current state:** `#BAC` binary parser (`crates/toki-formats/src/bac.rs`) decodes `CMN.bac`, `<CODE>_PLAYER.bac`, and skill `.bac` files (`BacType00Animation` through `BacType1EMobParam`). `crates/toki-sim/src/mob_action.rs` ports `MobAction`'s timeline: `StartAction` / `ResolveBacFile` over the 15 BAC slots (`InitBacSlotTable` bases 0/1000/1100/1500..2400), the 16.16 frame cursor, `CheckBacEntryCondition`'s window test (`sub_1400bdc10`, read from the exe), `vf12` cancel windows feeding `Command`, type 0x04 time scale, type 0x02 movement, and root motion: `b_C_Base`'s translation in the playing EAN clip (`CMN.ean` for EAN type 0, the character's `.ean` for type 5), applied per tick on the axes the animation's `MOVE_X/Y/Z` flags allow, wrapping at the loop frame. Each fighter loads `<CODE>_PLAYER.bac`, `CMN.bac` and `CMN.ean`; the share states (1.1) decide what plays.
@@ -169,7 +168,7 @@ nobody has compared the result with the running game yet.
 - **Needs reimplementation & accuracy check:**
   - The battle timer, and the draw or win by time that it brings.
   - The results screen after the verdict (`RESULT.iggy`).
-  - What the fighters say before and after the fight is in (`toki-formats/src/event_voice.rs`, `toki-audio/src/talk.rs`; `Battle::SpecialEventVoice`, exe `0x140194170` to `0x140196500`, not decompiled). `special_event_voice.sev` lists the lines by speaker, costume, opponent and occasion, and each machine picks its own at random. Differences: in the one recording at hand each line starts 7 to 8 ticks sooner than the file says; the cry after a KO has a measured delay (35 ticks into the slow motion), because what the game waits for is not known; transformed fighters would have lines of their own, which have to wait for transformations (2H).
+  - What the fighters say before and after the fight is in (`toki-formats/src/event_voice.rs`, `toki-audio/src/talk.rs`; `Battle::SpecialEventVoice`, exe `0x140194170` to `0x140196500`, not decompiled). `special_event_voice.sev` lists the lines by speaker, costume, opponent and occasion, and each machine picks its own at random. Differences: in the one recording at hand each line starts 7 to 8 ticks sooner than the file says; the cry after a KO has a measured delay (35 ticks into the slow motion), because what the game waits for is not known; transformed fighters would have lines of their own, which are not in yet (1.11).
   - Online, the game mostly skips the entrance. The engine keeps it.
   - The beginnings of quests, which are different sequences.
   - The loading sequence with the portraits (`DemoLoading`) is left out on purpose, as is the half second of the entrance that the game spends behind it.
@@ -226,9 +225,25 @@ nobody has compared the result with the running game yet.
   - One armour replaces another. That of the playing action and that of the buff are weighed as in `Mob::vf77` (`Fighter::armor`).
 - **Checked on real files** with `TOKI_SUPERS=204,1240 toki-cpk moves GOK ...`, which prints the buff, its time and the armour: the case above. Not compared with footage: the times and the damage.
 - **Stand-ins and gaps:**
-  - Of what the items do, only the stats and the armour kinds (types 18 to 20). Left out: blocking by itself (16, 17: "Fighting Pose A"), no skills (24), no bad statuses (34), no change of the lock-on (47), stronger ultimates (62), dodging (85, 90), and ki or stamina at once (3, 5: "Meditation", "Phantom Fist").
+  - Of what the items do, only the stats and the armour kinds (types 18 to 20). Left out: blocking by itself (16, 17: "Fighting Pose A"), no skills (24), no bad statuses (34), no change of the lock-on (47), stronger ultimates (62), and dodging (90).
   - The effect on the fighter is taken from `BTL_CMN`; the exe does not say so plainly. It starts again when a hit ends all effects of the fighter, where the game's stays.
-- **Room for later:** transformations and Super Souls add rows to the same sum of stats. A timer for each buff, as a homebrew option, needs the time on each entry of `Buffs` instead of one for all.
+- **Room for later:** Super Souls add another row to the same sum of stats, as transformations do. A timer for each buff, as a homebrew option, needs the time on each entry of `Buffs` instead of one for all.
+
+### 1.11 Transformations
+- **Current state:** awoken skills transform their user (`crates/toki-sim/src/forms.rs`): the stages of a skill, which commands need or forbid a form, the stats of its power-up, what it lives on, its end, and its own way to stand. The decomp has these rules (`Mob::StartForm`, `RevertForm`, `Func0EAA10`, `vf57`). The first stage's kind, the stages, the power-ups and the part sets come from `custom_skill.cus`; `toki-cpk skills forms` lists all of them.
+- **Read from the exe**, because the decomp lacks it:
+  - The stats of a transformation are a row beside that of the timed buff (0x140053aa0), so neither ends the other. Its time in `powerup_parameter.pup` is not used.
+  - What the items of a power-up take or give in each frame (0x140060350): health, never below 1 (type 1), ki (3) and stamina (5). Type 85 is a factor on the stamina that commands cost, but not evasive skills. That makes the difference between the stages of Kaioken.
+  - The aura (0x1401038e0, 0x140102950, 0x1401028a0, 0x1401023a0, 0x1401025c0): each kind has a preset of `aura_setting.aur`, with effects for the start, the end and the boost dash. The glow of a timed buff is off meanwhile.
+- **Looks:** a part set of the character's `.bcs` goes over the costume (`CharaDef::forms`); most only have a new head. All looks of the fighters load with the battle. A form without a part set, such as Kaioken, keeps the costume.
+- **HUD:** the icon and the portrait of the form.
+- **Checked on real files** with `TOKI_AWOKEN=5 toki-cpk moves GOK ...` and `toki-battle-snap --awoken N`. Not compared with footage.
+- **Stand-ins and gaps:**
+  - The four rates that count while transformed (`MobStatsB0 +0x38` to `+0x44`: speed of actions, ki, stamina, damage taken) are taken as 1. Where the game sets them was not found.
+  - That the icon of a buff moves up beside that of a form is concluded from how the exe walks the icons, not seen.
+  - Of the items' effects, left out are those that wait for something else (conditions 14, 49 and 138) and types 78, 94 and 109.
+  - What only created characters have: colours of hair and eyes, the size of the Giant Form, the skills of a form, the guard dash of kind 11. So are the screen effects that some auras bring, the lasting auras of costumes, the presets for villains, the voices of a form before and after a fight, and Beast's timer.
+  - The computer does not think of its form (its conditions about transformations never hold).
 
 ## 2. Camera System (`crates/toki-sim/src/default_camera.rs`) — Partial
 
@@ -426,7 +441,7 @@ nobody has compared the result with the running game yet.
   - Added by Jerry's wish, not in the game: the exact numbers on and beside the bars.
   - Stand-in: all text uses Zen Kaku Gothic New Bold (`toki-render/src/hud_font.rs`, SIL Open Font License, bundled with its licence), made 6% wider. The game's own font is the commercial FOT-Rodin NTLG Pro B, which it keeps encrypted, so the engine does not read it. Of the free fonts tried it fits the names in `orig/skill_palette.mkv` best; their size, place and dark halo are matched to that recording at 1080p. Added, not in the game: on the desktop, a font file of your own named `hud_font.otf` or `hud_font.ttf` beside `data.cpk` replaces it, resized so that its capitals are as tall.
   - Where the bars sit matches `orig/stamina.mkv` to about a pixel at 1080p, and so do their colours. Not compared with footage: the flash of a hit, and the sliding in and out. The stamina break and the recovery from it last as long as in `orig/stamina_break.mkv`, and Jerry finds both accurate. The red mark of lost health vanishes without an effect, as Jerry sees it in the game.
-  - Portrait: the player's picture is `<CODE>.emb` from `data1.cpk`, picked by the `chara_image*.hci` files and cut out with the gauge's mask. The game shows none for the locked-on target. It matches `orig/orbit_cell.mkv` and `orig/orbit_hyperbolic.mkv` (unmodded files). Not in yet: the pictures of transformations, and created characters (numbers 100 to 109), which the game renders live from the model.
+  - Portrait: the player's picture is `<CODE>.emb` from `data1.cpk`, picked by the `chara_image*.hci` files and cut out with the gauge's mask. The game shows none for the locked-on target. It matches `orig/orbit_cell.mkv` and `orig/orbit_hyperbolic.mkv` (unmodded files). Transformations have the pictures that these files give them. Not in yet: created characters (numbers 100 to 109), which the game renders live from the model.
   - The whole HUD, not only the portrait, sits about half a pixel lower and further right than in those two videos at 1080p.
   - Lock-on cursor and the arrows between the fighters (`toki-render/src/lock_cursor.rs`, art from `CURSOR.ems` and `CURSOR.emb`): the frames and the fading follow the decomp's `HudSub_02`, the places `DBXV2.exe`. The turning, the opacity and the arrows match `orig/holding_forward.mkv` and `orig/various_VFXs.mkv`; the fading close to the target is not compared with footage. Not in: the sound of the arrows (cue 125), the cursors for allies, giants, gates and a target that a skill hides.
   - The red arrow of an enemy that aims at the player only shows while the player is locked on, because the simulation has one lock for both.
