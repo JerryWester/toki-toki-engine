@@ -26,6 +26,7 @@
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
+//! toki-cpk holds [WORD [distance]]
 //! toki-cpk souls [NUMBER]
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
@@ -733,6 +734,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => check_sounds(&mut cpk)?,
         },
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
+        Some("holds") => report_holds(&mut cpk, &cpk_path, &args[1..])?,
         Some("souls") => match args.get(1) {
             Some(number) => {
                 let idb = cpk.read(SUPER_SOUL_PATH)?;
@@ -2200,18 +2202,7 @@ fn report_skills(
     cpk_path: &str,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The game's texts are in another archive.
-    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
-    let mut names = SkillNames::default();
-    if let Ok(file) = File::open(&texts) {
-        let mut cpk = CpkReader::open(BufReader::new(file))?;
-        let mut files = [const { None }; 5];
-        for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
-            *file = Some(MsgFile::parse(&cpk.read(path)?)?);
-        }
-        names = SkillNames::new(files);
-    }
-
+    let names = skill_names(cpk_path)?;
     if args.first().is_some_and(|a| a == "forms") {
         return report_forms(cpk);
     }
@@ -2299,6 +2290,158 @@ fn report_skills(
     println!("{costumes} costumes, {loaded} skills loaded");
     println!("without a name: {unnamed:?}");
     println!("signs in names: {signs:?}");
+    Ok(())
+}
+
+/// The names of the skills, none without the archive that has them.
+fn skill_names(cpk_path: &str) -> Result<SkillNames, Box<dyn std::error::Error>> {
+    // The game's texts are in another archive.
+    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
+    let Ok(file) = File::open(&texts) else {
+        return Ok(SkillNames::default());
+    };
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let mut files = [const { None }; 5];
+    for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
+        *file = Some(MsgFile::parse(&cpk.read(path)?)?);
+    }
+    Ok(SkillNames::new(files))
+}
+
+/// What a skill did in [`report_holds`], in ticks from its start.
+#[derive(Default)]
+struct Played {
+    ticks: u64,
+    /// When its last shot was gone, 0 without any.
+    shots_until: u64,
+    last_hit: u64,
+    hits: u32,
+    damage: f32,
+    ki: f32,
+}
+
+impl std::fmt::Display for Played {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:4} ticks, shots to {:4}, {:3} hits to {:4}, damage {:6.0}, ki {:4.0}",
+            self.ticks, self.shots_until, self.hits, self.last_hit, self.damage, self.ki
+        )
+    }
+}
+
+/// Has Goku use every super and ultimate that goes on while its button is
+/// held, once with a tap and once held for 10 seconds. The target neither dies
+/// nor fights back.
+fn report_holds(
+    cpk: &mut CpkReader<BufReader<File>>,
+    cpk_path: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::{bac::BacTypeItems, bcm::BcmFile};
+    use toki_sim::{BattleWorld, FlickAssist, PadLayout, script};
+
+    const USER: &str = "GOK";
+    let word = args.first().map_or("", String::as_str).to_lowercase();
+    let distance: f32 = args.get(1).map_or(Ok(5.0), |d| d.parse())?;
+    let names = skill_names(cpk_path)?;
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let commands = cpk.read(&CharaFiles::find(&cms, USER).bcm)?;
+    let (_, base_bac) = load_moves(cpk, USER, Default::default())?;
+    let model = chara_model_spec(&cms, USER)?.ok_or("no such character")?;
+    let (stats, setting) = battle_stats(cpk, model.id)?;
+    for (slot, category, button) in [(0, 0, "super1"), (4, 1, "ult1")] {
+        for spec in &list.skills[category] {
+            let name = names.of_slot(slot, spec).unwrap_or("no name");
+            if !name.to_lowercase().contains(&word) {
+                continue;
+            }
+            let mut ids = [-1; SLOT_COUNT];
+            ids[slot] = spec.id;
+            let others = OtherSkills {
+                ids: Some(ids),
+                ..OtherSkills::NONE
+            };
+            let mut skills = load_skills(cpk, USER, 0, &others)?;
+            let Some(skill) = skills[slot].take() else {
+                continue;
+            };
+            let holds = skill.bac.iter().flat_map(|b| &b.entries).any(|e| {
+                e.types.iter().any(|t| match t {
+                    BacTypeItems::Function(v) => v
+                        .iter()
+                        .any(|i| matches!(i.func_type, 0 | 0x22) && i.hdr.duration != 0),
+                    _ => false,
+                })
+            });
+            if !holds {
+                continue;
+            }
+            let mut bac = (*base_bac).clone();
+            let rig = bac.rig.clone();
+            bac.set_skill(slot, &skill, rig.as_ref());
+            let mut bcm = BcmSet::with_base(BcmFile::parse(&commands)?);
+            bcm.skills[slot] = skill.bcm;
+            let (bcm, bac) = (Arc::new(bcm), Arc::new(bac));
+            let play = |held: u32| {
+                let mut world = BattleWorld::new_training_arena();
+                world.init_positions(false, |_| None);
+                world.arena_radius = 1000.0;
+                for (f, z) in world.fighters.iter_mut().zip([0.0, distance]) {
+                    f.set_bcm(Arc::clone(&bcm));
+                    f.set_bac(Arc::clone(&bac));
+                    f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+                    f.set_stats(&stats, &setting);
+                    f.position = glam::Vec3::new(0.0, f.position.y, z);
+                    f.facing = if z == 0.0 {
+                        glam::Vec3::Z
+                    } else {
+                        glam::Vec3::NEG_Z
+                    };
+                }
+                let steps = format!("10:full {held}:{button} {}", 1500 - held);
+                let (mut played, mut started) = (Played::default(), None);
+                for step in script::parse(&steps).expect("a script") {
+                    step.begin(&mut world);
+                    for _ in 0..step.frames {
+                        let input = step.input(&world);
+                        step.tick(&mut world, input);
+                        let f = &world.fighters[0];
+                        if started.is_none() && f.is_in_skill() {
+                            started = Some(world.tick);
+                        }
+                        let Some(start) = started else { continue };
+                        let now = world.tick - start;
+                        // Held on, some skills start again.
+                        if !f.is_in_skill() && played.ticks == 0 {
+                            played.ticks = now;
+                            played.ki = f.max_ki - f.ki;
+                        }
+                        if played.ticks == 0 || now < played.ticks + 60 {
+                            if world.shots.iter().any(|s| s.owner == 0) {
+                                played.shots_until = now;
+                            }
+                            for hit in world.resolved_hits.iter().filter(|h| h.attacker == 0) {
+                                played.hits += 1;
+                                played.last_hit = now;
+                                played.damage += hit.damage * toki_sim::HEALTH_SHOWN;
+                            }
+                        }
+                        let foe = &mut world.fighters[1];
+                        foe.health = foe.max_health;
+                    }
+                }
+                played
+            };
+            let (tap, held) = (play(8), play(600));
+            println!(
+                "{}_{} {name:?} ({})",
+                spec.number, spec.code, skill.def.name
+            );
+            println!("  tap  {tap}\n  held {held}");
+        }
+    }
     Ok(())
 }
 

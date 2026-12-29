@@ -26,6 +26,7 @@ use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
+use crate::shot::ShotTime;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::taunt::Taunt;
 use crate::terrain::Terrain;
@@ -555,6 +556,10 @@ impl Fighter {
         const SET_HEAVY_MASS: u16 = 0x21;
         /// No hits until this many frames after the item's start.
         const INVINCIBLE: u16 = 0x37;
+        /// The time of all its shots, and of those of one file. Their entries
+        /// wait for it to go on with others.
+        const SHOTS_TIME: u16 = 0x10;
+        const SHOT_TIME: u16 = 0x26;
         /// Damage in percent of full health. A negative one cannot knock out.
         const HEALTH_PERCENT: u16 = 0x44;
         /// Gives a percentage of full health back, spread over the item's
@@ -606,6 +611,18 @@ impl Fighter {
                     self.damage.set_invincible(left);
                 }
             }
+            SHOTS_TIME if starting => self.shooting.times.push(ShotTime {
+                bank: None,
+                scale: item.params[0],
+                duration: 0.0,
+                by_speed: false,
+            }),
+            SHOT_TIME if starting => self.shooting.times.push(ShotTime {
+                bank: Some((item.params[1] as i32, item.params[2] as i32)),
+                scale: item.params[0],
+                duration: item.params[4],
+                by_speed: item.params[3] >= 1.0,
+            }),
             HEALTH_PERCENT if starting => {
                 let amount = self.max_health * item.params[0] * 0.01;
                 if amount < 0.0 {

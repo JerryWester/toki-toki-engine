@@ -928,12 +928,19 @@ impl Fighter {
 
     /// `Mob::Func0EB1C0`: ticks down hitstop and sets `damage.in_hitstop`.
     /// Returns `true` when this tick is frozen by hitstop.
+    ///
+    /// The game does not count the tick in which an action begins, so a hit
+    /// that starts a new one freezes its victim for a tick longer than it
+    /// says. That spaces out the hits of a beam.
     pub(crate) fn tick_hitstop(&mut self) -> bool {
         if self.damage.hitstop_frames <= 0.0 {
             self.damage.in_hitstop = false;
             return false;
         }
-        self.damage.hitstop_frames = (self.damage.hitstop_frames - 1.0).max(0.0);
+        let begins = !self.damage.in_hitstop && self.mob_action.is_new();
+        if !begins {
+            self.damage.hitstop_frames = (self.damage.hitstop_frames - 1.0).max(0.0);
+        }
         self.damage.in_hitstop = true;
         true
     }
@@ -2488,7 +2495,8 @@ pub(crate) mod tests {
                 hung += 1;
             }
         }
-        assert_eq!(frozen, STOP as i32);
+        // The tick in which its new action begins does not count.
+        assert_eq!(frozen, STOP as i32 + 1);
         assert!((HANG as i32..HANG as i32 + 3).contains(&hung), "{hung}");
     }
 

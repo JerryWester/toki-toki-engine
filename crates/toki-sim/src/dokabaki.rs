@@ -315,7 +315,8 @@ mod tests {
             w.step(&[]);
             assert!(w.tick < entered + 30);
         }
-        assert_eq!(w.tick - entered, FREEZE_FRAMES as u64 + 1);
+        // The tick in which the clash begins does not count.
+        assert_eq!(w.tick - entered, FREEZE_FRAMES as u64 + 2);
         let (a, b) = (&w.fighters[0], &w.fighters[1]);
         assert_eq!(b.cur_action(), cmn::CLASH_BETA);
         let way = b.position - a.position;

@@ -257,8 +257,8 @@ pub mod functions {
     pub const HIDE: u16 = 0x06;
     /// Attacks do not turn after the fighter.
     pub const UNTRACKED: u16 = 0x17;
-    /// `MobAction::vf22` takes it for [`HOLD_LOOP`].
-    pub const HOLD_LOOP_2: u16 = 0x22;
+    /// The same, but once the button is up the rest of the part is skipped.
+    pub const HOLD_LOOP_SKIP: u16 = 0x22;
     /// Hides the other fighters while the recorded camera runs.
     pub const ALONE: u16 = 0x28;
     /// Dodges basic attacks for some stamina.
@@ -733,6 +733,8 @@ pub struct MobAction {
     charge: Charge,
     /// The action's [`Self::hold_loop`] goes on (`m_unk10c`).
     hold_loop_on: bool,
+    /// What the next step adds, after [`Self::end_hold_loop`] (16.16).
+    skipped: i32,
     blend: ClipBlend,
     /// Of the banks [`LAYER_BANKS`].
     layers: [SideLayer; 3],
@@ -1052,6 +1054,7 @@ impl MobAction {
             replay_end: 0,
             charge: Charge::default(),
             hold_loop_on: false,
+            skipped: 0,
             blend: ClipBlend::default(),
             layers: Default::default(),
             gaze: None,
@@ -1270,6 +1273,7 @@ impl MobAction {
         self.replay_end = 0;
         self.charge = Charge::default();
         self.hold_loop_on = false;
+        self.skipped = 0;
         self.blend = ClipBlend::default();
     }
 
@@ -1517,7 +1521,7 @@ impl MobAction {
         } else {
             (scale * 65536.0) as i64
         };
-        self.frame = base + step.max(0) as i32;
+        self.frame = base + step.max(0) as i32 + std::mem::take(&mut self.skipped);
         self.wrap_hold_loop();
         self.wrap_loop();
         self.update_blend(speed);
@@ -1938,6 +1942,11 @@ impl MobAction {
         })
     }
 
+    /// Whether the action has started and not run yet.
+    pub(crate) fn is_new(&self) -> bool {
+        self.is_active() && self.prev_frame == -1
+    }
+
     /// Whether the action has run for a tick since it started.
     pub(crate) fn is_posed(&self) -> bool {
         self.is_active() && self.prev_frame != -1
@@ -2014,13 +2023,19 @@ impl MobAction {
     /// stays down: its first type 0x0f function 0x00 or 0x22
     /// (`MobAction::vf22`).
     fn hold_loop(&self) -> Option<(i32, i32)> {
-        let item = self.entry()?.functions().iter().find(|i| {
-            matches!(i.func_type, functions::HOLD_LOOP | functions::HOLD_LOOP_2)
-                && i.hdr.duration != 0
-        })?;
+        let item = self.hold_loop_item()?;
         let start = i32::from(item.hdr.start_time);
         let end = start + i32::from(item.hdr.duration);
         Some((start << 16, end << 16))
+    }
+
+    fn hold_loop_item(&self) -> Option<&BacFunction> {
+        self.entry()?.functions().iter().find(|i| {
+            matches!(
+                i.func_type,
+                functions::HOLD_LOOP | functions::HOLD_LOOP_SKIP
+            ) && i.hdr.duration != 0
+        })
     }
 
     fn wrap_hold_loop(&mut self) {
@@ -2042,9 +2057,21 @@ impl MobAction {
         Some(start)
     }
 
-    /// The button is up: the action goes on past the loop.
+    /// The button is up: the action goes on past the loop. Function 0x22
+    /// goes right to the loop's end (0x1400eeee0): two frames before it, which
+    /// the next step makes up for, so that nothing at the end is left out.
     pub(crate) fn end_hold_loop(&mut self) {
+        const BEFORE: i32 = 2 << 16;
         self.hold_loop_on = false;
+        let skips = |i: &BacFunction| i.func_type == functions::HOLD_LOOP_SKIP;
+        if self.hold_loop_item().is_some_and(skips)
+            && let Some((_, end)) = self.hold_loop()
+            && end > BEFORE
+        {
+            self.frame = end - BEFORE;
+            self.prev_frame = self.frame;
+            self.skipped = BEFORE;
+        }
     }
 
     /// The main animation playing now, for the renderer: its EAN type and
@@ -2446,6 +2473,7 @@ impl Checksum for MobAction {
             replay_end,
             charge,
             hold_loop_on,
+            skipped,
             blend,
             layers,
             gaze,
@@ -2521,6 +2549,7 @@ impl Checksum for MobAction {
         lock_targets.checksum(h);
         starts.checksum(h);
         hold_loop_on.checksum(h);
+        skipped.checksum(h);
         replay_count.checksum(h);
         replay_start.checksum(h);
         replay_end.checksum(h);
@@ -2807,6 +2836,35 @@ mod tests {
         a.advance();
         a.advance();
         assert_eq!((a.root_motion(), drawn(&a)), (Vec3::ZERO, 0));
+    }
+
+    #[test]
+    fn letting_go_ends_a_hold_loop_at_once_or_plays_it_out() {
+        // The loop runs from frame 4 to 14.
+        let after_release = |func_type| {
+            let mut bac = crate::scenario::demo_bac();
+            bac.entries[20]
+                .types
+                .push(BacTypeItems::Function(vec![BacFunction {
+                    hdr: hdr(4, 10),
+                    func_type,
+                    unk0a: 0,
+                    params: [0.0; 5],
+                }]));
+            let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+            a.start_action(20);
+            for _ in 0..27 {
+                a.advance();
+                assert!(a.frame <= 14 * F);
+            }
+            assert_eq!(a.frame, 7 * F, "third time round");
+            a.end_hold_loop();
+            a.advance();
+            (a.prev_frame, a.frame)
+        };
+        assert_eq!(after_release(functions::HOLD_LOOP), (7 * F, 8 * F));
+        // What starts at the loop's last frame or its end is still run.
+        assert_eq!(after_release(functions::HOLD_LOOP_SKIP), (12 * F, 15 * F));
     }
 
     #[test]
