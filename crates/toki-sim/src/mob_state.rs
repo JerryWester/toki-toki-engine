@@ -845,6 +845,8 @@ impl Fighter {
         self.aim.start_action();
         self.damage.hit_landed = false;
         self.damage.hit_guarded = false;
+        self.damage.cancel_locked = false;
+        self.damage.shot_just_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
         self.path = None;
         self.preview_move = false;

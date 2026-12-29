@@ -225,6 +225,7 @@ pub(crate) struct FighterMobView<'a> {
     hit_guarded: bool,
     in_hitstop: bool,
     cancel_locked: bool,
+    shot_just_guarded: bool,
     vanish_lock: f32,
     target_air_damage: bool,
     state: i32,
@@ -409,6 +410,9 @@ impl CommandMob for FighterMobView<'_> {
     fn action_state(&self) -> i32 {
         self.state
     }
+    fn flags_60(&self) -> u32 {
+        if self.shot_just_guarded { 0x10_0000 } else { 0 }
+    }
     fn flags_54(&self) -> u32 {
         let mut f = 0u32;
         if self.airborne {
@@ -584,6 +588,7 @@ impl Fighter {
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
+            shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             state: self.state.id as i32,
@@ -684,6 +689,7 @@ impl Fighter {
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
             cancel_locked: self.damage.cancel_locked,
+            shot_just_guarded: self.damage.shot_just_guarded,
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             state: self.state.id as i32,

@@ -627,7 +627,8 @@ impl BattleWorld {
     fn attack_volumes(&mut self, owner: usize) -> Vec<AttackVolume> {
         let target = self.lock_target_of(owner);
         let mut out = Vec::new();
-        if self.fighters[owner].state.id.is_frozen() {
+        let f = &self.fighters[owner];
+        if f.state.id.is_frozen() || f.damage.cancel_locked {
             return out;
         }
         // The game does not switch back to the attacker's body for the items
