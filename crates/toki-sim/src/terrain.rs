@@ -83,6 +83,15 @@ impl Terrain {
         }
     }
 
+    /// Whether a surface whose layer `meets` the ray is between two places on
+    /// the ground. One that an end merely touches is not: Havok wants the ends
+    /// on different sides of a triangle. The margin makes up for rounding.
+    pub fn hides(&self, from: Vec3, to: Vec3, meets: impl Fn(u32) -> bool) -> bool {
+        const TOUCH: f32 = 0.001;
+        let is_off = |hit: &RayHit, end: Vec3| (end - hit.point).dot(hit.normal).abs() > TOUCH;
+        (self.ray_hits(from, to, meets).iter()).any(|hit| is_off(hit, from) && is_off(hit, to))
+    }
+
     /// Every surface between two points whose layer `meets` the ray, nearest
     /// first.
     pub fn ray_hits(&self, from: Vec3, to: Vec3, meets: impl Fn(u32) -> bool) -> Vec<RayHit> {

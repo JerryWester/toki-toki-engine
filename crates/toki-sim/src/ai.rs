@@ -35,10 +35,12 @@ mod combo;
 mod conditions;
 mod memory;
 mod moves;
+mod route;
 mod skill;
 
 use choice::Behavior;
 use memory::Memory;
+use route::Route;
 
 /// The files the AI of one character plays by. Static data, shared between
 /// snapshots.
@@ -171,6 +173,7 @@ pub struct BattleAi {
     struggle: f32,
     /// Frames until it looks for a target again.
     target_pause: u16,
+    route: Route,
 }
 
 /// Frames between two looks for a target: the first row of
@@ -199,6 +202,7 @@ impl BattleAi {
             watched: Default::default(),
             struggle: 0.0,
             target_pause: 0,
+            route: Route::default(),
         }
     }
 
@@ -209,6 +213,11 @@ impl BattleAi {
     /// The mode it is in now. Mode 0 changes to another one at once.
     pub fn mode(&self) -> i32 {
         self.memory.mode
+    }
+
+    /// Whether it goes around scenery.
+    pub fn has_route(&self) -> bool {
+        self.route.is_active()
     }
 
     /// What it is doing (`BattleAIMemory::m_order`).
@@ -341,6 +350,7 @@ struct Body<'a> {
     target: Option<usize>,
     /// The stick, in the world.
     stick: Vec3,
+    route: Route,
 }
 
 impl Body<'_> {
@@ -461,6 +471,14 @@ impl Body<'_> {
         self.feet(self.me)
     }
 
+    /// Where to head for on the way to a place, or `None` if it is there.
+    fn way_toward(&mut self, goal: Vec3, backward: bool) -> Option<Vec3> {
+        let mut route = std::mem::take(&mut self.route);
+        let next = route.toward(self, goal, backward);
+        self.route = route;
+        next
+    }
+
     fn is_blocked(&self, from: Vec3, to: Vec3) -> bool {
         self.world.terrain.blocks_ray(from, to)
     }
@@ -530,12 +548,14 @@ impl BattleWorld {
             world: self,
             me: index,
             stick: Vec3::ZERO,
+            route: std::mem::take(&mut ai.route),
         };
         if ai.sense(&data, &mut body) {
             ai.choose(&data, &mut body);
             ai.watch(&body);
         }
         let stick = body.stick;
+        ai.route = body.route;
         let f = &mut self.fighters[index];
         f.perks.auto_guard = ai.guards;
         f.perks.auto_just_guard = ai.just_guards;
@@ -602,6 +622,7 @@ impl Checksum for BattleAi {
             watched,
             struggle,
             target_pause,
+            route,
         } = self;
         let (kind, id) = choice.to_bits();
         kind.checksum(h);
@@ -620,6 +641,7 @@ impl Checksum for BattleAi {
         watched[..].checksum(h);
         struggle.checksum(h);
         target_pause.checksum(h);
+        route.checksum(h);
     }
 }
 

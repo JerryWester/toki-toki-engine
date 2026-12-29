@@ -14,7 +14,7 @@
 //! toki-cpk nsk <path.nsk>
 //! toki-cpk bac <path.bac> [entry_id]...
 //! toki-cpk bcm <path.bcm> [parent_idx | plays <bac_id>...]
-//! toki-cpk fight <CODE> <CODE> [seconds] [seed]
+//! toki-cpk fight <CODE> <CODE> [seconds] [seed] [mode] [mode] [stage]
 //! toki-cpk moves <CODE> <distance> <script>...
 //! toki-cpk stage [code]
 //! toki-cpk collision [CODE]...
@@ -2315,8 +2315,8 @@ fn load_fighter(
 }
 
 const FIGHT_USAGE: &str =
-    "usage: fight <CODE> <CODE> [seconds] [seed] [mode or -section] [mode or -section]
-  Two computer players on flat ground. The first may be - for one that stands still.";
+    "usage: fight <CODE> <CODE> [seconds] [seed] [mode or -section] [mode or -section] [stage]
+  Two computer players, on flat ground without a stage. The first may be - for one that stands still.";
 
 /// Has the AI of two characters fight, and prints every order and state.
 fn report_fight(
@@ -2340,7 +2340,10 @@ fn report_fight(
     let models = cpk.read(CHARA_MODEL_PATH)?;
 
     let mut world = BattleWorld::new_training_arena();
-    world.init_positions(false, |_| None);
+    match rest.get(4) {
+        Some(stage) => enter_stage(cpk, &mut world, stage)?,
+        None => world.init_positions(false, |_| None),
+    }
     world.reseed(seed as u32);
     for (i, code) in [one, two].into_iter().enumerate() {
         let is_idle = code == "-";
@@ -2371,8 +2374,29 @@ fn report_fight(
     let mut orders = BTreeMap::<_, [u32; 2]>::new();
     let mut states = BTreeMap::<_, [u32; 2]>::new();
     let mut hits = [0; 2];
+    let mut routes = [0; 2];
+    let mut has_route = [false; 2];
+    let mut slowest = std::time::Duration::ZERO;
     for _ in 0..seconds * 60 {
+        let tick = std::time::Instant::now();
         world.advance(&[PlayerInput::default(); 2]);
+        slowest = slowest.max(tick.elapsed());
+        for (i, f) in world.fighters.iter().enumerate() {
+            let now = f.ai.as_ref().is_some_and(|ai| ai.has_route());
+            routes[i] += u32::from(now);
+            if now != has_route[i] {
+                has_route[i] = now;
+                let what = if now {
+                    "goes around something"
+                } else {
+                    "goes straight"
+                };
+                println!(
+                    "{:5} {i} {} at {:.1} {what}",
+                    world.tick, f.name, f.position
+                );
+            }
+        }
         for hit in &world.resolved_hits {
             hits[1 - hit.victim] += 1;
         }
@@ -2407,8 +2431,43 @@ fn report_fight(
         }
     }
     println!("hits landed: {hits:?}");
+    println!("ticks on a way around something: {routes:?}, slowest tick {slowest:.1?}");
     println!("times an order began: {orders:?}");
     println!("ticks in a state: {states:?}");
+    Ok(())
+}
+
+/// Puts a battle on a stage as the app does.
+fn enter_stage(
+    cpk: &mut CpkReader<BufReader<File>>,
+    world: &mut toki_sim::BattleWorld,
+    code: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::collision::layer;
+    use toki_formats::fmp::Fmp;
+    use toki_formats::nav::{NavMesh, nav_path};
+    use toki_formats::stage::{StageDef, eve_map_path, map_path};
+    use toki_sim::{SpawnTransform, StageMesh, Terrain};
+
+    let mut def = StageDef::from_fmp(code, &Fmp::parse(&cpk.read(&map_path(code))?)?);
+    if let Ok(eve) = cpk.read(&eve_map_path(code)) {
+        def.add_markers_from_fmp(&Fmp::parse(&eve)?);
+    }
+    let solid = (def.collision.triangles.iter())
+        .filter(|t| layer::is_solid(t.layer))
+        .map(|t| (t.vertices, t.layer, t.material));
+    let mesh = StageMesh::with_materials(solid).ok_or("the stage has no collision data")?;
+    world.apply_stage(Terrain::Mesh(mesh), 1000.0, 1000.0, |name| {
+        def.markers.get(name).map(|m| SpawnTransform {
+            position: m.position.into(),
+            forward: m.forward.into(),
+        })
+    });
+    if let Ok(nav) = cpk.read(&nav_path(code)) {
+        let nav = NavMesh::parse(&nav)?;
+        println!("{code}: {} triangles to walk on", nav.polygons().len());
+        world.nav_mesh = Some(Arc::new(nav));
+    }
     Ok(())
 }
 

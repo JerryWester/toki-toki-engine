@@ -5,6 +5,7 @@ use crate::Simulation;
 use crate::checksum::checksum_of;
 use crate::scenario::demo_brawl;
 use crate::training::{AiStrength, CpuStatus, TrainingSettings};
+use crate::{StageMesh, Terrain};
 
 /// A rule for one order that always applies.
 fn rule(order: i32, ints: [i32; 2]) -> AiRule {
@@ -214,6 +215,7 @@ fn markers_help_around_walls() {
             world,
             me: 1,
             stick: Vec3::ZERO,
+            route: Route::default(),
         };
         let way = moves::way_to_marker(&mut memory, &mut body, farthest);
         assert!(body.stick.normalize().distance(way.with_y(0.0).normalize()) < 1e-3);
@@ -223,6 +225,118 @@ fn markers_help_around_walls() {
     assert!(goes_to(&mut world, true).x > 49.0);
     world.ai_markers = Arc::default();
     assert!(goes_to(&mut world, false).length() < 1e-3, "the middle");
+}
+
+/// Runs as in the game: by a movement item that follows the stick and turns the
+/// body to it. The stand-in run goes straight ahead by its clip.
+fn turn_while_running(fighter: &mut crate::Fighter) {
+    use toki_formats::bac::{BacItemHeader, BacMovement, BacTypeItems};
+    const STICK: u32 = 4;
+    const TURN: u32 = 0x20;
+    let mut bac = Arc::clone(fighter.mob_action.bac());
+    let set = Arc::make_mut(&mut bac);
+    set.cmn_anims = None;
+    let common = set.slots[crate::mob_action::slot::CMN].as_mut().unwrap();
+    for action in [0x02, 0x03] {
+        let movement = BacTypeItems::Movement(vec![BacMovement {
+            hdr: BacItemHeader {
+                start_time: 0,
+                duration: 255,
+                unk04: 0,
+                cond_flags: 0,
+            },
+            flags: STICK | TURN,
+            vel: [0.0, 0.0, -0.2],
+            accel: [0.0; 3],
+        }]);
+        common.entries[action].types.push(movement);
+    }
+    fighter.set_bac(bac);
+}
+
+/// A stage with a wall across, open at one end, and its mesh around that. The
+/// fighters are on both sides of the wall.
+fn walled_world() -> BattleWorld {
+    use toki_formats::nav::NavMesh;
+    // On foot: the stand-in dash does not turn.
+    let mut world = world(files(vec![rule(3, [3, 0])], Vec::new()), 10.0);
+    let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+    let floor = |x: [f32; 2], z: [f32; 2]| {
+        let at = |x, z| Vec3::new(x, 0.0, z);
+        quad(
+            at(x[0], z[0]),
+            at(x[0], z[1]),
+            at(x[1], z[1]),
+            at(x[1], z[0]),
+        )
+    };
+    let wall = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+    let wall = quad(
+        wall(-60.0, -1.0),
+        wall(-60.0, 40.0),
+        wall(8.0, 40.0),
+        wall(8.0, -1.0),
+    );
+    let stage = [floor([-60.0, 60.0], [-60.0, 60.0]), wall].concat();
+    let mesh = StageMesh::new(stage).unwrap();
+    world.apply_stage(Terrain::Mesh(mesh), 1000.0, 30.0, |_| None);
+    // Squares of 8 m, without those that touch the wall. Smaller ones would
+    // make more points than the AI looks at.
+    let mut squares = Vec::new();
+    for x in (-24..24).step_by(8) {
+        for z in (-12..12).step_by(8) {
+            if x >= 8 || z != -4 {
+                let side = |at: i32| [at as f32, at as f32 + 8.0];
+                squares.extend(floor(side(x), side(z)));
+            }
+        }
+    }
+    world.nav_mesh = Some(Arc::new(NavMesh::from_triangles(&squares)));
+    for (f, z) in world.fighters.iter_mut().zip([6.0, -6.0]) {
+        f.position = Vec3::new(-5.0, f.position.y, z);
+    }
+    turn_while_running(&mut world.fighters[1]);
+    world.set_ai(1, Some(AiChoice::Mode(0)));
+    world
+}
+
+#[test]
+fn it_goes_around_a_wall() {
+    let mut world = walled_world();
+    run(&mut world, 5);
+    assert!(world.fighters[1].ai.as_ref().unwrap().has_route());
+    let mut farthest = f32::MIN;
+    for _ in 0..600 {
+        run(&mut world, 1);
+        farthest = farthest.max(world.fighters[1].position.x);
+        if distance(&world) < 4.0 {
+            break;
+        }
+    }
+    assert!(farthest > 8.0, "past the end of the wall: {farthest}");
+    assert!(distance(&world) < 4.0, "{}", distance(&world));
+    assert!(!world.fighters[1].ai.as_ref().unwrap().has_route());
+
+    // Without a mesh it stands at the wall.
+    let mut world = walled_world();
+    world.nav_mesh = None;
+    run(&mut world, 600);
+    assert!(world.fighters[1].position.z < 0.0);
+}
+
+#[test]
+fn routes_survive_a_rollback() {
+    let mut world = walled_world();
+    run(&mut world, 20);
+    let saved = world.clone();
+    run(&mut world, 200);
+    let mut again = saved;
+    run(&mut again, 200);
+    assert_eq!(checksum_of(&world), checksum_of(&again));
+    // The way is part of the state.
+    let ai = again.fighters[1].ai.as_mut().unwrap();
+    ai.route = Route::default();
+    assert_ne!(checksum_of(&world), checksum_of(&again));
 }
 
 /// It looks for one every 10 seconds, but not in the middle of an attack.
