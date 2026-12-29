@@ -1145,6 +1145,15 @@ impl BattleWorld {
                 continue;
             };
             taken.clears_recoverable = clears_recoverable;
+            let is_blow = hit.shot.is_none() && !hit.by_itself;
+            if is_blow && self.fighters[victim_idx].dodges_blows() {
+                let second = self.rng.next_u32() & 1 != 0;
+                let victim = &mut self.fighters[victim_idx];
+                victim.damage.hit_dir = hit.direction;
+                victim.stats.last_attacker = Some(hit.attacker);
+                victim.dodge(second);
+                continue;
+            }
             let resolved = self.apply_hit_to_victim(hit, sub, taken);
             if let Some(hit) = &hit.shot
                 && let Some(shot) = self.shots.iter_mut().find(|s| s.id == hit.id)

@@ -28,6 +28,22 @@ struct ActiveEffect {
     kind: i32,
     /// Only of the kinds that count something.
     counts: Option<Amount>,
+    /// Only works during these ultimates, as in [`ItemEffect::values`].
+    during: Option<[f32; 6]>,
+    /// How much more damage ultimates do, by [`ItemEffect::values`].
+    damage: Option<[[f32; 6]; 2]>,
+}
+
+impl ActiveEffect {
+    fn is_on(&self, ultimate: Option<i32>) -> bool {
+        self.during
+            .is_none_or(|values| ultimate.is_some_and(|number| names(&values, number)))
+    }
+}
+
+/// Whether the values are about the skill of this number.
+fn names(values: &[f32; 6], number: i32) -> bool {
+    values.iter().all(|v| *v < 0.0) || values.iter().any(|v| *v as i32 == number)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,7 +59,8 @@ impl Amount {
     fn of(effect: &ItemEffect) -> Option<Self> {
         use effect_kind::*;
         let counts = matches!(effect.kind, HEALTH | KI | STAMINA | STAMINA_COST);
-        (counts && effect.condition == ALWAYS && effect.times != 0).then_some(Self {
+        let is_known = matches!(effect.condition, ALWAYS | condition::DURING_ULTIMATE);
+        (counts && is_known && effect.times != 0).then_some(Self {
             amount: effect.amount,
             times: effect.times,
         })
@@ -116,11 +133,17 @@ impl ItemEffects {
                 if armor_of(effect.kind).is_some() {
                     self.effects.retain(|e| armor_of(e.kind).is_none());
                 }
-                if effect.kind != 0 {
+                if effect.kind != 0
+                    && matches!(effect.condition, ALWAYS | condition::DURING_ULTIMATE)
+                {
                     self.effects.push(ActiveEffect {
                         item: item.id,
                         kind: effect.kind,
                         counts: Amount::of(effect),
+                        during: (effect.condition == condition::DURING_ULTIMATE)
+                            .then_some(effect.values),
+                        damage: (effect.kind == effect_kind::ULTIMATE_DAMAGE)
+                            .then_some([effect.values, effect.amounts]),
                     });
                 }
             }
@@ -138,8 +161,25 @@ impl ItemEffects {
             .fold(1.0, |all, c| all * c.amount)
     }
 
-    /// Health, ki and stamina to give in this frame.
-    fn tick(&mut self) -> [f32; 3] {
+    /// The kinds of the effects that work all the time.
+    fn kinds(&self) -> impl Iterator<Item = i32> {
+        (self.effects.iter())
+            .filter(|e| e.during.is_none())
+            .map(|e| e.kind)
+    }
+
+    /// How much more damage the ultimate of this number does (0x1400626d0).
+    fn ultimate_damage(&self, number: Option<i32>) -> f32 {
+        let all = self.effects.iter().filter_map(|e| e.damage);
+        all.flat_map(|[values, amounts]| values.into_iter().zip(amounts))
+            .filter(|(value, _)| *value < 0.0 || Some(*value as i32) == number)
+            .map(|(_, amount)| amount)
+            .sum()
+    }
+
+    /// Health, ki and stamina to give in this frame, in which the fighter uses
+    /// the ultimate of this number.
+    fn tick(&mut self, ultimate: Option<i32>) -> [f32; 3] {
         let mut gains = [0.0; 3];
         for effect in &mut self.effects {
             let gauge = match effect.kind {
@@ -148,6 +188,9 @@ impl ItemEffects {
                 effect_kind::STAMINA => 2,
                 _ => continue,
             };
+            if !effect.is_on(ultimate) {
+                continue;
+            }
             let Some(counts) = &mut effect.counts else {
                 continue;
             };
@@ -185,14 +228,19 @@ impl Fighter {
         self.buffs.as_deref()
     }
 
+    /// The armour that a buff, a transformation or the Super Soul gives.
+    pub(crate) fn effect_armor(&self) -> Option<i16> {
+        let buff = self.buffs().and_then(|b| b.items.armor());
+        buff.or_else(|| self.form().and_then(|f| f.items.armor()))
+            .or_else(|| self.super_soul().and_then(|s| s.armor()))
+    }
+
     /// `Mob::vf77`: the kind of armour that answers hits, from the playing
     /// action or from a buff, whichever is stronger.
     pub fn armor(&self) -> Option<i16> {
         use invuln_type::*;
         let own = self.mob_action.active_invulnerability();
-        let buff = self.buffs().and_then(|b| b.items.armor());
-        let buff = buff.or_else(|| self.form().and_then(|f| f.items.armor()));
-        let buff = buff.or_else(|| self.super_soul().and_then(|s| s.armor()));
+        let buff = self.effect_armor();
         let broken = self.stats.is_stamina_broken();
         let keeps_own = match buff {
             Some(SUPER_ARMOR) => {
@@ -271,6 +319,10 @@ impl Fighter {
     pub(crate) fn tick_buffs(&mut self) {
         let Some(buffs) = &mut self.buffs else { return };
         buffs.frames_left -= 1.0;
+        // 0x140061cbe.
+        if buffs.items.kinds().any(|k| k == effect_kind::ENDS_POWER_UP) {
+            buffs.frames_left = 0.0;
+        }
         if buffs.frames_left <= 0.0 {
             let base = buffs.base;
             self.buffs = None;
@@ -284,15 +336,44 @@ impl Fighter {
         if self.stats.ko {
             return;
         }
+        let ultimate = self.ultimate_in_use();
         let mut gains = [0.0; 3];
         let buffs = self.buffs.as_mut().map(|b| &mut b.items);
         let form = self.form.as_mut().map(|f| &mut f.items);
         for items in buffs.into_iter().chain(form) {
-            for (sum, gain) in gains.iter_mut().zip(items.tick()) {
+            for (sum, gain) in gains.iter_mut().zip(items.tick(ultimate)) {
                 *sum += gain;
             }
         }
         self.gain(gains);
+    }
+
+    /// The kinds of what the items of the timed power-up and of the
+    /// transformation do now.
+    pub(crate) fn item_kinds(&self) -> impl Iterator<Item = i32> {
+        let buffs = self.buffs().map(|b| &b.items);
+        let form = self.form().map(|f| &f.items);
+        buffs.into_iter().chain(form).flat_map(ItemEffects::kinds)
+    }
+
+    pub(crate) fn item_ultimate_damage(&self, number: Option<i32>) -> f32 {
+        let buffs = self.buffs().map(|b| &b.items);
+        let form = self.form().map(|f| &f.items);
+        (buffs.into_iter().chain(form))
+            .map(|items| items.ultimate_damage(number))
+            .sum()
+    }
+
+    /// Whether the timed power-up makes the fighter keep its target.
+    pub(crate) fn is_to_keep_target(&self) -> bool {
+        (self.buffs()).is_some_and(|b| b.items.kinds().any(|k| k == effect_kind::TAUNT))
+    }
+
+    /// Ends the timed power-up with the next tick (0x14006e008).
+    pub(crate) fn end_power_up(&mut self) {
+        if let Some(buffs) = &mut self.buffs {
+            buffs.frames_left = 0.0;
+        }
     }
 
     /// Gives or takes health, ki and stamina without a KO.
@@ -422,7 +503,14 @@ impl Checksum for ItemEffects {
             hash_stats(bonus, h);
         }
         effects.len().checksum(h);
-        for ActiveEffect { item, kind, counts } in effects {
+        for ActiveEffect {
+            item,
+            kind,
+            counts,
+            during,
+            damage,
+        } in effects
+        {
             item.checksum(h);
             kind.checksum(h);
             // Not there for the others, as in older recordings.
@@ -430,6 +518,8 @@ impl Checksum for ItemEffects {
                 amount.checksum(h);
                 times.checksum(h);
             }
+            let numbers = during.iter().chain(damage.iter().flatten()).flatten();
+            numbers.for_each(|n| n.checksum(h));
         }
     }
 }
@@ -503,6 +593,13 @@ mod tests {
     const DO_OR_DIE: i32 = 7;
     const STAMINA_POSE: i32 = 16;
     const TRANSFORMATION: i32 = 30;
+    const CURE_POSE: i32 = 5;
+    const GUARD_POSE: i32 = 15;
+    const KEEP_TARGET: i32 = 18;
+    const NO_SKILLS: i32 = 20;
+    const DODGE: i32 = 24;
+    const ULTIMATES: i32 = 26;
+    const END: i32 = 37;
     /// Attacks of the demo character, and what they are made to do here.
     const HIT: i32 = 20;
     const STAMINA_BREAK: i32 = 10;
@@ -532,6 +629,8 @@ mod tests {
                             condition: ALWAYS,
                             times: -1,
                             amount: 0.0,
+                            values: [-1.0; 6],
+                            amounts: [0.0, 0.1, 0.0, 0.0, 0.0, 0.0],
                             bonus: StatBonus::ZERO,
                         }),
                         None,
@@ -543,12 +642,20 @@ mod tests {
             bonus,
             frames,
         };
+        let plain = |id, item, kind| row(id, 600.0, StatBonus::ZERO, Some((item, kind)));
         PowerUps {
             rows: vec![
                 row(POSE_K, 480.0, damage_taken(0.5), Some((207, 18))),
                 row(DO_OR_DIE, 1200.0, damage_taken(-0.1), None),
                 row(STAMINA_POSE, 600.0, StatBonus::ZERO, Some((211, 20))),
                 row(TRANSFORMATION, 0.0, damage_taken(-0.5), None),
+                plain(CURE_POSE, 206, 34),
+                plain(GUARD_POSE, 208, 16),
+                plain(KEEP_TARGET, 209, 47),
+                plain(NO_SKILLS, 210, 24),
+                plain(DODGE, 221, 90),
+                plain(ULTIMATES, 222, 62),
+                plain(END, 224, 94),
             ],
         }
     }
@@ -759,6 +866,139 @@ mod tests {
         let f = &w.fighters[1];
         assert_eq!((f.max_health, f.health), (health, health));
         assert_eq!((f.max_ki, f.ki), (max_ki, max_ki));
+    }
+
+    #[test]
+    fn a_pose_cures_and_keeps_statuses_away() {
+        let mut w = world();
+        w.fighters[1].poison();
+        w.fighters[1].start_power_up(CURE_POSE);
+        wait(&mut w, 1);
+        assert!(!w.fighters[1].statuses.is_poisoned());
+        w.fighters[1].poison();
+        assert!(!w.fighters[1].statuses.is_poisoned());
+        wait(&mut w, 600);
+        w.fighters[1].poison();
+        assert!(w.fighters[1].statuses.is_poisoned());
+    }
+
+    #[test]
+    fn a_buff_can_forbid_skills() {
+        let mut w = world();
+        w.fighters[1].start_power_up(NO_SKILLS);
+        wait(&mut w, 1);
+        assert!(w.fighters[1].statuses.forbids_skills());
+        wait(&mut w, 600);
+        assert!(!w.fighters[1].statuses.forbids_skills());
+    }
+
+    #[test]
+    fn a_pose_guards_by_itself_unless_armor_is_in_the_way() {
+        let mut w = world();
+        w.fighters[1].start_power_up(GUARD_POSE);
+        wait(&mut w, 1);
+        assert!(w.fighters[1].guards_by_itself());
+        assert!(!w.fighters[1].just_guards_by_itself(true));
+        w.fighters[1].start_power_up(POSE_K);
+        assert!(!w.fighters[1].guards_by_itself());
+    }
+
+    #[test]
+    fn data_input_dodges_blows_while_nothing_else_is_done() {
+        let mut w = world();
+        w.fighters[1].start_power_up(DODGE);
+        wait(&mut w, 1);
+        let health = w.fighters[1].health;
+        w.fighters[0].enter_skill(HIT, &Default::default());
+        let mut dodged = false;
+        for _ in 0..30 {
+            wait(&mut w, 1);
+            dodged |= w.fighters[1].state.id == MobStateId::SwaySkill;
+        }
+        assert!(dodged);
+        assert_eq!(w.fighters[1].health, health);
+
+        // Poison and doing something else get in the way.
+        let f = &mut w.fighters[1];
+        f.change_state(MobStateId::Fw);
+        assert!(f.dodges_blows());
+        f.poison();
+        assert!(!f.dodges_blows());
+        f.statuses = Default::default();
+        f.change_state(MobStateId::Run);
+        assert!(!f.dodges_blows());
+    }
+
+    #[test]
+    fn a_kept_target_cannot_be_let_go_and_its_loss_ends_the_buff() {
+        let mut w = world();
+        w.fighters[1].lock_on = Some(0);
+        w.fighters[1].start_power_up(KEEP_TARGET);
+        let press = PlayerInput {
+            buttons: crate::input::buttons::LOCK_ON,
+            ..PlayerInput::default()
+        };
+        for i in 0..20 {
+            let input = if i % 4 < 2 {
+                press
+            } else {
+                PlayerInput::default()
+            };
+            w.step(&[PlayerInput::default(), input]);
+            assert_eq!(w.fighters[1].lock_on, Some(0));
+        }
+        assert!(w.fighters[1].statuses.is_provoked());
+        w.fighters[1].lock_on = None;
+        wait(&mut w, 2);
+        assert_eq!(w.fighters[1].buffs(), None);
+        assert!(!w.fighters[1].statuses.is_provoked());
+    }
+
+    #[test]
+    fn stronger_ultimates_last_until_another_power_up_ends_them() {
+        let mut w = world();
+        let rate = |w: &BattleWorld, slot| {
+            let hit = crate::super_soul::SoulHit {
+                slot,
+                is_charged: false,
+                is_guarded: false,
+            };
+            w.soul_damage_rate(1, 0, hit)
+        };
+        w.fighters[1].start_power_up(ULTIMATES);
+        assert_eq!([rate(&w, 0), rate(&w, 4), rate(&w, -1)], [1.0, 1.1, 1.0]);
+        w.fighters[1].start_power_up(END);
+        wait(&mut w, 1);
+        assert_eq!(w.fighters[1].buffs(), None);
+        assert_eq!(rate(&w, 4), 1.0);
+    }
+
+    #[test]
+    fn some_items_only_work_during_certain_ultimates() {
+        let gain = ItemEffect {
+            kind: effect_kind::STAMINA,
+            condition: condition::DURING_ULTIMATE,
+            times: -1,
+            amount: 0.2,
+            values: [50.0, 2020.0, -1.0, -1.0, -1.0, -1.0],
+            amounts: [0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+            bonus: StatBonus::ZERO,
+        };
+        let drain = ItemEffect {
+            condition: ALWAYS,
+            amount: -0.2,
+            ..gain.clone()
+        };
+        let mut row = power_ups().rows[1].clone();
+        row.items[0] = Some(PowerUpItem {
+            id: 496,
+            effects: [Some(drain), Some(gain), None],
+        });
+        let mut items = ItemEffects::new();
+        items.add(&row);
+        assert_eq!(items.tick(None)[2], -0.2);
+        assert_eq!(items.tick(Some(51))[2], -0.2);
+        assert_eq!(items.tick(Some(2020))[2], 0.0);
     }
 
     #[test]

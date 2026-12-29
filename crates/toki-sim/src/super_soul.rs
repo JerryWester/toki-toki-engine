@@ -1066,6 +1066,12 @@ impl Fighter {
         self.state.id == MobStateId::BoostDash && DASHES.contains(&self.mob_action.action_id())
     }
 
+    /// The number of the ultimate that plays.
+    pub(crate) fn ultimate_in_use(&self) -> Option<i32> {
+        let (during, number) = self.skill_in_use()?;
+        number.filter(|_| during == condition::DURING_ULTIMATE)
+    }
+
     /// The condition of using the skill that plays, and the skill's number.
     fn skill_in_use(&self) -> Option<SkillInUse> {
         let slot = self.mob_action.active_skill_slot();
@@ -1225,6 +1231,9 @@ impl BattleWorld {
             slot => attacker.skill_of(slot).and_then(|(_, number)| number),
         };
         let mut rate = 1.0;
+        if matches!(hit.slot, 4 | 5) {
+            rate += attacker.item_ultimate_damage(number);
+        }
         if let Some(soul) = attacker.super_soul() {
             let same_gender = attacker.has_gender_of(victim);
             let kinds = [

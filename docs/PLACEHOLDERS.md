@@ -227,7 +227,7 @@ nobody has compared the result with the running game yet.
   - One armour replaces another. That of the playing action and that of the buff are weighed as in `Mob::vf77` (`Fighter::armor`).
 - **Checked on real files** with `TOKI_SUPERS=204,1240 toki-cpk moves GOK ...`, which prints the buff, its time and the armour: the case above. Not compared with footage: the times and the damage.
 - **Stand-ins and gaps:**
-  - Of what the items do, only the stats and the armour kinds (types 18 to 20). Left out: blocking by itself (16, 17: "Fighting Pose A"), no skills (24), no bad statuses (34), no change of the lock-on (47), stronger ultimates (62), and dodging (90).
+  - What the items do besides stats and armour (types 18 to 20): guarding by itself (16, "Fighting Pose A"; 17 also at the right moment), no skills (24, "Fighting Sun"), no candy, stun, poison, slowness or sleep (34, Guldo's "Fighting Pose"), keeping the target until it is gone (47, "Prepare to be Punished"), stronger ultimates (62, "Power Impact"), dodging blows that land while standing, moving or shooting, but not shots or throws (90, "Data Input"), and ending the buff (94). The data of "Power Rush" names such a row (37), but none of the actions of its four versions starts it, so "Power Impact" lasts its whole 20 seconds. Left out: super armour on condition 14 (type 78, "Power Pole Pro"), and that some commands are refused during a dodge.
   - The effect on the fighter is taken from `BTL_CMN`; the exe does not say so plainly. It starts again when a hit ends all effects of the fighter, where the game's stays.
 - **Room for later:** a timer for each buff, as a homebrew option, needs the time on each entry of `Buffs` instead of one for all.
 
@@ -248,7 +248,7 @@ nobody has compared the result with the running game yet.
 - **Checked on real files** with `TOKI_AWOKEN=5 toki-cpk moves GOK ...` and `toki-battle-snap --awoken N`. Not compared with footage.
 - **Stand-ins and gaps:**
   - That the icon of a buff moves up beside that of a form is concluded from how the exe walks the icons, not seen.
-  - Of the items' effects, left out are those that wait for something else (conditions 14, 49 and 138) and types 78, 94 and 109.
+  - Of the items' effects, those of condition 49 work during ultimates 50 and 2020 only ("Supersonic Mode" then costs no stamina). Left out are those that wait for something else (conditions 14 and 138) and types 78 and 109.
   - What only created characters have: colours of hair and eyes, the size of the Giant Form, the skills of a form, the guard dash of kind 11. So are the screen effects that some auras bring, the lasting auras of costumes, the presets for villains, the voices of a form before and after a fight, and Beast's timer.
   - "Purification" (`MAP`) turns created Majins into another created character: only its stats and aura work.
   - The exe seems to drop the hitboxes of the user's own skills in "Super Saiyan" of Broly (Restrained) (`Mob::SetCharacterFiles` takes them from files that have none). The engine keeps them.
@@ -306,7 +306,7 @@ nobody has compared the result with the running game yet.
 - **Effects on others** (`crates/toki-sim/src/imposed.rs`): on the opponent, all enemies, everyone or the allies, set off by an event or as long as something is so: stats, 1 to 6 and 96 to 101 health, ki and stamina, 41 and 83 poison, 44 slowness, 79 the time of the guard break, 81 the time of paralysis (0x140060e50, 0x1401312d0), 15, 21 to 24 and 77 what they may not do. Slowness is the -20 % of `setting.stg` (0x1400615ed, added to the four speeds at 0x14005ae8f).
 - **Stand-ins and gaps:**
   - Some missions keep awoken skills from being forbidden (0x14005fd3b), which is left out.
-  - Type 34 also ends and prevents what the game calls a provocation. Taunts (1.7) are not one.
+  - Type 34 also ends and prevents what the game calls a provocation. Taunts (1.7) are not one; the buff of "Prepare to be Punished" (1.10) is.
   - Whether a just guard counts as a hit of a skill is assumed, as for any guard.
   - Target 6 is taken to be who the event was about, or else the locked target. The texts say "opponent" for it and "all enemies" for target 2.
   - Whether the lasting looks and the icon of an effect show on who it works on is not read; they do not show.

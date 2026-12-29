@@ -2952,6 +2952,7 @@ fn lasting_statuses(f: &toki_sim::Fighter) -> String {
         (s.is_poisoned(), ", poison"),
         (s.is_slowed(), ", slow"),
         (s.is_sealed(), ", sealed"),
+        (s.is_provoked(), ", keeps its target"),
         (s.is_immune_to_poison(), ", never poisoned"),
         (s.forbids_skills(), ", no skills"),
         (f.form().is_some(), ", transformed"),
