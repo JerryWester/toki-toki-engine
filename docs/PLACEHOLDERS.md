@@ -106,7 +106,7 @@ nobody has compared the result with the running game yet.
   - **Item types that run:** animation (0x00), hitbox (0x01), movement (0x02), invulnerability (0x03), time scale (0x04), tracking (0x05), charge A (0x06), cancel windows (0x07), air flags (0x0c), throws (0x11) and homing (0x14) and vanish slicing (0x17) in the sim; projectiles (0x09, see 1.5) and aiming up or down (0x0e); camera (0x0a), effects (0x08) and auras (0x13) beside it. Of the type 0x0f functions, these: 0x00 and 0x22 (repeat while the button is held), 0x02, 0x04 (ki per frame), 0x06, 0x07, 0x0b, 0x16 (stamina per frame), 0x17 (attacks do not turn after the fighter: side steps and vanishes), 0x21, 0x28 (hides the others), 0x37 (invincible), 0x44 (percent of full health), 0x48, 0x49 and 0x63. `toki-cpk functions CODE...` lists the ones a character uses.
   - Functions 0x1b (the power-up of the skill) and 0x4c (one by its number) start a buff, see 1.10.
   - Goku and Vegeta also carry functions that do nothing here: 0x23 and 0x24 (darken the stage), 0x26 (time scale of their shots), 0x12 and 0x2b (let go of the target, lock on to the nearest), 0x29, 0x3f (Limit Burst), 0x41 (revive), 0x60 and 0x66 (events), and 0x51. Of these only 0x23, 0x24 and 0x26 matter in a 1v1 today.
-  - **Not run:** part invisibility (0x0d), the status flags (0x0e) that are not about shots or the target, all other functions, screen effects (0x10), physics (0x12), 0x16, 0x18 and 0x1e. Type 0x1b, which holds effects in place, runs beside the sim (3.3).
+  - **Not run:** part invisibility (0x0d), the status flags (0x0e) that are not about shots or the target, all other functions, physics (0x12), 0x16, 0x18 and 0x1e. Types 0x10 (screen effects, 3.4) and 0x1b, which holds effects in place, run beside the sim (3.3).
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
 - **Current state:** `crates/toki-sim/src/command.rs` ports `Command` from the decomp function by function: the 64-frame `CommandInputFrame` ring, `vf02`/`vf03`/`vf04` sampling (camera- and character-relative directions, flicks, hitstop-extended buffering), the `vf05`..`vf30` button queries, hold loops (`vf32`..`vf34`), `vf37` cancel categories, and `EvaluateBcm` / `SearchBcmBranch` / `CanExecuteBcmEntry` / `CommitRingResult`. Each fighter loads `<CODE>_PLAYER.bcm` from `data.cpk`. Keyboard and gamepad map to `PlayerInput` in `crates/toki-app/src/controls.rs` (`Tab` switches the keyboard between player 1 and the free camera).
@@ -250,6 +250,7 @@ nobody has compared the result with the running game yet.
   - Its action also seals the skill for 41 seconds (BAC function 0x4a, `MobSkillSeal`, `crates/toki-sim/src/skill_seal.rs`), so for 29 after the second stage. Any other action with that function seals its skill too. When the time is over, the box of the Super Souls says "... Charged!" (`BHD_MSG_00_007`); the end of the whole transformation frees the skill at once.
   - No command of the skill ends it.
   - The edges of the player's own screen glow during the second stage: effect 0x29 of `BTL_CMN2` (`Mob::SetEffect29`), whose shader `Vfx2D` takes places on the screen.
+  - The picture darkens for 100 frames when the skill's actions begin (screen effect 70, section 3.4). The short blur 20 frames into the second one (screen effect 10) is left out.
   - Checked on real files with `TOKI_AWOKEN=2320 toki-cpk moves HUM ...` (both skills). Not compared with footage. Left out: the message when the skill of another player's fighter is ready depends on the game mode; here it shows whenever that fighter's gauges do.
 - **Looks:** a part set of the character's `.bcs` goes over the costume (`CharaDef::forms`); most only have a new head. All looks of the fighters load with the battle. A form without a part set, such as Kaioken, keeps the costume.
 - **HUD:** the icon and the portrait of the form.
@@ -456,6 +457,9 @@ nobody has compared the result with the running game yet.
 - **Tone curve:** the game asks YEBIS for "premapped" extended Reinhard with exposure 1 and white point 32. Premapped means the curve is undone and redone around the effects, so at exposure 1 it shows only in the bright pass.
 - **Checked** against the reference videos, which are on the Cell Games Arena (`BFcel`), with similar views but not the same camera: the lit arena floor and the 75th to 98th percentiles of each channel are within about 7 of 255. That was measured without bloom.
 - **Missing:** depth of field (0x160), radial blur, output dithering, and the colour filter that events can set (`PostFxColorFilterState_Yebis`; off by default). The hue shift (0x118) is 0 in every stage and is not read.
+- **Screen effects of moves** (`crates/toki-render/src/screen_effect.rs`, `crates/toki-formats/src/bpe.rs`): BAC items of type 0x10 (`MobAction::vf14`) start the effects of `data/pe/cmn.bpe`, for the fighter's own player unless their flag 1 is set. Drawn are the fills (track type 8, `Pe::Player::UpdateFill`): one colour over the stage and the fighters, below the effects.
+  - Left out: the blend modes 5 to 9 of the fills (17 of the file's 356 keys, with another shader), all other tracks (blurs, colour filters, outlines, rings, gradients), and the wait while a fighter is held in time (`MobAction +0x100`).
+  - Not compared with footage.
 
 ---
 

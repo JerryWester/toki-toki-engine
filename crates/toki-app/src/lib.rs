@@ -2282,6 +2282,9 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(aur) = &bundle.aura_setting {
         renderer.set_aura_setting(aur.clone());
     }
+    if let Some(effects) = &bundle.screen_effects {
+        renderer.set_screen_effects(effects.clone());
+    }
     for &(fighter_id, stage, cms_id, costume, chara_vfx_id) in &bundle.fighter_vfx {
         renderer.register_vfx_fighter(fighter_id, stage, cms_id, costume, chara_vfx_id);
     }

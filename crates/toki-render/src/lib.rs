@@ -29,6 +29,7 @@ mod preview;
 pub mod reflection;
 pub mod scene_depth;
 pub mod scouter;
+pub mod screen_effect;
 pub mod screen_reflection;
 pub mod select;
 pub mod shadow;
@@ -77,6 +78,7 @@ use crate::preview::Preview;
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
+use crate::screen_effect::ScreenFillPass;
 use crate::screen_reflection::ScreenReflection;
 use crate::select::{SelectArt, SelectPass, SelectView};
 use crate::shadow::{ShadowFrame, ShadowMap};
@@ -125,6 +127,7 @@ pub struct Renderer {
     vfx_observer: BattleVfxObserver,
     sub_buffer: CharaSubBufferPass,
     low_rez: LowRezPass,
+    screen_fill: ScreenFillPass,
     hud: HudPass,
     menu_pass: MenuPass,
     /// The character and stage select, once its art is there.
@@ -339,6 +342,7 @@ impl Renderer {
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
+        let screen_fill = ScreenFillPass::new(&device);
 
         Ok(Self {
             surface,
@@ -368,6 +372,7 @@ impl Renderer {
             vfx_observer: BattleVfxObserver::default(),
             sub_buffer,
             low_rez,
+            screen_fill,
             hud,
             menu_pass,
             select: None,
@@ -575,6 +580,11 @@ impl Renderer {
     /// Installs `data/system/aura_setting.aur` for fighter aura lookups.
     pub fn set_aura_setting(&mut self, aur: toki_formats::aur::AurFile) {
         self.vfx_observer.set_aur(aur);
+    }
+
+    /// Installs `data/pe/cmn.bpe`, the screen effects of moves.
+    pub fn set_screen_effects(&mut self, file: toki_formats::bpe::BpeFile) {
+        self.vfx_observer.screen.set_file(file);
     }
 
     /// Tells which effect package belongs to the skill with the id `skill_id`.
@@ -1183,6 +1193,9 @@ impl Renderer {
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_particles(&mut pass);
+            if let Some(fill) = self.vfx_observer.screen.fill() {
+                self.screen_fill.draw(&self.device, &mut pass, fill);
+            }
             self.vfx.draw(&mut pass, SubScene::Main);
             drop(pass);
             if sspl_active {

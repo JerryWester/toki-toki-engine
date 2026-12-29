@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use toki_formats::aur::{AurFile, aura_type, form_aura};
-use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
+use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacPostEffect, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
@@ -25,6 +25,7 @@ use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
+use crate::screen_effect::ScreenEffects;
 use crate::vfx::STAGE_BANK;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
@@ -299,6 +300,8 @@ impl Default for WatchedFighter {
 pub struct BattleVfxObserver {
     /// The fighter of the player who looks, by [`Fighter::id`].
     pub viewer: Option<u32>,
+    /// The screen effects of moves.
+    pub(crate) screen: ScreenEffects,
     aur: Option<AurFile>,
     stage_vfx_id: i32,
     stage_effects: Vec<StageEffectDef>,
@@ -470,6 +473,7 @@ impl Default for BattleVfxObserver {
     fn default() -> Self {
         Self {
             viewer: None,
+            screen: ScreenEffects::default(),
             aur: None,
             stage_vfx_id: -1,
             stage_effects: Vec::new(),
@@ -571,6 +575,7 @@ impl BattleVfxObserver {
 
     pub fn reset(&mut self) {
         self.stage_effects_due = true;
+        self.screen.reset();
         self.last_tick = None;
         self.owed = 0.0;
         self.noted_tick = None;
@@ -818,6 +823,7 @@ impl BattleVfxObserver {
         };
 
         if std::mem::take(&mut self.all_end) {
+            self.screen.reset();
             vfx.end_all_but(|owner| (STAGE_OWNER..SHOT_OWNER).contains(&owner));
         }
         if delta_ticks > 0 {
@@ -838,10 +844,12 @@ impl BattleVfxObserver {
         // 3. Advance all active particles, traces, objects, and color fades.
         // In slow motion the picture is behind the last tick.
         let behind = world.ticks_behind();
+        let speeds = owners.iter().map(|(&id, o)| (id, o.time_scale)).collect();
         while self.owed - behind > 1e-3 {
             let step = (self.owed - behind).min(1.0);
             self.owed -= step;
             vfx.update(step, owners, camera);
+            self.screen.update(step, &speeds);
         }
     }
 
@@ -935,8 +943,28 @@ impl BattleVfxObserver {
                         self.trigger_bac_aura(fighter, item, aura_id, owners, camera, vfx);
                     }
                 }
+                BacTypeItems::PostEffect(items) => {
+                    for item in items {
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
+                        if matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
+                            self.trigger_bac_post_effect(fighter.id, item);
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// `MobAction::vf14` (BAC type 0x10). Only the fighter's own player sees most of them.
+    fn trigger_bac_post_effect(&mut self, fighter: u32, item: &BacPostEffect) {
+        if item.flags & 1 == 0 && self.viewer != Some(fighter) {
+            return;
+        }
+        if item.flags & 2 != 0 {
+            self.screen.stop(fighter);
+        } else {
+            self.screen.play(item.effect_id as usize, fighter);
         }
     }
 

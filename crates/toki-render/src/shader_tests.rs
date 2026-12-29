@@ -134,6 +134,11 @@ fn sspl_shader_matches_uniform() {
 }
 
 #[test]
+fn screen_fill_shader_is_valid() {
+    parse("screen_fill.wgsl", include_str!("shaders/screen_fill.wgsl"));
+}
+
+#[test]
 fn low_rez_shader_is_valid() {
     parse("low_rez.wgsl", include_str!("shaders/low_rez.wgsl"));
 }
