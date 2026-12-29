@@ -748,9 +748,10 @@ const TAIL: usize = 0;
 const CHARA_BANK: i16 = 5;
 /// BAC flags of a layer's animation item: it stops the layer instead.
 const STOP_LAYER: u32 = 0x10000;
-/// The layer gives way to skill animations made for the character alone, which
-/// move the face themselves (`Chara::vf02`).
-const YIELDS_TO_OWN: u32 = 0x2000;
+/// The layer also lies over skill animations made for the character alone.
+/// Those move the face themselves, so any other layer gives way to them
+/// (0x140285899 in `Chara::vf02`).
+const OVER_OWN: u32 = 0x2000;
 
 /// The animation on a layer beside the body's (`CharaAnimation` 9 to 11 of
 /// `Chara`). It has its own clock: it goes on while the action loops or (a
@@ -1073,6 +1074,28 @@ impl MobAction {
         self.next_bac = Some(bac);
     }
 
+    /// The files of another character, at once (0x1400e7a00). The action goes
+    /// on where it is, in the new file. Returns false if that lacks it.
+    pub(crate) fn swap_character(&mut self, bac: Arc<BacSet>) -> bool {
+        self.bac = bac;
+        self.next_bac = None;
+        if self.is_borrowing_bac() || !self.is_active() {
+            return true;
+        }
+        let Some((s, i)) = self.bac.resolve(self.action_id) else {
+            return false;
+        };
+        self.entry = Some((s as u8, i as u16));
+        let anims = self.entry().map_or(&[][..], |e| e.animations());
+        let first = anims.iter().position(is_main_layer).map(|i| i as u16);
+        let last = anims.iter().rposition(is_main_layer).map(|i| i as u16);
+        self.first_anim = first;
+        self.last_anim = last;
+        self.end_frame = self.compute_end_frame();
+        self.build_cancel_windows();
+        true
+    }
+
     /// Where an action that starts now is looked up.
     fn next_active_bac(&self) -> &Arc<BacSet> {
         self.borrowed_bac.as_ref().unwrap_or(self.bac())
@@ -1366,16 +1389,41 @@ impl MobAction {
         item_trigger(prev, self.frame(), hdr, self.end_frame)
     }
 
-    /// The active type 0x04 time scale, or 1.
-    fn time_scale(&self) -> f32 {
+    /// The active type 0x04 time scale, or 1, in a tick that is `speed` of the
+    /// normal one long (0x1400f5110). A negative one counts as positive, but
+    /// its last tick stops at its end. Left out: an item that a tick enters
+    /// after its start gets a little slower to last as long.
+    fn time_scale(&self, speed: f32) -> f32 {
         let Some(e) = self.entry() else { return 1.0 };
+        let now = self.frame().max(0) as f32 / 65536.0;
         let mut scale = 1.0;
         for t in &e.types {
-            if let BacTypeItems::TimeScale(items) = t {
-                for item in items {
-                    if self.trigger(&item.hdr).is_active() {
-                        scale = item.time_scale;
+            let BacTypeItems::TimeScale(items) = t else {
+                continue;
+            };
+            for item in items {
+                match self.trigger(&item.hdr) {
+                    Trigger::Inactive => {}
+                    Trigger::Enter | Trigger::Stay => {
+                        scale = item.time_scale.abs();
+                        if item.time_scale < 0.0 && speed > 0.0 {
+                            let end = item.hdr.start_time as f32 + item.hdr.duration as f32;
+                            scale = scale.min((end - now).max(0.0) / speed);
+                        }
                     }
+                    Trigger::Exit | Trigger::EnterAndExit => scale = 1.0,
+                }
+            }
+            // The next tick must not leap over an item.
+            if self.prev_frame == -1 || speed <= 0.0 {
+                continue;
+            }
+            let step = (scale * speed * 65536.0) as i32;
+            let (prev, next) = (self.prev_frame + step, self.frame() + step);
+            for item in items {
+                let hdr = &item.hdr;
+                if item_trigger(prev, next, hdr, self.end_frame) == Trigger::EnterAndExit {
+                    scale = (hdr.start_time as f32 - now + hdr.duration as f32 * 0.1) / speed;
                 }
             }
         }
@@ -1402,7 +1450,7 @@ impl MobAction {
         }
         let charge = self.charge;
         let slowed = charge.active && !charge.full_speed;
-        let scale = self.time_scale() * self.anim_speed * speed;
+        let scale = self.time_scale(speed) * self.anim_speed * speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
         let base = if first {
@@ -1582,7 +1630,7 @@ impl MobAction {
             let skill = skill_bank_slot(bank?)?;
             Some(self.bac.skill_info[skill].as_ref()?.own_anims)
         };
-        let held = layer.flags & YIELDS_TO_OWN != 0 && !grabbed && own_anims() == Some(true);
+        let held = layer.flags & OVER_OWN == 0 && !grabbed && own_anims() == Some(true);
         let body_moves_it = index == TAIL && !grabbed && bank.is_none_or(|bank| bank == CHARA_BANK);
         layer.playing && !held && !body_moves_it
     }
@@ -2811,10 +2859,13 @@ mod tests {
             };
             with_faces(bank, vec![face], own).face_poses()[0].is_some()
         };
-        assert!(shows(12, 0, true));
-        assert!(!shows(12, YIELDS_TO_OWN, true));
-        assert!(shows(12, YIELDS_TO_OWN, false));
-        assert!(shows(CHARA_BANK, YIELDS_TO_OWN, true));
+        assert!(!shows(12, 0, true));
+        assert!(shows(12, OVER_OWN, true));
+        assert!(shows(12, 0, false));
+        assert!(shows(CHARA_BANK, 0, true));
+        // The face that every action starts with gives way too.
+        let rests = |own| with_faces(12, Vec::new(), own).face_poses()[0].is_none();
+        assert!(rests(true) && !rests(false));
         assert!(!shows(CHARA_BANK, STOP_LAYER, false));
     }
 
@@ -2845,6 +2896,33 @@ mod tests {
         a.advance();
         a.advance();
         assert_eq!(a.gaze(), None);
+    }
+
+    /// Broly (DB Super) has negative ones only.
+    #[test]
+    fn a_negative_time_scale_stops_at_its_end() {
+        let frames = |time_scale: f32| {
+            let mut bac = crate::scenario::demo_bac();
+            let hdr = BacItemHeader {
+                start_time: 3,
+                duration: 3,
+                unk04: 0,
+                cond_flags: 0,
+            };
+            let item = toki_formats::bac::BacTimeScale { hdr, time_scale };
+            bac.entries[20]
+                .types
+                .push(BacTypeItems::TimeScale(vec![item]));
+            let mut a = MobAction::new(Arc::new(BacSet::with_chara(bac)));
+            assert!(a.start_action(20));
+            std::array::from_fn::<_, 6, _>(|_| {
+                a.advance();
+                a.frame() >> 16
+            })
+        };
+        assert_eq!(frames(2.0), [1, 2, 3, 5, 7, 8]);
+        assert_eq!(frames(-2.0), [1, 2, 3, 5, 6, 7]);
+        assert_eq!(frames(-0.5), frames(0.5));
     }
 
     #[test]

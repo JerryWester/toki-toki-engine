@@ -18,6 +18,8 @@ use crate::talk::Talks;
 pub struct Contestant<'a> {
     /// [`toki_sim::Fighter::id`].
     pub id: u32,
+    /// The stage of the fighter's awoken skill that turns it into this one.
+    pub form: Option<i16>,
     /// The id of the character, and its code.
     pub chara: i32,
     pub code: &'a str,
@@ -29,6 +31,7 @@ pub struct Contestant<'a> {
 #[derive(Debug, Clone, Default)]
 struct FighterFiles {
     id: u32,
+    form: Option<i16>,
     sound: Option<String>,
     voice: Option<String>,
     skills: [[Option<String>; 2]; SLOT_COUNT],
@@ -59,6 +62,9 @@ pub struct BattleBanks {
     /// What the fighters say to each other before and after the fight.
     pub talks: Option<Arc<Talks>>,
     pub fighters: HashMap<u32, FighterBanks>,
+    /// Those of the other characters that fighters turn into, by the stage of
+    /// the awoken skill.
+    pub forms: HashMap<(u32, i16), FighterBanks>,
 }
 
 /// Sounds of the menus and the HUD.
@@ -84,6 +90,7 @@ impl SoundPlan {
             };
             FighterFiles {
                 id: f.id,
+                form: f.form,
                 sound: row.and_then(|r| files::chara_bank(&r.sound)),
                 voice: row.and_then(|r| files::voice_bank(&r.voice, language)),
                 skills: std::array::from_fn(skill),
@@ -132,6 +139,12 @@ impl SoundPlan {
     ) -> BattleBanks {
         let get = |name: &str| banks.get(name).cloned();
         let own = |name: &Option<String>| get(name.as_deref()?);
+        let banks_of = |f: &FighterFiles| FighterBanks {
+            sound: own(&f.sound),
+            voice: own(&f.voice),
+            skills: std::array::from_fn(|i| f.skills[i].each_ref().map(own)),
+            lips: f.lips.as_ref().and_then(|path| lips.get(path).cloned()),
+        };
         BattleBanks {
             acf: Arc::new(acf),
             common: CommonBanks {
@@ -145,15 +158,11 @@ impl SoundPlan {
             select_voices: None,
             talks: None,
             fighters: (self.fighters.iter())
-                .map(|f| {
-                    let banks = FighterBanks {
-                        sound: own(&f.sound),
-                        voice: own(&f.voice),
-                        skills: std::array::from_fn(|i| f.skills[i].each_ref().map(own)),
-                        lips: f.lips.as_ref().and_then(|path| lips.get(path).cloned()),
-                    };
-                    (f.id, banks)
-                })
+                .filter(|f| f.form.is_none())
+                .map(|f| (f.id, banks_of(f)))
+                .collect(),
+            forms: (self.fighters.iter())
+                .filter_map(|f| Some(((f.id, f.form?), banks_of(f))))
                 .collect(),
         }
     }

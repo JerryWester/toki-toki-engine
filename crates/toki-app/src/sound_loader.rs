@@ -54,9 +54,15 @@ pub async fn load(
             .inspect_err(|e| log::warn!("{CHARA_SOUND_PATH}: {e}"))
             .ok()
     });
-    let fighters: Vec<Contestant> = (characters.iter())
-        .map(|(id, c)| Contestant {
+    let all = characters.iter().flat_map(|(id, chara)| {
+        let forms = chara.form_charas.iter();
+        let forms = forms.map(move |(stage, form)| (id, Some(*stage), form));
+        std::iter::once((id, None, chara)).chain(forms)
+    });
+    let fighters: Vec<Contestant> = all
+        .map(|(id, form, c)| Contestant {
             id: *id,
+            form,
             chara: camera
                 .and_then(|f| f.cms_id(&c.code))
                 .map_or(-1, |id| id as i32),
@@ -102,7 +108,8 @@ pub async fn load(
     );
     let sample = sound_files::voice_sample(language);
     let sample = read_cue(source, &sample, VOICE_SAMPLE).await;
-    let who = fighters.iter().map(|f| (f.id, (f.chara, f.costume)));
+    let own = fighters.iter().filter(|f| f.form.is_none());
+    let who = own.map(|f| (f.id, (f.chara, f.costume)));
     let talks = read_talks(source, who.collect(), language).await;
     BattleBanks {
         voice_sample: sample.map(Arc::new),

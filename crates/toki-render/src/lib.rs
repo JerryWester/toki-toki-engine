@@ -716,16 +716,18 @@ impl Renderer {
         self.vfx_observer.shot_effects()
     }
 
-    /// Associates a fighter ID with its CMS ID, costume, and character `.eepk` ID.
+    /// Associates a fighter ID with its CMS ID, costume, and character `.eepk` ID: its own, or
+    /// those of the character that `stage` of its awoken skill turns it into.
     pub fn register_vfx_fighter(
         &mut self,
         fighter_id: u32,
+        stage: Option<i16>,
         chara_cms_id: u32,
         costume: u32,
         chara_vfx_id: i32,
     ) {
         self.vfx_observer
-            .register_fighter(fighter_id, chara_cms_id, costume, chara_vfx_id);
+            .register_fighter(fighter_id, stage, chara_cms_id, costume, chara_vfx_id);
     }
 
     /// Uploads a skinned character model for the fighter with `fighter_id`.
@@ -951,6 +953,7 @@ impl Renderer {
                     Some((owner_id, ean))
                 });
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
+                    chara.become_chara(fighter.form().and_then(|f| f.chara()));
                     chara.wear(fighter.form().and_then(|f| f.part_set()));
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;

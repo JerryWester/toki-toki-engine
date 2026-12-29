@@ -172,7 +172,7 @@ fn read_view_set(d: &[u8], o: usize) -> Result<ViewSet> {
 }
 
 /// Which camera records a character uses (`Mob +0xc8`, `+0xcc` and `+0xd4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CameraIds {
     /// Against targets of ordinary size.
     pub usual: i32,

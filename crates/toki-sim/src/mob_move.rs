@@ -1272,6 +1272,7 @@ mod tests {
         };
         assert!((rush(None) - 4.0).abs() < 1e-3);
         assert!((rush(Some(0.5)) - 4.0).abs() < 1e-3);
+        assert!((rush(Some(-3.0)) - 4.0).abs() < 1e-3);
     }
 
     #[test]

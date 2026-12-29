@@ -168,6 +168,12 @@ impl MobSound {
         }
     }
 
+    /// The fighter turns into another character. What plays goes on.
+    pub fn change_banks(&mut self, banks: FighterBanks) {
+        self.lips = Lips::new(banks.lips.clone());
+        self.banks = banks;
+    }
+
     /// Who makes the sounds.
     pub fn source(&self) -> u32 {
         self.source
