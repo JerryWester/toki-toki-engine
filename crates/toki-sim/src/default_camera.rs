@@ -9,14 +9,18 @@
 //! Shakes, timed views and a move's camera tracks are in
 //! [`crate::camera_effects`].
 //!
-//! Not ported: camera scenes (`CameraScene`), other things to look at than the target (`CameraLookObject`), the sets for
-//! giant transformations, fog below the ground and `HideNearMobs`.
+//! The close views of some moves are in `scene.rs`.
+//!
+//! Not ported: other things to look at than the target (`CameraLookObject`),
+//! the sets for giant transformations, fog below the ground and
+//! `HideNearMobs`.
 //!
 //! The framing values come from the game's `camera.cam`
 //! ([`toki_formats::camera`]).
 
 mod local;
 mod result;
+mod scene;
 mod scouter;
 
 use std::sync::Arc;
@@ -25,11 +29,14 @@ use glam::{Quat, Vec3};
 use toki_formats::camera::{
     COMMON_RECORD, CameraIds, CameraTable, CloseView, SIZE_COUNT, ViewData, ViewKind, ViewSet,
 };
+use toki_formats::camera_scene::CameraScenes;
 
 pub use local::LocalCamera;
 pub use scouter::ScouterCamera;
 
-use crate::camera_effects::{CameraEffects, CameraTracks, EffectView};
+use scene::SceneCamera;
+
+use crate::camera_effects::{CameraEffects, CameraTracks, EffectView, Origin};
 use crate::math;
 use crate::mob_state::MobStateId;
 use crate::stage_mesh::{SphereHit, StageMesh};
@@ -278,10 +285,14 @@ impl Subject {
 pub struct DefaultCamera {
     pub params: CameraParams,
     pub stage: Arc<CameraStage>,
+    /// The close views that moves bring on.
+    pub scenes: Arc<CameraScenes>,
     /// Scales the stick and mouse (`m_stickRate460`); negative inverts.
     pub stick_rate: (f32, f32),
     pub(crate) effects: CameraEffects,
     pub(crate) tracks: CameraTracks,
+    /// The one that is on (`m_scene500`).
+    pub(crate) scene: SceneCamera,
     /// The view being built (`m_camera008`).
     camera: CameraPose,
     /// Last frame's view before walls and ground (`m_prevCamera010`).
@@ -335,9 +346,11 @@ impl DefaultCamera {
         Self {
             params,
             stage: Arc::default(),
+            scenes: Arc::default(),
             stick_rate: (1.0, 1.0),
             effects: CameraEffects::default(),
             tracks: CameraTracks::default(),
+            scene: SceneCamera::default(),
             camera: pose,
             previous: pose,
             position_rate: 0.5,
@@ -394,13 +407,51 @@ impl DefaultCamera {
         self.camera.interest = view.interest;
         let way = flat(view.interest - view.position);
         self.direction = way.normalize_or(self.direction);
-        // `vf23`.
-        let side = flat(self.position - self.target).cross(Vec3::Y);
-        let sign = if side.dot(-way) > 0.0 { -1.0 } else { 1.0 };
-        self.angle = self.angle_limit * 0.5 * sign;
+        self.take_side(-way);
         if self.locked.is_none() {
             self.reset_target(self.direction);
         }
+    }
+
+    /// `vf23`: goes on from this side of the line to the target. `way` leads
+    /// from what the camera looks at to the camera.
+    fn take_side(&mut self, way: Vec3) {
+        let side = flat(self.position - self.target).cross(Vec3::Y);
+        let sign = if side.dot(way) > 0.0 { -1.0 } else { 1.0 };
+        self.angle = self.angle_limit * 0.5 * sign;
+    }
+
+    /// `CameraScene::Update`: a close view takes the place of the usual one.
+    /// Returns its roll while it is on.
+    fn run_scene(&mut self, world: &BattleWorld) -> Option<f32> {
+        let was_on = self.scene.is_active();
+        let usual = self.camera;
+        let shown = self.scene.update(world, &self.stage, &usual);
+        if let Some(shown) = &shown {
+            self.camera = shown.pose;
+            if shown.holds {
+                self.take_side(flat(shown.pose.position - shown.pose.interest));
+            }
+        } else if !was_on {
+            return None;
+        }
+        // Both it and the first view after it come at once.
+        self.jump = true;
+        Some(shown.map_or(0.0, |shown| shown.pose.roll))
+    }
+
+    /// `vf04`: starts an effect for some seconds.
+    pub(crate) fn start_effect(
+        &mut self,
+        kind: u16,
+        time: f32,
+        flags: u16,
+        world: &BattleWorld,
+        origin: Option<Origin>,
+    ) {
+        self.scene.disturb();
+        let pose = self.pose();
+        self.effects.start(kind, time, flags, world, &pose, origin);
     }
 
     /// Starts behind the player at once: `vf01`, then `vf03`.
@@ -410,10 +461,12 @@ impl DefaultCamera {
         };
         *self = Self {
             stage: Arc::clone(&self.stage),
+            scenes: Arc::clone(&self.scenes),
             stick_rate: self.stick_rate,
             size: subject.size,
             ..Self::new(self.params)
         };
+        self.scene.reset(world);
         let facing = flat(subject.facing).normalize_or(Vec3::Z);
         self.camera.position = subject.center;
         self.camera.interest = subject.center + facing * 10.0;
@@ -449,13 +502,20 @@ impl DefaultCamera {
         }
         self.camera.position = self.shown.position;
         self.camera.interest = self.shown.interest;
+        let scenes = Arc::clone(&self.scenes);
+        self.scene.watch(world, &scenes, &self.previous);
         self.update_blends();
         self.update_position(&subject, target.as_ref());
         self.update_input(stick);
+        let roll = self.run_scene(world);
         self.shown = self.camera;
         // Not while the camera is near height 0.
         self.update_hover(subject.airborne && self.shown.position.y >= 0.1, 0.03);
         self.follow();
+        if let Some(roll) = roll {
+            self.camera.roll = roll;
+            self.previous.roll = roll;
+        }
         self.run_effects(world, stick.is_moved());
         self.tracks.update(&mut self.camera, world, &self.stage);
         self.keep_out_of_walls(target.as_ref(), &subject, &world.terrain);
@@ -740,7 +800,7 @@ impl DefaultCamera {
     fn update_direction(&mut self) {
         let way = (self.target - self.position).normalize_or(self.direction);
         let goal = rotation(Vec3::Y, self.angle) * way;
-        let rate = if std::mem::take(&mut self.snap_direction) {
+        let rate = if std::mem::take(&mut self.snap_direction) || self.scene.is_active() {
             1.0
         } else {
             self.turn_rate().clamp(0.0, 1.0)

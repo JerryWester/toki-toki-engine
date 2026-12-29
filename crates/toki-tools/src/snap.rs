@@ -57,6 +57,7 @@ use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
+use toki_render::chara_edge::stencil_reference;
 use toki_render::combo_counter::{ComboCounter, ComboCounterArt};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
@@ -66,7 +67,7 @@ use toki_render::lighting::{DynamicPointLight, SceneLighting, assign_light_chara
 use toki_render::lock_cursor::{LockCursor, LockCursorArt};
 use toki_render::low_rez::{LowRezPass, SubScene};
 use toki_render::post::{self, PostPass, SCENE_FORMAT};
-use toki_render::reflection::ReflectionMap;
+use toki_render::reflection::{MirrorImage, ReflectionMap};
 use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
@@ -244,6 +245,7 @@ fn main() -> Result<(), Error> {
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
     let mut glare = true;
+    let enhanced_water = toki_render::enhanced_water();
     let mut shadows = true;
     let mut culling = true;
     let mut show_hud = false;
@@ -394,6 +396,14 @@ fn main() -> Result<(), Error> {
                 .map(str::to_owned)
                 .collect();
         log::info!("shader archives: {paths:?}");
+        if enhanced_water {
+            let name = toki_formats::shader_archive::ENHANCED_WATER_FILE;
+            let path = (game.cpk.toc.entries.iter())
+                .find(|e| e.path.to_ascii_lowercase().ends_with(name))
+                .map(|e| e.path.clone())
+                .ok_or(name)?;
+            archive.add_file(&game.read(&path)?)?;
+        }
         for p in &paths {
             archive.add_file(&game.read(p)?)?;
         }
@@ -485,7 +495,13 @@ fn main() -> Result<(), Error> {
     });
 
     let shadow_map = ShadowMap::new(&device);
-    let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH);
+    let mirror_image = if enhanced_water {
+        MirrorImage::game(size)
+    } else {
+        MirrorImage::default()
+    };
+    let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH, mirror_image);
+    let water_noise = enhanced_water.then(|| toki_render::water_noise::WaterNoise::new(&device));
     let scene_depth = SceneDepth::new(&device);
     let targets = SceneTargets {
         camera_bgl: &camera_bgl,
@@ -494,6 +510,7 @@ fn main() -> Result<(), Error> {
         shadow: &shadow_map,
         reflection: &reflection,
         depth: &scene_depth,
+        water_noise: water_noise.as_ref(),
     };
     let pipeline = CharaPipeline::new(&device, &targets);
     let saved = match &shader_cache {
@@ -716,7 +733,7 @@ fn main() -> Result<(), Error> {
     };
     post.set_color_correction(&queue, correction);
     post.set_glare(&queue, &lighting.glare, glare);
-    let screen_reflection = ScreenReflection::new(&device);
+    let screen_reflection = ScreenReflection::new(&device, enhanced_water);
     let sky = wgpu::Color {
         r: 0.735,
         g: 0.767,
@@ -742,6 +759,9 @@ fn main() -> Result<(), Error> {
             if let Some(s) = stage {
                 s.draw_reflection(&queue, e, &reflection, &scene);
             }
+            if let Some(noise) = &water_noise {
+                noise.draw(&queue, e, time);
+            }
         }),
         ("solid stage", &|e| {
             let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, Some(sky));
@@ -763,17 +783,18 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("fighter", &|e| {
+            let no_outline = stencil_reference(0);
             if sub_buffer_params.is_translucent() {
                 let mut sub_pass =
                     sub_buffer_pass.begin_capture(e, &depth_view, sub_buffer_params.merges_last);
-                gpu.draw(&mut sub_pass, &pipeline, &camera_bg);
+                gpu.draw(&mut sub_pass, &pipeline, &camera_bg, no_outline);
                 drop(sub_pass);
                 if !sub_buffer_params.merges_last {
                     sub_buffer_pass.merge(e, scene_color, scene_glare, false);
                 }
             } else {
                 let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
-                gpu.draw(&mut pass, &pipeline, &camera_bg);
+                gpu.draw(&mut pass, &pipeline, &camera_bg, no_outline);
             }
         }),
         ("depth copy", &|e| {

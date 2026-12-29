@@ -21,6 +21,7 @@ use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
     chara_model_code, chara_model_spec,
 };
+use toki_formats::camera_scene::{CAMERA_SCENE_PATH, CameraScenes};
 use toki_formats::chara::{CharaAsset, CharaDef};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::chara_select::{SelectCostume, SelectTable};
@@ -47,7 +48,7 @@ use toki_formats::owned_dlc::OwnedDlc;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::{PORTRAIT_PATH, PortraitShot};
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
-use toki_formats::shader_archive::{ShaderArchive, archive_paths};
+use toki_formats::shader_archive::{ENHANCED_WATER_FILE, ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, FormCharaRef};
@@ -117,8 +118,8 @@ pub struct BattleBundle {
     pub ai: Option<AiFiles>,
     /// What skills do to their user's stats; `None` leaves that out.
     pub power_ups: Option<Arc<PowerUps>>,
-    /// The Super Soul of each fighter that has one.
-    pub super_souls: Vec<(u32, Arc<SuperSoul>)>,
+    /// The Super Soul and the trait of each fighter that has either.
+    pub super_souls: Vec<(u32, Souls)>,
     /// What is known of the created characters.
     pub created: Vec<(u32, Created)>,
     /// How it gets around the scenery; only some stages have it.
@@ -171,6 +172,16 @@ pub struct Created {
     pub voice: String,
 }
 
+/// What works for a fighter by itself in a battle.
+#[derive(Debug, Clone)]
+pub struct Souls {
+    pub own: Option<Arc<SuperSoul>>,
+    /// What the race of a created character can do ([`Race::trait_item`]).
+    ///
+    /// [`Race::trait_item`]: toki_formats::avatar::Race::trait_item
+    pub race: Option<SuperSoul>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn created(fighters: &[Fighter], wardrobe: &Wardrobe) -> Vec<(u32, Created)> {
     let created = |(id, fighter): (u32, &Fighter)| {
@@ -212,34 +223,51 @@ fn shader_archive<'a>(
     }
 }
 
+impl BattleBundle {
+    /// The close views that moves bring on.
+    pub fn camera_scenes(&self) -> Arc<CameraScenes> {
+        let files = self.camera.as_ref();
+        files.map(|c| Arc::clone(&c.scenes)).unwrap_or_default()
+    }
+}
+
 /// Files that frame the battle camera for each character, and hold its stats.
 pub struct CameraFiles {
     table: CameraTable,
     chara_spec: Vec<u8>,
     chara_model: Vec<u8>,
     levels: Vec<u8>,
+    scenes: Arc<CameraScenes>,
     /// The values all fighters share.
     pub setting: BattleSetting,
 }
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    const PATHS: [&str; 5] = [
+    const PATHS: [&str; 6] = [
         CAMERA_PATH,
         CHARA_SPEC_PATH,
         CHARA_MODEL_PATH,
         LEVEL_PARAM_PATH,
         BATTLE_SETTING_PATH,
+        CAMERA_SCENE_PATH,
     ];
 
-    fn new(files: [Result<Vec<u8>, String>; 5]) -> Option<Self> {
+    fn new(files: [Result<Vec<u8>, String>; 6]) -> Option<Self> {
         let load = || {
-            let [table, chara_spec, chara_model, levels, setting] = files;
+            let [table, chara_spec, chara_model, levels, setting, scenes] = files;
+            let scenes = scenes.and_then(|d| {
+                CameraScenes::parse(&d).map_err(|e| format!("{CAMERA_SCENE_PATH}: {e}"))
+            });
             Ok::<_, String>(Self {
                 table: CameraTable::parse(&table?).map_err(|e| format!("{CAMERA_PATH}: {e}"))?,
                 chara_spec: chara_spec?,
                 chara_model: chara_model?,
                 levels: levels?,
+                scenes: scenes
+                    .inspect_err(|e| log::warn!("no close views of moves: {e}"))
+                    .unwrap_or_default()
+                    .into(),
                 setting: BattleSetting::parse(&setting?)
                     .map_err(|e| format!("{BATTLE_SETTING_PATH}: {e}"))?,
             })
@@ -371,7 +399,7 @@ fn super_souls(
     fighters: &[Fighter],
     camera: Option<&CameraFiles>,
     name: impl Fn(u16) -> Option<String>,
-) -> Vec<(u32, Arc<SuperSoul>)> {
+) -> Vec<(u32, Souls)> {
     let items = match items {
         Ok(items) => items,
         Err(e) => {
@@ -379,23 +407,31 @@ fn super_souls(
             return Vec::new();
         }
     };
-    let soul = |f: &Fighter| {
-        let own = || match f.outfit() {
-            Some(outfit) => outfit.super_soul,
-            None => camera?.super_soul(&f.code, f.costume),
-        };
-        let number = f.super_soul.or_else(own)?;
+    let item = |number| {
         let soul = SuperSoul::parse(&items, number, &name)
             .inspect_err(|e| log::warn!("{SUPER_SOUL_PATH}: {e}"))
             .ok()?;
         if soul.is_none() {
             log::warn!("there is no Super Soul {number}");
         }
-        soul.map(Arc::new)
+        soul
+    };
+    let souls = |f: &Fighter| {
+        let own = || match f.outfit() {
+            Some(outfit) => outfit.super_soul,
+            None => camera?.super_soul(&f.code, f.costume),
+        };
+        let number = f.super_soul.or_else(own);
+        let race = f.created.as_ref().map(|character| character.race);
+        let souls = Souls {
+            own: number.and_then(item).map(Arc::new),
+            race: race.and_then(|race| item(race.trait_item())),
+        };
+        (souls.own.is_some() || souls.race.is_some()).then_some(souls)
     };
     (0..)
-        .zip(fighters.iter().map(soul))
-        .filter_map(|(id, soul)| Some((id, soul?)))
+        .zip(fighters.iter().map(souls))
+        .filter_map(|(id, souls)| Some((id, souls?)))
         .collect()
 }
 
@@ -809,7 +845,7 @@ fn collect_vfx_targets(
 
     // Skills bring their own.
     let mut skill_vfx = Vec::new();
-    for skill in all.iter().flat_map(|(.., c)| c.skills.iter().flatten()) {
+    for skill in all.iter().flat_map(|(.., c)| c.all_skills()) {
         let Some(path) = &skill.def.eepk else {
             continue;
         };
@@ -847,7 +883,7 @@ fn collect_vfx_targets(
 /// the stage and of the skills go another way (`Vfx::Manager::Play`).
 fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
     let mut found = Vec::new();
-    let skills = || chara.skills.iter().flatten();
+    let skills = || chara.all_skills();
     let bacs = [&chara.bac, &chara.cmn_bac].into_iter();
     for bac in bacs
         .chain(skills().flat_map(|s| [&s.bac, &s.form_bac]))
@@ -959,6 +995,16 @@ pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>
     Ok(available_stages(&cpk.toc))
 }
 
+/// The shader archives to read, in load order. The first file with a shader
+/// wins, so the enhanced water goes before the plain archives.
+fn shader_paths(toc: &CpkToc) -> Vec<&str> {
+    let all = || toc.entries.iter().map(|e| e.path.as_str());
+    let enhanced = toki_render::enhanced_water()
+        .then(|| all().find(|p| p.to_ascii_lowercase().ends_with(ENHANCED_WATER_FILE)))
+        .flatten();
+    enhanced.into_iter().chain(archive_paths(all())).collect()
+}
+
 /// The game's shaders, unless they are switched off.
 #[cfg(not(target_arch = "wasm32"))]
 fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
@@ -974,7 +1020,7 @@ fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
     {
         return Some(shaders.clone());
     }
-    let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+    let paths: Vec<String> = shader_paths(&cpk.toc)
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -1564,13 +1610,14 @@ pub async fn load_battle_from_web_file(
         }
     }
 
-    let [table, chara_spec, chara_model, levels, setting] = CameraFiles::PATHS;
+    let [table, chara_spec, chara_model, levels, setting, scenes] = CameraFiles::PATHS;
     let camera = CameraFiles::new([
         read_web_entry(file, &toc, table).await,
         read_web_entry(file, &toc, chara_spec).await,
         read_web_entry(file, &toc, chara_model).await,
         read_web_entry(file, &toc, levels).await,
         read_web_entry(file, &toc, setting).await,
+        read_web_entry(file, &toc, scenes).await,
     ]);
 
     let [common, modes, settings] = AiFiles::PATHS;
@@ -1596,7 +1643,7 @@ pub async fn load_battle_from_web_file(
     };
 
     let mut shader_files = Vec::new();
-    for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
+    for path in shader_paths(&toc) {
         shader_files.push((path, read_web_entry(file, &toc, path).await));
     }
     let shaders = shader_archive(shader_files).map(Arc::new);

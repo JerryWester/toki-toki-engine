@@ -25,8 +25,8 @@ use crate::emb::{Emb, Emm};
 use crate::emd::{Emd, TextureAddress};
 use crate::esk::Esk;
 use crate::skill::{
-    AWOKEN_SLOT, CustomSkillFile, FormCharaRef, OtherSkills, SkillAsset, SkillDef, SkillNames,
-    SkillOwner, is_created,
+    AWOKEN_SLOT, CustomSkillFile, FormCharaRef, FormSkillSet, OtherSkills, SkillAsset,
+    SkillChanges, SkillDef, SkillNames, SkillOwner, is_created, skill_changes,
 };
 use crate::{FormatError, Result};
 
@@ -156,6 +156,9 @@ pub struct CharaDef {
     /// The other characters that its awoken skill turns it into, by the stage
     /// ([`Self::add_form_chara`]).
     pub form_charas: Vec<(i16, CharaDef)>,
+    /// The skills that it has instead of its own while its awoken skill has it
+    /// transformed.
+    pub form_skills: SkillChanges<SkillDef>,
 }
 
 impl CharaDef {
@@ -258,6 +261,7 @@ impl CharaDef {
             body: Vec::new(),
             forms: Vec::new(),
             form_charas: Vec::new(),
+            form_skills: Vec::new(),
         })
     }
 
@@ -316,6 +320,7 @@ impl CharaDef {
             skills: Default::default(),
             forms: Vec::new(),
             form_charas: Vec::new(),
+            form_skills: Vec::new(),
         })
     }
 
@@ -340,6 +345,13 @@ impl CharaDef {
             };
             let exists = |p: &str| toc.find(p).is_some();
             self.skills = list.resolve(cms, &owner, &exists)?;
+            let awoken = self.skills[AWOKEN_SLOT].as_ref();
+            let set = awoken.and_then(|s| s.spec.transformation?.own_skill_set());
+            if let Some(preset) = set {
+                let owner = self.form_skill_owner(model.id, preset, bcs);
+                let form = list.resolve_form(cms, &owner, &self.skills, &exists)?;
+                self.form_skills = skill_changes(&self.skills, form);
+            }
             if self.avatar.is_some() {
                 for skill in self.skills.iter_mut().flatten() {
                     if let Some(transformation) = &mut skill.spec.transformation {
@@ -356,6 +368,23 @@ impl CharaDef {
             self.forms = sets.into_iter().filter_map(form).collect();
         }
         Ok(())
+    }
+
+    /// Who the skills of another of its own sets are for: the files are those
+    /// made for its body (0x14016dbf0).
+    fn form_skill_owner<'a>(&'a self, id: i32, preset: i16, bcs: &Bcs) -> SkillOwner<'a> {
+        SkillOwner {
+            preset,
+            race: self.kin.0,
+            gender: self.kin.1,
+            // The sets of created characters know no bodies.
+            costume: if self.avatar.is_some() {
+                0
+            } else {
+                self.costume
+            },
+            ..SkillOwner::new(id, &self.code, self.costume, bcs)
+        }
     }
 
     /// The other characters that the awoken skill turns it into, by the stage.
@@ -395,15 +424,19 @@ impl CharaDef {
         let Some(mut def) = def else {
             return Ok(false);
         };
-        def.skills = if let Some(preset) = form.skill_set {
-            let owner = SkillOwner {
+        let owner = match form.skill_set {
+            Some(FormSkillSet::Other(preset)) => Some(SkillOwner {
                 preset,
                 ..SkillOwner::new(form.chara, code, form.part_set, bcs)
-            };
-            list.resolve(cms, &owner, &|p| toc.find(p).is_some())?
-        } else {
-            // The user's skills stay, with the files made for the user.
-            self.skills.clone()
+            }),
+            Some(FormSkillSet::User(preset)) => chara_model_spec(cms, &self.code)?
+                .map(|model| self.form_skill_owner(model.id, preset, bcs)),
+            None => None,
+        };
+        let exists = |p: &str| toc.find(p).is_some();
+        def.skills = match owner {
+            Some(owner) => list.resolve_form(cms, &owner, &self.skills, &exists)?,
+            None => self.skills.clone(),
         };
         self.form_charas.push((stage, def));
         Ok(true)
@@ -436,7 +469,9 @@ impl CharaDef {
         {
             out.push(p.clone());
         }
-        for p in self.skills.iter().flatten().flat_map(SkillDef::paths) {
+        let form_skills = self.form_skills.iter().filter_map(|(_, s)| s.as_ref());
+        let skills = self.skills.iter().flatten().chain(form_skills);
+        for p in skills.flat_map(SkillDef::paths) {
             if !out.contains(p) {
                 out.push(p.clone());
             }
@@ -829,6 +864,8 @@ pub struct CharaAsset {
     pub forms: Vec<(u32, CharaAsset)>,
     /// [`CharaDef::form_charas`].
     pub form_charas: Vec<(i16, CharaAsset)>,
+    /// [`CharaDef::form_skills`].
+    pub form_skills: SkillChanges<SkillAsset>,
     pub draws: Vec<CharaDraw>,
     pub textures: Vec<CharaTexture>,
     pub warnings: Vec<String>,
@@ -837,7 +874,8 @@ pub struct CharaAsset {
 impl CharaAsset {
     /// Gives the skills the names that the game shows.
     pub fn name_skills(&mut self, names: &SkillNames) {
-        for skill in self.skills.iter_mut().flatten() {
+        let form = self.form_skills.iter_mut().filter_map(|(_, s)| s.as_mut());
+        for skill in self.skills.iter_mut().flatten().chain(form) {
             skill.title = names.get(&skill.def).map(str::to_owned);
             skill.awoken_names = names.awoken(&skill.def);
         }
@@ -848,6 +886,12 @@ impl CharaAsset {
 
     pub fn triangle_count(&self) -> usize {
         self.draws.iter().map(|d| d.indices.len() / 3).sum()
+    }
+
+    /// Every skill that it can have in a battle as this character.
+    pub fn all_skills(&self) -> impl Iterator<Item = &SkillAsset> {
+        let form = self.form_skills.iter().filter_map(|(_, s)| s.as_ref());
+        self.skills.iter().flatten().chain(form)
     }
 
     /// The kinds of transformations that its skills have.
@@ -1253,6 +1297,14 @@ pub fn build_character<'a>(
         Some(skill.load(files, &mut warnings))
     });
 
+    let form_skills = def.form_skills.iter();
+    let form_skills = form_skills
+        .map(|(slot, skill)| {
+            let skill = skill.as_ref().map(|s| s.load(files, &mut warnings));
+            (*slot, skill)
+        })
+        .collect();
+
     let forms = def
         .forms
         .iter()
@@ -1275,6 +1327,7 @@ pub fn build_character<'a>(
         bone_scales,
         forms,
         form_charas,
+        form_skills,
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,

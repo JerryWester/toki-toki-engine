@@ -27,6 +27,8 @@ pub const SLOT_COUNT: usize = 9;
 /// Which of the list's six tables a slot's skill is in.
 const SLOT_CATEGORY: [usize; SLOT_COUNT] = [0, 0, 0, 0, 1, 1, 2, 4, 5];
 const CATEGORY_COUNT: usize = 6;
+/// The first id in each table.
+const FIRST_IDS: [i16; CATEGORY_COUNT] = [0, 5000, 10000, 15000, 20000, 25000];
 const SUPER_SLOTS: usize = 4;
 pub const AWOKEN_SLOT: usize = 8;
 
@@ -134,9 +136,19 @@ pub struct FormCharaRef {
     /// The `char_model_spec.cms` id.
     pub chara: i32,
     pub part_set: u32,
-    /// Which of its skill sets it fights with. Without one the user's skills
-    /// stay.
-    pub skill_set: Option<i16>,
+    /// The skill set that it fights with. Without one the user's skills stay.
+    pub skill_set: Option<FormSkillSet>,
+}
+
+/// Whose skill set, and which of them, a form fights with
+/// (`Mob::Func0E7A00`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormSkillSet {
+    /// One of the character that the user turns into.
+    Other(i16),
+    /// Another one of the user's: "Purification" gives Majins set 1 of theirs,
+    /// with "Quick Sleep" and Buu's skills.
+    User(i16),
 }
 
 /// The kind of a transformation whose skill names none: `Mob::StartForm`
@@ -185,8 +197,22 @@ impl Transformation {
         (chara >= 0).then(|| FormCharaRef {
             chara,
             part_set,
-            skill_set: Some(self.skill_sets[i]).filter(|set| *set >= 0 && self.own_part_sets),
+            skill_set: if self.own_part_sets {
+                let set = self.skill_sets[i];
+                (set >= 0).then_some(FormSkillSet::Other(set))
+            } else {
+                // The game only looks at the first one then.
+                let set = self.skill_sets[0];
+                (set >= 0).then_some(FormSkillSet::User(set))
+            },
         })
+    }
+
+    /// Which other of the user's skill sets it fights with, in a form that
+    /// stays the same character.
+    pub fn own_skill_set(&self) -> Option<i16> {
+        let set = self.skill_sets[0];
+        (set >= 0 && !self.own_part_sets && self.charas[0] < 0).then_some(set)
     }
 
     /// All of [`Self::chara`], with their stages.
@@ -373,6 +399,45 @@ impl CustomSkillFile {
         }
         Ok(out)
     }
+
+    /// The skills in a form that fights with the set of `owner`: those of the
+    /// set, or the `users` where it has none to say (`Mob::Func0E7A00`).
+    pub fn resolve_form(
+        &self,
+        cms: &[u8],
+        owner: &SkillOwner,
+        users: &[Option<SkillDef>; SLOT_COUNT],
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<[Option<SkillDef>; SLOT_COUNT]> {
+        let Some(set) = self.set(owner.id, owner.costume as i32, owner.preset) else {
+            return Ok(users.clone());
+        };
+        let mut out = self.resolve(cms, owner, exists)?;
+        for (slot, id) in set.skills.into_iter().enumerate() {
+            // -1 empties the slot. The number before that, counted from the
+            // first id of the slot's table, leaves it as it is.
+            let first = FIRST_IDS[SLOT_CATEGORY[slot]];
+            if id != -1 && id < first - 1 {
+                out[slot].clone_from(&users[slot]);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The slots whose skills a form changes, with the skill or none.
+pub type SkillChanges<T> = Vec<(usize, Option<T>)>;
+
+/// What [`CustomSkillFile::resolve_form`] found that differs from the `users`
+/// skills.
+pub fn skill_changes(
+    users: &[Option<SkillDef>; SLOT_COUNT],
+    form: [Option<SkillDef>; SLOT_COUNT],
+) -> SkillChanges<SkillDef> {
+    let id = |skill: &Option<SkillDef>| skill.as_ref().map(|s| s.spec.id);
+    let all = form.into_iter().enumerate();
+    all.filter(|(slot, skill)| id(skill) != id(&users[*slot]))
+        .collect()
 }
 
 /// Whoever uses a skill: some skills have files for certain characters or
@@ -478,6 +543,8 @@ pub struct SkillDef {
     /// [`Self::ean`] was made for this character alone, and moves the face too.
     pub own_ean: bool,
     pub cam_ean: Option<String>,
+    /// [`Self::cam_ean`] was made for this character alone (0x140262ca0).
+    pub own_camera: bool,
     /// What its shots do, and the damage of these.
     pub bsa: Option<String>,
     pub shot_bdm: Option<String>,
@@ -546,11 +613,14 @@ impl SkillDef {
             };
             format!("{stem}{body}.ean")
         });
+        let mut own_camera = false;
         let cam_ean = has(flags::CAMERA).then(|| {
             let stem = borrowed(&spec.camera);
             let mut own = Vec::new();
             if has(flags::CAMERA_PER_CHARA) {
-                own.push(format!("{stem}_{}.cam.ean", owner.file_code()));
+                let path = format!("{stem}_{}.cam.ean", owner.file_code());
+                own_camera = !CREATED.contains(&owner.id) && exists(&path);
+                own.push(path);
                 if owner.is_female() {
                     own.push(format!("{stem}_F.cam.ean"));
                 }
@@ -582,6 +652,7 @@ impl SkillDef {
             bdm: found(has(flags::BDM).then(|| format!("{stem}_PLAYER.bdm"))),
             ean: found(ean),
             own_ean,
+            own_camera,
             cam_ean: found(cam_ean),
             bsa: found(has(flags::BSA).then(|| format!("{stem}.bsa"))),
             // No flag tells whether there is one.
@@ -783,16 +854,21 @@ mod tests {
             skill_set,
         };
         let all: Vec<_> = t.charas().collect();
-        assert_eq!(all, [(0, form(230, Some(0))), (1, form(231, Some(1)))]);
+        let other = |set| Some(FormSkillSet::Other(set));
+        assert_eq!(all, [(0, form(230, other(0))), (1, form(231, other(1)))]);
         // They wear no part set of the user's.
         assert_eq!(t.part_set(0), None);
 
-        // Without entries for each stage the user's skills stay.
-        t.own_part_sets = false;
-        assert_eq!(t.chara(0), Some(form(230, None)));
+        // Without entries for each stage it is another set of the user's.
         // Majins become a created character.
+        t.own_part_sets = false;
         t.charas[0] = 108;
-        assert_eq!((t.chara(0), t.part_set(0)), (Some(form(108, None)), None));
+        t.skill_sets = [1, -1, -1];
+        let user = Some(FormSkillSet::User(1));
+        assert_eq!((t.chara(0), t.part_set(0)), (Some(form(108, user)), None));
+        // Without a set the user's skills stay.
+        t.skill_sets[0] = -1;
+        assert_eq!(t.chara(0), Some(form(108, None)));
     }
 
     fn put(d: &mut [u8], o: usize, v: &[u8]) {
@@ -906,6 +982,48 @@ mod tests {
     }
 
     #[test]
+    fn a_form_has_the_skills_of_its_set_or_keeps_the_users() {
+        let form = |super1: i16, ult1: i16| {
+            let mut list = list(0, "");
+            // Vegeta's set. Goku's has super 5 and no ultimate.
+            let o = u32_at(&list, 0x0C).unwrap() as usize + 2 * SET_SIZE;
+            put(&mut list, o + 0x08, &super1.to_le_bytes());
+            put(&mut list, o + 0x10, &ult1.to_le_bytes());
+            let file = CustomSkillFile::parse(&list).unwrap();
+            let cms = models();
+            let mut users = file.resolve(&cms, &GOKU, &|_| true).unwrap();
+            users[4] = users[0].clone();
+            let vegeta = SkillOwner { id: 1, ..GOKU };
+            let form = file.resolve_form(&cms, &vegeta, &users, &|_| true);
+            let form = form.unwrap();
+            [0, 4].map(|slot| form[slot].as_ref().map(|s| s.spec.id))
+        };
+        assert_eq!(form(7, -1), [Some(7), None]);
+        // One less than -1, or than the last id before the ultimates.
+        assert_eq!(form(-2, 4998), [Some(5), Some(5)]);
+        assert_eq!(form(-1, 4999), [None, None]);
+    }
+
+    #[test]
+    fn a_form_only_lists_the_slots_that_change() {
+        let file = CustomSkillFile::parse(&list(0, "")).unwrap();
+        let of = |owner| file.resolve(&models(), &owner, &|_| true).unwrap();
+        let (users, other) = (of(GOKU), of(SkillOwner { id: 1, ..GOKU }));
+        assert_eq!(skill_changes(&users, users.clone()), []);
+        let changes = skill_changes(&users, other.clone());
+        assert_eq!(changes, [(0, other[0].clone())]);
+        assert_eq!(skill_changes(&users, Default::default()), [(0, None)]);
+
+        let mut t = Transformation::new(12, 1, 106, -1);
+        assert_eq!(t.own_skill_set(), None);
+        t.skill_sets[0] = 1;
+        assert_eq!(t.own_skill_set(), Some(1));
+        // That one is for the other character.
+        t.charas[0] = 108;
+        assert_eq!(t.own_skill_set(), None);
+    }
+
+    #[test]
     fn a_skill_without_a_kind_transforms_by_its_part_set() {
         let parse = |code: &str, part_set: i16| {
             let mut list = list(0, "");
@@ -1015,6 +1133,33 @@ mod tests {
         // Another skill's, one of them written with a slash too many.
         let def = first(&list(flags::EAN, "SPA//A/A"), &GOKU, &|_| true);
         assert_eq!(def.ean.unwrap(), "data/skill/SPA/A/A.ean");
+    }
+
+    #[test]
+    fn some_users_have_cameras_of_their_own() {
+        let camera = |flags, owner, ending: &str| {
+            let exists = |p: &str| p.ends_with(ending) || p.ends_with("KMH.cam.ean");
+            let def = first(&list(flags, ""), &owner, &exists);
+            let path = def.cam_ean.unwrap();
+            (
+                path.rsplit_once("KMH").unwrap().1.to_owned(),
+                def.own_camera,
+            )
+        };
+        let every = flags::CAMERA | flags::CAMERA_PER_CHARA;
+        let woman = SkillOwner { gender: 1, ..GOKU };
+        let own = |ending: &str, own| (ending.to_owned(), own);
+        assert_eq!(
+            camera(every, GOKU, "_GOK.cam.ean"),
+            own("_GOK.cam.ean", true)
+        );
+        assert_eq!(camera(every, GOKU, "-"), own(".cam.ean", false));
+        // Those of all women do not count.
+        assert_eq!(camera(every, woman, "_F.cam.ean"), own("_F.cam.ean", false));
+        assert_eq!(
+            camera(flags::CAMERA, GOKU, "_GOK.cam.ean"),
+            own(".cam.ean", false)
+        );
     }
 
     #[test]

@@ -610,6 +610,7 @@ impl App {
 
         self.battle_cameras
             .set_stage(camera_params, Arc::new(camera_stage));
+        self.battle_cameras.set_scenes(bundle.camera_scenes());
         self.reset_cameras();
         self.sound.wake();
         self.sound.battle.begin(bundle.sounds.clone());
@@ -2066,6 +2067,7 @@ fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
     if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
         bcm.set_form_commands(form);
     }
+    bcm.set_form_skills(&chara.form_skills);
     Some(bcm)
 }
 
@@ -2077,6 +2079,12 @@ fn bac_set(
 ) -> BacSet {
     let mut bac = BacSet {
         created: created.map(|c| c.chara),
+        chara_code: chara.code.clone(),
+        chara_id: match (created, &bundle.camera) {
+            (Some(created), _) => u32::try_from(created.chara).ok(),
+            (None, Some(files)) => files.cms_id(&chara.code),
+            (None, None) => None,
+        },
         ..BacSet::default()
     };
     bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
@@ -2125,6 +2133,8 @@ fn bac_set(
             giant.map(|(_, giant)| toki_sim::Rig::with_scales(&giant.skeleton, &giant.bone_scales));
         bac.set_form_actions(form, rig);
     }
+    let rig = bac.rig.clone();
+    bac.set_form_skills(&chara.form_skills, rig.as_ref());
     bac
 }
 
@@ -2179,16 +2189,18 @@ fn set_up_battle(
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
-        if let Some((_, soul)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
-            let missing = (soul.effects.iter())
-                .filter(|e| !toki_sim::super_soul::supports(e))
-                .map(|e| format!("type {} on condition {}", e.kind, e.condition))
-                .collect::<Vec<_>>();
-            log::info!("{}: Super Soul {} {:?}", fighter.name, soul.id, soul.name);
-            if !missing.is_empty() {
-                log::warn!("not all of it works yet: {}", missing.join(", "));
+        if let Some((_, souls)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
+            for soul in souls.own.as_deref().into_iter().chain(&souls.race) {
+                let missing = (soul.effects.iter())
+                    .filter(|e| !toki_sim::super_soul::supports(e))
+                    .map(|e| format!("type {} on condition {}", e.kind, e.condition))
+                    .collect::<Vec<_>>();
+                log::info!("{}: Super Soul {} {:?}", fighter.name, soul.id, soul.name);
+                if !missing.is_empty() {
+                    log::warn!("not all of it works yet: {}", missing.join(", "));
+                }
             }
-            fighter.set_super_soul(soul.clone());
+            fighter.set_souls(souls.own.clone(), souls.race.as_ref());
         }
         if let Some(bcm) = bcm_set(chara) {
             fighter.set_bcm(Arc::new(bcm));

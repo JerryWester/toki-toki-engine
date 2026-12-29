@@ -13,10 +13,9 @@
 //!
 //! Some forms turn the fighter into another character with its own body, moves,
 //! stats and skills ([`FormChara`]): "Super Saiyan" of Broly (Restrained) and
-//! of Broly (DB Super).
+//! of Broly (DB Super), and "Purification" of created Majins.
 //!
-//! Left out: what only quests have (the skills of a form, the timer of Beast's
-//! kind). The colours of a created character's hair are drawn, and do not count
+//! Left out: what only quests have (the timer of Beast's kind). The colours of a created character's hair are drawn, and do not count
 //! here.
 
 use std::sync::Arc;
@@ -309,7 +308,13 @@ impl Fighter {
     }
 
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
-    fn start_form(&mut self, kind: i16, stage: i16, part_set: Option<u32>, power_up: i32) {
+    pub(crate) fn start_form(
+        &mut self,
+        kind: i16,
+        stage: i16,
+        part_set: Option<u32>,
+        power_up: i32,
+    ) {
         let before = self.form.as_mut();
         let (own_moves, own_body) = before.map_or((None, None), |f| (f.own_moves.take(), f.chara));
         let (own_moves, chara) = if let Some(chara) = self.form_chara_of(stage).cloned() {
@@ -768,6 +773,33 @@ mod tests {
         // The game loads them for the first stage only.
         enter(&mut w, 0, 1);
         assert!(!has(&w));
+    }
+
+    #[test]
+    fn a_form_can_take_skills_away_until_it_ends() {
+        let mut w = world(0x0b);
+        let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+        let super1 = set.base_ids[slot::SKILL0];
+        set.slots[slot::SKILL0] = Some(demo_bac());
+        let rig = set.rig.clone();
+        set.set_form_skills(&vec![(0, None)], rig.as_ref());
+        w.fighters[0].mob_action.set_bac(Arc::new(set));
+        let has = |w: &BattleWorld| {
+            let action = &w.fighters[0].mob_action;
+            let has_awoken = action.bac().slots[slot::SKILL0 + AWOKEN_SLOT as usize].is_some();
+            assert!(has_awoken);
+            action.bac().resolve(super1).is_some()
+        };
+        assert!(has(&w));
+        enter(&mut w, 0x0b, 0);
+        assert!(!has(&w));
+        // The files change with the next action.
+        w.fighters[0].change_state(MobStateId::Fw);
+        assert!(w.fighters[0].mob_action.has_form_skills());
+        w.fighters[0].revert_form();
+        assert!(has(&w));
+        w.fighters[0].change_state(MobStateId::Fw);
+        assert!(!w.fighters[0].mob_action.has_form_skills());
     }
 
     #[test]

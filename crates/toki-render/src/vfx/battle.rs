@@ -222,7 +222,8 @@ struct WatchedFighter {
     buff_effect: Option<u32>,
     /// The same of its Super Soul, and how many of that's effects have
     /// started.
-    soul_effect: Option<EffectId>,
+    /// Of its Super Soul and of its race.
+    soul_effects: [Option<EffectId>; 2],
     soul_starts: u32,
     /// The state now, and the effects of hits that go on while it lasts
     /// (`Mob +0x28d0`).
@@ -273,7 +274,7 @@ impl Default for WatchedFighter {
             charge_shown: false,
             hold_effect_on: false,
             buff_effect: None,
-            soul_effect: None,
+            soul_effects: [None; 2],
             soul_starts: 0,
             state: None,
             held_effects: Vec::new(),
@@ -599,7 +600,7 @@ impl BattleVfxObserver {
             w.charge_shown = false;
             w.hold_effect_on = false;
             w.buff_effect = None;
-            w.soul_effect = None;
+            w.soul_effects = [None; 2];
             w.held_effects.clear();
             w.held_in = None;
             w.is_candy = false;
@@ -884,7 +885,7 @@ impl BattleVfxObserver {
         {
             w.hold_effect_on = false;
             w.buff_effect = None;
-            w.soul_effect = None;
+            w.soul_effects = [None; 2];
             w.held_effects.clear();
             w.held_in = None;
             w.candy_effect_on = false;
@@ -1123,22 +1124,25 @@ impl BattleVfxObserver {
         let soul = fighter.super_soul();
         let (starts, start_effect) = soul.map_or((0, None), |s| s.starts());
         let lasting = soul.filter(|_| !fighter.stats.ko);
-        let lasting = lasting.and_then(|s| s.lasting_vfx());
+        let lasting = lasting.map_or([None; 2], |s| s.lasting_vfx());
         let watched = self.watched.entry(fighter.id).or_default();
         let has_started = starts > watched.soul_starts;
         watched.soul_starts = starts;
         if let Some(effect) = start_effect.filter(|_| has_started) {
             play_on(fighter, effect, owners, camera, vfx);
         }
-        if lasting == watched.soul_effect {
-            return;
-        }
-        if let Some((package, id)) = std::mem::replace(&mut watched.soul_effect, lasting) {
-            let package = Some((BUFF_PACKAGE.0, package as i32));
-            vfx.stop_effect(fighter.id, package, Some(id), -1);
-        }
-        if let Some(effect) = lasting {
-            play_on(fighter, effect, owners, camera, vfx);
+        let shown = std::mem::replace(&mut watched.soul_effects, lasting);
+        for (effect, shown) in lasting.into_iter().zip(shown) {
+            if effect == shown {
+                continue;
+            }
+            if let Some((package, id)) = shown {
+                let package = Some((BUFF_PACKAGE.0, package as i32));
+                vfx.stop_effect(fighter.id, package, Some(id), -1);
+            }
+            if let Some(effect) = effect {
+                play_on(fighter, effect, owners, camera, vfx);
+            }
         }
     }
 

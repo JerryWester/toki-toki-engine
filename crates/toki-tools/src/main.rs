@@ -26,10 +26,11 @@
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
-//! toki-cpk souls
+//! toki-cpk holds [WORD [distance]]
+//! toki-cpk souls [NUMBER]
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
-//! toki-cpk functions <CODE>...
+//! toki-cpk functions <CODE | path.bac>...
 //! toki-cpk sounds [bank]
 //! toki-cpk ems <path.ems> [node [frame]]
 //! toki-cpk effects <path.eepk> [effect_id]...
@@ -48,6 +49,7 @@ use toki_formats::ai::{
     AI_SETTING_PATH, AI_TABLE_PATH, AiModes, AiRule, AiRules, AiSettings, COMMON_RULES_PATH,
     COMMON_SECTION,
 };
+use toki_formats::avatar::Race;
 use toki_formats::bcs::Bcs;
 use toki_formats::bsa::BsaFile;
 use toki_formats::camera::{
@@ -66,8 +68,8 @@ use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
-    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset,
-    SkillNames, SkillOwner,
+    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, FormSkillSet, OtherSkills, SLOT_COUNT,
+    SkillAsset, SkillChanges, SkillDef, SkillNames, SkillOwner, skill_changes,
 };
 use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
@@ -732,7 +734,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => check_sounds(&mut cpk)?,
         },
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
-        Some("souls") => report_souls(&mut cpk, &cpk_path)?,
+        Some("holds") => report_holds(&mut cpk, &cpk_path, &args[1..])?,
+        Some("souls") => match args.get(1) {
+            Some(number) => {
+                let idb = cpk.read(SUPER_SOUL_PATH)?;
+                let soul = SuperSoul::parse(&idb, number.parse()?, |_| None)?;
+                println!("{soul:#?}");
+            }
+            None => report_souls(&mut cpk, &cpk_path)?,
+        },
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("functions") => report_functions(&mut cpk, &args[1..])?,
@@ -1985,6 +1995,7 @@ camera instead, whose direction is printed after \"camera\", and the movement's 
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
 TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
 TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.
+TOKI_HEALTH=20 starts it with 20% of its health. Codes of races, such as NMC, have the trait of theirs.
 TOKI_FOE_SOUL=58 gives the target one.";
 
 /// The stats of a character's first costume, and the settings of a battle.
@@ -2030,6 +2041,17 @@ fn load_skills(
     costume: u32,
     others: &OtherSkills,
 ) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
+    load_skill_set(cpk, code, costume, 0, others)
+}
+
+/// The skills of one of the costume's sets, by slot.
+fn load_skill_set(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    costume: u32,
+    preset: i16,
+    others: &OtherSkills,
+) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
     let mut skills = Default::default();
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
     let cms = cpk.read(CHARA_MODEL_PATH)?;
@@ -2038,23 +2060,61 @@ fn load_skills(
         return Ok(skills);
     };
     let owner = SkillOwner {
+        preset,
         others,
         ..SkillOwner::new(model.id, code, costume, &bcs)
     };
     let defs = list.resolve(&cms, &owner, &|p| cpk.toc.find(p).is_some())?;
     for (skill, def) in skills.iter_mut().zip(defs) {
         let Some(def) = def else { continue };
-        let mut files = HashMap::new();
-        for p in def.paths() {
-            files.insert(p.as_str(), cpk.read(p)?);
-        }
-        let mut warnings = Vec::new();
-        *skill = Some(def.load(&|p| files.get(p).map(Vec::as_slice), &mut warnings));
-        for w in warnings {
-            println!("{code} {costume}: {w}");
-        }
+        *skill = Some(load_skill(cpk, &def)?);
     }
     Ok(skills)
+}
+
+fn load_skill(
+    cpk: &mut CpkReader<BufReader<File>>,
+    def: &SkillDef,
+) -> Result<SkillAsset, Box<dyn std::error::Error>> {
+    let mut files = HashMap::new();
+    for p in def.paths() {
+        files.insert(p.as_str(), cpk.read(p)?);
+    }
+    let mut warnings = Vec::new();
+    let skill = def.load(&|p| files.get(p).map(Vec::as_slice), &mut warnings);
+    for w in warnings {
+        println!("{w}");
+    }
+    Ok(skill)
+}
+
+/// What the awoken skill changes about the skills of a character that stays
+/// itself.
+fn load_form_skills(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+    skills: &[Option<SkillAsset>; SLOT_COUNT],
+) -> Result<SkillChanges<SkillAsset>, Box<dyn std::error::Error>> {
+    let awoken = skills[AWOKEN_SLOT].as_ref();
+    let Some(preset) = awoken.and_then(|s| s.def.spec.transformation?.own_skill_set()) else {
+        return Ok(Vec::new());
+    };
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&cms, code).bcs)?)?;
+    let model = chara_model_spec(&cms, code)?.ok_or("no such character")?;
+    let owner = SkillOwner {
+        preset,
+        ..SkillOwner::new(model.id, code, 0, &bcs)
+    };
+    let users = skills.each_ref().map(|s| s.as_ref().map(|s| s.def.clone()));
+    let form = list.resolve_form(&cms, &owner, &users, &|p| cpk.toc.find(p).is_some())?;
+    let mut changes = Vec::new();
+    for (slot, def) in skill_changes(&users, form) {
+        let skill = def.map(|def| load_skill(cpk, &def)).transpose()?;
+        changes.push((slot, skill));
+    }
+    Ok(changes)
 }
 
 /// Which type 0x0f functions and animation flags the actions of these
@@ -2072,6 +2132,10 @@ fn report_functions(
     )];
     let cms = cpk.read(CHARA_MODEL_PATH)?;
     for code in codes {
+        if code.ends_with(".bac") {
+            files.push((code.clone(), BacFile::parse(&cpk.read(code)?)?));
+            continue;
+        }
         let path = CharaFiles::find(&cms, code).bac;
         files.push((code.clone(), BacFile::parse(&cpk.read(&path)?)?));
         for skill in load_skills(cpk, code, 0, &OtherSkills::NONE)?
@@ -2175,18 +2239,7 @@ fn report_skills(
     cpk_path: &str,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The game's texts are in another archive.
-    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
-    let mut names = SkillNames::default();
-    if let Ok(file) = File::open(&texts) {
-        let mut cpk = CpkReader::open(BufReader::new(file))?;
-        let mut files = [const { None }; 5];
-        for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
-            *file = Some(MsgFile::parse(&cpk.read(path)?)?);
-        }
-        names = SkillNames::new(files);
-    }
-
+    let names = skill_names(cpk_path)?;
     if args.first().is_some_and(|a| a == "forms") {
         return report_forms(cpk);
     }
@@ -2274,6 +2327,158 @@ fn report_skills(
     println!("{costumes} costumes, {loaded} skills loaded");
     println!("without a name: {unnamed:?}");
     println!("signs in names: {signs:?}");
+    Ok(())
+}
+
+/// The names of the skills, none without the archive that has them.
+fn skill_names(cpk_path: &str) -> Result<SkillNames, Box<dyn std::error::Error>> {
+    // The game's texts are in another archive.
+    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
+    let Ok(file) = File::open(&texts) else {
+        return Ok(SkillNames::default());
+    };
+    let mut cpk = CpkReader::open(BufReader::new(file))?;
+    let mut files = [const { None }; 5];
+    for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
+        *file = Some(MsgFile::parse(&cpk.read(path)?)?);
+    }
+    Ok(SkillNames::new(files))
+}
+
+/// What a skill did in [`report_holds`], in ticks from its start.
+#[derive(Default)]
+struct Played {
+    ticks: u64,
+    /// When its last shot was gone, 0 without any.
+    shots_until: u64,
+    last_hit: u64,
+    hits: u32,
+    damage: f32,
+    ki: f32,
+}
+
+impl std::fmt::Display for Played {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:4} ticks, shots to {:4}, {:3} hits to {:4}, damage {:6.0}, ki {:4.0}",
+            self.ticks, self.shots_until, self.hits, self.last_hit, self.damage, self.ki
+        )
+    }
+}
+
+/// Has Goku use every super and ultimate that goes on while its button is
+/// held, once with a tap and once held for 10 seconds. The target neither dies
+/// nor fights back.
+fn report_holds(
+    cpk: &mut CpkReader<BufReader<File>>,
+    cpk_path: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::{bac::BacTypeItems, bcm::BcmFile};
+    use toki_sim::{BattleWorld, FlickAssist, PadLayout, script};
+
+    const USER: &str = "GOK";
+    let word = args.first().map_or("", String::as_str).to_lowercase();
+    let distance: f32 = args.get(1).map_or(Ok(5.0), |d| d.parse())?;
+    let names = skill_names(cpk_path)?;
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let commands = cpk.read(&CharaFiles::find(&cms, USER).bcm)?;
+    let (_, base_bac) = load_moves(cpk, USER, Default::default(), &SkillChanges::new())?;
+    let model = chara_model_spec(&cms, USER)?.ok_or("no such character")?;
+    let (stats, setting) = battle_stats(cpk, model.id)?;
+    for (slot, category, button) in [(0, 0, "super1"), (4, 1, "ult1")] {
+        for spec in &list.skills[category] {
+            let name = names.of_slot(slot, spec).unwrap_or("no name");
+            if !name.to_lowercase().contains(&word) {
+                continue;
+            }
+            let mut ids = [-1; SLOT_COUNT];
+            ids[slot] = spec.id;
+            let others = OtherSkills {
+                ids: Some(ids),
+                ..OtherSkills::NONE
+            };
+            let mut skills = load_skills(cpk, USER, 0, &others)?;
+            let Some(skill) = skills[slot].take() else {
+                continue;
+            };
+            let holds = skill.bac.iter().flat_map(|b| &b.entries).any(|e| {
+                e.types.iter().any(|t| match t {
+                    BacTypeItems::Function(v) => v
+                        .iter()
+                        .any(|i| matches!(i.func_type, 0 | 0x22) && i.hdr.duration != 0),
+                    _ => false,
+                })
+            });
+            if !holds {
+                continue;
+            }
+            let mut bac = (*base_bac).clone();
+            let rig = bac.rig.clone();
+            bac.set_skill(slot, &skill, rig.as_ref());
+            let mut bcm = BcmSet::with_base(BcmFile::parse(&commands)?);
+            bcm.skills[slot] = skill.bcm;
+            let (bcm, bac) = (Arc::new(bcm), Arc::new(bac));
+            let play = |held: u32| {
+                let mut world = BattleWorld::new_training_arena();
+                world.init_positions(false, |_| None);
+                world.arena_radius = 1000.0;
+                for (f, z) in world.fighters.iter_mut().zip([0.0, distance]) {
+                    f.set_bcm(Arc::clone(&bcm));
+                    f.set_bac(Arc::clone(&bac));
+                    f.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
+                    f.set_stats(&stats, &setting);
+                    f.position = glam::Vec3::new(0.0, f.position.y, z);
+                    f.facing = if z == 0.0 {
+                        glam::Vec3::Z
+                    } else {
+                        glam::Vec3::NEG_Z
+                    };
+                }
+                let steps = format!("10:full {held}:{button} {}", 1500 - held);
+                let (mut played, mut started) = (Played::default(), None);
+                for step in script::parse(&steps).expect("a script") {
+                    step.begin(&mut world);
+                    for _ in 0..step.frames {
+                        let input = step.input(&world);
+                        step.tick(&mut world, input);
+                        let f = &world.fighters[0];
+                        if started.is_none() && f.is_in_skill() {
+                            started = Some(world.tick);
+                        }
+                        let Some(start) = started else { continue };
+                        let now = world.tick - start;
+                        // Held on, some skills start again.
+                        if !f.is_in_skill() && played.ticks == 0 {
+                            played.ticks = now;
+                            played.ki = f.max_ki - f.ki;
+                        }
+                        if played.ticks == 0 || now < played.ticks + 60 {
+                            if world.shots.iter().any(|s| s.owner == 0) {
+                                played.shots_until = now;
+                            }
+                            for hit in world.resolved_hits.iter().filter(|h| h.attacker == 0) {
+                                played.hits += 1;
+                                played.last_hit = now;
+                                played.damage += hit.damage * toki_sim::HEALTH_SHOWN;
+                            }
+                        }
+                        let foe = &mut world.fighters[1];
+                        foe.health = foe.max_health;
+                    }
+                }
+                played
+            };
+            let (tap, held) = (play(8), play(600));
+            println!(
+                "{}_{} {name:?} ({})",
+                spec.number, spec.code, skill.def.name
+            );
+            println!("  tap  {tap}\n  held {held}");
+        }
+    }
     Ok(())
 }
 
@@ -2449,7 +2654,8 @@ fn load_fighter(
     let form = skills[AWOKEN_SLOT]
         .as_ref()
         .and_then(|s| s.def.spec.transformation);
-    let (bcm, bac) = load_moves(cpk, code, skills)?;
+    let changes = load_form_skills(cpk, code, &skills)?;
+    let (bcm, bac) = load_moves(cpk, code, skills, &changes)?;
     let mut form_charas = Vec::new();
     for (stage, form) in form.iter().flat_map(|t| t.charas()) {
         let cms = cpk.read(CHARA_MODEL_PATH)?;
@@ -2457,10 +2663,13 @@ fn load_fighter(
         let model = chara_model_spec(&cms, &code)?.ok_or("no such character")?;
         // Without a skill set it keeps the skills of the user.
         let skills = match form.skill_set {
-            Some(_) => load_skills(cpk, &code, form.part_set, &OtherSkills::NONE)?,
+            Some(FormSkillSet::Other(set)) => {
+                load_skill_set(cpk, &code, form.part_set, set, &OtherSkills::NONE)?
+            }
+            Some(FormSkillSet::User(set)) => load_skill_set(cpk, user, 0, set, &OtherSkills::NONE)?,
             None => load_skills(cpk, user, 0, &others)?,
         };
-        let (bcm, bac) = load_moves(cpk, &code, skills)?;
+        let (bcm, bac) = load_moves(cpk, &code, skills, &SkillChanges::new())?;
         let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&cms, &code).bcs)?)?;
         let levels = cpk.read(LEVEL_PARAM_PATH)?;
         let stats = match battle_stats(cpk, model.id) {
@@ -2490,6 +2699,7 @@ fn load_moves(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
     skills: [Option<SkillAsset>; SLOT_COUNT],
+    changes: &SkillChanges<SkillAsset>,
 ) -> Result<(Arc<BcmSet>, Arc<BacSet>), Box<dyn std::error::Error>> {
     use toki_formats::{bac::BacFile, bcm::BcmFile, bdm::BdmFile, ean::Ean, esk::Esk};
     use toki_sim::Rig;
@@ -2539,6 +2749,9 @@ fn load_moves(
     if let Some(actions) = forms.1 {
         bac.set_form_actions(actions, None);
     }
+    bcm.set_form_skills(changes);
+    let rig = bac.rig.clone();
+    bac.set_form_skills(changes, rig.as_ref());
     Ok((Arc::new(bcm), Arc::new(bac)))
 }
 
@@ -2711,6 +2924,7 @@ fn report_moves(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use glam::Vec3;
     use toki_formats::camera::{CAMERA_PATH, CameraTable, camera_ids};
+    use toki_formats::camera_scene::{CAMERA_SCENE_PATH, CameraScenes};
     use toki_sim::{
         BattleWorld, CameraOptions, CameraParams, CameraStage, CameraStick, CameraSystem,
         FlickAssist, Homebrew, PadLayout, script,
@@ -2754,11 +2968,23 @@ fn report_moves(
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
+    let mut soul = |number| {
+        let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number, |_| None)?;
+        Ok::<_, Box<dyn std::error::Error>>(soul.ok_or("no such Super Soul")?)
+    };
+    // The codes of the races stand for created characters.
+    let race = Race::ALL.into_iter().find(|race| race.code() == code);
+    let race = race.map(|race| soul(race.trait_item())).transpose()?;
     for (i, name) in ["TOKI_SUPER_SOUL", "TOKI_FOE_SOUL"].into_iter().enumerate() {
-        if let Ok(number) = std::env::var(name) {
-            let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number.parse()?, |_| None)?;
-            world.fighters[i].set_super_soul(Arc::new(soul.ok_or("no such Super Soul")?));
-        }
+        let own = match std::env::var(name) {
+            Ok(number) => Some(Arc::new(soul(number.parse()?)?)),
+            Err(_) => None,
+        };
+        world.fighters[i].set_souls(own, race.as_ref());
+    }
+    if let Ok(percent) = std::env::var("TOKI_HEALTH") {
+        let f = &mut world.fighters[0];
+        f.health = f.max_health * percent.parse::<f32>()? / 100.0;
     }
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;
@@ -2776,6 +3002,8 @@ fn report_moves(
         }
         let mut c = CameraSystem::new(CameraOptions::default());
         c.set_stage(params, Arc::new(CameraStage::default()));
+        let scenes = CameraScenes::parse(&cpk.read(CAMERA_SCENE_PATH)?)?;
+        c.set_scenes(Arc::new(scenes));
         c.reset(&world);
         camera = Some(c);
     }
