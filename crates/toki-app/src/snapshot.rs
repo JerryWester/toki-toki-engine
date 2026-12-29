@@ -185,7 +185,9 @@ fn open_menus(o: &Options) -> Result<Menus, Error> {
     if let Some(art) = &bundle.menu_art {
         renderer.set_menu_art(art);
     }
-    renderer.set_select_art(bundle.art);
+    if o.creators.is_empty() {
+        renderer.set_select_art(bundle.art);
+    }
     if let Some(shaders) = bundle.shaders {
         renderer.set_game_shaders(shaders, bundle.saved_shaders);
         let start = std::time::Instant::now();
@@ -249,7 +251,9 @@ fn picture_creators(o: &Options) -> Result<(), Error> {
                 }
             }
         }
-        if let Some(fighter) = creator.fighter() {
+        // The panel hides the character, and software Vulkan needs the memory.
+        let has_panel = !o.ticks.is_empty() && creator.demonstrated().is_some();
+        if let Some(fighter) = creator.fighter().filter(|_| !has_panel) {
             let preview = previews.load(fighter.clone())?;
             renderer.set_preview(Some((&preview.asset, preview.beside_creator())));
         }

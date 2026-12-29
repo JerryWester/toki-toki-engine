@@ -444,8 +444,8 @@ impl SideView {
     const FOV: f32 = 0.7;
     const ASPECT: f32 = 16.0 / 9.0;
     /// Metres around the fighters that are in view too.
-    const MARGIN: [f32; 2] = [1.6, 1.4];
-    const DISTANCES: [f32; 2] = [7.0, 45.0];
+    const MARGIN: [f32; 2] = [1.1, 1.2];
+    const DISTANCES: [f32; 2] = [5.5, 45.0];
     /// How much of the way it goes in a tick.
     const SPEED: f32 = 0.09;
     /// How far above the ground it stays, and how much it looks down.
