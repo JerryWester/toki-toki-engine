@@ -95,10 +95,10 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusSt
 
 /// Whether water is drawn as with the game's "Enhanced Graphics" on: ripples
 /// from a moving height map ([`water_noise`]) and a longer search for what the
-/// ground mirrors. Off until it is decided which one the engine keeps; set
-/// `TOKI_ENHANCED_WATER=1` to try it.
+/// ground mirrors. On by default, as in the game; `TOKI_ENHANCED_WATER=0`
+/// brings back the simpler version, until a graphics menu offers the choice.
 pub fn enhanced_water() -> bool {
-    std::env::var("TOKI_ENHANCED_WATER").is_ok_and(|v| v == "1")
+    std::env::var("TOKI_ENHANCED_WATER").map_or(true, |v| v != "0")
 }
 
 /// Main WebGPU renderer owning the swapchain surface, device, loading screen,

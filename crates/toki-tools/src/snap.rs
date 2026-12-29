@@ -244,8 +244,7 @@ fn main() -> Result<(), Error> {
     let (mut stage_code, mut shader_cache): (Option<String>, Option<String>) = (None, None);
     let mut color_correction = true;
     let mut glare = true;
-    let mut enhanced_water = false;
-    let mut game_mirror = false;
+    let enhanced_water = toki_render::enhanced_water();
     let mut shadows = true;
     let mut culling = true;
     let mut show_hud = false;
@@ -273,8 +272,6 @@ fn main() -> Result<(), Error> {
             "--costume" => costume = args.next().ok_or("--costume")?.parse()?,
             "--engine" => engine = true,
             "--no-color-correction" => color_correction = false,
-            "--enhanced-water" => enhanced_water = true,
-            "--game-mirror" => game_mirror = true,
             "--no-glare" => glare = false,
             "--no-shadows" => shadows = false,
             "--no-culling" => culling = false,
@@ -497,7 +494,7 @@ fn main() -> Result<(), Error> {
     });
 
     let shadow_map = ShadowMap::new(&device);
-    let mirror_image = if game_mirror {
+    let mirror_image = if enhanced_water {
         MirrorImage::game(size)
     } else {
         MirrorImage::default()
