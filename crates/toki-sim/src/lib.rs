@@ -45,6 +45,7 @@ pub mod scouter;
 pub mod script;
 pub mod shot;
 pub mod stage_mesh;
+pub mod status;
 pub mod sub_buffer;
 pub mod terrain;
 pub mod training;
@@ -337,6 +338,7 @@ impl BattleWorld {
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.is_played |= input.is_touched() && fighter.ai.is_none();
             fighter.tick_buffs();
+            fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));

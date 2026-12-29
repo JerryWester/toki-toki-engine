@@ -1336,6 +1336,15 @@ impl Command {
         self.held(self.ring_head, btn::BOOST, false)
     }
 
+    /// `vf35`: how much the buttons were mashed this frame, up to 1. The game
+    /// counts the commands and, once more, the four buttons that they are on
+    /// by default.
+    pub(crate) fn mashed(&self) -> f32 {
+        let commands = [btn::LIGHT, btn::HEAVY, btn::KIBLAST, btn::ASCEND];
+        let pressed = commands.iter().filter(|b| self.is_pressed(**b)).count();
+        (2.0 * pressed as f32 / 7.0).min(1.0)
+    }
+
     /// `vf21` (0x1401f68a0) IsAnyActionPressedBuffered.
     pub fn is_any_action_pressed_buffered(&self) -> bool {
         let mut idx = self.ring_head;

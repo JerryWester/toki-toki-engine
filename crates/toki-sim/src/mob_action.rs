@@ -1388,6 +1388,16 @@ impl MobAction {
         first
     }
 
+    /// A tick in which time stands still for the fighter. An action that has
+    /// not begun yet shows its first frame.
+    pub(crate) fn hold(&mut self) {
+        if self.frame == -1 {
+            self.advance();
+        } else {
+            self.prev_frame = self.frame;
+        }
+    }
+
     /// Whether the fighter is in the air, for clips that start from now on.
     pub(crate) fn set_in_air(&mut self, in_air: bool) {
         self.in_air = in_air;

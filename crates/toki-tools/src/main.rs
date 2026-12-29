@@ -22,6 +22,7 @@
 //! toki-cpk bcs <CODE|path.bcs> [part_set]
 //! toki-cpk costumes <CODE>...
 //! toki-cpk bdm <path.bdm> [entry_id]
+//! toki-cpk statuses
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
 //! toki-cpk skills [CODE [costume]]
@@ -683,6 +684,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Some("statuses") => report_statuses(&mut cpk)?,
         Some("bsa") => match args.get(1) {
             Some(path) => {
                 let wanted = args.get(2).map(|s| s.parse()).transpose()?;
@@ -1505,6 +1507,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some(other) => return Err(format!("unknown command: {other}").into()),
+    }
+    Ok(())
+}
+
+/// Lists the hits of all `.bdm` files that put their victim in a disabling
+/// state (blinded, electrocuted, asleep...) or give it a lasting status.
+fn report_statuses(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
+    use toki_formats::bdm::BdmFile;
+
+    let paths: Vec<String> = (cpk.toc.entries.iter())
+        .map(|e| e.path.clone())
+        .filter(|path| path.to_ascii_lowercase().ends_with(".bdm"))
+        .collect();
+    for path in paths {
+        let bdm = match BdmFile::parse(&cpk.read(&path)?) {
+            Ok(bdm) => bdm,
+            Err(err) => {
+                println!("{path}: {err}");
+                continue;
+            }
+        };
+        for e in &bdm.entries {
+            // Versions that do the same share a line.
+            let mut lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (version, s) in e.sub_entries.iter().enumerate() {
+                let state =
+                    matches!(s.damage_type, 0x0C..=0x13 | 0x16..=0x18 | 0x1E..=0x20 | 0x22..);
+                if !state && s.status == 0 {
+                    continue;
+                }
+                let effects: Vec<String> = (s.hit_effects().iter())
+                    .filter(|e| e.effect_id >= 0)
+                    .map(|e| format!("{}:{}:{}", e.bank, e.package_id, e.effect_id))
+                    .collect();
+                let line = format!(
+                    "type {:#04x}, status {:#x}, time {}, mash {}, flags {:#x}, effects [{}]",
+                    s.damage_type,
+                    s.status,
+                    s.status_time,
+                    s.mash,
+                    s.flags,
+                    effects.join(", ")
+                );
+                lines.entry(line).or_default().push(version);
+            }
+            for (line, versions) in lines {
+                println!("{path} {} {versions:?}: {line}", e.id);
+            }
+        }
     }
     Ok(())
 }

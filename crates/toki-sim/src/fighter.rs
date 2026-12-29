@@ -28,6 +28,7 @@ use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
+use crate::status::Statuses;
 use crate::sub_buffer::CharaSubBuffer;
 use crate::terrain::Terrain;
 use crate::training::Perks;
@@ -162,6 +163,8 @@ pub struct Fighter {
     pub(crate) perks: Perks,
     /// What skills such as fighting poses have changed for a while.
     pub(crate) buffs: Option<Box<Buffs>>,
+    /// Poison and the like, and what a status effect's state counts.
+    pub statuses: Statuses,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -217,7 +220,9 @@ pub(crate) struct FighterMobView<'a> {
     share_action: i32,
     action: &'a MobAction,
     shooting: &'a Shooting,
-    scouter: bool,
+    /// Neither attacks nor skills nor boost dashes (`Mob +0x78`).
+    is_barred: bool,
+    awoken_sealed: bool,
     perks: Perks,
     ai_control: Option<AiControl>,
 }
@@ -245,7 +250,7 @@ impl CommandMob for FighterMobView<'_> {
         self.action.action_id()
     }
     fn flags_78(&self) -> u32 {
-        if self.scouter { scouter::FLAGS_78 } else { 0 }
+        if self.is_barred { scouter::FLAGS_78 } else { 0 }
     }
     fn action_frame(&self) -> u32 {
         if self.action.is_active() {
@@ -278,6 +283,9 @@ impl CommandMob for FighterMobView<'_> {
             Some(index) => index == 8,
             None => resolved.button_mask & buttons::AWOKEN != 0,
         };
+        if is_awoken && self.awoken_sealed {
+            return false;
+        }
         let pays_ki = !self.perks.free_ki || is_awoken;
         let ki_cost = resolved.ki_cost();
         if pays_ki && ki_cost != 0 && f32::from(ki_cost) > self.ki {
@@ -409,6 +417,7 @@ impl Fighter {
         self.stamina = stats.stamina;
         self.stats.set_chara(stats, setting);
         self.buffs = None;
+        self.statuses = Statuses::default();
     }
 
     pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
@@ -470,6 +479,7 @@ impl Fighter {
             scouter: Scouter::default(),
             perks: Perks::default(),
             buffs: None,
+            statuses: Statuses::default(),
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -517,6 +527,12 @@ impl Fighter {
         rotate_y(self.facing, self.mob_action.root_yaw())
     }
 
+    /// Looking through the scouter and being candy leave a fighter only its
+    /// own two feet.
+    pub(crate) fn is_barred(&self) -> bool {
+        self.scouter.is_open() || self.statuses.is_candy()
+    }
+
     pub(crate) fn mob_view(&self) -> FighterMobView<'_> {
         FighterMobView {
             body_facing: self.body_facing(),
@@ -539,7 +555,8 @@ impl Fighter {
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
             shooting: &self.shooting,
-            scouter: self.scouter.is_open(),
+            is_barred: self.is_barred(),
+            awoken_sealed: self.statuses.is_sealed(),
             perks: self.perks,
             ai_control: self.ai_control,
         }
@@ -636,7 +653,8 @@ impl Fighter {
             share_action: self.mob_action.action_id() - self.mob_action.bac().share_base,
             action: &self.mob_action,
             shooting: &self.shooting,
-            scouter: self.scouter.is_open(),
+            is_barred: self.is_barred(),
+            awoken_sealed: self.statuses.is_sealed(),
             perks: self.perks,
             ai_control: self.ai_control,
         };
@@ -727,7 +745,11 @@ impl Fighter {
         self.tick_combat_timers();
         if self.mob_action.is_active() {
             self.mob_action.set_in_air(self.in_air());
-            self.mob_action.advance_by(self.damage.speed());
+            if self.state.id.is_frozen() {
+                self.mob_action.hold();
+            } else {
+                self.mob_action.advance_by(self.damage.speed());
+            }
         }
         if self.state.id == MobStateId::Dead {
             return;
@@ -973,6 +995,7 @@ impl Checksum for Fighter {
             scouter,
             perks,
             buffs,
+            statuses,
             ai_data: _,
             ai,
             ai_control,
@@ -1038,6 +1061,9 @@ impl Checksum for Fighter {
         // The same.
         if let Some(buffs) = buffs {
             buffs.checksum(h);
+        }
+        if *statuses != Statuses::default() {
+            statuses.checksum(h);
         }
         if let Some(ai) = ai {
             ai.checksum(h);

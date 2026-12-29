@@ -58,6 +58,11 @@ impl Buffs {
         self.vfx
     }
 
+    /// The fighter's stats without them.
+    pub(crate) fn base(&self) -> &CharaStats {
+        &self.base
+    }
+
     fn stats(&self) -> CharaStats {
         let items = self.item_bonus.iter();
         self.base
@@ -194,7 +199,7 @@ impl Fighter {
     }
 
     /// The stats that the fighter has now.
-    fn chara_stats(&self) -> CharaStats {
+    pub(crate) fn chara_stats(&self) -> CharaStats {
         let s = &self.stats;
         CharaStats {
             health: self.max_health,

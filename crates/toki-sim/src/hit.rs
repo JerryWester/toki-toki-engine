@@ -533,10 +533,11 @@ fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> u
     match victim.state.id {
         MobStateId::Bound => state_index::BOUND,
         MobStateId::Down => state_index::DOWN,
-        // The states 0x27 to 0x2d, for which `Stun` stands in.
-        MobStateId::Stun if matches!(victim.damage.last_bdm_type, 0x0C | 0x0E..=0x11 | 0x1F) => {
-            state_index::DISABLED
-        }
+        MobStateId::Taiyou
+        | MobStateId::ShockDamage
+        | MobStateId::ParalysisDamage
+        | MobStateId::StopDamage
+        | MobStateId::TimeStopDamage => state_index::DISABLED,
         state if state.is_stagger_state() => state_index::DISABLED,
         MobStateId::DamageAir
         | MobStateId::BlowDown
@@ -626,6 +627,9 @@ impl BattleWorld {
     fn attack_volumes(&mut self, owner: usize) -> Vec<AttackVolume> {
         let target = self.lock_target_of(owner);
         let mut out = Vec::new();
+        if self.fighters[owner].state.id.is_frozen() {
+            return out;
+        }
         // The game does not switch back to the attacker's body for the items
         // after one that sits on the target.
         let mut body = owner;
