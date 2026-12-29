@@ -832,6 +832,8 @@ mod tests {
             condition,
             times,
             amount,
+            values: [-1.0; 6],
+            amounts: [amount, 0.0, 0.0, 0.0, 0.0, 0.0],
             bonus,
         };
         Some(PowerUpItem {

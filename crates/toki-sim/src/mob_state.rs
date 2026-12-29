@@ -67,6 +67,8 @@ pub enum MobStateId {
     DamageGuard = 0x15,
     GuardBreak = 0x16,
     YorokeDamage = 0x17,
+    /// Dodges a blow by itself ("Data Input").
+    SwaySkill = 0x1a,
     FloatDown = 0x1f,
     BlowDown = 0x20,
     SpinDown = 0x21,
@@ -115,6 +117,7 @@ impl MobStateId {
             MobStateId::DamageGuard => "DamageGuard",
             MobStateId::GuardBreak => "GuardBreak",
             MobStateId::YorokeDamage => "YorokeDamage",
+            MobStateId::SwaySkill => "SwaySkill",
             MobStateId::FloatDown => "FloatDown",
             MobStateId::BlowDown => "BlowDown",
             MobStateId::SpinDown => "SpinDown",
@@ -253,6 +256,13 @@ pub mod cmn {
     /// Idle in the air, looking up or down at the target.
     pub const HOVER_UP: i32 = 0xbe;
     pub const HOVER_DOWN: i32 = 0xbf;
+    /// Dodging a blow from the front, the back and the two sides.
+    pub const SWAY_SKILL: [[i32; 2]; 4] = [
+        [0x2fd, 0x2fe],
+        [0x2ff, 0x300],
+        [0x2fe, 0x300],
+        [0x2fd, 0x2ff],
+    ];
     pub const RISE: i32 = 0x15;
     pub const FALL: i32 = 0x17;
     /// `g_actionTableNormal` (0x141487bd0): the jump actions, by
@@ -1481,6 +1491,8 @@ impl Fighter {
             MobStateId::DamageGuard => self.damage_guard_enter(),
             MobStateId::GuardBreak => self.guard_break_enter(),
             MobStateId::YorokeDamage => self.yoroke_damage_enter(),
+            // Fighter::dodge picks the action.
+            MobStateId::SwaySkill => {}
             MobStateId::FloatDown => self.float_down_enter(),
             MobStateId::BlowDown => self.blow_down_enter(),
             MobStateId::SpinDown => self.spin_down_enter(),
@@ -1528,6 +1540,7 @@ impl Fighter {
             MobStateId::DamageGuard => self.damage_guard_update(),
             MobStateId::GuardBreak => self.guard_break_update(),
             MobStateId::YorokeDamage => self.yoroke_damage_update(),
+            MobStateId::SwaySkill => self.sway_skill_update(),
             MobStateId::FloatDown => self.float_down_update(dt),
             MobStateId::BlowDown => self.blow_down_update(dt),
             MobStateId::SpinDown => self.spin_down_update(dt),

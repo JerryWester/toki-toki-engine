@@ -14,11 +14,12 @@ use toki_formats::bdm::BdmSubEntry;
 use toki_formats::power_up::effect_kind;
 use toki_formats::skill::AWOKEN_SLOT;
 
+use crate::BattleWorld;
 use crate::TICK_RATE_HZ;
 use crate::checksum::{Checksum, StateHasher};
 use crate::damage::calc_throw_velocity;
 use crate::fighter::Fighter;
-use crate::mob_state::{MobStateId, cmn, pick};
+use crate::mob_state::{MobStateId, classify_relative_dir4, cmn, pick};
 
 /// `BdmSubEntry::status` bits.
 pub mod status_flags {
@@ -36,6 +37,8 @@ pub(crate) mod immune {
     pub const STUN: u32 = 0x2;
     pub const POISON: u32 = 0x4;
     pub const SLOW: u32 = 0x8;
+    /// Having to keep the target.
+    pub const PROVOCATION: u32 = 0x10;
     pub const BLIND: u32 = 0x1_0000;
     pub const SHOCK: u32 = 0x2_0000;
     pub const SLEEP: u32 = 0x4_0000;
@@ -87,7 +90,12 @@ pub(crate) fn limits_of(kind: i32) -> (u32, u32) {
     use effect_kind::*;
     match kind {
         NO_STATUSES => (
-            immune::CANDY | immune::STUN | immune::POISON | immune::SLOW | immune::SLEEP,
+            immune::CANDY
+                | immune::STUN
+                | immune::POISON
+                | immune::SLOW
+                | immune::PROVOCATION
+                | immune::SLEEP,
             0,
         ),
         NO_HOLDS => (
@@ -153,6 +161,8 @@ pub struct Statuses {
     /// The entry of the common hits that hits the fighter next, without an
     /// attacker.
     own_hit: Option<i32>,
+    /// The fighter has to keep its target (`BadStatusProvocation`).
+    provoked: bool,
 }
 
 impl Statuses {
@@ -166,6 +176,10 @@ impl Statuses {
 
     pub fn is_slowed(&self) -> bool {
         self.slow.is_some()
+    }
+
+    pub fn is_provoked(&self) -> bool {
+        self.provoked
     }
 
     pub(crate) fn is_immune(&self, to: u32) -> bool {
@@ -296,6 +310,36 @@ impl Fighter {
         self.statuses.own_hit.take()
     }
 
+    /// Whether a blow meets a fighter that dodges by itself, does nothing else
+    /// and has no lasting status (`Mob::vf75`, 0x1400cc64c). The decomp has the
+    /// check of the state the wrong way round.
+    pub(crate) fn dodges_blows(&self) -> bool {
+        use MobStateId::{Fw, ShootingFw, SwaySkill};
+        let statuses = &self.statuses;
+        let is_free = statuses.stun.is_none() && !statuses.is_poisoned() && !statuses.is_slowed();
+        is_free
+            && matches!(self.state.id, Fw | ShootingFw | SwaySkill)
+            && self.armor() != Some(8)
+            && (self.item_kinds()).any(|k| k == effect_kind::DODGES)
+    }
+
+    /// `MobShareStateSwaySkill` (0x1401379e0): two moves for each side that a
+    /// blow can come from. `second` picks one, but not the one that plays.
+    pub(crate) fn dodge(&mut self, second: bool) {
+        let side = classify_relative_dir4(self.facing, -self.damage.hit_dir);
+        let moves = cmn::SWAY_SKILL[usize::from(side)];
+        let last = self.cur_action();
+        let is_dodging = cmn::SWAY_SKILL.iter().flatten().any(|m| *m == last);
+        let place = if is_dodging { last == moves[0] } else { second };
+        self.change_state(MobStateId::SwaySkill);
+        self.play_or_finish(moves[usize::from(place)]);
+    }
+
+    pub(crate) fn sway_skill_update(&mut self) -> Option<MobStateId> {
+        self.check_cancel_transition()
+            .or_else(|| self.idle_once_finished())
+    }
+
     /// Whether commands cost nothing of a kind ([`free`]).
     pub(crate) fn is_free(&self, what: u32) -> bool {
         self.perks.has_free(what) || self.statuses.forbids(what)
@@ -318,7 +362,8 @@ impl Fighter {
 
     /// What the Super Souls keep away and forbid now (0x14005f7f0).
     fn update_limits(&mut self) {
-        let own = self.super_soul().into_iter().flat_map(|s| s.active_kinds());
+        let own = (self.super_soul().into_iter()).flat_map(|s| s.active_kinds());
+        let own = own.chain(self.item_kinds());
         let imposed = self.imposed.iter().flat_map(|i| i.active_kinds());
         let (immune, forbidden) = own
             .chain(imposed)
@@ -628,6 +673,34 @@ impl Fighter {
     }
 }
 
+impl BattleWorld {
+    /// Fighters whose power-up makes them keep their target
+    /// (`BadStatusProvocation`, 0x1400616e9): without one they take whoever hit
+    /// them last, and the power-up ends with the target (0x14006e008).
+    pub(crate) fn update_provocations(&mut self) {
+        for i in 0..self.fighters.len() {
+            let is_out = |who: usize| self.fighters.get(who).is_none_or(|f| f.stats.ko);
+            let fighter = &self.fighters[i];
+            let was_provoked = fighter.statuses.provoked;
+            let mut target = fighter.lock_on;
+            if !was_provoked {
+                target = target.or(fighter.stats.last_attacker);
+            }
+            let target = target.filter(|who| !is_out(*who));
+            let wants = fighter.is_to_keep_target();
+            let provoked =
+                wants && target.is_some() && !fighter.statuses.is_immune(immune::PROVOCATION);
+            let fighter = &mut self.fighters[i];
+            fighter.statuses.provoked = provoked;
+            if provoked {
+                fighter.lock_on = target;
+            } else if wants {
+                fighter.end_power_up();
+            }
+        }
+    }
+}
+
 impl Checksum for Statuses {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
@@ -643,6 +716,7 @@ impl Checksum for Statuses {
             immune,
             forbidden,
             own_hit,
+            provoked,
         } = self;
         for value in [candy, stun, poison, slow, seal, mash] {
             value.checksum(h);
@@ -657,6 +731,9 @@ impl Checksum for Statuses {
         }
         if own_hit.is_some() {
             own_hit.checksum(h);
+        }
+        if *provoked {
+            provoked.checksum(h);
         }
     }
 }
