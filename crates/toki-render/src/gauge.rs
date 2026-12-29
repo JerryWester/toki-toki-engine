@@ -37,8 +37,12 @@ const PINCH: f32 = 0.25;
 
 /// Ticks that lost health stays marked after the last hit.
 const TRAIL_TICKS: f32 = 120.0;
-/// Less than this is not worth marking.
-const TRAIL_MINIMUM: f32 = 1.0;
+/// Health that a hit takes at least. What goes slower than this in every frame,
+/// like the drain of a form, neither flashes nor stays marked.
+const HIT_MINIMUM: f32 = 1.0;
+/// Ticks between two pictures at 15 a second. After a longer pause, a small
+/// hit must not pass for a drain.
+const LONGEST_FRAME: f32 = 4.0;
 /// The frames between which a gauge stays, once it has slid in.
 const INOUT_IN: f32 = 5.0;
 const INOUT_OUT: f32 = 50.0;
@@ -533,7 +537,7 @@ impl Gauge {
             side,
             fighter,
             trail: values.health,
-            trail_ticks: 0.0,
+            trail_ticks: TRAIL_TICKS,
             flash: None,
             ki: Segments::new(values.ki),
             stamina: Segments::new(values.stamina),
@@ -568,17 +572,25 @@ impl Gauge {
         advance(&mut self.break_in, ticks, frames(nodes.break_in));
         advance(&mut self.break_out, ticks, frames(nodes.break_out));
 
-        if new.health < self.values.health {
+        // The game compares every frame; here a few ticks can lie between two.
+        let frames_between = ticks.clamp(1.0, LONGEST_FRAME);
+        let is_hit = self.values.health - new.health > HIT_MINIMUM * frames_between;
+        if is_hit {
             self.flash = Some(0.0);
             self.trail_ticks = TRAIL_TICKS;
-        } else {
-            self.trail_ticks -= ticks;
         }
-        // The mark just goes. The exe also places the sprites `DAMAGE_1` to
-        // `DAMAGE_3` over the lost span, but its drawing (0x1401e4cf0) leaves
-        // them out.
-        if self.trail - new.health <= TRAIL_MINIMUM || self.trail_ticks < 0.0 {
+        if self.trail - new.health <= HIT_MINIMUM {
             self.trail = new.health;
+        } else if !is_hit {
+            // This runs only while something is marked, and a drain doesn't
+            // start it again: once it has run out, a drain leaves no mark.
+            self.trail_ticks -= ticks;
+            // The mark just goes. The exe also places the sprites `DAMAGE_1`
+            // to `DAMAGE_3` over the lost span, but its drawing (0x1401e4cf0)
+            // leaves them out.
+            if self.trail_ticks < 0.0 {
+                self.trail = new.health;
+            }
         }
         self.ko = if new.health > 0.0 {
             0.0
@@ -1144,6 +1156,36 @@ mod tests {
         // nothing.
         assert_eq!(after(1, 50.0), 50.0);
         assert_eq!(after(0, 0.0), 50.0);
+    }
+
+    #[test]
+    fn a_drain_is_no_hit() {
+        let mut world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(empty_art());
+        // Loses `drain` in each of `ticks` ticks, drawn every `step` of them.
+        let mut lose = |ticks: u64, step: u64, drain: f32| {
+            for _ in 0..ticks / step {
+                world.tick += step;
+                world.fighters[0].health -= drain * step as f32;
+                gauges.update(&world, 0);
+            }
+            let gauge = gauges.player.as_ref().unwrap();
+            (gauge.trail - gauge.values.health, gauge.trail_ticks)
+        };
+        lose(1, 1, 0.0);
+        let (_, left) = lose(1, 1, 50.0);
+        assert_eq!(left, TRAIL_TICKS);
+        // The mark of the hit goes in time although the drain goes on, and
+        // none comes after it, at 30 pictures a second neither.
+        assert!(lose(100, 1, 0.8).0 > 50.0);
+        assert!(lose(30, 1, 0.8).0 <= HIT_MINIMUM);
+        for _ in 0..50 {
+            assert!(lose(1, 1, 0.8).0 <= HIT_MINIMUM);
+            assert!(lose(2, 2, 0.8).0 <= HIT_MINIMUM * 2.0);
+        }
+        // A hit during the drain is marked as ever.
+        assert!(lose(1, 1, 50.0).0 >= 50.0);
+        assert!(lose(100, 1, 0.8).0 > 50.0);
     }
 
     #[test]
