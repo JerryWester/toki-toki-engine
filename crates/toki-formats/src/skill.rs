@@ -108,7 +108,7 @@ pub struct SkillSpec {
 /// Stages of a transformation that can have a part set of their own.
 const FORM_STAGES: usize = 3;
 
-/// What an awoken skill turns its user into (`SkillData` in the decomp's
+/// What a skill, mostly an awoken one, turns its user into (`SkillData` in the decomp's
 /// `MobStatsB0.h`, +0x38 to +0x58).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Transformation {
@@ -137,6 +137,25 @@ pub struct FormCharaRef {
     /// Which of its skill sets it fights with. Without one the user's skills
     /// stay.
     pub skill_set: Option<i16>,
+}
+
+/// The kind of a transformation whose skill names none: `Mob::StartForm`
+/// (0x1400ca320) goes by the part set and, for a few skills, by their short
+/// name. The festival versions of some ultimates are like that: Goku's "Super
+/// Spirit Bomb" makes him a Super Saiyan for a moment.
+///
+/// Left out: skills without a part set either (three old versions of Kaioken),
+/// Super Saiyan 3 of Gohan and Gogeta, who get kind 3 for part set 102, and
+/// that kinds 0x11 and 0x12 stay when they are on already. No fighter has a
+/// skill that would need them.
+fn kind_of_part_set(part_set: i16, code: &str) -> Option<i16> {
+    let is_evolved = matches!(code, "EVL" | "EVS1" | "EVS2");
+    match part_set {
+        100 => Some(if is_evolved { 8 } else { 0 }),
+        101 => Some(if is_evolved { 9 } else { 1 }),
+        102 => Some(2),
+        _ => None,
+    }
 }
 
 impl Transformation {
@@ -261,8 +280,14 @@ impl CustomSkillFile {
                     0 => Ok(None),
                     text => cstr_at(data, text).map(|s| (!s.is_empty()).then_some(s)),
                 };
+                let code = fixed_str_at(data, o, 8)?;
+                let part_set = i16_at(data, o + 0x40)?;
+                let form_kind = match i16_at(data, o + 0x3A)? {
+                    kind @ 0.. => Some(kind),
+                    _ => kind_of_part_set(part_set, &code),
+                };
                 skills.push(SkillSpec {
-                    code: fixed_str_at(data, o, 8)?,
+                    code,
                     id: i16_at(data, o + 0x08)?,
                     number: i16_at(data, o + 0x0A)?,
                     flags: u32_at(data, o + 0x0C)?,
@@ -277,20 +302,16 @@ impl CustomSkillFile {
                     ai_side: u16_at(data, o + 0x30)?,
                     ai_ranges: u16_at(data, o + 0x32)?,
                     ai_kind: i16_at(data, o + 0x34)?,
-                    power_up: match (i16_at(data, o + 0x38)?, i16_at(data, o + 0x3A)?) {
-                        (id @ 0.., ..0) => Some(i32::from(id)),
+                    power_up: match (i16_at(data, o + 0x38)?, form_kind) {
+                        (id @ 0.., None) => Some(i32::from(id)),
                         _ => None,
                     },
-                    transformation: match i16_at(data, o + 0x3A)? {
-                        first_kind @ 0.. => Some(Transformation {
+                    transformation: match form_kind {
+                        Some(first_kind) => Some(Transformation {
                             first_kind,
                             stages: i16_at(data, o + 0x3C)?,
                             power_up: i16_at(data, o + 0x38)?,
-                            part_sets: [
-                                i16_at(data, o + 0x40)?,
-                                i16_at(data, o + 0x42)?,
-                                i16_at(data, o + 0x44)?,
-                            ],
+                            part_sets: [part_set, i16_at(data, o + 0x42)?, i16_at(data, o + 0x44)?],
                             own_part_sets: u32_at(data, o + 0x58)? & 4 != 0,
                             charas: [
                                 i16_at(data, o + 0x46)?,
@@ -303,7 +324,7 @@ impl CustomSkillFile {
                                 i16_at(data, o + 0x50)?,
                             ],
                         }),
-                        _ => None,
+                        None => None,
                     },
                 });
             }
@@ -871,6 +892,30 @@ mod tests {
         };
         let own = first(&list(0, ""), &unknown, &|_| true);
         assert_eq!((own.spec.number, own.spec.power_up), (0, None));
+    }
+
+    #[test]
+    fn a_skill_without_a_kind_transforms_by_its_part_set() {
+        let parse = |code: &str, part_set: i16| {
+            let mut list = list(0, "");
+            let skill = CustomSkillFile::parse(&list).unwrap().skills[0][1].clone();
+            assert_eq!((skill.transformation, skill.power_up), (None, Some(12)));
+            let o = u32_at(&list, 0x28).unwrap() as usize + SPEC_SIZE;
+            put(&mut list, o, code.as_bytes());
+            put(&mut list, o + 0x3C, &1i16.to_le_bytes());
+            put(&mut list, o + 0x40, &part_set.to_le_bytes());
+            put(&mut list, o + 0x42, &[0xFF; 0x10]);
+            let mut file = CustomSkillFile::parse(&list).unwrap();
+            file.skills[0].remove(1)
+        };
+        // "Super Spirit Bomb (Festival)" makes a Super Saiyan of Goku.
+        let goku = parse("GOKS", 100);
+        let form = goku.transformation.unwrap();
+        assert_eq!((form.first_kind, form.part_set(0)), (0, Some(100)));
+        assert_eq!((form.power_up_of(0), goku.power_up), (12, None));
+        assert_eq!(parse("GHMS", 101).transformation.unwrap().first_kind, 1);
+        assert_eq!(parse("EVS2", 101).transformation.unwrap().first_kind, 9);
+        assert_eq!(parse("3XK", -1).transformation, None);
     }
 
     #[test]
