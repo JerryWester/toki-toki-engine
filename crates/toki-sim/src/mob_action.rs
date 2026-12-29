@@ -1049,9 +1049,11 @@ impl MobAction {
         self.borrowed_bac.as_ref().unwrap_or(&self.bac)
     }
 
-    /// Sets or clears a borrowed `BacSet` (`MobAction::m_borrowedSet0a0`).
-    pub fn set_borrowed_bac(&mut self, bac: Option<Arc<BacSet>>) {
+    /// Sets or clears a borrowed `BacSet` (`MobAction::m_borrowedSet0a0`). The
+    /// action so far is over, because its number means another one there.
+    pub(crate) fn set_borrowed_bac(&mut self, bac: Option<Arc<BacSet>>) {
         self.borrowed_bac = bac;
+        self.prev_frame = -1;
     }
 
     pub fn is_borrowing_bac(&self) -> bool {

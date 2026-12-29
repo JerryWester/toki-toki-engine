@@ -462,7 +462,10 @@ impl BattleWorld {
             // Set up victim grab state, borrow attacker's BAC/EAN, match
             // footing and facing, and enter `LockSkillDamage` (`0x34`).
             {
+                // Only now, because starting the throw ended the attacker's turn.
+                let facing = self.fighters[attacker_idx].facing;
                 let vic = &mut self.fighters[victim_idx];
+                vic.borrow_bac(Some(attacker_bac));
                 let start_dir = vic.facing;
                 vic.grab = GrabState {
                     attacker_idx: Some(attacker_idx),
@@ -480,12 +483,12 @@ impl BattleWorld {
                 vic.chara_collision = false;
                 vic.airborne = attacker_airborne;
                 vic.air_lock = false;
-                vic.facing = attacker_facing;
-                vic.turn = 0.0;
                 vic.pitch = 0.0;
                 vic.pitch_to = 0.0;
-                vic.mob_action.set_borrowed_bac(Some(attacker_bac));
                 vic.change_state(MobStateId::LockSkillDamage);
+                // Both clips are made for bodies that face the same way.
+                vic.facing = facing;
+                vic.turn = 0.0;
                 vic.run_body_items(Some(&self.terrain));
             }
 
@@ -1202,6 +1205,27 @@ mod tests {
         assert_eq!(combo, 1, "the throw's damage counts as a hit");
         assert!(w.fighters[0].chara_collision);
         assert!(w.fighters[1].chara_collision);
+    }
+
+    #[test]
+    fn both_face_the_same_way_even_if_they_were_turning() {
+        let mut w = setup_grab_world(60.0);
+        let grab = PlayerInput {
+            buttons: buttons::GUARD | buttons::KIBLAST,
+            ..Default::default()
+        };
+        for tick in 0..40 {
+            // Whoever fights a moving opponent is always about to turn.
+            w.fighters[0].turn = 0.3;
+            w.fighters[1].turn = -0.8;
+            w.step(&[if tick == 2 { grab } else { Default::default() }]);
+            if w.fighters[1].state.id == MobStateId::LockSkillDamage {
+                let [own, other] = [0, 1].map(|i| w.fighters[i].facing);
+                assert!(own.distance(other) < 1e-6, "{own} {other}");
+                return;
+            }
+        }
+        panic!("the grab missed");
     }
 
     #[test]
