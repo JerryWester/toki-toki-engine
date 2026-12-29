@@ -387,6 +387,7 @@ impl BattleWorld {
         }
         self.tell_super_souls(&was_ko);
         self.update_taunts();
+        self.update_provocations();
         self.update_lock_on();
         self.watch_for_ko();
     }
@@ -413,6 +414,9 @@ impl BattleWorld {
     /// rest of the game's search: see `PLACEHOLDERS.md` 1.7.
     fn update_lock_on(&mut self) {
         for i in 0..self.fighters.len() {
+            if self.fighters[i].statuses.is_provoked() {
+                continue;
+            }
             let is_lost = (self.lock_target_of(i))
                 .is_some_and(|target| self.fighters[target].statuses.forbids(UNSEEN_BIT));
             if is_lost {

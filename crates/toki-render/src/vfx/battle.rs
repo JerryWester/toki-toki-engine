@@ -105,6 +105,7 @@ fn mark_of(statuses: &Statuses, ticks: u64) -> Option<((i16, i32), u32)> {
         (statuses.is_immune_to_poison(), 0x41),
         (statuses.is_slowed(), 0x4B),
         (statuses.is_immune_to_slowness(), 0x4C),
+        (statuses.is_provoked(), 0x49),
     ];
     let on = || marks.iter().filter(|(on, _)| *on);
     let turn = (ticks / MARK_TICKS) as usize % on().count().max(1);

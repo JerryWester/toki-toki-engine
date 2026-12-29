@@ -48,6 +48,16 @@ pub mod effect_kind {
     /// [`HEALTH`], [`KI`] and [`STAMINA`], with the first, third and fifth
     /// amount.
     pub const ALL_GAUGES: i32 = 109;
+    /// The fighter guards by itself while it does nothing else, and with the
+    /// second one, each of those is a just guard.
+    pub const AUTO_GUARD: i32 = 16;
+    pub const AUTO_JUST_GUARD: i32 = 17;
+    /// The fighter dodges blows by itself while it does nothing else.
+    pub const DODGES: i32 = 90;
+    /// Ends the timed power-up.
+    pub const ENDS_POWER_UP: i32 = 94;
+    /// Ultimates do more damage, with values like [`CHARGED_KI_BLAST`].
+    pub const ULTIMATE_DAMAGE: i32 = 62;
     /// Armour as that of an action: hits hurt, but do not interrupt.
     pub const SUPER_ARMOR: i32 = 18;
     /// The same, and hits do no damage.
@@ -95,7 +105,8 @@ pub mod effect_kind {
     /// The fighter falls asleep, or freezes.
     pub const SLEEP: i32 = 54;
     pub const FREEZE: i32 = 58;
-    /// All enemies have to target the fighter as long as it lasts.
+    /// All enemies have to target the fighter as long as it lasts. As part of a
+    /// timed power-up, the fighter is the one that has to keep its target.
     pub const TAUNT: i32 = 47;
     /// The fighter can neither let go of its target nor take one.
     pub const KEEPS_TARGET: i32 = 104;
@@ -155,6 +166,10 @@ pub struct ItemEffect {
     pub times: i32,
     /// How much of it, for the kinds that count something.
     pub amount: f32,
+    /// Skills that it is about, or -1.
+    pub values: [f32; 6],
+    /// An amount for each of the values.
+    pub amounts: [f32; 6],
     pub bonus: StatBonus,
 }
 
@@ -287,6 +302,8 @@ fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
             condition: i32_at(d, o + 0x04)?,
             times: i32_at(d, o + 0x08)?,
             amount: f32_at(d, o + 0x3C)?,
+            values: f32s_at(d, o + 0x14)?,
+            amounts: f32s_at(d, o + 0x3C)?,
             bonus,
         }))
     };
