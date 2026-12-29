@@ -7,6 +7,7 @@
 //! movie on the screen was measured in footage. Without the art, the engine
 //! draws plain boxes at the same places.
 
+use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 
 use toki_formats::ems::{Blend, Sprite};
@@ -20,6 +21,7 @@ use crate::menu::{
     WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
+use crate::stat_chart::ChartValues;
 use crate::title;
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
@@ -104,6 +106,23 @@ const DEVICE_PLATE: [f32; 2] = [408.0, 398.0];
 const DEVICE_VALUE: [f32; 2] = [607.5, 319.0];
 const DEVICE_ARROWS: [f32; 2] = [442.0, 773.0];
 
+/// The same for the pages of a created character, which keep to the left of
+/// it: the plate with the page's name, and the buttons to the next one.
+const TAB_PLACE: [f32; 2] = [451.0, 178.0];
+const TAB_WIDTH: f32 = 380.0;
+const TAB_PLACES: [f32; 2] = [232.0, 670.0];
+/// A colour on the plate of a value.
+const SWATCH: [f32; 2] = [186.0, 20.0];
+/// The colours to choose from: in a row, the middle of the first, from one to
+/// the next, and the size of each.
+pub const PALETTE_COLUMNS: usize = 7;
+const PALETTE_FIRST: [f32; 2] = [235.0, 222.0];
+const PALETTE_STEP: [f32; 2] = [72.0, 22.0];
+const PALETTE_SIZE: [f32; 2] = [66.0, 18.0];
+/// The frame of the selected one.
+const PALETTE_FRAME: f32 = 3.0;
+const PALETTE_FRAME_COLOR: [f32; 4] = [1.0, 0.85, 0.2, 1.0];
+
 /// The mark of what is chosen in a list.
 const CHECK_PLACE: [f32; 2] = [186.0, -4.0];
 const CHECK_SIZE: f32 = 32.0;
@@ -123,6 +142,14 @@ pub enum Kind {
     Choices,
     /// Rows with values in a window of its own, in the middle of the screen.
     Training,
+    /// Rows with values that leave the right half of the screen to a
+    /// character.
+    Creator,
+    /// The same with rows like those of [`Self::Choices`].
+    List,
+    /// The same with one colour in each row's place, [`PALETTE_COLUMNS`] beside
+    /// each other.
+    Palette,
 }
 
 /// The places of a page with rows, on the layout.
@@ -193,6 +220,21 @@ const CHOICES: Form = Form {
     scroll: [590.0, 221.0, 499.0],
 };
 
+/// The engine's own, with the parts of the others.
+const CREATOR: Form = Form {
+    window: [124.0, 96.0, 680.0],
+    height: 179.0,
+    shown: 10,
+    plate: [181.0, 540.0],
+    light: 240.0,
+    text: 197.0,
+    first: 222.0,
+    value: 583.0,
+    scroll: [735.0, 201.0, 540.0],
+};
+const CREATOR_VALUE_WIDTH: f32 = 210.0;
+const CREATOR_ARROWS: [f32; 2] = [463.0, 703.0];
+
 /// `POPUP_TRAINING.iggy`. Its window grows with the rows to both sides, so
 /// `first` is where the middle of a single row would be.
 const TRAINING: Form = Form {
@@ -224,8 +266,9 @@ impl Kind {
             Self::Pages => None,
             Self::Values => Some(&VALUES),
             Self::Buttons => Some(&BUTTONS),
-            Self::Choices => Some(&CHOICES),
+            Self::Choices | Self::List => Some(&CHOICES),
             Self::Training => Some(&TRAINING),
+            Self::Creator | Self::Palette => Some(&CREATOR),
         }
     }
 
@@ -237,7 +280,7 @@ impl Kind {
     /// The first row of the list to show, so that `selected` is in view and
     /// the list moves as little as possible from `first`.
     pub fn first_shown(self, first: usize, selected: usize, count: usize) -> usize {
-        let Some(form) = self.form() else {
+        let Some(form) = self.form().filter(|_| self != Self::Palette) else {
             return 0;
         };
         let count = count - self.above();
@@ -250,16 +293,22 @@ impl Kind {
 
     /// The furthest that a list of `count` rows can be moved.
     pub fn last_first(self, count: usize) -> usize {
-        let shown = self.form().map_or(count, |form| form.shown);
+        let form = self.form().filter(|_| self != Self::Palette);
+        let shown = form.map_or(count, |form| form.shown);
         (count - self.above()).saturating_sub(shown)
     }
 }
+
+/// A text that is a part of the engine, or comes from a file.
+pub type Name = Cow<'static, str>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     None,
     /// One of several, with arrows to the others.
-    Choice(&'static str),
+    Choice(Name),
+    /// A colour of several, with arrows to the others: red, green and blue.
+    Color([u8; 3]),
     /// Something that was typed.
     Text(String),
     /// How many of how many parts are full. There are bars of 5 and of 10.
@@ -287,17 +336,19 @@ pub enum Emblem {
     VoteBox,
     TeleportArrow,
     Scroll,
+    KanjiMartial,
 }
 
 impl Emblem {
     /// The texture, counted from [`EMBLEMS`], column and row.
-    fn cell(self) -> [usize; 3] {
+    pub(crate) fn cell(self) -> [usize; 3] {
         match self {
             Self::MeditatingFighter => [0, 3, 0],
             Self::Versus => [0, 2, 3],
             Self::VoteBox => [1, 2, 3],
             Self::TeleportArrow => [0, 1, 3],
             Self::Scroll => [0, 1, 1],
+            Self::KanjiMartial => [0, 2, 2],
         }
     }
 
@@ -325,18 +376,23 @@ pub struct Options {
     /// The picture beside it, instead of the clouds of the options.
     pub emblem: Option<Emblem>,
     /// The page's name.
-    pub subtitle: &'static str,
+    pub subtitle: Name,
+    /// The plate above the rows, between the buttons to the pages before and
+    /// after this one.
+    pub tab: Option<Name>,
     pub rows: Vec<Row>,
     pub selected: usize,
     /// The first row in view ([`Kind::first_shown`]).
     pub first: usize,
     /// What the selected row does.
-    pub description: &'static str,
+    pub description: Name,
     pub hints: Vec<Hint>,
     /// The arrow that was pushed last.
     pub pushed: Option<Pushed>,
     /// A window over the page, which has the controls then.
     pub dialog: Option<Dialog>,
+    /// Stats beside the pages of a created character.
+    pub chart: Option<ChartValues>,
 }
 
 /// A window with a few lines of text and, for a question, its answers. Without
@@ -377,6 +433,24 @@ pub enum Target {
     Parts(usize, u8),
     /// In the window over the page.
     Answer(Answer),
+    /// The button to the page before or after ([`Options::tab`]).
+    Tab {
+        is_after: bool,
+    },
+}
+
+/// The middle of a colour of [`Kind::Palette`].
+fn palette_place(index: usize) -> [f32; 2] {
+    let [x, y] = PALETTE_FIRST;
+    let [across, down] = PALETTE_STEP;
+    let column = (index % PALETTE_COLUMNS) as f32;
+    let row = (index / PALETTE_COLUMNS) as f32;
+    [x + column * across, y + row * down]
+}
+
+fn opaque([r, g, b]: [u8; 3]) -> Gradient {
+    let color = [r, g, b].map(|c| f32::from(c) / 255.0);
+    [[color[0], color[1], color[2], 1.0]; 2]
 }
 
 /// A picture whose ends keep their size: its left end and width.
@@ -418,6 +492,11 @@ fn ring(
 }
 
 impl Options {
+    /// Whether a character stands beside the page.
+    pub(crate) fn has_character(&self) -> bool {
+        matches!(self.kind, Kind::Creator | Kind::List | Kind::Palette)
+    }
+
     pub(crate) fn is_in_select(&self) -> bool {
         self.kind == Kind::Choices
     }
@@ -453,6 +532,11 @@ impl Options {
             Some(form) => (self.first_middle(form), ROW_STEP, form.shown),
             None => (PAGE_FIRST, PAGE_STEP, usize::MAX),
         };
+        // A palette has no rows.
+        let shown = match self.kind {
+            Kind::Palette => 0,
+            _ => shown,
+        };
         let rows = self.rows.iter().enumerate();
         let list = rows.clone().skip(above + self.first).take(shown);
         let list = list.enumerate();
@@ -465,7 +549,19 @@ impl Options {
 
     /// Rows of the list, without those above it.
     fn count(&self) -> usize {
-        self.rows.len() - self.kind.above()
+        match self.kind {
+            Kind::Palette => CREATOR.shown,
+            _ => self.rows.len() - self.kind.above(),
+        }
+    }
+
+    /// The middle of the plate with the page's name, its width, and the
+    /// middles of the buttons beside it.
+    fn tab_places(&self) -> Option<([f32; 2], f32, [f32; 2])> {
+        match self.kind {
+            Kind::Buttons => Some((PLAYER, PLAYER_WIDTH, PLAYER_BUTTONS)),
+            _ => (self.tab.as_ref()).map(|_| (TAB_PLACE, TAB_WIDTH, TAB_PLACES)),
+        }
     }
 
     fn is_full(&self, form: &Form) -> bool {
@@ -512,6 +608,7 @@ impl Options {
         match row < self.kind.above() {
             true => DEVICE_VALUE,
             false if self.kind == Kind::Training => [form.value, TRAINING_VALUE_WIDTH],
+            false if self.kind == Kind::Creator => [form.value, CREATOR_VALUE_WIDTH],
             false => [form.value, VALUE_WIDTH],
         }
     }
@@ -528,6 +625,7 @@ impl Options {
         match row < self.kind.above() {
             true => DEVICE_ARROWS,
             false if self.kind == Kind::Training => TRAINING_ARROWS,
+            false if self.kind == Kind::Creator => CREATOR_ARROWS,
             false => VALUE_ARROWS,
         }
     }
@@ -536,14 +634,16 @@ impl Options {
     /// knob. None when all rows are in view.
     fn scroll(&self, form: &Form) -> Option<([f32; 3], [f32; 2])> {
         let last = self.kind.last_first(self.rows.len());
-        if last == 0 {
+        if last == 0 || self.kind == Kind::Palette {
             return None;
         }
         let [_, top, bottom] = form.scroll;
         let length = bottom - top;
         // Only the values' knob says how much of the list is in view.
         let knob = match self.kind {
-            Kind::Values => (length * form.shown as f32 / self.count() as f32).max(KNOB_SIZE[1]),
+            Kind::Values | Kind::Creator => {
+                (length * form.shown as f32 / self.count() as f32).max(KNOB_SIZE[1])
+            }
             _ => KNOB_SIZE[1],
         };
         let top = top + (length - knob) * self.first as f32 / last as f32;
@@ -569,12 +669,31 @@ impl Options {
                 .map(|(row, ..)| Target::Row(row));
         };
         let half = ROW_STEP / 2.0;
+        if self.tab.is_some()
+            && let Some(([_, y], _, places)) = self.tab_places()
+        {
+            let mut places = [false, true].into_iter().zip(places);
+            let hit = places.find(|(_, x)| is_in([x - half, y - half, x + half, y + half]));
+            if let Some((is_after, _)) = hit {
+                return Some(Target::Tab { is_after });
+            }
+        }
+        if self.kind == Kind::Palette {
+            let [width, height] = PALETTE_STEP;
+            return (0..self.rows.len()).map(Target::Row).find(|target| {
+                let Target::Row(index) = target else {
+                    return false;
+                };
+                let [x, y] = palette_place(*index);
+                is_in(grown([x, y, x, y], [width / 2.0, height / 2.0]))
+            });
+        }
         self.in_view().find_map(|(index, row, y)| {
             let across = |left, right| is_in([left, y - half, right, y + half]);
             let [left, width] = self.plate(form, index);
             let [middle, _] = self.value(form, index);
             match row.value {
-                Value::Choice(_) if row.is_on => {
+                Value::Choice(_) | Value::Color(_) if row.is_on => {
                     let [before, after] = self.arrows(index);
                     if across(before - half, before + half) {
                         return Some(Target::Before(index));
@@ -603,6 +722,9 @@ impl Options {
     /// Where the cursor goes when a page opens: near the end of a row, beside
     /// its text.
     pub fn cursor_place(&self, size: (u32, u32)) -> [f32; 2] {
+        if self.kind == Kind::Palette {
+            return to_screen(palette_place(self.selected), self.side(), size);
+        }
         let row = self.in_view().find(|(index, ..)| *index == self.selected);
         let y = row.map_or(PAGE_FIRST, |(.., y)| y);
         let x = match self.kind.form() {
@@ -677,12 +799,11 @@ impl Options {
             let y = self.first_middle(form) - HEADER_RISE;
             draw(HEADER, &columns, &around(y, height));
         }
-        if self.kind == Kind::Buttons {
-            let rows = around(PLAYER[1], VALUE_SIZE[1]);
-            let left = PLAYER[0] - PLAYER_WIDTH / 2.0;
-            let columns = wide(left, PLAYER_WIDTH, VALUE_SIZE[0], VALUE_STRETCH);
+        if let Some(([x, y], width, places)) = self.tab_places() {
+            let rows = around(y, VALUE_SIZE[1]);
+            let columns = wide(x - width / 2.0, width, VALUE_SIZE[0], VALUE_STRETCH);
             draw(TAB, &columns, &rows);
-            for (middle, from) in PLAYER_BUTTONS.into_iter().zip([0.0, 0.5]) {
+            for (middle, from) in places.into_iter().zip([0.0, 0.5]) {
                 let columns = around(middle, 64.0).map(|(x, share)| (x, from + share / 2.0));
                 draw(TAB_BUTTONS, &columns, &rows);
             }
@@ -721,6 +842,7 @@ impl Options {
             }
             self.value_sprites(form, buttons, index, row, y, size, moves, sprites);
         }
+        sprites.extend(self.palette_sprites(size));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -741,14 +863,20 @@ impl Options {
         let [middle, width] = self.value(form, index);
         if matches!(
             row.value,
-            Value::Choice(_) | Value::Text(_) | Value::Bar(..)
+            Value::Choice(_) | Value::Text(_) | Value::Bar(..) | Value::Color(_)
         ) {
             let left = middle - width / 2.0;
             let columns = wide(left, width, VALUE_SIZE[0], VALUE_STRETCH);
             draw(VALUE, &columns, &around(y, VALUE_SIZE[1]));
         }
+        if let Value::Color(color) = row.value {
+            sprites.extend(self.swatch([middle, y], SWATCH, opaque(color), size));
+        }
+        let mut draw = |texture, columns: &[(f32, f32)], rows: &[(f32, f32)]| {
+            sprites.extend(picture(texture, columns, rows, self.side(), size));
+        };
         match row.value {
-            Value::Choice(_) if self.has_arrows(index, row) => {
+            Value::Choice(_) | Value::Color(_) if self.has_arrows(index, row) => {
                 let rows = around(y, ARROW_SIZE);
                 for (is_after, x) in [false, true].into_iter().zip(self.arrows(index)) {
                     let (shift, fade) = moves.arrow(index, is_after);
@@ -788,6 +916,36 @@ impl Options {
         }
     }
 
+    /// A field of one colour around a place.
+    fn swatch(
+        &self,
+        [x, y]: [f32; 2],
+        [width, height]: [f32; 2],
+        colors: Gradient,
+        size: (u32, u32),
+    ) -> impl IntoIterator<Item = Sprite> + use<> {
+        let rect = grown([x, y, x, y], [width / 2.0, height / 2.0]);
+        cut_box(rect, 0.0, colors, self.side(), size)
+    }
+
+    /// All colours of a palette, with a frame around the selected one.
+    fn palette_sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
+        let mut sprites = Vec::new();
+        if self.kind != Kind::Palette {
+            return sprites;
+        }
+        let frame = PALETTE_SIZE.map(|length| length + 2.0 * PALETTE_FRAME);
+        let place = palette_place(self.selected);
+        sprites.extend(self.swatch(place, frame, [PALETTE_FRAME_COLOR; 2], size));
+        for (index, row) in self.rows.iter().enumerate() {
+            if let Value::Color(color) = row.value {
+                let place = palette_place(index);
+                sprites.extend(self.swatch(place, PALETTE_SIZE, opaque(color), size));
+            }
+        }
+        sprites
+    }
+
     /// Drawn without the game's art.
     pub(crate) fn plain_sprites(&self, size: (u32, u32)) -> Vec<Sprite> {
         let mut sprites = Vec::new();
@@ -821,7 +979,9 @@ impl Options {
             }
             if self.kind == Kind::Buttons {
                 fill(FIELD_PLACE, 0.0, [FIELD_COLOR; 2]);
-                fill(around(PLAYER, [PLAYER_WIDTH, 26.0]), ITEM_CUT, PLAYER_COLOR);
+            }
+            if let Some((place, width, _)) = self.tab_places() {
+                fill(around(place, [width, 26.0]), ITEM_CUT, PLAYER_COLOR);
             }
             if let Some(([middle, top, bottom], [knob, knob_end])) = self.scroll(form) {
                 fill(
@@ -843,6 +1003,9 @@ impl Options {
                 fill(plate, ITEM_CUT, colors(is_selected));
                 let [middle, width] = self.value(form, index);
                 match row.value {
+                    Value::Color(color) => {
+                        fill(around([middle, y], SWATCH), 0.0, opaque(color));
+                    }
                     Value::Choice(_) | Value::Text(_) => {
                         fill(
                             around([middle, y], [width, 26.0]),
@@ -882,6 +1045,7 @@ impl Options {
                 fill(plate, ITEM_CUT, colors(index == self.selected));
             }
         }
+        sprites.extend(self.palette_sprites(size));
         sprites
     }
 
@@ -892,11 +1056,19 @@ impl Options {
         if self.kind == Kind::Training {
             let place = [HEADER_TEXT, self.first_middle(&TRAINING) - HEADER_RISE];
             let (size, color) = (HEADER_TEXT_SIZE, HEADER_TEXT_COLOR);
-            text.push(self.line(self.subtitle, place, Align::Center, size, color));
+            text.push(self.line(&self.subtitle, place, Align::Center, size, color));
         }
-        if self.kind == Kind::Buttons {
-            let label = "P1 Settings";
-            text.push(self.line(label, PLAYER, Align::Center, TEXT_SIZE, SELECTED_TEXT));
+        if let Some((place, _, places)) = self.tab_places() {
+            let label = self.tab.as_deref().unwrap_or("P1 Settings");
+            let mut write = |label: &str, place| {
+                text.push(self.line(label, place, Align::Center, TEXT_SIZE, SELECTED_TEXT));
+            };
+            write(label, place);
+            if !has_art {
+                for (label, x) in ["LB", "RB"].into_iter().zip(places) {
+                    write(label, [x, place[1]]);
+                }
+            }
         }
         for (index, row, y) in self.in_view() {
             let color = text_color(row.is_on, index == self.selected);
@@ -905,17 +1077,41 @@ impl Options {
                 text.push(self.line(&row.label, place, Align::Left, PAGE_TEXT_SIZE, color));
                 continue;
             };
-            let place = [form.text, y];
-            text.push(self.line(&row.label, place, Align::Left, TEXT_SIZE, color));
             let [middle, width] = self.value(form, index);
+            // Names from the game's files can be longer than the plate.
+            let room = match self.kind {
+                Kind::Creator if row.value != Value::None => {
+                    Some(CREATOR_ARROWS[0] - ROW_STEP / 2.0 - form.text)
+                }
+                Kind::Creator | Kind::List => {
+                    Some(form.plate[0] + form.plate[1] - ROW_STEP / 2.0 - form.text)
+                }
+                _ => None,
+            };
+            text.push(HudText {
+                max_width: room,
+                ..self.line(&row.label, [form.text, y], Align::Left, TEXT_SIZE, color)
+            });
             // The plate behind a value stays dark.
             let on_plate = text_color(row.is_on, false);
             let mut value = |value: &str, x, color| {
                 text.push(self.line(value, [x, y], Align::Center, TEXT_SIZE, color));
             };
             match &row.value {
+                Value::Color(_) if !has_art && self.has_arrows(index, row) => {
+                    let [before, after] = self.arrows(index);
+                    value("<", before, color);
+                    value(">", after, color);
+                }
                 Value::Choice(name) => {
-                    value(name, middle, on_plate);
+                    let room = Some(width - VALUE_STRETCH[0]);
+                    text.push(HudText {
+                        max_width: room.filter(|_| self.kind == Kind::Creator),
+                        ..self.line(name, [middle, y], Align::Center, TEXT_SIZE, on_plate)
+                    });
+                    let mut value = |value: &str, x, color| {
+                        text.push(self.line(value, [x, y], Align::Center, TEXT_SIZE, color));
+                    };
                     if !has_art && self.has_arrows(index, row) {
                         let [before, after] = self.arrows(index);
                         value("<", before, color);
@@ -1054,14 +1250,16 @@ mod tests {
             kind,
             title: None,
             emblem: None,
-            subtitle: "Page",
+            subtitle: "Page".into(),
+            tab: None,
             rows: (0..count).map(row).collect(),
             selected: 0,
             first: 0,
-            description: "",
+            description: "".into(),
             hints: vec![],
             pushed: None,
             dialog: None,
+            chart: None,
         }
     }
 
@@ -1089,6 +1287,9 @@ mod tests {
                 (Kind::Buttons, 20),
                 (Kind::Choices, 30),
                 (Kind::Training, 5),
+                (Kind::Creator, 16),
+                (Kind::List, 300),
+                (Kind::Palette, 112),
             ] {
                 let mut page = page(kind, count, Value::None);
                 for selected in 0..count {
@@ -1106,7 +1307,7 @@ mod tests {
     #[test]
     fn arrows_and_bars_can_be_clicked() {
         let size = (1280, 720);
-        let mut choice = page(Kind::Values, 3, Value::Choice("ON"));
+        let mut choice = page(Kind::Values, 3, Value::Choice("ON".into()));
         let y = VALUES.first;
         let at = |page: &Options, x| page.target_at([x, y], size);
         assert_eq!(at(&choice, VALUE_ARROWS[0]), Some(Target::Before(0)));
@@ -1163,7 +1364,7 @@ mod tests {
     fn the_training_settings_grow_from_the_middle() {
         // The rows of `POPUP_TRAINING.iggy` with 5 and 6 of them.
         for (count, first) in [(5, 300.0), (6, 283.0)] {
-            let page = page(Kind::Training, count, Value::Choice("ON"));
+            let page = page(Kind::Training, count, Value::Choice("ON".into()));
             let y = page.in_view().next().unwrap().2;
             assert_eq!(y, first);
             let size = (1280, 720);

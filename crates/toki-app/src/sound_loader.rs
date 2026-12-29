@@ -155,6 +155,17 @@ pub async fn load_menu(source: &mut impl Source, language: VoiceLanguage) -> Bat
     }
 }
 
+/// Everything that a created character with this voice says of its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn load_voice(
+    source: &mut impl Source,
+    code: &str,
+    language: VoiceLanguage,
+) -> Option<Bank> {
+    let name = sound_files::voice_bank(&format!("CAR_BTL_{code}_VOX"), language)?;
+    read_bank(source, &name).await
+}
+
 /// Many skills have no voice in some language, so a missing bank is no error.
 async fn read_bank(source: &mut impl Source, name: &str) -> Option<Bank> {
     let [acb, awb] = sound_files::paths(name);

@@ -24,8 +24,7 @@ use toki_formats::chara::{CharaAsset, CharaDef};
 use toki_formats::chara_select::{SelectCostume, SelectTable};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, avatar_stats,
-    chara_stats,
-    unlisted_stats,
+    chara_stats, unlisted_stats,
 };
 use toki_formats::chara_stats::{SUPER_SOUL_PATH, super_soul};
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +41,7 @@ use toki_formats::music_list::{MUSIC_LIST_PATH, battle_songs};
 use toki_formats::nav::{NavMesh, nav_path};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::owned_dlc::OwnedDlc;
+use toki_formats::portrait::{PORTRAIT_PATH, PortraitShot};
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +78,8 @@ use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Terrai
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::{Archive, in_parallel};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::catalog::Catalog;
 use crate::select::Fighter;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::select::{Details, Roster, SelectNames};
@@ -135,6 +137,8 @@ pub struct BattleBundle {
     /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
     /// the numbers alone.
     pub gauge_art: Option<GaugeArt>,
+    /// How to take the pictures that the bars show of created characters.
+    pub portraits: Vec<(u32, PortraitShot)>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
     pub demo_text_art: Option<DemoTextArt>,
@@ -465,11 +469,54 @@ fn open_beside(cpk_path: &std::path::Path, name: &str, what: &str) -> Option<Arc
 }
 
 /// The archives that sounds are read from.
+/// Reads the voices of created characters on a thread of its own, to try them
+/// out.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct VoiceThread {
+    wishes: std::sync::mpsc::Sender<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VoiceThread {
+    pub fn new(
+        cpk_path: std::path::PathBuf,
+        done: impl Fn(Arc<toki_audio::bank::Bank>) + Send + 'static,
+    ) -> Self {
+        let (wishes, wished) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut archives = Archives::of_voices(&cpk_path);
+            while let Ok(code) = wished.recv() {
+                let code = wished.try_iter().last().unwrap_or(code);
+                let bank = sound_loader::load_voice(&mut archives, &code, voice_language());
+                if let Some(bank) = pollster::block_on(bank) {
+                    done(Arc::new(bank));
+                }
+            }
+        });
+        Self { wishes }
+    }
+
+    /// By [`voice_code`].
+    pub fn load(&self, code: String) {
+        // Fails only if the thread is gone.
+        let _ = self.wishes.send(code);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct Archives(Vec<Archive>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Archives {
+    /// Those with the voices.
+    fn of_voices(cpk_path: &std::path::Path) -> Self {
+        Self(
+            open_beside(cpk_path, "data0.cpk", "voices")
+                .into_iter()
+                .collect(),
+        )
+    }
+
     fn with(&self, path: &str) -> Option<&Archive> {
         self.0.iter().find(|cpk| cpk.has(path))
     }
@@ -615,12 +662,41 @@ fn scouter_art(cpk: &Archive) -> Option<ScouterArt> {
         .ok()
 }
 
+/// How the pictures of created characters are taken.
+#[cfg(not(target_arch = "wasm32"))]
+fn portraits(
+    file: Result<Vec<u8>, String>,
+    characters: &[(u32, CharaAsset)],
+    created: &[(u32, Created)],
+    camera: Option<&CameraFiles>,
+) -> Vec<(u32, PortraitShot)> {
+    let Some(camera) = camera.filter(|_| !created.is_empty()) else {
+        return Vec::new();
+    };
+    let shot = |file: &[u8], code: &str| {
+        let model = chara_model_spec(&camera.chara_model, code).ok()??;
+        PortraitShot::parse(file, model.portrait).ok()?
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => {
+            log::warn!("no pictures of created characters: {e}");
+            return Vec::new();
+        }
+    };
+    let characters = characters.iter();
+    let characters = characters.filter(|(id, _)| created.iter().any(|(c, _)| c == id));
+    let shots = characters.filter_map(|(id, c)| Some((*id, shot(&file, &c.code)?)));
+    shots.collect()
+}
+
 /// Adds the pictures of the fighters to the bars.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_portraits(
     art: &mut GaugeArt,
     cpk: &Archive,
     characters: &[(u32, CharaAsset)],
+    created: &[(u32, Created)],
     camera: Option<&CameraFiles>,
 ) {
     let mut images = CharaImages::default();
@@ -630,6 +706,9 @@ fn add_portraits(
         }
     }
     for (fighter_id, chara) in characters {
+        if created.iter().any(|(id, _)| id == fighter_id) {
+            continue;
+        }
         let Some(cms_id) = camera.and_then(|c| c.cms_id(&chara.code)) else {
             log::warn!("no portrait for {}: its number is unknown", chara.code);
             continue;
@@ -942,6 +1021,7 @@ pub fn load_battle_from_cpk(
         let created = &created(fighters, &wardrobe);
         let characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
+        let portraits = portraits(read(PORTRAIT_PATH), &characters, created, camera.as_ref());
         let ai = AiFiles::new(AiFiles::PATHS.map(read));
         let power_ups = power_ups(power_up::PATHS.map(read));
         let (names, texts) = joined(names).unzip();
@@ -970,7 +1050,7 @@ pub fn load_battle_from_cpk(
             });
             let gauge_art = scope.spawn(move || {
                 let mut art = joined(gauge_art)?;
-                add_portraits(&mut art, ui_cpk?, characters, camera);
+                add_portraits(&mut art, ui_cpk?, characters, created, camera);
                 Some(art)
             });
             let stage = joined(stage)?;
@@ -1010,6 +1090,7 @@ pub fn load_battle_from_cpk(
             fighter_vfx: vfx.fighters,
             skill_vfx: vfx.skills,
             gauge_art,
+            portraits,
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
             demo_text_art: joined(demo_text_art),
@@ -1193,6 +1274,9 @@ fn owned_dlc(cpk_path: &std::path::Path) -> OwnedDlc {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SelectBundle {
     pub roster: Roster,
+    /// What created characters can have. None if a file is missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub catalog: Option<Arc<Catalog>>,
     pub art: SelectArt,
     pub menu_art: Option<MenuArt>,
     pub hud_font: Option<HudFont>,
@@ -1210,7 +1294,7 @@ const MENU_LIGHTING: &str = "CHR";
 /// The slots of the skills in the order of the character screen: RT with Y, X,
 /// B and A, then both triggers with Y, X, A and B.
 #[cfg(not(target_arch = "wasm32"))]
-const SKILL_ROWS: [usize; 8] = [1, 0, 2, 3, 5, 4, 6, 8];
+pub const SKILL_ROWS: [usize; 8] = [1, 0, 2, 3, 5, 4, 6, 8];
 
 /// Reads the select screens out of `data.cpk` and `data1.cpk` beside it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1283,12 +1367,22 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
     let menu_art = menu_art(&ui);
     let shaders = game_shaders(&cpk);
     let lighting = menu_lighting(&cpk);
+    let start = web_time::Instant::now();
+    let catalog = Catalog::load(|path| read(&cpk, path), |path| read(&ui, path), owned)
+        .inspect_err(|e| log::warn!("no created characters: {e}"))
+        .ok()
+        .map(Arc::new);
+    log::info!(
+        "What characters can wear and learn read in {:.1?}",
+        start.elapsed()
+    );
     let mut archives = Archives(vec![cpk, ui]);
     archives
         .0
         .extend(open_beside(cpk_path, "data0.cpk", "voices"));
     Ok(SelectBundle {
         roster,
+        catalog,
         art,
         menu_art,
         hud_font: toki_render::hud_font::own_font(cpk_path),
@@ -1567,6 +1661,7 @@ pub async fn load_battle_from_web_file(
         skill_vfx: vfx.skills,
         // The page only has `data.cpk`, which lacks the UI.
         gauge_art: None,
+        portraits: Vec::new(),
         lock_cursor_art: None,
         combo_counter_art: None,
         demo_text_art: None,

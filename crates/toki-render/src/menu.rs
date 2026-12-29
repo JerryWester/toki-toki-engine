@@ -20,7 +20,7 @@ use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
 use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
-use crate::options::{self, Dialog, Kind, Options};
+use crate::options::{self, Dialog, Kind, Name, Options};
 use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
 use crate::title;
@@ -726,7 +726,7 @@ impl Page {
     }
 
     /// Pages with different names take each other's place.
-    pub(crate) fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> Name {
         self.selected().0
     }
 
@@ -745,11 +745,11 @@ impl Page {
     }
 
     /// Changes when something else is selected.
-    pub(crate) fn selected(&self) -> (&'static str, usize) {
+    pub(crate) fn selected(&self) -> (Name, usize) {
         match self {
-            Self::Menu(menu) => ("", menu.selected),
-            Self::Options(options) => (options.subtitle, options.selected),
-            Self::Window(_) => ("window", 0),
+            Self::Menu(menu) => ("".into(), menu.selected),
+            Self::Options(options) => (options.subtitle.clone(), options.selected),
+            Self::Window(_) => ("window".into(), 0),
         }
     }
 }
@@ -786,6 +786,11 @@ impl MenuPass {
     /// leaves. `seconds` is a clock that also runs while the battle is paused.
     pub fn show(&mut self, page: Option<&Page>, seconds: f32) {
         self.motion.update(page, seconds);
+    }
+
+    /// The clock of the menu.
+    pub fn seconds(&self) -> f32 {
+        self.motion.moves().seconds
     }
 
     /// Whether nothing is left to draw.
@@ -847,7 +852,7 @@ pub struct MenuLayer {
 }
 
 /// The titles of the pages drawn here.
-const TITLES: [&str; 2] = [title::OPTIONS, title::MODE_SELECT];
+const TITLES: [&str; 3] = [title::OPTIONS, title::MODE_SELECT, title::CREATE_CHARACTER];
 
 /// The menu, and over it the window of a question and the hints.
 fn layers(
@@ -880,6 +885,8 @@ fn layers(
             pose,
         );
     }
+    // A character can stand between the dark and the menu.
+    layers.push(MenuLayer::default());
     if let Some(moment) = motion.title() {
         if motion.has_title() {
             let title = motion.title_line().unwrap_or(title::OPTIONS);

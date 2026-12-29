@@ -20,6 +20,21 @@ pub struct Preview {
     pub camera: MenuCamera,
 }
 
+/// How far right of the middle the character stands beside the creator's
+/// pages, on a screen 1280 pixels wide.
+const BESIDE_CREATOR: f32 = 385.0;
+
+impl Preview {
+    /// The camera for the menu in which characters are created.
+    pub fn beside_creator(&self) -> MenuCamera {
+        let [_, down] = self.camera.offset;
+        MenuCamera {
+            offset: [BESIDE_CREATOR, down],
+            ..self.camera
+        }
+    }
+}
+
 /// Reads characters without what only a fight needs.
 pub struct PreviewLoader {
     cpk: Archive,

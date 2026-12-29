@@ -200,6 +200,8 @@ pub struct CharaModelSpec {
     pub id: i32,
     /// Size class, an index into [`ViewSet::kinds`].
     pub size: usize,
+    /// How the picture beside its health bar is taken, if the game renders it.
+    pub portrait: u8,
 }
 
 /// Finds a character by its three-letter code.
@@ -210,6 +212,7 @@ pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>
     Ok(Some(CharaModelSpec {
         id: i32_at(cms, o)?,
         size: (u32_at(cms, o + 0x10)? as usize).min(SIZE_COUNT - 1),
+        portrait: u8_at(cms, o + 0x17)?,
     }))
 }
 

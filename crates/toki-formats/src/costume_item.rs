@@ -10,6 +10,7 @@ use crate::bin_util::*;
 use crate::chara_stats::{ATTRIBUTE_PATH, StatRates, attribute_rates, super_soul_starts};
 use crate::excac::{Character, Preset, QqBang};
 use crate::msg::MsgFile;
+use crate::owned_dlc::OwnedDlc;
 use crate::power_up::{StatBonus, item_bonus};
 
 /// Clothes for the upper body, lower body, hands and feet, and accessories.
@@ -49,6 +50,47 @@ pub struct CostumeItem {
     pub part_set: i32,
     /// What it adds to the stats, as shares of the level's values.
     pub bonus: StatBonus,
+}
+
+/// The key of items that nothing in the game hands out: those of its own cast.
+const CAST_ONLY: u16 = 255;
+/// Whether a created character can have an item with this key.
+pub fn is_open(key: u16, owned: &OwnedDlc) -> bool {
+    key != CAST_ONLY && owned.meets(key)
+}
+
+/// What skills and Super Souls have in common with the clothes:
+/// `data/system/item/skill_item.idb` and [`crate::chara_stats::SUPER_SOUL_PATH`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemHead {
+    pub id: u16,
+    /// The numbers of its name and of the text that explains it.
+    pub text: u16,
+    pub info: u16,
+    /// Of a skill: 0 super, 1 ultimate, 2 evasive, 5 awoken.
+    pub kind: u16,
+    /// See [`CostumeItem::key`].
+    pub key: u16,
+    /// Bits as in [`Race::item_bit`].
+    pub races: u32,
+}
+
+pub const SKILL_ITEM_PATH: &str = "data/system/item/skill_item.idb";
+
+impl ItemHead {
+    pub fn parse_all(idb: &[u8]) -> Result<Vec<Self>> {
+        let head = |o: usize| {
+            Ok(Self {
+                id: u16_at(idb, o)?,
+                text: u16_at(idb, o + 0x04)?,
+                info: u16_at(idb, o + 0x06)?,
+                kind: u16_at(idb, o + 0x0C)?,
+                key: u16_at(idb, o + 0x0E)?,
+                races: u32_at(idb, o + 0x20)?,
+            })
+        };
+        super_soul_starts(idb)?.map(head).collect()
+    }
 }
 
 impl CostumeItem {

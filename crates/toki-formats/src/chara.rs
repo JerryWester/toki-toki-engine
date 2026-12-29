@@ -852,6 +852,14 @@ impl CharaAsset {
         transformations.flat_map(|t| (0..t.stages.max(1)).map(|stage| t.first_kind + stage))
     }
 
+    /// The part sets that its skills put on, with the kinds of these
+    /// transformations.
+    pub fn form_part_sets(&self) -> impl Iterator<Item = (u32, i16)> {
+        let skills = self.skills.iter().flatten();
+        let transformations = skills.filter_map(|s| s.def.spec.transformation.as_ref());
+        transformations.flat_map(|t| t.all_part_sets())
+    }
+
     /// The character in its costume and in every form.
     pub fn looks(&self) -> impl Iterator<Item = &CharaAsset> {
         let forms = self.forms.iter().map(|(_, form)| form);

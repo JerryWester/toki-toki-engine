@@ -2554,21 +2554,36 @@ mod tests {
     fn trigger_matches_the_game() {
         let h = hdr(5, 3); // frames [5, 8)
         let end = 40 * F;
-        assert_eq!(item_trigger(3 * F, 4 * F, &h, end, false), Trigger::Inactive);
+        assert_eq!(
+            item_trigger(3 * F, 4 * F, &h, end, false),
+            Trigger::Inactive
+        );
         assert_eq!(item_trigger(4 * F, 5 * F, &h, end, false), Trigger::Enter);
         let only = |cond_flags| BacItemHeader { cond_flags, ..h };
         let created = only(cond_flags::SELF_FLAG_B0_SET);
-        assert_eq!(item_trigger(4 * F, 5 * F, &created, end, false), Trigger::Inactive);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &created, end, false),
+            Trigger::Inactive
+        );
         let others = only(cond_flags::SELF_FLAG_B0_CLEAR);
-        assert_eq!(item_trigger(4 * F, 5 * F, &others, end, false), Trigger::Enter);
+        assert_eq!(
+            item_trigger(4 * F, 5 * F, &others, end, false),
+            Trigger::Enter
+        );
         let as_created = |hdr| item_trigger(4 * F, 5 * F, hdr, end, true);
         assert_eq!(as_created(&created), Trigger::Enter);
         assert_eq!(as_created(&others), Trigger::Inactive);
         assert_eq!(as_created(&h), Trigger::Enter);
         assert_eq!(item_trigger(5 * F, 6 * F, &h, end, false), Trigger::Stay);
         assert_eq!(item_trigger(7 * F, 8 * F, &h, end, false), Trigger::Exit);
-        assert_eq!(item_trigger(8 * F, 9 * F, &h, end, false), Trigger::Inactive);
-        assert_eq!(item_trigger(4 * F, 9 * F, &h, end, false), Trigger::EnterAndExit);
+        assert_eq!(
+            item_trigger(8 * F, 9 * F, &h, end, false),
+            Trigger::Inactive
+        );
+        assert_eq!(
+            item_trigger(4 * F, 9 * F, &h, end, false),
+            Trigger::EnterAndExit
+        );
         assert_eq!(item_trigger(-1, 5 * F, &h, end, false), Trigger::Enter);
         // A window that reaches the action's end stays open.
         assert_eq!(item_trigger(7 * F, 8 * F, &h, 8 * F, false), Trigger::Stay);

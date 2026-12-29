@@ -18,6 +18,7 @@ use toki_formats::iggytex::iggytex_textures;
 use crate::hud::{Side, to_screen};
 use crate::menu::{Hint, with_straight_alpha};
 use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED, moved};
+use crate::options::Emblem;
 use crate::sprite::SpritePass;
 use crate::stat_chart::{ChartValues, StatChart};
 use crate::title;
@@ -221,7 +222,16 @@ impl SelectArt {
             }
             Ok::<_, String>(numbers)
         };
-        let (faces, stage_pictures) = (named(12)?, named(13)?);
+        let (mut faces, stage_pictures) = (named(12)?, named(13)?);
+        let size = (faces.get("GOK_000")).map(|&i| [images[i].width, images[i].height]);
+        for (name, emblem) in [(TO_CUSTOM, Emblem::KanjiMartial), (TO_CAST, Emblem::Versus)] {
+            // The textures of the titles were read first.
+            let [texture, column, row] = emblem.cell();
+            let cell = [column, row].map(|i| i as u32);
+            faces.insert(name.to_owned(), images.len());
+            let picture = emblem_face(&images[texture], cell, size);
+            images.push(picture);
+        }
         Ok(Self {
             images,
             title,
@@ -236,7 +246,8 @@ impl SelectArt {
     }
 
     /// The small picture of a character in a costume. Some costumes only have
-    /// one of a transformation, others none of their own.
+    /// one of a transformation, others none of their own, and the created
+    /// characters one for each race.
     fn face(&self, code: &str, costume: u32) -> Option<usize> {
         // Trunks's own pictures are of the clothes of Capsule Corporation, the
         // jacket of the Time Patrol, and GT. The numbers do not say which is
@@ -254,6 +265,51 @@ impl SelectArt {
         (self.faces.get(&own).copied())
             .or_else(|| find(&own))
             .or_else(|| find(&format!("{code}_")))
+            .or_else(|| self.faces.get(code).copied())
+    }
+}
+
+/// An emblem of the titles in the shape of a character's small picture.
+fn emblem_face(texture: &RgbaImage, cell: [u32; 2], size: Option<[u32; 2]>) -> RgbaImage {
+    /// The emblems are in squares of this size.
+    const CELL: u32 = 192;
+    const BEHIND: [f32; 3] = [38.0, 66.0, 122.0];
+    let [width, height] = size.unwrap_or([128, 128]);
+    let side = width.min(height) as f32 * 0.86;
+    let mut pixels = Vec::new();
+    for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+        let from_middle = [
+            x as f32 + 0.5 - width as f32 / 2.0,
+            y as f32 + 0.5 - height as f32 / 2.0,
+        ];
+        let place = from_middle.map(|d| (d / side + 0.5) * CELL as f32);
+        // The mean of the pixels that fall on this one.
+        let step = CELL as f32 / side;
+        let mut sum = [0.0; 4];
+        for (i, j) in (0..4).flat_map(|i| (0..4).map(move |j| (i, j))) {
+            let at = |v: f32, i: i32| v + (i as f32 - 1.5) / 4.0 * step;
+            let [u, v] = [at(place[0], i), at(place[1], j)];
+            let inside = |v: f32| (0.0..CELL as f32).contains(&v);
+            if inside(u) && inside(v) {
+                let [u, v] = [u as u32 + cell[0] * CELL, v as u32 + cell[1] * CELL];
+                let at = 4 * (v * texture.width + u) as usize;
+                if let Some(pixel) = texture.mips[0].get(at..at + 4) {
+                    let alpha = f32::from(pixel[3]) / 255.0;
+                    for (sum, value) in sum.iter_mut().zip(&pixel[..3]) {
+                        *sum += f32::from(*value) * alpha / 16.0;
+                    }
+                    sum[3] += alpha / 16.0;
+                }
+            }
+        }
+        let alpha = sum[3];
+        pixels.extend((0..3).map(|i| (sum[i] + BEHIND[i] * (1.0 - alpha)).round() as u8));
+        pixels.push(255);
+    }
+    RgbaImage {
+        width,
+        height,
+        mips: vec![pixels],
     }
 }
 
@@ -338,8 +394,12 @@ fn shade_stages(movie: &mut Movie) {
     }];
 }
 
-/// A character in a costume.
+/// A character in a costume. A created character has the picture of its race.
 pub type Face = (String, u32);
+/// In the place of a character's code: the places that lead to the created
+/// characters, and back to the cast.
+pub const TO_CUSTOM: &str = "@custom";
+pub const TO_CAST: &str = "@cast";
 
 /// What the character screen shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -660,6 +720,15 @@ impl Screen {
             }
             _ => {}
         }
+        if let (SelectView::Characters(before), SelectView::Characters(view)) =
+            (&before, &self.view)
+            && before.faces != view.faces
+        {
+            // Another list has other pictures, without a slide.
+            self.shown_column = self.view.grid().1;
+            self.show_tiles(art);
+            return;
+        }
         let first = self.view.grid().1;
         if first != first_before {
             let (part, side) = if first < first_before {
@@ -899,6 +968,8 @@ pub struct SelectPass {
     /// Frames since the first screen came, and when the last step was.
     age: u32,
     seconds: Option<f32>,
+    /// Beside a page of a menu, and when it last moved.
+    side_chart: Option<(StatChart, f32)>,
 }
 
 /// What to draw over the background, from back to front.
@@ -924,6 +995,7 @@ impl SelectPass {
             title: Player::new(art.title.clone()),
             art,
             screen: None,
+            side_chart: None,
             wanted: None,
             age: 0,
             seconds: None,
@@ -951,6 +1023,33 @@ impl SelectPass {
 
     pub fn is_empty(&self) -> bool {
         self.wanted.is_none() && self.screen.is_none()
+    }
+
+    /// Shows a chart with these values beside a page, or none.
+    pub fn show_side_chart(&mut self, values: Option<ChartValues>, seconds: f32) {
+        let Some(values) = values else {
+            self.side_chart = None;
+            return;
+        };
+        let art = &self.art.chart;
+        let (chart, last) = (self.side_chart)
+            .get_or_insert_with(|| (StatChart::beside_pages(art.clone(), values), seconds));
+        chart.change(values);
+        let frames = ((seconds - *last) * FRAMES_PER_SECOND).round().max(0.0);
+        if frames >= 1.0 {
+            *last = seconds;
+        }
+        for _ in 0..(frames as u32).min(MOST_FRAMES) {
+            chart.step();
+        }
+    }
+
+    /// What there is to draw of it.
+    pub(crate) fn side_chart(&self, size: (u32, u32)) -> Option<Drawing> {
+        let (chart, _) = self.side_chart.as_ref()?;
+        let mut drawing = Drawing::default();
+        chart.draw(size, &mut drawing);
+        Some(drawing)
     }
 
     /// Brings the screen in line with what is wanted.

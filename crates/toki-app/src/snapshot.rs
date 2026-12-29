@@ -21,13 +21,17 @@ use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
 };
+use winit::keyboard::KeyCode;
 
+use crate::catalog::Catalog;
+use crate::characters::Characters;
+use crate::creator::Creator;
 use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::quick_match;
-use crate::select::{self, Fighter, SelectMenu};
+use crate::select::{self, Fighter, Roster, SelectMenu};
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
@@ -48,9 +52,12 @@ a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. Wit
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
+       toki-battle-snap <data.cpk> <out.png> --creator PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select and the options behind it, with presses as in --menu.
+--creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
+--menu, and q and e for LB and RB. TEXT in brackets is typed.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights, and
 FILE.excac:PRESET a created character. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
@@ -79,6 +86,8 @@ struct Options {
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
     modes: Vec<(Vec<Press>, u32)>,
+    /// The same for the menu for created characters, as they were typed.
+    creators: Vec<String>,
     /// The select screens of a quick match.
     is_quick: bool,
     /// The same for the character and stage select.
@@ -144,8 +153,15 @@ fn fighter(text: &str) -> Result<Fighter, Error> {
     Ok(Fighter::created(Arc::new(character), costume as usize))
 }
 
-/// Saves pictures of the select screens.
-fn picture_selects(o: &Options) -> Result<(), Error> {
+/// What the menus need: the renderer with their art, and what can be chosen.
+struct Menus {
+    renderer: Renderer,
+    roster: Arc<Roster>,
+    catalog: Option<Arc<Catalog>>,
+    previews: PreviewLoader,
+}
+
+fn open_menus(o: &Options) -> Result<Menus, Error> {
     let bundle = stage_loader::load_select_from_cpk(o.cpk.as_ref())?;
     let (width, height) = o.size;
     let mut renderer = pollster::block_on(Renderer::offscreen(width, height))?;
@@ -163,12 +179,91 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
         log::info!("Character shaders ready after {:.1?}", start.elapsed());
     }
     renderer.set_preview_lighting(bundle.lighting);
-    let mut previews = PreviewLoader::open(o.cpk.as_ref())?;
-    let roster = Arc::new(bundle.roster);
+    Ok(Menus {
+        renderer,
+        roster: Arc::new(bundle.roster),
+        catalog: bundle.catalog,
+        previews: PreviewLoader::open(o.cpk.as_ref())?,
+    })
+}
+
+fn save_picture(o: &Options, i: usize, picture: &[u8]) -> Result<(), Error> {
+    let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
+    let path = format!("{stem}_{i}.png");
+    std::fs::write(&path, png::encode(o.size.0, o.size.1, picture))?;
+    log::info!("wrote {path}");
+    Ok(())
+}
+
+/// Saves pictures of the menu for created characters.
+fn picture_creators(o: &Options) -> Result<(), Error> {
+    let Menus {
+        mut renderer,
+        catalog,
+        mut previews,
+        ..
+    } = open_menus(o)?;
+    let catalog = catalog.ok_or("no created characters")?;
+    let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
+    let mut seconds = 0.0;
+    let mut run = |renderer: &mut Renderer, page: Option<Page>, frames: u32| {
+        for _ in 0..=frames {
+            renderer.set_menu(page.clone(), seconds);
+            seconds += 1.0 / 60.0;
+        }
+    };
+    for (i, presses) in o.creators.iter().enumerate() {
+        let mut creator = Creator::new(catalog.clone(), Characters::of_player());
+        renderer.set_preview(None);
+        run(&mut renderer, None, SETTLED);
+        let mut is_typed = false;
+        for letter in presses.chars() {
+            run(&mut renderer, Some(creator.view()), SETTLED);
+            match letter {
+                '[' | ']' => is_typed = letter == '[',
+                _ if is_typed => {
+                    creator.press_key(KeyCode::F24, false, Some(&letter.to_string()));
+                }
+                '-' => {}
+                'q' => creator.press_key(KeyCode::KeyQ, false, None),
+                'e' => creator.press_key(KeyCode::KeyE, false, None),
+                _ => {
+                    let press = menu_press(letter);
+                    creator.press(press.ok_or(format!("{letter} is not a press"))?);
+                }
+            }
+        }
+        if let Some(fighter) = creator.fighter() {
+            let preview = previews.load(fighter.clone())?;
+            renderer.set_preview(Some((&preview.asset, preview.beside_creator())));
+        }
+        renderer.look_at_face(creator.is_on_face());
+        // The camera takes some frames to get there.
+        for _ in 0..12 {
+            run(&mut renderer, Some(creator.view()), 6);
+            renderer.render_picture(&world, &camera, 0)?;
+        }
+        let picture = renderer.render_picture(&world, &camera, 0)?;
+        save_picture(o, i, &picture)?;
+    }
+    Ok(())
+}
+
+/// Saves pictures of the select screens.
+fn picture_selects(o: &Options) -> Result<(), Error> {
+    let Menus {
+        mut renderer,
+        roster,
+        catalog,
+        mut previews,
+    } = open_menus(o)?;
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.selects.iter().enumerate() {
         let mut menu = SelectMenu::new(roster.clone());
+        if let Some(catalog) = &catalog {
+            menu.set_custom(catalog.roster(&Characters::of_player().load()));
+        }
         menu.reopen(!o.is_quick);
         renderer.set_preview(None);
         let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
@@ -206,10 +301,7 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
             log::info!("{fighter:?} read after {read:.1?}, ready after {ready:.1?}");
         }
         let picture = renderer.render_picture(&world, &camera, 0)?;
-        let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
-        let path = format!("{stem}_{i}.png");
-        std::fs::write(&path, png::encode(width, height, &picture))?;
-        log::info!("wrote {path}");
+        save_picture(o, i, &picture)?;
     }
     Ok(())
 }
@@ -253,10 +345,7 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
         }
         run(Some(view(&menu, &options)), *frames);
         let picture = renderer.render_picture(&world, &camera, 0)?;
-        let stem = o.out.strip_suffix(".png").unwrap_or(&o.out);
-        let path = format!("{stem}_{i}.png");
-        std::fs::write(&path, png::encode(width, height, &picture))?;
-        log::info!("wrote {path}");
+        save_picture(o, i, &picture)?;
     }
     Ok(())
 }
@@ -308,6 +397,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
+        creators: Vec::new(),
         is_quick: false,
         selects: Vec::new(),
     };
@@ -343,6 +433,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, menu_press);
                 o.modes = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
+            "--creator" => o.creators = value.split(',').map(str::to_owned).collect(),
             "--select" | "--quick" => {
                 o.is_quick = arg == "--quick";
                 let menu = |text| presses(text, select_press);
@@ -355,7 +446,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     }
     o.view = eye.zip(look);
     [o.cpk, o.out] = files.try_into().map_err(|_| USAGE)?;
-    let has_pictures = !(o.ticks.is_empty() && o.selects.is_empty() && o.modes.is_empty());
+    let menus = [
+        o.selects.is_empty(),
+        o.modes.is_empty(),
+        o.creators.is_empty(),
+    ];
+    let has_pictures = !(o.ticks.is_empty() && menus == [true; 3]);
     if !has_pictures || o.view.is_none() && (eye.is_some() || look.is_some()) {
         return Err(USAGE.into());
     }
@@ -478,6 +574,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     if !o.modes.is_empty() {
         return picture_modes(&o);
+    }
+    if !o.creators.is_empty() {
+        return picture_creators(&o);
     }
     let mut o = o;
     if let Some(player) = o.fighters.first_mut() {

@@ -254,11 +254,9 @@ impl GaugeArt {
         image.mips.truncate(1);
         let (pixels, _) = image.mips[0].as_chunks_mut::<4>();
         for (i, pixel) in pixels.iter_mut().enumerate() {
-            let (x, y) = (i as u32 % image.width, i as u32 / image.width);
-            let x = x * mask.width / image.width;
-            let y = y * mask.height / image.height;
-            let shape = mask.mips[0][((y * mask.width + x) * 4) as usize];
-            pixel[3] = (f32::from(pixel[3]) * f32::from(shape) / 255.0).round() as u8;
+            let place = (i as u32 % image.width, i as u32 / image.width);
+            let shape = shape_at(mask, place, (image.width, image.height));
+            pixel[3] = (f32::from(pixel[3]) * shape / 255.0).round() as u8;
         }
         self.portraits.insert((fighter, form), self.textures.len());
         self.textures.push(image);
@@ -268,7 +266,8 @@ impl GaugeArt {
     /// them: that of its costume, and those that it has for its
     /// transformations, `forms`.
     ///
-    /// Created characters have no picture: the game renders them instead.
+    /// Created characters have no picture: the game renders them instead, see
+    /// `portrait.rs`.
     pub fn read_portrait(
         &mut self,
         fighter: u32,
@@ -297,6 +296,21 @@ impl GaugeArt {
     pub fn texture_sizes(&self) -> Vec<[u32; 2]> {
         self.textures.iter().map(|t| [t.width, t.height]).collect()
     }
+}
+
+/// The mask at a pixel of a picture of `size` pixels, which can be larger.
+fn shape_at(mask: &RgbaImage, (x, y): (u32, u32), (width, height): (u32, u32)) -> f32 {
+    let near = |at: u32, of: u32, count: u32| {
+        let at = (at as f32 + 0.5) * count as f32 / of as f32 - 0.5;
+        let first = at.floor().max(0.0);
+        let next = (first as u32 + 1).min(count - 1);
+        (first as u32, next, (at - first).clamp(0.0, 1.0))
+    };
+    let (left, right, x) = near(x, width, mask.width);
+    let (top, bottom, y) = near(y, height, mask.height);
+    let at = |x: u32, y: u32| f32::from(mask.mips[0][((y * mask.width + x) * 4) as usize]);
+    let row = |y: u32| at(left, y) * (1.0 - x) + at(right, y) * x;
+    row(top) * (1.0 - y) + row(bottom) * y
 }
 
 /// What the bars show of a fighter.

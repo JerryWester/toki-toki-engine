@@ -6,6 +6,7 @@
 //! was heard already is remembered, so nothing plays twice.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::aur::aura_type;
@@ -15,6 +16,7 @@ use toki_formats::collision::layer;
 use toki_sim::mob_action::{MobAction, Trigger};
 use toki_sim::{BattleWorld, Fighter, MobStateId, ShotSound, SoundCue};
 
+use crate::bank::Bank;
 use crate::lips::MouthMix;
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
@@ -246,6 +248,17 @@ impl BattleSound {
             let how = MenuCue { category: None };
             self.player.play_in_menu(bank, cue, how);
         }
+    }
+
+    /// A voice of created characters is tried out. It cuts off the last one.
+    pub fn play_voice(&mut self, bank: &Arc<Bank>, cue: u32) {
+        if let Some(last) = self.voice_sample.take() {
+            last.stop(0.0);
+        }
+        let how = MenuCue {
+            category: Some(category::STORY_VOICE),
+        };
+        self.voice_sample = Some(self.player.play_in_menu(bank, cue, how));
     }
 
     /// How the mouths of the fighters are at the last tick, by

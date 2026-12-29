@@ -293,6 +293,45 @@ pub fn stat_chart(
     costume: i32,
     level: u32,
 ) -> Result<Option<[i32; 6]>> {
+    let Some(spec) = costume_spec(psc, chara, costume)? else {
+        return Ok(None);
+    };
+    let soul = u16::try_from(i32_at(psc, spec + 0xB8)?).ok();
+    let files = [psc, lcp, setting, super_souls];
+    chart(files, spec, level, soul, &CharaStats::ZERO).map(Some)
+}
+
+/// The chart of a created character. `extra` is as for [`avatar_stats`]. That
+/// the game adds it up the same way is a guess.
+pub fn avatar_chart(
+    files: [&[u8]; 4],
+    chara: i32,
+    body: i32,
+    level: u32,
+    extra: &CharaStats,
+    super_soul: Option<u16>,
+) -> Result<Option<[i32; 6]>> {
+    let spec = costume_spec(files[0], chara, body)?;
+    spec.map(|spec| chart(files, spec, level, super_soul, extra))
+        .transpose()
+}
+
+/// Of the values that start at `spec`.
+fn chart(
+    [psc, lcp, setting, super_souls]: [&[u8]; 4],
+    spec: usize,
+    level: u32,
+    super_soul: Option<u16>,
+    extra: &CharaStats,
+) -> Result<[i32; 6]> {
+    let extra = [
+        extra.health,
+        extra.ki,
+        extra.stamina,
+        extra.attack.basic_melee,
+        extra.attack.strike_super,
+        extra.attack.ki_blast_super,
+    ];
     /// How much of the ki and stamina is left out: every fighter has it.
     const LEFT_OUT: [f32; 6] = [0.0, 200.0, 200.0, 0.0, 0.0, 0.0];
     const END: f32 = 200.0;
@@ -309,20 +348,15 @@ pub fn stat_chart(
     let of_level = level_values(lcp, level)?;
     BattleSetting::parse(setting)?;
     let ends: [f32; 6] = f32s_at(setting, 0x20)?;
-    let Some(spec) = costume_spec(psc, chara, costume)? else {
-        return Ok(None);
-    };
-    let soul = match u16::try_from(i32_at(psc, spec + 0xB8)?) {
-        Ok(item) => find_super_soul(super_souls, item)?,
-        Err(_) => None,
-    };
+    let soul = super_soul.map(|item| find_super_soul(super_souls, item));
+    let soul = soul.transpose()?.flatten();
     let mut values = [0; 6];
     for (i, (rate, bonus, value)) in PARTS.into_iter().enumerate() {
         let bonus = soul.map_or(Ok(0.0), |at| f32_at(super_souls, at + bonus))?;
-        let sum = (f32_at(psc, spec + rate)? + 1.0 + bonus) * of_level[value];
+        let sum = (f32_at(psc, spec + rate)? + 1.0 + extra[i] + bonus) * of_level[value];
         values[i] = ((sum - LEFT_OUT[i]) / (ends[i] - LEFT_OUT[i]) * END) as i32;
     }
-    Ok(Some(values))
+    Ok(values)
 }
 
 /// The costumes that have values of their own.

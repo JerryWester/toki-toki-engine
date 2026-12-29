@@ -21,6 +21,8 @@ pub mod menu;
 mod menu_motion;
 pub mod movie;
 pub mod options;
+#[cfg(not(target_arch = "wasm32"))]
+mod portrait;
 pub mod post;
 mod preview;
 pub mod reflection;
@@ -631,6 +633,13 @@ impl Renderer {
     /// clock that also runs while the battle is paused, for the menu's motion.
     pub fn set_menu(&mut self, menu: Option<Page>, seconds: f32) {
         self.menu_pass.show(menu.as_ref(), seconds);
+        if let Some(select) = &mut self.select {
+            let chart = match &menu {
+                Some(Page::Options(options)) => options.chart,
+                _ => None,
+            };
+            select.show_side_chart(chart, seconds);
+        }
         self.menu = menu;
     }
 
@@ -674,8 +683,32 @@ impl Renderer {
                 self.game_shaders.as_mut(),
                 asset,
                 camera,
+                false,
             ),
             None => preview.hide(),
+        }
+    }
+
+    /// Shows this character in the place of the last one, which goes on as if
+    /// it was the same.
+    pub fn change_preview(&mut self, asset: &CharaAsset, camera: MenuCamera) {
+        if let Some(preview) = &mut self.preview {
+            preview.show(
+                &self.device,
+                &self.queue,
+                &self.chara_pipeline,
+                self.game_shaders.as_mut(),
+                asset,
+                camera,
+                true,
+            );
+        }
+    }
+
+    /// Whether the camera shows that character's face from near.
+    pub fn look_at_face(&mut self, is_on_face: bool) {
+        if let Some(preview) = &mut self.preview {
+            preview.look_at_face(is_on_face);
         }
     }
 
@@ -842,42 +875,7 @@ impl Renderer {
         });
         self.draw(&picture, world, camera, player, LoadingTime::default());
 
-        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("picture-readback"),
-            size: u64::from(row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.copy_texture_to_buffer(
-            picture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: None,
-                },
-            },
-            size,
-        );
-        self.queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())?;
-        let data = readback
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|e| e.to_string())?;
-        Ok(data
-            .chunks(row as usize)
-            .flat_map(|line| &line[..width as usize * 4])
-            .copied()
-            .collect())
+        read_texture(&self.device, &self.queue, &picture)
     }
 
     /// Draws a frame to `view` and moves the effects on.
@@ -1390,7 +1388,36 @@ impl Renderer {
             ..Default::default()
         });
         let (device, queue) = (&self.device, &self.queue);
-        for layer in self.menu_pass.layers(size, width) {
+        let has_character =
+            matches!(&self.menu, Some(Page::Options(options)) if options.has_character());
+        for (i, layer) in (self.menu_pass.layers(size, width).into_iter()).enumerate() {
+            if i == 1
+                && has_character
+                && let Some(preview) = &mut self.preview
+            {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("menu-character-encoder"),
+                });
+                let tools = preview::Tools {
+                    device,
+                    queue,
+                    charas: &self.chara_pipeline,
+                    shadow: &self.shadow,
+                    post: &mut self.post,
+                    depth: &self.depth_view,
+                    depth_only: &self.depth_only_view,
+                    camera_buffer: &self.camera_buffer,
+                    camera_bind_group: &self.camera_bind_group,
+                };
+                preview.draw(tools, &mut encoder, &view, size, self.menu_pass.seconds());
+                if let Some(select) = &mut self.select
+                    && let Some(chart) = select.side_chart(size)
+                {
+                    select.draw(device, queue, &mut encoder, &view, size, &chart);
+                    (self.hud).draw(device, queue, &mut encoder, &view, size, &chart.text);
+                }
+                queue.submit([encoder.finish()]);
+            }
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("menu-encoder"),
             });
@@ -1449,6 +1476,50 @@ pub fn begin_main_pass<'e>(
         occlusion_query_set: None,
         multiview_mask: None,
     })
+}
+
+/// Reads a texture with 4 bytes a pixel, row by row. This waits for the graphics card.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u8>, String> {
+    let (width, height) = (texture.width(), texture.height());
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("picture-readback"),
+        size: u64::from(row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| e.to_string())?;
+    let data = readback
+        .slice(..)
+        .get_mapped_range()
+        .map_err(|e| e.to_string())?;
+    Ok(data
+        .chunks(row as usize)
+        .flat_map(|line| &line[..width as usize * 4])
+        .copied()
+        .collect())
 }
 
 fn create_depth_views(

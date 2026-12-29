@@ -52,6 +52,7 @@ pub mod music_list;
 pub mod nav;
 pub mod owned_dlc;
 pub mod png;
+pub mod portrait;
 pub mod power_up;
 pub mod sds;
 pub mod shader_archive;
