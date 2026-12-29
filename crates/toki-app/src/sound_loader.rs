@@ -69,7 +69,11 @@ pub async fn load(
     let all = characters.iter().flat_map(|(id, chara)| {
         let forms = chara.form_charas.iter();
         let forms = forms.map(move |(stage, form)| (id, Some(*stage), form));
-        std::iter::once((id, None, chara)).chain(forms)
+        // The same character with other skills.
+        let changed = (!chara.form_skills.is_empty()).then_some((id, Some(0), chara));
+        std::iter::once((id, None, chara))
+            .chain(forms)
+            .chain(changed)
     });
     let fighters: Vec<Contestant> = all
         .map(|(id, form, c)| Contestant {
@@ -84,7 +88,10 @@ pub async fn load(
                 .find(|(fighter, _)| fighter == id)
                 .map(|(_, created)| &created.voice[..]),
             skills: std::array::from_fn(|i| {
-                let def = &c.skills[i].as_ref()?.def;
+                let changes = c.form_skills.iter().filter(|_| form.is_some());
+                let change = changes.clone().find(|(slot, _)| *slot == i);
+                let skill = change.map_or(&c.skills[i], |(_, skill)| skill);
+                let def = &skill.as_ref()?.def;
                 Some((&def.spec, def.kind_folder()))
             }),
         })

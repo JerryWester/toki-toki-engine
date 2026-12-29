@@ -31,6 +31,7 @@ use toki_sim::{BattleCamera, BattleWorld, FIGHTER_HALF_HEIGHT, FlickAssist, PadL
 
 use crate::archive::{Archive, in_parallel};
 use crate::select::Fighter;
+use crate::skill_triggers::{self, Triggers};
 use crate::stage_loader::{self, BattleBundle, CameraFiles, Created, SkillList};
 use crate::{FighterFiles, shader_store};
 
@@ -43,7 +44,6 @@ const FOE_ID: u32 = 1;
 /// How long a skill has to be selected before it is loaded, in seconds. Those
 /// that are only passed by don't matter.
 const PAUSE: f32 = 0.15;
-/// Metres between the fighters.
 /// A tick of the battle, in seconds, and how many run at most in a frame.
 const TICK: f32 = 1.0 / 60.0;
 const MOST_TICKS: u32 = 4;
@@ -106,6 +106,9 @@ pub struct DemonstrationLoader {
     user: Option<User>,
     /// The packages that were handed over last.
     uploaded: HashSet<PackageKey>,
+    /// Read once a skill needs them.
+    triggers: Option<Triggers>,
+    cpk_path: PathBuf,
 }
 
 impl DemonstrationLoader {
@@ -181,6 +184,8 @@ impl DemonstrationLoader {
             uploaded: scene_packages.clone(),
             scene_packages,
             user: None,
+            triggers: None,
+            cpk_path: cpk_path.to_owned(),
             models,
             cpk,
         })
@@ -220,9 +225,51 @@ impl DemonstrationLoader {
             skilled = read(ids)?;
         }
 
+        let camera = self.camera.as_ref();
+        let files = FighterFiles {
+            camera,
+            created: user.created.as_ref(),
+            power_ups: self.power_ups.as_ref(),
+        };
+        let battle = |skilled: &CharaAsset| {
+            let mut world = user.world.clone();
+            let fighter = &mut world.fighters[USER_ID as usize];
+            let mut bcm = (**fighter.command.bcm()).clone();
+            crate::add_skill_commands(&mut bcm, skilled);
+            let mut bac = (**fighter.mob_action.bac()).clone();
+            crate::add_skill_actions(&mut bac, skilled);
+            fighter.set_bcm(Arc::new(bcm));
+            fighter.set_bac(Arc::new(bac));
+            crate::set_up_forms(fighter, skilled, files);
+            world
+        };
+        // With another skill that sets off its shots, if there is one.
+        let triggers = match (&skilled.skills[wish.slot], &wish.user.created) {
+            (Some(skill), Some(character)) => {
+                let (skills, path) = (&self.skills.list, &self.cpk_path);
+                let read = || Triggers::read(cpk, skills, &stage_loader::owned_dlc(path));
+                let race = character.race;
+                skill_triggers::of(wish.slot, skill, race, &mut self.triggers, read)
+            }
+            _ => Vec::new(),
+        };
+        let triggered = triggers.into_iter().find_map(|(slot, id)| {
+            let mut ids = ids;
+            if ids[slot] != -1 {
+                return None;
+            }
+            ids[slot] = id;
+            let skilled = read(ids).ok()?;
+            let play = Play::find_triggered(&battle(&skilled), wish.slot, slot, &start)?;
+            Some((skilled, play))
+        });
+        let (skilled, play) = triggered.unwrap_or_else(|| {
+            let play = Play::find(&battle(&skilled), wish.slot, &commands, &start);
+            (skilled, play)
+        });
+
         let shown = [(USER_ID, skilled)];
-        let (ers, camera) = (self.ers.as_ref(), self.camera.as_ref());
-        let vfx = stage_loader::collect_vfx_targets(ers, None, &shown, camera);
+        let vfx = stage_loader::collect_vfx_targets(self.ers.as_ref(), None, &shown, camera);
         let [(_, skilled)] = shown;
         let mut needed = self.scene_packages.clone();
         needed.extend(vfx.packages.iter().map(|(key, _)| *key));
@@ -231,22 +278,6 @@ impl DemonstrationLoader {
         let packages = in_parallel(&new, |(key, path)| {
             stage_loader::load_vfx_package(cpk, *key, path)
         });
-
-        let mut world = user.world.clone();
-        let fighter = &mut world.fighters[USER_ID as usize];
-        let mut bcm = (**fighter.command.bcm()).clone();
-        crate::add_skill_commands(&mut bcm, &skilled);
-        let mut bac = (**fighter.mob_action.bac()).clone();
-        crate::add_skill_actions(&mut bac, &skilled);
-        fighter.set_bcm(Arc::new(bcm));
-        fighter.set_bac(Arc::new(bac));
-        let files = FighterFiles {
-            camera,
-            created: user.created.as_ref(),
-            power_ups: self.power_ups.as_ref(),
-        };
-        crate::set_up_forms(fighter, &skilled, files);
-        let play = Play::find(&world, wish.slot, &commands, &start);
 
         self.uploaded.clone_from(&needed);
         Ok(Loaded {
@@ -322,6 +353,9 @@ pub struct Play {
     /// one has.
     answer: Option<Answer>,
     waiting: u32,
+    /// The slot of the skill that sets off the shots of the first one, and for
+    /// how many ticks it could have been used.
+    trigger: Option<(usize, u32)>,
     view: SideView,
 }
 
@@ -463,6 +497,49 @@ impl Play {
         hits.or(catches).unwrap_or(first)
     }
 
+    /// Tries to use the skill in `trigger` once the first one's shots are under
+    /// way. This is a way that does more damage with these than without it.
+    fn find_triggered(
+        world: &BattleWorld,
+        slot: usize,
+        trigger: usize,
+        start: &Start,
+    ) -> Option<Self> {
+        TRIGGERED.iter().enumerate().find_map(|(number, way)| {
+            let mut play = Self::new(world.clone(), slot, *way, start);
+            play.way = FIRST_TRIGGERED + number;
+            let without = play.clone().shot_damage();
+            play.trigger = Some((trigger, 0));
+            (play.clone().shot_damage() > without).then_some(play)
+        })
+    }
+
+    /// Damage of the skill's own hits until nothing happens any more.
+    fn shot_damage(&mut self) -> f32 {
+        let (mut idle, mut damage) = (0, 0.0);
+        for _ in 0..LONGEST {
+            self.tick();
+            let hits = self.world.resolved_hits.iter();
+            let own = hits.filter(|h| {
+                h.victim == FOE_ID as usize && h.skill_slot == self.slot as i32 && !h.guarded
+            });
+            damage += own.map(|h| h.damage).sum::<f32>();
+            idle = if self.is_busy() { 0 } else { idle + 1 };
+            if idle > IDLE {
+                break;
+            }
+        }
+        damage
+    }
+
+    /// Whether something still goes on.
+    fn is_busy(&self) -> bool {
+        self.transforming.is_some()
+            || self.at.0 < self.script.len()
+            || self.world.fighters[USER_ID as usize].mob_action.is_active()
+            || !self.world.shots.is_empty()
+    }
+
     /// Runs the battle until the skill hits the opponent, or nothing happens
     /// any more.
     fn outcome(&mut self) -> Outcome {
@@ -481,11 +558,7 @@ impl Play {
                 || is_using && hits.any(|h| h.victim == USER_ID as usize && h.guarded)
                 || self.world.shots.iter().any(|shot| shot.is_absorbed());
             counters = user.is_countering();
-            let is_busy = self.transforming.is_some()
-                || self.at.0 < self.script.len()
-                || user.mob_action.is_active()
-                || !self.world.shots.is_empty();
-            idle = if is_busy { 0 } else { idle + 1 };
+            idle = if self.is_busy() { 0 } else { idle + 1 };
             if idle > IDLE {
                 break;
             }
@@ -542,6 +615,7 @@ impl Play {
             slot,
             answer: None,
             waiting: 0,
+            trigger: None,
             world,
         }
     }
@@ -576,13 +650,38 @@ impl Play {
                 self.waiting = answer.map_or(0, |_| self.waiting + 1);
                 let is_pressed = self.waiting % (PRESSED + RELEASED) >= RELEASED;
                 let buttons = answer.filter(|_| is_pressed).map_or(0, |a| a.buttons);
-                self.world.step(&[PlayerInput {
+                let input = PlayerInput {
                     buttons,
                     ..Default::default()
-                }]);
+                };
+                let input = self.pull_trigger().unwrap_or(input);
+                self.world.step(&[input]);
             }
         }
         self.view.follow(&self.world);
+    }
+
+    /// Presses the buttons of the skill that sets off the shots, from when the
+    /// user can move again until it begins.
+    fn pull_trigger(&mut self) -> Option<PlayerInput> {
+        let (slot, ticks) = self.trigger?;
+        let user = &self.world.fighters[USER_ID as usize];
+        let running = user.mob_action.active_skill_slot();
+        let is_running = user.mob_action.is_active();
+        if is_running && running == slot as i32 {
+            self.trigger = None;
+            return None;
+        }
+        let first = self.slot as i32;
+        let has_shots = (self.world.shots.iter())
+            .any(|shot| shot.owner == USER_ID as usize && shot.skill_slot == first);
+        if !has_shots || is_running && running == first {
+            return None;
+        }
+        self.trigger = Some((slot, ticks + 1));
+        let step = script::parse(&format!("1:{}", BUTTONS[slot])).expect("a right script");
+        let is_pressed = ticks % (PRESSED + RELEASED) < PRESSED;
+        is_pressed.then_some(step[0].input)
     }
 
     /// Uses the awoken skill, and waits until the user can move again.
@@ -630,6 +729,16 @@ type Way = (f32, &'static str);
 
 /// The ways to use a skill that waits for an [`Answer`].
 const ANSWERED: [Way; 2] = [(6.0, "25 8:SKILL"), (2.0, "25 8:SKILL")];
+
+/// The ways to use a skill whose shots another skill sets off, and the number
+/// of the first.
+const TRIGGERED: [Way; 4] = [
+    (6.0, "25 8:SKILL"),
+    (12.0, "25 8:SKILL"),
+    (2.0, "25 8:SKILL"),
+    (20.0, "25 8:SKILL"),
+];
+const FIRST_TRIGGERED: usize = 100;
 
 /// The ways to use a skill.
 const WAYS: [Way; 10] = [

@@ -458,6 +458,15 @@ pub struct ShotHit {
     pub bank: Arc<ShotBank>,
     /// Attack value of its fighter when it started.
     pub attack: f32,
+    /// `BsaHit::power` of the item that hit.
+    pub power: i16,
+}
+
+impl HitResult {
+    /// From a basic attack or a ki blast, not from another skill.
+    pub(crate) fn is_basic(&self) -> bool {
+        !(0..=6).contains(&self.skill_slot) && self.skill_slot != 8
+    }
 }
 
 /// One volume of a fighter's body: a capsule, or a sphere if `a == b`.
@@ -588,6 +597,14 @@ impl Fighter {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
     }
 
+    /// How much higher than its feet the body is drawn, with all its bones
+    /// (`Chara::CalcBodyHeight`, 0x140287300). Shared clips place the pelvis
+    /// for a body of the usual size, so a taller one would sink into the ground
+    /// and a smaller one float.
+    pub fn raise(&self) -> f32 {
+        (self.reach - 1.0) * self.mob_action.pelvis_height()
+    }
+
     /// The body's axes in the world: yaw and pitch included (`sub_140096150`).
     pub(crate) fn orientation(&self) -> Mat3 {
         Mat3::from_cols(
@@ -608,7 +625,7 @@ impl Fighter {
                     * Mat3::from_quat(math::axis_angle(Vec3::Z, self.lean));
                 let bone = Mat3::from_quat(t.rot_quat().normalize());
                 (
-                    self.feet() + stand * t.pos_vec3(),
+                    self.feet() + Vec3::Y * self.raise() + stand * t.pos_vec3(),
                     stand * bone * Mat3::from_diagonal(t.scale_vec3()),
                 )
             }
@@ -845,6 +862,7 @@ impl BattleWorld {
                         id: shot.id,
                         bank: Arc::clone(&shot.bank),
                         attack: shot.attack,
+                        power: item.power,
                     }),
                 });
             }
@@ -1078,10 +1096,12 @@ impl Checksum for HitResult {
             id: _,
             bank,
             attack,
+            power,
         }) = shot
         {
             bank.checksum(h);
             attack.checksum(h);
+            power.checksum(h);
         }
     }
 }

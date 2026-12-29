@@ -22,6 +22,39 @@ use crate::lighting::SceneLighting;
 /// so it does not have to follow the window.
 const SIZE: (u32, u32) = (1920, 1080);
 
+/// How large the reflection image is, and its colour where nothing is mirrored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MirrorImage {
+    pub size: (u32, u32),
+    pub clear: wgpu::Color,
+}
+
+impl Default for MirrorImage {
+    fn default() -> Self {
+        Self {
+            size: SIZE,
+            clear: wgpu::Color::BLACK,
+        }
+    }
+}
+
+impl MirrorImage {
+    /// The game's: a quarter of the screen's width and height, cleared to
+    /// `#404040` (canvas "Reflect" and task "Reflect Mask" of `render_pass_x64`).
+    pub fn game(screen: (u32, u32)) -> Self {
+        let gray = 64.0 / 255.0;
+        Self {
+            size: ((screen.0 / 4).max(1), (screen.1 / 4).max(1)),
+            clear: wgpu::Color {
+                r: gray,
+                g: gray,
+                b: gray,
+                a: 1.0,
+            },
+        }
+    }
+}
+
 /// The reflection image, and the camera it is drawn with. Clones share both.
 #[derive(Clone)]
 pub struct ReflectionMap {
@@ -31,6 +64,7 @@ pub struct ReflectionMap {
     camera: wgpu::Buffer,
     depth: wgpu::TextureView,
     has_stencil: bool,
+    clear: wgpu::Color,
 }
 
 impl ReflectionMap {
@@ -39,14 +73,15 @@ impl ReflectionMap {
         camera_bgl: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
+        image: MirrorImage,
     ) -> Self {
         let target = |label, format, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d {
-                        width: SIZE.0,
-                        height: SIZE.1,
+                        width: image.size.0,
+                        height: image.size.1,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -91,6 +126,7 @@ impl ReflectionMap {
                 }],
             }),
             camera,
+            clear: image.clear,
             has_stencil: depth_format.has_stencil_aspect(),
         }
     }
@@ -114,7 +150,7 @@ impl ReflectionMap {
                 view: &self.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: wgpu::LoadOp::Clear(self.clear),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,

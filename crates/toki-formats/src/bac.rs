@@ -272,8 +272,8 @@ pub struct BacProjectile {
     /// Body slot the shot starts at.
     pub bone: u16,
     /// Where the shot starts: 0, 2 and 3 at the fighter's bone, 1 at the
-    /// target's, 4 where the target will be, 5 and 6 like 0 and 4 with the
-    /// offset turned to the way there.
+    /// target's, 4 where the target will be, 5 at the feet of the target and 6
+    /// where it will be, both with the offset turned to the way there.
     pub position_mode: u8,
     /// 0 the way of the bone, 1 at the target, 3 the way of the fighter turned
     /// by [`Self::angles`].
@@ -363,6 +363,8 @@ pub mod camera_flags {
     pub const CUT_AT_END: u16 = 0x2;
     /// Shows the target instead.
     pub const AT_TARGET: u16 = 0x4;
+    /// A recorded camera is not fitted to the fighter's size.
+    pub const MOVE_ONLY: u16 = 0x8;
     /// Shakes and views run only while the player turns the camera.
     pub const WAIT_FOR_INPUT: u16 = 0x20;
     /// Only in a combo of ten hits or more.

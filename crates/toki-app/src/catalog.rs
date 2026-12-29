@@ -37,7 +37,7 @@ pub struct Entry {
 
 /// The first slot of each kind of skill, by the kind of its item, and the first
 /// id of that kind.
-const SKILL_KINDS: [(usize, u16, i32); 4] = [
+pub const SKILL_KINDS: [(usize, u16, i32); 4] = [
     (0, 0, 0),
     (4, 1, 5000),
     (6, 2, 10000),

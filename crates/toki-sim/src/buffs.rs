@@ -584,9 +584,11 @@ mod tests {
 
     use super::*;
     use crate::damage::tests::{build_bdm, combat_world, write_sub};
-    use crate::mob_action::{BacSet, SkillInfo, slot};
+    use crate::hit::{BdmBank, HitResult, ShotHit};
+    use crate::mob_action::{BacSet, SkillInfo, functions, slot};
     use crate::mob_state::MobStateId;
     use crate::scenario::demo_bac;
+    use crate::shot::ShotBank;
     use crate::{BattleWorld, PlayerInput, Simulation};
 
     const POSE_K: i32 = 12;
@@ -927,6 +929,140 @@ mod tests {
         f.statuses = Default::default();
         f.change_state(MobStateId::Run);
         assert!(!f.dodges_blows());
+    }
+
+    /// The second fighter's actions have a dodge on.
+    fn dodging(func_type: u16, params: [f32; 5]) -> BattleWorld {
+        let mut w = world();
+        let mut set = BacSet::clone(w.fighters[1].mob_action.bac());
+        for file in set.slots.iter_mut().flatten() {
+            for entry in &mut file.entries {
+                entry
+                    .types
+                    .retain(|t| !matches!(t, BacTypeItems::Function(_)));
+                entry.types.push(BacTypeItems::Function(vec![BacFunction {
+                    hdr: BacItemHeader {
+                        start_time: 0,
+                        duration: 1000,
+                        unk04: 0,
+                        cond_flags: 0,
+                    },
+                    func_type,
+                    unk0a: 0,
+                    params,
+                }]));
+            }
+        }
+        w.fighters[1].set_bac(Arc::new(set));
+        wait(&mut w, 2);
+        w
+    }
+
+    /// The first fighter attacks. The states of the second one afterwards.
+    fn attacked(w: &mut BattleWorld, attack: i32) -> Vec<MobStateId> {
+        w.fighters[0].enter_skill(attack, &Default::default());
+        let mut states = Vec::new();
+        for _ in 0..90 {
+            wait(w, 1);
+            states.push(w.fighters[1].state.id);
+        }
+        states
+    }
+
+    #[test]
+    fn ultra_instinct_dodges_basic_attacks_for_stamina() {
+        let mut w = dodging(functions::DODGE_IN_FORM, [100.0, 100.0, 30.0, 0.0, 0.0]);
+        let health = w.fighters[1].health;
+        // Not in another form.
+        assert!(w.fighters[1].ready_dodge().is_none());
+        w.fighters[1].start_form(30, 0, None, 0);
+        wait(&mut w, 1);
+        let dodge = w.fighters[1].ready_dodge().unwrap();
+        assert_eq!(
+            (dodge.state, dodge.stamina),
+            (MobStateId::SwayAvater, 100.0)
+        );
+        // Statuses get in the way.
+        let f = &mut w.fighters[1];
+        f.poison();
+        assert!(f.ready_dodge().is_none());
+        f.statuses = Default::default();
+        assert!(f.ready_dodge().is_some());
+
+        let stamina = w.fighters[1].stamina;
+        w.fighters[0].enter_skill(HIT, &Default::default());
+        while w.fighters[1].state.id != MobStateId::SwayAvater {
+            wait(&mut w, 1);
+            assert_eq!(w.fighters[1].health, health);
+        }
+        assert_eq!(w.fighters[1].stamina, stamina - 100.0);
+    }
+
+    #[test]
+    fn a_dodge_with_the_last_stamina_breaks_the_guard() {
+        let mut w = dodging(functions::DODGE, [100.0, 0.0, 0.0, 0.0, 0.0]);
+        w.fighters[1].stamina = 40.0;
+        let health = w.fighters[1].health;
+        let states = attacked(&mut w, HIT);
+        let first = states.iter().position(|s| *s == MobStateId::SwayGks);
+        let broken = states.iter().position(|s| *s == MobStateId::GuardBreak);
+        assert!(first.unwrap() < broken.unwrap());
+        assert_eq!(w.fighters[1].health, health);
+        assert!(w.fighters[1].ready_dodge().is_none());
+    }
+
+    #[test]
+    fn a_dodge_can_need_low_health() {
+        let mut w = dodging(functions::DODGE_LOW_HEALTH, [75.0, 50.0, 0.0, 0.0, 0.0]);
+        assert!(w.fighters[1].ready_dodge().is_none());
+        w.fighters[1].health = w.fighters[1].max_health * 0.5;
+        let dodge = w.fighters[1].ready_dodge().unwrap();
+        assert_eq!((dodge.state, dodge.stamina), (MobStateId::SwayFok, 75.0));
+    }
+
+    #[test]
+    fn skills_and_strong_shots_are_not_dodged() {
+        let mut w = dodging(functions::DODGE, [100.0, 0.0, 0.0, 0.0, 0.0]);
+        w.fighters[0].enter_skill(HIT, &Default::default());
+        while w.hits.is_empty() {
+            wait(&mut w, 1);
+        }
+        let blow = w.hits[0].clone();
+        w.fighters[1].change_state(MobStateId::Fw);
+        wait(&mut w, 1);
+        let dodges = |skill_slot, power: Option<i16>| {
+            let mut w = w.clone();
+            let shot = power.map(|power| ShotHit {
+                id: 1,
+                bank: Arc::new(ShotBank {
+                    category: 0,
+                    number: 0,
+                    skill_id: 0,
+                    bsa: Default::default(),
+                    bdm: w.fighters[0].mob_action.bac().chara_bdm.clone(),
+                }),
+                attack: 100.0,
+                power,
+            });
+            let bank = if shot.is_some() {
+                BdmBank::Shot
+            } else {
+                blow.bank
+            };
+            w.hits = vec![HitResult {
+                skill_slot,
+                shot,
+                bank,
+                ..blow.clone()
+            }];
+            w.resolve_hits();
+            w.fighters[1].state.id == MobStateId::SwayGks
+        };
+        assert!(dodges(-1, None));
+        assert!(!dodges(0, None));
+        assert!(dodges(7, Some(0x5f)));
+        assert!(!dodges(7, Some(0x60)));
+        assert!(!dodges(4, Some(1)));
     }
 
     #[test]

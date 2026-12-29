@@ -728,7 +728,11 @@ impl Shot {
                 },
                 4 => self.add_predicted(world, offset),
                 5 => {
-                    self.base += self.bone_point(owner, Vec3::ZERO);
+                    // `MobStateUtil::GetTargetPos`.
+                    self.base = match world.lock_target_of(self.owner) {
+                        Some(target) => world.fighters[target].feet(),
+                        None => self.base + self.bone_point(owner, Vec3::ZERO),
+                    };
                     self.base += self.turned_offset(owner, offset);
                 }
                 6 => {
@@ -2502,6 +2506,24 @@ mod tests {
         until(&mut w, |w| w.shots[0].entry == demo_shot::BLAST);
         until(&mut w, |w| w.shots.is_empty());
         assert!(w.shot_events.contains(&ShotEvent::Over { shot: 1 }));
+    }
+
+    /// Destruction's Concerto: Meteor places its shots behind the opponent.
+    #[test]
+    fn a_shot_can_start_behind_the_target() {
+        let w = duel(6.0, [demo_bac_set(), demo_bac_set()]);
+        let item = BacProjectile {
+            position_mode: 5,
+            offset: [0.0, 1.25, 3.0],
+            ..Default::default()
+        };
+        let bank = w.fighters[0].mob_action.bac().common_shots.clone().unwrap();
+        let mut shot = Shot::new(0, bank, demo_shot::BALL, 0, Some(1), &w.fighters[0]);
+        shot.spawn = Some(item);
+        shot.place(&w);
+        let (user, foe) = (w.fighters[0].feet(), w.fighters[1].feet());
+        let behind = foe + (foe - user).normalize() * 3.0 + Vec3::Y * 1.25;
+        assert!(shot.position.distance(behind) < 1e-3);
     }
 
     #[test]

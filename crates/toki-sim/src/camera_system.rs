@@ -16,6 +16,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use toki_formats::bac::{BacCamera, camera_flags};
+use toki_formats::camera_scene::CameraScenes;
 
 use crate::camera_effects::{CameraTracks, Origin, Struck, kind};
 use crate::camera_motion::MotionCamera;
@@ -178,6 +179,11 @@ impl CameraSystem {
         self.local.set_stage(params, stage);
     }
 
+    /// Takes the close views that moves bring on.
+    pub fn set_scenes(&mut self, scenes: Arc<CameraScenes>) {
+        self.default.scenes = scenes;
+    }
+
     /// The view to show.
     pub fn pose(&self) -> CameraPose {
         self.view
@@ -244,6 +250,7 @@ impl CameraSystem {
         match self.current {
             CameraIndex::Default => {
                 self.default.effects.stop_all();
+                self.default.scene.stop();
                 self.default.tracks.reset();
             }
             CameraIndex::Local | CameraIndex::Scouter => {}
@@ -472,12 +479,11 @@ impl CameraSystem {
                 victim: hit.victim,
                 direction: hit.direction,
             };
-            self.default.effects.start(
+            self.default.start_effect(
                 kind,
                 frames.max(1.0) * FIXED_DT - 0.001,
                 0,
                 world,
-                &self.default.pose(),
                 Some(Origin::Hit(struck)),
             );
         }
@@ -506,6 +512,11 @@ impl CameraSystem {
                 let clip = action
                     .bac()
                     .camera_bank(item.kind, action.active_skill_slot());
+                let own_camera = item.kind == kind::MOTION_SKILL
+                    && usize::try_from(action.active_skill_slot())
+                        .ok()
+                        .and_then(|slot| action.bac().skill_info.get(slot)?.as_ref())
+                        .is_some_and(|skill| skill.own_camera);
                 if let Some(clip) = clip.and_then(|b| b.clip(item.ean_index)) {
                     let blend =
                         subject != world.player_index || item.flags & camera_flags::BLEND != 0;
@@ -513,7 +524,7 @@ impl CameraSystem {
                         self.set_camera(CameraIndex::Default, BLEND_FRAMES);
                     }
                     let walls_end = self.walls_end;
-                    self.motion.start(clip, item, subject, world);
+                    self.motion.start(clip, item, subject, own_camera, world);
                     self.set_camera(CameraIndex::Motion, if blend { BLEND_FRAMES } else { 0 });
                     self.walls_end = walls_end;
                 }
@@ -524,12 +535,11 @@ impl CameraSystem {
                     self.blend = 0;
                 }
                 if current == CameraIndex::Default {
-                    self.default.effects.start(
+                    self.default.start_effect(
                         item.kind,
                         (f32::from(item.hdr.duration as u16) + 1.0) * FIXED_DT,
                         item.flags,
                         world,
-                        &self.default.pose(),
                         held,
                     );
                 }
