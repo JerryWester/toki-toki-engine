@@ -1136,6 +1136,25 @@ mod tests {
     }
 
     #[test]
+    fn commands_after_a_special_just_guard_do_not_start_by_themselves() {
+        let starts = |extra_flags: u8| {
+            let mut w = setup_grab_world(60.0);
+            let mut file = grab_bcm().base.clone().unwrap();
+            let entry = &mut file.entries[1];
+            entry.button_mask = 0;
+            entry.receiver_type = 1;
+            entry.extra_flags = extra_flags;
+            w.fighters[0].set_bcm(Arc::new(BcmSet::with_base(file)));
+            (0..5).any(|_| {
+                w.step(&[PlayerInput::default(); 2]);
+                w.fighters[0].mob_action.action_id() == 600
+            })
+        };
+        assert!(starts(0));
+        assert!(!starts(0x10) && !starts(0x20) && !starts(0x30));
+    }
+
+    #[test]
     fn negative_grab_damage_hurts_but_does_not_knock_out() {
         let hit = |health: f32, amount: f32, no_combo: bool| {
             let mut w = setup_grab_world(60.0);

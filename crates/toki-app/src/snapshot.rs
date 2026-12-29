@@ -538,7 +538,8 @@ fn record(
         samples.extend(tick_samples.iter().map(|s| (s * 32767.0) as i16));
     }
     std::fs::write(&o.out, wav(&samples))?;
-    log::info!("wrote {}: {ticks} ticks", o.out);
+    let form = world.fighters[0].form().map(|f| f.kind());
+    log::info!("wrote {}: {ticks} ticks, form {form:?}", o.out);
     Ok(())
 }
 
@@ -703,7 +704,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 std::fs::write(&path, png::encode(width, height, &picture))?;
                 log::info!("wrote {path}");
             }
-            log::info!("tick {ticks}: {} shots", world.shots.len());
+            let form = world.fighters[0].form().map(|f| f.kind());
+            log::info!("tick {ticks}: {} shots, form {form:?}", world.shots.len());
         }
     }
     Err(format!("the script ends before tick {last}").into())

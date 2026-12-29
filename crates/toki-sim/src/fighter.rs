@@ -341,6 +341,12 @@ impl CommandMob for FighterMobView<'_> {
         if !is_right {
             return false;
         }
+        // Commands without a button that follow a special just guard (0x10)
+        // or need a quest's marker as the target (0x20). Neither exists here.
+        // Only created characters have them, in their own list.
+        if resolved.extra_flags & 0x30 != 0 {
+            return false;
+        }
         // Attacks with a partner, which a 1v1 never has (Guard + Heavy).
         if matches!(resolved.receiver_type, 11 | 12) {
             return false;
