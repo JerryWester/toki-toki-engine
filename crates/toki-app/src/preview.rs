@@ -7,6 +7,7 @@ use std::sync::mpsc::{Sender, channel};
 use toki_formats::bcs::Bcs;
 use toki_formats::camera::{CHARA_MODEL_PATH, CharaFiles, chara_model_spec};
 use toki_formats::chara::{CharaAsset, CharaDef, build_character};
+use toki_formats::costume_item::Wardrobe;
 use toki_formats::menu_camera::{MENU_CAMERA_PATH, MenuCamera};
 
 use crate::archive::Archive;
@@ -24,6 +25,7 @@ pub struct PreviewLoader {
     cpk: Archive,
     models: Vec<u8>,
     cameras: Vec<u8>,
+    wardrobe: Wardrobe,
 }
 
 impl PreviewLoader {
@@ -32,7 +34,9 @@ impl PreviewLoader {
         let cpk = Archive::open(cpk_path)?;
         let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
         let (models, cameras) = (read(CHARA_MODEL_PATH)?, read(MENU_CAMERA_PATH)?);
+        let wardrobe = Wardrobe::load(|path| read(path).ok()).map_err(|e| e.to_string())?;
         Ok(Self {
+            wardrobe,
             cpk,
             models,
             cameras,
@@ -51,7 +55,11 @@ impl PreviewLoader {
         let paths = CharaFiles::find(&self.models, code);
         let bcs = read(&paths.bcs)?;
         let bcs = Bcs::parse(&bcs).map_err(|e| e.to_string())?;
-        let def = CharaDef::resolve(&self.cpk.toc, code, paths, fighter.costume, &bcs);
+        let toc = &self.cpk.toc;
+        let def = match fighter.look(&self.wardrobe) {
+            Some(look) => CharaDef::resolve_avatar(toc, code, paths, &look, &bcs),
+            None => CharaDef::resolve(toc, code, paths, fighter.costume, &bcs),
+        };
         let def = CharaDef {
             bcm: None,
             bac: None,

@@ -1039,6 +1039,9 @@ impl Fighter {
     /// through. Any other one replaces an attack that waits, and is lost
     /// if a run does (its button press can still count after the turn).
     fn delay_state(&mut self, next: PendingState) -> bool {
+        if self.is_on_pole() {
+            return false;
+        }
         let input = self.command.head_frame();
         let toward_back = input.dir & dir::CHARA_BACK != 0;
         let wanted = match &next {
@@ -1120,6 +1123,9 @@ impl Fighter {
     }
 
     fn set_grounded(&mut self) {
+        if self.is_on_pole() {
+            return;
+        }
         self.airborne = false;
         self.air_lock = false;
     }
@@ -1162,6 +1168,7 @@ impl Fighter {
     /// fighter was last constrained to, and not on the way up.
     pub(crate) fn on_ground(&self) -> bool {
         !self.air_lock
+            && !self.is_on_pole()
             && self.altitude() <= GROUND_CONTACT
             && !(self.airborne && self.velocity.y > 0.0)
     }
@@ -3523,13 +3530,18 @@ impl Fighter {
     pub(crate) fn keep_off_floor(&mut self) {
         // Within ground contact, so that free movement lands.
         const HOVER: f32 = GROUND_CONTACT - 0.001;
-        if self.state.id == MobStateId::Run
+        /// How high the user of Power Pole Pro is.
+        const ON_POLE: f32 = 0.8;
+        let is_on_pole = self.is_on_pole();
+        self.airborne |= is_on_pole;
+        let hover = if is_on_pole { ON_POLE } else { HOVER };
+        if (self.state.id == MobStateId::Run || is_on_pole)
             && self.in_air()
             && !self.no_footing
             && self.velocity.y <= 0.0
-            && self.altitude() < HOVER
+            && self.altitude() < hover
         {
-            self.position.y = self.floor + FIGHTER_HALF_HEIGHT + HOVER;
+            self.position.y = self.floor + FIGHTER_HALF_HEIGHT + hover;
         }
     }
 }

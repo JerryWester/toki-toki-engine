@@ -24,6 +24,9 @@ pub struct Contestant<'a> {
     pub chara: i32,
     pub code: &'a str,
     pub costume: i32,
+    /// The code of the voice that a created character has
+    /// ([`toki_formats::avatar::voice_code`]).
+    pub voice: Option<&'a str>,
     /// Its skills by slot, each with the folder of its kind.
     pub skills: [Option<(&'a SkillSpec, &'static str)>; SLOT_COUNT],
 }
@@ -80,7 +83,11 @@ impl SoundPlan {
         let fighter = |f: &Contestant| {
             let row = names.and_then(|n| n.find(f.chara, f.costume));
             let skill_voice = row.map_or("", |r| r.skill_voice.as_str());
-            let code = files::skill_voice_code(f.chara, f.code, skill_voice);
+            let code = match f.voice {
+                Some(voice) => voice.to_owned(),
+                None => files::skill_voice_code(f.chara, f.code, skill_voice),
+            };
+            let created_voice = f.voice.map(|voice| format!("CAR_BTL_{voice}_VOX"));
             let skill = |slot: usize| match f.skills[slot] {
                 Some((skill, kind)) => [
                     files::skill_bank(skill, kind),
@@ -92,7 +99,10 @@ impl SoundPlan {
                 id: f.id,
                 form: f.form,
                 sound: row.and_then(|r| files::chara_bank(&r.sound)),
-                voice: row.and_then(|r| files::voice_bank(&r.voice, language)),
+                voice: created_voice
+                    .as_ref()
+                    .or(row.map(|r| &r.voice))
+                    .and_then(|name| files::voice_bank(name, language)),
                 skills: std::array::from_fn(skill),
                 lips: row.and_then(|r| lip_path(&r.lips)),
             }

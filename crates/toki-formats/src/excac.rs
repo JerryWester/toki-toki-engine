@@ -81,7 +81,7 @@ impl Default for Preset {
 }
 
 /// A created character.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Character {
     pub name: String,
     pub race: Race,

@@ -1928,11 +1928,14 @@ fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
 }
 
 /// The moves of a character and its skills, with all that they need.
-fn bac_set(chara: &CharaAsset, bundle: &BattleBundle) -> BacSet {
-    let mut bac = BacSet::default();
+fn bac_set(chara: &CharaAsset, bundle: &BattleBundle, created: Option<&stage_loader::Created>) -> BacSet {
+    let mut bac = BacSet {
+        created: created.map(|c| c.chara),
+        ..BacSet::default()
+    };
     bac.slots[toki_sim::mob_action::slot::CMN] = chara.cmn_bac.clone();
     bac.slots[toki_sim::mob_action::slot::CHARA] = chara.bac.clone();
-    let rig = toki_sim::Rig::from_esk(&chara.skeleton);
+    let rig = toki_sim::Rig::with_scales(&chara.skeleton, &chara.bone_scales);
     let bank = |ean: &Option<toki_formats::ean::Ean>| {
         ean.as_ref()
             .map(|ean| toki_sim::mob_action::AnimBank::from_ean(ean, Some(&rig)))
@@ -1966,11 +1969,15 @@ fn bac_set(chara: &CharaAsset, bundle: &BattleBundle) -> BacSet {
     if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
         log::warn!("no {}_PLAYER.bac; commands start no actions", chara.code);
     }
-    if let Some(form) = chara.skills[toki_formats::skill::AWOKEN_SLOT]
-        .as_ref()
-        .and_then(|s| s.form_bac.clone())
+    if let Some(skill) = &chara.skills[toki_formats::skill::AWOKEN_SLOT]
+        && let Some(form) = skill.form_bac.clone()
     {
-        bac.set_form_actions(form);
+        let kind = (skill.def.spec.transformation.as_ref()).map(|t| t.first_kind);
+        let giant = chara.forms.first();
+        let giant = giant.filter(|_| kind == Some(toki_sim::forms::kind::GIANT));
+        let rig = giant
+            .map(|(_, giant)| toki_sim::Rig::with_scales(&giant.skeleton, &giant.bone_scales));
+        bac.set_form_actions(form, rig);
     }
     bac
 }
@@ -2016,7 +2023,13 @@ fn set_up_battle(
             }
             None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
         }
-        match camera.and_then(|c| Some((c.stats(&chara.code, chara.costume)?, c.setting))) {
+        let created = bundle.created.iter().find(|(id, _)| id == fighter_id);
+        let created = created.map(|(_, created)| created);
+        let stats = |c: &stage_loader::CameraFiles| match created {
+            Some(created) => c.created_stats(created, chara.costume),
+            None => c.stats(&chara.code, chara.costume),
+        };
+        match camera.and_then(|c| Some((stats(c)?, c.setting))) {
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
@@ -2034,14 +2047,14 @@ fn set_up_battle(
         if let Some(bcm) = bcm_set(chara) {
             fighter.set_bcm(Arc::new(bcm));
         }
-        fighter.set_bac(Arc::new(bac_set(chara, bundle)));
+        fighter.set_bac(Arc::new(bac_set(chara, bundle, created)));
         let forms = chara.form_charas.iter();
         let forms = forms.filter_map(|(stage, form)| {
             let shown = camera.and_then(|c| c.form(&form.code, form.costume));
             let (body, view_height, reach) = default_body(form, fighter);
             let form = FormChara {
                 bcm: Arc::new(bcm_set(form)?),
-                bac: Arc::new(bac_set(form, bundle)),
+                bac: Arc::new(bac_set(form, bundle, created)),
                 stats: shown.map(|(.., stats)| stats),
                 body,
                 view_height,

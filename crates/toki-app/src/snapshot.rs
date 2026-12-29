@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_formats::excac::Character;
 use toki_formats::png;
 use toki_formats::skill::OtherSkills;
 use toki_formats::stage_list::DEFAULT_STAGE;
@@ -50,7 +51,8 @@ after the last press, while the menu still moves.
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select and the options behind it, with presses as in --menu.
---fighters CODE:COSTUME,CODE:COSTUME picks who fights. --supers N,N gives the first one these
+--fighters CODE:COSTUME,CODE:COSTUME picks who fights, and
+FILE.excac:PRESET a created character. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
 and the target that share of its health. The ticks then also count while time stands still after a KO.
@@ -132,8 +134,14 @@ fn select_press(letter: char) -> Option<select::Press> {
 }
 
 fn fighter(text: &str) -> Result<Fighter, Error> {
-    let (code, costume) = text.split_once(':').unwrap_or((text, "0"));
-    Ok(Fighter::new(code, costume.parse()?))
+    // A path may have a colon of its own.
+    let number = |(code, number): (_, &str)| Some((code, number.parse::<u32>().ok()?));
+    let (code, costume) = text.rsplit_once(':').and_then(number).unwrap_or((text, 0));
+    if !code.ends_with(".excac") {
+        return Ok(Fighter::new(code, costume));
+    }
+    let character = Character::parse(&std::fs::read(code)?)?;
+    Ok(Fighter::created(Arc::new(character), costume as usize))
 }
 
 /// Saves pictures of the select screens.

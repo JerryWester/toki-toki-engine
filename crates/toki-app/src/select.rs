@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use toki_audio::battle::MenuSound;
+use toki_formats::avatar::AvatarLook;
 use toki_formats::chara_select::{SelectCostume, SelectTable};
+use toki_formats::costume_item::Wardrobe;
+use toki_formats::excac::{Character, PRESET_COUNT, Preset};
 use toki_formats::msg::MsgFile;
 use toki_formats::music_list::Song;
 use toki_formats::skill::OtherSkills;
@@ -97,6 +100,9 @@ pub struct Fighter {
     pub others: OtherSkills,
     /// The number of a Super Soul in the place of its own.
     pub super_soul: Option<u16>,
+    /// A created character. Then `preset` says what it wears, and `costume` is
+    /// its body.
+    pub created: Option<Arc<Character>>,
 }
 
 impl Fighter {
@@ -107,7 +113,27 @@ impl Fighter {
             preset: 0,
             others: OtherSkills::NONE,
             super_soul: None,
+            created: None,
         }
+    }
+
+    /// A created character in the clothes of a preset.
+    pub fn created(character: Arc<Character>, preset: usize) -> Self {
+        Self {
+            preset: preset.min(PRESET_COUNT - 1) as u32,
+            created: Some(character.clone()),
+            ..Self::new(character.race.code(), character.body)
+        }
+    }
+
+    /// What a created character wears and can do.
+    pub fn outfit(&self) -> Option<&Preset> {
+        self.created.as_ref()?.presets.get(self.preset as usize)
+    }
+
+    /// What a created character looks like.
+    pub fn look(&self, wardrobe: &Wardrobe) -> Option<AvatarLook> {
+        Some(wardrobe.look(self.created.as_ref()?, self.outfit()?))
     }
 }
 
@@ -225,6 +251,7 @@ impl Roster {
                 preset: c.preset,
                 others: OtherSkills::NONE,
                 super_soul: None,
+                created: None,
             },
             name: names.character(&c.code, c.costume),
             costume_name: names.costume(c, i + 1),

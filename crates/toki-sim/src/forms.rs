@@ -15,8 +15,9 @@
 //! stats and skills ([`FormChara`]): "Super Saiyan" of Broly (Restrained) and
 //! of Broly (DB Super).
 //!
-//! Left out: what only created characters or quests have (the colours of the
-//! hair, the skills of a form, the timer of Beast's kind).
+//! Left out: what only quests have (the skills of a form, the timer of Beast's
+//! kind). The colours of a created character's hair are drawn, and do not count
+//! here.
 
 use std::sync::Arc;
 
@@ -38,9 +39,10 @@ use crate::stage_mesh::Body;
 const AWOKEN_SLOT: i32 = 8;
 
 /// Kinds of transformations that have rules of their own.
-mod kind {
-    /// Ends with any reaction to a hit.
-    pub const ENDS_WHEN_HIT: i16 = 0x0b;
+pub mod kind {
+    /// Power Pole Pro, on which the user stands: ends with any reaction to a
+    /// hit.
+    pub const ON_POLE: i16 = 0x0b;
     pub const GIANT: i16 = 0x0c;
     pub const LIVES_ON_STAMINA_UNBROKEN: i16 = 0x0e;
 }
@@ -112,7 +114,7 @@ impl Form {
 
     /// `Mob::TryClash`: blows of these forms never clash.
     pub(crate) fn may_clash(&self) -> bool {
-        !matches!(self.kind, kind::ENDS_WHEN_HIT | kind::GIANT)
+        !matches!(self.kind, kind::ON_POLE | kind::GIANT)
     }
 
     pub fn stage(&self) -> i16 {
@@ -167,12 +169,12 @@ impl Form {
     fn ends_in_stamina_break(&self) -> bool {
         matches!(
             self.kind,
-            kind::ENDS_WHEN_HIT | kind::GIANT | kind::LIVES_ON_STAMINA_UNBROKEN | 0x1e
+            kind::ON_POLE | kind::GIANT | kind::LIVES_ON_STAMINA_UNBROKEN | 0x1e
         )
     }
 
     fn ends_when_hit(&self) -> bool {
-        matches!(self.kind, kind::ENDS_WHEN_HIT | kind::GIANT)
+        matches!(self.kind, kind::ON_POLE | kind::GIANT)
     }
 }
 
@@ -236,6 +238,12 @@ impl Fighter {
     fn form_chara_of(&self, stage: i16) -> Option<&FormChara> {
         let mut all = self.form_charas.iter();
         all.find(|(s, _)| *s == stage).map(|(_, chara)| chara)
+    }
+
+    /// Stands on the Power Pole, and so never on the ground
+    /// (`Mob::CheckGroundContact`, `Mob::UpdateGrounded`).
+    pub(crate) fn is_on_pole(&self) -> bool {
+        self.form().is_some_and(|form| form.kind == kind::ON_POLE)
     }
 
     pub(crate) fn form_stops_recovery(&self) -> bool {
@@ -485,7 +493,7 @@ impl Fighter {
             || (form.lives_on_ki() && self.ki <= 0.0)
             || (form.ends_in_stamina_break() && broken)
             || (form.ends_when_hit() && state.is_damage_state())
-            || (form.kind == kind::ENDS_WHEN_HIT && state == MobStateId::CmnReaction)
+            || (form.kind == kind::ON_POLE && state == MobStateId::CmnReaction)
             || self.statuses.is_sealed();
         if !ends {
             return;
@@ -685,7 +693,7 @@ mod tests {
         nothing.types.clear();
         actions.entries.resize(ATTACK as usize, nothing);
         actions.entries.push(demo_bac().entries[30].clone());
-        set.set_form_actions(actions);
+        set.set_form_actions(actions, None);
         w.fighters[0].set_bac(Arc::new(set));
         let own = w.fighters[0].command.bcm().clone();
         let has = |w: &BattleWorld| {
@@ -713,6 +721,35 @@ mod tests {
         // The game loads them for the first stage only.
         enter(&mut w, 0, 1);
         assert!(!has(&w));
+    }
+
+    #[test]
+    fn who_stands_on_the_pole_is_never_on_the_ground() {
+        let mut w = world(kind::ON_POLE);
+        wait(&mut w, 2);
+        assert!(w.fighters[0].on_ground());
+        enter(&mut w, kind::ON_POLE, 0);
+        wait(&mut w, 30);
+        let f = &w.fighters[0];
+        assert!(!f.on_ground() && f.in_air());
+        assert!((f.altitude() - 0.8).abs() < 1e-4, "{}", f.altitude());
+    }
+
+    #[test]
+    fn a_giant_has_larger_bones_and_goes_further() {
+        let mut set = BacSet::clone(world(0).fighters[0].mob_action.bac());
+        let mut giant = set.rig.clone().unwrap();
+        giant.scale_base([6.0; 3]);
+        set.set_form_actions(demo_bac(), Some(giant));
+        let form = set.form.as_ref().unwrap();
+        assert_eq!((set.root_scale, form.root_scale), ([1.0; 3], [6.0; 3]));
+        let head = |set: &BacSet| {
+            let rig = set.rig.as_ref().unwrap();
+            let bone = rig.slot(crate::pose::SLOT_PELVIS).unwrap();
+            let at = rig.global(bone, &[], 0.0, 0, glam::Quat::IDENTITY).position;
+            at[1]
+        };
+        assert!((head(form) - 6.0 * head(&set)).abs() < 1e-4);
     }
 
     /// A world whose first fighter turns into someone else in each stage. The
