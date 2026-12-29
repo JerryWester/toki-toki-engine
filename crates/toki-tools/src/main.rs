@@ -25,7 +25,8 @@
 //! toki-cpk statuses
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
-//! toki-cpk skills [CODE [costume] | NUMBER]
+//! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
+//! toki-cpk souls
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
 //! toki-cpk functions <CODE>...
@@ -54,8 +55,8 @@ use toki_formats::camera::{
 };
 use toki_formats::chara::{CMN_BSA_PATH, CMN_SHOT_BDM_PATH};
 use toki_formats::chara_stats::{
-    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH, chara_stats,
-    costumes, unlisted_stats,
+    BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH,
+    SUPER_SOUL_PATH, chara_stats, costumes, unlisted_stats,
 };
 use toki_formats::cpk::CpkReader;
 use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
@@ -68,6 +69,8 @@ use toki_formats::skill::{
     AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset,
     SkillNames, SkillOwner,
 };
+use toki_formats::super_soul::SuperSoul;
+use toki_sim::super_soul::supports;
 use toki_sim::{BacSet, BcmSet, Body, FormChara};
 
 const DEFAULT_CPK: &str = "orig/data.cpk";
@@ -729,6 +732,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => check_sounds(&mut cpk)?,
         },
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
+        Some("souls") => report_souls(&mut cpk, &cpk_path)?,
         Some("shots") => report_shots(&mut cpk, &args[1..])?,
         Some("stats") => report_stats(&mut cpk, &args[1..])?,
         Some("functions") => report_functions(&mut cpk, &args[1..])?,
@@ -1973,11 +1977,15 @@ const MOVES_USAGE: &str = "usage: moves <CODE> <distance> <script>...
 A script is steps like \"10 3:up+boost 20:up 1:jump+light 60\": frames, then what is held.
 Held: up, down, left, right (up is toward the target), light, heavy, jump, descend,
 boost, guard, super1 to super4, ult1, ult2, evasive, awoken; \"ki\" is the ki blast. \"foe\"
-gives the step's buttons to the target, \"both\" to both, \"full\" fills the ki bar of whoever moves first, \"broken\" breaks their stamina, \"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
+gives the step's buttons to the target, \"both\" to both, \"full\" fills the ki bar of whoever moves first,
+\"broken\" breaks their stamina,
+\"weak\" and \"dying\" leave a fifth and one point of the health, \"revived\" gets who is out back up,
+\"away\" turns the back to the target. A negative distance puts the target\nin the air, 0 leaves it out. TOKI_NO_TURN_AROUND=1 and TOKI_KEEP_STRAFING=1 apply.
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
-TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.";
+TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
+TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.";
 
 /// The stats of a character's first costume, and the settings of a battle.
 fn battle_stats(
@@ -2113,6 +2121,29 @@ fn report_functions(
     Ok(())
 }
 
+/// Lists the Super Souls, and what the sim leaves out of them.
+fn report_souls(
+    cpk: &mut CpkReader<BufReader<File>>,
+    cpk_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let idb = cpk.read(SUPER_SOUL_PATH)?;
+    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
+    let mut texts = CpkReader::open(BufReader::new(File::open(texts)?))?;
+    let names = MsgFile::parse(&texts.read("data/msg/proper_noun_talisman_name_en.msg")?)?;
+    for number in SuperSoul::numbers(&idb)? {
+        let name = |text: u16| Some(names.get(&format!("talisman_{text:03}"))?.to_owned());
+        let Some(soul) = SuperSoul::parse(&idb, number, name)? else {
+            continue;
+        };
+        let missing = soul.effects.iter().filter(|e| !supports(e));
+        let missing: Vec<_> = missing
+            .map(|e| format!("type {} on condition {}", e.kind, e.condition))
+            .collect();
+        println!("{number:4} {}  {}", soul.name, missing.join(", "));
+    }
+    Ok(())
+}
+
 /// Lists the awoken skills that transform, and who has them.
 fn report_forms(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
@@ -2158,6 +2189,21 @@ fn report_skills(
 
     if args.first().is_some_and(|a| a == "forms") {
         return report_forms(cpk);
+    }
+    if let [first, word] = args
+        && first == "named"
+    {
+        let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+        for (slot, category) in [(0, 0), (4, 1), (6, 2), (8, 5)] {
+            for skill in &list.skills[category] {
+                let name = names.of_slot(slot, skill).unwrap_or("no name");
+                if name.to_lowercase().contains(&word.to_lowercase()) {
+                    let kind = ["super", "ultimate", "evasive", "", "", "awoken"][category];
+                    println!("{}_{}: {kind} {name:?}", skill.number, skill.code);
+                }
+            }
+        }
+        return Ok(());
     }
     if let Some(number) = args.first().and_then(|a| a.parse::<i16>().ok()) {
         let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
@@ -2704,9 +2750,15 @@ fn report_moves(
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
+    if let Ok(number) = std::env::var("TOKI_SUPER_SOUL") {
+        let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number.parse()?, |_| None)?;
+        world.fighters[0].set_super_soul(Arc::new(soul.ok_or("no such Super Soul")?));
+    }
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;
     let mut last = None;
+    let mut souls_started = 0;
+    let mut foe_stats = foe_stats_of(&world);
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
@@ -2749,6 +2801,16 @@ fn report_moves(
                 }
             }
             print_shots(&world, start);
+            print_soul(&world, &mut souls_started);
+            let stats = foe_stats_of(&world);
+            if std::mem::replace(&mut foe_stats, stats) != stats {
+                let [melee, defence, speed, recovery] = stats;
+                println!(
+                    "  {:4} the target's melee attacks {melee:.3}, defence {defence:.3}, \
+                     speed {speed:.3}, stamina recovery {recovery:.3}",
+                    world.tick
+                );
+            }
             let f = &world.fighters[0];
             let foe = world.fighters[1].state.id;
             // What the skill palette of the HUD shows as usable.
@@ -2764,13 +2826,19 @@ fn report_moves(
             let form = f.form().map(|form| form.kind());
             let foe_statuses = lasting_statuses(&world.fighters[1]);
             let foe_awoken = world.fighters[1].can_use_skill(toki_formats::skill::AWOKEN_SLOT);
+            let foe_lock = match &world.fighters[1] {
+                f if f.is_taunted() => ", has to target the first",
+                f if f.lock_on.is_some() => "",
+                _ => ", no target",
+            };
             let now = (
                 (f.state.id, action, f.in_air(), foe, usable, buff, form),
                 (foe_statuses, foe_awoken),
+                foe_lock,
             );
             if last.as_ref() != Some(&now) || every_tick {
                 last = Some(now.clone());
-                let (now, (statuses, awoken)) = now;
+                let (now, (statuses, awoken), _) = now;
                 let buff = f.buffs().map_or(String::new(), |b| {
                     let left = b.frames_left();
                     format!(" buff {} for {left}, armour {:?}", b.id(), f.armor())
@@ -2783,7 +2851,7 @@ fn report_moves(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
                      ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way} \
-                     | foe speed {:.4}, awoken skill {}{statuses}",
+                     | foe speed {:.4}, ki {:.0}, stamina {:.0}, awoken skill {}{statuses}{foe_lock}",
                     world.tick,
                     now.0.name(),
                     now.1,
@@ -2814,6 +2882,8 @@ fn report_moves(
                         .iter()
                         .collect::<String>(),
                     world.fighters[1].velocity.length() / 60.0,
+                    world.fighters[1].ki,
+                    world.fighters[1].stamina,
                     if awoken { "usable" } else { "not usable" },
                 );
             }
@@ -2829,6 +2899,42 @@ fn report_moves(
         world.fighters[1].health * toki_sim::HEALTH_SHOWN
     );
     Ok(())
+}
+
+/// With `TOKI_SUPER_SOUL`: when its effects start, and what each hit does.
+fn print_soul(world: &toki_sim::BattleWorld, before: &mut u32) {
+    let Some(soul) = world.fighters[0].super_soul() else {
+        return;
+    };
+    let (starts, _) = soul.starts();
+    if std::mem::replace(before, starts) != starts {
+        println!("  {:4} the Super Soul starts, {starts} so far", world.tick);
+    }
+    for hit in &world.resolved_hits {
+        let foe = &world.fighters[hit.victim];
+        let who = if hit.attacker == 0 {
+            "hit"
+        } else {
+            "the target hits"
+        };
+        println!(
+            "  {:4} {who} for {:.1}{}, leaves hp {:.1} ki {:.0} stamina {:.0}{}",
+            world.tick,
+            hit.damage,
+            hit.special.map_or(String::new(), |s| format!(" by {s:?}")),
+            foe.health * toki_sim::HEALTH_SHOWN,
+            foe.ki,
+            foe.stamina,
+            if hit.ko { ", knocked out" } else { "" },
+        );
+    }
+}
+
+/// Some of the target's stats, which a Super Soul can change.
+fn foe_stats_of(world: &toki_sim::BattleWorld) -> [f32; 4] {
+    let s = &world.fighters[1].stats;
+    let (attack, defence) = (s.attack_scale.basic_melee, s.defense_scale.basic_melee);
+    [attack, defence, s.ground_speed, s.stamina_regen_move]
 }
 
 /// The statuses that last and whether it is transformed, each with a comma

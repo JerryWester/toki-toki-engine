@@ -23,6 +23,7 @@ use std::sync::Arc;
 use toki_formats::bcm::BcmEntry;
 use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::StatBonus;
+use toki_formats::super_soul::condition;
 
 use crate::buffs::{ItemEffects, hash_stats};
 use crate::checksum::{Checksum, StateHasher};
@@ -245,12 +246,13 @@ impl Fighter {
         };
         let command = self.command.buffered_result().resolved;
         let stage = command.map_or(0, |entry| entry.form_stage.max(0));
-        self.start_form(
-            transformation.first_kind + stage,
-            stage,
+        let number = skill.number;
+        let (part_set, power_up) = (
             transformation.part_set(stage),
             transformation.power_up_of(stage),
         );
+        self.soul_event(condition::AWOKEN, Some(number));
+        self.start_form(transformation.first_kind + stage, stage, part_set, power_up);
     }
 
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
@@ -411,6 +413,7 @@ impl Fighter {
     /// `Mob::RevertForm` (0x1400c9a20).
     pub(crate) fn revert_form(&mut self) {
         let Some(form) = self.form.take() else { return };
+        self.end_awoken_souls();
         if let Some((_, own)) = form.chara {
             self.set_own_body(&own);
             let base = own.base;

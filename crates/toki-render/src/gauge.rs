@@ -8,7 +8,8 @@
 //! The rules are read from `DBXV2.exe`, because the decomp does not have them:
 //! the health gauge (0x1401e8e60, 0x1401e7590) and the ki and stamina gauge
 //! (0x1401e6c00 to 0x1401e86d0), and the portrait (0x1401bc3e0, 0x1401e6400,
-//! 0x1401e40d0), and the status icon (0x1401e7160, 0x1401e4cf0).
+//! 0x1401e40d0), the status icon (0x1401e7160, 0x1401e4cf0), and the name of a
+//! Super Soul (0x1401e6d10, 0x1401e7718).
 
 use std::collections::HashMap;
 
@@ -16,6 +17,7 @@ use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
 use toki_formats::hci::CharaImages;
+use toki_sim::super_soul::{SoulIcon, SoulState};
 use toki_sim::{BattleWorld, Fighter};
 
 use crate::hud::{self, Align, HudPlace, HudText, Side};
@@ -47,9 +49,9 @@ const LONGEST_GAP: u64 = 120;
 const PORTRAIT_MASK: usize = 2;
 const PORTRAIT_WIDTH: f32 = 256.0;
 
-/// The layout has the status icons in a row, with that of a transformation first
-/// and that of a timed buff second. In the game each moves up to the first free
-/// place.
+/// The layout has the status icons in a row: of a transformation, of a timed
+/// buff, of a Super Soul, of poison and of slowness. Each moves up to the first
+/// free place.
 const ICON_SHIFT: f32 = -26.0;
 /// The picture of a timed buff in the icons' texture.
 const BUFF_ICON: f32 = 7.0;
@@ -62,6 +64,7 @@ const SLOW_ICON: f32 = 2.0;
 /// The layout's place for each kind of icon.
 const FORM_PLACE: usize = 0;
 const BUFF_PLACE: usize = 1;
+const SOUL_PLACE: usize = 2;
 const POISON_PLACE: usize = 3;
 const SLOW_PLACE: usize = 4;
 /// The frames in which an icon appears, and those in which it goes.
@@ -70,6 +73,17 @@ const ICON_GOES: f32 = 100.0;
 const ICON_GONE: f32 = 110.0;
 /// It blinks while less time than this is left.
 const ICON_BLINKS: f32 = 180.0;
+
+/// When a Super Soul starts, its name slides in. From [`NAME_IN`] on it stands
+/// still at frame [`NAME_STANDS`], until it goes after [`NAME_TICKS`].
+const NAME_IN: u32 = 50;
+const NAME_STANDS: u32 = 100;
+const NAME_TICKS: u32 = 300;
+/// `BHD_MSG_00_003` of the game's `quest_btlhud_en.msg`, and the name's colour.
+const SOUL_TEXT: &str = "Super Soul activated! ";
+/// Measured against a recording of the game.
+const NOTICE_SIZE: f32 = 18.0;
+const SOUL_COLOR: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
 
 /// Pixels between a bar and the number beside it.
 const NUMBER_GAP: f32 = 6.0;
@@ -111,17 +125,28 @@ struct Nodes {
     /// The icons of what the fighter is under. The game shows none for an
     /// opponent.
     icons: Option<IconNodes>,
+    /// The name of the fighter's Super Soul; none for an opponent either.
+    notice: Option<NoticeNodes>,
 }
 
 #[derive(Debug, Clone)]
 struct IconNodes {
     buff: usize,
     form: usize,
+    soul: usize,
     poison: usize,
     slow: usize,
     /// Two nodes whose places add up to that of the first icon.
     base: [usize; 2],
     blink: usize,
+}
+
+#[derive(Debug, Clone)]
+struct NoticeNodes {
+    plate: usize,
+    text: usize,
+    /// Two nodes whose places add up to that of the box.
+    base: [usize; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -170,10 +195,18 @@ impl GaugeArt {
             Ok::<_, String>(IconNodes {
                 form: find("STATES_1")?,
                 buff: find("STATES_2")?,
+                soul: find("STATES_3")?,
                 poison: find("STATES_4")?,
                 slow: find("STATES_5")?,
                 base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
                 blink: find("STATES_BASE_blink")?,
+            })
+        };
+        let notice = || {
+            Ok::<_, String>(NoticeNodes {
+                plate: find("CHAT_NOTICE")?,
+                text: find("SYS_CHAT")?,
+                base: [find("OWN_BASE")?, find("OWN_BASE_CHAT")?],
             })
         };
         let side = |side: &str, inout: &str, breaks: &str| {
@@ -194,6 +227,7 @@ impl GaugeArt {
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
                 break_out: find(&format!("{breaks}_BREAK_OUT"))?,
                 icons: (side == "OWN").then(icon).transpose()?,
+                notice: (side == "OWN").then(notice).transpose()?,
             })
         };
         Ok(Self {
@@ -281,12 +315,16 @@ struct Values {
     buff: Option<f32>,
     /// The kind of transformation it is in.
     form: Option<i16>,
+    soul: Option<SoulIcon>,
+    /// The name of its Super Soul, and the ticks since that started.
+    soul_name: Option<(String, u32)>,
     is_poisoned: bool,
     is_slowed: bool,
 }
 
 impl Values {
     fn of(f: &Fighter) -> Self {
+        let soul = f.super_soul();
         Self {
             fighter: f.id,
             name: f.name.to_string(),
@@ -299,6 +337,9 @@ impl Values {
             broken: f.stats.is_stamina_broken(),
             buff: f.buffs().map(|b| b.frames_left()),
             form: f.form().map(|f| f.kind()),
+            soul: soul.and_then(SoulState::icon),
+            soul_name: (soul.and_then(SoulState::shown_name))
+                .map(|(name, ticks)| (name.to_owned(), ticks)),
             is_poisoned: f.statuses.is_poisoned(),
             is_slowed: f.statuses.is_slowed(),
         }
@@ -381,6 +422,8 @@ struct Gauge {
     break_out: Effect,
     buff: Icon,
     form: Icon,
+    soul: Icon,
+    soul_picture: f32,
     poison: Icon,
     slow: Icon,
     /// Ticks since the fighter was knocked out.
@@ -389,6 +432,12 @@ struct Gauge {
     inout: f32,
     leaving: bool,
     clock: f32,
+}
+
+/// Where the box with the name of a Super Soul is.
+fn notice_place(art: &GaugeArt, nodes: &NoticeNodes) -> [f32; 2] {
+    let [a, b] = nodes.base.map(|node| art.ems.place(node, 0.0).0);
+    [a[0] + b[0], a[1] + b[1]]
 }
 
 /// The frames of a health bar.
@@ -478,6 +527,8 @@ impl Gauge {
             break_out: None,
             buff: Icon::default(),
             form: Icon::default(),
+            soul: Icon::default(),
+            soul_picture: 0.0,
             poison: Icon::default(),
             slow: Icon::default(),
             ko: 0.0,
@@ -534,6 +585,11 @@ impl Gauge {
         self.buff.update(ticks, new.buff);
         // Nothing shows when it ends.
         self.form.update(ticks, new.form.map(|_| f32::INFINITY));
+        let left = new.soul.map(|s| s.frames_left.unwrap_or(f32::INFINITY));
+        self.soul.update(ticks, left);
+        if let Some(soul) = new.soul {
+            self.soul_picture = soul.picture as f32;
+        }
         let endless = |on: bool| on.then_some(f32::INFINITY);
         self.poison.update(ticks, endless(new.is_poisoned));
         self.slow.update(ticks, endless(new.is_slowed));
@@ -648,6 +704,7 @@ impl Gauge {
             for (icon, node, picture, own_place) in [
                 (&self.form, nodes.form, FORM_ICON, FORM_PLACE),
                 (&self.buff, nodes.buff, BUFF_ICON, BUFF_PLACE),
+                (&self.soul, nodes.soul, self.soul_picture, SOUL_PLACE),
                 (&self.poison, nodes.poison, POISON_ICON, POISON_PLACE),
                 (&self.slow, nodes.slow, SLOW_ICON, SLOW_PLACE),
             ] {
@@ -668,8 +725,65 @@ impl Gauge {
                 );
             }
         }
+        if let (Some(nodes), Some((frame, _))) = (&nodes.notice, self.notice()) {
+            let offset = notice_place(art, nodes);
+            draw(
+                nodes.plate,
+                Pose {
+                    offset,
+                    ..Pose::at(frame)
+                },
+            );
+        }
         out.extend(self.portrait(art, sizes));
         out
+    }
+
+    /// The frame of the box with the name of the Super Soul, and the name.
+    fn notice(&self) -> Option<(f32, &str)> {
+        let (name, ticks) = self.values.soul_name.as_ref()?;
+        let frame = match *ticks {
+            t if t <= NAME_IN => t,
+            t if t < NAME_TICKS => NAME_STANDS,
+            t => NAME_STANDS + 1 + t - NAME_TICKS,
+        };
+        Some((frame as f32, name))
+    }
+
+    /// The text in that box.
+    fn notice_text(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<HudText> {
+        let nodes = art.sides[self.side as usize].notice.as_ref()?;
+        let (frame, name) = self.notice()?;
+        let base = notice_place(art, nodes);
+        let (moved, alpha) = art.ems.place(nodes.plate, frame);
+        let pose = Pose {
+            offset: [base[0] + moved[0], base[1] + moved[1]],
+            alpha,
+            ..Pose::default()
+        };
+        let pose = self.slide(art, pose);
+        let mut area = Vec::new();
+        art.ems.draw(nodes.text, &pose, sizes, &mut area);
+        let [left, right] = [0, 1].map(|i| area.first().map(|s| s.corners[i][0]));
+        let (left, right) = (left?, right?);
+        let y = area
+            .first()
+            .map(|s| (s.corners[0][1] + s.corners[2][1]) / 2.0)?;
+        let with_alpha = |[r, g, b, a]: [f32; 4]| [r, g, b, a * pose.alpha];
+        Some(HudText {
+            place: HudPlace::Layout {
+                side: self.side,
+                x: (left + right) / 2.0,
+                y,
+                align: Align::Center,
+            },
+            lines: vec![format!("{SOUL_TEXT}{name}")],
+            size: NOTICE_SIZE,
+            color: with_alpha(hud::WHITE),
+            has_outline: true,
+            max_width: Some(right - left),
+            accent: Some((SOUL_TEXT.chars().count(), with_alpha(SOUL_COLOR))),
+        })
     }
 
     /// The fighter's picture, over everything else.
@@ -749,6 +863,7 @@ impl Gauge {
             color: hud::WHITE,
             has_outline: true,
             max_width: None,
+            accent: None,
         };
 
         let mut text = Vec::new();
@@ -786,6 +901,7 @@ impl Gauge {
             let y = middle_y(art, sizes, nodes.dim, Pose::at(frame));
             text.push(line(end + gap, y, outwards, hud::gauge_text(value, max)));
         }
+        text.extend(self.notice_text(art, sizes));
         text
     }
 }
@@ -972,7 +1088,8 @@ mod tests {
             .collect();
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
-                      STATES_1 STATES_2 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink";
+                      STATES_1 STATES_2 STATES_3 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink \
+                      CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -1013,6 +1130,53 @@ mod tests {
         // nothing.
         assert_eq!(after(1, 50.0), 50.0);
         assert_eq!(after(0, 0.0), 50.0);
+    }
+
+    #[test]
+    fn a_super_soul_shows_its_name_for_five_seconds() {
+        use std::sync::Arc;
+        use toki_formats::power_up::StatBonus;
+        use toki_formats::super_soul::{SoulEffect, SuperSoul, condition};
+
+        let mut world = BattleWorld::new_training_arena();
+        world.fighters[0].set_super_soul(Arc::new(SuperSoul {
+            id: 102,
+            name: "Go!".to_owned(),
+            effects: vec![SoulEffect {
+                kind: 0,
+                condition: condition::HEALTH_BELOW,
+                times: -1,
+                stacks: false,
+                frames: None,
+                values: [25.0; 6],
+                chance: None,
+                amounts: [0.0; 6],
+                target: 0,
+                start_vfx: None,
+                lasting_vfx: None,
+                icon: 6,
+                bonus: StatBonus::ZERO,
+            }],
+        }));
+        let mut gauges = Gauges::new(empty_art());
+        world.step(&[]);
+        world.fighters[0].health = 1.0;
+        let mut frame_after = |ticks: u32| {
+            for _ in 0..ticks {
+                world.step(&[]);
+                gauges.update(&world, 0);
+            }
+            let gauge = gauges.player.as_ref().unwrap();
+            let frame = gauge.notice().map(|(frame, _)| frame);
+            (frame, gauge.soul.frame.is_some())
+        };
+        // The health has to stay low for a moment first.
+        assert_eq!(frame_after(4), (None, false));
+        assert_eq!(frame_after(1), (Some(0.0), true));
+        assert_eq!(frame_after(20), (Some(20.0), true));
+        assert_eq!(frame_after(100), (Some(100.0), true));
+        assert_eq!(frame_after(182), (Some(103.0), true));
+        assert_eq!(frame_after(60), (None, true));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use toki_formats::chara_stats::HitRates;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
-use crate::hit::HitResult;
+use crate::hit::{HitResult, SpecialHit};
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
@@ -93,6 +93,11 @@ pub struct ResolvedHit {
     pub super_armored: bool,
     pub ko: bool,
     pub next_state: Option<MobStateId>,
+    /// What landed, unless guarded.
+    pub special: Option<SpecialHit>,
+    /// Slot of the attacker's skill, guarded or not, or -1 if it is none or
+    /// does not count for Super Souls.
+    pub skill_slot: i32,
 }
 
 impl Checksum for ResolvedHit {
@@ -109,6 +114,8 @@ impl Checksum for ResolvedHit {
             super_armored,
             ko,
             next_state,
+            special,
+            skill_slot,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -121,6 +128,8 @@ impl Checksum for ResolvedHit {
         super_armored.checksum(h);
         ko.checksum(h);
         next_state.checksum(h);
+        special.map_or(0, |s| s as u32).checksum(h);
+        skill_slot.checksum(h);
     }
 }
 
@@ -871,10 +880,11 @@ fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> 
 impl Fighter {
     /// `Mob::IsInvincible` (`0x1400e2d50`): ignores incoming hits while
     /// post-hit/wakeup/Just-Guard i-frames or BAC Type `0x03 == 0` are active,
-    /// or while already in `Dead`. Nothing hits a fighter in a clash either
+    /// or while already in `Dead`, and while it recovers from being revived. Nothing hits a fighter in a clash either
     /// (`Mob::IgnoresHit`, `0x1400e2e10`).
     pub fn is_invincible(&self) -> bool {
-        matches!(self.state.id, MobStateId::Dead | MobStateId::Dokabaki)
+        use MobStateId::{Dead, Dokabaki, Recovery};
+        matches!(self.state.id, Dead | Dokabaki | Recovery)
             || self.damage.invincible_frames > 0.0
             || self.statuses.is_candy()
             || self.armor() == Some(invuln_type::FULL)
@@ -1143,13 +1153,18 @@ impl BattleWorld {
     fn provisional_damage(&self, hit: &HitResult, victim_idx: usize) -> Option<f32> {
         let sub = self.first_sub_entry(hit)?;
         let raw = Self::raw_hit_amount(hit, &sub, hit.bdm_state as usize);
-        Some(Self::compute_hit_damage(
-            self.fighters.get(hit.attacker)?,
+        let attacker = self.fighters.get(hit.attacker)?;
+        let damage = Self::compute_hit_damage(
+            attacker,
             self.fighters.get(victim_idx)?,
             raw,
             hit.skill_slot,
             hit.shot.as_ref().map(|s| s.attack),
-        ))
+        );
+        let is_charged = hit.special == Some(SpecialHit::ChargedKiBlast)
+            && hit.bdm_state as usize != state_index::GUARD;
+        let is_poisoned = self.fighters[victim_idx].statuses.is_poisoned();
+        Some(damage * attacker.special_damage_rate(is_charged, is_poisoned))
     }
 
     /// The BDM version that counts for `hit`: another table of the file takes over for the last
@@ -1216,7 +1231,8 @@ impl BattleWorld {
             Some(value) => (value, skill_rate),
             None => (attacker.blow_attack(skill_slot), skill_rate),
         };
-        calc_damage(value, raw, victim.stats.defense) * rate
+        // Some Super Souls take off more than there is.
+        (calc_damage(value, raw, victim.stats.defense) * rate).max(0.0)
     }
 
     fn apply_hit_to_victim(
@@ -1294,9 +1310,7 @@ impl BattleWorld {
                 if sub.flags & hit_flags::SHARE_HP != 0 {
                     damage = (v.health - (1.0 - raw * 0.01) * v.max_health).max(0.0);
                 }
-                ko = v
-                    .stats
-                    .apply_damage(&mut v.health, damage, recover_rate, clears_recoverable);
+                ko = v.take_damage(damage, recover_rate, clears_recoverable);
             }
         }
 
@@ -1361,7 +1375,10 @@ impl BattleWorld {
                     .damage
                     .raise_hitstop(f32::from(frames));
             }
-            return self.apply_just_guard(hit, bdm_entry_id);
+            return ResolvedHit {
+                skill_slot: hit.skill_slot,
+                ..self.apply_just_guard(hit, bdm_entry_id)
+            };
         }
 
         // The damage and the number of the hits of a combo.
@@ -1442,6 +1459,10 @@ impl BattleWorld {
             self.fighters[victim_idx].damage.clear_slow();
         }
 
+        let has_reaction = !matches!(
+            sub.damage_type,
+            damage_type::NONE | damage_type::NO_REACTION_1D
+        );
         ResolvedHit {
             attacker: attacker_idx,
             victim: victim_idx,
@@ -1454,6 +1475,11 @@ impl BattleWorld {
             super_armored: armored,
             ko,
             next_state,
+            // 0x14004f0e0.
+            special: hit
+                .special
+                .filter(|_| has_reaction && kind != state_index::GUARD),
+            skill_slot: if has_reaction { hit.skill_slot } else { -1 },
         }
     }
 
@@ -1514,6 +1540,8 @@ impl BattleWorld {
             super_armored: false,
             ko: false,
             next_state: Some(MobStateId::JustGuard),
+            special: None,
+            skill_slot: -1,
         }
     }
 }
@@ -1746,6 +1774,9 @@ pub(crate) mod tests {
             air_speed: 1.0,
             boost_speed: 1.0,
             boost_start_speed: 1.0,
+            revive_health: 30.0,
+            revive_energy: 1440.0,
+            revive_speed: 3.0,
             stamina_break: 8.0,
             buff_time: 1.0,
         };

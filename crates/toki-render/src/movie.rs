@@ -825,6 +825,7 @@ fn text_block(field: &TextField, text: &str, look: Look) -> Option<HudText> {
         color: color.map(|v| v.clamp(0.0, 1.0)),
         has_outline: false,
         max_width: Some((right - left - 2.0 * TEXT_MARGIN) * wide),
+        accent: None,
     })
 }
 

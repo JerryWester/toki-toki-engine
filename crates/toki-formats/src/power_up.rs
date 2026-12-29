@@ -17,8 +17,8 @@ pub const PATHS: [&str; 2] = [POWER_UP_PATH, SUPER_SOUL_PATH];
 
 const ROW_START: usize = 0x10;
 const ROW_SIZE: usize = 0x98;
-const EFFECT_START: usize = 0x40;
-const EFFECT_SIZE: usize = 0xF0;
+pub(crate) const EFFECT_START: usize = 0x40;
+pub(crate) const EFFECT_SIZE: usize = 0xF0;
 
 /// Effects of an item.
 pub const EFFECT_COUNT: usize = 3;
@@ -37,6 +37,10 @@ pub mod effect_kind {
     pub const KI: i32 = 3;
     /// The same with stamina.
     pub const STAMINA: i32 = 5;
+    /// [`HEALTH`], [`KI`] and [`STAMINA`] as shares of the most there can be.
+    pub const HEALTH_SHARE: i32 = 2;
+    pub const KI_SHARE: i32 = 4;
+    pub const STAMINA_SHARE: i32 = 6;
     /// Armour as that of an action: hits hurt, but do not interrupt.
     pub const SUPER_ARMOR: i32 = 18;
     /// The same, and hits do no damage.
@@ -45,6 +49,50 @@ pub mod effect_kind {
     pub const STAMINA_ARMOR: i32 = 20;
     /// A factor on the stamina that commands cost.
     pub const STAMINA_COST: i32 = 85;
+    /// Nothing takes ki.
+    pub const FREE_KI: i32 = 25;
+    /// Gets a fighter that is out back up with a share of its health. The only
+    /// Super Soul with it (69) has it once it is up already, so it does nothing.
+    pub const GET_UP: i32 = 9;
+    /// The revival gauge of a fighter that is out fills by itself, at this
+    /// share of the speed that it would revive an ally with.
+    pub const REVIVES_ITSELF: i32 = 87;
+    /// Health, ki and stamina once each time that the effect starts, as an
+    /// amount and as a share.
+    pub const HEALTH_ONCE: i32 = 96;
+    pub const HEALTH_SHARE_ONCE: i32 = 97;
+    pub const KI_ONCE: i32 = 98;
+    pub const KI_SHARE_ONCE: i32 = 99;
+    pub const STAMINA_ONCE: i32 = 100;
+    pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// All enemies have to target the fighter as long as it lasts.
+    pub const TAUNT: i32 = 47;
+    /// The fighter can neither let go of its target nor take one.
+    pub const KEEPS_TARGET: i32 = 104;
+    /// Gives back a share of the ki that was just used.
+    pub const KI_BACK: i32 = 115;
+    /// Something that would knock the fighter out leaves it this much health
+    /// instead, at least 1.
+    pub const SURVIVE: i32 = 10;
+    /// The same as a share of the most there can be.
+    pub const SURVIVE_SHARE: i32 = 11;
+    /// Charged ki blasts do more damage. Each of the six amounts is for the ki
+    /// blast with the number in the value beside it, or for any if that is -1.
+    pub const CHARGED_KI_BLAST: i32 = 71;
+    /// The target is poisoned. One is for charged attacks, the other for ki
+    /// blasts, but the game treats them the same.
+    pub const POISON_HIT: i32 = 41;
+    pub const POISON: i32 = 83;
+    /// The target gets slower.
+    pub const SLOW: i32 = 44;
+    /// Paralysis lasts this many times longer in addition.
+    pub const PARALYSIS_TIME: i32 = 81;
+    /// More damage to those that are poisoned, with values like
+    /// [`CHARGED_KI_BLAST`].
+    pub const AGAINST_POISONED: i32 = 95;
+    /// The guard break runs down more slowly, or faster if the amount is
+    /// negative.
+    pub const GUARD_BREAK_TIME: i32 = 79;
 }
 
 /// The [`ItemEffect::condition`] of effects that work all the time.
@@ -141,8 +189,38 @@ fn power_up(d: &[u8], o: usize, items: &[u8]) -> Result<PowerUp> {
             boost_start_speed: f32_at(d, o + 0x60)?,
             stamina_break: 0.0,
             buff_time: 0.0,
+            revive_health: 0.0,
+            revive_energy: 0.0,
+            revive_speed: 0.0,
         },
         frames: f32_at(d, o + 0x68)?,
+    })
+}
+
+/// The stats that an item's effect, which starts at `o`, changes.
+pub(crate) fn item_bonus(d: &[u8], o: usize) -> Result<StatBonus> {
+    let recovery = f32_at(d, o + 0x80)?;
+    Ok(StatBonus {
+        health: f32_at(d, o + 0x70)?,
+        ki: f32_at(d, o + 0x74)?,
+        ki_gain: f32_at(d, o + 0x78)?,
+        stamina: f32_at(d, o + 0x7C)?,
+        stamina_recovery_move: recovery,
+        stamina_recovery_air: recovery,
+        stamina_recovery_ground: recovery,
+        stamina_attack: f32_at(d, o + 0x84)?,
+        stamina_defence: f32_at(d, o + 0x88)?,
+        ground_speed: f32_at(d, o + 0x8C)?,
+        air_speed: f32_at(d, o + 0x90)?,
+        boost_speed: f32_at(d, o + 0x94)?,
+        boost_start_speed: f32_at(d, o + 0x98)?,
+        attack: hit_rates(d, o + 0x9C)?,
+        defence: hit_rates(d, o + 0xAC)?,
+        stamina_break: 0.0,
+        buff_time: 0.0,
+        revive_health: f32_at(d, o + 0xC8)?,
+        revive_energy: f32_at(d, o + 0xCC)?,
+        revive_speed: f32_at(d, o + 0xD0)?,
     })
 }
 
@@ -156,26 +234,7 @@ fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
         if kind < 0 {
             return Ok(None);
         }
-        let recovery = f32_at(d, o + 0x80)?;
-        let bonus = StatBonus {
-            health: f32_at(d, o + 0x70)?,
-            ki: f32_at(d, o + 0x74)?,
-            ki_gain: f32_at(d, o + 0x78)?,
-            stamina: f32_at(d, o + 0x7C)?,
-            stamina_recovery_move: recovery,
-            stamina_recovery_air: recovery,
-            stamina_recovery_ground: recovery,
-            stamina_attack: f32_at(d, o + 0x84)?,
-            stamina_defence: f32_at(d, o + 0x88)?,
-            ground_speed: f32_at(d, o + 0x8C)?,
-            air_speed: f32_at(d, o + 0x90)?,
-            boost_speed: f32_at(d, o + 0x94)?,
-            boost_start_speed: f32_at(d, o + 0x98)?,
-            attack: hit_rates(d, o + 0x9C)?,
-            defence: hit_rates(d, o + 0xAC)?,
-            stamina_break: 0.0,
-            buff_time: 0.0,
-        };
+        let bonus = item_bonus(d, o)?;
         Ok(Some(ItemEffect {
             kind,
             condition: i32_at(d, o + 0x04)?,
