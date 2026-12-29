@@ -46,7 +46,7 @@ use toki_formats::owned_dlc::OwnedDlc;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::{PORTRAIT_PATH, PortraitShot};
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
-use toki_formats::shader_archive::{ShaderArchive, archive_paths};
+use toki_formats::shader_archive::{ENHANCED_WATER_FILE, ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, FormCharaRef};
@@ -973,6 +973,16 @@ pub fn list_stages_in_cpk(cpk_path: &std::path::Path) -> Result<Vec<StageChoice>
     Ok(available_stages(&cpk.toc))
 }
 
+/// The shader archives to read, in load order. The first file with a shader
+/// wins, so the enhanced water goes before the plain archives.
+fn shader_paths(toc: &CpkToc) -> Vec<&str> {
+    let all = || toc.entries.iter().map(|e| e.path.as_str());
+    let enhanced = toki_render::enhanced_water()
+        .then(|| all().find(|p| p.to_ascii_lowercase().ends_with(ENHANCED_WATER_FILE)))
+        .flatten();
+    enhanced.into_iter().chain(archive_paths(all())).collect()
+}
+
 /// The game's shaders, unless they are switched off.
 #[cfg(not(target_arch = "wasm32"))]
 fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
@@ -988,7 +998,7 @@ fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
     {
         return Some(shaders.clone());
     }
-    let paths: Vec<String> = archive_paths(cpk.toc.entries.iter().map(|e| e.path.as_str()))
+    let paths: Vec<String> = shader_paths(&cpk.toc)
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -1608,7 +1618,7 @@ pub async fn load_battle_from_web_file(
     };
 
     let mut shader_files = Vec::new();
-    for path in archive_paths(toc.entries.iter().map(|e| e.path.as_str())) {
+    for path in shader_paths(&toc) {
         shader_files.push((path, read_web_entry(file, &toc, path).await));
     }
     let shaders = shader_archive(shader_files).map(Arc::new);

@@ -95,3 +95,66 @@ fn fs_merge(in: Vary) -> @location(0) vec4<f32> {
     }
     return sum * STRENGTH;
 }
+
+// The same step with the game's "Enhanced Graphics" on: the second kind of
+// `SSReflectionScreen` in `shader_age_ps_ngg.emz`, with the values from
+// `GameRenderPass::Start` (render_pass_x64).
+
+@group(0) @binding(3) var scene_sampler: sampler;
+
+const ENHANCED_STEPS: i32 = 180;
+const ENHANCED_TOLERANCE: f32 = 0.05;
+// The mirrored ray fades out evenly up to this distance from the camera.
+const REACH: f32 = 250.0;
+// The camera counts as at least this high above the ground.
+const LEAST_HEIGHT: f32 = 0.6;
+
+@fragment
+fn fs_trace_enhanced(in: Vary) -> @location(0) vec4<f32> {
+    let ndc = in.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let ray = vec3<f32>(ndc * trace.lens.xy, 1.0);
+    let up = trace.plane.xyz;
+    var height = trace.plane.w;
+    if abs(height) < LEAST_HEIGHT {
+        height = select(-LEAST_HEIGHT, LEAST_HEIGHT, height > 0.0);
+    }
+    let origin = ray * (-height / dot(ray, up));
+    let direction = reflect(normalize(ray), up);
+    let size = vec2<f32>(textureDimensions(depth_buffer));
+
+    for (var i = 1; i <= ENHANCED_STEPS; i++) {
+        let slope = (ndc.y + f32(i) * 2.0 / f32(ENHANCED_STEPS)) * trace.lens.y;
+        let along = (slope * origin.z - origin.y) / (direction.y - slope * direction.z);
+        let point = origin + direction * along;
+        let at = point.xy / (point.z * trace.lens.xy);
+        let uv = at * vec2<f32>(0.5, -0.5) + 0.5;
+        let texel = vec2<i32>(clamp(floor(uv * size), vec2<f32>(0.0), size - 1.0));
+        let depth = textureLoad(depth_buffer, texel, 0);
+        let distance = trace.lens.w / (depth - trace.lens.z);
+        let surface = vec3<f32>(at * trace.lens.xy * distance, distance) - origin;
+        if point.z > distance && length(surface) - dot(surface, direction) < ENHANCED_TOLERANCE {
+            // Fades out towards the edges of the screen, in a circle.
+            let from_middle = length(uv - 0.5) * 2.0;
+            let shown = max(1.0 - from_middle * from_middle, 0.0)
+                * max(1.0 - length(point) / REACH, 0.0);
+            return vec4<f32>(textureSampleLevel(scene, scene_sampler, uv, 0.0).rgb, shown);
+        }
+    }
+    return vec4<f32>(0.0);
+}
+
+// `CarrotBlur`: the plain average of the four diagonal neighbours, colour and
+// strength apart. Pixels that found nothing are black, which darkens edges a
+// little. The game blurs into an image of its own and then blends that over the
+// mirror scenery (`SS Reflection Merge`), which comes to the same.
+@fragment
+fn fs_merge_enhanced(in: Vary) -> @location(0) vec4<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(traced));
+    var sum = vec4<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2<f32>(vec2<u32>(i >> 1u, i & 1u)) * 2.0 - 1.0;
+        sum += textureSampleLevel(traced, traced_sampler, in.uv + corner * texel, 0.0);
+    }
+    let blurred = sum * 0.25;
+    return vec4<f32>(blurred.rgb * blurred.a, blurred.a);
+}
