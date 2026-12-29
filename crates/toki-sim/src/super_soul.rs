@@ -19,6 +19,7 @@ use crate::BattleWorld;
 use crate::buffs::{armor_of, hash_stats};
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
+use crate::hit::SpecialHit;
 use crate::mob_action::slot;
 
 /// Conditions on health have to be true for this many ticks before stats
@@ -37,8 +38,20 @@ struct EffectState {
     frames_left: f32,
     /// Ticks that the condition has been true.
     settled: u8,
-    /// Frames until the next hit of a rapid ki blast counts.
+    /// Frames until the next event counts, for those that wait.
     pause: i32,
+}
+
+impl EffectState {
+    /// Whether an event counts, for the conditions where some do not
+    /// (0x14004ce00). If so, the next ones have to wait.
+    fn take_turn(&mut self, effect: &SoulEffect) -> bool {
+        let is_over = self.pause <= 0;
+        if is_over {
+            self.pause = effect.values[1] as i32;
+        }
+        is_over
+    }
 }
 
 /// A fighter's Super Soul in a battle.
@@ -79,7 +92,8 @@ pub fn supports(effect: &SoulEffect) -> bool {
         effect.condition,
         ALWAYS | ALLY_KO | ENEMY_KO..=EVASIVE | REINFORCEMENT | AWOKEN | BATTLE_TIME..=STAMINA_BELOW
             | CHARGED_KI_BLAST | JUST_GUARD | GUARD_BROKEN | DURING_SUPER..=DURING_EVASIVE
-            | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET | CHARGED_KI_BLAST_HIT
+            | MORE_KI_THAN_TARGET | LESS_KI_THAN_TARGET
+            | CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
     );
     if is_on_opponent(effect) {
         return true;
@@ -99,12 +113,25 @@ fn is_own(effect: &SoulEffect) -> bool {
     matches!(effect.target, target::OWN | target::TEAM)
 }
 
-/// Takes ki or stamina from who was hit. The others are left out.
+/// Takes ki or stamina from who was hit, or makes their guard break longer.
+/// The others are left out.
 fn is_on_opponent(effect: &SoulEffect) -> bool {
-    use effect_kind::{KI, STAMINA};
+    use condition::*;
+    use effect_kind::{GUARD_BREAK_TIME, KI, STAMINA};
     effect.target == target::OPPONENT
-        && effect.condition == condition::CHARGED_KI_BLAST_HIT
-        && matches!(effect.kind, KI | STAMINA)
+        && matches!(
+            effect.condition,
+            CHARGED_KI_BLAST_HIT | HEAVY_SMASH_HIT | CHARGED_ATTACK_HIT
+        )
+        && matches!(effect.kind, KI | STAMINA | GUARD_BREAK_TIME)
+}
+
+fn condition_of(hit: SpecialHit) -> i32 {
+    match hit {
+        SpecialHit::ChargedKiBlast => condition::CHARGED_KI_BLAST_HIT,
+        SpecialHit::HeavySmash => condition::HEAVY_SMASH_HIT,
+        SpecialHit::ChargedAttack => condition::CHARGED_ATTACK_HIT,
+    }
 }
 
 /// Works as long as something is so. That does not use up the times.
@@ -310,6 +337,19 @@ impl Fighter {
         is_ki_blast && matches!(action.action_id() - first, 11..=13 | 21 | 22)
     }
 
+    /// What the blow of the current action is (0x140064490).
+    pub(crate) fn special_blow(&self) -> Option<SpecialHit> {
+        /// Forms of the giants, whose actions of these numbers are others.
+        const GIANTS: [i16; 2] = [11, 12];
+        let is_giant = self.form().is_some_and(|f| GIANTS.contains(&f.kind()));
+        match self.mob_action.action_id() {
+            460 | 461 if !is_giant => Some(SpecialHit::HeavySmash),
+            322 | 332 | 362 | 498 | 499 => Some(SpecialHit::ChargedAttack),
+            _ if self.fires_charged_ki_blast() => Some(SpecialHit::ChargedKiBlast),
+            _ => None,
+        }
+    }
+
     fn ki_blast_number(&self) -> Option<i32> {
         let skills = &self.mob_action.active_bac().skill_info;
         Some(skills[slot::KI_BLAST - slot::SKILL0].as_ref()?.number)
@@ -329,21 +369,29 @@ impl Fighter {
     /// Something happened to the fighter that can set its Super Soul off
     /// (0x14004e100). `value` is the number of the skill, if it is about one.
     pub(crate) fn soul_event(&mut self, condition: i32, value: Option<i32>) {
-        let Some(soul) = &self.super_soul else { return };
-        let waiting: Vec<usize> = (soul.soul.effects.iter().enumerate())
-            .filter(|(_, effect)| effect.condition == condition)
+        let Some(soul) = &mut self.super_soul else {
+            return;
+        };
+        let waits = condition == condition::JUST_GUARD;
+        let effects = soul.soul.effects.iter().zip(&mut soul.effects).enumerate();
+        let starting: Vec<usize> = effects
+            .filter(|(_, (effect, _))| effect.condition == condition)
             // The values of the others are not about skills.
-            .filter(|(_, effect)| value.is_none() || is_about(effect, value))
-            .map(|(i, _)| i)
+            .filter(|(_, (effect, _))| value.is_none() || is_about(effect, value))
+            .filter_map(|(i, (effect, state))| (!waits || state.take_turn(effect)).then_some(i))
             .collect();
-        self.start_effects(&waiting);
+        self.start_effects(&starting);
     }
 
-    /// A charged ki blast of this fighter hit. Returns the ki and stamina that
-    /// the other one loses.
-    fn charged_ki_blast_hit(&mut self) -> [f32; 2] {
-        let is_rapid = self.ki_blast_number() == Some(RAPID_KI_BLAST);
-        let mut losses = [0.0; 2];
+    /// This fighter hit someone. Returns the ki, stamina and longer guard
+    /// break that they get from it.
+    fn special_hit(&mut self, hit: SpecialHit) -> [f32; 3] {
+        let waits = match hit {
+            SpecialHit::ChargedKiBlast => self.ki_blast_number() == Some(RAPID_KI_BLAST),
+            SpecialHit::HeavySmash => false,
+            SpecialHit::ChargedAttack => true,
+        };
+        let mut losses = [0.0; 3];
         let Some(soul) = &mut self.super_soul else {
             return losses;
         };
@@ -351,20 +399,22 @@ impl Fighter {
         for i in 0..soul.effects.len() {
             let effect = &soul.soul.effects[i];
             let state = &mut soul.effects[i];
-            if effect.condition != condition::CHARGED_KI_BLAST_HIT {
+            if effect.condition != condition_of(hit) {
                 continue;
             }
-            if is_rapid {
-                if state.pause > 0 {
-                    continue;
-                }
-                state.pause = effect.values[1] as i32;
+            if waits && !state.take_turn(effect) {
+                continue;
             }
             if !is_on_opponent(effect) {
                 starting.push(i);
             } else if state.times != 0 {
                 state.times = (state.times - 1).max(-1);
-                losses[usize::from(effect.kind == effect_kind::STAMINA)] += effect.amount();
+                let what = match effect.kind {
+                    effect_kind::KI => 0,
+                    effect_kind::STAMINA => 1,
+                    _ => 2,
+                };
+                losses[what] += effect.amount();
                 soul.show(i);
             }
         }
@@ -554,12 +604,13 @@ impl BattleWorld {
                 let victim = hit.victim;
                 self.fighters[victim].soul_event(condition::JUST_GUARD, None);
             }
-            if hit.charged_ki_blast {
+            if let Some(special) = hit.special {
                 let (attacker, victim) = (hit.attacker, hit.victim);
-                let [ki, stamina] = self.fighters[attacker].charged_ki_blast_hit();
+                let [ki, stamina, longer] = self.fighters[attacker].special_hit(special);
                 let victim = &mut self.fighters[victim];
                 if !victim.stats.ko {
                     victim.gain([0.0, ki, stamina]);
+                    victim.stats.stamina_break_extra += longer;
                 }
             }
         }
@@ -916,7 +967,7 @@ mod tests {
         for _ in 0..40 {
             wait(w, 1);
             if let Some(hit) = w.resolved_hits.first() {
-                assert_eq!(hit.charged_ki_blast, action == 11);
+                assert_eq!(hit.special.is_some(), action == 11);
                 return hit.damage;
             }
         }
@@ -978,7 +1029,7 @@ mod tests {
             assert!(w.tick < 60, "no hit");
             w.step(&inputs);
         }
-        assert!(w.resolved_hits[0].guarded && !w.resolved_hits[0].charged_ki_blast);
+        assert!(w.resolved_hits[0].guarded && w.resolved_hits[0].special.is_none());
         assert_eq!(tenths(&w), 0);
     }
 
@@ -988,13 +1039,110 @@ mod tests {
         (stacks.stacks, stacks.times, stacks.values[1]) = (true, 3, 30.0);
         for (number, pairs) in [(RAPID_KI_BLAST, [1, 2]), (1010, [2, 3])] {
             let mut w = ki_blast_world(number, vec![stacks.clone()]);
-            w.fighters[0].charged_ki_blast_hit();
+            w.fighters[0].special_hit(SpecialHit::ChargedKiBlast);
             wait(&mut w, 29);
-            w.fighters[0].charged_ki_blast_hit();
+            w.fighters[0].special_hit(SpecialHit::ChargedKiBlast);
             assert_eq!(tenths(&w), pairs[0]);
             wait(&mut w, 1);
-            w.fighters[0].charged_ki_blast_hit();
+            w.fighters[0].special_hit(SpecialHit::ChargedKiBlast);
             assert_eq!(tenths(&w), pairs[1]);
+        }
+    }
+
+    /// Hits once with this action of the fighter's own file.
+    fn strike(w: &mut BattleWorld, action: i32) -> Option<SpecialHit> {
+        w.fighters[0].change_state(crate::MobStateId::Fw);
+        wait(w, 1);
+        w.fighters[0].enter_skill(action, &Default::default());
+        for _ in 0..40 {
+            wait(w, 1);
+            if let Some(hit) = w.resolved_hits.first() {
+                return hit.special;
+            }
+        }
+        panic!("no hit");
+    }
+
+    /// With normal attacks of any number, which break the guard.
+    fn blow_world(effects: Vec<SoulEffect>) -> BattleWorld {
+        let mut w = ki_blast_world(1010, effects);
+        let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
+        let mut bac = demo_bac();
+        bac.entries.resize_with(500, || bac_entry(20));
+        set.slots[slot::CHARA] = Some(bac);
+        w.fighters[0].set_bac(Arc::new(set));
+        w
+    }
+
+    fn bac_entry(index: usize) -> toki_formats::bac::BacEntry {
+        demo_bac().entries.swap_remove(index)
+    }
+
+    #[test]
+    fn heavy_smashes_and_charged_attacks_are_told_apart() {
+        let heavy = effect(condition::HEAVY_SMASH_HIT, -1.0);
+        let mut charged = effect(condition::CHARGED_ATTACK_HIT, -1.0);
+        charged.bonus = melee(0.2);
+        for (action, special, expected) in [
+            (20, None, 0),
+            (460, Some(SpecialHit::HeavySmash), 1),
+            (461, Some(SpecialHit::HeavySmash), 1),
+            (322, Some(SpecialHit::ChargedAttack), 2),
+            (499, Some(SpecialHit::ChargedAttack), 2),
+        ] {
+            let mut w = blow_world(vec![heavy.clone(), charged.clone()]);
+            assert_eq!(strike(&mut w, action), special);
+            assert_eq!(tenths(&w), expected, "{action}");
+        }
+    }
+
+    #[test]
+    fn a_guard_break_can_last_longer() {
+        let mut longer = gain(
+            condition::HEAVY_SMASH_HIT,
+            -1.0,
+            effect_kind::GUARD_BREAK_TIME,
+            0.25,
+            1.0,
+        );
+        (longer.times, longer.target) = (-1, target::OPPONENT);
+        let broken_for = |effects| {
+            let mut w = blow_world(effects);
+            strike(&mut w, 460);
+            let extra = w.fighters[1].stats.stamina_break_extra;
+            let f = &mut w.fighters[1];
+            f.stats
+                .start_stamina_break(1.0, &mut f.stamina, f.max_stamina);
+            let total = f.stats.stamina_break_total;
+            f.stats.stamina_break_extra = extra;
+            let mut ticks = 0;
+            while w.fighters[1].stats.is_stamina_broken() {
+                wait(&mut w, 1);
+                ticks += 1;
+            }
+            wait(&mut w, 1);
+            assert_eq!(w.fighters[1].stats.stamina_break_extra, 0.0);
+            ticks as f32 / total
+        };
+        assert!((broken_for(vec![]) - 1.0).abs() < 0.03);
+        assert!((broken_for(vec![longer]) - 1.25).abs() < 0.03);
+    }
+
+    #[test]
+    fn some_events_wait_before_they_count_again() {
+        for condition in [condition::JUST_GUARD, condition::CHARGED_ATTACK_HIT] {
+            let mut stacks = effect(condition, -1.0);
+            (stacks.stacks, stacks.times, stacks.values[1]) = (true, 3, 30.0);
+            let mut w = world(vec![stacks]);
+            for (ticks, expected) in [(0, 1), (29, 1), (1, 2)] {
+                wait(&mut w, ticks);
+                if condition == condition::JUST_GUARD {
+                    w.fighters[0].soul_event(condition, None);
+                } else {
+                    w.fighters[0].special_hit(SpecialHit::ChargedAttack);
+                }
+                assert_eq!(tenths(&w), expected);
+            }
         }
     }
 

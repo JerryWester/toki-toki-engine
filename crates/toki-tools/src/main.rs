@@ -2809,11 +2809,7 @@ fn print_soul(world: &toki_sim::BattleWorld, before: &mut u32) {
             "  {:4} hit for {:.1}{}, foe ki {:.0} stamina {:.0}",
             world.tick,
             hit.damage,
-            if hit.charged_ki_blast {
-                " by a charged ki blast"
-            } else {
-                ""
-            },
+            hit.special.map_or(String::new(), |s| format!(" by {s:?}")),
             foe.ki,
             foe.stamina,
         );

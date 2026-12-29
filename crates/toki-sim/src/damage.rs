@@ -23,7 +23,7 @@ use toki_formats::chara_stats::HitRates;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
-use crate::hit::HitResult;
+use crate::hit::{HitResult, SpecialHit};
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
@@ -88,8 +88,8 @@ pub struct ResolvedHit {
     pub super_armored: bool,
     pub ko: bool,
     pub next_state: Option<MobStateId>,
-    /// A charged ki blast landed.
-    pub charged_ki_blast: bool,
+    /// What landed, unless guarded.
+    pub special: Option<SpecialHit>,
 }
 
 impl Checksum for ResolvedHit {
@@ -106,7 +106,7 @@ impl Checksum for ResolvedHit {
             super_armored,
             ko,
             next_state,
-            charged_ki_blast,
+            special,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -119,7 +119,7 @@ impl Checksum for ResolvedHit {
         super_armored.checksum(h);
         ko.checksum(h);
         next_state.checksum(h);
-        charged_ki_blast.checksum(h);
+        special.map_or(0, |s| s as u32).checksum(h);
     }
 }
 
@@ -1083,7 +1083,8 @@ impl BattleWorld {
             hit.skill_slot,
             hit.shot.as_ref().map(|s| s.attack),
         );
-        let is_charged = hit.charged_ki_blast && hit.bdm_state as usize != state_index::GUARD;
+        let is_charged = hit.special == Some(SpecialHit::ChargedKiBlast)
+            && hit.bdm_state as usize != state_index::GUARD;
         Some(if is_charged {
             damage * attacker.charged_ki_blast_rate()
         } else {
@@ -1371,12 +1372,13 @@ impl BattleWorld {
             ko,
             next_state,
             // 0x14004f0e0: neither guarded nor without any reaction.
-            charged_ki_blast: hit.charged_ki_blast
-                && kind != state_index::GUARD
-                && !matches!(
-                    sub.damage_type,
-                    damage_type::NONE | damage_type::NO_REACTION_1D
-                ),
+            special: hit.special.filter(|_| {
+                kind != state_index::GUARD
+                    && !matches!(
+                        sub.damage_type,
+                        damage_type::NONE | damage_type::NO_REACTION_1D
+                    )
+            }),
         }
     }
 
@@ -1438,7 +1440,7 @@ impl BattleWorld {
             super_armored: false,
             ko: false,
             next_state: Some(MobStateId::JustGuard),
-            charged_ki_blast: false,
+            special: None,
         }
     }
 }

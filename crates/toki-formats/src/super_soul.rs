@@ -42,12 +42,17 @@ pub mod condition {
     pub const STAMINA_BELOW: i32 = 26;
     /// Let go of a charged ki blast.
     pub const CHARGED_KI_BLAST: i32 = 30;
+    /// The second value is how many frames have to pass before the next one
+    /// counts.
     pub const JUST_GUARD: i32 = 33;
     /// A charged ki blast hit someone who did not guard. The second value is
     /// how many frames have to pass between hits of [`RAPID_KI_BLAST`].
     ///
     /// [`RAPID_KI_BLAST`]: super::RAPID_KI_BLAST
     pub const CHARGED_KI_BLAST_HIT: i32 = 41;
+    pub const HEAVY_SMASH_HIT: i32 = 42;
+    /// Waits like [`JUST_GUARD`].
+    pub const CHARGED_ATTACK_HIT: i32 = 44;
     pub const GUARD_BROKEN: i32 = 46;
     /// As long as the skill plays.
     pub const DURING_SUPER: i32 = 48;

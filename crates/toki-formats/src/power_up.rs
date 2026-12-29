@@ -60,6 +60,8 @@ pub mod effect_kind {
     /// Charged ki blasts do more damage. Each of the six amounts is for the ki
     /// blast with the number in the value beside it, or for any if that is -1.
     pub const CHARGED_KI_BLAST: i32 = 71;
+    /// The guard break of who is hit runs down more slowly.
+    pub const GUARD_BREAK_TIME: i32 = 79;
 }
 
 /// The [`ItemEffect::condition`] of effects that work all the time.

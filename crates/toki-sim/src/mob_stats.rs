@@ -62,6 +62,8 @@ pub struct MobStats {
     /// Remaining stamina-break duration in 60 Hz frames (`m_breakTime2f8`).
     /// `> 0.0` means the fighter is stamina-broken (cannot guard or vanish).
     pub stamina_break_frames: f32,
+    /// Its time runs down slower by this share (0x140064e60).
+    pub stamina_break_extra: f32,
     /// Initial stamina-break duration in 60 Hz frames (`m_breakTotal2fc`),
     /// used to linearly refill the stamina gauge while broken.
     pub stamina_break_total: f32,
@@ -116,6 +118,7 @@ impl Default for MobStats {
         Self {
             recoverable_hp: 0.0,
             stamina_break_frames: 0.0,
+            stamina_break_extra: 0.0,
             stamina_break_total: 0.0,
             break_base_seconds: DEFAULT_BREAK_SECONDS,
             break_setting: DEFAULT_BREAK_SETTING,
@@ -284,7 +287,11 @@ impl MobStats {
         airborne: bool,
         is_idle: bool,
     ) {
+        if !self.is_stamina_broken() {
+            self.stamina_break_extra = 0.0;
+        }
         if self.stamina_break_frames > 0.0 {
+            let frames = frames / (1.0 + self.stamina_break_extra).max(0.01);
             self.stamina_break_frames = (self.stamina_break_frames - frames).max(0.0);
             if self.stamina_break_frames <= 0.0 {
                 self.stamina_break_frames = 0.0;
@@ -318,6 +325,7 @@ impl Checksum for MobStats {
         let Self {
             recoverable_hp,
             stamina_break_frames,
+            stamina_break_extra,
             stamina_break_total,
             break_base_seconds,
             break_setting,
@@ -354,6 +362,7 @@ impl Checksum for MobStats {
         boost_start_speed.checksum(h);
         recoverable_hp.checksum(h);
         stamina_break_frames.checksum(h);
+        stamina_break_extra.checksum(h);
         stamina_break_total.checksum(h);
         break_base_seconds.checksum(h);
         let BattleSetting {
