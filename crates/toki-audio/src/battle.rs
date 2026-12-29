@@ -300,7 +300,11 @@ impl BattleSound {
             let Some(w) = self.fighters.get_mut(&fighter.id) else {
                 continue;
             };
+            // Forms with other skills count as the first stage, the only one
+            // that they have.
+            let has_form_skills = fighter.mob_action.has_form_skills();
             let form = fighter.form().and_then(|f| f.chara());
+            let form = form.or(has_form_skills.then_some(0));
             if w.form != form {
                 w.form = form;
                 let banks = match form {

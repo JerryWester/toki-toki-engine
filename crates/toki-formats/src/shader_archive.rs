@@ -23,6 +23,11 @@ pub const ARCHIVE_FILES: &[&str] = &[
     "technique_default_sds.emz",
 ];
 
+/// The water shaders of the game's "Enhanced Graphics" setting. Its other
+/// shaders are the same as in the plain archives, so it only has to be added
+/// before those.
+pub const ENHANCED_WATER_FILE: &str = "shader_age_ps_ngg.emz";
+
 /// Picks the archive paths out of a CPK's file list, in load order. The
 /// folder's position in the CPK varies, so files are matched by the end of
 /// their path (`.../adam_shader/<file>`, any case).

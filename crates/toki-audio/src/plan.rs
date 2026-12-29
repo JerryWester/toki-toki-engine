@@ -18,7 +18,8 @@ use crate::talk::Talks;
 pub struct Contestant<'a> {
     /// [`toki_sim::Fighter::id`].
     pub id: u32,
-    /// The stage of the fighter's awoken skill that turns it into this one.
+    /// The stage of the fighter's awoken skill that turns it into this one, or
+    /// that gives it these skills.
     pub form: Option<i16>,
     /// The id of the character, and its code.
     pub chara: i32,

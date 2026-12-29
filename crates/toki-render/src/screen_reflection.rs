@@ -43,11 +43,13 @@ pub struct ScreenReflection {
     merge: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     traced: wgpu::TextureView,
+    sampler: Option<wgpu::Sampler>,
     merge_source: wgpu::BindGroup,
 }
 
 impl ScreenReflection {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `enhanced`: as with the game's "Enhanced Graphics" on.
+    pub fn new(device: &wgpu::Device, enhanced: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("screen-reflection"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/screen_reflection.wgsl").into()),
@@ -79,9 +81,20 @@ impl ScreenReflection {
                 cache: None,
             })
         };
-        let trace = pipeline("fs_trace", None);
+        let trace = pipeline(
+            if enhanced {
+                "fs_trace_enhanced"
+            } else {
+                "fs_trace"
+            },
+            None,
+        );
         let merge = pipeline(
-            "fs_merge",
+            if enhanced {
+                "fs_merge_enhanced"
+            } else {
+                "fs_merge"
+            },
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
         let traced = device
@@ -132,6 +145,7 @@ impl ScreenReflection {
                 mapped_at_creation: false,
             }),
             traced,
+            sampler: enhanced.then_some(sampler),
             merge_source,
         }
     }
@@ -154,23 +168,28 @@ impl ScreenReflection {
             0,
             bytemuck::bytes_of(&TraceUniform::new(scene)),
         );
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(color),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(depth),
+            },
+        ];
+        entries.extend(self.sampler.as_ref().map(|s| wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::Sampler(s),
+        }));
         let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("screen-reflection-trace"),
             layout: &self.trace.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
-            ],
+            entries: &entries,
         });
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         for (pipeline, source, target, load) in [

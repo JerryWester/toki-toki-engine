@@ -37,8 +37,12 @@ const PINCH: f32 = 0.25;
 
 /// Ticks that lost health stays marked after the last hit.
 const TRAIL_TICKS: f32 = 120.0;
-/// Less than this is not worth marking.
-const TRAIL_MINIMUM: f32 = 1.0;
+/// Health that a hit takes at least. What goes slower than this in every frame,
+/// like the drain of a form, neither flashes nor stays marked.
+const HIT_MINIMUM: f32 = 1.0;
+/// Ticks between two pictures at 15 a second. After a longer pause, a small
+/// hit must not pass for a drain.
+const LONGEST_FRAME: f32 = 4.0;
 /// The frames between which a gauge stays, once it has slid in.
 const INOUT_IN: f32 = 5.0;
 const INOUT_OUT: f32 = 50.0;
@@ -122,11 +126,10 @@ struct Nodes {
     broken: usize,
     break_in: usize,
     break_out: usize,
-    /// The icons of what the fighter is under. The game shows none for an
-    /// opponent.
-    icons: Option<IconNodes>,
-    /// The name of the fighter's Super Soul; none for an opponent either.
-    notice: Option<NoticeNodes>,
+    /// The icons of what the fighter is under.
+    icons: IconNodes,
+    /// The name of the fighter's Super Soul.
+    notice: NoticeNodes,
 }
 
 #[derive(Debug, Clone)]
@@ -191,22 +194,31 @@ impl GaugeArt {
                 gain_place: find(&format!("{side}_BASE_{kind}_MAX"))?,
             })
         };
-        let icon = || {
+        let icon = |own: bool| {
             Ok::<_, String>(IconNodes {
                 form: find("STATES_1")?,
                 buff: find("STATES_2")?,
                 soul: find("STATES_3")?,
                 poison: find("STATES_4")?,
                 slow: find("STATES_5")?,
-                base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
+                base: if own {
+                    [find("OWN_BASE")?, find("STATES_BASE_OWN")?]
+                } else {
+                    [find("2P_BASE")?, find("STATES_BASE_2P")?]
+                },
                 blink: find("STATES_BASE_blink")?,
             })
         };
-        let notice = || {
+        let notice = |own: bool| {
+            let [plate, text, base, place] = if own {
+                ["CHAT_NOTICE", "SYS_CHAT", "OWN_BASE", "OWN_BASE_CHAT"]
+            } else {
+                ["CHAT_NOTICE_2P", "SYS_CHAT_2P", "2P_BASE", "2P_BASE_CHAT"]
+            };
             Ok::<_, String>(NoticeNodes {
-                plate: find("CHAT_NOTICE")?,
-                text: find("SYS_CHAT")?,
-                base: [find("OWN_BASE")?, find("OWN_BASE_CHAT")?],
+                plate: find(plate)?,
+                text: find(text)?,
+                base: [find(base)?, find(place)?],
             })
         };
         let side = |side: &str, inout: &str, breaks: &str| {
@@ -226,8 +238,8 @@ impl GaugeArt {
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
                 break_out: find(&format!("{breaks}_BREAK_OUT"))?,
-                icons: (side == "OWN").then(icon).transpose()?,
-                notice: (side == "OWN").then(notice).transpose()?,
+                icons: icon(side == "OWN")?,
+                notice: notice(side == "OWN")?,
             })
         };
         Ok(Self {
@@ -533,7 +545,7 @@ impl Gauge {
             side,
             fighter,
             trail: values.health,
-            trail_ticks: 0.0,
+            trail_ticks: TRAIL_TICKS,
             flash: None,
             ki: Segments::new(values.ki),
             stamina: Segments::new(values.stamina),
@@ -568,17 +580,25 @@ impl Gauge {
         advance(&mut self.break_in, ticks, frames(nodes.break_in));
         advance(&mut self.break_out, ticks, frames(nodes.break_out));
 
-        if new.health < self.values.health {
+        // The game compares every frame; here a few ticks can lie between two.
+        let frames_between = ticks.clamp(1.0, LONGEST_FRAME);
+        let is_hit = self.values.health - new.health > HIT_MINIMUM * frames_between;
+        if is_hit {
             self.flash = Some(0.0);
             self.trail_ticks = TRAIL_TICKS;
-        } else {
-            self.trail_ticks -= ticks;
         }
-        // The mark just goes. The exe also places the sprites `DAMAGE_1` to
-        // `DAMAGE_3` over the lost span, but its drawing (0x1401e4cf0) leaves
-        // them out.
-        if self.trail - new.health <= TRAIL_MINIMUM || self.trail_ticks < 0.0 {
+        if self.trail - new.health <= HIT_MINIMUM {
             self.trail = new.health;
+        } else if !is_hit {
+            // This runs only while something is marked, and a drain doesn't
+            // start it again: once it has run out, a drain leaves no mark.
+            self.trail_ticks -= ticks;
+            // The mark just goes. The exe also places the sprites `DAMAGE_1`
+            // to `DAMAGE_3` over the lost span, but its drawing (0x1401e4cf0)
+            // leaves them out.
+            if self.trail_ticks < 0.0 {
+                self.trail = new.health;
+            }
         }
         self.ko = if new.health > 0.0 {
             0.0
@@ -710,36 +730,36 @@ impl Gauge {
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
         }
-        if let Some(nodes) = &nodes.icons {
-            let places = nodes.base.map(|node| art.ems.place(node, 0.0).0);
-            let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
-            let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
-            let mut place = 0;
-            for (icon, node, picture, own_place) in [
-                (&self.form, nodes.form, FORM_ICON, FORM_PLACE),
-                (&self.buff, nodes.buff, BUFF_ICON, BUFF_PLACE),
-                (&self.soul, nodes.soul, self.soul_picture, SOUL_PLACE),
-                (&self.poison, nodes.poison, POISON_ICON, POISON_PLACE),
-                (&self.slow, nodes.slow, SLOW_ICON, SLOW_PLACE),
-            ] {
-                let Some(frame) = icon.frame else { continue };
-                let shift = ICON_SHIFT * (own_place - place) as f32;
-                place += 1;
-                draw(
-                    node,
-                    Pose {
-                        cell_frame: Some(picture),
-                        offset: [
-                            places[0][0] + places[1][0] + shift,
-                            places[0][1] + places[1][1],
-                        ],
-                        alpha: icon.blink.map_or(1.0, blink),
-                        ..Pose::at(frame)
-                    },
-                );
-            }
+        let icons = &nodes.icons;
+        let places = icons.base.map(|node| art.ems.place(node, 0.0).0);
+        let blinks = art.ems.frame_count(icons.blink).max(1) as f32;
+        let blink = |ticks| art.ems.place(icons.blink, ticks % blinks).1;
+        let mut place = 0;
+        for (icon, node, picture, own_place) in [
+            (&self.form, icons.form, FORM_ICON, FORM_PLACE),
+            (&self.buff, icons.buff, BUFF_ICON, BUFF_PLACE),
+            (&self.soul, icons.soul, self.soul_picture, SOUL_PLACE),
+            (&self.poison, icons.poison, POISON_ICON, POISON_PLACE),
+            (&self.slow, icons.slow, SLOW_ICON, SLOW_PLACE),
+        ] {
+            let Some(frame) = icon.frame else { continue };
+            let shift = ICON_SHIFT * (own_place - place) as f32;
+            place += 1;
+            draw(
+                node,
+                Pose {
+                    cell_frame: Some(picture),
+                    offset: [
+                        places[0][0] + places[1][0] + shift,
+                        places[0][1] + places[1][1],
+                    ],
+                    alpha: icon.blink.map_or(1.0, blink),
+                    ..Pose::at(frame)
+                },
+            );
         }
-        if let (Some(nodes), Some((frame, _))) = (&nodes.notice, self.notice()) {
+        if let Some((frame, _)) = self.notice() {
+            let nodes = &nodes.notice;
             let offset = notice_place(art, nodes);
             draw(
                 nodes.plate,
@@ -766,7 +786,7 @@ impl Gauge {
 
     /// The text in that box.
     fn notice_text(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<HudText> {
-        let nodes = art.sides[self.side as usize].notice.as_ref()?;
+        let nodes = &art.sides[self.side as usize].notice;
         let (frame, name) = self.notice()?;
         let base = notice_place(art, nodes);
         let (moved, alpha) = art.ems.place(nodes.plate, frame);
@@ -1103,7 +1123,8 @@ mod tests {
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
                       STATES_1 STATES_2 STATES_3 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink \
-                      CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT";
+                      CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT 2P_BASE STATES_BASE_2P \
+                      CHAT_NOTICE_2P SYS_CHAT_2P 2P_BASE_CHAT";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -1147,6 +1168,36 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_is_no_hit() {
+        let mut world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(empty_art());
+        // Loses `drain` in each of `ticks` ticks, drawn every `step` of them.
+        let mut lose = |ticks: u64, step: u64, drain: f32| {
+            for _ in 0..ticks / step {
+                world.tick += step;
+                world.fighters[0].health -= drain * step as f32;
+                gauges.update(&world, 0);
+            }
+            let gauge = gauges.player.as_ref().unwrap();
+            (gauge.trail - gauge.values.health, gauge.trail_ticks)
+        };
+        lose(1, 1, 0.0);
+        let (_, left) = lose(1, 1, 50.0);
+        assert_eq!(left, TRAIL_TICKS);
+        // The mark of the hit goes in time although the drain goes on, and
+        // none comes after it, at 30 pictures a second neither.
+        assert!(lose(100, 1, 0.8).0 > 50.0);
+        assert!(lose(30, 1, 0.8).0 <= HIT_MINIMUM);
+        for _ in 0..50 {
+            assert!(lose(1, 1, 0.8).0 <= HIT_MINIMUM);
+            assert!(lose(2, 2, 0.8).0 <= HIT_MINIMUM * 2.0);
+        }
+        // A hit during the drain is marked as ever.
+        assert!(lose(1, 1, 50.0).0 >= 50.0);
+        assert!(lose(100, 1, 0.8).0 > 50.0);
+    }
+
+    #[test]
     fn a_super_soul_shows_its_name_for_five_seconds() {
         use std::sync::Arc;
         use toki_formats::power_up::StatBonus;
@@ -1172,17 +1223,23 @@ mod tests {
                 bonus: StatBonus::ZERO,
             }],
         }));
-        let mut gauges = Gauges::new(empty_art());
+        let [mut gauges, mut other] = [(); 2].map(|()| Gauges::new(empty_art()));
         world.step(&[]);
         world.fighters[0].health = 1.0;
         let mut frame_after = |ticks: u32| {
             for _ in 0..ticks {
                 world.step(&[]);
                 gauges.update(&world, 0);
+                other.update(&world, 1);
             }
-            let gauge = gauges.player.as_ref().unwrap();
-            let frame = gauge.notice().map(|(frame, _)| frame);
-            (frame, gauge.soul.frame.is_some())
+            // The other player sees the same on the target's side.
+            let [own, target] = [&gauges.player, &other.target].map(|gauge| {
+                let gauge = gauge.as_ref().unwrap();
+                let frame = gauge.notice().map(|(frame, _)| frame);
+                (frame, gauge.soul.frame.is_some())
+            });
+            assert_eq!(own, target);
+            own
         };
         // The health has to stay low for a moment first.
         assert_eq!(frame_after(4), (None, false));

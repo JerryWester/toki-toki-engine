@@ -5,6 +5,7 @@ use crate::lighting::SceneLighting;
 use crate::reflection::ReflectionMap;
 use crate::scene_depth::SceneDepth;
 use crate::shadow::{ShadowFrame, ShadowMap};
+use crate::water_noise::WaterNoise;
 
 /// What every pipeline that draws into the scene is built against.
 pub struct SceneTargets<'a> {
@@ -14,6 +15,8 @@ pub struct SceneTargets<'a> {
     pub shadow: &'a ShadowMap,
     pub reflection: &'a ReflectionMap,
     pub depth: &'a SceneDepth,
+    /// Only with the game's enhanced water.
+    pub water_noise: Option<&'a WaterNoise>,
 }
 
 /// The camera and scene state one frame is drawn with.
