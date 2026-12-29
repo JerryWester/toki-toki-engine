@@ -65,6 +65,19 @@ pub mod effect_kind {
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
     pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// The fighter cannot guard.
+    pub const NO_GUARD: i32 = 15;
+    /// It cannot use skills of a kind, or any but ki blasts.
+    pub const NO_SUPERS: i32 = 21;
+    pub const NO_ULTIMATES: i32 = 22;
+    pub const NO_EVASIVES: i32 = 23;
+    pub const NO_SKILLS: i32 = 24;
+    pub const NO_AWOKEN: i32 = 77;
+    /// Keeps candy, stuns, poison, slowness and sleep away, and ends the first
+    /// four.
+    pub const NO_STATUSES: i32 = 34;
+    /// Keeps blinding, electric shocks, paralysis and being frozen away.
+    pub const NO_HOLDS: i32 = 60;
     /// All enemies have to target the fighter as long as it lasts.
     pub const TAUNT: i32 = 47;
     /// The fighter can neither let go of its target nor take one.

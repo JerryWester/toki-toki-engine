@@ -138,6 +138,8 @@ pub fn supports(effect: &SoulEffect) -> bool {
         0..=6 | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
             | kind::FREE_KI | kind::AGAINST_POISONED | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
             | kind::TAUNT | kind::KEEPS_TARGET | kind::KI_BACK | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
+            | kind::NO_GUARD | kind::NO_SUPERS..=kind::NO_SKILLS | kind::NO_AWOKEN
+            | kind::NO_STATUSES | kind::NO_HOLDS
     );
     // The game does not look at the condition of these.
     has_condition && has_kind || is_survival(effect)
@@ -200,6 +202,11 @@ impl SoulState {
     fn active(&self) -> impl Iterator<Item = (&SoulEffect, &EffectState)> {
         let all = self.soul.effects.iter().zip(&self.effects);
         all.filter(|(_, state)| state.count > 0)
+    }
+
+    /// The kinds of the effects that work now.
+    pub(crate) fn active_kinds(&self) -> impl Iterator<Item = i32> {
+        self.active().map(|(effect, _)| effect.kind)
     }
 
     pub(crate) fn bonus(&self) -> StatBonus {

@@ -1985,7 +1985,8 @@ The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
 TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.
-TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.";
+TOKI_SUPER_SOUL=10 gives the first one this Super Soul, and prints its starts and each hit.
+TOKI_FOE_SOUL=58 gives the target one.";
 
 /// The stats of a character's first costume, and the settings of a battle.
 fn battle_stats(
@@ -2750,9 +2751,11 @@ fn report_moves(
     // The options the app reads from the environment work here too.
     let homebrew = Homebrew::from_env(|name| std::env::var(name).ok());
     world.fighters[0].homebrew = homebrew;
-    if let Ok(number) = std::env::var("TOKI_SUPER_SOUL") {
-        let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number.parse()?, |_| None)?;
-        world.fighters[0].set_super_soul(Arc::new(soul.ok_or("no such Super Soul")?));
+    for (i, name) in ["TOKI_SUPER_SOUL", "TOKI_FOE_SOUL"].into_iter().enumerate() {
+        if let Ok(number) = std::env::var(name) {
+            let soul = SuperSoul::parse(&cpk.read(SUPER_SOUL_PATH)?, number.parse()?, |_| None)?;
+            world.fighters[i].set_super_soul(Arc::new(soul.ok_or("no such Super Soul")?));
+        }
     }
     println!("{code}, target {distance} m ahead: {script}");
     let start = world.fighters[0].position;
@@ -2946,6 +2949,8 @@ fn lasting_statuses(f: &toki_sim::Fighter) -> String {
         (s.is_poisoned(), ", poison"),
         (s.is_slowed(), ", slow"),
         (s.is_sealed(), ", sealed"),
+        (s.is_immune_to_poison(), ", never poisoned"),
+        (s.forbids_skills(), ", no skills"),
         (f.form().is_some(), ", transformed"),
     ];
     all.into_iter()

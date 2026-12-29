@@ -31,7 +31,7 @@ use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
-use crate::status::Statuses;
+use crate::status::{Statuses, forbidden};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::super_soul::SoulState;
 use crate::taunt::Taunts;
@@ -248,6 +248,7 @@ pub(crate) struct FighterMobView<'a> {
     /// Neither attacks nor skills nor boost dashes (`Mob +0x78`).
     is_barred: bool,
     awoken_sealed: bool,
+    forbidden: u32,
     perks: Perks,
     ai_control: Option<AiControl>,
 }
@@ -290,6 +291,9 @@ impl CommandMob for FighterMobView<'_> {
     }
     fn action_id(&self) -> i32 {
         self.action.action_id()
+    }
+    fn flags_58(&self) -> u32 {
+        self.forbidden
     }
     fn flags_78(&self) -> u32 {
         if self.is_barred { scouter::FLAGS_78 } else { 0 }
@@ -626,6 +630,7 @@ impl Fighter {
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
             awoken_sealed: self.statuses.is_sealed(),
+            forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
         }
@@ -636,8 +641,7 @@ impl Fighter {
     /// conditions. The HUD shows it.
     ///
     /// Left out, because the sim has none of it: skills that a mission or a
-    /// transformation forbids (`Mob +0x58`), sealed ones, and those that need
-    /// a partner.
+    /// transformation forbids, and those that need a partner.
     pub fn can_use_skill(&self, slot: usize) -> bool {
         let same_file = self.waits_for_skill(slot);
         let cancels = match slot {
@@ -688,6 +692,9 @@ impl Fighter {
     /// Whether one of the skill's commands may start in this state, and the
     /// fighter can pay for it.
     pub(crate) fn meets_skill_conditions(&self, slot: usize) -> bool {
+        if self.statuses.forbids(forbidden::skill(slot)) {
+            return false;
+        }
         let slot = BcmSlot::Skill(slot as u8);
         let mob = self.mob_view();
         self.command.bcm().file(slot).is_some_and(|file| {
@@ -729,6 +736,7 @@ impl Fighter {
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
             awoken_sealed: self.statuses.is_sealed(),
+            forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
         };

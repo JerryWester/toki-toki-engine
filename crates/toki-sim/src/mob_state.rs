@@ -42,6 +42,7 @@ use crate::input::buttons as btn;
 use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
 use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
+use crate::status::forbidden;
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
 /// `MobStateId` values (`MobStateShareBase.h`).
@@ -1195,6 +1196,7 @@ impl Fighter {
     /// `CanEnterGuard` (0x140118940): cannot guard while stamina-broken.
     fn can_enter_guard(&self) -> bool {
         !self.stats.is_stamina_broken()
+            && !self.statuses.forbids(forbidden::GUARD)
             && !self.ai_control.is_some_and(|ai| ai.blocks_guard())
             && self.has_share_action(pick(cmn::GUARD_START, self.in_air()))
             && self.command.is_guard_held()

@@ -11,6 +11,7 @@ use crate::BattleWorld;
 use crate::buffs::hash_stats;
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
+use crate::status::limits_of;
 use crate::super_soul::is_held;
 
 /// What the Super Souls of others do to a fighter.
@@ -40,6 +41,10 @@ impl ImposedEffect {
 }
 
 impl Imposed {
+    pub(crate) fn active_kinds(&self) -> impl Iterator<Item = i32> {
+        self.effects.iter().map(|e| e.effect().kind)
+    }
+
     pub(crate) fn bonus(&self) -> StatBonus {
         self.effects
             .iter()
@@ -62,6 +67,7 @@ pub(crate) fn supports(effect: &SoulEffect) -> bool {
     let is_event = effect.condition != condition::ALWAYS && !is_held(effect.condition);
     let has_kind = match effect.kind {
         0..=6 | GUARD_BREAK_TIME | HEALTH_ONCE..=STAMINA_SHARE_ONCE | PARALYSIS_TIME => true,
+        NO_GUARD | NO_SUPERS..=NO_SKILLS | NO_AWOKEN => true,
         // Their amounts would be a time and a factor. No soul has any.
         SLOW | POISON | POISON_HIT => effect.amounts[..2] == [0.0; 2],
         _ => false,
@@ -108,7 +114,8 @@ impl Fighter {
             effect_kind::PARALYSIS_TIME => self.statuses.paralysis_extra = effect.amount(),
             _ => {}
         }
-        if effect.bonus == StatBonus::ZERO && !is_each_frame(effect) {
+        let has_limits = limits_of(effect.kind) != (0, 0);
+        if effect.bonus == StatBonus::ZERO && !is_each_frame(effect) && !has_limits {
             return;
         }
         let base = self.base_stats();

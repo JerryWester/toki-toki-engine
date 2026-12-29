@@ -99,7 +99,12 @@ fn mark_of(statuses: &Statuses, ticks: u64) -> Option<((i16, i32), u32)> {
     if statuses.is_sealed() {
         return Some((STATUS_PACKAGE, 0x14));
     }
-    let marks = [(statuses.is_poisoned(), 0x42), (statuses.is_slowed(), 0x4B)];
+    let marks = [
+        (statuses.is_poisoned(), 0x42),
+        (statuses.is_immune_to_poison(), 0x41),
+        (statuses.is_slowed(), 0x4B),
+        (statuses.is_immune_to_slowness(), 0x4C),
+    ];
     let on = || marks.iter().filter(|(on, _)| *on);
     let turn = (ticks / MARK_TICKS) as usize % on().count().max(1);
     on().nth(turn).map(|&(_, effect)| (COMMON, effect))

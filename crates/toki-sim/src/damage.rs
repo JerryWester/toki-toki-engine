@@ -27,6 +27,7 @@ use crate::hit::{HitResult, SpecialHit};
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
+use crate::status::immune;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, DEFAULT_SEED, FIXED_DT, math};
 
@@ -607,6 +608,17 @@ pub fn damage_type_to_state(code: u16, victim: &Fighter) -> Option<MobStateId> {
             MobStateId::KuzureDown
         }
     };
+    let immunity = match code {
+        damage_type::BLIND => immune::BLIND,
+        damage_type::SHOCK => immune::SHOCK,
+        damage_type::SLEEP => immune::SLEEP,
+        damage_type::PARALYSIS => immune::PARALYSIS,
+        damage_type::STOP => immune::STOP,
+        _ => 0,
+    };
+    if victim.statuses.is_immune(immunity) {
+        return victim.stats.ko.then(ko_state);
+    }
     match code {
         damage_type::NONE | damage_type::NO_REACTION_1D | 0x20..=0x22 => {
             victim.stats.ko.then(ko_state)
