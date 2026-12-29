@@ -171,7 +171,9 @@ impl ItemEffects {
 pub(crate) fn armor_of(kind: i32) -> Option<i16> {
     match kind {
         effect_kind::SUPER_ARMOR => Some(invuln_type::SUPER_ARMOR),
-        effect_kind::UNBREAKABLE_ARMOR => Some(invuln_type::UNBREAKABLE_ARMOR),
+        effect_kind::UNBREAKABLE_ARMOR | effect_kind::HOLDS_HITS => {
+            Some(invuln_type::UNBREAKABLE_ARMOR)
+        }
         effect_kind::STAMINA_ARMOR => Some(invuln_type::STAMINA_ARMOR),
         _ => None,
     }
@@ -227,6 +229,7 @@ impl Fighter {
             return;
         };
         self.apply_power_up(power_up);
+        self.powered_up = true;
         self.soul_event(condition::REINFORCEMENT, None);
     }
 

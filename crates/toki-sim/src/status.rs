@@ -4,12 +4,15 @@
 //! whatever the fighter does: poison, slowness, a sealed awoken skill and being
 //! turned into candy (`MobBadStatus`).
 //!
-//! Left out: the immunities, which only Super Souls and some characters of
-//! missions have, and the states of missions (hypnosis, catching the attack of
-//! a giant).
+//! Super Souls can keep them away, and forbid skills or guarding.
+//!
+//! Left out: the immunities of some characters of missions, and the states of
+//! missions (hypnosis, catching the attack of a giant).
 
 use glam::Vec3;
 use toki_formats::bdm::BdmSubEntry;
+use toki_formats::power_up::effect_kind;
+use toki_formats::skill::AWOKEN_SLOT;
 
 use crate::TICK_RATE_HZ;
 use crate::checksum::{Checksum, StateHasher};
@@ -25,6 +28,89 @@ pub mod status_flags {
     pub const SLOW: u32 = 0x4_0000;
     /// The awoken skill cannot be used.
     pub const SEAL: u32 = 0x10_0000;
+}
+
+/// Statuses that a fighter is immune to (`Mob +0x6c`).
+pub(crate) mod immune {
+    pub const CANDY: u32 = 0x1;
+    pub const STUN: u32 = 0x2;
+    pub const POISON: u32 = 0x4;
+    pub const SLOW: u32 = 0x8;
+    pub const BLIND: u32 = 0x1_0000;
+    pub const SHOCK: u32 = 0x2_0000;
+    pub const SLEEP: u32 = 0x4_0000;
+    pub const PARALYSIS: u32 = 0x8_0000;
+    pub const STOP: u32 = 0x10_0000;
+}
+
+/// What a fighter may not do (`Mob +0x58`).
+pub(crate) mod forbidden {
+    pub const GUARD: u32 = 0x200;
+    pub const SUPERS: u32 = 0x1000;
+    pub const ULTIMATES: u32 = 0x2000;
+    pub const EVASIVES: u32 = 0x4000;
+    pub const AWOKEN: u32 = 0x800_0000;
+
+    /// Awoken skills that nothing forbids, by their numbers: MGQ, BEQ, KFQ and
+    /// VMQ (0x141486aa8).
+    pub(super) const FREE_AWOKEN: [i32; 4] = [1511, 2082, 2321, 329];
+
+    /// The bit for the skill in `slot`.
+    pub(crate) fn skill(slot: usize) -> u32 {
+        match slot {
+            0..=3 => SUPERS,
+            4 | 5 => ULTIMATES,
+            6 => EVASIVES,
+            8 => AWOKEN,
+            _ => 0,
+        }
+    }
+}
+
+/// What commands do not cost a fighter (also `Mob +0x58`).
+pub(crate) mod free {
+    pub const KI: u32 = 0x2_0000;
+    pub const HEALTH: u32 = 0x4_0000;
+    pub const STAMINA: u32 = 0x8_0000;
+    pub const ALL: u32 = KI | HEALTH | STAMINA;
+}
+
+/// Nobody can lock on to the fighter (`Mob +0x58` as well).
+pub(crate) const UNSEEN_BIT: u32 = 0x10_0000;
+
+/// The entry of the common hits that freezes a fighter without an attacker.
+const FREEZE_HIT: i32 = 178;
+
+/// What an effect of a Super Soul keeps away and forbids, as [`immune`] bits and
+/// as [`forbidden`] and [`free`] bits (0x1400554a0, 0x14005f9b0).
+pub(crate) fn limits_of(kind: i32) -> (u32, u32) {
+    use effect_kind::*;
+    match kind {
+        NO_STATUSES => (
+            immune::CANDY | immune::STUN | immune::POISON | immune::SLOW | immune::SLEEP,
+            0,
+        ),
+        NO_HOLDS => (
+            immune::BLIND | immune::SHOCK | immune::PARALYSIS | immune::STOP,
+            0,
+        ),
+        NO_SLEEP => (immune::SLEEP, 0),
+        FREE_KI => (0, free::KI),
+        FREE_HEALTH => (0, free::HEALTH),
+        FREE_STAMINA => (0, free::STAMINA),
+        FREE_COSTS => (0, free::ALL),
+        UNSEEN => (0, UNSEEN_BIT),
+        NO_GUARD => (0, forbidden::GUARD),
+        NO_SUPERS => (0, forbidden::SUPERS),
+        NO_ULTIMATES => (0, forbidden::ULTIMATES),
+        NO_EVASIVES => (0, forbidden::EVASIVES),
+        NO_AWOKEN => (0, forbidden::AWOKEN),
+        NO_SKILLS => (
+            0,
+            forbidden::SUPERS | forbidden::ULTIMATES | forbidden::EVASIVES | forbidden::AWOKEN,
+        ),
+        _ => (0, 0),
+    }
 }
 
 /// The health that poison goes by at most.
@@ -60,6 +146,13 @@ pub struct Statuses {
     pub(crate) paralysis_extra: f32,
     /// The sleeper is on its way up.
     waking: bool,
+    /// [`immune`] bits.
+    immune: u32,
+    /// [`forbidden`] and [`free`] bits.
+    forbidden: u32,
+    /// The entry of the common hits that hits the fighter next, without an
+    /// attacker.
+    own_hit: Option<i32>,
 }
 
 impl Statuses {
@@ -73,6 +166,32 @@ impl Statuses {
 
     pub fn is_slowed(&self) -> bool {
         self.slow.is_some()
+    }
+
+    pub(crate) fn is_immune(&self, to: u32) -> bool {
+        self.immune & to != 0
+    }
+
+    pub fn is_immune_to_poison(&self) -> bool {
+        self.is_immune(immune::POISON)
+    }
+
+    pub fn is_immune_to_slowness(&self) -> bool {
+        self.is_immune(immune::SLOW)
+    }
+
+    /// Any of these [`forbidden`] bits.
+    pub(crate) fn forbids(&self, what: u32) -> bool {
+        self.forbidden & what != 0
+    }
+
+    /// Whether any skills cannot be used now because of a Super Soul.
+    pub fn forbids_skills(&self) -> bool {
+        self.forbids(!(forbidden::GUARD | free::ALL | UNSEEN_BIT))
+    }
+
+    pub(crate) fn forbidden(&self) -> u32 {
+        self.forbidden
     }
 
     /// Puts all lasting statuses but the candy on, to show them in pictures.
@@ -140,10 +259,10 @@ impl Fighter {
     pub(crate) fn apply_hit_status(&mut self, sub: &BdmSubEntry, can_be_candy: bool) {
         let has = |flag| sub.status & flag != 0;
         let setting = self.stats.break_setting;
-        if has(status_flags::CANDY) && can_be_candy {
+        if has(status_flags::CANDY) && can_be_candy && !self.statuses.is_immune(immune::CANDY) {
             self.statuses.candy = Some(setting.candy_seconds * TICK_RATE_HZ);
         }
-        if has(status_flags::STUN) {
+        if has(status_flags::STUN) && !self.statuses.is_immune(immune::STUN) {
             let mashes = sub.mash > 0.0 && !self.stats.breaks_briefly();
             self.statuses.stun = Some(if mashes { sub.mash } else { sub.status_time });
         }
@@ -158,17 +277,86 @@ impl Fighter {
         }
     }
 
+    /// Puts the fighter to sleep or freezes it, for the Super Souls that do so
+    /// ([`effect_kind::SLEEP`], [`effect_kind::FREEZE`]): the game has a hit
+    /// without an attacker do it (0x140063400).
+    pub(crate) fn hit_itself(&mut self, kind: i32) {
+        let (kept_away_by, entry) = match kind {
+            effect_kind::SLEEP => (immune::SLEEP, self.stats.break_setting.sleep_hit),
+            effect_kind::FREEZE => (immune::STOP, FREEZE_HIT),
+            _ => return,
+        };
+        if !self.statuses.is_immune(kept_away_by) {
+            self.statuses.own_hit = Some(entry);
+        }
+    }
+
+    /// The hit that waits because of [`Self::hit_itself`].
+    pub(crate) fn take_own_hit(&mut self) -> Option<i32> {
+        self.statuses.own_hit.take()
+    }
+
+    /// Whether commands cost nothing of a kind ([`free`]).
+    pub(crate) fn is_free(&self, what: u32) -> bool {
+        self.perks.has_free(what) || self.statuses.forbids(what)
+    }
+
     pub(crate) fn poison(&mut self) {
+        if self.statuses.is_immune(immune::POISON) {
+            return;
+        }
         let health = self.max_health.min(POISON_MAX_HEALTH);
         self.statuses.poison = Some(health * self.stats.break_setting.poison / 6000.0);
     }
 
     pub(crate) fn slow_down(&mut self) {
+        if self.statuses.is_immune(immune::SLOW) {
+            return;
+        }
         self.statuses.slow = Some(self.stats.break_setting.slow);
+    }
+
+    /// What the Super Souls keep away and forbid now (0x14005f7f0).
+    fn update_limits(&mut self) {
+        let own = self.super_soul().into_iter().flat_map(|s| s.active_kinds());
+        let imposed = self.imposed.iter().flat_map(|i| i.active_kinds());
+        let (immune, forbidden) = own
+            .chain(imposed)
+            .map(limits_of)
+            .fold((0, 0), |a, b| (a.0 | b.0, a.1 | b.1));
+        let awoken = self.mob_action.bac().skill_info[AWOKEN_SLOT].as_ref();
+        let forbidden = if awoken.is_some_and(|s| forbidden::FREE_AWOKEN.contains(&s.number)) {
+            forbidden & !forbidden::AWOKEN
+        } else {
+            forbidden
+        };
+        let before = self.statuses.forbidden;
+        self.statuses.immune = immune;
+        self.statuses.forbidden = if self.state.id == MobStateId::Skill {
+            // A skill or an attack that plays can still be followed up, and
+            // awoken skills stay forbidden until it is over (0x140120790).
+            (forbidden & (before | forbidden::GUARD | free::ALL | UNSEEN_BIT))
+                | (before & forbidden::AWOKEN)
+        } else {
+            forbidden
+        };
+        if immune & immune::CANDY != 0 && self.statuses.candy.is_some() {
+            self.statuses.candy = Some(0.0);
+        }
+        if immune & immune::STUN != 0 {
+            self.statuses.stun = None;
+        }
+        if immune & immune::POISON != 0 && self.statuses.poison.take().is_some() {
+            self.end_poison();
+        }
+        if immune & immune::SLOW != 0 {
+            self.statuses.slow = None;
+        }
     }
 
     /// `MobBadStatus::Update`, once per tick, also in hitstop.
     pub(crate) fn tick_statuses(&mut self) {
+        self.update_limits();
         if self.state.id != MobStateId::ParalysisDamage {
             self.statuses.paralysis_extra = 0.0;
         }
@@ -452,6 +640,9 @@ impl Checksum for Statuses {
             mash,
             paralysis_extra,
             waking,
+            immune,
+            forbidden,
+            own_hit,
         } = self;
         for value in [candy, stun, poison, slow, seal, mash] {
             value.checksum(h);
@@ -459,12 +650,24 @@ impl Checksum for Statuses {
         hold_frames.checksum(h);
         paralysis_extra.checksum(h);
         waking.checksum(h);
+        // Recordings made before these existed still match.
+        if (*immune, *forbidden) != (0, 0) {
+            immune.checksum(h);
+            forbidden.checksum(h);
+        }
+        if own_hit.is_some() {
+            own_hit.checksum(h);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use toki_formats::bdm::damage_type;
+    use toki_formats::power_up::StatBonus;
+    use toki_formats::super_soul::{SoulEffect, SuperSoul, condition, target};
 
     use super::*;
     use crate::damage::tests::{build_bdm, combat_world, write_sub};
@@ -528,6 +731,65 @@ mod tests {
             }
         }
         panic!("{} does not end", state.name());
+    }
+
+    #[test]
+    fn a_soul_can_put_its_owner_to_sleep_or_freeze_it() {
+        use effect_kind::{FREEZE, NO_SLEEP, SLEEP};
+        let after = |kinds: &[i32]| {
+            let bdm = build_bdm(200, |entry, _, raw| {
+                let code = match entry {
+                    177 => damage_type::SLEEP,
+                    178 => damage_type::STOP,
+                    _ => return,
+                };
+                write_sub(raw, code, 100, 0, 0.0, 0.0, 0, 0, [0.0; 3], 0.0, 0);
+                raw[0x5C..0x60].copy_from_slice(&60.0f32.to_le_bytes());
+            });
+            let mut w = combat_world(build_bdm(64, |_, _, _| {}), |_| {});
+            let mut set = (**w.fighters[1].mob_action.bac()).clone();
+            set.cmn_bdm = Some(bdm);
+            w.fighters[1].set_bac(Arc::new(set));
+            let effects = kinds.iter().map(|&kind| SoulEffect {
+                kind,
+                condition: if kind == NO_SLEEP {
+                    condition::ALWAYS
+                } else {
+                    condition::BATTLE_TIME
+                },
+                times: 1,
+                stacks: false,
+                frames: (kind != NO_SLEEP).then_some(0.0),
+                values: [if kind == NO_SLEEP { -1.0 } else { 0.1 }; 6],
+                chance: None,
+                amounts: [0.0; 6],
+                target: target::OWN,
+                start_vfx: None,
+                lasting_vfx: None,
+                icon: 0,
+                bonus: StatBonus::ZERO,
+            });
+            let effects: Vec<_> = effects.collect();
+            assert!(effects.iter().all(crate::super_soul::supports));
+            w.fighters[1].set_super_soul(Arc::new(SuperSoul {
+                id: 159,
+                name: String::new(),
+                effects,
+            }));
+            // It cannot be avoided.
+            w.fighters[1].damage.invincible_frames = 100.0;
+            let health = victim(&w).health;
+            for _ in 0..20 {
+                step(&mut w, 0);
+            }
+            assert_eq!(victim(&w).health, health, "no damage");
+            assert_eq!(victim(&w).stats.last_attacker, None);
+            victim(&w).state.id
+        };
+        assert_eq!(after(&[SLEEP]), MobStateId::SleepDamage);
+        assert_eq!(after(&[FREEZE]), MobStateId::StopDamage);
+        assert_eq!(after(&[FREEZE, NO_SLEEP]), MobStateId::StopDamage);
+        assert!(after(&[SLEEP, NO_SLEEP]).is_idle());
     }
 
     #[test]
@@ -660,6 +922,120 @@ mod tests {
         assert!(!f.stats.ko && f.health > 0.0 && f.health <= 1.0);
         assert!(!f.statuses.is_poisoned());
         assert_eq!(f.cur_action(), cmn::IDLE_GROUND);
+    }
+
+    /// Gives the second fighter a soul with this kind of effect.
+    fn give_soul(w: &mut BattleWorld, kind: i32, frames: Option<f32>) {
+        let effect = SoulEffect {
+            kind,
+            condition: match frames {
+                None => condition::ALWAYS,
+                Some(_) => condition::REINFORCEMENT,
+            },
+            times: -1,
+            stacks: false,
+            frames,
+            values: [-1.0; 6],
+            chance: None,
+            amounts: [0.0; 6],
+            target: target::OWN,
+            start_vfx: None,
+            lasting_vfx: None,
+            icon: 0,
+            bonus: StatBonus::ZERO,
+        };
+        assert!(crate::super_soul::supports(&effect));
+        w.fighters[1].set_super_soul(Arc::new(SuperSoul {
+            id: 58,
+            name: String::new(),
+            effects: vec![effect],
+        }));
+    }
+
+    #[test]
+    fn super_souls_keep_the_reactions_to_some_hits_away() {
+        use damage_type::*;
+        let all = [
+            (effect_kind::NO_STATUSES, vec![SLEEP]),
+            (effect_kind::NO_HOLDS, vec![BLIND, SHOCK, PARALYSIS, STOP]),
+        ];
+        for (kind, kept_away) in all {
+            for code in [SLEEP, BLIND, SHOCK, PARALYSIS, STOP, TIME_STOP] {
+                let mut w = world(code, 0, 30.0, 0.0);
+                give_soul(&mut w, kind, None);
+                step(&mut w, 0);
+                let health = victim(&w).health;
+                hit(&mut w, HIT);
+                assert!(victim(&w).health < health);
+                let state = victim(&w).state.id;
+                let is_held = state.holds() || state == MobStateId::Taiyou;
+                assert_eq!(is_held, !kept_away.contains(&code), "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn super_souls_cure_and_keep_away_what_lasts() {
+        let flags = status_flags::POISON | status_flags::SLOW | status_flags::STUN;
+        let mut w = world(damage_type::NORMAL, flags, 100.0, 0.0);
+        give_soul(&mut w, effect_kind::NO_STATUSES, Some(10.0));
+        let is_ill = |w: &BattleWorld| {
+            let s = victim(w).statuses;
+            assert_eq!(s.is_poisoned(), s.is_slowed());
+            s.is_poisoned()
+        };
+        hit(&mut w, HIT);
+        assert!(is_ill(&w));
+        w.fighters[1].soul_event(condition::REINFORCEMENT, None);
+        step(&mut w, 0);
+        assert!(!is_ill(&w) && victim(&w).statuses.is_immune_to_poison());
+        w.fighters[1].poison();
+        assert!(!victim(&w).statuses.is_poisoned());
+        for _ in 0..12 {
+            step(&mut w, 0);
+        }
+        w.fighters[1].poison();
+        assert!(victim(&w).statuses.is_poisoned());
+    }
+
+    #[test]
+    fn a_soul_can_take_the_guard_away() {
+        let guards = |kind| {
+            let mut w = world(damage_type::NORMAL, 0, 0.0, 0.0);
+            give_soul(&mut w, kind, None);
+            for _ in 0..5 {
+                step(&mut w, buttons::GUARD);
+            }
+            victim(&w).state.id == MobStateId::Guard
+        };
+        assert!(guards(effect_kind::NO_SKILLS));
+        assert!(!guards(effect_kind::NO_GUARD));
+    }
+
+    #[test]
+    fn forbidden_skills_wait_for_the_end_of_the_one_that_plays() {
+        let mut w = world(damage_type::NORMAL, 0, 0.0, 0.0);
+        give_soul(&mut w, effect_kind::NO_SKILLS, Some(1.0));
+        let forbidden_after = |w: &mut BattleWorld, state, active: bool| {
+            if active {
+                w.fighters[1].soul_event(condition::REINFORCEMENT, None);
+            } else {
+                w.fighters[1].super_soul = None;
+            }
+            w.fighters[1].state.id = state;
+            w.fighters[1].update_limits();
+            let s = victim(w).statuses;
+            [0, 4, 6, 7, 8].map(|slot| s.forbids(forbidden::skill(slot)))
+        };
+        let all = [true, true, true, false, true];
+        assert_eq!(forbidden_after(&mut w, MobStateId::Skill, true), [false; 5]);
+        assert_eq!(forbidden_after(&mut w, MobStateId::Fw, true), all);
+        let only_awoken = [false, false, false, false, true];
+        assert_eq!(
+            forbidden_after(&mut w, MobStateId::Skill, false),
+            only_awoken
+        );
+        assert_eq!(forbidden_after(&mut w, MobStateId::Fw, false), [false; 5]);
     }
 
     #[test]

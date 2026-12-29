@@ -60,6 +60,8 @@ use std::sync::Arc;
 use glam::{Quat, Vec3};
 use toki_formats::nav::NavMesh;
 
+use crate::status::UNSEEN_BIT;
+
 pub use ai::{AiChoice, AiData, BattleAi};
 pub use camera::{BattleCamera, FreeCamInput};
 pub use camera_motion::{CameraBank, CameraClip};
@@ -343,6 +345,12 @@ impl BattleWorld {
         let soul_targets: Vec<_> = (0..self.fighters.len())
             .map(|i| self.soul_target_of(i))
             .collect();
+        let enemies: Vec<_> = (self.fighters.iter())
+            .map(|f| {
+                let others = self.fighters.iter();
+                others.filter(|o| o.team != f.team && !o.stats.ko).count()
+            })
+            .collect();
         let was_ko: Vec<bool> = self.fighters.iter().map(|f| f.stats.ko).collect();
         let stances = self.begin_clashes();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
@@ -352,7 +360,7 @@ impl BattleWorld {
             fighter.tick_buffs();
             fighter.tick_items();
             fighter.tick_form();
-            fighter.tick_super_soul(has_controls, soul_targets[i]);
+            fighter.tick_super_soul(has_controls, soul_targets[i], enemies[i]);
             fighter.tick_imposed();
             fighter.tick_statuses();
             fighter.target_air_damage = target_air_damages[i];
@@ -405,6 +413,11 @@ impl BattleWorld {
     /// rest of the game's search: see `PLACEHOLDERS.md` 1.7.
     fn update_lock_on(&mut self) {
         for i in 0..self.fighters.len() {
+            let is_lost = (self.lock_target_of(i))
+                .is_some_and(|target| self.fighters[target].statuses.forbids(UNSEEN_BIT));
+            if is_lost {
+                self.fighters[i].lock_on = None;
+            }
             let fighter = &self.fighters[i];
             let pressed = fighter.command.is_lock_on_triggered();
             // A fighter that nobody controls takes a new target once it has
@@ -429,7 +442,7 @@ impl BattleWorld {
         let fighter = &self.fighters[index];
         let distance = |f: &Fighter| f.center().distance_squared(fighter.center());
         (self.fighters.iter().enumerate())
-            .filter(|(_, f)| f.team != fighter.team)
+            .filter(|(_, f)| f.team != fighter.team && !f.statuses.forbids(UNSEEN_BIT))
             .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
             .map(|(i, _)| i)
     }

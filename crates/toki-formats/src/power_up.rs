@@ -41,6 +41,13 @@ pub mod effect_kind {
     pub const HEALTH_SHARE: i32 = 2;
     pub const KI_SHARE: i32 = 4;
     pub const STAMINA_SHARE: i32 = 6;
+    /// [`KI`] and [`STAMINA`] in one, both with the first amount, and the same
+    /// as shares.
+    pub const KI_AND_STAMINA: i32 = 68;
+    pub const KI_AND_STAMINA_SHARE: i32 = 69;
+    /// [`HEALTH`], [`KI`] and [`STAMINA`], with the first, third and fifth
+    /// amount.
+    pub const ALL_GAUGES: i32 = 109;
     /// Armour as that of an action: hits hurt, but do not interrupt.
     pub const SUPER_ARMOR: i32 = 18;
     /// The same, and hits do no damage.
@@ -51,6 +58,11 @@ pub mod effect_kind {
     pub const STAMINA_COST: i32 = 85;
     /// Nothing takes ki.
     pub const FREE_KI: i32 = 25;
+    /// Commands cost no health, or no stamina.
+    pub const FREE_HEALTH: i32 = 26;
+    pub const FREE_STAMINA: i32 = 27;
+    /// [`FREE_KI`], [`FREE_HEALTH`] and [`FREE_STAMINA`] in one.
+    pub const FREE_COSTS: i32 = 28;
     /// Gets a fighter that is out back up with a share of its health. The only
     /// Super Soul with it (69) has it once it is up already, so it does nothing.
     pub const GET_UP: i32 = 9;
@@ -65,6 +77,24 @@ pub mod effect_kind {
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
     pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// The fighter cannot guard.
+    pub const NO_GUARD: i32 = 15;
+    /// It cannot use skills of a kind, or any but ki blasts.
+    pub const NO_SUPERS: i32 = 21;
+    pub const NO_ULTIMATES: i32 = 22;
+    pub const NO_EVASIVES: i32 = 23;
+    pub const NO_SKILLS: i32 = 24;
+    pub const NO_AWOKEN: i32 = 77;
+    /// Keeps candy, stuns, poison, slowness and sleep away, and ends the first
+    /// four.
+    pub const NO_STATUSES: i32 = 34;
+    /// Keeps blinding, electric shocks, paralysis and being frozen away.
+    pub const NO_HOLDS: i32 = 60;
+    /// Keeps only sleep away.
+    pub const NO_SLEEP: i32 = 55;
+    /// The fighter falls asleep, or freezes.
+    pub const SLEEP: i32 = 54;
+    pub const FREEZE: i32 = 58;
     /// All enemies have to target the fighter as long as it lasts.
     pub const TAUNT: i32 = 47;
     /// The fighter can neither let go of its target nor take one.
@@ -93,6 +123,23 @@ pub mod effect_kind {
     /// The guard break runs down more slowly, or faster if the amount is
     /// negative.
     pub const GUARD_BREAK_TIME: i32 = 79;
+    /// Changes the damage that Kamehamehas do to the fighter, with values like
+    /// [`CHARGED_KI_BLAST`].
+    pub const KAMEHAMEHA_TAKEN: i32 = 74;
+    /// More damage to opponents of the same gender, or of the other one.
+    pub const AGAINST_SAME_GENDER: i32 = 75;
+    pub const AGAINST_OTHER_GENDER: i32 = 76;
+    /// More damage from ki blasts that are not charged.
+    pub const PLAIN_KI_BLAST: i32 = 84;
+    /// Nobody can lock on to the fighter.
+    pub const UNSEEN: i32 = 118;
+    /// Hits do nothing until as many as the amount have come.
+    pub const HOLDS_HITS: i32 = 119;
+    /// Multiplies the effect's stats by the amount for the number of enemies.
+    pub const PER_ENEMY: i32 = 121;
+    /// Gives a share of the health, and with the third and the fifth amount ki
+    /// and stamina, once.
+    pub const ALL_ONCE: i32 = 124;
 }
 
 /// The [`ItemEffect::condition`] of effects that work all the time.

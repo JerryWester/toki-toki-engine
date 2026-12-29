@@ -31,7 +31,7 @@ use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
-use crate::status::Statuses;
+use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::super_soul::SoulState;
 use crate::taunt::Taunts;
@@ -70,6 +70,10 @@ pub struct Fighter {
     /// Size class the battle camera frames the fighter as (`Mob::Func0C8360`,
     /// the `.cms` entry's `+0x10`): 0 smallest, 5 and 6 giants.
     pub size_class: usize,
+    /// Race and gender of the `.bcs` header, for Super Souls.
+    pub kin: Option<(u8, u8)>,
+    /// Used a skill that gives a buff in this tick.
+    pub(crate) powered_up: bool,
     pub velocity: Vec3,
     pub facing: Vec3,
     /// Current and maximum HP.
@@ -248,6 +252,7 @@ pub(crate) struct FighterMobView<'a> {
     /// Neither attacks nor skills nor boost dashes (`Mob +0x78`).
     is_barred: bool,
     awoken_sealed: bool,
+    forbidden: u32,
     perks: Perks,
     ai_control: Option<AiControl>,
 }
@@ -268,6 +273,13 @@ pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
 
 /// The cancel window in which an action may answer a hit that it held off.
 const COUNTER_WINDOW: u32 = 0x10;
+
+impl FighterMobView<'_> {
+    /// [`Fighter::is_free`].
+    fn has_free(&self, what: u32) -> bool {
+        self.perks.has_free(what) || self.forbidden & what != 0
+    }
+}
 
 impl CommandMob for FighterMobView<'_> {
     /// `Mob::GetControlKind`: 0 a player, 1 a computer.
@@ -290,6 +302,9 @@ impl CommandMob for FighterMobView<'_> {
     }
     fn action_id(&self) -> i32 {
         self.action.action_id()
+    }
+    fn flags_58(&self) -> u32 {
+        self.forbidden
     }
     fn flags_78(&self) -> u32 {
         if self.is_barred { scouter::FLAGS_78 } else { 0 }
@@ -328,7 +343,7 @@ impl CommandMob for FighterMobView<'_> {
         if is_awoken && self.awoken_sealed {
             return false;
         }
-        let pays_ki = !self.perks.free_ki || is_awoken;
+        let pays_ki = !self.has_free(free::KI) || is_awoken;
         let ki_cost = resolved.ki_cost();
         if pays_ki && ki_cost != 0 && f32::from(ki_cost) > self.ki {
             return false;
@@ -343,7 +358,7 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Health cost & threshold (`Mob::vf57`, lines 14003..14027).
-        let pays_health = !self.perks.free_health;
+        let pays_health = !self.has_free(free::HEALTH);
         let health_cost = resolved.health_cost();
         if pays_health && health_cost != 0 && f32::from(health_cost) >= self.health {
             return false;
@@ -372,7 +387,7 @@ impl CommandMob for FighterMobView<'_> {
         }
         // Stamina cost (`Mob::vf57`, lines 14030..14045).
         let stamina_cost = stamina_cost(resolved, self.stamina_cost_rate);
-        if !self.perks.free_stamina
+        if !self.has_free(free::STAMINA)
             && stamina_cost > 0.0
             && (stamina_cost > self.stamina || self.stamina_broken)
         {
@@ -489,6 +504,8 @@ impl Fighter {
             view_height: 1.0,
             reach: 1.0,
             size_class: 2,
+            kin: None,
+            powered_up: false,
             velocity: Vec3::ZERO,
             facing: Vec3::NEG_Z,
             health: DEFAULT_MAX_HEALTH,
@@ -626,6 +643,7 @@ impl Fighter {
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
             awoken_sealed: self.statuses.is_sealed(),
+            forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
         }
@@ -636,8 +654,7 @@ impl Fighter {
     /// conditions. The HUD shows it.
     ///
     /// Left out, because the sim has none of it: skills that a mission or a
-    /// transformation forbids (`Mob +0x58`), sealed ones, and those that need
-    /// a partner.
+    /// transformation forbids, and those that need a partner.
     pub fn can_use_skill(&self, slot: usize) -> bool {
         let same_file = self.waits_for_skill(slot);
         let cancels = match slot {
@@ -688,6 +705,9 @@ impl Fighter {
     /// Whether one of the skill's commands may start in this state, and the
     /// fighter can pay for it.
     pub(crate) fn meets_skill_conditions(&self, slot: usize) -> bool {
+        if self.statuses.forbids(forbidden::skill(slot)) {
+            return false;
+        }
         let slot = BcmSlot::Skill(slot as u8);
         let mob = self.mob_view();
         self.command.bcm().file(slot).is_some_and(|file| {
@@ -729,6 +749,7 @@ impl Fighter {
             form: self.form.as_deref(),
             is_barred: self.is_barred(),
             awoken_sealed: self.statuses.is_sealed(),
+            forbidden: self.statuses.forbidden(),
             perks: self.perks,
             ai_control: self.ai_control,
         };
@@ -1025,6 +1046,8 @@ impl Checksum for Fighter {
             view_height,
             reach,
             size_class,
+            kin,
+            powered_up: _, // false between ticks
             velocity,
             facing,
             health,
@@ -1095,6 +1118,8 @@ impl Checksum for Fighter {
         view_height.checksum(h);
         reach.checksum(h);
         size_class.checksum(h);
+        kin.map(|(race, gender)| u32::from(race) << 8 | u32::from(gender))
+            .checksum(h);
         velocity.checksum(h);
         facing.checksum(h);
         health.checksum(h);

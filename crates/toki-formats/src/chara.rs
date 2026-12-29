@@ -88,6 +88,8 @@ pub struct CharaDef {
     pub view_height: f32,
     /// See [`crate::bcs::Bcs::reach`].
     pub reach: f32,
+    /// [`crate::bcs::Bcs::race`] and [`crate::bcs::Bcs::gender`].
+    pub kin: (u8, u8),
     /// Height and radius of the collision capsule from the `.bcs`, in metres;
     /// 0 when unset.
     pub body_height: f32,
@@ -183,6 +185,7 @@ impl CharaDef {
             costume,
             view_height: bcs.view_height,
             reach: bcs.reach,
+            kin: (bcs.race, bcs.gender),
             body_height: bcs.body_height,
             body_radius: bcs.body_radius,
             esk,
@@ -219,6 +222,7 @@ impl CharaDef {
             costume: id,
             view_height: self.view_height,
             reach: self.reach,
+            kin: self.kin,
             body_height: self.body_height,
             body_radius: self.body_radius,
             esk: self.esk.clone(),
@@ -670,6 +674,8 @@ pub struct CharaAsset {
     pub view_height: f32,
     /// See [`crate::bcs::Bcs::reach`].
     pub reach: f32,
+    /// [`crate::bcs::Bcs::race`] and [`crate::bcs::Bcs::gender`].
+    pub kin: (u8, u8),
     /// Height and radius of the collision capsule from the `.bcs`, in metres;
     /// 0 when unset.
     pub body_height: f32,
@@ -1126,6 +1132,7 @@ pub fn build_character<'a>(
         costume: def.costume,
         view_height: def.view_height,
         reach: def.reach,
+        kin: def.kin,
         body_height: def.body_height,
         body_radius: def.body_radius,
         skeleton,

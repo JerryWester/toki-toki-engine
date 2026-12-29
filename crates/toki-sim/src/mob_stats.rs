@@ -43,6 +43,7 @@ const DEFAULT_BREAK_SETTING: BattleSetting = BattleSetting {
     candy_seconds: 5.0,
     poison: 0.15,
     max_stamina: 1000.0,
+    sleep_hit: 177,
     break_rate: 2.0,
 };
 
@@ -415,6 +416,7 @@ impl Checksum for MobStats {
             slow: _,
             candy_seconds: _,
             poison: _,
+            sleep_hit: _,
         } = break_setting;
         max_stamina.checksum(h);
         break_rate.checksum(h);
