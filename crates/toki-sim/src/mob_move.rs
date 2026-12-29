@@ -538,6 +538,9 @@ impl Fighter {
         /// Ki for every frame: spent, or given if negative.
         const KI: u16 = 0x04;
         const TURN_AROUND: u16 = 0x07;
+        /// The transformation of the skill that plays, and the end of it.
+        const TRANSFORM: u16 = 0x0d;
+        const REVERT: u16 = 0x0e;
         const SET_GRAB_STUN: u16 = 0x0b;
         /// Stamina for every frame: taken, or given if negative.
         const STAMINA: u16 = 0x16;
@@ -602,6 +605,8 @@ impl Fighter {
                         .apply_damage(&mut self.health, amount, 0.0, false);
                 }
             }
+            TRANSFORM if starting => self.transform(),
+            REVERT if starting => self.revert_form(),
             SKILL_POWER_UP if starting => {
                 let slot = usize::try_from(self.mob_action.active_skill_slot());
                 let info = slot.map(|i| self.mob_action.bac().skill_info.get(i));

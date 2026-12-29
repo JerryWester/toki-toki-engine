@@ -47,11 +47,14 @@ const LONGEST_GAP: u64 = 120;
 const PORTRAIT_MASK: usize = 2;
 const PORTRAIT_WIDTH: f32 = 256.0;
 
-/// The layout has the status icons in a row, with a timed buff second. The game
-/// moves it back to the first place.
+/// The layout has the status icons in a row, with that of a transformation first
+/// and that of a timed buff second. In the game each moves up to the first free
+/// place.
 const ICON_SHIFT: f32 = -26.0;
 /// The picture of a timed buff in the icons' texture.
 const BUFF_ICON: f32 = 7.0;
+/// The picture of a transformation.
+const FORM_ICON: f32 = 4.0;
 /// The frames in which an icon appears, and those in which it goes.
 const ICON_SHOWN: f32 = 10.0;
 const ICON_GOES: f32 = 100.0;
@@ -67,8 +70,9 @@ const NUMBER_GAP: f32 = 6.0;
 pub struct GaugeArt {
     pub ems: Ems,
     pub textures: Vec<RgbaImage>,
-    /// The texture with the portrait of a fighter, by the fighter's id.
-    portraits: HashMap<u32, usize>,
+    /// The textures with the portraits of the fighters, by the fighter's id and
+    /// the kind of its transformation ([`toki_sim::forms::Form::kind`]).
+    portraits: HashMap<(u32, Option<i16>), usize>,
     sides: [Nodes; 2],
     flash: usize,
 }
@@ -95,13 +99,15 @@ struct Nodes {
     broken: usize,
     break_in: usize,
     break_out: usize,
-    /// The icon of a timed buff. The game shows none for an opponent.
-    buff: Option<IconNodes>,
+    /// The icons of what the fighter is under. The game shows none for an
+    /// opponent.
+    icons: Option<IconNodes>,
 }
 
 #[derive(Debug, Clone)]
 struct IconNodes {
-    icon: usize,
+    buff: usize,
+    form: usize,
     /// Two nodes whose places add up to that of the first icon.
     base: [usize; 2],
     blink: usize,
@@ -151,7 +157,8 @@ impl GaugeArt {
         };
         let icon = || {
             Ok::<_, String>(IconNodes {
-                icon: find("STATES_2")?,
+                form: find("STATES_1")?,
+                buff: find("STATES_2")?,
                 base: [find("OWN_BASE")?, find("STATES_BASE_OWN")?],
                 blink: find("STATES_BASE_blink")?,
             })
@@ -173,7 +180,7 @@ impl GaugeArt {
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
                 break_out: find(&format!("{breaks}_BREAK_OUT"))?,
-                buff: (side == "OWN").then(icon).transpose()?,
+                icons: (side == "OWN").then(icon).transpose()?,
             })
         };
         Ok(Self {
@@ -193,7 +200,7 @@ impl GaugeArt {
     /// The game multiplies the picture's alpha with the shape while it draws
     /// (`CARROT_T2_MUV_C_PT_SRT`). Both have the same size, so doing it
     /// beforehand looks the same.
-    pub fn set_portrait(&mut self, fighter: u32, mut image: RgbaImage) {
+    pub fn set_portrait(&mut self, fighter: u32, form: Option<i16>, mut image: RgbaImage) {
         let Some(mask) = self.textures.get(PORTRAIT_MASK) else {
             return;
         };
@@ -206,11 +213,13 @@ impl GaugeArt {
             let shape = mask.mips[0][((y * mask.width + x) * 4) as usize];
             pixel[3] = (f32::from(pixel[3]) * f32::from(shape) / 255.0).round() as u8;
         }
-        self.portraits.insert(fighter, self.textures.len());
+        self.portraits.insert((fighter, form), self.textures.len());
         self.textures.push(image);
     }
 
-    /// Reads the picture of a fighter from its character's `.emb` and adds it.
+    /// Reads the pictures of a fighter from its character's `.emb` and adds
+    /// them: that of its costume, and those that it has for its
+    /// transformations, `forms`.
     ///
     /// Created characters have no picture: the game renders them instead.
     pub fn read_portrait(
@@ -218,16 +227,23 @@ impl GaugeArt {
         fighter: u32,
         images: &CharaImages,
         (chara, costume): (u32, u32),
+        forms: impl IntoIterator<Item = i16>,
         emb: &[u8],
     ) -> Result<(), String> {
         let failed = |e: toki_formats::FormatError| e.to_string();
         let entries = Emb::parse(emb).map_err(failed)?.entries;
-        // Transformations are not in the engine yet.
-        let image = images.image(chara, costume, -1);
-        let entry = entries
-            .get(image)
-            .ok_or_else(|| format!("no picture {image}"))?;
-        self.set_portrait(fighter, decode_dds(&entry.data).map_err(failed)?);
+        let usual = images.image(chara, costume, -1);
+        let forms = forms.into_iter().map(|kind| {
+            let image = images.image(chara, costume, i32::from(kind));
+            (Some(kind), image)
+        });
+        let forms = forms.filter(|&(_, image)| image != usual);
+        for (form, image) in [(None, usual)].into_iter().chain(forms) {
+            let entry = entries
+                .get(image)
+                .ok_or_else(|| format!("no picture {image}"))?;
+            self.set_portrait(fighter, form, decode_dds(&entry.data).map_err(failed)?);
+        }
         Ok(())
     }
 
@@ -250,6 +266,8 @@ struct Values {
     broken: bool,
     /// Ticks until the buffs end, if there are any.
     buff: Option<f32>,
+    /// The kind of transformation it is in.
+    form: Option<i16>,
 }
 
 impl Values {
@@ -265,6 +283,7 @@ impl Values {
             max_stamina: f.max_stamina,
             broken: f.stats.is_stamina_broken(),
             buff: f.buffs().map(|b| b.frames_left()),
+            form: f.form().map(|f| f.kind()),
         }
     }
 }
@@ -344,6 +363,7 @@ struct Gauge {
     break_in: Effect,
     break_out: Effect,
     buff: Icon,
+    form: Icon,
     /// Ticks since the fighter was knocked out.
     ko: f32,
     /// Frame of the sliding in and out.
@@ -438,6 +458,7 @@ impl Gauge {
             break_in: None,
             break_out: None,
             buff: Icon::default(),
+            form: Icon::default(),
             ko: 0.0,
             inout: 0.0,
             leaving: false,
@@ -490,6 +511,8 @@ impl Gauge {
             };
         }
         self.buff.update(ticks, new.buff);
+        // Nothing shows when it ends.
+        self.form.update(ticks, new.form.map(|_| f32::INFINITY));
         self.values = new;
     }
 
@@ -593,22 +616,30 @@ impl Gauge {
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
         }
-        if let (Some(nodes), Some(frame)) = (&nodes.buff, self.buff.frame) {
+        if let Some(nodes) = &nodes.icons {
             let places = nodes.base.map(|node| art.ems.place(node, 0.0).0);
             let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
             let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
-            draw(
-                nodes.icon,
-                Pose {
-                    cell_frame: Some(BUFF_ICON),
-                    offset: [
-                        places[0][0] + places[1][0] + ICON_SHIFT,
-                        places[0][1] + places[1][1],
-                    ],
-                    alpha: self.buff.blink.map_or(1.0, blink),
-                    ..Pose::at(frame)
-                },
-            );
+            let is_first = self.form.frame.is_none();
+            let buff_shift = if is_first { ICON_SHIFT } else { 0.0 };
+            for (icon, node, picture, shift) in [
+                (&self.form, nodes.form, FORM_ICON, 0.0),
+                (&self.buff, nodes.buff, BUFF_ICON, buff_shift),
+            ] {
+                let Some(frame) = icon.frame else { continue };
+                draw(
+                    node,
+                    Pose {
+                        cell_frame: Some(picture),
+                        offset: [
+                            places[0][0] + places[1][0] + shift,
+                            places[0][1] + places[1][1],
+                        ],
+                        alpha: icon.blink.map_or(1.0, blink),
+                        ..Pose::at(frame)
+                    },
+                );
+            }
         }
         out.extend(self.portrait(art, sizes));
         out
@@ -617,7 +648,8 @@ impl Gauge {
     /// The fighter's picture, over everything else.
     fn portrait(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<Sprite> {
         let nodes = art.sides[self.side as usize].portrait?;
-        let texture = *art.portraits.get(&self.values.fighter)?;
+        let of = |form| art.portraits.get(&(self.values.fighter, form));
+        let texture = *of(self.values.form).or_else(|| of(None))?;
         let [width, height] = sizes[texture].map(|v| v as f32);
         let half = [PORTRAIT_WIDTH / 2.0, PORTRAIT_WIDTH / 2.0 * height / width];
         let places = nodes.map(|node| art.ems.place(node, 0.0).0);
@@ -913,7 +945,7 @@ mod tests {
             .collect();
         let others = "SYS_OWN_NAME SYS_TAR_NAME BASE_L_INOUT BASE_R_INOUT HP_FLASH \
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
-                      STATES_2 STATES_BASE_OWN STATES_BASE_blink";
+                      STATES_1 STATES_2 STATES_BASE_OWN STATES_BASE_blink";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -982,8 +1014,8 @@ mod tests {
         let mut art = empty_art();
         // Red gives the shape.
         art.textures = vec![image([128, 255, 255, 255]); 3];
-        art.set_portrait(0, image([9, 8, 7, 200]));
-        art.set_portrait(1, image([9, 8, 7, 200]));
+        art.set_portrait(0, None, image([9, 8, 7, 200]));
+        art.set_portrait(1, None, image([9, 8, 7, 200]));
         assert_eq!(art.textures[3].mips[0], [0, 0, 0, 0, 9, 8, 7, 100]);
 
         let world = BattleWorld::new_training_arena();

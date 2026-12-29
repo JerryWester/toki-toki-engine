@@ -161,7 +161,7 @@ fn gauge_art(cpk_path: &Path) -> Result<GaugeArt, Error> {
     }
     // The player is Goku in his first costume.
     let emb = cpk.read(&CharaImages::texture_path("GOK"))?;
-    art.read_portrait(0, &images, (0, 0), &emb)?;
+    art.read_portrait(0, &images, (0, 0), [], &emb)?;
     Ok(art)
 }
 

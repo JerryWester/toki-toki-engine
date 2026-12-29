@@ -13,9 +13,10 @@ use crate::command::{
     BcmSet, BcmSlot, Command, CommandMob, CommandResult, FlickAssist, SKILL_BAC_BASE,
 };
 use crate::damage::DamageState;
+use crate::forms::{Form, FormContext};
 use crate::grab::GrabState;
 use crate::input::{PlayerInput, buttons};
-use crate::mob_action::{BacSet, MobAction};
+use crate::mob_action::{BacSet, MobAction, SkillInfo};
 use crate::mob_move::{HomingPath, LockTarget, TURN_RATE, rotate_y};
 use crate::mob_state::{
     ActivatorContext, Homebrew, MobShareState, MobStateId, PendingState,
@@ -162,6 +163,8 @@ pub struct Fighter {
     pub(crate) perks: Perks,
     /// What skills such as fighting poses have changed for a while.
     pub(crate) buffs: Option<Box<Buffs>>,
+    /// What a transformation has turned it into.
+    pub(crate) form: Option<Box<Form>>,
     /// The files that a computer plays the character by. Static data, not
     /// part of the checksum.
     pub ai_data: Option<Arc<AiData>>,
@@ -206,6 +209,7 @@ pub(crate) struct FighterMobView<'a> {
     max_ki: f32,
     stamina: f32,
     stamina_broken: bool,
+    stamina_cost_rate: f32,
     hit_landed: bool,
     hit_guarded: bool,
     in_hitstop: bool,
@@ -218,8 +222,23 @@ pub(crate) struct FighterMobView<'a> {
     action: &'a MobAction,
     shooting: &'a Shooting,
     scouter: bool,
+    form: Option<&'a Form>,
     perks: Perks,
     ai_control: Option<AiControl>,
+}
+
+impl FighterMobView<'_> {
+    fn skill_of(&self, slot: BcmSlot) -> Option<&SkillInfo> {
+        let info = &self.action.bac().skill_info;
+        info.get(slot.skill_index()?)?.as_ref()
+    }
+}
+
+/// The stamina that a command costs at the rate of the fighter's buffs, which
+/// that of evasive skills does not follow.
+pub(crate) fn stamina_cost(entry: &BcmEntry, rate: f32) -> f32 {
+    let is_evasive = entry.button_mask == buttons::EVASIVE;
+    entry.stamina_cost as f32 * if is_evasive { 1.0 } else { rate }
 }
 
 impl CommandMob for FighterMobView<'_> {
@@ -321,9 +340,10 @@ impl CommandMob for FighterMobView<'_> {
             }
         }
         // Stamina cost (`Mob::vf57`, lines 14030..14045).
+        let stamina_cost = stamina_cost(resolved, self.stamina_cost_rate);
         if !self.perks.free_stamina
-            && resolved.stamina_cost > 0
-            && (resolved.stamina_cost as f32 > self.stamina || self.stamina_broken)
+            && stamina_cost > 0.0
+            && (stamina_cost > self.stamina || self.stamina_broken)
         {
             return false;
         }
@@ -358,6 +378,7 @@ impl CommandMob for FighterMobView<'_> {
             shot_caught: self.shooting.caught,
             shot_live: self.shooting.has_live(skill_slot),
             ki_blast_ready: self.shooting.ready,
+            form: FormContext::new(self.form, resolved, self.skill_of(slot)),
         };
         activator_conditions_allow(resolved.cancel_flags, &ctx)
     }
@@ -409,6 +430,7 @@ impl Fighter {
         self.stamina = stats.stamina;
         self.stats.set_chara(stats, setting);
         self.buffs = None;
+        self.form = None;
     }
 
     pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
@@ -470,6 +492,7 @@ impl Fighter {
             scouter: Scouter::default(),
             perks: Perks::default(),
             buffs: None,
+            form: None,
             ai_data: None,
             ai: None,
             ai_control: None,
@@ -529,6 +552,7 @@ impl Fighter {
             max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
+            stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
@@ -540,6 +564,7 @@ impl Fighter {
             action: &self.mob_action,
             shooting: &self.shooting,
             scouter: self.scouter.is_open(),
+            form: self.form.as_deref(),
             perks: self.perks,
             ai_control: self.ai_control,
         }
@@ -626,6 +651,7 @@ impl Fighter {
             max_ki: self.max_ki,
             stamina: self.stamina,
             stamina_broken: self.stats.is_stamina_broken(),
+            stamina_cost_rate: self.stamina_cost_rate(),
             hit_landed: self.damage.hit_landed,
             hit_guarded: self.damage.hit_guarded,
             in_hitstop: self.damage.in_hitstop,
@@ -637,6 +663,7 @@ impl Fighter {
             action: &self.mob_action,
             shooting: &self.shooting,
             scouter: self.scouter.is_open(),
+            form: self.form.as_deref(),
             perks: self.perks,
             ai_control: self.ai_control,
         };
@@ -973,6 +1000,7 @@ impl Checksum for Fighter {
             scouter,
             perks,
             buffs,
+            form,
             ai_data: _,
             ai,
             ai_control,
@@ -1038,6 +1066,9 @@ impl Checksum for Fighter {
         // The same.
         if let Some(buffs) = buffs {
             buffs.checksum(h);
+        }
+        if let Some(form) = form {
+            form.checksum(h);
         }
         if let Some(ai) = ai {
             ai.checksum(h);

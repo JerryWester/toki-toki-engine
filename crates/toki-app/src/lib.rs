@@ -61,6 +61,8 @@ use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::skill::OtherSkills;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
@@ -324,8 +326,10 @@ struct StageCycler {
     fighters: Vec<Fighter>,
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
-    /// What the player's fighter gets offline ([`select::supers`]).
-    supers: Vec<i16>,
+    /// What the player's fighter gets offline, to try skills that no
+    /// character on the select screen has: the settings `TOKI_SUPERS` and
+    /// `TOKI_AWOKEN`.
+    others: OtherSkills,
     is_online: bool,
     loading: bool,
 }
@@ -344,7 +348,7 @@ impl StageCycler {
             code,
             fighters: stage_loader::default_fighters(),
             music: None,
-            supers: Vec::new(),
+            others: OtherSkills::NONE,
             is_online: false,
             loading: false,
         }
@@ -355,7 +359,7 @@ impl StageCycler {
         let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
         let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
         if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
-            player.supers = self.supers.clone();
+            player.others = self.others.clone();
         }
         let music = self.music;
         std::thread::spawn(move || {
@@ -1896,6 +1900,7 @@ fn set_up_battle(
             Some((stats, setting)) => fighter.set_stats(&stats, &setting),
             None => log::warn!("{}: no stats; using stand-ins", fighter.name),
         }
+        let awoken = chara.skills[toki_formats::skill::AWOKEN_SLOT].as_ref();
         match &chara.bcm {
             Some(bcm) => {
                 log::info!(
@@ -1907,6 +1912,9 @@ fn set_up_battle(
                 let mut bcm = BcmSet::with_base(bcm.clone());
                 for (slot, skill) in chara.skills.iter().enumerate() {
                     bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
+                }
+                if let Some(form) = awoken.and_then(|s| s.form_bcm.clone()) {
+                    bcm.set_form_commands(form);
                 }
                 fighter.set_bcm(Arc::new(bcm));
             }
@@ -1960,6 +1968,9 @@ fn set_up_battle(
                 fighter.name,
                 chara.code
             );
+        }
+        if let Some(form) = awoken.and_then(|s| s.form_bac.clone()) {
+            bac.set_form_actions(form);
         }
         fighter.set_bac(Arc::new(bac));
         fighter.ai_data = bundle.ai.as_ref().map(|ai| Arc::new(ai.of(chara)));
@@ -2637,12 +2648,12 @@ pub fn run_native() {
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
     // The other player and a replay don't know of them.
     stages.is_online = online.is_some();
-    if replay.is_none()
-        && let Ok(supers) = std::env::var("TOKI_SUPERS")
-    {
-        stages.supers = select::supers(&supers).unwrap_or_else(|e| {
-            log::error!("TOKI_SUPERS: {e}");
-            Vec::new()
+    if replay.is_none() {
+        let [supers, awoken] =
+            ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
+        stages.others = OtherSkills::parse(&supers, &awoken).unwrap_or_else(|e| {
+            log::error!("TOKI_SUPERS or TOKI_AWOKEN: {e}");
+            OtherSkills::NONE
         });
     }
     if cpk_path.exists() && has_choice {

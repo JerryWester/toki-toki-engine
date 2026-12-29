@@ -31,18 +31,35 @@ pub type StatBonus = CharaStats;
 
 /// What an effect does besides changing stats ([`ItemEffect::kind`]).
 pub mod effect_kind {
+    /// Gives health, or takes it, for each frame.
+    pub const HEALTH: i32 = 1;
+    /// The same with ki.
+    pub const KI: i32 = 3;
+    /// The same with stamina.
+    pub const STAMINA: i32 = 5;
     /// Armour as that of an action: hits hurt, but do not interrupt.
     pub const SUPER_ARMOR: i32 = 18;
     /// The same, and hits do no damage.
     pub const UNBREAKABLE_ARMOR: i32 = 19;
     /// Hits take stamina instead of health.
     pub const STAMINA_ARMOR: i32 = 20;
+    /// A factor on the stamina that commands cost.
+    pub const STAMINA_COST: i32 = 85;
 }
+
+/// The [`ItemEffect::condition`] of effects that work all the time.
+pub const ALWAYS: i32 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemEffect {
     /// See [`effect_kind`]; 0 only changes stats.
     pub kind: i32,
+    /// What sets it off. See [`ALWAYS`].
+    pub condition: i32,
+    /// How many times it works, or -1 for no end.
+    pub times: i32,
+    /// How much of it, for the kinds that count something.
+    pub amount: f32,
     pub bonus: StatBonus,
 }
 
@@ -59,7 +76,8 @@ pub struct PowerUp {
     pub vfx: Option<u32>,
     pub items: [Option<PowerUpItem>; ITEM_COUNT],
     pub bonus: StatBonus,
-    /// How long it lasts, in frames of 1/60 second. 0 for transformations.
+    /// How long it lasts, in frames of 1/60 second. Transformations have a
+    /// number here too, but the game does not use it.
     pub frames: f32,
 }
 
@@ -158,7 +176,13 @@ fn item(d: &[u8], id: u16) -> Result<Option<PowerUpItem>> {
             stamina_break: 0.0,
             buff_time: 0.0,
         };
-        Ok(Some(ItemEffect { kind, bonus }))
+        Ok(Some(ItemEffect {
+            kind,
+            condition: i32_at(d, o + 0x04)?,
+            times: i32_at(d, o + 0x08)?,
+            amount: f32_at(d, o + 0x3C)?,
+            bonus,
+        }))
     };
     Ok(Some(PowerUpItem {
         id,
@@ -195,6 +219,9 @@ mod tests {
         put(&mut idb, 0x10, 207u32.to_le_bytes());
         let effect = |i: usize| 0x10 + EFFECT_START + i * EFFECT_SIZE;
         put(&mut idb, effect(1), 18i32.to_le_bytes());
+        put(&mut idb, effect(1) + 0x04, 1i32.to_le_bytes());
+        put(&mut idb, effect(1) + 0x08, (-1i32).to_le_bytes());
+        put(&mut idb, effect(1) + 0x3C, 0.25f32.to_le_bytes());
         put(&mut idb, effect(1) + 0x88, 2f32.to_le_bytes());
         put(&mut idb, effect(2), (-1i32).to_le_bytes());
 
@@ -207,6 +234,10 @@ mod tests {
         let item = second.items[0].as_ref().unwrap();
         let armor = item.effects[1].as_ref().unwrap();
         assert_eq!(armor.kind, effect_kind::SUPER_ARMOR);
+        assert_eq!(
+            (armor.condition, armor.times, armor.amount),
+            (ALWAYS, -1, 0.25)
+        );
         assert_eq!(armor.bonus.stamina_defence, 2.0);
         assert_eq!(item.effects[2], None);
         assert!(all.get(8).is_none());

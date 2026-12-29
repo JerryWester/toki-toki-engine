@@ -64,7 +64,7 @@ use toki_formats::ems::{Ems, Pose};
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
-    CUSTOM_SKILL_PATH, CustomSkillFile, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
+    CUSTOM_SKILL_PATH, CustomSkillFile, OtherSkills, SLOT_COUNT, SkillAsset, SkillNames, SkillOwner,
 };
 use toki_sim::{BacSet, BcmSet};
 
@@ -1925,7 +1925,7 @@ gives the step's buttons to the target, \"full\" fills the ki bar first, \"away\
 The camera looks straight at the target; with TOKI_MOVES_CAMERA=1 the stick goes by the battle
 camera instead, whose direction is printed after \"camera\", and the movement's on the screen after
 \"way\". TOKI_MOVES_EVERY_TICK=1 prints every tick, and
-TOKI_SUPERS=204,1240 gives both fighters these supers.";
+TOKI_SUPERS=204,1240 gives both fighters these supers, and TOKI_AWOKEN=20 this awoken skill.";
 
 /// The stats of a character's first costume, and the settings of a battle.
 fn battle_stats(
@@ -1961,13 +1961,13 @@ fn report_stats(
     Ok(())
 }
 
-/// The skills of a character's costume, by slot, with other `supers` in the
-/// first ones ([`SkillOwner::supers`]).
+/// The skills of a character's costume, by slot, with `others` in their
+/// places ([`SkillOwner::others`]).
 fn load_skills(
     cpk: &mut CpkReader<BufReader<File>>,
     code: &str,
     costume: u32,
-    supers: &[i16],
+    others: &OtherSkills,
 ) -> Result<[Option<SkillAsset>; SLOT_COUNT], Box<dyn std::error::Error>> {
     let mut skills = Default::default();
     let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
@@ -1977,7 +1977,7 @@ fn load_skills(
         return Ok(skills);
     };
     let owner = SkillOwner {
-        supers,
+        others,
         ..SkillOwner::new(model.id, code, costume, &bcs)
     };
     let defs = list.resolve(&cms, &owner, &|p| cpk.toc.find(p).is_some())?;
@@ -2013,7 +2013,10 @@ fn report_functions(
     for code in codes {
         let path = CharaFiles::find(&cms, code).bac;
         files.push((code.clone(), BacFile::parse(&cpk.read(&path)?)?));
-        for skill in load_skills(cpk, code, 0, &[])?.into_iter().flatten() {
+        for skill in load_skills(cpk, code, 0, &OtherSkills::NONE)?
+            .into_iter()
+            .flatten()
+        {
             let name = format!("{code} {}", skill.display_name());
             files.extend(skill.bac.map(|bac| (name, bac)));
         }
@@ -2057,6 +2060,30 @@ fn report_functions(
     Ok(())
 }
 
+/// Lists the awoken skills that transform, and who has them.
+fn report_forms(cpk: &mut CpkReader<BufReader<File>>) -> Result<(), Box<dyn std::error::Error>> {
+    let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+    let cms = cpk.read(CHARA_MODEL_PATH)?;
+    let all = list.skills.iter().flatten();
+    for (skill, form) in all.filter_map(|s| Some((s, s.transformation?))) {
+        let mut owners = BTreeSet::new();
+        for set in list.sets.iter().filter(|s| s.skills[8] == skill.id) {
+            let code = chara_model_code(&cms, set.chara)?.unwrap_or_default();
+            owners.insert(format!("{code}:{}:{}", set.costume, set.preset));
+        }
+        println!(
+            "{:5} {:4} kinds {:#x} to {:#x}, power-ups from {}, part sets {:?}, of {owners:?}",
+            skill.number,
+            skill.code,
+            form.first_kind,
+            form.first_kind + form.stages.max(1) - 1,
+            form.power_up,
+            form.all_part_sets().collect::<Vec<_>>(),
+        );
+    }
+    Ok(())
+}
+
 /// Lists the skills of a character's costume with their files, or loads those
 /// of every costume in the game and reports what fails.
 fn report_skills(
@@ -2069,20 +2096,26 @@ fn report_skills(
     let mut names = SkillNames::default();
     if let Ok(file) = File::open(&texts) {
         let mut cpk = CpkReader::open(BufReader::new(file))?;
-        let mut files = [const { None }; 4];
+        let mut files = [const { None }; 5];
         for (file, path) in files.iter_mut().zip(SkillNames::PATHS) {
             *file = Some(MsgFile::parse(&cpk.read(path)?)?);
         }
         names = SkillNames::new(files);
     }
 
+    if args.first().is_some_and(|a| a == "forms") {
+        return report_forms(cpk);
+    }
     if let Some(code) = args.first() {
         let costume = args.get(1).map_or(Ok(0), |s| s.parse())?;
         let slots = [
             "super 1", "super 2", "super 3", "super 4", "ult 1", "ult 2", "evasive", "ki blast",
             "awoken",
         ];
-        for (slot, skill) in slots.iter().zip(load_skills(cpk, code, costume, &[])?) {
+        for (slot, skill) in slots
+            .iter()
+            .zip(load_skills(cpk, code, costume, &OtherSkills::NONE)?)
+        {
             let Some(skill) = skill else {
                 println!("{slot:9} none");
                 continue;
@@ -2117,7 +2150,10 @@ fn report_skills(
         }
         let costume = u32::try_from(set.costume).unwrap_or(0);
         costumes += 1;
-        for skill in load_skills(cpk, &code, costume, &[])?.into_iter().flatten() {
+        for skill in load_skills(cpk, &code, costume, &OtherSkills::NONE)?
+            .into_iter()
+            .flatten()
+        {
             loaded += 1;
             match names.get(&skill.def) {
                 Some(name) => signs.extend(name.chars().filter(|c| !c.is_ascii_alphanumeric())),
@@ -2175,9 +2211,15 @@ fn report_shots(
     use toki_formats::bac::{BacProjectile, BacTypeItems};
     use toki_sim::ShotBank;
 
+    if args.first().is_some_and(|a| a == "forms") {
+        return report_forms(cpk);
+    }
     if let Some(code) = args.first() {
         let costume = args.get(1).map_or(Ok(0), |s| s.parse())?;
-        for skill in load_skills(cpk, code, costume, &[])?.into_iter().flatten() {
+        for skill in load_skills(cpk, code, costume, &OtherSkills::NONE)?
+            .into_iter()
+            .flatten()
+        {
             println!(
                 "{} id {}, shots {:?}, damage {:?}, effects {:?}",
                 skill.def.name,
@@ -2221,7 +2263,10 @@ fn report_shots(
             continue;
         }
         let costume = u32::try_from(set.costume).unwrap_or(0);
-        for skill in load_skills(cpk, &code, costume, &[])?.into_iter().flatten() {
+        for skill in load_skills(cpk, &code, costume, &OtherSkills::NONE)?
+            .into_iter()
+            .flatten()
+        {
             if !seen.insert(skill.def.name.clone()) {
                 continue;
             }
@@ -2311,19 +2356,28 @@ fn load_fighter(
     let shot_bdm = bdm(CMN_SHOT_BDM_PATH)?;
     bac.set_common_shots(BsaFile::parse(&cpk.read(CMN_BSA_PATH)?)?, shot_bdm);
     let mut bcm = BcmSet::with_base(bcm);
-    let supers = std::env::var("TOKI_SUPERS").unwrap_or_default();
-    let supers = supers.split(',').filter(|n| !n.is_empty());
-    let supers: Vec<i16> = supers.map(str::parse).collect::<Result<_, _>>()?;
-    for (slot, skill) in load_skills(cpk, code, 0, &supers)?.into_iter().enumerate() {
+    let [supers, awoken] =
+        ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
+    let others = OtherSkills::parse(&supers, &awoken)?;
+    // The awoken skill is the last.
+    let mut forms = (None, None);
+    for (slot, skill) in load_skills(cpk, code, 0, &others)?.into_iter().enumerate() {
         if let Some(skill) = skill {
             bac.set_skill(slot, &skill, Some(&rig));
             bcm.skills[slot] = skill.bcm;
+            forms = (skill.form_bcm, skill.form_bac);
         }
     }
     let [list, items] = toki_formats::power_up::PATHS;
     let power_ups = PowerUps::parse(&cpk.read(list)?, &cpk.read(items)?)?;
     bac.power_ups = Some(Arc::new(power_ups));
     bac.rig = Some(rig);
+    if let Some(commands) = forms.0 {
+        bcm.set_form_commands(commands);
+    }
+    if let Some(actions) = forms.1 {
+        bac.set_form_actions(actions);
+    }
     Ok((Arc::new(bcm), Arc::new(bac)))
 }
 
@@ -2590,18 +2644,22 @@ fn report_moves(
             });
             let action = f.mob_action.action_id();
             let buff = f.buffs().map(|b| b.id());
-            let now = (f.state.id, action, f.in_air(), foe, usable, buff);
+            let form = f.form().map(|form| form.kind());
+            let now = (f.state.id, action, f.in_air(), foe, usable, buff, form);
             if last != Some(now) || every_tick {
                 last = Some(now);
                 let buff = f.buffs().map_or(String::new(), |b| {
                     let left = b.frames_left();
                     format!(" buff {} for {left}, armour {:?}", b.id(), f.armor())
                 });
+                let form = f.form().map_or(String::new(), |form| {
+                    format!(" form {:#x} in {:?}", form.kind(), form.part_set())
+                });
                 let to = world.fighters[1].position - f.position;
                 println!(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
-                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{way}",
+                     ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way}",
                     world.tick,
                     now.0.name(),
                     now.1,
