@@ -27,7 +27,7 @@ use crate::hit::{HitResult, SpecialHit};
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
-use crate::status::immune;
+use crate::status::{AutoDodge, immune};
 use crate::super_soul::SoulHit;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, DEFAULT_SEED, FIXED_DT, math};
@@ -1102,6 +1102,7 @@ impl BattleWorld {
                 };
                 if sub.damage_type == damage_type::GRAB
                     && !self.fighters[victim_idx].is_countering()
+                    && self.fighters[victim_idx].ready_dodge().is_none()
                 {
                     continue;
                 }
@@ -1128,8 +1129,11 @@ impl BattleWorld {
                         &mut taken,
                     );
                 }
-                // A grab that took nobody does nothing, unless a counter caught it.
-                if sub.damage_type == damage_type::GRAB && !taken.armored {
+                // A grab that took nobody does nothing, unless it meets a counter or a dodge.
+                if sub.damage_type == damage_type::GRAB
+                    && !taken.armored
+                    && self.fighters[victim_idx].ready_dodge().is_none()
+                {
                     continue;
                 }
                 clears_recoverable = taken.clears_recoverable;
@@ -1156,6 +1160,18 @@ impl BattleWorld {
                 victim.dodge(second);
                 continue;
             }
+            if let Some(dodge) = self.dodge_of(hit, taken.code) {
+                let second = self.rng.next_u32() & 1 != 0;
+                let victim = &mut self.fighters[victim_idx];
+                victim.damage.hit_dir = hit.direction;
+                victim.stats.last_attacker = Some(hit.attacker);
+                victim.dodge_for_stamina(dodge, second);
+                continue;
+            }
+            // Only a dodge had to do with the grab.
+            if taken.code == damage_type::GRAB && !taken.armored {
+                continue;
+            }
             let resolved = self.apply_hit_to_victim(hit, sub, taken);
             if let Some(hit) = &hit.shot
                 && let Some(shot) = self.shots.iter_mut().find(|s| s.id == hit.id)
@@ -1164,6 +1180,23 @@ impl BattleWorld {
             }
             self.resolved_hits.push(resolved);
         }
+    }
+
+    /// How the victim dodges the hit by itself, as with Ultra Instinct
+    /// (`Mob::vf75`): basic attacks, throws and ki blasts that it does not
+    /// guard.
+    fn dodge_of(&self, hit: &HitResult, code: u16) -> Option<AutoDodge> {
+        /// The strongest shot that can be dodged.
+        const MAX_POWER: i16 = 0x5f;
+        let victim = &self.fighters[hit.victim];
+        let can_dodge = match &hit.shot {
+            Some(shot) => shot.power <= MAX_POWER && hit.is_basic(),
+            None => hit.is_basic() || code == damage_type::GRAB,
+        };
+        let is_open = code != damage_type::GUARD && victim.armor() != Some(8);
+        (can_dodge && is_open && !hit.by_itself)
+            .then(|| victim.ready_dodge())
+            .flatten()
     }
 
     /// The hit's own version of its BDM entry, before the tables for special cases.
@@ -2303,6 +2336,7 @@ pub(crate) mod tests {
                         bdm: None,
                     }),
                     attack: 100.0,
+                    power: 0,
                 }),
                 ..blow.clone()
             };
