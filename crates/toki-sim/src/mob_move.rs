@@ -815,10 +815,17 @@ impl Fighter {
         });
     }
 
-    /// `Mob::Func0E8EC0` (`0x1400e8ec0`): this tick's step along the path, or
-    /// `None` once there is no path (any more).
+    /// This tick's step along the path, or `None` without a path. A path that
+    /// ends takes up its last tick: `Mob::Func0E04D0` (`0x1400e04d0`) drops the
+    /// action's own movement before it asks the path for a step.
     fn follow_path(&mut self) -> Option<Vec3> {
-        let mut path = self.path.take()?;
+        let path = self.path.take()?;
+        Some(self.path_step(path).unwrap_or_default())
+    }
+
+    /// `Mob::Func0E8EC0` (`0x1400e8ec0`): a step along `path`, or `None` once
+    /// it is over.
+    fn path_step(&mut self, mut path: HomingPath) -> Option<Vec3> {
         let t = self.target?;
         let constant = path.flags & path_flags::CONSTANT_SPEED != 0;
         if t.move_velocity != Vec3::ZERO {
@@ -1227,6 +1234,36 @@ mod tests {
         step(&mut f, target);
         let moved = f.position.distance(before);
         assert!((0.5..0.9).contains(&moved), "{moved}");
+    }
+
+    /// As in the last blow of Super Dragon Fist: the path ends on the first
+    /// frame of the hitbox, and the lunge of the clip must not carry the fist
+    /// past the target on that frame.
+    #[test]
+    fn the_tick_a_path_ends_on_has_no_other_movement() {
+        let BacTypeItems::HomingMovement(mut items) = homing(f32::from_bits(5)) else {
+            unreachable!()
+        };
+        items[0].hdr = hdr(2, 1);
+        items[0].flags = 0;
+        let lunge = BacTypeItems::Movement(vec![BacMovement {
+            hdr: hdr(0, 100),
+            flags: move_flags::MODE_LOCAL,
+            vel: [0.0, 0.0, -1.0],
+            accel: [0.0; 3],
+        }]);
+        let mut f = attacker(vec![BacTypeItems::HomingMovement(items), lunge]);
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 15.0));
+        while f.path.is_none() {
+            step(&mut f, target);
+        }
+        while f.path.is_some() {
+            step(&mut f, target);
+        }
+        let end = target.position + Vec3::NEG_Z;
+        assert!(f.position.distance(end) < 1e-3, "{} {end}", f.position);
+        step(&mut f, target);
+        assert!(f.position.distance(end) > 0.5, "{} {end}", f.position);
     }
 
     #[test]
