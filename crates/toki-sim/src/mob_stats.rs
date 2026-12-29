@@ -216,6 +216,27 @@ impl MobStats {
         }
     }
 
+    /// `Mob::Damage` with `keepAlive` set (`0x1400c6ae0`): takes health off
+    /// like [`Self::apply_damage`], but never the last of it.
+    pub fn apply_damage_without_ko(
+        &mut self,
+        health: &mut f32,
+        amount: f32,
+        clear_recoverable: bool,
+    ) {
+        /// What the game leaves a fighter that would be knocked out.
+        const HEALTH_LEFT: f32 = 0.1;
+        if self.ko {
+            return;
+        }
+        if amount >= *health {
+            *health = HEALTH_LEFT;
+            self.recoverable_hp = 0.0;
+        } else {
+            self.apply_damage(health, amount, 0.0, clear_recoverable);
+        }
+    }
+
     /// `Mob::Heal` (`0x1400c0e00`): restores HP unless KO'd.
     pub fn heal(&mut self, health: &mut f32, max_health: f32, amount: f32) {
         if self.ko || amount < 0.0 {

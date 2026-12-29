@@ -86,7 +86,7 @@ nobody has compared the result with the running game yet.
   - Guard deflects, suite height, Limit Burst, Flash Revive, transformations and remote/replay modes are not modeled.
   - **Damage, guard & recovery states (2A):** `Damage`, `DamageAir`, `DamageGuard`, `JustGuard`, `JustGuardDamage`, `GuardBreak`, `YorokeDamage`, `FloatDown`, `BlowDown`, `WallDown`, `KuzureDown`, `Bound`, `Down`, `DownRecovery` (ukemi), `Wakeup`, `Stun`, and `Dead` are ported in `mob_state.rs`, backed by `MobStats` (`mob_stats.rs`) and `DamageState` (`damage.rs`). `HP`, `Ki`, `Stamina`, recoverable HP, stamina-break timers/refill, passive stamina regen, combo counters, and BCM resource costs are active state.
   - States 0x18, 0x24, 0x25, 0x27 to 0x2c, 0x2e to 0x30 and 0x51 do not exist here; see 1.4 for what their hit codes do.
-  - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage, escapes and wall avoidance, from `MobGrab` and `HitCheck`. Missing: the second hold, giants, lifting taller victims, throw techs.
+  - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage (a negative amount in the file is damage that cannot knock out, as for the hits of Dragon Fist before the last), escapes and wall avoidance, from `MobGrab` and `HitCheck`. Missing: the second hold, giants, lifting taller victims, throw techs.
 - **Needs reimplementation & accuracy check:**
   - Slot & team architecture (`Core::MainSystem` up to 14 battle slots, teams, lock-on target resolution, ally/enemy queries).
   - Dokabaki clashes (`MobShareStateDokabaki`), status-effect states (`Taiyou`, `Shock`, `Sleep`, `Paralysis`, `TimeStop`), and full `Skill` state features.

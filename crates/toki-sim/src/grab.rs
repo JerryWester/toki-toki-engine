@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use toki_formats::bdm::damage_type;
+use toki_formats::chara_stats::HitRates;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::damage::ResolvedHit;
@@ -111,19 +112,27 @@ impl Checksum for GrabHold {
     }
 }
 
-/// Direct damage or heal queued by BAC Type `0x0F` Function `0x02` (`MobAction::vf21`).
+/// Direct damage queued by BAC Type `0x0F` Function `0x02` (`MobAction::vf21`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PendingGrabDamage {
-    /// Positive deals damage; negative heals.
+    /// Negative deals damage as well, but cannot knock out: the hits of a
+    /// throw before its last one.
     pub amount: f32,
+    /// `item.params[1]`: does not count as a hit of the combo.
+    pub no_combo: bool,
     /// `item.params[2] as i32`: `2` = blast/ki scaling, otherwise melee/blow scaling.
     pub kind: i32,
 }
 
 impl Checksum for PendingGrabDamage {
     fn checksum(&self, h: &mut StateHasher) {
-        let Self { amount, kind } = self;
+        let Self {
+            amount,
+            no_combo,
+            kind,
+        } = self;
         amount.checksum(h);
+        no_combo.checksum(h);
         kind.checksum(h);
     }
 }
@@ -173,7 +182,7 @@ pub struct GrabState {
     pub partner_landed: bool,
     /// Updated each tick by `BattleWorld::update_grabs` (`IsTargetMobAlive`).
     pub partner_alive: bool,
-    /// Queued grab damage/heal from BAC Function `0x02`, applied in `update_grabs`.
+    /// Queued grab damage from BAC Function `0x02`, applied in `update_grabs`.
     pub pending_damage: Option<PendingGrabDamage>,
     /// Queued collision restore on partner from `ThrowHandler` `flags & 0x800`.
     pub restore_partner_collision: bool,
@@ -502,7 +511,7 @@ impl BattleWorld {
 
     /// Runs per-tick grab mechanics after movement/constrain and before
     /// character collision & hit detection:
-    /// 1. Applies queued BAC Function `0x02` grab damage / healing.
+    /// 1. Applies queued BAC Function `0x02` grab damage.
     /// 2. Restores partner collision when `ThrowHandler` sets `0x800`.
     /// 3. `MobGrab::DropHolds` on victims whose attacker released the hold.
     /// 4. `MobGrab::MoveTogether` bone-to-bone attachment.
@@ -510,7 +519,7 @@ impl BattleWorld {
     pub(crate) fn update_grabs(&mut self, terrain: &Terrain) {
         let n = self.fighters.len();
 
-        // 1. Apply queued BAC Function 0x02 damage/heal (`MobAction::vf21`).
+        // 1. Apply queued BAC Function 0x02 damage (`MobAction::vf21`).
         for i in 0..n {
             let Some(dmg) = self.fighters[i].grab.pending_damage.take() else {
                 continue;
@@ -518,33 +527,44 @@ impl BattleWorld {
             if dmg.amount == 0.0 {
                 continue;
             }
+            // `GetBlowFactors` and `GetBlastFactors`: a throw of a skill goes by the skill rates.
+            let is_ki = dmg.kind == 2;
+            let rate = |rates: &HitRates, slot: i32| match (slot >= 0, is_ki) {
+                (false, false) => rates.basic_melee,
+                (false, true) => rates.basic_ki_blast,
+                (true, false) => rates.strike_super,
+                (true, true) => rates.ki_blast_super,
+            };
+            let slot = self.fighters[i].mob_action.active_skill_slot();
+            let attacker = self.fighters[i].grab.attacker_idx.filter(|a| *a < n);
+            let (attack, attack_rate) = attacker.map_or((100.0, 1.0), |a| {
+                let s = &self.fighters[a].stats;
+                let attack = if is_ki { s.attack_ki } else { s.attack_melee };
+                (attack, rate(&s.attack_scale, slot))
+            });
+            let f = &mut self.fighters[i];
+            let defence_rate = rate(&f.stats.defense_scale, slot);
+            let damage =
+                calc_damage(attack, dmg.amount.abs(), f.stats.defense) * attack_rate * defence_rate;
+            if damage <= 0.0 {
+                continue;
+            }
             if dmg.amount < 0.0 {
-                let f = &mut self.fighters[i];
-                f.stats.heal(&mut f.health, f.max_health, -dmg.amount);
+                f.stats.apply_damage_without_ko(&mut f.health, damage, true);
             } else {
-                let atk_idx = self.fighters[i].grab.attacker_idx;
-                let (attack_stat, attack_scale) = match atk_idx {
-                    Some(a) if a < n => {
-                        let s = &self.fighters[a].stats;
-                        if dmg.kind == 2 {
-                            (s.attack_ki, s.attack_scale.basic_ki_blast)
-                        } else {
-                            (s.attack_melee, s.attack_scale.basic_melee)
-                        }
-                    }
-                    _ => (100.0, 1.0),
-                };
-                let f = &mut self.fighters[i];
-                let defense_scale = if dmg.kind == 2 {
-                    f.stats.defense_scale.basic_ki_blast
-                } else {
-                    f.stats.defense_scale.basic_melee
-                };
-                let base = calc_damage(attack_stat, dmg.amount, f.stats.defense);
-                let final_dmg = base * attack_scale * defense_scale;
-                if final_dmg > 0.0 {
-                    f.stats.apply_damage(&mut f.health, final_dmg, 0.0, false);
-                }
+                f.stats.apply_damage(&mut f.health, damage, 0.0, true);
+            }
+
+            // The number and the damage of the hits of a combo (`Mob::Damage`).
+            let stats = &mut f.stats;
+            stats.last_damage = damage;
+            if stats.combo_count >= 1 {
+                stats.combo_damage += damage;
+            } else {
+                stats.combo_damage = damage;
+            }
+            if attacker.is_some() && !dmg.no_combo {
+                stats.combo_count += 1;
             }
         }
 
@@ -1091,6 +1111,30 @@ mod tests {
     }
 
     #[test]
+    fn negative_grab_damage_hurts_but_does_not_knock_out() {
+        let hit = |health: f32, amount: f32, no_combo: bool| {
+            let mut w = setup_grab_world(60.0);
+            let terrain = Terrain::flat(0.0);
+            let f = &mut w.fighters[1];
+            f.health = health;
+            f.grab.attacker_idx = Some(0);
+            f.grab.pending_damage = Some(PendingGrabDamage {
+                amount,
+                no_combo,
+                kind: 0,
+            });
+            w.update_grabs(&terrain);
+            let f = &w.fighters[1];
+            (f.health, f.stats.ko, f.stats.combo_count)
+        };
+        // Dragon Fist: -20 for every hit but the last, which is 140.
+        assert_eq!(hit(500.0, -20.0, false), (480.0, false, 1));
+        assert_eq!(hit(500.0, -20.0, true), (480.0, false, 0));
+        assert_eq!(hit(10.0, -20.0, false), (0.1, false, 1));
+        assert_eq!(hit(10.0, 140.0, false), (0.0, true, 1));
+    }
+
+    #[test]
     fn grab_beats_guard_attaches_applies_damage_chains_steps_and_restores_collision() {
         let mut w = setup_grab_world(60.0);
         let hp_before = w.fighters[1].health;
@@ -1100,6 +1144,7 @@ mod tests {
         let mut saw_603 = false;
         let mut saw_604 = false;
         let mut entered_down = false;
+        let mut combo = 0;
 
         for tick in 0..120 {
             let mut in0 = PlayerInput::default();
@@ -1135,6 +1180,7 @@ mod tests {
                     _ => {}
                 }
             }
+            combo = combo.max(w.fighters[1].stats.combo_count);
             if w.fighters[1].state.id == MobStateId::Down {
                 entered_down = true;
                 assert_eq!(w.fighters[1].damage.posture, 2);
@@ -1153,6 +1199,7 @@ mod tests {
         assert!(saw_604, "victim should chain 603 -> 604 on landing");
         assert!(entered_down, "victim should finish 604 into Down");
         assert!((hp_before - w.fighters[1].health - 80.0).abs() < 1e-3);
+        assert_eq!(combo, 1, "the throw's damage counts as a hit");
         assert!(w.fighters[0].chara_collision);
         assert!(w.fighters[1].chara_collision);
     }

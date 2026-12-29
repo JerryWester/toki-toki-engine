@@ -679,8 +679,10 @@ impl Fighter {
         self.stick_world = input.world_stick();
         self.stick_raw = (input.stick_x, input.stick_y);
         // `Mob::vf37`: whatever holds the body without a damage state, such as
-        // armour, ends the combo.
-        if !self.state.id.is_damage_state() {
+        // armour, ends the combo. Being thrown does not.
+        let is_hurt =
+            self.state.id.is_damage_state() || self.state.id == MobStateId::LockSkillDamage;
+        if !is_hurt {
             self.stats.combo_count = 0;
         }
         self.tick_stamina();
