@@ -442,6 +442,10 @@ mod tests {
             set_up_battle(&mut world, &bundle, player);
             // Each machine has its own until they agree.
             world.reseed(player as u32);
+            // So that it comes to a KO.
+            for fighter in &mut world.fighters {
+                fighter.health = fighter.max_health * 0.1;
+            }
             let setup = MatchSetup {
                 player,
                 stage: agreed.stage().to_owned(),
@@ -473,7 +477,7 @@ mod tests {
                 fighter.name, fighter.health, fighter.max_health
             );
         }
-        assert!(a.1.fighters.iter().any(|f| f.health < f.max_health));
+        assert!(a.1.is_over() && b.1.is_over());
     }
 
     #[test]

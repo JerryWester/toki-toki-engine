@@ -10,6 +10,7 @@ use toki_net::{
     Controls, Event, FinalTick, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError,
     Transport, UdpTransport,
 };
+use toki_sim::demo::{Ending, Step};
 use toki_sim::math::radians_to_bam16;
 use toki_sim::pad::{Action, Binding, ButtonMap, PadLayout};
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
@@ -261,6 +262,29 @@ fn a_bad_connection_changes_nothing() {
         loss_percent: 20,
     };
     assert_plays_like_offline(demo_brawl(), net, 1, 2);
+}
+
+/// The clock of the battle stands still at times after a KO, but the match goes
+/// on, and late inputs still take it back.
+#[test]
+fn a_match_ends_the_same_way_on_both_sides() {
+    let mut world = demo_brawl();
+    for fighter in &mut world.fighters {
+        fighter.health = fighter.max_health * 0.01;
+    }
+    let mut alone = world.clone();
+    alone.begin_demo(Ending::Online);
+    let mut inputs = ScriptedInputs::new(2, 2);
+    for _ in 0..900 {
+        alone.advance(&inputs.next_tick());
+    }
+    assert!(alone.demo.as_ref().unwrap().step() > Step::Ko);
+    let net = Net {
+        latency: 3,
+        jitter: 4,
+        loss_percent: 20,
+    };
+    assert_plays_like_offline(world, net, 1, 2);
 }
 
 /// A state difference too small to see is reported, by both sides.

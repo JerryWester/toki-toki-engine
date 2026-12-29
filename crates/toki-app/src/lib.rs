@@ -1634,6 +1634,8 @@ impl App {
     /// stands still for a moment.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn step_world(&mut self, input: PlayerInput, look: CameraStick, camera_reset: bool) -> bool {
+        let tick = self.world.tick;
+        let slow_from = slow_motion_from(&self.world, &self.battle_cameras);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &mut self.online {
             let stepped = online.advance(&mut self.world, input);
@@ -1641,16 +1643,19 @@ impl App {
                 let look = stepped.then_some((look, camera_reset));
                 replay.record_online(session, &self.world, look);
             }
-            if stepped {
-                self.log_hits();
-                self.note_tick();
+            if !stepped {
+                return true;
             }
+            if self.world.tick == tick {
+                return false;
+            }
+            self.slow_from = slow_from;
+            self.log_hits();
+            self.note_tick();
             return true;
         }
         let mut inputs = [PlayerInput::default(); 2];
         inputs[self.local_player] = input;
-        let tick = self.world.tick;
-        let slow_from = slow_motion_from(&self.world, &self.battle_cameras);
         self.world.step(&inputs);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(replay) = &mut self.replay
