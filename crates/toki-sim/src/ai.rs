@@ -313,7 +313,9 @@ impl BattleAi {
         } else if !matches!(body.state(), Skill | LockSkill | LockSkillDamage) {
             self.target_pause = TARGET_PAUSE;
             let me = body.me;
-            body.world.fighters[me].lock_on = body.world.nearest_enemy(me);
+            if !body.world.fighters[me].is_taunted() {
+                body.world.fighters[me].lock_on = body.world.nearest_enemy(me);
+            }
             body.target = body.world.lock_target_of(me);
         }
     }

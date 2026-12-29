@@ -25,7 +25,7 @@
 //! toki-cpk statuses
 //! toki-cpk bsa [path.bsa] [entry_id]
 //! toki-cpk hitboxes <CODE>...
-//! toki-cpk skills [CODE [costume] | NUMBER]
+//! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
 //! toki-cpk souls
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
@@ -2190,6 +2190,21 @@ fn report_skills(
     if args.first().is_some_and(|a| a == "forms") {
         return report_forms(cpk);
     }
+    if let [first, word] = args
+        && first == "named"
+    {
+        let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
+        for (slot, category) in [(0, 0), (4, 1), (6, 2), (8, 5)] {
+            for skill in &list.skills[category] {
+                let name = names.of_slot(slot, skill).unwrap_or("no name");
+                if name.to_lowercase().contains(&word.to_lowercase()) {
+                    let kind = ["super", "ultimate", "evasive", "", "", "awoken"][category];
+                    println!("{}_{}: {kind} {name:?}", skill.number, skill.code);
+                }
+            }
+        }
+        return Ok(());
+    }
     if let Some(number) = args.first().and_then(|a| a.parse::<i16>().ok()) {
         let list = CustomSkillFile::parse(&cpk.read(CUSTOM_SKILL_PATH)?)?;
         // Super, ultimate, evasive and awoken.
@@ -2801,13 +2816,19 @@ fn report_moves(
             let form = f.form().map(|form| form.kind());
             let foe_statuses = lasting_statuses(&world.fighters[1]);
             let foe_awoken = world.fighters[1].can_use_skill(toki_formats::skill::AWOKEN_SLOT);
+            let foe_lock = match &world.fighters[1] {
+                f if f.is_taunted() => ", has to target the first",
+                f if f.lock_on.is_some() => "",
+                _ => ", no target",
+            };
             let now = (
                 (f.state.id, action, f.in_air(), foe, usable, buff, form),
                 (foe_statuses, foe_awoken),
+                foe_lock,
             );
             if last.as_ref() != Some(&now) || every_tick {
                 last = Some(now.clone());
-                let (now, (statuses, awoken)) = now;
+                let (now, (statuses, awoken), _) = now;
                 let buff = f.buffs().map_or(String::new(), |b| {
                     let left = b.frames_left();
                     format!(" buff {} for {left}, armour {:?}", b.id(), f.armor())
@@ -2820,7 +2841,7 @@ fn report_moves(
                     "  {:4} {:9} {:4} {:6} at {:6.2} speed {:.3} facing {:5.2} {:5.2} pitch {:5.2} \
                      target {:.2} frame {:5.2} clip {:4.0} body {:.2} \
                      ki {:.0} stamina {:.0} hp {:.0} foe {:.0} {}{} skills {}{buff}{form}{way} \
-                     | foe speed {:.4}, awoken skill {}{statuses}",
+                     | foe speed {:.4}, awoken skill {}{statuses}{foe_lock}",
                     world.tick,
                     now.0.name(),
                     now.1,

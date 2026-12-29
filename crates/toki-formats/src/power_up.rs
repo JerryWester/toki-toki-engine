@@ -65,6 +65,8 @@ pub mod effect_kind {
     pub const KI_SHARE_ONCE: i32 = 99;
     pub const STAMINA_ONCE: i32 = 100;
     pub const STAMINA_SHARE_ONCE: i32 = 101;
+    /// All enemies have to target the fighter as long as it lasts.
+    pub const TAUNT: i32 = 47;
     /// The fighter can neither let go of its target nor take one.
     pub const KEEPS_TARGET: i32 = 104;
     /// Gives back a share of the ki that was just used.

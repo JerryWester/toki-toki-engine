@@ -27,6 +27,7 @@ use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
+use crate::taunt::Taunt;
 use crate::terrain::Terrain;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 
@@ -545,6 +546,10 @@ impl Fighter {
         const SET_GRAB_STUN: u16 = 0x0b;
         /// Stamina for every frame: taken, or given if negative.
         const STAMINA: u16 = 0x16;
+        /// For the frames in the first parameter, all enemies have to target
+        /// the fighter, or only the one that it targets.
+        const TAUNT_ALL: u16 = 0x19;
+        const TAUNT: u16 = 0x1a;
         /// The power-up of the skill that plays.
         const SKILL_POWER_UP: u16 = 0x1b;
         const SET_HEAVY_MASS: u16 = 0x21;
@@ -606,6 +611,14 @@ impl Fighter {
                 } else {
                     self.take_damage(amount, 0.0, false);
                 }
+            }
+            TAUNT_ALL | TAUNT => {
+                let is_on = matches!(trigger, Trigger::Enter | Trigger::Stay);
+                self.taunts.own = is_on.then_some(Taunt {
+                    everyone: item.func_type == TAUNT_ALL,
+                    frames: item.params[0],
+                    once: false,
+                });
             }
             TRANSFORM if starting => self.transform(),
             REVERT if starting => self.revert_form(),

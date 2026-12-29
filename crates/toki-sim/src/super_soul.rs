@@ -20,6 +20,7 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::hit::SpecialHit;
 use crate::mob_action::slot;
+use crate::taunt::Taunt;
 use crate::{BattleWorld, EmRandom};
 
 /// Conditions on health have to be true for this many ticks before stats
@@ -130,7 +131,7 @@ pub fn supports(effect: &SoulEffect) -> bool {
         effect.kind,
         0..=6 | kind::GET_UP | kind::REVIVES_ITSELF | kind::SUPER_ARMOR..=kind::STAMINA_ARMOR
             | kind::FREE_KI | kind::STAMINA_COST | kind::CHARGED_KI_BLAST
-            | kind::KEEPS_TARGET | kind::KI_BACK | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
+            | kind::TAUNT | kind::KEEPS_TARGET | kind::KI_BACK | kind::GUARD_BREAK_TIME | kind::HEALTH_ONCE..=kind::STAMINA_SHARE_ONCE
     );
     // The game does not look at the condition of these.
     is_own(effect) && (has_condition && has_kind || is_survival(effect))
@@ -625,6 +626,7 @@ impl Fighter {
             };
             has_started = true;
             let (kind, amount) = (effect.kind, effect.amount());
+            let frames = effect.frames.unwrap_or(0.0);
             if self.stats.ko {
                 continue;
             }
@@ -638,6 +640,13 @@ impl Fighter {
                 effect_kind::STAMINA_ONCE => self.gain([0.0, 0.0, amount]),
                 effect_kind::STAMINA_SHARE_ONCE => {
                     self.gain([0.0, 0.0, amount * self.max_stamina]);
+                }
+                effect_kind::TAUNT => {
+                    self.taunts.own = Some(Taunt {
+                        everyone: true,
+                        frames,
+                        once: true,
+                    });
                 }
                 effect_kind::GUARD_BREAK_TIME => self.stats.stamina_break_extra += amount,
                 _ => {}

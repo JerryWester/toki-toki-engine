@@ -857,6 +857,7 @@ impl Fighter {
         self.damage.cancel_locked = false;
         self.damage.shot_just_guarded = false;
         self.phys_mass = DEFAULT_PHYS_MASS;
+        self.end_taunt_move();
         self.path = None;
         self.preview_move = false;
         self.strafing = false;

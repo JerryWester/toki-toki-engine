@@ -33,6 +33,7 @@ use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::status::Statuses;
 use crate::sub_buffer::CharaSubBuffer;
 use crate::super_soul::SoulState;
+use crate::taunt::Taunts;
 use crate::terrain::Terrain;
 use crate::training::Perks;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
@@ -174,6 +175,8 @@ pub struct Fighter {
     pub(crate) super_soul: Option<Box<SoulState>>,
     /// Poison and the like, and what a status effect's state counts.
     pub statuses: Statuses,
+    /// Who it forces to target it, and who does that to it.
+    pub(crate) taunts: Taunts,
     /// The clash of two blows that it is in.
     pub(crate) clash: Option<Clash>,
     /// The other characters that its awoken skill can turn it into, by the
@@ -456,6 +459,7 @@ impl Fighter {
         self.form = None;
         self.super_soul = None;
         self.statuses = Statuses::default();
+        self.taunts = Taunts::default();
     }
 
     pub fn new(id: u32, name: &str, team: Team, position: Vec3) -> Self {
@@ -521,6 +525,7 @@ impl Fighter {
             form: None,
             super_soul: None,
             statuses: Statuses::default(),
+            taunts: Taunts::default(),
             clash: None,
             form_charas: Arc::default(),
             ai_data: None,
@@ -1051,6 +1056,7 @@ impl Checksum for Fighter {
             form,
             super_soul,
             statuses,
+            taunts,
             clash,
             ai_data: _,
             form_charas: _, // static data
@@ -1128,6 +1134,9 @@ impl Checksum for Fighter {
         }
         if *statuses != Statuses::default() {
             statuses.checksum(h);
+        }
+        if *taunts != Taunts::default() {
+            taunts.checksum(h);
         }
         if let Some(clash) = clash {
             clash.checksum(h);

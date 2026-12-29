@@ -50,6 +50,7 @@ pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;
 pub mod super_soul;
+mod taunt;
 pub mod terrain;
 pub mod training;
 
@@ -375,6 +376,7 @@ impl BattleWorld {
             f.scouter.update(held, f.state.id);
         }
         self.tell_super_souls(&was_ko);
+        self.update_taunts();
         self.update_lock_on();
         self.watch_for_ko();
     }
@@ -411,7 +413,7 @@ impl BattleWorld {
                 && fighter.ai.is_none()
                 && fighter.lock_on.is_none()
                 && !fighter.state.id.is_damage_state();
-            if (pressed || by_itself) && !fighter.keeps_target() {
+            if (pressed || by_itself) && !fighter.keeps_target() && !fighter.is_taunted() {
                 self.fighters[i].lock_on = match fighter.lock_on {
                     Some(_) => None,
                     None => self.nearest_enemy(i),
