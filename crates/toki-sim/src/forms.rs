@@ -13,10 +13,10 @@
 //!
 //! Some forms turn the fighter into another character with its own body, moves,
 //! stats and skills ([`FormChara`]): "Super Saiyan" of Broly (Restrained) and
-//! of Broly (DB Super).
+//! of Broly (DB Super), and "Purification" of created Majins.
 //!
-//! Left out: what only quests have (the skills of a form, the timer of Beast's
-//! kind). The colours of a created character's hair are drawn, and do not count
+//! Left out: the skill sets of forms that keep their character, and what only
+//! quests have (the timer of Beast's kind). The colours of a created character's hair are drawn, and do not count
 //! here.
 
 use std::sync::Arc;
