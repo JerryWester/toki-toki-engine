@@ -503,6 +503,7 @@ impl SelectMenu {
         Some(Options {
             kind: Kind::Choices,
             title: None,
+            emblem: None,
             subtitle: SONGS_TITLE,
             rows: ["Default"]
                 .into_iter()

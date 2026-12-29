@@ -824,6 +824,7 @@ impl OptionsMenu {
         Options {
             kind: self.page.kind(),
             title: None,
+            emblem: None,
             subtitle: self.page.subtitle(),
             rows: self.rows(settings),
             selected: self.selected,
