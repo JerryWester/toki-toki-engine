@@ -25,9 +25,6 @@ use crate::mob_action::slot;
 /// Conditions on health have to be true for this many ticks before stats
 /// change (0x14005c3d0).
 const SETTLE_TICKS: u8 = 5;
-/// Skills of which every hit counts for an effect that names them, see
-/// [`skill_hit_pause`].
-const BLAZING_ATTACKS: [i32; 2] = [1580, 1583];
 /// How long a name is on screen, with some to spare.
 const NAME_TICKS: u32 = 330;
 
@@ -168,16 +165,7 @@ fn is_about(effect: &SoulEffect, number: Option<i32>) -> bool {
 
 /// Frames until the next hit of the skill counts, by the fraction of the value
 /// with its number or of one that means any skill (0x14004cf14).
-///
-/// By that, only one of the two hits of a "Blazing Attack" would count: they
-/// are about 100 ticks apart, and SSG Vegeta's Super Soul (443) waits for 150.
-/// Both do count in the game at high frame rates, which upset its timer. Jerry
-/// chose to keep that here, so for it there is no pause.
 fn skill_hit_pause(effect: &SoulEffect, number: Option<i32>) -> Option<i32> {
-    let names = |n: &i32| effect.values.iter().any(|v| *v as i32 == *n);
-    if number.is_some_and(|n| BLAZING_ATTACKS.contains(&n) && names(&n)) {
-        return None;
-    }
     let about = |v: &&f32| **v < 0.0 || Some(**v as i32) == number;
     let mut fractions = effect.values.iter().filter(about).map(|v| v.abs().fract());
     let last = fractions.rfind(|f| *f > 0.0)?;
@@ -1348,16 +1336,17 @@ mod tests {
     }
 
     #[test]
-    fn both_hits_of_a_blazing_attack_count() {
+    fn one_blazing_attack_counts_once() {
+        // SSG Vegeta's Super Soul. The skill's hits are about 100 ticks apart.
         let mut stacks = effect(condition::SUPER_HIT, 1580.25);
         (stacks.stacks, stacks.times, stacks.values[1]) = (true, 3, 1583.25);
-        for number in BLAZING_ATTACKS {
+        for number in [1580, 1583] {
             let mut w = world(vec![stacks.clone()]);
             let mut set = BacSet::clone(w.fighters[0].mob_action.bac());
             set.skill_info[0].as_mut().unwrap().number = number;
             w.fighters[0].set_bac(Arc::new(set));
-            for expected in [1, 2, 3, 3] {
-                beam_hits(&mut w, 100);
+            for (ticks, expected) in [(0, 1), (100, 1), (300, 2), (100, 2)] {
+                beam_hits(&mut w, ticks);
                 assert_eq!(tenths(&w), expected);
             }
         }
