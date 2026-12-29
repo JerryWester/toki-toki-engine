@@ -235,11 +235,11 @@ nobody has compared the result with the running game yet.
   - The stats of a transformation are a row beside that of the timed buff (0x140053aa0), so neither ends the other. Its time in `powerup_parameter.pup` is not used.
   - What the items of a power-up take or give in each frame (0x140060350): health, never below 1 (type 1), ki (3) and stamina (5). Type 85 is a factor on the stamina that commands cost, but not evasive skills. That makes the difference between the stages of Kaioken.
   - The aura (0x1401038e0, 0x140102950, 0x1401028a0, 0x1401023a0, 0x1401025c0): each kind has a preset of `aura_setting.aur`, with effects for the start, the end and the boost dash. The glow of a timed buff is off meanwhile.
+  - The four extra multipliers that count while transformed (`MobStatsB0 +0x38` to `+0x44`: speed of actions, ki, stamina, damage taken) are 1: every fighter starts with a copy of a template in the exe (0x1414877f0) that holds 1 in all four, and a search of the exe found nothing that writes another value. What a form changes about ki, stamina and damage is in its power-up's row.
 - **Looks:** a part set of the character's `.bcs` goes over the costume (`CharaDef::forms`); most only have a new head. All looks of the fighters load with the battle. A form without a part set, such as Kaioken, keeps the costume.
 - **HUD:** the icon and the portrait of the form.
 - **Checked on real files** with `TOKI_AWOKEN=5 toki-cpk moves GOK ...` and `toki-battle-snap --awoken N`. Not compared with footage.
 - **Stand-ins and gaps:**
-  - The four rates that count while transformed (`MobStatsB0 +0x38` to `+0x44`: speed of actions, ki, stamina, damage taken) are taken as 1. Where the game sets them was not found.
   - That the icon of a buff moves up beside that of a form is concluded from how the exe walks the icons, not seen.
   - Of the items' effects, left out are those that wait for something else (conditions 14, 49 and 138) and types 78, 94 and 109.
   - What only created characters have: colours of hair and eyes, the size of the Giant Form, the skills of a form, the guard dash of kind 11. So are the screen effects that some auras bring, the lasting auras of costumes, the presets for villains, the voices of a form before and after a fight, and Beast's timer.
