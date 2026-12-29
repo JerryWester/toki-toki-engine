@@ -955,6 +955,8 @@ impl Renderer {
                 if let Some(chara) = self.characters.get_mut(&fighter.id) {
                     chara.become_chara(fighter.form().and_then(|f| f.chara()));
                     chara.wear(fighter.form().and_then(|f| f.part_set()));
+                    let toon_table = fighter.mob_action.toon_table();
+                    chara.set_toon_table(&self.device, &self.queue, toon_table);
                     let yaw = (-fighter.facing.x).atan2(-fighter.facing.z);
                     let feet = fighter.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
                     let stand = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(fighter.lean);

@@ -81,6 +81,8 @@ pub struct SkillSpec {
     /// Another skill's animations or cameras, below `data/skill/`.
     pub ean: Option<String>,
     pub camera: Option<String>,
+    /// Another skill's effects, as `SPA/000_GOK_KMH`.
+    pub effects: Option<String>,
     /// Another skill's sounds and voice lines, by the names of their banks.
     pub sound: Option<String>,
     pub voice: Option<String>,
@@ -266,6 +268,7 @@ impl CustomSkillFile {
                     flags: u32_at(data, o + 0x0C)?,
                     ean: path(0x14)?,
                     camera: path(0x18)?,
+                    effects: path(0x1C)?,
                     sound: path(0x20)?,
                     voice: path(0x24)?,
                     form_bac: path(0x28)?,
@@ -557,7 +560,14 @@ impl SkillDef {
             form_bac: found(form_file(flags::FORM_BAC, &spec.form_bac, "bac")),
             form_bcm: found(form_file(flags::FORM_BCM, &spec.form_bcm, "bcm")),
             bas: Some(format!("{stem}.bas")).filter(|path| exists(path)),
-            eepk: found(has(flags::EEPK).then(|| format!("{stem}.eepk"))),
+            // The folder is named like the file (`ResourceContainer::BuildPath`).
+            eepk: found(has(flags::EEPK).then(|| match &spec.effects {
+                Some(path) => {
+                    let file = path.get(4..).unwrap_or_default();
+                    format!("data/skill/{path}/{file}.eepk")
+                }
+                None => format!("{stem}.eepk"),
+            })),
             name,
             spec: spec.clone(),
             kind_index: kind,
@@ -911,6 +921,16 @@ mod tests {
         let shoots = list(flags::BSA | flags::EEPK, "");
         let def = first(&shoots, &GOKU, &|_| true);
         assert_eq!(def.eepk, Some(format!("{stem}.eepk")));
+        // Some use the effects of another skill.
+        let mut spec = def.spec.clone();
+        spec.effects = Some("SPA/001_GOK_KMC".to_owned());
+        assert_eq!(
+            (SkillDef::resolve(&spec, &models(), &GOKU, &|_| true)
+                .unwrap()
+                .eepk)
+                .as_deref(),
+            Some("data/skill/SPA/001_GOK_KMC/001_GOK_KMC.eepk")
+        );
         assert_eq!(
             def.paths().cloned().collect::<Vec<_>>(),
             [".bsa", "_PLAYER.shot.bdm", ".bas"].map(|end| format!("{stem}{end}"))
