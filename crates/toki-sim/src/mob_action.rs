@@ -345,6 +345,8 @@ pub struct BacSet {
     pub created: Option<i32>,
     /// The character's code, such as `GOK`. A few have rules of their own.
     pub chara_code: String,
+    /// Its id in `char_model_spec.cms`, if known.
+    pub chara_id: Option<u32>,
     /// What the travel of its clips is multiplied with in the Giant Form.
     pub root_scale: [f32; 3],
 }
@@ -374,6 +376,7 @@ impl Default for BacSet {
             share_base: SLOT_BASE_IDS[slot::CHARA],
             created: None,
             chara_code: String::new(),
+            chara_id: None,
             root_scale: [1.0; 3],
         }
     }

@@ -16,6 +16,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use toki_formats::bac::{BacCamera, camera_flags};
+use toki_formats::camera_scene::CameraScenes;
 
 use crate::camera_effects::{CameraTracks, Origin, Struck, kind};
 use crate::camera_motion::MotionCamera;
@@ -178,6 +179,11 @@ impl CameraSystem {
         self.local.set_stage(params, stage);
     }
 
+    /// Takes the close views that moves bring on.
+    pub fn set_scenes(&mut self, scenes: Arc<CameraScenes>) {
+        self.default.scenes = scenes;
+    }
+
     /// The view to show.
     pub fn pose(&self) -> CameraPose {
         self.view
@@ -244,6 +250,7 @@ impl CameraSystem {
         match self.current {
             CameraIndex::Default => {
                 self.default.effects.stop_all();
+                self.default.scene.stop();
                 self.default.tracks.reset();
             }
             CameraIndex::Local | CameraIndex::Scouter => {}

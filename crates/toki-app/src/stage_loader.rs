@@ -20,6 +20,7 @@ use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
     chara_model_code, chara_model_spec,
 };
+use toki_formats::camera_scene::{CAMERA_SCENE_PATH, CameraScenes};
 use toki_formats::chara::{CharaAsset, CharaDef};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::chara_select::{SelectCostume, SelectTable};
@@ -208,34 +209,51 @@ fn shader_archive<'a>(
     }
 }
 
+impl BattleBundle {
+    /// The close views that moves bring on.
+    pub fn camera_scenes(&self) -> Arc<CameraScenes> {
+        let files = self.camera.as_ref();
+        files.map(|c| Arc::clone(&c.scenes)).unwrap_or_default()
+    }
+}
+
 /// Files that frame the battle camera for each character, and hold its stats.
 pub struct CameraFiles {
     table: CameraTable,
     chara_spec: Vec<u8>,
     chara_model: Vec<u8>,
     levels: Vec<u8>,
+    scenes: Arc<CameraScenes>,
     /// The values all fighters share.
     pub setting: BattleSetting,
 }
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    const PATHS: [&str; 5] = [
+    const PATHS: [&str; 6] = [
         CAMERA_PATH,
         CHARA_SPEC_PATH,
         CHARA_MODEL_PATH,
         LEVEL_PARAM_PATH,
         BATTLE_SETTING_PATH,
+        CAMERA_SCENE_PATH,
     ];
 
-    fn new(files: [Result<Vec<u8>, String>; 5]) -> Option<Self> {
+    fn new(files: [Result<Vec<u8>, String>; 6]) -> Option<Self> {
         let load = || {
-            let [table, chara_spec, chara_model, levels, setting] = files;
+            let [table, chara_spec, chara_model, levels, setting, scenes] = files;
+            let scenes = scenes.and_then(|d| {
+                CameraScenes::parse(&d).map_err(|e| format!("{CAMERA_SCENE_PATH}: {e}"))
+            });
             Ok::<_, String>(Self {
                 table: CameraTable::parse(&table?).map_err(|e| format!("{CAMERA_PATH}: {e}"))?,
                 chara_spec: chara_spec?,
                 chara_model: chara_model?,
                 levels: levels?,
+                scenes: scenes
+                    .inspect_err(|e| log::warn!("no close views of moves: {e}"))
+                    .unwrap_or_default()
+                    .into(),
                 setting: BattleSetting::parse(&setting?)
                     .map_err(|e| format!("{BATTLE_SETTING_PATH}: {e}"))?,
             })
@@ -1558,13 +1576,14 @@ pub async fn load_battle_from_web_file(
         }
     }
 
-    let [table, chara_spec, chara_model, levels, setting] = CameraFiles::PATHS;
+    let [table, chara_spec, chara_model, levels, setting, scenes] = CameraFiles::PATHS;
     let camera = CameraFiles::new([
         read_web_entry(file, &toc, table).await,
         read_web_entry(file, &toc, chara_spec).await,
         read_web_entry(file, &toc, chara_model).await,
         read_web_entry(file, &toc, levels).await,
         read_web_entry(file, &toc, setting).await,
+        read_web_entry(file, &toc, scenes).await,
     ]);
 
     let [common, modes, settings] = AiFiles::PATHS;

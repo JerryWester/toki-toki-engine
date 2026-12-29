@@ -248,7 +248,7 @@ impl MotionCamera {
 impl Fighter {
     /// The body's axes for a recorded camera: yaw, pitch and lean
     /// (`sub_140096150`).
-    fn camera_axes(&self) -> Mat3 {
+    pub(crate) fn camera_axes(&self) -> Mat3 {
         self.orientation() * Mat3::from_quat(math::axis_angle(Vec3::Z, self.lean))
     }
 }
@@ -266,7 +266,7 @@ fn turned_center(mob: &Fighter, bone: u16, body: Mat3) -> Vec3 {
 }
 
 /// The roll of a camera whose up is this way instead of the world's.
-fn tilt(camera: &CameraPose, up: Vec3) -> f32 {
+pub(crate) fn tilt(camera: &CameraPose, up: Vec3) -> f32 {
     let ahead = camera.interest - camera.position;
     let Some(right) = Vec3::Y.cross(ahead).try_normalize() else {
         return 0.0;
