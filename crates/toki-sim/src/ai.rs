@@ -176,14 +176,16 @@ pub struct BattleAi {
     route: Route,
 }
 
-/// Frames between two looks for a target: rows 0 and 11 of
-/// `ai_target_table.ata`, for enemies and for allies that are down.
+/// Frames between two looks for a target: rows 0, 11 and 10 of
+/// `ai_target_table.ata`, for enemies, for allies that are down, and for whom a
+/// fighter that is out assists.
 const TARGET_PAUSE: u16 = 600;
 
 /// The situations of an [`AiMode`](toki_formats::ai::AiMode) that the engine
-/// knows: fighting, and helping up an ally.
+/// knows: fighting, helping up an ally, and being out itself.
 const FIGHTS: i32 = 0;
 const HELPS: i32 = 3;
+const OUT: i32 = 4;
 
 impl BattleAi {
     pub fn new(choice: AiChoice) -> Self {
@@ -263,7 +265,7 @@ impl BattleAi {
     /// `BattleAI::vf03`: what it knows, and buttons that do not depend on the
     /// order. False if nothing else happens on this tick.
     fn sense(&mut self, data: &AiData, body: &mut Body) -> bool {
-        if body.fighter().stats.ko {
+        if body.fighter().stats.ko && !self.can_assist(data, body) {
             return false;
         }
         let memory = &mut self.memory;
@@ -308,7 +310,9 @@ impl BattleAi {
     /// 0x14007f310: when things change, the order ends and another target is
     /// looked for.
     fn note_situation(&mut self, data: &AiData, body: &mut Body) {
-        let now = if self.is_to_help(data, body) {
+        let now = if self.can_assist(data, body) {
+            OUT
+        } else if self.is_to_help(data, body) {
             HELPS
         } else {
             FIGHTS
@@ -323,13 +327,23 @@ impl BattleAi {
             }
             return;
         }
-        if before == HELPS || now == HELPS {
+        if matches!(before, HELPS | OUT) || now == HELPS {
             body.take_target(None);
         }
         let memory = &mut self.memory;
         memory.situation = now;
         memory.time = memory.limit;
         memory.stopwatch = 0.0;
+    }
+
+    /// Whether it is out and its mode has rules for that. Those of nearly all
+    /// modes only hold the ki blast button (section 107 of `CMN.bai`), which
+    /// assists the target.
+    fn can_assist(&self, data: &AiData, body: &Body) -> bool {
+        matches!(self.choice, AiChoice::Mode(_))
+            && (data.modes.get(self.memory.mode))
+                .is_some_and(|mode| mode.situations[OUT as usize].section >= 0)
+            && body.world.is_out(body.me)
     }
 
     /// Whether it is this fighter's turn to help up an ally (0x14007f9f0):
@@ -378,10 +392,10 @@ impl BattleAi {
             self.target_pause = TARGET_PAUSE;
             let me = body.me;
             if !body.world.fighters[me].is_taunted() {
-                let next = if self.memory.situation == HELPS {
-                    body.world.nearest_fallen_ally(me)
-                } else {
-                    body.world.enemy_to_fight(me)
+                let next = match self.memory.situation {
+                    HELPS => body.world.nearest_fallen_ally(me),
+                    OUT => body.world.ally_to_assist(me),
+                    _ => body.world.enemy_to_fight(me),
                 };
                 body.take_target(next);
             }
@@ -587,6 +601,15 @@ impl BattleWorld {
         };
         let own = self.standing_enemies(me).find(is_free);
         own.or_else(|| self.nearest_enemy(me))
+    }
+
+    /// Whom a computer that is out assists: the standing ally with the least
+    /// health, wherever it is (row 10 of the table: 0x140085780, 0x140085bd0).
+    fn ally_to_assist(&self, me: usize) -> Option<usize> {
+        let health = |i: &usize| self.fighters[*i].health;
+        (0..self.fighters.len())
+            .filter(|&i| i != me && self.is_ally(me, i) && !self.fighters[i].stats.ko)
+            .min_by(|a, b| health(a).total_cmp(&health(b)))
     }
 
     /// Lets the computer play the fighter `index`, which has to have
