@@ -130,6 +130,8 @@ use winit::event::{
     DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::keyboard::Key;
 use winit::keyboard::{KeyCode, PhysicalKey};
 #[cfg(not(target_arch = "wasm32"))]
 use winit::window::Fullscreen;
@@ -401,6 +403,37 @@ fn is_fullscreen_shortcut(code: KeyCode, held: &HashSet<KeyCode>) -> bool {
         KeyCode::Enter => held.contains(&KeyCode::AltLeft) || held.contains(&KeyCode::AltRight),
         _ => false,
     }
+}
+
+/// Whether a key pastes from the clipboard: the paste key, Ctrl+V, Cmd+V or
+/// Shift+Insert. `logical` finds the V of other keyboard layouts.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_paste_shortcut(code: KeyCode, logical: &Key, held: &HashSet<KeyCode>) -> bool {
+    let holds = |keys: [KeyCode; 2]| keys.iter().any(|key| held.contains(key));
+    let is_v = match logical {
+        Key::Character(c) if c.is_ascii() => c.eq_ignore_ascii_case("v"),
+        // Layouts without Latin letters keep it in its usual place.
+        _ => code == KeyCode::KeyV,
+    };
+    let has_control = holds([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let has_command = holds([KeyCode::SuperLeft, KeyCode::SuperRight]);
+    // AltGr counts as Ctrl and Alt on Windows, and types letters.
+    let has_alt = holds([KeyCode::AltLeft, KeyCode::AltRight]);
+    match code {
+        KeyCode::Paste => true,
+        KeyCode::Insert => holds([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+        _ => is_v && !has_alt && (has_control || (cfg!(target_os = "macos") && has_command)),
+    }
+}
+
+/// The text in the clipboard. Nothing if it holds something else.
+#[cfg(not(target_arch = "wasm32"))]
+fn clipboard_text() -> String {
+    let text = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text());
+    text.unwrap_or_else(|error| {
+        log::warn!("nothing to paste: {error}");
+        String::new()
+    })
 }
 
 /// Switches between windowed and borderless fullscreen on the monitor the
@@ -3388,6 +3421,8 @@ impl ApplicationHandler<AppEvent> for App {
                 event:
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        logical_key,
                         state,
                         repeat,
                         text,
@@ -3413,6 +3448,19 @@ impl ApplicationHandler<AppEvent> for App {
                     if code == KeyCode::KeyM && !repeat && !self.is_typing() {
                         self.sound.toggle_mute();
                     }
+                    // To the menus, pasting is one key that types all of the
+                    // clipboard. A browser has nothing to type into.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let (code, text) = if self.is_typing()
+                        && is_paste_shortcut(code, &logical_key, &self.pressed_keys)
+                    {
+                        if repeat || _is_synthetic {
+                            return;
+                        }
+                        (KeyCode::Paste, Some(clipboard_text().into()))
+                    } else {
+                        (code, text)
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.quick_window().is_some() {
                         if let Some(press) = Press::of_key(code, repeat) {
@@ -3764,6 +3812,26 @@ pub fn inspect_cpk_header(header_bytes: &[u8]) -> Result<String, JsValue> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasting_is_control_v_on_every_layout() {
+        use KeyCode::*;
+        let is_paste = |code, logical: &str, held: &[KeyCode]| {
+            let held = held.iter().copied().collect();
+            is_paste_shortcut(code, &Key::Character(logical.into()), &held)
+        };
+        assert!(is_paste(KeyV, "v", &[ControlLeft]));
+        assert!(is_paste(KeyV, "V", &[ControlRight]));
+        assert!(!is_paste(KeyV, "v", &[]));
+        assert!(!is_paste(KeyC, "c", &[ControlLeft]));
+        assert!(!is_paste(KeyV, "v", &[ControlLeft, AltRight]));
+        // Dvorak has it elsewhere, and Russian has none.
+        assert!(is_paste(Period, "v", &[ControlLeft]));
+        assert!(!is_paste(KeyV, "k", &[ControlLeft]));
+        assert!(is_paste(KeyV, "\u{43c}", &[ControlLeft]));
+        assert!(is_paste(Insert, "", &[ShiftLeft]));
+        assert!(!is_paste(Insert, "", &[]));
+    }
 
     #[test]
     fn fullscreen_shortcut_is_f11_or_alt_enter() {
