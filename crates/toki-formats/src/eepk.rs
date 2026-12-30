@@ -76,6 +76,9 @@ pub mod flags24 {
     pub const OWNER_ROTATION: u32 = 0x0040_0000;
     /// An object that is a hole in the scene (`Object::Create`, `Common::DecalManager`).
     pub const CARVE: u32 = 0x0100_0000;
+    /// An object lit by the fighters' light instead of the stage's (`Object::vf02`,
+    /// `LightingInterface::assignLightCharaForVFX`), such as the dragon of Dragon Fist.
+    pub const CHARA_LIGHT: u32 = 0x0200_0000;
     pub const OWNER_SCALES_BONE: u32 = 0x0800_0000;
     pub const OWNER_SCALE: u32 = 0x1000_0000;
     pub const BONE_SCALE: u32 = 0x2000_0000;

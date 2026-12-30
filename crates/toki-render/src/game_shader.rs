@@ -118,6 +118,14 @@ impl VertexSource {
             (Self::Vfx, "TEXCOORD", 0) => floats(36, 2),
             (Self::Vfx, "TEXCOORD", 1) => floats(44, 2),
             (Self::Vfx, "COLOR", 0) => floats(52, 4),
+            // Objects come with their bones already applied, and `g_bSkinning` is off for them, so
+            // the shader never looks at what these two read.
+            (Self::Vfx, "BLENDINDICES", 0) => match (component_type, components) {
+                (2, 4) => Some((0, F::Sint32x4)),
+                (1, 4) => Some((0, F::Uint32x4)),
+                _ => None,
+            },
+            (Self::Vfx, "BLENDWEIGHT", 0) => floats(0, 4),
             _ => None,
         }
     }
@@ -1976,6 +1984,14 @@ mod tests {
                 .attribute("BLENDWEIGHT", 0, 3, 3)
                 .is_none()
         );
+        // The dragon of Dragon Fist has a shader with bones.
+        for (sem, comps, ty) in [("BLENDINDICES", 4, 2), ("BLENDWEIGHT", 3, 3)] {
+            let (offset, format) = VertexSource::Vfx.attribute(sem, 0, comps, ty).unwrap();
+            assert!(
+                offset + format.size() <= VertexSource::Vfx.stride(),
+                "{sem}"
+            );
+        }
     }
 
     #[test]
