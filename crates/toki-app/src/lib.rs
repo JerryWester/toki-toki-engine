@@ -1314,11 +1314,20 @@ impl App {
             is_training: self.trains(),
             can_select: self.can_select(),
             can_change_mode: self.can_change_mode(),
-            can_create: self.is_preview_battle() && self.battle_ready && !self.is_loading(),
         }
     }
 
+    /// Opens the pause menu. A preview battle has none, and ends instead.
     fn open_pause_menu(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_preview_battle() {
+            // What is being read would start over the creator.
+            if !self.is_loading() {
+                self.return_to_creator();
+                self.sound.play_menu(vec![MenuSound::Cancel]);
+            }
+            return;
+        }
         self.open_menu(PauseMenu::new(self.offer(), &self.settings));
     }
 
@@ -1409,11 +1418,6 @@ impl App {
                 self.close_pause_menu();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.open_modes();
-            }
-            Choice::Creator => {
-                self.close_pause_menu();
-                #[cfg(not(target_arch = "wasm32"))]
-                self.return_to_creator();
             }
             Choice::CloseGame => event_loop.exit(),
             // The menu opens them itself.

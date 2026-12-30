@@ -47,7 +47,7 @@ Each one is an `.excac` file, the format that the Xenoverse 2 Save Editor export
 - **Attributes:** type a number on a row, or hold left or right.
 - **Lists of clothes, Super Souls and skills:** `F` (Y on a controller), or a click on the bar above the list, searches them by name.
 - **Skills:** a panel on the right shows the selected skill used once on Goku, with what it does below.
-- **Preview battle:** `F` (Y on a controller) on the Skills page starts training against Goku with the character as it is now, saved or not, and all skills of the selected preset. "Back to Character Creator" in the pause menu goes back to the same place.
+- **Preview battle:** `F` (Y on a controller) on the Skills page starts training against Goku with the character as it is now, saved or not, and all skills of the selected preset. `Escape` (Start) goes straight back to the same place.
 
 Loading a character that was made here into the real game has not been tried. Created characters need `data1.cpk`, and can't be used online yet.
 

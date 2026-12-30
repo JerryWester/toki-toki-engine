@@ -84,8 +84,6 @@ pub enum Choice {
     Select,
     /// Back to choosing a mode.
     Modes,
-    /// Back to changing a created character.
-    Creator,
     CloseGame,
 }
 
@@ -102,9 +100,6 @@ pub struct Offer {
     /// One can go back to the character select, and to the mode select.
     pub can_select: bool,
     pub can_change_mode: bool,
-    /// The battle only tries a created character, and one can go back to
-    /// changing it.
-    pub can_create: bool,
 }
 
 /// The open menu.
@@ -142,9 +137,6 @@ impl PauseMenu {
         }
         if offer.can_change_mode {
             items.push(item(Choice::Modes, "Back to Mode Select", true));
-        }
-        if offer.can_create {
-            items.push(item(Choice::Creator, "Back to Character Creator", true));
         }
         // A page can't close its own tab.
         if cfg!(not(target_arch = "wasm32")) {
