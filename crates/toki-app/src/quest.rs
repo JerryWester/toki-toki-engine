@@ -10,6 +10,8 @@ use std::sync::Arc;
 use glam::Vec3;
 use toki_audio::talk::QuestVoices;
 use toki_formats::chara_stats::{CharaStats, FIGHTER_LEVEL};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::event_motions::{EventScene, SCENES_PATH};
 use toki_formats::msg::MsgFile;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::quest::side;
@@ -229,6 +231,26 @@ impl QuestFiles {
                 starts.push(place);
             }
         }
+        // Without them, casts come and go at once.
+        let scenes = read(SCENES_PATH.to_owned())
+            .and_then(|file| EventScene::parse_all(&file).map_err(failed))
+            .inspect_err(|e| log::warn!("{e}"))
+            .unwrap_or_default();
+        let mut plan = QuestPlan {
+            scripts,
+            casts: planned,
+            lose: quest.lose.clone(),
+            time_limit: 60 * u32::from(quest.time_limit),
+            attackers: i32::from(quest.attackers),
+            scenes,
+            is_level_synced: options.is_level_synced,
+            is_uninterrupted: options.is_uninterrupted,
+            ..Default::default()
+        };
+        plan.keep_own_scenes();
+        for (fighter, set) in plan.forms() {
+            others[fighter].fighter.quest_forms.push(set);
+        }
         let talks = Talks::parse(&file(&quest.name, "qbt")?).map_err(failed)?;
         // A line whose costume is not given wears what its cast wears.
         let costume = |line: &TalkLine| {
@@ -251,16 +273,7 @@ impl QuestFiles {
             others,
             seats: players.map(|c| place_of(&places, quest, c)).collect(),
             starts,
-            plan: QuestPlan {
-                scripts,
-                casts: planned,
-                lose: quest.lose.clone(),
-                time_limit: 60 * u32::from(quest.time_limit),
-                attackers: i32::from(quest.attackers),
-                is_level_synced: options.is_level_synced,
-                is_uninterrupted: options.is_uninterrupted,
-                ..Default::default()
-            },
+            plan,
             levels: read(QUEST_LEVEL_PARAM_PATH.to_owned())?,
             episode: quest.episode,
             talks: read_talks(&talks, quest.episode, texts, costume),
@@ -370,6 +383,12 @@ impl QuestFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn actors(&self) -> Vec<usize> {
         self.plan.actors()
+    }
+
+    /// What they do there ([`QuestPlan::motions`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn motions(&self) -> Vec<i32> {
+        self.plan.motions()
     }
 
     /// What the enemy with this place among all fighters begins with. `None`

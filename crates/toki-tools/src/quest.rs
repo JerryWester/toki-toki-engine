@@ -3,7 +3,7 @@
 //! What the numbers of the scripts mean is from `Game/Quest/QuestCommands.h`
 //! in the decomp, with the corrections noted at the entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 use toki_formats::cpk::CpkReader;
@@ -12,6 +12,7 @@ use toki_formats::quest::{
     Args, Cast, Command, EndRule, PARALLEL, QuestCharacter, QuestRecord, QuestTable, Script, Talks,
     cast_kind, episode_name, file_path, parse_casts, parse_places, side, table_path,
 };
+use toki_sim::QuestPlan;
 use toki_sim::quest_outline::Outline;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -66,7 +67,7 @@ const CONDITIONS: Wording = &[
     (39, "always"),
     (40, "the characters are loaded"),
     (41, "the choice of conversation {i0} was made"),
-    (42, "mentor timer {i0} {i1} {i2}"),
+    (42, "event {i2} of state {i1} in script {i0} has run"),
     (43, "player {i0} is there"),
     (48, "{b0} {f1} s are left"),
     (49, "{c0} was revived"),
@@ -126,9 +127,9 @@ const ACTIONS: Wording = &[
     (39, "stat {i1} of {c0} becomes {i2}%"),
     (44, "{c0} and {c1} join at point {i2}, saying {i3}"),
     (45, "{c0}, {c1} and {c2} join at point {i3}, saying {i4}"),
-    (46, "{c0} leaves with a cutscene"),
+    (46, "{c0} leaves, saying {i2}, scene {i3}"),
     (47, "{c0} says conversation {i1} when spoken to"),
-    (49, "{c0} powers up"),
+    (49, "{c0} powers up, saying {i1}, scene {i2}"),
     (50, "stage {i0} is marked: {o1}"),
     (54, "{c0} turns into {c1} at point {i2}"),
     (55, "get {c0} ready"),
@@ -304,7 +305,8 @@ pub fn report<R: std::io::Read + std::io::Seek>(
                     list.iter().map(|c| names.words(c, w)).collect()
                 };
                 println!(
-                    "    When {}:",
+                    "    {}, when {}:",
+                    event.id,
                     all(&event.conditions, CONDITIONS).join(" and ")
                 );
                 for action in all(&event.actions, ACTIONS) {
@@ -381,7 +383,12 @@ fn check_all<R: std::io::Read + std::io::Seek>(
                 let title = (quest.texts.first())
                     .and_then(|t| titles?.get(t))
                     .unwrap_or("?");
-                println!("{:10} stage {:3} {title}", quest.name, quest.stage);
+                println!(
+                    "{:10} stage {:3} {title}{}",
+                    quest.name,
+                    quest.stage,
+                    needs(cpk, kind, table, quest, &scripts)?
+                );
                 let events = scripts.iter().flat_map(|s| s.states.values().flatten());
                 for event in events {
                     let lists = [
@@ -407,6 +414,40 @@ fn check_all<R: std::io::Read + std::io::Seek>(
     );
     println!("without a wording: {unnamed:?}");
     Ok(())
+}
+
+/// What there is to a quest, for finding those that are easy to support.
+fn needs<R: std::io::Read + std::io::Seek>(
+    cpk: &mut CpkReader<R>,
+    kind: &str,
+    table: &QuestTable,
+    quest: &QuestRecord,
+    scripts: &[Script],
+) -> Result<String> {
+    let name = &quest.name;
+    let casts = parse_casts(&cpk.read(&file_path(kind, name, name, "qml"))?)?;
+    let fighters = casts.iter().filter(|c| c.kind == cast_kind::CPU);
+    let codes = fighters.filter_map(|c| {
+        let character = table.characters.get(&c.character)?;
+        let side = if c.side == side::ALLIES { "+" } else { "" };
+        Some(format!("{side}{}:{}", character.code, c.stage))
+    });
+    let places = parse_places(&cpk.read(&file_path(kind, name, name, "qsl"))?)?;
+    let stages: BTreeSet<_> = (places.iter().map(|p| p.stage))
+        .chain([quest.stage])
+        .collect();
+    let rules = |rules: &[EndRule]| rules.iter().map(|r| r.kind).collect::<Vec<_>>();
+    let (win, lose) = (rules(&quest.win), rules(&quest.lose));
+    let plan = QuestPlan {
+        scripts: scripts.to_vec(),
+        ..QuestPlan::default()
+    };
+    let (conditions, actions) = plan.unsupported();
+    Ok(format!(
+        "\n    id {}, stages {stages:?}, win {win:?}, lose {lose:?}, {}; missing {conditions:?} {actions:?}",
+        quest.id,
+        codes.collect::<Vec<_>>().join(" "),
+    ))
 }
 
 fn read_all<R: std::io::Read + std::io::Seek>(

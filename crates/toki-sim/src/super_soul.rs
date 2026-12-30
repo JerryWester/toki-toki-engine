@@ -732,9 +732,13 @@ impl Fighter {
         clears_recoverable: bool,
     ) -> bool {
         let was_ko = self.stats.ko;
-        let is_ko =
-            self.stats
-                .apply_damage(&mut self.health, amount, recover_rate, clears_recoverable);
+        let is_ko = self.stats.apply_damage(
+            &mut self.health,
+            self.max_health,
+            amount,
+            recover_rate,
+            clears_recoverable,
+        );
         if !is_ko || was_ko {
             return is_ko;
         }

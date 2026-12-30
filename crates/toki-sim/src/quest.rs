@@ -9,13 +9,14 @@
 //! Everything here is part of the battle, so that both machines of an online
 //! quest see the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use glam::Vec3;
-use toki_formats::event_motions;
+use toki_formats::event_motions::{self, EventScene};
 use toki_formats::quest::{Command, EndRule, Event, Script, cast_kind, side};
 use toki_formats::result::check;
+use toki_formats::skill;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::mob_state::MobStateId;
@@ -38,10 +39,11 @@ pub(crate) mod condition {
     pub const TALK_OVER: i16 = 27;
     pub const DEFEATS: i16 = 28;
     pub const CAST_NOT_OUT: i16 = 32;
-    /// For the visit of a mentor, which never comes here.
-    pub const MENTOR_TIMER: i16 = 42;
+    pub const CAST_DOWN: i16 = 33;
+    /// An event of any script has run to its end (0x1407fd880).
+    pub const EVENT_RAN: i16 = 42;
 
-    pub const ALL: [i16; 12] = [
+    pub const ALL: [i16; 13] = [
         NEVER,
         ALWAYS,
         CAST_OUT,
@@ -53,7 +55,8 @@ pub(crate) mod condition {
         TALK_OVER,
         DEFEATS,
         CAST_NOT_OUT,
-        MENTOR_TIMER,
+        CAST_DOWN,
+        EVENT_RAN,
     ];
 }
 
@@ -66,21 +69,31 @@ pub(crate) mod action {
     pub const BEGIN: i16 = 21;
     pub const CHANGE_STATE: i16 = 23;
     pub const TALK: i16 = 26;
+    pub const JOIN_ONE: i16 = 27;
     /// Another mode for its computer player (`SetSkin` in the decomp, which
     /// writes the place that the AI reads its mode from, 0x140070070).
     pub const SET_AI: i16 = 31;
     pub const TITLE: i16 = 33;
     pub const SET_FLAG: i16 = 34;
     pub const START: i16 = 35;
+    /// The health of a cast stays above a share.
+    pub const KEEP_HEALTH: i16 = 37;
+    pub const STOP_TALK: i16 = 38;
     /// Missing in the decomp: 0x1407f3040.
     pub const SET_STAT: i16 = 39;
+    /// Puts a cast into the battle or takes it out.
+    pub const SET_ACTIVE: i16 = 43;
     pub const JOIN_TWO: i16 = 44;
+    pub const JOIN_THREE: i16 = 45;
+    pub const LEAVE: i16 = 46;
     pub const POWER_UP: i16 = 49;
     /// Loads a cast's files, which are all there from the start.
     pub const PREPARE: i16 = 55;
     /// Once beaten, it lies there until action 12.
     pub const STAY: i16 = 56;
     pub const WAIT: i16 = 57;
+    /// What a cast says now and then. Nobody does here.
+    pub const REMARKS: i16 = 61;
     pub const ALLOW_SKILL: i16 = 62;
     /// Which files a cutscene needs (GUESS).
     pub const ADD_PAIR: i16 = 64;
@@ -88,7 +101,7 @@ pub(crate) mod action {
     pub const SKIP_CHATS: i16 = 70;
     pub const MENTOR_STAGE: i16 = 84;
 
-    pub const ALL: [i16; 21] = [
+    pub const ALL: [i16; 28] = [
         FOLLOW_STAGES,
         TAKE_OUT,
         END,
@@ -96,16 +109,23 @@ pub(crate) mod action {
         BEGIN,
         CHANGE_STATE,
         TALK,
+        JOIN_ONE,
         SET_AI,
         TITLE,
         SET_FLAG,
         START,
+        KEEP_HEALTH,
+        STOP_TALK,
         SET_STAT,
+        SET_ACTIVE,
         JOIN_TWO,
+        JOIN_THREE,
+        LEAVE,
         POWER_UP,
         PREPARE,
         STAY,
         WAIT,
+        REMARKS,
         ALLOW_SKILL,
         ADD_PAIR,
         SKIP_CHATS,
@@ -121,13 +141,13 @@ pub const TITLE_TICKS: u32 = 96;
 pub const SETTLED_TICKS: u32 = 180;
 /// Ticks of the text of action 35.
 pub const START_TICKS: u32 = 90;
-/// Ticks of the cutscene in which two casts join: scene 14 counts to 125 at 30
-/// frames per second, and in a recording of the game it takes 250 pictures of
-/// 60 per second.
-pub const JOIN_TICKS: u32 = 125 * 2;
-/// Ticks of the cutscene in which a cast powers up (scene 158, the only one
-/// of these that is known), which counts to 100.
-pub const POWER_UP_TICKS: u32 = 100 * 2;
+/// Ticks of each frame of a cutscene: scene 14 counts to 125, and in a
+/// recording of the game it takes 250 pictures of 60 per second.
+pub const TICKS_PER_SCENE_FRAME: u32 = 2;
+/// The number of no row of the table of power-ups.
+const NO_POWER_UP: i32 = -1;
+/// The most casts in a cutscene.
+const ACTORS: usize = 3;
 /// Ticks in which the box of a spoken line opens, and those in which it closes
 /// (`QuestMsgWin`).
 pub const LINE_OPENS: u32 = 10;
@@ -229,6 +249,9 @@ pub struct QuestPlan {
     /// For each conversation, how many ticks the voice of each line takes. It
     /// has to be the same for all players, whatever language they listen to.
     pub talks: Vec<Vec<u32>>,
+    /// The cutscenes that the scripts name, by number. One that is missing
+    /// takes no time.
+    pub scenes: BTreeMap<i32, EventScene>,
     /// The enemies are at the level of the players, and not at their own.
     pub is_level_synced: bool,
     /// No cutscene plays, and nothing waits for the end of a conversation. The
@@ -262,16 +285,42 @@ impl QuestPlan {
         (!self.is_level_synced).then_some(cast.level)
     }
 
-    /// The fighters who move in a scene.
-    pub fn actors(&self) -> Vec<usize> {
+    fn cues(&self) -> impl Iterator<Item = Cue> {
         let states = self.scripts.iter().flat_map(|s| s.states.values());
         let actions = states.flatten().flat_map(|event| &event.actions);
-        let casts = actions.flat_map(|a| match a.kind {
-            action::JOIN_TWO => vec![a.args.int(0), a.args.int(1)],
-            action::POWER_UP => vec![a.args.int(0)],
-            _ => Vec::new(),
-        });
+        actions.filter_map(Cue::of)
+    }
+
+    /// The fighters who move in a scene.
+    pub fn actors(&self) -> Vec<usize> {
+        let casts = self.cues().flat_map(|cue| cue.casts).flatten();
         casts.filter_map(|id| self.cast(id)?.1.fighter).collect()
+    }
+
+    /// Leaves out the scenes that no script names.
+    pub fn keep_own_scenes(&mut self) {
+        let own: BTreeSet<_> = self.cues().map(|cue| cue.scene).collect();
+        self.scenes.retain(|number, _| own.contains(number));
+    }
+
+    /// What is done in the scenes, as actions of a fighter.
+    pub fn motions(&self) -> Vec<i32> {
+        let actions = self.scenes.values().flat_map(|s| s.actions.values());
+        actions.copied().collect()
+    }
+
+    /// The part sets that fighters put on in the scenes.
+    pub fn forms(&self) -> Vec<(usize, u32)> {
+        let forms = |cue: Cue| {
+            let scene = self.scenes.get(&cue.scene);
+            let forms = scene.into_iter().flat_map(|s| &s.forms);
+            let form = |(i, (_, set)): (&usize, &(u32, u32))| {
+                let cast = (*cue.casts.get(*i)?)?;
+                Some((self.cast(cast)?.1.fighter?, *set))
+            };
+            forms.filter_map(form).collect::<Vec<_>>()
+        };
+        self.cues().flat_map(forms).collect()
     }
 
     /// The conditions and actions of the scripts that do nothing yet.
@@ -340,13 +389,58 @@ pub struct SpokenLine {
 
 /// A cutscene. Its fighters are places in [`BattleWorld::fighters`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scene {
-    /// Two casts join at a point of the stage. The first one speaks.
-    Join {
-        fighters: [Option<usize>; 2],
-        point: i32,
-    },
-    PowerUp(Option<usize>),
+pub struct Scene {
+    pub kind: SceneKind,
+    pub fighters: [Option<usize>; ACTORS],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneKind {
+    /// They join at this point of the stage.
+    Join(i32),
+    Leave,
+    PowerUp,
+}
+
+/// An action with a cutscene.
+struct Cue {
+    kind: SceneKind,
+    /// The first one speaks.
+    casts: [Option<i32>; ACTORS],
+    /// Below 0 there is none (-2 is a remark, which nobody makes here).
+    talk: i32,
+    scene: i32,
+}
+
+impl Cue {
+    fn of(command: &Command) -> Option<Self> {
+        let arg = |i| command.args.int(i);
+        let joins = |count: usize, scene| Self {
+            kind: SceneKind::Join(arg(count)),
+            casts: std::array::from_fn(|i| (i < count).then(|| arg(i))),
+            talk: arg(count + 1),
+            scene,
+        };
+        let casts = [Some(arg(0)), None, None];
+        Some(match command.kind {
+            action::JOIN_ONE => joins(1, arg(3)),
+            action::JOIN_TWO => joins(2, event_motions::JOIN_TWO),
+            action::JOIN_THREE => joins(3, event_motions::JOIN_THREE),
+            action::LEAVE => Self {
+                kind: SceneKind::Leave,
+                casts,
+                talk: arg(2),
+                scene: arg(3),
+            },
+            action::POWER_UP => Self {
+                kind: SceneKind::PowerUp,
+                casts,
+                talk: arg(1),
+                scene: arg(2),
+            },
+            _ => return None,
+        })
+    }
 }
 
 /// Where an event is.
@@ -407,6 +501,9 @@ pub struct Quest {
     seed: u32,
     /// The 64 flags by which scripts tell each other things.
     flags: u64,
+    /// The events that have run to their end: script, state and number.
+    past_events: BTreeSet<(usize, i16, i16)>,
+    has_failed: bool,
     /// Ticks since the quest was set up.
     ticks: u32,
     /// Ticks that count for the time limit.
@@ -623,6 +720,15 @@ impl Quest {
                 let is_settled = |c: &CastProgress| args.int(1) != 1 || c.out_for >= SETTLED_TICKS;
                 cast.is_some_and(|(i, _)| self.casts[i].is_out && is_settled(&self.casts[i]))
             }
+            condition::CAST_DOWN => {
+                let cast = self.plan.cast(args.int(0));
+                cast.is_some_and(|(i, _)| self.casts[i].is_out)
+            }
+            condition::EVENT_RAN => {
+                let script = usize::try_from(args.int(0)).unwrap_or(usize::MAX);
+                let event = (script, args.int(1) as i16, args.int(2) as i16);
+                self.past_events.contains(&event)
+            }
             condition::CAST_NOT_OUT => {
                 let cast = self.plan.cast(args.int(0));
                 cast.is_some_and(|(i, _)| !self.casts[i].is_out)
@@ -714,6 +820,8 @@ impl BattleWorld {
             plan,
             seed: self.rng.seed(),
             flags: 0,
+            past_events: BTreeSet::new(),
+            has_failed: false,
             ticks: 0,
             clock: 0,
             shows_hud: false,
@@ -795,6 +903,10 @@ impl BattleWorld {
                 (running.action, running.ticks) = (running.action + 1, 0);
             }
             runner.running = (running.action < actions.len()).then_some(running);
+            if runner.running.is_none() {
+                let event = events[running.event].id;
+                quest.past_events.insert((index, runner.state, event));
+            }
             return;
         }
         if let Some(event) = runner.next.take() {
@@ -860,8 +972,36 @@ impl BattleWorld {
                     }
                 }
             }
-            action::POWER_UP => {
-                return self.power_up(quest, args.int(0), args.int(1), ticks);
+            action::KEEP_HEALTH => {
+                // 0x1400c7500 and `EventCast::vf30`.
+                const LEAST: f32 = 0.1;
+                if let Some(fighter) = self.cast_fighter(quest, args.int(1)) {
+                    fighter.stats.kept_health = match args.int(0) {
+                        1 => args.float(2).max(LEAST),
+                        _ => 0.0,
+                    };
+                }
+            }
+            action::STOP_TALK => {
+                quest.end_talk();
+                quest.talk = None;
+                quest.waiting_talks.clear();
+            }
+            action::SET_ACTIVE => {
+                if let Some(fighter) = self.cast_fighter(quest, args.int(0)) {
+                    match args.int(1) {
+                        1 if fighter.is_away() => fighter.arrive(fighter.position, fighter.facing),
+                        1 => {}
+                        _ => fighter.leave(),
+                    }
+                }
+            }
+            action::JOIN_ONE
+            | action::JOIN_TWO
+            | action::JOIN_THREE
+            | action::LEAVE
+            | action::POWER_UP => {
+                return Cue::of(command).is_none_or(|cue| self.play(quest, &cue, ticks));
             }
             action::TITLE => {
                 let (what, outcome) = match args.int(0) {
@@ -871,14 +1011,11 @@ impl BattleWorld {
                     _ => return true,
                 };
                 quest.success = outcome.or(quest.success);
+                quest.has_failed |= what == Title::Failure;
                 return quest.show(what, ticks, TITLE_TICKS);
             }
             action::SET_FLAG => quest.set_flag(args.int(0), args.int(1) != 0),
             action::START => return quest.show(Title::Start, ticks, START_TICKS),
-            action::JOIN_TWO => {
-                let casts = [args.int(0), args.int(1)];
-                return self.join(quest, casts, args.int(2), args.int(3), ticks);
-            }
             action::WAIT => {
                 *clock += 1;
                 return *clock as f32 / TICK_RATE >= args.float(0);
@@ -888,111 +1025,125 @@ impl BattleWorld {
         true
     }
 
-    /// `AppearWithDemo`: casts come into the battle, one of them speaking.
-    fn join(
-        &mut self,
-        quest: &mut Quest,
-        casts: [i32; 2],
-        point: i32,
-        talk: i32,
-        ticks: u32,
-    ) -> bool {
-        /// How far two casts stand from the point.
-        const APART: f32 = 1.0;
+    /// `AppearWithDemo`, `ExitWithDemo` and `PowerUpWithDemo`: casts come into
+    /// the battle, leave it, or show their strength, with full stamina.
+    fn play(&mut self, quest: &mut Quest, cue: &Cue, ticks: u32) -> bool {
+        let plan = Arc::clone(&quest.plan);
         if ticks == 0 {
-            let fighters = casts.map(|id| quest.plan.cast(id)?.1.fighter);
-            if quest.plan.is_uninterrupted {
-                self.place_at(&quest.plan, fighters, point, APART);
-                if talk >= 0 {
-                    quest.request_talk(talk, i32::MAX);
+            let fighter = |id: Option<i32>| plan.cast(id?)?.1.fighter;
+            let fighters = cue.casts.map(fighter);
+            let what = Scene {
+                kind: cue.kind,
+                fighters,
+            };
+            if cue.kind == SceneKind::PowerUp {
+                for f in fighters.into_iter().flatten() {
+                    self.fighters[f].stamina = self.fighters[f].max_stamina;
+                }
+            }
+            let scene = plan.scenes.get(&cue.scene);
+            let Some(shown) = scene.filter(|_| !plan.is_uninterrupted) else {
+                // Who powers up goes on with what it does, or what is done to it.
+                match cue.kind {
+                    SceneKind::PowerUp => {
+                        quest.powered_up = plan.is_uninterrupted.then_some(0);
+                        for (i, (_, set)) in scene.into_iter().flat_map(|s| &s.forms) {
+                            self.take_form(fighters.get(*i).copied().flatten(), *set);
+                        }
+                    }
+                    _ => self.end_scene(&plan, what),
+                }
+                if cue.talk >= 0 {
+                    quest.request_talk(cue.talk, i32::MAX);
                 }
                 return true;
+            };
+            if let SceneKind::Join(point) = cue.kind {
+                self.place_at(&plan, &fighters, point, 0.0);
             }
-            self.place_at(&quest.plan, fighters, point, 0.0);
-            for (fighter, action) in fighters.into_iter().zip(event_motions::JOIN_TWO) {
-                if let Some(fighter) = fighter.and_then(|i| self.fighters.get_mut(i)) {
-                    fighter.perform(action);
+            for (i, fighter) in fighters.into_iter().enumerate() {
+                let Some(fighter) = fighter.map(|i| &mut self.fighters[i]) else {
+                    continue;
+                };
+                fighter.velocity = Vec3::ZERO;
+                fighter.move_velocity = Vec3::ZERO;
+                if let Some(action) = shown.actions.get(&i) {
+                    fighter.perform(*action);
                 }
             }
-            quest.scene = Some(Since {
-                what: Scene::Join { fighters, point },
-                ticks,
-            });
-            if talk >= 0 {
-                quest.interrupt_talk(talk);
+            quest.scene = Some(Since { what, ticks });
+            if cue.talk >= 0 {
+                quest.interrupt_talk(cue.talk);
             }
             return false;
         }
         if let Some(scene) = &mut quest.scene {
             scene.ticks = ticks;
         }
-        let is_over = ticks >= JOIN_TICKS;
-        if is_over
-            && let Some(scene) = quest.scene.take()
-            && let Scene::Join { fighters, .. } = scene.what
-        {
-            self.place_at(&quest.plan, fighters, point, APART);
+        let scene = plan.scenes.get(&cue.scene);
+        if let Some((what, scene)) = quest.scene.map(|s| s.what).zip(scene) {
+            let now = |frame: &u32| frame * TICKS_PER_SCENE_FRAME == ticks;
+            for (i, fighter) in what.fighters.into_iter().enumerate() {
+                if let Some((_, set)) = scene.forms.get(&i).filter(|(frame, _)| now(frame)) {
+                    self.take_form(fighter, *set);
+                }
+                if let Some(fighter) = fighter.filter(|_| scene.gone.get(&i).is_some_and(now)) {
+                    self.fighters[fighter].leave();
+                }
+            }
+        }
+        let frames = scene.map_or(0, |s| s.frames);
+        let is_over = ticks >= frames * TICKS_PER_SCENE_FRAME;
+        if is_over && let Some(scene) = quest.scene.take() {
+            self.end_scene(&plan, scene.what);
         }
         is_over
+    }
+
+    fn end_scene(&mut self, plan: &QuestPlan, scene: Scene) {
+        /// How far casts stand from each other.
+        const APART: f32 = 2.0;
+        let count = scene.fighters.iter().flatten().count();
+        match scene.kind {
+            SceneKind::Join(point) => {
+                self.place_at(plan, &scene.fighters[..count], point, APART);
+            }
+            _ => {
+                for i in scene.fighters.into_iter().flatten() {
+                    match scene.kind {
+                        SceneKind::Leave => self.fighters[i].leave(),
+                        _ => self.fighters[i].change_state(MobStateId::Fw),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Mob::StartForm` with only a part set: neither another strength nor a
+    /// skill comes with it.
+    fn take_form(&mut self, fighter: Option<usize>, part_set: u32) {
+        let kind = skill::kind_of_part_set(part_set as i16, "");
+        if let Some((i, kind)) = fighter.zip(kind) {
+            self.fighters[i].start_form(kind, 0, Some(part_set), NO_POWER_UP);
+        }
     }
 
     fn cast_fighter(&mut self, quest: &Quest, id: i32) -> Option<&mut Fighter> {
         self.fighters.get_mut(quest.plan.cast(id)?.1.fighter?)
     }
 
-    /// `PowerUpWithDemo`: a cast shows its strength, with full stamina.
-    fn power_up(&mut self, quest: &mut Quest, cast: i32, talk: i32, ticks: u32) -> bool {
-        if ticks == 0 {
-            let fighter = quest.plan.cast(cast).and_then(|(_, c)| c.fighter);
-            let mut fighter_mut = fighter.and_then(|i| self.fighters.get_mut(i));
-            if let Some(f) = &mut fighter_mut {
-                f.stamina = f.max_stamina;
-            }
-            if quest.plan.is_uninterrupted {
-                // It goes on with what it does, or what is done to it.
-                quest.powered_up = Some(0);
-                if talk >= 0 {
-                    quest.request_talk(talk, i32::MAX);
-                }
-                return true;
-            }
-            if let Some(f) = fighter_mut {
-                f.velocity = Vec3::ZERO;
-                f.move_velocity = Vec3::ZERO;
-                f.perform(event_motions::POWER_UP);
-            }
-            quest.scene = Some(Since {
-                what: Scene::PowerUp(fighter),
-                ticks,
-            });
-            if talk >= 0 {
-                quest.interrupt_talk(talk);
-            }
-            return false;
-        }
-        if let Some(scene) = &mut quest.scene {
-            scene.ticks = ticks;
-        }
-        let is_over = ticks >= POWER_UP_TICKS;
-        if is_over
-            && let Some(scene) = quest.scene.take()
-            && let Scene::PowerUp(Some(i)) = scene.what
-        {
-            self.fighters[i].change_state(MobStateId::Fw);
-        }
-        is_over
-    }
-
     /// Puts casts beside each other at a point of the stage, or in its middle
-    /// if it has none.
-    fn place_at(&mut self, plan: &QuestPlan, fighters: [Option<usize>; 2], point: i32, apart: f32) {
+    /// if it has none. `apart` is how far each is from the next.
+    fn place_at(&mut self, plan: &QuestPlan, fighters: &[Option<usize>], point: i32, apart: f32) {
         let point = plan.points.get(&point).copied().unwrap_or(SpawnTransform {
             position: Vec3::ZERO,
             forward: Vec3::Z,
         });
         let facing = point.forward.normalize_or(Vec3::Z);
         let across = Vec3::new(facing.z, 0.0, -facing.x);
-        for (fighter, side) in fighters.into_iter().zip([-apart, apart]) {
+        let first = (fighters.len() as f32 - 1.0) * -0.5;
+        for (i, fighter) in fighters.iter().enumerate() {
+            let side = (first + i as f32) * apart;
             let Some(fighter) = fighter.and_then(|i| self.fighters.get_mut(i)) else {
                 continue;
             };
@@ -1056,6 +1207,8 @@ impl BattleWorld {
                 let cast = quest.plan.cast(rule.cast);
                 cast.is_some_and(|(i, _)| quest.casts[i].is_out)
             }
+            // 0x14080a440
+            3 => quest.has_failed,
             _ => false,
         })
     }
@@ -1144,17 +1297,15 @@ impl Checksum for Title {
 
 impl Checksum for Scene {
     fn checksum(&self, h: &mut StateHasher) {
-        match *self {
-            Self::Join { fighters, point } => {
-                0u8.checksum(h);
-                fighters.checksum(h);
-                point.checksum(h);
-            }
-            Self::PowerUp(fighter) => {
-                1u8.checksum(h);
-                fighter.checksum(h);
-            }
-        }
+        let Self { kind, fighters } = *self;
+        let (number, point) = match kind {
+            SceneKind::Join(point) => (0u8, point),
+            SceneKind::PowerUp => (1, 0),
+            SceneKind::Leave => (2, 0),
+        };
+        number.checksum(h);
+        point.checksum(h);
+        fighters.checksum(h);
     }
 }
 
@@ -1183,6 +1334,8 @@ impl Checksum for Quest {
             casts,
             seed,
             flags,
+            past_events,
+            has_failed,
             ticks,
             clock,
             shows_hud,
@@ -1201,6 +1354,13 @@ impl Checksum for Quest {
         casts.checksum(h);
         seed.checksum(h);
         flags.checksum(h);
+        past_events.len().checksum(h);
+        for (script, state, event) in past_events {
+            script.checksum(h);
+            state.checksum(h);
+            event.checksum(h);
+        }
+        has_failed.checksum(h);
         ticks.checksum(h);
         clock.checksum(h);
         shows_hud.checksum(h);
@@ -1250,6 +1410,26 @@ mod tests {
             });
         }
         script
+    }
+
+    /// As long as in the game, without its motions. Somebody turns into a
+    /// Super Saiyan 2 (as in 43) and disappears (as in 27).
+    fn scene(number: i32) -> EventScene {
+        let only = |is_it: bool| is_it.then_some(0);
+        EventScene {
+            forms: only(number == 158)
+                .map(|i| (i, (15, 101)))
+                .into_iter()
+                .collect(),
+            gone: only(number == 26).map(|i| (i, 80)).into_iter().collect(),
+            frames: match number {
+                14 => 125,
+                20 => 65,
+                26 => 105,
+                _ => 100,
+            },
+            ..Default::default()
+        }
     }
 
     /// The shape of PQ 3: beat the first enemy, and in time a second pair
@@ -1313,6 +1493,7 @@ mod tests {
             attackers: 1,
             points: BTreeMap::from([(4, point)]),
             talks: vec![vec![100, 50], vec![5]],
+            scenes: BTreeMap::from([14, 20, 26, 158].map(|i| (i, scene(i)))),
             is_level_synced: true,
             is_uninterrupted: false,
         }
@@ -1398,8 +1579,9 @@ mod tests {
         let mut cameras = CameraSystem::new(CameraOptions::default());
         cameras.update(&world, &CameraStick::default());
         let scene = quest(&world).scene().unwrap().what;
-        let fighters = [Some(3), Some(2)];
-        assert_eq!(scene, Scene::Join { fighters, point: 4 });
+        let fighters = [Some(3), Some(2), None];
+        let kind = SceneKind::Join(4);
+        assert_eq!(scene, Scene { kind, fighters });
         assert_eq!(quest(&world).talk().map(|t| t.what), Some(1));
         assert!(!quest(&world).has_controls());
         assert_eq!(until(&mut world, |w| quest(w).scene().is_none()), 250);
@@ -1477,9 +1659,16 @@ mod tests {
         enemy.health = enemy.max_health * 0.509;
         until(&mut world, |w| quest(w).scene().is_some());
         let scene = quest(&world).scene().unwrap().what;
-        assert_eq!(scene, Scene::PowerUp(Some(1)));
+        let fighters = [Some(1), None, None];
+        let kind = SceneKind::PowerUp;
+        assert_eq!(scene, Scene { kind, fighters });
         assert_eq!(world.fighters[1].stamina, world.fighters[1].max_stamina);
         assert!(!quest(&world).has_controls());
+        assert!(world.fighters[1].form().is_none());
+        let wait = until(&mut world, |w| w.fighters[1].form().is_some());
+        assert!(wait.abs_diff(2 * 15) <= 1, "{wait}");
+        let form = world.fighters[1].form().unwrap();
+        assert_eq!((form.kind(), form.part_set()), (1, Some(101)));
         until(&mut world, |w| w.fighters[1].skill_seals.is_sealed(5));
         let stats = &world.fighters[1].stats;
         assert_eq!(stats.attack_scale.basic_melee, 2.0);
@@ -1509,6 +1698,94 @@ mod tests {
         assert!(!quest(&world).flag(50));
         let later = until(&mut world, |w| quest(w).flag(50));
         assert!(later.abs_diff(SETTLED_TICKS) < 5, "{later}");
+    }
+
+    fn world_with(events: &[(i16, Commands, Commands)]) -> BattleWorld {
+        let mut plan = plan();
+        plan.scripts.push(script(events));
+        let mut world = world();
+        world.begin_quest(Arc::new(plan));
+        until(&mut world, |w| quest(w).has_controls());
+        world
+    }
+
+    /// Like PQ 100, in which every enemy gives way to the next one.
+    #[test]
+    fn one_enemy_leaves_and_another_joins() {
+        let mut world = world_with(&[
+            (
+                0,
+                &[(9, &[1, 3, seconds(50.0)])],
+                &[(46, &[3, 0, -1, 26]), (27, &[8, 4, 1, 20])],
+            ),
+            (0, &[(42, &[2, 0, 0])], &[(34, &[40, 1])]),
+        ]);
+        world.fighters[1].health *= 0.5;
+        until(&mut world, |w| quest(w).scene().is_some());
+        let scene = |w: &BattleWorld| quest(w).scene().unwrap().what;
+        let leaves = Scene {
+            kind: SceneKind::Leave,
+            fighters: [Some(1), None, None],
+        };
+        assert_eq!(scene(&world), leaves);
+        let kind = SceneKind::Join(4);
+        let shown = until(&mut world, |w| w.fighters[1].is_away());
+        assert!(shown.abs_diff(2 * 80) <= 2, "{shown}");
+        assert_eq!(scene(&world), leaves);
+        let length = shown
+            + until(&mut world, |w| {
+                quest(w).scene().is_some_and(|s| s.what.kind == kind)
+            });
+        assert!(length.abs_diff(2 * 105) <= 2, "{length}");
+        assert!(world.fighters[1].is_away());
+        assert_eq!(scene(&world).fighters, [Some(3), None, None]);
+        assert_eq!(quest(&world).talk().map(|t| t.what), Some(1));
+        assert!(!quest(&world).flag(40), "the event is still running");
+        assert_eq!(until(&mut world, |w| quest(w).scene().is_none()), 2 * 65);
+        until(&mut world, |w| quest(w).flag(40));
+        assert_eq!(world.targets_of(0), [3]);
+        assert_eq!(quest(&world).outcome(), None);
+    }
+
+    #[test]
+    fn a_failure_is_the_end_although_the_enemies_are_beaten() {
+        let mut plan = plan();
+        plan.lose.push(EndRule {
+            kind: 3,
+            compare: 0,
+            cast: 0,
+        });
+        plan.scripts.push(script(&[(
+            0,
+            &[(33, &[3])],
+            &[(38, &[]), (33, &[2]), (19, &[])],
+        )]));
+        let mut world = world();
+        world.begin_quest(Arc::new(plan));
+        until(&mut world, |w| quest(w).talk().is_some());
+        world.fighters[1].knock_out();
+        until(&mut world, |w| quest(w).is_over());
+        assert_eq!(quest(&world).outcome().unwrap().what, Outcome::Failure);
+        assert!(quest(&world).talk().is_none());
+    }
+
+    #[test]
+    fn an_enemy_can_keep_some_of_its_health() {
+        let mut world = world_with(&[
+            (0, &[(1, &[])], &[(37, &[1, 3, seconds(20.0)])]),
+            (0, &[(20, &[40, 1])], &[(37, &[0, 3, seconds(0.0)])]),
+            (0, &[(20, &[41, 1])], &[(43, &[3, 0]), (43, &[6, 1])]),
+        ]);
+        let enemy = &mut world.fighters[1];
+        let (max, stats) = (enemy.max_health, &mut enemy.stats);
+        let is_beaten = stats.apply_damage(&mut enemy.health, max, 2.0 * max, 0.0, false);
+        assert!(!is_beaten);
+        assert!((enemy.health / max - 0.2).abs() < 0.001);
+        world.quest.as_mut().unwrap().set_flag(40, true);
+        until(&mut world, |w| w.fighters[1].stats.kept_health == 0.0);
+        world.quest.as_mut().unwrap().set_flag(41, true);
+        until(&mut world, |w| w.fighters[1].is_away());
+        until(&mut world, |w| !w.fighters[2].is_away());
     }
 
     #[test]
@@ -1549,6 +1826,7 @@ mod tests {
         enemy.health = enemy.max_health * 0.5;
         // The first conversation takes 150 ticks and more.
         assert!(until(&mut world, |w| w.fighters[1].stamina > 0.0) < 10);
+        assert!(until(&mut world, |w| w.fighters[1].form().is_some()) < 10);
         assert!(quest(&world).has_controls());
         until(&mut world, |w| quest(w).past_talks & 0b100 != 0);
         assert_eq!(quest(&world).talk().map(|t| t.what), Some(0));

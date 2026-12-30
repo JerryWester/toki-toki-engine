@@ -1001,7 +1001,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if let Some(quest) = &bundle.quest {
         let voices = bundle.sounds.quest.as_deref();
         quest.begin(&mut world, &bundle.stage, bundle.player_count(), voices);
-        for enemy in world.fighters.iter_mut().skip(bundle.player_count()) {
+        let player = world.fighters[0].team;
+        for enemy in world.fighters.iter_mut().filter(|f| f.team != player) {
             // Who joins later gets all of it.
             enemy.max_health *= o.health.unwrap_or(1.0);
             enemy.health = enemy.max_health;

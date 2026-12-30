@@ -657,8 +657,12 @@ impl Fighter {
             HEALTH_PERCENT if starting => {
                 let amount = self.max_health * item.params[0] * 0.01;
                 if amount < 0.0 {
-                    self.stats
-                        .apply_damage_without_ko(&mut self.health, -amount, false);
+                    self.stats.apply_damage_without_ko(
+                        &mut self.health,
+                        self.max_health,
+                        -amount,
+                        false,
+                    );
                 } else {
                     self.take_damage(amount, 0.0, false);
                 }

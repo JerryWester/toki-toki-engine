@@ -574,8 +574,12 @@ impl Fighter {
         }
         if let Some(damage) = self.statuses.poison {
             if !self.stats.ko {
-                self.stats
-                    .apply_damage_without_ko(&mut self.health, damage, false);
+                self.stats.apply_damage_without_ko(
+                    &mut self.health,
+                    self.max_health,
+                    damage,
+                    false,
+                );
             }
             if self.stats.ko || self.health <= POISON_LAST_HEALTH {
                 self.statuses.poison = None;

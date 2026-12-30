@@ -68,6 +68,8 @@ pub const DEFAULT_STAMINA_REGEN_GROUND_IDLE: f32 = 1.35;
 pub struct MobStats {
     /// Recoverable HP (`m_recoverable058`), earned from hits with `recover_rate > 0`.
     pub recoverable_hp: f32,
+    /// In percent: a quest doesn't let the health go below it (`Mob` +0x1d1c).
+    pub kept_health: f32,
     /// Remaining stamina-break duration in 60 Hz frames (`m_breakTime2f8`).
     /// `> 0.0` means the fighter is stamina-broken (cannot guard or vanish).
     pub stamina_break_frames: f32,
@@ -135,6 +137,7 @@ impl Default for MobStats {
     fn default() -> Self {
         Self {
             recoverable_hp: 0.0,
+            kept_health: 0.0,
             stamina_break_frames: 0.0,
             stamina_break_extra: 0.0,
             stamina_break_total: 0.0,
@@ -241,12 +244,19 @@ impl MobStats {
     pub fn apply_damage(
         &mut self,
         health: &mut f32,
+        max_health: f32,
         amount: f32,
         recover_rate: f32,
         clear_recoverable: bool,
     ) -> bool {
         let dmg = amount.max(0.0);
         *health -= dmg;
+        let least = max_health * 0.01 * self.kept_health;
+        if self.kept_health > 0.0 && *health <= least {
+            *health = least;
+            self.recoverable_hp = 0.0;
+            return false;
+        }
         if clear_recoverable {
             self.recoverable_hp = 0.0;
         }
@@ -266,6 +276,7 @@ impl MobStats {
     pub fn apply_damage_without_ko(
         &mut self,
         health: &mut f32,
+        max_health: f32,
         amount: f32,
         clear_recoverable: bool,
     ) {
@@ -274,11 +285,11 @@ impl MobStats {
         if self.ko {
             return;
         }
-        if amount >= *health {
+        if amount >= *health && self.kept_health <= 0.0 {
             *health = HEALTH_LEFT;
             self.recoverable_hp = 0.0;
         } else {
-            self.apply_damage(health, amount, 0.0, clear_recoverable);
+            self.apply_damage(health, max_health, amount, 0.0, clear_recoverable);
         }
     }
 
@@ -362,6 +373,7 @@ impl Checksum for MobStats {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
             recoverable_hp,
+            kept_health,
             stamina_break_frames,
             stamina_break_extra,
             stamina_break_total,
@@ -399,6 +411,9 @@ impl Checksum for MobStats {
         // Recordings made before buffs existed still match.
         if *buff_time != 1.0 {
             buff_time.checksum(h);
+        }
+        if *kept_health > 0.0 {
+            kept_health.checksum(h);
         }
         if *ko {
             revival.checksum(h);

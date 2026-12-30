@@ -44,9 +44,7 @@ use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
 use toki_formats::ers::ErsFile;
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::event_motions::{
-    ACTIONS_PATH, CAMERAS_PATH, EventMotions, JOIN_TWO, POSES_PATH, POWER_UP,
-};
+use toki_formats::event_motions::{ACTIONS_PATH, CAMERAS_PATH, EventMotions, POSES_PATH};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::hci::CharaImages;
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,7 +58,7 @@ use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ENHANCED_WATER_FILE, ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::SkillNames;
-use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, FormCharaRef};
+use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, FormCharaRef, kind_of_part_set};
 use toki_formats::spm::Spm;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::spm::stage_spm_path;
@@ -538,6 +536,8 @@ impl SkillList {
         if let Some(outfit) = fighter.outfit() {
             others.ids = Some(outfit.skills);
         }
+        let kind = |set: &u32| Some((*set, kind_of_part_set(*set as i16, "")?));
+        chara.quest_forms = fighter.quest_forms.iter().filter_map(kind).collect();
         if let Err(e) = chara.add_skills(toc, &self.list, models, bcs, preset, &others) {
             log::warn!("{}: no skills: {e}", chara.code);
         }
@@ -1263,7 +1263,10 @@ pub fn load_battle_from_cpk(
         let created = &created(fighters, &wardrobe);
         let mut characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
         if let Some(quest) = &quest {
-            let motions = event_motions([ACTIONS_PATH, POSES_PATH, CAMERAS_PATH].map(read));
+            let motions = event_motions(
+                [ACTIONS_PATH, POSES_PATH, CAMERAS_PATH].map(read),
+                &quest.motions(),
+            );
             for index in quest.actors() {
                 if let Some((_, actor)) = characters.get_mut(players + index) {
                     actor.event_motions.clone_from(&motions);
@@ -1386,11 +1389,10 @@ pub fn load_battle_from_cpk(
 
 /// What casts do in the scenes.
 #[cfg(not(target_arch = "wasm32"))]
-fn event_motions(files: [Result<Vec<u8>, String>; 3]) -> Option<Arc<EventMotions>> {
+fn event_motions(files: [Result<Vec<u8>, String>; 3], ids: &[i32]) -> Option<Arc<EventMotions>> {
     let [actions, poses, cameras] = files;
-    let ids = [JOIN_TWO[0], JOIN_TWO[1], POWER_UP];
     let motions =
-        (|| EventMotions::parse(&actions?, &poses?, &cameras?, &ids).map_err(|e| e.to_string()))();
+        (|| EventMotions::parse(&actions?, &poses?, &cameras?, ids).map_err(|e| e.to_string()))();
     let motions = motions.inspect_err(|e| log::warn!("nobody moves in the quest's scenes: {e}"));
     motions.ok().map(Arc::new)
 }
