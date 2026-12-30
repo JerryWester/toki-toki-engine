@@ -86,9 +86,9 @@ use toki_audio::plan::BattleBanks;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::avatar::voice_code;
 use toki_formats::chara::CharaAsset;
-use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
+use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::OtherSkills;
 #[cfg(not(target_arch = "wasm32"))]
