@@ -15,6 +15,7 @@
 
 pub mod ai;
 mod aim;
+pub mod assist;
 pub mod buffs;
 pub mod camera;
 pub mod camera_effects;
@@ -370,7 +371,7 @@ impl BattleWorld {
 
         let ground_terrain = Arc::clone(&self.terrain);
         let targets: Vec<Option<LockTarget>> = (0..self.fighters.len())
-            .map(|i| Some(self.lock_target(self.lock_target_of(i)?, &ground_terrain)))
+            .map(|i| Some(self.lock_target(i, self.lock_target_of(i)?, &ground_terrain)))
             .collect();
         let target_air_damages: Vec<bool> = (0..self.fighters.len())
             .map(|i| {
@@ -441,19 +442,22 @@ impl BattleWorld {
             let held = f.command.pad_output().scouter;
             f.scouter.update(held, f.state.id);
         }
+        self.drop_the_fallen(&was_ko);
         self.tell_super_souls(&was_ko);
         self.update_taunts();
         self.update_provocations();
         self.help_up();
+        self.update_assists();
         self.update_lock_on(inputs);
         self.watch_for_ko();
         self.watch_quest();
     }
 
-    /// What a fighter that aims at `index` knows of it.
-    fn lock_target(&self, index: usize, terrain: &Terrain) -> LockTarget {
+    /// What the fighter `watcher`, which aims at `index`, knows of it.
+    fn lock_target(&self, watcher: usize, index: usize, terrain: &Terrain) -> LockTarget {
         let target = &self.fighters[index];
         let mut seen = LockTarget::from(target);
+        seen.is_fallen_ally = target.needs_help() && self.is_ally(watcher, index);
         if seen.move_velocity == Vec3::ZERO && target.damage.last_bdm_launch != Vec3::ZERO {
             let attacker = target
                 .stats

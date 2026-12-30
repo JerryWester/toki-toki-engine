@@ -559,7 +559,8 @@ impl BattleWorld {
             let (attack, attack_rate) = attacker.map_or((100.0, 1.0), |a| {
                 let s = &self.fighters[a].stats;
                 let attack = if is_ki { s.attack_ki } else { s.attack_melee };
-                (attack, rate(&s.attack_scale, slot))
+                let assisted = self.fighters[a].assisted.attack;
+                (attack * assisted, rate(&s.attack_scale, slot))
             });
             let what = SoulHit {
                 slot,

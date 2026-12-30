@@ -140,12 +140,9 @@ pub struct Catalog {
     pub rules: Arc<CharacterRules>,
 }
 
-/// The game's texts are written for a page with links.
+/// On one line.
 fn plain(text: &str) -> String {
-    let text = text.replace("&apos;", "'").replace("&quot;", "\"");
-    let text = text.replace("&lt;", "<").replace("&gt;", ">");
-    let words: Vec<_> = text.split_whitespace().collect();
-    words.join(" ").replace("&amp;", "&")
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Catalog {

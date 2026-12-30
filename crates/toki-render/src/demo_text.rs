@@ -120,9 +120,9 @@ fn line(demo: &Demo, team: Team, is_alone: bool) -> Option<Line> {
             let frame = demo.verdict_frame()?;
             let (node, text) = match (demo.verdict(team), is_alone) {
                 (Verdict::Won, true) => ("TXT_YOUWIN", "YOU WIN!!!"),
-                (Verdict::Won, false) => ("TXT_WON", "WIN!!!"),
+                (Verdict::Won, false) => ("TXT_WON", "YOUR TEAM WON!!"),
                 (Verdict::Lost, true) => ("TXT_YOULOSE", "YOU LOSE..."),
-                (Verdict::Lost, false) => ("TXT_LOSE", "LOSE..."),
+                (Verdict::Lost, false) => ("TXT_LOSE", "YOUR TEAM LOST..."),
                 (Verdict::Draw, _) => ("TXT_DRAW", "DRAW"),
             };
             (false, node, text, frame)
@@ -295,7 +295,7 @@ mod tests {
             }
             seen.push(shown);
         }
-        assert!(seen.contains(&[Some("WIN!!!"), Some("LOSE...")]));
+        assert!(seen.contains(&[Some("YOUR TEAM WON!!"), Some("YOUR TEAM LOST...")]));
         assert!(!seen.iter().flatten().any(|t| *t == Some("YOU WIN!!!")));
     }
 

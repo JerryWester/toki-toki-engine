@@ -6,6 +6,7 @@ use toki_formats::collision::layer;
 
 use crate::ai::{AiControl, AiData, BattleAi};
 use crate::aim::Aim;
+use crate::assist::{Assisted, Assisting};
 use crate::buffs::Buffs;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
@@ -109,6 +110,12 @@ pub struct Fighter {
     /// The action lifts the seal of the lock-on target at the end of this tick's
     /// actions.
     pub(crate) lifts_seal: bool,
+    /// The action gets the lock-on target up at the end of this tick.
+    pub(crate) revives_target: bool,
+    /// Whom it assists while it is out.
+    pub(crate) assisting: Option<Assisting>,
+    /// What its allies' assists do to it.
+    pub(crate) assisted: Assisted,
     /// The skills used in this battle, by slot and number
     /// (`Core::BtlStatsRecord::GetSkills`).
     pub(crate) used_skills: Vec<(i32, i32)>,
@@ -186,8 +193,6 @@ pub struct Fighter {
     pub(crate) pending: Option<PendingState>,
     /// Options that change the game's rules.
     pub homebrew: Homebrew,
-    /// `{hit id, victim}` of every hit this action landed (`Mob +0x1d40`).
-    pub hits_dealt: Vec<(u32, u32)>,
     /// What it keeps about its projectiles.
     pub(crate) shooting: Shooting,
     /// How the upper body follows the target.
@@ -599,6 +604,9 @@ impl Fighter {
             target_health: None,
             target_sealed: false,
             lifts_seal: false,
+            revives_target: false,
+            assisting: None,
+            assisted: Assisted::default(),
             used_skills: Vec::new(),
             skill_levels: SkillLevels::default(),
             state: MobShareState::default(),
@@ -632,7 +640,6 @@ impl Fighter {
             target_behind: false,
             pending: None,
             homebrew: Homebrew::default(),
-            hits_dealt: Vec::new(),
             shooting: Shooting::default(),
             aim: Aim::default(),
             sub_buffer: CharaSubBuffer::default(),
@@ -671,13 +678,11 @@ impl Fighter {
     pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
         self.command.set_bcm(bcm);
         self.mob_action.stop();
-        self.hits_dealt.clear();
     }
 
     /// Installs the character's BAC files and stops the current action.
     pub fn set_bac(&mut self, bac: Arc<BacSet>) {
         self.mob_action.set_bac(bac);
-        self.hits_dealt.clear();
     }
 
     /// While playing an attacker's borrowed animation in `LockSkillDamage`,
@@ -967,6 +972,9 @@ impl Fighter {
             if self.gets_up() {
                 self.change_state(MobStateId::Wakeup);
             }
+            // It can still change its target, and assist.
+            let (command, view) = self.command_and_view();
+            command.update_input(input, &view);
             return;
         }
         self.target_behind = self.is_target_behind();
@@ -984,6 +992,11 @@ impl Fighter {
             // its first tick.
             self.target_behind =
                 self.is_target_behind() && (!was_turning || self.is_turning_around());
+            // The game runs the new state in the same tick, where the buttons
+            // still count as just pressed.
+            if self.light_attack_is_flash_revive() {
+                self.change_state(MobStateId::FlashRevive);
+            }
         } else if !self.update_delayed_state() {
             self.update_hold_loop();
             self.update_charge();
@@ -1019,7 +1032,7 @@ impl Fighter {
                 };
                 self.action_move() + fall
             } else {
-                self.action_move() + self.move_velocity + self.jump_move()
+                (self.action_move() + self.move_velocity + self.jump_move()) * self.assisted.speed
             };
         // A warp is no speed: nothing should lead the target by it.
         self.velocity = if warped { Vec3::ZERO } else { delta / dt };
@@ -1213,6 +1226,9 @@ impl Checksum for Fighter {
             target_health,
             target_sealed,
             lifts_seal,
+            revives_target,
+            assisting,
+            assisted,
             used_skills,
             skill_levels,
             state,
@@ -1246,7 +1262,6 @@ impl Checksum for Fighter {
             target_behind,
             pending,
             homebrew,
-            hits_dealt,
             shooting,
             aim,
             sub_buffer,
@@ -1295,6 +1310,15 @@ impl Checksum for Fighter {
         target_health.checksum(h);
         target_sealed.checksum(h);
         lifts_seal.checksum(h);
+        if *revives_target {
+            revives_target.checksum(h);
+        }
+        if let Some(assisting) = assisting {
+            assisting.checksum(h);
+        }
+        if *assisted != Assisted::default() {
+            assisted.checksum(h);
+        }
         for (slot, number) in used_skills {
             slot.checksum(h);
             number.checksum(h);
@@ -1374,10 +1398,5 @@ impl Checksum for Fighter {
         }
         shooting.checksum(h);
         aim.checksum(h);
-        hits_dealt.len().checksum(h);
-        for (id, victim) in hits_dealt {
-            id.checksum(h);
-            victim.checksum(h);
-        }
     }
 }

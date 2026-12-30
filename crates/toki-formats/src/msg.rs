@@ -41,7 +41,7 @@ impl MsgFile {
             }
             let text = u32_at(data, list + 4)? as usize;
             let text = string(u32_at(data, text)? as usize, has_wide_texts)?;
-            entries.push((name, Some(text)));
+            entries.push((name, Some(unescape(&text))));
         }
         Ok(Self { entries })
     }
@@ -51,10 +51,22 @@ impl MsgFile {
         named.find_map(|(_, text)| text.as_deref())
     }
 
+    /// Every name and its text, in the order of the file.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        (self.entries.iter()).map(|(name, text)| (name.as_str(), text.as_deref()))
+    }
+
     /// The text at a place in the file, by which items name theirs.
     pub fn nth(&self, index: usize) -> Option<&str> {
         self.entries.get(index)?.1.as_deref()
     }
+}
+
+/// The game's texts are written for a page with links: `God of Destruction&apos;s Roar`.
+fn unescape(text: &str) -> String {
+    let text = text.replace("&apos;", "'").replace("&quot;", "\"");
+    let text = text.replace("&lt;", "<").replace("&gt;", ">");
+    text.replace("&amp;", "&")
 }
 
 /// Reads NUL-terminated UTF-16.
@@ -104,6 +116,15 @@ pub(crate) mod tests {
         let file = MsgFile::parse(&msg(&[("a_0000", "First"), ("a_0002", "Zweiter Ü")])).unwrap();
         assert_eq!(file.get("a_0002"), Some("Zweiter Ü"));
         assert_eq!(file.get("a_0001"), None);
+    }
+
+    #[test]
+    fn escaped_characters_are_readable() {
+        let text = "God of Destruction&apos;s Roar &amp; &lt;&quot;&amp;lt;&quot;&gt;";
+        let file = MsgFile::parse(&msg(&[("a", text)])).unwrap();
+        let shown = "God of Destruction's Roar & <\"&lt;\">";
+        assert_eq!(file.get("a"), Some(shown));
+        assert_eq!(file.nth(0), Some(shown));
     }
 
     #[test]

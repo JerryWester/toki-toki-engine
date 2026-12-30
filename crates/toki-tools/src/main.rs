@@ -34,6 +34,7 @@
 //! toki-cpk sounds [bank]
 //! toki-cpk ems <path.ems> [node [frame]]
 //! toki-cpk effects <path.eepk> [effect_id]...
+//! toki-cpk texts <path.msg> [name_part]
 //! toki-cpk craters [path_prefix]
 //! toki-cpk ai <mode | path.bai | path.bas> [section]
 //! toki-cpk ai uses <section>...
@@ -158,6 +159,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ => {}
                 }
+            }
+        }
+        Some("texts") => {
+            let path = args.get(1).ok_or("usage: texts <path.msg> [name]")?;
+            let part = args.get(2).map_or("", String::as_str);
+            let texts = MsgFile::parse(&cpk.read(path)?)?;
+            for (name, text) in texts.iter().filter(|(name, _)| name.contains(part)) {
+                println!("{name}: {}", text.unwrap_or("-"));
             }
         }
         Some("scan") => {

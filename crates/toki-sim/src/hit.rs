@@ -11,6 +11,9 @@
 //!   `MobAction::vf05` (0x1400f7110) and `BuildHitShape` (0x1400f6510);
 //! - of several body parts touched by one hitbox, the one with the highest
 //!   priority counts: `Hit::QueueHitResult` (0x140146350);
+//! - a hitbox hits the same target again as soon as the invincible time after
+//!   the last hit is over, unless it is one that counts only once
+//!   (`Hit::ResolveOverlaps`, 0x140146d90, looks at all of them every frame);
 //! - which version of the BDM entry applies: `Mob::vf74` (0x1400c8bf0).
 //!
 //! Read from the exe:
@@ -23,10 +26,6 @@
 //!
 //! Stand-ins:
 //!
-//! - **One hit per swing and target.** The fighter's list of `{hit id, target}`
-//!   is the engine's own. The game keeps repeated contacts apart by the
-//!   invincible time after a hit, which is also what spaces out the hits of
-//!   shots here.
 //! - **The overlap test** is Havok's in the game. Here the shapes are
 //!   intersected directly.
 //! - **The body's own shape** is the collision capsule; the game takes the
@@ -783,9 +782,6 @@ impl BattleWorld {
         for v in &volumes {
             for victim in 0..self.fighters.len() {
                 if let Some(hit) = self.test(v, victim) {
-                    self.fighters[v.owner]
-                        .hits_dealt
-                        .push((v.hit_id, victim as u32));
                     self.fighters[v.owner].mob_action.on_hitbox_hit(v.item);
                     self.hits.push(hit);
                 }
@@ -1008,6 +1004,7 @@ impl BattleWorld {
 
     fn test(&self, v: &AttackVolume, victim: usize) -> Option<HitResult> {
         let (attacker, f) = (&self.fighters[v.owner], &self.fighters[victim]);
+        // Nothing else keeps a hitbox from hitting again.
         if f.is_invincible() || f.is_away() {
             return None;
         }
@@ -1016,7 +1013,6 @@ impl BattleWorld {
         if body_layer_hit_by(v.layer) != Some(victim_layer)
             || (victim == v.owner) != self_only
             || (v.only_target >= 0 && v.only_target as usize != victim)
-            || attacker.hits_dealt.contains(&(v.hit_id, victim as u32))
         {
             return None;
         }
@@ -1191,9 +1187,15 @@ pub(crate) mod tests {
         w
     }
 
-    /// Runs demo action `action` for the player; returns hits by tick.
+    /// Runs demo action `action`, whose hitboxes count once, for the player;
+    /// returns hits by tick.
     fn swing(w: &mut BattleWorld, action: i32) -> Vec<(u32, HitResult)> {
         w.fighters[0].enter_skill(action, &Default::default());
+        w.fighters[0].mob_action.spend_hitboxes();
+        hits_by_tick(w)
+    }
+
+    fn hits_by_tick(w: &mut BattleWorld) -> Vec<(u32, HitResult)> {
         let mut out = Vec::new();
         for tick in 0..30 {
             w.step(&[PlayerInput::default(); 2]);
@@ -1204,6 +1206,28 @@ pub(crate) mod tests {
 
     pub(crate) fn state_from_behind(f: &Fighter) -> usize {
         bdm_state(f, f.facing, false)
+    }
+
+    #[test]
+    fn a_hitbox_hits_again_after_the_invincible_time() {
+        let (_, len) = DEMO_HITBOX_FRAMES;
+        let hits = |invincible_time, flags| {
+            let mut set = set_with(|b| hitbox(b, 20).hitbox_flags = flags);
+            let mut bdm = BdmFile::clone(set.chara_bdm.as_ref().unwrap());
+            for sub in bdm.entries.iter_mut().flat_map(|e| &mut e.sub_entries) {
+                sub.damage_type = toki_formats::bdm::damage_type::GUARD;
+                sub.invincible_time = invincible_time;
+                sub.remote_time = 0;
+                sub.hit_stop = 0;
+            }
+            set.chara_bdm = Some(bdm);
+            let mut w = duel(1.1, set);
+            w.fighters[0].enter_skill(20, &Default::default());
+            hits_by_tick(&mut w).len()
+        };
+        assert_eq!(hits(2, 0), usize::from(len as u16).div_ceil(2));
+        assert_eq!(hits(100, 0), 1);
+        assert_eq!(hits(2, item_flags::ONCE), 1);
     }
 
     #[test]
@@ -1458,7 +1482,6 @@ pub(crate) mod tests {
         assert!(w.hits.is_empty(), "level hitbox must miss overhead target");
 
         // Pitched +45° up: the same forward hitbox tilts upward and connects.
-        w.fighters[0].hits_dealt.clear();
         w.fighters[0].mob_action.start_action(20);
         w.fighters[0].mob_action.advance();
         w.fighters[0].pitch = std::f32::consts::FRAC_PI_4;

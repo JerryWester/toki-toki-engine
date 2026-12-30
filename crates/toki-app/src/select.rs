@@ -154,12 +154,6 @@ pub struct Match {
     pub music: Option<u32>,
 }
 
-/// A text of the game without its codes for signs.
-pub(crate) fn plain_text(text: &str) -> String {
-    let text = text.replace("&apos;", "'").replace("&quot;", "\"");
-    text.replace("&amp;", "&")
-}
-
 /// The texts of both screens, in English.
 #[derive(Debug, Default)]
 pub struct SelectNames {
@@ -182,8 +176,7 @@ impl SelectNames {
     }
 
     fn get(&self, file: usize, name: &str) -> Option<String> {
-        let text = self.files[file].as_ref()?.get(name)?;
-        Some(plain_text(text))
+        self.files[file].as_ref()?.get(name).map(str::to_owned)
     }
 
     pub fn character(&self, code: &str, costume: u32) -> String {

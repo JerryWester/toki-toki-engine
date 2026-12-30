@@ -84,7 +84,7 @@ nobody has compared the result with the running game yet.
   - Homing: bone-to-bone paths, quest goals and paths of kind 3 are not ported. `StartPath`'s body cast to where the target will be sweeps a sphere of the body's radius instead of the body's own shape, and `CalcThrow` (used when the target has no velocity of its own) lacks its last step, which changes the climb near water and ceilings.
   - **Idle:** from the fifth frame on (`Mob +0x64 & 1`) a fighter idles in `ShootingFw` (0x0d), and passes through Fw only on the way there. Unlike Fw, it does not lean the body toward a target above or below, nor turn to it, and a held jump button does not lift it.
   - Guard dash and guard run (states 0x0b, 0x0c) are not ported: every way in asks for the running transformation of kind 11 (`0x1400c8bb0`), so they belong with transformations.
-  - Guard deflects, suite height, Limit Burst, Flash Revive and remote/replay modes are not modeled.
+  - Guard deflects, suite height, Limit Burst and remote/replay modes are not modeled.
   - **Damage, guard & recovery states (2A):** `Damage`, `DamageAir`, `DamageGuard`, `JustGuard`, `JustGuardDamage`, `GuardBreak`, `YorokeDamage`, `FloatDown`, `BlowDown`, `WallDown`, `KuzureDown`, `Bound`, `Down`, `DownRecovery` (ukemi), `Wakeup`, `Stun`, and `Dead` are ported in `mob_state.rs`, backed by `MobStats` (`mob_stats.rs`) and `DamageState` (`damage.rs`). `HP`, `Ki`, `Stamina`, recoverable HP, stamina-break timers/refill, passive stamina regen, combo counters, and BCM resource costs are active state.
   - States 0x18, 0x2f, 0x30 and 0x51 do not exist here; see 1.12.
   - **Grabs** (`grab.rs`): `LockSkill` and `LockSkillDamage` with bone attachment, the attacker's victim clips, throw damage (a negative amount in the file is damage that cannot knock out, as for the hits of Dragon Fist before the last), escapes and wall avoidance, from `MobGrab` and `HitCheck`. A skill goes on after its throw (Bardock's Revenge Assault), because the thrower and the thrown keep their place among the commands (`Mob::SetupState`). Missing: the second hold, giants, lifting taller victims, throw techs.
@@ -106,7 +106,7 @@ nobody has compared the result with the running game yet.
   - Item condition flags (`m_flagsB0`, throw partner, camera focus) pass unconditionally.
   - **Item types that run:** animation (0x00), hitbox (0x01), movement (0x02), invulnerability (0x03), time scale (0x04), tracking (0x05), charge A (0x06), cancel windows (0x07), air flags (0x0c), throws (0x11) and homing (0x14) and vanish slicing (0x17) in the sim; projectiles (0x09, see 1.5) and aiming up or down (0x0e); camera (0x0a), effects (0x08) and auras (0x13) beside it. Of the type 0x0f functions, these: 0x00 and 0x22 (repeat while the button is held; 0x22 skips the rest of the part once it is up, `0x1400eeee0`), 0x02, 0x04 (ki per frame), 0x06, 0x07, 0x0b, 0x10 and 0x26 (the time of the fighter's shots, which their entries wait for: this is how a held beam goes on), 0x16 (stamina per frame), 0x17 (attacks do not turn after the fighter: side steps and vanishes), 0x1d (another action of the file follows once the listed shots of the skill are gone, unless a new action begins first: the kick of Punisher Shield), 0x21, 0x28 (hides the others), 0x31 (gives a percentage of full health over the item's frames, as in Quick Sleep), 0x37 (invincible), 0x44 (percent of full health), 0x48, 0x49 and 0x63. `toki-cpk functions CODE...` lists the ones a character uses.
   - Functions 0x1b (the power-up of the skill) and 0x4c (one by its number) start a buff, see 1.10.
-  - Goku and Vegeta also carry functions that do nothing here: 0x23 and 0x24 (darken the stage), 0x12 and 0x2b (let go of the target, lock on to the nearest), 0x29, 0x3f (Limit Burst), 0x41 (revive), 0x60 and 0x66 (events), and 0x51. Of these only 0x23 and 0x24 matter in a 1v1 today.
+  - Goku and Vegeta also carry functions that do nothing here: 0x23 and 0x24 (darken the stage), 0x12 and 0x2b (let go of the target, lock on to the nearest), 0x29, 0x3f (Limit Burst), 0x60 and 0x66 (events), and 0x51. Of these only 0x23 and 0x24 matter in a 1v1 today.
   - **Not run:** part invisibility (0x0d), the status flags (0x0e) that are not about shots or the target, all other functions, physics (0x12), 0x16, 0x18 and 0x1e. Types 0x10 (screen effects, 3.4) and 0x1b, which holds effects in place, run beside the sim (3.3).
 
 ### 1.3 Command & Input Routing (`XG::Game::Battle::Command`, `#BCM`)
@@ -141,7 +141,7 @@ nobody has compared the result with the running game yet.
   - The armour kinds that answer shots (0x16 to 0x18), blocking on its own (`MobStateUtil::GuardsByItself`), and throws to a point or to an ally (`CalcThrow` flags 0x1000 to 0x4000) are left out. So are the second hold of a grab and its variants for giants.
   - Sensor items and items that need a grabbed victim are not run; BAC type `0x03` invulnerability and super armor are active in `mob_action.rs` / `damage.rs`.
 - **Needs reimplementation & accuracy check:**
-  - Multi-hit intervals and throw techs.
+  - Throw techs.
   - Combo damage scaling curves.
 
 ### 1.5 Shot / Projectiles & Skills (`XG::Game::Battle::Shot::*`, `#BSA`)
@@ -165,7 +165,7 @@ nobody has compared the result with the running game yet.
   - Eight files name a next entry that they do not have. Such a change of entry is ignored, as in `Shot::Actor::vf06`.
 - **Stand-ins and gaps:**
   - 64 of the 5041 shots in 656 skills are in the file of another skill. It is not loaded, so nothing comes out.
-  - The engine's own list keeps one swing from hitting the same target twice; the game relies on the invincible time after a hit.
+  - A hitbox hits the same target again once the invincible time after its last hit is over, as in the game (`Hit::ResolveOverlaps`), except items with flag 0x2000 and against armour of the kinds 0x11 and 0x12. This is how God of Destruction's Roar holds its victim in a guard and drains its stamina. Not compared with footage.
   - Type 0x0e items turn the chest to the target (`crates/toki-sim/src/aim.rs`, from `Chara::LookWithBody`), and with it the arms and what starts at the hands. The neck and the head (`Chara::LookWithHead`) do not follow the target yet.
   - A box that something else hits counts as a capsule. Hardly any file has one.
   - Clashes depend on the exact tick and place, so not every pair of equal beams makes one. By these rules two Kamehamehas do at some distances, and a Kamehameha and a Galick Gun do not, because they lose five ticks apart. Not compared with the running game, and the order in which Havok reports several contacts of one tick is not known.
@@ -175,9 +175,15 @@ nobody has compared the result with the running game yet.
 - **Current state:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), and `demo.rs` runs what comes before and after the fight, with the step lengths and cameras of `DemoBegining` and `DemoResult`: the pose, "READY?" and "FIGHT!!!", then the freeze and the slow motion after the KO, the white fades, the fighters back in place and the verdict. The app then offers a rematch. Training mode has none of it; there the loser of a KO gets back up (1.8). Online battles end the same way, but nobody has controls after the last hit (`Ending::Online`). In training mode the opponent follows the CPU Status (1.8).
 - **Teams:** Battle > Offline has 1 vs 1, 2 vs 2 and 3 vs 3. The player is on the first team with one or two fighters that the computer plays, against the other team. A fight ends when everybody of a team is out at once. Only `teams_of` in `toki-app/src/lib.rs` says that there are two teams of the same size; `BattleWorld::new_battle` takes any list of teams. Online stays at two fighters (`toki_net::PLAYERS`).
   - Reviving (`BattleWorld::help_up`, `Mob::Func0EB3B0` at 0x1400eb3b0): an ally helps while it is locked on to the fallen fighter and within a squared distance of 5. Each one adds to the gauge. Numbers: 1.13.
-  - Not compared with footage: all of a battle with more than two fighters.
-  - Guesses: the character select asks for the player's own team first and then for the opponents; a fallen player can lock on to an ally and so watches the fight from there; whoever of the winning team is not out stands in the closing scene for one that is.
-  - Left out: assists, attacks of two fighters, skills and Super Souls that work on allies (1.13), and team orders.
+  - Flash Revive (state 0x50, `CanEnterFlashRevive` 0x1401187f0): guard and a light attack while locked on to a fallen ally, at any distance of the lock-on, with at least 31% of full health. Action 730 takes 30% (function 0x44) and fills the gauge at once (0x41, `Mob::Revive` 0x1400d4a20). The computer's fighters do not use it: none of their orders holds guard with a light attack, apart from one of Cell Max.
+  - Whoever stands beside the ally that it is locked on to holds out a hand over it (action 218, 0x140133910).
+  - Being out (`toki-sim/src/assist.rs`): the blow that knocks a fighter out takes its form and its lock-on (`Mob::vf61` 0x1400c4f30) and its ki, unless it gets up by itself as in training mode. That the ki goes is as Jerry described it and as in `orig/downed_and_revived.mkv`; the place in the game's code is not found.
+  - While a fighter is out and its team fights on, the skill palette shows without a button (page 3, texts `BHD_STR_03_000` to `_003`): the heavy attack and the light attack show the next and the previous ally, the jump button the fighter itself (`MainSystem::JobCamera`, 0x140152ad0; `toki-app/src/watching.rs`). Only the camera of that machine follows it.
+  - Assist (`Mob::Func0EBAD0` 0x1400ebad0, `GiveSupport` 0x1400e7500): with the ki blast button held and a standing ally locked on to, at any distance of the lock-on, the ally gets something in every frame. What and how much is in the `.psc` row of whoever assists (`+0x9c`): ki, stamina or health, or a factor for damage taken, damage dealt or speed for as long as it goes on. A press lasts 0.2 seconds. Effects 0x1d6 to 0x1db and 0x1e0 to 0x1e5 of `BTL_CMN` show on the two.
+  - The game lets a computer's fighter assist only if its orders press the ki blast button, and those for a fighter that is out (section 107 of `CMN.bai`) never do.
+  - Not compared with footage: all of a battle with more than two fighters, but for the palette of a fighter that is out.
+  - Guesses: the character select asks for the player's own team first and then for the opponents; the factor of an assist for damage dealt also counts for throws; whoever of the winning team is not out stands in the closing scene for one that is.
+  - Left out: the flash of a palette row when its button is pressed, attacks of two fighters, skills and Super Souls that work on allies (1.13), and team orders.
 - **Needs reimplementation & accuracy check:**
   - The battle timer, and the draw or win by time that it brings.
   - The results screen after the verdict (`RESULT.iggy`).
@@ -338,7 +344,7 @@ nobody has compared the result with the running game yet.
   - Target 6 is taken to be who the event was about, or else the locked target. The texts say "opponent" for it and "all enemies" for target 2.
   - Whether the lasting looks and the icon of an effect show on who it works on is not read; they do not show.
   - The time and strength that 41, 44 and 83 can have in their amounts are left out; only one soul (194) has them.
-  - Left: reviving an ally (32, soul 68), souls that only do something with allies (17, 487, 488, 824, 829 and a few more), Flash Revive (97) and Limit Burst, capsules, and rewards after the battle.
+  - Left: reviving an ally (32, soul 68), souls that only do something with allies (17, 487, 488, 824, 829 and a few more), type 97 (Flash Revive) and Limit Burst, capsules, and rewards after the battle.
   - Type 121 with no enemy left keeps what it gave last. Conditions 120 and 123 are likely 121 for supers and awoken skills, but nothing uses them.
   - All other conditions and kinds of effects. Of an effect whose kind is missing, the stats and the looks still work. The log names what is missing when a battle loads.
   - The chance that changes with each try (805) is not read.

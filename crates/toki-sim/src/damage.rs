@@ -157,7 +157,7 @@ pub struct DamageState {
     pub slow_rate: f32,
     /// Post-hit / Just Guard / wakeup invincibility frames remaining (`m_invincibleTime1e98`).
     pub invincible_frames: f32,
-    /// Frames elapsed since entering guard start (`m_sub1fd0.m_guardTime2f4`).
+    /// Frames that the guard button has been held (`m_sub1fd0.m_guardTime2f4`).
     /// `(0.0..=12.0]` while playing guard start (`0x36`/`0x39`) enables Just Guard.
     pub guard_time: f32,
     /// `Mob +0x54 & 0x10000`: attacker's current action landed an unblocked hit.
@@ -984,7 +984,7 @@ impl Fighter {
     }
 
     /// Ticks per-frame invincibility, damage timers (`Timer1e38(0..4)`) and the
-    /// guard-start timer (`m_guardTime2f4`). `Mob::vf37` leaves them all alone
+    /// guard button's timer (`m_guardTime2f4`). `Mob::vf37` leaves them all alone
     /// during hitstop: a launched victim hangs for as long as its hit says
     /// after the freeze, not during it.
     pub(crate) fn tick_combat_timers(&mut self) {
@@ -1018,11 +1018,11 @@ impl Fighter {
             self.damage.vanish_lock = (self.damage.vanish_lock - 1.0).max(0.0);
         }
 
-        // Track guard-start frames for Just Guard (`m_guardTime2f4`).
-        let share_act = self.mob_action.action_id() - self.mob_action.bac().share_base;
-        if self.state.id == MobStateId::Guard && matches!(share_act, 0x36 | 0x39) {
+        // By the button, whatever the fighter does: a guard that follows a hit
+        // while it is held is not a new one.
+        if self.command.is_guard_held() {
             self.damage.guard_time += 1.0;
-        } else if self.state.id != MobStateId::Guard {
+        } else {
             self.damage.guard_time = 0.0;
         }
     }
@@ -1347,7 +1347,8 @@ impl BattleWorld {
             None => (attacker.blow_attack(skill_slot), skill_rate),
         };
         // Some Super Souls take off more than there is.
-        (calc_damage(value, raw, victim.stats.defense) * rate).max(0.0)
+        let damage = calc_damage(value, raw, victim.stats.defense) * rate;
+        (damage * victim.assisted.defence).max(0.0)
     }
 
     fn apply_hit_to_victim(
@@ -1536,6 +1537,11 @@ impl BattleWorld {
         let guard_broken = next_state == Some(MobStateId::GuardBreak);
         let guarded = held_off && !armored;
 
+        // Such armour takes each hitbox of the action only once (`Mob::vf75`, flag 0x100).
+        if armored && matches!(invuln, Some(0x11 | 0x12)) && !hit.by_itself {
+            self.fighters[attacker_idx].mob_action.spend_hitboxes();
+        }
+
         // Hitstop & slow-motion (`Mob::vf75` & `Mob::vf76`).
         // A counter of kind 7 ends any instead, so that its answer comes at once.
         let stops = invuln != Some(invuln_type::COUNTER_NO_STOP);
@@ -1696,13 +1702,15 @@ impl Fighter {
 
     /// `Mob::vf28`: the attack value of a blow.
     pub(crate) fn blow_attack(&self, skill_slot: i32) -> f32 {
-        self.stats.attack_melee * self.rate_for(&self.stats.attack_scale, skill_slot)
+        let rate = self.rate_for(&self.stats.attack_scale, skill_slot);
+        self.stats.attack_melee * rate * self.assisted.attack
     }
 
     /// `Mob::vf29`: the attack value of a shot that starts now.
     pub(crate) fn shot_attack(&self) -> f32 {
         const KI_BLAST_SLOT: i32 = 7;
-        let (value, rates) = (self.stats.attack_ki, &self.stats.attack_scale);
+        let value = self.stats.attack_ki * self.assisted.attack;
+        let rates = &self.stats.attack_scale;
         if !matches!(self.state.id, MobStateId::Skill | MobStateId::LockSkill) {
             return value;
         }
@@ -1911,6 +1919,7 @@ pub(crate) mod tests {
             revive_health: 30.0,
             revive_energy: 1440.0,
             revive_speed: 3.0,
+            assist: None,
             stamina_break: 8.0,
             buff_time: 1.0,
         };
@@ -2323,6 +2332,24 @@ pub(crate) mod tests {
             attacker_broke,
             "Just Guard draining attacker's last 100 stamina should guard-break attacker"
         );
+    }
+
+    #[test]
+    fn a_button_held_since_before_the_guard_does_not_just_guard() {
+        let mut w = just_guard_world();
+        let start = w.fighters[1].mob_action.bac().share_base + 0x36;
+        for _ in 0..JUST_GUARD_WINDOW_FRAMES as u32 + 2 {
+            w.fighters[1].change_state(MobStateId::Damage);
+            w.step(&[PlayerInput::default(), held(btn::GUARD)]);
+        }
+        w.fighters[1].change_state(MobStateId::Fw);
+        w.fighters[1].change_state(MobStateId::Guard);
+        assert_eq!(w.fighters[1].mob_action.action_id(), start);
+        w.step(&[PlayerInput::default(), held(btn::GUARD)]);
+        assert!(w.fighters[1].damage.guard_time > JUST_GUARD_WINDOW_FRAMES);
+        w.step(&[PlayerInput::default(); 2]);
+        w.step(&[PlayerInput::default(); 2]);
+        assert_eq!(w.fighters[1].damage.guard_time, 0.0);
     }
 
     /// A fight in which the second fighter just guards what the first does.
