@@ -373,7 +373,7 @@ impl Search {
                     Refusal::Busy => Status::RoomBusy,
                 };
             }
-            ToClient::Matched(_) | ToClient::Rooms(_) => {}
+            ToClient::Matched(_) | ToClient::Rooms(_) | ToClient::OldRooms => {}
         }
     }
 

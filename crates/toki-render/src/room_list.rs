@@ -36,7 +36,8 @@ const BUTTONS: usize = 9;
 const TALL_BUTTONS: usize = 3;
 const MATCH: usize = 1;
 const TITLE: usize = 3;
-/// The icon of a match, after that of a quest.
+/// The icons of a quest and a match.
+const QUEST: usize = 0;
 const VERSUS: usize = 1;
 /// The movie's own window.
 const WINDOW_SHAPE: u16 = 97;
@@ -45,8 +46,9 @@ const WINDOW_SHAPE: u16 = 97;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomLine {
     pub host: String,
-    /// Such as "1 vs 1".
+    /// Such as "1 vs 1", or the title of a quest.
     pub rules: String,
+    pub is_quest: bool,
     /// Whom the host would like to meet.
     pub policy: String,
     /// A short note. The game has the battle time there.
@@ -129,7 +131,8 @@ impl RoomPanel {
             ] {
                 player.stop_at(&format!("{plate}.{part}"), MATCH);
             }
-            player.stop_at(&format!("{plate}.icon.icon"), VERSUS);
+            let icon = if room.is_quest { QUEST } else { VERSUS };
+            player.stop_at(&format!("{plate}.icon.icon"), icon);
             player.show(&format!("{plate}.icon._CMN_M_ante_root"), false);
             for (field, text) in [
                 ("ID", &room.host),

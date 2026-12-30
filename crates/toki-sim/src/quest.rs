@@ -501,8 +501,12 @@ impl Quest {
                 let f = world.fighters.get(fighter)?;
                 Some((f.health / f.max_health * 100.0) as i32)
             }
-            // GUESS for a player alone, who has nobody to be ahead of.
-            check::PLAYERS => Some(1),
+            // GUESS: whoever left before the end does not count.
+            check::PLAYERS => {
+                let own = world.fighters.get(fighter)?.team;
+                let is_ally = |f: &&Fighter| f.team == own && !f.is_away();
+                Some(world.fighters.iter().filter(is_ally).count() as i32)
+            }
             check::LEVELS_ABOVE => Some(0),
             _ => self.tallies.number(fighter, code),
         }

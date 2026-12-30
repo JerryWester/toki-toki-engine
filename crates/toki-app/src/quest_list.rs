@@ -15,8 +15,27 @@ use crate::archive::Archive;
 use crate::select::SelectNames;
 use crate::user_files::{self, Place};
 
-/// The numbers that the game shows, and the names of the files.
-pub const QUESTS: [(u16, &str); 2] = [(3, "TMQ_0101"), (184, "TMQ_4502")];
+/// The numbers that the game shows, the names of the files, and the titles.
+pub const QUESTS: [(u16, &str, &str); 2] = [
+    (3, "TMQ_0101", "World Tournament Tag Team"),
+    (184, "TMQ_4502", "The Invincible Duo"),
+];
+/// Players that each of these has places for.
+pub const SEATS: usize = 3;
+
+/// The name of the files of the quest with this number.
+pub fn file_name(number: u16) -> Option<&'static str> {
+    let quest = QUESTS.iter().find(|quest| quest.0 == number);
+    quest.map(|quest| quest.1)
+}
+
+/// Such as "PQ3. World Tournament Tag Team".
+pub fn full_title(number: u16) -> String {
+    match QUESTS.iter().find(|quest| quest.0 == number) {
+        Some((_, _, title)) => format!("PQ{number}. {title}"),
+        None => format!("PQ{number}"),
+    }
+}
 
 const TITLES_PATH: &str = "data/msg/qe_title_en.msg";
 
@@ -35,7 +54,7 @@ pub fn read_cards(
     let table = QuestTable::parse(&read(cpk, &path)?).map_err(|e| format!("{path}: {e}"))?;
     let texts = read(texts, TITLES_PATH)?;
     let texts = MsgFile::parse(&texts).map_err(|e| format!("{TITLES_PATH}: {e}"))?;
-    let cards = QUESTS.map(|(number, name)| {
+    let cards = QUESTS.map(|(number, name, _)| {
         let failed = |e: toki_formats::FormatError| format!("{name}: {e}");
         let quest = table
             .quest(name)

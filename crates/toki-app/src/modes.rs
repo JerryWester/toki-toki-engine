@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use toki_audio::battle::MenuSound;
-use toki_net::{Leavers, RoomSettings, Rules, StageSelection};
+use toki_net::{Leavers, RoomSettings, Rules, Sought, StageSelection};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, Options, Pushed, Row, Target, Value};
 use toki_render::quest_menu::{PAGES, QuestCard, QuestPage};
@@ -20,7 +20,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
-use crate::quest_list::BestRanks;
+use crate::quest_list::{self, BestRanks, SEATS};
 use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, read_code, teams_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,11 @@ enum Page {
     Quests,
     QuestsOffline,
     ParallelQuests,
+    QuestsOnline,
+    /// The same list, for a room.
+    RoomQuest,
+    CreateQuestRoom,
+    SearchQuestRooms,
 }
 
 /// What a row does when it is confirmed.
@@ -71,8 +76,12 @@ enum Action {
     Leavers,
     Reserved,
     Password,
+    /// The quest of a room, and how many can take it on.
+    RoomQuest,
+    Players,
     CreateRoom,
     /// What rooms are searched for.
+    WantedQuest,
     WantedRules,
     WantedPolicy,
     WantedUnrestricted,
@@ -328,11 +337,103 @@ const DIRECT: [Line; 3] = [
     ),
 ];
 
-const QUESTS: [Line; 1] = [line(
-    "Offline",
-    "Play quests on your own.",
-    Action::Open(Page::QuestsOffline),
-)];
+const QUESTS: [Line; 2] = [
+    line(
+        "Offline",
+        "Play quests on your own.",
+        Action::Open(Page::QuestsOffline),
+    ),
+    line(
+        "Online",
+        "Play quests together with others, over the internet or the local network.",
+        Action::Open(Page::QuestsOnline),
+    ),
+];
+
+const QUESTS_ONLINE: [Line; 2] = [
+    line(
+        "Create Room",
+        "Choose a parallel quest, and create a room for up to three players.",
+        Action::Open(Page::RoomQuest),
+    ),
+    line(
+        "Search Rooms",
+        "Find a room for a quest, or enter the one that you have an invite code for.",
+        Action::Open(Page::SearchQuestRooms),
+    ),
+];
+
+const CREATE_QUEST_ROOM: [Line; 8] = [
+    line("Quest", "What you take on together.", Action::RoomQuest),
+    line(
+        "Players",
+        "How many can take part, with you. Places that nobody takes stay empty.",
+        Action::Players,
+    ),
+    line(
+        "Gameplay Policy",
+        "Tells others what kind of players you would like to meet.",
+        Action::Policy,
+    ),
+    line(
+        "Created Characters",
+        "Unrestricted ones keep skills and Super Souls that the game gives only to the cast.",
+        Action::Unrestricted,
+    ),
+    line(
+        "Disconnected Fighters",
+        "If a player leaves during the quest, the fighter goes too, or a CPU takes over.",
+        Action::Leavers,
+    ),
+    line(
+        "Invite-Only Places",
+        "Kept for players with your invite code. The room shows it once it is open.",
+        Action::Reserved,
+    ),
+    line(
+        "Password",
+        "Only who has it, or your invite code, finds the room. Leave it empty for everybody.",
+        Action::Password,
+    ),
+    line(
+        "Create Room",
+        "Open the room. Your name in it is under Online Settings, in the options.",
+        Action::CreateRoom,
+    ),
+];
+
+const SEARCH_QUEST_ROOMS: [Line; 6] = [
+    line(
+        "Quest",
+        "Only list rooms for this quest.",
+        Action::WantedQuest,
+    ),
+    line(
+        "Gameplay Policy",
+        "Only list rooms with this policy.",
+        Action::WantedPolicy,
+    ),
+    line(
+        "Created Characters",
+        "Only list rooms where they can have everything, or only those where they can't.",
+        Action::WantedUnrestricted,
+    ),
+    line(
+        "Password",
+        "Finds rooms with this password. Leave it empty for rooms that are open to everybody.",
+        Action::WantedPassword,
+    ),
+    line(
+        "Invite Code",
+        "Finds the room of whoever gave you this code, and no other one.",
+        Action::Code,
+    ),
+    line(
+        "Search",
+        "Show the rooms that match your conditions.",
+        Action::SearchRooms,
+    ),
+];
 
 const QUESTS_OFFLINE: [Line; 1] = [line(
     "Parallel Quests",
@@ -372,7 +473,10 @@ impl Page {
             Self::SearchRooms => &SEARCH_ROOMS,
             Self::Quests => &QUESTS,
             Self::QuestsOffline => &QUESTS_OFFLINE,
-            Self::ParallelQuests => &PARALLEL_QUESTS,
+            Self::ParallelQuests | Self::RoomQuest => &PARALLEL_QUESTS,
+            Self::QuestsOnline => &QUESTS_ONLINE,
+            Self::CreateQuestRoom => &CREATE_QUEST_ROOM,
+            Self::SearchQuestRooms => &SEARCH_QUEST_ROOMS,
         }
     }
 
@@ -389,8 +493,24 @@ impl Page {
             Self::SearchRooms => "Search Conditions",
             Self::Quests => "Quests",
             Self::QuestsOffline => "Offline",
-            Self::ParallelQuests => "Parallel Quests",
+            Self::ParallelQuests | Self::RoomQuest => "Parallel Quests",
+            Self::QuestsOnline => "Online",
+            Self::CreateQuestRoom => "Create Quest Room",
+            Self::SearchQuestRooms => "Search Quest Rooms",
         }
+    }
+
+    fn is_of_quests(self) -> bool {
+        matches!(
+            self,
+            Self::Quests
+                | Self::QuestsOffline
+                | Self::ParallelQuests
+                | Self::QuestsOnline
+                | Self::RoomQuest
+                | Self::CreateQuestRoom
+                | Self::SearchQuestRooms
+        )
     }
 }
 
@@ -429,6 +549,18 @@ fn next_of<T: Copy + PartialEq>(all: &[T], now: T, by: i32) -> T {
     all[(at as i32 + by).rem_euclid(all.len() as i32) as usize]
 }
 
+/// A room for a quest, with all the places that there are.
+fn quest_plan() -> Plan {
+    Plan {
+        settings: RoomSettings {
+            quest: Some(quest_list::QUESTS[0].0),
+            teams: [SEATS as u8, 0, 0, 0, 0, 0],
+            ..RoomSettings::default()
+        },
+        ..Plan::default()
+    }
+}
+
 /// The mode select, with the last choices.
 #[derive(Debug, Clone)]
 pub struct ModeMenu {
@@ -449,12 +581,13 @@ pub struct ModeMenu {
     player: usize,
     address: String,
     is_typing: bool,
-    /// The player's own room, and what other rooms are searched for.
-    plan: Plan,
+    /// The player's own room for battles and for quests, and what other rooms
+    /// are searched for.
+    plans: [Plan; 2],
     /// The place of its rules in [`RULES`], and the teams for the last of them.
     rules: usize,
     room_teams: Vec<usize>,
-    conditions: Conditions,
+    conditions: [Conditions; 2],
     /// The arrow beside a value that was pushed last.
     pushed: Option<Pushed>,
     /// Why it can't connect, until the next press.
@@ -476,10 +609,13 @@ impl ModeMenu {
             player: 0,
             address: String::new(),
             is_typing: false,
-            plan: Plan::default(),
+            plans: [Plan::default(), quest_plan()],
             rules: 0,
             room_teams: vec![2, 1],
-            conditions: Conditions::default(),
+            conditions: [Sought::Battles, Sought::AnyQuest].map(|sought| Conditions {
+                sought,
+                ..Conditions::default()
+            }),
             pushed: None,
             problem: None,
             sounds: Vec::new(),
@@ -493,7 +629,25 @@ impl ModeMenu {
 
     /// Whether the game's list of quests is open.
     fn has_quest_list(&self) -> bool {
-        self.page == Page::ParallelQuests && self.quests.len() == PARALLEL_QUESTS.len()
+        matches!(self.page, Page::ParallelQuests | Page::RoomQuest)
+            && self.quests.len() == PARALLEL_QUESTS.len()
+    }
+
+    /// The room that the page is about.
+    fn plan(&self) -> &Plan {
+        &self.plans[usize::from(self.page.is_of_quests())]
+    }
+
+    fn plan_mut(&mut self) -> &mut Plan {
+        &mut self.plans[usize::from(self.page.is_of_quests())]
+    }
+
+    fn conditions(&self) -> &Conditions {
+        &self.conditions[usize::from(self.page.is_of_quests())]
+    }
+
+    fn conditions_mut(&mut self) -> &mut Conditions {
+        &mut self.conditions[usize::from(self.page.is_of_quests())]
     }
 
     fn quest_page(&self) -> QuestPage {
@@ -547,12 +701,15 @@ impl ModeMenu {
             Rules::Triple => &[3, 3],
             Rules::Custom => &self.room_teams,
         };
-        let settings = &mut self.plan.settings;
+        let settings = &mut self.plans[0].settings;
         settings.teams = Default::default();
         for (team, &size) in settings.teams.iter_mut().zip(sizes) {
             *team = size as u8;
         }
-        settings.reserved = settings.reserved.min(guests(settings));
+        for plan in &mut self.plans {
+            let settings = &mut plan.settings;
+            settings.reserved = settings.reserved.min(guests(settings));
+        }
     }
 
     fn line(&self) -> &'static Line {
@@ -564,15 +721,15 @@ impl ModeMenu {
     fn typed(&mut self) -> Option<(&mut String, Of)> {
         match self.line().action {
             Action::Address => Some((&mut self.address, Of::Player)),
-            Action::Password => Some((&mut self.plan.password, Of::Name)),
-            Action::WantedPassword => Some((&mut self.conditions.password, Of::Name)),
-            Action::Code => Some((&mut self.conditions.code, Of::Code)),
+            Action::Password => Some((&mut self.plan_mut().password, Of::Name)),
+            Action::WantedPassword => Some((&mut self.conditions_mut().password, Of::Name)),
+            Action::Code => Some((&mut self.conditions_mut().code, Of::Code)),
             _ => None,
         }
     }
 
     fn value(&self, action: Action) -> Value {
-        let settings = &self.plan.settings;
+        let settings = &self.plan().settings;
         let unrestricted = |is_on: bool| match is_on {
             true => "Unrestricted",
             false => "Restricted",
@@ -598,21 +755,38 @@ impl ModeMenu {
                 Leavers::Cpu => "CPU".into(),
             }),
             Action::Reserved => Value::Choice(settings.reserved.to_string().into()),
-            Action::Password => Value::Text(typed(&self.plan.password)),
+            Action::Password => Value::Text(typed(&self.plan().password)),
+            Action::RoomQuest => Value::Choice(
+                settings
+                    .quest
+                    .map_or_else(String::new, quest_list::full_title)
+                    .into(),
+            ),
+            Action::Players => Value::Choice(settings.places().to_string().into()),
+            Action::WantedQuest => Value::Choice(match self.conditions().sought {
+                Sought::Quest(number) => quest_list::full_title(number).into(),
+                _ => "All".into(),
+            }),
             Action::WantedRules => {
                 let name = |rules| RULES.iter().find(|(r, _)| *r == rules).map(|r| r.1);
-                Value::Choice(self.conditions.rules.and_then(name).unwrap_or("All").into())
+                Value::Choice(
+                    self.conditions()
+                        .rules
+                        .and_then(name)
+                        .unwrap_or("All")
+                        .into(),
+                )
             }
             Action::WantedPolicy => {
-                let wanted = self.conditions.policy;
+                let wanted = self.conditions().policy;
                 Value::Choice(wanted.map_or("All", |i| POLICIES[usize::from(i)]).into())
             }
             Action::WantedUnrestricted => {
-                let wanted = self.conditions.is_unrestricted;
+                let wanted = self.conditions().is_unrestricted;
                 Value::Choice(wanted.map_or("All", unrestricted).into())
             }
-            Action::Code => Value::Text(typed(&self.conditions.code)),
-            Action::WantedPassword => Value::Text(typed(&self.conditions.password)),
+            Action::Code => Value::Text(typed(&self.conditions().code)),
+            Action::WantedPassword => Value::Text(typed(&self.conditions().password)),
             Action::Player => Value::Choice(["1", "2"][self.player].into()),
             Action::TeamCount => Value::Choice(self.sizes().len().to_string().into()),
             Action::TeamSize(team) => Value::Choice(self.sizes()[team].to_string().into()),
@@ -631,8 +805,8 @@ impl ModeMenu {
             (Page::Modes, Action::Create) => Emblem::KanjiMartial,
             (Page::Modes, Action::Options) => Emblem::VoteBox,
             (Page::Modes, Action::CloseGame) => Emblem::TeleportArrow,
-            (Page::Modes, Action::Open(Page::Quests))
-            | (Page::Quests | Page::QuestsOffline | Page::ParallelQuests, _) => Emblem::Scroll,
+            (Page::Modes, Action::Open(Page::Quests)) => Emblem::Scroll,
+            (page, _) if page.is_of_quests() => Emblem::Scroll,
             // Battle, and the pages behind it.
             _ => Emblem::Versus,
         }
@@ -662,9 +836,13 @@ impl ModeMenu {
             kind: match self.page {
                 _ if has_quests => Kind::Quests,
                 // The names of quests need the longer rows.
-                Page::Direct | Page::CreateRoom | Page::SearchRooms | Page::ParallelQuests => {
-                    Kind::Values
-                }
+                Page::Direct
+                | Page::CreateRoom
+                | Page::SearchRooms
+                | Page::ParallelQuests
+                | Page::RoomQuest
+                | Page::CreateQuestRoom
+                | Page::SearchQuestRooms => Kind::Values,
                 Page::Teams | Page::RoomTeams => Kind::Teams,
                 _ => Kind::Pages,
             },
@@ -702,7 +880,7 @@ impl ModeMenu {
                     is_ready: false,
                     is_you: true,
                 };
-                rooms::members(self.plan.settings, vec![Some(you)])
+                rooms::members(self.plan().settings, vec![Some(you)])
             }),
         }
     }
@@ -833,8 +1011,9 @@ impl ModeMenu {
                 true
             }
             Action::Policy => {
-                let policy = i32::from(self.plan.settings.policy) + by;
-                self.plan.settings.policy = policy.rem_euclid(POLICIES.len() as i32) as u8;
+                let settings = &mut self.plan_mut().settings;
+                let policy = i32::from(settings.policy) + by;
+                settings.policy = policy.rem_euclid(POLICIES.len() as i32) as u8;
                 true
             }
             Action::Rules => {
@@ -843,7 +1022,7 @@ impl ModeMenu {
                 true
             }
             Action::Stage => {
-                let stage = &mut self.plan.settings.stage;
+                let stage = &mut self.plan_mut().settings.stage;
                 *stage = match stage {
                     StageSelection::HostPick => StageSelection::Random,
                     StageSelection::Random => StageSelection::HostPick,
@@ -851,11 +1030,11 @@ impl ModeMenu {
                 true
             }
             Action::Unrestricted => {
-                self.plan.settings.is_unrestricted ^= true;
+                self.plan_mut().settings.is_unrestricted ^= true;
                 true
             }
             Action::Leavers => {
-                let leavers = &mut self.plan.settings.leavers;
+                let leavers = &mut self.plan_mut().settings.leavers;
                 *leavers = match leavers {
                     Leavers::Remove => Leavers::Cpu,
                     Leavers::Cpu => Leavers::Remove,
@@ -863,22 +1042,44 @@ impl ModeMenu {
                 true
             }
             Action::Reserved => {
-                let settings = &mut self.plan.settings;
+                let settings = &mut self.plan_mut().settings;
                 let next = i32::from(settings.reserved) + by;
                 settings.reserved = next.rem_euclid(i32::from(guests(settings)) + 1) as u8;
+                true
+            }
+            Action::RoomQuest => {
+                let all = quest_list::QUESTS.map(|quest| Some(quest.0));
+                let settings = &mut self.plan_mut().settings;
+                settings.quest = next_of(&all, settings.quest, by);
+                true
+            }
+            Action::Players => {
+                // Nobody opens a room to stay alone.
+                let all: Vec<_> = (2..=SEATS as u8).collect();
+                let settings = &mut self.plan_mut().settings;
+                settings.teams[0] = next_of(&all, settings.teams[0], by);
+                true
+            }
+            Action::WantedQuest => {
+                let all = quest_list::QUESTS.map(|quest| Sought::Quest(quest.0));
+                let all = [&[Sought::AnyQuest][..], &all].concat();
+                let conditions = self.conditions_mut();
+                conditions.sought = next_of(&all, conditions.sought, by);
                 true
             }
             Action::WantedRules => {
                 let all = RULES.map(|(rules, _)| Some(rules));
                 let all = [&[None][..], &all].concat();
-                self.conditions.rules = next_of(&all, self.conditions.rules, by);
+                let conditions = self.conditions_mut();
+                conditions.rules = next_of(&all, conditions.rules, by);
                 true
             }
             Action::WantedPolicy => {
                 // The first one is for all.
                 let count = POLICIES.len() as i32 + 1;
-                let policy = self.conditions.policy.map_or(0, |i| i32::from(i) + 1) + by;
-                self.conditions.policy = match policy.rem_euclid(count) {
+                let conditions = self.conditions_mut();
+                let policy = conditions.policy.map_or(0, |i| i32::from(i) + 1) + by;
+                conditions.policy = match policy.rem_euclid(count) {
                     0 => None,
                     i => Some(i as u8 - 1),
                 };
@@ -886,8 +1087,8 @@ impl ModeMenu {
             }
             Action::WantedUnrestricted => {
                 let all = [None, Some(false), Some(true)];
-                self.conditions.is_unrestricted =
-                    next_of(&all, self.conditions.is_unrestricted, by);
+                let conditions = self.conditions_mut();
+                conditions.is_unrestricted = next_of(&all, conditions.is_unrestricted, by);
                 true
             }
             _ => false,
@@ -959,18 +1160,21 @@ impl ModeMenu {
             | Action::Unrestricted
             | Action::Leavers
             | Action::Reserved
+            | Action::RoomQuest
+            | Action::Players
+            | Action::WantedQuest
             | Action::WantedRules
             | Action::WantedPolicy
             | Action::WantedUnrestricted => {
                 self.change(1);
                 return None;
             }
-            Action::CreateRoom => Some(Choice::CreateRoom(self.plan.clone())),
+            Action::CreateRoom => Some(Choice::CreateRoom(self.plan().clone())),
             Action::SearchRooms if !self.has_good_code() => {
                 self.problem = Some(BAD_CODE);
                 return None;
             }
-            Action::SearchRooms => Some(Choice::SearchRooms(self.conditions.clone())),
+            Action::SearchRooms => Some(Choice::SearchRooms(self.conditions().clone())),
             Action::Address | Action::Password | Action::WantedPassword | Action::Code => {
                 self.is_typing = true;
                 None
@@ -980,6 +1184,14 @@ impl ModeMenu {
             Action::Training => Some(Choice::Training),
             Action::Battle(size) => Some(Choice::Battle(vec![size; 2])),
             Action::TeamBattle => Some(Choice::Battle(self.teams.clone())),
+            Action::Quest(_) if self.page == Page::RoomQuest => {
+                let number = quest_list::QUESTS.get(self.selected).map(|quest| quest.0);
+                self.plan_mut().settings.quest = number;
+                self.before.push((self.page, self.selected));
+                (self.page, self.selected) = (Page::CreateQuestRoom, 0);
+                self.pushed = None;
+                None
+            }
             Action::Quest(name) => Some(Choice::Quest(name)),
             Action::Create => Some(Choice::Create),
             Action::Options => Some(Choice::Options),
@@ -991,7 +1203,7 @@ impl ModeMenu {
 
     /// Whether the invite code is empty or can be one.
     fn has_good_code(&self) -> bool {
-        let code = &self.conditions.code;
+        let code = &self.conditions().code;
         code.is_empty() || read_code(code).is_some()
     }
 
@@ -1253,7 +1465,7 @@ mod tests {
     #[test]
     fn the_quests_are_those_with_cards() {
         let names = PARALLEL_QUESTS.iter().map(|line| line.action);
-        let wanted = crate::quest_list::QUESTS.map(|(_, name)| Action::Quest(name));
+        let wanted = crate::quest_list::QUESTS.map(|(_, name, _)| Action::Quest(name));
         assert!(names.eq(wanted));
     }
 
@@ -1351,13 +1563,14 @@ mod tests {
             is_unrestricted: true,
             leavers: Leavers::Cpu,
             reserved: 4,
+            quest: None,
         };
         assert_eq!((plan.settings, &*plan.password), (wanted, "Capsule 1"));
         // A smaller room has fewer places to keep.
         menu.selected = 0;
         tap(&mut menu, KeyCode::KeyD);
-        assert_eq!(menu.plan.settings.sizes().collect::<Vec<_>>(), [1, 1]);
-        assert_eq!(menu.plan.settings.reserved, 1);
+        assert_eq!(menu.plans[0].settings.sizes().collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(menu.plans[0].settings.reserved, 1);
 
         // The search has its own choices.
         tap(&mut menu, KeyCode::Escape);
@@ -1369,17 +1582,17 @@ mod tests {
         assert_eq!(choice, Some(Choice::SearchRooms(Conditions::default())));
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::KeyA);
-        assert_eq!(menu.conditions.rules, Some(Rules::Custom));
+        assert_eq!(menu.conditions[0].rules, Some(Rules::Custom));
         tap(&mut menu, KeyCode::KeyS);
         for _ in 0..POLICIES.len() {
             tap(&mut menu, KeyCode::KeyD);
         }
-        assert_eq!(menu.conditions.policy, Some(6));
+        assert_eq!(menu.conditions[0].policy, Some(6));
         tap(&mut menu, KeyCode::KeyD);
-        assert_eq!(menu.conditions.policy, None);
+        assert_eq!(menu.conditions[0].policy, None);
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::KeyD);
-        assert_eq!(menu.conditions.is_unrestricted, Some(false));
+        assert_eq!(menu.conditions[0].is_unrestricted, Some(false));
 
         // A code that was not typed to its end is explained.
         for key in [KeyCode::KeyS, KeyCode::KeyS, KeyCode::Enter] {
@@ -1399,6 +1612,78 @@ mod tests {
             panic!("no search");
         };
         assert_eq!(conditions.code, "K7M2QX");
+    }
+
+    /// Quests, Online.
+    fn quests_online() -> ModeMenu {
+        let mut menu = ModeMenu::new(Vec::new());
+        for key in [
+            KeyCode::KeyS,
+            KeyCode::KeyS,
+            KeyCode::Enter,
+            KeyCode::KeyS,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(tap(&mut menu, key), None);
+        }
+        assert_eq!(menu.page, Page::QuestsOnline);
+        menu
+    }
+
+    #[test]
+    fn a_quest_room_begins_with_the_list_of_quests() {
+        let mut menu = quests_online();
+        for key in [KeyCode::Enter, KeyCode::KeyS, KeyCode::Enter] {
+            assert_eq!(tap(&mut menu, key), None);
+        }
+        assert_eq!(menu.page, Page::CreateQuestRoom);
+        let value = |menu: &ModeMenu, row: usize| menu.options().rows[row].value.clone();
+        let title = "PQ184. The Invincible Duo";
+        assert_eq!(value(&menu, 0), Value::Choice(title.into()));
+        assert_eq!(value(&menu, 1), Value::Choice("3".into()));
+        // Two places are kept at first, but a room for two has only one.
+        menu.selected = 5;
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(value(&menu, 5), Value::Choice("2".into()));
+        menu.selected = 1;
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(value(&menu, 1), Value::Choice("2".into()));
+        assert_eq!(value(&menu, 5), Value::Choice("1".into()));
+        menu.selected = 7;
+        let Some(Choice::CreateRoom(plan)) = tap(&mut menu, KeyCode::Enter) else {
+            panic!("no room");
+        };
+        let wanted = RoomSettings {
+            quest: Some(184),
+            teams: [2, 0, 0, 0, 0, 0],
+            reserved: 1,
+            ..RoomSettings::default()
+        };
+        assert_eq!(plan.settings, wanted);
+        assert!(plan.settings.is_sound());
+        // The room for battles stays what it was.
+        assert_eq!(menu.plans[0], Plan::default());
+    }
+
+    #[test]
+    fn a_search_finds_either_quests_or_battles() {
+        let mut menu = quests_online();
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(menu.page, Page::SearchQuestRooms);
+        for sought in [Sought::AnyQuest, Sought::Quest(3), Sought::Quest(184)] {
+            menu.selected = 5;
+            let Some(Choice::SearchRooms(conditions)) = tap(&mut menu, KeyCode::Enter) else {
+                panic!("no search");
+            };
+            assert_eq!(conditions.sought, sought);
+            menu.selected = 0;
+            tap(&mut menu, KeyCode::KeyD);
+        }
+        assert_eq!(menu.conditions[1].sought, Sought::AnyQuest);
+        // What was typed for a battle is not for a quest.
+        menu.conditions[0].code = "K7M2QX".to_owned();
+        assert_eq!(menu.conditions().code, "");
     }
 
     #[test]
@@ -1489,6 +1774,10 @@ mod tests {
             Page::CreateRoom,
             Page::RoomTeams,
             Page::SearchRooms,
+            Page::Quests,
+            Page::ParallelQuests,
+            Page::CreateQuestRoom,
+            Page::SearchQuestRooms,
         ];
         for (i, page) in pages.into_iter().enumerate() {
             // Pages with the same name would not move out of each other's way.

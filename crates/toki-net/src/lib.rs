@@ -64,7 +64,7 @@ pub use setup::{Controls, MatchSetup, SetupError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use toki_matchmaker::{
     Filter, LONGEST_NAME, Leavers, ListedRoom, MOST_PLACES, Pass, ROOMS_PER_PAGE, Refusal, Room,
-    RoomList, RoomSettings, Rules, StageSelection, is_name,
+    RoomList, RoomSettings, Rules, Sought, StageSelection, is_name,
 };
 pub use transport::Transport;
 #[cfg(not(target_arch = "wasm32"))]

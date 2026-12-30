@@ -203,7 +203,8 @@ impl RoomLobby {
             seed: agreed_seed(&shares),
             player: self.ours.player,
             controls,
-            ending: Some(Ending::Online),
+            // A quest has its own beginning and end.
+            ending: world.quest.is_none().then_some(Ending::Online),
             ai: vec![None; self.room.players],
             fighters: None,
             teams: team_sizes(world),

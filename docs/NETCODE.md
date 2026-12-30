@@ -77,6 +77,10 @@ say so (`PlayerInput::departed`), so all machines remove the fighter or hand it 
 computer in the same tick, and a replay has it too. If the host is gone, a guest
 fights on only if nobody else is left.
 
+A quest is one of these battles with all players in one team. Its scripts, clock and
+enemies are part of `BattleWorld`, so they roll back like everything else, and only
+the players' inputs are sent.
+
 The camera yaw is part of the input only because the stick is relative to it.
 The session drops it while the stick is neutral, or a turning camera would make
 every prediction wrong.

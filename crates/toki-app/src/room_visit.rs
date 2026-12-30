@@ -13,6 +13,7 @@ use winit::event::MouseButton;
 use crate::controls::ControlSettings;
 use crate::online::Online;
 use crate::pause::Press;
+use crate::quest_list::{self, SEATS};
 use crate::quick_match::{
     Event, NOT_LOADED, NOT_OPENED, THEIRS_NOT_ALLOWED, build, chosen, fighters, not_allowed,
     notice, waiting, waiting_text,
@@ -132,6 +133,11 @@ impl RoomVisit {
     /// Whether created characters may have what only the cast has.
     pub fn is_unrestricted(&self) -> bool {
         self.settings.is_unrestricted
+    }
+
+    /// The quest of the room, by the name of its files.
+    pub fn quest(&self) -> Option<&'static str> {
+        self.settings.quest.and_then(quest_list::file_name)
     }
 
     /// Whether the character select asks for a stage too.
@@ -275,6 +281,9 @@ impl RoomVisit {
     fn begin(&mut self, selected: Box<Selected>) -> Event {
         let rules = self.rules.as_deref();
         let all = fighters(&selected.chosen, rules, self.is_unrestricted());
+        if self.settings.quest.is_some() && (self.quest().is_none() || all.len() > SEATS) {
+            return self.leave_because_not_loaded();
+        }
         let is_out = |fighter: &Option<_>| fighter.is_none();
         if let Some(player) = all.iter().position(is_out) {
             self.notice = Some(THEIRS_NOT_ALLOWED);
@@ -393,10 +402,13 @@ impl RoomVisit {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use toki_net::{Filter, Leavers, RoomSearch, StageSelection};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use toki_net::{Filter, Leavers, RoomSearch, RoomTransport, Sought, StageSelection};
     use toki_sim::demo::INTRO_TICKS;
     use toki_sim::scenario::ScriptedInputs;
-    use toki_sim::{BattleWorld, Simulation};
+    use toki_sim::{BattleWorld, EmRandom, Simulation};
 
     use super::*;
     use crate::rooms::Plan;
@@ -537,7 +549,12 @@ mod tests {
             key: 0,
             code: host.code.unwrap(),
         };
+        let sought = match settings.quest {
+            Some(_) => Sought::AnyQuest,
+            None => Sought::Battles,
+        };
         let filter = Filter {
+            sought,
             pass,
             ..Filter::default()
         };
@@ -628,6 +645,39 @@ mod tests {
         assert!(guest.visit.is_closed());
     }
 
+    /// The enemies come from the quest's files, which this test does without.
+    #[test]
+    fn three_take_on_a_quest_together() {
+        let mut games = three(RoomSettings {
+            quest: Some(3),
+            teams: [3, 0, 0, 0, 0, 0],
+            ..RoomSettings::default()
+        });
+        for game in games.0.iter().flatten() {
+            assert_eq!(game.visit.quest(), Some("TMQ_0101"));
+        }
+        // It has a stage of its own.
+        assert_eq!(games.fight(), [false; 3]);
+        for i in 0..3 {
+            let battle = games.battle(i);
+            assert_eq!((battle.teams.len(), battle.fighters.len()), (1, 3));
+        }
+        let players = games.0.iter().flatten().map(|g| g.player);
+        assert_eq!(players.collect::<Vec<_>>(), [0, 1, 2]);
+        games.2 = 60;
+        games.run(|games| games.iter().all(|g| g.ticks == 60));
+        // All go back, and take it on once more without the third.
+        games.each(Game::go_back);
+        games.run(|games| games.iter().all(|g| g.visit.is_in_room()));
+        games.0[2] = None;
+        games.run(|games| {
+            let rooms = games.iter().filter_map(|g| g.visit.state().room);
+            rooms.filter(|room| room.count() == 2).count() == 2
+        });
+        assert_eq!(games.fight(), [false; 2]);
+        assert_eq!(games.battle(1).teams, [2]);
+    }
+
     #[test]
     fn with_a_random_stage_everybody_picks_one() {
         let mut games = three(RoomSettings {
@@ -677,6 +727,163 @@ mod tests {
         assert_eq!(visit.notice, Some(entering_text(Status::RoomGone)));
         assert_eq!(visit.close_window(), Some(Event::Lobby));
         assert!(visit.is_closed() && visit.window().is_none());
+    }
+
+    type Packets = Vec<(u32, usize, usize, Vec<u8>)>;
+
+    /// One end of a line that loses every sixth packet and delays the others.
+    struct Lossy {
+        own: usize,
+        air: Rc<RefCell<Packets>>,
+        rng: EmRandom,
+    }
+
+    impl RoomTransport for Lossy {
+        fn send(&mut self, to: usize, packet: &[u8]) {
+            if !self.rng.next_u32().is_multiple_of(6) {
+                let late = 1 + self.rng.next_u32() % 4;
+                let packet = (late, self.own, to, packet.to_vec());
+                self.air.borrow_mut().push(packet);
+            }
+        }
+
+        fn receive(&mut self) -> Vec<(usize, Vec<u8>)> {
+            let mut arrived = Vec::new();
+            self.air
+                .borrow_mut()
+                .retain_mut(|(late, from, to, packet)| {
+                    if *to != self.own {
+                        return true;
+                    }
+                    *late -= 1;
+                    if *late == 0 {
+                        arrived.push((*from, std::mem::take(packet)));
+                    }
+                    *late > 0
+                });
+            arrived
+        }
+    }
+
+    /// Three machines play a quest with the real game files and see the same,
+    /// although packets get lost and one of the players leaves. Run it with
+    /// `TOKI_CPK` and `--ignored`. `TOKI_QUEST` can name another quest,
+    /// `TOKI_TICKS` say how long it goes, and `TOKI_HEALTH` which share of
+    /// their health the enemies begin with.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn a_quest_is_the_same_for_all_with_the_real_files() {
+        use crate::{set_up_battle, stage_loader};
+        use toki_net::{Event, Progress, RoomLobby, RoomMatch, SessionConfig};
+        use toki_sim::Departure;
+
+        const PLAYERS: usize = 3;
+        let env = |name: &str| std::env::var(name).ok();
+        let cpk = env("TOKI_CPK").expect("TOKI_CPK names data.cpk");
+        let quest = env("TOKI_QUEST").unwrap_or_else(|| "TMQ_0101".to_owned());
+        let ticks: usize = env("TOKI_TICKS").map_or(2400, |t| t.parse().unwrap());
+        let health: f32 = env("TOKI_HEALTH").map_or(1.0, |h| h.parse().unwrap());
+        let fighters = ["GOK", "VGT", "PIC"].map(|code| Fighter::new(code, 0));
+        let bundle = stage_loader::load_battle_from_cpk(
+            cpk.as_ref(),
+            "BFten",
+            &fighters,
+            vec![PLAYERS],
+            None,
+            Some(&quest),
+        )
+        .unwrap();
+        let load = |player: usize| {
+            let mut world = BattleWorld::new_battle(&bundle.sides());
+            set_up_battle(&mut world, &bundle, player);
+            // Each machine has its own at first.
+            world.reseed(player as u32);
+            let files = bundle.quest.as_ref().unwrap();
+            let voices = bundle.sounds.quest.as_deref();
+            files.begin(&mut world, &bundle.stage, bundle.player_count(), voices);
+            for enemy in world.fighters.iter_mut().skip(PLAYERS) {
+                enemy.max_health *= health;
+                enemy.health = enemy.max_health;
+            }
+            world
+        };
+        let air = Rc::new(RefCell::new(Packets::new()));
+        let lobby = |player: usize| {
+            let transport = Lossy {
+                own: player,
+                air: air.clone(),
+                rng: EmRandom::new(player as u32),
+            };
+            let setup = MatchSetup {
+                player,
+                stage: bundle.stage.code.clone(),
+                controls: ControlSettings::default().for_match(),
+                seed_share: 5 + player as u32,
+            };
+            let room = RoomMatch {
+                players: PLAYERS,
+                host: 0,
+                departure: Departure::Cpu,
+            };
+            RoomLobby::new(transport, setup, room)
+        };
+        let mut lobbies: Vec<_> = (0..PLAYERS).map(|p| Some(lobby(p))).collect();
+        let mut sides: Vec<Option<_>> = lobbies.iter().map(|_| None).collect();
+        let mut finals = vec![Vec::new(); PLAYERS];
+        let mut used = [0; PLAYERS];
+        let mut script = ScriptedInputs::new(3, PLAYERS);
+        let script: Vec<_> = (0..ticks).map(|_| script.next_tick()).collect();
+        let start = Instant::now();
+        loop {
+            // The third one leaves in the middle of it.
+            let players = match used[0] < ticks / 2 {
+                true => PLAYERS,
+                false => PLAYERS - 1,
+            };
+            if players < PLAYERS {
+                sides[players] = None;
+            }
+            for p in 0..players {
+                let Some((session, world)) = &mut sides[p] else {
+                    if lobbies[p].as_mut().unwrap().poll().unwrap() {
+                        let mut world = load(p);
+                        let lobby = lobbies[p].take().unwrap();
+                        let session = lobby.start(&mut world, SessionConfig::default());
+                        sides[p] = Some((session, world));
+                    }
+                    continue;
+                };
+                let input = script.get(used[p]).map_or_else(Default::default, |t| t[p]);
+                let stepped = session.advance(world, input) == Progress::Stepped;
+                used[p] += usize::from(stepped);
+                finals[p].extend(session.take_final_ticks().iter().map(|t| t.checksum));
+                for event in session.take_events() {
+                    assert!(!matches!(event, Event::Desync { .. }), "{event:?}");
+                    println!("player {p}, tick {}: {event:?}", used[p]);
+                }
+            }
+            if used[..2].iter().all(|&used| used >= ticks) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(160), "{used:?}");
+        }
+        let count = finals[0].len().min(finals[1].len());
+        assert!(count + 60 > ticks);
+        assert_eq!(finals[0][..count], finals[1][..count]);
+        let of_third = finals[2].len();
+        assert_eq!(finals[0][..of_third], finals[2][..]);
+        let (session, world) = sides[0].as_ref().unwrap();
+        let state = world.quest.as_ref().unwrap();
+        println!(
+            "{count} ticks are the same, {of_third} for the third; {:?}, {} s left, {:?}",
+            session.stats(),
+            state.seconds_left(),
+            state.outcome(),
+        );
+        for fighter in &world.fighters {
+            let away = if fighter.is_away() { ", away" } else { "" };
+            println!("{}: {} health{away}", fighter.name, fighter.health);
+        }
     }
 
     /// A created character with the skills and Super Souls of the cast, with the
