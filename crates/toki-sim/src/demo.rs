@@ -389,6 +389,9 @@ impl Fighter {
     }
 
     fn place_for_result(&mut self, position: Vec3, facing: Vec3, has_won: bool) {
+        // Where the fight left the target no longer counts: hovering, this
+        // fighter would tilt to it, and stay that way.
+        self.target = None;
         // Whatever held the body ends with its state.
         self.change_state(MobStateId::Fw);
         self.damage = DamageState::new(self.id);
@@ -575,6 +578,32 @@ mod tests {
         assert_eq!(steps(&mut online), expected);
         let demo = online.demo.as_ref().unwrap();
         assert_eq!(demo.verdict(Team::Beta), Verdict::Won);
+    }
+
+    #[test]
+    fn a_hovering_winner_does_not_tilt_to_where_the_target_was() {
+        let mut world = fight(Ending::Full);
+        let demo = world.demo.as_mut().unwrap();
+        // A stage without ground.
+        for start in &mut demo.starts {
+            start.0.y += 30.0;
+        }
+        let starts = demo.starts.clone();
+        world.fighters[0].lock_on = Some(1);
+        world.step(&[]);
+        knock_out(&mut world, 1);
+        while step(&world) != Step::Result {
+            if step(&world) < Step::Placed {
+                // High above the beaten one.
+                world.fighters[0].position = Vec3::Y * 30.0;
+                world.fighters[1].position = Vec3::X * 20.0;
+            }
+            world.step(&[]);
+        }
+        let winner = &world.fighters[0];
+        assert!(winner.airborne && winner.target.is_some());
+        assert_eq!((winner.pitch, winner.pitch_to), (0.0, 0.0));
+        assert!(winner.facing.distance(starts[0].1) < 1e-3);
     }
 
     #[test]
