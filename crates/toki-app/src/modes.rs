@@ -308,7 +308,8 @@ impl ModeMenu {
         }
         Options {
             kind: match self.page {
-                Page::Direct => Kind::Values,
+                // The names of quests need the longer rows.
+                Page::Direct | Page::ParallelQuests => Kind::Values,
                 _ => Kind::Pages,
             },
             title: Some(MODE_SELECT),
@@ -626,7 +627,10 @@ mod tests {
         tap(&mut menu, KeyCode::KeyS);
         for page in [Page::Quests, Page::QuestsOffline, Page::ParallelQuests] {
             assert_eq!(tap(&mut menu, KeyCode::Enter), None);
-            assert_eq!((menu.page, menu.options().emblem), (page, Some(Emblem::Scroll)));
+            assert_eq!(
+                (menu.page, menu.options().emblem),
+                (page, Some(Emblem::Scroll))
+            );
         }
         let quest = Some(Choice::Quest("TMQ_0101"));
         assert_eq!(tap(&mut menu, KeyCode::Enter), quest);

@@ -86,19 +86,20 @@ const LETTERS: [(usize, [usize; 2]); RANK_CLIPS] = [
     (11, [0, 0]),
     (12, [1, 1]),
 ];
-/// The size of one, which is also how large the layout has it.
-const LETTER: usize = 128;
+/// The size of one on the layout. The textures are larger.
+const LETTER: f32 = 128.0;
 
 fn letter(sheet: &RgbaImage, [column, row]: [usize; 2]) -> Option<RgbaImage> {
-    let (pixels, width) = (sheet.mips.first()?, sheet.width as usize * 4);
-    let mut letter = Vec::with_capacity(LETTER * LETTER * 4);
-    for y in row * LETTER..(row + 1) * LETTER {
-        let start = y * width + column * LETTER * 4;
-        letter.extend(pixels.get(start..start + LETTER * 4)?);
+    let pixels = sheet.mips.first()?;
+    let [width, height] = [sheet.width, sheet.height].map(|size| size as usize / 2);
+    let mut letter = Vec::with_capacity(width * height * 4);
+    for y in row * height..(row + 1) * height {
+        let start = (y * sheet.width as usize + column * width) * 4;
+        letter.extend(pixels.get(start..start + width * 4)?);
     }
     Some(RgbaImage {
-        width: LETTER as u32,
-        height: LETTER as u32,
+        width: width as u32,
+        height: height as u32,
         mips: vec![letter],
     })
 }
@@ -220,11 +221,10 @@ impl QuestResultScreen {
             let clip = format!("quest.rankicon{rank}");
             player.stop_on(&clip, "start");
             player.show(&clip, false);
-            let size = LETTER as f32;
             let letter = ShownPicture {
                 texture: art.textures.len() - RANK_CLIPS + rank - 1,
-                size: [size; 2],
-                corner: [-size / 2.0; 2],
+                size: [LETTER; 2],
+                corner: [-LETTER / 2.0; 2],
             };
             player.set_picture(&format!("{clip}.rankicon"), Some(letter));
         }
@@ -408,5 +408,139 @@ impl QuestResultScreen {
             drawing.text.push(description_text(&bonus.description));
         }
         drawing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use toki_formats::iggy::{Frame, Place, Timeline};
+
+    use super::*;
+
+    fn place(depth: u16, character: u16, name: &str) -> Command {
+        Command::Place(Box::new(Place {
+            depth,
+            character: Some(character),
+            matrix: None,
+            tint: None,
+            ratio: None,
+            halo: None,
+            cuts_to: None,
+            name: Some(name.to_owned()),
+            is_added: false,
+        }))
+    }
+
+    /// A clip with these parts, each of two frames, and what is in it.
+    fn clip(parts: &[&str], children: Vec<Command>) -> Timeline {
+        let mut frames = Vec::new();
+        for part in parts {
+            frames.push(Frame {
+                label: Some((*part).to_owned()),
+                commands: Vec::new(),
+            });
+            frames.push(Frame {
+                label: None,
+                commands: Vec::new(),
+            });
+        }
+        frames[0].commands = children;
+        Timeline {
+            middle: None,
+            frames,
+        }
+    }
+
+    fn screen(count: usize) -> QuestResultScreen {
+        let rows = (0..ROWS).map(|row| place(row as u16, 2, &format!("btn{}", row + 1)));
+        let ranks = (1..=RANK_CLIPS).map(|i| place(20 + i as u16, 3, &format!("rankicon{i}")));
+        let quest = clip(
+            &["init", "start", "wait", "end"],
+            rows.chain(ranks).collect(),
+        );
+        let row = clip(&["init", "start", "wait", "off", "on"], vec![]);
+        let rank = clip(&["init", "start", "wait"], vec![]);
+        let movie = Movie {
+            size: [1280, 720],
+            characters: HashMap::from([
+                (1, Character::Clip(quest)),
+                (2, Character::Clip(row)),
+                (3, Character::Clip(rank)),
+            ]),
+            root: clip(&["all"], vec![place(1, 1, "quest")]),
+        };
+        let picture = RgbaImage {
+            width: 1,
+            height: 1,
+            mips: vec![vec![0; 4]],
+        };
+        let art = QuestResultArt {
+            movie: Arc::new(MovieArt::new(movie, 0)),
+            textures: vec![picture; RANK_CLIPS],
+        };
+        let bonuses = (0..count).map(|i| Bonus {
+            title: format!("Bonus {i}"),
+            description: String::new(),
+        });
+        let view = QuestResultView {
+            time: 113.8,
+            bonuses: bonuses.collect(),
+            rank: Some(4),
+        };
+        QuestResultScreen::new(&art, view)
+    }
+
+    fn step_until(screen: &mut QuestResultScreen, phase: Phase) {
+        for _ in 0..1000 {
+            if screen.phase == phase {
+                return;
+            }
+            screen.step();
+        }
+        panic!("it stays in {:?}", screen.phase);
+    }
+
+    #[test]
+    fn the_bonuses_come_one_by_one_and_then_the_rank() {
+        let mut screen = screen(3);
+        step_until(&mut screen, Phase::Adding(0));
+        assert_eq!(screen.count, 1);
+        assert!(!screen.player.is_shown("quest.btn2"));
+        assert!(!screen.select(1));
+        step_until(&mut screen, Phase::Rank);
+        assert_eq!(screen.count, 3);
+        assert!(screen.player.is_shown("quest.rankicon5"));
+        assert!(!screen.player.is_shown("quest.rankicon4"));
+        step_until(&mut screen, Phase::Reading);
+        assert_eq!(screen.player.part("quest.btn1"), Some("on"));
+        assert_eq!(screen.player.part("quest.btn2"), Some("off"));
+        assert!(screen.confirm());
+        step_until(&mut screen, Phase::Closed);
+        assert!(!screen.confirm());
+    }
+
+    #[test]
+    fn a_press_shows_all_at_once() {
+        let mut screen = screen(12);
+        assert!(screen.confirm());
+        assert_eq!((screen.phase, screen.count), (Phase::Reading, 12));
+        assert!(screen.player.is_shown("quest.rankicon5"));
+        // The list follows what is selected.
+        assert!(screen.select(-1));
+        assert_eq!((screen.selected, screen.first), (11, 2));
+        assert_eq!(screen.player.part("quest.btn10"), Some("on"));
+        assert!(screen.select(1));
+        assert_eq!((screen.selected, screen.first), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_quest_can_end_without_anything() {
+        let mut screen = screen(0);
+        screen.view.rank = None;
+        step_until(&mut screen, Phase::Reading);
+        assert!(!screen.has_description() && !screen.select(1));
+        assert!(screen.confirm());
     }
 }

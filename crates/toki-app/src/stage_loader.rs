@@ -79,7 +79,9 @@ use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
 use toki_render::menu::MenuArt;
-use toki_render::quest_hud::{TalkArt, TalkLine};
+use toki_render::quest_hud::TalkArt;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_render::quest_hud::TalkLine;
 use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
 #[cfg(not(target_arch = "wasm32"))]

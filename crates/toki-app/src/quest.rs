@@ -11,11 +11,13 @@ use toki_audio::talk::QuestVoices;
 use toki_formats::chara_stats::{CharaStats, FIGHTER_LEVEL};
 use toki_formats::msg::MsgFile;
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::quest::side;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::quest::{
     Cast, PARALLEL, Place, QUEST_LEVEL_PARAM_PATH, QuestRecord, QuestTable, Script, TalkLine,
     Talks, file_path, parse_casts, parse_places, table_path, text_paths,
 };
-use toki_formats::quest::{QuestStats, cast_kind, side};
+use toki_formats::quest::{QuestStats, cast_kind};
 use toki_formats::result::{Facts, ResultTable, rank};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::result::{RESULT_PATH, TEXT_PATH};
@@ -62,6 +64,7 @@ pub struct Speech {
 #[derive(Debug, Clone)]
 pub struct QuestFiles {
     pub name: String,
+    #[cfg(not(target_arch = "wasm32"))]
     pub stage: String,
     pub others: Vec<QuestFighter>,
     /// Where each fighter starts, after the players. A seat of a player counts

@@ -1593,8 +1593,8 @@ impl Renderer {
         let Some(layer) = &mut self.quest_result else {
             return;
         };
-        let Some(screen) = (layer.screen.as_ref())
-            .filter(|screen| self.stage.is_some() && !screen.is_closed())
+        let Some(screen) =
+            (layer.screen.as_ref()).filter(|screen| self.stage.is_some() && !screen.is_closed())
         else {
             return;
         };

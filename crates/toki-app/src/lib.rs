@@ -83,7 +83,6 @@ use stage_loader::{SelectBundle, VoiceThread};
 use target_pick::{Hints, Sight, TargetPicker};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::bank::Bank;
-#[cfg(not(target_arch = "wasm32"))]
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
