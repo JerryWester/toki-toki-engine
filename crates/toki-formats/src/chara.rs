@@ -469,13 +469,6 @@ impl CharaDef {
         {
             out.push(p.clone());
         }
-        let form_skills = self.form_skills.iter().filter_map(|(_, s)| s.as_ref());
-        let skills = self.skills.iter().flatten().chain(form_skills);
-        for p in skills.flat_map(SkillDef::paths) {
-            if !out.contains(p) {
-                out.push(p.clone());
-            }
-        }
         for p in &self.parts {
             for path in [
                 Some(&p.emd),
@@ -490,6 +483,25 @@ impl CharaDef {
                 if !out.contains(path) {
                     out.push(path.clone());
                 }
+            }
+        }
+        for path in self.skill_paths() {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// Those of [`Self::required_paths`] that only its skills need, with what
+    /// they turn it into.
+    pub fn skill_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let form_skills = self.form_skills.iter().filter_map(|(_, s)| s.as_ref());
+        let skills = self.skills.iter().flatten().chain(form_skills);
+        for p in skills.flat_map(SkillDef::paths) {
+            if !out.contains(p) {
+                out.push(p.clone());
             }
         }
         let forms = self.forms.iter().map(|(_, form)| form);
@@ -920,6 +932,60 @@ impl CharaAsset {
         std::iter::once(self).chain(self.form_charas.iter().map(|(_, chara)| chara))
     }
 
+    /// Puts the skills of `def` in the place of those it has, with what they
+    /// turn it into. `files` has those of [`CharaDef::skill_paths`].
+    pub fn set_skills<'a>(
+        &mut self,
+        def: &CharaDef,
+        files: &'a dyn Fn(&str) -> Option<&'a [u8]>,
+    ) -> Result<()> {
+        self.skills = std::array::from_fn(|slot| {
+            let skill = def.skills[slot].as_ref()?;
+            Some(skill.load(files, &mut self.warnings))
+        });
+        let form_skills = def.form_skills.iter();
+        self.form_skills = form_skills
+            .map(|(slot, skill)| {
+                let skill = skill.as_ref();
+                (*slot, skill.map(|s| s.load(files, &mut self.warnings)))
+            })
+            .collect();
+        let forms = def.forms.iter();
+        self.forms = forms
+            .map(|(set, form)| Ok((*set, build_character(form, files)?)))
+            .collect::<Result<_>>()?;
+        let form_charas = def.form_charas.iter();
+        self.form_charas = form_charas
+            .map(|(stage, chara)| Ok((*stage, build_character(chara, files)?)))
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    /// A copy without the model and the character's own animations, for when
+    /// only its skills still change.
+    pub fn without_model(&mut self) -> Self {
+        use std::mem::take;
+        let (draws, textures) = (take(&mut self.draws), take(&mut self.textures));
+        let eans = [
+            &mut self.ean,
+            &mut self.cmn_ean,
+            &mut self.tail_ean,
+            &mut self.cam_ean,
+            &mut self.cmn_cam_ean,
+        ]
+        .map(take);
+        let copy = self.clone();
+        (self.draws, self.textures) = (draws, textures);
+        [
+            self.ean,
+            self.cmn_ean,
+            self.tail_ean,
+            self.cam_ean,
+            self.cmn_cam_ean,
+        ] = eans;
+        copy
+    }
+
     /// Convenience accessor for clip `[0]` (`*_BAS_STAND` idle).
     pub fn idle_clip(&self) -> Option<&EanClip> {
         self.ean.as_ref().and_then(|e| e.clip(0))
@@ -1292,30 +1358,6 @@ pub fn build_character<'a>(
             .inspect_err(|err| warnings.push(format!("{path}: {err}")))
             .ok()
     });
-    let skills = std::array::from_fn(|slot| {
-        let skill = def.skills[slot].as_ref()?;
-        Some(skill.load(files, &mut warnings))
-    });
-
-    let form_skills = def.form_skills.iter();
-    let form_skills = form_skills
-        .map(|(slot, skill)| {
-            let skill = skill.as_ref().map(|s| s.load(files, &mut warnings));
-            (*slot, skill)
-        })
-        .collect();
-
-    let forms = def
-        .forms
-        .iter()
-        .map(|(set, form)| Ok((*set, build_character(form, files)?)))
-        .collect::<Result<_>>()?;
-    let form_charas = def
-        .form_charas
-        .iter()
-        .map(|(stage, chara)| Ok((*stage, build_character(chara, files)?)))
-        .collect::<Result<_>>()?;
-
     let bone = |name: &String| bone_by_name.get(name).map(|i| *i as usize);
     let bone_scales = def
         .body
@@ -1323,11 +1365,11 @@ pub fn build_character<'a>(
         .filter_map(|b| Some((bone(&b.bone)?, b.scale)));
     let bone_scales = bone_scales.collect();
 
-    Ok(CharaAsset {
+    let mut asset = CharaAsset {
         bone_scales,
-        forms,
-        form_charas,
-        form_skills,
+        forms: Vec::new(),
+        form_charas: Vec::new(),
+        form_skills: Vec::new(),
         code: def.code.clone(),
         costume: def.costume,
         view_height: def.view_height,
@@ -1352,11 +1394,13 @@ pub fn build_character<'a>(
         cam_ean,
         cmn_cam_ean,
         bai,
-        skills,
+        skills: Default::default(),
         draws,
         textures,
         warnings,
-    })
+    };
+    asset.set_skills(def, files)?;
+    Ok(asset)
 }
 
 /// Palette band (`MatScale1X`, 0..7) of a material.

@@ -7,7 +7,7 @@
 
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
-use toki_render::grip_pictures;
+use toki_render::button_text::pad_picture;
 use toki_render::menu::Hint;
 use toki_render::options::{Answer, Dialog, Kind, Options, Pushed, Row, Target, Value};
 use toki_sim::input::pad;
@@ -466,7 +466,7 @@ impl Device {
                 // The last name is the Xbox pad's.
                 let name = PAD_NAMES.iter().rfind(|(_, b)| *b == button);
                 let name = name.map_or(String::new(), |(name, _)| name.to_uppercase());
-                Value::Button(pad_picture(button), name)
+                Value::Button(pad_picture(button).unwrap_or(0), name)
             }),
         };
         value.unwrap_or(Value::None)
@@ -487,33 +487,6 @@ impl Device {
             Input::Pad(button) => self == Self::Controller && button != pad::START,
         }
     }
-}
-
-/// The number of the picture of a button of the pad, or 0.
-fn pad_picture(button: u32) -> u16 {
-    const PICTURES: [(u32, u16); 16] = [
-        (pad::DPAD_UP, 384),
-        (pad::DPAD_DOWN, 385),
-        (pad::DPAD_LEFT, 386),
-        (pad::DPAD_RIGHT, 387),
-        (pad::SOUTH, 400),
-        (pad::EAST, 401),
-        (pad::WEST, 402),
-        (pad::NORTH, 403),
-        (pad::LB, 404),
-        (pad::RB, 405),
-        (pad::SELECT, 406),
-        (pad::START, 407),
-        (pad::LS, 408),
-        (pad::RS, 409),
-        (pad::LT, 410),
-        (pad::RT, 411),
-    ];
-    let picture = PICTURES.iter().find(|(b, _)| *b == button);
-    let picture = picture.map(|&(_, number)| number);
-    picture
-        .or_else(|| grip_pictures::number(button))
-        .unwrap_or(0)
 }
 
 /// The window over the list of controls.
@@ -594,6 +567,7 @@ impl OptionsMenu {
     fn rows(&self, settings: &Settings) -> Vec<Row> {
         let row = |label: &str, value| Row {
             label: label.to_owned(),
+            skill: None,
             value,
             is_on: true,
         };
@@ -837,6 +811,7 @@ impl OptionsMenu {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         }
     }
 

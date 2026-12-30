@@ -11,15 +11,20 @@ use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 
 use toki_formats::ems::{Blend, Sprite};
+use toki_formats::skill::{SkillCost, SkillFacts, SkillType};
 
+use crate::button_text::{Icons, Part, skill_picture};
 use crate::color_mix::{HSV_ENDS, rgb_of_hsv};
-use crate::hud::{Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, to_screen};
+use crate::hud::{
+    Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen,
+};
 use crate::menu::{
-    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, EMBLEM_DISC, EMBLEMS, FIELD,
-    GLOW_DISC, GUIDE, Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW, OFF_TEXT, PAGE_PLATE,
-    PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL, SELECTED,
-    SELECTED_PAGE_PLATE, SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE, TICKS, VALUE,
-    WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad, stretched, text_color,
+    ARCS, ARROW, BARS, BORDER, BORDER_COLOR, Buttons, CHECK, CLOUDS, COST, DETAILS, EMBLEM_DISC,
+    EMBLEMS, FIELD, GLOW_DISC, GUIDE, Gradient, HEADER, Hint, ITEM, ITEM_CUT, LARGE_WINDOW,
+    OFF_TEXT, PAGE_PLATE, PANEL, PANEL_CUT, PLATE, PLATE_SIZE, PLATE_STRETCH, RING, Rect, SCROLL,
+    SELECTED, SELECTED_PAGE_PLATE, SELECTED_PLATE, SELECTED_TEXT, TAB, TAB_BUTTONS, TEXT_SIZE,
+    TICKS, VALUE, WINDOW, WINDOW_SIZE, WINDOW_STRETCH, cut_box, grown, lit, picture, quad,
+    stretched, text_color,
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
 use crate::stat_chart::ChartValues;
@@ -158,6 +163,55 @@ const SEARCH_WIDTH: f32 = 372.0;
 const SEARCH_TEXT: f32 = 211.0;
 /// The window begins this much higher with it.
 const SEARCH_RISE: f32 = 26.0;
+
+/// The panel in which a skill is shown, the picture in it, the middles of the
+/// skill's name and of the first line below, and from one line to the next.
+const DEMONSTRATION: Rect = [800.0, 140.0, 1256.0, 588.0];
+const DISPLAY: Rect = [820.0, 160.0, 1236.0, 394.0];
+const DEMONSTRATION_COLOR: Gradient = [[0.05, 0.07, 0.16, 0.96], [0.1, 0.15, 0.3, 0.96]];
+const DISPLAY_EMPTY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// What is under the game's window, whose edge begins this far inside of its
+/// picture. The corners of the picture keep their size.
+const DEMONSTRATION_SHADE: Gradient = [[0.02, 0.03, 0.08, 0.9], [0.03, 0.06, 0.14, 0.9]];
+const DETAILS_EDGE: f32 = 13.0;
+const DETAILS_SIZE: f32 = 256.0;
+const DETAILS_STRETCH: [f32; 2] = [48.0, 208.0];
+/// The corners of the picture, and the line around it: how far outside of its
+/// edge, and the colour there.
+const DISPLAY_RADIUS: f32 = 14.0;
+const OUTLINE: [(f32, [f32; 4]); 5] = [
+    (-1.8, [0.96, 0.97, 0.9, 0.0]),
+    (-0.9, [0.96, 0.97, 0.9, 1.0]),
+    (0.9, [0.96, 0.97, 0.9, 1.0]),
+    (1.8, [0.45, 0.7, 0.85, 0.6]),
+    (6.0, [0.3, 0.55, 0.75, 0.0]),
+];
+const DEMONSTRATION_NAME: f32 = 419.0;
+/// The field of the description, and how far inside of it the text keeps.
+const DEMONSTRATION_FIELD: Rect = [814.0, 438.0, 1242.0, 577.0];
+const DEMONSTRATION_FIELD_INSET: [f32; 2] = [9.0, 5.0];
+const DEMONSTRATION_FIELD_COLOR: [f32; 4] = [0.02, 0.03, 0.07, 0.45];
+const DEMONSTRATION_FIELD_EDGE: f32 = 1.5;
+const DEMONSTRATION_FIELD_EDGE_COLOR: [f32; 4] = [0.7, 0.8, 0.95, 0.35];
+/// The sizes of the text: the first in which it has room. Lines are this much
+/// further apart, and the pictures of buttons this much larger.
+const DEMONSTRATION_TEXT_SIZES: [f32; 5] = [18.0, 17.0, 16.0, 15.0, 14.0];
+const DEMONSTRATION_LINE: f32 = 1.26;
+const DEMONSTRATION_ICON: f32 = 1.44;
+/// The plate with what a skill uses: its middle and width, the size of the
+/// number on it, and the space before it.
+const COST_PLATE: f32 = 1209.0;
+const COST_WIDTH: f32 = 62.0;
+const COST_TEXT_SIZE: f32 = 18.0;
+const COST_GAP: f32 = 6.0;
+/// The icons of the types of skills.
+const SKILL_ICON: f32 = 30.0;
+/// How far they begin before the place of a row's label.
+const SKILL_ICON_INSET: f32 = 10.0;
+/// What they take from a label.
+const SKILL_ICON_ROOM: f32 = 32.0;
+/// How far their middle is below that of the letters.
+const DEMONSTRATION_ICON_DROP: f32 = 1.0;
 
 /// The mark of what is chosen in a list.
 const CHECK_PLACE: [f32; 2] = [186.0, -4.0];
@@ -355,6 +409,8 @@ pub enum Value {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub label: String,
+    /// The icon before it, in a list of skills.
+    pub skill: Option<SkillType>,
     pub value: Value,
     /// Whether it can be changed now.
     pub is_on: bool,
@@ -431,6 +487,253 @@ pub struct Options {
     pub palette: Option<Palette>,
     /// What the rows of a list are searched for.
     pub search: Option<Search>,
+    /// The panel with what the selected skill does.
+    pub demonstration: Option<Demonstration>,
+}
+
+/// A panel beside the page, over the character, that shows a skill in use. The
+/// picture is a [`crate::display::Display`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Demonstration {
+    pub name: String,
+    pub facts: Option<SkillFacts>,
+    pub description: String,
+}
+
+impl Demonstration {
+    /// How large the picture is on a screen of `size` pixels.
+    pub fn picture_size(size: (u32, u32)) -> (u32, u32) {
+        let [left, top, right, bottom] = DISPLAY;
+        let [from, to] = [[left, top], [right, bottom]].map(|c| to_screen(c, SIDE, size));
+        let length = |i: usize| ((to[i] - from[i]).round() as u32).max(1);
+        (length(0), length(1))
+    }
+
+    /// What the skill uses: the name of it, where that starts, and the amount.
+    fn cost(&self, width: impl Fn(&str, f32) -> f32) -> Option<(&'static str, f32, u32)> {
+        let (name, amount) = match self.facts?.cost? {
+            SkillCost::Ki(amount) => ("Ki Used", amount),
+            SkillCost::Stamina(amount) => ("Stamina Used", amount),
+        };
+        let left = COST_PLATE - COST_WIDTH / 2.0 - COST_GAP - width(name, TEXT_SIZE);
+        Some((name, left, amount))
+    }
+
+    /// `display` is the texture of the picture, if it is there.
+    pub(crate) fn sprites(
+        &self,
+        buttons: Option<&Buttons>,
+        display: Option<usize>,
+        size: (u32, u32),
+        width: impl Fn(&str, f32) -> f32,
+    ) -> Vec<Sprite> {
+        let mut sprites = Vec::new();
+        if buttons.is_some() {
+            // The picture lets through what is behind it.
+            sprites.extend(cut_box(DEMONSTRATION, 0.0, DEMONSTRATION_SHADE, SIDE, size));
+            let [left, top, right, bottom] = grown(DEMONSTRATION, [DETAILS_EDGE; 2]);
+            let columns = stretched(left, right - left, DETAILS_SIZE, DETAILS_STRETCH);
+            let rows = stretched(top, bottom - top, DETAILS_SIZE, DETAILS_STRETCH);
+            sprites.extend(picture(DETAILS, &columns, &rows, SIDE, size));
+        } else {
+            let border = grown(DEMONSTRATION, [BORDER; 2]);
+            sprites.extend(cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], SIDE, size));
+            let color = DEMONSTRATION_COLOR;
+            sprites.extend(cut_box(DEMONSTRATION, PANEL_CUT, color, SIDE, size));
+        }
+        sprites.extend(rounded_picture(display, size));
+        sprites.extend(outline(size));
+        let field = [DEMONSTRATION_FIELD_COLOR; 2];
+        sprites.extend(cut_box(DEMONSTRATION_FIELD, 0.0, field, SIDE, size));
+        let [left, top, right, bottom] = DEMONSTRATION_FIELD;
+        let [far_left, far_top, far_right, far_bottom] =
+            grown(DEMONSTRATION_FIELD, [DEMONSTRATION_FIELD_EDGE; 2]);
+        for edge in [
+            [far_left, far_top, far_right, top],
+            [far_left, bottom, far_right, far_bottom],
+            [far_left, top, left, bottom],
+            [right, top, far_right, bottom],
+        ] {
+            let color = [DEMONSTRATION_FIELD_EDGE_COLOR; 2];
+            sprites.extend(cut_box(edge, 0.0, color, SIDE, size));
+        }
+        if self.cost(width).is_some() {
+            let (middle, y) = (COST_PLATE, DEMONSTRATION_NAME);
+            if buttons.is_some() {
+                let left = middle - COST_WIDTH / 2.0;
+                let columns = wide(left, COST_WIDTH, VALUE_SIZE[0], VALUE_STRETCH);
+                let rows = around(y, VALUE_SIZE[1]);
+                sprites.extend(picture(COST, &columns, &rows, SIDE, size));
+            } else {
+                let half = COST_WIDTH / 2.0;
+                let plate = [middle - half, y - 13.0, middle + half, y + 13.0];
+                sprites.extend(cut_box(plate, ITEM_CUT, [VALUE_COLOR; 2], SIDE, size));
+            }
+        }
+        if let Some(facts) = self.facts {
+            let place = [DEMONSTRATION_FIELD[0], DEMONSTRATION_NAME];
+            sprites.extend(skill_icon(facts.skill_type, place, buttons, SIDE, size));
+        }
+        sprites
+    }
+
+    /// The name, the costs, and what is said while there is no picture.
+    pub(crate) fn text(
+        &self,
+        has_art: bool,
+        has_display: bool,
+        width: impl Fn(&str, f32) -> f32,
+    ) -> Vec<HudText> {
+        let [left, top, right, bottom] = DISPLAY;
+        let y = DEMONSTRATION_NAME;
+        let start = match self.facts {
+            Some(_) if has_art => DEMONSTRATION_FIELD[0] + SKILL_ICON_ROOM,
+            _ => left,
+        };
+        let mut end = right;
+        let mut text = Vec::new();
+        if let Some((name, from, amount)) = self.cost(width) {
+            text.push(line(name, [from, y], Align::Left, TEXT_SIZE, FRAME_COLOR));
+            let (amount, place) = (amount.to_string(), [COST_PLATE, y]);
+            text.push(line(&amount, place, Align::Center, COST_TEXT_SIZE, WHITE));
+            end = from - 2.0 * COST_GAP;
+        }
+        text.push(HudText {
+            max_width: Some(end - start),
+            ..line(&self.name, [start, y], Align::Left, TEXT_SIZE, FRAME_COLOR)
+        });
+        if !has_display {
+            let middle = [(left + right) / 2.0, (top + bottom) / 2.0];
+            text.push(line("Loading...", middle, Align::Center, TEXT_SIZE, WHITE));
+        }
+        text
+    }
+
+    /// The description with pictures of the buttons in it. `width` says how wide
+    /// a line of a size is.
+    pub(crate) fn described(
+        &self,
+        icons: &Icons,
+        size: (u32, u32),
+        width: impl Fn(&str, f32) -> f32,
+    ) -> (Vec<Sprite>, Vec<HudText>) {
+        let [across, down] = DEMONSTRATION_FIELD_INSET;
+        let [start, top, end, bottom] = grown(DEMONSTRATION_FIELD, [-across, -down]);
+        let broken = DEMONSTRATION_TEXT_SIZES.map(|letters| {
+            let icon = letters * DEMONSTRATION_ICON;
+            let room = end - start;
+            let lines = icons.lines(&self.description, room, icon, |t| width(t, letters));
+            (letters, icon, letters * DEMONSTRATION_LINE, lines)
+        });
+        let fits =
+            |(.., step, lines): &(f32, f32, f32, Vec<_>)| lines.len() as f32 * step <= bottom - top;
+        let found = broken.iter().position(fits).unwrap_or(broken.len() - 1);
+        let (letters, icon, step, lines) = &broken[found];
+        let (letters, icon) = (*letters, *icon);
+        let (mut sprites, mut text) = (Vec::new(), Vec::new());
+        for (i, parts) in lines.iter().enumerate() {
+            let y = top + (i as f32 + 0.5) * step;
+            for part in parts {
+                let [left, right] = [part.left, part.right].map(|x| start + x);
+                match &part.part {
+                    Part::Text(words) => {
+                        text.push(line(words, [left, y], Align::Left, letters, WHITE));
+                    }
+                    Part::Icon(texture) => {
+                        let columns = [(left, 0.0), (right, 1.0)];
+                        let top = y + DEMONSTRATION_ICON_DROP - icon / 2.0;
+                        let rows = [(top, 0.0), (top + icon, 1.0)];
+                        sprites.extend(picture(*texture, &columns, &rows, SIDE, size));
+                    }
+                }
+            }
+        }
+        (sprites, text)
+    }
+}
+
+/// The icon of a type of skill, from this left end and around this middle.
+fn skill_icon(
+    skill: SkillType,
+    [left, y]: [f32; 2],
+    buttons: Option<&Buttons>,
+    side: Side,
+    size: (u32, u32),
+) -> Vec<Sprite> {
+    let icon = buttons.and_then(|buttons| buttons.get(skill_picture(skill)));
+    let Some((texture, _)) = icon else {
+        return Vec::new();
+    };
+    let columns = [(left, 0.0), (left + SKILL_ICON, 1.0)];
+    picture(texture, &columns, &around(y, SKILL_ICON), side, size)
+}
+
+/// The picture of [`DISPLAY`] with round corners, or a black field. It is cut
+/// into rows of pixels where the corners are; [`outline`] hides the steps.
+fn rounded_picture(texture: Option<usize>, size: (u32, u32)) -> Vec<Sprite> {
+    let [left, top, right, bottom] = DISPLAY;
+    let steps = (DISPLAY_RADIUS * layout_scale(size)).ceil().max(1.0) as usize;
+    let depth = |i: usize| DISPLAY_RADIUS * i as f32 / steps as f32;
+    let mut rows = vec![(top + DISPLAY_RADIUS, bottom - DISPLAY_RADIUS, 0.0)];
+    for i in 0..steps {
+        let [from, to] = [depth(i), depth(i + 1)];
+        let up = DISPLAY_RADIUS - (from + to) / 2.0;
+        let inset = DISPLAY_RADIUS - (DISPLAY_RADIUS.powi(2) - up.powi(2)).sqrt();
+        rows.push((top + from, top + to, inset));
+        rows.push((bottom - to, bottom - from, inset));
+    }
+    let across = |x: f32| (x - left) / (right - left);
+    let down = |y: f32| (y - top) / (bottom - top);
+    let rows = rows.into_iter().map(|(from, to, inset)| {
+        let [start, end] = [left + inset, right - inset];
+        let corners = [[start, from], [end, from], [start, to], [end, to]];
+        let color = if texture.is_some() {
+            WHITE
+        } else {
+            DISPLAY_EMPTY
+        };
+        Sprite {
+            texture,
+            uv: [across(start), down(from), across(end), down(to)],
+            ..quad(corners.map(|c| to_screen(c, SIDE, size)), [color; 4])
+        }
+    });
+    rows.collect()
+}
+
+/// A line of light around [`DISPLAY`], like the edge of the game's window.
+fn outline(size: (u32, u32)) -> Vec<Sprite> {
+    const STEPS: usize = 8;
+    let [left, top, right, bottom] = grown(DISPLAY, [-DISPLAY_RADIUS; 2]);
+    let middles = [[right, bottom], [left, bottom], [left, top], [right, top]];
+    // The middle of the corner that a place belongs to, and the way out.
+    let mut around = Vec::new();
+    for (corner, middle) in middles.into_iter().enumerate() {
+        for step in 0..=STEPS {
+            let quarters = corner as f32 + step as f32 / STEPS as f32;
+            let (sin, cos) = (quarters * FRAC_PI_2).sin_cos();
+            around.push((middle, [cos, sin]));
+        }
+    }
+    around.push(around[0]);
+    let mut sprites = Vec::new();
+    for band in OUTLINE.windows(2) {
+        let [(inner, inside), (outer, outside)] = [band[0], band[1]];
+        for ends in around.windows(2) {
+            let at = |(middle, out): ([f32; 2], [f32; 2]), beyond: f32| {
+                let place = [0, 1].map(|i| middle[i] + out[i] * (DISPLAY_RADIUS + beyond));
+                to_screen(place, SIDE, size)
+            };
+            let corners = [
+                at(ends[0], outer),
+                at(ends[1], outer),
+                at(ends[0], inner),
+                at(ends[1], inner),
+            ];
+            sprites.push(quad(corners, [outside, outside, inside, inside]));
+        }
+    }
+    sprites
 }
 
 /// How a colour is chosen.
@@ -981,6 +1284,10 @@ impl Options {
                 let plate = picture(SELECTED_PLATE, &columns, &rows, self.side(), size);
                 sprites.extend(lit(plate, moves.selected_for));
             }
+            if let Some(skill) = row.skill {
+                let place = [form.text - SKILL_ICON_INSET, y];
+                sprites.extend(skill_icon(skill, place, Some(buttons), self.side(), size));
+            }
             if self.palette.is_none() {
                 self.value_sprites(form, buttons, index, row, y, size, moves, sprites);
             }
@@ -1420,9 +1727,14 @@ impl Options {
                 }
                 _ => None,
             };
+            let shift = match row.skill {
+                Some(_) if has_art => SKILL_ICON_ROOM - SKILL_ICON_INSET,
+                _ => 0.0,
+            };
+            let place = [form.text + shift, y];
             text.push(HudText {
-                max_width: room,
-                ..self.line(&row.label, [form.text, y], Align::Left, TEXT_SIZE, color)
+                max_width: room.map(|room| room - shift),
+                ..self.line(&row.label, place, Align::Left, TEXT_SIZE, color)
             });
             if self.palette.is_some() {
                 continue;
@@ -1618,6 +1930,7 @@ mod tests {
     fn page(kind: Kind, count: usize, value: Value) -> Options {
         let row = |i| Row {
             label: format!("Row {i}"),
+            skill: None,
             value: value.clone(),
             is_on: true,
         };
@@ -1637,7 +1950,21 @@ mod tests {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         }
+    }
+
+    #[test]
+    fn the_display_has_round_corners() {
+        let sprites = rounded_picture(Some(3), (1280, 720));
+        let area: f32 = (sprites.iter())
+            .map(|s| (s.corners[1][0] - s.corners[0][0]) * (s.corners[2][1] - s.corners[0][1]))
+            .sum();
+        let [left, top, right, bottom] = DISPLAY;
+        // Four corners without their quarter of a circle.
+        let cut = (4.0 - std::f32::consts::PI) * DISPLAY_RADIUS.powi(2);
+        let whole = (right - left) * (bottom - top);
+        assert!((area - (whole - cut)).abs() < 5.0, "{area} of {whole}");
     }
 
     #[test]

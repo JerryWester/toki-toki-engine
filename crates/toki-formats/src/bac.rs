@@ -272,8 +272,8 @@ pub struct BacProjectile {
     /// Body slot the shot starts at.
     pub bone: u16,
     /// Where the shot starts: 0, 2 and 3 at the fighter's bone, 1 at the
-    /// target's, 4 where the target will be, 5 and 6 like 0 and 4 with the
-    /// offset turned to the way there.
+    /// target's, 4 where the target will be, 5 at the feet of the target and 6
+    /// where it will be, both with the offset turned to the way there.
     pub position_mode: u8,
     /// 0 the way of the bone, 1 at the target, 3 the way of the fighter turned
     /// by [`Self::angles`].

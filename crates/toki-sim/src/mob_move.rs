@@ -26,7 +26,8 @@ use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
-use crate::shot::ShotTime;
+use crate::shot::{ActionAfterShots, ShotTime};
+use crate::skill_level::LevelChange;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::taunt::Taunt;
 use crate::terrain::Terrain;
@@ -553,6 +554,9 @@ impl Fighter {
         const TAUNT: u16 = 0x1a;
         /// The power-up of the skill that plays.
         const SKILL_POWER_UP: u16 = 0x1b;
+        /// What to do once the listed shots of the skill that plays are gone:
+        /// an action of the same file, and how many frames later.
+        const AFTER_SHOTS: u16 = 0x1d;
         const SET_HEAVY_MASS: u16 = 0x21;
         /// No hits until this many frames after the item's start.
         const INVINCIBLE: u16 = 0x37;
@@ -571,6 +575,9 @@ impl Fighter {
         const SEAL_SKILL: u16 = 0x4a;
         /// The power-up of this number.
         const POWER_UP: u16 = 0x4c;
+        /// Raises the level of a skill, or clears it: its number and category,
+        /// by how much, and whether to clear it.
+        const SKILL_LEVEL: u16 = 0x4e;
         const IGNORE_HIT_CODE: u16 = 0x63;
         let starting = matches!(trigger, Trigger::Enter | Trigger::EnterAndExit);
         match item.func_type {
@@ -612,6 +619,14 @@ impl Fighter {
                 if left > 0.0 {
                     self.damage.set_invincible(left);
                 }
+            }
+            AFTER_SHOTS if starting => {
+                self.shooting.after = Some(ActionAfterShots {
+                    action: self.mob_action.current_bac_base_id() + item.params[0] as i32,
+                    skill_slot: self.mob_action.active_skill_slot(),
+                    delay: item.params[1].trunc() / 60.0,
+                    waited: 0.0,
+                });
             }
             SHOTS_TIME if starting => self.shooting.times.push(ShotTime {
                 bank: None,
@@ -660,6 +675,14 @@ impl Fighter {
                     self.start_power_up(id);
                 }
             }
+            SKILL_LEVEL if starting => {
+                let [number, category, amount, clear, _] = item.params.map(|p| p as i32);
+                self.skill_levels.change(LevelChange {
+                    number,
+                    category,
+                    amount: (clear == 0).then_some(amount),
+                });
+            }
             POWER_UP if starting => self.start_power_up(item.params[0] as i32),
             SET_HEAVY_MASS => match trigger {
                 Trigger::Enter | Trigger::Stay => self.phys_mass = HEAVY_PHYS_MASS,
@@ -680,6 +703,8 @@ impl Fighter {
     fn run_air_flags(&mut self, item: &BacTargetColFlags, trigger: Trigger) {
         let on = matches!(trigger, Trigger::Enter | Trigger::Stay);
         if item.flags & air_flags::HOLD != 0 {
+            // A body that is let go high up stays in the air.
+            self.airborne |= self.air_lock && !on && self.altitude() > GROUND_CONTACT;
             self.air_lock = on;
         }
         if item.flags & air_flags::AIRBORNE != 0 {
@@ -1382,6 +1407,26 @@ mod tests {
         set.slots[slot::CMN] = Some(demo_cmn_bac());
         assert_eq!(set.resolve(7), Some((slot::CMN, 7)));
         assert_eq!(set.resolve(8), Some((slot::CHARA, 8)));
+    }
+
+    #[test]
+    fn a_body_that_is_let_go_high_up_stays_in_the_air() {
+        let airborne_after = |height: f32| {
+            let mut f = attacker(vec![BacTypeItems::TargetColFlags(vec![
+                BacTargetColFlags {
+                    hdr: hdr(0, 3),
+                    flags: air_flags::HOLD,
+                },
+            ])]);
+            f.position.y += height;
+            for _ in 0..5 {
+                step(&mut f, Vec3::Z.into());
+            }
+            assert!(!f.air_lock);
+            f.airborne
+        };
+        assert!(airborne_after(5.0));
+        assert!(!airborne_after(0.0));
     }
 
     /// Runs a tracking item for ten ticks on a fighter facing +Z.

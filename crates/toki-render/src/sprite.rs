@@ -57,6 +57,7 @@ pub struct SpritePass {
     uniform_group: wgpu::BindGroup,
     /// The game's textures, then a white one for plain colours.
     textures: Vec<wgpu::BindGroup>,
+    texture_layout: wgpu::BindGroupLayout,
     /// Indexed by [`sampler_index`].
     samplers: Vec<wgpu::BindGroup>,
     vertices: wgpu::Buffer,
@@ -250,10 +251,17 @@ impl SpritePass {
             uniform_buffer,
             uniform_group,
             textures,
+            texture_layout,
             samplers,
             vertices: vertex_buffer(device, INITIAL_SPRITES * TRIANGLES.len()),
             is_srgb: format.has_srgb_suffix(),
         }
+    }
+
+    /// Takes this picture for the texture with this number from now on.
+    pub fn set_texture(&mut self, device: &wgpu::Device, index: usize, view: &wgpu::TextureView) {
+        let resource = wgpu::BindingResource::TextureView(view);
+        self.textures[index] = bind_one(device, &self.texture_layout, resource);
     }
 
     /// Draws sprites on `target`, a view of `size` pixels, in this order.

@@ -15,6 +15,8 @@ pub struct Step {
     pub input: PlayerInput,
     /// The second fighter presses the buttons.
     pub by_foe: bool,
+    /// What the first fighter holds meanwhile.
+    pub held: PlayerInput,
     /// Both fighters press them.
     pub by_both: bool,
     /// The ki bar of whoever presses them fills up first.
@@ -90,7 +92,7 @@ impl Step {
         if self.by_both {
             world.step(&[input, input]);
         } else if self.by_foe {
-            world.step(&[PlayerInput::default(), input]);
+            world.step(&[self.held, input]);
         } else {
             world.step(&[input]);
         }
@@ -102,18 +104,32 @@ pub fn yaw_units(angle: f32) -> u16 {
     (angle / std::f32::consts::TAU * 65536.0) as i32 as u16
 }
 
-/// Reads a script; the error is the word that makes no sense.
+/// Reads a script; the error is the word that makes no sense. With `hold`, the
+/// first fighter does not let go of its last buttons while the second one
+/// presses some.
 pub fn parse(script: &str) -> Result<Vec<Step>, String> {
-    script.split_whitespace().map(parse_step).collect()
+    let mut held = PlayerInput::default();
+    let mut read = |word| {
+        let (mut step, holds) = parse_step(word)?;
+        match (step.by_foe, holds) {
+            (true, true) => step.held = held,
+            (true, false) => held = PlayerInput::default(),
+            (false, _) => held = step.input,
+        }
+        Ok(step)
+    };
+    script.split_whitespace().map(&mut read).collect()
 }
 
-fn parse_step(step: &str) -> Result<Step, String> {
+/// A step, and whether it has the word `hold`.
+fn parse_step(step: &str) -> Result<(Step, bool), String> {
     const ULT: u32 = buttons::SKILL_MOD | buttons::ULT_MOD;
     let (frames, held) = step.split_once(':').unwrap_or((step, ""));
     let mut step = Step {
         frames: frames.parse().map_err(|_| frames.to_owned())?,
         input: PlayerInput::default(),
         by_foe: false,
+        held: PlayerInput::default(),
         by_both: false,
         full: false,
         weak: false,
@@ -122,6 +138,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
         broken: false,
         away: false,
     };
+    let mut holds = false;
     let input = &mut step.input;
     for name in held.split('+').filter(|n| !n.is_empty()) {
         match name {
@@ -147,6 +164,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             "scouter" => input.buttons |= buttons::SCOUTER,
             "lock" => input.buttons |= buttons::LOCK_ON,
             "foe" => step.by_foe = true,
+            "hold" => holds = true,
             "both" => step.by_both = true,
             "full" => step.full = true,
             "weak" => step.weak = true,
@@ -157,7 +175,7 @@ fn parse_step(step: &str) -> Result<Step, String> {
             _ => return Err(name.to_owned()),
         }
     }
-    Ok(step)
+    Ok((step, holds))
 }
 
 #[cfg(test)]
@@ -174,6 +192,12 @@ mod tests {
         assert_eq!(steps[1].input.buttons, buttons::SKILL_MOD | buttons::LIGHT);
         assert!(steps[2].by_foe);
         assert_eq!((steps[3].frames, steps[3].by_foe), (200, false));
+        let steps = parse("8:super1 3:foe+light+hold 3:foe+hold 3:foe+light 3:foe+hold").unwrap();
+        let held = steps.iter().map(|s| s.held.buttons);
+        assert_eq!(
+            held.collect::<Vec<_>>(),
+            [0, steps[0].input.buttons, steps[0].input.buttons, 0, 0]
+        );
         assert!(parse("8:both+light").unwrap()[0].by_both);
         assert_eq!(parse("8:light+jab"), Err("jab".to_owned()));
         assert_eq!(parse("8:jab"), Err("jab".to_owned()));
