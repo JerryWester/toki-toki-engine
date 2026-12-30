@@ -139,7 +139,8 @@ Small and independent of each other. Details in `PLACEHOLDERS.md` 1.1, 1.2 and 4
 - Done: the health, ki and stamina bars with the game's art, and the exact
   numbers (`toki-render/src/gauge.rs`), the player's portrait, the lock-on
   cursor (`lock_cursor.rs`), the skill palette (`skill_palette.rs`), the
-  combo counter (`combo_counter.rs`) and the scouter's readings (`scouter.rs`).
+  combo counter (`combo_counter.rs`), the scouter's readings (`scouter.rs`) and
+  the cut-ins of ultimate attacks (`cut_in.rs`).
 - Next: the battle timer and Ready/Go, which need the rules of a match first.
 - The game draws most of its battle HUD from `.ems` sprite layouts and `.emb`
   textures in `data1.cpk`, which `toki-formats/src/ems.rs` reads. `.iggy` files

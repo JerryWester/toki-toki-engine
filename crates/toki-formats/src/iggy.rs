@@ -1,6 +1,6 @@
 //! `.iggy`: menu movies, Flash movies converted for RAD's Iggy player.
 //!
-//! Read: the pictures, shapes, text fields and timelines. Their scripts are
+//! Read: the pictures, shapes, morphing shapes, text fields and timelines. Their scripts are
 //! not run; [`crate::iggytex`] has the textures. No description of the format
 //! was at hand, so the layout is read from the movies of the two select screens,
 //! the title and the stat chart, and checked by drawing them.
@@ -20,10 +20,15 @@ const ROOT: usize = 0x50;
 const STAGE: usize = 0x78;
 /// A timeline longer than this is taken for a loop in a broken file.
 const MAX_COMMANDS: usize = 200_000;
+/// The size of a filled part of a shape.
+const AREA_SIZE: usize = 0x40;
 /// Flags of a placement.
 const HAS_MATRIX: u32 = 0x100;
 const HAS_TINT: u32 = 0x200;
+const HAS_RATIO: u32 = 0x400;
 const HAS_NAME: u32 = 0x4000;
+/// In the third byte of the flags.
+const HAS_FILTERS: u32 = 1;
 /// Gradients go from minus to plus this.
 const GRADIENT_REACH: f32 = 16384.0;
 
@@ -42,6 +47,8 @@ pub struct Movie {
 pub enum Character {
     Picture(Picture),
     Shape(Vec<Area>),
+    /// A shape that turns into another, as far as [`Place::ratio`] says.
+    Morph(Vec<Morph>),
     Text(TextField),
     Clip(Timeline),
 }
@@ -59,6 +66,49 @@ pub struct Area {
     /// Closed lines; what is inside an odd number of them is filled.
     pub outlines: Vec<Vec<[f32; 2]>>,
     pub fill: Fill,
+}
+
+/// An area at the start and at the end of a morphing shape. Both have the same
+/// outlines with the same number of points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Morph {
+    pub start: Area,
+    pub end: Area,
+}
+
+impl Morph {
+    /// The area on the way from the start (0) to the end (1).
+    pub fn at(&self, ratio: f32) -> Area {
+        let mix = |a: f32, b: f32| a + (b - a) * ratio;
+        fn mixed<const N: usize>(
+            a: &[f32; N],
+            b: &[f32; N],
+            mix: impl Fn(f32, f32) -> f32,
+        ) -> [f32; N] {
+            std::array::from_fn(|i| mix(a[i], b[i]))
+        }
+        let (start, end) = (&self.start, &self.end);
+        let lines = start.outlines.iter().zip(&end.outlines);
+        let fill = match (&start.fill, &end.fill) {
+            (Fill::Color(a), Fill::Color(b)) => Fill::Color(mixed(a, b, mix)),
+            (Fill::Gradient(a), Fill::Gradient(b)) => {
+                let stops = a.stops.iter().zip(&b.stops);
+                Fill::Gradient(Gradient {
+                    matrix: mixed(&a.matrix, &b.matrix, mix),
+                    stops: stops
+                        .map(|(a, b)| (mix(a.0, b.0), mixed(&a.1, &b.1, mix)))
+                        .collect(),
+                })
+            }
+            (fill, _) => fill.clone(),
+        };
+        Area {
+            outlines: lines
+                .map(|(a, b)| a.iter().zip(b).map(|(a, b)| mixed(a, b, mix)).collect())
+                .collect(),
+            fill,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,11 +176,24 @@ pub struct Place {
     pub character: Option<u16>,
     pub matrix: Option<Matrix>,
     pub tint: Option<Tint>,
+    /// How far a [`Character::Morph`] is from its start to its end, up to 1.
+    pub ratio: Option<f32>,
+    pub halo: Option<Halo>,
     /// It is not shown, but cuts everything up to this depth.
     pub cuts_to: Option<u16>,
     pub name: Option<String>,
     /// Its colours are added to what is behind it.
     pub is_added: bool,
+}
+
+/// Flash's glow filter with "knockout": light around the edge of something that
+/// is not shown itself. The menus also have plain glows, which are not read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo {
+    pub color: [f32; 4],
+    /// Of the blur, on the stage.
+    pub size: [f32; 2],
+    pub strength: f32,
 }
 
 /// What colours are multiplied with, and what is added to them.
@@ -183,6 +246,7 @@ impl Movie {
         for &(number, at) in &offsets {
             let character = match u8_at(d, at)? {
                 1 => Character::Shape(read_shape(d, at, &numbers)?),
+                2 => Character::Morph(read_morph(d, at, &numbers)?),
                 3 => {
                     let mut clip = read_timeline(d, link(d, at + 0x38)?, &numbers)?;
                     let middle = link(d, at + 0x20)?;
@@ -256,19 +320,44 @@ fn color_at(d: &[u8], at: usize) -> Result<[f32; 4]> {
 
 fn read_shape(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Vec<Area>> {
     let count = usize::from(u16_at(d, at + 0x38)?);
-    let mut areas = Vec::new();
-    for area in (0..count).map(|i| at + 0x50 + i * 0x40) {
-        let points = link(d, area + 0x10)?;
-        let style = link(d, area + 0x20)?;
-        let (Some(points), Some(style)) = (points, style) else {
-            continue;
-        };
-        areas.push(Area {
-            outlines: read_outlines(d, points, u32_at(d, area + 0x18)? as usize)?,
-            fill: read_fill(d, style, numbers)?,
-        });
+    let areas = (0..count).map(|i| read_area(d, at + 0x50 + i * AREA_SIZE, numbers));
+    let mut areas: Vec<Area> = areas.filter_map(Result::transpose).collect::<Result<_>>()?;
+    for area in &mut areas {
+        area.outlines.retain(|line| line.len() > 2);
     }
     Ok(areas)
+}
+
+/// The areas at the start and at the end are in two lists.
+fn read_morph(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Vec<Morph>> {
+    let count = usize::from(u16_at(d, at + 0x38)?);
+    let (Some(starts), Some(ends)) = (link(d, at + 0x48)?, link(d, at + 0x58)?) else {
+        return Ok(Vec::new());
+    };
+    let mut morphs = Vec::new();
+    for i in 0..count {
+        let [start, end] = [starts, ends].map(|at| read_area(d, at + i * AREA_SIZE, numbers));
+        let (Some(start), Some(end)) = (start?, end?) else {
+            continue;
+        };
+        let lengths = |area: &Area| area.outlines.iter().map(Vec::len).collect::<Vec<_>>();
+        if lengths(&start) != lengths(&end) {
+            return Err(FormatError::Unsupported("ends of an .iggy morph"));
+        }
+        morphs.push(Morph { start, end });
+    }
+    Ok(morphs)
+}
+
+/// `None` for an area without lines.
+fn read_area(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Option<Area>> {
+    let (Some(points), Some(style)) = (link(d, at + 0x10)?, link(d, at + 0x20)?) else {
+        return Ok(None);
+    };
+    Ok(Some(Area {
+        outlines: read_outlines(d, points, u32_at(d, at + 0x18)? as usize)?,
+        fill: read_fill(d, style, numbers)?,
+    }))
 }
 
 fn read_outlines(d: &[u8], at: usize, count: usize) -> Result<Vec<Vec<[f32; 2]>>> {
@@ -302,7 +391,6 @@ fn read_outlines(d: &[u8], at: usize, count: usize) -> Result<Vec<Vec<[f32; 2]>>
             _ => return Err(FormatError::Unsupported("kind of .iggy line")),
         }
     }
-    outlines.retain(|line| line.len() > 2);
     Ok(outlines)
 }
 
@@ -318,7 +406,8 @@ fn read_fill(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Fill>
                 let share = f32::from(u16_at(d, stop + 8)?) / 255.0;
                 Ok((share, color_at(d, stop)?))
             };
-            let [a, b, c, e, x, y] = f32s_at(d, at + 0x18)?;
+            // Row by row, unlike the matrices of placements.
+            let [a, c, b, e, x, y] = f32s_at(d, at + 0x18)?;
             let [a, b, c, e] = [a, b, c, e].map(|v: f32| v * GRADIENT_REACH);
             Ok(Fill::Gradient(Gradient {
                 matrix: [a, b, c, e, x, y],
@@ -421,12 +510,39 @@ fn read_place(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Plac
             None
         },
         tint,
+        ratio: if flags & HAS_RATIO != 0 {
+            Some(f32::from(u16_at(d, at + 0x30)?) / 65535.0)
+        } else {
+            None
+        },
+        halo: if flags >> 16 & 0xFF == HAS_FILTERS {
+            link(d, at + 0x50)?
+                .map(|at| read_halo(d, at))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        },
         cuts_to: (cuts_to != 0).then_some(cuts_to),
         name: optional(HAS_NAME, 0x38)?
             .map(|at| utf16_at(d, at))
             .transpose()?,
         is_added: flags >> 24 & 0xF == 7,
     })
+}
+
+/// `None` for all other filters.
+fn read_halo(d: &[u8], at: usize) -> Result<Option<Halo>> {
+    const GLOW: u8 = 2;
+    const KNOCKOUT: u16 = 2;
+    if u8_at(d, at)? != GLOW || u16_at(d, at + 2)? & KNOCKOUT == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Halo {
+        color: color_at(d, at + 4)?,
+        size: f32s_at(d, at + 8)?,
+        strength: f32_at(d, at + 0x10)?,
+    }))
 }
 
 fn utf16_at(d: &[u8], at: usize) -> Result<String> {
@@ -447,7 +563,7 @@ mod tests {
     struct Builder(Vec<u8>);
 
     impl Builder {
-        const COUNT: usize = 4;
+        const COUNT: usize = 5;
 
         fn new() -> Self {
             let mut d = vec![0; CHARACTERS + (Self::COUNT + 1) * 8];
@@ -568,13 +684,39 @@ mod tests {
         b.link(at[1] + 0x28, shape);
         b.put(at[1] + 0x32, &[9]);
         b.link(at[1] + 0x38, name);
-        b.put(at[5], &0x070F_0602u32.to_le_bytes());
+        b.put(at[5], &0x0701_0602u32.to_le_bytes());
         b.put(at[5] + 0x20, &[7]);
+        b.put(at[5] + 0x30, &[0xFF, 0xFF]);
         let tint = b.grow(0x20);
         b.floats(tint + 4, &[1.0, 1.0, 1.0, 0.5]);
         b.put(tint + 0x14, &255i16.to_le_bytes());
         b.link(at[5] + 0x40, tint);
+        let glow = b.grow(0x20);
+        b.put(glow, &[2, 1, 2, 0, 255, 255, 255, 255]);
+        b.floats(glow + 8, &[20.0, 10.0, 2.0]);
+        b.link(at[5] + 0x50, glow);
         b.put(at[6] + 2, &[7]);
+
+        // Grows from a point to a triangle.
+        let morph = b.character(5, 2, 0x60);
+        b.put(morph + 0x38, &[1]);
+        let color = b.grow(0x50);
+        b.put(color + 0x18, &[255; 4]);
+        for (link_at, size) in [(0x48, 0.0), (0x58, 10.0)] {
+            let area = b.grow(0x40);
+            let points = b.grow(3 * 0x18);
+            b.link(morph + link_at, area);
+            b.link(area + 0x10, points);
+            b.put(area + 0x18, &[3]);
+            b.link(area + 0x20, color);
+            for (i, [kind, x, y]) in [[1.0, 0.0, 0.0], [2.0, size, 0.0], [2.0, 0.0, size]]
+                .iter()
+                .enumerate()
+            {
+                b.floats(points + i * 0x18, &[*x, *y]);
+                b.put(points + i * 0x18 + 0x10, &[*kind as u8]);
+            }
+        }
 
         b.timeline(ROOT, &[]);
         b.0
@@ -611,12 +753,41 @@ mod tests {
             repeats: false,
         };
         assert_eq!(area.fill, fill);
+        let Character::Morph(morphs) = &movie.characters[&5] else {
+            panic!("not a morph");
+        };
+        let half = Area {
+            outlines: vec![vec![[0.0, 0.0], [5.0, 0.0], [0.0, 5.0]]],
+            fill: Fill::Color([1.0; 4]),
+        };
+        assert_eq!(morphs[0].at(0.5), half);
         let Character::Text(field) = movie.characters[&3] else {
             panic!("not a text");
         };
         assert_eq!(field.size, 18.0);
         assert_eq!(field.align, TextAlign::Center);
         assert_eq!(field.color, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn gradients_run_downwards() {
+        let mut b = Builder(Vec::new());
+        let fill = b.grow(0x50);
+        let table = b.grow(0x0C + 2 * 10);
+        b.put(fill + 0x08, &[0x10]);
+        let reach = 30.0 / GRADIENT_REACH;
+        b.floats(fill + 0x18, &[0.0, -reach, reach, 0.0, 5.0, 7.0]);
+        b.link(fill + 0x48, table);
+        b.put(table + 2, &[2]);
+        b.put(table + 0x0C, &[255, 0, 0, 255]);
+        b.put(table + 0x16, &[0, 0, 255, 255, 0, 0, 0, 0, 255]);
+        let Fill::Gradient(gradient) = read_fill(&b.0, fill, &HashMap::new()).unwrap() else {
+            panic!("not a gradient");
+        };
+        // The first colour is at -1, so above the middle.
+        assert_eq!(gradient.matrix, [0.0, 30.0, -30.0, 0.0, 5.0, 7.0]);
+        let colors = [(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])];
+        assert_eq!(gradient.stops, colors);
     }
 
     #[test]
@@ -634,6 +805,8 @@ mod tests {
             character: Some(2),
             matrix: Some([1.0, 0.0, 0.0, 1.0, 5.0, 6.0]),
             tint: None,
+            ratio: None,
+            halo: None,
             cuts_to: Some(9),
             name: Some("icon".into()),
             is_added: false,
@@ -646,6 +819,12 @@ mod tests {
             tint: Some(Tint {
                 scale: [1.0, 1.0, 1.0, 0.5],
                 add: [1.0, 0.0, 0.0, 0.0],
+            }),
+            ratio: Some(1.0),
+            halo: Some(Halo {
+                color: [1.0; 4],
+                size: [20.0, 10.0],
+                strength: 2.0,
             }),
             cuts_to: None,
             name: None,

@@ -81,6 +81,8 @@ use toki_audio::plan::BattleBanks;
 use toki_formats::avatar::voice_code;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::portrait::PortraitKind;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::OtherSkills;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::stage_list::StageChoice;
@@ -2246,26 +2248,45 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
         renderer.show_loading(clock);
     }
     renderer.reset_vfx_for_stage(&bundle.stage.code, bundle.stage_vfx_id);
-    if let Some(art) = &bundle.gauge_art {
-        #[cfg(target_arch = "wasm32")]
-        let art = art.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut art = art.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        for (fighter, shot) in &bundle.portraits {
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
+    let (mut gauge_art, mut cut_in_art) = (bundle.gauge_art.clone(), bundle.cut_in_art.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let start = Instant::now();
+        for (fighter, kind, shot) in &bundle.portraits {
             let Some((_, chara)) = bundle.characters.iter().find(|(id, _)| id == fighter) else {
                 continue;
             };
             let forms = chara
                 .form_part_sets()
-                .map(|(set, kind)| (Some(set), Some(kind)));
-            for (set, kind) in std::iter::once((None, None)).chain(forms) {
-                if let Some(picture) = renderer.take_portrait(*fighter, chara, set, shot) {
-                    art.set_portrait(*fighter, kind, picture);
+                .map(|(set, form)| (Some(set), Some(form)));
+            for (set, form) in std::iter::once((None, None)).chain(forms) {
+                let Some(picture) = renderer.take_portrait(*fighter, chara, set, *kind, shot)
+                else {
+                    continue;
+                };
+                match (kind, &mut gauge_art, &mut cut_in_art) {
+                    (PortraitKind::HealthBar, Some(art), _) => {
+                        art.set_portrait(*fighter, form, picture);
+                    }
+                    (PortraitKind::CutIn, _, Some(art)) => {
+                        art.set_picture(*fighter, form, picture);
+                    }
+                    _ => {}
                 }
             }
+            renderer.show_loading(clock);
         }
+        log::info!(
+            "Pictures of the fighters taken after {:.1?}",
+            start.elapsed()
+        );
+    }
+    if let Some(art) = gauge_art {
         renderer.set_gauge_art(art);
+    }
+    if let Some(art) = cut_in_art {
+        renderer.set_cut_in_art(art);
     }
     if let Some(art) = &bundle.lock_cursor_art {
         renderer.set_lock_cursor_art(art.clone());

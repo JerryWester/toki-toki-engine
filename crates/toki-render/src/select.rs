@@ -883,6 +883,7 @@ fn face(art: &SelectArt, code: &str, costume: u32) -> Option<ShownPicture> {
     Some(ShownPicture {
         texture,
         size: FACE_SIZE,
+        corner: [0.0; 2],
     })
 }
 
@@ -953,6 +954,7 @@ fn show_stage(player: &mut Player, art: &SelectArt, view: &StageView) {
     let picture = texture.map(|&texture| ShownPicture {
         texture,
         size: STAGE_PICTURE_SIZE,
+        corner: [0.0; 2],
     });
     player.set_picture(&format!("{STAGE_PICTURE}.stageimg"), picture);
 }

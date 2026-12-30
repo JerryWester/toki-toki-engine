@@ -1,11 +1,11 @@
-//! The pictures of created characters beside their health bars
-//! (`Common::PortraitManager`). The game has none in its files: it renders
-//! them when a battle starts.
+//! The pictures of fighters in the cut-ins of ultimate attacks, and those of
+//! created characters beside their health bars (`Common::PortraitManager`). The
+//! game has none in its files: it renders them when a battle starts.
 
 use glam::{Mat4, Quat, Vec3};
 use toki_formats::chara::CharaAsset;
 use toki_formats::dds::RgbaImage;
-use toki_formats::portrait::{PortraitShot, portrait_shift};
+use toki_formats::portrait::{PortraitKind, PortraitShot, portrait_shift};
 use toki_sim::mob_action::LayerPose;
 
 use crate::Renderer;
@@ -23,26 +23,34 @@ const FACES: [i16; 2] = [10, 11];
 const FRAME: f32 = 1.0;
 const NEAR: f32 = 0.1;
 const FAR: f32 = 5000.0;
+
 /// The finished picture, and how much larger it is drawn, for smooth edges.
-const SIZE: (u32, u32) = (512, 256);
-const FINER: u32 = 3;
+fn size_of(kind: PortraitKind) -> ((u32, u32), u32) {
+    match kind {
+        // As large as it is on a screen of 1920x1080.
+        PortraitKind::CutIn => ((960, 540), 2),
+        PortraitKind::HealthBar => ((512, 256), 3),
+    }
+}
 
 /// The view and the projection of a camera around `head`.
-fn view_of(shot: &PortraitShot, head: Vec3, shift: Vec3) -> (Mat4, Mat4) {
-    /// `PortraitTypeParams` of the HUD: the camera nods, and the HUD shows a
-    /// bit more than the picture.
-    const NOD: f32 = 0.08;
-    const SHOWN: [f32; 2] = [1.16, 1.14];
-    /// Of the screen. The picture is twice as wide as high, so that everybody
-    /// gets a bit wider.
+fn view_of(kind: PortraitKind, shot: &PortraitShot, head: Vec3, shift: Vec3) -> (Mat4, Mat4) {
+    // `PortraitTypeParams`: for the HUD the camera nods, and the HUD shows a
+    // bit more than the picture.
+    let (nod, shown) = match kind {
+        PortraitKind::CutIn => (0.0, [1.0, 1.0]),
+        PortraitKind::HealthBar => (0.08, [1.16, 1.14]),
+    };
+    /// Of the screen. The HUD's picture is twice as wide as high, so that
+    /// everybody gets a bit wider.
     const ASPECT: f32 = 16.0 / 9.0;
     let turn = Quat::from_rotation_y(shot.turn);
     let place = |at: [f32; 3]| head + turn * Vec3::from(at);
     let view = glam::camera::lh::view::look_at_mat4(place(shot.eye), place(shot.target), Vec3::Y);
-    let view = Mat4::from_rotation_x(NOD) * Mat4::from_translation(shift) * view;
+    let view = Mat4::from_rotation_x(nod) * Mat4::from_translation(shift) * view;
     let fov = shot.fov.to_radians();
     let projection = glam::camera::lh::proj::directx::perspective(fov, ASPECT, NEAR, FAR);
-    let [wide, high] = SHOWN;
+    let [wide, high] = shown;
     let shown = Mat4::from_translation(Vec3::new(0.0, 1.0 - 1.0 / high, 0.0))
         * Mat4::from_scale(Vec3::new(1.0 / wide, 1.0 / high, 1.0));
     (view, shown * projection)
@@ -101,9 +109,11 @@ impl Renderer {
         fighter_id: u32,
         asset: &CharaAsset,
         part_set: Option<u32>,
+        kind: PortraitKind,
         shot: &PortraitShot,
     ) -> Option<RgbaImage> {
-        let size = (SIZE.0 * FINER, SIZE.1 * FINER);
+        let ((width, height), finer) = size_of(kind);
+        let size = (width * finer, height * finer);
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let (device, queue) = (&self.device, &self.queue);
         let chara = self.characters.get_mut(&fighter_id)?;
@@ -119,8 +129,8 @@ impl Renderer {
             .iter()
             .find(root)
             .map_or(1.0, |(_, s)| s[2]);
-        let shift = portrait_shift(&asset.code, body_size);
-        let (view, projection) = view_of(shot, head, shift.into());
+        let shift = portrait_shift(kind, &asset.code, body_size);
+        let (view, projection) = view_of(kind, shot, head, shift.into());
         let eye = view.inverse().w_axis.truncate();
 
         self.post.resize(device, size.0, size.1);
@@ -197,9 +207,9 @@ impl Renderer {
             .inspect_err(|e| log::warn!("no portrait of fighter {fighter_id}: {e}"))
             .ok()?;
         Some(RgbaImage {
-            width: SIZE.0,
-            height: SIZE.1,
-            mips: vec![smaller(&pixels, size.0, FINER)],
+            width,
+            height,
+            mips: vec![smaller(&pixels, size.0, finer)],
         })
     }
 }
@@ -218,7 +228,7 @@ mod tests {
             ..PortraitShot::default()
         };
         let head = Vec3::new(0.1, 1.5, 0.2);
-        let (view, projection) = view_of(&shot, head, Vec3::ZERO);
+        let (view, projection) = view_of(PortraitKind::HealthBar, &shot, head, Vec3::ZERO);
         // Fighters look along -Z.
         let eye = view.inverse().w_axis.truncate() - head;
         assert!(eye.z < -0.5 && eye.x.abs() < 0.05, "{eye}");
