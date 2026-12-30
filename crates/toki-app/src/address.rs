@@ -1,5 +1,6 @@
-//! The addresses that a player types into a menu: that of the matchmaking
-//! server in the options, and that of another player in the mode select.
+//! What a player types into a menu: the address of the matchmaking server and
+//! the player's own name in the options, and the address of another player and
+//! the password of a room in the mode select.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -14,17 +15,67 @@ const SERVER_PORT: u16 = 7777;
 
 /// Longer than any address with a port.
 const LONGEST: usize = 48;
-/// What a pad goes through for each character.
+/// The most characters of a name (`toki_matchmaker::LONGEST_NAME`) or a
+/// password.
+const LONGEST_NAME: usize = 16;
+/// What a pad goes through for each character of an address, and of a name.
 const PAD_CHARACTERS: &str = "0123456789.:";
+const PAD_LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.";
+
+/// What an invite code is written with. No two of these look alike.
+pub const CODE_LETTERS: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub const CODE_LENGTH: usize = 6;
+
+/// The name of a player who did not choose one.
+pub const DEFAULT_NAME: &str = "Player";
 
 /// Describes a row while its address is typed.
 pub const TYPING: &str = "Type the address. On a controller, up and down change a digit, right adds one, left removes it.";
 
-/// What an address belongs to. Only a server can have a name.
+/// The same for a name or a password.
+pub const TYPING_NAME: &str = "Type up to 16 characters. On a controller, up and down change one, right adds one, left removes it.";
+
+/// The same for an invite code.
+pub const TYPING_CODE: &str = "Type the 6 letters and digits. On a controller, up and down change one, right adds, left removes.";
+
+/// What is typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Of {
+    /// The address of another player.
     Player,
+    /// That of a server, which can have a name.
     Server,
+    /// A name or a password.
+    Name,
+    /// The invite code of a room.
+    Code,
+}
+
+impl Of {
+    fn longest(self) -> usize {
+        match self {
+            Self::Player | Self::Server => LONGEST,
+            Self::Name => LONGEST_NAME,
+            Self::Code => CODE_LENGTH,
+        }
+    }
+
+    fn pad_characters(self) -> &'static str {
+        match self {
+            Self::Player | Self::Server => PAD_CHARACTERS,
+            Self::Name => PAD_LETTERS,
+            Self::Code => CODE_LETTERS,
+        }
+    }
+
+    /// What the menu says meanwhile.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Player | Self::Server => TYPING,
+            Self::Name => TYPING_NAME,
+            Self::Code => TYPING_CODE,
+        }
+    }
 }
 
 /// A key went down, or `repeat`s because it is held. `typed` is what it types.
@@ -52,14 +103,14 @@ pub fn press_key(
 }
 
 /// A press while the address is typed. Says whether that ends it.
-pub fn press(address: &mut String, press: Press) -> bool {
+pub fn press(address: &mut String, of: Of, press: Press) -> bool {
     match press {
-        Press::Up => turn_character(address, 1),
-        Press::Down => turn_character(address, -1),
+        Press::Up => turn_character(address, of, 1),
+        Press::Down => turn_character(address, of, -1),
         Press::Left => {
             address.pop();
         }
-        Press::Right => type_text(address, Of::Player, "0"),
+        Press::Right => type_text(address, of, &of.pad_characters()[..1]),
         Press::Confirm | Press::Back => return true,
         Press::Default | Press::Clear => {}
     }
@@ -70,17 +121,24 @@ fn type_text(address: &mut String, of: Of, text: &str) {
     let is_wanted = |c: &char| match of {
         Of::Server => c.is_ascii_alphanumeric() || ".:[]-_".contains(*c),
         Of::Player => c.is_ascii_hexdigit() || ".:[]".contains(*c),
+        // A # begins a comment in the file of the settings.
+        Of::Name => !c.is_control() && *c != '#',
+        Of::Code => CODE_LETTERS.contains(*c),
     };
-    let room = LONGEST.saturating_sub(address.len());
+    let text = match of {
+        Of::Code => text.to_ascii_uppercase(),
+        _ => text.to_owned(),
+    };
+    let room = of.longest().saturating_sub(address.chars().count());
     address.extend(text.chars().filter(is_wanted).take(room));
 }
 
 /// Changes the last character to the next one that a pad can choose.
-fn turn_character(address: &mut String, by: i32) {
-    let all = PAD_CHARACTERS.len() as i32;
-    let last = address.pop().and_then(|c| PAD_CHARACTERS.find(c));
-    let next = last.map_or(0, |at| (at as i32 + by).rem_euclid(all));
-    address.extend(PAD_CHARACTERS.chars().nth(next as usize));
+fn turn_character(address: &mut String, of: Of, by: i32) {
+    let characters = of.pad_characters();
+    let last = address.pop().and_then(|c| characters.find(c));
+    let next = last.map_or(0, |at| (at as i32 + by).rem_euclid(characters.len() as i32));
+    address.extend(characters.chars().nth(next as usize));
 }
 
 /// The address of a matchmaking server from what somebody typed: a name or an
@@ -109,10 +167,33 @@ mod tests {
     #[test]
     fn the_default_is_the_port_of_the_server() {
         assert_eq!(SERVER_PORT, toki_matchmaker::DEFAULT_PORT);
+        assert_eq!(LONGEST_NAME, toki_matchmaker::LONGEST_NAME);
+        assert!(toki_matchmaker::is_name(DEFAULT_NAME));
         assert_eq!(
             server_address(DEFAULT_SERVER).as_deref(),
             Some(DEFAULT_SERVER)
         );
+    }
+
+    #[test]
+    fn a_code_is_written_in_capitals() {
+        let mut code = String::new();
+        type_text(&mut code, Of::Code, "k7-m0o2qxyz");
+        assert_eq!(code, "K7M2QX");
+        press(&mut code, Of::Code, Press::Up);
+        assert_eq!(code, "K7M2QY");
+    }
+
+    #[test]
+    fn a_name_can_have_any_letters() {
+        let mut name = String::new();
+        type_text(&mut name, Of::Name, "Zo\u{eb} #1\n of the Time Patrol");
+        assert_eq!(name, "Zo\u{eb} 1 of the Tim");
+        name.clear();
+        for step in [Press::Right, Press::Down, Press::Right, Press::Up] {
+            assert!(!press(&mut name, Of::Name, step));
+        }
+        assert_eq!(name, ".B");
     }
 
     #[test]

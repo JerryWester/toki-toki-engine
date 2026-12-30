@@ -22,6 +22,7 @@ fn setup() -> ReplaySetup {
         ending: None,
         ai: vec![None; 2],
         fighters: None,
+        teams: vec![1, 1],
     }
 }
 
@@ -170,6 +171,7 @@ fn a_team_battle_is_in_the_file() {
         controls: vec![Controls::default(); 6],
         ai: vec![None; 6],
         fighters: Some(vec![ReplayFighter::default(); 6]),
+        teams: vec![3, 3],
         ..setup()
     };
     let start = || {
@@ -187,7 +189,7 @@ fn a_team_battle_is_in_the_file() {
     assert_eq!(world.checksum(), *checksums.last().unwrap());
 }
 
-/// Files from before there were teams (6), before they said who fights (5), battles had computer players (4), and before they had a
+/// Files from before teams could have any size (7), before there were teams (6), before they said who fights (5), battles had computer players (4), and before they had a
 /// beginning and an end (3).
 #[test]
 fn older_versions_still_play() {
@@ -196,6 +198,14 @@ fn older_versions_still_play() {
     // the computer players before the last 11 bytes, and the controls after
     // the fingerprint, stage, seed and player.
     let mut size = u32::from_le_bytes(file[10..14].try_into().unwrap());
+    // Version 8 added the two teams at the end.
+    let end = 14 + size as usize;
+    file.drain(end - 10..end);
+    size -= 10;
+    let mut seven = file.clone();
+    seven[8] = 7;
+    seven[10..14].copy_from_slice(&size.to_le_bytes());
+    assert_eq!(Replay::decode(&seven).unwrap().setup, setup());
     let end = 14 + size as usize;
     for at in [end - 11 - 8, 14 + 8 + (8 + "BFcel".len()) + 4 + 1] {
         assert_eq!(file.drain(at..at + 8).next(), Some(2));
@@ -292,7 +302,7 @@ fn cut_off_and_foreign_files() {
     }
     let mut newer = file.clone();
     newer[8] += 1;
-    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(8)));
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(9)));
     let mut other_sim = file;
     other_sim[14] ^= 1;
     assert!(!Replay::decode(&other_sim).unwrap().same_sim);

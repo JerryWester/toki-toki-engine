@@ -11,8 +11,10 @@ use toki_sim::{Ending, Fighter, FlickAssist, Homebrew, Simulation};
 use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
-pub(crate) const PROTOCOL: u16 = 5;
+pub(crate) const PROTOCOL: u16 = 7;
 const MAGIC: [u8; 4] = *b"TOKI";
+/// More never play together.
+const MOST_PLAYERS: usize = 6;
 
 /// One player's settings that the sim reads.
 ///
@@ -29,7 +31,7 @@ pub struct Controls {
 /// One player's half of the match setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchSetup {
-    /// 0 or 1: the fighter this player drives.
+    /// The fighter this player drives.
     pub player: usize,
     /// Stage code; both players must have loaded the same one.
     pub stage: String,
@@ -216,7 +218,7 @@ impl MatchSetup {
         if wire.sim != sim_fingerprint() {
             return Some(Err(SetupError::DifferentSim));
         }
-        if wire.player as usize >= crate::PLAYERS {
+        if usize::from(wire.player) >= MOST_PLAYERS {
             return None;
         }
         Some(Ok(Self {
@@ -251,19 +253,22 @@ impl MatchSetup {
         };
         ReplaySetup {
             stage: self.stage.clone(),
-            seed: agreed_seed([first.seed_share, second.seed_share]),
+            seed: agreed_seed(&[first.seed_share, second.seed_share]),
             player: self.player,
             controls: vec![first.controls.clone(), second.controls.clone()],
             ending: Some(Ending::Online),
             ai: vec![None; crate::PLAYERS],
             fighters: None,
+            teams: vec![1; crate::PLAYERS],
         }
     }
 }
 
-/// The seed that comes of both players' numbers, in the order of the players.
-pub(crate) fn agreed_seed([first, second]: [u32; 2]) -> u32 {
-    first ^ second.rotate_left(16)
+/// The seed that comes of all players' numbers, in the order of the players.
+pub(crate) fn agreed_seed(shares: &[u32]) -> u32 {
+    // Each one is turned by another number of bits.
+    let turned = |(i, share): (u32, &u32)| share.rotate_left(16 * i + i / 2 * 5);
+    (0..).zip(shares).map(turned).fold(0, |a, b| a ^ b)
 }
 
 /// A checksum of what this build's sim makes of two seconds of scripted

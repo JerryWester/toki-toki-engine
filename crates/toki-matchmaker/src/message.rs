@@ -6,12 +6,18 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Bump when a message changes shape. [`ToClient::Outdated`] has to stay as it
-/// is, so that older games can read it.
+/// is, so that older games can read it. New kinds of messages go to the end and
+/// need no bump: a server that does not know one stays silent.
 pub const PROTOCOL: u16 = 1;
 const MAGIC: [u8; 4] = *b"TOKM";
 
 /// No message is longer. This fits into one packet on every network.
 pub const MAX_PACKET: usize = 1200;
+
+/// Characters in a player's name.
+pub const LONGEST_NAME: usize = 16;
+/// Rooms in one [`RoomList`], as many as the game has on a page.
+pub const ROOMS_PER_PAGE: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToServer {
@@ -20,6 +26,198 @@ pub enum ToServer {
     Find(Find),
     /// The player gave up.
     Cancel { ticket: u128, cookie: u64 },
+    /// Like [`Self::Find`], but the player opens a room and waits in it for
+    /// whoever comes. Also says how it stands there now.
+    Host { find: Find, room: Room },
+    /// Like [`Self::Find`], but only the host of this room will do.
+    Join {
+        find: Find,
+        /// [`ListedRoom::id`].
+        room: u64,
+        pass: Pass,
+    },
+    /// Which rooms there are.
+    List {
+        cookie: u64,
+        build: u64,
+        filter: Filter,
+        /// How many to skip, of those that fit.
+        first: u16,
+    },
+}
+
+/// Players in one room at most, and teams.
+pub const MOST_PLACES: usize = 6;
+
+/// A room that a player opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    /// A random number that only the host knows. It stays the same for as long
+    /// as the room is there, over many searches.
+    pub secret: u128,
+    /// The host's name.
+    pub name: String,
+    pub settings: RoomSettings,
+    /// Made of the password. Without it, nobody sees the room or gets in. 0 is
+    /// for rooms that are open to all.
+    pub key: u64,
+    /// Whoever has this one gets in without the password. 0 if there is none.
+    pub code: u32,
+    /// How many are in it, with the host.
+    pub members: u8,
+    /// Places that anybody can take, and those only for who has the code.
+    pub open: u8,
+    pub reserved: u8,
+    /// A battle is on, so nobody can come in now.
+    pub is_busy: bool,
+}
+
+impl Room {
+    /// Whether this pass is for here.
+    pub(crate) fn takes(&self, pass: Pass) -> bool {
+        self.is_invited(pass) || self.key == pass.key
+    }
+
+    fn is_invited(&self, pass: Pass) -> bool {
+        self.code != 0 && self.code == pass.code
+    }
+
+    /// Whether there is a place for somebody with this pass.
+    pub(crate) fn has_place(&self, pass: Pass) -> bool {
+        self.open > 0 || self.reserved > 0 && self.is_invited(pass)
+    }
+
+    pub(crate) fn is_sound(&self) -> bool {
+        is_name(&self.name) && self.settings.is_sound()
+    }
+}
+
+/// What gets a player into a room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pass {
+    /// [`Room::key`].
+    pub key: u64,
+    /// [`Room::code`].
+    pub code: u32,
+}
+
+/// Whose choice of a stage counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageSelection {
+    #[default]
+    HostPick,
+    /// That of a player drawn by lot.
+    Random,
+}
+
+/// What becomes of the fighter of a player who leaves during a battle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Leavers {
+    #[default]
+    Remove,
+    /// The computer plays on.
+    Cpu,
+}
+
+/// What the host set for everybody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSettings {
+    /// Fighters in each team. After the last team come zeros.
+    pub teams: [u8; MOST_PLACES],
+    /// Whom the host would like to meet.
+    pub policy: u8,
+    pub stage: StageSelection,
+    /// Whether created characters may have what the game does not allow.
+    pub is_unrestricted: bool,
+    pub leavers: Leavers,
+    /// Places that are kept for those with the code.
+    pub reserved: u8,
+}
+
+impl Default for RoomSettings {
+    fn default() -> Self {
+        Self {
+            teams: [1, 1, 0, 0, 0, 0],
+            policy: 0,
+            stage: StageSelection::default(),
+            is_unrestricted: false,
+            leavers: Leavers::default(),
+            reserved: 0,
+        }
+    }
+}
+
+impl RoomSettings {
+    pub fn places(&self) -> usize {
+        self.teams.iter().map(|&size| usize::from(size)).sum()
+    }
+
+    /// The sizes of the teams that there are.
+    pub fn sizes(&self) -> impl Iterator<Item = usize> {
+        let teams = self.teams.into_iter().map(usize::from);
+        teams.take_while(|&size| size > 0)
+    }
+
+    pub fn is_sound(&self) -> bool {
+        self.sizes().count() >= 2
+            && self.sizes().sum::<usize>() == self.places()
+            && self.places() <= MOST_PLACES
+            && usize::from(self.reserved) < self.places()
+    }
+
+    pub fn rules(&self) -> Rules {
+        let sizes: Vec<_> = self.sizes().collect();
+        match sizes[..] {
+            [1, 1] => Rules::Single,
+            [2, 2] => Rules::Double,
+            [3, 3] => Rules::Triple,
+            _ => Rules::Custom,
+        }
+    }
+}
+
+/// The game's kinds of battles, by the size of both teams, and all others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rules {
+    Single,
+    Double,
+    Triple,
+    Custom,
+}
+
+impl Rules {
+    pub const ALL: [Self; 4] = [Self::Single, Self::Double, Self::Triple, Self::Custom];
+}
+
+/// Which rooms to list. `None` stands for all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    pub rules: Option<Rules>,
+    pub policy: Option<u8>,
+    pub is_unrestricted: Option<bool>,
+    /// With a code, only the room that has it is listed, whatever the rest
+    /// says.
+    pub pass: Pass,
+}
+
+impl Filter {
+    pub(crate) fn fits(&self, room: &Room) -> bool {
+        if self.pass.code != 0 {
+            return room.is_invited(self.pass);
+        }
+        let settings = &room.settings;
+        room.takes(self.pass)
+            && room.has_place(self.pass)
+            && !room.is_busy
+            && self.rules.is_none_or(|rules| rules == settings.rules())
+            && self.policy.is_none_or(|policy| policy == settings.policy)
+            && (self.is_unrestricted).is_none_or(|wanted| wanted == settings.is_unrestricted)
+    }
+}
+
+/// Whether a player can have this name. A game may send anything.
+pub fn is_name(name: &str) -> bool {
+    (1..=LONGEST_NAME).contains(&name.chars().count()) && !name.chars().any(char::is_control)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +265,42 @@ pub enum ToClient {
         only_other_builds: bool,
     },
     Matched(Matched),
+    Rooms(RoomList),
+    /// The room that the player wants to join does not take them.
+    NoRoom(Refusal),
+}
+
+/// Why a player can't come into a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// There is no such room any more.
+    Gone,
+    Full,
+    /// A battle is on.
+    Busy,
+}
+
+/// An open room, as others see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedRoom {
+    pub id: u64,
+    pub name: String,
+    pub settings: RoomSettings,
+    /// How many are in it. [`RoomSettings::places`] says how many there can be.
+    pub members: u8,
+}
+
+/// Some of the rooms that fit, the oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomList {
+    /// How many come before these.
+    pub first: u16,
+    /// Of all that fit.
+    pub total: u16,
+    /// At most [`ROOMS_PER_PAGE`].
+    pub rooms: Vec<ListedRoom>,
+    /// Whether there are rooms, but only of other builds.
+    pub only_other_builds: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +398,65 @@ mod tests {
         let bytes = find.encode();
         for len in 0..bytes.len() {
             assert_eq!(ToServer::decode(&bytes[..len]), None, "cut to {len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_page_of_rooms_fits_into_a_packet() {
+        let room = ListedRoom {
+            id: u64::MAX,
+            name: "\u{1f409}".repeat(LONGEST_NAME),
+            settings: RoomSettings::default(),
+            members: 1,
+        };
+        assert!(is_name(&room.name));
+        let rooms = ToClient::Rooms(RoomList {
+            rooms: vec![room; ROOMS_PER_PAGE],
+            ..RoomList::default()
+        });
+        assert!(rooms.encode().len() < MAX_PACKET);
+        assert_eq!(ToClient::decode(&rooms.encode()), Some(rooms));
+        for wrong in ["", "a\nb", &"a".repeat(LONGEST_NAME + 1)] {
+            assert!(!is_name(wrong));
+        }
+    }
+
+    /// Quick matches go on between a new game and an old server, and the other
+    /// way around.
+    #[test]
+    fn the_first_messages_keep_their_numbers() {
+        let cancel = ToServer::Cancel {
+            ticket: 1,
+            cookie: 2,
+        };
+        assert_eq!(cancel.encode()[6..10], [1, 0, 0, 0]);
+        let waiting = ToClient::Waiting {
+            only_other_builds: true,
+        };
+        assert_eq!(waiting.encode()[6..], [2, 0, 0, 0, 1]);
+        let gone = ToClient::NoRoom(Refusal::Gone);
+        assert_eq!(gone.encode()[6..], [5, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_room_has_two_teams_and_a_place_for_everybody() {
+        let with = |teams, reserved| RoomSettings {
+            teams,
+            reserved,
+            ..RoomSettings::default()
+        };
+        assert!(RoomSettings::default().is_sound());
+        assert!(with([1, 2, 3, 0, 0, 0], 5).is_sound());
+        assert_eq!(with([2, 1, 0, 0, 0, 0], 0).rules(), Rules::Custom);
+        assert_eq!(with([3, 3, 0, 0, 0, 0], 0).rules(), Rules::Triple);
+        for (teams, reserved) in [
+            ([2, 0, 0, 0, 0, 0], 0),
+            ([1, 0, 1, 0, 0, 0], 0),
+            ([4, 3, 0, 0, 0, 0], 0),
+            ([255; 6], 0),
+            ([1, 1, 0, 0, 0, 0], 2),
+        ] {
+            assert!(!with(teams, reserved).is_sound(), "{teams:?} {reserved}");
         }
     }
 

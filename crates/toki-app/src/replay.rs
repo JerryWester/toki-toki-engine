@@ -10,8 +10,10 @@ use std::sync::Arc;
 
 use toki_formats::excac::Character;
 use toki_formats::skill::OtherSkills;
-use toki_net::replay::{Playback, Recorder, Replay, ReplayFighter, ReplaySetup, ReplayTick};
-use toki_net::{Controls, Session};
+use toki_net::replay::{
+    Playback, Recorder, Replay, ReplayFighter, ReplaySetup, ReplayTick, team_sizes,
+};
+use toki_net::{Controls, FinalTick};
 use toki_render::vfx::battle::ShotEffects;
 use toki_sim::{BattleWorld, CameraStick, CameraSystem, Ending, TICK_RATE_HZ};
 
@@ -184,6 +186,14 @@ impl ReplayMode {
         }
     }
 
+    /// How many of them are in each team.
+    pub fn teams(&self) -> Option<Vec<usize>> {
+        match self {
+            Self::Playing(playback) => Some(playback.setup().teams.clone()),
+            _ => None,
+        }
+    }
+
     /// The player whose view a playback shows.
     pub fn player(&self) -> Option<usize> {
         match self {
@@ -219,6 +229,7 @@ impl ReplayMode {
                         .map(|i| (i > 0).then_some(crate::OPPONENT))
                         .collect(),
                     fighters: (fighters.len() == count).then(|| saved(fighters)),
+                    teams: team_sizes(world),
                 };
                 setup.apply(world);
                 self.start(setup);
@@ -233,12 +244,13 @@ impl ReplayMode {
         }
     }
 
-    /// Call after every [`Session::advance`] of the battle with `fighters`.
+    /// Call after every tick of the battle with `fighters`, with what
+    /// [`crate::online::Online::finals`] says.
     /// `look` is the camera input, and whether the camera was reset, if there
     /// was a new tick. Ticks are recorded once no rollback can change them.
     pub fn record_online(
         &mut self,
-        session: &mut Session,
+        (setup, finals): (&ReplaySetup, Vec<FinalTick>),
         fighters: &[Fighter],
         world: &BattleWorld,
         look: Option<(CameraStick, bool)>,
@@ -246,7 +258,7 @@ impl ReplayMode {
         if matches!(self, Self::ToRecord(_)) {
             self.start(ReplaySetup {
                 fighters: (!fighters.is_empty()).then(|| saved(fighters)),
-                ..session.setup().clone()
+                ..setup.clone()
             });
         }
         let Self::Recording(recording) = self else {
@@ -254,11 +266,11 @@ impl ReplayMode {
         };
         let looks = &mut recording.looks;
         looks.extend(look.map(|look| counts(world).then_some(look)));
-        let ticks: Vec<_> = (session.take_final_ticks().into_iter())
+        let ticks: Vec<_> = (finals.into_iter())
             .filter_map(|tick| {
                 let (look, camera_reset) = looks.pop_front()??;
                 Some(ReplayTick {
-                    inputs: tick.inputs.to_vec(),
+                    inputs: tick.inputs,
                     look,
                     camera_reset,
                     checksum: tick.checksum,

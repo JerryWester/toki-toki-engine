@@ -140,6 +140,9 @@ fn common(polygon: &[Point], other: &[Point]) -> Polygon {
 /// `matrix` so that only the middle is stretched.
 fn cells(shape: &[Vec<Polygon>], middle: [f32; 4], matrix: &Matrix) -> Vec<(Polygon, Matrix)> {
     let points = || shape.iter().flatten().flatten();
+    if points().next().is_none() {
+        return Vec::new();
+    }
     let along = |axis: usize| {
         let (low, high) = points().fold((f32::MAX, f32::MIN), |(low, high), p| {
             (low.min(p[axis]), high.max(p[axis]))

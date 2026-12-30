@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use toki_matchmaker::socket;
 use toki_net::{
-    Chosen, Connection, Controls, Lobby, MatchSetup, Mismatch, Progress, Search, SessionConfig,
-    Status,
+    Chosen, Connection, Controls, Found, Lobby, MatchSetup, Mismatch, Progress, Search,
+    SessionConfig, Status,
 };
 use toki_sim::scenario::{ScriptedInputs, demo_world};
 use toki_sim::{BattleWorld, Simulation};
@@ -39,7 +39,7 @@ fn meet(server: SocketAddr) -> [Connection; 2] {
     wait(20, || {
         for (search, found) in searches.iter_mut().zip(&mut found) {
             if found.is_none() {
-                *found = search.update();
+                *found = search.update().map(Found::connect);
             } else if let Some(connection) = found {
                 connection.update();
             }
