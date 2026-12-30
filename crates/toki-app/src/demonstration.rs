@@ -19,7 +19,7 @@ use toki_formats::chara::CharaAsset;
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::ers::ErsFile;
 use toki_formats::power_up::{self, PowerUps};
-use toki_formats::skill::{AWOKEN_SLOT, CUSTOM_SKILL_PATH, SLOT_COUNT};
+use toki_formats::skill::{AWOKEN_SLOT, CUSTOM_SKILL_PATH, SLOT_COUNT, SkillAsset};
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::Renderer;
 use toki_render::display::Display;
@@ -267,7 +267,8 @@ impl DemonstrationLoader {
             Some((skilled, play))
         });
         let (skilled, play) = triggered.unwrap_or_else(|| {
-            let play = Play::find(&battle(&skilled), wish.slot, &commands, &start);
+            let is_shield = skilled.skills[wish.slot].as_ref().is_some_and(is_shield);
+            let play = Play::find(&battle(&skilled), wish.slot, &commands, &start, is_shield);
             (skilled, play)
         });
 
@@ -405,6 +406,24 @@ impl Start {
     }
 }
 
+/// Whether a skill puts up a shield that answers a shot: an action goes on with
+/// another one once its shots are gone (type 0x0f function 0x1d), and one of
+/// them hits where it stands until it turns into one that flies.
+fn is_shield(skill: &SkillAsset) -> bool {
+    const AFTER_SHOTS: u16 = 0x1d;
+    let (Some(actions), Some(shots)) = (&skill.bac, &skill.bsa) else {
+        return false;
+    };
+    let mut functions = actions.entries.iter().flat_map(|e| e.functions());
+    let flies = |id: i16| {
+        let next = usize::try_from(id).ok().and_then(|id| shots.entry(id));
+        next.is_some_and(|e| !e.hits().is_empty() && !e.moves().is_empty())
+    };
+    let mut entries = shots.entries.iter().flatten();
+    functions.any(|f| f.func_type == AFTER_SHOTS)
+        && entries.any(|e| !e.hits().is_empty() && e.moves().is_empty() && flies(e.next))
+}
+
 /// A button that a skill waits for once it has begun.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Answer {
@@ -476,11 +495,22 @@ enum Outcome {
 impl Play {
     /// Tries the ways to use a skill until one hits the opponent. For a skill
     /// that never does this is one in which it holds off an attack, or the first.
-    fn find(world: &BattleWorld, slot: usize, skill: &BcmFile, start: &Start) -> Self {
+    /// A shield begins with the ways in which the opponent shoots.
+    fn find(
+        world: &BattleWorld,
+        slot: usize,
+        skill: &BcmFile,
+        start: &Start,
+        is_shield: bool,
+    ) -> Self {
         let answers = Answer::all(skill, slot).into_iter();
         let answered = answers.flat_map(|a| ANSWERED.map(|way| (way, Some(a))));
         let ways = WAYS.map(|way| (way, None)).into_iter().chain(answered);
-        let mut plays = ways.enumerate().map(|(number, (way, answer))| Self {
+        let mut ways: Vec<_> = ways.enumerate().collect();
+        if is_shield {
+            ways.sort_by_key(|(_, ((_, script), _))| !script.contains("foe+ki"));
+        }
+        let mut plays = ways.into_iter().map(|(number, (way, answer))| Self {
             way: number,
             answer,
             ..Self::new(world.clone(), slot, way, start)

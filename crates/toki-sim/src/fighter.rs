@@ -961,6 +961,11 @@ impl Fighter {
             self.update_state(FIXED_DT);
         }
         self.run_body_items(terrain);
+        if !self.state.id.is_frozen()
+            && let Some(id) = self.shooting.action_after_shots(FIXED_DT)
+        {
+            self.start_action(id);
+        }
         self.ease_facing();
     }
 

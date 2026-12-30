@@ -26,7 +26,7 @@ use crate::math;
 use crate::mob_action::{MovementStep, Trigger};
 use crate::mob_state::{MobStateId, ROOT_TURN_MIN};
 use crate::mob_stats::MobStats;
-use crate::shot::ShotTime;
+use crate::shot::{ActionAfterShots, ShotTime};
 use crate::skill_level::LevelChange;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::taunt::Taunt;
@@ -554,6 +554,9 @@ impl Fighter {
         const TAUNT: u16 = 0x1a;
         /// The power-up of the skill that plays.
         const SKILL_POWER_UP: u16 = 0x1b;
+        /// What to do once the listed shots of the skill that plays are gone:
+        /// an action of the same file, and how many frames later.
+        const AFTER_SHOTS: u16 = 0x1d;
         const SET_HEAVY_MASS: u16 = 0x21;
         /// No hits until this many frames after the item's start.
         const INVINCIBLE: u16 = 0x37;
@@ -616,6 +619,14 @@ impl Fighter {
                 if left > 0.0 {
                     self.damage.set_invincible(left);
                 }
+            }
+            AFTER_SHOTS if starting => {
+                self.shooting.after = Some(ActionAfterShots {
+                    action: self.mob_action.current_bac_base_id() + item.params[0] as i32,
+                    skill_slot: self.mob_action.active_skill_slot(),
+                    delay: item.params[1].trunc() / 60.0,
+                    waited: 0.0,
+                });
             }
             SHOTS_TIME if starting => self.shooting.times.push(ShotTime {
                 bank: None,

@@ -162,6 +162,17 @@ pub(crate) struct LiveShot {
     pub in_list: bool,
 }
 
+/// The action that a fighter does once none of a skill's shots is listed any
+/// more (`Mob +0x63e0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActionAfterShots {
+    pub action: i32,
+    pub skill_slot: i32,
+    /// How long the shots have to be gone, in seconds.
+    pub delay: f32,
+    pub waited: f32,
+}
+
 /// What a fighter keeps about its shots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Shooting {
@@ -174,6 +185,8 @@ pub(crate) struct Shooting {
     pub links: Vec<i32>,
     /// Its shots, one tick ago.
     pub live: Vec<LiveShot>,
+    /// What to do when they are gone.
+    pub after: Option<ActionAfterShots>,
     /// `Mob +0x54 & 0x80000000`: a shot got as near as its file asks.
     pub near: bool,
     /// `Mob +0x54 & 0x40000000`: the action has caught a shot.
@@ -189,6 +202,7 @@ impl Shooting {
     /// What `MobPlayAction` clears.
     pub fn start_action(&mut self) {
         self.links.clear();
+        self.after = None;
         self.near = false;
         self.caught = false;
         self.met_ground = false;
@@ -207,6 +221,22 @@ impl Shooting {
     /// Whether a shot of the skill in `slot` is still under way.
     pub fn has_live(&self, slot: i32) -> bool {
         self.live.iter().any(|s| s.in_list && s.skill_slot == slot)
+    }
+
+    /// The end of `Mob`'s step of a frame (0x1400dc604): the action to do now
+    /// that the shots are gone.
+    pub fn action_after_shots(&mut self, seconds: f32) -> Option<i32> {
+        let mut after = self.after?;
+        // A shot of this tick is only asked for yet; in the game it is listed.
+        let mut requests = self.requests.iter();
+        let is_live = self.has_live(after.skill_slot)
+            || requests.any(|r| {
+                r.skill_slot == after.skill_slot && r.item.flags & projectile_flags::IN_SLOT != 0
+            });
+        let is_due = !is_live && after.waited >= after.delay;
+        after.waited = if is_live { 0.0 } else { after.waited + seconds };
+        self.after = (!is_due).then_some(after);
+        is_due.then_some(after.action)
     }
 
     /// `Mob::vf57`: whether a clock of Temporal Holy Ray is set that is as large
@@ -2250,6 +2280,7 @@ impl Checksum for Shooting {
             times: _,
             links,
             live,
+            after,
             near,
             caught,
             met_ground,
@@ -2272,6 +2303,19 @@ impl Checksum for Shooting {
             skill_slot.checksum(h);
             entry.checksum(h);
             in_list.checksum(h);
+        }
+        after.is_some().checksum(h);
+        if let Some(after) = after {
+            let ActionAfterShots {
+                action,
+                skill_slot,
+                delay,
+                waited,
+            } = after;
+            action.checksum(h);
+            skill_slot.checksum(h);
+            delay.checksum(h);
+            waited.checksum(h);
         }
         near.checksum(h);
         caught.checksum(h);
@@ -2725,6 +2769,58 @@ mod tests {
                 changes,
                 "{func_type:#x} {params:?}"
             );
+        }
+    }
+
+    /// Punisher Shield: function 0x1d names the action that follows once the
+    /// listed shot has met something.
+    #[test]
+    fn an_action_follows_when_the_listed_shots_are_gone() {
+        for (flags, delay, waits) in [
+            (projectile_flags::IN_SLOT, 0.0, true),
+            (projectile_flags::IN_SLOT, 10.0, true),
+            (0, 0.0, false),
+        ] {
+            let mut bac = demo_bac();
+            let hdr = BacItemHeader {
+                start_time: 10,
+                duration: 1,
+                unk04: 0,
+                cond_flags: 0,
+            };
+            for items in &mut bac.entries[BALL].types {
+                if let BacTypeItems::Projectile(items) = items {
+                    items[0].flags = flags;
+                    items[0].hdr.start_time = 10;
+                }
+            }
+            let follow = BacFunction {
+                hdr,
+                func_type: 0x1d,
+                unk0a: 0,
+                params: [PLAIN as f32, delay, 0.0, 0.0, 0.0],
+            };
+            let follow = BacTypeItems::Function(vec![follow]);
+            bac.entries[BALL].types.push(follow);
+            let mut set = demo_bac_set();
+            set.slots[slot::CHARA] = Some(bac);
+            let mut w = duel(60.0, [set, demo_bac_set()]);
+            act(&mut w, 0, BALL);
+            until(&mut w, |w| w.fighters[0].mob_action.frame() >> 16 == 16);
+            let action = |w: &BattleWorld| w.fighters[0].mob_action.action_id();
+            if !waits {
+                assert_eq!(action(&w), PLAIN as i32);
+                continue;
+            }
+            assert_eq!(action(&w), BALL as i32);
+            w.shots.clear();
+            ticks(&mut w, 2 + delay as usize);
+            assert_eq!(action(&w), PLAIN as i32, "{delay}");
+            // Any other action means that it does not come.
+            act(&mut w, 0, BALL);
+            until(&mut w, |w| w.fighters[0].shooting.after.is_some());
+            w.fighters[0].start_action(PLAIN as i32);
+            assert_eq!(w.fighters[0].shooting.after, None);
         }
     }
 
