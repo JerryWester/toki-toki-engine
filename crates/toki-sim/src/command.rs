@@ -832,6 +832,12 @@ impl Command {
         self.mash_meter = if value < 0.0 { 0.0 } else { value.min(1.0) };
     }
 
+    /// Whether the last command started so recently that a button pressed
+    /// together with it may still make it another one.
+    pub(crate) fn has_just_committed(&self) -> bool {
+        (self.since_commit_frames as i32) < self.timing.multi_button
+    }
+
     /// `GetMultiButtonWindow` (0x1401f73b0).
     pub fn multi_button_window(&self) -> i32 {
         self.timing.multi_button

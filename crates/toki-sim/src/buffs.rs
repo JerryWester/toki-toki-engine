@@ -503,6 +503,7 @@ impl Fighter {
             revive_health: s.revive_health,
             revive_energy: s.revive_energy,
             revive_speed: s.revive_speed,
+            assist: s.assist,
         }
     }
 
@@ -594,6 +595,8 @@ pub(crate) fn hash_stats(stats: &CharaStats, h: &mut StateHasher) {
         revive_health,
         revive_energy,
         revive_speed,
+        // The same in every form.
+        assist: _,
     } = stats;
     health.checksum(h);
     ki.checksum(h);

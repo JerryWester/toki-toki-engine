@@ -254,6 +254,7 @@ fn power_up(d: &[u8], o: usize, items: &[u8]) -> Result<PowerUp> {
             revive_health: 0.0,
             revive_energy: 0.0,
             revive_speed: 0.0,
+            assist: None,
         },
         frames: f32_at(d, o + 0x68)?,
     })
@@ -283,6 +284,7 @@ pub(crate) fn item_bonus(d: &[u8], o: usize) -> Result<StatBonus> {
         revive_health: f32_at(d, o + 0xC8)?,
         revive_energy: f32_at(d, o + 0xCC)?,
         revive_speed: f32_at(d, o + 0xD0)?,
+        assist: None,
     })
 }
 

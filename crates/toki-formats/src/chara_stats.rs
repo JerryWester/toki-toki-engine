@@ -107,6 +107,36 @@ pub struct CharaStats {
     /// `+0xf0`: how much of that the fighter gives in a frame, to an ally or
     /// itself.
     pub revive_speed: f32,
+    /// What it gives to an ally while it is out itself.
+    pub assist: Option<Assist>,
+}
+
+/// What a fighter that is out gives to an ally in each frame that it assists
+/// (`Mob::GiveSupport`, 0x1400e7500).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Assist {
+    Ki(f32),
+    Stamina(f32),
+    Health(f32),
+    /// Scales the damage that the ally takes.
+    Defence(f32),
+    /// Scales the damage that it does.
+    Attack(f32),
+    /// Scales how fast it moves.
+    Speed(f32),
+}
+
+impl Assist {
+    /// In the order of the kinds in the `.psc` (`+0x9c`). The amounts follow
+    /// there, and are the last six values of a level.
+    const KINDS: [fn(f32) -> Self; 6] = [
+        Self::Ki,
+        Self::Stamina,
+        Self::Health,
+        Self::Defence,
+        Self::Attack,
+        Self::Speed,
+    ];
 }
 
 impl CharaStats {
@@ -131,6 +161,7 @@ impl CharaStats {
         revive_health: 0.0,
         revive_energy: 0.0,
         revive_speed: 0.0,
+        assist: None,
     };
 
     fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
@@ -156,6 +187,7 @@ impl CharaStats {
             revive_health: by(|s| s.revive_health),
             revive_energy: by(|s| s.revive_energy),
             revive_speed: by(|s| s.revive_speed),
+            assist: self.assist,
         }
     }
 
@@ -517,6 +549,12 @@ fn stats_of(psc: &[u8], spec: usize, of_level: &[f32; 32]) -> Result<CharaStats>
         revive_health: stat(0x8C, 22)?,
         revive_energy: stat(0x90, 23)?,
         revive_speed: stat(0x94, 24)?,
+        assist: match usize::try_from(i32_at(psc, spec + 0x9C)?) {
+            Ok(kind) if kind < Assist::KINDS.len() => {
+                Some(Assist::KINDS[kind](stat(0xA0 + 4 * kind, 26 + kind)?))
+            }
+            _ => None,
+        },
     })
 }
 

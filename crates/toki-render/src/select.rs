@@ -24,6 +24,8 @@ use crate::stat_chart::{ChartValues, StatChart};
 use crate::title;
 
 pub const ROWS: usize = 3;
+/// The most fighters on a side that the screen has boxes for.
+pub const MOST_IN_TEAM: usize = 3;
 /// Columns in the middle of each screen. One more on each side peeks out.
 pub const CHARACTER_COLUMNS: usize = 7;
 pub const STAGE_COLUMNS: usize = 9;
@@ -414,10 +416,11 @@ pub struct CharacterView {
     pub costume_name: String,
     pub costumes: usize,
     pub costume: usize,
-    /// Who chooses now: 0 the player, 1 the opponent.
+    /// Whose character is being chosen, of those in `chosen`.
     pub side: usize,
-    /// What is chosen already.
-    pub chosen: [Option<Face>; 2],
+    /// What is chosen already: for the player, then the allies, then as many
+    /// opponents. Online it is the player alone.
+    pub chosen: Vec<Option<Face>>,
     /// The names of the skills and of the Super Soul while they are shown.
     pub skills: Option<Vec<String>>,
     /// The stats, if they are known.
@@ -519,10 +522,14 @@ fn stage_set(column: usize) -> String {
 const CHARACTER_NAME: &str = "cha_parameter.sys_charaName.sys_charaName";
 const STAGE_NAME: &str = "stage_img.sys_stagename.sys_stagename";
 const COSTUME_ROW: &str = "cha_parameter.nest_clothes";
-/// The boxes of the player and of the first opponent.
-const READY: [&str; 2] = [
+/// The boxes of who has chosen: the first three are the player's side.
+const READY: [&str; 2 * MOST_IN_TEAM] = [
     "cha_parameter.nest_ready.btnact_rb01",
+    "cha_parameter.nest_ready.btnact_rb02",
+    "cha_parameter.nest_ready.btnact_rb03",
     "cha_parameter.nest_ready.btnact_rb04",
+    "cha_parameter.nest_ready.btnact_rb05",
+    "cha_parameter.nest_ready.btnact_rb06",
 ];
 const CURSOR: &str = "cha_select_cur";
 const STAGE_CURSOR: &str = "select_sel";
@@ -576,11 +583,9 @@ impl Screen {
                 for name in ["icon_1P", "icon_2P"] {
                     player.show(&format!("cha_parameter.{name}"), false);
                 }
-                for ready in [2, 3, 5, 6] {
-                    let name = format!("cha_parameter.nest_ready.btnact_rb0{ready}");
-                    player.show(&name, false);
+                for path in &READY[1..] {
+                    player.show(&format!("{path}.cmn_icn_you"), false);
                 }
-                player.show(&format!("{}.cmn_icn_you", READY[1]), false);
                 player.show(&format!("{CURSOR}.icn_lock"), false);
                 player.outline(CHARACTER_NAME);
                 for new in 0..=COSTUMES {
@@ -907,17 +912,24 @@ fn show_choice(player: &mut Player, art: &SelectArt, view: &CharacterView) {
             player.show(&format!("{path}.red"), false);
         }
     }
-    for (side, path) in READY.iter().enumerate() {
-        let team = match (&view.chosen[side], side) {
+    let team_size = (view.chosen.len() / 2).max(1);
+    for (place, path) in READY.iter().enumerate() {
+        let (is_opponent, place) = (place >= MOST_IN_TEAM, place % MOST_IN_TEAM);
+        player.show(path, place < team_size);
+        if place >= team_size {
+            continue;
+        }
+        let side = place + if is_opponent { team_size } else { 0 };
+        let chosen = view.chosen.get(side).and_then(Option::as_ref);
+        let team = match (chosen, is_opponent) {
             (None, _) => "off",
-            (_, 0) => "blue_team",
-            _ => "red_team",
+            (_, false) => "blue_team",
+            (_, true) => "red_team",
         };
         player.stop_on(path, team);
         let is_next = view.side == side;
         let part = if is_next { "on" } else { "off" };
         player.keep(&format!("{path}.btnact_ready"), part);
-        let chosen = view.chosen[side].as_ref();
         let picture = chosen.and_then(|(code, costume)| face(art, code, *costume));
         player.set_picture(&format!("{path}.icn_chara_lit.chara_img"), picture);
     }

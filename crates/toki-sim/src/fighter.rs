@@ -6,6 +6,7 @@ use toki_formats::collision::layer;
 
 use crate::ai::{AiControl, AiData, BattleAi};
 use crate::aim::Aim;
+use crate::assist::{Assisted, Assisting};
 use crate::buffs::Buffs;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
@@ -36,6 +37,7 @@ use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::super_soul::SoulState;
+use crate::targeting::TargetWatch;
 use crate::taunt::Taunts;
 use crate::terrain::Terrain;
 use crate::training::Perks;
@@ -108,6 +110,12 @@ pub struct Fighter {
     /// The action lifts the seal of the lock-on target at the end of this tick's
     /// actions.
     pub(crate) lifts_seal: bool,
+    /// The action gets the lock-on target up at the end of this tick.
+    pub(crate) revives_target: bool,
+    /// Whom it assists while it is out.
+    pub(crate) assisting: Option<Assisting>,
+    /// What its allies' assists do to it.
+    pub(crate) assisted: Assisted,
     /// The skills used in this battle, by slot and number
     /// (`Core::BtlStatsRecord::GetSkills`).
     pub(crate) used_skills: Vec<(i32, i32)>,
@@ -150,6 +158,7 @@ pub struct Fighter {
     pub(crate) preview_move: bool,
     /// The index of the fighter this one is locked on to (`Mob +0x2020`).
     pub lock_on: Option<usize>,
+    pub(crate) target_watch: TargetWatch,
     /// Someone has touched this fighter's controls. Until then it stands in
     /// for a CPU opponent, which locks on by itself.
     pub is_played: bool,
@@ -593,6 +602,9 @@ impl Fighter {
             target_health: None,
             target_sealed: false,
             lifts_seal: false,
+            revives_target: false,
+            assisting: None,
+            assisted: Assisted::default(),
             used_skills: Vec::new(),
             skill_levels: SkillLevels::default(),
             state: MobShareState::default(),
@@ -612,6 +624,7 @@ impl Fighter {
             warp_offset: None,
             preview_move: false,
             lock_on: None,
+            target_watch: TargetWatch::default(),
             is_played: false,
             target: None,
             floor: 0.0,
@@ -956,6 +969,9 @@ impl Fighter {
             if self.gets_up() {
                 self.change_state(MobStateId::Wakeup);
             }
+            // It can still change its target, and assist.
+            let (command, view) = self.command_and_view();
+            command.update_input(input, &view);
             return;
         }
         self.target_behind = self.is_target_behind();
@@ -973,6 +989,11 @@ impl Fighter {
             // its first tick.
             self.target_behind =
                 self.is_target_behind() && (!was_turning || self.is_turning_around());
+            // The game runs the new state in the same tick, where the buttons
+            // still count as just pressed.
+            if self.light_attack_is_flash_revive() {
+                self.change_state(MobStateId::FlashRevive);
+            }
         } else if !self.update_delayed_state() {
             self.update_hold_loop();
             self.update_charge();
@@ -1008,7 +1029,7 @@ impl Fighter {
                 };
                 self.action_move() + fall
             } else {
-                self.action_move() + self.move_velocity + self.jump_move()
+                (self.action_move() + self.move_velocity + self.jump_move()) * self.assisted.speed
             };
         // A warp is no speed: nothing should lead the target by it.
         self.velocity = if warped { Vec3::ZERO } else { delta / dt };
@@ -1202,6 +1223,9 @@ impl Checksum for Fighter {
             target_health,
             target_sealed,
             lifts_seal,
+            revives_target,
+            assisting,
+            assisted,
             used_skills,
             skill_levels,
             state,
@@ -1221,6 +1245,7 @@ impl Checksum for Fighter {
             warp_offset,
             preview_move,
             lock_on,
+            target_watch,
             is_played,
             target,
             floor,
@@ -1281,6 +1306,15 @@ impl Checksum for Fighter {
         target_health.checksum(h);
         target_sealed.checksum(h);
         lifts_seal.checksum(h);
+        if *revives_target {
+            revives_target.checksum(h);
+        }
+        if let Some(assisting) = assisting {
+            assisting.checksum(h);
+        }
+        if *assisted != Assisted::default() {
+            assisted.checksum(h);
+        }
         for (slot, number) in used_skills {
             slot.checksum(h);
             number.checksum(h);
@@ -1304,6 +1338,9 @@ impl Checksum for Fighter {
         warp_offset.checksum(h);
         preview_move.checksum(h);
         lock_on.checksum(h);
+        if *target_watch != TargetWatch::default() {
+            target_watch.checksum(h);
+        }
         is_played.checksum(h);
         target.checksum(h);
         floor.checksum(h);

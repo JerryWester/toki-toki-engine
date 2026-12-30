@@ -73,18 +73,20 @@ The file says who fights (`ReplayFighter`), and nothing else is asked for it:
   opponent ([MATCHMAKING.md](MATCHMAKING.md)), so a replay does not hold what
   nobody has identified in that file.
 
+There can be any number of fighters. Files from before format version 7 have two.
+
 Files from before format version 6 don't say who fights. They play with Goku
 against Vegeta in their first costumes, whoever it was.
 
 ## How it works
 
 The sim is deterministic ([DETERMINISM.md](DETERMINISM.md)), so a replay is the
-match setup (stage, fighters, random seed, whose view it is, both players' `toki_net::Controls`, and which
-fighters a computer plays) and each tick's inputs. A computer player decides again in a playback;
-its own inputs are not used. Playing it back runs the battle again. That is 41 bytes a tick,
-about 9 MB an hour, in `toki_net::replay`. Each tick has:
+match setup (stage, fighters, their team, random seed, whose view it is, each fighter's `toki_net::Controls`,
+and which fighters a computer plays) and each tick's inputs. A computer player decides again in a playback;
+its own inputs are not used. Playing it back runs the battle again. That is 41 bytes a tick
+with two fighters, about 9 MB an hour, in `toki_net::replay`. Each tick has:
 
-- both players' `PlayerInput`;
+- the `PlayerInput` of every fighter, with the target that its player picked;
 - how the player turned the camera, so that the playback shows the same view;
 - a checksum of the world after the tick.
 

@@ -36,6 +36,7 @@ use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::quick_match;
 use crate::select::{self, Fighter, Roster, SelectMenu};
+use crate::watching::Watching;
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
@@ -58,6 +59,7 @@ after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --creator PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
+--team N lets one choose for N fighters on each side.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select and the options behind it, with presses as in --menu.
 --creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
@@ -66,11 +68,12 @@ after a skill was selected, out_N_TICK.png.
        toki-battle-snap <data.cpk> <out.csv> --skills RACE
 tries how each skill of a race (HUM, HUF, SYM, ...) is demonstrated in that menu, without pictures.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights, CODE:COSTUME:PRESET another of its skill sets, and
-FILE.excac:PRESET a created character. --supers N,N gives the first one these
+FILE.excac:PRESET a created character. With four or six of them, the first half fights the second. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
-and the target that share of its health. The ticks then also count while time stands still after a KO.
---cpu 1 does so too, and has the computer play the target as in an offline battle; --cpu 2 has it play both.";
+and the opponents that share of their health. The ticks then also count while time stands still after a KO.
+--cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
+fighter of that number knocked out, counted from 1.";
 
 struct Options {
     cpk: String,
@@ -89,6 +92,10 @@ struct Options {
     health: Option<f32>,
     /// A match with so many computer players.
     cpus: usize,
+    /// Who is knocked out from the start.
+    out_first: Option<usize>,
+    /// Fighters on each side in the select screens.
+    team_size: usize,
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
@@ -419,7 +426,7 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
         if let Some(catalog) = &catalog {
             menu.set_custom(catalog.roster(&Characters::of_player().load()));
         }
-        menu.reopen(!o.is_quick);
+        menu.reopen(if o.is_quick { 1 } else { 2 * o.team_size });
         renderer.set_preview(None);
         let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
             for _ in 0..=frames {
@@ -549,6 +556,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         height: None,
         health: None,
         cpus: 0,
+        out_first: None,
+        team_size: 1,
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
@@ -574,6 +583,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--distance" => o.distance = Some(value.parse()?),
             "--height" => o.height = Some(value.parse()?),
             "--cpu" => o.cpus = value.parse()?,
+            "--ko" => o.out_first = value.parse::<usize>()?.checked_sub(1),
+            "--team" => o.team_size = value.parse()?,
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
             "--awoken" => o.awoken = value,
@@ -624,10 +635,11 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
 /// Puts the target `distance` metres before the first fighter, on the ground there.
 fn place_target(world: &mut BattleWorld, distance: f32) {
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
-    let body = world.fighters[1].body;
+    let target = world.fighters.len() / 2;
+    let body = world.fighters[target].body;
     let feet = world.fighters[0].position + ahead * distance - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let height = world.terrain.spawn_height(feet, body);
-    let target = &mut world.fighters[1];
+    let target = &mut world.fighters[target];
     target.position = feet.with_y(height + FIGHTER_HALF_HEIGHT);
     target.facing = -ahead;
 }
@@ -765,9 +777,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
 
-    let mut world = BattleWorld::new_training_arena();
+    let mut world = BattleWorld::new_battle(&crate::teams_of(bundle.fighter_count));
     let (camera_params, camera_stage) = set_up_battle(&mut world, &bundle, 0);
-    // Scripts name the game's buttons, for both fighters.
+    // Scripts name the game's buttons, for all fighters.
     for fighter in &mut world.fighters {
         fighter.set_controls(Arc::new(PadLayout::passthrough()), FlickAssist::Original);
     }
@@ -780,11 +792,16 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         fighter.position.y += height;
     }
     if let Some(health) = o.health {
-        world.fighters[1].health *= health;
+        for opponent in world.fighters.iter_mut().skip(o.fighters.len() / 2) {
+            opponent.health *= health;
+        }
         world.begin_demo(Ending::Full);
     }
     if o.cpus > 0 {
-        begin_match(&mut world, |index| index + o.cpus >= 2);
+        begin_match(&mut world, |index| index + o.cpus >= o.fighters.len());
+    }
+    if let Some(fighter) = o.out_first.and_then(|out| world.fighters.get_mut(out)) {
+        fighter.knock_out();
     }
     let mut cameras = CameraSystem::new(CameraOptions::default());
     cameras.set_stage(camera_params, Arc::new(camera_stage));
@@ -816,6 +833,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut ticks = 0;
     let mut slow_from = None;
+    let mut watching = Watching::default();
     let mut forms = Vec::new();
     for step in &o.script {
         step.begin(&mut world);
@@ -835,7 +853,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             if world.tick != before {
                 log_cpus(&world);
                 log_forms(&world, &mut forms);
-                cameras.update(&world, &CameraStick::default());
+                watching.update(&world, world.player_index);
+                let subject = watching.subject(world.player_index);
+                cameras.update(&world.seen_by(subject), &CameraStick::default());
                 slow_from = from;
             }
             camera.show(&cameras.pose());
@@ -846,8 +866,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 Some(shown)
             });
             let shown = slowed.as_ref().unwrap_or(&world);
-            camera.alone = cameras.alone(&world, world.player_index);
-            camera.inside = cameras.inside(world.player_index);
+            let subject = watching.subject(world.player_index);
+            camera.alone = cameras.alone(&world, subject);
+            camera.inside = cameras.inside(subject);
             if let Some((eye, look)) = o.view {
                 let place = |p: Vec3| feet + right * p.x + Vec3::Y * p.y + ahead * p.z;
                 camera.eye = place(eye);
