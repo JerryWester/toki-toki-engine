@@ -109,6 +109,8 @@ use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::character_rules::CharacterRules;
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::game_files;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
 use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
@@ -3660,7 +3662,7 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 /// Launches the native desktop window with the mode select, read
-/// in-place from `orig/data.cpk` (or `TOKI_CPK`) and the `data1.cpk` beside it.
+/// in-place from `data.cpk` ([`game_files::data_cpk`]) and the `data1.cpk` beside it.
 /// Without that one, online, with a replay or with a stage code in
 /// `TOKI_STAGE`, Goku (P1) and Vegeta (P2) fight right away.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3672,9 +3674,10 @@ pub fn run_native() {
         .expect("failed to build event loop");
     let proxy: EventLoopProxy<AppEvent> = event_loop.create_proxy();
 
-    let cpk_path = std::path::PathBuf::from(
-        std::env::var("TOKI_CPK").unwrap_or_else(|_| "orig/data.cpk".to_owned()),
-    );
+    let cpk_path = game_files::data_cpk().unwrap_or_else(|| {
+        log::warn!("{}", game_files::not_found());
+        "orig/data.cpk".into()
+    });
     let online = OnlineSettings::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|e| {
         log::error!("{e}; playing offline");
         None
@@ -3725,7 +3728,7 @@ pub fn run_native() {
         stages.load();
     } else {
         log::warn!(
-            "{} not found — waiting on loading screen (place data.cpk in orig/ or set TOKI_CPK)",
+            "{} not found, waiting on the loading screen",
             cpk_path.display()
         );
     }

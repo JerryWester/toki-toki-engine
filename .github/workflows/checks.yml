@@ -26,13 +26,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install the headers of ALSA and udev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev
+
       - name: Clippy
-        run: cargo clippy --workspace --no-deps --all-targets -- -D warnings
+        run: cargo clippy --workspace --features toki-app/linux-devices --no-deps --all-targets -- -D warnings
 
       # Still run the tests when only the lint failed.
       - name: Tests
         if: ${{ !cancelled() }}
-        run: cargo test --workspace
+        run: cargo test --workspace --features toki-app/linux-devices
 
   # Keep these steps the same as the build job in pages.yml, which deploys main.
   web:

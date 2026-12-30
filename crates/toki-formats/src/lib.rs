@@ -46,6 +46,7 @@ pub mod event_motions;
 pub mod event_voice;
 pub mod excac;
 pub mod fmp;
+pub mod game_files;
 pub mod havok;
 pub mod hci;
 pub mod iggy;

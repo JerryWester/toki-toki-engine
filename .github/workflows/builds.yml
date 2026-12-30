@@ -2,7 +2,7 @@ name: Builds
 
 # Release builds of the game and of the matchmaking server, to download from the
 # page of the run (Actions tab, signed in to GitHub). They hold nothing from
-# Xenoverse 2: the game still needs its files in `orig/`.
+# Xenoverse 2: the game still needs its files (see the README).
 
 on:
   push:
@@ -43,6 +43,8 @@ jobs:
         id: pack
         shell: bash
         run: |
+          # A static build doesn't load the Visual C++ runtime.
+          if grep -qia 'vcruntime140' target/release/toki-desktop.exe; then exit 1; fi
           mkdir dist
           cp target/release/toki-desktop.exe LICENSE dist/
           echo "name=toki-desktop-windows-x64-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
@@ -68,8 +70,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install the headers of ALSA and udev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev
+
       - name: Build toki-desktop
-        run: cargo build --release --locked -p toki-app --bin toki-desktop
+        run: cargo build --release --locked -p toki-app --features linux-devices --bin toki-desktop
 
       # With musl, the server is one static file that runs on any distribution.
       - name: Build toki-matchmaker
@@ -86,6 +93,22 @@ jobs:
           tar -czf "$matchmaker" LICENSE -C target/x86_64-unknown-linux-musl/release toki-matchmaker
           echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
           echo "matchmaker=$matchmaker" >> "$GITHUB_OUTPUT"
+
+      # The game needs a screen and its files, so this only looks at what it
+      # loads. The server has to start and keep running.
+      - name: Try the packed files
+        run: |
+          mkdir try
+          tar -xzf "${{ steps.pack.outputs.desktop }}" -C try
+          tar -xzf "${{ steps.pack.outputs.matchmaker }}" -C try
+          test -x try/toki-desktop
+          ldd try/toki-desktop | tee libraries.txt
+          grep -q libasound libraries.txt
+          grep -q libudev libraries.txt
+          if grep 'not found' libraries.txt; then exit 1; fi
+          code=0
+          timeout 3 try/toki-matchmaker 127.0.0.1:7777 || code=$?
+          test "$code" = 124
 
       # Without `archive`, the download is the tar itself and not a zip of it.
       - uses: actions/upload-artifact@v7

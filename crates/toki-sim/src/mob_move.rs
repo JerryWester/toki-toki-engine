@@ -952,8 +952,7 @@ impl Fighter {
             target_changes: t.state_changes,
             time: 0.0,
             step: 0,
-            bones: (item.flags & path_flags::MEET_BONES != 0)
-                .then_some((item.unk20 as i32, item.unk24 as i32)),
+            bones: (item.flags & path_flags::MEET_BONES != 0).then_some((item.unk20, item.unk24)),
             shift: Vec3::ZERO,
         });
     }

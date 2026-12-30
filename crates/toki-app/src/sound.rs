@@ -90,7 +90,7 @@ pub fn volumes_from_env(before: Volumes, get: impl Fn(&str) -> Option<String>) -
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(has_devices)]
 mod device {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample};
@@ -154,9 +154,9 @@ mod device {
     }
 }
 
-/// The Linux build is for tests and has no sound, so that it builds without
-/// the ALSA headers.
-#[cfg(target_os = "linux")]
+/// Linux builds without the feature `linux-devices` are for tests and have no
+/// sound, so that they build without the ALSA headers.
+#[cfg(not(has_devices))]
 mod device {
     use toki_audio::mixer::Player;
 
@@ -167,7 +167,7 @@ mod device {
     }
 
     pub fn open() -> Result<(Player, Device), String> {
-        Err("the Linux build has none".to_owned())
+        Err("this build has none (feature linux-devices)".to_owned())
     }
 }
 

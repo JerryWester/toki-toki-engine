@@ -52,9 +52,14 @@ Each one is an `.excac` file, the format that the Xenoverse 2 Save Editor export
 Loading a character that was made here into the real game has not been tried. Created characters need `data1.cpk`. They can fight online too, as long as they have nothing that the game does not allow ([docs/MATCHMAKING.md](docs/MATCHMAKING.md)).
 
 ### Run native desktop build
-Starts with the mode select: training, a battle against the computer or a parallel quest (PQ 3 or PQ 184), which go on to the game's character and stage select, or a battle against another player ([docs/MATCHMAKING.md](docs/MATCHMAKING.md), [docs/NETCODE.md](docs/NETCODE.md)). Everything is read directly from `orig/data.cpk` and `orig/data1.cpk` in place (without unpacking). Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the menus and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
+Starts with the mode select: training, a battle against the computer or a parallel quest (PQ 3 or PQ 184), which go on to the game's character and stage select, or a battle against another player ([docs/MATCHMAKING.md](docs/MATCHMAKING.md), [docs/NETCODE.md](docs/NETCODE.md)). Everything is read directly from `data.cpk` and `data1.cpk` in place (without unpacking). They are looked for in `orig/`, then in `../cpk/` and `cpk/`, from the folder that the game is started in; the first folder with a `data.cpk` is used for all files. `TOKI_CPK` names a `data.cpk` anywhere else. Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the menus and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
 ```bash
 cargo run -p toki-app --bin toki-desktop
+```
+
+On Linux, sound and gamepads need the headers of ALSA and udev (`libasound2-dev` and `libudev-dev` on Debian and Ubuntu) and a feature. Without it, the game builds with neither:
+```bash
+cargo run -p toki-app --features linux-devices --bin toki-desktop
 ```
 
 The battle has sound; voices need the game's `data0.cpk` beside `data.cpk`. `M` mutes it, and [docs/CONTROLS.md](docs/CONTROLS.md#sound) has the volumes.
@@ -64,7 +69,7 @@ Set `TOKI_SUPERS` to numbers of supers, separated by commas, to give your own fi
 Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
 
 ### Download a build
-Every push to `main` builds `toki-desktop` for Windows and Linux and `toki-matchmaker` for Linux ([builds.yml](.github/workflows/builds.yml)). Open the newest run of **Builds** in the Actions tab, signed in to GitHub, and take the files under **Artifacts**. Start the game from the folder that holds `orig/`, or set `TOKI_CPK` to the path of `data.cpk`. The Linux build has no sound and no gamepads yet, and needs glibc 2.35 or newer. **Run workflow** on the same page builds any other branch.
+Every push to `main` builds `toki-desktop` for Windows and Linux and `toki-matchmaker` for Linux ([builds.yml](.github/workflows/builds.yml)). Open the newest run of **Builds** in the Actions tab, signed in to GitHub, and take the files under **Artifacts**. Put it in the `bin` folder of the installed Xenoverse 2, or in the folder above, and start it there: it finds the game's `cpk` folder by itself. It can also start from a folder that holds `orig/`, or with `TOKI_CPK` set to the path of `data.cpk`. The Linux build needs glibc 2.35 or newer, and Vulkan or OpenGL drivers. **Run workflow** on the same page builds any other branch.
 
 ### Build WASM and start the Vite web dev server
 Click **Select orig/data.cpk** and pick the file, then choose a stage from the **Stage** dropdown in the HUD — only the required byte slices are read in memory via `File.slice()`.
