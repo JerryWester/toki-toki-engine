@@ -19,7 +19,9 @@ use crate::{PLAYERS, SKILL_SLOTS};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 7;
+const VERSION: u16 = 8;
+/// The last version that knew two teams of the same size only.
+const VERSION_WITHOUT_TEAMS: u16 = 7;
 /// The last version that knew two fighters only.
 const VERSION_WITH_TWO: u16 = 6;
 /// The last version that did not say who fights.
@@ -62,6 +64,13 @@ pub struct ReplayFighter {
     pub awoken: Option<i16>,
 }
 
+/// How many fighters are in each team of a battle, whose fighters are in the
+/// order of the teams.
+pub fn team_sizes(world: &BattleWorld) -> Vec<usize> {
+    let teams = world.fighters.chunk_by(|a, b| a.team == b.team);
+    teams.map(<[_]>::len).collect()
+}
+
 /// Everything but the inputs that the battle depends on, apart from the game
 /// files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +86,11 @@ pub struct ReplaySetup {
     pub ending: Option<Ending>,
     /// The fighters that a computer plays, and how. Their inputs are not used.
     pub ai: Vec<Option<AiChoice>>,
-    /// Who fights, in the same order: the first half against the second. Older
-    /// files don't tell: then it is Goku against Vegeta.
+    /// Who fights, in the same order. Older files don't tell: then it is Goku
+    /// against Vegeta.
     pub fighters: Option<Vec<ReplayFighter>>,
+    /// How many of them are in each team.
+    pub teams: Vec<usize>,
 }
 
 /// What [`WireReplaySetup::ending`] can be, by its number.
@@ -100,6 +111,8 @@ struct WireReplaySetup {
     /// [`AiChoice::to_bits`], or [`NO_AI`].
     ai: Vec<(u8, i32)>,
     fighters: Option<Vec<ReplayFighter>>,
+    /// Empty in older files, in which half of them fight the other half.
+    teams: Vec<u8>,
 }
 
 /// The same up to [`VERSION_WITH_TWO`].
@@ -126,6 +139,7 @@ impl From<WireTwoSetup> for WireReplaySetup {
             ending: two.ending,
             ai: two.ai.into(),
             fighters: two.fighters.map(Vec::from),
+            teams: Vec::new(),
         }
     }
 }
@@ -247,6 +261,7 @@ impl<W: Write> Recorder<W> {
                 .map(|ai| ai.map_or(NO_AI, AiChoice::to_bits))
                 .collect(),
             fighters: setup.fighters.clone(),
+            teams: setup.teams.iter().map(|&size| size as u8).collect(),
         };
         let body = bincode::serialize(&wire).expect("a setup always serializes");
         out.write_all(&MAGIC)?;
@@ -322,6 +337,9 @@ impl Replay {
             let none = bincode::serialize(&None::<[ReplayFighter; PLAYERS]>);
             setup.extend(none.expect("nothing always serializes"));
         }
+        if version == VERSION_WITHOUT_TEAMS {
+            setup.extend(bincode::serialize(&Vec::<u8>::new()).expect("nothing always serializes"));
+        }
         let wire: WireReplaySetup = match version {
             ..=VERSION_WITH_TWO => bincode::deserialize::<WireTwoSetup>(&setup).map(Into::into),
             _ => bincode::deserialize(&setup),
@@ -332,7 +350,9 @@ impl Replay {
         let count = wire.controls.len();
         let has_all = wire.ai.len() == count
             && wire.fighters.as_ref().is_none_or(|f| f.len() == count)
-            && player < count;
+            && player < count
+            && (wire.teams.is_empty()
+                || wire.teams.iter().map(|&t| usize::from(t)).sum::<usize>() == count);
         if !has_all {
             return Err(ReplayError::NotAReplay);
         }
@@ -353,6 +373,10 @@ impl Replay {
                 ending,
                 ai: ai.ok_or(ReplayError::NotAReplay)?,
                 fighters: wire.fighters,
+                teams: match wire.teams.is_empty() {
+                    true => vec![count / 2; 2],
+                    false => wire.teams.into_iter().map(usize::from).collect(),
+                },
             },
             ticks: records
                 .map(|record| ReplayTick::from_bytes(record, count))

@@ -23,26 +23,48 @@ There are no homebrew options in a quick match.
 
 Battle, Online, **Create Room** opens a room that others can come into, and
 **Search Rooms** lists those that are open. The words and the pages are those of
-the game's Player Match.
+the game's Player Match, for up to six players. A room has the name of its host,
+which is **Player Name** in the options, under Online Settings.
 
-- A room has the name of its host, which is **Player Name** in the options, under
-  Online Settings.
-- **Gameplay Policy** is one of the game's seven, such as "Beginners Welcome". It
+The host decides about the room:
+
+- **Match Rules**: 1 vs 1, 2 vs 2, 3 vs 3, or Custom Teams with two to six teams of
+  any size. The host only sets the sizes. Players choose their own team in the
+  room.
+- **Stage Selection**: with Host Pick, only the host chooses a stage. With Random,
+  everybody does, and a lot decides whose it is, as in a quick match.
+- **Gameplay Policy** is one of the game's seven, such as "Beginners Only". It
   changes nothing in the battle.
-- **Homebrew Settings** OFF plays by the rules of the game. ON lets both players
-  keep their own homebrew settings, as with a direct connection.
+- **Created Characters**: Unrestricted ones may have the skills and Super Souls
+  that the game gives only to the cast. The other checks stay (see below).
+- **Disconnected Fighters**: whether the fighter of a player who leaves during a
+  battle is removed, or played on by the computer.
+- **Invite-Only Places** are kept for players with the invite code. Such a player
+  takes one of these first, and one of the public places once they are gone.
 - **Password** hides the room from everybody who searches without it or with
   another one. The server gets a checksum of it, and not the password.
-- Match Rules are always 1 vs 1 so far.
+
+Everybody keeps their own homebrew settings, such as those of stamina breaks. They
+only count for their own fighter. A quick match has none.
+
+Each room has an **invite code** of six letters and digits, which its host sees in
+the room. Search Rooms with that code finds this room and no other one, also if it
+has a password. The code is a new one for each new room.
 
 The list shows six rooms at a time, the oldest first, and looks for new ones
 every two seconds. The ping has no limit here, because somebody chose the room.
+Rooms that are full or in the middle of a battle are only listed for their
+invite code.
 
-In the room, both press **Ready**, which can be taken back until the other one is
-ready too. Then they choose characters and stages and swap them as in a quick
-match. After the battle, "Back to Room" leads back, and the connection lasts
-until somebody leaves. When the guest leaves, or never gets through, the room is
-open for the next one. When the host leaves, it is gone.
+In the room, everybody presses **Ready**, which can be taken back until all others
+are ready too. It takes two teams with somebody in them, and places that nobody
+took are left out of the battle. Then all choose, and after the battle "Back to
+Room" leads back. The next battle can begin once the host is back as well.
+
+Somebody who leaves before a battle begins sends the others back to the room. During
+a battle, it goes on as long as there are opponents. The host connects all the
+others with each other, so it ends early if the host leaves. If only one other
+player was left then, that one goes on alone. Without its host, the room is gone.
 
 The server has to know rooms. One from before them does not answer the game's new
 questions, and the game then says that the server does not answer. Quick matches
@@ -64,6 +86,10 @@ Both games check both characters (`toki-formats/src/character_rules.rs`):
 - one of the 12 bodies and 15 voices of the creator,
 - clothes, an accessory, a Super Soul and skills that this race can have in the
   game, and no skill twice.
+
+In a room with unrestricted created characters, any skill of the right kind and any
+Super Soul will do. The creator has no page for those yet. They come with
+imported `.excac` files, and are left out of the character everywhere else.
 
 Whoever chooses a character that breaks a rule is told so before the search. If
 the other player's game sent one anyway, there is no match. Downloadable content
@@ -148,13 +174,18 @@ Players see each other's IP address. Only a relay would hide it.
   state ten times a second (round, choice, wish for a rematch), so a lost packet
   does no harm. The packets of a match carry the round, which keeps those of the
   last one out of the next.
-- `toki_net::RoomSearch`: the list of rooms. `Search::host` and `Search::join` lead
-  to a `Connection` like a quick match.
+- `toki_net::RoomSearch`: the list of rooms.
+- `toki_net::Party`: the players of a room (`party.rs`). Each guest has a connection
+  to the host only. The host says how it stands (settings, members, teams, what
+  goes on), and a guest what it wants. The host announces the room again after each
+  guest, under a number that stays the same.
+- `toki_net::RoomSession`: the battle of a room ([NETCODE.md](NETCODE.md)).
 - `toki-app/src/rooms.rs`: the pages of the list and the room.
   `toki-render/src/room_list.rs` and `team_panel.rs` draw them with the game's
   `SEARCH_LIST.iggy` and `ROOM.iggy`.
-- `toki-app/src/quick_match.rs`: the steps and windows in the app. Both games make
-  both fighters from what was sent, also their own, so that they can't differ.
+- `toki-app/src/quick_match.rs`: the steps and windows in the app, and
+  `room_visit.rs` those of a room. All games make all fighters from what was sent,
+  also their own, so that they can't differ.
 
 Raise `PROTOCOL` in `message.rs` when the messages to the server change, and
 the one in `setup.rs` when those between two players do.
@@ -168,8 +199,8 @@ TOKI_CPK=orig/data.cpk cargo test --release -p toki-app -- --ignored real_files
 
 ## Missing
 
-- Rooms for more than two players or for quests. The server already counts members
-  and places, and a room has a number for its rules (`RoomSettings::rules`).
+- Rooms for quests, and two players at one computer.
+- Another host in the place of one who leaves.
 - The other settings of the game's rooms: battle time and items, which the engine
   does not have yet.
 - A relay for pairs that can't connect, if that turns out to happen often.

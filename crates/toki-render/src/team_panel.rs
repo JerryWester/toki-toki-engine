@@ -67,6 +67,8 @@ pub struct Member {
     pub name: String,
     pub is_host: bool,
     pub is_ready: bool,
+    /// The player at this machine.
+    pub is_you: bool,
 }
 
 pub(crate) struct TeamPanel {
@@ -117,15 +119,22 @@ impl TeamPanel {
         let OnlineRoom::Members {
             title,
             rules,
+            teams,
             members,
-            places,
         } = room
         else {
             return;
         };
         self.room = Some(room.clone());
-        let size = places / 2;
-        self.change(&[size; 2]);
+        self.change(teams);
+        let places: usize = teams.iter().sum();
+        let count = members.iter().flatten().count();
+        // By the places: the teams, and that of the player.
+        let team_of: Vec<_> = (teams.iter().enumerate())
+            .flat_map(|(team, &size)| std::iter::repeat_n(team, size))
+            .collect();
+        let is_you = |member: &Option<Member>| member.as_ref().is_some_and(|m| m.is_you);
+        let own = (members.iter().position(is_you)).and_then(|at| team_of.get(at).copied());
         let player = &mut self.player;
         player.write(&format!("{CONTENTS}.title.sys"), title);
         player.show(&format!("{CONTENTS}.rule"), true);
@@ -133,13 +142,22 @@ impl TeamPanel {
         player.write(&format!("{CONTENTS}.sanka.sys_entry"), "Participants");
         player.write(
             &format!("{CONTENTS}.sanka.sys_nmb"),
-            &format!("{} / {places}", members.len()),
+            &format!("{count} / {places}"),
         );
-        for (i, y) in plates(&[size; 2]).into_iter().enumerate() {
-            let member = members.get(i);
+        if teams.len() == 2 {
+            for team in 0..2 {
+                let name = match own == Some(team) {
+                    true => "Your Team",
+                    false => "Enemy Team",
+                };
+                player.write(&format!("{CONTENTS}.sys_grp{}.sys", team + 1), name);
+            }
+        }
+        for (i, y) in plates(teams).into_iter().enumerate() {
+            let member = members.get(i).and_then(Option::as_ref);
             // Nobody can come to the places after these.
             let empty = format!("{CONTENTS}.blank_{}", i + 1);
-            player.show(&empty, member.is_none() && i < *places);
+            player.show(&empty, member.is_none() && i < places);
             player.put(&empty, [EMPTY_PLATE[0], y + EMPTY_PLATE[1]]);
             let button = format!("{CONTENTS}.btn_{}", i + 1);
             player.show(&button, member.is_some());
@@ -147,7 +165,11 @@ impl TeamPanel {
                 continue;
             };
             let plate = format!("{button}.btnact");
-            for text in ["sys_plt", "sys_plt_red"] {
+            player.stop_on(&plate, if member.is_you { "on" } else { "off" });
+            player.show(&format!("{plate}.icn_you"), member.is_you);
+            let is_ally = team_of.get(i).copied() == own;
+            for (text, is_shown) in [("sys_plt", is_ally), ("sys_plt_red", !is_ally)] {
+                player.show(&format!("{plate}.{text}"), is_shown);
                 player.put(&format!("{plate}.{text}"), MEMBER_NAME);
                 player.write(&format!("{plate}.{text}.sys_ID"), &member.name);
             }

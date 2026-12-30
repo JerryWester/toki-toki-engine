@@ -89,6 +89,17 @@ pub struct PartyState {
 }
 
 impl PartyState {
+    /// Before the first battle. The host is the first of the members.
+    pub fn new(settings: RoomSettings, mut members: Vec<Option<Member>>) -> Self {
+        members.resize(MOST_PLACES, None);
+        Self {
+            settings,
+            round: 0,
+            phase: Phase::Gathering,
+            members,
+        }
+    }
+
     fn is_sound(&self) -> bool {
         let is_known = |member: &Member| is_name(&member.name) && self.size(member.team) > 0;
         self.settings.is_sound()
@@ -637,22 +648,16 @@ impl Party {
     /// Opens a room. `room` says what others see.
     pub fn host(server: &str, build: u64, room: Room) -> std::io::Result<Self> {
         let mut party = Self::new(server, build, &room.name, room.code);
-        let mut members = vec![None; MOST_PLACES];
-        members[HOST] = Some(Member {
+        let own = Member {
             name: room.name.clone(),
             team: 0,
             is_ready: false,
             has_chosen: false,
-        });
+        };
         {
             let shared = &mut *party.shared.borrow_mut();
             shared.is_host = true;
-            shared.room = Some(PartyState {
-                settings: room.settings,
-                round: 0,
-                phase: Phase::Gathering,
-                members,
-            });
+            shared.room = Some(PartyState::new(room.settings, vec![Some(own)]));
         }
         party.announced = Some(room);
         party.search = Some(Search::host(server, build, party.announcement())?);
@@ -855,6 +860,13 @@ impl Party {
         let next = shared.ours.round + 1;
         let round = shared.room.as_ref().map_or(next, |r| next.max(r.round));
         shared.go_on_to(round);
+    }
+
+    /// Whether the host is done with the battle that this player is in.
+    pub fn is_behind(&self) -> bool {
+        let shared = self.shared.borrow();
+        let round = shared.room.as_ref().map_or(0, |r| r.round);
+        round > shared.ours.round
     }
 
     /// Follows the others, if they are further. The host cancels a battle that

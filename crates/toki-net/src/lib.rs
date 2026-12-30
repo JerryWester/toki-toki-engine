@@ -1,4 +1,4 @@
-//! Rollback sessions for online 1v1 battles.
+//! Rollback sessions for online battles.
 //!
 //! [GGRS](https://docs.rs/ggrs) does the netcode: input delay, prediction of
 //! the remote player's input, resending, time sync and checksum exchange.
@@ -25,6 +25,11 @@
 //!
 //! Nothing here is rolled-back state, so wall clocks are fine in this crate.
 //! See `docs/NETCODE.md`.
+//!
+//! The players of a room are a [`Party`], in which every guest is connected to
+//! the host only. Its battles are for two to six and go on when somebody leaves,
+//! which GGRS can't do with more than two. So they have a [`RoomLobby`] and a
+//! [`RoomSession`] of their own, which work like the others.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod connection;

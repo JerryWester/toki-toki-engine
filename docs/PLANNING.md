@@ -232,7 +232,7 @@ Jerry wants these eventually. Don't start them unasked.
   - Battle: offline, with free teams, who plays each fighter (so far one player in the first team) and homebrew settings;
     and online, with a quick match (1v1 with anybody whose connection is good
     enough, no homebrew), creating a lobby and searching for one. Lobbies are
-    in for 1v1, and are to get the settings of offline battles. Unlike in the game, two players on one
+    in, with free teams that players choose. Unlike in the game, two players on one
     machine can play online against others.
   - Parallel Quests, Expert Missions and so on, without rewards but with the
     game's ranks.

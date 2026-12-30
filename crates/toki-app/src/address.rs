@@ -22,6 +22,10 @@ const LONGEST_NAME: usize = 16;
 const PAD_CHARACTERS: &str = "0123456789.:";
 const PAD_LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.";
 
+/// What an invite code is written with. No two of these look alike.
+pub const CODE_LETTERS: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub const CODE_LENGTH: usize = 6;
+
 /// The name of a player who did not choose one.
 pub const DEFAULT_NAME: &str = "Player";
 
@@ -30,6 +34,9 @@ pub const TYPING: &str = "Type the address. On a controller, up and down change 
 
 /// The same for a name or a password.
 pub const TYPING_NAME: &str = "Type up to 16 characters. On a controller, up and down change one, right adds one, left removes it.";
+
+/// The same for an invite code.
+pub const TYPING_CODE: &str = "Type the 6 letters and digits. On a controller, up and down change one, right adds, left removes.";
 
 /// What is typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,8 @@ pub enum Of {
     Server,
     /// A name or a password.
     Name,
+    /// The invite code of a room.
+    Code,
 }
 
 impl Of {
@@ -47,6 +56,7 @@ impl Of {
         match self {
             Self::Player | Self::Server => LONGEST,
             Self::Name => LONGEST_NAME,
+            Self::Code => CODE_LENGTH,
         }
     }
 
@@ -54,6 +64,7 @@ impl Of {
         match self {
             Self::Player | Self::Server => PAD_CHARACTERS,
             Self::Name => PAD_LETTERS,
+            Self::Code => CODE_LETTERS,
         }
     }
 
@@ -62,6 +73,7 @@ impl Of {
         match self {
             Self::Player | Self::Server => TYPING,
             Self::Name => TYPING_NAME,
+            Self::Code => TYPING_CODE,
         }
     }
 }
@@ -111,6 +123,11 @@ fn type_text(address: &mut String, of: Of, text: &str) {
         Of::Player => c.is_ascii_hexdigit() || ".:[]".contains(*c),
         // A # begins a comment in the file of the settings.
         Of::Name => !c.is_control() && *c != '#',
+        Of::Code => CODE_LETTERS.contains(*c),
+    };
+    let text = match of {
+        Of::Code => text.to_ascii_uppercase(),
+        _ => text.to_owned(),
     };
     let room = of.longest().saturating_sub(address.chars().count());
     address.extend(text.chars().filter(is_wanted).take(room));
@@ -156,6 +173,15 @@ mod tests {
             server_address(DEFAULT_SERVER).as_deref(),
             Some(DEFAULT_SERVER)
         );
+    }
+
+    #[test]
+    fn a_code_is_written_in_capitals() {
+        let mut code = String::new();
+        type_text(&mut code, Of::Code, "k7-m0o2qxyz");
+        assert_eq!(code, "K7M2QX");
+        press(&mut code, Of::Code, Press::Up);
+        assert_eq!(code, "K7M2QY");
     }
 
     #[test]

@@ -81,7 +81,7 @@ against Vegeta in their first costumes, whoever it was.
 ## How it works
 
 The sim is deterministic ([DETERMINISM.md](DETERMINISM.md)), so a replay is the
-match setup (stage, fighters, their team, random seed, whose view it is, each fighter's `toki_net::Controls`,
+match setup (stage, fighters, their teams, random seed, whose view it is, each fighter's `toki_net::Controls`,
 and which fighters a computer plays) and each tick's inputs. A computer player decides again in a playback;
 its own inputs are not used. Playing it back runs the battle again. That is 41 bytes a tick
 with two fighters, about 9 MB an hour, in `toki_net::replay`. Each tick has:

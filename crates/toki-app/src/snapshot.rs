@@ -16,12 +16,11 @@ use toki_formats::excac::Character;
 use toki_formats::png;
 use toki_formats::skill::{AWOKEN_SLOT, OtherSkills, SLOT_COUNT};
 use toki_formats::stage_list::DEFAULT_STAGE;
-use toki_net::{ListedRoom, RoomList, RoomSettings, Status};
+use toki_net::{ListedRoom, Member, PartyState, RoomList, RoomSettings, Status};
 use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
-use toki_render::team_panel::Member;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
@@ -431,7 +430,7 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
     for (i, (presses, frames)) in o.selects.iter().enumerate() {
         let mut menu = SelectMenu::new(roster.clone());
         if let Some(catalog) = &catalog {
-            menu.set_custom(catalog.roster(&Characters::of_player().load()));
+            menu.set_custom(catalog.roster(&Characters::of_player().load(), false));
         }
         menu.reopen(if o.is_quick { &[1] } else { &o.teams });
         renderer.set_preview(None);
@@ -546,12 +545,12 @@ fn rooms_page(name: &str) -> Option<Page> {
         id: i as u64,
         name: (*host).to_owned(),
         settings: RoomSettings {
-            rules: 0,
+            teams: [[1, 1, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0], [1; 6]][i % 3],
             policy,
-            is_homebrew: i % 3 == 1,
+            is_unrestricted: i % 3 == 1,
+            ..RoomSettings::default()
         },
-        members: 1,
-        places: 2,
+        members: 1 + (i % 3) as u8,
     });
     let found = RoomList {
         first: 6,
@@ -559,29 +558,47 @@ fn rooms_page(name: &str) -> Option<Page> {
         rooms: rooms.collect(),
         only_other_builds: false,
     };
-    let member = |name: &str, is_host, is_ready| Member {
-        name: name.to_owned(),
-        is_host,
-        is_ready,
+    let member = |name: &str, team, is_ready| {
+        Some(Member {
+            name: name.to_owned(),
+            team,
+            is_ready,
+            has_chosen: false,
+        })
     };
-    let state = |members| RoomState {
-        settings: RoomSettings {
+    let state = |teams, members, place: usize| {
+        let settings = RoomSettings {
+            teams,
             policy: 1,
-            is_homebrew: true,
+            is_unrestricted: place == 0,
             ..RoomSettings::default()
-        },
-        has_password: false,
-        members,
-        status: Status::Waiting,
+        };
+        RoomState {
+            settings,
+            code: (place == 0).then_some(615_283_019),
+            has_password: false,
+            room: Some(PartyState::new(settings, members)),
+            place,
+            is_ready: place > 0,
+            status: Status::Waiting,
+        }
     };
     let all = Conditions::default();
     Some(Page::Options(Box::new(match name {
         "list" => rooms::list_page(&all, Some(&found), Status::Waiting, 1),
         "none" => rooms::list_page(&all, Some(&RoomList::default()), Status::Waiting, 0),
-        "host" => rooms::room_page(&state(vec![member("Trunks", true, false)]), 0),
+        "host" => {
+            let members = vec![member("Trunks", 0, false)];
+            rooms::room_page(&state([2, 2, 0, 0, 0, 0], members, 0), 2)
+        }
         "guest" => {
-            let members = vec![member("Trunks", true, false), member("Goku", false, true)];
-            rooms::room_page(&state(members), 0)
+            let members = vec![
+                member("Trunks", 0, true),
+                member("Goku", 1, true),
+                member("Pan", 2, false),
+                member("Zo\u{eb}", 0, false),
+            ];
+            rooms::room_page(&state([2, 1, 2, 0, 0, 0], members, 1), 0)
         }
         _ => return None,
     })))

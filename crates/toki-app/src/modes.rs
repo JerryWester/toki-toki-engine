@@ -5,9 +5,10 @@
 //! modes that work are in it (`docs/PLANNING.md`, 3G).
 
 use toki_audio::battle::MenuSound;
+use toki_net::{Leavers, RoomSettings, Rules, StageSelection};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, Options, Pushed, Row, Target, Value};
-use toki_render::team_panel::PLACES;
+use toki_render::team_panel::{Member, PLACES};
 use toki_render::title::MODE_SELECT;
 use toki_sim::fighter::Team;
 use winit::event::MouseButton;
@@ -16,7 +17,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
-use crate::rooms::{Conditions, POLICIES, Plan, rules};
+use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, read_code, teams_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -27,6 +28,8 @@ enum Page {
     Online,
     Direct,
     CreateRoom,
+    /// The teams of a room, if they are not of the usual sizes.
+    RoomTeams,
     SearchRooms,
 }
 
@@ -51,14 +54,21 @@ enum Action {
     QuickMatch,
     /// What a room of the player's own is like.
     Rules,
+    /// Back from [`Page::RoomTeams`].
+    TeamsDone,
+    Stage,
     Policy,
-    Homebrew,
+    Unrestricted,
+    Leavers,
+    Reserved,
     Password,
     CreateRoom,
     /// What rooms are searched for.
+    WantedRules,
     WantedPolicy,
-    WantedHomebrew,
+    WantedUnrestricted,
     WantedPassword,
+    Code,
     SearchRooms,
 }
 
@@ -173,12 +183,12 @@ const ONLINE: [Line; 4] = [
     ),
     line(
         "Create Room",
-        "Create a room and wait for an opponent to come in.",
+        "Create a room for up to six players, with teams and settings of your choice.",
         Action::Open(Page::CreateRoom),
     ),
     line(
         "Search Rooms",
-        "Specify conditions and find a room with a battle opponent.",
+        "Specify conditions and find a room, or enter the one that you have an invite code for.",
         Action::Open(Page::SearchRooms),
     ),
     line(
@@ -188,11 +198,16 @@ const ONLINE: [Line; 4] = [
     ),
 ];
 
-const CREATE_ROOM: [Line; 5] = [
+const CREATE_ROOM: [Line; 8] = [
     line(
         "Match Rules",
-        "One player against another. Online battles are for two so far.",
+        "You set the teams, and players choose theirs. Confirm Custom Teams to change their sizes.",
         Action::Rules,
+    ),
+    line(
+        "Stage Selection",
+        "Host Pick: you choose the stage. Random: everybody does, and a lot decides whose it is.",
+        Action::Stage,
     ),
     line(
         "Gameplay Policy",
@@ -200,13 +215,23 @@ const CREATE_ROOM: [Line; 5] = [
         Action::Policy,
     ),
     line(
-        "Homebrew Settings",
-        "ON lets both players keep their homebrew settings. OFF is by the rules of the game.",
-        Action::Homebrew,
+        "Created Characters",
+        "Unrestricted ones keep skills and Super Souls that the game gives only to the cast.",
+        Action::Unrestricted,
+    ),
+    line(
+        "Disconnected Fighters",
+        "If a player leaves during a battle, the fighter goes too, or a CPU takes over.",
+        Action::Leavers,
+    ),
+    line(
+        "Invite-Only Places",
+        "Kept for players with your invite code. The room shows it once it is open.",
+        Action::Reserved,
     ),
     line(
         "Password",
-        "Only those who search with the same password find the room. Leave it empty for everybody.",
+        "Only who has it, or your invite code, finds the room. Leave it empty for everybody.",
         Action::Password,
     ),
     line(
@@ -216,21 +241,53 @@ const CREATE_ROOM: [Line; 5] = [
     ),
 ];
 
-const SEARCH_ROOMS: [Line; 4] = [
+/// Those of teams that are not there are left out.
+const ROOM_TEAMS: [Line; 8] = [
+    line(
+        "Number of Teams",
+        "Every team fights all others. A room has places for up to six players.",
+        Action::TeamCount,
+    ),
+    line("Team 1", ROOM_TEAM_SIZE, Action::TeamSize(0)),
+    line("Team 2", ROOM_TEAM_SIZE, Action::TeamSize(1)),
+    line("Team 3", ROOM_TEAM_SIZE, Action::TeamSize(2)),
+    line("Team 4", ROOM_TEAM_SIZE, Action::TeamSize(3)),
+    line("Team 5", ROOM_TEAM_SIZE, Action::TeamSize(4)),
+    line("Team 6", ROOM_TEAM_SIZE, Action::TeamSize(5)),
+    line(
+        "Use These Teams",
+        "Go back to the other settings of the room.",
+        Action::TeamsDone,
+    ),
+];
+const ROOM_TEAM_SIZE: &str =
+    "Places in this team. Players choose their team in the room. All teams have six together.";
+
+const SEARCH_ROOMS: [Line; 6] = [
+    line(
+        "Match Rules",
+        "Only list rooms with these teams.",
+        Action::WantedRules,
+    ),
     line(
         "Gameplay Policy",
         "Only list rooms with this policy.",
         Action::WantedPolicy,
     ),
     line(
-        "Homebrew Settings",
-        "Only list rooms that allow homebrew settings, or only those that do not.",
-        Action::WantedHomebrew,
+        "Created Characters",
+        "Only list rooms where they can have everything, or only those where they can't.",
+        Action::WantedUnrestricted,
     ),
     line(
         "Password",
         "Finds rooms with this password. Leave it empty for rooms that are open to everybody.",
         Action::WantedPassword,
+    ),
+    line(
+        "Invite Code",
+        "Finds the room of whoever gave you this code, and no other one.",
+        Action::Code,
     ),
     line(
         "Search",
@@ -258,6 +315,7 @@ const DIRECT: [Line; 3] = [
 ];
 
 const BAD_ADDRESS: &str = "That is not an IP address. One looks like 192.168.1.5.";
+const BAD_CODE: &str = "An invite code has 6 letters and digits. Leave it empty to see all rooms.";
 const PORT_TAKEN: &str =
     "Another program uses this player's port. Is the game open twice as the same player?";
 
@@ -271,6 +329,7 @@ impl Page {
             Self::Online => &ONLINE,
             Self::Direct => &DIRECT,
             Self::CreateRoom => &CREATE_ROOM,
+            Self::RoomTeams => &ROOM_TEAMS,
             Self::SearchRooms => &SEARCH_ROOMS,
         }
     }
@@ -284,6 +343,7 @@ impl Page {
             Self::Online => "Online",
             Self::Direct => "Direct Connection",
             Self::CreateRoom => "Create Room",
+            Self::RoomTeams => "Teams of the Room",
             Self::SearchRooms => "Search Conditions",
         }
     }
@@ -311,6 +371,17 @@ pub enum Choice {
     CloseGame,
 }
 
+/// How many can come into a room like this.
+fn guests(settings: &RoomSettings) -> u8 {
+    settings.places() as u8 - 1
+}
+
+/// The value so many places after this one, around the ends.
+fn next_of<T: Copy + PartialEq>(all: &[T], now: T, by: i32) -> T {
+    let at = all.iter().position(|value| *value == now).unwrap_or(0);
+    all[(at as i32 + by).rem_euclid(all.len() as i32) as usize]
+}
+
 /// The mode select, with the last choices.
 #[derive(Debug, Clone)]
 pub struct ModeMenu {
@@ -326,6 +397,9 @@ pub struct ModeMenu {
     is_typing: bool,
     /// The player's own room, and what other rooms are searched for.
     plan: Plan,
+    /// The place of its rules in [`RULES`], and the teams for the last of them.
+    rules: usize,
+    room_teams: Vec<usize>,
     conditions: Conditions,
     /// The arrow beside a value that was pushed last.
     pushed: Option<Pushed>,
@@ -346,6 +420,8 @@ impl ModeMenu {
             address: String::new(),
             is_typing: false,
             plan: Plan::default(),
+            rules: 0,
+            room_teams: vec![2, 1],
             conditions: Conditions::default(),
             pushed: None,
             problem: None,
@@ -365,9 +441,41 @@ impl ModeMenu {
 
     /// The rows of the page.
     fn lines(&self) -> impl Iterator<Item = &'static Line> {
-        let teams = self.teams.len();
+        let teams = self.sizes().len();
         let lines = self.page.lines().iter();
         lines.filter(move |line| !matches!(line.action, Action::TeamSize(team) if team >= teams))
+    }
+
+    /// The teams that the page is about.
+    fn sizes(&self) -> &Vec<usize> {
+        match self.page {
+            Page::RoomTeams => &self.room_teams,
+            _ => &self.teams,
+        }
+    }
+
+    fn sizes_mut(&mut self) -> &mut Vec<usize> {
+        match self.page {
+            Page::RoomTeams => &mut self.room_teams,
+            _ => &mut self.teams,
+        }
+    }
+
+    /// Gives the room the teams of its rules, and no more places for invited
+    /// players than there are for guests.
+    fn note_room_teams(&mut self) {
+        let sizes = match RULES[self.rules].0 {
+            Rules::Single => &[1, 1][..],
+            Rules::Double => &[2, 2],
+            Rules::Triple => &[3, 3],
+            Rules::Custom => &self.room_teams,
+        };
+        let settings = &mut self.plan.settings;
+        settings.teams = Default::default();
+        for (team, &size) in settings.teams.iter_mut().zip(sizes) {
+            *team = size as u8;
+        }
+        settings.reserved = settings.reserved.min(guests(settings));
     }
 
     fn line(&self) -> &'static Line {
@@ -381,34 +489,56 @@ impl ModeMenu {
             Action::Address => Some((&mut self.address, Of::Player)),
             Action::Password => Some((&mut self.plan.password, Of::Name)),
             Action::WantedPassword => Some((&mut self.conditions.password, Of::Name)),
+            Action::Code => Some((&mut self.conditions.code, Of::Code)),
             _ => None,
         }
     }
 
     fn value(&self, action: Action) -> Value {
         let settings = &self.plan.settings;
-        let on_off = |is_on: bool| if is_on { "ON" } else { "OFF" };
-        let password = |password: &str| match password {
-            _ if self.is_typing && self.line().action == action => format!("{password}_"),
+        let unrestricted = |is_on: bool| match is_on {
+            true => "Unrestricted",
+            false => "Restricted",
+        };
+        let typed = |text: &str| match text {
+            _ if self.is_typing && self.line().action == action => format!("{text}_"),
             "" => "None".to_owned(),
-            password => password.to_owned(),
+            text => text.to_owned(),
         };
         match action {
-            Action::Rules => Value::Text(rules(*settings).to_owned()),
+            Action::Rules => Value::Choice(match RULES[self.rules].0 {
+                Rules::Custom => teams_text(self.room_teams.iter().copied()).into(),
+                _ => RULES[self.rules].1.into(),
+            }),
+            Action::Stage => Value::Choice(match settings.stage {
+                StageSelection::HostPick => "Host Pick".into(),
+                StageSelection::Random => "Random".into(),
+            }),
             Action::Policy => Value::Choice(POLICIES[usize::from(settings.policy)].into()),
-            Action::Homebrew => Value::Choice(on_off(settings.is_homebrew).into()),
-            Action::Password => Value::Text(password(&self.plan.password)),
+            Action::Unrestricted => Value::Choice(unrestricted(settings.is_unrestricted).into()),
+            Action::Leavers => Value::Choice(match settings.leavers {
+                Leavers::Remove => "Removed".into(),
+                Leavers::Cpu => "CPU".into(),
+            }),
+            Action::Reserved => Value::Choice(settings.reserved.to_string().into()),
+            Action::Password => Value::Text(typed(&self.plan.password)),
+            Action::WantedRules => {
+                let name = |rules| RULES.iter().find(|(r, _)| *r == rules).map(|r| r.1);
+                Value::Choice(self.conditions.rules.and_then(name).unwrap_or("All").into())
+            }
             Action::WantedPolicy => {
                 let wanted = self.conditions.policy;
                 Value::Choice(wanted.map_or("All", |i| POLICIES[usize::from(i)]).into())
             }
-            Action::WantedHomebrew => {
-                Value::Choice(self.conditions.is_homebrew.map_or("All", on_off).into())
+            Action::WantedUnrestricted => {
+                let wanted = self.conditions.is_unrestricted;
+                Value::Choice(wanted.map_or("All", unrestricted).into())
             }
-            Action::WantedPassword => Value::Text(password(&self.conditions.password)),
+            Action::Code => Value::Text(typed(&self.conditions.code)),
+            Action::WantedPassword => Value::Text(typed(&self.conditions.password)),
             Action::Player => Value::Choice(["1", "2"][self.player].into()),
-            Action::TeamCount => Value::Choice(self.teams.len().to_string().into()),
-            Action::TeamSize(team) => Value::Choice(self.teams[team].to_string().into()),
+            Action::TeamCount => Value::Choice(self.sizes().len().to_string().into()),
+            Action::TeamSize(team) => Value::Choice(self.sizes()[team].to_string().into()),
             Action::Address if self.is_typing => Value::Text(format!("{}_", self.address)),
             Action::Address if self.address.is_empty() => Value::Text("This Computer".to_owned()),
             Action::Address => Value::Text(self.address.clone()),
@@ -438,6 +568,7 @@ impl ModeMenu {
         let description = match self.is_typing {
             true => match self.line().action {
                 Action::Address => Of::Player.hint(),
+                Action::Code => Of::Code.hint(),
                 _ => Of::Name.hint(),
             },
             false => self.problem.unwrap_or(self.line().description),
@@ -449,7 +580,7 @@ impl ModeMenu {
         Options {
             kind: match self.page {
                 Page::Direct | Page::CreateRoom | Page::SearchRooms => Kind::Values,
-                Page::Teams => Kind::Teams,
+                Page::Teams | Page::RoomTeams => Kind::Teams,
                 _ => Kind::Pages,
             },
             title: Some(MODE_SELECT),
@@ -468,7 +599,15 @@ impl ModeMenu {
             search: None,
             demonstration: None,
             teams: (self.page == Page::Teams).then(|| self.teams.clone()),
-            online: None,
+            online: (self.page == Page::RoomTeams).then(|| {
+                let you = Member {
+                    name: "Player 1".to_owned(),
+                    is_host: true,
+                    is_ready: false,
+                    is_you: true,
+                };
+                rooms::members(self.plan.settings, vec![Some(you)])
+            }),
         }
     }
 
@@ -597,8 +736,41 @@ impl ModeMenu {
                 self.plan.settings.policy = policy.rem_euclid(POLICIES.len() as i32) as u8;
                 true
             }
-            Action::Homebrew => {
-                self.plan.settings.is_homebrew ^= true;
+            Action::Rules => {
+                let next = self.rules as i32 + by;
+                self.rules = next.rem_euclid(RULES.len() as i32) as usize;
+                true
+            }
+            Action::Stage => {
+                let stage = &mut self.plan.settings.stage;
+                *stage = match stage {
+                    StageSelection::HostPick => StageSelection::Random,
+                    StageSelection::Random => StageSelection::HostPick,
+                };
+                true
+            }
+            Action::Unrestricted => {
+                self.plan.settings.is_unrestricted ^= true;
+                true
+            }
+            Action::Leavers => {
+                let leavers = &mut self.plan.settings.leavers;
+                *leavers = match leavers {
+                    Leavers::Remove => Leavers::Cpu,
+                    Leavers::Cpu => Leavers::Remove,
+                };
+                true
+            }
+            Action::Reserved => {
+                let settings = &mut self.plan.settings;
+                let next = i32::from(settings.reserved) + by;
+                settings.reserved = next.rem_euclid(i32::from(guests(settings)) + 1) as u8;
+                true
+            }
+            Action::WantedRules => {
+                let all = RULES.map(|(rules, _)| Some(rules));
+                let all = [&[None][..], &all].concat();
+                self.conditions.rules = next_of(&all, self.conditions.rules, by);
                 true
             }
             Action::WantedPolicy => {
@@ -611,11 +783,10 @@ impl ModeMenu {
                 };
                 true
             }
-            Action::WantedHomebrew => {
-                const ALL: [Option<bool>; 3] = [None, Some(false), Some(true)];
-                let at = ALL.iter().position(|v| *v == self.conditions.is_homebrew);
-                let next = (at.unwrap_or(0) as i32 + by).rem_euclid(ALL.len() as i32);
-                self.conditions.is_homebrew = ALL[next as usize];
+            Action::WantedUnrestricted => {
+                let all = [None, Some(false), Some(true)];
+                self.conditions.is_unrestricted =
+                    next_of(&all, self.conditions.is_unrestricted, by);
                 true
             }
             _ => false,
@@ -623,6 +794,7 @@ impl ModeMenu {
         if !is_changed {
             return;
         }
+        self.note_room_teams();
         self.pushed = Some(Pushed {
             row: self.selected,
             is_after: by > 0,
@@ -633,23 +805,25 @@ impl ModeMenu {
 
     /// Adds a team with one fighter or takes the last one away, if it can.
     fn change_count(&mut self, by: i32) -> bool {
-        let count = self.teams.len();
+        let teams = self.sizes_mut();
+        let count = teams.len();
         if by > 0 && count < MOST_TEAMS {
-            if self.teams.iter().sum::<usize>() == PLACES {
+            if teams.iter().sum::<usize>() == PLACES {
                 // Its fighter comes from the largest team.
-                let largest = (0..count).max_by_key(|&team| self.teams[team]);
-                self.teams[largest.unwrap_or(0)] -= 1;
+                let largest = (0..count).max_by_key(|&team| teams[team]);
+                teams[largest.unwrap_or(0)] -= 1;
             }
-            self.teams.push(1);
+            teams.push(1);
         } else if by < 0 && count > 2 {
-            self.teams.pop();
+            teams.pop();
         }
-        self.teams.len() != count
+        teams.len() != count
     }
 
     fn change_size(&mut self, team: usize, by: i32) -> bool {
-        let count: usize = self.teams.iter().sum();
-        let size = &mut self.teams[team];
+        let teams = self.sizes_mut();
+        let count: usize = teams.iter().sum();
+        let size = &mut teams[team];
         match by > 0 {
             true if count < PLACES => *size += 1,
             false if *size > 1 => *size -= 1,
@@ -660,6 +834,16 @@ impl ModeMenu {
 
     fn confirm(&mut self) -> Option<Choice> {
         let choice = match self.line().action {
+            Action::Rules if RULES[self.rules].0 == Rules::Custom => {
+                self.before.push((self.page, self.selected));
+                (self.page, self.selected) = (Page::RoomTeams, 0);
+                None
+            }
+            Action::TeamsDone => {
+                (self.page, self.selected) = self.before.pop()?;
+                self.pushed = None;
+                None
+            }
             Action::Open(page) => {
                 self.before.push((self.page, self.selected));
                 (self.page, self.selected) = (page, 0);
@@ -669,16 +853,24 @@ impl ModeMenu {
             | Action::TeamCount
             | Action::TeamSize(_)
             | Action::Rules
+            | Action::Stage
             | Action::Policy
-            | Action::Homebrew
+            | Action::Unrestricted
+            | Action::Leavers
+            | Action::Reserved
+            | Action::WantedRules
             | Action::WantedPolicy
-            | Action::WantedHomebrew => {
+            | Action::WantedUnrestricted => {
                 self.change(1);
                 return None;
             }
             Action::CreateRoom => Some(Choice::CreateRoom(self.plan.clone())),
+            Action::SearchRooms if !self.has_good_code() => {
+                self.problem = Some(BAD_CODE);
+                return None;
+            }
             Action::SearchRooms => Some(Choice::SearchRooms(self.conditions.clone())),
-            Action::Address | Action::Password | Action::WantedPassword => {
+            Action::Address | Action::Password | Action::WantedPassword | Action::Code => {
                 self.is_typing = true;
                 None
             }
@@ -693,6 +885,12 @@ impl ModeMenu {
         };
         self.sounds.push(MenuSound::Confirm);
         choice
+    }
+
+    /// Whether the invite code is empty or can be one.
+    fn has_good_code(&self) -> bool {
+        let code = &self.conditions.code;
+        code.is_empty() || read_code(code).is_some()
     }
 
     /// The connection, or None with the problem noted.
@@ -925,16 +1123,39 @@ mod tests {
             tap(&mut menu, key);
         }
         assert_eq!(menu.page, Page::CreateRoom);
-        // There is nothing to change about the rules yet.
-        menu.take_sounds();
-        tap(&mut menu, KeyCode::KeyD);
-        assert!(menu.take_sounds().is_empty());
+        let value = |menu: &ModeMenu, row: usize| menu.options().rows[row].value.clone();
+        assert_eq!(value(&menu, 0), Value::Choice("1 vs 1".into()));
+        // The last of the rules has teams of its own, on their own page.
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(value(&menu, 0), Value::Choice("2 vs 1".into()));
+        for key in [KeyCode::Enter, KeyCode::KeyD, KeyCode::KeyS, KeyCode::KeyD] {
+            assert_eq!(tap(&mut menu, key), None);
+        }
+        assert_eq!(menu.page, Page::RoomTeams);
+        assert_eq!(menu.room_teams, [3, 1, 1]);
+        assert_eq!(menu.teams, [2, 2], "those of offline battles are others");
+        tap(&mut menu, KeyCode::KeyW);
+        tap(&mut menu, KeyCode::KeyW);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        assert_eq!((menu.page, menu.selected), (Page::CreateRoom, 0));
+        assert_eq!(value(&menu, 0), Value::Choice("3 vs 1 vs 1".into()));
         for key in [
-            KeyCode::KeyS,
-            KeyCode::KeyA,
-            KeyCode::KeyA,
+            // A random stage.
             KeyCode::KeyS,
             KeyCode::KeyD,
+            // The last but one policy.
+            KeyCode::KeyS,
+            KeyCode::KeyA,
+            KeyCode::KeyA,
+            // Unrestricted characters.
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            // The computer takes over.
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            // As many places as there can be for invited players.
+            KeyCode::KeyS,
+            KeyCode::KeyA,
             KeyCode::KeyS,
             KeyCode::Enter,
         ] {
@@ -943,18 +1164,26 @@ mod tests {
         assert!(menu.is_typing());
         assert_eq!(menu.options().description, address::TYPING_NAME);
         type_all(&mut menu, "Capsule 1");
-        assert_eq!(
-            menu.options().rows[3].value,
-            Value::Text("Capsule 1_".into())
-        );
+        assert_eq!(value(&menu, 6), Value::Text("Capsule 1_".into()));
         tap(&mut menu, KeyCode::Enter);
         tap(&mut menu, KeyCode::KeyS);
         let Some(Choice::CreateRoom(plan)) = tap(&mut menu, KeyCode::Enter) else {
             panic!("no room");
         };
-        assert_eq!(POLICIES[usize::from(plan.settings.policy)], POLICIES[5]);
-        assert!(plan.settings.is_homebrew);
-        assert_eq!(plan.password, "Capsule 1");
+        let wanted = RoomSettings {
+            teams: [3, 1, 1, 0, 0, 0],
+            policy: 5,
+            stage: StageSelection::Random,
+            is_unrestricted: true,
+            leavers: Leavers::Cpu,
+            reserved: 4,
+        };
+        assert_eq!((plan.settings, &*plan.password), (wanted, "Capsule 1"));
+        // A smaller room has fewer places to keep.
+        menu.selected = 0;
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.plan.settings.sizes().collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(menu.plan.settings.reserved, 1);
 
         // The search has its own choices.
         tap(&mut menu, KeyCode::Escape);
@@ -965,6 +1194,9 @@ mod tests {
         let choice = tap(&mut menu, KeyCode::Enter);
         assert_eq!(choice, Some(Choice::SearchRooms(Conditions::default())));
         tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(menu.conditions.rules, Some(Rules::Custom));
+        tap(&mut menu, KeyCode::KeyS);
         for _ in 0..POLICIES.len() {
             tap(&mut menu, KeyCode::KeyD);
         }
@@ -973,7 +1205,26 @@ mod tests {
         assert_eq!(menu.conditions.policy, None);
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::KeyD);
-        assert_eq!(menu.conditions.is_homebrew, Some(false));
+        assert_eq!(menu.conditions.is_unrestricted, Some(false));
+
+        // A code that was not typed to its end is explained.
+        for key in [KeyCode::KeyS, KeyCode::KeyS, KeyCode::Enter] {
+            tap(&mut menu, key);
+        }
+        type_all(&mut menu, "k7m2");
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::KeyS);
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        assert_eq!(menu.options().description, BAD_CODE);
+        tap(&mut menu, KeyCode::KeyW);
+        tap(&mut menu, KeyCode::Enter);
+        type_all(&mut menu, "qx");
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::KeyS);
+        let Some(Choice::SearchRooms(conditions)) = tap(&mut menu, KeyCode::Enter) else {
+            panic!("no search");
+        };
+        assert_eq!(conditions.code, "K7M2QX");
     }
 
     #[test]
@@ -1062,6 +1313,7 @@ mod tests {
             Page::Online,
             Page::Direct,
             Page::CreateRoom,
+            Page::RoomTeams,
             Page::SearchRooms,
         ];
         for (i, page) in pages.into_iter().enumerate() {
@@ -1079,7 +1331,9 @@ mod tests {
         for text in [
             address::TYPING,
             address::TYPING_NAME,
+            address::TYPING_CODE,
             BAD_ADDRESS,
+            BAD_CODE,
             PORT_TAKEN,
         ] {
             assert!(text.len() <= 100, "{text}");

@@ -474,6 +474,9 @@ pub struct SelectMenu {
     step: Step,
     /// How many fighters the player chooses for each team.
     teams: Vec<usize>,
+    /// Whether a stage comes after the characters. In a room, that can be up to
+    /// its host.
+    asks_stage: bool,
     /// The choices of the player, then of the allies, then of the opponents.
     /// Those of a larger battle stay for the next one.
     fighters: Vec<Side>,
@@ -504,6 +507,7 @@ impl SelectMenu {
             custom: None,
             step: Step::Fighter(0),
             teams: vec![1, 1],
+            asks_stage: true,
             fighters: vec![fighter; READY_BOXES],
             stage: Grid::new(roster.stages.len(), STAGE_COLUMNS),
             shows_skills: false,
@@ -523,11 +527,17 @@ impl SelectMenu {
     /// many fighters. Online it is the player alone.
     pub fn reopen(&mut self, teams: &[usize]) {
         self.teams = teams.to_vec();
+        self.asks_stage = true;
         debug_assert!((1..=self.fighters.len()).contains(&self.count()));
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
         self.is_left = false;
+    }
+
+    /// Leaves out the stage until the screens are opened again.
+    pub fn skip_stage(&mut self) {
+        self.asks_stage = false;
     }
 
     fn count(&self) -> usize {
@@ -922,18 +932,19 @@ impl SelectMenu {
         }
         match self.step {
             Step::Fighter(side) if side + 1 < self.count() => self.step = Step::Fighter(side + 1),
-            Step::Fighter(_) => {
+            Step::Fighter(_) if self.asks_stage => {
                 self.shows_skills = false;
                 self.step = Step::Stage;
             }
-            Step::Stage => {
+            _ => {
                 return Some(Match {
                     teams: self.teams.clone(),
                     fighters: (0..self.count())
                         .filter_map(|side| Some(self.chosen(side)?.fighter.clone()))
                         .collect(),
                     stage: self.roster.stages[self.stage.selected].0.to_owned(),
-                    music: (self.song.checked_sub(1)).map(|song| self.roster.songs[song].0),
+                    music: (self.song.checked_sub(1).filter(|_| self.asks_stage))
+                        .map(|song| self.roster.songs[song].0),
                 });
             }
         }

@@ -560,10 +560,10 @@ pub enum OnlineRoom {
     Members {
         title: String,
         rules: String,
-        /// The first half of the places is one team, the other half the other.
-        /// The player is the first one.
-        members: Vec<Member>,
-        places: usize,
+        /// How many places each team has.
+        teams: Vec<usize>,
+        /// Whoever has these places, team by team.
+        members: Vec<Option<Member>>,
     },
     /// The rooms of [`Kind::Rooms`], which has a row for each.
     List {
@@ -1349,23 +1349,27 @@ impl Options {
             sprites.extend(picture(HEADER, &columns, &rows, self.side(), size));
             let [left, width] = ROOM_PLATE;
             let columns = wide(left, width, PLATE_SIZE, PLATE_STRETCH);
-            let (teams, count) = match (&self.online, &self.teams) {
-                (
-                    Some(OnlineRoom::Members {
-                        members, places, ..
-                    }),
-                    _,
-                ) => (vec![places / 2; 2], members.len()),
-                (_, Some(teams)) => (teams.clone(), teams.iter().sum()),
-                _ => (Vec::new(), 0),
+            // Whether each place has a member, and whether that is the player.
+            let (teams, taken) = match (&self.online, &self.teams) {
+                (Some(OnlineRoom::Members { teams, members, .. }), _) => {
+                    let members = members.iter().map(|m| Some(m.as_ref()?.is_you));
+                    (teams.clone(), members.collect())
+                }
+                (_, Some(teams)) => {
+                    let count = teams.iter().sum::<usize>();
+                    (teams.clone(), (0..count).map(|i| Some(i == 0)).collect())
+                }
+                _ => (Vec::new(), Vec::new()),
             };
-            let members = plates(&teams).into_iter().take(count);
-            for (i, plate) in members.enumerate() {
+            for (plate, is_you) in plates(&teams).into_iter().zip(taken) {
+                let Some(is_you) = is_you else {
+                    continue;
+                };
                 let y = top + plate;
                 let rows = part([y - PLATE_SIZE / 2.0, y + PLATE_SIZE / 2.0], [0.0, 0.5]);
                 sprites.extend(picture(PLATE, &columns, &rows, self.side(), size));
                 // The player's own.
-                if i == 0 {
+                if is_you {
                     let rows = around(y, PLATE_SIZE);
                     sprites.extend(picture(SELECTED_PLATE, &columns, &rows, self.side(), size));
                 }

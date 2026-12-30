@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use toki_sim::{BattleWorld, Departure, Ending, PlayerInput, Simulation, TICK_RATE_HZ};
 
-use crate::replay::ReplaySetup;
+use crate::replay::{ReplaySetup, team_sizes};
 use crate::session::{Event, FinalTick, Progress, SessionConfig, Stats, settled};
 use crate::setup::{Controls, MatchSetup, SetupError, agreed_seed};
 
@@ -206,6 +206,7 @@ impl RoomLobby {
             ending: Some(Ending::Online),
             ai: vec![None; self.room.players],
             fighters: None,
+            teams: team_sizes(world),
         };
         setup.apply(world);
         let own = setup.player;
@@ -535,15 +536,16 @@ impl RoomSession {
             if self.checksums.back().is_some_and(|(c, _)| *c >= count) {
                 peer.checksum = None;
             }
-            if let Some(&(_, ours)) = ours {
-                if ours != theirs && !self.is_desynced {
-                    self.is_desynced = true;
-                    self.events.push(Event::Desync {
-                        tick: count as u64,
-                        ours,
-                        theirs,
-                    });
-                }
+            if let Some(&(_, ours)) = ours
+                && ours != theirs
+                && !self.is_desynced
+            {
+                self.is_desynced = true;
+                self.events.push(Event::Desync {
+                    tick: count as u64,
+                    ours,
+                    theirs,
+                });
             }
         }
         // Whoever still waits for an input has to get it from here.
@@ -605,7 +607,7 @@ impl RoomSession {
                 let ping = clock.saturating_sub(sent).saturating_sub(held) as f32 / 1000.0;
                 let ping = peer.ping.map_or(ping, |old| old + (ping - old) * 0.1);
                 peer.ping = Some(ping);
-                let now = peer.tick as f32 + ping * 0.5 * TICK_RATE_HZ as f32;
+                let now = peer.tick as f32 + ping * 0.5 * TICK_RATE_HZ;
                 let lead = self.tick as f32 - now;
                 peer.our_lead += (lead - peer.our_lead) * 0.1;
             }

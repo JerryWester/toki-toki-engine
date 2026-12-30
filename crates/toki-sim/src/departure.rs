@@ -62,9 +62,9 @@ impl BattleWorld {
         if self.is_decided() {
             return;
         }
-        for index in 0..self.fighters.len().min(inputs.len()) {
+        for (index, input) in inputs.iter().enumerate().take(self.fighters.len()) {
             let fighter = &self.fighters[index];
-            let Some(departure) = inputs[index].departure().filter(|_| !fighter.is_removed) else {
+            let Some(departure) = input.departure().filter(|_| !fighter.is_removed) else {
                 continue;
             };
             match departure {

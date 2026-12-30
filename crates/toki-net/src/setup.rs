@@ -259,6 +259,7 @@ impl MatchSetup {
             ending: Some(Ending::Online),
             ai: vec![None; crate::PLAYERS],
             fighters: None,
+            teams: vec![1; crate::PLAYERS],
         }
     }
 }

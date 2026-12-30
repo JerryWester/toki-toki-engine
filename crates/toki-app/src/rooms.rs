@@ -1,9 +1,12 @@
 //! The rooms of the online battles: what a player sets for one, the list that a
 //! search shows, and the page of the room that a player is in. The battle and
-//! the way to it are in [`crate::quick_match`]. See `docs/MATCHMAKING.md`.
+//! the way to it are in [`crate::room_visit`]. See `docs/MATCHMAKING.md`.
 
 use toki_audio::battle::MenuSound;
-use toki_net::{Filter, ListedRoom, ROOMS_PER_PAGE, RoomList, RoomSearch, RoomSettings, Status};
+use toki_net::{
+    Filter, ListedRoom, PartyState, Pass, ROOMS_PER_PAGE, Room, RoomList, RoomSearch, RoomSettings,
+    Rules, StageSelection, Status,
+};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, OnlineRoom, Options, Row, Target, Value};
 use toki_render::room_list::RoomLine;
@@ -12,10 +15,18 @@ use toki_render::title::MODE_SELECT;
 use toki_sim::checksum::StateHasher;
 use winit::event::MouseButton;
 
+use crate::address::{CODE_LENGTH, CODE_LETTERS};
 use crate::pause::Press;
+use crate::quick_match::random_number;
 
-/// What is fought, by [`RoomSettings::rules`].
-const RULES: [&str; 1] = ["1 vs 1"];
+/// The game's names for what is fought. All else is said by the sizes of the
+/// teams.
+pub const RULES: [(Rules, &str); 4] = [
+    (Rules::Single, "1 vs 1"),
+    (Rules::Double, "2 vs 2"),
+    (Rules::Triple, "3 vs 3"),
+    (Rules::Custom, "Custom Teams"),
+];
 /// Whom a host would like to meet, by [`RoomSettings::policy`]. These are the
 /// game's (`menu_matching_text`).
 pub const POLICIES: [&str; 7] = [
@@ -29,17 +40,41 @@ pub const POLICIES: [&str; 7] = [
 ];
 /// A room of a newer game can have others.
 const UNKNOWN: &str = "---";
-/// The note on a room that is not played by the game's rules only.
-const HOMEBREW: &str = "Homebrew";
+/// The note on a room whose created characters can have what only the cast has.
+const UNRESTRICTED: &str = "Unrestricted";
+
+/// Any code but 0, which stands for none.
+fn new_code() -> u32 {
+    (random_number() >> (32 - 5 * CODE_LENGTH as u32)).max(1)
+}
+
+pub fn code_text(code: u32) -> String {
+    let letters = CODE_LETTERS.as_bytes();
+    let places = (0..CODE_LENGTH as u32).rev();
+    places
+        .map(|i| char::from(letters[(code >> (5 * i)) as usize % letters.len()]))
+        .collect()
+}
+
+/// Reads [`code_text`].
+pub fn read_code(text: &str) -> Option<u32> {
+    if text.len() != CODE_LENGTH {
+        return None;
+    }
+    let mut digits = text.chars().map(|c| CODE_LETTERS.find(c));
+    let code = digits.try_fold(0, |code, digit| Some(code << 5 | digit? as u32))?;
+    (code != 0).then_some(code)
+}
 
 fn policy(settings: RoomSettings) -> &'static str {
     let name = POLICIES.get(usize::from(settings.policy));
     name.copied().unwrap_or(UNKNOWN)
 }
 
-pub fn rules(settings: RoomSettings) -> &'static str {
-    let name = RULES.get(usize::from(settings.rules));
-    name.copied().unwrap_or(UNKNOWN)
+/// Such as "2 vs 1 vs 1".
+pub fn teams_text(sizes: impl IntoIterator<Item = usize>) -> String {
+    let sizes: Vec<_> = sizes.into_iter().map(|size| size.to_string()).collect();
+    sizes.join(" vs ")
 }
 
 /// What the server gets instead of a password. It keeps others out of a room,
@@ -61,27 +96,45 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn key(&self) -> u64 {
-        key(&self.password)
+    /// The room to open, with an invite code of its own.
+    pub fn room(&self, name: &str) -> Room {
+        let random = || u128::from(random_number());
+        Room {
+            secret: random() << 96 | random() << 64 | random() << 32 | random(),
+            name: name.to_owned(),
+            settings: self.settings,
+            key: key(&self.password),
+            code: new_code(),
+            members: 1,
+            open: self.settings.places() as u8 - 1 - self.settings.reserved,
+            reserved: self.settings.reserved,
+            is_busy: false,
+        }
     }
 }
 
 /// What a player searches for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Conditions {
+    pub rules: Option<Rules>,
     /// The place in [`POLICIES`].
     pub policy: Option<u8>,
-    pub is_homebrew: Option<bool>,
+    pub is_unrestricted: Option<bool>,
     pub password: String,
+    /// The room with this invite code, and no other one.
+    pub code: String,
 }
 
 impl Conditions {
     fn filter(&self) -> Filter {
         Filter {
-            rules: None,
+            rules: self.rules,
             policy: self.policy,
-            is_homebrew: self.is_homebrew,
-            key: key(&self.password),
+            is_unrestricted: self.is_unrestricted,
+            pass: Pass {
+                key: key(&self.password),
+                code: read_code(&self.code).unwrap_or(0),
+            },
         }
     }
 
@@ -91,24 +144,33 @@ impl Conditions {
     }
 
     fn text(&self) -> String {
+        if !self.code.is_empty() {
+            return format!("Invite Code {}", self.code);
+        }
         let wanted = |i: u8| {
             policy(RoomSettings {
                 policy: i,
                 ..RoomSettings::default()
             })
         };
-        let mut parts = vec![self.policy.map_or("All", wanted)];
-        parts.extend(self.is_homebrew.map(|is_on| match is_on {
-            true => HOMEBREW,
-            false => "No Homebrew",
+        let mut parts = Vec::new();
+        let rules = RULES.iter().find(|(rules, _)| Some(*rules) == self.rules);
+        parts.extend(rules.map(|(_, name)| *name));
+        parts.extend(self.policy.map(wanted));
+        parts.extend(self.is_unrestricted.map(|is_on| match is_on {
+            true => UNRESTRICTED,
+            false => "Restricted",
         }));
         parts.extend((!self.password.is_empty()).then_some("Password"));
+        if parts.is_empty() {
+            parts.push("All");
+        }
         parts.join(" / ")
     }
 }
 
 /// How the search goes, if there is nothing to show.
-fn list_message(status: Status, is_strict: bool) -> &'static str {
+fn list_message(status: Status, conditions: &Conditions) -> &'static str {
     match status {
         Status::NoServer => {
             "The matchmaking server does not answer.\nIt may be off, or too old to have rooms. Still trying."
@@ -120,7 +182,12 @@ fn list_message(status: Status, is_strict: bool) -> &'static str {
         Status::OnlyOtherBuilds => {
             "No rooms found.\nThere are some, but only of another version\nof the engine or the game."
         }
-        Status::Waiting if is_strict => "No room that matched your conditions was found.",
+        Status::Waiting if !conditions.code.is_empty() => {
+            "No room with this invite code was found.\nIt gets a new one each time the host creates it."
+        }
+        Status::Waiting if conditions.are_strict() => {
+            "No room that matched your conditions was found."
+        }
         Status::Waiting => "No rooms found.",
         _ => "Searching for room.",
     }
@@ -168,13 +235,13 @@ pub fn list_page(
     let rooms = found.map_or(&[][..], |found| &found.rooms);
     let line = |room: &ListedRoom| RoomLine {
         host: room.name.clone(),
-        rules: rules(room.settings).to_owned(),
+        rules: teams_text(room.settings.sizes()),
         policy: policy(room.settings).to_owned(),
-        note: match room.settings.is_homebrew {
-            true => HOMEBREW.to_owned(),
+        note: match room.settings.is_unrestricted {
+            true => UNRESTRICTED.to_owned(),
             false => String::new(),
         },
-        members: format!("{}/{}", room.members, room.places),
+        members: format!("{}/{}", room.members, room.settings.places()),
     };
     let mut hints = vec![Hint::Return];
     if !rooms.is_empty() {
@@ -185,10 +252,11 @@ pub fn list_page(
         selected,
         description: match rooms.get(selected) {
             None => "The list looks for new rooms by itself.".into(),
-            Some(room) if room.settings.is_homebrew => {
-                "Enter this room. Both players keep their homebrew settings in it.".into()
+            Some(room) if room.settings.is_unrestricted => {
+                "Enter this room. Created characters in it can have any skill and Super Soul."
+                    .into()
             }
-            Some(_) => "Enter this room. Battles in it are by the rules of the game.".into(),
+            Some(_) => "Enter this room.".into(),
         },
         hints,
         online: Some(OnlineRoom::List {
@@ -198,7 +266,7 @@ pub fn list_page(
             first: found.map_or(0, |found| found.first.into()),
             total: found.map_or(0, |found| found.total.into()),
             message: match rooms.is_empty() {
-                true => list_message(status, conditions.are_strict()).into(),
+                true => list_message(status, conditions).into(),
                 false => "".into(),
             },
         }),
@@ -209,8 +277,8 @@ pub fn list_page(
 /// What the player did in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListChoice {
-    /// Into this room, which has this [`toki_net::Room::key`].
-    Join(ListedRoom, u64),
+    /// Into this room, with what it was searched with.
+    Join(ListedRoom, Pass),
     Back,
 }
 
@@ -300,7 +368,7 @@ impl RoomBrowser {
             Press::Confirm => {
                 let room = self.room()?.clone();
                 self.sounds.push(MenuSound::Confirm);
-                return Some(ListChoice::Join(room, self.conditions.filter().key));
+                return Some(ListChoice::Join(room, self.conditions.filter().pass));
             }
             Press::Back => {
                 self.sounds.push(MenuSound::Cancel);
@@ -389,67 +457,164 @@ fn pressed_with(button: MouseButton, hint: Option<Hint>) -> Option<Option<Press>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomState {
     pub settings: RoomSettings,
+    /// For the host: the code that lets others in.
+    pub code: Option<u32>,
     pub has_password: bool,
-    /// This player first.
-    pub members: Vec<Member>,
-    /// How the server answers while there is nobody else.
+    /// `None` on the way into it.
+    pub room: Option<PartyState>,
+    /// This player's place in it.
+    pub place: usize,
+    /// As this player wants it. The host hears of it a little later.
+    pub is_ready: bool,
+    /// How the server answers a host.
     pub status: Status,
 }
 
 impl RoomState {
+    fn count(&self) -> usize {
+        self.room.as_ref().map_or(1, PartyState::count)
+    }
+
+    /// The next team after the player's own that has a place.
+    fn next_team(&self) -> Option<u8> {
+        let room = self.room.as_ref()?;
+        let own = room.members.get(self.place)?.as_ref()?.team;
+        let count = self.settings.sizes().count() as u8;
+        let others = (1..count).map(|by| (own + by) % count);
+        others.into_iter().find(|&team| room.has_place(team))
+    }
+
+    fn has_opponents(&self) -> bool {
+        (self.room.as_ref()).is_some_and(PartyState::has_opponents)
+    }
+
     fn description(&self) -> &'static str {
-        if self.members.len() > 1 {
-            return match (self.members[0].is_ready, self.members[1].is_ready) {
-                (false, true) => "The other player is ready. The battle begins once you are too.",
-                (true, _) => "Waiting for the other player to be ready.",
-                _ => "Go on to the character select. Both players have to be ready.",
+        let is_host = self.code.is_some();
+        match self.status {
+            Status::NoServer if is_host => {
+                return "The matchmaking server does not answer, or is too old to have rooms. Still trying.";
+            }
+            Status::BadAddress if is_host => {
+                return "The matchmaking server can't be found. Its address is under Online Settings.";
+            }
+            Status::Outdated if is_host => {
+                return "The matchmaking server has another version than this game.";
+            }
+            Status::Asking if is_host && self.count() == 1 => return "Creating room...",
+            Status::Connecting if is_host => return "Somebody is coming in.",
+            _ => {}
+        }
+        if self.count() == 1 {
+            return match self.has_password {
+                true => "Waiting for opponents. They need the password or the invite code.",
+                false => "Waiting for opponents to come in.",
             };
         }
-        match self.status {
-            Status::Asking => "Creating room...",
-            Status::Connecting => "Somebody is coming in.",
-            Status::NoServer => {
-                "The matchmaking server does not answer, or is too old to have rooms. Still trying."
+        match (self.has_opponents(), self.is_ready) {
+            (false, _) => "Everybody is in the same team. Somebody has to change to another one.",
+            (true, true) => "Waiting for the other players to be ready.",
+            (true, false) if self.count() < self.settings.places() => {
+                "The battle begins once all are ready. Places that nobody took stay empty."
             }
-            Status::BadAddress => {
-                "The matchmaking server can't be found. Its address is under Online Settings."
-            }
-            Status::Outdated => "The matchmaking server has another version than this game.",
-            _ if self.has_password => {
-                "Waiting for an opponent. Only who searches with the password finds this room."
-            }
-            _ => "Waiting for an opponent to come in.",
+            (true, false) => "The battle begins once all are ready.",
         }
+    }
+
+    /// The entries of the page, in their order.
+    fn rows(&self) -> Vec<RoomRow> {
+        let code = self.code.map(RoomRow::Code);
+        let rows = [RoomRow::Ready, RoomRow::Team].into_iter();
+        rows.chain(code).chain([RoomRow::Leave]).collect()
+    }
+
+    /// Everybody in the order of the plates, which is that of the teams.
+    fn plates(&self) -> Vec<Option<Member>> {
+        let Some(room) = &self.room else {
+            return Vec::new();
+        };
+        let teams = 0..self.settings.sizes().count() as u8;
+        let of_team = |team| {
+            let members = room.team(team).map(|(place, member)| {
+                Some(Member {
+                    name: member.name.clone(),
+                    is_host: place == 0,
+                    is_ready: match place == self.place {
+                        true => self.is_ready,
+                        false => member.is_ready,
+                    },
+                    is_you: place == self.place,
+                })
+            });
+            members
+                .chain(std::iter::repeat(None))
+                .take(room.size(team))
+                .collect::<Vec<_>>()
+        };
+        teams.flat_map(of_team).collect()
     }
 }
 
-/// The rows of the page.
-const READY: usize = 0;
-const LEAVE: usize = 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomRow {
+    Ready,
+    Team,
+    /// The host's invite code.
+    Code(u32),
+    Leave,
+}
+
+/// The window with the members of a room, or with its places before it is there.
+pub fn members(settings: RoomSettings, members: Vec<Option<Member>>) -> OnlineRoom {
+    let stage = match settings.stage {
+        StageSelection::HostPick => "Host Pick",
+        StageSelection::Random => "Random Stage",
+    };
+    let mut rules = format!("{} / {stage}", teams_text(settings.sizes()));
+    if settings.is_unrestricted {
+        rules += " / ";
+        rules += UNRESTRICTED;
+    }
+    OnlineRoom::Members {
+        title: policy(settings).to_owned(),
+        rules,
+        teams: settings.sizes().collect(),
+        members,
+    }
+}
 
 /// The page of the room, with the game's list of its members.
 pub fn room_page(state: &RoomState, selected: usize) -> Options {
-    let is_ready = state.members.first().is_some_and(|m| m.is_ready);
-    let ready = if is_ready { "Not Ready" } else { "READY!" };
-    let mut rules = rules(state.settings).to_owned();
-    if state.settings.is_homebrew {
-        rules += " / ";
-        rules += HOMEBREW;
-    }
+    let rows = state.rows();
+    let shown = |entry: &RoomRow| match *entry {
+        RoomRow::Ready if state.is_ready => row("Not Ready", true),
+        RoomRow::Ready => row("READY!", state.has_opponents()),
+        RoomRow::Team => row("Change Team", state.next_team().is_some()),
+        RoomRow::Code(code) => Row {
+            value: Value::Text(code_text(code)),
+            ..row("Invite Code", true)
+        },
+        RoomRow::Leave => row("Leave Room", true),
+    };
     Options {
-        rows: vec![row(ready, state.members.len() > 1), row("Leave Room", true)],
+        rows: rows.iter().map(shown).collect(),
         selected,
-        description: match selected {
-            LEAVE => "Go back. The other player has to look for another room then.".into(),
+        description: match rows.get(selected) {
+            Some(RoomRow::Leave) if state.code.is_some() => {
+                "Go back. Without you, the room is closed for everybody.".into()
+            }
+            Some(RoomRow::Leave) => "Go back to the list of rooms.".into(),
+            Some(RoomRow::Code(_)) if state.settings.reserved > 0 => {
+                "Tell it to friends: Search Rooms finds this one with it. Some places are only for them."
+                    .into()
+            }
+            Some(RoomRow::Code(_)) => {
+                "Tell it to friends: Search Rooms finds this one with it, whatever its password.".into()
+            }
+            Some(RoomRow::Team) => "Go to the next team that has a place left.".into(),
             _ => state.description().into(),
         },
         hints: vec![Hint::Confirm, Hint::Return],
-        online: Some(OnlineRoom::Members {
-            title: policy(state.settings).to_owned(),
-            rules,
-            members: state.members.clone(),
-            places: 2,
-        }),
+        online: Some(members(state.settings, state.plates())),
         ..options(Kind::Teams, "Room")
     }
 }
@@ -458,6 +623,8 @@ pub fn room_page(state: &RoomState, selected: usize) -> Options {
 pub enum RoomChoice {
     /// The player is ready, or not any more.
     Ready,
+    /// To this team.
+    Team(u8),
     Leave,
 }
 
@@ -485,20 +652,27 @@ impl RoomMenu {
     pub fn press(&mut self, press: Press, state: &RoomState) -> Option<RoomChoice> {
         match press {
             Press::Up | Press::Down => {
-                self.selected = READY + LEAVE - self.selected;
+                let count = state.rows().len();
+                let by = if press == Press::Up { count - 1 } else { 1 };
+                self.selected = (self.selected + by) % count;
                 self.sounds.push(MenuSound::Move);
             }
-            Press::Confirm if self.selected == LEAVE => {
-                self.sounds.push(MenuSound::Cancel);
-                return Some(RoomChoice::Leave);
-            }
-            Press::Confirm if state.members.len() > 1 => {
+            Press::Confirm => {
+                let choice = match *state.rows().get(self.selected)? {
+                    RoomRow::Ready if state.is_ready || state.has_opponents() => RoomChoice::Ready,
+                    RoomRow::Team => RoomChoice::Team(state.next_team()?),
+                    RoomRow::Leave => {
+                        self.sounds.push(MenuSound::Cancel);
+                        return Some(RoomChoice::Leave);
+                    }
+                    RoomRow::Ready | RoomRow::Code(_) => return None,
+                };
                 self.sounds.push(MenuSound::Confirm);
-                return Some(RoomChoice::Ready);
+                return Some(choice);
             }
             // Leaving takes two presses, so nobody does it by accident.
             Press::Back => {
-                self.selected = LEAVE;
+                self.selected = state.rows().len() - 1;
                 self.sounds.push(MenuSound::Move);
             }
             _ => {}
@@ -540,7 +714,7 @@ impl RoomMenu {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use toki_net::{Room, Search};
+    use toki_net::Search;
 
     use super::*;
 
@@ -575,11 +749,7 @@ mod tests {
         let server = server();
         let mut hosts: Vec<_> = (0..8)
             .map(|i| {
-                let room = Room {
-                    name: format!("Host {i}"),
-                    settings: RoomSettings::default(),
-                    key: 0,
-                };
+                let room = Plan::default().room(&format!("Host {i}"));
                 Search::host(&server, 1, room).unwrap()
             })
             .collect();
@@ -619,7 +789,7 @@ mod tests {
         assert_eq!(browser.selected, 4);
         assert_eq!(
             browser.press(Press::Confirm),
-            Some(ListChoice::Join(chosen, 0))
+            Some(ListChoice::Join(chosen, Pass::default()))
         );
 
         // The mouse.
@@ -642,37 +812,80 @@ mod tests {
         wait(&mut browser, &mut hosts, has(6, 0));
     }
 
-    fn state(ready: &[bool]) -> RoomState {
-        let member = |(i, &is_ready): (usize, &bool)| Member {
-            name: format!("Player {i}"),
-            is_host: i == 0,
-            is_ready,
+    /// A room of two teams of two, with members by their teams and whether they
+    /// are ready. The player is the first one.
+    fn state(members: &[(u8, bool)]) -> RoomState {
+        let settings = RoomSettings {
+            teams: [2, 2, 0, 0, 0, 0],
+            ..RoomSettings::default()
         };
+        let member = |(i, &(team, is_ready)): (usize, &(u8, bool))| {
+            Some(toki_net::Member {
+                name: format!("Player {i}"),
+                team,
+                is_ready,
+                has_chosen: false,
+            })
+        };
+        let members: Vec<_> = members.iter().enumerate().map(member).collect();
         RoomState {
-            settings: RoomSettings::default(),
+            settings,
+            code: Some(1),
             has_password: false,
-            members: ready.iter().enumerate().map(member).collect(),
+            is_ready: members[0].as_ref().unwrap().is_ready,
+            room: Some(PartyState::new(settings, members)),
+            place: 0,
             status: Status::Waiting,
         }
     }
 
     #[test]
-    fn one_is_ready_only_with_somebody_else() {
+    fn one_is_ready_only_with_opponents() {
         let mut menu = RoomMenu::default();
-        assert!(!room_page(&state(&[false]), 0).rows[READY].is_on);
-        assert_eq!(menu.press(Press::Confirm, &state(&[false])), None);
+        for alone in [&[(0, false)][..], &[(0, false), (0, true)]] {
+            assert!(!room_page(&state(alone), 0).rows[0].is_on);
+            assert_eq!(menu.press(Press::Confirm, &state(alone)), None);
+        }
         assert!(menu.take_sounds().is_empty());
-        let both = state(&[false, true]);
-        assert!(room_page(&both, 0).rows[READY].is_on);
+        let both = state(&[(0, false), (1, true)]);
+        assert!(room_page(&both, 0).rows[0].is_on);
         let choice = menu.press(Press::Confirm, &both);
         assert_eq!(choice, Some(RoomChoice::Ready));
         // Back asks for a second press.
         assert_eq!(menu.press(Press::Back, &both), None);
         let choice = menu.press(Press::Confirm, &both);
         assert_eq!(choice, Some(RoomChoice::Leave));
-        let place = room_page(&both, READY).cursor_place(SIZE);
+        let place = room_page(&both, 0).cursor_place(SIZE);
         let choice = menu.click_at(MouseButton::Left, place, SIZE, None, &both);
         assert_eq!(choice, Some(RoomChoice::Ready));
+    }
+
+    #[test]
+    fn players_change_to_teams_with_a_place() {
+        let mut menu = RoomMenu::default();
+        let some = state(&[(0, false), (1, false)]);
+        menu.press(Press::Down, &some);
+        let choice = menu.press(Press::Confirm, &some);
+        assert_eq!(choice, Some(RoomChoice::Team(1)));
+        let full = state(&[(0, false), (1, false), (1, false)]);
+        assert!(!room_page(&full, 0).rows[1].is_on);
+        assert_eq!(menu.press(Press::Confirm, &full), None);
+        // The plates are in the order of the teams, with gaps.
+        let state = state(&[(1, false), (0, true), (1, false)]);
+        let plates = state.plates();
+        let names: Vec<_> = plates
+            .iter()
+            .map(|p| p.as_ref().map(|m| (&*m.name, m.is_you, m.is_host)))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Some(("Player 1", false, false)),
+                None,
+                Some(("Player 0", true, true)),
+                Some(("Player 2", false, false)),
+            ]
+        );
     }
 
     #[test]
@@ -686,21 +899,53 @@ mod tests {
             Status::BadAddress,
             Status::Outdated,
         ];
+        let code = Conditions {
+            code: "K7M2QX".to_owned(),
+            ..Conditions::default()
+        };
+        let policy = Conditions {
+            policy: Some(1),
+            ..Conditions::default()
+        };
         for status in statuses {
-            for is_strict in [false, true] {
-                let message = list_message(status, is_strict);
+            for conditions in [&Conditions::default(), &code, &policy] {
+                let message = list_message(status, conditions);
                 assert!(message.lines().all(|line| line.len() <= 65), "{message}");
             }
-            for ready in [&[false][..], &[false, false], &[false, true], &[true; 2]] {
-                for has_password in [false, true] {
-                    let state = RoomState {
+            let rooms = [
+                &[(0, false)][..],
+                &[(0, false), (0, false)],
+                &[(0, false), (1, false)],
+                &[(0, true), (1, false)],
+                &[(0, false), (1, false), (0, false), (1, false)],
+            ];
+            for members in rooms {
+                for (code, reserved) in [(None, 0), (Some(1), 0), (Some(1), 1)] {
+                    let mut state = RoomState {
                         status,
-                        has_password,
-                        ..state(ready)
+                        code,
+                        has_password: reserved > 0,
+                        ..state(members)
                     };
-                    assert!(state.description().len() <= 100);
+                    state.settings.reserved = reserved;
+                    for row in 0..state.rows().len() {
+                        let text = room_page(&state, row).description;
+                        assert!((1..=100).contains(&text.len()), "{text}");
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_code_can_be_told_and_typed() {
+        for code in [1, 31, 32, (1 << 30) - 1, new_code()] {
+            let text = code_text(code);
+            assert_eq!(text.len(), CODE_LENGTH);
+            assert_eq!(read_code(&text), Some(code), "{text}");
+        }
+        for wrong in ["", "222222", "K7M2Q", "K7M2QXY", "K7M2Q1"] {
+            assert_eq!(read_code(wrong), None, "{wrong}");
         }
     }
 
@@ -711,10 +956,15 @@ mod tests {
         assert_ne!(key("goku"), key("Goku"));
         let conditions = Conditions {
             policy: Some(1),
-            is_homebrew: Some(true),
+            is_unrestricted: Some(true),
             password: "goku".to_owned(),
+            rules: Some(Rules::Double),
+            ..Conditions::default()
         };
-        assert_eq!(conditions.text(), "Casual Fighting / Homebrew / Password");
+        assert_eq!(
+            conditions.text(),
+            "2 vs 2 / Casual Fighting / Unrestricted / Password"
+        );
         assert_eq!(Conditions::default().text(), "All");
     }
 }
