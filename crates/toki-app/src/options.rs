@@ -603,7 +603,7 @@ impl OptionsMenu {
     fn rows(&self, settings: &Settings) -> Vec<Row> {
         let row = |label: &str, value| Row {
             label: label.to_owned(),
-            skill: None,
+            icon: None,
             value,
             is_on: true,
         };
@@ -876,7 +876,7 @@ impl OptionsMenu {
             palette: None,
             search: None,
             demonstration: None,
-            details: None,
+            soul: None,
             teams: None,
             quests: None,
             online: None,

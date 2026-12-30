@@ -13,7 +13,7 @@ use std::f32::consts::FRAC_PI_2;
 use toki_formats::ems::{Blend, Sprite};
 use toki_formats::skill::{SkillCost, SkillFacts, SkillType};
 
-use crate::button_text::{Icons, Part, PlacedPart, skill_picture};
+use crate::button_text::{Icons, Part, PlacedPart, SOUL_PICTURE, skill_picture, star_picture};
 use crate::color_mix::{HSV_ENDS, rgb_of_hsv};
 use crate::hud::{
     Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen,
@@ -215,6 +215,32 @@ const SKILL_ICON_INSET: f32 = 10.0;
 const SKILL_ICON_ROOM: f32 = 32.0;
 /// How far their middle is below that of the letters.
 const DEMONSTRATION_ICON_DROP: f32 = 1.0;
+
+/// The panel of a Super Soul, from the movie of the game's lists
+/// (`ITEMLIST_DETAILS.iggy`, clip `soul`): the window, the left end of the
+/// titles, and the middles of their lines.
+const SOUL_WINDOW: Rect = [821.0, 140.0, 1233.0, 587.0];
+const SOUL_LEFT: f32 = 843.0;
+const SOUL_TYPE_Y: f32 = 178.0;
+const SOUL_OWN_Y: f32 = 202.0;
+const SOUL_BURST_Y: f32 = 458.0;
+const SOUL_TITLE_SIZE: f32 = 18.0;
+const SOUL_TITLE_COLOR: [f32; 4] = [1.0, 0.996, 0.0, 1.0];
+const SOUL_OWN_SIZE: f32 = 16.0;
+/// Where the title of the character's own type ends, the middle of the stroke
+/// after it, and where the type begins.
+const SOUL_OWN: [f32; 3] = [1024.0, 1031.0, 1038.0];
+/// The plate behind the type, and where the text on it begins.
+const SOUL_TYPE_PLATE: [f32; 2] = [981.0, 1207.0];
+const SOUL_TYPE_HEIGHT: f32 = 28.0;
+const SOUL_TYPE_INSET: f32 = 12.0;
+const SOUL_TYPE_COLOR: [f32; 4] = [0.02, 0.03, 0.07, 0.6];
+/// The fields of what it does and of its Limit Burst, and how far inside of
+/// them the text keeps.
+const SOUL_FIELD: Rect = [845.0, 218.0, 1209.0, 444.0];
+const SOUL_BURST_FIELD: Rect = [845.0, 472.0, 1209.0, 567.0];
+const SOUL_FIELD_INSET: [f32; 2] = [6.4, 3.0];
+const SOUL_TEXT_SIZES: [f32; 4] = [17.0, 16.0, 15.0, 14.0];
 
 /// The mark of what is chosen in a list.
 const CHECK_PLACE: [f32; 2] = [186.0, -4.0];
@@ -467,11 +493,33 @@ pub enum Value {
     Check(bool),
 }
 
+/// The pictures before a row of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowIcon {
+    Skill(SkillType),
+    /// A star with the number of stars that the Super Soul has, and the game's
+    /// sign for Super Souls.
+    Soul {
+        stars: u16,
+    },
+}
+
+impl RowIcon {
+    /// The numbers of the pictures beside each other. There is an empty place
+    /// for a star that does not exist.
+    fn pictures(self) -> Vec<Option<u16>> {
+        match self {
+            Self::Skill(skill) => vec![Some(skill_picture(skill))],
+            Self::Soul { stars } => vec![star_picture(stars), Some(SOUL_PICTURE)],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub label: String,
-    /// The icon before it, in a list of skills.
-    pub skill: Option<SkillType>,
+    /// What is before it.
+    pub icon: Option<RowIcon>,
     pub value: Value,
     /// Whether it can be changed now.
     pub is_on: bool,
@@ -553,9 +601,8 @@ pub struct Options {
     pub search: Option<Search>,
     /// The panel with what the selected skill does.
     pub demonstration: Option<Demonstration>,
-    /// What stands in a panel in the same place, without a picture: each line
-    /// begins a new one there.
-    pub details: Option<String>,
+    /// The panel with what the selected Super Soul does, in the same place.
+    pub soul: Option<SoulPanel>,
     /// How many fight in each team, for the window beside [`Kind::Teams`].
     pub teams: Option<Vec<usize>>,
     /// What [`Kind::Quests`] shows instead of rows.
@@ -645,7 +692,8 @@ impl Demonstration {
         }
         if let Some(facts) = self.facts {
             let place = [DEMONSTRATION_FIELD[0], DEMONSTRATION_NAME];
-            sprites.extend(skill_icon(facts.skill_type, place, buttons, SIDE, size));
+            let number = Some(skill_picture(facts.skill_type));
+            sprites.extend(icon(number, place, buttons, SIDE, size));
         }
         sprites
     }
@@ -690,31 +738,103 @@ impl Demonstration {
         size: (u32, u32),
         width: impl Fn(&str, f32) -> f32,
     ) -> (Vec<Sprite>, Vec<HudText>) {
-        Broken::new(&self.description, icons, width).placed(DEMONSTRATION_FIELD, size)
+        let (field, inset) = (DEMONSTRATION_FIELD, DEMONSTRATION_FIELD_INSET);
+        let sizes = &DEMONSTRATION_TEXT_SIZES;
+        Broken::new(&self.description, icons, field, inset, sizes, width).placed(field, inset, size)
     }
 }
 
-/// The panel of [`Options::details`]. It grows upwards if the text has no room
-/// in it at the smallest size.
-pub(crate) fn details(
-    text: &str,
-    has_art: bool,
-    icons: &Icons,
-    size: (u32, u32),
-    width: impl Fn(&str, f32) -> f32,
-) -> (Vec<Sprite>, Vec<HudText>) {
-    let broken = Broken::new(text, icons, width);
-    let mut field = DEMONSTRATION_FIELD;
-    let more = broken.height() - (field[3] - field[1]);
-    field[1] -= more.max(0.0);
-    let mut window = DEMONSTRATION;
-    // As much above the field as below it.
-    window[1] = field[1] - (window[3] - field[3]);
-    let mut sprites = details_window(window, has_art, size);
-    sprites.extend(details_field(field, size));
-    let (pictures, text) = broken.placed(field, size);
-    sprites.extend(pictures);
-    (sprites, text)
+/// The panel beside the list of Super Souls, as in the game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoulPanel {
+    /// The ki blasts that the Super Soul gives, if it changes them.
+    pub ki_blast: Option<Name>,
+    /// Those that the character fires now.
+    pub own_ki_blast: Name,
+    /// What it does. Each line begins a new one, and a line can be empty.
+    pub description: String,
+    pub limit_burst: String,
+}
+
+impl SoulPanel {
+    /// The panel grows upwards if the description has no room in it at the
+    /// smallest size.
+    pub(crate) fn drawn(
+        &self,
+        has_art: bool,
+        icons: &Icons,
+        size: (u32, u32),
+        width: impl Fn(&str, f32) -> f32,
+    ) -> (Vec<Sprite>, Vec<HudText>) {
+        let broken = |text, field| {
+            let sizes = &SOUL_TEXT_SIZES;
+            Broken::new(text, icons, field, SOUL_FIELD_INSET, sizes, &width)
+        };
+        let described = broken(&self.description, SOUL_FIELD);
+        let more = described.height(SOUL_FIELD_INSET) - (SOUL_FIELD[3] - SOUL_FIELD[1]);
+        let rise = more.max(0.0);
+        let higher = |[left, top, right, bottom]: Rect| [left, top - rise, right, bottom];
+
+        let mut sprites = details_window(higher(SOUL_WINDOW), has_art, size);
+        let [left, y] = [SOUL_LEFT, SOUL_TYPE_Y - rise];
+        let title = |text, y| {
+            line(
+                text,
+                [left, y],
+                Align::Left,
+                SOUL_TITLE_SIZE,
+                SOUL_TITLE_COLOR,
+            )
+        };
+        let title = |text, y| HudText {
+            has_outline: true,
+            ..title(text, y)
+        };
+        let mut text = vec![
+            title("Ki Blast Type", y),
+            title("LIMIT BURST", SOUL_BURST_Y),
+        ];
+        sprites.extend(capsule(SOUL_TYPE_PLATE, y, size));
+        let ki_blast = self.ki_blast.as_deref().unwrap_or("---");
+        let place = [SOUL_TYPE_PLATE[0] + SOUL_TYPE_INSET, y];
+        text.push(line(ki_blast, place, Align::Left, SOUL_TITLE_SIZE, WHITE));
+        // The game says it only where there is something to compare.
+        if self.ki_blast.is_some() {
+            let y = SOUL_OWN_Y - rise;
+            let [before, middle, after] = SOUL_OWN;
+            for (words, x, align) in [
+                ("Your Ki Blast Type", before, Align::Right),
+                ("/", middle, Align::Center),
+                (&self.own_ki_blast, after, Align::Left),
+            ] {
+                text.push(line(words, [x, y], align, SOUL_OWN_SIZE, WHITE));
+            }
+        }
+        let burst = broken(&self.limit_burst, SOUL_BURST_FIELD);
+        for (broken, field) in [(described, higher(SOUL_FIELD)), (burst, SOUL_BURST_FIELD)] {
+            sprites.extend(details_field(field, size));
+            let (pictures, words) = broken.placed(field, SOUL_FIELD_INSET, size);
+            sprites.extend(pictures);
+            text.extend(words);
+        }
+        (sprites, text)
+    }
+}
+
+/// The dark plate behind a value, with round ends: its left and right end and
+/// its middle.
+fn capsule([left, right]: [f32; 2], y: f32, size: (u32, u32)) -> Vec<Sprite> {
+    let radius = SOUL_TYPE_HEIGHT / 2.0;
+    let steps = (SOUL_TYPE_HEIGHT * layout_scale(size)).ceil().max(1.0) as usize;
+    let height = |i: usize| SOUL_TYPE_HEIGHT * i as f32 / steps as f32 - radius;
+    let row = |i| {
+        let [top, bottom] = [height(i), height(i + 1)];
+        let middle = (top + bottom) / 2.0;
+        let inset = radius - (radius.powi(2) - middle.powi(2)).sqrt();
+        let row = [left + inset, y + top, right - inset, y + bottom];
+        cut_box(row, 0.0, [SOUL_TYPE_COLOR; 2], SIDE, size)
+    };
+    (0..steps).flat_map(row).collect()
 }
 
 /// The game's window for the details of an item, or a plain one.
@@ -752,28 +872,43 @@ fn details_field(field: Rect, size: (u32, u32)) -> Vec<Sprite> {
     sprites
 }
 
-/// A text in lines that are as wide as [`DEMONSTRATION_FIELD`], in the largest
-/// size that also has room from top to bottom, or else in the smallest.
+/// A text in lines that are as wide as a field, in the largest size that also
+/// has room from top to bottom, or else in the smallest.
 struct Broken {
     letters: f32,
     lines: Vec<Vec<PlacedPart>>,
 }
 
 impl Broken {
-    fn new(text: &str, icons: &Icons, width: impl Fn(&str, f32) -> f32) -> Self {
-        let [left, top, right, bottom] = DEMONSTRATION_FIELD;
-        let room = right - left - 2.0 * DEMONSTRATION_FIELD_INSET[0];
-        let mut sizes = DEMONSTRATION_TEXT_SIZES.map(|letters| {
+    /// `sizes` are those that the letters can have, from the largest on.
+    fn new(
+        text: &str,
+        icons: &Icons,
+        [left, top, right, bottom]: Rect,
+        inset: [f32; 2],
+        sizes: &[f32],
+        width: impl Fn(&str, f32) -> f32,
+    ) -> Self {
+        let room = right - left - 2.0 * inset[0];
+        let mut broken = Self {
+            letters: 0.0,
+            lines: Vec::new(),
+        };
+        for &letters in sizes {
             let icon = letters * DEMONSTRATION_ICON;
-            let lines = icons.lines(text, room, icon, |t| width(t, letters));
-            Self { letters, lines }
-        });
-        let fits = |broken: &Self| broken.height() <= bottom - top;
-        let found = sizes.iter().position(fits).unwrap_or(sizes.len() - 1);
-        Self {
-            letters: sizes[found].letters,
-            lines: std::mem::take(&mut sizes[found].lines),
+            let paragraphs = text.split("\n\n");
+            let lines = paragraphs.map(|text| icons.lines(text, room, icon, |t| width(t, letters)));
+            let lines: Vec<_> = lines.collect();
+            // With an empty line between two of them.
+            broken = Self {
+                letters,
+                lines: lines.join(&Vec::new()),
+            };
+            if broken.height(inset) <= bottom - top {
+                break;
+            }
         }
+        broken
     }
 
     fn step(&self) -> f32 {
@@ -781,12 +916,16 @@ impl Broken {
     }
 
     /// Of a field with the text in it.
-    fn height(&self) -> f32 {
-        self.lines.len() as f32 * self.step() + 2.0 * DEMONSTRATION_FIELD_INSET[1]
+    fn height(&self, inset: [f32; 2]) -> f32 {
+        self.lines.len() as f32 * self.step() + 2.0 * inset[1]
     }
 
-    fn placed(&self, field: Rect, size: (u32, u32)) -> (Vec<Sprite>, Vec<HudText>) {
-        let [across, down] = DEMONSTRATION_FIELD_INSET;
+    fn placed(
+        &self,
+        field: Rect,
+        [across, down]: [f32; 2],
+        size: (u32, u32),
+    ) -> (Vec<Sprite>, Vec<HudText>) {
         let [start, top, ..] = grown(field, [-across, -down]);
         let icon = self.letters * DEMONSTRATION_ICON;
         let (mut sprites, mut text) = (Vec::new(), Vec::new());
@@ -811,15 +950,15 @@ impl Broken {
     }
 }
 
-/// The icon of a type of skill, from this left end and around this middle.
-fn skill_icon(
-    skill: SkillType,
+/// A picture of the game's font, from this left end and around this middle.
+fn icon(
+    number: Option<u16>,
     [left, y]: [f32; 2],
     buttons: Option<&Buttons>,
     side: Side,
     size: (u32, u32),
 ) -> Vec<Sprite> {
-    let icon = buttons.and_then(|buttons| buttons.get(skill_picture(skill)));
+    let icon = buttons.and_then(|buttons| buttons.get(number?));
     let Some((texture, _)) = icon else {
         return Vec::new();
     };
@@ -1512,9 +1651,10 @@ impl Options {
                 let plate = picture(SELECTED_PLATE, &columns, &rows, self.side(), size);
                 sprites.extend(lit(plate, moves.selected_for));
             }
-            if let Some(skill) = row.skill {
-                let place = [form.text - SKILL_ICON_INSET, y];
-                sprites.extend(skill_icon(skill, place, Some(buttons), self.side(), size));
+            let icons = row.icon.map_or(Vec::new(), RowIcon::pictures);
+            for (i, number) in icons.into_iter().enumerate() {
+                let left = form.text - SKILL_ICON_INSET + i as f32 * SKILL_ICON_ROOM;
+                sprites.extend(icon(number, [left, y], Some(buttons), self.side(), size));
             }
             if self.palette.is_none() {
                 self.value_sprites(form, buttons, index, row, y, size, moves, sprites);
@@ -1967,8 +2107,10 @@ impl Options {
                 }
                 _ => None,
             };
-            let shift = match row.skill {
-                Some(_) if has_art => SKILL_ICON_ROOM - SKILL_ICON_INSET,
+            let shift = match row.icon {
+                Some(icon) if has_art => {
+                    icon.pictures().len() as f32 * SKILL_ICON_ROOM - SKILL_ICON_INSET
+                }
                 _ => 0.0,
             };
             let place = [form.text + shift, y];
@@ -2170,7 +2312,7 @@ mod tests {
     fn page(kind: Kind, count: usize, value: Value) -> Options {
         let row = |i| Row {
             label: format!("Row {i}"),
-            skill: None,
+            icon: None,
             value: value.clone(),
             is_on: true,
         };
@@ -2191,7 +2333,7 @@ mod tests {
             palette: None,
             search: None,
             demonstration: None,
-            details: None,
+            soul: None,
             teams: None,
             quests: None,
             online: None,
@@ -2209,6 +2351,47 @@ mod tests {
         let cut = (4.0 - std::f32::consts::PI) * DISPLAY_RADIUS.powi(2);
         let whole = (right - left) * (bottom - top);
         assert!((area - (whole - cut)).abs() < 5.0, "{area} of {whole}");
+    }
+
+    #[test]
+    fn the_panel_of_a_super_soul_has_room_for_long_texts() {
+        let icons = Icons {
+            set: Default::default(),
+            pictures: None,
+            own: Default::default(),
+        };
+        let texts = |description: &str| {
+            let panel = SoulPanel {
+                ki_blast: None,
+                own_ki_blast: "Rush Ki Blast".into(),
+                description: description.to_owned(),
+                limit_burst: "Burst.".to_owned(),
+            };
+            let width = |text: &str, size: f32| text.len() as f32 * size / 2.0;
+            let (_, texts) = panel.drawn(false, &icons, (1280, 720), width);
+            let place = |text: &HudText| match text.place {
+                HudPlace::Layout { y, .. } => (text.lines[0].clone(), y),
+                _ => unreachable!(),
+            };
+            texts.iter().map(place).collect::<Vec<_>>()
+        };
+        let y = |texts: &[(String, f32)], line: &str| {
+            let found = texts.iter().find(|(text, _)| text == line);
+            found.unwrap_or_else(|| panic!("no {line}")).1
+        };
+        let short = texts("One\nTwo\n\nThree");
+        let step = y(&short, "Two") - y(&short, "One");
+        assert_eq!(y(&short, "Three") - y(&short, "Two"), 2.0 * step);
+        // Without ki blasts of its own there is nothing to compare.
+        assert_eq!(y(&short, "---"), SOUL_TYPE_Y);
+        assert!(short.iter().all(|(text, _)| text != "Rush Ki Blast"));
+
+        let long = texts(&["Line"; 20].join("\n"));
+        assert!(y(&long, "---") < SOUL_TYPE_Y);
+        assert!(y(&long, "Line") > y(&long, "---"));
+        assert!(long.iter().filter(|(text, _)| text == "Line").count() == 20);
+        assert!(long.iter().rfind(|(text, _)| text == "Line").unwrap().1 < SOUL_FIELD[3]);
+        assert_eq!(y(&long, "Burst."), y(&short, "Burst."));
     }
 
     #[test]

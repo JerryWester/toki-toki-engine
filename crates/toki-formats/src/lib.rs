@@ -50,6 +50,7 @@ pub mod havok;
 pub mod hci;
 pub mod iggy;
 pub mod iggytex;
+pub mod ki_blast;
 pub mod lips;
 pub mod menu_camera;
 pub mod msg;

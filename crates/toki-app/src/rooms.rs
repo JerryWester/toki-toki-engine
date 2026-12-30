@@ -235,7 +235,7 @@ fn options(kind: Kind, subtitle: &'static str, is_quest: bool) -> Options {
         palette: None,
         search: None,
         demonstration: None,
-        details: None,
+        soul: None,
         teams: None,
         quests: None,
         online: None,
@@ -245,7 +245,7 @@ fn options(kind: Kind, subtitle: &'static str, is_quest: bool) -> Options {
 fn row(label: &str, is_on: bool) -> Row {
     Row {
         label: label.to_owned(),
-        skill: None,
+        icon: None,
         value: Value::None,
         is_on,
     }

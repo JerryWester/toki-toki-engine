@@ -17,7 +17,7 @@ use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
 use toki_sim::pad::ButtonMap;
 
-use crate::button_text::{ButtonSet, Icons, font_pictures};
+use crate::button_text::{ButtonSet, Icons, SIX_STARS, SIX_STARS_TEXTURE, font_pictures};
 use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
@@ -297,7 +297,7 @@ pub(crate) const DETAILS: usize = 28;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
-    pub const PATHS: [&'static str; 11] = [
+    pub const PATHS: [&'static str; 12] = [
         "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
         "data/ui/iggy/BTNGUIDE.iggytex",
         "data/ui/iggy/OPTION.iggytex",
@@ -309,6 +309,7 @@ impl MenuArt {
         "data/ui/iggy/ITEMLIST_DETAILS.iggytex",
         "data/ui/sprite/COMMAND_en.emb",
         "data/system/iggy/sysfont01_ab.iggytex",
+        "data/system/iggy/sysfont01_ab.iggyted",
     ];
     /// The textures of the movies' files, in the order of the constants.
     const MOVIE_TEXTURES: [&'static [usize]; 9] = [
@@ -324,8 +325,8 @@ impl MenuArt {
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 11]) -> Result<Self, String> {
-        let [movies @ .., command, font] = files;
+    pub fn parse(files: [&[u8]; 12]) -> Result<Self, String> {
+        let [movies @ .., command, font, newer_font] = files;
         let mut textures = Vec::new();
         for ((file, indices), path) in movies.iter().zip(Self::MOVIE_TEXTURES).zip(Self::PATHS) {
             let part = movie_textures(file, indices).map_err(|e| format!("{path}: {e}"))?;
@@ -344,7 +345,10 @@ impl MenuArt {
         let (numbers, indices): (Vec<_>, Vec<_>) = font_pictures().unzip();
         let pictures = movie_textures(font, &indices);
         let pictures = pictures.map_err(|e| format!("{}: {e}", Self::PATHS[10]))?;
-        for (number, image) in numbers.into_iter().zip(pictures) {
+        let newer = movie_textures(newer_font, &[SIX_STARS_TEXTURE]);
+        let newer = newer.map_err(|e| format!("{}: {e}", Self::PATHS[11]))?;
+        let numbers = numbers.into_iter().chain([SIX_STARS]);
+        for (number, image) in numbers.zip(pictures.into_iter().chain(newer)) {
             buttons.insert(number, textures.len());
             textures.push(image);
         }
@@ -1048,10 +1052,9 @@ fn layers(
             text.extend(words);
         }
         if let Page::Options(options) = page
-            && let Some(details) = &options.details
+            && let Some(soul) = &options.soul
         {
-            let (pictures, words) =
-                options::details(details, buttons.is_some(), icons, size, &width);
+            let (pictures, words) = soul.drawn(buttons.is_some(), icons, size, &width);
             sprites.extend(pictures);
             text.extend(words);
         }

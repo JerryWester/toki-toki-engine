@@ -543,7 +543,7 @@ mod tests {
             palette: None,
             search: None,
             demonstration: None,
-            details: None,
+            soul: None,
             teams: None,
             quests: None,
             online: None,

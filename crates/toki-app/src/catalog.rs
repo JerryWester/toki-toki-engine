@@ -17,6 +17,7 @@ use toki_formats::costume_item::{
     is_open,
 };
 use toki_formats::excac::{Character, Preset};
+use toki_formats::ki_blast::KiBlast;
 use toki_formats::msg::MsgFile;
 use toki_formats::owned_dlc::OwnedDlc;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, SkillFacts, SkillNames};
@@ -39,6 +40,17 @@ pub struct Entry {
     pub info: String,
     /// Of a skill.
     pub skill: Option<SkillFacts>,
+    pub soul: Option<SoulFacts>,
+}
+
+/// What the lists tell about a Super Soul besides its effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoulFacts {
+    pub stars: u16,
+    /// The ki blasts that it gives instead of the race's.
+    pub ki_blast: Option<KiBlast>,
+    /// See [`Catalog::limit_burst`].
+    pub limit_burst: u16,
 }
 
 /// Explain skills, in `data1.cpk`: the start of the texts'
@@ -59,6 +71,7 @@ const INFO_PATHS: [(&str, &str); 4] = [
     ),
 ];
 const SUPER_SOUL_INFO: &str = "data/msg/proper_noun_talisman_info_en.msg";
+const LIMIT_BURSTS: &str = "data/msg/proper_noun_talisman_info_olt_en.msg";
 const SUPER_SOUL_NAMES: &str = "data/msg/proper_noun_talisman_name_en.msg";
 
 /// What the game's creator starts with, from a table of `DBXV2.exe`
@@ -137,6 +150,7 @@ pub struct Catalog {
     skill_names: SkillNames,
     /// The game's texts about Super Souls, by their ids.
     soul_texts: HashMap<i32, String>,
+    limit_bursts: Option<MsgFile>,
     /// The skills that a race starts with.
     first_skills: Vec<[i16; 9]>,
     /// For the chart: stats of the bodies and levels, its ends, Super Souls.
@@ -235,6 +249,7 @@ impl Catalog {
                             skill_type: spec.skill_type(),
                             cost: item.cost,
                         }),
+                        soul: None,
                     },
                 ))
             };
@@ -269,6 +284,11 @@ impl Catalog {
                 name: plain(name),
                 info: String::new(),
                 skill: None,
+                soul: Some(SoulFacts {
+                    stars: item.stars,
+                    ki_blast: item.ki_blast,
+                    limit_burst: item.limit_burst,
+                }),
             })
         };
         let mut super_souls: Vec<_> = all_souls.into_iter().filter_map(soul).collect();
@@ -285,6 +305,7 @@ impl Catalog {
             super_souls,
             skill_names: names,
             soul_texts,
+            limit_bursts: text(LIMIT_BURSTS),
             first_skills: first_skills.into(),
             chart_files: [
                 read(CHARA_SPEC_PATH)?,
@@ -334,6 +355,7 @@ impl Catalog {
             name: self.clothes_name(kind, item.id),
             info: String::new(),
             skill: None,
+            soul: None,
         };
         items.map(entry).collect()
     }
@@ -371,6 +393,18 @@ impl Catalog {
             Some(owner) => format!("{owner}\n{effects}"),
             None => effects,
         }
+    }
+
+    /// The facts about one of [`Self::super_souls`].
+    pub fn soul(&self, id: i32) -> Option<SoulFacts> {
+        self.super_souls.iter().find(|soul| soul.id == id)?.soul
+    }
+
+    /// What this Limit Burst does, in the game's words.
+    pub fn limit_burst(&self, number: u16) -> String {
+        let text = (self.limit_bursts.as_ref())
+            .and_then(|file| file.get(&format!("talisman_olt_{number:03}")));
+        text.map(plain).unwrap_or_default()
     }
 
     /// The colours that a piece of clothing comes with, and which of the four it
@@ -537,6 +571,16 @@ impl Catalog {
             name: name.to_owned(),
             info: String::new(),
             skill: None,
+            soul: None,
+        };
+        // The second one gives bomb ki blasts.
+        let soul = |(id, name)| Entry {
+            soul: Some(SoulFacts {
+                stars: id as u16 + 3,
+                ki_blast: KiBlast::of_item(if id == 1 { 3 } else { 0 }),
+                limit_burst: 2,
+            }),
+            ..entry((id, name))
         };
         let names = ["Big Bang", "Bang Again", "I'll Never Lose!", "Never Mind"];
         Self {
@@ -549,13 +593,14 @@ impl Catalog {
                 Vec::new(),
                 Vec::new(),
             ],
-            super_souls: names.into_iter().enumerate().map(entry).collect(),
+            super_souls: names.into_iter().enumerate().map(soul).collect(),
             first_skills: vec![[-1; 9]; 8],
             skill_names: SkillNames::default(),
             soul_texts: HashMap::from([
                 (1, "Somebody's Super Soul\n[Always]\nWrong.".to_owned()),
                 (3, "Nobody's Super Soul\n[Always]\nGiven.".to_owned()),
             ]),
+            limit_bursts: None,
             chart_files: [Vec::new(), Vec::new(), Vec::new(), super_soul_of_test()],
             owned: OwnedDlc::default(),
             rules: Default::default(),

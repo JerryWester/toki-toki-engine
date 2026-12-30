@@ -815,7 +815,7 @@ impl ModeMenu {
         let has_quests = self.has_quest_list();
         let row = |line: &Line| Row {
             label: line.label.to_owned(),
-            skill: None,
+            icon: None,
             value: self.value(line.action),
             is_on: true,
         };
@@ -882,7 +882,7 @@ impl ModeMenu {
             palette: None,
             search: None,
             demonstration: None,
-            details: None,
+            soul: None,
             teams: (self.page == Page::Teams).then(|| self.teams.clone()),
             quests: has_quests.then(|| self.quest_page()),
             online: (self.page == Page::RoomTeams).then(|| {
