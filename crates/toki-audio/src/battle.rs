@@ -296,7 +296,7 @@ impl BattleSound {
             skill_slot: fighter.mob_action.active_skill_slot(),
             ground: ground_material(world, fighter.position),
         };
-        for fighter in &world.fighters {
+        for fighter in world.fighters.iter().filter(|f| !f.is_away()) {
             let Some(w) = self.fighters.get_mut(&fighter.id) else {
                 continue;
             };

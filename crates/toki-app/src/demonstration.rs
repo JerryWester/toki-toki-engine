@@ -145,6 +145,7 @@ impl DemonstrationLoader {
             stage,
             setup,
             fighter_count: 2,
+            quest: None,
             characters,
             names: Vec::new(),
             camera,

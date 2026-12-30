@@ -167,6 +167,23 @@ pub struct BattleWorld {
     pub quest: Option<Box<Quest>>,
 }
 
+/// Puts a fighter on the ground at a place of the stage.
+fn place(fighter: &mut Fighter, spawn: SpawnTransform, terrain: &Terrain, ceiling: f32) {
+    // XV2 character origins are at the feet; our placeholder body is centered at +FIGHTER_HALF_HEIGHT.
+    let feet_y = terrain.spawn_height(spawn.position, fighter.body);
+    let body_y = feet_y + FIGHTER_HALF_HEIGHT;
+    fighter.position = Vec3::new(spawn.position.x, body_y, spawn.position.z);
+    fighter.facing = spawn.forward.normalize_or(Vec3::Z);
+    fighter.velocity = Vec3::ZERO;
+    fighter.home = fighter.position;
+    let half = fighter.body.height * 0.5;
+    fighter.ceiling_height = terrain.ceiling_above(
+        fighter.feet() + Vec3::Y * half,
+        (200.0 - half).max(0.0),
+        ceiling,
+    );
+}
+
 impl BattleWorld {
     /// Creates a starter 1v1 training arena scenario (P1 Goku vs P2 Vegeta).
     pub fn new_training_arena() -> Self {
@@ -221,6 +238,9 @@ impl BattleWorld {
     /// Sets the battle RNG seed agreed on by all peers.
     pub fn reseed(&mut self, seed: u32) {
         self.rng.set_seed(seed);
+        if let Some(quest) = &mut self.quest {
+            quest.reseed(seed);
+        }
     }
 
     /// Places every fighter using the stage's `#FMP` markers, matching
@@ -282,19 +302,14 @@ impl BattleWorld {
             };
 
             let spawn = find_marker(&marker_name).unwrap_or(fallback);
-            // XV2 character origins are at the feet; our placeholder body is centered at +FIGHTER_HALF_HEIGHT.
-            let feet_y = self.terrain.spawn_height(spawn.position, fighter.body);
-            let body_y = feet_y + FIGHTER_HALF_HEIGHT;
-            fighter.position = Vec3::new(spawn.position.x, body_y, spawn.position.z);
-            fighter.facing = spawn.forward.normalize_or(Vec3::Z);
-            fighter.velocity = Vec3::ZERO;
-            fighter.home = fighter.position;
-            let half = fighter.body.height * 0.5;
-            fighter.ceiling_height = self.terrain.ceiling_above(
-                fighter.feet() + Vec3::Y * half,
-                (200.0 - half).max(0.0),
-                self.ceiling,
-            );
+            place(fighter, spawn, &self.terrain, self.ceiling);
+        }
+    }
+
+    /// Puts a fighter somewhere else on the stage before the battle begins.
+    pub fn place_fighter(&mut self, index: usize, spawn: SpawnTransform) {
+        if let Some(fighter) = self.fighters.get_mut(index) {
+            place(fighter, spawn, &self.terrain, self.ceiling);
         }
     }
 

@@ -93,7 +93,7 @@ pub const TITLE_TICKS: u32 = 96;
 /// Ticks of the text of action 35.
 pub const START_TICKS: u32 = 90;
 /// Ticks of the cutscene in which two casts join.
-pub const JOIN_TICKS: u32 = 250;
+pub const JOIN_TICKS: u32 = 125;
 /// Ticks between the end of a quest and its result.
 pub const CLOSING_TICKS: u32 = 120;
 
@@ -291,6 +291,10 @@ impl Quest {
         &self.plan
     }
 
+    pub(crate) fn reseed(&mut self, seed: u32) {
+        self.seed = seed;
+    }
+
     /// Whether the gauges and all that show.
     pub fn shows_hud(&self) -> bool {
         self.shows_hud && self.scene.is_none() && self.outcome.is_none()
@@ -322,6 +326,11 @@ impl Quest {
     /// How it ended, once it has.
     pub fn outcome(&self) -> Option<Since<Outcome>> {
         self.outcome
+    }
+
+    /// Whether nobody has had the controls yet.
+    pub fn is_intro(&self) -> bool {
+        !self.has_begun && self.outcome.is_none()
     }
 
     pub fn is_over(&self) -> bool {
@@ -413,8 +422,8 @@ impl Quest {
 
 impl BattleWorld {
     /// Turns this battle into a quest. Call it once the fighters are in place
-    /// and before the first tick. `seed` is what both machines agreed on.
-    pub fn begin_quest(&mut self, plan: Arc<QuestPlan>, seed: u32) {
+    /// and before the first tick. Its chances follow from the battle's seed.
+    pub fn begin_quest(&mut self, plan: Arc<QuestPlan>) {
         for cast in &plan.casts {
             let Some(fighter) = cast.fighter.and_then(|i| self.fighters.get_mut(i)) else {
                 continue;
@@ -430,7 +439,7 @@ impl BattleWorld {
             runners: vec![Runner::default(); plan.scripts.len()],
             casts: vec![CastProgress::default(); plan.casts.len()],
             plan,
-            seed,
+            seed: self.rng.seed(),
             flags: 0,
             ticks: 0,
             clock: 0,
@@ -892,7 +901,8 @@ mod tests {
     fn world() -> BattleWorld {
         let teams = [Team::Alpha, Team::Beta, Team::Beta, Team::Beta];
         let mut world = BattleWorld::new_battle(&teams);
-        world.begin_quest(Arc::new(plan()), 7);
+        world.reseed(7);
+        world.begin_quest(Arc::new(plan()));
         world
     }
 

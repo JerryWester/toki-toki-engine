@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::Result;
 use crate::bin_util::*;
+use crate::chara_stats::{CharaStats, HitRates};
 
 /// The folder of the parallel quests. The story is in `tpq`.
 pub const PARALLEL: &str = "tmq";
@@ -93,6 +94,9 @@ pub struct QuestCharacter {
     /// Four supers, two ultimates, evasive, blast and awoken, each counted from
     /// the first of its category.
     pub skills: [Option<i16>; 9],
+    /// The number of its Super Soul (GUESS: `EventMobSpec` hands it on like the
+    /// one of a player, and the numbers fit). Few have one.
+    pub super_soul: Option<u16>,
 }
 
 /// These take the place of the value for the character's level
@@ -111,6 +115,27 @@ pub struct QuestStats {
     pub stamina_damage_taken: Option<f32>,
     pub move_speed: Option<f32>,
     pub boost_speed: Option<f32>,
+}
+
+impl QuestStats {
+    pub fn apply(&self, stats: &mut CharaStats) {
+        let put = |value: Option<f32>, stat: &mut f32| *stat = value.unwrap_or(*stat);
+        let all = |values: [Option<f32>; 4], rates: &mut HitRates| {
+            put(values[0], &mut rates.basic_melee);
+            put(values[1], &mut rates.basic_ki_blast);
+            put(values[2], &mut rates.strike_super);
+            put(values[3], &mut rates.ki_blast_super);
+        };
+        put(self.health, &mut stats.health);
+        put(self.ki, &mut stats.ki);
+        put(self.stamina, &mut stats.stamina);
+        all(self.attack, &mut stats.attack);
+        all(self.damage_taken, &mut stats.defence);
+        put(self.stamina_attack, &mut stats.stamina_attack);
+        put(self.stamina_damage_taken, &mut stats.stamina_defence);
+        put(self.move_speed, &mut stats.air_speed);
+        put(self.boost_speed, &mut stats.boost_speed);
+    }
 }
 
 impl QuestTable {
@@ -195,6 +220,7 @@ impl QuestCharacter {
             },
             ai: i32_at(d, at + 0x58)?,
             skills,
+            super_soul: u16::try_from(i16_at(d, at + 0x7E)?).ok(),
         })
     }
 }

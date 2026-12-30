@@ -81,12 +81,13 @@ use toki_render::vfx::VfxPackageAsset;
 use toki_render::vfx::battle::STAGE_OBJECT_BANK;
 use toki_render::vfx::loader::{build_vfx_package, package_dependency_paths};
 use toki_sim::ai::festival_mode;
-use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Terrain};
+use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Team, Terrain};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::{Archive, in_parallel};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::catalog::Catalog;
+use crate::quest::QuestFiles;
 use crate::select::Fighter;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::select::{Details, Roster, SelectNames};
@@ -113,6 +114,8 @@ pub struct BattleBundle {
     pub setup: StageSetup,
     /// How many fight. Those whose files cannot be read are not in the lists.
     pub fighter_count: usize,
+    /// The quest that this battle is. Its fighters come after the players.
+    pub quest: Option<QuestFiles>,
     pub characters: Vec<(u32, CharaAsset)>,
     /// What the HUD calls each fighter. Without `data1.cpk` there are none.
     pub names: Vec<(u32, String)>,
@@ -231,6 +234,20 @@ fn shader_archive<'a>(
 }
 
 impl BattleBundle {
+    /// How many of the fighters are not from the quest.
+    pub fn player_count(&self) -> usize {
+        let others = self.quest.as_ref().map_or(0, |q| q.others.len());
+        self.fighter_count - others
+    }
+
+    /// The team of each fighter.
+    pub fn teams(&self) -> Vec<Team> {
+        match &self.quest {
+            Some(quest) => quest.teams(self.player_count()),
+            None => crate::teams_of(self.fighter_count),
+        }
+    }
+
     /// The close views that moves bring on.
     pub fn camera_scenes(&self) -> Arc<CameraScenes> {
         let files = self.camera.as_ref();
@@ -346,15 +363,19 @@ impl CameraFiles {
 
     /// What a character's costume starts a battle with.
     pub fn stats(&self, code: &str, costume: u32) -> Option<CharaStats> {
+        self.level_stats(code, costume, &self.levels, FIGHTER_LEVEL)
+    }
+
+    /// The same with the values of another table of levels.
+    pub fn level_stats(
+        &self,
+        code: &str,
+        costume: u32,
+        levels: &[u8],
+        level: u32,
+    ) -> Option<CharaStats> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
-        chara_stats(
-            &self.chara_spec,
-            &self.levels,
-            model.id,
-            costume as i32,
-            FIGHTER_LEVEL,
-        )
-        .ok()?
+        chara_stats(&self.chara_spec, levels, model.id, costume as i32, level).ok()?
     }
 
     /// The number of the Super Soul that a costume comes with.
@@ -1100,16 +1121,28 @@ fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
 }
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
-/// `music` is a cue to play instead of the stage's own.
+/// `music` is a cue to play instead of the stage's own. A `quest` such as
+/// `TMQ_0101` brings its own stage and opponents; the `fighters` are those of
+/// the players then.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
     cpk_path: &std::path::Path,
     code: &str,
     fighters: &[Fighter],
     music: Option<u32>,
+    quest: Option<&str>,
 ) -> Result<BattleBundle, String> {
     let start = std::time::Instant::now();
     let cpk = &Archive::open(cpk_path)?;
+    let quest = quest.map(|name| read_quest(cpk, name)).transpose()?;
+    let others = quest.iter().flat_map(|q| &q.others);
+    let all: Vec<Fighter> = (fighters.iter())
+        .chain(others.map(|other| &other.fighter))
+        .cloned()
+        .collect();
+    let (players, fighters) = (fighters.len(), &all[..]);
+    let stage = quest.as_ref().map(|q| q.stage.clone());
+    let code = stage.as_deref().unwrap_or(code);
     let ui_cpk = &open_ui_cpk(cpk_path);
     let ui_cpk = ui_cpk.as_ref();
 
@@ -1158,7 +1191,15 @@ pub fn load_battle_from_cpk(
                 .as_ref()
                 .and_then(|t: &SelectNames| t.super_soul(number))
         };
-        let super_souls = super_souls(read(SUPER_SOUL_PATH), fighters, camera.as_ref(), soul_name);
+        let mut super_souls =
+            super_souls(read(SUPER_SOUL_PATH), fighters, camera.as_ref(), soul_name);
+        if quest.is_some() {
+            // An opponent in a quest only has one that the quest gives it.
+            super_souls.retain(|(id, _)| {
+                let index = *id as usize;
+                index < players || fighters[index].super_soul.is_some()
+            });
+        }
 
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
@@ -1204,6 +1245,7 @@ pub fn load_battle_from_cpk(
             stage,
             setup,
             fighter_count: fighters.len(),
+            quest,
             characters,
             names: names.unwrap_or_default(),
             camera,
@@ -1238,6 +1280,15 @@ pub fn load_battle_from_cpk(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_quest(cpk: &Archive, name: &str) -> Result<QuestFiles, String> {
+    let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
+    let models = read(CHARA_MODEL_PATH)?;
+    let skills = SkillList::new(read(CUSTOM_SKILL_PATH), &models);
+    let chara = |code: &str| Some(chara_model_spec(&models, code).ok()??.id);
+    QuestFiles::read(cpk, name, skills.as_ref().map(|s| &s.list), chara)
+}
+
 /// The result of a thread, or its panic.
 #[cfg(not(target_arch = "wasm32"))]
 fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
@@ -1247,7 +1298,7 @@ fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
     use toki_formats::fmp::Fmp;
-    use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path};
+    use toki_formats::stage::{StageDef, build_stage, eve_map_path, map_path, quest_map_path};
 
     let mp = map_path(code);
     let mut def = if cpk.has(&mp) {
@@ -1257,12 +1308,13 @@ pub fn load_stage(cpk: &Archive, code: &str) -> Result<StageAsset, String> {
     } else {
         StageDef::resolve(&cpk.toc, code).ok_or_else(|| format!("stage {code} not found"))?
     };
-    let ep = eve_map_path(code);
-    if cpk.has(&ep)
-        && let Ok(eve_bytes) = cpk.read(&ep)
-        && let Ok(eve_fmp) = Fmp::parse(&eve_bytes)
-    {
-        def.add_markers_from_fmp(&eve_fmp);
+    for path in [eve_map_path(code), quest_map_path(code)] {
+        if cpk.has(&path)
+            && let Ok(bytes) = cpk.read(&path)
+            && let Ok(fmp) = Fmp::parse(&bytes)
+        {
+            def.add_markers_from_fmp(&fmp);
+        }
     }
 
     let mut files = required_files(cpk, def.required_paths())?;
@@ -1806,6 +1858,7 @@ pub async fn load_battle_from_web_file(
         setup: prepare(&stage),
         stage,
         fighter_count: default_fighters().len(),
+        quest: None,
         characters,
         names: Vec::new(),
         camera,

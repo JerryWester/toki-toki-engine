@@ -1210,7 +1210,9 @@ impl Renderer {
             // effects. The scouter's view is from inside the player's head.
             let hidden: Vec<u32> = (world.fighters.iter().enumerate())
                 .filter(|&(i, _)| {
-                    camera.alone.is_some_and(|alone| alone != i) || camera.inside == Some(i)
+                    camera.alone.is_some_and(|alone| alone != i)
+                        || camera.inside == Some(i)
+                        || world.fighters[i].is_away()
                 })
                 .map(|(_, f)| f.id)
                 .collect();
@@ -1479,7 +1481,7 @@ impl Renderer {
             }
             // The HUD only shows during the fight. Before and after it, there
             // is what the sequence itself shows, over the white.
-            if world.demo.as_ref().is_some_and(|demo| !demo.shows_hud()) {
+            if !world.shows_hud() {
                 layers.clear();
                 text.clear();
             }

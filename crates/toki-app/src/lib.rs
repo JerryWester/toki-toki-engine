@@ -24,6 +24,7 @@ mod options;
 mod pause;
 #[cfg(not(target_arch = "wasm32"))]
 mod preview;
+mod quest;
 #[cfg(not(target_arch = "wasm32"))]
 mod quick_match;
 #[cfg(not(target_arch = "wasm32"))]
@@ -373,8 +374,8 @@ fn teams_of(count: usize) -> Vec<Team> {
 }
 
 /// A fresh battle with player 1's control settings.
-fn new_world(controls: &ControlSettings, count: usize) -> BattleWorld {
-    let mut world = BattleWorld::new_battle(&teams_of(count));
+fn new_world(controls: &ControlSettings, teams: &[Team]) -> BattleWorld {
+    let mut world = BattleWorld::new_battle(teams);
     if let Some(p1) = world.fighters.get_mut(world.player_index) {
         p1.set_controls(controls.layout(), controls.flick_assist);
         // The web build has no environment, so it keeps the game's rules.
@@ -417,6 +418,8 @@ struct StageCycler {
     fighters: Vec<Fighter>,
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
+    /// The quest to play, which has its own stage and opponents.
+    quest: Option<String>,
     /// What the player's fighter gets offline, to try skills that no
     /// character on the select screen has: the settings `TOKI_SUPERS` and
     /// `TOKI_AWOKEN`.
@@ -444,6 +447,7 @@ impl StageCycler {
             code,
             fighters: stage_loader::default_fighters(),
             music: None,
+            quest: None,
             others: OtherSkills::NONE,
             super_soul: None,
             is_online: false,
@@ -465,7 +469,7 @@ impl StageCycler {
             player.super_soul = self.super_soul.or(player.super_soul);
         }
         self.loaded = fighters.clone();
-        let music = self.music;
+        let (music, quest) = (self.music, self.quest.clone());
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
                 .map(|f| format!("{}_{:03}", f.code, f.costume))
@@ -476,7 +480,13 @@ impl StageCycler {
                 names.join("/"),
                 cpk_path.display()
             );
-            let bundle = stage_loader::load_battle_from_cpk(&cpk_path, &code, &fighters, music);
+            let bundle = stage_loader::load_battle_from_cpk(
+                &cpk_path,
+                &code,
+                &fighters,
+                music,
+                quest.as_deref(),
+            );
             let event = match bundle {
                 Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
                 Err(err) => AppEvent::BattleError(err),
@@ -544,7 +554,7 @@ impl App {
         for e in saved.apply(&mut controls, &mut volumes) {
             log::warn!("saved options: {e}");
         }
-        let world = new_world(&controls, 2);
+        let world = new_world(&controls, &teams_of(2));
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
             settings: Settings {
@@ -656,13 +666,15 @@ impl App {
         }
 
         // A stage change starts the battle over.
-        self.world = new_world(&self.controls, bundle.fighter_count);
+        self.world = new_world(&self.controls, &bundle.teams());
         let (camera_params, camera_stage) =
             set_up_battle(&mut self.world, &bundle, self.local_player);
 
         // Online the machines agree on another one.
         self.world.reseed(new_seed());
-        if self.owns_battle() && !self.is_training {
+        if let Some(quest) = &bundle.quest {
+            quest.begin(&mut self.world, &bundle.stage, bundle.player_count());
+        } else if self.owns_battle() && !self.is_training {
             begin_match(&mut self.world, |index| index != self.local_player);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1176,8 +1188,7 @@ impl App {
         if !self.battle_ready || self.is_loading() {
             return;
         }
-        let step = self.world.demo.as_ref().map(|demo| demo.step());
-        if step.is_some_and(|step| step > Step::Fight) {
+        if self.world.is_decided() {
             // It is decided, so the end can still be seen.
             if let Some(online) = &mut self.online {
                 online.drop_peer();
@@ -2485,6 +2496,11 @@ fn set_up_battle(
             power_ups: bundle.power_ups.as_ref(),
         };
         let params = set_up_fighter(fighter, chara, files);
+        if let (Some(quest), Some(camera)) = (&bundle.quest, &bundle.camera)
+            && let Some(stats) = quest.stats(*fighter_id as usize, bundle.player_count(), camera)
+        {
+            fighter.set_stats(&stats, &camera.setting);
+        }
         if *fighter_id == player_id {
             camera_params = params.unwrap_or(camera_params);
         }

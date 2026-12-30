@@ -578,7 +578,8 @@ mod tests {
         let (_, fighters) = start(&mut games);
 
         let load = |stage: &str, fighters: &[Fighter], player: usize| {
-            let bundle = stage_loader::load_battle_from_cpk(cpk, stage, fighters, None).unwrap();
+            let bundle =
+                stage_loader::load_battle_from_cpk(cpk, stage, fighters, None, None).unwrap();
             let mut world = BattleWorld::new_training_arena();
             set_up_battle(&mut world, &bundle, player);
             // Each machine has its own until they agree.

@@ -1,0 +1,242 @@
+//! Reads a quest and turns it into a battle: who fights, where, and the
+//! scripts.
+//!
+//! The quest's own character levels and CPU rules are left out: at the level
+//! that everybody has here, all enemies fight like opponents in a battle.
+
+use std::sync::Arc;
+
+use glam::Vec3;
+use toki_formats::chara_stats::{CharaStats, FIGHTER_LEVEL};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::quest::{
+    Cast, PARALLEL, Place, QUEST_LEVEL_PARAM_PATH, QuestRecord, QuestTable, Script, file_path,
+    parse_casts, parse_places, table_path,
+};
+use toki_formats::quest::{QuestStats, cast_kind, side};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::skill::{CustomSkillFile, OtherSkills, SLOT_COUNT};
+use toki_formats::stage::StageAsset;
+use toki_sim::quest::{PlannedCast, QuestPlan};
+use toki_sim::{BattleWorld, SpawnTransform, Team};
+
+use crate::OPPONENT;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::archive::Archive;
+use crate::select::Fighter;
+use crate::stage_loader::CameraFiles;
+
+/// The character that a mentor's visit stands for. No mentor comes here.
+#[cfg(not(target_arch = "wasm32"))]
+const MENTOR: &str = "MST";
+
+/// The names of the points of a stage at which casts join.
+const JOIN_POINTS: std::ops::Range<i32> = 0..64;
+
+/// A fighter of a quest that nobody plays.
+#[derive(Debug, Clone)]
+pub struct QuestFighter {
+    pub fighter: Fighter,
+    pub team: Team,
+    pub stats: QuestStats,
+}
+
+/// A quest as it is in the files.
+#[derive(Debug, Clone)]
+pub struct QuestFiles {
+    pub name: String,
+    pub stage: String,
+    pub others: Vec<QuestFighter>,
+    /// Where each fighter starts, after the players. A seat of a player counts
+    /// from the first place.
+    seats: Vec<Option<String>>,
+    starts: Vec<Option<String>>,
+    /// The fighters are counted without the players.
+    plan: QuestPlan,
+    /// [`QUEST_LEVEL_PARAM_PATH`]
+    levels: Vec<u8>,
+    /// Points for each rank from D to Z.
+    pub ranks: [i16; 6],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl QuestFiles {
+    /// Reads a quest by a name such as `TMQ_0101`. `skills` says which blast a
+    /// character has by itself, and `chara` finds its number.
+    pub fn read(
+        cpk: &Archive,
+        name: &str,
+        skills: Option<&CustomSkillFile>,
+        chara: impl Fn(&str) -> Option<i32>,
+    ) -> Result<Self, String> {
+        let read = |path: String| cpk.read(&path).map_err(|e| format!("{path}: {e}"));
+        let failed = |e: toki_formats::FormatError| format!("{name}: {e}");
+        let table = QuestTable::parse(&read(table_path(PARALLEL))?).map_err(failed)?;
+        let quest = table
+            .quest(name)
+            .ok_or_else(|| format!("no quest {name}"))?;
+        let file = |file: &str, extension| read(file_path(PARALLEL, &quest.name, file, extension));
+        let casts = parse_casts(&file(&quest.name, "qml")?).map_err(failed)?;
+        let places = parse_places(&file(&quest.name, "qsl")?).map_err(failed)?;
+        let scripts = quest.scripts.iter().map(|script| {
+            let script = file(script, "qed")?;
+            Script::parse(&script).map_err(failed)
+        });
+        let scripts = scripts.collect::<Result<Vec<_>, _>>()?;
+
+        let mut others = Vec::new();
+        let mut starts = Vec::new();
+        let mut planned = Vec::new();
+        for cast in &casts {
+            let fighter = quest_fighter(&table, cast, skills, &chara);
+            let place = place_of(&places, quest, cast);
+            planned.push(PlannedCast {
+                id: cast.id,
+                fighter: fighter.is_some().then_some(others.len()),
+                kind: cast.kind,
+                side: cast.side,
+                is_on: cast.is_on,
+                leaves_after: 60 * u32::try_from(cast.leaves_after).unwrap_or(0),
+            });
+            if let Some(fighter) = fighter {
+                others.push(fighter);
+                starts.push(place);
+            }
+        }
+        let players = casts.iter().filter(|c| c.kind == cast_kind::PLAYER);
+        let stage = toki_formats::stage_list::stage_code(quest.stage)
+            .ok_or_else(|| format!("{name}: no stage {}", quest.stage))?;
+        Ok(Self {
+            name: quest.name.clone(),
+            stage: stage.to_owned(),
+            others,
+            seats: players.map(|c| place_of(&places, quest, c)).collect(),
+            starts,
+            plan: QuestPlan {
+                scripts,
+                casts: planned,
+                lose: quest.lose.clone(),
+                time_limit: 60 * u32::from(quest.time_limit),
+                ..Default::default()
+            },
+            levels: read(QUEST_LEVEL_PARAM_PATH.to_owned())?,
+            ranks: quest.ranks,
+        })
+    }
+}
+
+/// The fighter that stands for a cast, if it is not a player or left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn quest_fighter(
+    table: &QuestTable,
+    cast: &Cast,
+    skills: Option<&CustomSkillFile>,
+    chara: impl Fn(&str) -> Option<i32>,
+) -> Option<QuestFighter> {
+    let character = table.characters.get(&cast.character)?;
+    if cast.kind != cast_kind::CPU || character.code == MENTOR {
+        return None;
+    }
+    let costume = u32::try_from(character.costume).unwrap_or(0);
+    // The quest names all skills. Only the blast is the character's own if it
+    // doesn't (`EventMobSpec::ApplySkills`).
+    let own = chara(&character.code)
+        .and_then(|id| skills?.set(id, character.costume, 0))
+        .map(|set| set.skills);
+    let ids = std::array::from_fn(|slot| match character.skills[slot] {
+        Some(skill) => skill + toki_formats::skill::first_id(slot),
+        None if slot == toki_formats::skill::BLAST_SLOT => own.map_or(-1, |own| own[slot]),
+        None => -1,
+    });
+    let ids: [i16; SLOT_COUNT] = ids;
+    Some(QuestFighter {
+        fighter: Fighter {
+            others: OtherSkills {
+                ids: Some(ids),
+                ..OtherSkills::NONE
+            },
+            super_soul: character.super_soul,
+            ..Fighter::new(&character.code, costume)
+        },
+        team: match cast.side {
+            side::ALLIES => Team::Alpha,
+            _ => Team::Beta,
+        },
+        stats: character.stats,
+    })
+}
+
+/// The place where a cast starts.
+#[cfg(not(target_arch = "wasm32"))]
+fn place_of(places: &[Place], quest: &QuestRecord, cast: &Cast) -> Option<String> {
+    let mut places = places.iter().filter(|p| p.stage == quest.stage);
+    let place = places.find(|p| i32::from(p.cast) == cast.id)?;
+    Some(place.name.clone())
+}
+
+impl QuestFiles {
+    /// The teams of all fighters, with so many players.
+    pub fn teams(&self, players: usize) -> Vec<Team> {
+        let players = std::iter::repeat_n(Team::Alpha, players);
+        players.chain(self.others.iter().map(|o| o.team)).collect()
+    }
+
+    /// What the enemy with this place among all fighters begins with. `None`
+    /// for players.
+    pub fn stats(&self, index: usize, players: usize, camera: &CameraFiles) -> Option<CharaStats> {
+        let QuestFighter { fighter, stats, .. } = self.others.get(index.checked_sub(players)?)?;
+        let levels = &self.levels;
+        let mut all = camera.level_stats(&fighter.code, fighter.costume, levels, FIGHTER_LEVEL)?;
+        stats.apply(&mut all);
+        Some(all)
+    }
+
+    /// Puts everybody in place and starts the scripts. The first `players`
+    /// fighters are those of players.
+    pub fn begin(&self, world: &mut BattleWorld, stage: &StageAsset, players: usize) {
+        let find = |name: &str| {
+            let found = stage.markers.get(name)?;
+            Some(SpawnTransform {
+                position: Vec3::from(found.position),
+                forward: Vec3::from(found.forward),
+            })
+        };
+        let places = self.seats.iter().take(players).chain(&self.starts);
+        let casts = self.plan.casts.iter();
+        let mut seats = 0..players;
+        let casts = casts.map(|cast| PlannedCast {
+            fighter: match cast.kind {
+                cast_kind::PLAYER => seats.next(),
+                _ => cast.fighter.map(|i| i + players),
+            },
+            ..cast.clone()
+        });
+        let plan = QuestPlan {
+            casts: casts.collect(),
+            points: JOIN_POINTS
+                .filter_map(|i| Some((i, find(&format!("TRESPASS_{i}"))?)))
+                .collect(),
+            ..self.plan.clone()
+        };
+        for (index, place) in places.enumerate() {
+            let Some(name) = place else { continue };
+            match find(name) {
+                Some(place) => world.place_fighter(index, place),
+                None => log::warn!("{}: the stage has no {name}", self.name),
+            }
+        }
+        let missing = plan.unsupported();
+        if missing != (Vec::new(), Vec::new()) {
+            log::warn!(
+                "{}: conditions {:?} and actions {:?} do nothing yet",
+                self.name,
+                missing.0,
+                missing.1
+            );
+        }
+        world.begin_quest(Arc::new(plan));
+        for index in players..world.fighters.len() {
+            world.set_ai(index, Some(OPPONENT));
+        }
+    }
+}

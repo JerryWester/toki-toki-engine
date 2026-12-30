@@ -1264,7 +1264,8 @@ impl Gauges {
         }
 
         let allies = (0..world.fighters.len())
-            .filter(|&i| i != player && player < world.fighters.len() && world.is_ally(player, i));
+            .filter(|&i| i != player && player < world.fighters.len() && world.is_ally(player, i))
+            .filter(|&i| !world.fighters[i].is_away());
         let allies: Vec<_> = allies.map(|i| Values::of(&world.fighters[i])).collect();
         let is_same = (self.allies.iter().map(|g| g.values.fighter))
             .eq(allies.iter().map(|values| values.fighter));
