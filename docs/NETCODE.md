@@ -15,8 +15,14 @@ direct connection.
 
 In the mode select, choose Battle, Online, Direct Connection. One of you is
 player 1 and the other is player 2, and each enters the other's address. An
-empty address means a second window on the same computer. The same goes with
-environment variables, which skip the menus:
+empty address means a second window on the same computer. Then both choose a
+character, which can be a created one, and a stage. The rest goes as in a quick
+match without the server ([MATCHMAKING.md](MATCHMAKING.md)), but with the
+homebrew options that each has turned on. If the other player leaves or starts
+the game again, the next choice waits for them to come back.
+
+Environment variables skip the menus. Then it is always Goku against Vegeta, and
+the other side has to use them too:
 
 On one machine, open two terminals. The first window is player 1, the second
 player 2:
@@ -92,8 +98,7 @@ bit-identical to the same inputs played offline.
 
 - **Web.** The browser needs a WebRTC transport (`matchbox_socket`) and a
   signaling server where the two players find each other.
-- **Different game files.** Two players with different (modded) `data.cpk`
-  files connect directly and then desync; the lobby does not compare the files.
-  The matchmaking does.
-- Characters and stages, a rematch and a clear end for the direct connection.
+- **Different game files.** With the environment variables, two players with
+  different (modded) `data.cpk` files connect and then desync; the lobby does not
+  compare the files. The menus do.
 - Rejoining after a disconnect, spectators.

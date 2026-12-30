@@ -503,10 +503,7 @@ impl SelectMenu {
 
     /// Opens the screens again, with the last choices.
     pub fn reopen(&mut self, has_opponent: bool) {
-        // The other player of an online battle has no file of a created character.
-        let had_switch = self.has_switch();
         self.has_opponent = has_opponent;
-        self.fit_grids(had_switch);
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
@@ -523,7 +520,7 @@ impl SelectMenu {
     /// Whether the first place of the characters is the one that switches
     /// between the cast and the created ones.
     fn has_switch(&self) -> bool {
-        self.has_opponent && self.custom.is_some()
+        self.custom.is_some()
     }
 
     /// Makes the lists as long as what is in them.
@@ -1166,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn online_there_are_no_created_characters() {
+    fn online_there_are_created_characters_too() {
         let mut menu = menu(4);
         menu.set_custom(custom(&["Ann"]));
         menu.press(Press::Up);
@@ -1174,9 +1171,11 @@ mod tests {
         menu.press(Press::Down);
         assert_eq!(name(&menu), "Ann");
         menu.reopen(false);
-        assert_eq!((name(&menu), selected(&menu).0), ("C00".into(), 0));
-        menu.reopen(true);
-        assert_eq!((name(&menu), selected(&menu).0), ("C00".into(), 1));
+        assert_eq!(name(&menu), "Ann");
+        menu.press(Press::Confirm);
+        let result = menu.press(Press::Confirm).unwrap();
+        assert_eq!(result.fighters.len(), 1);
+        assert_eq!(result.fighters[0].created.as_ref().unwrap().name, "Ann");
     }
 
     #[test]

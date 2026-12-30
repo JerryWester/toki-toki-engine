@@ -87,6 +87,8 @@ use toki_audio::plan::BattleBanks;
 use toki_formats::avatar::voice_code;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::character_rules::CharacterRules;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
 use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
@@ -97,7 +99,7 @@ use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
 #[cfg(not(target_arch = "wasm32"))]
-use toki_net::{Controls, MatchSetup, SessionConfig};
+use toki_net::{MatchSetup, SessionConfig};
 use toki_render::loading::{LoadingClock, LoadingTime};
 use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
@@ -223,7 +225,8 @@ struct App {
     online_settings: Option<OnlineSettings>,
     #[cfg(not(target_arch = "wasm32"))]
     online: Option<Online>,
-    /// The quick match, from the mode select until one goes back there.
+    /// The quick match or direct connection, from the mode select until one goes
+    /// back there.
     #[cfg(not(target_arch = "wasm32"))]
     quick: Option<QuickMatch>,
     /// Records the battle, or plays a recorded one back.
@@ -659,14 +662,15 @@ impl App {
         } else if let Some((agreed, player, transport)) =
             self.quick.as_ref().and_then(QuickMatch::current)
         {
+            let mut controls = self.controls.for_match();
+            if !self.quick.as_ref().is_some_and(QuickMatch::is_direct) {
+                // Among strangers, everybody plays by the rules of the game.
+                controls.homebrew = Homebrew::default();
+            }
             let setup = MatchSetup {
                 player,
                 stage: agreed.stage().to_owned(),
-                controls: Controls {
-                    // Everybody plays by the rules of the game.
-                    homebrew: Homebrew::default(),
-                    ..self.controls.for_match()
-                },
+                controls,
                 seed_share: agreed.chosen[player].seed_share,
             };
             let delay = SessionConfig::default().input_delay;
@@ -840,24 +844,13 @@ impl App {
                 self.open_select();
             }
             Some(modes::Choice::Online(settings)) => {
-                self.is_choosing_mode = false;
-                self.local_player = settings.player;
-                self.online_settings = Some(settings);
-                // The players can't tell each other yet what they choose.
-                self.stages.code = DEFAULT_STAGE.to_owned();
-                self.stages.fighters = stage_loader::default_fighters();
-                self.stages.music = None;
-                self.stages.is_online = true;
-                self.stages.load();
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                self.start_quick_match(QuickMatch::direct(settings, data, rules));
             }
             Some(modes::Choice::QuickMatch) => {
                 let server = self.settings.server.clone();
-                let data = Archive::open(&self.stages.cpk_path).map(|cpk| cpk.checksum());
-                let data = data.inspect_err(|e| log::warn!("quick match: {e}"));
-                self.quick = Some(QuickMatch::new(server, data.unwrap_or_default()));
-                self.is_training = false;
-                self.is_choosing_mode = false;
-                self.open_select();
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                self.start_quick_match(QuickMatch::new(server, data, rules));
             }
             Some(modes::Choice::Create) => self.open_creator(),
             Some(modes::Choice::Options) => {
@@ -865,6 +858,29 @@ impl App {
             }
             Some(modes::Choice::CloseGame) => event_loop.exit(),
         }
+    }
+
+    /// Stands for the game's files, which have to be the same for two players.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn data_checksum(&self) -> u64 {
+        let data = Archive::open(&self.stages.cpk_path).map(|cpk| cpk.checksum());
+        let data = data.inspect_err(|e| log::warn!("quick match: {e}"));
+        data.unwrap_or_default()
+    }
+
+    /// What created characters can have online.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn character_rules(&self) -> Option<Arc<CharacterRules>> {
+        Some(self.catalog.as_ref()?.rules.clone())
+    }
+
+    /// Shows the character select for a match against another player.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_quick_match(&mut self, quick: QuickMatch) {
+        self.quick = Some(quick);
+        self.is_training = false;
+        self.is_choosing_mode = false;
+        self.open_select();
     }
 
     /// Shows the menu for created characters. The music of the character select
@@ -1047,14 +1063,14 @@ impl App {
     fn note_quick_match(&mut self, event: Option<quick_match::Event>) {
         match event {
             None => {}
-            Some(quick_match::Event::Start(agreed)) => {
+            Some(quick_match::Event::Start(stage, fighters)) => {
                 self.pause_menu = None;
                 self.is_selecting = false;
                 self.is_match_chosen = true;
                 let quick = self.quick.as_ref().and_then(QuickMatch::current);
                 self.local_player = quick.map_or(0, |(_, player, _)| player);
-                self.stages.code = agreed.stage().to_owned();
-                self.stages.fighters = quick_match::fighters(&agreed);
+                self.stages.code = stage;
+                self.stages.fighters = fighters;
                 self.stages.is_online = true;
                 self.stages.load();
             }
@@ -2711,8 +2727,6 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(creator) = &mut self.creator_aside {
                     creator.note_no_battle();
                     self.return_to_creator();
-                } else if self.online_settings.is_some() && self.modes.is_some() {
-                    self.open_modes();
                 } else {
                     self.open_select();
                 }

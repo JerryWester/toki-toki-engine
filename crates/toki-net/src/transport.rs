@@ -23,23 +23,33 @@ pub struct UdpTransport {
 impl UdpTransport {
     /// Listens on `port` and talks to `peer`, ignoring everyone else.
     pub fn new(port: u16, peer: std::net::SocketAddr) -> std::io::Result<Self> {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-        // Two games on one machine stay on the loopback device, which keeps
-        // the firewall out of it.
-        let local = match peer.ip() {
-            IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(ip) if ip.is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        };
-        let socket = std::net::UdpSocket::bind((local, port))?;
-        socket.set_nonblocking(true)?;
+        let socket = socket_to(port, peer)?;
         Ok(Self { socket, peer })
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         self.socket.local_addr()
     }
+}
+
+/// A socket on `port` that can reach `peer`, and does not block.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn socket_to(
+    port: u16,
+    peer: std::net::SocketAddr,
+) -> std::io::Result<std::net::UdpSocket> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    // Two games on one machine stay on the loopback device, which keeps the
+    // firewall out of it.
+    let local = match peer.ip() {
+        IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(ip) if ip.is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let socket = std::net::UdpSocket::bind((local, port))?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,13 +1,20 @@
 //! The quick match, from the search for an opponent to the rematch, besides the
 //! battle itself. The player chooses a character and a stage first; then the
 //! server finds somebody. See `docs/MATCHMAKING.md`.
+//!
+//! The direct connection is the same without a server: its opponent is whoever
+//! comes from the address that the player typed.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use toki_net::{Agreed, Chosen, Connection, ConnectionTransport, Search, Status};
+use toki_formats::character_rules::{Breach, CharacterRules};
+use toki_formats::excac::Character;
+use toki_net::{Agreed, Chosen, Connection, ConnectionTransport, Mismatch, Search, Status};
 use toki_render::menu::{Hint, Page, Window};
 use toki_render::options::Dialog;
 
+use crate::online::OnlineSettings;
 use crate::select::{Fighter, Match};
 
 /// How long a player waits for the other one to want a rematch too (Jerry).
@@ -18,12 +25,33 @@ const LEFT: &str = "The other player left.";
 const NOT_LOADED: &str = "The battle could not be loaded.";
 const NO_REMATCH: &str = "The other player does not want a rematch.";
 const NO_ANSWER: &str = "The other player did not answer.";
+const THEIRS_NOT_ALLOWED: &str =
+    "The other player's character has something\nthat the game does not allow.";
+
+/// Why a player can't go online with a character.
+fn not_allowed(breach: Breach) -> &'static str {
+    match breach {
+        Breach::Points => {
+            "This character has more attribute points\nthan the game allows. Change them to play online."
+        }
+        Breach::Body => {
+            "This character has a body or a voice\nthat the game does not offer. Change it to play online."
+        }
+        Breach::Item => {
+            "This character has clothes or a Super Soul\nthat it can't have. Change them to play online."
+        }
+        Breach::Skill => {
+            "This character has a skill that it can't have,\nor one skill twice. Change it to play online."
+        }
+    }
+}
 
 /// What the app has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Load the battle that both agreed on.
-    Start(Agreed),
+    /// Load the battle that both agreed on: the stage, and the fighters in the
+    /// order of the players.
+    Start(String, Vec<Fighter>),
     /// Back to the character select.
     Select,
     /// The other player left in the middle of a match. Repeated until
@@ -45,8 +73,17 @@ enum Phase {
     Alone,
 }
 
+/// How to come to an opponent.
+enum Way {
+    /// Through the matchmaking server at this address.
+    Server(String),
+    Direct(OnlineSettings),
+}
+
 pub struct QuickMatch {
-    server: String,
+    way: Way,
+    /// For created characters. Without them, only the cast can fight.
+    rules: Option<Arc<CharacterRules>>,
     /// Only the same can play together.
     build: u64,
     phase: Phase,
@@ -65,16 +102,35 @@ fn chosen(battle: &Match) -> Chosen {
         character: fighter.code.clone(),
         costume: fighter.costume,
         preset: fighter.preset,
+        created: (fighter.created.as_ref())
+            .and_then(|character| character.to_packet(fighter.preset as usize)),
         stage: battle.stage.clone(),
         seed_share: random_number(),
     }
 }
 
-/// The fighters of both players, in their order.
-pub fn fighters(agreed: &Agreed) -> Vec<Fighter> {
-    let fighter = |chosen: &Chosen| Fighter {
-        preset: chosen.preset,
-        ..Fighter::new(&chosen.character, chosen.costume)
+/// The fighters of both players, in their order. Both machines make both out of
+/// what was sent, also their own, so they get the same. `None` if one of them is
+/// a created character that nobody can have.
+fn fighters(agreed: &Agreed, rules: Option<&CharacterRules>) -> Option<Vec<Fighter>> {
+    let fighter = |chosen: &Chosen| {
+        let Some(packet) = &chosen.created else {
+            return Some(Fighter {
+                preset: chosen.preset,
+                ..Fighter::new(&chosen.character, chosen.costume)
+            });
+        };
+        let preset = chosen.preset as usize;
+        let character = Character::from_packet(packet, preset);
+        let checked = character.map(|c| (rules.map(|rules| rules.check(&c, preset)), c));
+        match checked {
+            Some((Some(Ok(())), character)) => Some(Fighter::created(Arc::new(character), preset)),
+            refused => {
+                let why = refused.map(|(why, _)| why);
+                log::warn!("a character is not allowed: {why:?}");
+                None
+            }
+        }
     };
     agreed.chosen.iter().map(fighter).collect()
 }
@@ -95,6 +151,20 @@ fn waiting_text(status: Status) -> &'static str {
     }
 }
 
+/// While a player waits for somebody whose address is known.
+fn agreeing_text(connection: &Connection) -> &'static str {
+    match connection.mismatch() {
+        Some(Mismatch::OtherBuild) => {
+            "The other player has another version\nof the engine or the game."
+        }
+        Some(Mismatch::SamePlayer) => {
+            "You both chose the same player.\nOne of you has to be player 1, and the other player 2."
+        }
+        None if connection.is_met() => "Connected.\nWaiting for the other player to choose.",
+        None => "Waiting for the other player to connect.",
+    }
+}
+
 /// A window that waits, which the player can close with `hint`.
 pub fn waiting(text: &'static str, hint: Option<Hint>) -> Page {
     Page::Window(Window {
@@ -109,10 +179,20 @@ pub fn waiting(text: &'static str, hint: Option<Hint>) -> Page {
 
 impl QuickMatch {
     /// `data` stands for the game files.
-    pub fn new(server: String, data: u64) -> Self {
+    pub fn new(server: String, data: u64, rules: Option<Arc<CharacterRules>>) -> Self {
+        Self::over(Way::Server(server), data, rules)
+    }
+
+    /// Matches against the player at a known address.
+    pub fn direct(settings: OnlineSettings, data: u64, rules: Option<Arc<CharacterRules>>) -> Self {
+        Self::over(Way::Direct(settings), data, rules)
+    }
+
+    fn over(way: Way, data: u64, rules: Option<Arc<CharacterRules>>) -> Self {
         let source = env!("TOKI_SOURCE_CHECKSUM").parse().unwrap_or(0);
         Self {
-            server,
+            way,
+            rules,
             build: toki_net::build_number(&[source, data]),
             phase: Phase::Choosing(None),
             notice: None,
@@ -121,11 +201,32 @@ impl QuickMatch {
 
     /// The next search asks the server at this address.
     pub fn set_server(&mut self, server: &str) {
-        server.clone_into(&mut self.server);
+        if let Way::Server(own) = &mut self.way {
+            server.clone_into(own);
+        }
+    }
+
+    /// Whether the two know each other, and may play by other rules than the
+    /// game's.
+    pub fn is_direct(&self) -> bool {
+        matches!(self.way, Way::Direct(_))
+    }
+
+    /// What keeps this player's own character out. The other side would refuse
+    /// it as well.
+    fn own_breach(&self, battle: &Match) -> Option<Breach> {
+        let fighter = battle.fighters.first()?;
+        let character = fighter.created.as_ref()?;
+        let rules = self.rules.as_ref()?;
+        rules.check(character, fighter.preset as usize).err()
     }
 
     /// The player chose a character and a stage.
     pub fn choose(&mut self, battle: Match) {
+        if let Some(breach) = self.own_breach(&battle) {
+            self.notice = Some(not_allowed(breach));
+            return;
+        }
         self.phase = match std::mem::replace(&mut self.phase, Phase::Choosing(None)) {
             Phase::Choosing(Some(mut connection)) => {
                 connection.choose(chosen(&battle));
@@ -136,9 +237,19 @@ impl QuickMatch {
     }
 
     fn search(&mut self, battle: Match) -> Phase {
-        log::info!("quick match: asking {}", self.server);
-        match Search::new(&self.server, self.build) {
-            Ok(search) => Phase::Searching(Box::new(search), battle),
+        let phase = match &self.way {
+            Way::Server(server) => {
+                log::info!("quick match: asking {server}");
+                Search::new(server, self.build)
+                    .map(|search| Phase::Searching(Box::new(search), battle))
+            }
+            Way::Direct(settings) => settings.connect(self.build).map(|mut connection| {
+                connection.choose(chosen(&battle));
+                Phase::Agreeing(connection, battle)
+            }),
+        };
+        match phase {
+            Ok(phase) => phase,
             Err(e) => {
                 log::error!("quick match: {e}");
                 self.notice = Some(NOT_OPENED);
@@ -165,14 +276,26 @@ impl QuickMatch {
                 None => (Phase::Searching(search, battle), None),
             },
             Phase::Agreeing(mut connection, battle) => {
-                if !connection.update() {
-                    // The choice still stands, so somebody else will do.
-                    (self.search(battle), None)
-                } else if let Some(agreed) = connection.agreed() {
-                    let event = Event::Start(agreed.clone());
-                    (Phase::Playing(connection, agreed), Some(event))
-                } else {
-                    (Phase::Agreeing(connection, battle), None)
+                let is_there = connection.update();
+                let agreed = connection.agreed();
+                let agreed = agreed.map(|a| (fighters(&a, self.rules.as_deref()), a));
+                match agreed {
+                    // Whoever finds that out first leaves, so this comes first.
+                    Some((None, _)) => {
+                        self.notice = Some(THEIRS_NOT_ALLOWED);
+                        (Phase::Choosing(None), None)
+                    }
+                    Some((Some(fighters), agreed)) if is_there => {
+                        let event = Event::Start(agreed.stage().to_owned(), fighters);
+                        (Phase::Playing(connection, agreed), Some(event))
+                    }
+                    _ if is_there => (Phase::Agreeing(connection, battle), None),
+                    _ => {
+                        // The choice still stands, so somebody else will do. A
+                        // known player can come back, on the same port.
+                        drop(connection);
+                        (self.search(battle), None)
+                    }
                 }
             }
             Phase::Playing(mut connection, agreed) => match connection.update() {
@@ -261,7 +384,7 @@ impl QuickMatch {
         }
         let text = match &self.phase {
             Phase::Searching(search, _) => waiting_text(search.status()),
-            Phase::Agreeing(..) => "Connected.\nWaiting for the other player to choose.",
+            Phase::Agreeing(connection, _) => agreeing_text(connection),
             Phase::Rematch(..) => "Waiting for the other player.",
             _ => return None,
         };
@@ -286,6 +409,8 @@ impl QuickMatch {
 
 #[cfg(test)]
 mod tests {
+    use toki_formats::avatar::Race;
+
     use super::*;
 
     fn battle(code: &str, stage: &str) -> Match {
@@ -313,12 +438,12 @@ mod tests {
     }
 
     /// Waits until both begin a match, and returns it.
-    fn start(games: &mut [QuickMatch; 2]) -> Agreed {
+    fn start(games: &mut [QuickMatch; 2]) -> (String, Vec<Fighter>) {
         let mut agreed = [None, None];
         run(games, |_, events| {
             for (agreed, event) in agreed.iter_mut().zip(events) {
                 match event {
-                    Some(Event::Start(now)) => *agreed = Some(now),
+                    Some(Event::Start(now, fighters)) => *agreed = Some((now, fighters)),
                     None => {}
                     other => panic!("{other:?}"),
                 }
@@ -334,15 +459,15 @@ mod tests {
         let socket = toki_matchmaker::socket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let server = socket.local_addr().unwrap().to_string();
         std::thread::spawn(move || toki_matchmaker::serve(&[socket]));
-        let mut games = [(); 2].map(|()| QuickMatch::new(server.clone(), 1));
+        let mut games = [(); 2].map(|()| QuickMatch::new(server.clone(), 1, None));
         assert_eq!(games[0].window(), None);
         games[0].choose(battle("GOK", "BFten"));
         assert!(games[0].window().is_some());
         games[1].choose(battle("VGT", "BFkoh"));
-        let agreed = start(&mut games);
-        let codes: Vec<_> = fighters(&agreed).into_iter().map(|f| f.code).collect();
+        let (stage, fighters) = start(&mut games);
+        let codes: Vec<_> = fighters.into_iter().map(|f| f.code).collect();
         assert!(codes == ["GOK", "VGT"] || codes == ["VGT", "GOK"]);
-        assert!(["BFten", "BFkoh"].contains(&agreed.stage()));
+        assert!(["BFten", "BFkoh"].contains(&&*stage));
         assert!(games.iter().all(|game| game.current().is_some()));
 
         for game in &mut games {
@@ -360,10 +485,10 @@ mod tests {
         // Without the server, and with other characters.
         for game in &mut games {
             assert_eq!(game.window(), None);
-            game.server = "127.0.0.1:9".to_owned();
+            game.set_server("127.0.0.1:9");
             game.choose(battle("PIC", "BFten"));
         }
-        assert_eq!(start(&mut games).chosen[0].character, "PIC");
+        assert_eq!(start(&mut games).1[0].code, "PIC");
 
         // One wants another, the other one leaves.
         games[0].ask_for_rematch();
@@ -378,12 +503,14 @@ mod tests {
 
     /// Two games on one machine with the real game files, but without windows.
     /// Run it with `TOKI_CPK` and `--ignored`. `TOKI_PAIR` can name other
-    /// characters and the stage, such as `GHM,FRZ,BFten`.
+    /// characters and the stage, such as `GHM,FRZ,BFten`. A file with a created
+    /// character is one too: `Cindy.excac,VGT,BFten`.
     #[test]
     #[ignore = "needs the game files"]
     fn a_match_with_the_real_files() {
         use crate::online::Online;
         use crate::{set_up_battle, stage_loader};
+        use std::path::Path;
         use toki_net::{Controls, MatchSetup};
         use toki_sim::scenario::ScriptedInputs;
         use toki_sim::{BattleWorld, Simulation};
@@ -393,21 +520,30 @@ mod tests {
         let socket = toki_matchmaker::socket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let server = socket.local_addr().unwrap().to_string();
         std::thread::spawn(move || toki_matchmaker::serve(&[socket]));
-        let mut games = [(); 2].map(|()| QuickMatch::new(server.clone(), 1));
+        let cpk = std::env::var("TOKI_CPK").expect("TOKI_CPK names data.cpk");
+        let cpk = Path::new(&cpk);
+        let catalog = stage_loader::load_select_from_cpk(cpk).unwrap().catalog;
+        let catalog = catalog.expect("the files for created characters");
+        let mut games =
+            [(); 2].map(|()| QuickMatch::new(server.clone(), 1, Some(catalog.rules.clone())));
         for (game, name) in games.iter_mut().zip(&names) {
             let mut battle = battle(name, names[2]);
             battle.fighters[0].costume = 0;
+            if name.ends_with(".excac") {
+                let character = Character::parse(&std::fs::read(name).unwrap()).unwrap();
+                let character = Arc::new(catalog.allowed(&character));
+                battle.fighters[0] = Fighter::created(character, 0);
+            }
             game.choose(battle);
+            assert!(!game.is_notice(), "{:?}", game.notice);
         }
-        let agreed = start(&mut games);
-        let cpk = std::env::var("TOKI_CPK").expect("TOKI_CPK names data.cpk");
-        let fighters = fighters(&agreed);
-        let bundle =
-            stage_loader::load_battle_from_cpk(cpk.as_ref(), agreed.stage(), &fighters, None);
-        let bundle = bundle.unwrap();
+        let (_, fighters) = start(&mut games);
 
         let mut sides = games.each_ref().map(|game| {
             let (agreed, player, transport) = game.current().unwrap();
+            // Each reads the battle for itself, as on two computers.
+            let bundle =
+                stage_loader::load_battle_from_cpk(cpk, agreed.stage(), &fighters, None).unwrap();
             let mut world = BattleWorld::new_training_arena();
             set_up_battle(&mut world, &bundle, player);
             // Each machine has its own until they agree.
@@ -450,9 +586,89 @@ mod tests {
         assert!(a.1.is_over() && b.1.is_over());
     }
 
+    /// Two games that know each other's address.
+    fn direct(first_port: u16, rules: &Arc<CharacterRules>) -> [QuickMatch; 2] {
+        [0, 1].map(|player| {
+            let vars = [
+                ("TOKI_PLAYER", (player + 1).to_string()),
+                ("TOKI_PORT", (first_port + player).to_string()),
+                (
+                    "TOKI_PEER",
+                    format!("127.0.0.1:{}", first_port + 1 - player),
+                ),
+            ];
+            let get = |name: &str| Some(vars.iter().find(|(n, _)| *n == name)?.1.clone());
+            let settings = OnlineSettings::from_env(get).unwrap().unwrap();
+            QuickMatch::direct(settings, 1, Some(rules.clone()))
+        })
+    }
+
+    fn created(points: i32) -> Match {
+        let mut character = Character::new("Ann", Race::Namekian);
+        character.points[1] = points;
+        character.presets[3].clothes = [7; 4];
+        character.presets[3].skills[0] = 52;
+        Match {
+            fighters: vec![Fighter::created(Arc::new(character), 3)],
+            ..battle("", "BFten")
+        }
+    }
+
+    #[test]
+    fn created_characters_meet_without_a_server() {
+        let rules = CharacterRules::of_test(Race::Namekian, 7, &[(0, 52)]);
+        let mut games = direct(7981, &Arc::new(rules));
+        let ann = created(200);
+        games[0].choose(ann.clone());
+        assert_eq!(games[0].update(), None);
+        assert_eq!(
+            games[0].window(),
+            Some(waiting(
+                "Waiting for the other player to connect.",
+                Some(Hint::Leave)
+            ))
+        );
+        games[1].choose(battle("VGT", "BFten"));
+        let (_, fighters) = start(&mut games);
+        // `start` has seen that both have the same.
+        assert_eq!(fighters[0], ann.fighters[0]);
+        assert_eq!(fighters[1], Fighter::new("VGT", 1));
+
+        // The next one is against somebody who starts the game again.
+        games[1].leave();
+        run(&mut games, |_, [event, _]| {
+            (event == Some(Event::Left)).then_some(())
+        });
+        games[0].leave_because_alone();
+        assert_eq!(games[0].close_window(), None);
+        games[1].choose(ann.clone());
+        games[0].choose(ann);
+        assert!(start(&mut games).1.iter().all(|f| f.created.is_some()));
+    }
+
+    #[test]
+    fn nobody_can_fight_with_what_the_game_does_not_allow() {
+        let rules = Arc::new(CharacterRules::of_test(Race::Namekian, 7, &[(0, 52)]));
+        let mut games = direct(7983, &rules);
+        games[0].choose(created(201));
+        assert_eq!(games[0].notice, Some(not_allowed(Breach::Points)));
+        assert_eq!(games[0].close_window(), None);
+        assert_eq!(games[0].window(), None);
+
+        // A changed game sends it all the same.
+        games[1].rules = None;
+        games[1].choose(created(201));
+        games[0].choose(created(200));
+        run(&mut games, |games, events| {
+            assert_eq!(events, [None, None]);
+            games.iter().all(QuickMatch::is_notice).then_some(())
+        });
+        assert_eq!(games[0].notice, Some(THEIRS_NOT_ALLOWED));
+    }
+
     #[test]
     fn a_search_can_be_cancelled() {
-        let mut game = QuickMatch::new("127.0.0.1:9".to_owned(), 1);
+        let mut game = QuickMatch::new("127.0.0.1:9".to_owned(), 1, None);
         game.choose(battle("GOK", "BFten"));
         assert_eq!(game.update(), None);
         assert!(!game.is_notice());

@@ -265,6 +265,79 @@ impl Character {
         out.into_bytes()
     }
 
+    /// What another player has to know of the character to have it in a battle:
+    /// all of the preset, and what the presets share. The rest of the file stays
+    /// here, since it can hold anything of the player's save.
+    pub fn to_packet(&self, preset: usize) -> Option<Vec<u8>> {
+        let preset = self.presets.get(preset)?;
+        let body = u8::try_from(self.body).ok()?;
+        let mut out = vec![self.race as u8, self.voice, body];
+        out.extend(self.points.map(|p| u8::try_from(p).unwrap_or(u8::MAX)));
+        out.extend(self.colors.iter().flat_map(|c| c.to_le_bytes()));
+        out.extend(self.parts.iter().flat_map(|p| p.to_le_bytes()));
+        for mixed in self.mixed_with(preset) {
+            let [r, g, b] = mixed.unwrap_or_default();
+            out.extend([u8::from(mixed.is_some()), r, g, b]);
+        }
+        let mut bytes = [0; PRESET_SIZE];
+        write_preset(&mut bytes, 0, preset);
+        out.extend(bytes);
+        out.extend(truncated(&self.name, NAME_SIZE - 1).as_bytes());
+        Some(out)
+    }
+
+    /// Reads [`Self::to_packet`]. The clothes and skills are those of `preset`,
+    /// and the other presets are empty. `None` if it is something else. What it
+    /// says can still be against the rules ([`crate::character_rules`]).
+    pub fn from_packet(packet: &[u8], preset: usize) -> Option<Self> {
+        let mut rest = packet;
+        let mut take = |count: usize| {
+            let (first, after) = rest.split_at_checked(count)?;
+            rest = after;
+            Some(first)
+        };
+        let &[race, voice, body] = take(3)? else {
+            return None;
+        };
+        let mut character = Self::new("", Race::from_index(race.into())?);
+        character.voice = voice;
+        character.body = body.into();
+        for (points, sent) in character.points.iter_mut().zip(take(6)?) {
+            *points = (*sent).into();
+        }
+        let colors = take(2 * character.colors.len())?;
+        for (i, color) in character.colors.iter_mut().enumerate() {
+            *color = u16_at(colors, 2 * i).ok()?;
+        }
+        let parts = take(4 * character.parts.len())?;
+        for (i, part) in character.parts.iter_mut().enumerate() {
+            *part = i32_at(parts, 4 * i).ok()?;
+        }
+        let mixed = take(4 * (character.mixed.len() + 16))?;
+        let mixed = mixed
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&[is_mixed, r, g, b]| (is_mixed != 0).then_some([r, g, b]));
+        let worn = character.presets.get_mut(preset)?;
+        *worn = read_preset(take(PRESET_SIZE)?, 0).ok()?;
+        let places = character.mixed.iter_mut();
+        let places = places.chain(worn.clothes_mixed.iter_mut().flatten());
+        places.zip(mixed).for_each(|(place, mixed)| *place = mixed);
+        if rest.len() >= NAME_SIZE {
+            return None;
+        }
+        let is_shown = |c: &char| !c.is_control() && !is_invisible(*c);
+        let name = std::str::from_utf8(rest).ok()?;
+        character.name = name.chars().filter(is_shown).collect();
+        Some(character)
+    }
+
+    fn mixed_with(&self, preset: &Preset) -> impl Iterator<Item = Option<[u8; 3]>> {
+        let clothes = preset.clothes_mixed.into_iter().flatten();
+        self.mixed.into_iter().chain(clothes)
+    }
+
     /// The colours that it has all over, for the clothes of a preset.
     pub fn color_selectors(&self, preset: &Preset) -> Vec<ColorSelector> {
         let own = COLOR_GROUPS.iter().copied().zip(self.colors);
@@ -319,6 +392,11 @@ fn block(text: &str, tag: &str) -> Result<Vec<u8>> {
         .split(',')
         .map(|byte| byte.trim().parse().map_err(|_| BAD))
         .collect()
+}
+
+/// Marks without a letter that can turn the order of the text around it.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
 }
 
 /// As much of the text as fits, without cutting a character apart.
@@ -435,6 +513,47 @@ mod tests {
         assert_eq!(read.mixed[0], Some([0, 0, 10]));
         assert!(read.mixed[1..].iter().all(Option::is_none));
         assert_eq!(read.presets, c.presets);
+    }
+
+    #[test]
+    fn a_packet_has_all_that_a_battle_needs() {
+        let mut c = sample();
+        c.base[0x4D8] = 77;
+        c.mixed[4] = Some([255, 128, 0]);
+        c.presets[1].clothes_mixed[3][2] = Some([1, 2, 3]);
+        c.presets[2].skills[0] = 9;
+        let packet = c.to_packet(1).unwrap();
+        let read = Character::from_packet(&packet, 1).unwrap();
+        let mut wanted = Character::new(&c.name, c.race);
+        wanted.voice = c.voice;
+        wanted.body = c.body;
+        wanted.colors = c.colors;
+        wanted.mixed = c.mixed;
+        wanted.parts = c.parts;
+        wanted.points = c.points;
+        wanted.presets[1] = c.presets[1].clone();
+        // Neither the other presets nor what is unknown of the file.
+        assert_eq!(read, wanted);
+        assert_eq!(read.to_packet(1), Some(packet.clone()));
+        assert_eq!(c.to_packet(PRESET_COUNT), None);
+
+        c.name = "é".repeat(40);
+        let longest = c.to_packet(1).unwrap();
+        assert!(longest.len() < 400, "{}", longest.len());
+        assert!(Character::from_packet(&longest, 1).is_some());
+        assert_eq!(Character::from_packet(&packet, PRESET_COUNT), None);
+        let without_name = packet.len() - sample().name.len();
+        for len in 0..without_name {
+            assert_eq!(Character::from_packet(&packet[..len], 1), None, "{len}");
+        }
+        assert!(Character::from_packet(&packet[..without_name], 1).is_some());
+        assert_eq!(Character::from_packet(&[0; 1000], 1), None);
+        let mut odd = packet;
+        odd[0] = 8;
+        assert_eq!(Character::from_packet(&odd, 1), None);
+        c.name = "a\n\u{202E}b".to_owned();
+        let read = Character::from_packet(&c.to_packet(1).unwrap(), 1).unwrap();
+        assert_eq!(read.name, "ab");
     }
 
     #[test]

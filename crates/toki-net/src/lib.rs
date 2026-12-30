@@ -15,7 +15,8 @@
 //!
 //! For a quick match, a [`Search`] asks the matchmaking server for another
 //! player and connects to them. The [`Connection`] then lasts for as many
-//! matches as both want, and is the transport of each one.
+//! matches as both want, and is the transport of each one. Two players who know
+//! each other's address can have a [`Connection`] without a search.
 //!
 //! [`replay`] records battles and plays them back. It is here because a
 //! replay needs the same setup as a match.
@@ -35,7 +36,7 @@ mod setup;
 mod transport;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use connection::{Agreed, Chosen, Connection, ConnectionTransport};
+pub use connection::{Agreed, Chosen, Connection, ConnectionTransport, Mismatch};
 pub use lobby::Lobby;
 #[cfg(not(target_arch = "wasm32"))]
 pub use search::{Search, Status, build_number};

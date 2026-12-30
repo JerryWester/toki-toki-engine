@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use toki_audio::battle::MenuSound;
 use toki_formats::avatar::{BUILDS, COLOR_GROUPS, HEIGHTS, Race, VOICE_COUNT};
 use toki_formats::bcs::PartType;
+use toki_formats::character_rules::ALL_POINTS;
 use toki_formats::costume_item::ACCESSORIES;
 use toki_formats::excac::{
     Character, MAX_POINTS, PRESET_COUNT, Preset, QqBang, code_of_color, color_of_code,
@@ -289,10 +290,6 @@ const POINTS_INFO: [&str; 6] = [
     "Boost strength of ki blast Super Attacks, Ultimate Attacks, and Evasive Skills.",
     "Boost maximum Stamina.",
 ];
-/// All attribute points of a character of level 199, which everybody has here
-/// (`FIGHTER_LEVEL`). Lower levels have fewer, by a curve of the game's.
-const ALL_POINTS: i32 = 600;
-
 /// The points that are not given out yet. An imported character can have more
 /// than there are.
 fn points_left(character: &Character) -> i32 {

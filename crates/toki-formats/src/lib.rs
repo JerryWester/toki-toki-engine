@@ -21,6 +21,7 @@ pub mod chara;
 pub mod chara_select;
 pub mod chara_sound;
 pub mod chara_stats;
+pub mod character_rules;
 pub mod collision;
 pub mod costume_item;
 pub mod cpk;
