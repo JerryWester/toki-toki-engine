@@ -94,8 +94,18 @@ struct State {
     /// Counts the matches of this connection.
     round: u8,
     chosen: Option<Chosen>,
-    /// The match is over and the player wants another one.
+    /// The player wants to go on to the next match: a rematch, or the first one
+    /// out of a room.
     wants_rematch: bool,
+    /// The player's name, if it has been set.
+    name: Option<String>,
+}
+
+impl State {
+    fn is_sound(&self) -> bool {
+        self.chosen.as_ref().is_none_or(Chosen::is_sound)
+            && self.name.as_deref().is_none_or(toki_matchmaker::is_name)
+    }
 }
 
 /// Why two players who know each other's address can't play together.
@@ -205,7 +215,7 @@ impl Shared {
         }
         // Packets can overtake each other, and rounds only go up.
         let ahead = state.round.wrapping_sub(self.theirs.round);
-        if ahead < 128 && state.chosen.as_ref().is_none_or(Chosen::is_sound) {
+        if ahead < 128 && state.is_sound() {
             self.theirs = state;
         }
     }
@@ -354,20 +364,50 @@ impl Connection {
         shared.send_state();
     }
 
+    /// Tells the other player who this is. Something that is no name is left
+    /// out.
+    pub fn set_name(&mut self, name: &str) {
+        let shared = &mut *self.shared.borrow_mut();
+        shared.ours.name = toki_matchmaker::is_name(name).then(|| name.to_owned());
+        shared.send_state();
+    }
+
+    pub fn their_name(&self) -> Option<String> {
+        self.shared.borrow().theirs.name.clone()
+    }
+
+    /// Whether this player and the other one want to go on to the next match.
+    pub fn are_ready(&self) -> [bool; 2] {
+        let shared = self.shared.borrow();
+        let (ours, theirs) = (&shared.ours, &shared.theirs);
+        let is_ahead = theirs.round == ours.round.wrapping_add(1);
+        let is_ready = theirs.round == ours.round && theirs.wants_rematch;
+        [ours.wants_rematch, is_ready || is_ahead]
+    }
+
+    /// Like [`Self::ask_for_rematch`], but it can be taken back. That is too
+    /// late if the other player has gone on already.
+    pub fn set_ready(&mut self, is_ready: bool) {
+        let shared = &mut *self.shared.borrow_mut();
+        shared.ours.wants_rematch = is_ready;
+        shared.send_state();
+    }
+
     /// Goes on to the next round if both want it. Says whether it did.
     pub fn begin_rematch(&mut self) -> bool {
         let shared = &mut *self.shared.borrow_mut();
         let (ours, theirs) = (&shared.ours, &shared.theirs);
         let next = ours.round.wrapping_add(1);
         // Whoever learns of it first goes ahead.
-        let is_wanted = theirs.round == next || theirs.round == ours.round && theirs.wants_rematch;
-        if !ours.wants_rematch || !is_wanted {
+        let do_both = theirs.round == ours.round && theirs.wants_rematch && ours.wants_rematch;
+        if theirs.round != next && !do_both {
             return false;
         }
         shared.ours = State {
             id: ours.id,
             player: ours.player,
             round: next,
+            name: ours.name.clone(),
             ..State::default()
         };
         shared.packets.clear();

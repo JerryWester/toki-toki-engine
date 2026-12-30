@@ -11,7 +11,7 @@ use toki_sim::{Ending, Fighter, FlickAssist, Homebrew, Simulation};
 use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
-pub(crate) const PROTOCOL: u16 = 5;
+pub(crate) const PROTOCOL: u16 = 6;
 const MAGIC: [u8; 4] = *b"TOKI";
 
 /// One player's settings that the sim reads.

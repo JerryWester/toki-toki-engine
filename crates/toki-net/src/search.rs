@@ -1,5 +1,5 @@
-//! Finding an opponent for a quick match: asks the matchmaking server for one,
-//! then connects to them directly.
+//! Finding an opponent for a quick match, or in a room: asks the matchmaking
+//! server for one, then connects to them directly.
 //!
 //! Most routers let a packet in only from where one was sent to before. So both
 //! players send to each other at the same time, to every address that the other
@@ -9,17 +9,17 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket}
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use toki_matchmaker::{Find, MAX_PACKET, Matched, ToClient, ToServer, Tried, socket};
+use toki_matchmaker::{Find, MAX_PACKET, Matched, Room, ToClient, ToServer, Tried, socket};
 
 use toki_sim::checksum::StateHasher;
 
 use crate::connection::{Connection, tag};
 
 /// Between two questions to the server, before its first answer and after.
-const FIRST_ASK: Duration = Duration::from_millis(250);
+pub(crate) const FIRST_ASK: Duration = Duration::from_millis(250);
 const ASK: Duration = Duration::from_secs(1);
 /// Silence after which the server counts as out of reach. It is asked on.
-const NO_SERVER_AFTER: Duration = Duration::from_secs(4);
+pub(crate) const NO_SERVER_AFTER: Duration = Duration::from_secs(4);
 
 /// Between two probes of every address.
 const PROBE: Duration = Duration::from_millis(50);
@@ -61,6 +61,34 @@ pub enum Status {
     BadAddress,
     /// The server is of another version, so it can't work.
     Outdated,
+    /// The room has been closed, or somebody else is in it.
+    RoomGone,
+    RoomFull,
+    /// The host of the room can't be reached from here.
+    HostUnreachable,
+}
+
+impl Status {
+    /// Whether the search has ended without an opponent.
+    pub fn is_over(self) -> bool {
+        matches!(
+            self,
+            Self::BadAddress
+                | Self::Outdated
+                | Self::RoomGone
+                | Self::RoomFull
+                | Self::HostUnreachable
+        )
+    }
+}
+
+/// Who will do as an opponent.
+enum Wanted {
+    Anyone,
+    /// Whoever comes into this player's room.
+    Guest(Room),
+    /// The host of the room with this id and key.
+    Host(u64, u64),
 }
 
 /// Stands for everything that has to be the same for two players: this crate's
@@ -79,18 +107,24 @@ pub fn build_number(parts: &[u64]) -> u64 {
 }
 
 /// The socket for IPv4 or IPv6, and the server's side of it.
-struct Family {
-    socket: UdpSocket,
+pub(crate) struct Family {
+    pub socket: UdpSocket,
     /// `None` if the server has no address of this kind.
-    server: Option<SocketAddr>,
-    cookie: u64,
+    pub server: Option<SocketAddr>,
+    pub cookie: u64,
 }
 
-pub struct Search {
+/// The way to the server.
+pub(crate) struct Contact {
     /// The answer of the name service.
     resolved: Option<mpsc::Receiver<Vec<SocketAddr>>>,
     /// IPv6 first.
-    families: Vec<Family>,
+    pub families: Vec<Family>,
+}
+
+pub struct Search {
+    contact: Contact,
+    wanted: Wanted,
     find: Find,
     status: Status,
     started: Instant,
@@ -99,10 +133,10 @@ pub struct Search {
     punch: Option<Punch>,
 }
 
-impl Search {
-    /// Starts to search. `server` is `name:port` or `ip:port`. Fails if this
-    /// machine can't open a socket at all.
-    pub fn new(server: &str, build: u64) -> std::io::Result<Self> {
+impl Contact {
+    /// `server` is `name:port` or `ip:port`. Fails if this machine can't open a
+    /// socket at all.
+    pub fn new(server: &str) -> std::io::Result<Self> {
         let everywhere = [
             IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -129,22 +163,6 @@ impl Search {
         {
             return Err(e);
         }
-        let mut find = Find {
-            ticket: random(),
-            cookie: 0,
-            build,
-            local_v4: None,
-            local_v6: None,
-            attempt: 0,
-            tried: None,
-        };
-        for family in &families {
-            match local_address(&family.socket) {
-                Some(SocketAddr::V4(address)) => find.local_v4 = Some(address),
-                Some(SocketAddr::V6(address)) => find.local_v6 = Some(address),
-                None => {}
-            }
-        }
 
         // Asking for a name can take seconds.
         let (sender, resolved) = mpsc::channel();
@@ -157,6 +175,67 @@ impl Search {
         Ok(Self {
             resolved: Some(resolved),
             families,
+        })
+    }
+
+    /// Whether the server's address is known yet.
+    pub fn is_known(&self) -> bool {
+        self.resolved.is_none()
+    }
+
+    /// Takes in the server's address once it is there. Says whether it turned
+    /// out that there is none.
+    pub fn note_server(&mut self) -> bool {
+        let Some(answer) = self.resolved.as_ref().and_then(|r| r.try_recv().ok()) else {
+            return false;
+        };
+        self.resolved = None;
+        for family in &mut self.families {
+            let is_v6 = (family.socket.local_addr()).is_ok_and(|a| a.is_ipv6());
+            family.server = answer.iter().find(|a| a.is_ipv6() == is_v6).copied();
+        }
+        self.families.iter().all(|f| f.server.is_none())
+    }
+}
+
+impl Search {
+    /// Starts to search for a quick match. `server` is `name:port` or
+    /// `ip:port`. Fails if this machine can't open a socket at all.
+    pub fn new(server: &str, build: u64) -> std::io::Result<Self> {
+        Self::over(server, build, Wanted::Anyone)
+    }
+
+    /// Opens a room, and waits for somebody to come in.
+    pub fn host(server: &str, build: u64, room: Room) -> std::io::Result<Self> {
+        Self::over(server, build, Wanted::Guest(room))
+    }
+
+    /// Goes into the room with this id, which is from the list, and key.
+    pub fn join(server: &str, build: u64, room: u64, key: u64) -> std::io::Result<Self> {
+        Self::over(server, build, Wanted::Host(room, key))
+    }
+
+    fn over(server: &str, build: u64, wanted: Wanted) -> std::io::Result<Self> {
+        let contact = Contact::new(server)?;
+        let mut find = Find {
+            ticket: random(),
+            cookie: 0,
+            build,
+            local_v4: None,
+            local_v6: None,
+            attempt: 0,
+            tried: None,
+        };
+        for family in &contact.families {
+            match local_address(&family.socket) {
+                Some(SocketAddr::V4(address)) => find.local_v4 = Some(address),
+                Some(SocketAddr::V6(address)) => find.local_v6 = Some(address),
+                None => {}
+            }
+        }
+        Ok(Self {
+            contact,
+            wanted,
             find,
             status: Status::Asking,
             started: Instant::now(),
@@ -172,7 +251,9 @@ impl Search {
 
     /// Call every frame, until it returns the connection to an opponent.
     pub fn update(&mut self) -> Option<Connection> {
-        self.note_server();
+        if self.contact.note_server() {
+            self.status = Status::BadAddress;
+        }
         if let Some(found) = self.receive() {
             return Some(found);
         }
@@ -183,28 +264,14 @@ impl Search {
         None
     }
 
-    fn note_server(&mut self) {
-        let Some(answer) = self.resolved.as_ref().and_then(|r| r.try_recv().ok()) else {
-            return;
-        };
-        self.resolved = None;
-        for family in &mut self.families {
-            let is_v6 = (family.socket.local_addr()).is_ok_and(|a| a.is_ipv6());
-            family.server = answer.iter().find(|a| a.is_ipv6() == is_v6).copied();
-        }
-        if self.families.iter().all(|f| f.server.is_none()) {
-            self.status = Status::BadAddress;
-        }
-    }
-
     fn ask(&mut self) {
         let interval = if self.last_answer.is_some() {
             ASK
         } else {
             FIRST_ASK
         };
-        if self.resolved.is_some()
-            || matches!(self.status, Status::BadAddress | Status::Outdated)
+        if !self.contact.is_known()
+            || self.status.is_over()
             || self.last_ask.is_some_and(|t| t.elapsed() < interval)
         {
             return;
@@ -213,34 +280,41 @@ impl Search {
         if self.last_answer.unwrap_or(self.started).elapsed() >= NO_SERVER_AFTER {
             self.status = Status::NoServer;
         }
-        for index in 0..self.families.len() {
+        for index in 0..self.contact.families.len() {
             self.ask_over(index);
         }
     }
 
     fn ask_over(&self, index: usize) {
-        let family = &self.families[index];
-        let find = ToServer::Find(Find {
+        let family = &self.contact.families[index];
+        let find = Find {
             cookie: family.cookie,
             ..self.find.clone()
+        };
+        family.tell_server(&match &self.wanted {
+            Wanted::Anyone => ToServer::Find(find),
+            Wanted::Guest(room) => ToServer::Host {
+                find,
+                room: room.clone(),
+            },
+            &Wanted::Host(room, key) => ToServer::Join { find, room, key },
         });
-        family.tell_server(&find);
     }
 
     fn receive(&mut self) -> Option<Connection> {
         let mut buffer = [0; MAX_PACKET];
-        for index in 0..self.families.len() {
+        for index in 0..self.contact.families.len() {
             while let Some((from, packet)) =
-                socket::receive(&self.families[index].socket, &mut buffer)
+                socket::receive(&self.contact.families[index].socket, &mut buffer)
             {
-                if self.families[index].server == Some(from)
+                if self.contact.families[index].server == Some(from)
                     && let Some(message) = ToClient::decode(packet)
                 {
                     self.note_answer(index, message);
                     continue;
                 }
                 if let Some(punch) = &mut self.punch
-                    && punch.receive(&self.families[index].socket, index, from, packet)
+                    && punch.receive(&self.contact.families[index].socket, index, from, packet)
                 {
                     let punch = self.punch.take()?;
                     return self.finish(index, from, &punch);
@@ -252,7 +326,7 @@ impl Search {
 
     fn note_answer(&mut self, index: usize, message: ToClient) {
         self.last_answer = Some(Instant::now());
-        if self.punch.is_some() {
+        if self.punch.is_some() || self.status.is_over() {
             return;
         }
         match message {
@@ -264,7 +338,7 @@ impl Search {
                 self.status = Status::Outdated;
             }
             ToClient::Challenge { cookie } => {
-                self.families[index].cookie = cookie;
+                self.contact.families[index].cookie = cookie;
                 self.ask_over(index);
             }
             ToClient::Waiting { only_other_builds } => {
@@ -283,16 +357,26 @@ impl Search {
                 self.status = Status::Connecting;
                 self.punch = Some(Punch::new(matched));
             }
-            ToClient::Matched(_) => {}
+            ToClient::NoRoom { is_full } => {
+                self.status = match is_full {
+                    true => Status::RoomFull,
+                    false => Status::RoomGone,
+                };
+            }
+            ToClient::Matched(_) | ToClient::Rooms(_) => {}
         }
     }
 
     /// Goes on trying to reach the opponent.
     fn connect(&mut self) -> Option<Connection> {
         let punch = self.punch.as_mut()?;
-        let tried = punch.update(&self.families)?;
-        log::info!("matchmaking: that did not work out ({tried:?}); searching on");
+        let tried = punch.update(&self.contact.families)?;
+        log::info!("matchmaking: that did not work out ({tried:?})");
         self.punch = None;
+        if matches!(self.wanted, Wanted::Host(..)) {
+            self.status = Status::HostUnreachable;
+            return None;
+        }
         self.find.attempt = self.find.attempt.wrapping_add(1);
         self.find.tried = Some(tried);
         self.status = Status::Waiting;
@@ -301,7 +385,7 @@ impl Search {
     }
 
     fn finish(&self, index: usize, peer: SocketAddr, punch: &Punch) -> Option<Connection> {
-        let socket = self.families[index].socket.try_clone();
+        let socket = self.contact.families[index].socket.try_clone();
         let socket = socket
             .inspect_err(|e| log::error!("matchmaking: {e}"))
             .ok()?;
@@ -323,7 +407,7 @@ impl Drop for Search {
         if self.status == Status::Connecting {
             return;
         }
-        for family in &self.families {
+        for family in &self.contact.families {
             family.tell_server(&ToServer::Cancel {
                 ticket: self.find.ticket,
                 cookie: family.cookie,
@@ -333,7 +417,7 @@ impl Drop for Search {
 }
 
 impl Family {
-    fn tell_server(&self, message: &ToServer) {
+    pub fn tell_server(&self, message: &ToServer) {
         if let Some(server) = self.server
             && let Err(e) = self.socket.send_to(&message.encode(), server)
         {

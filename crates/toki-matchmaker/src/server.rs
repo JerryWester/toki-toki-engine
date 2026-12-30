@@ -6,7 +6,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::message::{Find, Matched, ToClient, ToServer, Tried};
+use crate::message::{
+    Filter, Find, ListedRoom, Matched, ROOMS_PER_PAGE, Room, RoomList, ToClient, ToServer, Tried,
+    is_name,
+};
 
 /// A player who says nothing for this long is gone. The game asks once a second.
 const GONE_AFTER: Duration = Duration::from_secs(6);
@@ -30,8 +33,20 @@ const MOST_PER_ADDRESS: usize = 16;
 /// A cookie is good for one to two of these.
 const COOKIE_SECONDS: u64 = 60;
 
+/// Whom a player looks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Wanted {
+    /// Anybody who looks for anybody, for a quick match.
+    Anyone,
+    /// Whoever comes into this room of the player's own.
+    Guest(Room),
+    /// Who opened the room with this id and key.
+    Host(u64, u64),
+}
+
 struct Player {
     build: u64,
+    wanted: Wanted,
     /// Where the packets of each kind come from, as seen from here.
     v4: Option<SocketAddr>,
     v6: Option<SocketAddr>,
@@ -73,6 +88,12 @@ impl Server {
         self.cookies.hash_one((address, window)).max(1)
     }
 
+    /// The number by which others know the room of a player. The ticket is only
+    /// for the one who has it.
+    fn room_id(&self, ticket: u128) -> u64 {
+        self.cookies.hash_one(("room", ticket))
+    }
+
     fn window(&self, now: Instant) -> u64 {
         // Starts at 1, so that there is always one before it.
         1 + (now - self.started).as_secs() / COOKIE_SECONDS
@@ -89,8 +110,10 @@ impl Server {
             }
         };
         let cookie = match &message {
-            ToServer::Find(find) => find.cookie,
-            ToServer::Cancel { cookie, .. } => *cookie,
+            ToServer::Find(find) | ToServer::Host { find, .. } | ToServer::Join { find, .. } => {
+                find.cookie
+            }
+            ToServer::Cancel { cookie, .. } | ToServer::List { cookie, .. } => *cookie,
         };
         let window = self.window(now);
         if ![window, window - 1]
@@ -102,7 +125,20 @@ impl Server {
             });
         }
         match message {
-            ToServer::Find(find) => self.find(now, from, find),
+            ToServer::Find(find) => self.find(now, from, find, Wanted::Anyone),
+            ToServer::Host { find, room } if is_name(&room.name) => {
+                self.find(now, from, find, Wanted::Guest(room))
+            }
+            ToServer::Host { .. } => None,
+            ToServer::Join { find, room, key } => {
+                self.find(now, from, find, Wanted::Host(room, key))
+            }
+            ToServer::List {
+                build,
+                filter,
+                first,
+                ..
+            } => Some(ToClient::Rooms(self.rooms(now, build, &filter, first))),
             ToServer::Cancel { ticket, .. } => {
                 self.players.remove(&ticket);
                 None
@@ -110,7 +146,79 @@ impl Server {
         }
     }
 
-    fn find(&mut self, now: Instant, from: SocketAddr, find: Find) -> Option<ToClient> {
+    /// A page of the rooms that wait for somebody.
+    fn rooms(&self, now: Instant, build: u64, filter: &Filter, first: u16) -> RoomList {
+        let waiting = self
+            .players
+            .iter()
+            .filter_map(|(ticket, p)| match &p.wanted {
+                Wanted::Guest(room) if p.matched.is_none() && filter.fits(room) => {
+                    Some((p, *ticket, room))
+                }
+                _ => None,
+            });
+        let (mut own, others): (Vec<_>, Vec<_>) = waiting.partition(|(p, ..)| p.build == build);
+        let only_other_builds = own.is_empty() && !others.is_empty();
+        own.retain(|(p, ..)| now - p.since >= SETTLE);
+        own.sort_unstable_by_key(|(p, ticket, _)| (p.since, *ticket));
+        let page = own.iter().skip(first.into()).take(ROOMS_PER_PAGE);
+        RoomList {
+            first,
+            total: own.len().min(u16::MAX.into()) as u16,
+            rooms: page
+                .map(|(_, ticket, room)| ListedRoom {
+                    id: self.room_id(*ticket),
+                    name: room.name.clone(),
+                    settings: room.settings,
+                    // The host. With a second one, a room is full.
+                    members: 1,
+                    places: 2,
+                })
+                .collect(),
+            only_other_builds,
+        }
+    }
+
+    /// What to tell a player who waits.
+    fn waiting_for(&self, ticket: u128) -> ToClient {
+        let player = &self.players[&ticket];
+        let mut only_other_builds = false;
+        match player.wanted {
+            Wanted::Anyone => {
+                let mut others = (self.players.iter())
+                    .filter(|(t, p)| {
+                        **t != ticket && p.matched.is_none() && p.wanted == Wanted::Anyone
+                    })
+                    .map(|(_, p)| p.build == player.build)
+                    .peekable();
+                only_other_builds = others.peek().is_some() && !others.any(|is_same| is_same);
+            }
+            Wanted::Guest(_) => {}
+            Wanted::Host(id, key) => {
+                let mut rooms = self.players.iter().filter(|(t, p)| {
+                    matches!(&p.wanted, Wanted::Guest(room) if room.key == key)
+                        && p.build == player.build
+                        && self.room_id(**t) == id
+                });
+                match rooms.next() {
+                    None => return ToClient::NoRoom { is_full: false },
+                    Some((_, p)) if p.matched.is_some() => {
+                        return ToClient::NoRoom { is_full: true };
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        ToClient::Waiting { only_other_builds }
+    }
+
+    fn find(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        find: Find,
+        wanted: Wanted,
+    ) -> Option<ToClient> {
         let ticket = find.ticket;
         if !self.players.contains_key(&ticket) {
             let is_same = |p: &&Player| [p.v4, p.v6].iter().flatten().any(|a| a.ip() == from.ip());
@@ -121,6 +229,7 @@ impl Server {
         }
         let player = self.players.entry(ticket).or_insert_with(|| Player {
             build: find.build,
+            wanted,
             v4: None,
             v6: None,
             find: find.clone(),
@@ -147,14 +256,7 @@ impl Server {
         if find.attempt >= player.find.attempt {
             player.find = find;
         }
-        let build = player.build;
-        let mut others = (self.players.iter())
-            .filter(|(t, p)| **t != ticket && p.matched.is_none())
-            .map(|(_, p)| p.build == build)
-            .peekable();
-        Some(ToClient::Waiting {
-            only_other_builds: others.peek().is_some() && !others.any(|is_same| is_same),
-        })
+        Some(self.waiting_for(ticket))
     }
 
     /// Call a few times per second. Forgets who is gone, and returns whom to
@@ -182,14 +284,22 @@ impl Server {
                 continue;
             };
             let (_, second) = waiting.remove(at);
-            packets.extend(self.introduce(now, [first, second]));
+            // The host of a room is always player 1.
+            let pair = match self.players[&first].wanted {
+                Wanted::Host(..) => [second, first],
+                _ => [first, second],
+            };
+            packets.extend(self.introduce(now, pair));
         }
         packets
     }
 
     /// The ping that the two may have by now. The longer one waited, the more
-    /// it takes.
+    /// it takes. A room was chosen by hand, so there any will do.
     fn max_ping(&self, now: Instant, players: [u128; 2]) -> u16 {
+        if self.players[&players[0]].wanted != Wanted::Anyone {
+            return u16::MAX;
+        }
         let waited = players.map(|ticket| (now - self.players[&ticket].since).as_secs());
         let ping = FIRST_PING + PING_PER_SECOND * waited[0].max(waited[1]);
         ping.min(LAST_PING) as u16
@@ -203,7 +313,18 @@ impl Server {
             Some(Tried::Unreachable) => false,
             Some(Tried::TooSlow(ping)) => *ping <= limit,
         };
-        a.build == b.build
+        let do_want = match (&a.wanted, &b.wanted) {
+            (Wanted::Anyone, Wanted::Anyone) => true,
+            (Wanted::Guest(room), &Wanted::Host(id, key)) => {
+                room.key == key && self.room_id(first) == id
+            }
+            (&Wanted::Host(id, key), Wanted::Guest(room)) => {
+                room.key == key && self.room_id(second) == id
+            }
+            _ => false,
+        };
+        do_want
+            && a.build == b.build
             && is_open(a.tried.get(&second))
             && is_open(b.tried.get(&first))
             && !addresses(a, b).is_empty()
@@ -288,10 +409,12 @@ fn addresses(player: &Player, other: &Player) -> Vec<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RoomSettings;
 
     struct Game {
         find: Find,
         address: SocketAddr,
+        wanted: Wanted,
     }
 
     fn game(ticket: u128, address: &str) -> Game {
@@ -306,14 +429,22 @@ mod tests {
                 tried: None,
             },
             address: address.parse().unwrap(),
+            wanted: Wanted::Anyone,
         }
     }
 
     impl Game {
         /// Asks, with the cookie it gets on the way.
         fn ask(&mut self, server: &mut Server, now: Instant) -> Option<ToClient> {
+            let wanted = self.wanted.clone();
             let mut send = |find: &Find| {
-                let packet = ToServer::Find(find.clone()).encode();
+                let find = find.clone();
+                let packet = match wanted.clone() {
+                    Wanted::Anyone => ToServer::Find(find),
+                    Wanted::Guest(room) => ToServer::Host { find, room },
+                    Wanted::Host(room, key) => ToServer::Join { find, room, key },
+                };
+                let packet = packet.encode();
                 server.receive(now, self.address, &packet)
             };
             match send(&self.find) {
@@ -522,5 +653,185 @@ mod tests {
         let for_d = matched(&server.update(now), d).unwrap();
         let home = SocketAddr::V4(c.find.local_v4.unwrap());
         assert_eq!(for_d.addresses, [home, c.address]);
+    }
+
+    fn room(name: &str) -> Room {
+        Room {
+            name: name.to_owned(),
+            settings: RoomSettings::default(),
+            key: 0,
+        }
+    }
+
+    /// One who opens a room.
+    fn host(ticket: u128, address: &str, room: Room) -> Game {
+        Game {
+            wanted: Wanted::Guest(room),
+            ..game(ticket, address)
+        }
+    }
+
+    fn guest(ticket: u128, address: &str, room: u64) -> Game {
+        Game {
+            wanted: Wanted::Host(room, 0),
+            ..game(ticket, address)
+        }
+    }
+
+    /// The rooms that somebody with this build sees.
+    fn list(server: &mut Server, now: Instant, build: u64, filter: Filter, first: u16) -> RoomList {
+        let from = "198.51.100.77:77".parse().unwrap();
+        let ask = |cookie| ToServer::List {
+            cookie,
+            build,
+            filter,
+            first,
+        };
+        let Some(ToClient::Challenge { cookie }) = server.receive(now, from, &ask(0).encode())
+        else {
+            panic!("rooms are only for those who are where they say");
+        };
+        match server.receive(now, from, &ask(cookie).encode()) {
+            Some(ToClient::Rooms(rooms)) => rooms,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const NO_ROOM: Option<ToClient> = Some(ToClient::NoRoom { is_full: false });
+
+    #[test]
+    fn a_guest_gets_into_the_room_that_they_chose() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut hosts = [("Ann", 1), ("Ben", 2)]
+            .map(|(name, i)| host(i, &format!("203.0.113.{i}:1000"), room(name)));
+        for host in &mut hosts {
+            assert_eq!(host.ask(&mut server, now), WAITING);
+            now += Duration::from_millis(10);
+        }
+        // Somebody after a quick match goes into no room.
+        let mut other = game(3, "203.0.113.3:1000");
+        assert_eq!(other.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        assert!(server.update(now).is_empty());
+
+        let listed = list(&mut server, now, 1, Filter::default(), 0);
+        let names: Vec<_> = listed.rooms.iter().map(|room| &*room.name).collect();
+        assert_eq!((names, listed.total), (vec!["Ann", "Ben"], 2));
+        let id = listed.rooms[1].id;
+        let mut late = guest(5, "198.51.100.5:2000", id);
+        let mut guest = guest(4, "198.51.100.4:2000", id);
+        assert_eq!(guest.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        let packets = server.update(now);
+        let [for_host, for_guest] =
+            [&hosts[1], &guest].map(|game| matched(&packets, game).unwrap());
+        assert_eq!(packets.len(), 2);
+        assert_eq!((for_host.player, for_guest.player), (0, 1));
+        assert_eq!(for_guest.addresses, [hosts[1].address]);
+        assert_eq!(for_guest.max_ping, u16::MAX);
+
+        // Nobody else gets in, and the other room is still there.
+        let full = Some(ToClient::NoRoom { is_full: true });
+        assert_eq!(late.ask(&mut server, now), full);
+        let listed = list(&mut server, now, 1, Filter::default(), 0);
+        assert_eq!((listed.rooms.len(), &*listed.rooms[0].name), (1, "Ann"));
+        // The two could not reach each other, so the room is open again.
+        hosts[1].find.attempt = 1;
+        hosts[1].find.tried = Some(Tried::Unreachable);
+        assert_eq!(hosts[1].ask(&mut server, now), WAITING);
+        let listed = list(&mut server, now, 1, Filter::default(), 0);
+        assert_eq!((listed.total, listed.rooms[1].id), (2, id));
+        assert_eq!(late.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        assert!(matched(&server.update(now), &late).is_some());
+    }
+
+    #[test]
+    fn a_room_goes_with_its_host() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let mut ann = host(1, "203.0.113.1:1000", room("Ann"));
+        ann.ask(&mut server, now);
+        now += SETTLE;
+        let id = list(&mut server, now, 1, Filter::default(), 0).rooms[0].id;
+        let cancel = ToServer::Cancel {
+            ticket: 1,
+            cookie: ann.find.cookie,
+        };
+        server.receive(now, ann.address, &cancel.encode());
+        let empty = RoomList::default();
+        assert_eq!(list(&mut server, now, 1, Filter::default(), 0), empty);
+        assert_eq!(
+            guest(2, "198.51.100.2:1", id).ask(&mut server, now),
+            NO_ROOM
+        );
+        // One without a name is none.
+        let mut nameless = host(3, "203.0.113.3:1000", room(""));
+        assert_eq!(nameless.ask(&mut server, now), None);
+        assert_eq!(server.waiting(), 1);
+    }
+
+    #[test]
+    fn a_password_hides_a_room() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        let secret = Room {
+            key: 9,
+            ..room("Ann")
+        };
+        host(1, "203.0.113.1:1000", secret).ask(&mut server, now);
+        now += SETTLE;
+        let open = Filter::default();
+        assert!(list(&mut server, now, 1, open, 0).rooms.is_empty());
+        let filter = Filter { key: 9, ..open };
+        let id = list(&mut server, now, 1, filter, 0).rooms[0].id;
+        let mut guest = guest(2, "198.51.100.2:1", id);
+        assert_eq!(guest.ask(&mut server, now), NO_ROOM);
+        guest.find.ticket = 3;
+        guest.wanted = Wanted::Host(id, 9);
+        assert_eq!(guest.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        assert!(matched(&server.update(now), &guest).is_some());
+    }
+
+    #[test]
+    fn rooms_can_be_searched_and_come_in_pages() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        for i in 0..14 {
+            let settings = RoomSettings {
+                policy: (i % 7) as u8,
+                is_homebrew: i == 3,
+                ..RoomSettings::default()
+            };
+            let room = Room {
+                settings,
+                ..room(&format!("Host {i}"))
+            };
+            host(i, &format!("203.0.113.{i}:1000"), room).ask(&mut server, now);
+            now += Duration::from_millis(1);
+        }
+        now += SETTLE;
+        let all = Filter::default();
+        let sizes = [0, 6, 12, 18].map(|first| {
+            let page = list(&mut server, now, 1, all, first);
+            assert_eq!((page.total, page.first), (14, first));
+            page.rooms.len()
+        });
+        assert_eq!(sizes, [6, 6, 2, 0]);
+        let policy = Filter {
+            policy: Some(3),
+            ..all
+        };
+        assert_eq!(list(&mut server, now, 1, policy, 0).total, 2);
+        let homebrew = Filter {
+            is_homebrew: Some(true),
+            ..policy
+        };
+        assert_eq!(list(&mut server, now, 1, homebrew, 0).total, 1);
+        // Another version sees none, but learns why.
+        let page = list(&mut server, now, 2, all, 0);
+        assert!(page.rooms.is_empty() && page.only_other_builds);
     }
 }

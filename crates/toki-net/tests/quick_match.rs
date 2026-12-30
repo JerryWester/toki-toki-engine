@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use toki_matchmaker::socket;
 use toki_net::{
-    Chosen, Connection, Controls, Lobby, MatchSetup, Mismatch, Progress, Search, SessionConfig,
-    Status,
+    Chosen, Connection, Controls, Filter, Lobby, MatchSetup, Mismatch, Progress, Room, RoomSearch,
+    RoomSettings, Search, SessionConfig, Status,
 };
 use toki_sim::scenario::{ScriptedInputs, demo_world};
 use toki_sim::{BattleWorld, Simulation};
@@ -243,4 +243,84 @@ fn a_search_says_how_it_goes() {
     until(&mut lost, Status::NoServer);
     let mut typo = Search::new("not a server", 1).unwrap();
     until(&mut typo, Status::BadAddress);
+}
+
+#[test]
+fn a_room_is_found_entered_and_left_for_a_match() {
+    let place = server("127.0.0.1:0").unwrap().to_string();
+    let room = Room {
+        name: "Ann".to_owned(),
+        settings: RoomSettings {
+            policy: 2,
+            ..RoomSettings::default()
+        },
+        key: 0,
+    };
+    let mut host = Search::host(&place, 5, room.clone()).unwrap();
+    let mut list = RoomSearch::new(&place, 5, Filter::default()).unwrap();
+    let listed = wait(10, || {
+        assert!(host.update().is_none());
+        list.update();
+        list.rooms()?.rooms.first().cloned()
+    });
+    assert_eq!((&listed.name, listed.settings), (&room.name, room.settings));
+    assert_eq!(list.status(), Status::Waiting);
+    let mut other = RoomSearch::new(&place, 6, Filter::default()).unwrap();
+    wait(10, || {
+        host.update();
+        other.update();
+        (other.status() == Status::OnlyOtherBuilds).then_some(())
+    });
+
+    // With the wrong password there is no such room.
+    let mut lost = Search::join(&place, 5, listed.id, 9).unwrap();
+    wait(10, || {
+        assert!(host.update().is_none() && lost.update().is_none());
+        (lost.status() == Status::RoomGone).then_some(())
+    });
+    assert!(lost.status().is_over());
+
+    let mut guest = Search::join(&place, 5, listed.id, 0).unwrap();
+    let mut found = [None, None];
+    wait(20, || {
+        for (search, found) in [&mut host, &mut guest].into_iter().zip(&mut found) {
+            match found {
+                None => *found = search.update(),
+                Some(connection) => assert!(Connection::update(connection)),
+            }
+        }
+        found.iter().all(Option::is_some).then_some(())
+    });
+    let mut both = found.map(Option::unwrap);
+    assert_eq!(both.each_ref().map(Connection::player), [0, 1]);
+    both[0].set_name("Ann");
+    both[1].set_name("a name that is much too long");
+    both[1].set_ready(true);
+    wait(5, || {
+        assert!(both.each_mut().map(Connection::update) == [true; 2]);
+        (both[0].are_ready() == [false, true]).then_some(())
+    });
+    assert_eq!(both[1].their_name().as_deref(), Some("Ann"));
+    assert_eq!(both[0].their_name(), None);
+    assert!(!both[0].begin_rematch());
+    // Ready can be taken back, as long as nobody has gone on.
+    both[1].set_ready(false);
+    wait(5, || {
+        both.each_mut().map(Connection::update);
+        (both[0].are_ready() == [false; 2]).then_some(())
+    });
+    both[0].set_ready(true);
+    wait(5, || {
+        both.each_mut().map(Connection::update);
+        both[1].are_ready()[1].then_some(())
+    });
+    both[1].set_ready(true);
+    assert!(both[1].begin_rematch());
+    both[0].set_ready(false);
+    wait(5, || {
+        both.each_mut().map(Connection::update);
+        both[0].begin_rematch().then_some(())
+    });
+    assert_eq!(both[1].their_name().as_deref(), Some("Ann"));
+    fight(&mut both);
 }
