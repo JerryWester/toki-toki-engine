@@ -589,9 +589,11 @@ mod tests {
             start.0.y += 30.0;
         }
         let starts = demo.starts.clone();
-        world.fighters[0].lock_on = Some(1);
         world.step(&[]);
         knock_out(&mut world, 1);
+        world.step(&[]);
+        // The lock-on of the last hit lasts until the end.
+        world.fighters[0].lock_on = Some(1);
         while step(&world) != Step::Result {
             if step(&world) < Step::Placed {
                 // High above the beaten one.
