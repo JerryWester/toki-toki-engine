@@ -2914,6 +2914,13 @@ fn enter_stage(
     Ok(())
 }
 
+/// The skills of `f` that others have raised, with their levels.
+fn skill_levels_of(f: &toki_sim::Fighter) -> Vec<(String, i32)> {
+    let skills = f.mob_action.bac().skill_info.iter().flatten();
+    let levels = skills.map(|s| (s.name.clone(), f.skill_levels.of(s)));
+    levels.filter(|&(_, level)| level > 0).collect()
+}
+
 /// Plays a button script with a character's own files on flat ground, and
 /// prints every action the fighter goes through: when, where and how fast.
 fn report_moves(
@@ -2991,6 +2998,7 @@ fn report_moves(
     let mut last = None;
     let mut souls_started = 0;
     let mut foe_stats = foe_stats_of(&world);
+    let mut levels = skill_levels_of(&world.fighters[0]);
     let every_tick = std::env::var_os("TOKI_MOVES_EVERY_TICK").is_some();
     let mut camera = None;
     if std::env::var_os("TOKI_MOVES_CAMERA").is_some() {
@@ -3036,6 +3044,11 @@ fn report_moves(
             }
             print_shots(&world, start);
             print_soul(&world, &mut souls_started);
+            let now = skill_levels_of(&world.fighters[0]);
+            if now != levels {
+                println!("  {:4} skill levels {now:?}", world.tick);
+                levels = now;
+            }
             let stats = foe_stats_of(&world);
             if std::mem::replace(&mut foe_stats, stats) != stats {
                 let [melee, defence, speed, recovery] = stats;
@@ -3237,7 +3250,7 @@ fn parse_num(s: &str) -> Option<usize> {
 /// Everything that decides if a command entry starts, and what it plays.
 fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
     format!(
-        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} charged={} v2e={} recv={} ki={} stamina={} model={}",
+        "btn={:#x} dir={:#x} hold={:?}({}) loop={} act={:#x} cond18={:#x} state1c={:#x} bac={} air={:?} target={:?} charged={} v2e={} recv={} ki={} stamina={} model={} extra={:#x} level={}",
         e.button_mask,
         e.dir_condition,
         e.hold_type,
@@ -3255,6 +3268,8 @@ fn describe_bcm(e: &toki_formats::bcm::BcmEntry) -> String {
         e.ki_cost(),
         e.stamina_cost,
         e.model,
+        e.extra_flags,
+        e.level,
     )
 }
 
