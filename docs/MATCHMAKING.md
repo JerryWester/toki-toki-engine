@@ -62,9 +62,16 @@ took are left out of the battle. Then all choose, and after the battle "Back to
 Room" leads back. The next battle can begin once the host is back as well.
 
 Somebody who leaves before a battle begins sends the others back to the room. During
-a battle, it goes on as long as there are opponents. The host connects all the
-others with each other, so it ends early if the host leaves. If only one other
+a battle, it goes on as long as there are opponents. The host keeps the battle
+together, so it ends early if the host leaves. If only one other
 player was left then, that one goes on alone. Without its host, the room is gone.
+
+The guests also connect directly with each other. The host knows where each of them
+is and introduces them, without the server. Inputs that go directly arrive sooner than
+by way of the host, so fewer guesses are wrong. Two guests who can't reach each
+other play through the host, and so does a pair whose direct way fails during
+a battle. Nobody has to do anything for that, and the log says which ways there are
+(`room: direct way to place 2 ...`).
 
 The server has to know rooms for quests. One from before them does not answer the
 game's questions about rooms, and the game then says that the server does not answer.
@@ -197,7 +204,8 @@ if possible.
   IPv4. After 6 seconds both look on, and the server does not match these two
   again during the same search. There is no relay.
 
-Players see each other's IP address. Only a relay would hide it.
+Players see each other's IP address, in a room those of everybody in it. Only a
+relay would hide it.
 
 ## How it is built
 
@@ -214,9 +222,12 @@ Players see each other's IP address. Only a relay would hide it.
   last one out of the next.
 - `toki_net::RoomSearch`: the list of rooms.
 - `toki_net::Party`: the players of a room (`party.rs`). Each guest has a connection
-  to the host only. The host says how it stands (settings, members, teams, what
+  to the host. The host says how it stands (settings, members, teams, what
   goes on), and a guest what it wants. The host announces the room again after each
   guest, under a number that stays the same.
+- `mesh.rs` in `toki-net`: the direct ways between guests. Each pair gets a secret from
+  the host, tries all addresses for 6 seconds, and then keeps those that have worked
+  open. A way counts while its last answer is less than 2 seconds old.
 - `toki_net::RoomSession`: the battle of a room ([NETCODE.md](NETCODE.md)).
 - `toki-app/src/rooms.rs`: the pages of the list and the room.
   `toki-render/src/room_list.rs` and `team_panel.rs` draw them with the game's

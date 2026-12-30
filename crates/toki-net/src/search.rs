@@ -5,7 +5,7 @@
 //! players send to each other at the same time, to every address that the other
 //! may have. Of the ways that work, player 1 picks one, IPv6 before IPv4.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use toki_matchmaker::{
 use toki_sim::checksum::StateHasher;
 
 use crate::connection::{Connection, tag};
+use crate::mesh::Line;
 
 /// Between two questions to the server, before its first answer and after.
 pub(crate) const FIRST_ASK: Duration = Duration::from_millis(250);
@@ -33,11 +34,11 @@ const PROBES_WANTED: u32 = 4;
 const WAIT_FOR_V6: Duration = Duration::from_millis(500);
 /// Addresses that are tried at most, with those the other player's packets
 /// come from.
-const MOST_WAYS: usize = 8;
+pub(crate) const MOST_WAYS: usize = 8;
 
 /// What two players send on the way to a connection, after [`tag::PUNCH`] and
 /// their secret, each with a number.
-mod kind {
+pub(crate) mod kind {
     /// The number comes back in an [`ECHO`].
     pub const PROBE: u8 = 0;
     pub const ECHO: u8 = 1;
@@ -395,10 +396,23 @@ impl Search {
     }
 
     fn finish(&self, index: usize, peer: SocketAddr, punch: &Punch) -> Option<Found> {
-        let socket = self.contact.families[index].socket.try_clone();
-        let socket = socket
-            .inspect_err(|e| log::error!("matchmaking: {e}"))
-            .ok()?;
+        let socket = copy(&self.contact.families[index].socket)?;
+        let families = self.contact.families.iter();
+        let lines = families.filter_map(|family| {
+            Some(Line {
+                socket: copy(&family.socket)?,
+                server: family.server,
+            })
+        });
+        // The one that works comes first.
+        let mut addresses = vec![peer];
+        let proven = punch.ways.iter().filter(|way| way.is_proven);
+        let known = proven.map(|way| way.address);
+        for address in known.chain(punch.matched.addresses.iter().copied()) {
+            if !addresses.contains(&address) && addresses.len() < MOST_WAYS {
+                addresses.push(address);
+            }
+        }
         log::info!("matchmaking: connected to {peer}");
         Some(Found {
             socket,
@@ -406,8 +420,16 @@ impl Search {
             player: usize::from(punch.matched.player),
             seed: punch.matched.seed,
             build: self.find.build,
+            lines: lines.collect(),
+            addresses,
+            local_v4: self.find.local_v4,
         })
     }
+}
+
+fn copy(socket: &UdpSocket) -> Option<UdpSocket> {
+    let copy = socket.try_clone();
+    copy.inspect_err(|e| log::error!("matchmaking: {e}")).ok()
 }
 
 /// The way to somebody that works.
@@ -417,6 +439,12 @@ pub struct Found {
     player: usize,
     seed: u32,
     build: u64,
+    /// All sockets of this machine that the server knows.
+    pub(crate) lines: Vec<Line>,
+    /// Where the other player may be reached, also by others.
+    pub(crate) addresses: Vec<SocketAddr>,
+    /// Where this machine is in its own network.
+    pub(crate) local_v4: Option<SocketAddrV4>,
 }
 
 impl Found {
@@ -455,9 +483,27 @@ impl Family {
 struct Way {
     family: usize,
     address: SocketAddr,
+    /// The other player's packets come from there.
+    is_proven: bool,
     echoes: u32,
     /// The lowest so far, in milliseconds.
     ping: u32,
+}
+
+pub(crate) fn punch_packet(secret: u128, kind: u8, number: u32) -> Vec<u8> {
+    let mut packet = vec![tag::PUNCH];
+    packet.extend(secret.to_le_bytes());
+    packet.push(kind);
+    packet.extend(number.to_le_bytes());
+    packet
+}
+
+/// The kind and the number of a packet with the right secret.
+pub(crate) fn read_punch(secret: u128, packet: &[u8]) -> Option<(u8, u32)> {
+    let rest = packet.strip_prefix(&[tag::PUNCH])?;
+    let rest = rest.strip_prefix(&secret.to_le_bytes())?;
+    let (&kind, number) = rest.split_first()?;
+    Some((kind, u32::from_le_bytes(number.try_into().ok()?)))
 }
 
 /// Two players trying to reach each other.
@@ -487,21 +533,10 @@ impl Punch {
     }
 
     fn send(&self, socket: &UdpSocket, to: SocketAddr, kind: u8, number: u32) {
-        let mut packet = vec![tag::PUNCH];
-        packet.extend(self.matched.secret.to_le_bytes());
-        packet.push(kind);
-        packet.extend(number.to_le_bytes());
+        let packet = punch_packet(self.matched.secret, kind, number);
         if let Err(e) = socket.send_to(&packet, to) {
             log::debug!("UDP send to {to}: {e}");
         }
-    }
-
-    /// The kind and the number of a packet with the right secret.
-    fn read(&self, packet: &[u8]) -> Option<(u8, u32)> {
-        let rest = packet.strip_prefix(&[tag::PUNCH])?;
-        let rest = rest.strip_prefix(&self.matched.secret.to_le_bytes())?;
-        let (&kind, number) = rest.split_first()?;
-        Some((kind, u32::from_le_bytes(number.try_into().ok()?)))
     }
 
     fn way(&mut self, family: usize, address: SocketAddr) -> Option<&mut Way> {
@@ -510,6 +545,7 @@ impl Punch {
             self.ways.push(Way {
                 family,
                 address,
+                is_proven: false,
                 echoes: 0,
                 ping: u32::MAX,
             });
@@ -534,7 +570,7 @@ impl Punch {
         {
             return true;
         }
-        let Some((kind, number)) = self.read(packet) else {
+        let Some((kind, number)) = read_punch(self.matched.secret, packet) else {
             return false;
         };
         match kind {
@@ -542,11 +578,14 @@ impl Punch {
                 self.send(socket, from, kind::ECHO, number);
                 // The router of the other player may use another port than the
                 // server saw.
-                self.way(family, from);
+                if let Some(way) = self.way(family, from) {
+                    way.is_proven = true;
+                }
             }
             kind::ECHO => {
                 let ping = self.clock().saturating_sub(number);
                 if let Some(way) = self.way(family, from) {
+                    way.is_proven = true;
                     way.echoes += 1;
                     way.ping = way.ping.min(ping);
                     self.works_since.get_or_insert_with(Instant::now);
