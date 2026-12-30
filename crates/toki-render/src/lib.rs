@@ -441,6 +441,7 @@ impl Renderer {
         self.post.set_glare(&self.queue, &self.lighting.glare, true);
         self.vfx_observer.set_stage_effects(stage.effects.clone());
         self.environment_toon = stage.lighting.environment_toon.clone();
+        (self.vfx).set_environment_toon(&self.device, &self.queue, self.environment_toon.as_ref());
         self.dyn_toon_light = stage.lighting.dyn_toon_light.clone();
         self.stage = Some(StageGpu::new(
             &self.device,
