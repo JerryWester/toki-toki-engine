@@ -363,7 +363,7 @@ impl BattleAi {
                 is_next = false;
             }
         }
-        is_next && helping < (standing as i32 + 1) / 2
+        is_next && helping < (standing + 1) / 2
     }
 
     /// 0x140082660: looks for another target now and then, and at once when
