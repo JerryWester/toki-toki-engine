@@ -1714,6 +1714,7 @@ mod tests {
                 "Capsule 1_",
             ),
             (Page::SearchRooms, Action::Code, " k7m2qx\r\n", "K7M2QX_"),
+            (Page::SearchQuestRooms, Action::Code, "k7m2qx", "K7M2QX_"),
         ] {
             let mut menu = ModeMenu::new(Vec::new());
             menu.page = page;
