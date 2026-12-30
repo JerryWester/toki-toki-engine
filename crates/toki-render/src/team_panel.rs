@@ -236,8 +236,9 @@ impl TeamPanel {
                 player.put(&format!("{plate}.{text}"), NAME);
                 player.write(&format!("{plate}.{text}.sys_ID"), &name);
             }
+            // Two teams have headings, and one alone (a quest's) needs no name.
             for part in ["plt", "sys_P"] {
-                player.show(&format!("{plate}.{part}"), !has_headings);
+                player.show(&format!("{plate}.{part}"), teams.len() > 2);
             }
             let team = format!("Team {}", team + 1);
             player.write(&format!("{plate}.sys_P.sys_nmb"), &team);

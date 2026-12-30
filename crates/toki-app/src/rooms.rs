@@ -260,7 +260,11 @@ pub fn list_page(
     let rooms = found.map_or(&[][..], |found| &found.rooms);
     let line = |room: &ListedRoom| RoomLine {
         host: room.name.clone(),
-        rules: (room.settings.quest).map_or_else(|| teams_text(room.settings.sizes()), full_title),
+        // The title of a quest is too long for its place, so it is said below.
+        rules: match room.settings.quest {
+            Some(number) => format!("PQ{number}"),
+            None => teams_text(room.settings.sizes()),
+        },
         is_quest: room.settings.quest.is_some(),
         policy: policy(room.settings).to_owned(),
         note: match room.settings.is_unrestricted {
@@ -278,6 +282,16 @@ pub fn list_page(
         selected,
         description: match rooms.get(selected) {
             None => "The list looks for new rooms by itself.".into(),
+            Some(room) if room.settings.quest.is_some() => {
+                let title = room.settings.quest.map(full_title).unwrap_or_default();
+                match room.settings.is_unrestricted {
+                    true => {
+                        format!("{title}. Created characters can have any skill and Super Soul.")
+                    }
+                    false => format!("{title}."),
+                }
+                .into()
+            }
             Some(room) if room.settings.is_unrestricted => {
                 "Enter this room. Created characters in it can have any skill and Super Soul."
                     .into()

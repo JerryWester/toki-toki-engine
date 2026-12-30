@@ -405,7 +405,7 @@ const CREATE_QUEST_ROOM: [Line; 8] = [
 const SEARCH_QUEST_ROOMS: [Line; 6] = [
     line(
         "Quest",
-        "Only list rooms for this quest.",
+        "Only list rooms for one quest, or for all of them.",
         Action::WantedQuest,
     ),
     line(
@@ -756,15 +756,14 @@ impl ModeMenu {
             }),
             Action::Reserved => Value::Choice(settings.reserved.to_string().into()),
             Action::Password => Value::Text(typed(&self.plan().password)),
-            Action::RoomQuest => Value::Choice(
-                settings
-                    .quest
-                    .map_or_else(String::new, quest_list::full_title)
-                    .into(),
-            ),
+            // The titles are too long for the row, so the description has them.
+            Action::RoomQuest => Value::Choice(match settings.quest {
+                Some(number) => format!("PQ{number}").into(),
+                None => "".into(),
+            }),
             Action::Players => Value::Choice(settings.places().to_string().into()),
             Action::WantedQuest => Value::Choice(match self.conditions().sought {
-                Sought::Quest(number) => quest_list::full_title(number).into(),
+                Sought::Quest(number) => format!("PQ{number}").into(),
                 _ => "All".into(),
             }),
             Action::WantedRules => {
@@ -820,13 +819,25 @@ impl ModeMenu {
             value: self.value(line.action),
             is_on: true,
         };
+        let quest = match self.line().action {
+            Action::RoomQuest => self.plan().settings.quest,
+            Action::WantedQuest => match self.conditions().sought {
+                Sought::Quest(number) => Some(number),
+                _ => None,
+            },
+            _ => None,
+        };
         let description = match self.is_typing {
             true => match self.line().action {
                 Action::Address => Of::Player.hint(),
                 Action::Code => Of::Code.hint(),
                 _ => Of::Name.hint(),
+            }
+            .into(),
+            false => match (self.problem, quest) {
+                (None, Some(number)) => format!("{}.", quest_list::full_title(number)).into(),
+                (problem, _) => problem.unwrap_or(self.line().description).into(),
             },
-            false => self.problem.unwrap_or(self.line().description),
         };
         let mut hints = vec![Hint::Confirm];
         if self.page != Page::Modes && !self.is_typing {
@@ -862,7 +873,7 @@ impl ModeMenu {
             first: 0,
             description: match has_quests {
                 true => "".into(),
-                false => description.into(),
+                false => description,
             },
             hints,
             pushed: self.pushed,
@@ -1638,8 +1649,9 @@ mod tests {
         }
         assert_eq!(menu.page, Page::CreateQuestRoom);
         let value = |menu: &ModeMenu, row: usize| menu.options().rows[row].value.clone();
-        let title = "PQ184. The Invincible Duo";
-        assert_eq!(value(&menu, 0), Value::Choice(title.into()));
+        assert_eq!(value(&menu, 0), Value::Choice("PQ184".into()));
+        menu.selected = 0;
+        assert_eq!(menu.options().description, "PQ184. The Invincible Duo.");
         assert_eq!(value(&menu, 1), Value::Choice("3".into()));
         // Two places are kept at first, but a room for two has only one.
         menu.selected = 5;
