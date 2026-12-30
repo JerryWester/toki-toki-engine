@@ -160,6 +160,8 @@ pub struct Renderer {
     hints: Vec<PlacedHint>,
     /// The bars and the pass that draws them, once the game's art is loaded.
     gauges: Option<(Gauges, SpritePass)>,
+    /// Whether the bars have their exact numbers.
+    exact_hud: bool,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
     cut_ins: Option<(CutIns, SpritePass)>,
@@ -464,6 +466,7 @@ impl Renderer {
             menu: None,
             hints: Vec::new(),
             gauges: None,
+            exact_hud: false,
             lock_cursor: None,
             combo_counter: None,
             cut_ins: None,
@@ -608,6 +611,12 @@ impl Renderer {
     pub fn set_gauge_art(&mut self, art: GaugeArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.gauges = Some((Gauges::new(art), pass));
+    }
+
+    /// Whether the bars show their exact numbers. Without the game's art there
+    /// are no bars, and the numbers always show.
+    pub fn set_exact_hud(&mut self, exact: bool) {
+        self.exact_hud = exact;
     }
 
     /// Draws the HUD's text with this font from now on.
@@ -1441,7 +1450,7 @@ impl Renderer {
             let mut text = if let Some((gauges, pass)) = &mut self.gauges {
                 gauges.update(world, player);
                 layers.push((pass, gauges.sprites(size).into()));
-                gauges.text()
+                gauges.text(self.exact_hud)
             } else {
                 hud::battle_text(world, player)
             };

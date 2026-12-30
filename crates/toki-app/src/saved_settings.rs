@@ -13,6 +13,8 @@ const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
 
 /// The name of the matchmaking server's address.
 pub const SERVER: &str = "matchmaking_server";
+/// Whether the bars of the battle HUD have numbers.
+pub const EXACT_HUD: &str = "exact_hud_values";
 
 /// The lines `name = value`, in the order they were first saved. Names that
 /// this version does not know stay, for a newer one that does.
@@ -53,6 +55,11 @@ impl SavedSettings {
         Some(value)
     }
 
+    pub fn exact_hud(&self) -> bool {
+        let is_on = |(name, value): &(String, String)| name == EXACT_HUD && is_yes(value);
+        self.0.iter().any(is_on)
+    }
+
     /// Puts these settings over the given ones. Returns one message per
     /// setting it could not use.
     pub fn apply(&self, controls: &mut ControlSettings, volumes: &mut Volumes) -> Vec<String> {
@@ -64,6 +71,12 @@ impl SavedSettings {
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
                 SERVER => continue,
+                EXACT_HUD => {
+                    if !is_yes(value) && !value.eq_ignore_ascii_case("no") {
+                        errors.push(format!("{name} is `yes` or `no`, not `{value}`"));
+                    }
+                    continue;
+                }
                 _ => {
                     errors.extend(
                         controls
@@ -81,6 +94,10 @@ impl SavedSettings {
         }
         errors
     }
+}
+
+fn is_yes(value: &str) -> bool {
+    value.eq_ignore_ascii_case("yes")
 }
 
 enum Saved {
@@ -196,8 +213,13 @@ mod tests {
     fn read(text: &str) -> (Settings, Vec<String>) {
         let mut controls = ControlSettings::default();
         let mut volumes = Settings::default().volumes(Volumes::default());
-        let errors = SavedSettings::parse(text).apply(&mut controls, &mut volumes);
-        (Settings::new(&controls, volumes), errors)
+        let saved = SavedSettings::parse(text);
+        let errors = saved.apply(&mut controls, &mut volumes);
+        let settings = Settings {
+            exact_hud: saved.exact_hud(),
+            ..Settings::new(&controls, volumes)
+        };
+        (settings, errors)
     }
 
     #[test]
@@ -217,6 +239,7 @@ mod tests {
             effects: 2,
             voices: 3,
             flick_assist: FlickAssist::Off,
+            exact_hud: true,
             bindings,
             ..Settings::default()
         };
@@ -273,9 +296,9 @@ mod tests {
     #[test]
     fn a_damaged_file_costs_only_its_bad_lines() {
         let (settings, errors) = read(
-            "\u{fffd}\0\nmusic_volume = 101%\nvoice_volume\nsfx_volume = 10%\ncamera_speed = 0\n",
+            "\u{fffd}\0\nmusic_volume = 101%\nvoice_volume\nsfx_volume = 10%\ncamera_speed = 0\nexact_hud_values = 1\n",
         );
-        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors.len(), 3, "{errors:?}");
         let expected = Settings {
             effects: 1,
             ..Settings::default()
