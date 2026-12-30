@@ -1505,6 +1505,7 @@ mod tests {
                 lasting_vfx: None,
                 icon: 6,
                 bonus: StatBonus::ZERO,
+                assist: 0.0,
             }],
         }));
         let [mut gauges, mut other] = [(); 2].map(|()| Gauges::new(empty_art()));

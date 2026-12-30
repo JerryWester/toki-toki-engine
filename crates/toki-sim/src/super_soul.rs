@@ -1509,6 +1509,7 @@ mod tests {
             lasting_vfx: Some((0, 71)),
             icon: 6,
             bonus: melee(0.1),
+            assist: 0.0,
         }
     }
 

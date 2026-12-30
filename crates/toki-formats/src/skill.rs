@@ -17,6 +17,7 @@ use crate::bsa::BsaFile;
 use crate::camera::chara_model_code;
 use crate::ean::Ean;
 use crate::msg::MsgFile;
+use crate::soul_text::SkillSort;
 
 pub const CUSTOM_SKILL_PATH: &str = "data/system/custom_skill.cus";
 
@@ -868,6 +869,19 @@ impl SkillNames {
             stages: std::array::from_fn(|stage| get(&format!("BHD_MET_{number:04}_{stage}"))),
             release: get("BHD_MET_RELEASE"),
         })
+    }
+
+    /// The name of the skill of this kind with this number.
+    pub fn of_sort(&self, sort: SkillSort, number: i32) -> Option<&str> {
+        let (file, prefix) = match sort {
+            SkillSort::Super => (0, "spe_skill"),
+            SkillSort::Ultimate => (1, "ult"),
+            SkillSort::Evasive => (2, "avoid_skill"),
+            SkillSort::Awoken => (3, "met_skill"),
+        };
+        let name = self.files[file].as_ref()?;
+        let name = name.get(&format!("{prefix}_{number:04}"))?;
+        (!name.is_empty()).then_some(name)
     }
 
     /// The name of a skill in this slot.

@@ -211,6 +211,7 @@ fn options(kind: Kind, subtitle: &'static str) -> Options {
         palette: None,
         search: None,
         demonstration: None,
+        details: None,
         teams: None,
         online: None,
     }

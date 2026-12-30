@@ -248,6 +248,8 @@ pub struct SoulEffect {
     /// Which picture of `STATES_3` the HUD shows for it.
     pub icon: u32,
     pub bonus: StatBonus,
+    /// How much more the fighter's assists give, as a share.
+    pub assist: f32,
 }
 
 impl SoulEffect {
@@ -314,6 +316,8 @@ fn effect(d: &[u8], o: usize) -> Result<Option<SoulEffect>> {
         lasting_vfx: vfx(0x5C)?,
         icon: if i32_at(d, o + 0x38)? == 1 { 5 } else { 6 },
         bonus: item_bonus(d, o)?,
+        // The six kinds of assists have a value each, all the same.
+        assist: f32_at(d, o + 0xD8)?,
     }))
 }
 

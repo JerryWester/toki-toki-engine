@@ -64,6 +64,7 @@ pub mod result;
 pub mod sds;
 pub mod shader_archive;
 pub mod skill;
+pub mod soul_text;
 pub mod sound_files;
 pub mod spm;
 pub mod stage;

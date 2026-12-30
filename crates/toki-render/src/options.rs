@@ -13,7 +13,7 @@ use std::f32::consts::FRAC_PI_2;
 use toki_formats::ems::{Blend, Sprite};
 use toki_formats::skill::{SkillCost, SkillFacts, SkillType};
 
-use crate::button_text::{Icons, Part, skill_picture};
+use crate::button_text::{Icons, Part, PlacedPart, skill_picture};
 use crate::color_mix::{HSV_ENDS, rgb_of_hsv};
 use crate::hud::{
     Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen,
@@ -547,6 +547,9 @@ pub struct Options {
     pub search: Option<Search>,
     /// The panel with what the selected skill does.
     pub demonstration: Option<Demonstration>,
+    /// What stands in a panel in the same place, without a picture: each line
+    /// begins a new one there.
+    pub details: Option<String>,
     /// How many fight in each team, for the window beside [`Kind::Teams`].
     pub teams: Option<Vec<usize>>,
     /// What there is of an online room.
@@ -615,36 +618,10 @@ impl Demonstration {
         size: (u32, u32),
         width: impl Fn(&str, f32) -> f32,
     ) -> Vec<Sprite> {
-        let mut sprites = Vec::new();
-        if buttons.is_some() {
-            // The picture lets through what is behind it.
-            sprites.extend(cut_box(DEMONSTRATION, 0.0, DEMONSTRATION_SHADE, SIDE, size));
-            let [left, top, right, bottom] = grown(DEMONSTRATION, [DETAILS_EDGE; 2]);
-            let columns = stretched(left, right - left, DETAILS_SIZE, DETAILS_STRETCH);
-            let rows = stretched(top, bottom - top, DETAILS_SIZE, DETAILS_STRETCH);
-            sprites.extend(picture(DETAILS, &columns, &rows, SIDE, size));
-        } else {
-            let border = grown(DEMONSTRATION, [BORDER; 2]);
-            sprites.extend(cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], SIDE, size));
-            let color = DEMONSTRATION_COLOR;
-            sprites.extend(cut_box(DEMONSTRATION, PANEL_CUT, color, SIDE, size));
-        }
+        let mut sprites = details_window(DEMONSTRATION, buttons.is_some(), size);
         sprites.extend(rounded_picture(display, size));
         sprites.extend(outline(size));
-        let field = [DEMONSTRATION_FIELD_COLOR; 2];
-        sprites.extend(cut_box(DEMONSTRATION_FIELD, 0.0, field, SIDE, size));
-        let [left, top, right, bottom] = DEMONSTRATION_FIELD;
-        let [far_left, far_top, far_right, far_bottom] =
-            grown(DEMONSTRATION_FIELD, [DEMONSTRATION_FIELD_EDGE; 2]);
-        for edge in [
-            [far_left, far_top, far_right, top],
-            [far_left, bottom, far_right, far_bottom],
-            [far_left, top, left, bottom],
-            [right, top, far_right, bottom],
-        ] {
-            let color = [DEMONSTRATION_FIELD_EDGE_COLOR; 2];
-            sprites.extend(cut_box(edge, 0.0, color, SIDE, size));
-        }
+        sprites.extend(details_field(DEMONSTRATION_FIELD, size));
         if self.cost(width).is_some() {
             let (middle, y) = (COST_PLATE, DEMONSTRATION_NAME);
             if buttons.is_some() {
@@ -705,27 +682,113 @@ impl Demonstration {
         size: (u32, u32),
         width: impl Fn(&str, f32) -> f32,
     ) -> (Vec<Sprite>, Vec<HudText>) {
-        let [across, down] = DEMONSTRATION_FIELD_INSET;
-        let [start, top, end, bottom] = grown(DEMONSTRATION_FIELD, [-across, -down]);
-        let broken = DEMONSTRATION_TEXT_SIZES.map(|letters| {
+        Broken::new(&self.description, icons, width).placed(DEMONSTRATION_FIELD, size)
+    }
+}
+
+/// The panel of [`Options::details`]. It grows upwards if the text has no room
+/// in it at the smallest size.
+pub(crate) fn details(
+    text: &str,
+    has_art: bool,
+    icons: &Icons,
+    size: (u32, u32),
+    width: impl Fn(&str, f32) -> f32,
+) -> (Vec<Sprite>, Vec<HudText>) {
+    let broken = Broken::new(text, icons, width);
+    let mut field = DEMONSTRATION_FIELD;
+    let more = broken.height() - (field[3] - field[1]);
+    field[1] -= more.max(0.0);
+    let mut window = DEMONSTRATION;
+    // As much above the field as below it.
+    window[1] = field[1] - (window[3] - field[3]);
+    let mut sprites = details_window(window, has_art, size);
+    sprites.extend(details_field(field, size));
+    let (pictures, text) = broken.placed(field, size);
+    sprites.extend(pictures);
+    (sprites, text)
+}
+
+/// The game's window for the details of an item, or a plain one.
+fn details_window(window: Rect, has_art: bool, size: (u32, u32)) -> Vec<Sprite> {
+    if !has_art {
+        let border = grown(window, [BORDER; 2]);
+        let mut sprites = cut_box(border, PANEL_CUT, [BORDER_COLOR; 2], SIDE, size).to_vec();
+        sprites.extend(cut_box(window, PANEL_CUT, DEMONSTRATION_COLOR, SIDE, size));
+        return sprites;
+    }
+    // The picture lets through what is behind it.
+    let mut sprites = cut_box(window, 0.0, DEMONSTRATION_SHADE, SIDE, size).to_vec();
+    let [left, top, right, bottom] = grown(window, [DETAILS_EDGE; 2]);
+    let columns = stretched(left, right - left, DETAILS_SIZE, DETAILS_STRETCH);
+    let rows = stretched(top, bottom - top, DETAILS_SIZE, DETAILS_STRETCH);
+    sprites.extend(picture(DETAILS, &columns, &rows, SIDE, size));
+    sprites
+}
+
+/// The dark field for the text in that window.
+fn details_field(field: Rect, size: (u32, u32)) -> Vec<Sprite> {
+    let color = [DEMONSTRATION_FIELD_COLOR; 2];
+    let mut sprites = cut_box(field, 0.0, color, SIDE, size).to_vec();
+    let [left, top, right, bottom] = field;
+    let [far_left, far_top, far_right, far_bottom] = grown(field, [DEMONSTRATION_FIELD_EDGE; 2]);
+    for edge in [
+        [far_left, far_top, far_right, top],
+        [far_left, bottom, far_right, far_bottom],
+        [far_left, top, left, bottom],
+        [right, top, far_right, bottom],
+    ] {
+        let color = [DEMONSTRATION_FIELD_EDGE_COLOR; 2];
+        sprites.extend(cut_box(edge, 0.0, color, SIDE, size));
+    }
+    sprites
+}
+
+/// A text in lines that are as wide as [`DEMONSTRATION_FIELD`], in the largest
+/// size that also has room from top to bottom, or else in the smallest.
+struct Broken {
+    letters: f32,
+    lines: Vec<Vec<PlacedPart>>,
+}
+
+impl Broken {
+    fn new(text: &str, icons: &Icons, width: impl Fn(&str, f32) -> f32) -> Self {
+        let [left, top, right, bottom] = DEMONSTRATION_FIELD;
+        let room = right - left - 2.0 * DEMONSTRATION_FIELD_INSET[0];
+        let mut sizes = DEMONSTRATION_TEXT_SIZES.map(|letters| {
             let icon = letters * DEMONSTRATION_ICON;
-            let room = end - start;
-            let lines = icons.lines(&self.description, room, icon, |t| width(t, letters));
-            (letters, icon, letters * DEMONSTRATION_LINE, lines)
+            let lines = icons.lines(text, room, icon, |t| width(t, letters));
+            Self { letters, lines }
         });
-        let fits =
-            |(.., step, lines): &(f32, f32, f32, Vec<_>)| lines.len() as f32 * step <= bottom - top;
-        let found = broken.iter().position(fits).unwrap_or(broken.len() - 1);
-        let (letters, icon, step, lines) = &broken[found];
-        let (letters, icon) = (*letters, *icon);
+        let fits = |broken: &Self| broken.height() <= bottom - top;
+        let found = sizes.iter().position(fits).unwrap_or(sizes.len() - 1);
+        Self {
+            letters: sizes[found].letters,
+            lines: std::mem::take(&mut sizes[found].lines),
+        }
+    }
+
+    fn step(&self) -> f32 {
+        self.letters * DEMONSTRATION_LINE
+    }
+
+    /// Of a field with the text in it.
+    fn height(&self) -> f32 {
+        self.lines.len() as f32 * self.step() + 2.0 * DEMONSTRATION_FIELD_INSET[1]
+    }
+
+    fn placed(&self, field: Rect, size: (u32, u32)) -> (Vec<Sprite>, Vec<HudText>) {
+        let [across, down] = DEMONSTRATION_FIELD_INSET;
+        let [start, top, ..] = grown(field, [-across, -down]);
+        let icon = self.letters * DEMONSTRATION_ICON;
         let (mut sprites, mut text) = (Vec::new(), Vec::new());
-        for (i, parts) in lines.iter().enumerate() {
-            let y = top + (i as f32 + 0.5) * step;
+        for (i, parts) in self.lines.iter().enumerate() {
+            let y = top + (i as f32 + 0.5) * self.step();
             for part in parts {
                 let [left, right] = [part.left, part.right].map(|x| start + x);
                 match &part.part {
                     Part::Text(words) => {
-                        text.push(line(words, [left, y], Align::Left, letters, WHITE));
+                        text.push(line(words, [left, y], Align::Left, self.letters, WHITE));
                     }
                     Part::Icon(texture) => {
                         let columns = [(left, 0.0), (right, 1.0)];
@@ -2114,6 +2177,7 @@ mod tests {
             palette: None,
             search: None,
             demonstration: None,
+            details: None,
             teams: None,
             online: None,
         }

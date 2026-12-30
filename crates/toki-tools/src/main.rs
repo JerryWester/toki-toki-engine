@@ -27,7 +27,7 @@
 //! toki-cpk hitboxes <CODE>...   (TOKI_BODY=0..11 for a race)
 //! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
 //! toki-cpk holds [WORD [distance]]
-//! toki-cpk souls [NUMBER]
+//! toki-cpk souls [NUMBER | texts]
 //! toki-cpk shots [CODE [costume]]
 //! toki-cpk stats [level] <CODE>...
 //! toki-cpk functions <CODE | path.bac>...
@@ -65,6 +65,7 @@ use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, BattleSetting, CharaStats, FIGHTER_LEVEL, LEVEL_PARAM_PATH,
     SUPER_SOUL_PATH, chara_stats, costumes, unlisted_stats,
 };
+use toki_formats::costume_item::ItemHead;
 use toki_formats::cpk::CpkReader;
 use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
 use toki_formats::emb::{Emb, Emm};
@@ -76,6 +77,7 @@ use toki_formats::skill::{
     AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, FormSkillSet, OtherSkills, SLOT_COUNT,
     SkillAsset, SkillChanges, SkillDef, SkillNames, SkillOwner, skill_changes,
 };
+use toki_formats::soul_text::describe;
 use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
 use toki_sim::{BacSet, BcmSet, Body, FormChara};
@@ -756,6 +758,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("skills") => report_skills(&mut cpk, &cpk_path, &args[1..])?,
         Some("holds") => report_holds(&mut cpk, &cpk_path, &args[1..])?,
         Some("souls") => match args.get(1) {
+            Some(word) if word == "texts" => report_soul_texts(&mut cpk, &cpk_path)?,
             Some(number) => {
                 let idb = cpk.read(SUPER_SOUL_PATH)?;
                 let soul = SuperSoul::parse(&idb, number.parse()?, |_| None)?;
@@ -2256,6 +2259,36 @@ fn report_souls(
             .map(|e| format!("type {} on condition {}", e.kind, e.condition))
             .collect();
         println!("{number:4} {}  {}", soul.name, missing.join(", "));
+    }
+    Ok(())
+}
+
+/// Lists what the game says about each Super Soul and what its effects say, to
+/// compare them.
+fn report_soul_texts(
+    cpk: &mut CpkReader<BufReader<File>>,
+    cpk_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let idb = cpk.read(SUPER_SOUL_PATH)?;
+    let skills = skill_names(cpk_path)?;
+    let texts = std::path::Path::new(cpk_path).with_file_name("data1.cpk");
+    let mut texts = CpkReader::open(BufReader::new(File::open(texts)?))?;
+    let names = MsgFile::parse(&texts.read("data/msg/proper_noun_talisman_name_en.msg")?)?;
+    let infos = MsgFile::parse(&texts.read("data/msg/proper_noun_talisman_info_en.msg")?)?;
+    for item in ItemHead::parse_all(&idb)? {
+        let name = |text: u16| Some(names.get(&format!("talisman_{text:03}"))?.to_owned());
+        let Some(soul) = SuperSoul::parse(&idb, item.id, name)? else {
+            continue;
+        };
+        println!("{} {}", soul.id, soul.name);
+        let info = infos.get(&format!("talisman_eff_{:03}", item.info));
+        let own = describe(&soul, &|sort, number| {
+            skills.of_sort(sort, number).map(str::to_owned)
+        });
+        for (whose, text) in [("game", info), ("own", own.as_deref())] {
+            let lines = text.unwrap_or("none").lines();
+            lines.for_each(|line| println!("  {whose:4} {line}"));
+        }
     }
     Ok(())
 }

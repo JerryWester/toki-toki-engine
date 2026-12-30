@@ -1034,6 +1034,7 @@ mod tests {
                 lasting_vfx: None,
                 icon: 0,
                 bonus: StatBonus::ZERO,
+                assist: 0.0,
             });
             let effects: Vec<_> = effects.collect();
             assert!(effects.iter().all(crate::super_soul::supports));
@@ -1209,6 +1210,7 @@ mod tests {
             lasting_vfx: None,
             icon: 0,
             bonus: StatBonus::ZERO,
+            assist: 0.0,
         };
         assert!(crate::super_soul::supports(&effect));
         w.fighters[1].set_super_soul(Arc::new(SuperSoul {

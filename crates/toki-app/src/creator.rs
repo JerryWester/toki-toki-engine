@@ -624,6 +624,19 @@ impl Creator {
         (pick.value != NONE).then_some((slot, demonstration))
     }
 
+    /// The Super Soul that is selected, in the list or on the page.
+    fn soul(&self) -> Option<i32> {
+        let open = self.open.as_ref()?;
+        let (what, id) = match &open.list {
+            Some(list) => (list.what, list.picked()?.value),
+            None => {
+                let what = self.what(open);
+                (what, Self::now(open, what))
+            }
+        };
+        (what == What::SuperSoul && id != NONE).then_some(id)
+    }
+
     /// Whether the camera shows the face from near.
     pub fn is_on_face(&self) -> bool {
         self.open.as_ref().is_some_and(|open| match &open.list {
@@ -1054,6 +1067,7 @@ impl Creator {
             palette: None,
             search: None,
             demonstration: self.skill().map(|(_, demonstration)| demonstration),
+            details: self.soul().map(|id| self.catalog.describe_soul(id)),
             teams: None,
             online: None,
         };
@@ -1081,15 +1095,12 @@ impl Creator {
             };
         };
         if let Some(list) = open.list.as_ref().filter(|list| !list.is_palette()) {
-            let is_skill = matches!(list.what, What::Skill(_));
-            let info = match list.picked() {
+            let info: Name = match list.picked() {
                 _ if list.is_searching && !list.found.is_empty() => SEARCHING.into(),
                 None => NO_MATCH.into(),
-                // The panel beside the list says what a skill does.
-                Some(picked) if picked.info.is_empty() || is_skill => {
-                    Name::from(list.what.description())
-                }
-                Some(picked) => picked.info.clone().into(),
+                // The panel beside the list says what a skill or a Super Soul
+                // does.
+                Some(_) => list.what.description().into(),
             };
             let before = Self::get(&list.before.0, list.before.1, list.what);
             let rows = list.found.iter().map(|i| {
@@ -1154,7 +1165,7 @@ impl Creator {
                 (_, Some(typed), _) if typed.what == What::Name => TYPING.into(),
                 (_, Some(_), _) => TYPING_POINTS.into(),
                 (.., Some(problem)) => problem.into(),
-                _ => self.explain(open, what),
+                _ => what.description().into(),
             },
             hints,
             palette,
@@ -1207,20 +1218,6 @@ impl Creator {
         let is_shown = matches!(TABS[open.tab], Tab::Attributes | Tab::Equipment);
         let preset = &open.character.presets[open.preset];
         is_shown.then(|| self.catalog.chart(&open.character, preset))?
-    }
-
-    /// The line under the page: what a skill or a Super Soul does, or what the
-    /// row is for.
-    fn explain(&self, open: &Open, what: What) -> Name {
-        if what == What::SuperSoul {
-            let now = Self::now(open, what);
-            let picks = self.picks(open, what);
-            let picked = picks.into_iter().find(|pick| pick.value == now);
-            if let Some(pick) = picked.filter(|pick| !pick.info.is_empty()) {
-                return pick.info.into();
-            }
-        }
-        what.description().into()
     }
 
     pub fn view(&self) -> MenuPage {
@@ -2462,6 +2459,26 @@ mod tests {
         c.select_row(row);
         c.press(Press::Confirm);
         c
+    }
+
+    #[test]
+    fn the_highlighted_super_soul_is_described() {
+        let mut c = souls();
+        // "---" is selected at first.
+        assert_eq!(c.page().details, None);
+        c.press_key(KeyCode::ArrowDown, false, None);
+        c.press_key(KeyCode::ArrowDown, false, None);
+        let details = "Somebody's Super Soul\n[Always]\nBoosts normal attacks. (5%)";
+        assert_eq!(c.page().details.as_deref(), Some(details));
+        c.press_key(KeyCode::ArrowDown, false, None);
+        assert_ne!(c.page().details.as_deref(), Some(details));
+        // Also for the row on the page.
+        c.press_key(KeyCode::ArrowUp, false, None);
+        c.press(Press::Confirm);
+        assert!(c.list().is_none());
+        assert_eq!(c.page().details.as_deref(), Some(details));
+        c.turn_page(1);
+        assert_eq!(c.page().details, None);
     }
 
     #[test]
