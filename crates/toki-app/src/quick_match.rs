@@ -4,6 +4,9 @@
 //!
 //! The direct connection is the same without a server: its opponent is whoever
 //! comes from the address that the player typed.
+//!
+//! The battles of rooms are in [`crate::room_visit`]. For the rest of the app,
+//! both are an [`OnlineGame`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,26 +14,32 @@ use std::time::{Duration, Instant};
 use toki_formats::character_rules::{Breach, CharacterRules};
 use toki_formats::excac::Character;
 use toki_formats::skill::OtherSkills;
-use toki_net::{Agreed, Chosen, Connection, ConnectionTransport, Mismatch, Search, Status};
+use toki_net::{
+    Agreed, Chosen, Connection, ConnectionTransport, Found, MatchSetup, Mismatch, Search,
+    SessionConfig, Status,
+};
 use toki_render::menu::{Hint, Page, Window};
 use toki_render::options::Dialog;
+use toki_sim::Homebrew;
 
-use crate::online::OnlineSettings;
+use crate::controls::ControlSettings;
+use crate::online::{Online, OnlineSettings};
+use crate::room_visit::RoomVisit;
 use crate::select::{Fighter, Match};
 
 /// How long a player waits for the other one to want a rematch too (Jerry).
 const REMATCH_WITHIN: Duration = Duration::from_secs(15);
 
-const NOT_OPENED: &str = "This computer can't open a network connection.";
+pub const NOT_OPENED: &str = "This computer can't open a network connection.";
 const LEFT: &str = "The other player left.";
-const NOT_LOADED: &str = "The battle could not be loaded.";
+pub const NOT_LOADED: &str = "The battle could not be loaded.";
 const NO_REMATCH: &str = "The other player does not want a rematch.";
 const NO_ANSWER: &str = "The other player did not answer.";
-const THEIRS_NOT_ALLOWED: &str =
+pub const THEIRS_NOT_ALLOWED: &str =
     "The other player's character has something\nthat the game does not allow.";
 
 /// Why a player can't go online with a character.
-fn not_allowed(breach: Breach) -> &'static str {
+pub fn not_allowed(breach: Breach) -> &'static str {
     match breach {
         Breach::Points => {
             "This character has more attribute points\nthan the game allows. Change them to play online."
@@ -50,14 +59,17 @@ fn not_allowed(breach: Breach) -> &'static str {
 /// What the app has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Load the battle that both agreed on: the stage, and the fighters in the
-    /// order of the players.
-    Start(String, Vec<Fighter>),
+    /// Load the battle that all agreed on. The fighters are in the order of the
+    /// players, and this player has the one with this number.
+    Start(Match, usize),
     /// Back to the character select.
     Select,
-    /// The other player left in the middle of a match. Repeated until
-    /// [`QuickMatch::leave`].
+    /// The match can't go on, because the other player left. Repeated until
+    /// [`OnlineGame::leave`].
     Left,
+    /// To the room, or back to where the player came from if there is none any
+    /// more ([`OnlineGame::is_closed`]).
+    Lobby,
 }
 
 enum Phase {
@@ -92,12 +104,12 @@ pub struct QuickMatch {
     notice: Option<&'static str>,
 }
 
-fn random_number() -> u32 {
+pub fn random_number() -> u32 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(Instant::now()) as u32
 }
 
-fn chosen(battle: &Match) -> Chosen {
+pub fn chosen(battle: &Match) -> Chosen {
     let fighter = &battle.fighters[0];
     Chosen {
         character: fighter.code.clone(),
@@ -112,11 +124,17 @@ fn chosen(battle: &Match) -> Chosen {
     }
 }
 
-/// The fighters of both players, in their order. Both machines make both out of
-/// what was sent, also their own, so they get the same. `None` if one of them is
+/// The fighters of all players, in their order. Every machine makes all of what
+/// was sent, also its own, so they get the same. `None` if one of them is
 /// a created character that nobody can have, or has skills or a Super Soul that
 /// its costume does not come with.
-fn fighters(agreed: &Agreed, rules: Option<&CharacterRules>) -> Option<Vec<Fighter>> {
+///
+/// With `is_unrestricted`, created characters can have those of the cast.
+pub fn fighters(
+    all: &[Chosen],
+    rules: Option<&CharacterRules>,
+    is_unrestricted: bool,
+) -> Vec<Option<Fighter>> {
     let fighter = |chosen: &Chosen| {
         let Some(packet) = &chosen.created else {
             let fighter = Fighter {
@@ -139,7 +157,12 @@ fn fighters(agreed: &Agreed, rules: Option<&CharacterRules>) -> Option<Vec<Fight
         };
         let preset = chosen.preset as usize;
         let character = Character::from_packet(packet, preset);
-        let checked = character.map(|c| (rules.map(|rules| rules.check(&c, preset)), c));
+        let checked = character.map(|c| {
+            (
+                rules.map(|rules| rules.check(&c, preset, is_unrestricted)),
+                c,
+            )
+        });
         match checked {
             Some((Some(Ok(())), character)) => Some(Fighter::created(Arc::new(character), preset)),
             refused => {
@@ -149,10 +172,10 @@ fn fighters(agreed: &Agreed, rules: Option<&CharacterRules>) -> Option<Vec<Fight
             }
         }
     };
-    agreed.chosen.iter().map(fighter).collect()
+    all.iter().map(fighter).collect()
 }
 
-fn waiting_text(status: Status) -> &'static str {
+pub fn waiting_text(status: Status) -> &'static str {
     match status {
         Status::Asking => "Contacting the matchmaking server.",
         Status::Waiting => "Searching for an opponent.",
@@ -165,7 +188,18 @@ fn waiting_text(status: Status) -> &'static str {
             "The matchmaking server can't be found.\nIts address is in the options, under Online Settings."
         }
         Status::Outdated => "The matchmaking server has another version than this game.",
+        // A quick match knows no rooms.
+        Status::RoomGone | Status::RoomFull | Status::RoomBusy | Status::HostUnreachable => {
+            NO_ANSWER
+        }
     }
+}
+
+/// Stands for this version of the engine and, with `data`, the game files. Only
+/// the same can play together.
+pub fn build(data: u64) -> u64 {
+    let source = env!("TOKI_SOURCE_CHECKSUM").parse().unwrap_or(0);
+    toki_net::build_number(&[source, data])
 }
 
 /// While a player waits for somebody whose address is known.
@@ -180,6 +214,18 @@ fn agreeing_text(connection: &Connection) -> &'static str {
         None if connection.is_met() => "Connected.\nWaiting for the other player to choose.",
         None => "Waiting for the other player to connect.",
     }
+}
+
+/// A window that the player has to read.
+pub fn notice(text: &'static str) -> Page {
+    Page::Window(Window {
+        dialog: Dialog {
+            text,
+            answer: None,
+            is_waiting: false,
+        },
+        hints: vec![Hint::Confirm],
+    })
 }
 
 /// A window that waits, which the player can close with `hint`.
@@ -206,11 +252,10 @@ impl QuickMatch {
     }
 
     fn over(way: Way, data: u64, rules: Option<Arc<CharacterRules>>) -> Self {
-        let source = env!("TOKI_SOURCE_CHECKSUM").parse().unwrap_or(0);
         Self {
             way,
             rules,
-            build: toki_net::build_number(&[source, data]),
+            build: build(data),
             phase: Phase::Choosing(None),
             notice: None,
         }
@@ -223,10 +268,22 @@ impl QuickMatch {
         }
     }
 
-    /// Whether the two know each other, and may play by other rules than the
-    /// game's.
-    pub fn is_direct(&self) -> bool {
-        matches!(self.way, Way::Direct(_))
+    /// The online half of the match that is on, once it has loaded.
+    fn online(&self, controls: &ControlSettings) -> Option<Online> {
+        let (agreed, player, transport) = self.current()?;
+        let mut controls = controls.for_match();
+        if !matches!(self.way, Way::Direct(_)) {
+            // Among strangers, everybody plays by the rules of the game.
+            controls.homebrew = Homebrew::default();
+        }
+        let setup = MatchSetup {
+            player,
+            stage: agreed.stage().to_owned(),
+            controls,
+            seed_share: agreed.chosen[player].seed_share,
+        };
+        let delay = SessionConfig::default().input_delay;
+        Some(Online::over(transport, setup, delay))
     }
 
     /// What keeps this player's own character out. The other side would refuse
@@ -235,7 +292,7 @@ impl QuickMatch {
         let fighter = battle.fighters.first()?;
         let character = fighter.created.as_ref()?;
         let rules = self.rules.as_ref()?;
-        rules.check(character, fighter.preset as usize).err()
+        rules.check(character, fighter.preset as usize, false).err()
     }
 
     /// The player chose a character and a stage.
@@ -285,7 +342,7 @@ impl QuickMatch {
                     (Phase::Choosing(None), None)
                 }
             },
-            Phase::Searching(mut search, battle) => match search.update() {
+            Phase::Searching(mut search, battle) => match search.update().map(Found::connect) {
                 Some(mut connection) => {
                     connection.choose(chosen(&battle));
                     (Phase::Agreeing(connection, battle), None)
@@ -295,7 +352,10 @@ impl QuickMatch {
             Phase::Agreeing(mut connection, battle) => {
                 let is_there = connection.update();
                 let agreed = connection.agreed();
-                let agreed = agreed.map(|a| (fighters(&a, self.rules.as_deref()), a));
+                let agreed = agreed.map(|a| {
+                    let all = fighters(&a.chosen, self.rules.as_deref(), false);
+                    (all.into_iter().collect::<Option<Vec<_>>>(), a)
+                });
                 match agreed {
                     // Whoever finds that out first leaves, so this comes first.
                     Some((None, _)) => {
@@ -303,7 +363,13 @@ impl QuickMatch {
                         (Phase::Choosing(None), None)
                     }
                     Some((Some(fighters), agreed)) if is_there => {
-                        let event = Event::Start(agreed.stage().to_owned(), fighters);
+                        let battle = Match {
+                            teams: vec![1; fighters.len()],
+                            fighters,
+                            stage: agreed.stage().to_owned(),
+                            music: None,
+                        };
+                        let event = Event::Start(battle, connection.player());
                         (Phase::Playing(connection, agreed), Some(event))
                     }
                     _ if is_there => (Phase::Agreeing(connection, battle), None),
@@ -348,6 +414,7 @@ impl QuickMatch {
         }
     }
 
+    /// Whether there is somebody for a rematch.
     pub fn can_rematch(&self) -> bool {
         matches!(self.phase, Phase::Playing(..))
     }
@@ -371,33 +438,29 @@ impl QuickMatch {
 
     /// The session noticed that nothing comes from the other player any more.
     pub fn note_silence(&mut self) {
-        if matches!(self.phase, Phase::Playing(..)) {
-            self.phase = Phase::Alone;
-        }
+        self.phase = match std::mem::replace(&mut self.phase, Phase::Choosing(None)) {
+            Phase::Playing(..) => Phase::Alone,
+            phase => phase,
+        };
     }
 
     /// The match ended early, and the player is to know why.
-    pub fn leave_because_alone(&mut self) {
+    pub fn leave_because_alone(&mut self) -> Event {
         self.leave();
         self.notice = Some(LEFT);
+        Event::Select
     }
 
-    pub fn leave_because_not_loaded(&mut self) {
+    pub fn leave_because_not_loaded(&mut self) -> Event {
         self.leave();
         self.notice = Some(NOT_LOADED);
+        Event::Select
     }
 
     /// The window over everything else, which has the controls then.
     pub fn window(&self) -> Option<Page> {
         if let Some(text) = self.notice {
-            return Some(Page::Window(Window {
-                dialog: Dialog {
-                    text,
-                    answer: None,
-                    is_waiting: false,
-                },
-                hints: vec![Hint::Confirm],
-            }));
+            return Some(notice(text));
         }
         let text = match &self.phase {
             Phase::Searching(search, _) => waiting_text(search.status()),
@@ -421,6 +484,121 @@ impl QuickMatch {
         let was_over = matches!(self.phase, Phase::Rematch(..));
         self.leave();
         was_over.then_some(Event::Select)
+    }
+}
+
+/// What the player is in online: a quick match or a direct connection, or a room.
+pub enum OnlineGame {
+    Quick(Box<QuickMatch>),
+    Room(Box<RoomVisit>),
+}
+
+/// The same for both.
+macro_rules! with_game {
+    ($game:expr, $g:ident => $do:expr) => {
+        match $game {
+            OnlineGame::Quick($g) => $do,
+            OnlineGame::Room($g) => $do,
+        }
+    };
+}
+
+impl OnlineGame {
+    pub fn room(&self) -> Option<&RoomVisit> {
+        match self {
+            Self::Room(room) => Some(room),
+            Self::Quick(_) => None,
+        }
+    }
+
+    pub fn room_mut(&mut self) -> Option<&mut RoomVisit> {
+        match self {
+            Self::Room(room) => Some(room),
+            Self::Quick(_) => None,
+        }
+    }
+
+    /// Whether this is over, and the player knows why.
+    pub fn is_closed(&self) -> bool {
+        self.room().is_some_and(RoomVisit::is_closed)
+    }
+
+    /// The next search asks the server at this address.
+    pub fn set_server(&mut self, server: &str) {
+        if let Self::Quick(quick) = self {
+            quick.set_server(server);
+        }
+    }
+
+    /// The online half of the battle that was agreed on, once it has loaded.
+    pub fn online(&self, controls: &ControlSettings) -> Option<Online> {
+        with_game!(self, game => game.online(controls))
+    }
+
+    /// The player chose a character, and a stage if there was a choice.
+    pub fn choose(&mut self, battle: Match) {
+        with_game!(self, game => game.choose(battle));
+    }
+
+    /// Call every frame, with the battle if one is on.
+    pub fn update(&mut self, online: Option<&mut Online>) -> Option<Event> {
+        match self {
+            Self::Quick(quick) => {
+                if online.is_some_and(|online| online.is_alone()) {
+                    quick.note_silence();
+                }
+                quick.update()
+            }
+            Self::Room(room) => room.update(online),
+        }
+    }
+
+    /// Whether there is somebody for a rematch, or a room to go back to.
+    pub fn can_rematch(&self) -> bool {
+        match self {
+            Self::Quick(quick) => quick.can_rematch(),
+            Self::Room(_) => true,
+        }
+    }
+
+    /// The player wants another battle. In a room, they go back there first.
+    pub fn ask_for_rematch(&mut self) -> Option<Event> {
+        match self {
+            Self::Quick(quick) => {
+                quick.ask_for_rematch();
+                None
+            }
+            Self::Room(room) => Some(room.go_back()),
+        }
+    }
+
+    /// Leaves the others, and the room.
+    pub fn leave(&mut self) {
+        with_game!(self, game => game.leave());
+    }
+
+    /// The match ended early, and the player is to know why.
+    pub fn leave_because_alone(&mut self) -> Event {
+        with_game!(self, game => game.leave_because_alone())
+    }
+
+    pub fn leave_because_not_loaded(&mut self) -> Event {
+        with_game!(self, game => game.leave_because_not_loaded())
+    }
+
+    /// The window over everything else, which has the controls then.
+    pub fn window(&self) -> Option<Page> {
+        with_game!(self, game => game.window())
+    }
+
+    /// Whether that window is only there to be read.
+    pub fn is_notice(&self) -> bool {
+        with_game!(self, game => game.is_notice())
+    }
+
+    /// Closes the window. Giving up on the others ends the connection.
+    pub fn close_window(&mut self) -> Option<Event> {
+        with_game!(self, game => game.close_window())
     }
 }
 
@@ -461,7 +639,9 @@ mod tests {
         run(games, |_, events| {
             for (agreed, event) in agreed.iter_mut().zip(events) {
                 match event {
-                    Some(Event::Start(now, fighters)) => *agreed = Some((now, fighters)),
+                    Some(Event::Start(battle, _)) => {
+                        *agreed = Some((battle.stage, battle.fighters));
+                    }
                     None => {}
                     other => panic!("{other:?}"),
                 }
@@ -527,11 +707,10 @@ mod tests {
     #[ignore = "needs the game files"]
     fn a_match_with_the_real_files() {
         use crate::controls::ControlMode;
-        use crate::online::Online;
         use crate::replay::{ReplayMode, View};
         use crate::{set_up_battle, stage_loader};
         use std::path::Path;
-        use toki_net::{Controls, MatchSetup};
+        use toki_net::Controls;
         use toki_sim::scenario::ScriptedInputs;
         use toki_sim::{BattleWorld, CameraSystem, Simulation};
 
@@ -570,7 +749,7 @@ mod tests {
                 .unwrap_or(Fighter::new(name, 0));
             if name.ends_with(".excac") {
                 let character = Character::parse(&std::fs::read(name).unwrap()).unwrap();
-                let character = Arc::new(catalog.allowed(&character));
+                let character = Arc::new(catalog.allowed(&character, false));
                 battle.fighters[0] = Fighter::created(character, 0);
             }
             game.choose(battle);
@@ -618,9 +797,9 @@ mod tests {
                         let input = script.get(*ticks).map(|t| t[*player]).unwrap_or_default();
                         let stepped = online.advance(world, input);
                         *ticks += usize::from(stepped);
-                        if let Some(session) = online.session().filter(|_| *player == 0) {
+                        if let Some(finals) = online.finals().filter(|_| *player == 0) {
                             let look = stepped.then(Default::default);
-                            recording.record_online(session, &fighters, world, look);
+                            recording.record_online(finals, &fighters, world, look);
                         }
                     }
                 }

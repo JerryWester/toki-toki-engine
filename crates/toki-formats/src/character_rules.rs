@@ -5,7 +5,7 @@
 //! for downloadable content that somebody owns: nobody can tell what the other
 //! player owns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::avatar::{BUILDS, HEIGHTS, Race, VOICE_COUNT};
 use crate::camera::chara_model_spec;
@@ -66,6 +66,10 @@ pub struct CharacterRules {
     /// The races ([`Race::skill_bit`]) that can have a skill, by slot and id.
     skills: [HashMap<i16, u32>; SLOT_COUNT],
     super_souls: Vec<u16>,
+    /// The skills for each slot and the Super Souls that there are at all, also
+    /// those that only the cast has.
+    any_skills: [HashSet<i16>; SLOT_COUNT],
+    any_souls: HashSet<u16>,
     /// The races ([`Race::item_bit`]) that can wear an item, by kind and id.
     clothes: [HashMap<i32, u32>; ACCESSORIES + 1],
     /// Those of the cast, with `char_model_spec.cms` and
@@ -100,7 +104,13 @@ impl CharacterRules {
             }
         };
         let souls = super_souls.iter().filter(|item| is_super_soul(item, &all));
+        let any_of_slot = |slot| {
+            let ids = skills.skills.iter().flatten().map(|skill| skill.id);
+            ids.filter(|&id| skills.skill(slot, id).is_some()).collect()
+        };
         Self {
+            any_skills: std::array::from_fn(any_of_slot),
+            any_souls: super_souls.iter().map(|item| item.id).collect(),
             skills: std::array::from_fn(of_slot),
             super_souls: souls.map(|item| item.id).collect(),
             clothes: std::array::from_fn(|kind| {
@@ -147,12 +157,30 @@ impl CharacterRules {
             && (soul.is_none() || is_own_soul())
     }
 
+    /// Whether there is such a Super Soul, for characters without restrictions.
+    pub fn is_any_soul(&self, id: u16) -> bool {
+        self.any_souls.contains(&id)
+    }
+
+    /// The same for a skill in this slot.
+    pub fn is_any_skill(&self, slot: usize, id: i16) -> bool {
+        self.any_skills[slot].contains(&id)
+    }
+
     /// Whether the character, in the clothes and with the skills of that preset,
     /// is one that everybody could have made.
     ///
     /// Parts and colours are not looked at. They change nothing but the looks,
     /// and characters that came from the first game have other ones.
-    pub fn check(&self, character: &Character, preset: usize) -> Result<(), Breach> {
+    ///
+    /// With `is_unrestricted`, it can have every Super Soul and every skill that
+    /// fits the slot, also those of the cast and of other races.
+    pub fn check(
+        &self,
+        character: &Character,
+        preset: usize,
+        is_unrestricted: bool,
+    ) -> Result<(), Breach> {
         let Some(preset) = character.presets.get(preset) else {
             return Err(Breach::Item);
         };
@@ -174,7 +202,9 @@ impl CharacterRules {
             }
         }
         let soul = preset.super_soul;
-        if !soul.is_none_or(|id| self.super_souls.contains(&id)) {
+        let is_soul =
+            |id: u16| self.super_souls.contains(&id) || is_unrestricted && self.is_any_soul(id);
+        if !soul.is_none_or(is_soul) {
             return Err(Breach::Item);
         }
         for (slot, id) in preset.skills.into_iter().enumerate() {
@@ -185,7 +215,9 @@ impl CharacterRules {
             let races = self.skills[slot].get(&id).copied().unwrap_or(0);
             // Ids say what kind of skill it is, so only the same kind can match.
             let is_double = preset.skills[..slot].contains(&id);
-            if races & race.skill_bit() == 0 || is_double {
+            let is_skill =
+                races & race.skill_bit() != 0 || is_unrestricted && self.is_any_skill(slot, id);
+            if !is_skill || is_double {
                 return Err(Breach::Skill);
             }
         }
@@ -226,15 +258,17 @@ mod tests {
         let mut rules =
             CharacterRules::of_test(Race::SaiyanFemale, 7, &[(0, 3), (2, 4), (3, 4), (7, 21080)]);
         rules.super_souls = vec![0, 30];
+        rules.any_souls = [31].into();
+        rules.any_skills[0] = [5].into();
         rules
     }
 
     #[test]
     fn a_character_of_the_creator_is_fine() {
-        assert_eq!(rules().check(&character(), 2), Ok(()));
+        assert_eq!(rules().check(&character(), 2, false), Ok(()));
         // The first preset wears number 0, which nobody can.
-        assert_eq!(rules().check(&character(), 0), Err(Breach::Item));
-        assert_eq!(rules().check(&character(), 8), Err(Breach::Item));
+        assert_eq!(rules().check(&character(), 0, false), Err(Breach::Item));
+        assert_eq!(rules().check(&character(), 8, false), Err(Breach::Item));
     }
 
     #[test]
@@ -260,11 +294,35 @@ mod tests {
         for (i, (change, breach)) in changes.into_iter().enumerate() {
             let mut character = character();
             change(&mut character);
-            assert_eq!(rules().check(&character, 2), Err(breach), "change {i}");
+            assert_eq!(
+                rules().check(&character, 2, false),
+                Err(breach),
+                "change {i}"
+            );
         }
         let mut soul = character();
         soul.presets[2].super_soul = Some(30);
-        assert_eq!(rules().check(&soul, 2), Ok(()));
+        assert_eq!(rules().check(&soul, 2, false), Ok(()));
+    }
+
+    #[test]
+    fn without_restrictions_skills_and_souls_of_the_cast_are_fine() {
+        let check = |change: fn(&mut Preset)| {
+            let mut character = character();
+            change(&mut character.presets[2]);
+            rules().check(&character, 2, true)
+        };
+        assert_eq!(check(|_| {}), Ok(()));
+        assert_eq!(check(|p| p.super_soul = Some(31)), Ok(()));
+        assert_eq!(check(|p| p.skills[0] = 5), Ok(()));
+        // What there is not, or not for this slot.
+        assert_eq!(check(|p| p.super_soul = Some(32)), Err(Breach::Item));
+        assert_eq!(check(|p| p.skills[1] = 5), Err(Breach::Skill));
+        assert_eq!(check(|p| p.skills[3] = 4), Err(Breach::Skill));
+        assert_eq!(check(|p| p.clothes[1] = 8), Err(Breach::Item));
+        let mut strong = character();
+        strong.points[5] = 1;
+        assert_eq!(rules().check(&strong, 2, true), Err(Breach::Points));
     }
 
     #[test]

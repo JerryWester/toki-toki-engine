@@ -534,8 +534,9 @@ impl SelectMenu {
         self.is_left = false;
     }
 
-    /// Opens only the characters, for one player: quests have their own stages.
-    pub fn reopen_for_quest(&mut self) {
+    /// Opens only the characters, for one player: quests have their own stages,
+    /// and in a room, the stage can be up to the host.
+    pub fn reopen_without_stages(&mut self) {
         self.reopen(&[1]);
         self.has_stages = false;
     }
@@ -719,6 +720,7 @@ impl SelectMenu {
             search: None,
             demonstration: None,
             teams: None,
+            online: None,
         })
     }
 
@@ -1279,7 +1281,7 @@ mod tests {
     #[test]
     fn a_quest_begins_after_the_character() {
         let mut menu = menu(4);
-        menu.reopen_for_quest();
+        menu.reopen_without_stages();
         menu.press(Press::Down);
         let result = menu.press(Press::Confirm).unwrap();
         assert_eq!(result.fighters, [cast("C01", 0)]);

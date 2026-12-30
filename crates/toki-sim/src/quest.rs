@@ -150,7 +150,7 @@ impl Fighter {
         self.presence == Presence::Away
     }
 
-    fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         self.presence = Presence::Away;
         // Whoever looks for a standing fighter passes it by.
         self.stats.ko = true;

@@ -18,7 +18,8 @@ use toki_formats::iggytex::iggytex_textures;
 use crate::hud::{Side, to_screen};
 use crate::menu::{Hint, with_straight_alpha};
 use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED, moved};
-use crate::options::Emblem;
+use crate::options::{Emblem, OnlineRoom, Options};
+use crate::room_list::{self, RoomPanel};
 use crate::sprite::SpritePass;
 use crate::stat_chart::{ChartValues, StatChart};
 use crate::team_panel::TeamPanel;
@@ -100,6 +101,7 @@ pub struct SelectArt {
     stages: Arc<MovieArt>,
     chart: Arc<MovieArt>,
     room: Arc<MovieArt>,
+    rooms: Arc<MovieArt>,
     background: Layout,
     panel: Layout,
     /// By the names of the files, without their endings.
@@ -162,7 +164,7 @@ fn pictures(emb: &[u8]) -> Result<Vec<(String, RgbaImage)>, String> {
 impl SelectArt {
     /// The files in `data1.cpk`: movies with their textures, layouts with
     /// theirs, and the pictures of characters and stages.
-    pub const PATHS: [&'static str; 16] = [
+    pub const PATHS: [&'static str; 18] = [
         "data/ui/iggy/CMNTITLE.iggy",
         "data/ui/iggy/CMNTITLE_en.iggytex",
         "data/ui/iggy/CHARASELE.iggy",
@@ -173,6 +175,8 @@ impl SelectArt {
         "data/ui/iggy/CMN_CHART_en.iggytex",
         "data/ui/iggy/ROOM.iggy",
         "data/ui/iggy/ROOM_en.iggytex",
+        "data/ui/iggy/SEARCH_LIST.iggy",
+        "data/ui/iggy/SEARCH_LIST.iggytex",
         "data/ui/sprite/CMNBG.ems",
         "data/ui/sprite/CMNBG.emb",
         "data/ui/sprite/CHARASELE_BG.ems",
@@ -182,7 +186,7 @@ impl SelectArt {
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 16]) -> Result<Self, String> {
+    pub fn parse(files: [&[u8]; 18]) -> Result<Self, String> {
         let mut images = Vec::new();
         let failed = |i: usize| move |e: String| format!("{}: {e}", Self::PATHS[i]);
         let mut movie = |i: usize| {
@@ -194,6 +198,7 @@ impl SelectArt {
                         name_second_plus(&mut movie);
                         add_ready_boxes(&mut movie);
                     }
+                    "data/ui/iggy/SEARCH_LIST.iggy" => room_list::without_window(&mut movie),
                     _ => {}
                 }
                 let first = images.len();
@@ -221,10 +226,10 @@ impl SelectArt {
             read(&mut images).map_err(failed(i))
         };
         let [title, characters, stages, chart] = [movie(0)?, movie(2)?, movie(4)?, movie(6)?];
-        let room = movie(8)?;
+        let (room, rooms) = (movie(8)?, movie(10)?);
         let mut layout =
             |i: usize| Layout::parse(files[i], files[i + 1], &mut images).map_err(failed(i));
-        let (background, panel) = (layout(10)?, layout(12)?);
+        let (background, panel) = (layout(12)?, layout(14)?);
         let mut named = |i: usize| {
             let mut numbers = HashMap::new();
             for (name, image) in pictures(files[i]).map_err(failed(i))? {
@@ -233,7 +238,7 @@ impl SelectArt {
             }
             Ok::<_, String>(numbers)
         };
-        let (mut faces, stage_pictures) = (named(14)?, named(15)?);
+        let (mut faces, stage_pictures) = (named(16)?, named(17)?);
         let size = (faces.get("GOK_000")).map(|&i| [images[i].width, images[i].height]);
         for (name, emblem) in [(TO_CUSTOM, Emblem::KanjiMartial), (TO_CAST, Emblem::Versus)] {
             // The textures of the titles were read first.
@@ -250,6 +255,7 @@ impl SelectArt {
             stages,
             chart,
             room,
+            rooms,
             background,
             panel,
             faces,
@@ -1075,6 +1081,7 @@ pub struct SelectPass {
     /// Beside a page of a menu, and when it last moved.
     side_chart: Option<(StatChart, f32)>,
     side_teams: Option<(TeamPanel, f32)>,
+    side_rooms: Option<(RoomPanel, f32)>,
 }
 
 /// What to draw over the background, from back to front.
@@ -1102,6 +1109,7 @@ impl SelectPass {
             screen: None,
             side_chart: None,
             side_teams: None,
+            side_rooms: None,
             wanted: None,
             age: 0,
             seconds: None,
@@ -1146,26 +1154,48 @@ impl SelectPass {
         }
     }
 
-    /// Shows who is in which team beside a page, or nothing.
-    pub fn show_side_teams(&mut self, teams: Option<&[usize]>, seconds: f32) {
-        let Some(teams) = teams else {
+    /// Shows who is in which team or in which room beside a page, or the rooms
+    /// that there are, or nothing.
+    pub fn show_side_window(&mut self, page: Option<&Options>, seconds: f32) {
+        let online = page.and_then(|page| page.online.as_ref());
+        let teams = page.and_then(|page| page.teams.as_deref());
+        let members = online.filter(|room| matches!(room, OnlineRoom::Members { .. }));
+        let list = online.filter(|room| matches!(room, OnlineRoom::List { .. }));
+        if members.is_none() && teams.is_none() {
             self.side_teams = None;
-            return;
-        };
-        let art = &self.art.room;
-        let (panel, last) =
-            (self.side_teams).get_or_insert_with(|| (TeamPanel::new(art.clone(), teams), seconds));
-        panel.change(teams);
-        for _ in 0..frames_since(last, seconds) {
-            panel.step();
+        } else {
+            let art = &self.art.room;
+            let (panel, last) =
+                (self.side_teams).get_or_insert_with(|| (TeamPanel::new(art.clone()), seconds));
+            match members {
+                Some(room) => panel.change_room(room),
+                None => panel.change(teams.unwrap_or_default()),
+            }
+            for _ in 0..frames_since(last, seconds) {
+                panel.step();
+            }
+        }
+        if let (Some(list), Some(page)) = (list, page) {
+            let art = &self.art.rooms;
+            let (panel, last) =
+                (self.side_rooms).get_or_insert_with(|| (RoomPanel::new(art.clone()), seconds));
+            panel.change(list, page.selected);
+            for _ in 0..frames_since(last, seconds) {
+                panel.step();
+            }
+        } else {
+            self.side_rooms = None;
         }
     }
 
     /// What there is to draw of it.
-    pub(crate) fn side_teams(&self, size: (u32, u32)) -> Option<Drawing> {
-        let (panel, _) = self.side_teams.as_ref()?;
+    pub(crate) fn side_window(&self, size: (u32, u32)) -> Option<Drawing> {
         let mut drawing = Drawing::default();
-        panel.draw(size, &mut drawing);
+        if let Some((panel, _)) = &self.side_teams {
+            panel.draw(size, &mut drawing);
+        } else {
+            self.side_rooms.as_ref()?.0.draw(size, &mut drawing);
+        }
         Some(drawing)
     }
 

@@ -431,9 +431,11 @@ impl Catalog {
     }
 
     /// The created characters for the character select.
-    pub fn roster(&self, characters: &[Saved]) -> CustomRoster {
+    /// With `is_unrestricted`, they keep the skills and Super Souls that only the
+    /// cast has.
+    pub fn roster(&self, characters: &[Saved], is_unrestricted: bool) -> CustomRoster {
         let characters = characters.iter().filter(|c| self.has(c.character.race));
-        let characters = characters.map(|c| Arc::new(self.allowed(&c.character)));
+        let characters = characters.map(|c| Arc::new(self.allowed(&c.character, is_unrestricted)));
         CustomRoster::new(characters, |character, preset| {
             self.details(character, preset)
         })
@@ -441,7 +443,7 @@ impl Catalog {
 
     /// The character without what it can't have here: imported ones can come
     /// with things of downloadable content that somebody does not own.
-    pub fn allowed(&self, character: &Character) -> Character {
+    pub fn allowed(&self, character: &Character, is_unrestricted: bool) -> Character {
         let mut allowed = character.clone();
         let race = character.race;
         let clothes: Vec<_> = (0..5).map(|kind| self.clothes(race, kind)).collect();
@@ -459,10 +461,15 @@ impl Catalog {
                 .accessory
                 .filter(|id| has(&clothes[ACCESSORIES], *id));
             let soul = preset.super_soul;
-            preset.super_soul = soul.filter(|id| has(&self.super_souls, i32::from(*id)));
+            preset.super_soul = soul.filter(|id| {
+                has(&self.super_souls, i32::from(*id))
+                    || is_unrestricted && self.rules.is_any_soul(*id)
+            });
             for (slot, id) in preset.skills.iter_mut().enumerate() {
                 let can_choose = kind_of_slot(slot).is_some();
-                if can_choose && !has(&skills[slot], i32::from(*id)) {
+                let is_fine = has(&skills[slot], i32::from(*id))
+                    || is_unrestricted && self.rules.is_any_skill(slot, *id);
+                if can_choose && !is_fine {
                     *id = -1;
                 }
             }
@@ -536,13 +543,17 @@ mod tests {
         for race in Race::ALL {
             let fresh = catalog.fresh("Test", race);
             for preset in 0..fresh.presets.len() {
-                assert_eq!(catalog.rules.check(&fresh, preset), Ok(()), "{race:?}");
+                assert_eq!(
+                    catalog.rules.check(&fresh, preset, false),
+                    Ok(()),
+                    "{race:?}"
+                );
             }
             let mut check = |change: &dyn Fn(&mut Preset)| {
                 let mut character = fresh.clone();
                 change(&mut character.presets[0]);
                 tried += 1;
-                catalog.rules.check(&character, 0)
+                catalog.rules.check(&character, 0, false)
             };
             for slot in 0..9 {
                 for skill in catalog.skills(race, slot) {

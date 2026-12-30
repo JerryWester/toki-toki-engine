@@ -14,10 +14,10 @@ use toki_sim::input::pad;
 use toki_sim::{CameraOptions, CpuStatus, FlickAssist, HealthRule, Refill, TrainingSettings};
 use winit::keyboard::KeyCode;
 
-use crate::address::{self, DEFAULT_SERVER, Of, TYPING, server_address};
+use crate::address::{self, DEFAULT_NAME, DEFAULT_SERVER, Of, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
-use crate::saved_settings::{EXACT_HUD, RECORD_REPLAYS, SERVER};
+use crate::saved_settings::{EXACT_HUD, PLAYER_NAME, RECORD_REPLAYS, SERVER};
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
 const VOLUME_STEPS: u8 = 10;
@@ -43,6 +43,8 @@ pub struct Settings {
     pub bindings: Bindings,
     /// The address of the matchmaking server.
     pub server: String,
+    /// What other players see.
+    pub player_name: String,
     /// Not saved: each start of the game begins with the defaults.
     pub training: TrainingSettings,
 }
@@ -60,6 +62,7 @@ impl Settings {
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
             server: DEFAULT_SERVER.to_owned(),
+            player_name: DEFAULT_NAME.to_owned(),
             training: TrainingSettings::default(),
         }
     }
@@ -91,6 +94,7 @@ impl Settings {
                 (EXACT_HUD, yes_no(s.exact_hud)),
                 (RECORD_REPLAYS, yes_no(s.record_replays)),
                 (SERVER, s.server.clone()),
+                (PLAYER_NAME, s.player_name.clone()),
             ]
         };
         let options = all(self).into_iter().zip(all(before));
@@ -118,6 +122,7 @@ impl Default for Settings {
             record_replays: false,
             bindings: Bindings::default(),
             server: DEFAULT_SERVER.to_owned(),
+            player_name: DEFAULT_NAME.to_owned(),
             training: TrainingSettings::default(),
         }
     }
@@ -190,6 +195,7 @@ impl Page {
 }
 
 /// What a row with a value changes.
+#[derive(Clone, Copy)]
 enum Setting {
     /// One of two: the names of off and on.
     Switch(fn(&mut Settings) -> &mut bool, [&'static str; 2]),
@@ -204,6 +210,8 @@ enum Setting {
     Level(fn(&mut Settings) -> &mut u8, u8, u8),
     /// The address of the matchmaking server, which is typed.
     Server,
+    /// The player's name, which is typed too.
+    Name,
 }
 
 struct Line {
@@ -273,11 +281,18 @@ const GAME: [Line; 6] = [
     ),
 ];
 
-const ONLINE: [Line; 1] = [line(
-    "Matchmaking Server",
-    "The server that finds opponents for a quick match.",
-    Setting::Server,
-)];
+const ONLINE: [Line; 2] = [
+    line(
+        "Player Name",
+        "The name that others see in a room, and in the list of rooms.",
+        Setting::Name,
+    ),
+    line(
+        "Matchmaking Server",
+        "The server that finds opponents for a quick match, and has the list of rooms.",
+        Setting::Server,
+    ),
+];
 
 const REFILLS: [&str; 3] = ["Normal", "Unlimited", "Auto-Recovery"];
 
@@ -614,10 +629,14 @@ impl OptionsMenu {
                         Setting::Flick(of) => Value::Choice(flick_label(*of(&mut settings)).into()),
                         Setting::Choice(names, of, _) => Value::Choice(names[of(&settings)].into()),
                         Setting::Level(of, _, most) => Value::Bar(*of(&mut settings), most),
-                        Setting::Server => Value::Text(match &self.typed {
-                            Some(typed) => format!("{typed}_"),
-                            None => settings.server.clone(),
-                        }),
+                        Setting::Server => Value::Text(
+                            self.typed_in(line)
+                                .unwrap_or_else(|| settings.server.clone()),
+                        ),
+                        Setting::Name => Value::Text(
+                            self.typed_in(line)
+                                .unwrap_or_else(|| settings.player_name.clone()),
+                        ),
                     };
                     row(line.label, value)
                 };
@@ -629,7 +648,7 @@ impl OptionsMenu {
     fn description(&self) -> &'static str {
         match self.page {
             _ if self.is_refused => BAD_SERVER,
-            _ if self.typed.is_some() => TYPING,
+            _ if self.typed.is_some() => self.typed_of().hint(),
             Page::Pages => PAGES[self.selected].2,
             Page::Controls => match self.control() {
                 Some(control) => control.description,
@@ -700,14 +719,36 @@ impl OptionsMenu {
     /// one.
     pub fn type_key(&mut self, code: KeyCode, repeat: bool, text: Option<&str>) -> Option<Press> {
         self.is_refused = false;
-        address::press_key(self.typed.as_mut()?, Of::Server, code, repeat, text)
+        let of = self.typed_of();
+        address::press_key(self.typed.as_mut()?, of, code, repeat, text)
+    }
+
+    /// What is typed into the selected row.
+    fn typed_of(&self) -> Of {
+        match self.lines().get(self.selected).map(|line| line.setting) {
+            Some(Setting::Name) => Of::Name,
+            _ => Of::Server,
+        }
+    }
+
+    /// What has been typed into this row so far.
+    fn typed_in(&self, line: &Line) -> Option<String> {
+        let selected = self.lines().get(self.selected)?;
+        let typed = self.typed.as_ref()?;
+        (selected.label == line.label).then(|| format!("{typed}_"))
     }
 
     /// Takes the typed address over. Nothing at all means the default. Leaves
     /// the setting alone and returns false if it is no address.
     fn take_typed(&mut self, settings: &mut Settings) -> bool {
+        let of = self.typed_of();
         let typed = self.typed.take().unwrap_or_default();
-        if typed.is_empty() {
+        if of == Of::Name {
+            settings.player_name = match typed.trim() {
+                "" => DEFAULT_NAME.to_owned(),
+                name => name.to_owned(),
+            };
+        } else if typed.is_empty() {
             settings.server = DEFAULT_SERVER.to_owned();
         } else if server_address(&typed).is_some() {
             settings.server = typed;
@@ -719,8 +760,9 @@ impl OptionsMenu {
 
     /// A press while an address is typed.
     fn press_typing(&mut self, press: Press, settings: &mut Settings) -> Option<MenuSound> {
+        let of = self.typed_of();
         let typed = self.typed.as_mut()?;
-        if !address::press(typed, press) {
+        if !address::press(typed, of, press) {
             return None;
         }
         let kept = typed.clone();
@@ -810,6 +852,7 @@ impl OptionsMenu {
                 Setting::Choice(_, of, set) => set(settings, of(&default)),
                 Setting::Level(of, ..) => *of(settings) = *of(&mut default.clone()),
                 Setting::Server => settings.server.clone_from(&default.server),
+                Setting::Name => settings.player_name.clone_from(&default.player_name),
             }
         }
     }
@@ -834,6 +877,7 @@ impl OptionsMenu {
             search: None,
             demonstration: None,
             teams: None,
+            online: None,
         }
     }
 
@@ -984,7 +1028,7 @@ impl OptionsMenu {
                     // A bar has no arrows to push.
                     return (*value != before).then_some(MenuSound::Move);
                 }
-                Setting::Server => return None,
+                Setting::Server | Setting::Name => return None,
             }
         }
         self.pushed = Some(Pushed {
@@ -1018,6 +1062,16 @@ impl OptionsMenu {
                     Setting::Level(..) => None,
                     Setting::Server => {
                         self.typed = Some(settings.server.clone());
+                        Some(MenuSound::Confirm)
+                    }
+                    Setting::Name => {
+                        // Whoever has none yet begins with an empty line.
+                        let name = settings.player_name.clone();
+                        self.typed = Some(if name == DEFAULT_NAME {
+                            String::new()
+                        } else {
+                            name
+                        });
                         Some(MenuSound::Confirm)
                     }
                 };
@@ -1163,13 +1217,14 @@ mod tests {
     #[test]
     fn the_server_can_be_typed_and_reset() {
         let (mut menu, mut settings) = open(Page::Online);
+        menu.press(Press::Down, &mut settings);
         menu.press(Press::Confirm, &mut settings);
         for _ in 0..DEFAULT_SERVER.len() {
             menu.type_key(KeyCode::Backspace, false, None);
         }
         type_all(&mut menu, "my-server.org");
         let shown =
-            |menu: &OptionsMenu, settings: &Settings| menu.view(settings).rows[0].value.clone();
+            |menu: &OptionsMenu, settings: &Settings| menu.view(settings).rows[1].value.clone();
         assert_eq!(
             shown(&menu, &settings),
             Value::Text("my-server.org_".into())
@@ -1197,16 +1252,45 @@ mod tests {
     }
 
     #[test]
+    fn a_player_can_have_a_name() {
+        let (mut menu, mut settings) = open(Page::Online);
+        let shown = |menu: &OptionsMenu, settings: &Settings| {
+            let rows = menu.view(settings).rows;
+            rows.into_iter().map(|row| row.value).collect::<Vec<_>>()
+        };
+        let server = Value::Text(DEFAULT_SERVER.to_owned());
+        menu.press(Press::Confirm, &mut settings);
+        type_all(&mut menu, "Zo\u{eb} 2");
+        assert_eq!(menu.view(&settings).description, address::TYPING_NAME);
+        let typed = Value::Text("Zo\u{eb} 2_".into());
+        assert_eq!(shown(&menu, &settings), [typed, server.clone()]);
+        end(&mut menu, KeyCode::Enter, &mut settings);
+        let name = Value::Text("Zo\u{eb} 2".into());
+        assert_eq!(shown(&menu, &settings), [name, server]);
+        let changed = (PLAYER_NAME.to_owned(), "Zo\u{eb} 2".to_owned());
+        assert_eq!(settings.changes_since(&Settings::default()), [changed]);
+        // Only spaces are no name.
+        menu.press(Press::Confirm, &mut settings);
+        for _ in 0..5 {
+            menu.type_key(KeyCode::Backspace, false, None);
+        }
+        type_all(&mut menu, "  ");
+        end(&mut menu, KeyCode::Escape, &mut settings);
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
     fn a_bad_server_is_explained_and_not_taken() {
         let (mut menu, mut settings) = open(Page::Online);
-        menu.click(Target::Row(0), &mut settings);
+        menu.press(Press::Down, &mut settings);
+        menu.click(Target::Row(1), &mut settings);
         type_all(&mut menu, "0");
-        assert_eq!(menu.view(&settings).description, TYPING);
+        assert_eq!(menu.view(&settings).description, address::TYPING);
         assert_eq!(end(&mut menu, KeyCode::Enter, &mut settings), None);
         assert!(menu.is_typing());
         assert_eq!(menu.view(&settings).description, BAD_SERVER);
         type_all(&mut menu, "0");
-        assert_eq!(menu.view(&settings).description, TYPING);
+        assert_eq!(menu.view(&settings).description, address::TYPING);
         end(&mut menu, KeyCode::Escape, &mut settings);
         assert!(!menu.is_typing());
         assert_eq!(settings, Settings::default());

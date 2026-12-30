@@ -34,6 +34,7 @@ mod preview;
 pub mod quest_hud;
 pub mod quest_result;
 pub mod reflection;
+pub mod room_list;
 pub mod scene_depth;
 pub mod scouter;
 pub mod screen_effect;
@@ -810,7 +811,7 @@ impl Renderer {
                 _ => None,
             };
             select.show_side_chart(options.and_then(|o| o.chart), seconds);
-            select.show_side_teams(options.and_then(|o| o.teams.as_deref()), seconds);
+            select.show_side_window(options.map(|o| &**o), seconds);
         }
         self.menu = menu;
     }
@@ -1758,7 +1759,7 @@ impl Renderer {
             // The page has the window behind them.
             if i == 1
                 && let Some(select) = &mut self.select
-                && let Some(teams) = select.side_teams(size)
+                && let Some(teams) = select.side_window(size)
             {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("menu-teams-encoder"),

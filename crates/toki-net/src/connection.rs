@@ -26,15 +26,21 @@ pub(crate) mod tag {
     pub const MATCH: u8 = 0x12;
     /// The other player leaves.
     pub const BYE: u8 = 0x13;
+    /// In a room ([`crate::party`]): a guest to the host, the other way
+    /// around, what somebody chose, and why a guest can't stay.
+    pub const GUEST: u8 = 0x14;
+    pub const ROOM: u8 = 0x15;
+    pub const CHOICE: u8 = 0x16;
+    pub const REFUSED: u8 = 0x17;
 }
 
-const STATE_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const STATE_INTERVAL: Duration = Duration::from_millis(100);
 /// Silence after which the other player counts as gone. Entering a battle can
 /// hold a slow computer up for half a minute. Within a match, the session
 /// notices sooner.
-const GONE_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const GONE_AFTER: Duration = Duration::from_secs(60);
 /// Packets that a match has not asked for yet, while it is still loading.
-const MOST_PACKETS: usize = 128;
+pub(crate) const MOST_PACKETS: usize = 128;
 /// No code of a character or a stage is longer.
 const LONGEST_CODE: usize = 16;
 /// Nor is a created character, by far.
@@ -60,7 +66,7 @@ pub struct Chosen {
 }
 
 impl Chosen {
-    fn is_sound(&self) -> bool {
+    pub(crate) fn is_sound(&self) -> bool {
         let created = self.created.as_ref();
         created.is_none_or(|c| c.len() <= LONGEST_CREATED)
             && [&self.character, &self.stage].iter().all(|code| {
@@ -94,8 +100,14 @@ struct State {
     /// Counts the matches of this connection.
     round: u8,
     chosen: Option<Chosen>,
-    /// The match is over and the player wants another one.
+    /// The player wants a rematch.
     wants_rematch: bool,
+}
+
+impl State {
+    fn is_sound(&self) -> bool {
+        self.chosen.as_ref().is_none_or(Chosen::is_sound)
+    }
 }
 
 /// Why two players who know each other's address can't play together.
@@ -205,7 +217,7 @@ impl Shared {
         }
         // Packets can overtake each other, and rounds only go up.
         let ahead = state.round.wrapping_sub(self.theirs.round);
-        if ahead < 128 && state.chosen.as_ref().is_none_or(Chosen::is_sound) {
+        if ahead < 128 && state.is_sound() {
             self.theirs = state;
         }
     }
@@ -331,7 +343,7 @@ impl Connection {
         shared.has_agreed = true;
         let from_server = self.seed.filter(|_| ours.round == 0);
         let seed = from_server
-            .unwrap_or_else(|| crate::setup::agreed_seed(chosen.each_ref().map(|c| c.seed_share)));
+            .unwrap_or_else(|| crate::setup::agreed_seed(&chosen.each_ref().map(|c| c.seed_share)));
         Some(Agreed {
             stage_of: (seed & 1) as usize,
             chosen,
@@ -360,8 +372,8 @@ impl Connection {
         let (ours, theirs) = (&shared.ours, &shared.theirs);
         let next = ours.round.wrapping_add(1);
         // Whoever learns of it first goes ahead.
-        let is_wanted = theirs.round == next || theirs.round == ours.round && theirs.wants_rematch;
-        if !ours.wants_rematch || !is_wanted {
+        let do_both = theirs.round == ours.round && theirs.wants_rematch && ours.wants_rematch;
+        if theirs.round != next && !do_both {
             return false;
         }
         shared.ours = State {
