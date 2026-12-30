@@ -471,7 +471,7 @@ mod tests {
         );
         for name in names {
             let replay = Replay::decode(&std::fs::read(replays.join(name)).unwrap()).unwrap();
-            assert_eq!(replay.ticks, [tick.clone()]);
+            assert_eq!(replay.ticks, std::slice::from_ref(&tick));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

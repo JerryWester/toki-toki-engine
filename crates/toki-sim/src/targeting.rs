@@ -429,6 +429,36 @@ mod tests {
     }
 
     #[test]
+    fn two_can_fight_three() {
+        use crate::Simulation;
+        use crate::Team::{Alpha, Beta};
+        use crate::demo::{Ending, Verdict};
+        let mut world = BattleWorld::new_battle(&[Alpha, Alpha, Beta, Beta, Beta]);
+        world.init_positions(false, |_| None);
+        let places: Vec<_> = world.fighters.iter().map(|f| f.position).collect();
+        for (i, place) in places.iter().enumerate() {
+            assert!(places[..i].iter().all(|p| p.distance(*place) > 1.0));
+        }
+        world.begin_demo(Ending::Full);
+        let inputs = [PlayerInput::default(); 5];
+        while !world.is_fighting() {
+            world.advance(&inputs);
+        }
+        for (count, index) in [1, 2, 3, 4].into_iter().enumerate() {
+            assert!(world.is_fighting(), "{count} are out");
+            world.fighters[index].knock_out();
+            world.advance(&inputs);
+        }
+        assert!(!world.is_fighting());
+        while !world.is_over() {
+            world.advance(&inputs);
+        }
+        let demo = world.demo.as_ref().unwrap();
+        assert_eq!(demo.verdict(Alpha), Verdict::Won);
+        assert_eq!(demo.verdict(Beta), Verdict::Lost);
+    }
+
+    #[test]
     fn the_watch_is_part_of_the_state() {
         let mut world = two_on_two();
         let before = checksum_of(&world);
