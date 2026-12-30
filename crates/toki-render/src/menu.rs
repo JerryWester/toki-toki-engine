@@ -21,8 +21,8 @@ use crate::button_text::{ButtonSet, Icons, font_pictures};
 use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
-use crate::menu_motion::{FADE, MenuMotion, PAGE, Pose, WINDOW as WINDOW_MOTION};
-use crate::options::{self, Dialog, Kind, Name, Options};
+use crate::menu_motion::{FADE, MenuMotion, Moment, PAGE, Pose, WINDOW as WINDOW_MOTION};
+use crate::options::{self, Dialog, Emblem, Kind, Name, Options};
 use crate::select::{ShownButton, button_sprite};
 use crate::sprite::SpritePass;
 use crate::title;
@@ -143,10 +143,12 @@ pub enum Hint {
     Search,
     /// Tries a created character in a battle.
     Battle,
+    /// Leaves the result of a quest.
+    Next,
 }
 
 impl Hint {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
@@ -159,6 +161,7 @@ impl Hint {
         Self::Music,
         Self::Search,
         Self::Battle,
+        Self::Next,
     ];
 
     fn label(self) -> &'static str {
@@ -174,12 +177,13 @@ impl Hint {
             Self::Music => "Music Settings",
             Self::Search => "Search",
             Self::Battle => "Preview Battle",
+            Self::Next => "Next",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
-            Self::Confirm | Self::Rebind => "A",
+            Self::Confirm | Self::Rebind | Self::Next => "A",
             Self::Clear | Self::Random | Self::Search | Self::Battle => "Y",
             Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
@@ -191,7 +195,7 @@ impl Hint {
     /// The number of the button's picture ([`MenuArt::button`]).
     fn picture(self) -> u16 {
         match self {
-            Self::Confirm | Self::Rebind => 400,
+            Self::Confirm | Self::Rebind | Self::Next => 400,
             Self::Clear | Self::Random | Self::Search | Self::Battle => 403,
             Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
@@ -896,6 +900,24 @@ impl MenuPass {
         layer
     }
 
+    /// The title of a quest's result, which is not a page of the menu.
+    pub(crate) fn result_title(
+        &self,
+        size: (u32, u32),
+        seconds: f32,
+        moment: Moment,
+    ) -> Vec<Sprite> {
+        let title = TITLES.iter().position(|t| *t == title::RESULTS);
+        let title = title.map(|i| self.first_title + i);
+        let emblem = (self.buttons.as_ref()).map(|_| Some((Emblem::Scroll, Pose::STILL)));
+        options::title_sprites(size, seconds, moment, title, emblem)
+    }
+
+    /// The strip behind a description.
+    pub(crate) fn guide(&self, size: (u32, u32)) -> Vec<Sprite> {
+        options::guide_sprites(size, self.buttons.is_some())
+    }
+
     /// Draws the pictures of one layer. The next one needs another submission,
     /// because it uses the same buffer.
     pub fn draw(
@@ -914,12 +936,17 @@ impl MenuPass {
 /// Pictures from back to front, and the text over them.
 #[derive(Default)]
 pub struct MenuLayer {
-    sprites: Vec<Sprite>,
+    pub sprites: Vec<Sprite>,
     pub text: Vec<HudText>,
 }
 
 /// The titles of the pages drawn here.
-const TITLES: [&str; 3] = [title::OPTIONS, title::MODE_SELECT, title::CREATE_CHARACTER];
+const TITLES: [&str; 4] = [
+    title::OPTIONS,
+    title::MODE_SELECT,
+    title::CREATE_CHARACTER,
+    title::RESULTS,
+];
 
 /// The menu, and over it the window of a question and the hints.
 fn layers(

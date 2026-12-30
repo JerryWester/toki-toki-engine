@@ -25,6 +25,9 @@ enum Page {
     Teams,
     Online,
     Direct,
+    Quests,
+    QuestsOffline,
+    ParallelQuests,
 }
 
 /// What a row does when it is confirmed.
@@ -34,6 +37,8 @@ enum Action {
     Training,
     /// With this many fighters on each side.
     Battle(usize),
+    /// By the name of its files.
+    Quest(&'static str),
     TeamCount,
     /// The size of this team.
     TeamSize(usize),
@@ -62,7 +67,7 @@ const fn line(label: &'static str, description: &'static str, action: Action) ->
     }
 }
 
-const MODES: [Line; 5] = [
+const MODES: [Line; 6] = [
     line(
         "Training",
         "Practice on any stage, against an opponent of your choice.",
@@ -72,6 +77,11 @@ const MODES: [Line; 5] = [
         "Battle",
         "Fight a match, until one side is down.",
         Action::Open(Page::Battle),
+    ),
+    line(
+        "Quests",
+        "Take on the missions of the Time Patrol.",
+        Action::Open(Page::Quests),
     ),
     line(
         "Create Character",
@@ -182,6 +192,31 @@ const DIRECT: [Line; 3] = [
     ),
 ];
 
+const QUESTS: [Line; 1] = [line(
+    "Offline",
+    "Play quests on your own.",
+    Action::Open(Page::QuestsOffline),
+)];
+
+const QUESTS_OFFLINE: [Line; 1] = [line(
+    "Parallel Quests",
+    "Battles that never took place in the original history.",
+    Action::Open(Page::ParallelQuests),
+)];
+
+const PARALLEL_QUESTS: [Line; 2] = [
+    line(
+        "PQ3. World Tournament Tag Team",
+        "Defeat Yamcha, Tien and Krillin at the World Martial Arts Tournament.",
+        Action::Quest("TMQ_0101"),
+    ),
+    line(
+        "PQ184. The Invincible Duo",
+        "Defeat one pair of powerful fighters after another.",
+        Action::Quest("TMQ_4502"),
+    ),
+];
+
 const BAD_ADDRESS: &str = "That is not an IP address. One looks like 192.168.1.5.";
 const PORT_TAKEN: &str =
     "Another program uses this player's port. Is the game open twice as the same player?";
@@ -195,6 +230,9 @@ impl Page {
             Self::Teams => &TEAMS,
             Self::Online => &ONLINE,
             Self::Direct => &DIRECT,
+            Self::Quests => &QUESTS,
+            Self::QuestsOffline => &QUESTS_OFFLINE,
+            Self::ParallelQuests => &PARALLEL_QUESTS,
         }
     }
 
@@ -206,6 +244,9 @@ impl Page {
             Self::Teams => "Custom Teams",
             Self::Online => "Online",
             Self::Direct => "Direct Connection",
+            Self::Quests => "Quests",
+            Self::QuestsOffline => "Offline",
+            Self::ParallelQuests => "Parallel Quests",
         }
     }
 }
@@ -218,6 +259,8 @@ pub enum Choice {
     /// The same, for a match of teams with this many fighters. The first one is
     /// the player's.
     Battle(Vec<usize>),
+    /// The same, for the quest with this name.
+    Quest(&'static str),
     /// On to the character select, and then to the player at that address.
     Online(OnlineSettings),
     /// The same, and then the search for an opponent.
@@ -299,13 +342,15 @@ impl ModeMenu {
         }
     }
 
-    /// Jerry chose them. Quests, once there are some, get [`Emblem::Scroll`].
+    /// Jerry chose them.
     fn emblem(&self) -> Emblem {
         match (self.page, self.line().action) {
             (Page::Modes, Action::Training) => Emblem::MeditatingFighter,
             (Page::Modes, Action::Create) => Emblem::KanjiMartial,
             (Page::Modes, Action::Options) => Emblem::VoteBox,
             (Page::Modes, Action::CloseGame) => Emblem::TeleportArrow,
+            (Page::Modes, Action::Open(Page::Quests))
+            | (Page::Quests | Page::QuestsOffline | Page::ParallelQuests, _) => Emblem::Scroll,
             // Battle, and the pages behind it.
             _ => Emblem::Versus,
         }
@@ -328,7 +373,8 @@ impl ModeMenu {
         }
         Options {
             kind: match self.page {
-                Page::Direct => Kind::Values,
+                // The names of quests need the longer rows.
+                Page::Direct | Page::ParallelQuests => Kind::Values,
                 Page::Teams => Kind::Teams,
                 _ => Kind::Pages,
             },
@@ -527,6 +573,7 @@ impl ModeMenu {
             Action::Training => Some(Choice::Training),
             Action::Battle(size) => Some(Choice::Battle(vec![size; 2])),
             Action::TeamBattle => Some(Choice::Battle(self.teams.clone())),
+            Action::Quest(name) => Some(Choice::Quest(name)),
             Action::Create => Some(Choice::Create),
             Action::Options => Some(Choice::Options),
             Action::CloseGame => Some(Choice::CloseGame),
@@ -595,6 +642,7 @@ mod tests {
         let wanted = [
             Some(Choice::Training),
             None,
+            None,
             Some(Choice::Create),
             Some(Choice::Options),
             Some(Choice::CloseGame),
@@ -614,6 +662,7 @@ mod tests {
         let wanted = [
             Emblem::MeditatingFighter,
             Emblem::Versus,
+            Emblem::Scroll,
             Emblem::KanjiMartial,
             Emblem::VoteBox,
             Emblem::TeleportArrow,
@@ -743,6 +792,26 @@ mod tests {
             OnlineSettings::direct(menu.player, &menu.address),
             Some(settings)
         );
+    }
+
+    #[test]
+    fn a_parallel_quest_is_behind_three_pages() {
+        let mut menu = ModeMenu::new();
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyS);
+        for page in [Page::Quests, Page::QuestsOffline, Page::ParallelQuests] {
+            assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+            assert_eq!(
+                (menu.page, menu.options().emblem),
+                (page, Some(Emblem::Scroll))
+            );
+        }
+        let quest = Some(Choice::Quest("TMQ_0101"));
+        assert_eq!(tap(&mut menu, KeyCode::Enter), quest);
+        for page in [Page::QuestsOffline, Page::Quests, Page::Modes] {
+            tap(&mut menu, KeyCode::Escape);
+            assert_eq!(menu.page, page);
+        }
     }
 
     #[test]

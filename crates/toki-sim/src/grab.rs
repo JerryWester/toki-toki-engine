@@ -522,6 +522,7 @@ impl BattleWorld {
                 next_state: Some(MobStateId::LockSkillDamage),
                 special: None,
                 skill_slot: hit.skill_slot,
+                source: (&hit).into(),
             });
         }
 

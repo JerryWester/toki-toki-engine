@@ -24,6 +24,7 @@ mod options;
 mod pause;
 #[cfg(not(target_arch = "wasm32"))]
 mod preview;
+mod quest;
 #[cfg(not(target_arch = "wasm32"))]
 mod quick_match;
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,7 +83,6 @@ use stage_loader::{SelectBundle, VoiceThread};
 use target_pick::{Hints, Sight, TargetPicker};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::bank::Bank;
-#[cfg(not(target_arch = "wasm32"))]
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
@@ -174,6 +174,8 @@ struct App {
     /// The pause menu while it is open. Offline the battle stands still
     /// meanwhile; online it goes on.
     pause_menu: Option<PauseMenu>,
+    /// The quest that is played.
+    quest: Option<quest::QuestFiles>,
     /// The mode select, with the last choices. None if something else settled
     /// what is played.
     #[cfg(not(target_arch = "wasm32"))]
@@ -371,8 +373,8 @@ fn teams_of(sizes: &[usize]) -> Vec<Team> {
 }
 
 /// A fresh battle with player 1's control settings.
-fn new_world(controls: &ControlSettings, teams: &[usize]) -> BattleWorld {
-    let mut world = BattleWorld::new_battle(&teams_of(teams));
+fn new_world(controls: &ControlSettings, teams: &[Team]) -> BattleWorld {
+    let mut world = BattleWorld::new_battle(teams);
     if let Some(p1) = world.fighters.get_mut(world.player_index) {
         p1.set_controls(controls.layout(), controls.flick_assist);
         // The web build has no environment, so it keeps the game's rules.
@@ -417,6 +419,8 @@ struct StageCycler {
     teams: Vec<usize>,
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
+    /// The quest to play, which has its own stage and opponents.
+    quest: Option<String>,
     /// What the player's fighter gets offline, to try skills that no
     /// character on the select screen has: the settings `TOKI_SUPERS` and
     /// `TOKI_AWOKEN`.
@@ -445,6 +449,7 @@ impl StageCycler {
             fighters: stage_loader::default_fighters(),
             teams: vec![1, 1],
             music: None,
+            quest: None,
             others: OtherSkills::NONE,
             super_soul: None,
             is_online: false,
@@ -467,6 +472,7 @@ impl StageCycler {
         }
         self.loaded = fighters.clone();
         let (teams, music) = (self.teams.clone(), self.music);
+        let quest = self.quest.clone();
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
                 .map(|f| format!("{}_{:03}", f.code, f.costume))
@@ -477,8 +483,14 @@ impl StageCycler {
                 names.join("/"),
                 cpk_path.display()
             );
-            let bundle =
-                stage_loader::load_battle_from_cpk(&cpk_path, &code, &fighters, teams, music);
+            let bundle = stage_loader::load_battle_from_cpk(
+                &cpk_path,
+                &code,
+                &fighters,
+                teams,
+                music,
+                quest.as_deref(),
+            );
             let event = match bundle {
                 Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
                 Err(err) => AppEvent::BattleError(err),
@@ -546,7 +558,7 @@ impl App {
         for e in saved.apply(&mut controls, &mut volumes) {
             log::warn!("saved options: {e}");
         }
-        let world = new_world(&controls, &[1, 1]);
+        let world = new_world(&controls, &teams_of(&[1, 1]));
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
             settings: Settings {
@@ -568,6 +580,7 @@ impl App {
             is_training: true,
             first_world: None,
             pause_menu: None,
+            quest: None,
             #[cfg(not(target_arch = "wasm32"))]
             modes: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -659,13 +672,21 @@ impl App {
         }
 
         // A stage change starts the battle over.
-        self.world = new_world(&self.controls, &bundle.teams);
+        self.world = new_world(&self.controls, &bundle.sides());
         let (camera_params, camera_stage) =
             set_up_battle(&mut self.world, &bundle, self.local_player);
 
         // Online the machines agree on another one.
         self.world.reseed(new_seed());
-        if self.owns_battle() && !self.is_training {
+        self.quest.clone_from(&bundle.quest);
+        if let Some(quest) = &bundle.quest {
+            quest.begin(
+                &mut self.world,
+                &bundle.stage,
+                bundle.player_count(),
+                bundle.sounds.quest.as_deref(),
+            );
+        } else if self.owns_battle() && !self.is_training {
             begin_match(&mut self.world, |index| index != self.local_player);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -754,7 +775,9 @@ impl App {
         if !self.has_replay_file {
             // What is left of the last one is written now.
             self.replay = None;
-            if self.settings.record_replays && !self.trains() {
+            // They don't say which quest it was.
+            let is_plain = self.quest.is_none() && !self.trains();
+            if self.settings.record_replays && is_plain {
                 self.replay = Target::of_player().map(ReplayMode::ToRecord);
                 if self.replay.is_none() {
                     log::warn!("replay: there is no folder for them; not recording");
@@ -921,11 +944,16 @@ impl App {
         }
         match chosen {
             None => {}
-            Some(choice @ (modes::Choice::Training | modes::Choice::Battle(_))) => {
+            Some(
+                choice @ (modes::Choice::Training
+                | modes::Choice::Battle(_)
+                | modes::Choice::Quest(_)),
+            ) => {
                 self.is_training = choice == modes::Choice::Training;
-                self.teams = match choice {
-                    modes::Choice::Battle(teams) => teams,
-                    _ => vec![1, 1],
+                (self.teams, self.stages.quest) = match choice {
+                    modes::Choice::Battle(teams) => (teams, None),
+                    modes::Choice::Quest(name) => (vec![1], Some(name.to_owned())),
+                    _ => (vec![1, 1], None),
                 };
                 self.is_choosing_mode = false;
                 self.open_select();
@@ -965,6 +993,7 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     fn start_quick_match(&mut self, quick: QuickMatch) {
         self.quick = Some(quick);
+        self.stages.quest = None;
         self.is_training = false;
         self.is_choosing_mode = false;
         self.open_select();
@@ -1036,6 +1065,7 @@ impl App {
         self.stages.fighters = vec![fighter, Fighter::new(demonstration::FOE, 0)];
         self.stages.teams = vec![1, 1];
         self.stages.music = None;
+        self.stages.quest = None;
         self.stages.is_online = false;
         self.stages.load();
     }
@@ -1086,11 +1116,12 @@ impl App {
             select.set_custom(catalog.roster(&Characters::of_player().load()));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        select.reopen(match self.quick {
+        match self.quick {
             // The others choose for themselves.
-            Some(_) => &[1],
-            None => &self.teams,
-        });
+            Some(_) => select.reopen(&[1]),
+            None if self.stages.quest.is_some() => select.reopen_for_quest(),
+            None => select.reopen(&self.teams),
+        }
         #[cfg(target_arch = "wasm32")]
         select.reopen(&[1, 1]);
         self.leave_battle();
@@ -1183,8 +1214,7 @@ impl App {
         if !self.battle_ready || self.is_loading() {
             return;
         }
-        let step = self.world.demo.as_ref().map(|demo| demo.step());
-        if step.is_some_and(|step| step > Step::Fight) {
+        if self.world.is_decided() {
             // It is decided, so the end can still be seen.
             if let Some(online) = &mut self.online {
                 online.drop_peer();
@@ -1450,8 +1480,50 @@ impl App {
         if matches!(self.replay, Some(ReplayMode::Playing(_))) {
             return;
         }
-        if self.battle_ready && self.world.is_over() && self.pause_menu.is_none() {
+        if self.battle_ready
+            && self.world.is_over()
+            && self.pause_menu.is_none()
+            && !self.shows_quest_result()
+        {
             self.open_menu(PauseMenu::after_battle(self.offer(), &self.settings));
+        }
+    }
+
+    /// Shows what the quest ended with, until the player has read it.
+    fn shows_quest_result(&mut self) -> bool {
+        let Some(renderer) = &mut self.renderer else {
+            return false;
+        };
+        if let Some(screen) = renderer.quest_result() {
+            return !screen.is_closed();
+        }
+        let quest = self.quest.as_ref();
+        let result = quest.and_then(|quest| quest.result(&self.world, self.local_player));
+        let is_shown = result.is_some_and(|r| renderer.show_quest_result(Some(r.view())));
+        if is_shown {
+            self.update_cursor_capture();
+        }
+        is_shown
+    }
+
+    /// Whether the result of a quest has the controls.
+    fn reads_quest_result(&mut self) -> bool {
+        let screen = self.renderer.as_mut().and_then(Renderer::quest_result);
+        self.pause_menu.is_none() && screen.is_some_and(|screen| !screen.is_closed())
+    }
+
+    fn press_quest_result(&mut self, press: Press) {
+        let Some(screen) = self.renderer.as_mut().and_then(Renderer::quest_result) else {
+            return;
+        };
+        let (did, sound) = match press {
+            Press::Up => (screen.select(-1), MenuSound::Move),
+            Press::Down => (screen.select(1), MenuSound::Move),
+            Press::Confirm | Press::Back => (screen.confirm(), MenuSound::Confirm),
+            _ => return,
+        };
+        if did {
+            self.sound.play_menu(vec![sound]);
         }
     }
 
@@ -1649,6 +1721,13 @@ impl App {
             }
             return;
         }
+        if self.reads_quest_result() {
+            let input = self.pad_watch.update(pad, seconds);
+            for press in input.presses() {
+                self.press_quest_result(press);
+            }
+            return;
+        }
         let offer = self.offer();
         if let Some(menu) = &mut self.pause_menu {
             // The battle can finish loading behind the menu, and the other
@@ -1792,7 +1871,10 @@ impl App {
         if matches!(self.replay, Some(ReplayMode::Playing(_))) {
             return false;
         }
+        let is_reading = self.renderer.as_ref();
+        let is_reading = is_reading.is_some_and(Renderer::has_quest_result);
         self.battle_ready
+            && !is_reading
             && self.pause_menu.is_none()
             && self.control_mode != ControlMode::FreeCamera
     }
@@ -2351,6 +2433,12 @@ fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
         |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
     bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
     bac.chara_cameras = cameras(&chara.cam_ean);
+    if let Some(event) = &chara.event_motions {
+        use toki_sim::mob_action::{AnimBank, slot};
+        bac.slots[slot::EVENT] = Some(event.actions.clone());
+        bac.event_anims = Some(AnimBank::from_ean(&event.poses, bac.rig.as_ref()));
+        bac.event_cameras = Some(toki_sim::CameraBank::from_ean(&event.cameras));
+    }
     bac.cmn_bdm = chara.cmn_bdm.clone();
     bac.chara_bdm = chara.bdm.clone();
     if bac.chara_bdm.is_none() {
@@ -2494,6 +2582,11 @@ fn set_up_battle(
             power_ups: bundle.power_ups.as_ref(),
         };
         let params = set_up_fighter(fighter, chara, files);
+        if let (Some(quest), Some(camera)) = (&bundle.quest, &bundle.camera)
+            && let Some(stats) = quest.stats(*fighter_id as usize, bundle.player_count(), camera)
+        {
+            fighter.set_stats(&stats, &camera.setting);
+        }
         if *fighter_id == player_id {
             camera_params = params.unwrap_or(camera_params);
         }
@@ -2582,6 +2675,8 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(art) = &bundle.demo_text_art {
         renderer.set_demo_text_art(art.clone());
     }
+    renderer.set_talk_art(bundle.talk_art.clone());
+    renderer.set_quest_result_art(bundle.quest_result_art.clone());
     if let Some(art) = &bundle.menu_art {
         renderer.set_menu_art(art);
     }
@@ -2917,6 +3012,12 @@ impl ApplicationHandler<AppEvent> for App {
                     self.click_in_menu(button, event_loop);
                     return;
                 }
+                if self.reads_quest_result() {
+                    if is_down && button == MouseButton::Left {
+                        self.press_quest_result(Press::Confirm);
+                    }
+                    return;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.creator.is_some() {
                     if is_down {
@@ -3032,7 +3133,8 @@ impl ApplicationHandler<AppEvent> for App {
                 let is_creating = self.creator.is_some();
                 #[cfg(target_arch = "wasm32")]
                 let is_creating = false;
-                if self.pause_menu.is_some() || self.is_selecting || is_creating {
+                let is_reading = self.reads_quest_result();
+                if self.pause_menu.is_some() || self.is_selecting || is_creating || is_reading {
                     // A touchpad sends small parts of a row.
                     self.menu_scroll -= y;
                     let rows = self.menu_scroll.trunc();
@@ -3043,6 +3145,11 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(menu) = &mut self.pause_menu {
                         menu.scroll(rows as i32);
                         self.point_in_menu();
+                        return;
+                    }
+                    if is_reading {
+                        let press = if rows > 0.0 { Press::Down } else { Press::Up };
+                        self.press_quest_result(press);
                         return;
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -3128,6 +3235,12 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         return;
                     }
+                    if self.reads_quest_result() {
+                        if let Some(press) = Press::of_key(code, repeat) {
+                            self.press_quest_result(press);
+                        }
+                        return;
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(creator) = &mut self.creator {
                         creator.press_key(code, repeat, text.as_deref());
@@ -3170,6 +3283,7 @@ impl ApplicationHandler<AppEvent> for App {
                         && self.battle_ready
                         && self.online_settings.is_none()
                         && self.quick.is_none()
+                        && self.stages.quest.is_none()
                         && matches!(code, KeyCode::PageUp | KeyCode::PageDown)
                     {
                         // `TOKI_REPLAY` is one battle on one stage.
@@ -3211,6 +3325,9 @@ impl ApplicationHandler<AppEvent> for App {
                     self.step_simulation(pad, frame_dt);
                     (self.sound.battle).listen(self.camera.eye, self.camera.target);
                     self.open_menu_after_battle();
+                }
+                if let Some(screen) = self.renderer.as_mut().and_then(Renderer::quest_result) {
+                    screen.run(frame_dt);
                 }
 
                 #[cfg(not(target_arch = "wasm32"))]

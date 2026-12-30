@@ -267,11 +267,25 @@ impl BattleWorld {
     /// Whether the fight has yet to begin, so that no input counts.
     pub fn is_in_intro(&self) -> bool {
         self.demo.as_ref().is_some_and(Demo::is_intro)
+            || self.quest.as_ref().is_some_and(|q| q.is_intro())
+    }
+
+    /// Whether it is known how the battle ends.
+    pub fn is_decided(&self) -> bool {
+        self.demo.as_ref().is_some_and(|d| d.step() > Step::Fight)
+            || self.quest.as_ref().is_some_and(|q| q.outcome().is_some())
+    }
+
+    /// Whether the gauges and all that show.
+    pub fn shows_hud(&self) -> bool {
+        self.demo.as_ref().is_none_or(Demo::shows_hud)
+            && self.quest.as_ref().is_none_or(|q| q.shows_hud())
     }
 
     /// Whether there is nothing left to see.
     pub fn is_over(&self) -> bool {
         self.demo.as_ref().is_some_and(Demo::is_over)
+            || self.quest.as_ref().is_some_and(|q| q.is_over())
     }
 
     /// In slow motion, the battle on its way from `before`, one tick ago, to
@@ -378,9 +392,14 @@ impl Fighter {
 
     /// Strikes the pose before the fight.
     fn enter_stage(&mut self) {
-        if self.mob_action.has_action(ENTRANCE) {
+        self.perform(ENTRANCE);
+    }
+
+    /// Does something by itself, if it can.
+    pub(crate) fn perform(&mut self, action: i32) {
+        if self.mob_action.has_action(action) {
             self.change_state(MobStateId::Skill);
-            self.start_action(ENTRANCE);
+            self.start_action(action);
         }
     }
 

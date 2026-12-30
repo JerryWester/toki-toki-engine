@@ -145,7 +145,7 @@ impl Fighter {
 }
 
 /// A battle to load: the player, then the allies and the opponents that were
-/// chosen, and the stage.
+/// chosen, and the stage. A quest brings its own opponents and stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub fighters: Vec<Fighter>,
@@ -474,6 +474,8 @@ pub struct SelectMenu {
     step: Step,
     /// How many fighters the player chooses for each team.
     teams: Vec<usize>,
+    /// Whether the player chooses the stage too.
+    has_stages: bool,
     /// The choices of the player, then of the allies, then of the opponents.
     /// Those of a larger battle stay for the next one.
     fighters: Vec<Side>,
@@ -504,6 +506,7 @@ impl SelectMenu {
             custom: None,
             step: Step::Fighter(0),
             teams: vec![1, 1],
+            has_stages: true,
             fighters: vec![fighter; READY_BOXES],
             stage: Grid::new(roster.stages.len(), STAGE_COLUMNS),
             shows_skills: false,
@@ -524,10 +527,17 @@ impl SelectMenu {
     pub fn reopen(&mut self, teams: &[usize]) {
         self.teams = teams.to_vec();
         debug_assert!((1..=self.fighters.len()).contains(&self.count()));
+        self.has_stages = true;
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
         self.is_left = false;
+    }
+
+    /// Opens only the characters, for one player: quests have their own stages.
+    pub fn reopen_for_quest(&mut self) {
+        self.reopen(&[1]);
+        self.has_stages = false;
     }
 
     fn count(&self) -> usize {
@@ -921,22 +931,24 @@ impl SelectMenu {
         }
         match self.step {
             Step::Fighter(side) if side + 1 < self.count() => self.step = Step::Fighter(side + 1),
-            Step::Fighter(_) => {
+            Step::Fighter(_) if self.has_stages => {
                 self.shows_skills = false;
                 self.step = Step::Stage;
             }
-            Step::Stage => {
-                return Some(Match {
-                    teams: self.teams.clone(),
-                    fighters: (0..self.count())
-                        .filter_map(|side| Some(self.chosen(side)?.fighter.clone()))
-                        .collect(),
-                    stage: self.roster.stages[self.stage.selected].0.to_owned(),
-                    music: (self.song.checked_sub(1)).map(|song| self.roster.songs[song].0),
-                });
-            }
+            Step::Fighter(_) | Step::Stage => return Some(self.chosen_match()),
         }
         None
+    }
+
+    fn chosen_match(&self) -> Match {
+        let fighters = (0..self.count()).filter_map(|side| self.chosen(side));
+        let song = self.song.checked_sub(1).filter(|_| self.has_stages);
+        Match {
+            teams: self.teams.clone(),
+            fighters: fighters.map(|chosen| chosen.fighter.clone()).collect(),
+            stage: self.roster.stages[self.stage.selected].0.to_owned(),
+            music: song.map(|song| self.roster.songs[song].0),
+        }
     }
 
     fn go_back(&mut self) {
@@ -1261,6 +1273,18 @@ mod tests {
         let result = menu.press(Press::Confirm).unwrap();
         assert_eq!(result.fighters, [cast("C01", 0)]);
         // The search can be cancelled, and the stage is still being chosen.
+        assert_eq!(menu.step, Step::Stage);
+    }
+
+    #[test]
+    fn a_quest_begins_after_the_character() {
+        let mut menu = menu(4);
+        menu.reopen_for_quest();
+        menu.press(Press::Down);
+        let result = menu.press(Press::Confirm).unwrap();
+        assert_eq!(result.fighters, [cast("C01", 0)]);
+        menu.reopen(&[1]);
+        assert_eq!(menu.press(Press::Confirm), None);
         assert_eq!(menu.step, Step::Stage);
     }
 

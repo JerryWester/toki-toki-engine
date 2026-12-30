@@ -41,6 +41,11 @@ pub fn eve_map_path(code: &str) -> String {
     format!("{STAGE_ROOT}/{code}_EVE.map")
 }
 
+/// Archive path to the places that quests use on a stage.
+pub fn quest_map_path(code: &str) -> String {
+    format!("{STAGE_ROOT}/{code}_QST.map")
+}
+
 /// Archive path to a stage's environment cubemap bank (glass and `ENVMAP` materials).
 pub fn environment_cube_path(code: &str) -> String {
     let (dir, stem) = crate::stage_list::asset_location(code);

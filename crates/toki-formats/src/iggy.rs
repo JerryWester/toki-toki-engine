@@ -13,15 +13,20 @@ use crate::bin_util::*;
 use crate::{FormatError, Result};
 
 const MAGIC: u32 = 0xED0A_6749;
+/// How many parts the file has. Each has 16 bytes from [`PARTS`] on, and the
+/// movie's own header, at which the next places start, comes after them.
+const PART_COUNT: usize = 0x1C;
+const PARTS: usize = 0x20;
 /// Links to the characters by their number, and to the main timeline.
-const CHARACTERS: usize = 0xF8;
-const ROOT: usize = 0x50;
+const CHARACTERS: usize = 0xB8;
+const ROOT: usize = 0x10;
 /// The size of the stage.
-const STAGE: usize = 0x78;
+const STAGE: usize = 0x38;
 /// A timeline longer than this is taken for a loop in a broken file.
 const MAX_COMMANDS: usize = 200_000;
 /// The size of a filled part of a shape.
 const AREA_SIZE: usize = 0x40;
+const FILL_SIZE: usize = 0x48;
 /// Flags of a placement.
 const HAS_MATRIX: u32 = 0x100;
 const HAS_TINT: u32 = 0x200;
@@ -239,7 +244,9 @@ impl Movie {
                 actual: u32_at(d, 0)?.to_le_bytes(),
             });
         }
-        let offsets = character_offsets(d)?;
+        let header = PARTS + (u32_at(d, PART_COUNT)? as usize).saturating_mul(16);
+        check(d, header, CHARACTERS)?;
+        let offsets = character_offsets(d, header + CHARACTERS)?;
         let numbers: HashMap<usize, u16> = offsets.iter().map(|&(n, at)| (at, n)).collect();
         let mut textures = 0;
         let mut characters = HashMap::new();
@@ -267,9 +274,9 @@ impl Movie {
             characters.insert(number, character);
         }
         Ok(Self {
-            size: [u32_at(d, STAGE)?, u32_at(d, STAGE + 4)?],
+            size: [u32_at(d, header + STAGE)?, u32_at(d, header + STAGE + 4)?],
             characters,
-            root: read_timeline(d, link(d, ROOT)?, &numbers)?,
+            root: read_timeline(d, link(d, header + ROOT)?, &numbers)?,
         })
     }
 }
@@ -288,11 +295,11 @@ fn link(d: &[u8], at: usize) -> Result<Option<usize>> {
 
 /// The number and place of each character. The list ends where the first of
 /// them begins, or before with something that is no link to one.
-fn character_offsets(d: &[u8]) -> Result<Vec<(u16, usize)>> {
+fn character_offsets(d: &[u8], start: usize) -> Result<Vec<(u16, usize)>> {
     let mut offsets: Vec<(u16, usize)> = Vec::new();
     let mut end = d.len();
     for number in 0..=u16::MAX {
-        let at = CHARACTERS + usize::from(number) * 8;
+        let at = start + usize::from(number) * 8;
         if at >= end {
             break;
         }
@@ -320,8 +327,15 @@ fn color_at(d: &[u8], at: usize) -> Result<[f32; 4]> {
 
 fn read_shape(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Vec<Area>> {
     let count = usize::from(u16_at(d, at + 0x38)?);
-    let areas = (0..count).map(|i| read_area(d, at + 0x50 + i * AREA_SIZE, numbers));
-    let mut areas: Vec<Area> = areas.filter_map(Result::transpose).collect::<Result<_>>()?;
+    let mut areas = Vec::new();
+    for area in (0..count).map(|i| at + 0x50 + i * AREA_SIZE) {
+        match fill_count(d, area)? {
+            // Only a line, which nothing draws yet.
+            0 => {}
+            1 => areas.extend(read_area(d, area, numbers)?),
+            fills => areas.extend(read_parts(d, area, fills, numbers)?),
+        }
+    }
     for area in &mut areas {
         area.outlines.retain(|line| line.len() > 2);
     }
@@ -349,7 +363,73 @@ fn read_morph(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Vec<
     Ok(morphs)
 }
 
-/// `None` for an area without lines.
+/// How many fills an area has. One without any is only a line.
+fn fill_count(d: &[u8], at: usize) -> Result<usize> {
+    let fills = link(d, at + 0x20)?.map(|fills| u32_at(d, fills));
+    Ok(fills.transpose()?.unwrap_or(0) as usize)
+}
+
+/// An area with more than one fill, such as a panel whose picture is mirrored
+/// or stretched in its middle. Each line says which fills it is the edge of, on
+/// either side, counted from 1.
+fn read_parts(
+    d: &[u8],
+    at: usize,
+    fills: usize,
+    numbers: &HashMap<usize, u16>,
+) -> Result<Vec<Area>> {
+    const POINT_SIZE: usize = 0x18;
+    let (Some(points), Some(styles)) = (link(d, at + 0x10)?, link(d, at + 0x20)?) else {
+        return Ok(Vec::new());
+    };
+    check(d, styles, fills.saturating_mul(FILL_SIZE))?;
+    let count = u32_at(d, at + 0x18)? as usize;
+    check(d, points, count.saturating_mul(POINT_SIZE))?;
+    let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); fills];
+    let mut from = [0.0; 2];
+    for point in (0..count).map(|i| points + i * POINT_SIZE) {
+        let to = f32s_at(d, point)?;
+        // None of them is bent.
+        if u8_at(d, point + 0x10)? != 1 {
+            let sides = [u8_at(d, point + 0x12)?, u8_at(d, point + 0x14)?];
+            if sides[0] != sides[1] {
+                for side in sides.into_iter().filter(|side| *side > 0) {
+                    let own = edges.get_mut(usize::from(side) - 1);
+                    let own = own.ok_or(FormatError::Unsupported("side of an .iggy line"))?;
+                    own.push([from, to]);
+                }
+            }
+        }
+        from = to;
+    }
+    let part = |(i, edges)| {
+        Ok(Area {
+            outlines: join_edges(edges),
+            fill: read_fill(d, styles + i * FILL_SIZE, numbers)?,
+        })
+    };
+    edges.into_iter().enumerate().map(part).collect()
+}
+
+type Edge = [[f32; 2]; 2];
+
+/// Joins lines that touch to outlines.
+fn join_edges(mut edges: Vec<Edge>) -> Vec<Vec<[f32; 2]>> {
+    let mut outlines = Vec::new();
+    while let Some([start, end]) = edges.pop() {
+        let mut line = vec![start, end];
+        let mut last = end;
+        while let Some(next) = edges.iter().position(|edge| edge.contains(&last)) {
+            let [a, b] = edges.swap_remove(next);
+            last = if a == last { b } else { a };
+            line.push(last);
+        }
+        outlines.push(line);
+    }
+    outlines
+}
+
+/// An area with one fill. `None` if it has no lines.
 fn read_area(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Option<Area>> {
     let (Some(points), Some(style)) = (link(d, at + 0x10)?, link(d, at + 0x20)?) else {
         return Ok(None);
@@ -559,6 +639,9 @@ fn utf16_at(d: &[u8], at: usize) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Behind three parts.
+    const HEADER: usize = PARTS + 3 * 16;
+
     /// Builds a movie: characters from number 1, then the main timeline.
     struct Builder(Vec<u8>);
 
@@ -566,10 +649,11 @@ mod tests {
         const COUNT: usize = 5;
 
         fn new() -> Self {
-            let mut d = vec![0; CHARACTERS + (Self::COUNT + 1) * 8];
+            let mut d = vec![0; HEADER + CHARACTERS + (Self::COUNT + 1) * 8];
             d[..4].copy_from_slice(&MAGIC.to_le_bytes());
-            d[STAGE..STAGE + 4].copy_from_slice(&1280u32.to_le_bytes());
-            d[STAGE + 4..STAGE + 8].copy_from_slice(&720u32.to_le_bytes());
+            d[PART_COUNT] = 3;
+            d[HEADER + STAGE..][..4].copy_from_slice(&1280u32.to_le_bytes());
+            d[HEADER + STAGE + 4..][..4].copy_from_slice(&720u32.to_le_bytes());
             Self(d)
         }
 
@@ -598,7 +682,7 @@ mod tests {
             let at = self.grow(size);
             self.put(at, &[kind, 0xFF]);
             self.put(at + 2, &number.to_le_bytes());
-            self.link(CHARACTERS + usize::from(number) * 8, at);
+            self.link(HEADER + CHARACTERS + usize::from(number) * 8, at);
             at
         }
 
@@ -627,10 +711,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lines_that_touch_are_one_outline() {
+        let [a, b, c, d] = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]];
+        let far = [[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]];
+        // Not in order, and not all in the same direction.
+        let edges = vec![[a, b], [far[0], far[1]], [d, c], [far[2], far[0]], [c, b]];
+        let mut edges = [edges, vec![[a, d], [far[1], far[2]]]].concat();
+        let mut lines = join_edges(edges.clone());
+        lines.sort_by_key(Vec::len);
+        assert_eq!(lines.iter().map(Vec::len).collect::<Vec<_>>(), [4, 5]);
+        assert!(lines.iter().all(|line| line.first() == line.last()));
+        // These don't touch.
+        edges.truncate(3);
+        assert_eq!(join_edges(edges).len(), 3);
+    }
+
     fn movie() -> Vec<u8> {
         let mut b = Builder::new();
         // No character has the number 0.
-        b.put(CHARACTERS, &[1]);
+        b.put(HEADER + CHARACTERS, &[1]);
         let picture = b.character(1, 4, 0x48);
         b.put(picture + 0x20, &[128, 0, 64, 0]);
 
@@ -651,6 +751,7 @@ mod tests {
         b.put(area + 0x18, &[4]);
         let style = b.grow(0x50);
         b.link(area + 0x20, style);
+        b.put(style, &[1]);
         b.put(style + 8, &[0x42]);
         b.floats(style + 0x18, &[1.0, 0.0, 0.0, 1.0, -4.0, 2.0]);
         b.link(style + 0x48, picture);
@@ -718,7 +819,7 @@ mod tests {
             }
         }
 
-        b.timeline(ROOT, &[]);
+        b.timeline(HEADER + ROOT, &[]);
         b.0
     }
 

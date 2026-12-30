@@ -136,6 +136,8 @@ pub(super) struct Memory {
     pub mode: i32,
     /// `m_action`: -1 until it is looked at again.
     pub situation: i32,
+    /// Hangs back with the rules of the weakest modes.
+    pub is_passive: bool,
     /// The table of the section to choose from.
     pub table: i32,
     pub order: i32,
@@ -207,6 +209,7 @@ impl Memory {
         Self {
             mode,
             situation: -1,
+            is_passive: false,
             table: 0,
             order: 0,
             time: 0.0,
@@ -470,6 +473,7 @@ impl Checksum for Memory {
         let Self {
             mode,
             situation,
+            is_passive,
             table,
             order,
             time,
@@ -552,6 +556,7 @@ impl Checksum for Memory {
             varies_blast,
             is_single,
             can_level,
+            is_passive,
         ] {
             v.checksum(h);
         }

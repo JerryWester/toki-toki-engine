@@ -412,6 +412,83 @@ fn half_of_a_team_helps_up_an_ally() {
     assert_eq!(world.fighters[2].lock_on, Some(1));
 }
 
+/// `players` against enemies in a quest that lets one enemy fight at a time.
+fn quest(players: usize, enemies: usize) -> BattleWorld {
+    use crate::Team::{Alpha, Beta};
+    let mut data = files(Vec::new(), Vec::new());
+    for situation in [ALLY_WAITS, ENEMY_WAITS] {
+        let mode = &mut Arc::make_mut(&mut data.modes).modes[0];
+        mode.situations[situation as usize].section = 100;
+    }
+    let mut sides = vec![Alpha; players];
+    sides.resize(players + enemies, Beta);
+    let mut world = teams(&sides, &data);
+    world.begin_quest(Arc::new(crate::QuestPlan {
+        attackers: 1,
+        ..Default::default()
+    }));
+    for enemy in players..players + enemies {
+        world.fighters[enemy].lock_on = Some(0);
+    }
+    world
+}
+
+/// The situation of each fighter that a computer plays, one look later.
+fn situations(world: &mut BattleWorld) -> Vec<i32> {
+    let ais = (1..world.fighters.len()).map(|me| {
+        let (data, mut ai) = {
+            let f = &mut world.fighters[me];
+            (f.ai_data.clone().unwrap(), f.ai.take().unwrap())
+        };
+        let mut body = Body {
+            target: world.fighters[me].lock_on,
+            world,
+            me,
+            stick: Vec3::ZERO,
+            route: Route::default(),
+        };
+        ai.note_situation(&data, &mut body);
+        let now = ai.memory.situation;
+        world.fighters[me].ai = Some(ai);
+        now
+    });
+    ais.collect()
+}
+
+#[test]
+fn in_a_quest_one_enemy_fights_and_the_others_hang_back() {
+    let mut world = quest(1, 2);
+    // Nobody is aimed at: the first to look fights, and goes on with it.
+    situations(&mut world);
+    let now = situations(&mut world);
+    assert_eq!(now.iter().filter(|s| **s == FIGHTS).count(), 1, "{now:?}");
+    // Two against one hang back with the rules of the weakest modes.
+    let waits = 1 + now.iter().position(|s| *s == ENEMY_WAITS).unwrap();
+    assert!(world.fighters[waits].ai.as_ref().unwrap().memory.is_passive);
+    // The one that is aimed at fights, and the other leaves it to them.
+    world.fighters[0].lock_on = Some(waits);
+    situations(&mut world);
+    assert_eq!(situations(&mut world)[waits - 1], FIGHTS);
+    assert_eq!(situations(&mut world)[2 - waits], ENEMY_WAITS);
+}
+
+#[test]
+fn enemies_whose_own_targets_aim_at_them_all_fight() {
+    let mut world = quest(2, 2);
+    world.fighters[1].lock_on = Some(3);
+    world.fighters[0].lock_on = Some(2);
+    // One turns to the other player, who aims at it.
+    world.fighters[3].lock_on = Some(1);
+    situations(&mut world);
+    assert_eq!(situations(&mut world)[1..], [FIGHTS, FIGHTS]);
+    // Being aimed at by someone else does not count.
+    world.fighters[3].lock_on = Some(0);
+    assert_eq!(situations(&mut world)[2], ENEMY_WAITS);
+    // Not in other battles.
+    world.quest = None;
+    assert_eq!(situations(&mut world)[2], FIGHTS);
+}
+
 #[test]
 fn a_computer_that_is_out_assists_the_weakest_ally() {
     use crate::Team::{Alpha, Beta};

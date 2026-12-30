@@ -205,6 +205,12 @@ pub struct Ean {
 impl Ean {
     /// Parses every animation clip in an `#EAN` file buffer.
     pub fn parse(d: &[u8]) -> Result<Self> {
+        Self::parse_some(d, |_| true)
+    }
+
+    /// Parses only the clips that `is_wanted` picks. The places of the others
+    /// are empty.
+    pub fn parse_some(d: &[u8], is_wanted: impl Fn(usize) -> bool) -> Result<Self> {
         expect_magic(d, b"#EAN")?;
         let anim_type = u8_at(d, 0x10)?;
         let component_count = u8_at(d, 0x11)?;
@@ -222,7 +228,10 @@ impl Ean {
         let mut clips = Vec::with_capacity(anim_count);
         let mut by_name_upper = HashMap::with_capacity(anim_count);
         for i in 0..anim_count {
-            let clip = parse_clip_at(d, anim_type, &skeleton, anim_tbl, name_tbl, i)?;
+            let clip = match is_wanted(i) {
+                true => parse_clip_at(d, anim_type, &skeleton, anim_tbl, name_tbl, i)?,
+                false => None,
+            };
             if let Some(ref c) = clip {
                 by_name_upper
                     .entry(c.name.to_ascii_uppercase())

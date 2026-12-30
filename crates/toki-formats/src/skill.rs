@@ -30,6 +30,8 @@ const CATEGORY_COUNT: usize = 6;
 /// The first id in each table.
 const FIRST_IDS: [i16; CATEGORY_COUNT] = [0, 5000, 10000, 15000, 20000, 25000];
 const SUPER_SLOTS: usize = 4;
+/// The ki blasts of basic attacks.
+pub const BLAST_SLOT: usize = 7;
 pub const AWOKEN_SLOT: usize = 8;
 
 const SET_SIZE: usize = 0x20;
@@ -453,6 +455,11 @@ pub struct SkillOwner<'a> {
     pub race: u8,
     pub gender: u8,
     pub others: &'a OtherSkills,
+}
+
+/// The id of the first skill that fits in a slot. Some files count from there.
+pub fn first_id(slot: usize) -> i16 {
+    FIRST_IDS[SLOT_CATEGORY[slot]]
 }
 
 /// Skills to have in the place of the costume's own, by the numbers in their

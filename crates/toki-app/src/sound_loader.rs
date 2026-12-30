@@ -9,14 +9,16 @@ use toki_audio::battle::VOICE_SAMPLE;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::plan::SYSTEM;
 use toki_audio::plan::{BattleBanks, Contestant, SoundPlan};
-use toki_audio::talk::Talks;
+use toki_audio::talk::{QuestVoices, Talks};
 use toki_formats::acf::{ACF_PATH, Acf};
 use toki_formats::chara::CharaAsset;
 use toki_formats::chara_sound::{CHARA_SOUND_PATH, CharaSoundFile};
 use toki_formats::event_voice::{self, EVENT_VOICE_PATH, EventVoiceFile};
 use toki_formats::lips::LipFile;
+use toki_formats::quest::PARALLEL;
 use toki_formats::sound_files::{self, VoiceLanguage};
 
+use crate::quest::{QuestFiles, Speech};
 use crate::stage_loader::{CameraFiles, Created};
 
 /// The archives to read from. The browser can only read with a wait.
@@ -54,6 +56,7 @@ pub async fn load(
     who: Who<'_>,
     language: VoiceLanguage,
     music: Option<u32>,
+    quest: Option<&QuestFiles>,
 ) -> BattleBanks {
     let start = web_time::Instant::now();
     let Who {
@@ -133,7 +136,12 @@ pub async fn load(
     let own = fighters.iter().filter(|f| f.form.is_none());
     let who = own.map(|f| (f.id, (f.chara, f.costume)));
     let talks = read_talks(source, who.collect(), language).await;
+    let quest = match quest {
+        Some(quest) => Some(Arc::new(read_quest_voices(source, quest, language).await)),
+        None => None,
+    };
     BattleBanks {
+        quest,
         voice_sample: sample.map(Arc::new),
         talks: talks.map(Arc::new),
         ..plan.assign(acf.unwrap_or_default(), banks, lips, music.map(Arc::new))
@@ -213,6 +221,60 @@ async fn read_talks(
         fighters,
         dialogue: [first, more].map(|bank| bank.map(Arc::new)),
     })
+}
+
+/// What is said in a quest. Both languages are read, for how long they take.
+async fn read_quest_voices(
+    source: &mut impl Source,
+    quest: &QuestFiles,
+    language: VoiceLanguage,
+) -> QuestVoices {
+    /// Seconds that a line without a voice stays (`QuestBattleTalk`).
+    const UNVOICED: f32 = 3.0;
+    let mut voices = QuestVoices {
+        ticks: (quest.talks.iter())
+            .map(|talk| vec![0; talk.len()])
+            .collect(),
+        ..QuestVoices::default()
+    };
+    for spoken in [VoiceLanguage::English, VoiceLanguage::Japanese] {
+        let name = sound_files::quest_bank(PARALLEL, quest.episode, spoken);
+        let [acb, _] = sound_files::paths(&name);
+        let Some(sheet) = source.read(&acb).await.and_then(|b| Bank::parse(&b).ok()) else {
+            continue;
+        };
+        let cue = |speech: &Speech| {
+            let wanted = speech.cue.as_ref()?;
+            let mut cues = sheet.sheet.cues.iter();
+            Some(cues.find(|c| c.name == *wanted)?.id)
+        };
+        let cues: Vec<Vec<_>> = (quest.talks.iter())
+            .map(|talk| talk.iter().map(cue).collect())
+            .collect();
+        let used: Vec<u32> = cues.iter().flatten().copied().flatten().collect();
+        let Some(bank) = read_cues(source, &name, &used).await else {
+            continue;
+        };
+        for (talk, ticks) in cues.iter().zip(&mut voices.ticks) {
+            for (cue, ticks) in talk.iter().zip(ticks) {
+                let length = cue.and_then(|cue| {
+                    let waves = bank.waves_of(bank.sheet.cue(cue)?);
+                    waves
+                        .filter_map(|w| Some(bank.wave(w)?.seconds()))
+                        .reduce(f32::max)
+                });
+                *ticks = (*ticks).max((length.unwrap_or(0.0) * 60.0).ceil() as u32);
+            }
+        }
+        if spoken == language {
+            (voices.bank, voices.cues) = (Some(Arc::new(bank)), cues);
+        }
+    }
+    for ticks in voices.ticks.iter_mut().flatten().filter(|t| **t == 0) {
+        *ticks = (UNVOICED * 60.0) as u32;
+    }
+    log::debug!("lines of the quest last {:?} ticks", voices.ticks);
+    voices
 }
 
 /// A bank with nothing but the waves of one cue.

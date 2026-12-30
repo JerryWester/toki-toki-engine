@@ -13,6 +13,7 @@ use toki_formats::ean::{
 };
 use toki_formats::emd::TextureAddress;
 use toki_formats::esk::Esk;
+use toki_formats::event_motions::POSES_TYPE;
 use toki_formats::skill::{SkillAsset, SkillChanges};
 use toki_sim::mob_action::anim_flags::pinned_axes;
 use toki_sim::mob_action::{LayerPose, skill_bank_slot};
@@ -368,6 +369,8 @@ struct AnimBanks {
     /// `CMN.ean` (BAC EAN type 0) and its own player.
     cmn_ean: Option<Ean>,
     cmn_sequencer: Option<AnimationSequencer>,
+    /// The poses of a quest's scenes (BAC EAN type 2) and their player.
+    event: Option<SkillBank>,
     /// The skills' `.ean` files (BAC EAN types 12 to 20) and their players.
     skills: [Option<SkillBank>; toki_formats::skill::SLOT_COUNT],
     /// Those of the skills that a form changes, or the user's own while they
@@ -414,6 +417,10 @@ impl AnimBanks {
             _ if borrowed => {
                 let (_, _, ean) = self.borrowed_ean.as_ref()?;
                 Some((ean.as_ref(), self.borrowed_sequencer.as_mut()?))
+            }
+            POSES_TYPE => {
+                let (ean, sequencer) = self.event.as_mut()?;
+                Some((&**ean, sequencer))
             }
             5 => Some((self.ean.as_deref()?, self.sequencer.as_mut()?)),
             _ => {
@@ -812,6 +819,10 @@ impl CharaGpu {
         });
         let cmn_ean = asset.cmn_ean.clone();
         let cmn_sequencer = cmn_ean.as_ref().map(AnimationSequencer::new);
+        let event = asset.event_motions.as_ref().map(|event| {
+            let sequencer = AnimationSequencer::new(&event.poses);
+            (Arc::new(event.poses.clone()), sequencer)
+        });
         let (skills, other_skills) = AnimBanks::of_skills(asset);
         let blender = AnimLayerBlender::new(&asset.skeleton);
         let has_bone = |name: &str| asset.skeleton.find_bone_index(name).is_some();
@@ -847,6 +858,7 @@ impl CharaGpu {
                 borrowed_sequencer: None,
                 cmn_ean,
                 cmn_sequencer,
+                event,
                 skills,
                 other_skills,
                 has_form_skills: false,

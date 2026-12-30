@@ -503,11 +503,14 @@ impl CameraSystem {
         match (self.current, item.kind) {
             // Moves only shake the pad.
             (CameraIndex::Local, _) => return,
-            (_, kind::MOTION_CMN | kind::MOTION_CHARA | kind::MOTION_SKILL) => {
+            (
+                _,
+                kind::MOTION_CMN | kind::MOTION_CHARA | kind::MOTION_SKILL | kind::MOTION_EVENT,
+            ) => {
                 let subject = target
                     .filter(|_| item.flags & camera_flags::AT_TARGET != 0)
                     .unwrap_or(index);
-                self.walls_end |= item.kind != kind::MOTION_CMN;
+                self.walls_end |= !matches!(item.kind, kind::MOTION_CMN | kind::MOTION_EVENT);
                 let action = &world.fighters[index].mob_action;
                 let clip = action
                     .bac()
@@ -518,8 +521,9 @@ impl CameraSystem {
                         .and_then(|slot| action.bac().skill_info.get(slot)?.as_ref())
                         .is_some_and(|skill| skill.own_camera);
                 if let Some(clip) = clip.and_then(|b| b.clip(item.ean_index)) {
-                    let blend =
-                        subject != world.player_index || item.flags & camera_flags::BLEND != 0;
+                    let is_scene = item.kind == kind::MOTION_EVENT;
+                    let blend = subject != world.player_index && !is_scene
+                        || item.flags & camera_flags::BLEND != 0;
                     if self.current == CameraIndex::Motion && !self.motion.is_playing() {
                         self.set_camera(CameraIndex::Default, BLEND_FRAMES);
                     }
@@ -579,7 +583,7 @@ impl CameraSystem {
                     self.reset_tracks();
                 }
             }
-            kind::MOTION_SKILL | kind::HIT | kind::BACK | 9 | 11 | 16 => {}
+            kind::MOTION_SKILL | kind::MOTION_EVENT | kind::HIT | kind::BACK | 11 | 16 => {}
             _ => {
                 if self.current == CameraIndex::Default {
                     for kind in [kind::THROW, kind::THROW_BEHIND, item.kind] {

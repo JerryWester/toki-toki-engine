@@ -195,6 +195,11 @@ pub(crate) struct Moment {
 }
 
 impl Moment {
+    /// This many frames after it began to come or go.
+    pub fn new(is_leaving: bool, frame: f32) -> Self {
+        Self { is_leaving, frame }
+    }
+
     pub fn pose(self, motion: &Motion) -> Pose {
         let steps = match self.is_leaving {
             true => &motion.leave,
