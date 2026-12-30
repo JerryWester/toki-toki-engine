@@ -22,6 +22,7 @@ use toki_formats::result::{RESULT_PATH, TEXT_PATH};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::{CustomSkillFile, OtherSkills, SLOT_COUNT};
 use toki_formats::stage::StageAsset;
+use toki_render::quest_result::{Bonus, QuestResultView};
 use toki_sim::quest::{Outcome, PlannedCast, QuestPlan};
 use toki_sim::{BattleWorld, SpawnTransform, Team};
 
@@ -98,6 +99,20 @@ pub struct QuestResult {
     pub earned: Vec<Earned>,
     /// An index into [`toki_formats::result::RANKS`].
     pub rank: Option<usize>,
+}
+
+impl QuestResult {
+    pub fn view(&self) -> QuestResultView {
+        let bonuses = self.earned.iter().map(|earned| Bonus {
+            title: earned.title.clone(),
+            description: earned.description.clone(),
+        });
+        QuestResultView {
+            time: self.time,
+            bonuses: bonuses.collect(),
+            rank: self.rank,
+        }
+    }
 }
 
 impl QuestFiles {

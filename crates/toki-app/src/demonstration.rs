@@ -169,6 +169,7 @@ impl DemonstrationLoader {
             combo_counter_art: None,
             demo_text_art: None,
             talk_art: None,
+            quest_result_art: None,
             cut_in_art: None,
             menu_art: None,
             skill_palette_art: None,

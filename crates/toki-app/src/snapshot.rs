@@ -73,7 +73,7 @@ tries how each skill of a race (HUM, HUF, SYM, ...) is demonstrated in that menu
 FILE.excac:PRESET a created character. With four or six of them, the first half fights the second. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
-and the opponents that share of their health. The ticks then also count while time stands still after a KO.
+and the opponents that share of their health (in a quest: all enemies). The ticks then also count while time stands still after a KO.
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
 --from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
@@ -841,7 +841,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         fighter.airborne = true;
         fighter.position.y += height;
     }
-    if let Some(health) = o.health {
+    if let Some(health) = o.health.filter(|_| bundle.quest.is_none()) {
         for opponent in world.fighters.iter_mut().skip(o.fighters.len() / 2) {
             opponent.health *= health;
         }
@@ -850,6 +850,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if let Some(quest) = &bundle.quest {
         let voices = bundle.sounds.quest.as_deref();
         quest.begin(&mut world, &bundle.stage, bundle.player_count(), voices);
+        for enemy in world.fighters.iter_mut().skip(bundle.player_count()) {
+            // Who joins later gets all of it.
+            enemy.max_health *= o.health.unwrap_or(1.0);
+            enemy.health = enemy.max_health;
+        }
         // The players can be the computer's too.
         for index in (0..bundle.player_count()).rev().take(o.cpus) {
             world.set_ai(index, Some(crate::OPPONENT));
@@ -915,6 +920,15 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 let subject = watching.subject(world.player_index);
                 cameras.update(&world.seen_by(subject), &CameraStick::default());
                 slow_from = from;
+            }
+            if world.quest.as_ref().is_some_and(|quest| quest.is_over()) {
+                if let Some(screen) = renderer.quest_result() {
+                    screen.run(1.0 / 60.0);
+                } else if let Some(files) = &bundle.quest
+                    && let Some(result) = files.result(&world, world.player_index)
+                {
+                    renderer.show_quest_result(Some(result.view()));
+                }
             }
             if ticks < o.from {
                 continue;

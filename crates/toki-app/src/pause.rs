@@ -63,7 +63,7 @@ impl Press {
 
     pub fn of_hint(hint: Hint) -> Self {
         match hint {
-            Hint::Confirm | Hint::Rebind => Self::Confirm,
+            Hint::Confirm | Hint::Rebind | Hint::Next => Self::Confirm,
             Hint::Return | Hint::Cancel | Hint::Leave => Self::Back,
             Hint::Default | Hint::Skill => Self::Default,
             Hint::Clear | Hint::Random | Hint::Music | Hint::Search | Hint::Battle => Self::Clear,

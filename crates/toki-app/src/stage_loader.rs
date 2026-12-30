@@ -80,6 +80,7 @@ use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
 use toki_render::menu::MenuArt;
 use toki_render::quest_hud::{TalkArt, TalkLine};
+use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_render::select::SelectArt;
@@ -170,6 +171,7 @@ pub struct BattleBundle {
     pub demo_text_art: Option<DemoTextArt>,
     /// What is said in the quest.
     pub talk_art: Option<TalkArt>,
+    pub quest_result_art: Option<QuestResultArt>,
     pub menu_art: Option<MenuArt>,
     pub skill_palette_art: Option<SkillPaletteArt>,
     pub scouter_art: Option<ScouterArt>,
@@ -860,6 +862,15 @@ fn add_portraits(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn quest_result_art(cpk: &Archive) -> Option<QuestResultArt> {
+    let [iggy, iggytex, common] =
+        QuestResultArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    QuestResultArt::parse(&iggy?, &iggytex?, &common?)
+        .inspect_err(|e| log::warn!("the quest ends without a result: {e}"))
+        .ok()
+}
+
 /// The box in which casts talk, with their names and pictures.
 #[cfg(not(target_arch = "wasm32"))]
 fn talk_art(
@@ -1281,6 +1292,7 @@ pub fn load_battle_from_cpk(
         let talk_files = quest.as_ref().zip(camera.as_ref()).zip(ui_cpk);
         let talk_art = talk_files
             .and_then(|((quest, camera), cpk)| talk_art(cpk, quest, camera, texts.as_ref()?));
+        let quest_result_art = (quest.as_ref().and(ui_cpk)).and_then(quest_result_art);
 
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
@@ -1351,6 +1363,7 @@ pub fn load_battle_from_cpk(
             combo_counter_art: joined(combo_counter_art),
             demo_text_art: joined(demo_text_art),
             talk_art,
+            quest_result_art,
             menu_art: joined(menu_art),
             skill_palette_art: joined(skill_palette_art),
             scouter_art: joined(scouter_art),
@@ -1977,6 +1990,7 @@ pub async fn load_battle_from_web_file(
         combo_counter_art: None,
         demo_text_art: None,
         talk_art: None,
+        quest_result_art: None,
         menu_art: None,
         skill_palette_art: None,
         scouter_art: None,
