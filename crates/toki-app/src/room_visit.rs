@@ -13,6 +13,7 @@ use winit::event::MouseButton;
 use crate::controls::ControlSettings;
 use crate::online::Online;
 use crate::pause::Press;
+use crate::quest::{ChosenQuest, QuestOptions};
 use crate::quest_list::{self, SEATS};
 use crate::quick_match::{
     Event, NOT_LOADED, NOT_OPENED, THEIRS_NOT_ALLOWED, build, chosen, fighters, not_allowed,
@@ -135,9 +136,16 @@ impl RoomVisit {
         self.settings.is_unrestricted
     }
 
-    /// The quest of the room, by the name of its files.
-    pub fn quest(&self) -> Option<&'static str> {
-        self.settings.quest.and_then(quest_list::file_name)
+    /// The quest of the room, if there is one that this game knows.
+    pub fn quest(&self) -> Option<ChosenQuest> {
+        let name = self.settings.quest.and_then(quest_list::file_name)?;
+        Some(ChosenQuest {
+            name: name.to_owned(),
+            options: QuestOptions {
+                is_level_synced: self.settings.is_level_synced,
+                is_uninterrupted: self.settings.is_uninterrupted,
+            },
+        })
     }
 
     /// Whether the character select asks for a stage too.
@@ -650,11 +658,14 @@ mod tests {
     fn three_take_on_a_quest_together() {
         let mut games = three(RoomSettings {
             quest: Some(3),
+            is_uninterrupted: true,
             teams: [3, 0, 0, 0, 0, 0],
             ..RoomSettings::default()
         });
         for game in games.0.iter().flatten() {
-            assert_eq!(game.visit.quest(), Some("TMQ_0101"));
+            let quest = game.visit.quest().unwrap();
+            assert_eq!(quest.name, "TMQ_0101");
+            assert!(quest.options.is_uninterrupted && !quest.options.is_level_synced);
         }
         // It has a stage of its own.
         assert_eq!(games.fight(), [false; 3]);
@@ -769,7 +780,8 @@ mod tests {
     /// although packets get lost and one of the players leaves. Run it with
     /// `TOKI_CPK` and `--ignored`. `TOKI_QUEST` can name another quest,
     /// `TOKI_TICKS` say how long it goes, and `TOKI_HEALTH` which share of
-    /// their health the enemies begin with.
+    /// their health the enemies begin with. With `TOKI_SYNC` they are at the
+    /// players' level, and with `TOKI_ON` nothing interrupts the quest.
     #[test]
     #[ignore = "needs the game files"]
     fn a_quest_is_the_same_for_all_with_the_real_files() {
@@ -780,7 +792,13 @@ mod tests {
         const PLAYERS: usize = 3;
         let env = |name: &str| std::env::var(name).ok();
         let cpk = env("TOKI_CPK").expect("TOKI_CPK names data.cpk");
-        let quest = env("TOKI_QUEST").unwrap_or_else(|| "TMQ_0101".to_owned());
+        let quest = ChosenQuest {
+            name: env("TOKI_QUEST").unwrap_or_else(|| "TMQ_0101".to_owned()),
+            options: QuestOptions {
+                is_level_synced: env("TOKI_SYNC").is_some(),
+                is_uninterrupted: env("TOKI_ON").is_some(),
+            },
+        };
         let ticks: usize = env("TOKI_TICKS").map_or(2400, |t| t.parse().unwrap());
         let health: f32 = env("TOKI_HEALTH").map_or(1.0, |h| h.parse().unwrap());
         let fighters = ["GOK", "VGT", "PIC"].map(|code| Fighter::new(code, 0));

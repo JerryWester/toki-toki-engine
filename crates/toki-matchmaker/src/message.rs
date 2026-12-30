@@ -142,6 +142,12 @@ pub struct RoomSettings {
     pub leavers: Leavers,
     /// Places that are kept for those with the code.
     pub reserved: u8,
+    /// In a quest: the enemies are at the level of the players, and not at
+    /// their own.
+    pub is_level_synced: bool,
+    /// In a quest: no cutscene plays, and nothing waits for the end of a
+    /// conversation.
+    pub is_uninterrupted: bool,
 }
 
 impl Default for RoomSettings {
@@ -154,6 +160,8 @@ impl Default for RoomSettings {
             is_unrestricted: false,
             leavers: Leavers::default(),
             reserved: 0,
+            is_level_synced: false,
+            is_uninterrupted: false,
         }
     }
 }

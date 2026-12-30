@@ -36,7 +36,7 @@ use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
-use crate::quest::QuestFiles;
+use crate::quest::{ChosenQuest, QuestFiles, QuestOptions};
 use crate::quick_match;
 use crate::rooms::{self, Conditions, RoomState};
 use crate::select::{self, Fighter, Roster, SelectMenu};
@@ -81,7 +81,7 @@ and the opponents that share of their health (in a quest: all enemies). The tick
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
 --from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
---quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's.";
+--quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's. TMQ_0101+own+on leaves the enemies at their own level, and out all that interrupts.";
 
 struct Options {
     cpk: String,
@@ -92,7 +92,7 @@ struct Options {
     stage: String,
     fighters: Vec<Fighter>,
     /// The fighters are the players of this quest.
-    quest: Option<String>,
+    quest: Option<ChosenQuest>,
     supers: String,
     awoken: String,
     super_soul: Option<u16>,
@@ -561,6 +561,8 @@ fn rooms_page(name: &str) -> Option<Page> {
             },
             policy,
             is_unrestricted: i % 3 == 1,
+            is_uninterrupted: i % 3 > 0,
+            is_level_synced: i % 2 > 0,
             ..RoomSettings::default()
         },
         members: 1 + (i % 3) as u8,
@@ -585,6 +587,8 @@ fn rooms_page(name: &str) -> Option<Page> {
             teams,
             policy: 1,
             is_unrestricted: place == 0,
+            is_uninterrupted: true,
+            is_level_synced: true,
             ..RoomSettings::default()
         };
         RoomState {
@@ -707,7 +711,19 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--teams" => {
                 o.teams = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
             }
-            "--quest" => o.quest = Some(value),
+            "--quest" => {
+                let mut words = value.split('+');
+                let name = words.next().unwrap_or_default().to_owned();
+                let mut options = QuestOptions::OFFLINE;
+                for word in words {
+                    match word {
+                        "own" => options.is_level_synced = false,
+                        "on" => options.is_uninterrupted = true,
+                        _ => return Err(format!("quests have no option {word}").into()),
+                    }
+                }
+                o.quest = Some(ChosenQuest { name, options });
+            }
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
             "--awoken" => o.awoken = value,
@@ -958,7 +974,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         &o.fighters,
         o.teams.clone(),
         None,
-        o.quest.as_deref(),
+        o.quest.as_ref(),
     )?;
 
     let mut world = BattleWorld::new_battle(&bundle.sides());

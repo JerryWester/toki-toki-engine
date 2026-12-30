@@ -100,7 +100,7 @@ use toki_sim::{AiData, CameraParams, CameraStage, Heightfield, StageMesh, Team, 
 use crate::archive::{Archive, in_parallel};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::catalog::Catalog;
-use crate::quest::QuestFiles;
+use crate::quest::{ChosenQuest, QuestFiles};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::quest_list;
 use crate::select::Fighter;
@@ -1207,8 +1207,8 @@ fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
 /// `teams` says how many of the fighters are in each team, in their order.
-/// `music` is a cue to play instead of the stage's own. A `quest` such as
-/// `TMQ_0101` brings its own stage and opponents; the `fighters` are those of
+/// `music` is a cue to play instead of the stage's own. A `quest`
+/// brings its own stage and opponents; the `fighters` are those of
 /// the players then, all in one team.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
@@ -1217,13 +1217,13 @@ pub fn load_battle_from_cpk(
     fighters: &[Fighter],
     teams: Vec<usize>,
     music: Option<u32>,
-    quest: Option<&str>,
+    quest: Option<&ChosenQuest>,
 ) -> Result<BattleBundle, String> {
     let start = std::time::Instant::now();
     let cpk = &Archive::open(cpk_path)?;
     let ui_cpk = &open_ui_cpk(cpk_path);
     let ui_cpk = ui_cpk.as_ref();
-    let quest = quest.map(|name| read_quest(cpk, ui_cpk, name));
+    let quest = quest.map(|quest| read_quest(cpk, ui_cpk, quest));
     let quest = quest.transpose()?;
     let others = quest.iter().flat_map(|q| &q.others);
     let all: Vec<Fighter> = (fighters.iter())
@@ -1396,12 +1396,16 @@ fn event_motions(files: [Result<Vec<u8>, String>; 3]) -> Option<Arc<EventMotions
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_quest(cpk: &Archive, texts: Option<&Archive>, name: &str) -> Result<QuestFiles, String> {
+fn read_quest(
+    cpk: &Archive,
+    texts: Option<&Archive>,
+    quest: &ChosenQuest,
+) -> Result<QuestFiles, String> {
     let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
     let models = read(CHARA_MODEL_PATH)?;
     let skills = SkillList::new(read(CUSTOM_SKILL_PATH), &models);
     let chara = |code: &str| Some(chara_model_spec(&models, code).ok()??.id);
-    QuestFiles::read(cpk, texts, name, skills.as_ref().map(|s| &s.list), chara)
+    QuestFiles::read(cpk, texts, quest, skills.as_ref().map(|s| &s.list), chara)
 }
 
 /// The result of a thread, or its panic.

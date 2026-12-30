@@ -43,6 +43,7 @@ pub const POLICIES: [&str; 7] = [
 const UNKNOWN: &str = "---";
 /// The note on a room whose created characters can have what only the cast has.
 const UNRESTRICTED: &str = "Unrestricted";
+pub const UNINTERRUPTED: &str = "Uninterrupted";
 
 /// Any code but 0, which stands for none.
 fn new_code() -> u32 {
@@ -284,14 +285,9 @@ pub fn list_page(
         description: match rooms.get(selected) {
             None => "The list looks for new rooms by itself.".into(),
             Some(room) if room.settings.quest.is_some() => {
-                let title = room.settings.quest.map(full_title).unwrap_or_default();
-                match room.settings.is_unrestricted {
-                    true => {
-                        format!("{title}. Created characters can have any skill and Super Soul.")
-                    }
-                    false => format!("{title}."),
-                }
-                .into()
+                let mut parts: Vec<_> = room.settings.quest.map(full_title).into_iter().collect();
+                parts.extend(quest_notes(&room.settings).map(str::to_owned));
+                parts.join(" / ").into()
             }
             Some(room) if room.settings.is_unrestricted => {
                 "Enter this room. Created characters in it can have any skill and Super Soul."
@@ -622,13 +618,26 @@ enum RoomRow {
     Leave,
 }
 
+/// What the host set about the quest, if it is not as in the game.
+fn quest_notes(settings: &RoomSettings) -> impl Iterator<Item = &'static str> {
+    let notes = [
+        settings.is_uninterrupted.then_some(UNINTERRUPTED),
+        settings.is_level_synced.then_some("Enemy Level Sync"),
+    ];
+    let is_quest = settings.quest.is_some();
+    notes.into_iter().flatten().filter(move |_| is_quest)
+}
+
 /// The window with the members of a room, or with its places before it is there.
 pub fn members(settings: RoomSettings, members: Vec<Option<Member>>) -> OnlineRoom {
     let stage = match settings.stage {
         StageSelection::HostPick => "Host Pick",
         StageSelection::Random => "Random Stage",
     };
+    let notes = quest_notes(&settings).collect::<Vec<_>>();
     let mut rules = match settings.quest {
+        // Not everything fits.
+        Some(number) if !notes.is_empty() => format!("PQ{number} / {}", notes.join(" / ")),
         Some(number) => full_title(number),
         None => format!("{} / {stage}", teams_text(settings.sizes())),
     };

@@ -134,6 +134,10 @@ pub const LINE_OPENS: u32 = 10;
 pub const LINE_CLOSES: u32 = 10;
 /// Ticks between the end of a quest and its result.
 pub const CLOSING_TICKS: u32 = 120;
+/// In a quest without interruptions, ticks from the power-up of one cast until
+/// the scripts may take another conversation for over. In PQ 184, that is all
+/// that keeps the power-ups of two enemies apart (Claude's choice).
+pub const POWER_UP_PAUSE: u32 = 300;
 
 /// Whether a fighter takes part.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -210,24 +214,6 @@ pub struct PlannedCast {
     pub level: i32,
 }
 
-impl PlannedCast {
-    /// The mode that its computer player gets when the quest asks for `mode`.
-    ///
-    /// Jerry's choice: all fighters are at the highest level here, so an enemy
-    /// that would have the mode of a versus battle at a lower level goes by
-    /// the level of its opponents, as in a battle (mode 0). Those of the
-    /// hardest quests are above that and keep what they have.
-    pub fn ai_mode(&self, mode: i32) -> i32 {
-        const HIGHEST: i32 = 90;
-        let is_of_versus = matches!(mode, 130..=149 | 301..=335);
-        if self.level < HIGHEST && is_of_versus {
-            0
-        } else {
-            mode
-        }
-    }
-}
-
 /// What does not change during a quest. Both peers load it from the same files.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuestPlan {
@@ -243,9 +229,39 @@ pub struct QuestPlan {
     /// For each conversation, how many ticks the voice of each line takes. It
     /// has to be the same for all players, whatever language they listen to.
     pub talks: Vec<Vec<u32>>,
+    /// The enemies are at the level of the players, and not at their own.
+    pub is_level_synced: bool,
+    /// No cutscene plays, and nothing waits for the end of a conversation. The
+    /// game has no such thing.
+    pub is_uninterrupted: bool,
 }
 
 impl QuestPlan {
+    /// The mode that the computer player of a cast gets when the quest asks
+    /// for `mode`.
+    ///
+    /// Jerry's choice: with everybody at the highest level, an enemy that would
+    /// have the mode of a versus battle at a lower level goes by the level of
+    /// its opponents, as in a battle (mode 0). Those of the hardest quests are
+    /// above that and keep what they have.
+    pub fn ai_mode(&self, cast: &PlannedCast, mode: i32) -> i32 {
+        const HIGHEST: i32 = 90;
+        let is_of_versus = matches!(mode, 130..=149 | 301..=335);
+        if self.is_level_synced && cast.level < HIGHEST && is_of_versus {
+            0
+        } else {
+            mode
+        }
+    }
+
+    /// The level of a fighter by its place in the battle, if it is not that of
+    /// the players.
+    pub fn own_level(&self, fighter: usize) -> Option<i32> {
+        let mut casts = self.casts.iter().filter(|c| c.kind == cast_kind::CPU);
+        let cast = casts.find(|c| c.fighter == Some(fighter))?;
+        (!self.is_level_synced).then_some(cast.level)
+    }
+
     /// The fighters who move in a scene.
     pub fn actors(&self) -> Vec<usize> {
         let states = self.scripts.iter().flat_map(|s| s.states.values());
@@ -405,6 +421,8 @@ pub struct Quest {
     waiting_talks: Vec<WaitingTalk>,
     /// Those that are over, a bit for each.
     past_talks: u64,
+    /// Ticks since the last cast powered up.
+    powered_up: Option<u32>,
     scene: Option<Since<Scene>>,
     outcome: Option<Since<Outcome>>,
     tallies: Tallies,
@@ -524,7 +542,14 @@ impl Quest {
 
     /// `QuestTalkManager::Request`: a conversation waits until the last one is
     /// over, and does not come at all behind a more important one.
+    ///
+    /// Without interruptions, the scripts are further on than the talk, so only
+    /// the newest conversation waits.
     fn request_talk(&mut self, talk: i32, priority: i32) {
+        if self.plan.is_uninterrupted {
+            self.waiting_talks.clear();
+            self.note_past(talk);
+        }
         if self.waiting_talks.iter().all(|w| w.priority <= priority) {
             self.waiting_talks.push(WaitingTalk { talk, priority });
         }
@@ -541,10 +566,14 @@ impl Quest {
     }
 
     fn end_talk(&mut self) {
-        if let Some(Since { what, .. }) = self.talk
-            && (0..64).contains(&what)
-        {
-            self.past_talks |= 1 << what;
+        if let Some(Since { what, .. }) = self.talk {
+            self.note_past(what);
+        }
+    }
+
+    fn note_past(&mut self, talk: i32) {
+        if (0..64).contains(&talk) {
+            self.past_talks |= 1 << talk;
         }
     }
 
@@ -608,7 +637,8 @@ impl Quest {
             }
             condition::TALK_OVER => {
                 let talk = args.int(0);
-                (0..64).contains(&talk) && self.past_talks & 1 << talk != 0
+                let is_over = (0..64).contains(&talk) && self.past_talks & 1 << talk != 0;
+                is_over && self.powered_up.is_none_or(|ticks| ticks >= POWER_UP_PAUSE)
             }
             condition::EVENT_TIME => {
                 *ticks += 1;
@@ -693,6 +723,7 @@ impl BattleWorld {
             talk: None,
             waiting_talks: Vec::new(),
             past_talks: 0,
+            powered_up: None,
             scene: None,
             outcome: None,
             tallies,
@@ -713,6 +744,9 @@ impl BattleWorld {
         quest.ticks += 1;
         if let Some(talk) = &mut quest.talk {
             talk.ticks += 1;
+        }
+        if let Some(ticks) = &mut quest.powered_up {
+            *ticks += 1;
         }
         quest.go_on_talking();
         if let Some(outcome) = &mut quest.outcome {
@@ -804,7 +838,10 @@ impl BattleWorld {
                 if let Some((_, cast)) = quest.plan.cast(args.int(0))
                     && let Some(i) = cast.fighter
                 {
-                    self.set_ai(i, Some(AiChoice::Mode(cast.ai_mode(args.int(1)))));
+                    self.set_ai(
+                        i,
+                        Some(AiChoice::Mode(quest.plan.ai_mode(cast, args.int(1)))),
+                    );
                 }
             }
             action::SET_STAT => {
@@ -860,8 +897,17 @@ impl BattleWorld {
         talk: i32,
         ticks: u32,
     ) -> bool {
+        /// How far two casts stand from the point.
+        const APART: f32 = 1.0;
         if ticks == 0 {
             let fighters = casts.map(|id| quest.plan.cast(id)?.1.fighter);
+            if quest.plan.is_uninterrupted {
+                self.place_at(&quest.plan, fighters, point, APART);
+                if talk >= 0 {
+                    quest.request_talk(talk, i32::MAX);
+                }
+                return true;
+            }
             self.place_at(&quest.plan, fighters, point, 0.0);
             for (fighter, action) in fighters.into_iter().zip(event_motions::JOIN_TWO) {
                 if let Some(fighter) = fighter.and_then(|i| self.fighters.get_mut(i)) {
@@ -885,8 +931,6 @@ impl BattleWorld {
             && let Some(scene) = quest.scene.take()
             && let Scene::Join { fighters, .. } = scene.what
         {
-            /// How far two casts stand from the point.
-            const APART: f32 = 1.0;
             self.place_at(&quest.plan, fighters, point, APART);
         }
         is_over
@@ -900,8 +944,19 @@ impl BattleWorld {
     fn power_up(&mut self, quest: &mut Quest, cast: i32, talk: i32, ticks: u32) -> bool {
         if ticks == 0 {
             let fighter = quest.plan.cast(cast).and_then(|(_, c)| c.fighter);
-            if let Some(f) = fighter.and_then(|i| self.fighters.get_mut(i)) {
+            let mut fighter_mut = fighter.and_then(|i| self.fighters.get_mut(i));
+            if let Some(f) = &mut fighter_mut {
                 f.stamina = f.max_stamina;
+            }
+            if quest.plan.is_uninterrupted {
+                // It goes on with what it does, or what is done to it.
+                quest.powered_up = Some(0);
+                if talk >= 0 {
+                    quest.request_talk(talk, i32::MAX);
+                }
+                return true;
+            }
+            if let Some(f) = fighter_mut {
                 f.velocity = Vec3::ZERO;
                 f.move_velocity = Vec3::ZERO;
                 f.perform(event_motions::POWER_UP);
@@ -1137,6 +1192,7 @@ impl Checksum for Quest {
             talk,
             waiting_talks,
             past_talks,
+            powered_up,
             scene,
             outcome,
             tallies,
@@ -1154,6 +1210,7 @@ impl Checksum for Quest {
         talk.checksum(h);
         waiting_talks.checksum(h);
         past_talks.checksum(h);
+        powered_up.checksum(h);
         scene.checksum(h);
         outcome.checksum(h);
         tallies.checksum(h);
@@ -1256,6 +1313,8 @@ mod tests {
             attackers: 1,
             points: BTreeMap::from([(4, point)]),
             talks: vec![vec![100, 50], vec![5]],
+            is_level_synced: true,
+            is_uninterrupted: false,
         }
     }
 
@@ -1454,10 +1513,57 @@ mod tests {
 
     #[test]
     fn weak_enemies_fight_like_strong_ones() {
-        let mut cast = plan().casts[2].clone();
-        assert_eq!((cast.ai_mode(131), cast.ai_mode(803)), (0, 803));
+        let mut plan = plan();
+        let mut cast = plan.casts[2].clone();
+        let modes = [131, 803].map(|mode| plan.ai_mode(&cast, mode));
+        assert_eq!((modes, plan.own_level(1)), ([0, 803], None));
         cast.level = 120;
-        assert_eq!(cast.ai_mode(303), 303);
+        assert_eq!(plan.ai_mode(&cast, 303), 303);
+
+        plan.is_level_synced = false;
+        cast.level = 5;
+        assert_eq!(plan.ai_mode(&cast, 131), 131);
+        assert_eq!([0, 1].map(|i| plan.own_level(i)), [None, Some(5)]);
+    }
+
+    #[test]
+    fn nothing_interrupts_a_quest_that_is_set_so() {
+        let mut plan = plan();
+        plan.is_uninterrupted = true;
+        // Like PQ 184: two power-ups with only a conversation between them.
+        plan.talks.push(vec![400]);
+        plan.scripts.push(script(&[
+            (
+                0,
+                &[(27, &[0]), (9, &[1, 3, seconds(50.0)])],
+                &[(49, &[3, -1, 158]), (26, &[2, 1000, 24])],
+            ),
+            (0, &[(27, &[2])], &[(34, &[40, 1])]),
+        ]));
+        let teams = [Team::Alpha, Team::Beta, Team::Beta, Team::Beta];
+        let mut world = BattleWorld::new_battle(&teams);
+        world.begin_quest(Arc::new(plan));
+        until(&mut world, |w| quest(w).has_controls());
+        let enemy = &mut world.fighters[1];
+        enemy.stamina = 0.0;
+        enemy.health = enemy.max_health * 0.5;
+        // The first conversation takes 150 ticks and more.
+        assert!(until(&mut world, |w| w.fighters[1].stamina > 0.0) < 10);
+        assert!(quest(&world).has_controls());
+        until(&mut world, |w| quest(w).past_talks & 0b100 != 0);
+        assert_eq!(quest(&world).talk().map(|t| t.what), Some(0));
+        assert!(!quest(&world).flag(40));
+        let later = until(&mut world, |w| quest(w).flag(40));
+        assert!(later.abs_diff(POWER_UP_PAUSE) < 5, "{later}");
+
+        world.fighters[1].knock_out();
+        until(&mut world, |w| !w.fighters[2].is_away());
+        assert!(quest(&world).scene().is_none());
+        let places = [2, 3].map(|i| world.fighters[i].position.x);
+        assert!((places[0] - places[1]).abs() > 1.0, "{places:?}");
+        // They can fight at once.
+        world.step(&[]);
+        assert!(quest(&world).has_controls());
     }
 
     #[test]

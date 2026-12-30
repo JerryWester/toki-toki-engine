@@ -76,6 +76,8 @@ use pause::{Choice, HeldBack, Offer, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
+use quest::{ChosenQuest, QuestOptions};
+#[cfg(not(target_arch = "wasm32"))]
 use quest_list::BestRanks;
 #[cfg(not(target_arch = "wasm32"))]
 use quick_match::{OnlineGame, QuickMatch};
@@ -466,7 +468,7 @@ struct StageCycler {
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
     /// The quest to play, which has its own stage and opponents.
-    quest: Option<String>,
+    quest: Option<ChosenQuest>,
     /// What the player's fighter gets offline, to try skills that no
     /// character on the select screen has: the settings `TOKI_SUPERS` and
     /// `TOKI_AWOKEN`.
@@ -535,7 +537,7 @@ impl StageCycler {
                 &fighters,
                 teams,
                 music,
-                quest.as_deref(),
+                quest.as_ref(),
             );
             let event = match bundle {
                 Ok(bundle) => AppEvent::BattleLoaded(Box::new(bundle)),
@@ -1007,7 +1009,13 @@ impl App {
                 self.is_training = choice == modes::Choice::Training;
                 (self.teams, self.stages.quest) = match choice {
                     modes::Choice::Battle(teams) => (teams, None),
-                    modes::Choice::Quest(name) => (vec![1], Some(name.to_owned())),
+                    modes::Choice::Quest(name) => {
+                        let quest = ChosenQuest {
+                            name: name.to_owned(),
+                            options: QuestOptions::OFFLINE,
+                        };
+                        (vec![1], Some(quest))
+                    }
                     _ => (vec![1, 1], None),
                 };
                 self.is_choosing_mode = false;
@@ -1387,7 +1395,7 @@ impl App {
                 self.stages.code = battle.stage;
                 self.stages.fighters = battle.fighters;
                 self.stages.teams = battle.teams;
-                self.stages.quest = self.room().and_then(RoomVisit::quest).map(str::to_owned);
+                self.stages.quest = self.room().and_then(RoomVisit::quest);
                 self.stages.is_online = true;
                 self.stages.load();
             }

@@ -182,9 +182,12 @@ struct Reading {
 
 impl Reading {
     /// The truth, with the arrows where they wait for a target.
-    fn of(f: &Fighter) -> Self {
+    fn of(world: &BattleWorld, i: usize) -> Self {
+        let f = &world.fighters[i];
+        let plan = world.quest.as_ref().map(|quest| quest.plan());
+        let level = plan.and_then(|plan| plan.own_level(i));
         Self {
-            level: FIGHTER_LEVEL as f32,
+            level: level.map_or(FIGHTER_LEVEL as f32, |level| level as f32),
             health: f.health * HEALTH_SHOWN,
             ki: f.ki,
             arrows: 0.0,
@@ -193,8 +196,7 @@ impl Reading {
 
     /// One tick closer to the truth (0x1401e1530). The game does this with the
     /// scouter closed too, so the numbers are right as soon as it opens.
-    fn count(&mut self, f: &Fighter) {
-        let goal = Self::of(f);
+    fn count(&mut self, goal: &Self) {
         count(&mut self.level, goal.level);
         count(&mut self.health, goal.health);
         count(&mut self.ki, goal.ki);
@@ -281,7 +283,7 @@ impl ScouterHud {
         let known = self.readings.len().min(world.fighters.len());
         self.readings.truncate(known);
         self.readings
-            .extend(world.fighters[known..].iter().map(Reading::of));
+            .extend((known..world.fighters.len()).map(|i| Reading::of(world, i)));
         let own = world.fighters.get(player);
         let own = own.filter(|f| f.scouter.is_open());
         self.open = own.map(|_| self.open.unwrap_or(0));
@@ -290,10 +292,12 @@ impl ScouterHud {
             self.target = target;
             self.skills = 0.0;
         }
+        let goals = (0..world.fighters.len()).map(|i| Reading::of(world, i));
+        let goals: Vec<_> = goals.collect();
         for _ in 0..ticks {
             self.open = self.open.map(|t| t.saturating_add(1));
-            for (reading, f) in self.readings.iter_mut().zip(&world.fighters) {
-                reading.count(f);
+            for (reading, goal) in self.readings.iter_mut().zip(&goals) {
+                reading.count(goal);
             }
             let Some(own) = own.filter(|_| self.is_on()) else {
                 continue;
@@ -692,7 +696,7 @@ mod tests {
     #[test]
     fn arrows_leave_a_fighter_who_is_no_longer_the_target() {
         let world = BattleWorld::new_training_arena();
-        let mut reading = Reading::of(&world.fighters[1]);
+        let mut reading = Reading::of(&world, 1);
         let mut run = |ticks: u32, is_target| {
             for _ in 0..ticks {
                 reading.look(false, is_target);

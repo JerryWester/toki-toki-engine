@@ -86,6 +86,15 @@ battles, with these differences:
 - When a guest leaves, the quest goes on for the others. For the host, see above. It is lost
   once all that are left are knocked out.
 - The search can be for one quest or for any.
+- **Quest Scenes**: with Uninterrupted, the cutscenes in which enemies join or power up
+  are left out, and the scripts don't wait for the end of a conversation. The game has
+  no such setting.
+- **Enemy Level Sync**: Off, as at first, leaves the enemies at the levels that the
+  quest gives them, with their own computer players. On raises them to the players' level.
+
+The last two are only in rooms for now. Offline, the scenes play and the enemies are
+at the players' level. Jerry would like both to be chosen after the quest later on.
+The window of a room and the list say when one of them is on.
 
 **The two kinds never mix.** A search says whether it is for battles or for quests
 (`Sought`), and the server compares that before anything else. A room of the other
