@@ -17,8 +17,6 @@ with two windows on one machine, `_2` is added.
 
 - Matches are the battles against the computer and all online ones. Training is
   not recorded, as its settings can change at any time.
-- For now only Goku against Vegeta in their first costumes is recorded, because the
-  file does not say yet who fights. The log says so when a match is left out.
 - The option counts from the next match on. Restart starts another match, with
   its own file.
 - A match that is left before "FIGHT!!!" disappears has no file.
@@ -57,13 +55,31 @@ player who recorded it. With `TOKI_PLAYER` set, a file that exists is neither
 played back nor written over, and the battle is not recorded. Two windows on
 one machine need two file names.
 
-The stage comes from the file, so `TOKI_STAGE` only matters for recording.
+The stage and the fighters come from the file, so `TOKI_STAGE` only matters for
+recording, and so do `TOKI_SUPERS`, `TOKI_AWOKEN` and `TOKI_SUPER_SOUL`.
 PageUp and PageDown do nothing while `TOKI_REPLAY` is set.
+
+## Who fights
+
+The file says who fights (`ReplayFighter`), and nothing else is asked for it:
+
+- A character of the cast is there with its costume, the ids of all its skills and
+  the number of its Super Soul, not only with the number of a skill set. So a
+  replay will stay right when players can change these. Goku and Vegeta in a
+  battle that was started without the select screen have those of their costume.
+- A created character is there as a whole, with the preset that it wore: looks,
+  attribute points, clothes, Super Soul and skills. Its `.excac` file can be
+  changed or deleted afterwards. The packet is the one that goes to an online
+  opponent ([MATCHMAKING.md](MATCHMAKING.md)), so a replay does not hold what
+  nobody has identified in that file.
+
+Files from before format version 6 don't say who fights. They play with Goku
+against Vegeta in their first costumes, whoever it was.
 
 ## How it works
 
 The sim is deterministic ([DETERMINISM.md](DETERMINISM.md)), so a replay is the
-match setup (stage, random seed, whose view it is, both players' `toki_net::Controls`, and which
+match setup (stage, fighters, random seed, whose view it is, both players' `toki_net::Controls`, and which
 fighters a computer plays) and each tick's inputs. A computer player decides again in a playback;
 its own inputs are not used. Playing it back runs the battle again. That is 41 bytes a tick,
 about 9 MB an hour, in `toki_net::replay`. Each tick has:

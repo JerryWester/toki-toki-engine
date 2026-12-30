@@ -11,6 +11,7 @@ use toki_formats::camera::{CHARA_MODEL_PATH, CHARA_SPEC_PATH, CharaFiles};
 use toki_formats::chara_stats::{
     BATTLE_SETTING_PATH, FIGHTER_LEVEL, LEVEL_PARAM_PATH, SUPER_SOUL_PATH, avatar_chart,
 };
+use toki_formats::character_rules::{CharacterRules, SKILL_KINDS, is_super_soul, kind_of_slot};
 use toki_formats::costume_item::{
     ACCESSORIES, CLOTHES_PARTS, CostumeItem, ItemHead, NAME_PATHS, SKILL_ITEM_PATH, Wardrobe,
     is_open,
@@ -18,9 +19,7 @@ use toki_formats::costume_item::{
 use toki_formats::excac::{Character, Preset};
 use toki_formats::msg::MsgFile;
 use toki_formats::owned_dlc::OwnedDlc;
-use toki_formats::skill::{
-    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, SkillFacts, SkillNames,
-};
+use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, SkillFacts, SkillNames};
 
 use toki_render::stat_chart::ChartValues;
 
@@ -39,14 +38,6 @@ pub struct Entry {
     pub skill: Option<SkillFacts>,
 }
 
-/// The first slot of each kind of skill, by the kind of its item, and the first
-/// id of that kind.
-pub const SKILL_KINDS: [(usize, u16, i32); 4] = [
-    (0, 0, 0),
-    (4, 1, 5000),
-    (6, 2, 10000),
-    (AWOKEN_SLOT, 5, 25000),
-];
 /// Explain skills and Super Souls, in `data1.cpk`: the start of the texts'
 /// names, and the file.
 const INFO_PATHS: [(&str, &str); 5] = [
@@ -145,6 +136,8 @@ pub struct Catalog {
     /// For the chart: stats of the bodies and levels, its ends, Super Souls.
     chart_files: [Vec<u8>; 4],
     owned: OwnedDlc,
+    /// For matches against others.
+    pub rules: Arc<CharacterRules>,
 }
 
 /// The game's texts are written for a page with links.
@@ -250,11 +243,14 @@ impl Catalog {
 
         let souls = read(SUPER_SOUL_PATH)?;
         let all_souls = ItemHead::parse_all(&souls).map_err(failed(SUPER_SOUL_PATH))?;
+        let rules = CharacterRules::new(&set, &items, &all_souls, &wardrobe).with_cast(
+            &set,
+            read(CHARA_MODEL_PATH)?,
+            read(CHARA_SPEC_PATH)?,
+        );
         let soul_names = text(SUPER_SOUL_NAMES);
         let soul = |item: ItemHead| {
-            // Those without a name of their own have the first one's.
-            let has_name = item.text != 0 || item.id == 0;
-            let is_there = has_name && item.races != 0 && is_open(item.key, &owned);
+            let is_there = is_super_soul(&item, &owned);
             let name = format!("talisman_{:03}", item.text);
             let name = soul_names.as_ref()?.get(&name)?;
             is_there.then(|| Entry {
@@ -284,6 +280,7 @@ impl Catalog {
                 souls,
             ],
             owned,
+            rules: Arc::new(rules),
         })
     }
 
@@ -333,19 +330,8 @@ impl Catalog {
         name.cloned().unwrap_or_else(|| format!("No. {id}"))
     }
 
-    fn kind_of_slot(slot: usize) -> Option<usize> {
-        match slot {
-            0..=3 => Some(0),
-            4 | 5 => Some(1),
-            6 => Some(2),
-            AWOKEN_SLOT => Some(3),
-            // The ki blasts belong to the race.
-            _ => None,
-        }
-    }
-
     pub fn skills(&self, race: Race, slot: usize) -> Vec<Entry> {
-        let Some(kind) = Self::kind_of_slot(slot) else {
+        let Some(kind) = kind_of_slot(slot) else {
             return Vec::new();
         };
         let skills = self.skills[kind].iter();
@@ -419,13 +405,16 @@ impl Catalog {
             found.map(|(_, entry)| entry.name.clone())
         };
         let skill = |&slot: &usize| {
-            let kind = Self::kind_of_slot(slot)?;
+            let kind = kind_of_slot(slot)?;
             name(&self.skills[kind], i32::from(preset.skills[slot]))
         };
         let soul = preset.super_soul.map(i32::from);
         let soul = self.super_souls.iter().find(|entry| Some(entry.id) == soul);
         let shown = (SKILL_ROWS.iter().map(skill)).chain([soul.map(|entry| entry.name.clone())]);
         Details {
+            // The character has them itself.
+            skill_ids: None,
+            super_soul: None,
             skills: shown.map(|n| n.unwrap_or_else(|| "---".into())).collect(),
             chart: self.chart(character, preset),
         }
@@ -475,7 +464,7 @@ impl Catalog {
             let soul = preset.super_soul;
             preset.super_soul = soul.filter(|id| has(&self.super_souls, i32::from(*id)));
             for (slot, id) in preset.skills.iter_mut().enumerate() {
-                let can_choose = Self::kind_of_slot(slot).is_some();
+                let can_choose = kind_of_slot(slot).is_some();
                 if can_choose && !has(&skills[slot], i32::from(*id)) {
                     *id = -1;
                 }
@@ -527,6 +516,64 @@ impl Catalog {
             first_skills: vec![[-1; 9]; 8],
             chart_files: Default::default(),
             owned: OwnedDlc::default(),
+            rules: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use toki_formats::character_rules::Breach;
+
+    use super::*;
+
+    /// Whatever the creator offers can go online. Run it with `TOKI_CPK` and
+    /// `--ignored`.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn the_creator_offers_only_what_is_allowed_with_the_real_files() {
+        let cpk = std::env::var("TOKI_CPK").expect("TOKI_CPK names data.cpk");
+        let catalog = crate::stage_loader::load_select_from_cpk(cpk.as_ref()).unwrap();
+        let catalog = catalog.catalog.expect("the files for created characters");
+        let mut tried = 0;
+        for race in Race::ALL {
+            let fresh = catalog.fresh("Test", race);
+            for preset in 0..fresh.presets.len() {
+                assert_eq!(catalog.rules.check(&fresh, preset), Ok(()), "{race:?}");
+            }
+            let mut check = |change: &dyn Fn(&mut Preset)| {
+                let mut character = fresh.clone();
+                change(&mut character.presets[0]);
+                tried += 1;
+                catalog.rules.check(&character, 0)
+            };
+            for slot in 0..9 {
+                for skill in catalog.skills(race, slot) {
+                    let id = skill.id as i16;
+                    let result = check(&|preset| {
+                        preset.skills = [-1; 9];
+                        preset.skills[slot] = id;
+                    });
+                    assert_eq!(result, Ok(()), "{race:?} {skill:?}");
+                }
+            }
+            for soul in catalog.super_souls() {
+                let result = check(&|preset| preset.super_soul = Some(soul.id as u16));
+                assert_eq!(result, Ok(()), "{soul:?}");
+            }
+            for kind in 0..=ACCESSORIES {
+                for item in catalog.clothes(race, kind) {
+                    let result = check(&|preset| match preset.clothes.get_mut(kind) {
+                        Some(clothes) => *clothes = item.id,
+                        None => preset.accessory = Some(item.id),
+                    });
+                    assert_eq!(result, Ok(()), "{race:?} {item:?}");
+                }
+            }
+            // "Ultra Instinct!" is only for the cast.
+            let result = check(&|preset| preset.super_soul = Some(151));
+            assert_eq!(result, Err(Breach::Item));
+        }
+        println!("tried {tried}");
     }
 }

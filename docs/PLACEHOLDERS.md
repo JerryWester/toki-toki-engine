@@ -42,7 +42,7 @@ nobody has compared the result with the running game yet.
 | Cloth / Hair Physics, Face Shapes of Created Characters | Not implemented (rigid rest pose) | — | `CharaAttachPhysics`, `XG::Secondary*` (`.scd`); `FpfFile` / `FpfOperator` |
 | VFX & Particles | **Partly ported (2D)** (`#ERS`, `#AUR`, `#EPK`, `#EMP`, `#ETR`, `#EMO`, `#EMA`, `#ECF` parsers; game-shader VFX runtime with live `SceneColor` refraction, `#ECF` character color fades, point lights on fighters and stage, and a rollback-safe battle observer for auras and the effects of moves, skills, shots, hits, Just Guard and guard breaks; snow, embers, confetti and grass of stages; no speed lines) | `crates/toki-formats/src/{ers,aur,eepk,emp,etr,emo,ema,ecf}.rs`, `crates/toki-render/src/{vfx/*,stage_particles.rs}` | `DBXV2/Game/Vfx/*`, `render_pass_x64/MassPtcl/*`, `xgcore/Eva/EmParticle*`, `EmTrace*`, `EmObject*`, `IEmColorFadeEngine` |
 | Audio / HUD | Health, ki and stamina bars with the game's art and optional exact numbers; the rest of the HUD is text or missing. Battle sounds, voices and music are in, without the effects of the game's mixer | `crates/toki-audio/`, `crates/toki-formats/src/ems.rs`, `crates/toki-render/src/{gauge,sprite,hud}.rs` | `HudCockpit`, `xgcore/Eva/IEmSprite*`, CRIWARE ADX2 |
-| Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. Started in the mode select or with environment variables. No WebRTC or matchmaking | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
+| Online Netcode (rollback) | Sessions on GGRS over UDP (native only): input delay, prediction, rollback, desync detection, setup handshake. Quick match through a server, or a direct connection ([MATCHMAKING.md](MATCHMAKING.md)). No WebRTC | `crates/toki-net`, `crates/toki-app/src/online.rs`, `crates/toki-sim/src/{rollback,checksum,input,math,rng}.rs`, `docs/NETCODE.md`, `docs/DETERMINISM.md` | Original is host-authoritative (`CPacketMobState*`); rollback is a deliberate departure |
 
 ---
 
@@ -522,10 +522,10 @@ nobody has compared the result with the running game yet.
   - What else differs by gender is in the stats of the bodies (`.psc`): a female Majin's guard break lasts 6 seconds instead of 8, a male Saiyan's buffs last 20% longer, male Earthlings lean to strike supers and female ones to ki blast supers, male Saiyans to normal blows and female ones to supers.
   - Which race has which item is inferred from what the items do. The place in `DBXV2.exe` that gives them out was not found, only one that treats item 232 apart (0x14005cb48: once its condition is over, it rests for 5 frames). That the cast does not have them is an assumption.
   - Left out: better capsules for Namekians (type 14), as there are no capsules.
+- **Online** (`crates/toki-formats/src/character_rules.rs`, `Character::to_packet`): the other player gets the character with the chosen preset, and both sides check it. The cast goes over with the ids of its skills and its Super Soul, which for now have to be the costume's; changing them as for the game's mentors is not implemented. The limits are those of the creator above, and a ki blast has to be one that the race can have by `custom_skill.cus`. How the game checks characters of others was not looked for. A QQ Bang can have 5 in everything, as in the creator; which ones the game can make is not known.
 - **Not implemented:**
   - The attacks after a special just guard (`#BCM` `+0x68`, bit 0x10) and those at a quest's marker (0x20). `Mob::vf57` asks for flag 0x40000 of the fighter, which some just guarded hits set. Which hits do is not known.
   - The super armour of "Power Pole Pro" on created characters was not found.
-  - Created characters online, which would have to be sent to the other side.
 
 ---
 
@@ -612,7 +612,7 @@ nobody has compared the result with the running game yet.
   - Not in the game: the mouse, WASD, `Q` and `E` or Shift with the mouse wheel for the costumes, `X` for the skills, `R` for a random choice and `M` for the music.
   - Cancel goes back to the mode select while the player is chosen, where the game goes back to the lobby.
 - **Mode select (`toki-app/src/modes.rs`, drawn by `toki-render/src/options.rs`):** not in the game, where modes start at counters of the lobby. Jerry chose the panels of the options over the loading screen, without music. The game has no title for it, so it is drawn like the others, with the font of the golden titles. Claude's choice: all texts, the dark over the loading screen (that of the options over a battle), and how a controller writes an address (up and down change the last character, right adds one, left removes it). While a connected player waits for the other, only the window's title says so.
-- **Web & Native UX:** Without `data1.cpk`, as in the browser, and online, the matchup is fixed (`GOK_000` vs `VGT_000`), with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. The browser has no character or stage select.
+- **Web & Native UX:** Without `data1.cpk`, as in the browser, and online with `TOKI_PLAYER`, the matchup is fixed (`GOK_000` vs `VGT_000`), with a minimal dev HUD. The stage can be picked from a plain dropdown (web) or stepped through with PageUp/PageDown (desktop); it starts on the Cell Games Arena (`BFcel`). Stage names are a table in `toki-formats/src/stage_list.rs`, because the game's name files are not in `data.cpk`. The browser has no character or stage select.
 
 ---
 

@@ -12,7 +12,7 @@ use toki_formats::owned_dlc::OwnedDlc;
 use toki_formats::skill::{CustomSkillFile, SLOT_COUNT, SkillAsset};
 
 use crate::archive::Archive;
-use crate::catalog::SKILL_KINDS;
+use toki_formats::character_rules::SKILL_KINDS;
 
 /// Tells the shots of one file a number (BAC type 0x0f), or all shots.
 const SHOT_TIME: u16 = 0x26;

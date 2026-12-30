@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use toki_matchmaker::socket;
 use toki_net::{
-    Chosen, Connection, Controls, Lobby, MatchSetup, Progress, Search, SessionConfig, Status,
+    Chosen, Connection, Controls, Lobby, MatchSetup, Mismatch, Progress, Search, SessionConfig,
+    Status,
 };
 use toki_sim::scenario::{ScriptedInputs, demo_world};
 use toki_sim::{BattleWorld, Simulation};
@@ -56,6 +57,9 @@ fn chosen(character: &str, stage: &str, seed_share: u32) -> Chosen {
         character: character.to_owned(),
         costume: 1,
         preset: 2,
+        skills: Some([1000; 9]),
+        super_soul: Some(30),
+        created: (character == "GOK").then(|| vec![9; 400]),
         stage: stage.to_owned(),
         seed_share,
     }
@@ -78,6 +82,8 @@ fn fight(connections: &mut [Connection; 2]) {
     });
     assert_eq!(agreed[0], agreed[1]);
     assert_eq!(agreed[0].chosen[1].character, "VGT");
+    let created = agreed[0].chosen.each_ref().map(|c| c.created.clone());
+    assert_eq!(created, [Some(vec![9; 400]), None]);
     assert_eq!(agreed[0].stage(), stages[agreed[0].stage_of]);
 
     let mut worlds: [BattleWorld; 2] = [demo_world(false), demo_world(false)];
@@ -146,6 +152,66 @@ fn two_players_meet_fight_and_fight_again() {
     let [mut stays, leaves] = players;
     drop(leaves);
     wait(5, || (!stays.update()).then_some(()));
+}
+
+/// Two games on this machine that know each other's port.
+fn direct(ports: [u16; 2], players: [usize; 2], builds: [u64; 2]) -> [Connection; 2] {
+    std::array::from_fn(|i| {
+        let peer = SocketAddr::from(([127, 0, 0, 1], ports[1 - i]));
+        Connection::direct(ports[i], peer, players[i], builds[i]).unwrap()
+    })
+}
+
+#[test]
+fn two_players_who_know_each_other_need_no_server() {
+    let mut players = direct([7961, 7962], [0, 1], [5, 5]);
+    fight(&mut players);
+    for player in &mut players {
+        player.ask_for_rematch();
+    }
+    let mut has_begun = [false; 2];
+    wait(5, || {
+        for (player, has_begun) in players.iter_mut().zip(&mut has_begun) {
+            player.update();
+            *has_begun |= player.begin_rematch();
+        }
+        (has_begun == [true; 2]).then_some(())
+    });
+
+    fight(&mut players);
+}
+
+#[test]
+fn somebody_who_starts_again_is_somebody_new() {
+    let [mut stays, leaves] = direct([7963, 7964], [0, 1], [5, 5]);
+    assert!(stays.update() && stays.is_met());
+    drop(leaves);
+    wait(5, || (!stays.update()).then_some(()));
+    // Nobody is told that this one is gone, or the two would never meet.
+    let peer = stays.peer();
+    drop(stays);
+    let mut players = direct([7963, peer.port()], [0, 1], [5, 5]);
+    fight(&mut players);
+}
+
+#[test]
+fn whoever_does_not_fit_is_told_why() {
+    let wrong = [
+        ([7965, 7966], [0, 1], [5, 6], Mismatch::OtherBuild),
+        ([7967, 7968], [1, 1], [5, 5], Mismatch::SamePlayer),
+    ];
+    for (ports, players, builds, mismatch) in wrong {
+        let mut players = direct(ports, players, builds);
+        for player in &mut players {
+            assert_eq!(player.mismatch(), None);
+            player.choose(chosen("VGT", "BFten", 1));
+        }
+        wait(5, || {
+            let all = players.each_mut().map(|p| p.update().then(|| p.mismatch()));
+            (all == [Some(Some(mismatch)); 2]).then_some(())
+        });
+        assert!(players.iter().all(|p| p.agreed().is_none()));
+    }
 }
 
 #[test]

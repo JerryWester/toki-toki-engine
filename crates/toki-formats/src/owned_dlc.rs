@@ -125,6 +125,15 @@ impl OwnedDlc {
         })
     }
 
+    /// Every pack there is.
+    pub fn everything() -> Self {
+        let packs = PACKS.iter().flat_map(|(_, packs)| packs.iter());
+        let packs = packs.chain(ITEM_PACKS.iter().map(|(_, pack)| pack));
+        Self {
+            apps: packs.copied().collect(),
+        }
+    }
+
     pub fn packs(&self) -> usize {
         self.apps.len()
     }
@@ -164,6 +173,8 @@ mod tests {
         for condition in [5, 18, 39, 61, 63] {
             assert!(!owned.meets(condition), "{condition}");
         }
+        let all = OwnedDlc::everything();
+        assert!(all.meets(5) && all.meets(61) && !all.meets(18));
     }
 
     #[test]

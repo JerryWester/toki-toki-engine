@@ -307,7 +307,13 @@ impl Search {
             .ok()?;
         log::info!("matchmaking: connected to {peer}");
         let player = usize::from(punch.matched.player);
-        Some(Connection::new(socket, peer, player, punch.matched.seed))
+        Some(Connection::found(
+            socket,
+            peer,
+            player,
+            punch.matched.seed,
+            self.find.build,
+        ))
     }
 }
 
@@ -551,7 +557,7 @@ fn local_address(socket: &UdpSocket) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-fn random() -> u128 {
+pub(crate) fn random() -> u128 {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("the system has random numbers");
     u128::from_le_bytes(bytes)

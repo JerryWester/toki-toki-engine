@@ -49,7 +49,7 @@ Each one is an `.excac` file, the format that the Xenoverse 2 Save Editor export
 - **Skills:** a panel on the right shows the selected skill used once on Goku, with what it does below.
 - **Preview battle:** `F` (Y on a controller) on the Skills page starts training against Goku with the character as it is now, saved or not, and all skills of the selected preset. `Escape` (Start) goes straight back to the same place.
 
-Loading a character that was made here into the real game has not been tried. Created characters need `data1.cpk`, and can't be used online yet.
+Loading a character that was made here into the real game has not been tried. Created characters need `data1.cpk`. They can fight online too, as long as they have nothing that the game does not allow ([docs/MATCHMAKING.md](docs/MATCHMAKING.md)).
 
 ### Run native desktop build
 Starts with the mode select: training or a battle against the computer, which go on to the game's character and stage select, or a battle against another player ([docs/MATCHMAKING.md](docs/MATCHMAKING.md), [docs/NETCODE.md](docs/NETCODE.md)). Everything is read directly from `orig/data.cpk` and `orig/data1.cpk` in place (without unpacking). Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the menus and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).

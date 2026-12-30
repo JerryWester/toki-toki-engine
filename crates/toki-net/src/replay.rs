@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 use toki_sim::demo::INTRO_TICKS;
 use toki_sim::{AiChoice, BattleWorld, CameraStick, Ending, PlayerInput, Simulation};
 
-use crate::PLAYERS;
 use crate::setup::{Controls, WireControls, sim_fingerprint};
+use crate::{PLAYERS, SKILL_SLOTS};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
+/// The last version that did not say who fights.
+const VERSION_WITHOUT_FIGHTERS: u16 = 5;
 /// The last version without computer players.
 const VERSION_WITHOUT_AI: u16 = 4;
 /// The last one that knew no beginning and end either.
@@ -35,6 +37,26 @@ pub const SNAPSHOT_TICKS: usize = 30 * TICKS_PER_SECOND;
 /// Rewinding this soon after a snapshot goes to the one before it.
 const REWIND_AGAIN_TICKS: usize = TICKS_PER_SECOND;
 
+/// A fighter as it is loaded for a battle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayFighter {
+    /// The character's code and costume, and the set of skills that it was
+    /// chosen with.
+    pub character: String,
+    pub costume: u32,
+    pub preset: u32,
+    /// All about a created character, so that the replay stays the same when
+    /// its file is changed or deleted. This crate only keeps it.
+    pub created: Option<Vec<u8>>,
+    /// The ids of the skills in all slots and the number of the Super Soul,
+    /// which count and not what the set says. A created character has its own.
+    pub skills: Option<[i16; SKILL_SLOTS]>,
+    pub super_soul: Option<u16>,
+    /// Skills to try in the place of those, by the numbers of their files.
+    pub supers: Vec<i16>,
+    pub awoken: Option<i16>,
+}
+
 /// Everything but the inputs that the battle depends on, apart from the game
 /// files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +71,9 @@ pub struct ReplaySetup {
     pub ending: Option<Ending>,
     /// The fighters that a computer plays, and how. Their inputs are not used.
     pub ai: [Option<AiChoice>; PLAYERS],
+    /// Who fights, in the order of the players. Older files don't tell: then it
+    /// is Goku against Vegeta.
+    pub fighters: Option<[ReplayFighter; PLAYERS]>,
 }
 
 /// What [`WireReplaySetup::ending`] can be, by its number.
@@ -68,6 +93,7 @@ struct WireReplaySetup {
     ending: u8,
     /// [`AiChoice::to_bits`], or [`NO_AI`].
     ai: [(u8, i32); PLAYERS],
+    fighters: Option<[ReplayFighter; PLAYERS]>,
 }
 
 impl ReplaySetup {
@@ -181,6 +207,7 @@ impl<W: Write> Recorder<W> {
                 .position(|e| *e == setup.ending)
                 .expect("ENDINGS lists every ending") as u8,
             ai: setup.ai.map(|ai| ai.map_or(NO_AI, AiChoice::to_bits)),
+            fighters: setup.fighters.clone(),
         };
         let body = bincode::serialize(&wire).expect("a setup always serializes");
         out.write_all(&MAGIC)?;
@@ -247,6 +274,10 @@ impl Replay {
             let none = bincode::serialize(&[NO_AI; PLAYERS]).expect("numbers always serialize");
             setup.extend(none);
         }
+        if version <= VERSION_WITHOUT_FIGHTERS {
+            let none = bincode::serialize(&None::<[ReplayFighter; PLAYERS]>);
+            setup.extend(none.expect("nothing always serializes"));
+        }
         let wire: WireReplaySetup =
             bincode::deserialize(&setup).map_err(|_| ReplayError::NotAReplay)?;
         let ending = *(ENDINGS.get(usize::from(wire.ending))).ok_or(ReplayError::NotAReplay)?;
@@ -272,6 +303,7 @@ impl Replay {
                 controls: [p1, p2],
                 ending,
                 ai,
+                fighters: wire.fighters,
             },
             ticks: records.iter().map(ReplayTick::from_bytes).collect(),
             same_sim: wire.sim == sim_fingerprint(),
