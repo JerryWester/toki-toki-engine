@@ -111,6 +111,8 @@ pub struct BattleBundle {
     pub stage: StageAsset,
     /// What the simulation takes from the stage.
     pub setup: StageSetup,
+    /// How many fight. Those whose files cannot be read are not in the lists.
+    pub fighter_count: usize,
     pub characters: Vec<(u32, CharaAsset)>,
     /// What the HUD calls each fighter. Without `data1.cpk` there are none.
     pub names: Vec<(u32, String)>,
@@ -1201,6 +1203,7 @@ pub fn load_battle_from_cpk(
         let bundle = BattleBundle {
             stage,
             setup,
+            fighter_count: fighters.len(),
             characters,
             names: names.unwrap_or_default(),
             camera,
@@ -1802,6 +1805,7 @@ pub async fn load_battle_from_web_file(
     Ok(BattleBundle {
         setup: prepare(&stage),
         stage,
+        fighter_count: default_fighters().len(),
         characters,
         names: Vec::new(),
         camera,

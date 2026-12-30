@@ -1172,6 +1172,8 @@ impl Renderer {
 
             vfx_owners.extend(shot_owners(world));
             vfx_owners.extend(self.vfx_observer.stage_owners());
+            let assists = self.vfx_observer.assist_owners(world, &vfx_owners);
+            vfx_owners.extend(assists);
 
             // Observe battle triggers & advance VFX before updating character shader constants
             // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.

@@ -105,7 +105,21 @@ pub struct GaugeArt {
     /// the kind of its transformation ([`toki_sim::forms::Form::kind`]).
     portraits: HashMap<(u32, Option<i16>), usize>,
     sides: [Nodes; 2],
+    /// None if the layout has no gauges for allies.
+    allies: Option<AllyNodes>,
     flash: usize,
+}
+
+/// The small gauges of the player's allies, which only show their health.
+#[derive(Debug, Clone)]
+struct AllyNodes {
+    health: usize,
+    name: usize,
+    pinch: usize,
+    ko: usize,
+    /// The place of each ally's gauge, for so many allies.
+    bases: [usize; 5],
+    icons: IconNodes,
 }
 
 /// The trees of one fighter's gauges.
@@ -211,18 +225,14 @@ impl GaugeArt {
                 gain_place: find(&format!("{side}_BASE_{kind}_MAX"))?,
             })
         };
-        let icon = |own: bool| {
+        let icon = |base: &str, place: &str| {
             Ok::<_, String>(IconNodes {
                 form: find("STATES_1")?,
                 buff: find("STATES_2")?,
                 soul: find("STATES_3")?,
                 poison: find("STATES_4")?,
                 slow: find("STATES_5")?,
-                base: if own {
-                    [find("OWN_BASE")?, find("STATES_BASE_OWN")?]
-                } else {
-                    [find("2P_BASE")?, find("STATES_BASE_2P")?]
-                },
+                base: [find(base)?, find(place)?],
                 blink: find("STATES_BASE_blink")?,
             })
         };
@@ -262,11 +272,26 @@ impl GaugeArt {
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
                 break_out: find(&format!("{breaks}_BREAK_OUT"))?,
-                icons: icon(side == "OWN")?,
+                icons: match side {
+                    "OWN" => icon("OWN_BASE", "STATES_BASE_OWN")?,
+                    _ => icon("2P_BASE", "STATES_BASE_2P")?,
+                },
                 notice: notice(side == "OWN")?,
             })
         };
+        let allies = || {
+            let base = |number: u32| find(&format!("FRI_BASE{number}"));
+            Ok::<_, String>(AllyNodes {
+                health: find("FRI_HP")?,
+                name: find("SYS_FRI_NAME")?,
+                pinch: find("FRI_PINCH")?,
+                ko: find("FRI_KO")?,
+                bases: [base(1)?, base(2)?, base(3)?, base(4)?, base(5)?],
+                icons: icon("FRI_BASE1", "STATES_BASE_FRI")?,
+            })
+        };
         Ok(Self {
+            allies: allies().ok(),
             sides: [
                 side("OWN", "BASE_L_INOUT", "OWN", "BOOST")?,
                 side("TAR", "BASE_R_INOUT", "REV", "TAR_BOOST")?,
@@ -505,12 +530,7 @@ struct Gauge {
     stamina: Segments,
     break_in: Effect,
     break_out: Effect,
-    buff: Icon,
-    form: Icon,
-    soul: Icon,
-    soul_picture: f32,
-    poison: Icon,
-    slow: Icon,
+    icons: Icons,
     /// Ticks since the fighter was knocked out.
     ko: f32,
     /// Frame of the sliding in and out.
@@ -598,6 +618,66 @@ fn full_segments(value: f32) -> i32 {
     (value / SEGMENT).floor().max(0.0) as i32
 }
 
+/// The icons of what a fighter is under.
+#[derive(Debug, Clone, Default)]
+struct Icons {
+    buff: Icon,
+    form: Icon,
+    soul: Icon,
+    soul_picture: f32,
+    poison: Icon,
+    slow: Icon,
+}
+
+impl Icons {
+    fn update(&mut self, ticks: f32, new: &Values) {
+        self.buff.update(ticks, new.buff);
+        // Nothing shows when it ends.
+        self.form.update(ticks, new.form.map(|_| f32::INFINITY));
+        let left = new.soul.map(|s| s.frames_left.unwrap_or(f32::INFINITY));
+        self.soul.update(ticks, left);
+        if let Some(soul) = new.soul {
+            self.soul_picture = soul.picture as f32;
+        }
+        let endless = |on: bool| on.then_some(f32::INFINITY);
+        self.poison.update(ticks, endless(new.is_poisoned));
+        self.slow.update(ticks, endless(new.is_slowed));
+    }
+
+    /// What to draw where. `base` is the node of the gauge's place.
+    fn drawn(&self, art: &GaugeArt, nodes: &IconNodes, base: usize) -> Vec<(usize, Pose)> {
+        let places = [base, nodes.base[1]].map(|node| art.ems.place(node, 0.0).0);
+        let blinks = art.ems.frame_count(nodes.blink).max(1) as f32;
+        let blink = |ticks| art.ems.place(nodes.blink, ticks % blinks).1;
+        let mut place = 0;
+        let mut out = Vec::new();
+        for (icon, node, picture, own_place) in [
+            (&self.form, nodes.form, FORM_ICON, FORM_PLACE),
+            (&self.buff, nodes.buff, BUFF_ICON, BUFF_PLACE),
+            (&self.soul, nodes.soul, self.soul_picture, SOUL_PLACE),
+            (&self.poison, nodes.poison, POISON_ICON, POISON_PLACE),
+            (&self.slow, nodes.slow, SLOW_ICON, SLOW_PLACE),
+        ] {
+            let Some(frame) = icon.frame else { continue };
+            let shift = ICON_SHIFT * (own_place - place) as f32;
+            place += 1;
+            out.push((
+                node,
+                Pose {
+                    cell_frame: Some(picture),
+                    offset: [
+                        places[0][0] + places[1][0] + shift,
+                        places[0][1] + places[1][1],
+                    ],
+                    alpha: icon.blink.map_or(1.0, blink),
+                    ..Pose::at(frame)
+                },
+            ));
+        }
+        out
+    }
+}
+
 impl Gauge {
     fn new(side: Side, fighter: usize, values: Values) -> Self {
         Self {
@@ -610,12 +690,7 @@ impl Gauge {
             stamina: Segments::new(values.stamina),
             break_in: None,
             break_out: None,
-            buff: Icon::default(),
-            form: Icon::default(),
-            soul: Icon::default(),
-            soul_picture: 0.0,
-            poison: Icon::default(),
-            slow: Icon::default(),
+            icons: Icons::default(),
             ko: 0.0,
             inout: 0.0,
             leaving: false,
@@ -675,17 +750,7 @@ impl Gauge {
                 (None, began)
             };
         }
-        self.buff.update(ticks, new.buff);
-        // Nothing shows when it ends.
-        self.form.update(ticks, new.form.map(|_| f32::INFINITY));
-        let left = new.soul.map(|s| s.frames_left.unwrap_or(f32::INFINITY));
-        self.soul.update(ticks, left);
-        if let Some(soul) = new.soul {
-            self.soul_picture = soul.picture as f32;
-        }
-        let endless = |on: bool| on.then_some(f32::INFINITY);
-        self.poison.update(ticks, endless(new.is_poisoned));
-        self.slow.update(ticks, endless(new.is_slowed));
+        self.icons.update(ticks, &new);
         self.values = new;
     }
 
@@ -789,33 +854,9 @@ impl Gauge {
         if let Some(t) = self.break_out {
             draw(nodes.break_out, Pose::at(t));
         }
-        let icons = &nodes.icons;
-        let places = icons.base.map(|node| art.ems.place(node, 0.0).0);
-        let blinks = art.ems.frame_count(icons.blink).max(1) as f32;
-        let blink = |ticks| art.ems.place(icons.blink, ticks % blinks).1;
-        let mut place = 0;
-        for (icon, node, picture, own_place) in [
-            (&self.form, icons.form, FORM_ICON, FORM_PLACE),
-            (&self.buff, icons.buff, BUFF_ICON, BUFF_PLACE),
-            (&self.soul, icons.soul, self.soul_picture, SOUL_PLACE),
-            (&self.poison, icons.poison, POISON_ICON, POISON_PLACE),
-            (&self.slow, icons.slow, SLOW_ICON, SLOW_PLACE),
-        ] {
-            let Some(frame) = icon.frame else { continue };
-            let shift = ICON_SHIFT * (own_place - place) as f32;
-            place += 1;
-            draw(
-                node,
-                Pose {
-                    cell_frame: Some(picture),
-                    offset: [
-                        places[0][0] + places[1][0] + shift,
-                        places[0][1] + places[1][1],
-                    ],
-                    alpha: icon.blink.map_or(1.0, blink),
-                    ..Pose::at(frame)
-                },
-            );
+        let place = nodes.icons.base[0];
+        for (node, pose) in self.icons.drawn(art, &nodes.icons, place) {
+            draw(node, pose);
         }
         if let Some((frame, _)) = self.notice() {
             let nodes = &nodes.notice;
@@ -1004,6 +1045,124 @@ impl Gauge {
     }
 }
 
+/// The small gauge of an ally: its name and its health in one bar.
+#[derive(Debug, Clone)]
+struct AllyGauge {
+    values: Values,
+    icons: Icons,
+    ko: f32,
+    inout: f32,
+    clock: f32,
+}
+
+impl AllyGauge {
+    fn new(values: Values) -> Self {
+        Self {
+            values,
+            icons: Icons::default(),
+            ko: 0.0,
+            inout: 0.0,
+            clock: 0.0,
+        }
+    }
+
+    fn update(&mut self, ticks: f32, new: Values) {
+        self.clock += ticks;
+        self.inout = (self.inout + ticks).min(INOUT_IN);
+        self.ko = if new.health > 0.0 {
+            0.0
+        } else {
+            self.ko + ticks
+        };
+        self.icons.update(ticks, &new);
+        self.values = new;
+    }
+
+    /// Where the gauge in this place is now, and how opaque.
+    fn slide(&self, art: &GaugeArt, base: usize) -> Pose {
+        let (base, _) = art.ems.place(base, 0.0);
+        let (slide, alpha) = art.ems.place(art.sides[0].inout, self.inout);
+        Pose {
+            offset: [base[0] + slide[0], base[1] + slide[1]],
+            alpha,
+            ..Pose::default()
+        }
+    }
+
+    fn sprites(
+        &self,
+        art: &GaugeArt,
+        nodes: &AllyNodes,
+        base: usize,
+        sizes: &[[u32; 2]],
+    ) -> Vec<Sprite> {
+        let v = &self.values;
+        let mut out = Vec::new();
+        let slide = self.slide(art, base);
+        let mut draw = |node: usize, pose: Pose| {
+            let pose = Pose {
+                offset: [0, 1].map(|i| pose.offset[i] + slide.offset[i]),
+                alpha: pose.alpha * slide.alpha,
+                ..pose
+            };
+            art.ems.draw(node, &pose, sizes, &mut out);
+        };
+        // The bar is full with full health, however much that is (0x1401e3fc0).
+        let length = segment_frame(
+            v.health / v.max_health.max(1.0) * FULL_LENGTH,
+            v.max_health,
+            FULL_LENGTH,
+        );
+        draw(nodes.health, Pose::at(length.unwrap_or(0.0)));
+        if v.health > 0.0 && v.health <= v.max_health * PINCH {
+            draw(
+                nodes.pinch,
+                Pose {
+                    material_frame: Some(self.clock),
+                    ..Pose::at(FULL_LENGTH)
+                },
+            );
+        }
+        if v.health <= 0.0 {
+            draw(nodes.ko, Pose::at(self.ko));
+        }
+        // Their own place is in `slide` already.
+        let [x, y, _] = art.ems.place(base, 0.0).0;
+        for (node, pose) in self.icons.drawn(art, &nodes.icons, base) {
+            let offset = [pose.offset[0] - x, pose.offset[1] - y];
+            draw(node, Pose { offset, ..pose });
+        }
+        out
+    }
+
+    fn name(
+        &self,
+        art: &GaugeArt,
+        nodes: &AllyNodes,
+        base: usize,
+        sizes: &[[u32; 2]],
+    ) -> Option<HudText> {
+        let mut area = Vec::new();
+        let slide = self.slide(art, base);
+        art.ems.draw(nodes.name, &slide, sizes, &mut area);
+        let corners = area.first()?.corners;
+        Some(HudText {
+            place: HudPlace::Layout {
+                side: Side::Left,
+                x: corners[0][0],
+                y: (corners[0][1] + corners[2][1]) / 2.0,
+                align: Align::Left,
+            },
+            lines: vec![self.values.name.clone()],
+            size: hud::NUMBER_SIZE,
+            color: hud::WHITE,
+            has_outline: true,
+            max_width: None,
+            accent: None,
+        })
+    }
+}
+
 /// The sprites of a tree that show: not those without a picture, or squeezed
 /// to nothing.
 fn pictures(art: &GaugeArt, sizes: &[[u32; 2]], node: usize, pose: Pose) -> Vec<Sprite> {
@@ -1035,13 +1194,14 @@ fn extent(sprites: &[Sprite], axis: usize) -> [f32; 2] {
     if low > high { [0.0; 2] } else { [low, high] }
 }
 
-/// The bars of the player and of its target.
+/// The bars of the player, of its target and of its allies.
 pub struct Gauges {
     art: GaugeArt,
     sizes: Vec<[u32; 2]>,
     tick: u64,
     player: Option<Gauge>,
     target: Option<Gauge>,
+    allies: Vec<AllyGauge>,
 }
 
 impl Gauges {
@@ -1052,6 +1212,7 @@ impl Gauges {
             tick: 0,
             player: None,
             target: None,
+            allies: Vec::new(),
         }
     }
 
@@ -1067,6 +1228,7 @@ impl Gauges {
         // A rollback can step back a little; the bars wait until it caught up.
         if world.tick.abs_diff(self.tick) > LONGEST_GAP {
             (self.player, self.target) = (None, None);
+            self.allies.clear();
         }
         let ticks = world.tick.saturating_sub(self.tick) as f32;
         self.tick = world.tick;
@@ -1100,6 +1262,27 @@ impl Gauges {
                 (None, None) => {}
             }
         }
+
+        let allies = (0..world.fighters.len())
+            .filter(|&i| i != player && player < world.fighters.len() && world.is_ally(player, i));
+        let allies: Vec<_> = allies.map(|i| Values::of(&world.fighters[i])).collect();
+        let is_same = (self.allies.iter().map(|g| g.values.fighter))
+            .eq(allies.iter().map(|values| values.fighter));
+        if !is_same {
+            self.allies = allies.iter().cloned().map(AllyGauge::new).collect();
+        }
+        for (gauge, values) in self.allies.iter_mut().zip(allies) {
+            gauge.update(ticks, values);
+        }
+    }
+
+    /// The gauges of the allies, with the nodes of their places.
+    fn shown_allies(&self) -> impl Iterator<Item = (&AllyGauge, &AllyNodes, usize)> {
+        let nodes = self.art.allies.iter();
+        nodes.flat_map(|nodes| {
+            let places = self.allies.iter().zip(nodes.bases);
+            places.map(move |(gauge, base)| (gauge, nodes, base))
+        })
     }
 
     fn shown(&self) -> impl Iterator<Item = &Gauge> {
@@ -1116,6 +1299,13 @@ impl Gauges {
             }
             all.append(&mut sprites);
         }
+        for (gauge, nodes, base) in self.shown_allies() {
+            let mut sprites = gauge.sprites(&self.art, nodes, base, &self.sizes);
+            for corner in sprites.iter_mut().flat_map(|s| &mut s.corners) {
+                *corner = hud::to_screen(*corner, Side::Left, size);
+            }
+            all.append(&mut sprites);
+        }
         sort_sprites(&mut all);
         all
     }
@@ -1123,8 +1313,12 @@ impl Gauges {
     /// The names, and with `exact` the numbers behind the bars.
     pub fn text(&self, exact: bool) -> Vec<HudText> {
         let gauges = self.shown().filter(|g| !g.leaving);
+        let names = self
+            .shown_allies()
+            .filter_map(|(gauge, nodes, base)| gauge.name(&self.art, nodes, base, &self.sizes));
         gauges
             .flat_map(|g| g.text(&self.art, &self.sizes, exact))
+            .chain(names)
             .collect()
     }
 }
@@ -1319,7 +1513,7 @@ mod tests {
             let [own, target] = [&gauges.player, &other.target].map(|gauge| {
                 let gauge = gauge.as_ref().unwrap();
                 let frame = gauge.notice().map(|(frame, _)| frame);
-                (frame, gauge.soul.frame.is_some())
+                (frame, gauge.icons.soul.frame.is_some())
             });
             assert_eq!(own, target);
             own
@@ -1347,6 +1541,24 @@ mod tests {
         world.tick += 1;
         gauges.update(&world, 0);
         assert_eq!(fighters(&gauges), [0]);
+    }
+
+    #[test]
+    fn allies_of_the_viewer_have_gauges() {
+        let mut world = toki_sim::scenario::demo_team_brawl();
+        let mut gauges = Gauges::new(empty_art());
+        let mut allies = |world: &mut BattleWorld, player| {
+            world.tick += 1;
+            gauges.update(world, player);
+            let shown = gauges.allies.iter();
+            shown.map(|g| g.values.fighter).collect::<Vec<_>>()
+        };
+        assert_eq!(allies(&mut world, 0), [1, 2]);
+        assert_eq!(allies(&mut world, 4), [3, 5]);
+        // One that is out keeps its place.
+        world.fighters[3].knock_out();
+        assert_eq!(allies(&mut world, 4), [3, 5]);
+        assert!(allies(&mut BattleWorld::new_training_arena(), 0).is_empty());
     }
 
     #[test]

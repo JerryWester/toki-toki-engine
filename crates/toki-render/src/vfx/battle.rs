@@ -16,6 +16,7 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 use toki_formats::aur::{AurFile, aura_screen_effect, aura_type, form_aura};
 use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacPostEffect, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
+use toki_formats::chara_stats::Assist;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
 use toki_formats::super_soul::EffectId;
@@ -97,6 +98,52 @@ const SEAL_ENDS: u32 = 0x15;
 /// to Overcome" (`Mob::SetEffect29`).
 const OVERCOME_EFFECT: u32 = 0x29;
 
+/// Around a fallen fighter whom the player can help up, while nobody does and while its gauge
+/// fills (`Mob::Func0EB3B0`), and their size (the .psc value at `Mob +0xb0 +0xf4`, the same for
+/// every character: the square of how near one must be to help).
+const FALLEN: u32 = 0x19;
+const HELPED_UP: u32 = 0x1A;
+const FALLEN_SCALE: f32 = 5.0;
+
+/// On a fighter that is out and assists an ally, and on that ally, by its
+/// kind (`Mob::ShowSupport`).
+fn assist_effects(assist: Assist) -> [u32; 2] {
+    match assist {
+        Assist::Ki(_) => [0x1d7, 0x1e1],
+        Assist::Stamina(_) => [0x1d8, 0x1e2],
+        Assist::Health(_) => [0x1d6, 0x1e0],
+        Assist::Defence(_) => [0x1da, 0x1e4],
+        Assist::Attack(_) => [0x1d9, 0x1e3],
+        Assist::Speed(_) => [0x1db, 0x1e5],
+    }
+}
+
+/// Ticks until they start again. They end when there was no assist for as long.
+const ASSIST_TICKS: u64 = 8;
+/// How long after that their owners stay, for what still fades.
+const ASSIST_FADE_TICKS: u64 = 120;
+
+/// What shows around the fighter while it waits to be helped up by the viewer's side. `before` is
+/// how full its gauge was a moment ago.
+fn fallen_effect(
+    world: &BattleWorld,
+    viewer: Option<u32>,
+    fighter: &Fighter,
+    before: f32,
+) -> Option<u32> {
+    let is_with = |id| {
+        let mut team = world.fighters.iter().filter(|f| f.team == fighter.team);
+        team.any(|f| Some(f.id) == id)
+    };
+    let has_ally = (world.fighters.iter()).any(|f| f.id != fighter.id && f.team == fighter.team);
+    let is_waiting = is_with(viewer) && has_ally && fighter.needs_help() && fighter.is_down();
+    is_waiting.then_some(if fighter.stats.revival != before {
+        HELPED_UP
+    } else {
+        FALLEN
+    })
+}
+
 /// Ticks that each of several marks over a head shows.
 const MARK_TICKS: u64 = 128;
 
@@ -142,6 +189,9 @@ const SHOT_OWNER: u32 = 0x8000_0000;
 
 /// Owner ids of the objects of the stage: this and their place in the list.
 const STAGE_OWNER: u32 = 0x4000_0000;
+/// With twice the giver's place in the list of fighters, and 1 more for the
+/// one that gets something.
+const ASSIST_OWNER: u32 = 0x2000_0000;
 
 /// The bank of the effects that the objects of a stage show.
 pub const STAGE_OBJECT_BANK: i16 = 11;
@@ -251,6 +301,11 @@ struct WatchedFighter {
     marks_since: Option<u64>,
     is_sealed: bool,
     overcome_effect_on: bool,
+    /// The effect around the fallen fighter, and how full its gauge was then.
+    fallen_effect: Option<u32>,
+    /// The last assist that showed.
+    assist: Option<ShownAssist>,
+    revival: f32,
     /// How often the state had changed (`MobShareState::changes`), for the last ticks.
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
@@ -266,6 +321,21 @@ struct WatchedFighter {
     /// Both for each character that the fighter can be, by the stage of its
     /// awoken skill or `None` for itself.
     charas: Vec<(Option<i16>, u32, i32)>,
+}
+
+/// An assist whose effects show.
+#[derive(Debug, Clone, Copy)]
+struct ShownAssist {
+    /// The place of the ally in the list of fighters.
+    target: usize,
+    /// The tick at which they start again or end.
+    until: u64,
+    is_on: bool,
+}
+
+/// The owner of an assist's effects, `part` 0 on the giver and 1 on the ally.
+fn assist_owner(giver: usize, part: usize) -> u32 {
+    ASSIST_OWNER + (2 * giver + part) as u32
 }
 
 impl WatchedFighter {
@@ -299,6 +369,9 @@ impl Default for WatchedFighter {
             marks_since: None,
             is_sealed: false,
             overcome_effect_on: false,
+            fallen_effect: None,
+            assist: None,
+            revival: 0.0,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
             clash_spark: None,
@@ -556,8 +629,7 @@ impl BattleVfxObserver {
                 direction: stage.transform.z_axis.truncate(),
                 extra_euler: Vec3::ZERO,
                 ground_height: place.y,
-                ground: None,
-                replace_near: false,
+                ..PlayVfxParams::default()
             };
             vfx.play(&params, owners, camera);
         }
@@ -624,6 +696,8 @@ impl BattleVfxObserver {
             w.mark = None;
             w.is_sealed = false;
             w.overcome_effect_on = false;
+            w.fallen_effect = None;
+            w.assist = None;
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
@@ -931,6 +1005,8 @@ impl BattleVfxObserver {
         self.observe_buff(fighter, owners, camera, vfx);
         self.observe_super_soul(fighter, owners, camera, vfx);
         self.observe_statuses(world.tick, fighter, owners, camera, vfx);
+        self.observe_fallen(world, fighter, owners, camera, vfx);
+        self.observe_assist(world, fighter_idx, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
     }
 
@@ -1268,6 +1344,121 @@ impl BattleVfxObserver {
 
         if std::mem::replace(&mut w.is_sealed, statuses.is_sealed()) && !statuses.is_sealed() {
             play(vfx, STATUS_PACKAGE, SEAL_ENDS);
+        }
+    }
+
+    /// What shows around a fighter of the player's side that waits to be helped up.
+    fn observe_fallen(
+        &mut self,
+        world: &BattleWorld,
+        fighter: &Fighter,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let w = self.watched.entry(fighter.id).or_default();
+        let effect = fallen_effect(world, self.viewer, fighter, w.revival);
+        w.revival = fighter.stats.revival;
+        let old = std::mem::replace(&mut w.fallen_effect, effect);
+        if old == effect {
+            return;
+        }
+        if let Some(old) = old {
+            vfx.stop_effect(fighter.id, Some(COMMON), Some(old), -1);
+        }
+        if let Some(effect_id) = effect {
+            let owner = owners.get(&fighter.id);
+            let (bank, package_id) = COMMON;
+            let params = PlayVfxParams {
+                bank,
+                package_id,
+                effect_id,
+                owner_id: Some(fighter.id),
+                place: owner.map_or(fighter.position, |o| o.position),
+                direction: owner.map_or(fighter.facing, |o| o.forward),
+                ground_height: owner.map_or(0.0, |o| o.ground_height),
+                scale: Some(FALLEN_SCALE),
+                ..PlayVfxParams::default()
+            };
+            vfx.play(&params, owners, camera);
+        }
+    }
+
+    /// What the effects of assists follow (`MobSupportVfxOwner`): the two
+    /// fighters, but each turned to the other.
+    pub fn assist_owners(
+        &self,
+        world: &BattleWorld,
+        owners: &HashMap<u32, VfxOwnerState>,
+    ) -> Vec<(u32, VfxOwnerState)> {
+        let mut all = Vec::new();
+        for (giver, fighter) in world.fighters.iter().enumerate() {
+            let shown = self.watched.get(&fighter.id).and_then(|w| w.assist);
+            let shown = shown.filter(|s| world.tick < s.until + ASSIST_FADE_TICKS);
+            let now = fighter.assists().map(|(target, _)| target);
+            let Some(target) = now.or(shown.map(|s| s.target)) else {
+                continue;
+            };
+            let Some(other) = world.fighters.get(target) else {
+                continue;
+            };
+            let way = other.center() - fighter.center();
+            for (part, (id, way)) in [(fighter.id, way), (other.id, -way)].iter().enumerate() {
+                if let Some(owner) = owners.get(id) {
+                    let mut owner = owner.clone();
+                    owner.forward = way.normalize_or(Vec3::Y);
+                    all.push((assist_owner(giver, part), owner));
+                }
+            }
+        }
+        all
+    }
+
+    /// `Mob::ShowSupport` (in 0x1400e7500): an effect on both, again and again
+    /// for as long as the assist goes on.
+    fn observe_assist(
+        &mut self,
+        world: &BattleWorld,
+        giver: usize,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let fighter = &world.fighters[giver];
+        let w = self.watched.entry(fighter.id).or_default();
+        if w.assist.is_some_and(|s| s.is_on && world.tick < s.until) {
+            return;
+        }
+        let ids = [0, 1].map(|part| assist_owner(giver, part));
+        let Some((target, assist)) = fighter.assists() else {
+            if let Some(shown) = w.assist.as_mut().filter(|s| s.is_on) {
+                shown.is_on = false;
+                for id in ids {
+                    vfx.stop_effect(id, None, None, -1);
+                }
+            }
+            return;
+        };
+        w.assist = Some(ShownAssist {
+            target,
+            until: world.tick + ASSIST_TICKS,
+            is_on: true,
+        });
+        for (id, effect_id) in ids.into_iter().zip(assist_effects(assist)) {
+            let Some(owner) = owners.get(&id) else {
+                continue;
+            };
+            let params = PlayVfxParams {
+                bank: COMMON.0,
+                package_id: COMMON.1,
+                effect_id,
+                owner_id: Some(id),
+                place: owner.position,
+                direction: owner.forward,
+                ground_height: owner.ground_height,
+                ..PlayVfxParams::default()
+            };
+            vfx.play(&params, owners, camera);
         }
     }
 
@@ -1869,6 +2060,27 @@ mod tests {
         // Frames that are not drawn may skip the exact one.
         assert_eq!(run(&[Some(0), Some(5), Some(7), Some(8), Some(29)]), 1);
         assert_eq!(run(&[None, Some(0), Some(6)]), 1, "the next charge");
+    }
+
+    #[test]
+    fn an_ally_that_waits_for_help_shows_it() {
+        let mut world = toki_sim::scenario::demo_team_brawl();
+        let id = |f: usize| Some(world.fighters[f].id);
+        let (ally, enemy) = (id(1), id(3));
+        let shows = |world: &BattleWorld, viewer, before| {
+            fallen_effect(world, viewer, &world.fighters[0], before)
+        };
+        assert_eq!(shows(&world, ally, 0.0), None);
+        world.fighters[0].knock_out();
+        assert_eq!(shows(&world, ally, 0.0), Some(FALLEN));
+        assert_eq!(shows(&world, enemy, 0.0), None);
+        world.fighters[0].stats.revival = 30.0;
+        assert_eq!(shows(&world, ally, 27.0), Some(HELPED_UP));
+        assert_eq!(
+            shows(&world, ally, 30.0),
+            Some(FALLEN),
+            "the helper went away"
+        );
     }
 
     #[test]

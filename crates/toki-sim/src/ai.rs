@@ -13,7 +13,7 @@
 //! so. What the game calls seconds in the AI's memory are frames, 60 per
 //! second, and so are the times here.
 //!
-//! Left out, because the sim has none of it: teams, giants, transformations,
+//! Left out, because the sim has none of it: giants, transformations,
 //! limit bursts, dragon balls and other quest goals.
 //!
 //! [`Command`]: crate::Command
@@ -176,9 +176,16 @@ pub struct BattleAi {
     route: Route,
 }
 
-/// Frames between two looks for a target: the first row of
-/// `ai_target_table.ata`, which every mode for a 1-on-1 names.
+/// Frames between two looks for a target: rows 0, 11 and 10 of
+/// `ai_target_table.ata`, for enemies, for allies that are down, and for whom a
+/// fighter that is out assists.
 const TARGET_PAUSE: u16 = 600;
+
+/// The situations of an [`AiMode`](toki_formats::ai::AiMode) that the engine
+/// knows: fighting, helping up an ally, and being out itself.
+const FIGHTS: i32 = 0;
+const HELPS: i32 = 3;
+const OUT: i32 = 4;
 
 impl BattleAi {
     pub fn new(choice: AiChoice) -> Self {
@@ -231,12 +238,12 @@ impl BattleAi {
     }
 
     /// The section of the rules and the setting (0x14007fd30, 0x14007f310).
-    /// Of the situations, a 1-on-1 only has the first.
     fn section(&self, data: &AiData) -> (i32, i32) {
         if let AiChoice::Section(section) = self.choice {
             return (section, 0);
         }
-        let row = data.modes.get(self.memory.mode).map(|m| m.situations[0]);
+        let situation = self.memory.situation.max(FIGHTS) as usize;
+        let row = (data.modes.get(self.memory.mode)).map(|m| m.situations[situation]);
         let or_first = |index: i32| index.max(0);
         row.map_or((0, 0), |s| (or_first(s.section), or_first(s.setting)))
     }
@@ -258,7 +265,7 @@ impl BattleAi {
     /// `BattleAI::vf03`: what it knows, and buttons that do not depend on the
     /// order. False if nothing else happens on this tick.
     fn sense(&mut self, data: &AiData, body: &mut Body) -> bool {
-        if body.fighter().stats.ko {
+        if body.fighter().stats.ko && !self.can_assist(data, body) {
             return false;
         }
         let memory = &mut self.memory;
@@ -290,33 +297,108 @@ impl BattleAi {
             self.struggle = 0.0;
         }
 
+        self.note_situation(data, body);
         self.look_for_target(body);
         let ranges = self
             .setting(data)
             .map_or([4.0, 10.0, 20.0], |setting| setting.ranges);
         let memory = &mut self.memory;
-        if memory.situation == -1 {
-            memory.situation = 0;
-            memory.time = memory.limit;
-            memory.stopwatch = 0.0;
-        }
         memory.look(body, ranges);
         true
     }
 
-    /// 0x140082660: takes the nearest enemy now and then. Until then, a
-    /// target that a hit has cost it (`Mob::vf76`) is gone.
+    /// 0x14007f310: when things change, the order ends and another target is
+    /// looked for.
+    fn note_situation(&mut self, data: &AiData, body: &mut Body) {
+        let now = if self.can_assist(data, body) {
+            OUT
+        } else if self.is_to_help(data, body) {
+            HELPS
+        } else {
+            FIGHTS
+        };
+        let before = self.memory.situation;
+        if before == now {
+            // Up again, or on its way there.
+            let is_helped =
+                now == HELPS && (body.target).is_some_and(|t| !body.world.fighters[t].needs_help());
+            if is_helped {
+                body.take_target(None);
+            }
+            return;
+        }
+        if matches!(before, HELPS | OUT) || now == HELPS {
+            body.take_target(None);
+        }
+        let memory = &mut self.memory;
+        memory.situation = now;
+        memory.time = memory.limit;
+        memory.stopwatch = 0.0;
+    }
+
+    /// Whether it is out and its mode has rules for that. Those of nearly all
+    /// modes only hold the ki blast button (section 107 of `CMN.bai`), which
+    /// assists the target.
+    fn can_assist(&self, data: &AiData, body: &Body) -> bool {
+        matches!(self.choice, AiChoice::Mode(_))
+            && (data.modes.get(self.memory.mode))
+                .is_some_and(|mode| mode.situations[OUT as usize].section >= 0)
+            && body.world.is_out(body.me)
+    }
+
+    /// Whether it is this fighter's turn to help up an ally (0x14007f9f0):
+    /// half of the team may, those that come first in the list. Allies that a
+    /// player controls do not count.
+    fn is_to_help(&self, data: &AiData, body: &Body) -> bool {
+        let AiChoice::Mode(_) = self.choice else {
+            return false;
+        };
+        let is_known = (data.modes.get(self.memory.mode))
+            .is_some_and(|mode| mode.situations[HELPS as usize].section >= 0);
+        if !is_known || body.world.nearest_fallen_ally(body.me).is_none() {
+            return false;
+        }
+        if self.memory.situation == HELPS {
+            return true;
+        }
+        let me = body.me;
+        let (mut standing, mut helping, mut is_next) = (1, 0, true);
+        for (i, ally) in body.world.fighters.iter().enumerate() {
+            let Some(ai) = ally.ai.as_deref().filter(|_| i != me) else {
+                continue;
+            };
+            if !body.world.is_ally(me, i) || ally.stats.ko {
+                continue;
+            }
+            standing += 1;
+            if ai.memory.situation == HELPS {
+                helping += 1;
+            } else if i < me {
+                is_next = false;
+            }
+        }
+        is_next && helping < (standing + 1) / 2
+    }
+
+    /// 0x140082660: looks for another target now and then, and at once when
+    /// there is none.
     fn look_for_target(&mut self, body: &mut Body) {
         use MobStateId::{LockSkill, LockSkillDamage, Skill};
-        if self.target_pause > 0 {
+        let target = body.target.map(|t| &body.world.fighters[t]);
+        let is_gone = self.memory.situation != HELPS && target.is_none_or(|t| t.stats.ko);
+        if self.target_pause > 0 && !is_gone && target.is_some() {
             self.target_pause -= 1;
         } else if !matches!(body.state(), Skill | LockSkill | LockSkillDamage) {
             self.target_pause = TARGET_PAUSE;
             let me = body.me;
             if !body.world.fighters[me].is_taunted() {
-                body.world.fighters[me].lock_on = body.world.nearest_enemy(me);
+                let next = match self.memory.situation {
+                    HELPS => body.world.nearest_fallen_ally(me),
+                    OUT => body.world.ally_to_assist(me),
+                    _ => body.world.enemy_to_fight(me),
+                };
+                body.take_target(next);
             }
-            body.target = body.world.lock_target_of(me);
         }
     }
 
@@ -362,6 +444,11 @@ impl Body<'_> {
 
     fn target(&self) -> Option<&Fighter> {
         self.world.fighters.get(self.target?)
+    }
+
+    fn take_target(&mut self, target: Option<usize>) {
+        self.world.fighters[self.me].lock_on = target;
+        self.target = target;
     }
 
     /// The index of whom a rule names (`BattleAI::GetWatched`).
@@ -505,6 +592,26 @@ impl Body<'_> {
 }
 
 impl BattleWorld {
+    /// Whom a computer turns to (row 0 of `ai_target_table.ata`, 0x140083a10):
+    /// an enemy that aims at it and that nobody else fights, else the nearest.
+    fn enemy_to_fight(&self, me: usize) -> Option<usize> {
+        let is_free = |&enemy: &usize| {
+            self.fighters[enemy].lock_on == Some(me)
+                && !(self.fighters.iter()).any(|f| f.lock_on == Some(enemy))
+        };
+        let own = self.standing_enemies(me).find(is_free);
+        own.or_else(|| self.nearest_enemy(me))
+    }
+
+    /// Whom a computer that is out assists: the standing ally with the least
+    /// health, wherever it is (row 10 of the table: 0x140085780, 0x140085bd0).
+    fn ally_to_assist(&self, me: usize) -> Option<usize> {
+        let health = |i: &usize| self.fighters[*i].health;
+        (0..self.fighters.len())
+            .filter(|&i| i != me && self.is_ally(me, i) && !self.fighters[i].stats.ko)
+            .min_by(|a, b| health(a).total_cmp(&health(b)))
+    }
+
     /// Lets the computer play the fighter `index`, which has to have
     /// [`Fighter::ai_data`]; `None` gives it back. Without the files it
     /// stays as it is.

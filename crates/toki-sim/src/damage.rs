@@ -1347,7 +1347,8 @@ impl BattleWorld {
             None => (attacker.blow_attack(skill_slot), skill_rate),
         };
         // Some Super Souls take off more than there is.
-        (calc_damage(value, raw, victim.stats.defense) * rate).max(0.0)
+        let damage = calc_damage(value, raw, victim.stats.defense) * rate;
+        (damage * victim.assisted.defence).max(0.0)
     }
 
     fn apply_hit_to_victim(
@@ -1701,13 +1702,15 @@ impl Fighter {
 
     /// `Mob::vf28`: the attack value of a blow.
     pub(crate) fn blow_attack(&self, skill_slot: i32) -> f32 {
-        self.stats.attack_melee * self.rate_for(&self.stats.attack_scale, skill_slot)
+        let rate = self.rate_for(&self.stats.attack_scale, skill_slot);
+        self.stats.attack_melee * rate * self.assisted.attack
     }
 
     /// `Mob::vf29`: the attack value of a shot that starts now.
     pub(crate) fn shot_attack(&self) -> f32 {
         const KI_BLAST_SLOT: i32 = 7;
-        let (value, rates) = (self.stats.attack_ki, &self.stats.attack_scale);
+        let value = self.stats.attack_ki * self.assisted.attack;
+        let rates = &self.stats.attack_scale;
         if !matches!(self.state.id, MobStateId::Skill | MobStateId::LockSkill) {
             return value;
         }
@@ -1916,6 +1919,7 @@ pub(crate) mod tests {
             revive_health: 30.0,
             revive_energy: 1440.0,
             revive_speed: 3.0,
+            assist: None,
             stamina_break: 8.0,
             buff_time: 1.0,
         };

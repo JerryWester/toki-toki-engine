@@ -21,7 +21,7 @@
 //! from the fifth frame on), and passes through Fw only on the way there.
 //!
 //! Not modeled: guard deflects, guard dash and guard run (only the running
-//! transformation of kind 11 has them), suite height, Limit Burst, Flash Revive,
+//! transformation of kind 11 has them), suite height, Limit Burst,
 //! transformations, giant and replay modes.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6};
@@ -43,6 +43,7 @@ use crate::mob_move::{TURN_RATE, pitch_of, rotate_y};
 use crate::mob_stats::MobStats;
 use crate::stage_mesh::GROUND_CONTACT;
 use crate::status::{forbidden, free};
+use crate::targeting::HELP_RANGE_SQUARED;
 use crate::{FIGHTER_HALF_HEIGHT, TICK_RATE_HZ};
 
 /// `MobStateId` values (`MobStateShareBase.h`).
@@ -99,6 +100,8 @@ pub enum MobStateId {
     JustGuardDamage = 0x40,
     /// Two blows that hit at once: the clash.
     Dokabaki = 0x41,
+    /// Gets a fallen ally up at once, for a share of its own health.
+    FlashRevive = 0x50,
 }
 
 impl MobStateId {
@@ -148,6 +151,7 @@ impl MobStateId {
             MobStateId::JustGuard => "JustGuard",
             MobStateId::JustGuardDamage => "JustGuardDamage",
             MobStateId::Dokabaki => "Dokabaki",
+            MobStateId::FlashRevive => "FlashRevive",
         }
     }
 
@@ -288,6 +292,9 @@ pub mod cmn {
         [0x303, 0x305],
         [0x302, 0x304],
     ];
+    /// Standing over a fallen ally to help it up.
+    pub const HELP_UP: i32 = 0xda;
+    pub const FLASH_REVIVE: i32 = 0x2da;
     pub const RISE: i32 = 0x15;
     pub const FALL: i32 = 0x17;
     /// `g_actionTableNormal` (0x141487bd0): the jump actions, by
@@ -350,6 +357,10 @@ pub mod cmn {
 
 /// The turn-around, an entry of `CMN.bac` (absolute id).
 const TURN_AROUND: i32 = 0xcc;
+
+/// The light attack that rushes in, in the character's own BAC.
+pub(crate) const LIGHT_ATTACK: i32 = 0x1b3;
+
 /// A body that still turns by more than this (radians) does not start a
 /// turn-around. The game asks whether the facing was set since the last
 /// frame (`Mob +0x5c & 4`).
@@ -1286,6 +1297,26 @@ impl Fighter {
             && self.command.is_guard_held()
     }
 
+    /// `CanEnterFlashRevive` (0x1401187f0): guard and a light attack while
+    /// aiming at a fallen ally, at any distance.
+    fn can_enter_flash_revive(&self) -> bool {
+        /// The share of its health that it needs to have.
+        const LEAST_HEALTH: f32 = 0.31;
+        self.target.is_some_and(|t| t.is_fallen_ally)
+            && !self.stats.ko
+            && self.max_health > 0.0
+            && self.health / self.max_health >= LEAST_HEALTH
+            && self.command.is_guard_light_triggered()
+    }
+
+    /// The light attack has only just begun, and guard makes it a Flash Revive.
+    pub(crate) fn light_attack_is_flash_revive(&self) -> bool {
+        self.state.id == MobStateId::Skill
+            && self.mob_action.action_id() == LIGHT_ATTACK
+            && self.command.has_just_committed()
+            && self.can_enter_flash_revive()
+    }
+
     /// `CanEnterJumpHeld` (0x1401189f0).
     fn can_enter_jump_held(&self) -> bool {
         !self.super_chord_held() && !self.ai_blocks_jump() && self.command.is_ascend_held()
@@ -1327,6 +1358,9 @@ impl Fighter {
         }
         if other(Run) && self.stick_tilted(RUN_TILT) {
             return Some(Run);
+        }
+        if other(FlashRevive) && self.can_enter_flash_revive() {
+            return Some(FlashRevive);
         }
         None
     }
@@ -1401,6 +1435,10 @@ impl Fighter {
                     return Some(BoostDash);
                 }
             }
+        }
+
+        if st == Guard && self.can_enter_flash_revive() || self.light_attack_is_flash_revive() {
+            return Some(FlashRevive);
         }
         None
     }
@@ -1604,6 +1642,7 @@ impl Fighter {
             MobStateId::JustGuardDamage => self.just_guard_damage_enter(),
             // The body keeps the pose of the hit until the freeze is over.
             MobStateId::Dokabaki => {}
+            MobStateId::FlashRevive => self.play_or_finish(cmn::FLASH_REVIVE),
         }
     }
 
@@ -1654,6 +1693,7 @@ impl Fighter {
             MobStateId::JustGuard => self.just_guard_update(dt),
             MobStateId::JustGuardDamage => self.just_guard_damage_update(dt),
             MobStateId::Dokabaki => self.dokabaki_update(),
+            MobStateId::FlashRevive => self.flash_revive_update(),
         };
         if let Some(next) = next {
             let from = self.state.id;
@@ -1849,7 +1889,32 @@ impl Fighter {
             return Some(next);
         }
         self.idle_update_action();
+        self.help_fallen_ally()
+    }
+
+    /// Holds a hand out over a fallen ally in reach, and stops when it is no
+    /// longer one.
+    fn help_fallen_ally(&mut self) -> Option<MobStateId> {
+        let target = self.target.filter(|t| t.is_fallen_ally);
+        if self.cur_action() == cmn::HELP_UP {
+            let Some(target) = target else {
+                return Some(self.check_movement_or_idle());
+            };
+            self.face_dir(target.position - self.position, true);
+        } else if let Some(target) = target
+            && self.position.distance_squared(target.position) <= HELP_RANGE_SQUARED
+            && self.has_share_action(cmn::HELP_UP)
+        {
+            self.play(cmn::HELP_UP);
+        }
         None
+    }
+
+    // Flash Revive (0x14012b980 / 0x14012b9c0) ----------------------------
+
+    fn flash_revive_update(&mut self) -> Option<MobStateId> {
+        let is_over = !self.mob_action.is_active() || self.mob_action.is_current_anim_finished();
+        is_over.then(|| self.check_movement_or_idle())
     }
 
     // Run (0x140132180 / 0x1401322f0) ------------------------------------

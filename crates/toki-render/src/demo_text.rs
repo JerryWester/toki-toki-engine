@@ -70,7 +70,13 @@ impl DemoTextArt {
             (
                 &finish,
                 Self::PATHS[2],
-                &["TXT_YOUWIN", "TXT_YOULOSE", "TXT_DRAW"][..],
+                &[
+                    "TXT_YOUWIN",
+                    "TXT_WON",
+                    "TXT_YOULOSE",
+                    "TXT_LOSE",
+                    "TXT_DRAW",
+                ][..],
             ),
         ] {
             if let Some(name) = names.iter().find(|name| trees.ems.find(name).is_none()) {
@@ -96,16 +102,20 @@ struct Line {
     frame: u16,
 }
 
-fn line(demo: &Demo, team: Team) -> Option<Line> {
+/// `is_alone`: whether nobody else is on that team. The game congratulates a
+/// team with other words (0x14017e4ed).
+fn line(demo: &Demo, team: Team, is_alone: bool) -> Option<Line> {
     let (is_start, node, text, frame) = match demo.step() {
         Step::Ready => (true, "TXT_READY", "READY?", demo.frame()),
         Step::Go => (true, "TXT_GO", "FIGHT!!!", demo.frame()),
         _ => {
             let frame = demo.verdict_frame()?;
-            let (node, text) = match demo.verdict(team) {
-                Verdict::Won => ("TXT_YOUWIN", "YOU WIN!!!"),
-                Verdict::Lost => ("TXT_YOULOSE", "YOU LOSE..."),
-                Verdict::Draw => ("TXT_DRAW", "DRAW"),
+            let (node, text) = match (demo.verdict(team), is_alone) {
+                (Verdict::Won, true) => ("TXT_YOUWIN", "YOU WIN!!!"),
+                (Verdict::Won, false) => ("TXT_WON", "YOUR TEAM WON!!"),
+                (Verdict::Lost, true) => ("TXT_YOULOSE", "YOU LOSE..."),
+                (Verdict::Lost, false) => ("TXT_LOSE", "YOUR TEAM LOST..."),
+                (Verdict::Draw, _) => ("TXT_DRAW", "DRAW"),
             };
             (false, node, text, frame)
         }
@@ -119,7 +129,9 @@ fn line(demo: &Demo, team: Team) -> Option<Line> {
 }
 
 fn shown_line(world: &BattleWorld, player: usize) -> Option<Line> {
-    line(world.demo.as_ref()?, world.fighters.get(player)?.team)
+    let team = world.fighters.get(player)?.team;
+    let members = world.fighters.iter().filter(|f| f.team == team);
+    line(world.demo.as_ref()?, team, members.count() == 1)
 }
 
 /// The sprites for the screen of `player`, from the back to the front.
@@ -236,6 +248,27 @@ mod tests {
         ];
         assert_eq!(lines, wanted);
         assert_eq!(whitest, 1.0);
+    }
+
+    #[test]
+    fn a_team_reads_that_it_won() {
+        let mut world = toki_sim::scenario::demo_team_brawl();
+        world.begin_demo(Ending::Full);
+        let mut seen = Vec::new();
+        for tick in 0..2000 {
+            if tick == INTRO_TICKS + 10 {
+                (3..6).for_each(|f| world.fighters[f].knock_out());
+            }
+            world.advance(&[PlayerInput::default(); 6]);
+            // Allies see the same.
+            let shown = [1, 4].map(|p| shown_line(&world, p).map(|l| l.text));
+            if world.is_over() {
+                break;
+            }
+            seen.push(shown);
+        }
+        assert!(seen.contains(&[Some("YOUR TEAM WON!!"), Some("YOUR TEAM LOST...")]));
+        assert!(!seen.iter().flatten().any(|t| *t == Some("YOU WIN!!!")));
     }
 
     #[test]

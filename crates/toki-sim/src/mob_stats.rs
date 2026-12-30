@@ -9,7 +9,7 @@
 //! - `Mob::StartStaminaBreak` (`0x1400d8f50`)
 //! - `Mob::Func0EA5A0` (`0x1400ea5a0`, per-frame Ki & stamina regen / break fill)
 
-use toki_formats::chara_stats::{BattleSetting, CharaStats, HitRates};
+use toki_formats::chara_stats::{Assist, BattleSetting, CharaStats, HitRates};
 
 use crate::checksum::{Checksum, StateHasher};
 
@@ -127,6 +127,8 @@ pub struct MobStats {
     pub revive_energy: f32,
     pub revive_health: f32,
     pub revive_speed: f32,
+    /// What it gives to an ally that it assists.
+    pub assist: Option<Assist>,
 }
 
 impl Default for MobStats {
@@ -163,6 +165,7 @@ impl Default for MobStats {
             revive_energy: DEFAULT_REVIVE_ENERGY,
             revive_health: DEFAULT_REVIVE_HEALTH,
             revive_speed: DEFAULT_REVIVE_SPEED,
+            assist: None,
         }
     }
 }
@@ -194,6 +197,7 @@ impl MobStats {
         self.revive_energy = stats.revive_energy;
         self.revive_health = stats.revive_health;
         self.revive_speed = stats.revive_speed;
+        self.assist = stats.assist;
     }
 
     /// The revival gauge is full (`+0x2310`).
@@ -388,6 +392,8 @@ impl Checksum for MobStats {
             revive_energy,
             revive_health,
             revive_speed,
+            // Never changes in a battle.
+            assist: _,
             // Set for the whole battle, and only counts together with `Form`.
         } = self;
         // Recordings made before buffs existed still match.

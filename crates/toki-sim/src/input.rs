@@ -134,6 +134,25 @@ pub struct PlayerInput {
 impl PlayerInput {
     pub const WIRE_SIZE: usize = 8;
 
+    /// The bits of [`Self::buttons`] that hold the pick, above all buttons.
+    const PICK_SHIFT: u32 = 24;
+    const PICK_MASK: u32 = 0xf << Self::PICK_SHIFT;
+
+    /// Asks for the fighter with this index as the lock-on target. Which one
+    /// that is depends on what the player sees, so their machine has to say.
+    pub fn with_pick(mut self, fighter: Option<usize>) -> Self {
+        let number = fighter.filter(|&f| f < 15).map_or(0, |f| f as u32 + 1);
+        self.buttons = self.buttons & !Self::PICK_MASK | number << Self::PICK_SHIFT;
+        self
+    }
+
+    /// The fighter that [`Self::with_pick`] asked for.
+    pub fn pick(&self) -> Option<usize> {
+        ((self.buttons & Self::PICK_MASK) >> Self::PICK_SHIFT)
+            .checked_sub(1)
+            .map(|f| f as usize)
+    }
+
     pub fn held(&self, bits: u32) -> bool {
         self.buttons & bits != 0
     }

@@ -339,7 +339,7 @@ fn routes_survive_a_rollback() {
     assert_ne!(checksum_of(&world), checksum_of(&again));
 }
 
-/// It looks for one every 10 seconds, but not in the middle of an attack.
+/// At once, but not in the middle of an attack.
 #[test]
 fn a_lost_target_is_found_again() {
     let mut world = world(files(Vec::new(), Vec::new()), 10.0);
@@ -349,10 +349,104 @@ fn a_lost_target_is_found_again() {
     run(&mut world, 1);
     assert_eq!(world.fighters[1].lock_on, Some(0));
     world.fighters[1].lock_on = None;
-    run(&mut world, 600);
-    assert_eq!(world.fighters[1].lock_on, None);
     run(&mut world, 1);
     assert_eq!(world.fighters[1].lock_on, Some(0));
+}
+
+/// The computer plays all but the first of these.
+fn teams(teams: &[crate::Team], data: &AiData) -> BattleWorld {
+    let mut world = BattleWorld::new_battle(teams);
+    world.arena_radius = 1000.0;
+    let data = Arc::new(data.clone());
+    for i in 1..teams.len() {
+        world.fighters[i].ai_data = Some(Arc::clone(&data));
+        world.set_ai(i, Some(AiChoice::Mode(0)));
+    }
+    world
+}
+
+#[test]
+fn turns_to_who_attacks_it_first() {
+    use crate::Team::{Alpha, Beta};
+    let data = files(Vec::new(), Vec::new());
+    let mut world = teams(&[Alpha, Beta, Alpha], &data);
+    world.fighters[0].position = Vec3::new(0.0, 1.5, 3.0);
+    world.fighters[2].position = Vec3::new(0.0, 1.5, 20.0);
+    world.fighters[1].lock_on = None;
+    world.fighters[0].lock_on = Some(1);
+    world.fighters[2].lock_on = Some(1);
+    // Both aim at it: the first in the list, whatever the distance.
+    assert_eq!(world.enemy_to_fight(1), Some(0));
+    world.fighters[0].lock_on = None;
+    assert_eq!(world.enemy_to_fight(1), Some(2));
+    // One that has someone to fight is left to them.
+    world.fighters[1].lock_on = Some(2);
+    assert_eq!(world.enemy_to_fight(1), Some(0));
+}
+
+#[test]
+fn half_of_a_team_helps_up_an_ally() {
+    use crate::Team::{Alpha, Beta};
+    let mut data = files(Vec::new(), Vec::new());
+    let mode = &mut Arc::make_mut(&mut data.modes).modes[0];
+    mode.situations[HELPS as usize].section = 100;
+    let mut world = teams(&[Alpha, Beta, Alpha, Alpha, Alpha], &data);
+    let helpers = |world: &BattleWorld| -> Vec<usize> {
+        (2..5)
+            .filter(|&i| world.fighters[i].lock_on == Some(0))
+            .collect()
+    };
+    run(&mut world, 5);
+    assert!(helpers(&world).is_empty());
+    let fallen = &mut world.fighters[0];
+    fallen.stats.ko = true;
+    fallen.change_state(MobStateId::Dead);
+    run(&mut world, 5);
+    assert_eq!(helpers(&world), [2, 3]);
+    assert_eq!(world.fighters[4].lock_on, Some(1));
+    // Up again, so everyone goes back to the fight.
+    world.fighters[0].stats.ko = false;
+    world.fighters[0].change_state(MobStateId::Fw);
+    run(&mut world, 5);
+    assert!(helpers(&world).is_empty());
+    assert_eq!(world.fighters[2].lock_on, Some(1));
+}
+
+#[test]
+fn a_computer_that_is_out_assists_the_weakest_ally() {
+    use crate::Team::{Alpha, Beta};
+    use toki_formats::chara_stats::Assist;
+    // Section 107 of the game's files: the ki blast button for ten minutes.
+    let mut hold = rule(103, [2, 0]);
+    hold.floats = [600.0, 0.0, -1.0];
+    let mut data = files(Vec::new(), vec![hold]);
+    let mode = &mut Arc::make_mut(&mut data.modes).modes[0];
+    mode.situations[OUT as usize].section = 100;
+    let mut world = teams(&[Alpha, Beta, Alpha, Alpha], &data);
+    let assist = Assist::Attack(1.2);
+    world.fighters[2].stats.assist = Some(assist);
+    world.fighters[0].health *= 0.5;
+    run(&mut world, 5);
+    assert_eq!(world.fighters[2].assists(), None);
+    world.fighters[2].knock_out();
+    run(&mut world, 10);
+    let mut ticks = 0;
+    for _ in 0..300 {
+        run(&mut world, 1);
+        let given = world.fighters[2].assists();
+        assert!(given.is_none_or(|g| g == (0, assist)));
+        ticks += usize::from(given.is_some());
+    }
+    // Each press misses the tick after the last one.
+    assert!(ticks > 270, "{ticks}");
+    // Nobody is left to assist but the other one.
+    world.fighters[0].knock_out();
+    run(&mut world, 30);
+    assert_eq!(world.fighters[2].lock_on, Some(3));
+    world.fighters[2].stats.revival = world.fighters[2].stats.revive_energy;
+    run(&mut world, 60);
+    assert_eq!(world.fighters[2].assists(), None);
+    assert_eq!(world.fighters[2].lock_on, Some(1));
 }
 
 #[test]

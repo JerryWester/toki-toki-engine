@@ -98,7 +98,11 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Left Alt` / left stick click | Descend |
 | `Left Shift` / LT | Tap: step. Hold: boost dash |
 | `E` / LB | Guard |
+| Guard + light, locked on to a fallen ally | Flash Revive: gets it up at once for 30% of your health |
+| Heavy / light / jump, while knocked out | Watch the next ally / the previous one / yourself |
+| Hold ki blast, while knocked out and locked on to an ally | Assist that ally |
 | Middle mouse button / RB | Lock on / release |
+| Mouse wheel / flick of the right stick | Change the target, while locked on |
 | `F` / RT | Super menu |
 | `R` / RT + LT | Ultimate menu |
 | `1` / D-pad left | Scouter |

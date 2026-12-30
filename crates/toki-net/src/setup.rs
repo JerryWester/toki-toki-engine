@@ -253,9 +253,9 @@ impl MatchSetup {
             stage: self.stage.clone(),
             seed: agreed_seed([first.seed_share, second.seed_share]),
             player: self.player,
-            controls: [first.controls.clone(), second.controls.clone()],
+            controls: vec![first.controls.clone(), second.controls.clone()],
             ending: Some(Ending::Online),
-            ai: [None; crate::PLAYERS],
+            ai: vec![None; crate::PLAYERS],
             fighters: None,
         }
     }
