@@ -261,7 +261,8 @@ impl MaterialState {
             },
             cull_back: !(on("BackFace") || on("TwoSidedRender")),
             depth_test: !on("ZTestMask"),
-            depth_write: !on("ZWriteMask"),
+            // Without the test Direct3D does not write either (`DepthEnable`).
+            depth_write: !on("ZTestMask") && !on("ZWriteMask"),
             mirrored: false,
             fighter: false,
             carve: None,
@@ -1955,6 +1956,8 @@ mod tests {
         ]);
         assert_eq!(glow.blend, Blend::Additive);
         assert!(!glow.depth_write);
+        let untested = state(&[("ZTestMask", 1.0)]);
+        assert!(!untested.depth_test && !untested.depth_write);
         // The blend type alone does not turn blending on.
         assert_eq!(state(&[("AlphaBlendType", 2.0)]).blend, Blend::Opaque);
     }
