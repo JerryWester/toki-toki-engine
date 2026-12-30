@@ -13,6 +13,7 @@ pub mod bcm;
 pub mod bcs;
 pub mod bdm;
 pub mod bin_util;
+pub mod body_shape;
 pub mod bpe;
 pub mod bsa;
 pub mod camera;

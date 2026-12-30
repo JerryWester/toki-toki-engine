@@ -79,6 +79,7 @@ use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::avatar::voice_code;
+use toki_formats::body_shape::BodyShape;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
@@ -2033,12 +2034,16 @@ fn slow_motion_from(
 
 /// The size of a character's body, how tall the camera takes it for, and its
 /// reach. What its file does not say stays as `fighter` has it.
-fn default_body(chara: &CharaAsset, fighter: &toki_sim::Fighter) -> (toki_sim::Body, f32, f32) {
+fn default_body(
+    chara: &CharaAsset,
+    fighter: &toki_sim::Fighter,
+    shape: &BodyShape,
+) -> (toki_sim::Body, f32, f32) {
     let or = |value: f32, usual: f32| if value > 0.0 { value } else { usual };
     let body = if chara.body_height > 0.0 && chara.body_radius > 0.0 {
         toki_sim::Body {
-            height: chara.body_height,
-            radius: chara.body_radius,
+            height: chara.body_height * shape.height,
+            radius: chara.body_radius * shape.radius,
         }
     } else {
         fighter.body
@@ -2166,12 +2171,18 @@ fn set_up_battle(
         let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
             continue;
         };
-        let own = default_body(chara, fighter);
+        let camera = bundle.camera.as_ref();
+        let created = bundle.created.iter().find(|(id, _)| id == fighter_id);
+        let created = created.map(|(_, created)| created);
+        let shape_of = |chara: &CharaAsset, created| {
+            camera.map_or(BodyShape::USUAL, |c| c.shape(&chara.code, created))
+        };
+        fighter.shape = shape_of(chara, created.map(|c| (c.chara, chara.costume)));
+        let own = default_body(chara, fighter, &fighter.shape);
         fighter.body = own.0;
         fighter.view_height = own.1;
         fighter.reach = own.2;
         fighter.kin = Some(chara.kin);
-        let camera = bundle.camera.as_ref();
         match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
             Some((size, params)) => {
                 fighter.size_class = size;
@@ -2181,8 +2192,6 @@ fn set_up_battle(
             }
             None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
         }
-        let created = bundle.created.iter().find(|(id, _)| id == fighter_id);
-        let created = created.map(|(_, created)| created);
         let stats = |c: &stage_loader::CameraFiles| match created {
             Some(created) => c.created_stats(created, chara.costume),
             None => c.stats(&chara.code, chara.costume),
@@ -2211,12 +2220,14 @@ fn set_up_battle(
         let forms = chara.form_charas.iter();
         let forms = forms.filter_map(|(stage, form)| {
             let shown = camera.and_then(|c| c.form(&form.code, form.costume));
-            let (body, view_height, reach) = default_body(form, fighter);
+            let shape = shape_of(form, None);
+            let (body, view_height, reach) = default_body(form, fighter, &shape);
             let form = FormChara {
                 bcm: Arc::new(bcm_set(form)?),
                 bac: Arc::new(bac_set(form, bundle, created)),
                 stats: shown.map(|(.., stats)| stats),
                 body,
+                shape,
                 view_height,
                 reach,
                 size_class: shown.map_or(fighter.size_class, |(size, ..)| size),

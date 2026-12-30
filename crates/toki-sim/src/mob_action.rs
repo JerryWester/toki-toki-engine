@@ -1698,18 +1698,21 @@ impl MobAction {
     /// How high the playing clip has the pelvis above the root, if it is a
     /// shared one, else 0.
     fn shared_pelvis_height(&self) -> f32 {
+        let height = |slot| Some(self.slot_pose(slot, Quat::IDENTITY)?.pos_vec3().y);
+        match (height(SLOT_PELVIS), height(SLOT_BASE)) {
+            (Some(pelvis), Some(base)) if self.plays_shared_clip() => pelvis - base,
+            _ => 0.0,
+        }
+    }
+
+    /// Whether the playing clip was made for a body of the usual size.
+    pub(crate) fn plays_shared_clip(&self) -> bool {
         let own = |bank| {
             let skill = skill_bank_slot(bank)?;
             Some(self.active_bac().skill_info[skill].as_ref()?.own_anims)
         };
-        let shared = self
-            .current_clip()
-            .is_some_and(|(bank, ..)| is_shared_bank(bank) && own(bank) != Some(true));
-        let height = |slot| Some(self.slot_pose(slot, Quat::IDENTITY)?.pos_vec3().y);
-        match (height(SLOT_PELVIS), height(SLOT_BASE)) {
-            (Some(pelvis), Some(base)) if shared => pelvis - base,
-            _ => 0.0,
-        }
+        self.current_clip()
+            .is_some_and(|(bank, ..)| is_shared_bank(bank) && own(bank) != Some(true))
     }
 
     /// [`Self::shared_pelvis_height`], blended from one clip to the next.

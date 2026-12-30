@@ -16,6 +16,7 @@ use toki_formats::aur::AurFile;
 use toki_formats::avatar::voice_code;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
+use toki_formats::body_shape::{BODY_SHAPE_PATH, BodyShape};
 use toki_formats::bpe::BpeFile;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
@@ -244,22 +245,32 @@ pub struct CameraFiles {
     scenes: Arc<CameraScenes>,
     /// The values all fighters share.
     pub setting: BattleSetting,
+    shapes: Option<Vec<u8>>,
 }
 
 impl CameraFiles {
     /// In the order [`CameraFiles::new`] takes them.
-    const PATHS: [&str; 6] = [
+    const PATHS: [&str; 7] = [
         CAMERA_PATH,
         CHARA_SPEC_PATH,
         CHARA_MODEL_PATH,
         LEVEL_PARAM_PATH,
         BATTLE_SETTING_PATH,
         CAMERA_SCENE_PATH,
+        BODY_SHAPE_PATH,
     ];
 
-    fn new(files: [Result<Vec<u8>, String>; 6]) -> Option<Self> {
+    fn new(files: [Result<Vec<u8>, String>; 7]) -> Option<Self> {
         let load = || {
-            let [table, chara_spec, chara_model, levels, setting, scenes] = files;
+            let [
+                table,
+                chara_spec,
+                chara_model,
+                levels,
+                setting,
+                scenes,
+                shapes,
+            ] = files;
             let scenes = scenes.and_then(|d| {
                 CameraScenes::parse(&d).map_err(|e| format!("{CAMERA_SCENE_PATH}: {e}"))
             });
@@ -274,6 +285,9 @@ impl CameraFiles {
                     .into(),
                 setting: BattleSetting::parse(&setting?)
                     .map_err(|e| format!("{BATTLE_SETTING_PATH}: {e}"))?,
+                shapes: shapes
+                    .inspect_err(|e| log::warn!("all bodies have the usual size: {e}"))
+                    .ok(),
             })
         };
         load()
@@ -298,6 +312,21 @@ impl CameraFiles {
         let stats = self.stats(code, costume);
         let stats = stats.or_else(|| unlisted_stats(&self.levels, FIGHTER_LEVEL).ok())?;
         Some((model.size, params, stats))
+    }
+
+    /// How large a body is. `created` has the race and body of a created
+    /// character; the others only have one.
+    pub fn shape(&self, code: &str, created: Option<(i32, u32)>) -> BodyShape {
+        let find = || {
+            let (chara, body) = match created {
+                Some(created) => created,
+                None => (chara_model_spec(&self.chara_model, code).ok()??.id, 0),
+            };
+            BodyShape::find(self.shapes.as_ref()?, chara, body)
+                .inspect_err(|e| log::warn!("{BODY_SHAPE_PATH}: {e}"))
+                .ok()
+        };
+        find().unwrap_or(BodyShape::USUAL)
     }
 
     /// The same as [`Self::stats`] for a created character.
@@ -1648,7 +1677,15 @@ pub async fn load_battle_from_web_file(
         }
     }
 
-    let [table, chara_spec, chara_model, levels, setting, scenes] = CameraFiles::PATHS;
+    let [
+        table,
+        chara_spec,
+        chara_model,
+        levels,
+        setting,
+        scenes,
+        shapes,
+    ] = CameraFiles::PATHS;
     let camera = CameraFiles::new([
         read_web_entry(file, &toc, table).await,
         read_web_entry(file, &toc, chara_spec).await,
@@ -1656,6 +1693,7 @@ pub async fn load_battle_from_web_file(
         read_web_entry(file, &toc, levels).await,
         read_web_entry(file, &toc, setting).await,
         read_web_entry(file, &toc, scenes).await,
+        read_web_entry(file, &toc, shapes).await,
     ]);
 
     let [common, modes, settings] = AiFiles::PATHS;
