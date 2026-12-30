@@ -333,6 +333,13 @@ impl CommandMob for FighterMobView<'_> {
             0
         }
     }
+    fn command_frame(&self) -> u32 {
+        if self.action.is_active() {
+            self.action.command_frame() as u32
+        } else {
+            0
+        }
+    }
     fn has_cancel_mask(&self, mask: u32) -> i32 {
         self.action.cancel_window_count(mask)
     }
@@ -457,7 +464,7 @@ impl CommandMob for FighterMobView<'_> {
             can_answer: self.hit_held_off
                 && self
                     .action
-                    .is_in_cancel_window(COUNTER_WINDOW, self.action.frame() >> 16),
+                    .is_in_cancel_window(COUNTER_WINDOW, self.action.command_frame() >> 16),
             shot_live: self.shooting.has_live(skill_slot),
             ki_blast_ready: self.shooting.ready,
             form: FormContext::new(self.form, resolved, self.skill_of(slot)),
@@ -466,7 +473,7 @@ impl CommandMob for FighterMobView<'_> {
     }
     fn check_bcm_bac_entry(&self, states: u32, entry: &BcmEntry) -> bool {
         // An action that lets the fighter move again counts as idle.
-        let frame = self.action.frame() >> 16;
+        let frame = self.action.command_frame() >> 16;
         let open = |mask| self.action.is_active() && self.action.is_in_cancel_window(mask, frame);
         let free = states & 1 != 0
             && (open(0x2) || (open(0x10_0000) && matches!(entry.receiver_type, 1 | 10)));
@@ -925,6 +932,7 @@ impl Fighter {
             self.update_charge();
             self.update_state(FIXED_DT);
         }
+        self.mob_action.end_commands();
         self.run_body_items(terrain);
         self.ease_facing();
     }
