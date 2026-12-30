@@ -162,11 +162,18 @@ const QUESTS_OFFLINE: [Line; 1] = [line(
     Action::Open(Page::ParallelQuests),
 )];
 
-const PARALLEL_QUESTS: [Line; 1] = [line(
-    "PQ3. World Tournament Tag Team",
-    "Defeat Yamcha, Tien and Krillin at the World Martial Arts Tournament.",
-    Action::Quest("TMQ_0101"),
-)];
+const PARALLEL_QUESTS: [Line; 2] = [
+    line(
+        "PQ3. World Tournament Tag Team",
+        "Defeat Yamcha, Tien and Krillin at the World Martial Arts Tournament.",
+        Action::Quest("TMQ_0101"),
+    ),
+    line(
+        "PQ184. The Invincible Duo",
+        "Defeat one pair of powerful fighters after another.",
+        Action::Quest("TMQ_4502"),
+    ),
+];
 
 const BAD_ADDRESS: &str = "That is not an IP address. One looks like 192.168.1.5.";
 const PORT_TAKEN: &str =

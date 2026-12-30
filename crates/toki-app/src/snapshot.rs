@@ -699,7 +699,7 @@ fn log_quest(world: &BattleWorld, files: Option<&QuestFiles>, last: &mut String)
         "title {:?}, conversation {:?}, scene {:?}, end {:?}, HUD {}, controls {}, {}",
         quest.title().map(|t| t.what),
         quest.spoken_line().map(|s| (s.talk, s.line)),
-        quest.scene().map(|s| s.what.point),
+        quest.scene().map(|s| s.what),
         quest.outcome().map(|o| o.what),
         quest.shows_hud(),
         quest.has_controls(),

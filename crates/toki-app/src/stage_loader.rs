@@ -44,7 +44,9 @@ use toki_formats::eepk::EepkFile;
 use toki_formats::emb::Emb;
 use toki_formats::ers::ErsFile;
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::event_motions::{ACTIONS_PATH, CAMERAS_PATH, EventMotions, JOIN_TWO, POSES_PATH};
+use toki_formats::event_motions::{
+    ACTIONS_PATH, CAMERAS_PATH, EventMotions, JOIN_TWO, POSES_PATH, POWER_UP,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::hci::CharaImages;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1258,9 +1260,9 @@ pub fn load_battle_from_cpk(
         let mut characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
         if let Some(quest) = &quest {
             let motions = event_motions([ACTIONS_PATH, POSES_PATH, CAMERAS_PATH].map(read));
-            for index in quest.joiners() {
-                if let Some((_, joiner)) = characters.get_mut(players + index) {
-                    joiner.event_motions.clone_from(&motions);
+            for index in quest.actors() {
+                if let Some((_, actor)) = characters.get_mut(players + index) {
+                    actor.event_motions.clone_from(&motions);
                 }
             }
         }
@@ -1378,13 +1380,13 @@ pub fn load_battle_from_cpk(
     })
 }
 
-/// What casts do when they join.
+/// What casts do in the scenes.
 #[cfg(not(target_arch = "wasm32"))]
 fn event_motions(files: [Result<Vec<u8>, String>; 3]) -> Option<Arc<EventMotions>> {
     let [actions, poses, cameras] = files;
-    let motions = (|| {
-        EventMotions::parse(&actions?, &poses?, &cameras?, &JOIN_TWO).map_err(|e| e.to_string())
-    })();
+    let ids = [JOIN_TWO[0], JOIN_TWO[1], POWER_UP];
+    let motions =
+        (|| EventMotions::parse(&actions?, &poses?, &cameras?, &ids).map_err(|e| e.to_string()))();
     let motions = motions.inspect_err(|e| log::warn!("nobody moves in the quest's scenes: {e}"));
     motions.ok().map(Arc::new)
 }

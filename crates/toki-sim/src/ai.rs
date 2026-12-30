@@ -27,7 +27,7 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_state::MobStateId;
-use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
+use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, Presence, math};
 
 mod attack;
 mod choice;
@@ -182,10 +182,20 @@ pub struct BattleAi {
 const TARGET_PAUSE: u16 = 600;
 
 /// The situations of an [`AiMode`](toki_formats::ai::AiMode) that the engine
-/// knows: fighting, helping up an ally, and being out itself.
+/// knows: fighting, hanging back in a quest while others of the player's side
+/// or of the enemies fight, helping up an ally, and being out itself.
 const FIGHTS: i32 = 0;
+const ALLY_WAITS: i32 = 1;
+const ENEMY_WAITS: i32 = 2;
 const HELPS: i32 = 3;
 const OUT: i32 = 4;
+
+/// The section for enemies that hang back while they outnumber the players
+/// (0x14007e9d0): that of the weakest modes.
+const PASSIVE_SECTION: i32 = 111;
+
+/// Whose machine moves the casts of a quest (`Mob +0x27cc`): the first player.
+const HOST: usize = 0;
 
 impl BattleAi {
     pub fn new(choice: AiChoice) -> Self {
@@ -245,7 +255,11 @@ impl BattleAi {
         let situation = self.memory.situation.max(FIGHTS) as usize;
         let row = (data.modes.get(self.memory.mode)).map(|m| m.situations[situation]);
         let or_first = |index: i32| index.max(0);
-        row.map_or((0, 0), |s| (or_first(s.section), or_first(s.setting)))
+        let (section, setting) = row.map_or((0, 0), |s| (or_first(s.section), or_first(s.setting)));
+        if self.memory.is_passive {
+            return (PASSIVE_SECTION, setting);
+        }
+        (section, setting)
     }
 
     fn setting<'a>(&self, data: &'a AiData) -> Option<&'a AiSetting> {
@@ -315,9 +329,10 @@ impl BattleAi {
         } else if self.is_to_help(data, body) {
             HELPS
         } else {
-            FIGHTS
+            self.waiting(data, body).unwrap_or(FIGHTS)
         };
         let before = self.memory.situation;
+        self.memory.is_passive = now == ENEMY_WAITS && body.world.outnumbers_players(body.me);
         if before == now {
             // Up again, or on its way there.
             let is_helped =
@@ -334,6 +349,29 @@ impl BattleAi {
         memory.situation = now;
         memory.time = memory.limit;
         memory.stopwatch = 0.0;
+    }
+
+    /// The situation in which it leaves its target to others (0x14007fd30).
+    /// Only in quests (0x140075227).
+    fn waiting(&self, data: &AiData, body: &Body) -> Option<i32> {
+        let AiChoice::Mode(_) = self.choice else {
+            return None;
+        };
+        let most = body.world.quest.as_ref()?.plan().attackers;
+        let situation = if body.world.is_ally(HOST, body.me) {
+            ALLY_WAITS
+        } else {
+            ENEMY_WAITS
+        };
+        let row = data.modes.get(self.memory.mode)?.situations[situation as usize];
+        let waits = row.section >= 0 && body.world.leaves_target(body.me, body.target?, most);
+        waits.then_some(situation)
+    }
+
+    /// Whether it takes part in the fight (0x14007e7e4).
+    fn is_fighting(&self) -> bool {
+        // 6 and 12 are for transformed fighters and some kinds of targets.
+        matches!(self.memory.situation, FIGHTS | 6 | 12)
     }
 
     /// Whether it is out and its mode has rules for that. Those of nearly all
@@ -420,6 +458,10 @@ impl BattleAi {
 
 /// `BcmEntry +0x4c` of a Z-Vanish.
 const VANISH: i32 = 7;
+
+/// Actions from here on are blows, ki blasts and skills
+/// (`MobStateUtil::IsSkillAction`).
+const FIRST_ATTACK: i32 = 300;
 
 /// `MobStateUtil::GetBacId`: the action as the share states count them.
 fn action_of(f: &Fighter) -> i32 {
@@ -529,6 +571,26 @@ impl Body<'_> {
         self.fighter().mob_action.is_idle_clip()
     }
 
+    /// Whether the player that it aims at has it out of view
+    /// (`MobStateUtil::IsInSight`). The sim has no cameras, so this takes one
+    /// that stands behind the player and looks at their own target.
+    fn is_out_of_view(&self) -> bool {
+        const BEHIND: f32 = 5.0;
+        const COS_HALF_VIEW: f32 = 0.7;
+        let Some(player) = self.target().filter(|t| t.ai_control.is_none()) else {
+            return false;
+        };
+        let from = player.center();
+        let way = match player.lock_on.and_then(|i| self.world.fighters.get(i)) {
+            Some(aimed) => aimed.center() - from,
+            None => player.facing,
+        };
+        let eye = from - way.normalize_or(Vec3::Z) * BEHIND;
+        let own = self.fighter().center();
+        let is_ahead = (own - eye).normalize_or_zero().dot(from - eye) >= COS_HALF_VIEW * BEHIND;
+        !is_ahead || self.is_blocked(eye, own)
+    }
+
     fn is_interrupting(&self) -> bool {
         self.fighter().ai_control.is_some_and(|ai| ai.interrupts)
     }
@@ -601,6 +663,45 @@ impl BattleWorld {
         };
         let own = self.standing_enemies(me).find(is_free);
         own.or_else(|| self.nearest_enemy(me))
+    }
+
+    /// Whether a computer in a quest leaves its target to its allies
+    /// (0x14007e600): never one that aims at it, and otherwise when `most` of
+    /// them fight it already, or while the player on its side attacks it.
+    fn leaves_target(&self, me: usize, target: usize, most: i32) -> bool {
+        let host = &self.fighters[HOST];
+        let host_attacks = HOST != me
+            && self.is_ally(HOST, me)
+            && host.lock_on == Some(target)
+            && action_of(host) >= FIRST_ATTACK
+            && (host.command.current_entry()).is_none_or(|e| e.receiver_type != VANISH);
+        if host_attacks {
+            return true;
+        }
+        if self.fighters[target].lock_on == Some(me) {
+            return false;
+        }
+        let fights_it = |(i, f): &(usize, &Fighter)| {
+            *i != me
+                && self.is_ally(me, *i)
+                && !f.stats.ko
+                && f.presence == Presence::Here
+                && f.lock_on == Some(target)
+                && f.ai.as_ref().is_some_and(|ai| ai.is_fighting())
+        };
+        self.fighters.iter().enumerate().filter(fights_it).count() as i32 >= most
+    }
+
+    /// Whether the enemies of the players are more than the players
+    /// (0x14007e9d0).
+    fn outnumbers_players(&self, me: usize) -> bool {
+        let (ours, theirs): (Vec<_>, Vec<_>) = (0..self.fighters.len())
+            .filter(|&i| {
+                let f = &self.fighters[i];
+                !f.stats.ko && f.presence == Presence::Here
+            })
+            .partition(|&i| self.is_ally(me, i));
+        !self.is_ally(HOST, me) && ours.len() > theirs.len()
     }
 
     /// Whom a computer that is out assists: the standing ally with the least

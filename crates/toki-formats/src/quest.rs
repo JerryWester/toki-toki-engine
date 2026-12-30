@@ -86,6 +86,9 @@ pub struct QuestRecord {
     pub time_limit: u16,
     pub stage: i32,
     pub scripts: Vec<String>,
+    /// How many computers of a team fight the same target. The others hang
+    /// back, unless it aims at them (0x140812dc1, 0x14007e81a).
+    pub attackers: i16,
     /// Points for each rank from D to Z.
     pub ranks: [i16; 6],
 }
@@ -208,6 +211,7 @@ impl QuestRecord {
             time_limit: u16_at(d, at + 0x68)?,
             stage: i32_at(d, at + 0x74)?,
             scripts: names(d, at + 0x78)?,
+            attackers: i16_at(d, at + 0xC8)?,
             ranks,
         })
     }
@@ -581,6 +585,7 @@ mod tests {
         ints(&mut d, quest + 0x60, &[1, rules as i32]);
         ints(&mut d, quest + 0x68, &[900]);
         ints(&mut d, quest + 0x74, &[24]);
+        shorts(&mut d, quest + 0xC8, &[1, 0]);
         shorts(&mut d, quest + 0xF0, &[1, 3, 5, 7, 9, 11]);
         put(&mut d, texts, b"Title");
         put(&mut d, texts + 0x20, b"Success");
@@ -603,6 +608,7 @@ mod tests {
         let q = table.quest("tmq_0101").unwrap();
         assert_eq!(q.texts, ["Title", "Success"]);
         assert_eq!((q.time_limit, q.stage, q.ranks[5]), (900, 24, 11));
+        assert_eq!(q.attackers, 1);
         let rule = EndRule {
             kind: 2,
             compare: 3,

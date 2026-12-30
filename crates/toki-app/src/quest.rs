@@ -1,8 +1,8 @@
 //! Reads a quest and turns it into a battle: who fights, where, and the
 //! scripts.
 //!
-//! The quest's own character levels and CPU rules are left out: at the level
-//! that everybody has here, all enemies fight like opponents in a battle.
+//! The quest's own character levels are left out: everybody has the highest
+//! here. See [`PlannedCast::ai_mode`] for how the enemies fight.
 
 use std::sync::Arc;
 
@@ -26,9 +26,8 @@ use toki_formats::skill::{CustomSkillFile, OtherSkills, SLOT_COUNT};
 use toki_formats::stage::StageAsset;
 use toki_render::quest_result::{Bonus, QuestResultView};
 use toki_sim::quest::{Outcome, PlannedCast, QuestPlan};
-use toki_sim::{BattleWorld, SpawnTransform, Team};
+use toki_sim::{AiChoice, BattleWorld, SpawnTransform, Team};
 
-use crate::OPPONENT;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::Archive;
 use crate::select::Fighter;
@@ -47,6 +46,8 @@ pub struct QuestFighter {
     pub fighter: Fighter,
     pub team: Team,
     pub stats: QuestStats,
+    /// The mode of its computer player ([`PlannedCast::ai_mode`]).
+    ai: i32,
 }
 
 /// Somebody says something in a quest.
@@ -182,9 +183,9 @@ impl QuestFiles {
         let mut starts = Vec::new();
         let mut planned = Vec::new();
         for cast in &casts {
-            let fighter = quest_fighter(&table, cast, skills, &chara);
+            let mut fighter = quest_fighter(&table, cast, skills, &chara);
             let place = place_of(&places, quest, cast);
-            planned.push(PlannedCast {
+            let cast = PlannedCast {
                 id: cast.id,
                 fighter: fighter.is_some().then_some(others.len()),
                 kind: cast.kind,
@@ -192,7 +193,12 @@ impl QuestFiles {
                 is_on: cast.is_on,
                 leaves_after: 60 * u32::try_from(cast.leaves_after).unwrap_or(0),
                 is_strong: (table.characters.get(&cast.character)).is_some_and(|c| c.is_strong),
-            });
+                level: (table.characters.get(&cast.character)).map_or(1, |c| c.level),
+            };
+            if let Some(fighter) = &mut fighter {
+                fighter.ai = cast.ai_mode(fighter.ai);
+            }
+            planned.push(cast);
             if let Some(fighter) = fighter {
                 others.push(fighter);
                 starts.push(place);
@@ -225,6 +231,7 @@ impl QuestFiles {
                 casts: planned,
                 lose: quest.lose.clone(),
                 time_limit: 60 * u32::from(quest.time_limit),
+                attackers: i32::from(quest.attackers),
                 ..Default::default()
             },
             levels: read(QUEST_LEVEL_PARAM_PATH.to_owned())?,
@@ -264,7 +271,8 @@ fn read_talks(
             speaker: u32::try_from(line.speaker).unwrap_or(0),
             costume: costume(line).unwrap_or(0),
             text: find(&texts).unwrap_or_default(),
-            cue: find(&cues).filter(|cue| !cue.is_empty()),
+            // Later quests leave it empty: their cues have the texts' names.
+            cue: (find(&cues).filter(|cue| !cue.is_empty())).or_else(|| line.text.clone()),
         }
     };
     let talks = talks.normal.iter();
@@ -311,6 +319,7 @@ fn quest_fighter(
             _ => Team::Beta,
         },
         stats: character.stats,
+        ai: character.ai,
     })
 }
 
@@ -329,10 +338,10 @@ impl QuestFiles {
         players.chain(self.others.iter().map(|o| o.team)).collect()
     }
 
-    /// The places of those who join in a scene, without the players.
+    /// The places of those who move in a scene, without the players.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn joiners(&self) -> Vec<usize> {
-        self.plan.joiners()
+    pub fn actors(&self) -> Vec<usize> {
+        self.plan.actors()
     }
 
     /// What the enemy with this place among all fighters begins with. `None`
@@ -398,8 +407,8 @@ impl QuestFiles {
             );
         }
         world.begin_quest(Arc::new(plan));
-        for index in players..world.fighters.len() {
-            world.set_ai(index, Some(OPPONENT));
+        for (index, other) in (players..).zip(&self.others) {
+            world.set_ai(index, Some(AiChoice::Mode(other.ai)));
         }
     }
 }

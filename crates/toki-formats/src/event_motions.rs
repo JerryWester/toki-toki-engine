@@ -24,6 +24,10 @@ pub const CAMERA_KIND: u16 = 9;
 /// whose action has the camera.
 pub const JOIN_TWO: [i32; 2] = [FIRST_ACTION + 78, FIRST_ACTION + 77];
 
+/// Somebody powers up (scene 158, a step of the kind 21, which counts from the
+/// first action: 0x140077d80).
+pub const POWER_UP: i32 = FIRST_ACTION + 706;
+
 #[derive(Debug, Clone)]
 pub struct EventMotions {
     pub actions: BacFile,

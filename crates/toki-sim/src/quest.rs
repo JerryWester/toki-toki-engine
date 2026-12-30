@@ -21,7 +21,7 @@ use crate::checksum::{Checksum, StateHasher};
 use crate::mob_state::MobStateId;
 use crate::rng::EmRandom;
 use crate::tally::{Tallies, Tally};
-use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, Fighter, SpawnTransform};
+use crate::{AiChoice, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter, SpawnTransform};
 
 const TICK_RATE: f32 = 60.0;
 
@@ -32,21 +32,27 @@ mod condition {
     pub const CAST_OUT: i16 = 3;
     pub const EVENT_TIME: i16 = 4;
     pub const BATTLE_TIME: i16 = 8;
+    pub const HEALTH: i16 = 9;
     pub const CHANCE: i16 = 12;
     pub const FLAG: i16 = 20;
+    pub const TALK_OVER: i16 = 27;
     pub const DEFEATS: i16 = 28;
+    pub const CAST_NOT_OUT: i16 = 32;
     /// For the visit of a mentor, which never comes here.
     pub const MENTOR_TIMER: i16 = 42;
 
-    pub const ALL: [i16; 9] = [
+    pub const ALL: [i16; 12] = [
         NEVER,
         ALWAYS,
         CAST_OUT,
         EVENT_TIME,
         BATTLE_TIME,
+        HEALTH,
         CHANCE,
         FLAG,
+        TALK_OVER,
         DEFEATS,
+        CAST_NOT_OUT,
         MENTOR_TIMER,
     ];
 }
@@ -54,37 +60,53 @@ mod condition {
 mod action {
     /// Puts things on each new stage; there is only one.
     pub const FOLLOW_STAGES: i16 = 1;
+    pub const TAKE_OUT: i16 = 12;
     pub const END: i16 = 19;
     pub const SHOW_HUD: i16 = 20;
     pub const BEGIN: i16 = 21;
     pub const CHANGE_STATE: i16 = 23;
     pub const TALK: i16 = 26;
+    /// Another mode for its computer player (`SetSkin` in the decomp, which
+    /// writes the place that the AI reads its mode from, 0x140070070).
+    pub const SET_AI: i16 = 31;
     pub const TITLE: i16 = 33;
     pub const SET_FLAG: i16 = 34;
     pub const START: i16 = 35;
+    /// Missing in the decomp: 0x1407f3040.
+    pub const SET_STAT: i16 = 39;
     pub const JOIN_TWO: i16 = 44;
+    pub const POWER_UP: i16 = 49;
     /// Loads a cast's files, which are all there from the start.
     pub const PREPARE: i16 = 55;
+    /// Once beaten, it lies there until action 12.
+    pub const STAY: i16 = 56;
     pub const WAIT: i16 = 57;
+    pub const ALLOW_SKILL: i16 = 62;
     /// Which files a cutscene needs (GUESS).
     pub const ADD_PAIR: i16 = 64;
     /// Which chats between casts do not come.
     pub const SKIP_CHATS: i16 = 70;
     pub const MENTOR_STAGE: i16 = 84;
 
-    pub const ALL: [i16; 15] = [
+    pub const ALL: [i16; 21] = [
         FOLLOW_STAGES,
+        TAKE_OUT,
         END,
         SHOW_HUD,
         BEGIN,
         CHANGE_STATE,
         TALK,
+        SET_AI,
         TITLE,
         SET_FLAG,
         START,
+        SET_STAT,
         JOIN_TWO,
+        POWER_UP,
         PREPARE,
+        STAY,
         WAIT,
+        ALLOW_SKILL,
         ADD_PAIR,
         SKIP_CHATS,
         MENTOR_STAGE,
@@ -93,10 +115,17 @@ mod action {
 
 /// Ticks for which a title stays (action 33).
 pub const TITLE_TICKS: u32 = 96;
+/// Ticks from a KO until the condition 3 with a second argument of 1 holds
+/// (`EventCastMob::vf153`). The game waits for something of the HUD instead if
+/// that is quicker, which is not ported.
+pub const SETTLED_TICKS: u32 = 180;
 /// Ticks of the text of action 35.
 pub const START_TICKS: u32 = 90;
 /// Ticks of the cutscene in which two casts join.
 pub const JOIN_TICKS: u32 = 125;
+/// Ticks of the cutscene in which a cast powers up (scene 158, the only one
+/// of these that is known).
+pub const POWER_UP_TICKS: u32 = 100;
 /// Ticks in which the box of a spoken line opens, and those in which it closes
 /// (`QuestMsgWin`).
 pub const LINE_OPENS: u32 = 10;
@@ -130,6 +159,25 @@ impl Fighter {
         self.move_velocity = Vec3::ZERO;
     }
 
+    /// Sets one of the numbers that a quest can change (0x1407f3040): how hard
+    /// the four kinds of attacks hit, and how much of them gets through to it.
+    fn set_quest_stat(&mut self, stat: i32, value: f32) {
+        let mut base = self.base_stats();
+        let (rates, kind) = match stat {
+            4..=7 => (&mut base.attack, stat - 4),
+            8..=11 => (&mut base.defence, stat - 8),
+            _ => return,
+        };
+        *match kind {
+            0 => &mut rates.basic_melee,
+            1 => &mut rates.basic_ki_blast,
+            2 => &mut rates.strike_super,
+            _ => &mut rates.ki_blast_super,
+        } = value;
+        self.set_base_stats(base);
+        self.apply_bonuses(&base);
+    }
+
     /// Comes into the battle, unhurt.
     fn arrive(&mut self, position: Vec3, facing: Vec3) {
         self.change_state(MobStateId::Fw);
@@ -157,6 +205,25 @@ pub struct PlannedCast {
     pub leaves_after: u32,
     /// Beating it earns points ([`toki_formats::quest::QuestCharacter::is_strong`]).
     pub is_strong: bool,
+    pub level: i32,
+}
+
+impl PlannedCast {
+    /// The mode that its computer player gets when the quest asks for `mode`.
+    ///
+    /// Jerry's choice: all fighters are at the highest level here, so an enemy
+    /// that would have the mode of a versus battle at a lower level goes by
+    /// the level of its opponents, as in a battle (mode 0). Those of the
+    /// hardest quests are above that and keep what they have.
+    pub fn ai_mode(&self, mode: i32) -> i32 {
+        const HIGHEST: i32 = 90;
+        let is_of_versus = matches!(mode, 130..=149 | 301..=335);
+        if self.level < HIGHEST && is_of_versus {
+            0
+        } else {
+            mode
+        }
+    }
 }
 
 /// What does not change during a quest. Both peers load it from the same files.
@@ -167,6 +234,8 @@ pub struct QuestPlan {
     pub lose: Vec<EndRule>,
     /// In ticks.
     pub time_limit: u32,
+    /// [`toki_formats::quest::QuestRecord::attackers`].
+    pub attackers: i32,
     /// The objects `TRESPASS_n` of the stage, where casts join.
     pub points: BTreeMap<i32, SpawnTransform>,
     /// For each conversation, how many ticks the voice of each line takes. It
@@ -175,12 +244,15 @@ pub struct QuestPlan {
 }
 
 impl QuestPlan {
-    /// The fighters who join in a scene.
-    pub fn joiners(&self) -> Vec<usize> {
+    /// The fighters who move in a scene.
+    pub fn actors(&self) -> Vec<usize> {
         let states = self.scripts.iter().flat_map(|s| s.states.values());
         let actions = states.flatten().flat_map(|event| &event.actions);
-        let joins = actions.filter(|a| a.kind == action::JOIN_TWO);
-        let casts = joins.flat_map(|a| [a.args.int(0), a.args.int(1)]);
+        let casts = actions.flat_map(|a| match a.kind {
+            action::JOIN_TWO => vec![a.args.int(0), a.args.int(1)],
+            action::POWER_UP => vec![a.args.int(0)],
+            _ => Vec::new(),
+        });
         casts.filter_map(|id| self.cast(id)?.1.fighter).collect()
     }
 
@@ -248,12 +320,15 @@ pub struct SpokenLine {
     pub closes: Option<u32>,
 }
 
-/// The cutscene in which casts join.
+/// A cutscene. Its fighters are places in [`BattleWorld::fighters`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JoinScene {
-    /// Places in [`BattleWorld::fighters`]. The first one speaks.
-    pub fighters: [Option<usize>; 2],
-    pub point: i32,
+pub enum Scene {
+    /// Two casts join at a point of the stage. The first one speaks.
+    Join {
+        fighters: [Option<usize>; 2],
+        point: i32,
+    },
+    PowerUp(Option<usize>),
 }
 
 /// Where an event is.
@@ -291,8 +366,18 @@ struct CastProgress {
     /// Down, or gone.
     is_out: bool,
     defeats: u32,
+    /// Ticks since then.
+    out_for: u32,
     /// Ticks that it has been lying there.
     lies: u32,
+    /// It lies there until the script takes it out.
+    stays: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaitingTalk {
+    talk: i32,
+    priority: i32,
 }
 
 /// A quest under way.
@@ -314,7 +399,11 @@ pub struct Quest {
     success: Option<Outcome>,
     title: Option<Since<Title>>,
     talk: Option<Since<i32>>,
-    scene: Option<Since<JoinScene>>,
+    /// Conversations that wait for the end of the last one.
+    waiting_talks: Vec<WaitingTalk>,
+    /// Those that are over, a bit for each.
+    past_talks: u64,
+    scene: Option<Since<Scene>>,
     outcome: Option<Since<Outcome>>,
     tallies: Tallies,
 }
@@ -380,7 +469,7 @@ impl Quest {
         None
     }
 
-    pub fn scene(&self) -> Option<Since<JoinScene>> {
+    pub fn scene(&self) -> Option<Since<Scene>> {
         self.scene
     }
 
@@ -427,6 +516,44 @@ impl Quest {
         }
     }
 
+    /// `QuestTalkManager::Request`: a conversation waits until the last one is
+    /// over, and does not come at all behind a more important one.
+    fn request_talk(&mut self, talk: i32, priority: i32) {
+        if self.waiting_talks.iter().all(|w| w.priority <= priority) {
+            self.waiting_talks.push(WaitingTalk { talk, priority });
+        }
+        self.go_on_talking();
+    }
+
+    /// Starts the conversation of a cutscene at once.
+    fn interrupt_talk(&mut self, talk: i32) {
+        self.end_talk();
+        self.talk = Some(Since {
+            what: talk,
+            ticks: 0,
+        });
+    }
+
+    fn end_talk(&mut self) {
+        if let Some(Since { what, .. }) = self.talk
+            && (0..64).contains(&what)
+        {
+            self.past_talks |= 1 << what;
+        }
+    }
+
+    /// Notices the end of a conversation, and starts the next one.
+    fn go_on_talking(&mut self) {
+        if self.spoken_line().is_some() {
+            return;
+        }
+        self.end_talk();
+        if !self.waiting_talks.is_empty() {
+            let what = self.waiting_talks.remove(0).talk;
+            self.talk = Some(Since { what, ticks: 0 });
+        }
+    }
+
     fn end(&mut self) {
         let what = self.success.unwrap_or(Outcome::Failure);
         self.outcome.get_or_insert(Since { what, ticks: 0 });
@@ -443,7 +570,13 @@ impl Quest {
     }
 
     /// Whether a condition holds now. `ticks` is the clock of its event.
-    fn holds(&self, command: &Command, ticks: &mut u32, chance: impl Fn() -> u32) -> bool {
+    fn holds(
+        &self,
+        fighters: &[Fighter],
+        command: &Command,
+        ticks: &mut u32,
+        chance: impl Fn() -> u32,
+    ) -> bool {
         let args = &command.args;
         let compare = |below: i32, now: f32, than: f32| {
             if below == 0 { now >= than } else { now <= than }
@@ -452,7 +585,24 @@ impl Quest {
             condition::ALWAYS => true,
             condition::CAST_OUT => {
                 let cast = self.plan.cast(args.int(0));
-                cast.is_some_and(|(i, _)| self.casts[i].is_out)
+                let is_settled = |c: &CastProgress| args.int(1) != 1 || c.out_for >= SETTLED_TICKS;
+                cast.is_some_and(|(i, _)| self.casts[i].is_out && is_settled(&self.casts[i]))
+            }
+            condition::CAST_NOT_OUT => {
+                let cast = self.plan.cast(args.int(0));
+                cast.is_some_and(|(i, _)| !self.casts[i].is_out)
+            }
+            condition::HEALTH => {
+                let cast = self.plan.cast(args.int(1));
+                let fighter = cast.and_then(|(_, c)| fighters.get(c.fighter?));
+                fighter.is_some_and(|f| {
+                    let percent = (f.health / f.max_health * 100.0).trunc();
+                    compare(args.int(0), percent, args.float(2).trunc())
+                })
+            }
+            condition::TALK_OVER => {
+                let talk = args.int(0);
+                (0..64).contains(&talk) && self.past_talks & 1 << talk != 0
             }
             condition::EVENT_TIME => {
                 *ticks += 1;
@@ -478,7 +628,13 @@ impl Quest {
 
     /// Asks the events of a state in order. The first one whose conditions all
     /// hold comes next.
-    fn test_conditions(&self, index: usize, runner: &mut Runner, events: &[Event]) {
+    fn test_conditions(
+        &self,
+        fighters: &[Fighter],
+        index: usize,
+        runner: &mut Runner,
+        events: &[Event],
+    ) {
         for (i, event) in events.iter().enumerate() {
             let progress = runner.progress.entry((runner.state, i)).or_default();
             if progress.is_triggered {
@@ -488,7 +644,7 @@ impl Quest {
             let mut all = true;
             for condition in &event.conditions {
                 // Each is asked, for its clock.
-                all &= self.holds(condition, &mut progress.ticks, chance);
+                all &= self.holds(fighters, condition, &mut progress.ticks, chance);
             }
             if all {
                 progress.is_triggered = true;
@@ -529,6 +685,8 @@ impl BattleWorld {
             success: None,
             title: None,
             talk: None,
+            waiting_talks: Vec::new(),
+            past_talks: 0,
             scene: None,
             outcome: None,
             tallies,
@@ -550,6 +708,7 @@ impl BattleWorld {
         if let Some(talk) = &mut quest.talk {
             talk.ticks += 1;
         }
+        quest.go_on_talking();
         if let Some(outcome) = &mut quest.outcome {
             outcome.ticks += 1;
         } else {
@@ -606,7 +765,7 @@ impl BattleWorld {
             });
             return;
         }
-        quest.test_conditions(index, runner, events);
+        quest.test_conditions(&self.fighters, index, runner, events);
     }
 
     /// One tick of an action, with the ticks since it began and the clock of
@@ -624,11 +783,42 @@ impl BattleWorld {
             action::SHOW_HUD => quest.shows_hud = true,
             action::BEGIN => (quest.shows_hud, quest.has_begun) = (true, true),
             action::CHANGE_STATE => *wanted = Some(args.int(0) as i16),
-            action::TALK => {
-                quest.talk = Some(Since {
-                    what: args.int(0),
-                    ticks: 0,
-                });
+            action::TALK => quest.request_talk(args.int(0), args.int(1)),
+            action::TAKE_OUT => {
+                if let Some(fighter) = self.cast_fighter(quest, args.int(0)) {
+                    fighter.leave();
+                }
+            }
+            action::STAY => {
+                if let Some((i, _)) = quest.plan.cast(args.int(0)) {
+                    quest.casts[i].stays = true;
+                }
+            }
+            action::SET_AI => {
+                if let Some((_, cast)) = quest.plan.cast(args.int(0))
+                    && let Some(i) = cast.fighter
+                {
+                    self.set_ai(i, Some(AiChoice::Mode(cast.ai_mode(args.int(1)))));
+                }
+            }
+            action::SET_STAT => {
+                if let Some(fighter) = self.cast_fighter(quest, args.int(0)) {
+                    fighter.set_quest_stat(args.int(1), args.int(2) as f32 / 100.0);
+                }
+            }
+            action::ALLOW_SKILL => {
+                // The skills count as in a fighter: 0-3 supers, 4-5 ultimates.
+                if let Some(fighter) = self.cast_fighter(quest, args.int(0))
+                    && let Ok(slot @ 0..=6) = usize::try_from(args.int(1))
+                {
+                    match args.int(2) {
+                        0 => fighter.skill_seals.seal(slot, f32::INFINITY),
+                        _ => fighter.skill_seals.release(slot),
+                    }
+                }
+            }
+            action::POWER_UP => {
+                return self.power_up(quest, args.int(0), args.int(1), ticks);
             }
             action::TITLE => {
                 let (what, outcome) = match args.int(0) {
@@ -673,11 +863,11 @@ impl BattleWorld {
                 }
             }
             quest.scene = Some(Since {
-                what: JoinScene { fighters, point },
+                what: Scene::Join { fighters, point },
                 ticks,
             });
             if talk >= 0 {
-                quest.talk = Some(Since { what: talk, ticks });
+                quest.interrupt_talk(talk);
             }
             return false;
         }
@@ -685,10 +875,49 @@ impl BattleWorld {
             scene.ticks = ticks;
         }
         let is_over = ticks >= JOIN_TICKS;
-        if is_over && let Some(scene) = quest.scene.take() {
+        if is_over
+            && let Some(scene) = quest.scene.take()
+            && let Scene::Join { fighters, .. } = scene.what
+        {
             /// How far two casts stand from the point.
             const APART: f32 = 1.0;
-            self.place_at(&quest.plan, scene.what.fighters, point, APART);
+            self.place_at(&quest.plan, fighters, point, APART);
+        }
+        is_over
+    }
+
+    fn cast_fighter(&mut self, quest: &Quest, id: i32) -> Option<&mut Fighter> {
+        self.fighters.get_mut(quest.plan.cast(id)?.1.fighter?)
+    }
+
+    /// `PowerUpWithDemo`: a cast shows its strength, with full stamina.
+    fn power_up(&mut self, quest: &mut Quest, cast: i32, talk: i32, ticks: u32) -> bool {
+        if ticks == 0 {
+            let fighter = quest.plan.cast(cast).and_then(|(_, c)| c.fighter);
+            if let Some(f) = fighter.and_then(|i| self.fighters.get_mut(i)) {
+                f.stamina = f.max_stamina;
+                f.velocity = Vec3::ZERO;
+                f.move_velocity = Vec3::ZERO;
+                f.perform(event_motions::POWER_UP);
+            }
+            quest.scene = Some(Since {
+                what: Scene::PowerUp(fighter),
+                ticks,
+            });
+            if talk >= 0 {
+                quest.interrupt_talk(talk);
+            }
+            return false;
+        }
+        if let Some(scene) = &mut quest.scene {
+            scene.ticks = ticks;
+        }
+        let is_over = ticks >= POWER_UP_TICKS;
+        if is_over
+            && let Some(scene) = quest.scene.take()
+            && let Scene::PowerUp(Some(i)) = scene.what
+        {
+            self.fighters[i].change_state(MobStateId::Fw);
         }
         is_over
     }
@@ -730,6 +959,7 @@ impl BattleWorld {
             let Some(fighter) = planned.fighter.and_then(|i| self.fighters.get_mut(i)) else {
                 continue;
             };
+            cast.out_for = if cast.is_out { cast.out_for + 1 } else { 0 };
             if fighter.is_away() {
                 continue;
             }
@@ -738,7 +968,7 @@ impl BattleWorld {
             if cast.is_out && planned.side == side::ENEMIES {
                 fighter.presence = Presence::Beaten;
                 cast.lies += u32::from(fighter.is_down());
-                if cast.lies > planned.leaves_after {
+                if cast.lies > planned.leaves_after && !cast.stays {
                     fighter.leave();
                 }
             }
@@ -827,11 +1057,15 @@ impl Checksum for CastProgress {
         let Self {
             is_out,
             defeats,
+            out_for,
             lies,
+            stays,
         } = *self;
         is_out.checksum(h);
         defeats.checksum(h);
+        out_for.checksum(h);
         lies.checksum(h);
+        stays.checksum(h);
     }
 }
 
@@ -847,11 +1081,27 @@ impl Checksum for Title {
     }
 }
 
-impl Checksum for JoinScene {
+impl Checksum for Scene {
     fn checksum(&self, h: &mut StateHasher) {
-        let Self { fighters, point } = *self;
-        fighters.checksum(h);
-        point.checksum(h);
+        match *self {
+            Self::Join { fighters, point } => {
+                0u8.checksum(h);
+                fighters.checksum(h);
+                point.checksum(h);
+            }
+            Self::PowerUp(fighter) => {
+                1u8.checksum(h);
+                fighter.checksum(h);
+            }
+        }
+    }
+}
+
+impl Checksum for WaitingTalk {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self { talk, priority } = *self;
+        talk.checksum(h);
+        priority.checksum(h);
     }
 }
 
@@ -879,6 +1129,8 @@ impl Checksum for Quest {
             success,
             title,
             talk,
+            waiting_talks,
+            past_talks,
             scene,
             outcome,
             tallies,
@@ -894,6 +1146,8 @@ impl Checksum for Quest {
         success.checksum(h);
         title.checksum(h);
         talk.checksum(h);
+        waiting_talks.checksum(h);
+        past_talks.checksum(h);
         scene.checksum(h);
         outcome.checksum(h);
         tallies.checksum(h);
@@ -970,6 +1224,7 @@ mod tests {
             is_on,
             leaves_after: 60,
             is_strong: id == 8,
+            level: 5,
         };
         let rule = |kind| EndRule {
             kind,
@@ -991,6 +1246,7 @@ mod tests {
             ],
             lose: vec![rule(0), rule(1)],
             time_limit: 60 * 60,
+            attackers: 1,
             points: BTreeMap::from([(4, point)]),
             talks: vec![vec![100, 50], vec![5]],
         }
@@ -1024,8 +1280,8 @@ mod tests {
         assert_eq!(plan().unsupported(), (vec![], vec![]));
         let mut plan = plan();
         plan.scripts
-            .push(script(&[(0, &[(47, &[])], &[(39, &[])])]));
-        assert_eq!(plan.unsupported(), (vec![47], vec![39]));
+            .push(script(&[(0, &[(47, &[])], &[(40, &[])])]));
+        assert_eq!(plan.unsupported(), (vec![47], vec![40]));
     }
 
     #[test]
@@ -1073,7 +1329,8 @@ mod tests {
         });
         until(&mut world, |w| quest(w).scene().is_some());
         let scene = quest(&world).scene().unwrap().what;
-        assert_eq!(scene.fighters, [Some(3), Some(2)]);
+        let fighters = [Some(3), Some(2)];
+        assert_eq!(scene, Scene::Join { fighters, point: 4 });
         assert_eq!(quest(&world).talk().map(|t| t.what), Some(1));
         assert!(!quest(&world).has_controls());
         until(&mut world, |w| quest(w).has_controls());
@@ -1101,6 +1358,90 @@ mod tests {
         });
         assert!(first.abs_diff(100 + LINE_CLOSES) <= 1, "{first}");
         until(&mut world, |w| quest(w).spoken_line().is_none());
+    }
+
+    #[test]
+    fn a_conversation_waits_for_the_last_one() {
+        let mut world = world();
+        until(&mut world, |w| quest(w).spoken_line().is_some());
+        let quest = world.quest.as_mut().unwrap();
+        quest.request_talk(1, 100);
+        assert_eq!(quest.spoken_line().unwrap().talk, 0);
+        quest.request_talk(5, 1);
+        assert_eq!(quest.waiting_talks.len(), 1, "it is not important enough");
+        assert_eq!(quest.past_talks, 0);
+        until(&mut world, |w| self::quest(w).past_talks == 0b1);
+        assert_eq!(self::quest(&world).spoken_line().unwrap().talk, 1);
+        until(&mut world, |w| self::quest(w).past_talks == 0b11);
+    }
+
+    /// The shape of the last fight of PQ 184.
+    #[test]
+    fn an_enemy_powers_up_and_stays_when_beaten() {
+        let mut plan = plan();
+        plan.scripts.push(script(&[
+            (0, &[(1, &[])], &[(56, &[3])]),
+            (
+                0,
+                &[(9, &[1, 3, seconds(50.0)]), (32, &[3])],
+                &[
+                    (49, &[3, -1, 158]),
+                    (39, &[3, 4, 200]),
+                    (39, &[3, 11, 20]),
+                    (62, &[3, 5, 0]),
+                ],
+            ),
+            (0, &[(20, &[40, 1])], &[(12, &[3])]),
+        ]));
+        let teams = [Team::Alpha, Team::Beta, Team::Beta, Team::Beta];
+        let mut world = BattleWorld::new_battle(&teams);
+        world.begin_quest(Arc::new(plan));
+        until(&mut world, |w| quest(w).has_controls());
+        let enemy = &mut world.fighters[1];
+        enemy.stamina = 0.0;
+        enemy.health = enemy.max_health * 0.509;
+        until(&mut world, |w| quest(w).scene().is_some());
+        let scene = quest(&world).scene().unwrap().what;
+        assert_eq!(scene, Scene::PowerUp(Some(1)));
+        assert_eq!(world.fighters[1].stamina, world.fighters[1].max_stamina);
+        assert!(!quest(&world).has_controls());
+        until(&mut world, |w| w.fighters[1].skill_seals.is_sealed(5));
+        let stats = &world.fighters[1].stats;
+        assert_eq!(stats.attack_scale.basic_melee, 2.0);
+        assert_eq!(stats.defense_scale.ki_blast_super, 0.2);
+
+        world.fighters[1].knock_out();
+        (0..600).for_each(|_| world.step(&[]));
+        assert_eq!(world.fighters[1].presence, Presence::Beaten);
+        world.quest.as_mut().unwrap().set_flag(40, true);
+        until(&mut world, |w| w.fighters[1].is_away());
+    }
+
+    /// Otherwise the last fight of PQ 184 would be left out if the third one
+    /// ends after its conversation.
+    #[test]
+    fn a_defeat_can_count_at_once_or_a_little_later() {
+        let mut plan = plan();
+        plan.scripts.push(script(&[
+            (0, &[(3, &[3, 1])], &[(34, &[50, 1])]),
+            (0, &[(3, &[3, 0])], &[(34, &[51, 1])]),
+        ]));
+        let mut world = world();
+        world.begin_quest(Arc::new(plan));
+        until(&mut world, |w| quest(w).has_controls());
+        world.fighters[1].knock_out();
+        until(&mut world, |w| quest(w).flag(51));
+        assert!(!quest(&world).flag(50));
+        let later = until(&mut world, |w| quest(w).flag(50));
+        assert!(later.abs_diff(SETTLED_TICKS) < 5, "{later}");
+    }
+
+    #[test]
+    fn weak_enemies_fight_like_strong_ones() {
+        let mut cast = plan().casts[2].clone();
+        assert_eq!((cast.ai_mode(131), cast.ai_mode(803)), (0, 803));
+        cast.level = 120;
+        assert_eq!(cast.ai_mode(303), 303);
     }
 
     #[test]

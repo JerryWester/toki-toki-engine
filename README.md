@@ -52,7 +52,7 @@ Each one is an `.excac` file, the format that the Xenoverse 2 Save Editor export
 Loading a character that was made here into the real game has not been tried. Created characters need `data1.cpk`. They can fight online too, as long as they have nothing that the game does not allow ([docs/MATCHMAKING.md](docs/MATCHMAKING.md)).
 
 ### Run native desktop build
-Starts with the mode select: training, a battle against the computer or a parallel quest (PQ 3), which go on to the game's character and stage select, or a battle against another player ([docs/MATCHMAKING.md](docs/MATCHMAKING.md), [docs/NETCODE.md](docs/NETCODE.md)). Everything is read directly from `orig/data.cpk` and `orig/data1.cpk` in place (without unpacking). Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the menus and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
+Starts with the mode select: training, a battle against the computer or a parallel quest (PQ 3 or PQ 184), which go on to the game's character and stage select, or a battle against another player ([docs/MATCHMAKING.md](docs/MATCHMAKING.md), [docs/NETCODE.md](docs/NETCODE.md)). Everything is read directly from `orig/data.cpk` and `orig/data1.cpk` in place (without unpacking). Without `data1.cpk` it loads Goku against Vegeta on the Cell Games Arena (`BFcel`). In a battle, `PageUp` / `PageDown` step through the other stages; set `TOKI_STAGE` to a stage code to skip the menus and start there (`cargo run -p toki-tools --bin toki-cpk stages` lists them).
 ```bash
 cargo run -p toki-app --bin toki-desktop
 ```

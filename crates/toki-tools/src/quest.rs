@@ -10,7 +10,7 @@ use toki_formats::cpk::CpkReader;
 use toki_formats::msg::MsgFile;
 use toki_formats::quest::{
     Args, Cast, Command, EndRule, PARALLEL, QuestCharacter, QuestRecord, QuestTable, Script, Talks,
-    cast_kind, file_path, parse_casts, parse_places, side, table_path,
+    cast_kind, episode_name, file_path, parse_casts, parse_places, side, table_path,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -25,6 +25,7 @@ const CONDITIONS: Wording = &[
     (1, "always"),
     (2, "every opponent on stage {i0} is out"),
     // "Cast arrived" in the decomp; the exe asks whether it was beaten.
+    // With a second argument of 1, up to 3 s later.
     (3, "{c0} is out"),
     (4, "{f0} s have passed in this state"),
     (5, "the cutscene is loaded"),
@@ -108,7 +109,8 @@ const ACTIONS: Wording = &[
     (28, "{c0} speaks conversation {i2} in scene {i1}"),
     (29, "end the mission with result {i0}"),
     (30, "show the theme"),
-    (31, "{c0} wears skin {i1}"),
+    // "Skin" in the decomp, which is the AI's mode.
+    (31, "{c0} fights with AI {i1}"),
     (33, "title {i0} (0 success, 1 ultimate finish)"),
     // Left out of the decomp.
     (34, "turn flag {i0} {o1}"),
@@ -119,6 +121,8 @@ const ACTIONS: Wording = &[
     (41, "{c0} has goal {i1}"),
     (42, "{c0} fights {c1}"),
     (43, "{c0} in the battle: {o1}"),
+    // 4-7 how hard its attacks hit, 8-11 how much gets through to it.
+    (39, "stat {i1} of {c0} becomes {i2}%"),
     (44, "{c0} and {c1} join at point {i2}, saying {i3}"),
     (45, "{c0}, {c1} and {c2} join at point {i3}, saying {i4}"),
     (46, "{c0} leaves with a cutscene"),
@@ -230,7 +234,7 @@ pub fn report<R: std::io::Read + std::io::Seek>(
         return check_all(cpk, &kind, &table, titles.as_ref());
     };
     let quest = (table.quest(name)).ok_or_else(|| format!("no quest {name}"))?;
-    let lines = texts(format!("qe_ep{:02}", quest.episode));
+    let lines = texts(format!("qe_{}", episode_name(quest.episode)));
     let title = |name: &str| titles.as_ref()?.get(name);
     let casts = parse_casts(&cpk.read(&file_path(&kind, name, name, "qml"))?)?;
     let names = Names {
