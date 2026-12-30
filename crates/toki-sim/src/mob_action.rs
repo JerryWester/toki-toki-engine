@@ -279,6 +279,8 @@ const CATCHES_DODGERS: [&str; 8] = [
 pub struct SkillInfo {
     /// The name to show for it.
     pub name: String,
+    /// Its short name, such as `GCC` (`SkillSpec::code`).
+    pub code: String,
     /// The names of an awoken skill's stages, for the skill palette.
     pub awoken_names: Option<AwokenNames>,
     /// Its hits use the attack and defence values of ki blast supers.
@@ -416,6 +418,7 @@ impl BacSet {
         self.skill_cameras[index] = skill.cam_ean.as_ref().map(CameraBank::from_ean);
         self.skill_info[index] = Some(SkillInfo {
             name: skill.display_name().to_owned(),
+            code: skill.def.spec.code.clone(),
             awoken_names: skill.awoken_names.clone(),
             is_ki_blast: skill.is_ki_blast,
             has_hold_effect: skill.has_hold_effect,

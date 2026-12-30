@@ -362,6 +362,8 @@ struct PreparedDraw {
     elapsed_time: f32,
     /// [`FrameConstants::object_color`].
     color: Vec4,
+    /// Has [`flags24::CHARA_LIGHT`].
+    chara_light: bool,
     anim: MaterialAnimOverrides,
     tiles: Vec<[f32; 2]>,
     first_index: u32,
@@ -384,6 +386,8 @@ pub struct VfxSystem {
     scene_color: SceneColor,
     white_view: wgpu::TextureView,
     _white_tex: wgpu::Texture,
+    /// What toon shaded objects add by their normal ([`crate::game_shader::TextureRole::EnvironmentToon`]).
+    environment_toon: wgpu::TextureView,
     samplers: Samplers,
     fallback: FallbackPipelines,
     fallback_low_rez: FallbackPipelines,
@@ -404,6 +408,7 @@ impl VfxSystem {
         let white_img = texture::plain([255; 4]);
         let white_tex = texture::upload(device, queue, "vfx-white", &white_img, false);
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let environment_toon = environment_toon_view(device, queue, None);
         let scene_color = SceneColor::new(device, targets.color_format);
         let vertex_cap = 4096;
         let index_cap = 8192;
@@ -434,6 +439,7 @@ impl VfxSystem {
             scene_color,
             white_view,
             _white_tex: white_tex,
+            environment_toon,
             samplers: Samplers::new(device),
             fallback: FallbackPipelines::new(
                 device,
@@ -456,6 +462,18 @@ impl VfxSystem {
             index_cap,
             prepared: Vec::new(),
         }
+    }
+
+    /// Takes over the environment toon texture of a new stage.
+    pub fn set_environment_toon(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: Option<&DdsImage>,
+    ) {
+        self.environment_toon = environment_toon_view(device, queue, image);
+        // Its bind groups hold the old one.
+        self.draw_cache.clear();
     }
 
     /// Uploads a parsed `.eepk` package to the GPU.
@@ -970,6 +988,7 @@ impl VfxSystem {
                     model: obj.transform.world_matrix,
                     elapsed_time: elapsed,
                     color: obj.color(),
+                    chara_light: obj.has_flag(flags24::CHARA_LIGHT),
                     anim: b.anim,
                     tiles,
                     first_index,
@@ -1012,6 +1031,7 @@ impl VfxSystem {
                     model: trc.matrix(),
                     elapsed_time: elapsed,
                     color: Vec4::ONE,
+                    chara_light: false,
                     anim: MaterialAnimOverrides::default(),
                     tiles: Vec::new(),
                     first_index,
@@ -1057,6 +1077,7 @@ impl VfxSystem {
                     model: Mat4::IDENTITY,
                     elapsed_time: 0.0,
                     color: Vec4::ONE,
+                    chara_light: false,
                     anim: MaterialAnimOverrides::default(),
                     tiles: Vec::new(),
                     first_index,
@@ -1112,6 +1133,7 @@ impl VfxSystem {
                     &self.scene_depth,
                     &self.scene_color,
                     &self.white_view,
+                    &self.environment_toon,
                     &self.samplers,
                     &mut self.particle_shared,
                     game_shaders.as_deref_mut(),
@@ -1128,7 +1150,11 @@ impl VfxSystem {
                 eye: scene.eye,
                 shadow: &scene.shadow,
                 lighting: scene.lighting,
-                light: scene.lighting.stage_light,
+                light: if draw.chara_light {
+                    scene.lighting.chara_light_world(scene.view)
+                } else {
+                    scene.lighting.stage_light
+                },
                 hemisphere: crate::lighting::HemisphereLight::VFX,
                 time: scene.time,
                 elapsed_time: draw.elapsed_time,
@@ -1418,6 +1444,7 @@ fn build_cached_draw(
     scene_depth: &SceneDepth,
     scene_color: &SceneColor,
     white: &wgpu::TextureView,
+    environment_toon: &wgpu::TextureView,
     samplers: &Samplers,
     particle_shared: &mut SharedCbuffers,
     game_shaders: Option<&mut GameShaderCache>,
@@ -1485,12 +1512,17 @@ fn build_cached_draw(
                     if name.ends_with("SamplerProjectionMap") {
                         return Some(&scene.empty);
                     }
+                    if is_environment_toon(name) {
+                        return Some(environment_toon);
+                    }
                     let wanted = texture_of(b).map(|(index, _)| usize::from(index));
                     Some(lookup_tex_view(packages, key, wanted).unwrap_or(white))
                 },
                 |b| {
                     let name = b.name.as_deref().unwrap_or("");
-                    if name.ends_with("SamplerCurrentScene") || name.ends_with("SamplerAlphaDepth")
+                    if name.ends_with("SamplerCurrentScene")
+                        || name.ends_with("SamplerAlphaDepth")
+                        || is_environment_toon(name)
                     {
                         Some(samplers.clamp())
                     } else {
@@ -1508,6 +1540,23 @@ fn build_cached_draw(
         fallback_tex_idx: key.textures[0].map(|(index, _)| usize::from(index)),
         shared: own_shared,
     }
+}
+
+/// Whether a texture or sampler is the one of [`crate::game_shader::TextureRole::EnvironmentToon`].
+fn is_environment_toon(name: &str) -> bool {
+    name.ends_with("ImageSamplerTemp15")
+}
+
+/// Black, which adds nothing, without an image.
+fn environment_toon_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image: Option<&DdsImage>,
+) -> wgpu::TextureView {
+    let black = texture::plain([0, 0, 0, 255]);
+    let image = image.unwrap_or(&black);
+    texture::upload(device, queue, "vfx-environment-toon", image, false)
+        .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// Whether vertices in world space can show up in the picture.

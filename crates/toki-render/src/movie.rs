@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use toki_formats::ems::Blend;
 use toki_formats::iggy::{
-    Area, Character, Command, Fill, Gradient, Matrix, Movie, Place, TextAlign, TextField, Timeline,
-    Tint,
+    Area, Character, Command, Fill, Gradient, Halo, Matrix, Morph, Movie, Place, TextAlign,
+    TextField, Timeline, Tint,
 };
 
 use crate::hud::{Align, HudPlace, HudText, Side, to_screen};
@@ -88,6 +88,18 @@ fn pieces(outlines: &[Vec<Point>]) -> Vec<Polygon> {
     pieces
 }
 
+/// The pieces of a morphing shape and the areas that they fill, on the way from
+/// its start (0) to its end (1).
+fn morphed(morphs: &[Morph], ratio: f32) -> Vec<(Area, Vec<Polygon>)> {
+    let areas = morphs.iter().map(|morph| morph.at(ratio));
+    areas
+        .map(|area| {
+            let pieces = pieces(&area.outlines);
+            (area, pieces)
+        })
+        .collect()
+}
+
 /// The part of a polygon where `distance` is not negative. It must be linear.
 fn cut(polygon: &[Point], distance: impl Fn(Point) -> f32) -> Polygon {
     let mut kept = Vec::with_capacity(polygon.len() + 1);
@@ -155,6 +167,7 @@ fn cells(shape: &[Vec<Polygon>], middle: [f32; 4], matrix: &Matrix) -> Vec<(Poly
 }
 
 /// A movie with its shapes ready to be drawn.
+#[derive(Debug)]
 pub struct MovieArt {
     movie: Movie,
     /// The pieces of each area of the shapes.
@@ -196,6 +209,9 @@ struct Child {
     name: Option<String>,
     matrix: Matrix,
     tint: Tint,
+    /// How far a morphing shape is.
+    ratio: f32,
+    halo: Option<Halo>,
     cuts_to: Option<u16>,
     is_added: bool,
     clip: Option<Clip>,
@@ -254,6 +270,8 @@ impl Clip {
                 name: None,
                 matrix: UNMOVED,
                 tint: Tint::NONE,
+                ratio: 0.0,
+                halo: None,
                 cuts_to: None,
                 is_added: false,
                 clip: is_clip.then(|| Clip::new(movie, Some(number))),
@@ -265,6 +283,8 @@ impl Clip {
         };
         child.matrix = place.matrix.unwrap_or(child.matrix);
         child.tint = place.tint.unwrap_or(child.tint);
+        child.ratio = place.ratio.unwrap_or(child.ratio);
+        child.halo = place.halo.or(child.halo);
         child.cuts_to = place.cuts_to.or(child.cuts_to);
         child.is_added |= place.is_added;
         if place.name.is_some() {
@@ -345,6 +365,8 @@ struct Change {
     has_outline: bool,
     picture: Option<ShownPicture>,
     place: Option<Point>,
+    /// In the place of that of its matrix, which must not turn it.
+    scale: Option<[f32; 2]>,
 }
 
 /// One of the textures instead of what the movie shows, this large.
@@ -352,6 +374,8 @@ struct Change {
 pub struct ShownPicture {
     pub texture: usize,
     pub size: [f32; 2],
+    /// Where its top left corner is.
+    pub corner: [f32; 2],
 }
 
 /// A movie that runs. Paths are the names of nested clips with dots between.
@@ -476,6 +500,12 @@ impl Player {
         self.change(path).place = Some(place);
     }
 
+    /// Stretches something, or mirrors it with less than 0. Not for what is
+    /// turned.
+    pub fn scale(&mut self, path: &str, scale: [f32; 2]) {
+        self.change(path).scale = Some(scale);
+    }
+
     /// Where something is on the stage, and how it is coloured. `None` when it
     /// is not there now.
     pub(crate) fn place(&self, path: &str) -> Option<(Matrix, Tint)> {
@@ -505,9 +535,14 @@ impl Player {
 
     fn matrix(&self, child: &Child, path: &str) -> Matrix {
         let mut matrix = child.matrix;
-        if let Some([x, y]) = self.changes.get(path).and_then(|c| c.place) {
+        let change = self.changes.get(path);
+        if let Some([x, y]) = change.and_then(|c| c.place) {
             matrix[4] = x;
             matrix[5] = y;
+        }
+        if let Some([x, y]) = change.and_then(|c| c.scale) {
+            matrix[0] = x;
+            matrix[3] = y;
         }
         matrix
     }
@@ -576,6 +611,12 @@ impl Player {
         look: Look,
         to: &mut Drawing,
     ) {
+        if let Some(halo) = child.halo {
+            let mut lines = Vec::new();
+            self.outlines(child, look.matrix, &mut lines);
+            draw_halo(&lines, &halo, look, to);
+            return;
+        }
         if let Some(shown) = change.and_then(|c| c.picture) {
             draw_picture(shown, look, to);
             return;
@@ -608,10 +649,18 @@ impl Player {
                     }
                 }
             }
+            (_, Some(Character::Morph(morphs))) => {
+                for (area, pieces) in morphed(morphs, child.ratio) {
+                    if let Some(paint) = self.paint(&area) {
+                        draw_area(&pieces, paint, look, to);
+                    }
+                }
+            }
             (_, Some(Character::Picture(picture))) => {
                 let shown = ShownPicture {
                     texture: self.art.first_texture + picture.texture,
                     size: picture.size.map(|v| v as f32),
+                    corner: [0.0; 2],
                 };
                 draw_picture(shown, look, to);
             }
@@ -652,12 +701,28 @@ impl Player {
         })
     }
 
+    /// The edges of all shapes in something.
+    fn outlines(&self, child: &Child, matrix: Matrix, to: &mut Vec<Vec<Point>>) {
+        for child in child.clip.iter().flat_map(|clip| clip.children.values()) {
+            self.outlines(child, after(&matrix, &child.matrix), to);
+        }
+        if let Some(Character::Shape(areas)) = self.art.movie.characters.get(&child.number) {
+            let lines = areas.iter().flat_map(|area| &area.outlines);
+            to.extend(lines.map(|line| line.iter().map(|&p| moved(&matrix, p)).collect()));
+        }
+    }
+
     /// All shapes of something, wherever they are filled.
     fn mask(&self, child: &Child, matrix: Matrix, to: &mut Vec<Polygon>) {
         if let Some(clip) = &child.clip {
             for child in clip.children.values() {
                 self.mask(child, after(&matrix, &child.matrix), to);
             }
+        }
+        if let Some(Character::Morph(morphs)) = self.art.movie.characters.get(&child.number) {
+            let areas = morphed(morphs, child.ratio);
+            let pieces = areas.iter().flat_map(|(_, pieces)| pieces);
+            to.extend(pieces.map(|piece| piece.iter().map(|&p| moved(&matrix, p)).collect()));
         }
         for piece in self
             .art
@@ -682,15 +747,81 @@ enum Paint<'a> {
     },
 }
 
-fn draw_picture(ShownPicture { texture, size }: ShownPicture, look: Look, to: &mut Drawing) {
-    let [w, h] = size;
-    let corners = vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+fn draw_picture(shown: ShownPicture, look: Look, to: &mut Drawing) {
+    let ([w, h], [x, y]) = (shown.size, shown.corner);
+    let corners = vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
     let paint = Paint::Picture {
-        texture,
-        matrix: [w, 0.0, 0.0, h, 0.0, 0.0],
+        texture: shown.texture,
+        matrix: [w, 0.0, 0.0, h, x, y],
         repeats: false,
     };
     draw_area(&[corners], paint, look, to);
+}
+
+/// The light outside of these outlines. A blurred edge has half of its light
+/// where the edge was, and none half a blur away.
+fn draw_halo(lines: &[Vec<Point>], halo: &Halo, look: Look, to: &mut Drawing) {
+    /// Of the rounding at a corner.
+    const CORNER_STEPS: u8 = 6;
+    let Tint { scale, add } = look.tint;
+    let color: [f32; 4] = std::array::from_fn(|i| scale[i] * halo.color[i] + add[i]);
+    let half = halo.size.map(|v| v / 2.0);
+    let vertex = |place: Point, strength: f32| Vertex {
+        place,
+        uv: [0.0; 2],
+        color: [color[0], color[1], color[2], color[3] * strength.min(1.0)],
+        add: [0.0; 4],
+    };
+    let mut vertices = Vec::new();
+    for line in lines {
+        let mut line = line.clone();
+        line.dedup();
+        if line.len() > 1 && line.first() == line.last() {
+            line.pop();
+        }
+        let next = line.iter().cycle().skip(1);
+        let doubled: f32 = (line.iter().zip(next.clone()))
+            .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+            .sum();
+        // The directions away from the shape at each edge, as angles.
+        let ways: Vec<f32> = (line.iter().zip(next.clone()))
+            .map(|(a, b)| {
+                let [x, y] = [b[0] - a[0], b[1] - a[1]].map(|v| v * doubled.signum());
+                (-x).atan2(y)
+            })
+            .collect();
+        let far = |p: Point, way: f32| {
+            let place = [p[0] + way.cos() * half[0], p[1] + way.sin() * half[1]];
+            vertex(place, 0.0)
+        };
+        let near = |p: Point| vertex(p, halo.strength / 2.0);
+        for (i, (&a, &b)) in line.iter().zip(next).enumerate() {
+            let (way, after) = (ways[i], ways[(i + 1) % ways.len()]);
+            vertices.extend([near(a), near(b), far(b, way)]);
+            vertices.extend([near(a), far(b, way), far(a, way)]);
+            use std::f32::consts::{PI, TAU};
+            let turn = (after - way + PI).rem_euclid(TAU) - PI;
+            // At a dent the lights of both edges already meet.
+            if turn * doubled > 0.0 {
+                let at = |step: u8| way + turn * f32::from(step) / f32::from(CORNER_STEPS);
+                for step in 0..CORNER_STEPS {
+                    vertices.extend([near(b), far(b, at(step)), far(b, at(step + 1))]);
+                }
+            }
+        }
+    }
+    if color[3] > 0.0 && !vertices.is_empty() {
+        to.meshes.push(Mesh {
+            texture: None,
+            repeats: false,
+            blend: if look.is_added {
+                Blend::Add
+            } else {
+                Blend::Alpha
+            },
+            vertices,
+        });
+    }
 }
 
 fn draw_area(pieces: &[Polygon], paint: Paint, look: Look, to: &mut Drawing) {
@@ -907,6 +1038,8 @@ mod tests {
             character,
             matrix: Some([1.0, 0.0, 0.0, 1.0, x, 0.0]),
             tint: None,
+            ratio: None,
+            halo: None,
             cuts_to: None,
             name: name.map(str::to_owned),
             is_added: false,
@@ -977,11 +1110,95 @@ mod tests {
     }
 
     #[test]
+    fn morphing_shapes_change_and_cut() {
+        let area = |size: f32| Area {
+            outlines: vec![SQUARE.map(|[x, y]| [x * size, y]).to_vec()],
+            fill: Fill::Color([1.0; 4]),
+        };
+        let morph = Morph {
+            start: area(1.0),
+            end: area(3.0),
+        };
+        let at = |depth, character, ratio, cuts_to| {
+            Command::Place(Box::new(Place {
+                depth,
+                character,
+                matrix: None,
+                tint: None,
+                ratio,
+                halo: None,
+                cuts_to,
+                name: None,
+                is_added: false,
+            }))
+        };
+        let root = |commands| Timeline {
+            middle: None,
+            frames: vec![Frame {
+                label: None,
+                commands,
+            }],
+        };
+        let characters = HashMap::from([
+            (1, Character::Shape(vec![area(9.0)])),
+            (2, Character::Morph(vec![morph])),
+        ]);
+        let right = |root| {
+            let movie = Movie {
+                size: [1280, 720],
+                characters: characters.clone(),
+                root,
+            };
+            let mut drawing = Drawing::default();
+            let player = Player::new(Arc::new(MovieArt::new(movie, 0)));
+            player.draw(UNMOVED, Tint::NONE, (1280, 720), &mut drawing);
+            let places = drawing.meshes[0].vertices.iter().map(|v| v.place[0]);
+            places.fold(f32::MIN, f32::max)
+        };
+        assert_eq!(right(root(vec![at(1, Some(2), Some(0.5), None)])), 20.0);
+        let mask = at(1, Some(2), Some(1.0), Some(5));
+        assert_eq!(right(root(vec![mask, at(2, Some(1), None, None)])), 30.0);
+    }
+
+    #[test]
+    fn a_halo_is_only_outside() {
+        let look = Look {
+            matrix: UNMOVED,
+            tint: Tint::NONE,
+            is_added: true,
+            masks: &[],
+            middle: None,
+        };
+        let halo = Halo {
+            color: [1.0; 4],
+            size: [4.0, 4.0],
+            strength: 1.0,
+        };
+        for line in [SQUARE.to_vec(), SQUARE.iter().rev().copied().collect()] {
+            let mut drawing = Drawing::default();
+            draw_halo(&[line], &halo, look, &mut drawing);
+            let vertices = &drawing.meshes[0].vertices;
+            let size: f32 = (vertices.as_chunks::<3>().0.iter())
+                .map(|corners| area(&corners.map(|v| v.place)))
+                .sum();
+            // Four bands of 10 by 2, and corners of a bit less than a circle.
+            assert!((92.0..92.6).contains(&size), "{size}");
+            for v in vertices {
+                let is_inside = v.place.iter().all(|&x| x > 0.01 && x < 9.99);
+                assert!(!is_inside, "{v:?}");
+                assert!(v.color[3] == 0.0 || v.color[3] == 0.5);
+            }
+        }
+    }
+
+    #[test]
     fn scripts_can_hide_and_move() {
         let mut player = player();
         player.put("box", [40.0, 0.0]);
         assert_eq!(left(&player), 40.0);
         assert_eq!(player.place("box").unwrap().0[4], 40.0);
+        player.scale("box", [-2.0, 1.0]);
+        assert_eq!(left(&player), 20.0);
         player.show("box", false);
         let mut drawing = Drawing::default();
         player.draw(UNMOVED, Tint::NONE, (1280, 720), &mut drawing);

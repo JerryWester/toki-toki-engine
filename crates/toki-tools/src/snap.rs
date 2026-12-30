@@ -579,6 +579,7 @@ fn main() -> Result<(), Error> {
     gpu.update_pose(&queue, model, 0.0, glam::Quat::IDENTITY, frame);
 
     let mut vfx = VfxSystem::new(&device, &queue, &targets);
+    vfx.set_environment_toon(&device, &queue, environment_toon);
     let vfx_camera = VfxCamera::from_view_proj(view, projection, eye);
     if let Some((eepk_path, effect_id, ticks)) = &vfx_spec {
         let eepk = EepkFile::parse(&game.read(eepk_path)?)?;
