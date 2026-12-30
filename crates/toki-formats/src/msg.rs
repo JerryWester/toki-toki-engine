@@ -3,8 +3,8 @@
 //! Layout from `Common::Message::MsgData` in the decomp. The game keeps them in
 //! `data1.cpk`, not in `data.cpk`.
 
+use crate::Result;
 use crate::bin_util::{check, cstr_at, expect_magic, u8_at, u16_at, u32_at};
-use crate::{FormatError, Result};
 
 const NAME_SIZE: usize = 0x10;
 const LIST_SIZE: usize = 0x08;
@@ -18,29 +18,30 @@ pub struct MsgFile {
 impl MsgFile {
     pub fn parse(data: &[u8]) -> Result<Self> {
         expect_magic(data, b"#MSG")?;
-        // Some files hold 8-bit text; none of those are used yet.
-        if u8_at(data, 0x06)? == 0 {
-            return Err(FormatError::Unsupported("8-bit .msg text"));
-        }
         let has_wide_names = u8_at(data, 0x05)? != 0;
+        let has_wide_texts = u8_at(data, 0x06)? != 0;
+        let string = |at: usize, is_wide: bool| {
+            if is_wide {
+                utf16_at(data, at)
+            } else {
+                cstr_at(data, at)
+            }
+        };
         let count = u32_at(data, 0x08)? as usize;
         let names = u32_at(data, 0x0C)? as usize;
         let lists = u32_at(data, 0x14)? as usize;
         let mut entries = Vec::new();
         for i in 0..count {
             let name = u32_at(data, names + i * NAME_SIZE)? as usize;
-            let name = if has_wide_names {
-                utf16_at(data, name)?
-            } else {
-                cstr_at(data, name)?
-            };
+            let name = string(name, has_wide_names)?;
             let list = lists + i * LIST_SIZE;
             if u32_at(data, list)? == 0 {
                 entries.push((name, None));
                 continue;
             }
             let text = u32_at(data, list + 4)? as usize;
-            entries.push((name, Some(utf16_at(data, u32_at(data, text)? as usize)?)));
+            let text = string(u32_at(data, text)? as usize, has_wide_texts)?;
+            entries.push((name, Some(text)));
         }
         Ok(Self { entries })
     }
@@ -111,6 +112,13 @@ pub(crate) mod tests {
         // "a" and its zeros read the same in both.
         data[5] = 0;
         assert_eq!(MsgFile::parse(&data).unwrap().get("a"), Some("First"));
+    }
+
+    #[test]
+    fn texts_can_be_8_bit() {
+        let mut data = msg(&[("a", "B")]);
+        data[6] = 0;
+        assert_eq!(MsgFile::parse(&data).unwrap().get("a"), Some("B"));
     }
 
     #[test]

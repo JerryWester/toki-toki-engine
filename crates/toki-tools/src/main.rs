@@ -37,7 +37,10 @@
 //! toki-cpk craters [path_prefix]
 //! toki-cpk ai <mode | path.bai | path.bas> [section]
 //! toki-cpk ai uses <section>...
+//! toki-cpk quest [NAME]        (such as TMQ_0101; all parallel quests without)
 //! ```
+
+mod quest;
 
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -721,6 +724,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("ai") => print_ai(&mut cpk, &args[1..])?,
+        Some("quest") => {
+            // The game's texts are in another archive.
+            let texts = std::path::Path::new(&cpk_path).with_file_name("data1.cpk");
+            let mut texts = CpkReader::open(BufReader::new(File::open(texts)?))?;
+            let read_text = |path: &str| texts.read(path).ok();
+            quest::report(&mut cpk, read_text, args.get(1).map(String::as_str))?;
+        }
         Some("fight") => report_fight(&mut cpk, &args[1..])?,
         Some("moves") => {
             let [code, distance, script @ ..] = &args[1..] else {
