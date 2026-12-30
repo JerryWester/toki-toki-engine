@@ -19,6 +19,7 @@ use crate::hud::{Side, to_screen};
 use crate::menu::{Hint, with_straight_alpha};
 use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED, moved};
 use crate::options::{Emblem, OnlineRoom, Options};
+use crate::quest_menu::{self, Pictures, QuestMenu, QuestPage};
 use crate::room_list::{self, RoomPanel};
 use crate::sprite::SpritePass;
 use crate::stat_chart::{ChartValues, StatChart};
@@ -101,6 +102,7 @@ pub struct SelectArt {
     stages: Arc<MovieArt>,
     chart: Arc<MovieArt>,
     room: Arc<MovieArt>,
+    quests: Arc<MovieArt>,
     rooms: Arc<MovieArt>,
     background: Layout,
     panel: Layout,
@@ -164,7 +166,7 @@ fn pictures(emb: &[u8]) -> Result<Vec<(String, RgbaImage)>, String> {
 impl SelectArt {
     /// The files in `data1.cpk`: movies with their textures, layouts with
     /// theirs, and the pictures of characters and stages.
-    pub const PATHS: [&'static str; 18] = [
+    pub const PATHS: [&'static str; 24] = [
         "data/ui/iggy/CMNTITLE.iggy",
         "data/ui/iggy/CMNTITLE_en.iggytex",
         "data/ui/iggy/CHARASELE.iggy",
@@ -183,10 +185,16 @@ impl SelectArt {
         "data/ui/sprite/CHARASELE_BG.emb",
         "data/ui/texture/CHARA01.emb",
         "data/ui/texture/STAGE01.emb",
+        "data/ui/iggy/QUEST.iggy",
+        "data/ui/iggy/QUEST_en.iggytex",
+        "data/ui/iggy/CMN_QUEST.iggy",
+        "data/ui/iggy/CMN_QUEST_en.iggytex",
+        "data/ui/iggy/CMN_MENU_BATTLE.iggy",
+        "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 18]) -> Result<Self, String> {
+    pub fn parse(files: [&[u8]; 24]) -> Result<Self, String> {
         let mut images = Vec::new();
         let failed = |i: usize| move |e: String| format!("{}: {e}", Self::PATHS[i]);
         let mut movie = |i: usize| {
@@ -227,6 +235,7 @@ impl SelectArt {
         };
         let [title, characters, stages, chart] = [movie(0)?, movie(2)?, movie(4)?, movie(6)?];
         let (room, rooms) = (movie(8)?, movie(10)?);
+        let quests = quest_movie(&files, &mut images)?;
         let mut layout =
             |i: usize| Layout::parse(files[i], files[i + 1], &mut images).map_err(failed(i));
         let (background, panel) = (layout(12)?, layout(14)?);
@@ -255,6 +264,7 @@ impl SelectArt {
             stages,
             chart,
             room,
+            quests,
             rooms,
             background,
             panel,
@@ -285,6 +295,28 @@ impl SelectArt {
             .or_else(|| find(&format!("{code}_")))
             .or_else(|| self.faces.get(code).copied())
     }
+}
+
+/// The movie of the quests, with the clips that it shows from two others.
+fn quest_movie(files: &[&[u8]], images: &mut Vec<RgbaImage>) -> Result<Arc<MovieArt>, String> {
+    let first = images.len();
+    let mut read = |i: usize| {
+        let failed = |e: String| format!("{}: {e}", SelectArt::PATHS[i]);
+        let movie = Movie::parse(files[i]).map_err(|e| failed(e.to_string()))?;
+        let first_texture = images.len() - first;
+        for texture in iggytex_textures(files[i + 1]).map_err(|e| failed(e.to_string()))? {
+            let image = decode_dds(texture).map_err(|e| failed(e.to_string()))?;
+            images.push(with_straight_alpha(image));
+        }
+        Ok::<_, String>((movie, first_texture))
+    };
+    let (mut movie, _) = read(18)?;
+    for i in [20, 22] {
+        let (other, first_texture) = read(i)?;
+        movie.lend(&other, first_texture);
+    }
+    quest_menu::sort_out(&mut movie);
+    Ok(Arc::new(MovieArt::new(movie, first)))
 }
 
 /// An emblem of the titles in the shape of a character's small picture.
@@ -406,6 +438,7 @@ fn shade_stages(movie: &mut Movie) {
             [0.0, bottom],
         ]],
         fill: Fill::Gradient(Gradient {
+            is_round: false,
             matrix: [half, 0.0, 0.0, half, half, 0.0],
             stops: stops.into(),
         }),
@@ -1081,6 +1114,7 @@ pub struct SelectPass {
     /// Beside a page of a menu, and when it last moved.
     side_chart: Option<(StatChart, f32)>,
     side_teams: Option<(TeamPanel, f32)>,
+    quests: Option<(QuestMenu, f32)>,
     side_rooms: Option<(RoomPanel, f32)>,
 }
 
@@ -1109,6 +1143,7 @@ impl SelectPass {
             screen: None,
             side_chart: None,
             side_teams: None,
+            quests: None,
             side_rooms: None,
             wanted: None,
             age: 0,
@@ -1188,10 +1223,37 @@ impl SelectPass {
         }
     }
 
-    /// What there is to draw of it.
+    /// Shows the list of quests, or nothing. `width` says how wide a line of a
+    /// size is.
+    pub(crate) fn show_quests(
+        &mut self,
+        page: Option<&QuestPage>,
+        seconds: f32,
+        width: impl Fn(&str, f32) -> f32,
+    ) {
+        let Some(page) = page else {
+            self.quests = None;
+            return;
+        };
+        let art = &self.art;
+        let (menu, last) =
+            (self.quests).get_or_insert_with(|| (QuestMenu::new(art.quests.clone()), seconds));
+        let pictures = Pictures {
+            stage: &|code| art.stage_pictures.get(code).copied(),
+            face: &|(code, costume)| art.face(code, *costume),
+        };
+        menu.change(page, &pictures, width);
+        for _ in 0..frames_since(last, seconds) {
+            menu.step();
+        }
+    }
+
+    /// What there is to draw beside or in the place of a page.
     pub(crate) fn side_window(&self, size: (u32, u32)) -> Option<Drawing> {
         let mut drawing = Drawing::default();
-        if let Some((panel, _)) = &self.side_teams {
+        if let Some((menu, _)) = &self.quests {
+            menu.draw(size, &mut drawing);
+        } else if let Some((panel, _)) = &self.side_teams {
             panel.draw(size, &mut drawing);
         } else {
             self.side_rooms.as_ref()?.0.draw(size, &mut drawing);
@@ -1481,6 +1543,8 @@ mod tests {
             })
         };
         let mut movie = Movie {
+            imports: HashMap::new(),
+            exports: HashMap::new(),
             size: [1280, 720],
             characters: HashMap::from([
                 (10, sheet(9)),

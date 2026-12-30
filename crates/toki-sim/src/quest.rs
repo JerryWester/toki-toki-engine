@@ -26,7 +26,7 @@ use crate::{AiChoice, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter, SpawnTransform}
 const TICK_RATE: f32 = 60.0;
 
 /// The commands that work here, by their numbers in `QuestCommands.h`.
-mod condition {
+pub(crate) mod condition {
     pub const NEVER: i16 = 0;
     pub const ALWAYS: i16 = 1;
     pub const CAST_OUT: i16 = 3;
@@ -57,7 +57,7 @@ mod condition {
     ];
 }
 
-mod action {
+pub(crate) mod action {
     /// Puts things on each new stage; there is only one.
     pub const FOLLOW_STAGES: i16 = 1;
     pub const TAKE_OUT: i16 = 12;
@@ -121,11 +121,13 @@ pub const TITLE_TICKS: u32 = 96;
 pub const SETTLED_TICKS: u32 = 180;
 /// Ticks of the text of action 35.
 pub const START_TICKS: u32 = 90;
-/// Ticks of the cutscene in which two casts join.
-pub const JOIN_TICKS: u32 = 125;
+/// Ticks of the cutscene in which two casts join: scene 14 counts to 125 at 30
+/// frames per second, and in a recording of the game it takes 250 pictures of
+/// 60 per second.
+pub const JOIN_TICKS: u32 = 125 * 2;
 /// Ticks of the cutscene in which a cast powers up (scene 158, the only one
-/// of these that is known).
-pub const POWER_UP_TICKS: u32 = 100;
+/// of these that is known), which counts to 100.
+pub const POWER_UP_TICKS: u32 = 100 * 2;
 /// Ticks in which the box of a spoken line opens, and those in which it closes
 /// (`QuestMsgWin`).
 pub const LINE_OPENS: u32 = 10;
@@ -1158,6 +1160,7 @@ impl Checksum for Quest {
 mod tests {
     use super::*;
     use crate::checksum::checksum_of;
+    use crate::{CameraOptions, CameraStick, CameraSystem};
     use crate::{PlayerInput, Team, pad_buttons};
     use toki_formats::quest::Args;
 
@@ -1328,11 +1331,20 @@ mod tests {
             quest(w).title().is_some_and(|t| t.what == Title::Start)
         });
         until(&mut world, |w| quest(w).scene().is_some());
+        // A cut straight to the player follows it, also if it had no camera.
+        let mut cameras = CameraSystem::new(CameraOptions::default());
+        cameras.update(&world, &CameraStick::default());
         let scene = quest(&world).scene().unwrap().what;
         let fighters = [Some(3), Some(2)];
         assert_eq!(scene, Scene::Join { fighters, point: 4 });
         assert_eq!(quest(&world).talk().map(|t| t.what), Some(1));
         assert!(!quest(&world).has_controls());
+        assert_eq!(until(&mut world, |w| quest(w).scene().is_none()), 250);
+        cameras.update(&world, &CameraStick::default());
+        let mut at_once = CameraSystem::new(CameraOptions::default());
+        at_once.reset(&world);
+        at_once.update(&world, &CameraStick::default());
+        assert_eq!(cameras.pose(), at_once.pose());
         until(&mut world, |w| quest(w).has_controls());
         let mut targets = world.targets_of(0);
         targets.sort_unstable();

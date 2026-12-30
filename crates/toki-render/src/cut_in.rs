@@ -325,6 +325,8 @@ mod tests {
 
     fn cut_ins() -> CutIns {
         let movie = Movie {
+            imports: HashMap::new(),
+            exports: HashMap::new(),
             size: [1280, 720],
             characters: HashMap::new(),
             root: Timeline::default(),

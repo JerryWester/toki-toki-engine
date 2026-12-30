@@ -281,7 +281,7 @@ impl TalkArt {
 
 /// Breaks a text at its own line breaks, and between words where it gets wider
 /// than `most`.
-fn wrap(text: &str, most: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+pub(crate) fn wrap(text: &str, most: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     for part in text.lines() {
         let mut line = String::new();

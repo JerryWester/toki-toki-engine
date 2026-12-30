@@ -4,12 +4,15 @@
 //! The game has no such menu: there, one walks to a counter in the lobby. Only
 //! modes that work are in it (`docs/PLANNING.md`, 3G).
 
+use std::sync::Arc;
+
 use toki_audio::battle::MenuSound;
 use toki_net::{Leavers, RoomSettings, Rules, StageSelection};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, Options, Pushed, Row, Target, Value};
+use toki_render::quest_menu::{PAGES, QuestCard, QuestPage};
 use toki_render::team_panel::{Member, PLACES};
-use toki_render::title::MODE_SELECT;
+use toki_render::title::{MODE_SELECT, PARALLEL_QUESTS as QUEST_TITLE};
 use toki_sim::fighter::Team;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
@@ -17,6 +20,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
+use crate::quest_list::BestRanks;
 use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, read_code, teams_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +438,13 @@ pub struct ModeMenu {
     before: Vec<(Page, usize)>,
     /// How many fight in each team of the player's own setting.
     teams: Vec<usize>,
+    /// What there is to say about each of [`PARALLEL_QUESTS`]. Empty without
+    /// the files.
+    quests: Arc<Vec<QuestCard>>,
+    /// The best rank in each.
+    ranks: Vec<Option<usize>>,
+    /// The page of the window beside them.
+    quest_page: usize,
     /// 0 or 1.
     player: usize,
     address: String,
@@ -453,12 +464,15 @@ pub struct ModeMenu {
 }
 
 impl ModeMenu {
-    pub fn new() -> Self {
+    pub fn new(quests: Vec<QuestCard>) -> Self {
         Self {
             page: Page::Modes,
             selected: 0,
             before: Vec::new(),
             teams: vec![2, 2],
+            ranks: vec![None; quests.len()],
+            quests: Arc::new(quests),
+            quest_page: 0,
             player: 0,
             address: String::new(),
             is_typing: false,
@@ -469,6 +483,26 @@ impl ModeMenu {
             pushed: None,
             problem: None,
             sounds: Vec::new(),
+        }
+    }
+
+    pub fn set_ranks(&mut self, ranks: &BestRanks) {
+        let ranks = self.quests.iter().map(|quest| ranks.get(&quest.name));
+        self.ranks = ranks.collect();
+    }
+
+    /// Whether the game's list of quests is open.
+    fn has_quest_list(&self) -> bool {
+        self.page == Page::ParallelQuests && self.quests.len() == PARALLEL_QUESTS.len()
+    }
+
+    fn quest_page(&self) -> QuestPage {
+        QuestPage {
+            cards: self.quests.clone(),
+            ranks: self.ranks.clone(),
+            selected: self.selected,
+            page: self.quest_page,
+            pushed: self.pushed,
         }
     }
 
@@ -592,6 +626,7 @@ impl ModeMenu {
     /// Jerry chose them.
     fn emblem(&self) -> Emblem {
         match (self.page, self.line().action) {
+            _ if self.has_quest_list() => Emblem::SpacePod,
             (Page::Modes, Action::Training) => Emblem::MeditatingFighter,
             (Page::Modes, Action::Create) => Emblem::KanjiMartial,
             (Page::Modes, Action::Options) => Emblem::VoteBox,
@@ -604,6 +639,7 @@ impl ModeMenu {
     }
 
     fn options(&self) -> Options {
+        let has_quests = self.has_quest_list();
         let row = |line: &Line| Row {
             label: line.label.to_owned(),
             skill: None,
@@ -624,6 +660,7 @@ impl ModeMenu {
         }
         Options {
             kind: match self.page {
+                _ if has_quests => Kind::Quests,
                 // The names of quests need the longer rows.
                 Page::Direct | Page::CreateRoom | Page::SearchRooms | Page::ParallelQuests => {
                     Kind::Values
@@ -631,14 +668,24 @@ impl ModeMenu {
                 Page::Teams | Page::RoomTeams => Kind::Teams,
                 _ => Kind::Pages,
             },
-            title: Some(MODE_SELECT),
+            title: Some(if has_quests { QUEST_TITLE } else { MODE_SELECT }),
             emblem: Some(self.emblem()),
-            subtitle: self.page.name().into(),
+            subtitle: match has_quests {
+                // As in the game.
+                true => "Parallel Quest".into(),
+                false => self.page.name().into(),
+            },
             tab: None,
-            rows: self.lines().map(row).collect(),
+            rows: match has_quests {
+                true => Vec::new(),
+                false => self.lines().map(row).collect(),
+            },
             selected: self.selected,
             first: 0,
-            description: description.into(),
+            description: match has_quests {
+                true => "".into(),
+                false => description.into(),
+            },
             hints,
             pushed: self.pushed,
             dialog: None,
@@ -648,6 +695,7 @@ impl ModeMenu {
             demonstration: None,
             details: None,
             teams: (self.page == Page::Teams).then(|| self.teams.clone()),
+            quests: has_quests.then(|| self.quest_page()),
             online: (self.page == Page::RoomTeams).then(|| {
                 let you = Member {
                     name: "Player 1".to_owned(),
@@ -780,6 +828,11 @@ impl ModeMenu {
             }
             Action::TeamCount => self.change_count(by),
             Action::TeamSize(team) => self.change_size(team, by),
+            Action::Quest(_) if self.has_quest_list() => {
+                let page = self.quest_page as i32 + by;
+                self.quest_page = page.rem_euclid(PAGES as i32) as usize;
+                true
+            }
             Action::Policy => {
                 let policy = i32::from(self.plan.settings.policy) + by;
                 self.plan.settings.policy = policy.rem_euclid(POLICIES.len() as i32) as u8;
@@ -978,7 +1031,7 @@ mod tests {
 
     /// The page of the direct connection.
     fn direct() -> ModeMenu {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::Enter);
         tap(&mut menu, KeyCode::KeyS);
@@ -991,7 +1044,7 @@ mod tests {
 
     #[test]
     fn every_mode_can_be_chosen() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         let mut chosen = Vec::new();
         for _ in 0..MODES.len() {
             chosen.push(tap(&mut menu, KeyCode::Enter));
@@ -1014,7 +1067,7 @@ mod tests {
 
     #[test]
     fn the_emblem_follows_the_selected_mode() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         let mut emblems = Vec::new();
         for _ in 0..MODES.len() {
             emblems.push(menu.options().emblem);
@@ -1035,7 +1088,7 @@ mod tests {
 
     #[test]
     fn a_match_can_be_offline() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
@@ -1048,7 +1101,7 @@ mod tests {
 
     /// The page with the player's own teams.
     fn teams() -> ModeMenu {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         for key in [
             KeyCode::KeyS,
             KeyCode::Enter,
@@ -1156,8 +1209,58 @@ mod tests {
     }
 
     #[test]
+    fn the_list_of_quests_has_two_pages() {
+        let card = |line: &Line| QuestCard {
+            name: match line.action {
+                Action::Quest(name) => name.to_owned(),
+                _ => panic!("{} is no quest", line.label),
+            },
+            ..Default::default()
+        };
+        let mut menu = ModeMenu::new(PARALLEL_QUESTS.iter().map(card).collect());
+        for (page, selected) in [
+            (Page::Modes, 2),
+            (Page::Quests, 0),
+            (Page::QuestsOffline, 0),
+        ] {
+            assert_eq!(menu.page, page);
+            assert!(menu.options().quests.is_none());
+            menu.selected = selected;
+            tap(&mut menu, KeyCode::Enter);
+        }
+        let shown = |menu: &ModeMenu| menu.options().quests.expect("the list");
+        assert_eq!((shown(&menu).selected, shown(&menu).page), (0, 0));
+        menu.take_sounds();
+        for page in [1, 0] {
+            tap(&mut menu, KeyCode::KeyD);
+            assert_eq!(shown(&menu).page, page);
+        }
+        tap(&mut menu, KeyCode::KeyA);
+        assert_eq!(menu.take_sounds(), [MenuSound::Move; 3]);
+        // The page stays with another quest.
+        tap(&mut menu, KeyCode::KeyS);
+        assert_eq!((shown(&menu).selected, shown(&menu).page), (1, 1));
+        let quest = Some(Choice::Quest("TMQ_4502"));
+        assert_eq!(tap(&mut menu, KeyCode::Enter), quest);
+
+        // The mouse turns pages too.
+        let arrow = [961.0, 107.0];
+        menu.click_at(MouseButton::Left, arrow, SIZE, None);
+        assert_eq!((shown(&menu).selected, shown(&menu).page), (1, 0));
+        let place = menu.options().cursor_place(SIZE);
+        assert_eq!(menu.click_at(MouseButton::Left, place, SIZE, None), quest);
+    }
+
+    #[test]
+    fn the_quests_are_those_with_cards() {
+        let names = PARALLEL_QUESTS.iter().map(|line| line.action);
+        let wanted = crate::quest_list::QUESTS.map(|(_, name)| Action::Quest(name));
+        assert!(names.eq(wanted));
+    }
+
+    #[test]
     fn a_parallel_quest_is_behind_three_pages() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         tap(&mut menu, KeyCode::KeyS);
         tap(&mut menu, KeyCode::KeyS);
         for page in [Page::Quests, Page::QuestsOffline, Page::ParallelQuests] {
@@ -1316,7 +1419,7 @@ mod tests {
             ),
             (Page::SearchRooms, Action::Code, " k7m2qx\r\n", "K7M2QX_"),
         ] {
-            let mut menu = ModeMenu::new();
+            let mut menu = ModeMenu::new(Vec::new());
             menu.page = page;
             let row = menu.lines().position(|l| l.action == action).unwrap();
             menu.selected = row;
@@ -1368,7 +1471,7 @@ mod tests {
 
     #[test]
     fn the_mouse_works_every_row() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(Vec::new());
         let at = |menu: &ModeMenu, row| {
             let mut options = menu.options();
             options.selected = row;

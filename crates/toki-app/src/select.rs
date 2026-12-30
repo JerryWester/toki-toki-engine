@@ -721,6 +721,7 @@ impl SelectMenu {
             demonstration: None,
             details: None,
             teams: None,
+            quests: None,
             online: None,
         })
     }

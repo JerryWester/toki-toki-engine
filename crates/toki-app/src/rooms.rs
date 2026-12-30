@@ -213,6 +213,7 @@ fn options(kind: Kind, subtitle: &'static str) -> Options {
         demonstration: None,
         details: None,
         teams: None,
+        quests: None,
         online: None,
     }
 }

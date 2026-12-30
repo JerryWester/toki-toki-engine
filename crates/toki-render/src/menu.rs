@@ -941,11 +941,12 @@ pub struct MenuLayer {
 }
 
 /// The titles of the pages drawn here.
-const TITLES: [&str; 4] = [
+const TITLES: [&str; 5] = [
     title::OPTIONS,
     title::MODE_SELECT,
     title::CREATE_CHARACTER,
     title::RESULTS,
+    title::PARALLEL_QUESTS,
 ];
 
 /// The menu, and over it the window of a question and the hints.
@@ -993,8 +994,12 @@ fn layers(
             let title = options::title_sprites(size, moves.seconds, moment, texture, emblem);
             add(&mut layers, title, vec![], Side::Top, Pose::STILL);
         }
-        let strip = options::guide_sprites(size, buttons.is_some());
-        add(&mut layers, strip, vec![], Side::Top, moment.pose(&FADE));
+        // The game's list of quests has no line of help.
+        let is_quests = |page: &Page| matches!(page, Page::Options(o) if o.kind == Kind::Quests);
+        if !motion.page().is_some_and(|(page, _)| is_quests(page)) {
+            let strip = options::guide_sprites(size, buttons.is_some());
+            add(&mut layers, strip, vec![], Side::Top, moment.pose(&FADE));
+        }
     }
     if let Some((name, pose)) = motion.subtitle() {
         add(

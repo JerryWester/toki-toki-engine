@@ -1069,6 +1069,7 @@ impl Creator {
             demonstration: self.skill().map(|(_, demonstration)| demonstration),
             details: self.soul().map(|id| self.catalog.describe_soul(id)),
             teams: None,
+            quests: None,
             online: None,
         };
         let row = |label: String, value| Row {

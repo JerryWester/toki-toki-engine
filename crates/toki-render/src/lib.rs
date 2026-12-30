@@ -32,6 +32,7 @@ mod portrait;
 pub mod post;
 mod preview;
 pub mod quest_hud;
+pub mod quest_menu;
 pub mod quest_result;
 pub mod reflection;
 pub mod room_list;
@@ -812,6 +813,9 @@ impl Renderer {
             };
             select.show_side_chart(options.and_then(|o| o.chart), seconds);
             select.show_side_window(options.map(|o| &**o), seconds);
+            let (hud, size) = (&self.hud, (self.config.width, self.config.height));
+            let width = |line: &str, letters: f32| hud.text_width(line, letters, size);
+            select.show_quests(options.and_then(|o| o.quests.as_ref()), seconds, width);
         }
         self.menu = menu;
     }

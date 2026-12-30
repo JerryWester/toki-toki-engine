@@ -44,6 +44,7 @@ pub mod mob_stats;
 pub mod pad;
 pub mod pose;
 pub mod quest;
+pub mod quest_outline;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;

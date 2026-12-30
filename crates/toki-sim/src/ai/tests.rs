@@ -115,6 +115,25 @@ fn the_festival_has_two_exceptions() {
     assert_eq!(modes, [777, 666, 778]);
 }
 
+/// The game counts seconds there. With frames in their place, every attack of a
+/// computer player ran into its first super attack.
+#[test]
+fn it_mashes_buttons_only_after_eight_seconds_of_a_skill() {
+    let mut world = world(files(vec![rule(27, [0, 0])], Vec::new()), 30.0);
+    world.set_ai(1, Some(AiChoice::Mode(0)));
+    let mut ticks = 0;
+    while !world.fighters[1]
+        .command
+        .is_held(crate::input::buttons::LIGHT)
+    {
+        world.fighters[1].state.id = MobStateId::Skill;
+        run(&mut world, 1);
+        ticks += 1;
+        assert!(ticks < 1000);
+    }
+    assert_eq!(ticks, 480);
+}
+
 /// Level 199 is above every rung of the ladder.
 #[test]
 fn mode_0_goes_by_the_level_of_the_opponent() {

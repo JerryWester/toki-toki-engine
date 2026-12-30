@@ -878,6 +878,7 @@ impl OptionsMenu {
             demonstration: None,
             details: None,
             teams: None,
+            quests: None,
             online: None,
         }
     }
