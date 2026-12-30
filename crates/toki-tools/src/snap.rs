@@ -57,6 +57,7 @@ use toki_formats::stage::{DYN_TOON_LIGHT_PATH, StageAsset, StageDef, build_stage
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::camera::{CameraUniform, SceneTargets, SceneView};
 use toki_render::chara::{CharaGpu, CharaPipeline};
+use toki_render::chara_edge::stencil_reference;
 use toki_render::combo_counter::{ComboCounter, ComboCounterArt};
 use toki_render::game_shader::GameShaderCache;
 use toki_render::gauge::{GaugeArt, Gauges};
@@ -499,10 +500,8 @@ fn main() -> Result<(), Error> {
     } else {
         MirrorImage::default()
     };
-    let reflection =
-        ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH, mirror_image);
-    let water_noise =
-        enhanced_water.then(|| toki_render::water_noise::WaterNoise::new(&device));
+    let reflection = ReflectionMap::new(&device, &camera_bgl, SCENE_FORMAT, DEPTH, mirror_image);
+    let water_noise = enhanced_water.then(|| toki_render::water_noise::WaterNoise::new(&device));
     let scene_depth = SceneDepth::new(&device);
     let targets = SceneTargets {
         camera_bgl: &camera_bgl,
@@ -784,17 +783,18 @@ fn main() -> Result<(), Error> {
             }
         }),
         ("fighter", &|e| {
+            let no_outline = stencil_reference(0);
             if sub_buffer_params.is_translucent() {
                 let mut sub_pass =
                     sub_buffer_pass.begin_capture(e, &depth_view, sub_buffer_params.merges_last);
-                gpu.draw(&mut sub_pass, &pipeline, &camera_bg);
+                gpu.draw(&mut sub_pass, &pipeline, &camera_bg, no_outline);
                 drop(sub_pass);
                 if !sub_buffer_params.merges_last {
                     sub_buffer_pass.merge(e, scene_color, scene_glare, false);
                 }
             } else {
                 let mut pass = begin_main_pass(e, scene_color, scene_glare, &depth_view, None);
-                gpu.draw(&mut pass, &pipeline, &camera_bg);
+                gpu.draw(&mut pass, &pipeline, &camera_bg, no_outline);
             }
         }),
         ("depth copy", &|e| {

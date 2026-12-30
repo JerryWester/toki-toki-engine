@@ -916,6 +916,11 @@ impl Command {
         self.ai_injected = false;
     }
 
+    /// The skill slot of the command in use.
+    pub(crate) fn buffered_skill_slot(&self) -> Option<u8> {
+        self.buffered_result.skill_slot()
+    }
+
     /// `ResetBcmState` (0x1401f78d0): back to the base BCM's root, with
     /// both results cleared. Called when the current action ends.
     pub fn reset_bcm_state(&mut self) {

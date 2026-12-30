@@ -12,11 +12,13 @@
 //! Super Soul (0x1401e6d10, 0x1401e7718).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
 use toki_formats::hci::CharaImages;
+use toki_sim::forms::kind;
 use toki_sim::super_soul::{SoulIcon, SoulState};
 use toki_sim::{BattleWorld, Fighter};
 
@@ -85,6 +87,8 @@ const NAME_STANDS: u32 = 100;
 const NAME_TICKS: u32 = 300;
 /// `BHD_MSG_00_003` of the game's `quest_btlhud_en.msg`, and the name's colour.
 const SOUL_TEXT: &str = "Super Soul activated! ";
+/// The same of `BHD_MSG_00_007`, after the name of a skill.
+const CHARGED_TEXT: &str = " Charged!";
 /// Measured against a recording of the game.
 const NOTICE_SIZE: f32 = 18.0;
 const SOUL_COLOR: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
@@ -122,6 +126,8 @@ struct Nodes {
     ko: usize,
     inout: usize,
     ki: SegmentNodes,
+    /// In place of `ki` in the second stage of "The Power to Overcome".
+    ki_boost: SegmentNodes,
     stamina: SegmentNodes,
     broken: usize,
     break_in: usize,
@@ -130,6 +136,17 @@ struct Nodes {
     icons: IconNodes,
     /// The name of the fighter's Super Soul.
     notice: NoticeNodes,
+}
+
+impl Nodes {
+    /// The ki bar turns teal for the kinds 0x28 and 0x29 (0x140120850, tables 0x141489390 and
+    /// 0x1414893a8).
+    fn ki_of(&self, form: Option<i16>) -> &SegmentNodes {
+        match form {
+            Some(kind::OVERCOME_TIMED..=kind::OVERCOME_LAST) => &self.ki_boost,
+            _ => &self.ki,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,8 +238,9 @@ impl GaugeArt {
                 base: [find(base)?, find(place)?],
             })
         };
-        let side = |side: &str, inout: &str, breaks: &str| {
+        let side = |side: &str, inout: &str, breaks: &str, boost: &str| {
             let node = |end: &str| find(&format!("{side}_{end}"));
+            let ki = segments(side, "MP")?;
             Ok::<_, String>(Nodes {
                 plate: node("PLT")?,
                 name: find(&format!("SYS_{side}_NAME"))?,
@@ -233,7 +251,13 @@ impl GaugeArt {
                 portrait: node("BASE").and_then(|n| Ok([n, node("MASK")?])).ok(),
                 ko: node("KO")?,
                 inout: find(inout)?,
-                ki: segments(side, "MP")?,
+                ki_boost: SegmentNodes {
+                    dim: find(&format!("{boost}_MP2"))?,
+                    full: find(&format!("{boost}_MP"))?,
+                    gain: find(&format!("{boost}_MP_MAX"))?,
+                    ..ki.clone()
+                },
+                ki,
                 stamina: segments(side, "GP")?,
                 broken: node("GP_BREAK")?,
                 break_in: find(&format!("{breaks}_BREAK_IN"))?,
@@ -244,8 +268,8 @@ impl GaugeArt {
         };
         Ok(Self {
             sides: [
-                side("OWN", "BASE_L_INOUT", "OWN")?,
-                side("TAR", "BASE_R_INOUT", "REV")?,
+                side("OWN", "BASE_L_INOUT", "OWN", "BOOST")?,
+                side("TAR", "BASE_R_INOUT", "REV", "TAR_BOOST")?,
             ],
             flash: find("HP_FLASH")?,
             ems,
@@ -342,10 +366,46 @@ struct Values {
     /// The kind of transformation it is in.
     form: Option<i16>,
     soul: Option<SoulIcon>,
-    /// The name of its Super Soul, and the ticks since that started.
-    soul_name: Option<(String, u32)>,
+    /// What has started, and the ticks since then.
+    notice: Option<(Notice, u32)>,
     is_poisoned: bool,
     is_slowed: bool,
+}
+
+/// What the box below the gauges tells.
+#[derive(Debug, Clone, PartialEq)]
+enum Notice {
+    /// The Super Soul of this name works.
+    Soul(String),
+    /// The skill of this name can be used again.
+    Charged(String),
+}
+
+impl Notice {
+    /// The newer one of those that the fighter has, and its ticks.
+    fn of(f: &Fighter) -> Option<(Self, u32)> {
+        let soul = f.super_soul().and_then(SoulState::shown_name);
+        let soul = soul.map(|(name, ticks)| (Self::Soul(name.to_owned()), ticks));
+        // The game says it of players only (`MainSystem`'s frame).
+        let skill = f.recharged_skill().filter(|_| f.ai.is_none());
+        let skill = skill.map(|(name, ticks)| (Self::Charged(name.to_owned()), ticks));
+        soul.into_iter()
+            .chain(skill)
+            .min_by_key(|(_, ticks)| *ticks)
+    }
+
+    /// The text, and which of its letters are the name.
+    fn text(&self) -> (String, Range<usize>) {
+        let (text, name, from) = match self {
+            Self::Soul(name) => (
+                format!("{SOUL_TEXT}{name}"),
+                name,
+                SOUL_TEXT.chars().count(),
+            ),
+            Self::Charged(name) => (format!("{name}{CHARGED_TEXT}"), name, 0),
+        };
+        (text, from..from + name.chars().count())
+    }
 }
 
 impl Values {
@@ -364,8 +424,7 @@ impl Values {
             buff: f.buffs().map(|b| b.frames_left()),
             form: f.form().map(|f| f.kind()),
             soul: soul.and_then(SoulState::icon),
-            soul_name: (soul.and_then(SoulState::shown_name))
-                .map(|(name, ticks)| (name.to_owned(), ticks)),
+            notice: Notice::of(f),
             is_poisoned: f.statuses.is_poisoned(),
             is_slowed: f.statuses.is_slowed(),
         }
@@ -575,7 +634,7 @@ impl Gauge {
             (self.inout + ticks).min(INOUT_IN)
         };
         advance(&mut self.flash, ticks, frames(art.flash));
-        advance(&mut self.ki.gain, ticks, frames(nodes.ki.gain));
+        advance(&mut self.ki.gain, ticks, frames(nodes.ki_of(new.form).gain));
         advance(&mut self.stamina.gain, ticks, frames(nodes.stamina.gain));
         advance(&mut self.break_in, ticks, frames(nodes.break_in));
         advance(&mut self.break_out, ticks, frames(nodes.break_out));
@@ -688,7 +747,7 @@ impl Gauge {
         }
 
         for (nodes, segments, value, max) in [
-            (&nodes.ki, &self.ki, v.ki, v.max_ki),
+            (nodes.ki_of(v.form), &self.ki, v.ki, v.max_ki),
             (&nodes.stamina, &self.stamina, v.stamina, v.max_stamina),
         ] {
             let is_broken = v.broken && std::ptr::eq(segments, &self.stamina);
@@ -773,21 +832,22 @@ impl Gauge {
         out
     }
 
-    /// The frame of the box with the name of the Super Soul, and the name.
-    fn notice(&self) -> Option<(f32, &str)> {
-        let (name, ticks) = self.values.soul_name.as_ref()?;
+    /// The frame of the box that tells what has started, and what that is.
+    fn notice(&self) -> Option<(f32, &Notice)> {
+        let (notice, ticks) = self.values.notice.as_ref()?;
         let frame = match *ticks {
             t if t <= NAME_IN => t,
             t if t < NAME_TICKS => NAME_STANDS,
             t => NAME_STANDS + 1 + t - NAME_TICKS,
         };
-        Some((frame as f32, name))
+        Some((frame as f32, notice))
     }
 
     /// The text in that box.
     fn notice_text(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Option<HudText> {
         let nodes = &art.sides[self.side as usize].notice;
-        let (frame, name) = self.notice()?;
+        let (frame, notice) = self.notice()?;
+        let (text, name) = notice.text();
         let base = notice_place(art, nodes);
         let (moved, alpha) = art.ems.place(nodes.plate, frame);
         let pose = Pose {
@@ -811,12 +871,12 @@ impl Gauge {
                 y,
                 align: Align::Center,
             },
-            lines: vec![format!("{SOUL_TEXT}{name}")],
+            lines: vec![text],
             size: NOTICE_SIZE,
             color: with_alpha(hud::WHITE),
             has_outline: true,
             max_width: Some(right - left),
-            accent: Some((SOUL_TEXT.chars().count(), with_alpha(SOUL_COLOR))),
+            accent: Some((name, with_alpha(SOUL_COLOR))),
         })
     }
 
@@ -1070,6 +1130,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_box_marks_the_name_in_either_text() {
+        let marked = |notice: Notice| {
+            let (text, name) = notice.text();
+            let chosen: String = text.chars().skip(name.start).take(name.len()).collect();
+            (text, chosen)
+        };
+        let own = |text: &str, name: &str| (text.to_owned(), name.to_owned());
+        assert_eq!(
+            marked(Notice::Soul("Go!".to_owned())),
+            own("Super Soul activated! Go!", "Go!")
+        );
+        assert_eq!(
+            marked(Notice::Charged("The Power".to_owned())),
+            own("The Power Charged!", "The Power")
+        );
+    }
+
+    #[test]
     fn health_is_split_into_bars() {
         let bar = |health| {
             let b = health_bar(health, 4995.0);
@@ -1124,7 +1202,8 @@ mod tests {
                       OWN_BASE OWN_MASK OWN_BREAK_IN OWN_BREAK_OUT REV_BREAK_IN REV_BREAK_OUT \
                       STATES_1 STATES_2 STATES_3 STATES_4 STATES_5 STATES_BASE_OWN STATES_BASE_blink \
                       CHAT_NOTICE SYS_CHAT OWN_BASE_CHAT 2P_BASE STATES_BASE_2P \
-                      CHAT_NOTICE_2P SYS_CHAT_2P 2P_BASE_CHAT";
+                      CHAT_NOTICE_2P SYS_CHAT_2P 2P_BASE_CHAT BOOST_MP BOOST_MP2 BOOST_MP_MAX \
+                      TAR_BOOST_MP TAR_BOOST_MP2 TAR_BOOST_MP_MAX";
         names.extend(others.split_whitespace().map(str::to_owned));
 
         let mut file = vec![0u8; 0x20];
@@ -1325,5 +1404,16 @@ mod tests {
         // Stamina that comes back after a break does not count.
         s.update(500.0, true);
         assert_eq!((s.full, s.gain), (5, None));
+    }
+
+    #[test]
+    fn the_ki_bar_changes_in_the_second_stage_of_the_power_to_overcome() {
+        let art = empty_art();
+        for (side, name) in art.sides.iter().zip(["BOOST_MP", "TAR_BOOST_MP"]) {
+            let full = |form| side.ki_of(form).full;
+            assert_eq!(Some(full(Some(0x28))), art.ems.find(name));
+            assert_eq!(full(Some(0x27)), side.ki.full);
+            assert_eq!(full(None), side.ki.full);
+        }
     }
 }

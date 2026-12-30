@@ -151,6 +151,16 @@ impl MobStateId {
         }
     }
 
+    /// The states of `MobStateUtil::IsPlainMove` (0x140120d90): moving, guarding
+    /// and lying there, but no attack and no blow that it reels from.
+    pub(crate) fn is_plain_move(self) -> bool {
+        matches!(
+            self as i32,
+            0x01 | 0x02 | 0x04..=0x09 | 0x0d..=0x11 | 0x16 | 0x19 | 0x1a | 0x20..=0x24
+                | 0x26..=0x2a | 0x50
+        )
+    }
+
     /// Standing or hovering, free to do anything.
     pub fn is_idle(self) -> bool {
         matches!(self, Self::Fw | Self::ShootingFw)
@@ -1470,7 +1480,16 @@ impl Fighter {
             // `Mob::SetupState`: the BCM tree restarts from its root. After
             // a turn-around the game does it on the step from Fw to
             // `ShootingFw`, in the same tick.
-            self.command.reset_bcm_state();
+            // Both sides of a throw keep their place, so a skill can go on after
+            // its throw; only an evasive skill (slot 6) ends for the thrown one.
+            let keeps_place = match next {
+                MobStateId::LockSkill => true,
+                MobStateId::LockSkillDamage => self.command.buffered_skill_slot() != Some(6),
+                _ => false,
+            };
+            if !keeps_place {
+                self.command.reset_bcm_state();
+            }
             self.state.skill_grab_actions = None;
         }
         // Exit cleanup for lock-skill states (`MobShareStateLockSkill*::OnExit`).

@@ -16,6 +16,7 @@ use crate::hit::FROM_BEHIND;
 use crate::input::{PlayerInput, buttons};
 use crate::mob_state::MobStateId;
 use crate::mob_stats::{GAUGE_BAR, MobStats};
+use crate::skill_seal::SkillSeals;
 use crate::status::{forbidden, free};
 use crate::{BattleWorld, math};
 
@@ -416,6 +417,7 @@ impl Fighter {
         self.stamina = self.max_stamina;
         self.stats.stamina_break_frames = 0.0;
         self.stats.reset_combo();
+        self.skill_seals = SkillSeals::default();
     }
 
     /// Knocked down and able to recover (0x140075c02 to 0x140075d55).

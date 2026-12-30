@@ -279,6 +279,18 @@ mod tests {
         assert_eq!(fades.evaluate("Skin").multi, FadeColors::default().multi);
     }
 
+    /// The pulse of a form's aura shows once the flash of the action that began it is over.
+    #[test]
+    fn a_lower_fade_that_starts_later_waits_for_the_higher_one() {
+        let mut fades = OwnerColorFades::default();
+        fades.push(fade(1, make_ecf(100, 3, [0.0, 1.0, 0.0, 0.5])));
+        fades.push(fade(2, make_ecf(80, 30, [1.0, 0.0, 0.0, 1.0])));
+        fades.update(1.0, 1.0);
+        assert_eq!(fades.evaluate("Skin").multi.x, 0.0);
+        fades.update(2.0, 1.0);
+        assert_eq!(fades.evaluate("Skin").multi.x, 1.0);
+    }
+
     #[test]
     fn each_material_gets_its_own_fade() {
         let named = |priority, name: &str, color| {

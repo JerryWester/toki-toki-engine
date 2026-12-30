@@ -11,6 +11,7 @@ use toki_sim::mob_action::LayerPose;
 use crate::Renderer;
 use crate::camera::{CameraUniform, SceneView};
 use crate::chara::{ActionBlend, CharaGpu};
+use crate::chara_edge::stencil_reference;
 use crate::preview::{new_picture, overlay, overlay_pipeline, raw_view};
 use crate::shadow::ShadowFrame;
 
@@ -156,7 +157,12 @@ impl Renderer {
             &depth,
             Some(wgpu::Color::BLACK),
         );
-        chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
+        chara.draw(
+            &mut pass,
+            &self.chara_pipeline,
+            &self.camera_bind_group,
+            stencil_reference(0),
+        );
         drop(pass);
         let picture = new_picture(device, size, self.config.format);
         (self.post).draw(&mut encoder, &picture.create_view(&Default::default()));

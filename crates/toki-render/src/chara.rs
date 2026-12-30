@@ -238,7 +238,7 @@ impl CharaPipeline {
                         front: face,
                         back: face,
                         read_mask: crate::sspl::CHARA_STENCIL_BIT,
-                        write_mask: crate::sspl::CHARA_STENCIL_BIT,
+                        write_mask: 0xff,
                     }
                 } else {
                     wgpu::StencilState::default()
@@ -1307,14 +1307,16 @@ impl CharaGpu {
         }
     }
 
+    /// `stencil` is what [`crate::chara_edge::stencil_reference`] gives.
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         shared: &'a CharaPipeline,
         camera_bg: &'a wgpu::BindGroup,
+        stencil: u32,
     ) {
         pass.set_pipeline(&shared.pipeline);
-        pass.set_stencil_reference(crate::sspl::CHARA_STENCIL_BIT);
+        pass.set_stencil_reference(stencil);
         pass.set_bind_group(0, camera_bg, &[]);
         pass.set_bind_group(1, &self.pose_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));

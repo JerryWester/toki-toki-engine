@@ -425,9 +425,15 @@ pub struct BacFunction {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacPostEffect {
     pub hdr: BacItemHeader,
-    pub effect_id: u16,
+    /// In `data/pe/cmn.bpe`.
+    pub effect_id: u32,
+    pub bone: u16,
+    /// `0x1` = for every player and not only the fighter's own, `0x2` = ends those that play
+    /// (`MobAction::vf14`).
     pub flags: u16,
-    pub params: [f32; 5],
+    /// Not read by the game.
+    pub unk10: f32,
+    pub offset: [f32; 3],
 }
 
 /// Type `0x11`: ThrowHandler (`0x20` bytes, `BacType11Throw`, `MobAction.cpp:3280`).
@@ -1110,9 +1116,11 @@ fn parse_type_items(d: &[u8], type_id: u16, count: u16, data_off: u64) -> Result
                 let o = base + i * 0x20;
                 out.push(BacPostEffect {
                     hdr: BacItemHeader::parse(d, o)?,
-                    effect_id: u16_at(d, o + 0x08)?,
-                    flags: u16_at(d, o + 0x0A)?,
-                    params: f32s_at::<5>(d, o + 0x0C)?,
+                    effect_id: u32_at(d, o + 0x08)?,
+                    bone: u16_at(d, o + 0x0C)?,
+                    flags: u16_at(d, o + 0x0E)?,
+                    unk10: f32_at(d, o + 0x10)?,
+                    offset: f32s_at(d, o + 0x14)?,
                 });
             }
             Ok(BacTypeItems::PostEffect(out))

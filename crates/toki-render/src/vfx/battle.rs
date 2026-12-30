@@ -13,17 +13,19 @@
 use std::collections::{HashMap, VecDeque};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use toki_formats::aur::{AurFile, aura_type, form_aura};
-use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacTypeItems};
+use toki_formats::aur::{AurFile, aura_screen_effect, aura_type, form_aura};
+use toki_formats::bac::{BacAuraEffect, BacEffect, BacEffectHold, BacPostEffect, BacTypeItems};
 use toki_formats::bdm::BdmSubEntry;
 use toki_formats::collision::layer;
 use toki_formats::stage::StageEffectDef;
 use toki_formats::super_soul::EffectId;
+use toki_sim::forms::kind;
 use toki_sim::mob_action::Trigger;
 use toki_sim::mob_state::MobStateId;
 use toki_sim::status::Statuses;
 use toki_sim::{BattleWorld, Fighter, Shot, ShotEffect, ShotEvent, Surface};
 
+use crate::screen_effect::ScreenEffects;
 use crate::vfx::STAGE_BANK;
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, VfxRng, quat_from_basis};
 use crate::vfx::{EffectGround, PlayVfxParams, VfxSystem};
@@ -90,6 +92,10 @@ const CANDY_ENDS: u32 = 0x4F;
 
 /// What bursts when a sealed awoken skill works again.
 const SEAL_ENDS: u32 = 0x15;
+
+/// The edge of the player's screen in the second stage of "The Power
+/// to Overcome" (`Mob::SetEffect29`).
+const OVERCOME_EFFECT: u32 = 0x29;
 
 /// Ticks that each of several marks over a head shows.
 const MARK_TICKS: u64 = 128;
@@ -231,6 +237,7 @@ struct WatchedFighter {
     mark: Option<((i16, i32), u32)>,
     marks_since: Option<u64>,
     is_sealed: bool,
+    overcome_effect_on: bool,
     /// How often the state had changed (`MobShareState::changes`), for the last ticks.
     state_changes: VecDeque<(u64, u32)>,
     /// The last ticks whose new state ended all effects.
@@ -277,6 +284,7 @@ impl Default for WatchedFighter {
             mark: None,
             marks_since: None,
             is_sealed: false,
+            overcome_effect_on: false,
             state_changes: VecDeque::new(),
             ended_ticks: VecDeque::new(),
             clash_spark: None,
@@ -291,6 +299,10 @@ impl Default for WatchedFighter {
 
 /// Observes `BattleWorld` and dispatches accurate Xenoverse 2 VFX events.
 pub struct BattleVfxObserver {
+    /// The fighter of the player who looks, by [`Fighter::id`].
+    pub viewer: Option<u32>,
+    /// The screen effects of moves.
+    pub(crate) screen: ScreenEffects,
     aur: Option<AurFile>,
     stage_vfx_id: i32,
     stage_effects: Vec<StageEffectDef>,
@@ -448,6 +460,8 @@ struct NotedHit {
     direction: Vec3,
     /// The victim's armour took the hit.
     armored: bool,
+    /// The victim's barrier ended the shot.
+    reflected: bool,
     just_guarded: bool,
     /// The guard of the victim broke or, after a Just Guard, that of the attacker.
     guard_broken: bool,
@@ -461,6 +475,8 @@ struct NotedHit {
 impl Default for BattleVfxObserver {
     fn default() -> Self {
         Self {
+            viewer: None,
+            screen: ScreenEffects::default(),
             aur: None,
             stage_vfx_id: -1,
             stage_effects: Vec::new(),
@@ -562,6 +578,7 @@ impl BattleVfxObserver {
 
     pub fn reset(&mut self) {
         self.stage_effects_due = true;
+        self.screen.reset();
         self.last_tick = None;
         self.owed = 0.0;
         self.noted_tick = None;
@@ -592,6 +609,7 @@ impl BattleVfxObserver {
             w.candy_effect_on = false;
             w.mark = None;
             w.is_sealed = false;
+            w.overcome_effect_on = false;
             w.state_changes.clear();
             w.ended_ticks.clear();
             w.effects_end = false;
@@ -655,6 +673,7 @@ impl BattleVfxObserver {
                 point: hit.point,
                 direction: hit.direction,
                 armored: resolved.super_armored,
+                reflected: resolved.reflected,
                 just_guarded: resolved.just_guarded,
                 guard_broken: resolved.guard_broken,
                 health: if victim.max_health > 0.0 {
@@ -808,6 +827,7 @@ impl BattleVfxObserver {
         };
 
         if std::mem::take(&mut self.all_end) {
+            self.screen.reset();
             vfx.end_all_but(|owner| (STAGE_OWNER..SHOT_OWNER).contains(&owner));
         }
         if delta_ticks > 0 {
@@ -828,10 +848,12 @@ impl BattleVfxObserver {
         // 3. Advance all active particles, traces, objects, and color fades.
         // In slow motion the picture is behind the last tick.
         let behind = world.ticks_behind();
+        let speeds = owners.iter().map(|(&id, o)| (id, o.time_scale)).collect();
         while self.owed - behind > 1e-3 {
             let step = (self.owed - behind).min(1.0);
             self.owed -= step;
             vfx.update(step, owners, camera);
+            self.screen.update(step, &speeds);
         }
     }
 
@@ -871,19 +893,48 @@ impl BattleVfxObserver {
             w.held_in = None;
             w.candy_effect_on = false;
             w.mark = None;
+            w.overcome_effect_on = false;
             // A transformation's comes back at once.
             w.aura = w.aura.filter(|a| a.is_boost);
             vfx.stop_effect(fighter.id, None, None, -1);
         }
 
-        let aura_id = self.observe_aura(fighter, aura_id, owners, camera, vfx);
+        let preset = aura_preset(fighter, aura_id);
+        self.observe_action(
+            world,
+            fighter_idx,
+            fighter,
+            prev_frame,
+            preset,
+            owners,
+            camera,
+            vfx,
+        );
+        // A form's aura comes after the effects of the action that begins it. Its color fade
+        // would end with theirs otherwise (`OwnerColorFades::push`).
+        self.observe_aura(fighter, aura_id, owners, camera, vfx);
         self.observe_ki_blast_hold(fighter, owners, camera, vfx);
         self.observe_buff(fighter, owners, camera, vfx);
         self.observe_super_soul(fighter, owners, camera, vfx);
         self.observe_statuses(world.tick, fighter, owners, camera, vfx);
         self.observe_charge(fighter, owners, camera, vfx);
+    }
 
-        // --- BAC Type 0x08 (`MobAction::vf13`) & Type 0x13 (`MobAction::vf29`) ---
+    /// The effects of the action's frames since the last tick: BAC types 0x08
+    /// (`MobAction::vf13`), 0x13 (`MobAction::vf29`) and 0x10.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_action(
+        &mut self,
+        world: &BattleWorld,
+        fighter_idx: usize,
+        fighter: &Fighter,
+        prev_frame: i32,
+        aura_id: u32,
+        owners: &HashMap<u32, VfxOwnerState>,
+        camera: &VfxCamera,
+        vfx: &mut VfxSystem,
+    ) {
+        let cur_frame = fighter.mob_action.raw_frame();
         if cur_frame == prev_frame {
             return;
         }
@@ -924,8 +975,28 @@ impl BattleVfxObserver {
                         self.trigger_bac_aura(fighter, item, aura_id, owners, camera, vfx);
                     }
                 }
+                BacTypeItems::PostEffect(items) => {
+                    for item in items {
+                        let trig = action.trigger_from(prev_frame, cur_frame, &item.hdr);
+                        if matches!(trig, Trigger::Enter | Trigger::EnterAndExit) {
+                            self.trigger_bac_post_effect(fighter.id, item);
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// `MobAction::vf14` (BAC type 0x10). Only the fighter's own player sees most of them.
+    fn trigger_bac_post_effect(&mut self, fighter: u32, item: &BacPostEffect) {
+        if item.flags & 1 == 0 && self.viewer != Some(fighter) {
+            return;
+        }
+        if item.flags & 2 != 0 {
+            self.screen.stop(fighter);
+        } else {
+            self.screen.play(item.effect_id as usize, fighter);
         }
     }
 
@@ -964,8 +1035,7 @@ impl BattleVfxObserver {
         );
     }
 
-    /// Starts and ends the auras of boosts and transformations. Returns the
-    /// preset that the fighter has now, given its costume's.
+    /// Starts and ends the auras of boosts and transformations.
     fn observe_aura(
         &mut self,
         fighter: &Fighter,
@@ -973,15 +1043,19 @@ impl BattleVfxObserver {
         owners: &HashMap<u32, VfxOwnerState>,
         camera: &VfxCamera,
         vfx: &mut VfxSystem,
-    ) -> u32 {
-        let preset = aura_preset(fighter, own);
+    ) {
         let watched = self.watched.entry(fighter.id).or_default();
         let aura = aura_of(fighter, own);
         let old = std::mem::replace(&mut watched.aura, aura);
         if old == aura {
-            return preset;
+            return;
         }
-        let Some(aur) = &self.aur else { return preset };
+        let glow = aura.filter(|a| !a.is_boost);
+        match glow.and_then(|a| aura_screen_effect(a.preset)) {
+            Some(id) => self.screen.play_aura(id, fighter.id),
+            None => self.screen.stop_aura(fighter.id),
+        }
+        let Some(aur) = &self.aur else { return };
         let effect = |(preset, kind)| aur.aura(preset)?.effect_id(kind);
         let [stops, starts] = aura_change(old, aura);
         for effect_id in stops.into_iter().filter_map(effect) {
@@ -1004,7 +1078,6 @@ impl BattleVfxObserver {
                 camera,
             );
         }
-        preset
     }
 
     /// The effect that shows while a buff lasts (0x14011ced0). A new buff with
@@ -1141,6 +1214,26 @@ impl BattleVfxObserver {
                 play(vfx, package, effect);
             }
         }
+        let is_overcoming = self.viewer == Some(fighter.id)
+            && (fighter.form()).is_some_and(|f| f.kind() == kind::OVERCOME_TIMED);
+        let was_overcoming = std::mem::replace(&mut w.overcome_effect_on, is_overcoming);
+        if is_overcoming && !was_overcoming {
+            // Its material takes places on the screen, from -1 to 1, so it is at no place of the
+            // stage and turns nowhere.
+            let (bank, package_id) = STATUS_PACKAGE;
+            let params = PlayVfxParams {
+                bank,
+                package_id,
+                effect_id: OVERCOME_EFFECT,
+                owner_id: Some(fighter.id),
+                ..PlayVfxParams::default()
+            };
+            vfx.play(&params, owners, camera);
+        }
+        if was_overcoming && !is_overcoming {
+            stop(vfx, (STATUS_PACKAGE, OVERCOME_EFFECT));
+        }
+
         if std::mem::replace(&mut w.is_sealed, statuses.is_sealed()) && !statuses.is_sealed() {
             play(vfx, STATUS_PACKAGE, SEAL_ENDS);
         }
@@ -1474,7 +1567,7 @@ impl BattleVfxObserver {
                 w.state == Some(state) && w.held_in.replace(state) != Some(state)
             });
             // The states of statuses do without the effects of armour.
-            holds &= !hit.armored;
+            holds &= !hit.armored && !hit.reflected;
             let [at_point, at_feet] = hit.ground;
             let mut play =
                 |(bank, package_id), effect_id, place, direction, ground, replace_near| {
@@ -1523,7 +1616,12 @@ impl BattleVfxObserver {
                             };
                         }
                     }
-                    match data.damage_type {
+                    let code = if hit.reflected {
+                        0x21
+                    } else {
+                        data.damage_type
+                    };
+                    match code {
                         0x0E..=0x11 | 0x1F => {
                             if holds {
                                 let package = self.package(bank, package_id, chara_vfx_id);

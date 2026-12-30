@@ -448,7 +448,8 @@ impl GameTechnique {
             return wgpu::StencilState::default();
         }
         // `SceneMaskStencilApplyingMCbFunctor` (`m_chara == true`):
-        // tag fighter pixels with bit `0x80` so stage SSPL skips them.
+        // tag fighter pixels with bit `0x80` so stage SSPL skips them. The bits below are for
+        // `chara_edge.rs`.
         let face = wgpu::StencilFaceState {
             compare: wgpu::CompareFunction::Always,
             fail_op: wgpu::StencilOperation::Keep,
@@ -459,7 +460,7 @@ impl GameTechnique {
             front: face,
             back: face,
             read_mask: crate::sspl::CHARA_STENCIL_BIT,
-            write_mask: crate::sspl::CHARA_STENCIL_BIT,
+            write_mask: 0xff,
         }
     }
 
