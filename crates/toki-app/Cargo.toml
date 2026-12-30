@@ -16,6 +16,11 @@ path = "src/main.rs"
 name = "toki-battle-snap"
 path = "src/battle_snap.rs"
 
+[features]
+# Sound and gamepads on Linux. Building it takes the headers of ALSA and udev
+# (libasound2-dev and libudev-dev on Debian and Ubuntu), which tests don't need.
+linux-devices = ["dep:cpal", "dep:gilrs"]
+
 [dependencies]
 glam.workspace = true
 log.workspace = true
@@ -26,11 +31,14 @@ toki-sim.workspace = true
 web-time.workspace = true
 winit.workspace = true
 
-# Gamepads and sound everywhere except Linux desktop, where gilrs needs libudev
-# and cpal needs ALSA.
+# Gamepads and sound. On Linux they are optional, see `linux-devices`.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gilrs = "0.11"
 cpal = { version = "0.18", features = ["wasm-bindgen"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gilrs = { version = "0.11", optional = true }
+cpal = { version = "0.18", optional = true }
 
 [build-dependencies]
 winresource = "0.1"
