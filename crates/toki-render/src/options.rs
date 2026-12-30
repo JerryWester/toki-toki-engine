@@ -198,8 +198,8 @@ const DEMONSTRATION_FIELD_EDGE_COLOR: [f32; 4] = [0.7, 0.8, 0.95, 0.35];
 const DEMONSTRATION_TEXT_SIZES: [f32; 5] = [18.0, 17.0, 16.0, 15.0, 14.0];
 const DEMONSTRATION_LINE: f32 = 1.26;
 const DEMONSTRATION_ICON: f32 = 1.44;
-/// The plate with what a skill uses: its middle and width. The letters before
-/// it, and the space between these.
+/// The plate with what a skill uses: its middle and width, the size of the
+/// number on it, and the space before it.
 const COST_PLATE: f32 = 1209.0;
 const COST_WIDTH: f32 = 62.0;
 const COST_TEXT_SIZE: f32 = 18.0;
@@ -515,7 +515,7 @@ impl Demonstration {
             SkillCost::Ki(amount) => ("Ki Used", amount),
             SkillCost::Stamina(amount) => ("Stamina Used", amount),
         };
-        let left = COST_PLATE - COST_WIDTH / 2.0 - COST_GAP - width(name, COST_TEXT_SIZE);
+        let left = COST_PLATE - COST_WIDTH / 2.0 - COST_GAP - width(name, TEXT_SIZE);
         Some((name, left, amount))
     }
 
@@ -593,10 +593,7 @@ impl Demonstration {
         let mut end = right;
         let mut text = Vec::new();
         if let Some((name, from, amount)) = self.cost(width) {
-            text.push(HudText {
-                has_outline: true,
-                ..line(name, [from, y], Align::Left, COST_TEXT_SIZE, FRAME_COLOR)
-            });
+            text.push(line(name, [from, y], Align::Left, TEXT_SIZE, FRAME_COLOR));
             let (amount, place) = (amount.to_string(), [COST_PLATE, y]);
             text.push(line(&amount, place, Align::Center, COST_TEXT_SIZE, WHITE));
             end = from - 2.0 * COST_GAP;
