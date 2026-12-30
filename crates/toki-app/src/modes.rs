@@ -21,7 +21,7 @@ use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
 use crate::quest_list::{self, BestRanks, SEATS};
-use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, read_code, teams_text};
+use crate::rooms::{self, Conditions, POLICIES, Plan, RULES, UNINTERRUPTED, read_code, teams_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -74,6 +74,8 @@ enum Action {
     Policy,
     Unrestricted,
     Leavers,
+    QuestScenes,
+    LevelSync,
     Reserved,
     Password,
     /// The quest of a room, and how many can take it on.
@@ -363,12 +365,22 @@ const QUESTS_ONLINE: [Line; 2] = [
     ),
 ];
 
-const CREATE_QUEST_ROOM: [Line; 8] = [
+const CREATE_QUEST_ROOM: [Line; 10] = [
     line("Quest", "What you take on together.", Action::RoomQuest),
     line(
         "Players",
         "How many can take part, with you. Places that nobody takes stay empty.",
         Action::Players,
+    ),
+    line(
+        "Quest Scenes",
+        "Uninterrupted leaves out cutscenes, and nothing waits for the end of a dialogue.",
+        Action::QuestScenes,
+    ),
+    line(
+        "Enemy Level Sync",
+        "On raises all enemies to the players' level. Off keeps the levels of the quest.",
+        Action::LevelSync,
     ),
     line(
         "Gameplay Policy",
@@ -754,6 +766,14 @@ impl ModeMenu {
                 Leavers::Remove => "Removed".into(),
                 Leavers::Cpu => "CPU".into(),
             }),
+            Action::QuestScenes => Value::Choice(match settings.is_uninterrupted {
+                true => UNINTERRUPTED.into(),
+                false => "Original".into(),
+            }),
+            Action::LevelSync => Value::Choice(match settings.is_level_synced {
+                true => "On".into(),
+                false => "Off".into(),
+            }),
             Action::Reserved => Value::Choice(settings.reserved.to_string().into()),
             Action::Password => Value::Text(typed(&self.plan().password)),
             // The titles are too long for the row, so the description has them.
@@ -1045,6 +1065,14 @@ impl ModeMenu {
                 self.plan_mut().settings.is_unrestricted ^= true;
                 true
             }
+            Action::QuestScenes => {
+                self.plan_mut().settings.is_uninterrupted ^= true;
+                true
+            }
+            Action::LevelSync => {
+                self.plan_mut().settings.is_level_synced ^= true;
+                true
+            }
             Action::Leavers => {
                 let leavers = &mut self.plan_mut().settings.leavers;
                 *leavers = match leavers {
@@ -1171,6 +1199,8 @@ impl ModeMenu {
             | Action::Policy
             | Action::Unrestricted
             | Action::Leavers
+            | Action::QuestScenes
+            | Action::LevelSync
             | Action::Reserved
             | Action::RoomQuest
             | Action::Players
@@ -1576,6 +1606,7 @@ mod tests {
             leavers: Leavers::Cpu,
             reserved: 4,
             quest: None,
+            ..RoomSettings::default()
         };
         assert_eq!((plan.settings, &*plan.password), (wanted, "Capsule 1"));
         // A smaller room has fewer places to keep.
@@ -1654,15 +1685,21 @@ mod tests {
         menu.selected = 0;
         assert_eq!(menu.options().description, "PQ184. The Invincible Duo.");
         assert_eq!(value(&menu, 1), Value::Choice("3".into()));
+        for (row, values) in [(2, ["Original", UNINTERRUPTED]), (3, ["Off", "On"])] {
+            menu.selected = row;
+            assert_eq!(value(&menu, row), Value::Choice(values[0].into()));
+            tap(&mut menu, KeyCode::KeyD);
+            assert_eq!(value(&menu, row), Value::Choice(values[1].into()));
+        }
         // Two places are kept at first, but a room for two has only one.
-        menu.selected = 5;
+        menu.selected = 7;
         tap(&mut menu, KeyCode::KeyA);
-        assert_eq!(value(&menu, 5), Value::Choice("2".into()));
+        assert_eq!(value(&menu, 7), Value::Choice("2".into()));
         menu.selected = 1;
         tap(&mut menu, KeyCode::KeyA);
         assert_eq!(value(&menu, 1), Value::Choice("2".into()));
-        assert_eq!(value(&menu, 5), Value::Choice("1".into()));
-        menu.selected = 7;
+        assert_eq!(value(&menu, 7), Value::Choice("1".into()));
+        menu.selected = 9;
         let Some(Choice::CreateRoom(plan)) = tap(&mut menu, KeyCode::Enter) else {
             panic!("no room");
         };
@@ -1670,6 +1707,8 @@ mod tests {
             quest: Some(184),
             teams: [2, 0, 0, 0, 0, 0],
             reserved: 1,
+            is_level_synced: true,
+            is_uninterrupted: true,
             ..RoomSettings::default()
         };
         assert_eq!(plan.settings, wanted);

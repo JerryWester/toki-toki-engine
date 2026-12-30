@@ -1,8 +1,9 @@
 //! Reads a quest and turns it into a battle: who fights, where, and the
 //! scripts.
 //!
-//! The quest's own character levels are left out: everybody has the highest
-//! here. See [`PlannedCast::ai_mode`] for how the enemies fight.
+//! The enemies have the highest level, as all players do here, or the one that
+//! the quest gives them ([`QuestOptions`]). See [`QuestPlan::ai_mode`] for how
+//! they fight.
 
 use std::sync::Arc;
 
@@ -40,13 +41,40 @@ const MENTOR: &str = "MST";
 /// The names of the points of a stage at which casts join.
 const JOIN_POINTS: std::ops::Range<i32> = 0..64;
 
+/// What the players can set about a quest. The game has neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuestOptions {
+    /// The enemies are at the level of the players, with a computer player to
+    /// match, and not at the level that the quest gives them.
+    pub is_level_synced: bool,
+    /// No cutscene plays, and nothing waits for the end of a conversation.
+    pub is_uninterrupted: bool,
+}
+
+impl QuestOptions {
+    /// There is no page for them yet offline.
+    pub const OFFLINE: Self = Self {
+        is_level_synced: true,
+        is_uninterrupted: false,
+    };
+}
+
+/// A quest to load, by a name such as `TMQ_0101`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenQuest {
+    pub name: String,
+    pub options: QuestOptions,
+}
+
 /// A fighter of a quest that nobody plays.
 #[derive(Debug, Clone)]
 pub struct QuestFighter {
     pub fighter: Fighter,
     pub team: Team,
     pub stats: QuestStats,
-    /// The mode of its computer player ([`PlannedCast::ai_mode`]).
+    /// Its own level.
+    level: i32,
+    /// The mode of its computer player ([`QuestPlan::ai_mode`]).
     ai: i32,
 }
 
@@ -154,13 +182,13 @@ impl QuestFiles {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl QuestFiles {
-    /// Reads a quest by a name such as `TMQ_0101`. `skills` says which blast a
+    /// Reads a quest. `skills` says which blast a
     /// character has by itself, and `chara` finds its number. The texts are in
     /// another archive.
     pub fn read(
         cpk: &Archive,
         texts: Option<&Archive>,
-        name: &str,
+        ChosenQuest { name, options }: &ChosenQuest,
         skills: Option<&CustomSkillFile>,
         chara: impl Fn(&str) -> Option<i32>,
     ) -> Result<Self, String> {
@@ -183,7 +211,7 @@ impl QuestFiles {
         let mut starts = Vec::new();
         let mut planned = Vec::new();
         for cast in &casts {
-            let mut fighter = quest_fighter(&table, cast, skills, &chara);
+            let fighter = quest_fighter(&table, cast, skills, &chara);
             let place = place_of(&places, quest, cast);
             let cast = PlannedCast {
                 id: cast.id,
@@ -195,9 +223,6 @@ impl QuestFiles {
                 is_strong: (table.characters.get(&cast.character)).is_some_and(|c| c.is_strong),
                 level: (table.characters.get(&cast.character)).map_or(1, |c| c.level),
             };
-            if let Some(fighter) = &mut fighter {
-                fighter.ai = cast.ai_mode(fighter.ai);
-            }
             planned.push(cast);
             if let Some(fighter) = fighter {
                 others.push(fighter);
@@ -232,6 +257,8 @@ impl QuestFiles {
                 lose: quest.lose.clone(),
                 time_limit: 60 * u32::from(quest.time_limit),
                 attackers: i32::from(quest.attackers),
+                is_level_synced: options.is_level_synced,
+                is_uninterrupted: options.is_uninterrupted,
                 ..Default::default()
             },
             levels: read(QUEST_LEVEL_PARAM_PATH.to_owned())?,
@@ -319,6 +346,7 @@ fn quest_fighter(
             _ => Team::Beta,
         },
         stats: character.stats,
+        level: character.level,
         ai: character.ai,
     })
 }
@@ -347,9 +375,14 @@ impl QuestFiles {
     /// What the enemy with this place among all fighters begins with. `None`
     /// for players.
     pub fn stats(&self, index: usize, players: usize, camera: &CameraFiles) -> Option<CharaStats> {
-        let QuestFighter { fighter, stats, .. } = self.others.get(index.checked_sub(players)?)?;
+        let other = self.others.get(index.checked_sub(players)?)?;
+        let QuestFighter { fighter, stats, .. } = other;
+        let level = match self.plan.is_level_synced {
+            true => FIGHTER_LEVEL,
+            false => (other.level).clamp(1, FIGHTER_LEVEL as i32) as u32,
+        };
         let levels = &self.levels;
-        let mut all = camera.level_stats(&fighter.code, fighter.costume, levels, FIGHTER_LEVEL)?;
+        let mut all = camera.level_stats(&fighter.code, fighter.costume, levels, level)?;
         stats.apply(&mut all);
         Some(all)
     }
@@ -406,9 +439,16 @@ impl QuestFiles {
                 missing.1
             );
         }
-        world.begin_quest(Arc::new(plan));
-        for (index, other) in (players..).zip(&self.others) {
-            world.set_ai(index, Some(AiChoice::Mode(other.ai)));
+        let plan = Arc::new(plan);
+        world.begin_quest(Arc::clone(&plan));
+        for cast in &plan.casts {
+            // A seat of a player has no computer player.
+            let Some(index) = cast.fighter else { continue };
+            let other = index.checked_sub(players).and_then(|i| self.others.get(i));
+            if let Some(other) = other {
+                let mode = plan.ai_mode(cast, other.ai);
+                world.set_ai(index, Some(AiChoice::Mode(mode)));
+            }
         }
     }
 }

@@ -624,6 +624,8 @@ fn quest_world() -> BattleWorld {
         attackers: 1,
         points: [(4, point)].into(),
         talks: Vec::new(),
+        is_level_synced: false,
+        is_uninterrupted: false,
     };
     use Team::{Alpha, Beta};
     let mut world = BattleWorld::new_battle(&[Alpha, Alpha, Alpha, Beta, Beta, Beta]);
