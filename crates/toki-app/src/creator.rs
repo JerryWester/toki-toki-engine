@@ -18,12 +18,13 @@ use toki_formats::costume_item::ACCESSORIES;
 use toki_formats::excac::{
     Character, MAX_POINTS, PRESET_COUNT, Preset, QqBang, code_of_color, color_of_code,
 };
-use toki_formats::skill::{AWOKEN_SLOT, SkillFacts};
+use toki_formats::ki_blast::KiBlast;
+use toki_formats::skill::{AWOKEN_SLOT, BLAST_SLOT, SkillFacts};
 use toki_render::color_mix::{HSV_ENDS, hsv_of_rgb, rgb_of_hsv};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{
     Answer, CODE_ROW, Demonstration, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Palette,
-    Pushed, Row, Search, Target, Value,
+    Pushed, Row, RowIcon, Search, SoulPanel, Target, Value,
 };
 use toki_render::stat_chart::ChartValues;
 use toki_render::title::CREATE_CHARACTER;
@@ -136,7 +137,8 @@ struct Pick {
     value: i32,
     label: String,
     info: String,
-    skill: Option<SkillFacts>,
+    icon: Option<RowIcon>,
+    facts: Option<SkillFacts>,
 }
 
 impl Pick {
@@ -145,7 +147,8 @@ impl Pick {
             value,
             label: label.into(),
             info: String::new(),
-            skill: None,
+            icon: None,
+            facts: None,
         }
     }
 }
@@ -154,11 +157,16 @@ const NONE: i32 = -1;
 const NOTHING: &str = "---";
 
 fn with_nothing(entries: impl IntoIterator<Item = Entry>) -> Vec<Pick> {
-    let entries = entries.into_iter().map(|entry| Pick {
-        value: entry.id,
-        label: entry.name,
-        info: entry.info,
-        skill: entry.skill,
+    let entries = entries.into_iter().map(|entry| {
+        let skill = entry.skill.map(|facts| RowIcon::Skill(facts.skill_type));
+        let soul = entry.soul.map(|facts| RowIcon::Soul { stars: facts.stars });
+        Pick {
+            value: entry.id,
+            label: entry.name,
+            info: entry.info,
+            icon: skill.or(soul),
+            facts: entry.skill,
+        }
     });
     std::iter::once(Pick::new(NONE, NOTHING))
         .chain(entries)
@@ -618,23 +626,38 @@ impl Creator {
         };
         let demonstration = Demonstration {
             name: pick.label,
-            facts: pick.skill,
+            facts: pick.facts,
             description: pick.info,
         };
         (pick.value != NONE).then_some((slot, demonstration))
     }
 
     /// The Super Soul that is selected, in the list or on the page.
-    fn soul(&self) -> Option<i32> {
+    fn soul(&self) -> Option<SoulPanel> {
         let open = self.open.as_ref()?;
-        let (what, id) = match &open.list {
-            Some(list) => (list.what, list.picked()?.value),
+        // In the list, the character is as it was before.
+        let (what, id, (character, preset)) = match &open.list {
+            Some(list) => {
+                let (character, preset) = &list.before;
+                (list.what, list.picked()?.value, (&**character, *preset))
+            }
             None => {
-                let what = self.what(open);
-                (what, Self::now(open, what))
+                let (what, now) = (self.what(open), (&open.character, open.preset));
+                (what, Self::now(open, what), now)
             }
         };
-        (what == What::SuperSoul && id != NONE).then_some(id)
+        if what != What::SuperSoul || id == NONE {
+            return None;
+        }
+        let facts = self.catalog.soul(id)?;
+        let own = KiBlast::of_skill(character.presets[preset].skills[BLAST_SLOT]);
+        let own = own.unwrap_or(KiBlast::of_race(character.race));
+        Some(SoulPanel {
+            ki_blast: facts.ki_blast.map(|own| own.name().into()),
+            own_ki_blast: own.name().into(),
+            description: self.catalog.describe_soul(id),
+            limit_burst: self.catalog.limit_burst(facts.limit_burst),
+        })
     }
 
     /// Whether the camera shows the face from near.
@@ -946,7 +969,12 @@ impl Creator {
                     catalog.wear(race, preset, kind, value);
                 }
             }
-            What::SuperSoul => preset.super_soul = u16::try_from(value).ok(),
+            What::SuperSoul => {
+                preset.super_soul = u16::try_from(value).ok();
+                let ki_blast = catalog.soul(value).and_then(|soul| soul.ki_blast);
+                let ki_blast = ki_blast.unwrap_or(KiBlast::of_race(race));
+                preset.skills[BLAST_SLOT] = ki_blast.skill();
+            }
             What::QqBang => {
                 let old = preset.qq_bang.unwrap_or_default();
                 preset.qq_bang = (value == 1).then_some(old);
@@ -1067,13 +1095,13 @@ impl Creator {
             palette: None,
             search: None,
             demonstration: self.skill().map(|(_, demonstration)| demonstration),
-            details: self.soul().map(|id| self.catalog.describe_soul(id)),
+            soul: self.soul(),
             teams: None,
             online: None,
         };
         let row = |label: String, value| Row {
             label,
-            skill: None,
+            icon: None,
             value,
             is_on: true,
         };
@@ -1107,7 +1135,7 @@ impl Creator {
                 let pick = &list.all[*i];
                 let is_worn = pick.value == before;
                 Row {
-                    skill: pick.skill.map(|facts| facts.skill_type),
+                    icon: pick.icon,
                     ..row(pick.label.clone(), Value::Check(is_worn))
                 }
             });
@@ -2465,20 +2493,36 @@ mod tests {
     fn the_highlighted_super_soul_is_described() {
         let mut c = souls();
         // "---" is selected at first.
-        assert_eq!(c.page().details, None);
+        assert_eq!(c.page().soul, None);
+        assert_eq!(c.page().rows[0].icon, None);
         c.press_key(KeyCode::ArrowDown, false, None);
+        let soul = c.page().soul.unwrap();
+        assert_eq!(soul.ki_blast, None);
         c.press_key(KeyCode::ArrowDown, false, None);
-        let details = "Somebody's Super Soul\n[Always]\nBoosts normal attacks. (5%)";
-        assert_eq!(c.page().details.as_deref(), Some(details));
+        let icon = Some(RowIcon::Soul { stars: 4 });
+        assert_eq!(c.page().rows[2].icon, icon);
+        let soul = c.page().soul.unwrap();
+        let description = "Somebody's Super Soul\n[Always]\nBoosts normal attacks. (5%)";
+        assert_eq!(soul.description, description);
+        assert_eq!(soul.ki_blast.as_deref(), Some("Bomb Ki Blast"));
+        // Still what the race has.
+        let race = KiBlast::of_race(character(&c).race);
+        assert_eq!(soul.own_ki_blast, race.name());
+        assert_ne!(race.name(), "Bomb Ki Blast");
         c.press_key(KeyCode::ArrowDown, false, None);
-        assert_ne!(c.page().details.as_deref(), Some(details));
-        // Also for the row on the page.
+        assert_ne!(c.page().soul.unwrap().description, description);
+        // Also for the row on the page, now with the new ki blasts.
         c.press_key(KeyCode::ArrowUp, false, None);
         c.press(Press::Confirm);
         assert!(c.list().is_none());
-        assert_eq!(c.page().details.as_deref(), Some(details));
+        let soul = c.page().soul.unwrap();
+        assert_eq!(soul.description, description);
+        assert_eq!(soul.own_ki_blast, "Bomb Ki Blast");
         c.turn_page(1);
-        assert_eq!(c.page().details, None);
+        assert_eq!(c.page().soul, None);
+        // Without a Super Soul, the race's own come back.
+        c.set(What::SuperSoul, NONE);
+        assert_eq!(character(&c).presets[0].skills[BLAST_SLOT], race.skill());
     }
 
     #[test]

@@ -87,13 +87,15 @@ pub fn describe(
     }
     // What always works comes first, as in most of the game's texts.
     sections.sort_by_key(|s| s.condition.id != condition::ALWAYS);
-    let mut text = Vec::new();
+    let mut texts = Vec::new();
     for section in sections {
-        text.push(format!("[{}]", section.condition.text(skill)?));
+        let mut text = vec![format!("[{}]", section.condition.text(skill)?)];
         text.extend(section.lines);
         text.extend(section.notes);
+        texts.push(text.join("\n"));
     }
-    Some(text.join("\n"))
+    // The game leaves a line empty before the next condition.
+    Some(texts.join("\n\n"))
 }
 
 fn add_new(all: &mut Vec<String>, more: Vec<String>) {
@@ -1138,7 +1140,7 @@ mod tests {
         };
         assert_eq!(
             text(vec![weak, strong]).unwrap(),
-            "[Always]\nBoosts strength of all attacks. (7.5%)\n\
+            "[Always]\nBoosts strength of all attacks. (7.5%)\n\n\
              [When health is below 25%]\n\
              Temporarily reduces the strength of the opponent's attacks. (10%)"
         );

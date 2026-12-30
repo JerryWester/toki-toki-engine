@@ -9,6 +9,7 @@ use crate::bcs::PartType;
 use crate::bin_util::*;
 use crate::chara_stats::{ATTRIBUTE_PATH, StatRates, attribute_rates, super_soul_starts};
 use crate::excac::{Character, Preset, QqBang};
+use crate::ki_blast::KiBlast;
 use crate::msg::MsgFile;
 use crate::owned_dlc::OwnedDlc;
 use crate::power_up::{StatBonus, item_bonus};
@@ -65,6 +66,8 @@ pub fn is_open(key: u16, owned: &OwnedDlc) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemHead {
     pub id: u16,
+    /// How rare it is, from 1 to 6, or 0.
+    pub stars: u16,
     /// The numbers of its name and of the text that explains it.
     pub text: u16,
     pub info: u16,
@@ -77,6 +80,10 @@ pub struct ItemHead {
     /// Of a skill: the ki or stamina that the menus show for it. That is what
     /// its commands ask for, but for a few skills.
     pub cost: Option<SkillCost>,
+    /// Of a Super Soul: the ki blasts that it gives.
+    pub ki_blast: Option<KiBlast>,
+    /// Of a Super Soul: the number of the text about its Limit Burst.
+    pub limit_burst: u16,
 }
 
 pub const SKILL_ITEM_PATH: &str = "data/system/item/skill_item.idb";
@@ -86,6 +93,7 @@ impl ItemHead {
         let head = |o: usize| {
             Ok(Self {
                 id: u16_at(idb, o)?,
+                stars: u16_at(idb, o + 0x02)?,
                 text: u16_at(idb, o + 0x04)?,
                 info: u16_at(idb, o + 0x06)?,
                 kind: u16_at(idb, o + 0x0C)?,
@@ -96,6 +104,8 @@ impl ItemHead {
                     [_, stamina] if stamina > 0.0 => Some(SkillCost::Stamina(stamina as u32)),
                     _ => None,
                 },
+                ki_blast: KiBlast::of_item(i32_at(idb, o + 0x30)?),
+                limit_burst: u16_at(idb, o + 0x38)?,
             })
         };
         super_soul_starts(idb)?.map(head).collect()

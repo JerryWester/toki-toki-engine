@@ -211,7 +211,7 @@ fn options(kind: Kind, subtitle: &'static str) -> Options {
         palette: None,
         search: None,
         demonstration: None,
-        details: None,
+        soul: None,
         teams: None,
         online: None,
     }
@@ -220,7 +220,7 @@ fn options(kind: Kind, subtitle: &'static str) -> Options {
 fn row(label: &str, is_on: bool) -> Row {
     Row {
         label: label.to_owned(),
-        skill: None,
+        icon: None,
         value: Value::None,
         is_on,
     }

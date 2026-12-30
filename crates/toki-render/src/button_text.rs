@@ -172,6 +172,23 @@ pub(crate) fn skill_picture(skill: SkillType) -> u16 {
     }
 }
 
+/// The game's sign for Super Souls.
+pub(crate) const SOUL_PICTURE: u16 = FONT + 108;
+/// Six stars. They are in no `.iggytex`, but in the newer textures of the same
+/// font ([`SIX_STARS_TEXTURE`]).
+pub(crate) const SIX_STARS: u16 = FONT + 256;
+/// Their place in `sysfont01_ab.iggyted`.
+pub(crate) const SIX_STARS_TEXTURE: usize = 82;
+
+/// The picture of how rare something is.
+pub(crate) fn star_picture(stars: u16) -> Option<u16> {
+    match stars {
+        1..=5 => Some(FONT + 24 - stars),
+        6 => Some(SIX_STARS),
+        _ => None,
+    }
+}
+
 /// The numbers of the pictures that are in the font, and their textures there.
 pub(crate) fn font_pictures() -> impl Iterator<Item = (u16, usize)> {
     let sticks = [
@@ -194,6 +211,8 @@ pub(crate) fn font_pictures() -> impl Iterator<Item = (u16, usize)> {
     ];
     let buttons = PAD.iter().map(|&(_, _, number, _)| number);
     let numbers = buttons.chain(sticks).chain(skills.map(skill_picture));
+    let numbers = numbers.chain((1..=5).filter_map(star_picture));
+    let numbers = numbers.chain([SOUL_PICTURE]);
     numbers.map(|number| (number, usize::from(number - FONT)))
 }
 
@@ -409,6 +428,15 @@ mod tests {
     /// Their textures are their places in the font.
     fn pictures() -> Buttons {
         Buttons::of(font_pictures().map(|(number, texture)| (number, (texture, [32.0; 2]))))
+    }
+
+    #[test]
+    fn stars_have_pictures() {
+        let known: Vec<_> = font_pictures().map(|(number, _)| number).collect();
+        assert!((1..=5).all(|stars| known.contains(&star_picture(stars).unwrap())));
+        assert_eq!(star_picture(6), Some(SIX_STARS));
+        assert_eq!((star_picture(0), star_picture(7)), (None, None));
+        assert!(!known.contains(&SIX_STARS));
     }
 
     #[test]
