@@ -41,6 +41,7 @@ pub mod mob_state;
 pub mod mob_stats;
 pub mod pad;
 pub mod pose;
+pub mod quest;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
@@ -87,6 +88,7 @@ pub use mob_state::{Homebrew, MobShareState, MobStateId};
 pub use mob_stats::{HEALTH_SHOWN, MobStats, calc_damage};
 pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
+pub use quest::{Presence, Quest, QuestPlan};
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
 pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
@@ -161,6 +163,8 @@ pub struct BattleWorld {
     pub training: Option<Training>,
     /// What comes before and after the fight, if anything does.
     pub demo: Option<Demo>,
+    /// The quest that this battle is.
+    pub quest: Option<Box<Quest>>,
 }
 
 impl BattleWorld {
@@ -210,6 +214,7 @@ impl BattleWorld {
             clash_pause: 0,
             training: None,
             demo: None,
+            quest: None,
         }
     }
 
@@ -329,6 +334,7 @@ impl BattleWorld {
             self.shot_sounds.clear();
             return;
         }
+        let has_controls = self.update_quest() && has_controls;
         let inputs = if has_controls { inputs } else { &[] };
         self.tick += 1;
         let trained;
@@ -382,6 +388,10 @@ impl BattleWorld {
         let stances = self.begin_clashes();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
+            if fighter.is_away() {
+                from_positions.push(fighter.position);
+                continue;
+            }
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.is_played |= input.is_touched() && fighter.ai.is_none();
             fighter.tick_buffs();
@@ -422,6 +432,7 @@ impl BattleWorld {
         self.help_up();
         self.update_lock_on(inputs);
         self.watch_for_ko();
+        self.watch_quest();
     }
 
     /// What a fighter that aims at `index` knows of it.
@@ -487,6 +498,7 @@ impl Checksum for BattleWorld {
             clash_pause,
             training,
             demo,
+            quest,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -507,6 +519,9 @@ impl Checksum for BattleWorld {
         }
         if let Some(demo) = demo {
             demo.checksum(h);
+        }
+        if let Some(quest) = quest {
+            quest.checksum(h);
         }
     }
 }

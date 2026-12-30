@@ -40,7 +40,7 @@ use crate::targeting::TargetWatch;
 use crate::taunt::Taunts;
 use crate::terrain::Terrain;
 use crate::training::Perks;
-use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
+use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT, Presence};
 use toki_formats::bcm::BcmEntry;
 use toki_formats::body_shape::BodyShape;
 
@@ -224,6 +224,8 @@ pub struct Fighter {
     pub ai: Option<Box<BattleAi>>,
     /// What that means for its commands.
     pub(crate) ai_control: Option<AiControl>,
+    /// Whether it takes part, which only quests change.
+    pub presence: Presence,
 }
 
 /// What `Mob::IsAirborne(entry)` (0x1400cf600) knows before it looks at the
@@ -648,6 +650,7 @@ impl Fighter {
             ai_data: None,
             ai: None,
             ai_control: None,
+            presence: Presence::Here,
         }
     }
 
@@ -1261,6 +1264,7 @@ impl Checksum for Fighter {
             form_charas: _, // static data
             ai,
             ai_control,
+            presence,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -1364,6 +1368,9 @@ impl Checksum for Fighter {
         if let Some(ai) = ai {
             ai.checksum(h);
             ai_control.checksum(h);
+        }
+        if *presence != Presence::Here {
+            presence.checksum(h);
         }
         shooting.checksum(h);
         aim.checksum(h);

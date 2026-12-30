@@ -51,7 +51,7 @@ fn capsule_separation(
     from_a: Vec3,
     from_b: Vec3,
 ) -> Option<(Vec3, Vec3)> {
-    if !a.chara_collision || !b.chara_collision {
+    if !a.chara_collision || !b.chara_collision || a.is_away() || b.is_away() {
         return None;
     }
 

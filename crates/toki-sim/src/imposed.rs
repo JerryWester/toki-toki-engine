@@ -219,7 +219,7 @@ impl BattleWorld {
                     target::OTHERS | target::EVERYONE => i != from,
                     _ => Some(i) == opponent,
                 };
-                if is_meant {
+                if is_meant && !other.is_away() {
                     other.impose(from, &soul, index);
                 }
             }

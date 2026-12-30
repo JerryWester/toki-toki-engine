@@ -224,6 +224,8 @@ pub struct Cast {
     pub side: i32,
     /// Key in [`QuestTable::characters`].
     pub character: i32,
+    /// Seconds that it lies there once beaten.
+    pub leaves_after: i32,
 }
 
 pub fn parse_casts(d: &[u8]) -> Result<Vec<Cast>> {
@@ -236,6 +238,7 @@ pub fn parse_casts(d: &[u8]) -> Result<Vec<Cast>> {
             kind: i32_at(d, at + 0x18)?,
             side: i32_at(d, at + 0x1C)?,
             character: i32_at(d, at + 0x20)?,
+            leaves_after: i32_at(d, at + 0x28)?,
         })
     };
     table(d, 0x08, 0x4C)?.map(cast).collect()
@@ -316,7 +319,8 @@ pub struct Event {
     pub actions: Vec<Command>,
 }
 
-/// `.qed`: the events of each state. A script starts in state 0.
+/// `.qed`: the events of each state, in the order in which the game asks
+/// them. A script starts in state 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Script {
     pub states: BTreeMap<i16, Vec<Event>>,
@@ -347,7 +351,7 @@ impl Script {
         ends.push(d.len());
         ends.sort_unstable();
 
-        let mut events: BTreeMap<(i16, i16), Event> = BTreeMap::new();
+        let mut script = Self::default();
         for (is_action, at, start) in commands {
             let id = i16_at(d, at + 2)?;
             // Not used.
@@ -360,8 +364,16 @@ impl Script {
             let end = end.min(start + MOST_ARGS);
             let args = (start..).step_by(4).take_while(|at| at + 4 <= end);
             let args = args.map(|at| u32_at(d, at)).collect::<Result<_>>()?;
-            let event = events.entry((i16_at(d, at + 4)?, id)).or_default();
-            event.id = id;
+            let events = script.states.entry(i16_at(d, at + 4)?).or_default();
+            let place = events.iter().position(|e| e.id == id);
+            let place = place.unwrap_or_else(|| {
+                events.push(Event {
+                    id,
+                    ..Default::default()
+                });
+                events.len() - 1
+            });
+            let event = &mut events[place];
             let command = Command {
                 kind: i16_at(d, at)?,
                 args: Args(args),
@@ -371,10 +383,6 @@ impl Script {
             } else {
                 event.conditions.push(command);
             }
-        }
-        let mut script = Self::default();
-        for ((state, _), event) in events {
-            script.states.entry(state).or_default().push(event);
         }
         Ok(script)
     }
@@ -475,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn scripts_are_sorted_by_state_and_event() {
+    fn scripts_are_split_by_state_and_event() {
         let d = script(
             &[
                 (3, 1, 0, &[4, 1]),
@@ -491,8 +499,8 @@ mod tests {
         );
         let script = Script::parse(&d).unwrap();
         let ids = |state: i16| -> Vec<i16> { script.states[&state].iter().map(|e| e.id).collect() };
-        assert_eq!((ids(0), ids(2)), (vec![0, 1], vec![0]));
-        let beaten = &script.states[&0][1].conditions[0];
+        assert_eq!((ids(0), ids(2)), (vec![1, 0], vec![0]));
+        let beaten = &script.states[&0][0].conditions[0];
         assert_eq!(
             (beaten.kind, beaten.args.int(0), beaten.args.int(1)),
             (3, 4, 1)
@@ -566,7 +574,7 @@ mod tests {
     fn casts_and_places() {
         let mut d = b"#QML".to_vec();
         ints(&mut d, 0x08, &[1, 0x10]);
-        ints(&mut d, 0x10, &[6, -1, 0, 0, 24, 0, 2, 2, 155]);
+        ints(&mut d, 0x10, &[6, -1, 0, 0, 24, 0, 2, 2, 155, 9999, 5]);
         put(&mut d, 0x10 + 0x4B, &[0]);
         let casts = parse_casts(&d).unwrap();
         let piccolo = &casts[0];
