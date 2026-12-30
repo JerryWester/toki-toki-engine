@@ -36,6 +36,8 @@ cpal = { version = "0.18", features = ["wasm-bindgen"] }
 winresource = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Only its text; pictures would need more crates.
+arboard = { version = "3.7", default-features = false }
 env_logger.workspace = true
 # The local time of day, which std doesn't have.
 jiff = "1"
