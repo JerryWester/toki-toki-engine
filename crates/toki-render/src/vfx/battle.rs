@@ -208,12 +208,25 @@ fn aura_change(old: Option<ShownAura>, new: Option<ShownAura>) -> [Vec<(u32, usi
     [stops, starts]
 }
 
+/// The effects of an aura that come and go with the body of the fighter.
+fn aura_parts(aura: ShownAura) -> [(u32, usize); 2] {
+    use aura_type::*;
+    let ShownAura { is_boost, preset } = aura;
+    if is_boost {
+        [(preset, BOOST_START), (preset, BOOST_LOOP)]
+    } else {
+        [(preset, HENSHIN_START), (preset, KIAI_CHARGE)]
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WatchedFighter {
     action_id: i32,
     last_frame: i32,
     /// The aura that is on (the class at `Mob +0xa00`).
     aura: Option<ShownAura>,
+    /// It is hidden with the body (the reverse of `+0x1c` there).
+    aura_unseen: bool,
     /// The effect of the current charge has been shown (`MobCharge::m_isEffectDue30`).
     charge_shown: bool,
     /// The effect of a held ki blast button is on (`Mob +0x1a50`).
@@ -271,6 +284,7 @@ impl Default for WatchedFighter {
             action_id: -1,
             last_frame: -1,
             aura: None,
+            aura_unseen: false,
             charge_shown: false,
             hold_effect_on: false,
             buff_effect: None,
@@ -1036,6 +1050,9 @@ impl BattleVfxObserver {
     }
 
     /// Starts and ends the auras of boosts and transformations.
+    ///
+    /// While the body is hidden, as in Dragon Fist, its aura goes on without being seen, and so
+    /// does what starts meanwhile (0x140102dd0, 0x140103f80).
     fn observe_aura(
         &mut self,
         fighter: &Fighter,
@@ -1047,17 +1064,29 @@ impl BattleVfxObserver {
         let watched = self.watched.entry(fighter.id).or_default();
         let aura = aura_of(fighter, own);
         let old = std::mem::replace(&mut watched.aura, aura);
-        if old == aura {
+        let unseen = fighter.mob_action.is_hidden() || fighter.statuses.is_candy();
+        let was_unseen = std::mem::replace(&mut watched.aura_unseen, unseen);
+        if old == aura && !unseen && !was_unseen {
             return;
         }
-        let glow = aura.filter(|a| !a.is_boost);
-        match glow.and_then(|a| aura_screen_effect(a.preset)) {
-            Some(id) => self.screen.play_aura(id, fighter.id),
-            None => self.screen.stop_aura(fighter.id),
+        if old != aura {
+            let glow = aura.filter(|a| !a.is_boost);
+            match glow.and_then(|a| aura_screen_effect(a.preset)) {
+                Some(id) => self.screen.play_aura(id, fighter.id),
+                None => self.screen.stop_aura(fighter.id),
+            }
         }
         let Some(aur) = &self.aur else { return };
         let effect = |(preset, kind)| aur.aura(preset)?.effect_id(kind);
-        let [stops, starts] = aura_change(old, aura);
+        let [stops, starts] = if old == aura {
+            Default::default()
+        } else {
+            aura_change(old, aura)
+        };
+        let mut hiding = aura.map_or(Vec::new(), |a| aura_parts(a).to_vec());
+        if unseen {
+            hiding.extend(&starts);
+        }
         for effect_id in stops.into_iter().filter_map(effect) {
             vfx.stop_effect(fighter.id, Some((0, 1)), Some(effect_id), -1);
         }
@@ -1077,6 +1106,9 @@ impl BattleVfxObserver {
                 owners,
                 camera,
             );
+        }
+        for effect_id in hiding.into_iter().filter_map(effect) {
+            vfx.set_effect_unseen(fighter.id, (0, 1), effect_id, unseen);
         }
     }
 

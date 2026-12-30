@@ -789,6 +789,38 @@ impl VfxSystem {
         }
     }
 
+    /// `Manager::SetFlag4` and `ClearFlag4`: hides an effect of a fighter or shows it again.
+    /// Its time goes on meanwhile.
+    pub fn set_effect_unseen(
+        &mut self,
+        owner_id: u32,
+        package_key: (i16, i32),
+        effect_id: u32,
+        unseen: bool,
+    ) {
+        let wanted = (Some(owner_id), package_key, effect_id);
+        for p in &mut self.particles {
+            if (p.transform.owner_id, p.package_key, p.effect_id) == wanted {
+                p.transform.set_unseen(unseen);
+            }
+        }
+        for t in &mut self.traces {
+            if (t.transform.owner_id, t.package_key, t.effect_id) == wanted {
+                t.transform.set_unseen(unseen);
+            }
+        }
+        for o in &mut self.objects {
+            if (o.transform.owner_id, o.package_key, o.effect_id) == wanted {
+                o.transform.set_unseen(unseen);
+            }
+        }
+        for l in &mut self.lights {
+            if (l.transform.owner_id, l.package_key, l.effect_id) == wanted {
+                l.transform.set_unseen(unseen);
+            }
+        }
+    }
+
     /// `Effect::vf09`: keeps effects from following their owner for some frames.
     pub fn hold_effect(
         &mut self,

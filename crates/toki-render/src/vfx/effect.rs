@@ -206,6 +206,8 @@ pub struct EffectTransform {
     pub alpha: f32,
     pub released: bool,
     pub stopped: bool,
+    /// It goes on without being seen (`Effect::m_flags150 & 4`).
+    unseen: bool,
     first_update: bool,
 }
 
@@ -270,6 +272,7 @@ impl EffectTransform {
             alpha: 1.0,
             released: false,
             stopped: false,
+            unseen: false,
             first_update: true,
             entry,
         };
@@ -316,6 +319,11 @@ impl EffectTransform {
         self.flags_a4 &= !3;
         self.flags_24 &= !flags24::LOOP;
         self.stopped = true;
+    }
+
+    /// `Effect::vf07` and `Effect::vf08`: shows the effect or hides it, while its time goes on.
+    pub fn set_unseen(&mut self, unseen: bool) {
+        self.unseen = unseen;
     }
 
     /// `Effect::vf09`: stops following for some frames.
@@ -594,8 +602,9 @@ impl EffectTransform {
 
     /// A fighter whose body is hidden, as in a step vanish (`Mob +0x74 & 1`), keeps its
     /// effects: `MobVfxOwner::IsVisible` asks for other flags, which cutscene-like moves set.
+    /// Only its aura goes (`BattleVfxObserver::observe_aura`).
     fn update_visibility(&mut self, camera: &VfxCamera) {
-        if self.delay_frames > 0.0 || self.released {
+        if self.delay_frames > 0.0 || self.released || self.unseen {
             self.visible = false;
             return;
         }
@@ -761,6 +770,22 @@ mod tests {
         assert_eq!(fx.update(1.0, Some(&moved), &cam), 0.0);
         assert_eq!(fx.world_matrix.w_axis.x, 1.0);
         assert_eq!(fx.update(1.0, Some(&moved), &cam), 1.0);
+        assert!(fx.visible);
+    }
+
+    #[test]
+    fn an_unseen_effect_goes_on() {
+        let cam = test_camera(Vec3::new(0.0, 1.0, -5.0));
+        let mut entry = spawn_entry(0.0, 0.0, flags24::LOOP);
+        entry.attach_type = attach_type::BONE;
+        entry.flags20 = flags20::FOLLOW_POSITION;
+        let mut fx = attached(entry, &owner(Vec3::ZERO, 0.0));
+        fx.set_unseen(true);
+        assert_eq!(fx.update(1.0, Some(&owner(Vec3::X, 0.0)), &cam), 1.0);
+        assert!(!fx.visible && !fx.stopped);
+        assert_eq!(fx.world_matrix.w_axis.x, 1.0);
+        fx.set_unseen(false);
+        fx.update(1.0, Some(&owner(Vec3::X, 0.0)), &cam);
         assert!(fx.visible);
     }
 
