@@ -43,6 +43,9 @@ impl Lobby {
             let Some(decoded) = MatchSetup::decode(&bytes) else {
                 continue;
             };
+            if (decoded.as_ref()).is_ok_and(|s| s.player >= crate::PLAYERS) {
+                continue;
+            }
             match decoded.and_then(|s| self.ours.check(&s).map(|()| s)) {
                 Ok(setup) => {
                     self.theirs = Some((bytes, setup));

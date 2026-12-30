@@ -26,15 +26,21 @@ pub(crate) mod tag {
     pub const MATCH: u8 = 0x12;
     /// The other player leaves.
     pub const BYE: u8 = 0x13;
+    /// In a room ([`crate::party`]): a guest to the host, the other way
+    /// around, what somebody chose, and why a guest can't stay.
+    pub const GUEST: u8 = 0x14;
+    pub const ROOM: u8 = 0x15;
+    pub const CHOICE: u8 = 0x16;
+    pub const REFUSED: u8 = 0x17;
 }
 
-const STATE_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const STATE_INTERVAL: Duration = Duration::from_millis(100);
 /// Silence after which the other player counts as gone. Entering a battle can
 /// hold a slow computer up for half a minute. Within a match, the session
 /// notices sooner.
-const GONE_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const GONE_AFTER: Duration = Duration::from_secs(60);
 /// Packets that a match has not asked for yet, while it is still loading.
-const MOST_PACKETS: usize = 128;
+pub(crate) const MOST_PACKETS: usize = 128;
 /// No code of a character or a stage is longer.
 const LONGEST_CODE: usize = 16;
 /// Nor is a created character, by far.
@@ -60,7 +66,7 @@ pub struct Chosen {
 }
 
 impl Chosen {
-    fn is_sound(&self) -> bool {
+    pub(crate) fn is_sound(&self) -> bool {
         let created = self.created.as_ref();
         created.is_none_or(|c| c.len() <= LONGEST_CREATED)
             && [&self.character, &self.stage].iter().all(|code| {
@@ -94,17 +100,13 @@ struct State {
     /// Counts the matches of this connection.
     round: u8,
     chosen: Option<Chosen>,
-    /// The player wants to go on to the next match: a rematch, or the first one
-    /// out of a room.
+    /// The player wants a rematch.
     wants_rematch: bool,
-    /// The player's name, if it has been set.
-    name: Option<String>,
 }
 
 impl State {
     fn is_sound(&self) -> bool {
         self.chosen.as_ref().is_none_or(Chosen::is_sound)
-            && self.name.as_deref().is_none_or(toki_matchmaker::is_name)
     }
 }
 
@@ -341,7 +343,7 @@ impl Connection {
         shared.has_agreed = true;
         let from_server = self.seed.filter(|_| ours.round == 0);
         let seed = from_server
-            .unwrap_or_else(|| crate::setup::agreed_seed(chosen.each_ref().map(|c| c.seed_share)));
+            .unwrap_or_else(|| crate::setup::agreed_seed(&chosen.each_ref().map(|c| c.seed_share)));
         Some(Agreed {
             stage_of: (seed & 1) as usize,
             chosen,
@@ -364,35 +366,6 @@ impl Connection {
         shared.send_state();
     }
 
-    /// Tells the other player who this is. Something that is no name is left
-    /// out.
-    pub fn set_name(&mut self, name: &str) {
-        let shared = &mut *self.shared.borrow_mut();
-        shared.ours.name = toki_matchmaker::is_name(name).then(|| name.to_owned());
-        shared.send_state();
-    }
-
-    pub fn their_name(&self) -> Option<String> {
-        self.shared.borrow().theirs.name.clone()
-    }
-
-    /// Whether this player and the other one want to go on to the next match.
-    pub fn are_ready(&self) -> [bool; 2] {
-        let shared = self.shared.borrow();
-        let (ours, theirs) = (&shared.ours, &shared.theirs);
-        let is_ahead = theirs.round == ours.round.wrapping_add(1);
-        let is_ready = theirs.round == ours.round && theirs.wants_rematch;
-        [ours.wants_rematch, is_ready || is_ahead]
-    }
-
-    /// Like [`Self::ask_for_rematch`], but it can be taken back. That is too
-    /// late if the other player has gone on already.
-    pub fn set_ready(&mut self, is_ready: bool) {
-        let shared = &mut *self.shared.borrow_mut();
-        shared.ours.wants_rematch = is_ready;
-        shared.send_state();
-    }
-
     /// Goes on to the next round if both want it. Says whether it did.
     pub fn begin_rematch(&mut self) -> bool {
         let shared = &mut *self.shared.borrow_mut();
@@ -407,7 +380,6 @@ impl Connection {
             id: ours.id,
             player: ours.player,
             round: next,
-            name: ours.name.clone(),
             ..State::default()
         };
         shared.packets.clear();

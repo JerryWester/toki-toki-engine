@@ -1214,8 +1214,10 @@ impl Renderer {
             // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
             // effects. The scouter's view is from inside the player's head.
             let hidden: Vec<u32> = (world.fighters.iter().enumerate())
-                .filter(|&(i, _)| {
-                    camera.alone.is_some_and(|alone| alone != i) || camera.inside == Some(i)
+                .filter(|&(i, f)| {
+                    f.is_removed
+                        || camera.alone.is_some_and(|alone| alone != i)
+                        || camera.inside == Some(i)
                 })
                 .map(|(_, f)| f.id)
                 .collect();

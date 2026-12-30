@@ -30,7 +30,11 @@
 mod connection;
 mod link;
 mod lobby;
+#[cfg(not(target_arch = "wasm32"))]
+mod party;
 pub mod replay;
+#[cfg(not(target_arch = "wasm32"))]
+mod room_session;
 #[cfg(not(target_arch = "wasm32"))]
 mod rooms;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,14 +47,19 @@ mod transport;
 pub use connection::{Agreed, Chosen, Connection, ConnectionTransport, Mismatch};
 pub use lobby::Lobby;
 #[cfg(not(target_arch = "wasm32"))]
+pub use party::{Lineup, Member, Party, PartyState, PartyTransport, Phase, Selected, Stage};
+#[cfg(not(target_arch = "wasm32"))]
+pub use room_session::{RoomLobby, RoomMatch, RoomSession, RoomTransport};
+#[cfg(not(target_arch = "wasm32"))]
 pub use rooms::RoomSearch;
 #[cfg(not(target_arch = "wasm32"))]
-pub use search::{Search, Status, build_number};
+pub use search::{Found, Search, Status, build_number};
 pub use session::{Event, FinalTick, Progress, Session, SessionConfig, SessionError, Stats};
 pub use setup::{Controls, MatchSetup, SetupError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use toki_matchmaker::{
-    Filter, LONGEST_NAME, ListedRoom, ROOMS_PER_PAGE, Room, RoomList, RoomSettings, is_name,
+    Filter, LONGEST_NAME, Leavers, ListedRoom, MOST_PLACES, Pass, ROOMS_PER_PAGE, Refusal, Room,
+    RoomList, RoomSettings, Rules, StageSelection, is_name,
 };
 pub use transport::Transport;
 #[cfg(not(target_arch = "wasm32"))]

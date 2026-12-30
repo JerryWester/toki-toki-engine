@@ -39,7 +39,7 @@ impl Checksum for TargetWatch {
 impl Fighter {
     /// Whether an ally can help it up: it lies there knocked out.
     pub fn needs_help(&self) -> bool {
-        self.stats.ko && !self.gets_up()
+        self.stats.ko && !self.gets_up() && !self.is_removed
     }
 
     /// How full the gauge is that allies fill, up to 1.
@@ -86,7 +86,7 @@ impl BattleWorld {
 
     fn can_target(&self, me: usize, other: usize) -> bool {
         let (own, theirs) = (&self.fighters[me], &self.fighters[other]);
-        if me == other || theirs.statuses.forbids(UNSEEN_BIT) {
+        if me == other || theirs.is_removed || theirs.statuses.forbids(UNSEEN_BIT) {
             return false;
         }
         let is_wanted = if self.is_ally(me, other) {
@@ -169,7 +169,7 @@ impl BattleWorld {
             return;
         };
         let (own, theirs) = (&self.fighters[me], &self.fighters[target]);
-        if theirs.statuses.forbids(UNSEEN_BIT) {
+        if theirs.is_removed || theirs.statuses.forbids(UNSEEN_BIT) {
             self.fighters[me].lock_on = None;
             return;
         }

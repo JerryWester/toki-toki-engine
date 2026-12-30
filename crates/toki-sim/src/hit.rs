@@ -881,7 +881,7 @@ impl BattleWorld {
     fn shot_meets_bodies(&mut self, v: &ShotVolume) {
         for victim in 0..self.fighters.len() {
             let f = &self.fighters[victim];
-            if victim == v.owner || !self.meets_body(v.layer, v.owner, victim) {
+            if victim == v.owner || f.is_removed || !self.meets_body(v.layer, v.owner, victim) {
                 continue;
             }
             let (item, touched, invincible) = match v.kind {

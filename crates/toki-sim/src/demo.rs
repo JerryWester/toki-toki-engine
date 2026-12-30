@@ -337,6 +337,11 @@ impl BattleWorld {
         }
     }
 
+    /// Whether the fight is over, although the battle may go on for a moment.
+    pub(crate) fn is_decided(&self) -> bool {
+        (self.demo.as_ref()).is_some_and(|demo| demo.step > Step::Fight)
+    }
+
     fn last_team_standing(&self) -> Option<Team> {
         let mut standing = self.fighters.iter().filter(|f| !f.stats.ko);
         let team = standing.next()?.team;

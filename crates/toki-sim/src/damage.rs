@@ -936,7 +936,8 @@ impl Fighter {
     /// (`Mob::IgnoresHit`, `0x1400e2e10`).
     pub fn is_invincible(&self) -> bool {
         use MobStateId::{Dead, Dokabaki, Recovery};
-        matches!(self.state.id, Dead | Dokabaki | Recovery)
+        self.is_removed
+            || matches!(self.state.id, Dead | Dokabaki | Recovery)
             || self.damage.invincible_frames > 0.0
             || self.statuses.is_candy()
             || self.armor() == Some(invuln_type::FULL)

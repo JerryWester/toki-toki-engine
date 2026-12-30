@@ -15,8 +15,9 @@ mod server;
 pub mod socket;
 
 pub use message::{
-    Filter, Find, LONGEST_NAME, ListedRoom, MAX_PACKET, Matched, PROTOCOL, ROOMS_PER_PAGE, Room,
-    RoomList, RoomSettings, ToClient, ToServer, Tried, is_name,
+    Filter, Find, LONGEST_NAME, Leavers, ListedRoom, MAX_PACKET, MOST_PLACES, Matched, PROTOCOL,
+    Pass, ROOMS_PER_PAGE, Refusal, Room, RoomList, RoomSettings, Rules, StageSelection, ToClient,
+    ToServer, Tried, is_name,
 };
 pub use serve::serve;
 pub use server::Server;

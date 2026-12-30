@@ -27,15 +27,14 @@ pub enum ToServer {
     /// The player gave up.
     Cancel { ticket: u128, cookie: u64 },
     /// Like [`Self::Find`], but the player opens a room and waits in it for
-    /// whoever comes.
+    /// whoever comes. Also says how it stands there now.
     Host { find: Find, room: Room },
     /// Like [`Self::Find`], but only the host of this room will do.
     Join {
         find: Find,
         /// [`ListedRoom::id`].
         room: u64,
-        /// [`Room::key`].
-        key: u64,
+        pass: Pass,
     },
     /// Which rooms there are.
     List {
@@ -47,44 +46,172 @@ pub enum ToServer {
     },
 }
 
-/// A room that a player opens. The server only passes the numbers on.
+/// Players in one room at most, and teams.
+pub const MOST_PLACES: usize = 6;
+
+/// A room that a player opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
+    /// A random number that only the host knows. It stays the same for as long
+    /// as the room is there, over many searches.
+    pub secret: u128,
     /// The host's name.
     pub name: String,
     pub settings: RoomSettings,
     /// Made of the password. Without it, nobody sees the room or gets in. 0 is
     /// for rooms that are open to all.
     pub key: u64,
+    /// Whoever has this one gets in without the password. 0 if there is none.
+    pub code: u32,
+    /// How many are in it, with the host.
+    pub members: u8,
+    /// Places that anybody can take, and those only for who has the code.
+    pub open: u8,
+    pub reserved: u8,
+    /// A battle is on, so nobody can come in now.
+    pub is_busy: bool,
 }
 
+impl Room {
+    /// Whether this pass is for here.
+    pub(crate) fn takes(&self, pass: Pass) -> bool {
+        self.is_invited(pass) || self.key == pass.key
+    }
+
+    fn is_invited(&self, pass: Pass) -> bool {
+        self.code != 0 && self.code == pass.code
+    }
+
+    /// Whether there is a place for somebody with this pass.
+    pub(crate) fn has_place(&self, pass: Pass) -> bool {
+        self.open > 0 || self.reserved > 0 && self.is_invited(pass)
+    }
+
+    pub(crate) fn is_sound(&self) -> bool {
+        is_name(&self.name) && self.settings.is_sound()
+    }
+}
+
+/// What gets a player into a room.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pass {
+    /// [`Room::key`].
+    pub key: u64,
+    /// [`Room::code`].
+    pub code: u32,
+}
+
+/// Whose choice of a stage counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageSelection {
+    #[default]
+    HostPick,
+    /// That of a player drawn by lot.
+    Random,
+}
+
+/// What becomes of the fighter of a player who leaves during a battle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Leavers {
+    #[default]
+    Remove,
+    /// The computer plays on.
+    Cpu,
+}
+
+/// What the host set for everybody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSettings {
-    /// What is fought. There is only 1 vs 1 so far, which is 0.
-    pub rules: u8,
+    /// Fighters in each team. After the last team come zeros.
+    pub teams: [u8; MOST_PLACES],
     /// Whom the host would like to meet.
     pub policy: u8,
-    /// Whether settings that the game does not have are allowed.
-    pub is_homebrew: bool,
+    pub stage: StageSelection,
+    /// Whether created characters may have what the game does not allow.
+    pub is_unrestricted: bool,
+    pub leavers: Leavers,
+    /// Places that are kept for those with the code.
+    pub reserved: u8,
+}
+
+impl Default for RoomSettings {
+    fn default() -> Self {
+        Self {
+            teams: [1, 1, 0, 0, 0, 0],
+            policy: 0,
+            stage: StageSelection::default(),
+            is_unrestricted: false,
+            leavers: Leavers::default(),
+            reserved: 0,
+        }
+    }
+}
+
+impl RoomSettings {
+    pub fn places(&self) -> usize {
+        self.teams.iter().map(|&size| usize::from(size)).sum()
+    }
+
+    /// The sizes of the teams that there are.
+    pub fn sizes(&self) -> impl Iterator<Item = usize> {
+        let teams = self.teams.into_iter().map(usize::from);
+        teams.take_while(|&size| size > 0)
+    }
+
+    pub fn is_sound(&self) -> bool {
+        self.sizes().count() >= 2
+            && self.sizes().sum::<usize>() == self.places()
+            && self.places() <= MOST_PLACES
+            && usize::from(self.reserved) < self.places()
+    }
+
+    pub fn rules(&self) -> Rules {
+        let sizes: Vec<_> = self.sizes().collect();
+        match sizes[..] {
+            [1, 1] => Rules::Single,
+            [2, 2] => Rules::Double,
+            [3, 3] => Rules::Triple,
+            _ => Rules::Custom,
+        }
+    }
+}
+
+/// The game's kinds of battles, by the size of both teams, and all others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rules {
+    Single,
+    Double,
+    Triple,
+    Custom,
+}
+
+impl Rules {
+    pub const ALL: [Self; 4] = [Self::Single, Self::Double, Self::Triple, Self::Custom];
 }
 
 /// Which rooms to list. `None` stands for all.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
-    pub rules: Option<u8>,
+    pub rules: Option<Rules>,
     pub policy: Option<u8>,
-    pub is_homebrew: Option<bool>,
-    /// [`Room::key`].
-    pub key: u64,
+    pub is_unrestricted: Option<bool>,
+    /// With a code, only the room that has it is listed, whatever the rest
+    /// says.
+    pub pass: Pass,
 }
 
 impl Filter {
-    pub fn fits(&self, room: &Room) -> bool {
+    pub(crate) fn fits(&self, room: &Room) -> bool {
+        if self.pass.code != 0 {
+            return room.is_invited(self.pass);
+        }
         let settings = &room.settings;
-        self.key == room.key
-            && self.rules.is_none_or(|rules| rules == settings.rules)
+        room.takes(self.pass)
+            && room.has_place(self.pass)
+            && !room.is_busy
+            && self.rules.is_none_or(|rules| rules == settings.rules())
             && self.policy.is_none_or(|policy| policy == settings.policy)
-            && (self.is_homebrew).is_none_or(|wanted| wanted == settings.is_homebrew)
+            && (self.is_unrestricted).is_none_or(|wanted| wanted == settings.is_unrestricted)
     }
 }
 
@@ -139,11 +266,18 @@ pub enum ToClient {
     },
     Matched(Matched),
     Rooms(RoomList),
-    /// The room that the player wants to join does not take anybody.
-    NoRoom {
-        /// Somebody else just got in. Otherwise the room is gone.
-        is_full: bool,
-    },
+    /// The room that the player wants to join does not take them.
+    NoRoom(Refusal),
+}
+
+/// Why a player can't come into a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// There is no such room any more.
+    Gone,
+    Full,
+    /// A battle is on.
+    Busy,
 }
 
 /// An open room, as others see it.
@@ -152,9 +286,8 @@ pub struct ListedRoom {
     pub id: u64,
     pub name: String,
     pub settings: RoomSettings,
-    /// Who is in it, and how many there can be.
+    /// How many are in it. [`RoomSettings::places`] says how many there can be.
     pub members: u8,
-    pub places: u8,
 }
 
 /// Some of the rooms that fit, the oldest first.
@@ -275,7 +408,6 @@ mod tests {
             name: "\u{1f409}".repeat(LONGEST_NAME),
             settings: RoomSettings::default(),
             members: 1,
-            places: 2,
         };
         assert!(is_name(&room.name));
         let rooms = ToClient::Rooms(RoomList {
@@ -302,8 +434,30 @@ mod tests {
             only_other_builds: true,
         };
         assert_eq!(waiting.encode()[6..], [2, 0, 0, 0, 1]);
-        let gone = ToClient::NoRoom { is_full: false };
-        assert_eq!(gone.encode()[6..], [5, 0, 0, 0, 0]);
+        let gone = ToClient::NoRoom(Refusal::Gone);
+        assert_eq!(gone.encode()[6..], [5, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_room_has_two_teams_and_a_place_for_everybody() {
+        let with = |teams, reserved| RoomSettings {
+            teams,
+            reserved,
+            ..RoomSettings::default()
+        };
+        assert!(RoomSettings::default().is_sound());
+        assert!(with([1, 2, 3, 0, 0, 0], 5).is_sound());
+        assert_eq!(with([2, 1, 0, 0, 0, 0], 0).rules(), Rules::Custom);
+        assert_eq!(with([3, 3, 0, 0, 0, 0], 0).rules(), Rules::Triple);
+        for (teams, reserved) in [
+            ([2, 0, 0, 0, 0, 0], 0),
+            ([1, 0, 1, 0, 0, 0], 0),
+            ([4, 3, 0, 0, 0, 0], 0),
+            ([255; 6], 0),
+            ([1, 1, 0, 0, 0, 0], 2),
+        ] {
+            assert!(!with(teams, reserved).is_sound(), "{teams:?} {reserved}");
+        }
     }
 
     #[test]

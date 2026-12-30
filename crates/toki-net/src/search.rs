@@ -9,7 +9,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket}
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use toki_matchmaker::{Find, MAX_PACKET, Matched, Room, ToClient, ToServer, Tried, socket};
+use toki_matchmaker::{
+    Find, MAX_PACKET, Matched, Pass, Refusal, Room, ToClient, ToServer, Tried, socket,
+};
 
 use toki_sim::checksum::StateHasher;
 
@@ -61,9 +63,10 @@ pub enum Status {
     BadAddress,
     /// The server is of another version, so it can't work.
     Outdated,
-    /// The room has been closed, or somebody else is in it.
+    /// The room has been closed, has no place left, or is in a battle.
     RoomGone,
     RoomFull,
+    RoomBusy,
     /// The host of the room can't be reached from here.
     HostUnreachable,
 }
@@ -77,6 +80,7 @@ impl Status {
                 | Self::Outdated
                 | Self::RoomGone
                 | Self::RoomFull
+                | Self::RoomBusy
                 | Self::HostUnreachable
         )
     }
@@ -87,8 +91,8 @@ enum Wanted {
     Anyone,
     /// Whoever comes into this player's room.
     Guest(Room),
-    /// The host of the room with this id and key.
-    Host(u64, u64),
+    /// The host of the room with this id.
+    Host(u64, Pass),
 }
 
 /// Stands for everything that has to be the same for two players: this crate's
@@ -210,9 +214,14 @@ impl Search {
         Self::over(server, build, Wanted::Guest(room))
     }
 
-    /// Goes into the room with this id, which is from the list, and key.
-    pub fn join(server: &str, build: u64, room: u64, key: u64) -> std::io::Result<Self> {
-        Self::over(server, build, Wanted::Host(room, key))
+    /// How it stands in the room now.
+    pub(crate) fn set_room(&mut self, room: Room) {
+        self.wanted = Wanted::Guest(room);
+    }
+
+    /// Goes into the room with this id, which is from the list.
+    pub fn join(server: &str, build: u64, room: u64, pass: Pass) -> std::io::Result<Self> {
+        Self::over(server, build, Wanted::Host(room, pass))
     }
 
     fn over(server: &str, build: u64, wanted: Wanted) -> std::io::Result<Self> {
@@ -249,8 +258,8 @@ impl Search {
         self.status
     }
 
-    /// Call every frame, until it returns the connection to an opponent.
-    pub fn update(&mut self) -> Option<Connection> {
+    /// Call every frame, until it returns the way to somebody.
+    pub fn update(&mut self) -> Option<Found> {
         if self.contact.note_server() {
             self.status = Status::BadAddress;
         }
@@ -297,11 +306,11 @@ impl Search {
                 find,
                 room: room.clone(),
             },
-            &Wanted::Host(room, key) => ToServer::Join { find, room, key },
+            &Wanted::Host(room, pass) => ToServer::Join { find, room, pass },
         });
     }
 
-    fn receive(&mut self) -> Option<Connection> {
+    fn receive(&mut self) -> Option<Found> {
         let mut buffer = [0; MAX_PACKET];
         for index in 0..self.contact.families.len() {
             while let Some((from, packet)) =
@@ -357,10 +366,11 @@ impl Search {
                 self.status = Status::Connecting;
                 self.punch = Some(Punch::new(matched));
             }
-            ToClient::NoRoom { is_full } => {
-                self.status = match is_full {
-                    true => Status::RoomFull,
-                    false => Status::RoomGone,
+            ToClient::NoRoom(refusal) => {
+                self.status = match refusal {
+                    Refusal::Gone => Status::RoomGone,
+                    Refusal::Full => Status::RoomFull,
+                    Refusal::Busy => Status::RoomBusy,
                 };
             }
             ToClient::Matched(_) | ToClient::Rooms(_) => {}
@@ -368,7 +378,7 @@ impl Search {
     }
 
     /// Goes on trying to reach the opponent.
-    fn connect(&mut self) -> Option<Connection> {
+    fn connect(&mut self) -> Option<Found> {
         let punch = self.punch.as_mut()?;
         let tried = punch.update(&self.contact.families)?;
         log::info!("matchmaking: that did not work out ({tried:?})");
@@ -384,20 +394,35 @@ impl Search {
         None
     }
 
-    fn finish(&self, index: usize, peer: SocketAddr, punch: &Punch) -> Option<Connection> {
+    fn finish(&self, index: usize, peer: SocketAddr, punch: &Punch) -> Option<Found> {
         let socket = self.contact.families[index].socket.try_clone();
         let socket = socket
             .inspect_err(|e| log::error!("matchmaking: {e}"))
             .ok()?;
         log::info!("matchmaking: connected to {peer}");
-        let player = usize::from(punch.matched.player);
-        Some(Connection::found(
+        Some(Found {
             socket,
             peer,
-            player,
-            punch.matched.seed,
-            self.find.build,
-        ))
+            player: usize::from(punch.matched.player),
+            seed: punch.matched.seed,
+            build: self.find.build,
+        })
+    }
+}
+
+/// The way to somebody that works.
+pub struct Found {
+    pub(crate) socket: UdpSocket,
+    pub(crate) peer: SocketAddr,
+    player: usize,
+    seed: u32,
+    build: u64,
+}
+
+impl Found {
+    /// The connection for a quick match.
+    pub fn connect(self) -> Connection {
+        Connection::found(self.socket, self.peer, self.player, self.seed, self.build)
     }
 }
 
@@ -505,7 +530,7 @@ impl Punch {
         // Player 2 has got the choice and goes on with the connection.
         if let Some(way) = self.picked.map(|i| &self.ways[i])
             && way.address == from
-            && packet.first() == Some(&tag::STATE)
+            && matches!(packet.first(), Some(&(tag::STATE | tag::GUEST)))
         {
             return true;
         }
