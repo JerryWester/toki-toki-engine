@@ -564,6 +564,8 @@ impl Fighter {
         /// wait for it to go on with others.
         const SHOTS_TIME: u16 = 0x10;
         const SHOT_TIME: u16 = 0x26;
+        /// Lifts the seal of the target (Remote Serious Bomb uses it up).
+        const LIFT_SEAL: u16 = 0x38;
         /// Damage in percent of full health. A negative one cannot knock out.
         const HEALTH_PERCENT: u16 = 0x44;
         /// Gives a percentage of full health back, spread over the item's
@@ -640,6 +642,7 @@ impl Fighter {
                 duration: item.params[4],
                 by_speed: item.params[3] >= 1.0,
             }),
+            LIFT_SEAL if starting => self.lifts_seal = true,
             HEALTH_PERCENT if starting => {
                 let amount = self.max_health * item.params[0] * 0.01;
                 if amount < 0.0 {
@@ -1209,6 +1212,19 @@ mod tests {
         assert!(half_way > 0.51 && half_way < 0.545, "{half_way}");
         assert!((healed(0.5, 20) - 0.55).abs() < 1e-4);
         assert_eq!(healed(0.98, 20), 1.0);
+    }
+
+    #[test]
+    fn a_function_lifts_the_seal_once() {
+        let target = LockTarget::from(Vec3::new(0.0, FIGHTER_HALF_HEIGHT, 10.0));
+        let mut f = attacker(vec![BacTypeItems::Function(vec![function(
+            1, 1, 0x38, 0.0,
+        )])]);
+        let lifts = (0..8).filter(|_| {
+            step(&mut f, target);
+            std::mem::take(&mut f.lifts_seal)
+        });
+        assert_eq!(lifts.count(), 1);
     }
 
     #[test]

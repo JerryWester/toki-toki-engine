@@ -833,6 +833,17 @@ impl Fighter {
 }
 
 impl BattleWorld {
+    /// Takes the seal off the targets of the fighters whose action does that
+    /// (BAC function 0x38).
+    pub(crate) fn lift_seals(&mut self) {
+        for i in 0..self.fighters.len() {
+            let lifts = std::mem::take(&mut self.fighters[i].lifts_seal);
+            if lifts && let Some(target) = self.lock_target_of(i) {
+                self.fighters[target].statuses.seal = None;
+            }
+        }
+    }
+
     /// Fighters whose power-up makes them keep their target
     /// (`BadStatusProvocation`, 0x1400616e9): without one they take whoever hit
     /// them last, and the power-up ends with the target (0x14006e008).
@@ -1330,6 +1341,21 @@ mod tests {
         step(&mut w, 0);
         assert!(!victim(&w).statuses.is_candy());
         assert_eq!(victim(&w).state.id, MobStateId::Down);
+    }
+
+    #[test]
+    fn an_action_lifts_the_seal_of_its_target() {
+        let mut w = world(damage_type::NORMAL, status_flags::SEAL, 0.0, 0.0);
+        hit(&mut w, HIT);
+        assert!(victim(&w).statuses.is_sealed());
+        step(&mut w, 0);
+        assert!(w.fighters[0].target_sealed);
+        w.fighters[0].lifts_seal = true;
+        step(&mut w, 0);
+        assert!(!victim(&w).statuses.is_sealed());
+        assert!(!w.fighters[0].lifts_seal);
+        step(&mut w, 0);
+        assert!(!w.fighters[0].target_sealed);
     }
 
     #[test]
