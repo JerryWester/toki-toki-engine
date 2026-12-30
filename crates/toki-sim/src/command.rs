@@ -421,6 +421,10 @@ pub trait CommandMob {
     fn action_frame(&self) -> u32 {
         0
     }
+    /// The same when `Command` looks for commands, before the action moves on.
+    fn command_frame(&self) -> u32 {
+        self.action_frame()
+    }
     /// `MobAction +0x3f0`: action state.
     fn action_state(&self) -> i32 {
         0
@@ -1641,7 +1645,7 @@ impl Command {
             }
         }
 
-        let frame = (mob.action_frame() >> 16) as i16 as i32;
+        let frame = (mob.command_frame() >> 16) as i16 as i32;
         if !mob.check_cancel_flag(8, frame)
             && !ignore_root
             && cancel_mask & 0x781 != 0
@@ -2836,6 +2840,81 @@ mod tests {
             got = got.or(tick(&mut f, press(0)));
         }
         assert_eq!(got, Some(11));
+    }
+
+    /// Commands go by the frame of the last tick, so the frame that opens the
+    /// window plays, and its hit lands, before the next action takes over.
+    #[test]
+    fn the_first_frame_of_the_window_still_plays() {
+        let mut f = fighter(combo_tree());
+        tick(&mut f, press(0));
+        assert_eq!(tick(&mut f, press(btn::LIGHT)), Some(10));
+        while f.mob_action.frame() >> 16 < DEMO_CANCEL_FROM as i32 - 2 {
+            assert_eq!(tick(&mut f, press(0)), None);
+        }
+        assert_eq!(tick(&mut f, press(btn::LIGHT)), None);
+        assert_eq!(tick(&mut f, press(0)), None);
+        assert_eq!(f.mob_action.frame() >> 16, DEMO_CANCEL_FROM as i32);
+        assert_eq!(tick(&mut f, press(0)), Some(11));
+    }
+
+    /// The timed last blow of a Super Saiyan God's combo: the usual one has
+    /// the windows before and after, the strong one (`receiver_type` 8) its own.
+    #[test]
+    fn a_timed_press_gets_the_strong_blow() {
+        use toki_formats::bac::BacTypeItems;
+        const TIMED: std::ops::Range<i32> = 20..28;
+        let heavy = |receiver, bac| Spec {
+            buttons: btn::HEAVY,
+            receiver,
+            bac,
+            ..Default::default()
+        };
+        let tree = bcm(&[
+            Spec {
+                child: Some(1),
+                ..Default::default()
+            },
+            Spec {
+                child: Some(2),
+                ..heavy(1, 20)
+            },
+            Spec {
+                sibling: Some(3),
+                ..heavy(1, 21)
+            },
+            heavy(8, 22),
+        ]);
+        let mut bac = demo_bac();
+        for types in bac.entries.iter_mut().map(|e| &mut e.types) {
+            for t in types {
+                let BacTypeItems::BcmCallback(windows) = t else {
+                    continue;
+                };
+                let end = windows[0].hdr.start_time + windows[0].hdr.duration;
+                let starts = [windows[0].hdr.start_time, 20, 28, end];
+                let mut window = windows[0];
+                windows.clear();
+                for (part, flags) in starts.windows(2).zip([0x100, 0x1004, 0x100]) {
+                    window.hdr.start_time = part[0];
+                    window.hdr.duration = part[1] - part[0];
+                    window.cancel_flags = flags;
+                    windows.push(window);
+                }
+            }
+        }
+        for pressed in 13..36 {
+            let mut f = fighter(tree.clone());
+            f.set_bac(Arc::new(BacSet::with_chara(bac.clone())));
+            tick(&mut f, press(0));
+            assert_eq!(tick(&mut f, press(btn::HEAVY)), Some(20));
+            while f.mob_action.frame() >> 16 < pressed {
+                assert_eq!(tick(&mut f, press(0)), None);
+            }
+            let wanted = if TIMED.contains(&pressed) { 22 } else { 21 };
+            let got = tick(&mut f, press(btn::HEAVY));
+            assert_eq!(got, Some(wanted), "pressed at frame {pressed}");
+        }
     }
 
     #[test]
