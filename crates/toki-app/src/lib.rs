@@ -85,6 +85,7 @@ use toki_audio::mixer::Volumes;
 use toki_audio::plan::BattleBanks;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::avatar::voice_code;
+use toki_formats::body_shape::BodyShape;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
@@ -2126,12 +2127,16 @@ fn slow_motion_from(
 
 /// The size of a character's body, how tall the camera takes it for, and its
 /// reach. What its file does not say stays as `fighter` has it.
-fn default_body(chara: &CharaAsset, fighter: &toki_sim::Fighter) -> (toki_sim::Body, f32, f32) {
+fn default_body(
+    chara: &CharaAsset,
+    fighter: &toki_sim::Fighter,
+    shape: &BodyShape,
+) -> (toki_sim::Body, f32, f32) {
     let or = |value: f32, usual: f32| if value > 0.0 { value } else { usual };
     let body = if chara.body_height > 0.0 && chara.body_radius > 0.0 {
         toki_sim::Body {
-            height: chara.body_height,
-            radius: chara.body_radius,
+            height: chara.body_height * shape.height,
+            radius: chara.body_radius * shape.radius,
         }
     } else {
         fighter.body
@@ -2253,6 +2258,13 @@ struct FighterFiles<'a> {
     power_ups: Option<&'a Arc<PowerUps>>,
 }
 
+impl FighterFiles<'_> {
+    /// See [`stage_loader::CameraFiles::shape`].
+    fn shape(&self, code: &str, created: Option<(i32, u32)>) -> BodyShape {
+        (self.camera).map_or(BodyShape::USUAL, |c| c.shape(code, created))
+    }
+}
+
 /// Makes a fighter this character. Returns its battle camera values, if the
 /// game has some.
 fn set_up_fighter(
@@ -2263,7 +2275,9 @@ fn set_up_fighter(
     let FighterFiles {
         camera, created, ..
     } = files;
-    let own = default_body(chara, fighter);
+    let body = created.map(|c| (c.chara, chara.costume));
+    fighter.shape = files.shape(&chara.code, body);
+    let own = default_body(chara, fighter, &fighter.shape);
     fighter.body = own.0;
     fighter.view_height = own.1;
     fighter.reach = own.2;
@@ -2294,12 +2308,14 @@ fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: Figh
     let forms = chara.form_charas.iter();
     let forms = forms.filter_map(|(stage, form)| {
         let shown = files.camera.and_then(|c| c.form(&form.code, form.costume));
-        let (body, view_height, reach) = default_body(form, fighter);
+        let shape = files.shape(&form.code, None);
+        let (body, view_height, reach) = default_body(form, fighter, &shape);
         let form = FormChara {
             bcm: Arc::new(bcm_set(form)?),
             bac: Arc::new(bac_set(form, files)),
             stats: shown.map(|(.., stats)| stats),
             body,
+            shape,
             view_height,
             reach,
             size_class: shown.map_or(fighter.size_class, |(size, ..)| size),

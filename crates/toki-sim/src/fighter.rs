@@ -41,6 +41,7 @@ use crate::terrain::Terrain;
 use crate::training::Perks;
 use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
 use toki_formats::bcm::BcmEntry;
+use toki_formats::body_shape::BodyShape;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Team {
@@ -55,8 +56,11 @@ pub struct Fighter {
     pub name: Arc<str>,
     pub team: Team,
     pub position: Vec3,
-    /// Size of the collision capsule (`Mob +0x300` / `+0x304`).
+    /// Size of the collision capsule (`Mob +0x300` / `+0x304`), with the
+    /// factors of [`Self::shape`] in it.
     pub body: Body,
+    /// How large its hitboxes and the parts of its body are.
+    pub shape: BodyShape,
     /// `PhysChar` compound Part 0 (`Chara` layer, `0x0E`): fighter-vs-fighter
     /// solid collision. Toggled by `PhysChar::SetFirstPart` (`0x140140210`:
     /// grabs, Dual Ultimates, and BAC type `0x0F` functions `0x48` / `0x49`).
@@ -561,6 +565,7 @@ impl Fighter {
             team,
             position,
             body: Body::default(),
+            shape: BodyShape::USUAL,
             chara_collision: true,
             phys_mass: DEFAULT_PHYS_MASS,
             view_height: 1.0,
@@ -1135,6 +1140,31 @@ impl Checksum for Body {
     }
 }
 
+impl Checksum for BodyShape {
+    fn checksum(&self, h: &mut StateHasher) {
+        let Self {
+            own_hits,
+            skill_hits,
+            shared_hits,
+            head,
+            pelvis,
+            height,
+            radius,
+        } = self;
+        for factor in [
+            own_hits,
+            skill_hits,
+            shared_hits,
+            head,
+            pelvis,
+            height,
+            radius,
+        ] {
+            factor.checksum(h);
+        }
+    }
+}
+
 impl Checksum for Fighter {
     fn checksum(&self, h: &mut StateHasher) {
         let Self {
@@ -1143,6 +1173,7 @@ impl Checksum for Fighter {
             team,
             position,
             body,
+            shape,
             chara_collision,
             phys_mass,
             view_height,
@@ -1220,6 +1251,7 @@ impl Checksum for Fighter {
         team.checksum(h);
         position.checksum(h);
         body.checksum(h);
+        shape.checksum(h);
         chara_collision.checksum(h);
         phys_mass.checksum(h);
         view_height.checksum(h);

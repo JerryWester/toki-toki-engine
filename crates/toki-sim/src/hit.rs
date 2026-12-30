@@ -31,14 +31,13 @@
 //!   intersected directly.
 //! - **The body's own shape** is the collision capsule; the game takes the
 //!   physics body's shapes (`PhysVarChar`).
-//! - **Special bodies.** A few characters have other spheres (`Mob::vf16`),
-//!   and a table scales the spheres of some more. Neither is applied.
+//! - **Special bodies.** Three giants have other spheres (`Mob::vf16`), which
+//!   are not applied. The sizes of `chara_body_shape.cbs` are.
 //!
 //! Projectiles ([`crate::shot`]) bring volumes of their own: one kind hits
 //! fighters and other shots, the other is what attacks and guards meet.
 //!
-//! Not modeled: sensor items, items that need a grabbed victim, and
-//! per-character hitbox scales (0x14085c850).
+//! Not modeled: sensor items and items that need a grabbed victim.
 
 use std::sync::Arc;
 
@@ -49,6 +48,7 @@ use toki_formats::ean::quat_from_euler;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::{Fighter, Team};
+use crate::forms::kind;
 use crate::mob_state::MobStateId;
 use crate::mob_stats::MobStats;
 use crate::pose::SLOT_BASE;
@@ -217,10 +217,24 @@ pub enum HitShape {
 impl HitShape {
     /// `BuildHitShape`: `item` attached at `origin` with the bone's axes
     /// (and scale) in `bone`. `lift` raises the offset along the bone's Y.
+    /// `scale` is that of the fighter's size.
     /// A box turns with the fighter (`body`), not with the bone.
-    fn from_item(item: &BacHitbox, origin: Vec3, bone: Mat3, body: Mat3, lift: f32) -> Self {
-        let p = &item.params;
-        let center = origin + bone * Vec3::new(p[0], p[1] + lift, p[2]);
+    fn from_item(
+        item: &BacHitbox,
+        origin: Vec3,
+        bone: Mat3,
+        body: Mat3,
+        lift: f32,
+        scale: f32,
+    ) -> Self {
+        let mut p = item.params;
+        p[1] += lift;
+        // All but the angles of a box are lengths.
+        let is_box = matches!(item.shape_flags & 0xf, 2 | 5);
+        for length in &mut p[..if is_box { 6 } else { 10 }] {
+            *length *= scale;
+        }
+        let center = origin + bone * Vec3::new(p[0], p[1], p[2]);
         match item.shape_flags & 0xf {
             1 | 4 => Self::Capsule {
                 center,
@@ -497,14 +511,15 @@ fn body_parts(f: &Fighter) -> Vec<BodyPart> {
         radius: f.body.radius,
         priority: 0,
     }];
-    for (slot, offset, radius, priority) in BODY_SPHERES {
+    let factors = [f.shape.pelvis, f.shape.head];
+    for ((slot, offset, radius, priority), factor) in BODY_SPHERES.into_iter().zip(factors) {
         if f.mob_action.slot_transform(slot).is_some() {
             let (at, axes) = f.slot_world(slot);
             let center = at + axes * offset;
             parts.push(BodyPart {
                 a: center,
                 b: center,
-                radius,
+                radius: radius * factor,
                 priority,
             });
         }
@@ -592,6 +607,25 @@ fn pose_state(victim: &Fighter, direction: Vec3, ignore_guard_status: bool) -> u
 }
 
 impl Fighter {
+    /// How large the hitbox `item` is, and the factor of `BuildHitShape` for
+    /// how far it is lifted.
+    fn hit_scale(&self, item: &BacHitbox) -> (f32, f32) {
+        // The table has no row for the body of the Giant Form.
+        let is_giant = self.form().is_some_and(|f| f.kind() == kind::GIANT);
+        if is_giant || matches!(item.shape_flags & 0xf, 3..=5) {
+            return (1.0, 1.0);
+        }
+        let shape = &self.shape;
+        let scale = if self.mob_action.plays_shared_clip() {
+            shape.shared_hits
+        } else if self.mob_action.active_skill_slot() >= 0 {
+            shape.skill_hits
+        } else {
+            shape.own_hits
+        };
+        (scale, 2.0 - shape.shared_hits)
+    }
+
     /// The ground point the body stands on (`b_C_Base`).
     pub fn feet(&self) -> Vec3 {
         self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
@@ -684,17 +718,20 @@ impl BattleWorld {
             let f = &self.fighters[owner];
             let (origin, bone, lift) = if item.bone_index == SLOT_BASE {
                 let (base, _) = self.fighters[body].slot_world(SLOT_BASE);
-                // Undoes the clip's own vertical motion of the base bone.
-                let lift = f
-                    .mob_action
-                    .slot_transform(SLOT_BASE)
-                    .map_or(0.0, |t| -t.pos_vec3().y);
+                // Undoes the clip's own vertical motion of the base bone, but
+                // not for created characters and TG4.
+                let bac = f.mob_action.bac();
+                let lift = (f.mob_action.slot_transform(SLOT_BASE))
+                    .filter(|_| bac.created.is_none() && bac.chara_code != "TG4")
+                    .map_or(0.0, |t| -(t.pos_vec3().y + f.raise()));
                 (base, self.fighters[stands].orientation(), lift)
             } else {
                 let (at, axes) = self.fighters[body].slot_world(item.bone_index);
                 (at, axes, 0.0)
             };
-            let shape = HitShape::from_item(&item, origin, bone, f.orientation(), lift);
+            let (scale, lifted) = f.hit_scale(&item);
+            let lift = lift * lifted;
+            let shape = HitShape::from_item(&item, origin, bone, f.orientation(), lift, scale);
             let layer = item_layer(&item, f.team);
 
             let skill_slot = f.mob_action.active_skill_slot();
@@ -1204,6 +1241,67 @@ pub(crate) mod tests {
         w.fighters[1].position.z = w.fighters[0].position.z + 1.4;
         w.fighters[0].lock_on = None;
         assert!(swing(&mut w, 20).is_empty());
+    }
+
+    /// The shape of demo action 20 with this kind of hitbox, after `edit`.
+    fn shape_of(shape_flags: u8, edit: impl FnOnce(&mut Fighter)) -> HitShape {
+        let set = set_with(|bac| {
+            let hb = hitbox(bac, 20);
+            hb.hdr.start_time = 0;
+            hb.hdr.duration = 10;
+            (hb.shape_flags, hb.bone_index) = (shape_flags, SLOT_BASE);
+            hb.params = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        });
+        let mut w = duel(4.0, set);
+        let f = &mut w.fighters[0];
+        f.position = Vec3::Y * FIGHTER_HALF_HEIGHT;
+        edit(f);
+        f.mob_action.start_action(20);
+        f.mob_action.advance();
+        w.attack_volumes(0)[0].shape
+    }
+
+    #[test]
+    fn hitboxes_have_the_size_of_the_fighter() {
+        let halve = |f: &mut Fighter| f.shape.own_hits = 0.5;
+        // Centre, other measures and radius.
+        let parts = |shape| match shape {
+            HitShape::Capsule {
+                center, a, radius, ..
+            } => (center, a - center, radius),
+            HitShape::Box { center, half, .. } => (center, half, 0.0),
+        };
+        for flags in [0, 1, 2] {
+            let (at, size, radius) = parts(shape_of(flags, |_| ()));
+            let (half_at, half_size, half_radius) = parts(shape_of(flags, halve));
+            assert!(at.length() > 3.0 && half_at.distance(at * 0.5) < 1e-4);
+            assert!(half_size.distance(size * 0.5) < 1e-4);
+            assert_eq!(half_radius, radius * 0.5);
+        }
+        let axes = |shape| match shape {
+            HitShape::Box { axes, .. } => axes,
+            _ => unreachable!(),
+        };
+        assert_eq!(axes(shape_of(2, |_| ())), axes(shape_of(2, halve)));
+        // These kinds do not follow the size.
+        for flags in [3, 4, 5] {
+            assert_eq!(shape_of(flags, halve), shape_of(flags, |_| ()));
+        }
+    }
+
+    #[test]
+    fn the_spheres_of_a_body_have_its_size() {
+        let mut w = duel(4.0, demo_bac_set());
+        let f = &mut w.fighters[0];
+        let usual = body_parts(f);
+        (f.shape.head, f.shape.pelvis) = (2.0, 3.0);
+        let large = body_parts(f);
+        assert!(large.len() > 1 && large[0] == usual[0]);
+        for (part, before) in large.iter().zip(&usual).skip(1) {
+            // Only the head has a priority.
+            let factor = if part.priority > 0 { 2.0 } else { 3.0 };
+            assert_eq!(part.radius, before.radius * factor);
+        }
     }
 
     #[test]

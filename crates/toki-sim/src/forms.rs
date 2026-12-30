@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use toki_formats::bcm::BcmEntry;
+use toki_formats::body_shape::BodyShape;
 use toki_formats::chara_stats::CharaStats;
 use toki_formats::power_up::StatBonus;
 use toki_formats::super_soul::condition;
@@ -81,6 +82,7 @@ pub struct FormChara {
     /// Without any it keeps those of the fighter.
     pub stats: Option<CharaStats>,
     pub body: Body,
+    pub shape: BodyShape,
     /// See the same fields of [`Fighter`].
     pub view_height: f32,
     pub reach: f32,
@@ -94,6 +96,7 @@ pub struct FormChara {
 struct OwnBody {
     base: CharaStats,
     body: Body,
+    shape: BodyShape,
     view_height: f32,
     reach: f32,
     size_class: usize,
@@ -428,6 +431,7 @@ impl Fighter {
         OwnBody {
             base: self.base_stats(),
             body: self.body,
+            shape: self.shape,
             view_height: self.view_height,
             reach: self.reach,
             size_class: self.size_class,
@@ -446,6 +450,7 @@ impl Fighter {
         self.set_own_body(&OwnBody {
             base,
             body: chara.body,
+            shape: chara.shape,
             view_height: chara.view_height,
             reach: chara.reach,
             size_class: chara.size_class,
@@ -457,6 +462,7 @@ impl Fighter {
     fn set_own_body(&mut self, own: &OwnBody) {
         // The feet stay, and so does the place, which is measured from them.
         self.body = own.body;
+        self.shape = own.shape;
         self.view_height = own.view_height;
         self.reach = own.reach;
         self.size_class = own.size_class;
@@ -847,6 +853,10 @@ mod tests {
                 height: 3.0,
                 radius: 1.0,
             },
+            shape: BodyShape {
+                own_hits: 2.0,
+                ..BodyShape::USUAL
+            },
             view_height: 2.5,
             reach: 1.5,
             size_class: 5,
@@ -873,6 +883,7 @@ mod tests {
         assert_eq!(f.form().unwrap().chara(), Some(0));
         assert_eq!((f.body, f.size_class), (forms[0].1.body, 5));
         assert_eq!((f.view_height, f.reach), (2.5, 1.5));
+        assert_eq!(f.shape.own_hits, 2.0);
         assert!(Arc::ptr_eq(f.command.bcm(), &forms[0].1.bcm));
         assert!(Arc::ptr_eq(f.mob_action.bac(), &forms[0].1.bac));
         // Its attack, with the bonus of the form; its own gauges.
@@ -891,6 +902,7 @@ mod tests {
         w.fighters[0].revert_form();
         let f = &w.fighters[0];
         assert_eq!((f.body, f.reach), (before.body, before.reach));
+        assert_eq!(f.shape, before.shape);
         assert_eq!(f.size_class, before.size_class);
         assert_eq!(f.base_stats(), own);
         assert!(Arc::ptr_eq(f.command.bcm(), before.command.bcm()));

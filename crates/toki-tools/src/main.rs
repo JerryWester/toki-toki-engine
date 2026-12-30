@@ -24,7 +24,7 @@
 //! toki-cpk bdm <path.bdm> [entry_id]
 //! toki-cpk statuses
 //! toki-cpk bsa [path.bsa] [entry_id]
-//! toki-cpk hitboxes <CODE>...
+//! toki-cpk hitboxes <CODE>...   (TOKI_BODY=0..11 for a race)
 //! toki-cpk skills [CODE [costume] | NUMBER | named WORD]
 //! toki-cpk holds [WORD [distance]]
 //! toki-cpk souls [NUMBER]
@@ -50,7 +50,8 @@ use toki_formats::ai::{
     COMMON_SECTION,
 };
 use toki_formats::avatar::Race;
-use toki_formats::bcs::Bcs;
+use toki_formats::bcs::{Bcs, BoneScale};
+use toki_formats::body_shape::{BODY_SHAPE_PATH, BodyShape};
 use toki_formats::bsa::BsaFile;
 use toki_formats::camera::{
     CHARA_MODEL_PATH, CHARA_SPEC_PATH, CharaFiles, chara_model_code, chara_model_spec,
@@ -1743,7 +1744,13 @@ fn report_hitboxes(
         banks[0].as_ref().map(|b| b.entries.len()),
         banks[1].as_ref().map(|b| b.entries.len())
     );
-    let rig = Rig::from_esk(&Esk::parse(&cpk.read(&def.esk)?)?);
+    let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
+    let bones = body_of(cpk, code)?.2;
+    let esk = Esk::parse(&cpk.read(&def.esk)?)?;
+    let scales = (bones.iter())
+        .filter_map(|b| Some((esk.find_bone_index(&b.bone)?, b.scale)))
+        .collect::<Vec<_>>();
+    let rig = Rig::with_scales(&esk, &scales);
     for path in [&def.bac, &def.cmn_bac].into_iter().flatten() {
         let bac = BacFile::parse(&cpk.read(path)?)?;
         let mut kinds: BTreeMap<(u8, u16, u16, u8), usize> = BTreeMap::new();
@@ -1783,7 +1790,10 @@ fn report_hitboxes(
         println!("    missing (action, bank, damage id): {missing:?}");
     }
 
-    let mut set = BacSet::default();
+    let mut set = BacSet {
+        created: (100..108).contains(&model.id).then_some(model.id),
+        ..BacSet::default()
+    };
     for (path, slot) in [(&def.bac, slot::CHARA), (&def.cmn_bac, slot::CMN)] {
         if let Some(p) = path {
             set.slots[slot] = Some(BacFile::parse(&cpk.read(p)?)?);
@@ -1819,8 +1829,9 @@ fn report_hitboxes(
         .map(|e| e.index as i32)
         .collect();
     let set = std::sync::Arc::new(set);
-    let model = chara_model_spec(&cpk.read(CHARA_MODEL_PATH)?, code)?.ok_or("no such character")?;
     let (stats, setting) = battle_stats(cpk, model.id)?;
+    let (body, shape, _) = body_of(cpk, code)?;
+    println!("  {body:?} {shape:?}");
     for gap in [1.0, 2.0, 4.0] {
         let mut whiffs = Vec::new();
         let mut damage = Vec::new();
@@ -1830,6 +1841,7 @@ fn report_hitboxes(
             for (i, f) in world.fighters.iter_mut().enumerate() {
                 f.set_bac(std::sync::Arc::clone(&set));
                 f.set_stats(&stats, &setting);
+                (f.body, f.shape) = (body, shape);
                 f.position = glam::Vec3::new(0.0, toki_sim::FIGHTER_HALF_HEIGHT, -gap * i as f32);
                 f.facing = if i == 0 {
                     glam::Vec3::NEG_Z
@@ -2009,6 +2021,27 @@ fn battle_stats(
         .ok_or_else(|| format!("no stats for character {chara}"))?;
     let setting = BattleSetting::parse(&cpk.read(BATTLE_SETTING_PATH)?)?;
     Ok((stats, setting))
+}
+
+/// The size of a character's body, how it scales its hitboxes, and its bones of
+/// another size than usual. TOKI_BODY is
+/// the body of a created character, 0 to 11.
+fn body_of(
+    cpk: &mut CpkReader<BufReader<File>>,
+    code: &str,
+) -> Result<(Body, BodyShape, Vec<BoneScale>), Box<dyn std::error::Error>> {
+    let models = cpk.read(CHARA_MODEL_PATH)?;
+    let model = chara_model_spec(&models, code)?.ok_or("no such character")?;
+    let number = std::env::var("TOKI_BODY").map_or(Ok(0), |body| body.parse::<usize>())?;
+    let is_created = (100..108).contains(&model.id);
+    let shape = BodyShape::find(&cpk.read(BODY_SHAPE_PATH)?, model.id, number as u32)?;
+    let bcs = Bcs::parse(&cpk.read(&CharaFiles::find(&models, code).bcs)?)?;
+    let body = Body {
+        height: bcs.body_height * shape.height,
+        radius: bcs.body_radius * shape.radius,
+    };
+    let bones = bcs.bodies.into_iter().nth(number).filter(|_| is_created);
+    Ok((body, shape, bones.unwrap_or_default()))
 }
 
 /// Prints what every costume of some characters starts a battle with.
@@ -2676,14 +2709,16 @@ fn load_fighter(
             Ok((stats, _)) => stats,
             Err(_) => unlisted_stats(&levels, FIGHTER_LEVEL)?,
         };
+        let shape = BodyShape::find(&cpk.read(BODY_SHAPE_PATH)?, model.id, 0)?;
         let chara = FormChara {
             bcm,
             bac,
             stats: Some(stats),
             body: Body {
-                height: bcs.body_height,
-                radius: bcs.body_radius,
+                height: bcs.body_height * shape.height,
+                radius: bcs.body_radius * shape.radius,
             },
+            shape,
             view_height: bcs.view_height,
             reach: bcs.reach,
             size_class: model.size,
@@ -2967,9 +3002,11 @@ fn report_moves(
     let (stats, setting) = battle_stats(cpk, model.id)?;
     let files = CharaFiles::find(&cpk.read(CHARA_MODEL_PATH)?, code);
     let bcs = Bcs::parse(&cpk.read(&files.bcs)?)?;
+    let (body, shape, _) = body_of(cpk, code)?;
     for f in &mut world.fighters {
         f.set_stats(&stats, &setting);
         f.kin = Some((bcs.race, bcs.gender));
+        (f.body, f.shape) = (body, shape);
     }
 
     // The options the app reads from the environment work here too.
