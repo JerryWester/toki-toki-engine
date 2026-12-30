@@ -1250,7 +1250,14 @@ impl App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if select.take_leave() && self.modes.is_some() {
-                self.open_modes();
+                // Out of a room, the list of rooms comes next.
+                match self.quick.as_mut().filter(|quick| quick.is_room()) {
+                    Some(quick) => {
+                        quick.leave();
+                        self.note_quick_match(Some(quick_match::Event::Lobby));
+                    }
+                    None => self.open_modes(),
+                }
                 return;
             }
         }

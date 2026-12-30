@@ -353,20 +353,20 @@ const ROOM_PLATE: [f32; 2] = [611.0, 583.0];
 const ROOM_TITLE: [f32; 2] = [900.0, 156.0];
 
 /// `SEARCH_LIST.iggy`, which has the plates and the text of the rows. The
-/// window is a little shorter than there, to leave the description free.
+/// window is as high as there.
 const ROOMS: Form = Form {
     window: [room_list::PLACE[0] - 9.9, room_list::PLACE[1] - 10.0, 823.8],
-    height: 540.0,
+    height: 560.0,
     shown: room_list::ROWS,
     plate: [room_list::PLACE[0] + 51.0, 687.0],
     light: 0.0,
     text: room_list::PLACE[0] + 151.0,
-    first: room_list::PLACE[1] + 150.0,
+    first: room_list::PLACE[1] + 161.0,
     value: 0.0,
     scroll: [
         room_list::PLACE[0] + 749.0,
-        room_list::PLACE[1] + 128.0,
-        room_list::PLACE[1] + 470.0,
+        room_list::PLACE[1] + 134.0,
+        room_list::PLACE[1] + 483.0,
     ],
 };
 /// The plate behind the title of that window: its left end, top and width.

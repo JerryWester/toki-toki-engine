@@ -59,10 +59,12 @@ impl SavedSettings {
     }
 
     /// The player's own name.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn player_name(&self) -> Option<&str> {
         self.text(PLAYER_NAME).filter(|name| !name.is_empty())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn text(&self, name: &str) -> Option<&str> {
         let (_, value) = self.0.iter().find(|(n, _)| n == name)?;
         Some(value)

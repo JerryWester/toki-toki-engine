@@ -13,9 +13,18 @@ use crate::options::OnlineRoom;
 /// Rooms on a page (`SubModeInfoArray`), and from one to the next.
 pub const ROWS: usize = 6;
 pub(crate) const STEP: f32 = 59.1;
-/// Where the movie is on the page. In the game, it is at the left edge.
-pub(crate) const PLACE: [f32; 2] = [134.0, 107.0];
-const MOVED: Matrix = [1.0, 0.0, 0.0, 1.0, PLACE[0], PLACE[1]];
+/// Where the list is on the page: beside the title, for the rows are high.
+pub(crate) const PLACE: [f32; 2] = [395.0, 62.0];
+/// The list is this far from the movie's origin.
+const WITHIN: [f32; 2] = [57.0, 136.0];
+const MOVED: Matrix = [
+    1.0,
+    0.0,
+    0.0,
+    1.0,
+    PLACE[0] - WITHIN[0],
+    PLACE[1] - WITHIN[1],
+];
 
 const WINDOW: &str = "search";
 const LIST: &str = "search.setting_nest";
@@ -99,6 +108,8 @@ impl RoomPanel {
             player.stop_on(WINDOW, "wait");
         }
         player.stop_at(LIST, TALL_BUTTONS);
+        // Only marks where the bar goes, which the page draws.
+        player.show(&format!("{LIST}.dummy_scroll"), false);
         player.stop_at(&format!("{LIST}.lr_nest"), TITLE);
         for i in 0..BUTTONS {
             let button = format!("{LIST}.btn{}", i + 1);
