@@ -30,6 +30,7 @@ use crate::mob_stats::{
 use crate::pad::PadLayout;
 use crate::scouter::{self, Scouter};
 use crate::shot::Shooting;
+use crate::skill_seal::SkillSeals;
 use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
@@ -188,6 +189,8 @@ pub struct Fighter {
     pub(crate) imposed: Option<Box<Imposed>>,
     /// Poison and the like, and what a status effect's state counts.
     pub statuses: Statuses,
+    /// Its skills that have to wait before they work again.
+    pub skill_seals: SkillSeals,
     /// Who it forces to target it, and who does that to it.
     pub(crate) taunts: Taunts,
     /// The clash of two blows that it is in.
@@ -259,6 +262,7 @@ pub(crate) struct FighterMobView<'a> {
     is_barred: bool,
     is_swaying: bool,
     awoken_sealed: bool,
+    skill_seals: SkillSeals,
     /// [`crate::BacSet::created`].
     created: Option<i32>,
     forbidden: u32,
@@ -291,6 +295,10 @@ impl FighterMobView<'_> {
 }
 
 impl CommandMob for FighterMobView<'_> {
+    fn is_skill_sealed(&self, slot: i32) -> bool {
+        usize::try_from(slot).is_ok_and(|slot| self.skill_seals.is_sealed(slot))
+    }
+
     /// `Mob::GetControlKind`: 0 a player, 1 a computer.
     fn training(&self) -> i32 {
         i32::from(self.ai_control.is_some())
@@ -511,6 +519,7 @@ impl Fighter {
         self.super_soul = None;
         self.imposed = None;
         self.statuses = Statuses::default();
+        self.skill_seals = SkillSeals::default();
         self.taunts = Taunts::default();
     }
 
@@ -581,6 +590,7 @@ impl Fighter {
             super_soul: None,
             imposed: None,
             statuses: Statuses::default(),
+            skill_seals: SkillSeals::default(),
             taunts: Taunts::default(),
             clash: None,
             form_charas: Arc::default(),
@@ -667,6 +677,7 @@ impl Fighter {
             is_barred: self.is_barred(),
             is_swaying: self.is_swaying(),
             awoken_sealed: self.statuses.is_sealed(),
+            skill_seals: self.skill_seals,
             created: self.mob_action.bac().created,
             forbidden: self.statuses.forbidden(),
             perks: self.perks,
@@ -696,6 +707,20 @@ impl Fighter {
     /// The same for the awoken skill while another skill plays.
     pub fn can_follow_with_awoken(&self) -> bool {
         self.can_cancel_any(0x20_0000) && self.meets_skill_conditions(8)
+    }
+
+    /// `MobStateUtil::IsPlainMove` (0x140120d90): whether it moves, guards or
+    /// lies there, rather than acts or reels from a blow. Besides the states
+    /// there are actions that count.
+    pub(crate) fn is_plain_move(&self) -> bool {
+        let action = self.mob_action.action_id() - self.mob_action.bac().share_base;
+        self.state.id.is_plain_move()
+            || matches!(
+                action,
+                166 | 167 | 185..=187 | 192 | 200 | 201 | 204 | 219 | 264..=268 | 273..=276
+                    | 410 | 411 | 415 | 425 | 430 | 435 | 603 | 604 | 700..=708 | 710 | 711
+                    | 713 | 714 | 716 | 717 | 750..=762
+            )
     }
 
     /// Whether the current action belongs to a skill (`Mob::GetSkillType`).
@@ -730,7 +755,7 @@ impl Fighter {
     /// Whether one of the skill's commands may start in this state, and the
     /// fighter can pay for it.
     pub(crate) fn meets_skill_conditions(&self, slot: usize) -> bool {
-        if self.statuses.forbids(forbidden::skill(slot)) {
+        if self.statuses.forbids(forbidden::skill(slot)) || self.skill_seals.is_sealed(slot) {
             return false;
         }
         let slot = BcmSlot::Skill(slot as u8);
@@ -775,6 +800,7 @@ impl Fighter {
             is_barred: self.is_barred(),
             is_swaying: self.is_swaying(),
             awoken_sealed: self.statuses.is_sealed(),
+            skill_seals: self.skill_seals,
             created: self.mob_action.bac().created,
             forbidden: self.statuses.forbidden(),
             perks: self.perks,
@@ -1129,6 +1155,7 @@ impl Checksum for Fighter {
             super_soul,
             imposed,
             statuses,
+            skill_seals,
             taunts,
             clash,
             ai_data: _,
@@ -1213,6 +1240,9 @@ impl Checksum for Fighter {
         }
         if *statuses != Statuses::default() {
             statuses.checksum(h);
+        }
+        if *skill_seals != SkillSeals::default() {
+            skill_seals.checksum(h);
         }
         if *taunts != Taunts::default() {
             taunts.checksum(h);

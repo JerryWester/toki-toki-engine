@@ -5,6 +5,8 @@
 //! frame with the letters of [`crate::hud_font`]. With the game's art the
 //! numbers sit on the bars of [`crate::gauge`]; without it they stand alone.
 
+use std::ops::Range;
+
 use bytemuck::{Pod, Zeroable};
 use toki_sim::input::{buttons, pad};
 use toki_sim::pad::{Action, Press};
@@ -150,8 +152,8 @@ pub struct HudText {
     pub has_outline: bool,
     /// Longer lines are squeezed to this many pixels of the layout.
     pub max_width: Option<f32>,
-    /// Another colour from this letter of each line on.
-    pub accent: Option<(usize, [f32; 4])>,
+    /// Another colour for these letters of each line.
+    pub accent: Option<(Range<usize>, [f32; 4])>,
 }
 
 pub const WHITE: [f32; 4] = [1.0; 4];
@@ -321,8 +323,8 @@ fn layout(text: &[HudText], width: u32, height: u32, font: &HudFont) -> Vec<Plac
             };
             let squeeze = squeeze(line);
             for (i, c) in line.chars().enumerate() {
-                let color = match block.accent {
-                    Some((from, accent)) if i >= from => accent,
+                let color = match &block.accent {
+                    Some((letters, accent)) if letters.contains(&i) => *accent,
                     _ => block.color,
                 };
                 letters.push(Placed {
@@ -737,9 +739,9 @@ mod tests {
         assert_eq!(start(Align::Right).x, 640.0 - width);
 
         let mut two_colors = place(Align::Left);
-        two_colors.accent = Some((1, [1.0, 1.0, 0.0, 1.0]));
+        two_colors.accent = Some((1..2, [1.0, 1.0, 0.0, 1.0]));
         let colors = layout(&[two_colors], 1280, 720, &font);
         let blues: Vec<f32> = colors.iter().map(|l| l.color[2]).collect();
-        assert_eq!(blues, [1.0, 0.0, 0.0]);
+        assert_eq!(blues, [1.0, 0.0, 1.0]);
     }
 }

@@ -16,6 +16,7 @@ use toki_formats::aur::AurFile;
 use toki_formats::avatar::voice_code;
 use toki_formats::bac::{BacProjectile, BacTypeItems};
 use toki_formats::bcs::Bcs;
+use toki_formats::bpe::BpeFile;
 use toki_formats::camera::{
     CAMERA_PATH, CHARA_MODEL_PATH, CHARA_SPEC_PATH, CameraTable, CharaFiles, camera_ids,
     chara_model_code, chara_model_spec,
@@ -90,6 +91,7 @@ use crate::select::{Details, Roster, SelectNames};
 use crate::sound_loader::{self, voice_language};
 
 const VFX_SPEC_PATH: &str = "data/vfx/vfx_spec.ers";
+const SCREEN_EFFECTS_PATH: &str = "data/pe/cmn.bpe";
 const AURA_SETTING_PATH: &str = "data/system/aura_setting.aur";
 
 /// Who fights when nobody was chosen: Goku and Vegeta.
@@ -131,6 +133,8 @@ pub struct BattleBundle {
     pub vfx_packages: Vec<VfxPackageAsset>,
     /// `data/system/aura_setting.aur`.
     pub aura_setting: Option<AurFile>,
+    /// `data/pe/cmn.bpe`.
+    pub screen_effects: Option<BpeFile>,
     /// Stage VFX ID in `vfx_spec.ers` group `1`, or `-1`.
     pub stage_vfx_id: i32,
     /// `(fighter_id, stage, cms_id, costume, chara_vfx_id)` for each loaded character. Those
@@ -1121,6 +1125,7 @@ pub fn load_battle_from_cpk(
             .then(|| cpk.read(&nav_path).map_err(|e| format!("{nav_path}: {e}")))
             .and_then(parse_nav_mesh);
         let aura_setting = cpk.read(AURA_SETTING_PATH).ok();
+        let screen_effects = cpk.read(SCREEN_EFFECTS_PATH).ok();
         let common_lighting = cpk.read(scouter::FILTER_PATH).ok();
         let bundle = BattleBundle {
             stage,
@@ -1137,6 +1142,7 @@ pub fn load_battle_from_cpk(
             saved_shaders: crate::shader_store::load(),
             vfx_packages: vfx_packages.into_iter().flatten().collect(),
             aura_setting: aura_setting.and_then(|b| AurFile::parse(&b).ok()),
+            screen_effects: screen_effects.and_then(|b| BpeFile::parse(&b).ok()),
             stage_vfx_id: vfx.stage_vfx_id,
             fighter_vfx: vfx.fighters,
             skill_vfx: vfx.skills,
@@ -1650,6 +1656,10 @@ pub async fn load_battle_from_web_file(
         .await
         .ok()
         .and_then(|b| AurFile::parse(&b).ok());
+    let screen_effects = read_web_entry(file, &toc, SCREEN_EFFECTS_PATH)
+        .await
+        .ok()
+        .and_then(|b| BpeFile::parse(&b).ok());
     let common_lighting = read_web_entry(file, &toc, scouter::FILTER_PATH)
         .await
         .ok()
@@ -1708,6 +1718,7 @@ pub async fn load_battle_from_web_file(
         saved_shaders: crate::shader_store::load().await,
         vfx_packages,
         aura_setting,
+        screen_effects,
         stage_vfx_id: vfx.stage_vfx_id,
         fighter_vfx: vfx.fighters,
         skill_vfx: vfx.skills,
