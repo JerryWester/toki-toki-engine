@@ -233,6 +233,7 @@ impl ModeMenu {
     fn options(&self) -> Options {
         let row = |line: &Line| Row {
             label: line.label.to_owned(),
+            skill: None,
             value: self.value(line.action),
             is_on: true,
         };

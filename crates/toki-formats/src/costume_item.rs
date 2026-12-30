@@ -12,6 +12,7 @@ use crate::excac::{Character, Preset, QqBang};
 use crate::msg::MsgFile;
 use crate::owned_dlc::OwnedDlc;
 use crate::power_up::{StatBonus, item_bonus};
+use crate::skill::SkillCost;
 
 /// Clothes for the upper body, lower body, hands and feet, and accessories.
 pub const PATHS: [&str; 5] = [
@@ -73,6 +74,9 @@ pub struct ItemHead {
     pub key: u16,
     /// Bits as in [`Race::item_bit`].
     pub races: u32,
+    /// Of a skill: the ki or stamina that the menus show for it. That is what
+    /// its commands ask for, but for a few skills.
+    pub cost: Option<SkillCost>,
 }
 
 pub const SKILL_ITEM_PATH: &str = "data/system/item/skill_item.idb";
@@ -87,6 +91,11 @@ impl ItemHead {
                 kind: u16_at(idb, o + 0x0C)?,
                 key: u16_at(idb, o + 0x0E)?,
                 races: u32_at(idb, o + 0x20)?,
+                cost: match [f32_at(idb, o + 0xB4)?, f32_at(idb, o + 0xBC)?] {
+                    [ki, _] if ki > 0.0 => Some(SkillCost::Ki(ki as u32)),
+                    [_, stamina] if stamina > 0.0 => Some(SkillCost::Stamina(stamina as u32)),
+                    _ => None,
+                },
             })
         };
         super_soul_starts(idb)?.map(head).collect()
@@ -209,6 +218,22 @@ pub fn qq_bang_rates(vbg: &[u8], bang: QqBang) -> Result<StatRates> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skill_says_what_it_uses() {
+        let cost = |ki: f32, stamina: f32| {
+            let mut idb = vec![0; 0x10 + 0x310];
+            idb[..4].copy_from_slice(b"#IDB");
+            idb[8] = 1;
+            idb[12] = 0x10;
+            idb[0xC4..0xC8].copy_from_slice(&ki.to_le_bytes());
+            idb[0xCC..0xD0].copy_from_slice(&stamina.to_le_bytes());
+            ItemHead::parse_all(&idb).unwrap()[0].cost
+        };
+        assert_eq!(cost(300.0, 0.0), Some(SkillCost::Ki(300)));
+        assert_eq!(cost(0.0, 200.0), Some(SkillCost::Stamina(200)));
+        assert_eq!(cost(0.0, 0.0), None);
+    }
 
     #[test]
     fn reads_an_item() {

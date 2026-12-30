@@ -567,6 +567,7 @@ impl OptionsMenu {
     fn rows(&self, settings: &Settings) -> Vec<Row> {
         let row = |label: &str, value| Row {
             label: label.to_owned(),
+            skill: None,
             value,
             is_on: true,
         };

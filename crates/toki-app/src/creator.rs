@@ -17,7 +17,7 @@ use toki_formats::costume_item::ACCESSORIES;
 use toki_formats::excac::{
     Character, MAX_POINTS, PRESET_COUNT, Preset, QqBang, code_of_color, color_of_code,
 };
-use toki_formats::skill::AWOKEN_SLOT;
+use toki_formats::skill::{AWOKEN_SLOT, SkillFacts};
 use toki_render::color_mix::{HSV_ENDS, hsv_of_rgb, rgb_of_hsv};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{
@@ -135,6 +135,7 @@ struct Pick {
     value: i32,
     label: String,
     info: String,
+    skill: Option<SkillFacts>,
 }
 
 impl Pick {
@@ -143,6 +144,7 @@ impl Pick {
             value,
             label: label.into(),
             info: String::new(),
+            skill: None,
         }
     }
 }
@@ -155,6 +157,7 @@ fn with_nothing(entries: impl IntoIterator<Item = Entry>) -> Vec<Pick> {
         value: entry.id,
         label: entry.name,
         info: entry.info,
+        skill: entry.skill,
     });
     std::iter::once(Pick::new(NONE, NOTHING))
         .chain(entries)
@@ -618,6 +621,7 @@ impl Creator {
         };
         let demonstration = Demonstration {
             name: pick.label,
+            facts: pick.skill,
             description: pick.info,
         };
         (pick.value != NONE).then_some((slot, demonstration))
@@ -1056,6 +1060,7 @@ impl Creator {
         };
         let row = |label: String, value| Row {
             label,
+            skill: None,
             value,
             is_on: true,
         };
@@ -1091,7 +1096,10 @@ impl Creator {
             let rows = list.found.iter().map(|i| {
                 let pick = &list.all[*i];
                 let is_worn = pick.value == before;
-                row(pick.label.clone(), Value::Check(is_worn))
+                Row {
+                    skill: pick.skill.map(|facts| facts.skill_type),
+                    ..row(pick.label.clone(), Value::Check(is_worn))
+                }
             });
             let mut hints = vec![Hint::Confirm];
             hints.extend(list.search.as_ref().map(|_| Hint::Search));

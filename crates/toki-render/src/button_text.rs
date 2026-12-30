@@ -6,6 +6,7 @@
 //! button looks is up to a [`ButtonSet`]: another control scheme needs a set of
 //! its own here and nothing else.
 
+use toki_formats::skill::SkillType;
 use toki_sim::input::pad;
 use toki_sim::pad::ButtonMap;
 
@@ -160,6 +161,17 @@ const DPAD: u16 = FONT + 66;
 const DPAD_UP_DOWN: u16 = FONT + 60;
 const DPAD_LEFT_RIGHT: u16 = FONT + 63;
 
+/// The number of the icon of a type of skill.
+pub(crate) fn skill_picture(skill: SkillType) -> u16 {
+    FONT + match skill {
+        SkillType::Strike => 9,
+        SkillType::KiBlast => 8,
+        SkillType::Transformation => 7,
+        SkillType::PowerUp => 6,
+        SkillType::Other => 5,
+    }
+}
+
 /// The numbers of the pictures that are in the font, and their textures there.
 pub(crate) fn font_pictures() -> impl Iterator<Item = (u16, usize)> {
     let sticks = [
@@ -173,7 +185,15 @@ pub(crate) fn font_pictures() -> impl Iterator<Item = (u16, usize)> {
         DPAD_UP_DOWN,
         DPAD_LEFT_RIGHT,
     ];
-    let numbers = PAD.iter().map(|&(_, _, number, _)| number).chain(sticks);
+    let skills = [
+        SkillType::Strike,
+        SkillType::KiBlast,
+        SkillType::Transformation,
+        SkillType::PowerUp,
+        SkillType::Other,
+    ];
+    let buttons = PAD.iter().map(|&(_, _, number, _)| number);
+    let numbers = buttons.chain(sticks).chain(skills.map(skill_picture));
     numbers.map(|number| (number, usize::from(number - FONT)))
 }
 

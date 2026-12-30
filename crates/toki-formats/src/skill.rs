@@ -560,6 +560,46 @@ pub struct SkillDef {
     pub missing: Vec<String>,
 }
 
+/// What a skill uses, as the menus show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillCost {
+    Ki(u32),
+    Stamina(u32),
+}
+
+/// What the menus say about a skill beside its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillFacts {
+    pub skill_type: SkillType,
+    /// None if it uses neither.
+    pub cost: Option<SkillCost>,
+}
+
+/// What the game's lists of skills call them, each with an icon of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkillType {
+    Strike,
+    KiBlast,
+    Transformation,
+    PowerUp,
+    Other,
+}
+
+impl SkillSpec {
+    /// [`Self::kind`] goes on with those of "DUAL" ultimates (5 to 8: strike, ki
+    /// blast, power up, other) and of the Crystal Raids (9 to 13), which the
+    /// game's menus tell apart by their names (`ITM_STR_02_020` to `_028`).
+    pub fn skill_type(&self) -> SkillType {
+        match self.kind {
+            0 | 5 | 9 => SkillType::Strike,
+            1 | 6 | 10 => SkillType::KiBlast,
+            2 | 11 => SkillType::Transformation,
+            3 | 7 | 12 => SkillType::PowerUp,
+            _ => SkillType::Other,
+        }
+    }
+}
+
 impl SkillDef {
     /// The folder of its kind, such as `SPA`.
     pub fn kind_folder(&self) -> &'static str {

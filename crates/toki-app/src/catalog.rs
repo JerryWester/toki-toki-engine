@@ -18,7 +18,9 @@ use toki_formats::costume_item::{
 use toki_formats::excac::{Character, Preset};
 use toki_formats::msg::MsgFile;
 use toki_formats::owned_dlc::OwnedDlc;
-use toki_formats::skill::{AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, SkillNames};
+use toki_formats::skill::{
+    AWOKEN_SLOT, CUSTOM_SKILL_PATH, CustomSkillFile, SkillFacts, SkillNames,
+};
 
 use toki_render::stat_chart::ChartValues;
 
@@ -33,6 +35,8 @@ pub struct Entry {
     pub name: String,
     /// What it does, in the game's words.
     pub info: String,
+    /// Of a skill.
+    pub skill: Option<SkillFacts>,
 }
 
 /// The first slot of each kind of skill, by the kind of its item, and the first
@@ -225,7 +229,18 @@ impl Catalog {
                 let name = plain(names.of_slot(slot, spec)?);
                 let info = info(kind, item.info, 4);
                 let is_there = !name.is_empty() && races != 0 && is_open(item.key, &owned);
-                is_there.then_some((races, Entry { id, name, info }))
+                is_there.then_some((
+                    races,
+                    Entry {
+                        id,
+                        name,
+                        info,
+                        skill: Some(SkillFacts {
+                            skill_type: spec.skill_type(),
+                            cost: item.cost,
+                        }),
+                    },
+                ))
             };
             let items = items.iter().filter(|item| item.kind == item_kind);
             let mut skills: Vec<_> = items.filter_map(skill).collect();
@@ -246,6 +261,7 @@ impl Catalog {
                 id: i32::from(item.id),
                 name: plain(name),
                 info: info(4, item.info, 3),
+                skill: None,
             })
         };
         let mut super_souls: Vec<_> = all_souls.into_iter().filter_map(soul).collect();
@@ -307,6 +323,7 @@ impl Catalog {
             id: item.id,
             name: self.clothes_name(kind, item.id),
             info: String::new(),
+            skill: None,
         };
         items.map(entry).collect()
     }
@@ -493,6 +510,7 @@ impl Catalog {
             id: id as i32,
             name: name.to_owned(),
             info: String::new(),
+            skill: None,
         };
         let names = ["Big Bang", "Bang Again", "I'll Never Lose!", "Never Mind"];
         Self {

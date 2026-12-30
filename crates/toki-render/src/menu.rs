@@ -262,31 +262,34 @@ pub(crate) const VALUE: usize = 11;
 /// `cmn_plt_winheader01`: the light plate at the top of a window, behind its
 /// name.
 pub(crate) const HEADER: usize = 12;
+/// The plate behind what a skill uses. It lets more through than [`VALUE`] and
+/// has a light edge.
+pub(crate) const COST: usize = 13;
 /// The strip behind the hints.
-const STRIP: usize = 13;
+const STRIP: usize = 14;
 /// Bars of ten and of five parts, each empty and full.
-pub(crate) const BARS: usize = 14;
+pub(crate) const BARS: usize = 15;
 /// The parts of the title's emblem from back to front.
-pub(crate) const GLOW_DISC: usize = 15;
-pub(crate) const ARCS: usize = 16;
-pub(crate) const TICKS: usize = 17;
-pub(crate) const RING: usize = 18;
-pub(crate) const CLOUDS: usize = 19;
+pub(crate) const GLOW_DISC: usize = 16;
+pub(crate) const ARCS: usize = 17;
+pub(crate) const TICKS: usize = 18;
+pub(crate) const RING: usize = 19;
+pub(crate) const CLOUDS: usize = 20;
 /// The strip behind the description.
-pub(crate) const GUIDE: usize = 20;
+pub(crate) const GUIDE: usize = 21;
 /// The mark of what is chosen in a list.
-pub(crate) const CHECK: usize = 21;
+pub(crate) const CHECK: usize = 22;
 /// `cmn_plt_cmnwin`: the window of a question.
-pub(crate) const DIALOG: usize = 22;
+pub(crate) const DIALOG: usize = 23;
 /// The ring of light of a window that waits: the ring, its shadow and its
 /// outline below each other.
-pub(crate) const WAIT_RING: usize = 23;
+pub(crate) const WAIT_RING: usize = 24;
 /// Two textures with emblems ([`crate::options::Emblem`]), and the Capsule
 /// Corporation's disc behind them.
-pub(crate) const EMBLEMS: usize = 24;
-pub(crate) const EMBLEM_DISC: usize = 26;
+pub(crate) const EMBLEMS: usize = 25;
+pub(crate) const EMBLEM_DISC: usize = 27;
 /// The window in which the game's lists show what an item does.
-pub(crate) const DETAILS: usize = 27;
+pub(crate) const DETAILS: usize = 28;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
@@ -305,7 +308,7 @@ impl MenuArt {
     ];
     /// The textures of the movies' files, in the order of the constants.
     const MOVIE_TEXTURES: [&'static [usize]; 9] = [
-        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21, 16],
+        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21, 16, 18],
         &[0],
         &[12],
         &[7, 5, 6, 8, 3],
@@ -1006,8 +1009,8 @@ fn layers(
         if let Page::Options(options) = page
             && let Some(demonstration) = &options.demonstration
         {
-            sprites.extend(demonstration.sprites(buttons.is_some(), display, size));
-            text.extend(demonstration.text(display.is_some()));
+            sprites.extend(demonstration.sprites(buttons, display, size, &width));
+            text.extend(demonstration.text(buttons.is_some(), display.is_some(), &width));
             let (pictures, words) = demonstration.described(icons, size, &width);
             sprites.extend(pictures);
             text.extend(words);
