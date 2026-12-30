@@ -363,6 +363,12 @@ impl BattleWorld {
                 Some(target.health / target.max_health)
             })
             .collect();
+        let target_seals: Vec<bool> = (0..self.fighters.len())
+            .map(|i| {
+                self.lock_target_of(i)
+                    .is_some_and(|t| self.fighters[t].statuses.is_sealed())
+            })
+            .collect();
         let soul_targets: Vec<_> = (0..self.fighters.len())
             .map(|i| self.soul_target_of(i))
             .collect();
@@ -387,6 +393,7 @@ impl BattleWorld {
             fighter.tick_skill_seals();
             fighter.target_air_damage = target_air_damages[i];
             fighter.target_health = target_healths[i];
+            fighter.target_sealed = target_seals[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;
             fighter.update_command_in(&input, targets[i], Some(&ground_terrain));
             let from = fighter.position;
@@ -394,6 +401,7 @@ impl BattleWorld {
             fighter.apply_input(&input, FIXED_DT);
             fighter.constrain(from, &ground_terrain, self.arena_radius, self.ceiling);
         }
+        self.lift_seals();
         self.place_clashes(&stances, &from_positions, &ground_terrain);
         self.update_grabs(&ground_terrain);
         self.resolve_chara_collisions(&from_positions, &ground_terrain);

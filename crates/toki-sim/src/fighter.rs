@@ -104,6 +104,11 @@ pub struct Fighter {
     pub(crate) target_air_damage: bool,
     /// The share of its health that the lock-on target has left.
     pub(crate) target_health: Option<f32>,
+    /// Whether the lock-on target's awoken skill is sealed.
+    pub(crate) target_sealed: bool,
+    /// The action lifts the seal of the lock-on target at the end of this tick's
+    /// actions.
+    pub(crate) lifts_seal: bool,
     /// The skills used in this battle, by slot and number
     /// (`Core::BtlStatsRecord::GetSkills`).
     pub(crate) used_skills: Vec<(i32, i32)>,
@@ -268,6 +273,7 @@ pub(crate) struct FighterMobView<'a> {
     vanish_lock: f32,
     target_air_damage: bool,
     target_health: Option<f32>,
+    target_sealed: bool,
     used_skills: &'a [(i32, i32)],
     skill_levels: &'a SkillLevels,
     state: i32,
@@ -479,6 +485,7 @@ impl CommandMob for FighterMobView<'_> {
             hit_guarded: self.hit_guarded,
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
+            target_sealed: self.target_sealed,
             is_used: skill
                 .is_some_and(|skill| self.used_skills.contains(&(skill_slot, skill.number))),
             stamina_broken: self.stamina_broken,
@@ -588,6 +595,8 @@ impl Fighter {
             grab: GrabState::default(),
             target_air_damage: false,
             target_health: None,
+            target_sealed: false,
+            lifts_seal: false,
             used_skills: Vec::new(),
             skill_levels: SkillLevels::default(),
             state: MobShareState::default(),
@@ -713,6 +722,7 @@ impl Fighter {
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
+            target_sealed: self.target_sealed,
             used_skills: &self.used_skills,
             skill_levels: &self.skill_levels,
             state: self.state.id as i32,
@@ -840,6 +850,7 @@ impl Fighter {
             vanish_lock: self.damage.vanish_lock,
             target_air_damage: self.target_air_damage,
             target_health: self.target_health,
+            target_sealed: self.target_sealed,
             used_skills: &self.used_skills,
             skill_levels: &self.skill_levels,
             state: self.state.id as i32,
@@ -1197,6 +1208,8 @@ impl Checksum for Fighter {
             grab,
             target_air_damage,
             target_health,
+            target_sealed,
+            lifts_seal,
             used_skills,
             skill_levels,
             state,
@@ -1276,6 +1289,8 @@ impl Checksum for Fighter {
         grab.checksum(h);
         target_air_damage.checksum(h);
         target_health.checksum(h);
+        target_sealed.checksum(h);
+        lifts_seal.checksum(h);
         for (slot, number) in used_skills {
             slot.checksum(h);
             number.checksum(h);
