@@ -141,7 +141,7 @@ nobody has compared the result with the running game yet.
   - The armour kinds that answer shots (0x16 to 0x18), blocking on its own (`MobStateUtil::GuardsByItself`), and throws to a point or to an ally (`CalcThrow` flags 0x1000 to 0x4000) are left out. So are the second hold of a grab and its variants for giants.
   - Sensor items and items that need a grabbed victim are not run; BAC type `0x03` invulnerability and super armor are active in `mob_action.rs` / `damage.rs`.
 - **Needs reimplementation & accuracy check:**
-  - Multi-hit intervals and throw techs.
+  - Throw techs.
   - Combo damage scaling curves.
 
 ### 1.5 Shot / Projectiles & Skills (`XG::Game::Battle::Shot::*`, `#BSA`)
@@ -165,7 +165,7 @@ nobody has compared the result with the running game yet.
   - Eight files name a next entry that they do not have. Such a change of entry is ignored, as in `Shot::Actor::vf06`.
 - **Stand-ins and gaps:**
   - 64 of the 5041 shots in 656 skills are in the file of another skill. It is not loaded, so nothing comes out.
-  - The engine's own list keeps one swing from hitting the same target twice; the game relies on the invincible time after a hit.
+  - A hitbox hits the same target again once the invincible time after its last hit is over, as in the game (`Hit::ResolveOverlaps`), except items with flag 0x2000 and against armour of the kinds 0x11 and 0x12. This is how God of Destruction's Roar holds its victim in a guard and drains its stamina. Not compared with footage.
   - Type 0x0e items turn the chest to the target (`crates/toki-sim/src/aim.rs`, from `Chara::LookWithBody`), and with it the arms and what starts at the hands. The neck and the head (`Chara::LookWithHead`) do not follow the target yet.
   - A box that something else hits counts as a capsule. Hardly any file has one.
   - Clashes depend on the exact tick and place, so not every pair of equal beams makes one. By these rules two Kamehamehas do at some distances, and a Kamehameha and a Galick Gun do not, because they lose five ticks apart. Not compared with the running game, and the order in which Havok reports several contacts of one tick is not known.

@@ -927,7 +927,6 @@ impl Fighter {
     /// the last action did to the body ends here, and its hitboxes may hit
     /// everyone again.
     pub(crate) fn start_action(&mut self, action_id: i32) {
-        self.hits_dealt.clear();
         self.shooting.start_action();
         self.aim.start_action();
         self.damage.hit_landed = false;
@@ -1068,7 +1067,6 @@ impl Fighter {
         }
         let by = ((charged - cur) as f32 * ratio) as i32;
         if by != 0 {
-            self.hits_dealt.clear();
             self.mob_action.replace_action(cur + by);
         }
     }
@@ -2429,9 +2427,6 @@ impl Fighter {
             self.state.prev_id,
             MobStateId::Guard | MobStateId::DamageGuard | MobStateId::JustGuard
         );
-        if fresh {
-            self.damage.guard_time = 0.0;
-        }
         if loop_id != self.cur_action() {
             if self.has_share_action(start) && fresh {
                 self.play(start);
