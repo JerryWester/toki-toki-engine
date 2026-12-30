@@ -188,13 +188,11 @@ impl BattleWorld {
             }
             return;
         }
-        // One that lies there makes way for the next one, if there is one.
-        let has_fallen = theirs.needs_help() && theirs.is_down();
+        // Nobody can aim at an enemy that lies knocked out, also in training: the next one takes
+        // its place, if there is any.
+        let has_fallen = theirs.stats.ko && theirs.is_down();
         let is_out = own.needs_help() && own.is_down();
         if has_fallen || is_out {
-            if self.standing_enemies(me).next().is_none() {
-                return;
-            }
             let next = if is_out {
                 None
             } else {
@@ -389,10 +387,23 @@ mod tests {
         knock_out(&mut world, 2);
         run(&mut world, 1);
         assert_eq!(world.fighters[0].lock_on, Some(3));
-        // The last one stays in the picture.
         knock_out(&mut world, 3);
         run(&mut world, 1);
-        assert_eq!(world.fighters[0].lock_on, Some(3));
+        assert_eq!(world.fighters[0].lock_on, None);
+    }
+
+    #[test]
+    fn nobody_aims_at_a_fallen_enemy_in_training() {
+        let mut world = BattleWorld::new_training_arena();
+        world.fighters[0].lock_on = Some(1);
+        world.fighters[1].perks.gets_up = true;
+        world.fighters[1].knock_out();
+        world.step(&[]);
+        assert_eq!(world.fighters[0].lock_on, None);
+        assert!(world.targets_of(0).is_empty());
+        world.fighters[1].revive();
+        world.step(&[]);
+        assert_eq!(world.targets_of(0), [1]);
     }
 
     #[test]
