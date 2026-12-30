@@ -74,7 +74,9 @@ All hints at the bottom right can be clicked.
   the volumes of music, effects and voices, the flick for a
   [stamina break](#stamina-break) and **Exact HUD Values** (numbers on the
   health, ki and stamina bars, off by default) work at once and are saved
-  (see [Saved options](#saved-options)). For the controls, see
+  (see [Saved options](#saved-options)). **Record Replays** (off by default, not
+  in the browser) is saved too and counts from the next match on. It writes each
+  match to [a file](REPLAYS.md). For the controls, see
   [Changing the controls](#changing-the-controls).
 - **Close Game** is only in the desktop build.
 
@@ -158,6 +160,7 @@ music_volume = 50%     # 0% to 100%, the menu has steps of 10%
 sfx_volume = 50%
 voice_volume = 50%
 exact_hud_values = no  # yes | no
+record_replays = no    # yes | no
 jump = a               # a pad button, or none
 jump_key = Space       # a key, several with commas, or none
 ```

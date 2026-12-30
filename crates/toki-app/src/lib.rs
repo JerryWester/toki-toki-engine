@@ -69,7 +69,7 @@ use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
 use quick_match::QuickMatch;
 #[cfg(not(target_arch = "wasm32"))]
-use replay::{FAST_FORWARD, ReplayMode, View, clock};
+use replay::{FAST_FORWARD, ReplayMode, Target, View, clock};
 #[cfg(not(target_arch = "wasm32"))]
 use select::Fighter;
 use select::{Match, SelectMenu};
@@ -230,6 +230,13 @@ struct App {
     /// Records the battle, or plays a recorded one back.
     #[cfg(not(target_arch = "wasm32"))]
     replay: Option<ReplayMode>,
+    /// Whether that is the one of `TOKI_REPLAY`, for as long as the engine
+    /// runs. Otherwise each match gets its own, if the options say so.
+    #[cfg(not(target_arch = "wasm32"))]
+    has_replay_file: bool,
+    /// The stage and the fighters of the battle.
+    #[cfg(not(target_arch = "wasm32"))]
+    loaded: (String, Vec<Fighter>),
     /// Whether the window has the keyboard.
     #[cfg(not(target_arch = "wasm32"))]
     focused: bool,
@@ -419,14 +426,20 @@ impl StageCycler {
         }
     }
 
-    fn load(&mut self) {
-        self.loading = true;
-        let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
-        let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
+    /// The fighters, with what the environment gives the player's.
+    fn fighters_to_load(&self) -> Vec<Fighter> {
+        let mut fighters = self.fighters.clone();
         if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
             player.others = self.others.clone();
             player.super_soul = self.super_soul;
         }
+        fighters
+    }
+
+    fn load(&mut self) {
+        self.loading = true;
+        let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
+        let (code, fighters) = (self.code.clone(), self.fighters_to_load());
         let music = self.music;
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
@@ -513,6 +526,7 @@ impl App {
                 #[cfg(not(target_arch = "wasm32"))]
                 server: matchmaking_server(),
                 exact_hud: saved.exact_hud(),
+                record_replays: saved.record_replays(),
                 ..Settings::new(&controls, sound.volumes())
             },
             menu_scroll: 0.0,
@@ -564,7 +578,11 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             quick: None,
             #[cfg(not(target_arch = "wasm32"))]
+            has_replay_file: replay.is_some(),
+            #[cfg(not(target_arch = "wasm32"))]
             replay,
+            #[cfg(not(target_arch = "wasm32"))]
+            loaded: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focused: true,
             camera: BattleCamera::default(),
@@ -616,14 +634,13 @@ impl App {
 
         // Online the machines agree on another one.
         self.world.reseed(new_seed());
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.online_settings.is_none()
-            && let Some(replay) = &mut self.replay
-        {
-            replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
-        }
         if self.owns_battle() && !self.is_training {
             begin_match(&mut self.world, |index| index != self.local_player);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.loaded = (bundle.stage.code.clone(), self.stages.fighters_to_load());
+            self.begin_replay();
         }
         self.first_world = Some(Box::new(self.world.clone()));
         if self.trains() {
@@ -698,6 +715,35 @@ impl App {
         self.update_cursor_capture();
     }
 
+    /// Begins the recording or the playback of a battle that is about to start.
+    /// Online, the recording begins once both players are there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_replay(&mut self) {
+        if !self.has_replay_file {
+            // What is left of the last one is written now.
+            self.replay = None;
+            if !self.settings.record_replays || self.trains() {
+                // Not to be recorded.
+            } else if !replay::can_name(&self.loaded.1) {
+                log::warn!(
+                    "replay: not recording, as the files can't say yet who fights \
+                     unless it is Goku against Vegeta"
+                );
+            } else {
+                self.replay = Target::of_player().map(ReplayMode::ToRecord);
+                if self.replay.is_none() {
+                    log::warn!("replay: there is no folder for them; not recording");
+                }
+            }
+        }
+        if self.online_settings.is_none()
+            && self.quick.is_none()
+            && let Some(replay) = &mut self.replay
+        {
+            replay.begin(&self.loaded.0, &self.controls, &mut self.world);
+        }
+    }
+
     /// Whether the battle is in training mode. The others have to agree on
     /// everything, or are recorded without it.
     fn trains(&self) -> bool {
@@ -716,16 +762,16 @@ impl App {
     }
 
     /// Whether this machine may start the battle over: not one that is shared
-    /// with another player, or that is recorded or played back.
+    /// with another player, or that `TOKI_REPLAY` records or plays back.
     fn can_restart(&self) -> bool {
         self.owns_battle() && self.battle_ready && self.first_world.is_some()
     }
 
     /// Whether nothing else has to know how the battle goes: neither another
-    /// player nor a replay.
+    /// player nor the replay of `TOKI_REPLAY`.
     fn owns_battle(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.online_settings.is_some() || self.quick.is_some() || self.replay.is_some() {
+        if self.online_settings.is_some() || self.quick.is_some() || self.has_replay_file {
             return false;
         }
         true
@@ -739,6 +785,9 @@ impl App {
         };
         self.world = first.clone();
         self.world.reseed(new_seed());
+        // It is another match, with a recording of its own.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.begin_replay();
         if self.trains() {
             self.world.set_training(self.settings.training);
         }
@@ -800,6 +849,9 @@ impl App {
             self.online = None;
             self.online_settings = None;
             self.early_bundle = None;
+            if !self.has_replay_file {
+                self.replay = None;
+            }
         }
         self.local_player = 0;
         self.is_match_chosen = false;
@@ -1462,10 +1514,16 @@ impl App {
         if now.flick_assist != before.flick_assist {
             self.controls.flick_assist = now.flick_assist;
             // Otherwise it was agreed on at the start, and counts from the
-            // next battle on.
+            // next battle on. So it does if this one is recorded, as the
+            // replay only has what it was at the start.
+            #[cfg(not(target_arch = "wasm32"))]
+            let is_recorded = self.replay.is_some();
+            #[cfg(target_arch = "wasm32")]
+            let is_recorded = false;
             if self.owns_battle() {
+                let current = (!is_recorded).then_some(&mut self.world);
                 let first = self.first_world.as_deref_mut();
-                for world in [Some(&mut self.world), first].into_iter().flatten() {
+                for world in [current, first].into_iter().flatten() {
                     if let Some(p1) = world.fighters.get_mut(world.player_index) {
                         p1.command.set_flick_assist(now.flick_assist);
                     }
@@ -3042,8 +3100,8 @@ impl ApplicationHandler<AppEvent> for App {
                         && self.quick.is_none()
                         && matches!(code, KeyCode::PageUp | KeyCode::PageDown)
                     {
-                        // A replay is one battle on one stage.
-                        if self.replay.is_some() {
+                        // `TOKI_REPLAY` is one battle on one stage.
+                        if self.has_replay_file {
                             log::warn!("replay: set TOKI_STAGE to record on another stage");
                         } else {
                             self.stages.step(code == KeyCode::PageDown);

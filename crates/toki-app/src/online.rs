@@ -290,7 +290,7 @@ mod tests {
     /// the match.
     #[test]
     fn two_windows_fight() {
-        use crate::replay::ReplayMode;
+        use crate::replay::{ReplayMode, Target};
         use toki_net::replay::{Playback, Replay};
         use toki_sim::Simulation;
         use toki_sim::demo::INTRO_TICKS;
@@ -315,7 +315,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("toki-online-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let files = ["p1", "p2"].map(|name| dir.join(name));
-        let mut recordings = files.clone().map(ReplayMode::ToRecord);
+        let mut recordings = files.clone().map(|f| ReplayMode::ToRecord(Target::File(f)));
 
         // Mash for 640 ticks, of which the entrance takes the first, then let go until every prediction is settled.
         let mut script = ScriptedInputs::new(1, 2);
@@ -328,7 +328,8 @@ mod tests {
                     let stepped = online.advance(world, input);
                     ticks[p] += usize::from(stepped);
                     if let Some(session) = online.session() {
-                        recordings[p].record_online(session, world, stepped.then(Default::default));
+                        let look = stepped.then(Default::default);
+                        recordings[p].record_online(session, world, look);
                     }
                 }
             }

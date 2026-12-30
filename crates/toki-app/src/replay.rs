@@ -1,10 +1,11 @@
-//! Replays in the app: `TOKI_REPLAY` names a file to record the battle to
-//! or, if the file is there already, to play back. See `docs/REPLAYS.md`.
+//! Replays in the app. With Record Replays in the options, each match goes to
+//! a file of its own. `TOKI_REPLAY` names a file to record the battle to or,
+//! if the file is there already, to play back. See `docs/REPLAYS.md`.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use toki_net::replay::{Playback, Recorder, Replay, ReplaySetup, ReplayTick};
 use toki_net::{Controls, Session};
@@ -12,6 +13,9 @@ use toki_render::vfx::battle::ShotEffects;
 use toki_sim::{BattleWorld, CameraStick, CameraSystem, Ending, TICK_RATE_HZ};
 
 use crate::controls::{ControlMode, ControlSettings};
+use crate::select::Fighter;
+use crate::stage_loader::default_fighters;
+use crate::user_files::Place;
 
 /// Ticks a playback runs for each one it shows while fast-forwarding.
 pub const FAST_FORWARD: usize = 3;
@@ -25,16 +29,106 @@ pub struct View {
     pub shot_effects: ShotEffects,
 }
 
+/// Where a recording goes.
+pub enum Target {
+    File(PathBuf),
+    /// A new file in this folder, named after the time at which the match
+    /// starts.
+    Folder(PathBuf),
+}
+
+impl Target {
+    /// The player's folder for replays, or the one that `TOKI_REPLAYS` names.
+    pub fn of_player() -> Option<Self> {
+        const PLACE: Place = Place {
+            name: "replays",
+            variable: "TOKI_REPLAYS",
+            folders: ["APPDATA", "XDG_CONFIG_HOME"],
+            home_folder: ".config",
+        };
+        PLACE.path(|name| std::env::var_os(name)).map(Self::Folder)
+    }
+}
+
+/// The name of the replay of a match that starts now, in the player's time.
+fn name_now() -> String {
+    let now = jiff::ZonedDateTime::now();
+    now.strftime("%Y-%m-%d_%H-%M-%S").to_string()
+}
+
+pub struct Recording {
+    /// The file, or how it is called unless there is one of that name.
+    path: PathBuf,
+    /// Whether another name will do as well.
+    is_numbered: bool,
+    setup: ReplaySetup,
+    /// From the first tick on. A match that is left before has no file.
+    recorder: Option<Recorder<BufWriter<File>>>,
+    /// Camera input, and whether the camera was reset, of the online
+    /// ticks that are not final yet. None for a tick that is left out.
+    looks: VecDeque<Option<(CameraStick, bool)>>,
+}
+
+impl Recording {
+    fn new(target: &Target, setup: ReplaySetup) -> Self {
+        let (path, is_numbered) = match target {
+            Target::File(path) => (path.clone(), false),
+            Target::Folder(folder) => (folder.join(format!("{}.replay", name_now())), true),
+        };
+        Self {
+            path,
+            is_numbered,
+            setup,
+            recorder: None,
+            looks: VecDeque::new(),
+        }
+    }
+
+    /// Never writes over a file. Two matches can start in the same second, in
+    /// two windows.
+    fn create(&mut self) -> std::io::Result<File> {
+        if !self.is_numbered {
+            return File::create_new(&self.path);
+        }
+        if let Some(folder) = self.path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let first = self.path.clone();
+        let name = first.file_stem().unwrap_or_default().to_string_lossy();
+        for n in 2.. {
+            match File::create_new(&self.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    self.path = first.with_file_name(format!("{name}_{n}.replay"));
+                }
+                result => return result,
+            }
+        }
+        unreachable!("there is always another number")
+    }
+
+    fn record(&mut self, tick: ReplayTick) -> std::io::Result<()> {
+        if self.recorder.is_none() {
+            let file = BufWriter::new(self.create()?);
+            self.recorder = Some(Recorder::new(file, &self.setup)?);
+            log::info!("replay: recording to {}", self.path.display());
+        }
+        match &mut self.recorder {
+            Some(recorder) => recorder.record(tick),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether a file can say who fights. So far it can't, and a playback has Goku
+/// against Vegeta.
+pub fn can_name(fighters: &[Fighter]) -> bool {
+    fighters == default_fighters()
+}
+
 pub enum ReplayMode {
     /// Will record once the battle has loaded.
-    ToRecord(PathBuf),
-    Recording {
-        path: PathBuf,
-        recorder: Recorder<BufWriter<File>>,
-        /// Camera input, and whether the camera was reset, of the online
-        /// ticks that are not final yet. None for a tick that is left out.
-        looks: VecDeque<Option<(CameraStick, bool)>>,
-    },
+    ToRecord(Target),
+    Recording(Box<Recording>),
     /// The recording could not go on.
     Failed,
     Playing(Box<Playback<View>>),
@@ -51,7 +145,7 @@ impl ReplayMode {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Some(Self::ToRecord(path)));
+                return Ok(Some(Self::ToRecord(Target::File(path))));
             }
             Err(e) => return Err(in_file(&e)),
         };
@@ -101,30 +195,16 @@ impl ReplayMode {
                     ai: [None, Some(crate::OPPONENT)],
                 };
                 setup.apply(world);
-                self.start(&setup);
+                self.start(setup);
             }
-            Self::Recording { .. } | Self::Failed => {}
+            Self::Recording(_) | Self::Failed => {}
         }
     }
 
-    fn start(&mut self, setup: &ReplaySetup) {
-        let Self::ToRecord(path) = self else {
-            return;
-        };
-        *self = match create(path, setup) {
-            Ok(recorder) => {
-                log::info!("replay: recording to {}", path.display());
-                Self::Recording {
-                    path: std::mem::take(path),
-                    recorder,
-                    looks: VecDeque::new(),
-                }
-            }
-            Err(e) => {
-                log::error!("replay: cannot record to {}: {e}", path.display());
-                Self::Failed
-            }
-        };
+    fn start(&mut self, setup: ReplaySetup) {
+        if let Self::ToRecord(target) = self {
+            *self = Self::Recording(Box::new(Recording::new(target, setup)));
+        }
     }
 
     /// Call after every [`Session::advance`]. `look` is the camera input, and
@@ -136,10 +216,13 @@ impl ReplayMode {
         world: &BattleWorld,
         look: Option<(CameraStick, bool)>,
     ) {
-        self.start(session.setup());
-        let Self::Recording { looks, .. } = self else {
+        if matches!(self, Self::ToRecord(_)) {
+            self.start(session.setup().clone());
+        }
+        let Self::Recording(recording) = self else {
             return;
         };
+        let looks = &mut recording.looks;
         looks.extend(look.map(|look| counts(world).then_some(look)));
         let ticks: Vec<_> = (session.take_final_ticks().into_iter())
             .filter_map(|tick| {
@@ -159,10 +242,11 @@ impl ReplayMode {
 
     /// Adds a tick to the recording, if there is one.
     pub fn record(&mut self, tick: ReplayTick) {
-        if let Self::Recording { path, recorder, .. } = self
-            && let Err(e) = recorder.record(tick)
+        if let Self::Recording(recording) = self
+            && let Err(e) = recording.record(tick)
         {
-            log::error!("replay: recording to {} stopped: {e}", path.display());
+            let path = recording.path.display();
+            log::error!("replay: cannot record to {path}: {e}");
             *self = Self::Failed;
         }
     }
@@ -171,7 +255,10 @@ impl ReplayMode {
     pub fn status(&self) -> String {
         match self {
             Self::ToRecord(_) => "about to record".to_owned(),
-            Self::Recording { recorder, .. } => format!("recording {}", clock(recorder.len())),
+            Self::Recording(recording) => {
+                let ticks = recording.recorder.as_ref().map_or(0, Recorder::len);
+                format!("recording {}", clock(ticks))
+            }
             Self::Failed => "recording failed".to_owned(),
             Self::Playing(playback) => {
                 let differs = playback.differs_at().map_or_else(String::new, |tick| {
@@ -191,11 +278,6 @@ impl ReplayMode {
 /// one whose inputs count until there is nothing left to see.
 pub fn counts(world: &BattleWorld) -> bool {
     !world.is_in_intro() && !world.is_over()
-}
-
-/// Never writes over a file.
-fn create(path: &Path, setup: &ReplaySetup) -> std::io::Result<Recorder<BufWriter<File>>> {
-    Recorder::new(BufWriter::new(File::create_new(path)?), setup)
 }
 
 /// A number of ticks as minutes and seconds.
@@ -265,6 +347,56 @@ mod tests {
         assert!(open(name).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"notes");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two matches at once, and one that is left before it begins.
+    #[test]
+    fn each_match_gets_a_file_named_after_its_start() {
+        let dir = std::env::temp_dir().join(format!("toki-matches-{}", std::process::id()));
+        let replays = dir.join("replays");
+        let tick = ReplayTick {
+            inputs: Default::default(),
+            look: CameraStick::default(),
+            camera_reset: false,
+            checksum: 0,
+        };
+        let begin = |name: Option<&str>| {
+            let mut mode = ReplayMode::ToRecord(Target::Folder(replays.clone()));
+            let mut world = demo_brawl();
+            mode.begin("BFkoh", &ControlSettings::default(), &mut world);
+            if let (ReplayMode::Recording(recording), Some(name)) = (&mut mode, name) {
+                recording.path.set_file_name(name);
+            }
+            mode
+        };
+        drop(begin(None));
+        assert!(!dir.exists(), "nothing was fought");
+
+        for _ in 0..3 {
+            begin(Some("2026-12-30_04-25-13.replay")).record(tick);
+        }
+        let files = std::fs::read_dir(&replays).unwrap();
+        let mut names: Vec<_> = files
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["", "_2", "_3"].map(|n| format!("2026-12-30_04-25-13{n}.replay"))
+        );
+        for name in names {
+            let replay = Replay::decode(&std::fs::read(replays.join(name)).unwrap()).unwrap();
+            assert_eq!(replay.ticks, [tick]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_name_is_a_date_and_a_time() {
+        let shape: String = (name_now().chars())
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00_00-00-00");
     }
 
     #[test]

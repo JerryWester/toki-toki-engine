@@ -15,6 +15,8 @@ const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
 pub const SERVER: &str = "matchmaking_server";
 /// Whether the bars of the battle HUD have numbers.
 pub const EXACT_HUD: &str = "exact_hud_values";
+/// Whether matches are recorded.
+pub const RECORD_REPLAYS: &str = "record_replays";
 
 /// The lines `name = value`, in the order they were first saved. Names that
 /// this version does not know stay, for a newer one that does.
@@ -56,8 +58,15 @@ impl SavedSettings {
     }
 
     pub fn exact_hud(&self) -> bool {
-        let is_on = |(name, value): &(String, String)| name == EXACT_HUD && is_yes(value);
-        self.0.iter().any(is_on)
+        self.is_on(EXACT_HUD)
+    }
+
+    pub fn record_replays(&self) -> bool {
+        self.is_on(RECORD_REPLAYS)
+    }
+
+    fn is_on(&self, name: &str) -> bool {
+        self.0.iter().any(|(n, value)| n == name && is_yes(value))
     }
 
     /// Puts these settings over the given ones. Returns one message per
@@ -71,7 +80,7 @@ impl SavedSettings {
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
                 SERVER => continue,
-                EXACT_HUD => {
+                EXACT_HUD | RECORD_REPLAYS => {
                     if !is_yes(value) && !value.eq_ignore_ascii_case("no") {
                         errors.push(format!("{name} is `yes` or `no`, not `{value}`"));
                     }
@@ -217,6 +226,7 @@ mod tests {
         let errors = saved.apply(&mut controls, &mut volumes);
         let settings = Settings {
             exact_hud: saved.exact_hud(),
+            record_replays: saved.record_replays(),
             ..Settings::new(&controls, volumes)
         };
         (settings, errors)
@@ -240,6 +250,7 @@ mod tests {
             voices: 3,
             flick_assist: FlickAssist::Off,
             exact_hud: true,
+            record_replays: true,
             bindings,
             ..Settings::default()
         };
