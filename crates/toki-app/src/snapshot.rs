@@ -94,8 +94,8 @@ struct Options {
     cpus: usize,
     /// Who is knocked out from the start.
     out_first: Option<usize>,
-    /// Fighters on each side in the select screens.
-    team_size: usize,
+    /// How many fighters are in each team, in battles and select screens.
+    teams: Vec<usize>,
     view: Option<(Vec3, Vec3)>,
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
@@ -426,7 +426,7 @@ fn picture_selects(o: &Options) -> Result<(), Error> {
         if let Some(catalog) = &catalog {
             menu.set_custom(catalog.roster(&Characters::of_player().load()));
         }
-        menu.reopen(if o.is_quick { 1 } else { 2 * o.team_size });
+        menu.reopen(if o.is_quick { &[1] } else { &o.teams });
         renderer.set_preview(None);
         let mut run = |(view, page): (Option<SelectView>, Option<Page>), frames: u32| {
             for _ in 0..=frames {
@@ -557,7 +557,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         health: None,
         cpus: 0,
         out_first: None,
-        team_size: 1,
+        teams: Vec::new(),
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
@@ -584,7 +584,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--height" => o.height = Some(value.parse()?),
             "--cpu" => o.cpus = value.parse()?,
             "--ko" => o.out_first = value.parse::<usize>()?.checked_sub(1),
-            "--team" => o.team_size = value.parse()?,
+            "--teams" => {
+                o.teams = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
+            }
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
             "--awoken" => o.awoken = value,
@@ -616,6 +618,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         }
     }
     o.view = eye.zip(look);
+    if o.teams.is_empty() {
+        o.teams = vec![o.fighters.len() / 2; 2];
+    }
+    if o.selects.is_empty() && o.teams.iter().sum::<usize>() != o.fighters.len() {
+        return Err("--teams has to name every fighter".into());
+    }
     [o.cpk, o.out] = files.try_into().map_err(|_| USAGE)?;
     let menus = [
         o.selects.is_empty(),
@@ -632,10 +640,16 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     Ok(o)
 }
 
+fn first_opponent(world: &BattleWorld) -> usize {
+    let own = world.fighters[0].team;
+    let mut teams = world.fighters.iter().map(|f| f.team);
+    teams.position(|team| team != own).unwrap_or(0)
+}
+
 /// Puts the target `distance` metres before the first fighter, on the ground there.
 fn place_target(world: &mut BattleWorld, distance: f32) {
     let ahead = world.fighters[0].facing.with_y(0.0).normalize_or(Vec3::Z);
-    let target = world.fighters.len() / 2;
+    let target = first_opponent(world);
     let body = world.fighters[target].body;
     let feet = world.fighters[0].position + ahead * distance - Vec3::Y * FIGHTER_HALF_HEIGHT;
     let height = world.terrain.spawn_height(feet, body);
@@ -775,9 +789,15 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         player.others = OtherSkills::parse(&o.supers, &o.awoken)?;
         player.super_soul = o.super_soul;
     }
-    let bundle = stage_loader::load_battle_from_cpk(o.cpk.as_ref(), &o.stage, &o.fighters, None)?;
+    let bundle = stage_loader::load_battle_from_cpk(
+        o.cpk.as_ref(),
+        &o.stage,
+        &o.fighters,
+        o.teams.clone(),
+        None,
+    )?;
 
-    let mut world = BattleWorld::new_battle(&crate::teams_of(bundle.fighter_count));
+    let mut world = BattleWorld::new_battle(&crate::teams_of(&bundle.teams));
     let (camera_params, camera_stage) = set_up_battle(&mut world, &bundle, 0);
     // Scripts name the game's buttons, for all fighters.
     for fighter in &mut world.fighters {
@@ -792,7 +812,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         fighter.position.y += height;
     }
     if let Some(health) = o.health {
-        for opponent in world.fighters.iter_mut().skip(o.fighters.len() / 2) {
+        let first = first_opponent(&world);
+        for opponent in world.fighters.iter_mut().skip(first) {
             opponent.health *= health;
         }
         world.begin_demo(Ending::Full);

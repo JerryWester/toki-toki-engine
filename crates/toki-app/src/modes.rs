@@ -7,7 +7,9 @@
 use toki_audio::battle::MenuSound;
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, Options, Pushed, Row, Target, Value};
+use toki_render::team_panel::PLACES;
 use toki_render::title::MODE_SELECT;
+use toki_sim::fighter::Team;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
@@ -20,6 +22,7 @@ enum Page {
     Modes,
     Battle,
     Offline,
+    Teams,
     Online,
     Direct,
 }
@@ -31,6 +34,11 @@ enum Action {
     Training,
     /// With this many fighters on each side.
     Battle(usize),
+    TeamCount,
+    /// The size of this team.
+    TeamSize(usize),
+    /// A battle of the teams that were set.
+    TeamBattle,
     Create,
     Options,
     CloseGame,
@@ -91,7 +99,7 @@ const BATTLE: [Line; 2] = [
     ),
 ];
 
-const OFFLINE: [Line; 3] = [
+const OFFLINE: [Line; 4] = [
     line(
         "1 vs 1",
         "Choose two characters: yours and your opponent.",
@@ -107,7 +115,41 @@ const OFFLINE: [Line; 3] = [
         "Choose six characters: yours, two allies and three opponents.",
         Action::Battle(3),
     ),
+    line(
+        "Custom Teams",
+        "Choose how many teams there are, and how many fighters each one has.",
+        Action::Open(Page::Teams),
+    ),
 ];
+
+/// Those of teams that are not there are left out.
+const TEAMS: [Line; 8] = [
+    line(
+        "Number of Teams",
+        "Every team fights all others. Six fighters have room, so up to six teams do.",
+        Action::TeamCount,
+    ),
+    line(
+        "Your Team",
+        "You and your allies. There can be six fighters in all teams together.",
+        Action::TeamSize(0),
+    ),
+    line("Team 2", TEAM_SIZE, Action::TeamSize(1)),
+    line("Team 3", TEAM_SIZE, Action::TeamSize(2)),
+    line("Team 4", TEAM_SIZE, Action::TeamSize(3)),
+    line("Team 5", TEAM_SIZE, Action::TeamSize(4)),
+    line("Team 6", TEAM_SIZE, Action::TeamSize(5)),
+    line(
+        "Choose Characters",
+        "Go on with these teams: first your team, then the others in their order.",
+        Action::TeamBattle,
+    ),
+];
+const TEAM_SIZE: &str =
+    "Opponents that fight as one team. There can be six fighters in all teams together.";
+/// There are places for this many teams, with one fighter each.
+const MOST_TEAMS: usize = PLACES;
+const _: () = assert!(MOST_TEAMS <= Team::ALL.len());
 
 const ONLINE: [Line; 2] = [
     line(
@@ -150,6 +192,7 @@ impl Page {
             Self::Modes => &MODES,
             Self::Battle => &BATTLE,
             Self::Offline => &OFFLINE,
+            Self::Teams => &TEAMS,
             Self::Online => &ONLINE,
             Self::Direct => &DIRECT,
         }
@@ -160,6 +203,7 @@ impl Page {
             Self::Modes => "Choose a mode",
             Self::Battle => "Battle",
             Self::Offline => "Offline",
+            Self::Teams => "Custom Teams",
             Self::Online => "Online",
             Self::Direct => "Direct Connection",
         }
@@ -171,8 +215,9 @@ impl Page {
 pub enum Choice {
     /// On to the character select.
     Training,
-    /// The same, for a match with this many fighters on each side.
-    Battle(usize),
+    /// The same, for a match of teams with this many fighters. The first one is
+    /// the player's.
+    Battle(Vec<usize>),
     /// On to the character select, and then to the player at that address.
     Online(OnlineSettings),
     /// The same, and then the search for an opponent.
@@ -190,6 +235,8 @@ pub struct ModeMenu {
     selected: usize,
     /// The pages before this one, and what was selected there.
     before: Vec<(Page, usize)>,
+    /// How many fight in each team of the player's own setting.
+    teams: Vec<usize>,
     /// 0 or 1.
     player: usize,
     address: String,
@@ -208,6 +255,7 @@ impl ModeMenu {
             page: Page::Modes,
             selected: 0,
             before: Vec::new(),
+            teams: vec![2, 2],
             player: 0,
             address: String::new(),
             is_typing: false,
@@ -227,13 +275,23 @@ impl ModeMenu {
         self.is_typing
     }
 
+    /// The rows of the page.
+    fn lines(&self) -> impl Iterator<Item = &'static Line> {
+        let teams = self.teams.len();
+        let lines = self.page.lines().iter();
+        lines.filter(move |line| !matches!(line.action, Action::TeamSize(team) if team >= teams))
+    }
+
     fn line(&self) -> &'static Line {
-        &self.page.lines()[self.selected]
+        let mut lines = self.lines();
+        lines.nth(self.selected).expect("a selected row")
     }
 
     fn value(&self, action: Action) -> Value {
         match action {
             Action::Player => Value::Choice(["1", "2"][self.player].into()),
+            Action::TeamCount => Value::Choice(self.teams.len().to_string().into()),
+            Action::TeamSize(team) => Value::Choice(self.teams[team].to_string().into()),
             Action::Address if self.is_typing => Value::Text(format!("{}_", self.address)),
             Action::Address if self.address.is_empty() => Value::Text("This Computer".to_owned()),
             Action::Address => Value::Text(self.address.clone()),
@@ -271,13 +329,14 @@ impl ModeMenu {
         Options {
             kind: match self.page {
                 Page::Direct => Kind::Values,
+                Page::Teams => Kind::Teams,
                 _ => Kind::Pages,
             },
             title: Some(MODE_SELECT),
             emblem: Some(self.emblem()),
             subtitle: self.page.name().into(),
             tab: None,
-            rows: self.page.lines().iter().map(row).collect(),
+            rows: self.lines().map(row).collect(),
             selected: self.selected,
             first: 0,
             description: description.into(),
@@ -288,6 +347,7 @@ impl ModeMenu {
             palette: None,
             search: None,
             demonstration: None,
+            teams: (self.page == Page::Teams).then(|| self.teams.clone()),
         }
     }
 
@@ -391,7 +451,7 @@ impl ModeMenu {
 
     /// Moves the selection, around the ends.
     fn step(&mut self, by: i32) {
-        let count = self.page.lines().len() as i32;
+        let count = self.lines().count() as i32;
         if count > 1 {
             self.selected = (self.selected as i32 + by).rem_euclid(count) as usize;
             self.sounds.push(MenuSound::Move);
@@ -400,16 +460,51 @@ impl ModeMenu {
 
     /// Changes the value of the selected row.
     fn change(&mut self, by: i32) {
-        if self.line().action != Action::Player {
+        let is_changed = match self.line().action {
+            Action::Player => {
+                self.player = 1 - self.player;
+                true
+            }
+            Action::TeamCount => self.change_count(by),
+            Action::TeamSize(team) => self.change_size(team, by),
+            _ => false,
+        };
+        if !is_changed {
             return;
         }
-        self.player = 1 - self.player;
         self.pushed = Some(Pushed {
             row: self.selected,
             is_after: by > 0,
             count: self.pushed.map_or(0, |last| last.count.wrapping_add(1)),
         });
         self.sounds.push(MenuSound::Move);
+    }
+
+    /// Adds a team with one fighter or takes the last one away, if it can.
+    fn change_count(&mut self, by: i32) -> bool {
+        let count = self.teams.len();
+        if by > 0 && count < MOST_TEAMS {
+            if self.teams.iter().sum::<usize>() == PLACES {
+                // Its fighter comes from the largest team.
+                let largest = (0..count).max_by_key(|&team| self.teams[team]);
+                self.teams[largest.unwrap_or(0)] -= 1;
+            }
+            self.teams.push(1);
+        } else if by < 0 && count > 2 {
+            self.teams.pop();
+        }
+        self.teams.len() != count
+    }
+
+    fn change_size(&mut self, team: usize, by: i32) -> bool {
+        let count: usize = self.teams.iter().sum();
+        let size = &mut self.teams[team];
+        match by > 0 {
+            true if count < PLACES => *size += 1,
+            false if *size > 1 => *size -= 1,
+            _ => return false,
+        }
+        true
     }
 
     fn confirm(&mut self) -> Option<Choice> {
@@ -419,7 +514,7 @@ impl ModeMenu {
                 (self.page, self.selected) = (page, 0);
                 None
             }
-            Action::Player => {
+            Action::Player | Action::TeamCount | Action::TeamSize(_) => {
                 self.change(1);
                 return None;
             }
@@ -430,7 +525,8 @@ impl ModeMenu {
             Action::Connect => Some(Choice::Online(self.connect()?)),
             Action::QuickMatch => Some(Choice::QuickMatch),
             Action::Training => Some(Choice::Training),
-            Action::Battle(size) => Some(Choice::Battle(size)),
+            Action::Battle(size) => Some(Choice::Battle(vec![size; 2])),
+            Action::TeamBattle => Some(Choice::Battle(self.teams.clone())),
             Action::Create => Some(Choice::Create),
             Action::Options => Some(Choice::Options),
             Action::CloseGame => Some(Choice::CloseGame),
@@ -535,9 +631,80 @@ mod tests {
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         for size in 1..=3 {
             let choice = tap(&mut menu, KeyCode::Enter);
-            assert_eq!(choice, Some(Choice::Battle(size)));
+            assert_eq!(choice, Some(Choice::Battle(vec![size; 2])));
             tap(&mut menu, KeyCode::KeyS);
         }
+    }
+
+    /// The page with the player's own teams.
+    fn teams() -> ModeMenu {
+        let mut menu = ModeMenu::new();
+        for key in [
+            KeyCode::KeyS,
+            KeyCode::Enter,
+            KeyCode::Enter,
+            KeyCode::KeyW,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(tap(&mut menu, key), None);
+        }
+        assert_eq!(menu.page, Page::Teams);
+        menu
+    }
+
+    #[test]
+    fn teams_can_have_any_size_with_room_for_six() {
+        let mut menu = teams();
+        let labels = |menu: &ModeMenu| {
+            let rows = menu.options().rows;
+            rows.into_iter().map(|row| row.label).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&menu),
+            [
+                "Number of Teams",
+                "Your Team",
+                "Team 2",
+                "Choose Characters"
+            ]
+        );
+        // One against five.
+        menu.take_sounds();
+        tap(&mut menu, KeyCode::KeyS);
+        for _ in 0..3 {
+            tap(&mut menu, KeyCode::KeyA);
+        }
+        assert_eq!(menu.teams, [1, 2]);
+        let sounds = menu.take_sounds();
+        assert_eq!(sounds, [MenuSound::Move; 2], "one fighter has to stay");
+        tap(&mut menu, KeyCode::KeyS);
+        for _ in 0..9 {
+            tap(&mut menu, KeyCode::KeyD);
+        }
+        assert_eq!(menu.teams, [1, 5]);
+        tap(&mut menu, KeyCode::KeyS);
+        let choice = tap(&mut menu, KeyCode::Enter);
+        assert_eq!(choice, Some(Choice::Battle(vec![1, 5])));
+
+        // Every new team takes a fighter from the largest.
+        tap(&mut menu, KeyCode::KeyS);
+        for wanted in [&[1, 4, 1][..], &[1, 3, 1, 1], &[1, 2, 1, 1, 1], &[1; 6]] {
+            tap(&mut menu, KeyCode::KeyD);
+            assert_eq!(menu.teams, wanted);
+            assert_eq!(menu.options().teams.as_deref(), Some(wanted));
+            assert_eq!(labels(&menu).len(), wanted.len() + 2);
+        }
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.teams.len(), MOST_TEAMS);
+        for _ in 0..9 {
+            tap(&mut menu, KeyCode::KeyA);
+        }
+        assert_eq!(menu.teams, [1, 1]);
+        // They are still there after a look at another page.
+        tap(&mut menu, KeyCode::Escape);
+        assert_eq!(menu.options().teams, None);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(menu.teams, [1, 1]);
     }
 
     #[test]
@@ -668,6 +835,7 @@ mod tests {
             Page::Modes,
             Page::Battle,
             Page::Offline,
+            Page::Teams,
             Page::Online,
             Page::Direct,
         ];

@@ -21,11 +21,13 @@ use crate::movie::{Drawing, MovieArt, Player, ShownPicture, UNMOVED, moved};
 use crate::options::Emblem;
 use crate::sprite::SpritePass;
 use crate::stat_chart::{ChartValues, StatChart};
+use crate::team_panel::TeamPanel;
 use crate::title;
 
 pub const ROWS: usize = 3;
-/// The most fighters on a side that the screen has boxes for.
-pub const MOST_IN_TEAM: usize = 3;
+/// The boxes of who has chosen: this many for each of the game's two sides.
+const MOST_IN_TEAM: usize = 3;
+pub const READY_BOXES: usize = 2 * MOST_IN_TEAM;
 /// Columns in the middle of each screen. One more on each side peeks out.
 pub const CHARACTER_COLUMNS: usize = 7;
 pub const STAGE_COLUMNS: usize = 9;
@@ -97,6 +99,7 @@ pub struct SelectArt {
     characters: Arc<MovieArt>,
     stages: Arc<MovieArt>,
     chart: Arc<MovieArt>,
+    room: Arc<MovieArt>,
     background: Layout,
     panel: Layout,
     /// By the names of the files, without their endings.
@@ -159,7 +162,7 @@ fn pictures(emb: &[u8]) -> Result<Vec<(String, RgbaImage)>, String> {
 impl SelectArt {
     /// The files in `data1.cpk`: movies with their textures, layouts with
     /// theirs, and the pictures of characters and stages.
-    pub const PATHS: [&'static str; 14] = [
+    pub const PATHS: [&'static str; 16] = [
         "data/ui/iggy/CMNTITLE.iggy",
         "data/ui/iggy/CMNTITLE_en.iggytex",
         "data/ui/iggy/CHARASELE.iggy",
@@ -168,6 +171,8 @@ impl SelectArt {
         "data/ui/iggy/STAGESELE.iggytex",
         "data/ui/iggy/CMN_CHART.iggy",
         "data/ui/iggy/CMN_CHART_en.iggytex",
+        "data/ui/iggy/ROOM.iggy",
+        "data/ui/iggy/ROOM_en.iggytex",
         "data/ui/sprite/CMNBG.ems",
         "data/ui/sprite/CMNBG.emb",
         "data/ui/sprite/CHARASELE_BG.ems",
@@ -177,7 +182,7 @@ impl SelectArt {
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 14]) -> Result<Self, String> {
+    pub fn parse(files: [&[u8]; 16]) -> Result<Self, String> {
         let mut images = Vec::new();
         let failed = |i: usize| move |e: String| format!("{}: {e}", Self::PATHS[i]);
         let mut movie = |i: usize| {
@@ -213,9 +218,10 @@ impl SelectArt {
             read(&mut images).map_err(failed(i))
         };
         let [title, characters, stages, chart] = [movie(0)?, movie(2)?, movie(4)?, movie(6)?];
+        let room = movie(8)?;
         let mut layout =
             |i: usize| Layout::parse(files[i], files[i + 1], &mut images).map_err(failed(i));
-        let (background, panel) = (layout(8)?, layout(10)?);
+        let (background, panel) = (layout(10)?, layout(12)?);
         let mut named = |i: usize| {
             let mut numbers = HashMap::new();
             for (name, image) in pictures(files[i]).map_err(failed(i))? {
@@ -224,7 +230,7 @@ impl SelectArt {
             }
             Ok::<_, String>(numbers)
         };
-        let (mut faces, stage_pictures) = (named(12)?, named(13)?);
+        let (mut faces, stage_pictures) = (named(14)?, named(15)?);
         let size = (faces.get("GOK_000")).map(|&i| [images[i].width, images[i].height]);
         for (name, emblem) in [(TO_CUSTOM, Emblem::KanjiMartial), (TO_CAST, Emblem::Versus)] {
             // The textures of the titles were read first.
@@ -240,6 +246,7 @@ impl SelectArt {
             characters,
             stages,
             chart,
+            room,
             background,
             panel,
             faces,
@@ -418,9 +425,11 @@ pub struct CharacterView {
     pub costume: usize,
     /// Whose character is being chosen, of those in `chosen`.
     pub side: usize,
-    /// What is chosen already: for the player, then the allies, then as many
+    /// What is chosen already: for the player, then the allies, then the
     /// opponents. Online it is the player alone.
     pub chosen: Vec<Option<Face>>,
+    /// How many of them are in each team, the player's first.
+    pub teams: Vec<usize>,
     /// The names of the skills and of the Super Soul while they are shown.
     pub skills: Option<Vec<String>>,
     /// The stats, if they are known.
@@ -523,7 +532,7 @@ const CHARACTER_NAME: &str = "cha_parameter.sys_charaName.sys_charaName";
 const STAGE_NAME: &str = "stage_img.sys_stagename.sys_stagename";
 const COSTUME_ROW: &str = "cha_parameter.nest_clothes";
 /// The boxes of who has chosen: the first three are the player's side.
-const READY: [&str; 2 * MOST_IN_TEAM] = [
+const READY: [&str; READY_BOXES] = [
     "cha_parameter.nest_ready.btnact_rb01",
     "cha_parameter.nest_ready.btnact_rb02",
     "cha_parameter.nest_ready.btnact_rb03",
@@ -552,6 +561,35 @@ const SKILL_BUTTONS: [&[u16]; 8] = [
 const SKILL_ROW: u16 = 122;
 const SECOND_PLUS: &str = "sys_02";
 const SUPER_SOUL: &str = "Super Soul";
+
+const READY_Y: f32 = -55.0;
+/// From one of the game's boxes to the next, the middle of all, and how much
+/// further the two sides are apart.
+const READY_STEP: f32 = 72.0;
+const READY_MIDDLE: f32 = 282.4;
+const READY_GAP: f32 = 33.0;
+
+/// The number of each fighter's box, and its place if it is not the game's.
+/// Teams the game has no boxes for stand in one row, the player's at the left.
+fn ready_boxes(teams: &[usize]) -> Vec<(usize, Option<f32>)> {
+    if teams.len() <= 2 && teams.iter().all(|&size| size <= MOST_IN_TEAM) {
+        let sides = teams.iter().enumerate();
+        let boxes = sides.flat_map(|(side, &size)| (0..size).map(move |i| (side, i)));
+        return boxes
+            .map(|(side, i)| (side * MOST_IN_TEAM + i, None))
+            .collect();
+    }
+    let gaps = teams.len().saturating_sub(1).max(1) as f32;
+    let count: usize = teams.iter().sum();
+    let width = count.saturating_sub(1) as f32 * READY_STEP + READY_GAP;
+    let members = teams.iter().enumerate();
+    let members = members.flat_map(|(team, &size)| std::iter::repeat_n(team, size));
+    let place = |(i, team): (usize, usize)| {
+        let x = i as f32 * READY_STEP + team as f32 * READY_GAP / gaps;
+        (i, Some(READY_MIDDLE - width / 2.0 + x))
+    };
+    members.enumerate().take(READY_BOXES).map(place).collect()
+}
 
 impl Screen {
     fn new(art: &SelectArt, view: SelectView) -> Self {
@@ -912,14 +950,17 @@ fn show_choice(player: &mut Player, art: &SelectArt, view: &CharacterView) {
             player.show(&format!("{path}.red"), false);
         }
     }
-    let team_size = (view.chosen.len() / 2).max(1);
-    for (place, path) in READY.iter().enumerate() {
-        let (is_opponent, place) = (place >= MOST_IN_TEAM, place % MOST_IN_TEAM);
-        player.show(path, place < team_size);
-        if place >= team_size {
+    let boxes = ready_boxes(&view.teams);
+    for (number, path) in READY.iter().enumerate() {
+        let side = boxes.iter().position(|(shown, _)| *shown == number);
+        player.show(path, side.is_some());
+        let Some(side) = side else {
             continue;
+        };
+        if let Some(x) = boxes[side].1 {
+            player.put(path, [x, READY_Y]);
         }
-        let side = place + if is_opponent { team_size } else { 0 };
+        let is_opponent = side >= view.teams[0];
         let chosen = view.chosen.get(side).and_then(Option::as_ref);
         let team = match (chosen, is_opponent) {
             (None, _) => "off",
@@ -971,6 +1012,15 @@ fn show_stage(player: &mut Player, art: &SelectArt, view: &StageView) {
     player.set_picture(&format!("{STAGE_PICTURE}.stageimg"), picture);
 }
 
+/// Frames to play since `last`, which becomes `seconds` if there are any.
+fn frames_since(last: &mut f32, seconds: f32) -> u32 {
+    let frames = ((seconds - *last) * FRAMES_PER_SECOND).round().max(0.0);
+    if frames >= 1.0 {
+        *last = seconds;
+    }
+    (frames as u32).min(MOST_FRAMES)
+}
+
 /// Draws both screens.
 pub struct SelectPass {
     art: SelectArt,
@@ -984,6 +1034,7 @@ pub struct SelectPass {
     seconds: Option<f32>,
     /// Beside a page of a menu, and when it last moved.
     side_chart: Option<(StatChart, f32)>,
+    side_teams: Option<(TeamPanel, f32)>,
 }
 
 /// What to draw over the background, from back to front.
@@ -1010,6 +1061,7 @@ impl SelectPass {
             art,
             screen: None,
             side_chart: None,
+            side_teams: None,
             wanted: None,
             age: 0,
             seconds: None,
@@ -1049,13 +1101,32 @@ impl SelectPass {
         let (chart, last) = (self.side_chart)
             .get_or_insert_with(|| (StatChart::beside_pages(art.clone(), values), seconds));
         chart.change(values);
-        let frames = ((seconds - *last) * FRAMES_PER_SECOND).round().max(0.0);
-        if frames >= 1.0 {
-            *last = seconds;
-        }
-        for _ in 0..(frames as u32).min(MOST_FRAMES) {
+        for _ in 0..frames_since(last, seconds) {
             chart.step();
         }
+    }
+
+    /// Shows who is in which team beside a page, or nothing.
+    pub fn show_side_teams(&mut self, teams: Option<&[usize]>, seconds: f32) {
+        let Some(teams) = teams else {
+            self.side_teams = None;
+            return;
+        };
+        let art = &self.art.room;
+        let (panel, last) =
+            (self.side_teams).get_or_insert_with(|| (TeamPanel::new(art.clone(), teams), seconds));
+        panel.change(teams);
+        for _ in 0..frames_since(last, seconds) {
+            panel.step();
+        }
+    }
+
+    /// What there is to draw of it.
+    pub(crate) fn side_teams(&self, size: (u32, u32)) -> Option<Drawing> {
+        let (panel, _) = self.side_teams.as_ref()?;
+        let mut drawing = Drawing::default();
+        panel.draw(size, &mut drawing);
+        Some(drawing)
     }
 
     /// What there is to draw of it.
@@ -1307,6 +1378,23 @@ mod tests {
                 repeats: false,
             },
         }])
+    }
+
+    #[test]
+    fn every_fighter_has_a_box() {
+        // As in the game.
+        let own = |boxes: &[(usize, Option<f32>)]| boxes.iter().map(|b| b.0).collect::<Vec<_>>();
+        assert_eq!(own(&ready_boxes(&[1])), [0]);
+        assert_eq!(own(&ready_boxes(&[1, 3])), [0, 3, 4, 5]);
+        assert!(ready_boxes(&[3, 3]).iter().all(|b| b.1.is_none()));
+        for teams in [&[1, 5][..], &[2, 2, 2], &[1; 6]] {
+            let boxes = ready_boxes(teams);
+            assert_eq!(own(&boxes), [0, 1, 2, 3, 4, 5]);
+            let places: Vec<_> = boxes.iter().map(|b| b.1.unwrap()).collect();
+            // From the first to the last box of the game.
+            assert!((places[0] - 86.0).abs() < 0.5 && (places[5] - 479.0).abs() < 0.5);
+            assert!(places.windows(2).all(|p| p[1] - p[0] >= READY_STEP));
+        }
     }
 
     #[test]

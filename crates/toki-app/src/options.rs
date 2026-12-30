@@ -833,6 +833,7 @@ impl OptionsMenu {
             palette: None,
             search: None,
             demonstration: None,
+            teams: None,
         }
     }
 

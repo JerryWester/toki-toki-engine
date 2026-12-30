@@ -17,7 +17,7 @@ use toki_formats::skill::{OtherSkills, SLOT_COUNT};
 use toki_render::menu::{Hint, Page};
 use toki_render::options::{self, Kind, Options, Row, Value};
 use toki_render::select::{
-    CHARACTER_COLUMNS, CharacterView, Face, MOST_IN_TEAM, ROWS, STAGE_COLUMNS, SelectView,
+    CHARACTER_COLUMNS, CharacterView, Face, READY_BOXES, ROWS, STAGE_COLUMNS, SelectView,
     StageView, TO_CAST, TO_CUSTOM, Target,
 };
 use toki_render::stat_chart::ChartValues;
@@ -149,6 +149,8 @@ impl Fighter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub fighters: Vec<Fighter>,
+    /// How many of them are in each team, the player's first.
+    pub teams: Vec<usize>,
     pub stage: String,
     /// The cue of the music, if it is not that of the stage.
     pub music: Option<u32>,
@@ -470,8 +472,8 @@ pub struct SelectMenu {
     /// switches between them and the cast.
     custom: Option<Arc<CustomRoster>>,
     step: Step,
-    /// How many fighters the player chooses.
-    count: usize,
+    /// How many fighters the player chooses for each team.
+    teams: Vec<usize>,
     /// The choices of the player, then of the allies, then of the opponents.
     /// Those of a larger battle stay for the next one.
     fighters: Vec<Side>,
@@ -501,8 +503,8 @@ impl SelectMenu {
         Self {
             custom: None,
             step: Step::Fighter(0),
-            count: 2,
-            fighters: vec![fighter; 2 * MOST_IN_TEAM],
+            teams: vec![1, 1],
+            fighters: vec![fighter; READY_BOXES],
             stage: Grid::new(roster.stages.len(), STAGE_COLUMNS),
             shows_skills: false,
             song: 0,
@@ -517,14 +519,19 @@ impl SelectMenu {
         }
     }
 
-    /// Opens the screens again, with the last choices, for this many fighters:
-    /// one, or two teams of the same size.
-    pub fn reopen(&mut self, count: usize) {
-        self.count = count.clamp(1, self.fighters.len());
+    /// Opens the screens again, with the last choices, for teams with this
+    /// many fighters. Online it is the player alone.
+    pub fn reopen(&mut self, teams: &[usize]) {
+        self.teams = teams.to_vec();
+        debug_assert!((1..=self.fighters.len()).contains(&self.count()));
         self.step = Step::Fighter(0);
         self.shows_skills = false;
         self.song_list = None;
         self.is_left = false;
+    }
+
+    fn count(&self) -> usize {
+        self.teams.iter().sum()
     }
 
     /// Shows these created characters from now on.
@@ -658,7 +665,8 @@ impl SelectMenu {
             costumes: self.costumes(side).len(),
             costume,
             side,
-            chosen: (0..self.count).map(is_done).collect(),
+            chosen: (0..self.count()).map(is_done).collect(),
+            teams: self.teams.clone(),
             skills: self.shows_skills.then(skills),
             chart: chosen.and_then(|chosen| chosen.details.chart),
         })
@@ -700,6 +708,7 @@ impl SelectMenu {
             palette: None,
             search: None,
             demonstration: None,
+            teams: None,
         })
     }
 
@@ -911,14 +920,15 @@ impl SelectMenu {
             self.voice = voices.get(random % voices.len().max(1)).copied();
         }
         match self.step {
-            Step::Fighter(side) if side + 1 < self.count => self.step = Step::Fighter(side + 1),
+            Step::Fighter(side) if side + 1 < self.count() => self.step = Step::Fighter(side + 1),
             Step::Fighter(_) => {
                 self.shows_skills = false;
                 self.step = Step::Stage;
             }
             Step::Stage => {
                 return Some(Match {
-                    fighters: (0..self.count)
+                    teams: self.teams.clone(),
+                    fighters: (0..self.count())
                         .filter_map(|side| Some(self.chosen(side)?.fighter.clone()))
                         .collect(),
                     stage: self.roster.stages[self.stage.selected].0.to_owned(),
@@ -934,7 +944,7 @@ impl SelectMenu {
             // The game goes back to the lobby.
             Step::Fighter(0) => self.is_left = true,
             Step::Fighter(side) => self.step = Step::Fighter(side - 1),
-            Step::Stage => self.step = Step::Fighter(self.count - 1),
+            Step::Stage => self.step = Step::Fighter(self.count() - 1),
         }
         self.sounds.push(MenuSound::Cancel);
     }
@@ -1120,21 +1130,23 @@ mod tests {
         assert_eq!(result.stage, "BFkoh");
         let sounds = menu.take_sounds();
         assert_eq!(sounds.last(), Some(&MenuSound::Confirm));
-        menu.reopen(2);
+        menu.reopen(&[1, 1]);
         assert_eq!(menu.fighters[0].costume, 1);
     }
 
     #[test]
     fn a_team_battle_needs_everyone() {
-        for count in [4, 6] {
+        for teams in [&[2, 2][..], &[3, 3], &[1, 4], &[1, 2, 1, 1]] {
+            let count = teams.iter().sum();
             let mut menu = menu(4);
-            menu.reopen(count);
+            menu.reopen(teams);
             for side in 0..count {
                 assert_eq!(menu.step, Step::Fighter(side));
                 let SelectView::Characters(view) = menu.view() else {
                     panic!("characters");
                 };
                 assert_eq!(view.chosen.len(), count);
+                assert_eq!(view.teams, teams);
                 assert_eq!(view.chosen.iter().flatten().count(), side);
                 for _ in 0..side % 4 {
                     menu.press(Press::Down);
@@ -1148,6 +1160,7 @@ mod tests {
             menu.press(Press::Confirm);
             menu.press(Press::Confirm);
             let result = menu.press(Press::Confirm).unwrap();
+            assert_eq!(result.teams, teams);
             let codes = result.fighters.iter().map(|f| f.code.as_str());
             let wanted = ["C00", "C01", "C02", "C03", "C00", "C01"];
             assert_eq!(codes.collect::<Vec<_>>(), wanted[..count]);
@@ -1209,7 +1222,7 @@ mod tests {
         assert_eq!(result.fighters[1], cast("C00", 0));
 
         // One of them was deleted meanwhile.
-        menu.reopen(2);
+        menu.reopen(&[1, 1]);
         menu.set_custom(custom(&[]));
         assert!(menu.is_on_switch());
         menu.press(Press::Random);
@@ -1227,7 +1240,7 @@ mod tests {
         menu.press(Press::Confirm);
         menu.press(Press::Down);
         assert_eq!(name(&menu), "Ann");
-        menu.reopen(1);
+        menu.reopen(&[1]);
         assert_eq!(name(&menu), "Ann");
         menu.press(Press::Confirm);
         let result = menu.press(Press::Confirm).unwrap();
@@ -1238,7 +1251,7 @@ mod tests {
     #[test]
     fn online_everybody_chooses_only_for_themselves() {
         let mut menu = menu(4);
-        menu.reopen(1);
+        menu.reopen(&[1]);
         menu.press(Press::Down);
         assert_eq!(menu.press(Press::Confirm), None);
         assert_eq!(menu.step, Step::Stage);
