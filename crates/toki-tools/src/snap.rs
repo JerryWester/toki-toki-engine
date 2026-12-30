@@ -6,12 +6,12 @@
 //!           [--size 512x768] [--yaw DEG] [--frame N] [--stage BFsei]
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
-//!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-buff]
-//!           [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]
+//!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact]
+//!           [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]
 //! ```
 //!
-//! `--hud` adds the battle HUD, with the numbers of a new training battle and
-//! the game's bars from the `data1.cpk` beside the CPK. `--hud-state 0.4,0.6,0.3`
+//! `--hud` adds the battle HUD of a new training battle, with the game's bars
+//! from the `data1.cpk` beside the CPK, and `--hud-exact` the numbers on them. `--hud-state 0.4,0.6,0.3`
 //! shows both fighters just after they dropped to these shares of their health,
 //! ki and stamina; without stamina they are in a stamina break.
 //!
@@ -250,6 +250,7 @@ fn main() -> Result<(), Error> {
     let mut culling = true;
     let mut show_hud = false;
     let mut hud_state: Option<Vec3> = None;
+    let mut hud_exact = false;
     let mut hud_buff = false;
     let mut lock_target: Option<Vec3> = None;
     let mut combo = 0;
@@ -281,6 +282,7 @@ fn main() -> Result<(), Error> {
                 show_hud = true;
                 hud_state = Some(vec3(&args.next().ok_or("--hud-state H,K,S")?)?);
             }
+            "--hud-exact" => (show_hud, hud_exact) = (true, true),
             "--hud-buff" => (show_hud, hud_buff) = (true, true),
             "--lock-on" => {
                 lock_target = Some(vec3(&args.next().ok_or("--lock-on X,Y,Z")?)?);
@@ -343,7 +345,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact] [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]"
         );
         std::process::exit(2);
     };
@@ -921,7 +923,7 @@ fn main() -> Result<(), Error> {
                 }
                 let sprites = gauges.sprites((w, h));
                 pass.draw(&device, &queue, &mut encoder, &gamma_view, (w, h), &sprites);
-                gauges.text()
+                gauges.text(hud_exact)
             }
             Err(e) => {
                 log::warn!("no HUD art: {e}");

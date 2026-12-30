@@ -71,8 +71,9 @@ All hints at the bottom right can be clicked.
   gauges start on Auto-Recovery. The settings count once the page closes and
   stay until the game is closed. Grey whenever Restart is.
 - **Options** has three of the game's pages. The camera's direction and speed,
-  the volumes of music, effects and voices, and the flick for a
-  [stamina break](#stamina-break) work at once and are saved
+  the volumes of music, effects and voices, the flick for a
+  [stamina break](#stamina-break) and **Exact HUD Values** (numbers on the
+  health, ki and stamina bars, off by default) work at once and are saved
   (see [Saved options](#saved-options)). For the controls, see
   [Changing the controls](#changing-the-controls).
 - **Close Game** is only in the desktop build.
@@ -156,6 +157,7 @@ camera_invert_y = no
 music_volume = 50%     # 0% to 100%, the menu has steps of 10%
 sfx_volume = 50%
 voice_volume = 50%
+exact_hud_values = no  # yes | no
 jump = a               # a pad button, or none
 jump_key = Space       # a key, several with commas, or none
 ```
