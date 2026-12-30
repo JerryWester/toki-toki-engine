@@ -10,10 +10,12 @@
 //! heavy, each in a copy of the battle, and goes on with whatever the
 //! character's commands answer. A string is over when neither does anything.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -144,6 +146,8 @@ struct Branch {
     drops: Vec<Drop>,
     /// The string ended and another one began.
     restarted: bool,
+    /// The same battle once the last attack is over, if it was looked at.
+    ending: OnceCell<Rc<Branch>>,
     /// Every tick in words, if it was asked for.
     trace: Option<Vec<String>>,
 }
@@ -162,6 +166,7 @@ impl Branch {
             free: None,
             drops: Vec::new(),
             restarted: false,
+            ending: OnceCell::new(),
             trace: None,
         }
     }
@@ -177,6 +182,7 @@ impl Branch {
     }
 
     fn tick(&mut self, pressed: u32) {
+        self.ending.take();
         let input = PlayerInput {
             buttons: pressed,
             ..Default::default()
@@ -327,8 +333,7 @@ impl Branch {
 
     /// Whether every attack so far hits, and the target cannot get away.
     fn is_clean(&self) -> bool {
-        let mut end = self.clone();
-        end.finish();
+        let end = self.ending();
         end.drops.is_empty() && end.attacks.iter().all(|a| a.hits() > 0 || !a.can_hit())
     }
 
@@ -377,6 +382,15 @@ impl Branch {
             }
         }
         None
+    }
+
+    /// How it ends without another press.
+    fn ending(&self) -> &Self {
+        self.ending.get_or_init(|| {
+            let mut end = self.clone();
+            end.finish();
+            end.into()
+        })
     }
 
     /// Lets the last attack play to its end.
@@ -595,10 +609,8 @@ fn explore(at: &Branch, presses: &mut Vec<u32>, delays: &mut Vec<u32>, out: &mut
     if goes_on || presses.is_empty() {
         return;
     }
-    let mut end = at.clone();
-    end.finish();
     out.push(Played {
-        end,
+        end: at.ending().clone(),
         presses: presses.clone(),
         delays: delays.clone(),
         refused,
