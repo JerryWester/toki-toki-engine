@@ -1054,6 +1054,7 @@ impl Creator {
             palette: None,
             search: None,
             demonstration: self.skill().map(|(_, demonstration)| demonstration),
+            teams: None,
         };
         let row = |label: String, value| Row {
             label,

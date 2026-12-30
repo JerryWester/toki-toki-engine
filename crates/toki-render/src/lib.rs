@@ -45,6 +45,7 @@ pub mod stage;
 pub mod stage_particles;
 pub mod stat_chart;
 pub mod sub_buffer;
+pub mod team_panel;
 mod texture;
 pub mod title;
 pub mod vfx;
@@ -757,11 +758,12 @@ impl Renderer {
     pub fn set_menu(&mut self, menu: Option<Page>, seconds: f32) {
         self.menu_pass.show(menu.as_ref(), seconds);
         if let Some(select) = &mut self.select {
-            let chart = match &menu {
-                Some(Page::Options(options)) => options.chart,
+            let options = match &menu {
+                Some(Page::Options(options)) => Some(options),
                 _ => None,
             };
-            select.show_side_chart(chart, seconds);
+            select.show_side_chart(options.and_then(|o| o.chart), seconds);
+            select.show_side_teams(options.and_then(|o| o.teams.as_deref()), seconds);
         }
         self.menu = menu;
     }
@@ -1651,6 +1653,18 @@ impl Renderer {
             (self.menu_pass).draw(device, queue, &mut encoder, &view, size, &layer);
             (self.hud).draw(device, queue, &mut encoder, &view, size, &layer.text);
             queue.submit([encoder.finish()]);
+            // The page has the window behind them.
+            if i == 1
+                && let Some(select) = &mut self.select
+                && let Some(teams) = select.side_teams(size)
+            {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("menu-teams-encoder"),
+                });
+                select.draw(device, queue, &mut encoder, &view, size, &teams);
+                (self.hud).draw(device, queue, &mut encoder, &view, size, &teams.text);
+                queue.submit([encoder.finish()]);
+            }
         }
     }
 }

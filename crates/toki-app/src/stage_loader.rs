@@ -111,8 +111,9 @@ pub struct BattleBundle {
     pub stage: StageAsset,
     /// What the simulation takes from the stage.
     pub setup: StageSetup,
-    /// How many fight. Those whose files cannot be read are not in the lists.
-    pub fighter_count: usize,
+    /// How many fight in each team. Those whose files cannot be read are not
+    /// in the lists.
+    pub teams: Vec<usize>,
     pub characters: Vec<(u32, CharaAsset)>,
     /// What the HUD calls each fighter. Without `data1.cpk` there are none.
     pub names: Vec<(u32, String)>,
@@ -1100,12 +1101,14 @@ fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
 }
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
+/// `teams` says how many of the fighters are in each team, in their order.
 /// `music` is a cue to play instead of the stage's own.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
     cpk_path: &std::path::Path,
     code: &str,
     fighters: &[Fighter],
+    teams: Vec<usize>,
     music: Option<u32>,
 ) -> Result<BattleBundle, String> {
     let start = std::time::Instant::now();
@@ -1203,7 +1206,7 @@ pub fn load_battle_from_cpk(
         let bundle = BattleBundle {
             stage,
             setup,
-            fighter_count: fighters.len(),
+            teams,
             characters,
             names: names.unwrap_or_default(),
             camera,
@@ -1805,7 +1808,7 @@ pub async fn load_battle_from_web_file(
     Ok(BattleBundle {
         setup: prepare(&stage),
         stage,
-        fighter_count: default_fighters().len(),
+        teams: vec![1, 1],
         characters,
         names: Vec::new(),
         camera,

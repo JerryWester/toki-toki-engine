@@ -320,13 +320,15 @@ impl BattleWorld {
         (moves, has_controls)
     }
 
-    /// Ends the fight once a whole team is out.
+    /// Ends the fight once no more than one team has anyone standing.
     pub(crate) fn watch_for_ko(&mut self) {
-        let is_out = |team| {
-            let mut members = self.fighters.iter().filter(|f| f.team == team).peekable();
-            members.peek().is_some() && members.all(|f| f.stats.ko)
+        let is_one_left = {
+            let mut standing = self.fighters.iter().filter(|f| !f.stats.ko);
+            let first = standing.next().map(|f| f.team);
+            standing.all(|f| Some(f.team) == first)
         };
-        let is_decided = is_out(Team::Alpha) || is_out(Team::Beta);
+        let has_opponents = self.fighters.windows(2).any(|f| f[0].team != f[1].team);
+        let is_decided = has_opponents && is_one_left;
         if let Some(demo) = &mut self.demo
             && demo.step == Step::Fight
             && is_decided
@@ -336,15 +338,9 @@ impl BattleWorld {
     }
 
     fn last_team_standing(&self) -> Option<Team> {
-        let stands = |team| {
-            let mut members = self.fighters.iter().filter(|f| f.team == team);
-            members.any(|f| !f.stats.ko)
-        };
-        match (stands(Team::Alpha), stands(Team::Beta)) {
-            (true, false) => Some(Team::Alpha),
-            (false, true) => Some(Team::Beta),
-            _ => None,
-        }
+        let mut standing = self.fighters.iter().filter(|f| !f.stats.ko);
+        let team = standing.next()?.team;
+        standing.all(|f| f.team == team).then_some(team)
     }
 
     /// `DemoResult::PlaceTeams`: everyone back to where they started, the
@@ -682,5 +678,27 @@ mod tests {
         steps(&mut world);
         let demo = world.demo.as_ref().unwrap();
         assert_eq!(demo.verdict(Team::Alpha), Verdict::Draw);
+    }
+
+    #[test]
+    fn the_last_of_many_teams_wins() {
+        let mut world =
+            BattleWorld::new_battle(&[Team::Alpha, Team::Beta, Team::Beta, Team::Gamma]);
+        world.begin_demo(Ending::Full);
+        while step(&world) != Step::Fight {
+            world.step(&[]);
+        }
+        knock_out(&mut world, 0);
+        world.step(&[]);
+        assert_eq!(step(&world), Step::Fight, "two teams are left");
+        knock_out(&mut world, 3);
+        world.step(&[]);
+        assert_eq!(step(&world), Step::Ko);
+        while step(&world) != Step::Result {
+            world.step(&[]);
+        }
+        let demo = world.demo.as_ref().unwrap();
+        let verdicts = [Team::Alpha, Team::Beta, Team::Gamma].map(|t| demo.verdict(t));
+        assert_eq!(verdicts, [Verdict::Lost, Verdict::Won, Verdict::Lost]);
     }
 }

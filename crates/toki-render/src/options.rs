@@ -28,6 +28,7 @@ use crate::menu::{
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
 use crate::stat_chart::ChartValues;
+use crate::team_panel::{RISE, plates};
 use crate::title;
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
@@ -237,6 +238,9 @@ pub enum Kind {
     Creator,
     /// The same with rows like those of [`Self::Choices`].
     List,
+    /// Rows with values, beside the window with the teams
+    /// ([`crate::team_panel`]).
+    Teams,
 }
 
 /// The places of a page with rows, on the layout.
@@ -322,6 +326,29 @@ const CREATOR: Form = Form {
 const CREATOR_VALUE_WIDTH: f32 = 210.0;
 const CREATOR_ARROWS: [f32; 2] = [463.0, 703.0];
 
+/// The engine's own too. Its rows are those of `ROOM_SETTING.iggy`, which look
+/// the same as the ones here.
+const TEAMS: Form = Form {
+    window: [64.0, 96.0, 530.0],
+    height: 152.0,
+    shown: 8,
+    plate: [121.0, 404.0],
+    light: 220.0,
+    text: 141.3,
+    first: 190.0,
+    value: 425.0,
+    scroll: [530.0, 171.0, 449.0],
+};
+const TEAMS_VALUE_WIDTH: f32 = 130.0;
+const TEAMS_ARROWS: [f32; 2] = [353.0, 497.0];
+/// The window of the online room: the left top corner of the picture, and its
+/// size.
+const ROOM: [f32; 4] = [540.0, 126.0 - RISE, 714.0, 530.0];
+/// The plates in it: their left end and width, which are those of the empty
+/// ones in the movie. Then the middle of the plate behind its title.
+const ROOM_PLATE: [f32; 2] = [611.0, 583.0];
+const ROOM_TITLE: [f32; 2] = [900.0, 156.0];
+
 /// `POPUP_TRAINING.iggy`. Its window grows with the rows to both sides, so
 /// `first` is where the middle of a single row would be.
 const TRAINING: Form = Form {
@@ -356,6 +383,7 @@ impl Kind {
             Self::Choices | Self::List => Some(&CHOICES),
             Self::Training => Some(&TRAINING),
             Self::Creator => Some(&CREATOR),
+            Self::Teams => Some(&TEAMS),
         }
     }
 
@@ -489,6 +517,8 @@ pub struct Options {
     pub search: Option<Search>,
     /// The panel with what the selected skill does.
     pub demonstration: Option<Demonstration>,
+    /// How many fight in each team, for the window beside [`Kind::Teams`].
+    pub teams: Option<Vec<usize>>,
 }
 
 /// A panel beside the page, over the character, that shows a skill in use. The
@@ -913,7 +943,7 @@ impl Options {
     /// What the page keeps to on a screen of another shape than the layout.
     pub(crate) fn side(&self) -> Side {
         match self.kind {
-            Kind::Training => Side::Center,
+            Kind::Training | Kind::Teams => Side::Center,
             _ => SIDE,
         }
     }
@@ -1015,6 +1045,7 @@ impl Options {
             true => DEVICE_VALUE,
             false if self.kind == Kind::Training => [form.value, TRAINING_VALUE_WIDTH],
             false if self.kind == Kind::Creator => [form.value, CREATOR_VALUE_WIDTH],
+            false if self.kind == Kind::Teams => [form.value, TEAMS_VALUE_WIDTH],
             false => [form.value, VALUE_WIDTH],
         }
     }
@@ -1035,6 +1066,7 @@ impl Options {
             true => DEVICE_ARROWS,
             false if self.kind == Kind::Training => TRAINING_ARROWS,
             false if self.kind == Kind::Creator => CREATOR_ARROWS,
+            false if self.kind == Kind::Teams => TEAMS_ARROWS,
             false => VALUE_ARROWS,
         }
     }
@@ -1226,6 +1258,29 @@ impl Options {
         let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
         let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
         sprites.extend(picture(texture, &columns, &rows, self.side(), size));
+        if self.kind == Kind::Teams {
+            let [left, top, width, height] = ROOM;
+            let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
+            let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
+            sprites.extend(picture(LARGE_WINDOW, &columns, &rows, self.side(), size));
+            let [middle, y] = ROOM_TITLE;
+            let [columns, rows] = [around(middle, HEADER_SIZE[0]), around(y, HEADER_SIZE[1])];
+            sprites.extend(picture(HEADER, &columns, &rows, self.side(), size));
+            let teams = self.teams.as_deref().unwrap_or_default();
+            let [left, width] = ROOM_PLATE;
+            let columns = wide(left, width, PLATE_SIZE, PLATE_STRETCH);
+            let members = plates(teams).into_iter().take(teams.iter().sum());
+            for (i, plate) in members.enumerate() {
+                let y = top + plate;
+                let rows = part([y - PLATE_SIZE / 2.0, y + PLATE_SIZE / 2.0], [0.0, 0.5]);
+                sprites.extend(picture(PLATE, &columns, &rows, self.side(), size));
+                // The player's own.
+                if i == 0 {
+                    let rows = around(y, PLATE_SIZE);
+                    sprites.extend(picture(SELECTED_PLATE, &columns, &rows, self.side(), size));
+                }
+            }
+        }
         if self.kind == Kind::Buttons {
             let [left, top, right, bottom] = FIELD_PLACE;
             let columns = stretched(left, right - left, 32.0, [14.0, 18.0]);
@@ -1951,6 +2006,7 @@ mod tests {
             palette: None,
             search: None,
             demonstration: None,
+            teams: None,
         }
     }
 
@@ -1993,6 +2049,7 @@ mod tests {
                 (Kind::Training, 5),
                 (Kind::Creator, 16),
                 (Kind::List, 300),
+                (Kind::Teams, 8),
             ] {
                 let mut page = page(kind, count, Value::None);
                 for selected in 0..count {

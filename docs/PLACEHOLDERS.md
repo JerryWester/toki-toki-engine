@@ -9,7 +9,7 @@ What to do next, and in which order, is in [PLANNING.md](PLANNING.md).
 by reading the source and running the tests. Nothing was played or compared
 with the game for this audit.
 
-> **Current state:** two, four or six characters can fight in two teams with their real melee
+> **Current state:** two to six characters can fight in two to six teams with their real melee
 > moves, hits, guards, grabs and reactions, on the game's stages, with the game's shaders,
 > from `orig/data.cpk`, on desktop, in the browser, and between two desktop builds online.
 > Skills are loaded, and their blows, ki blasts and beams work, with their
@@ -173,7 +173,12 @@ nobody has compared the result with the running game yet.
 
 ### 1.6 Battle Flow & AI
 - **Current state:** `BattleWorld::init_positions` reproduces `DemoBegining::InitPositions` marker placement (`VS_INIT_POS_A/B_*`), and `demo.rs` runs what comes before and after the fight, with the step lengths and cameras of `DemoBegining` and `DemoResult`: the pose, "READY?" and "FIGHT!!!", then the freeze and the slow motion after the KO, the white fades, the fighters back in place and the verdict. The app then offers a rematch. Training mode has none of it; there the loser of a KO gets back up (1.8). Online battles end the same way, but nobody has controls after the last hit (`Ending::Online`). In training mode the opponent follows the CPU Status (1.8).
-- **Teams:** Battle > Offline has 1 vs 1, 2 vs 2 and 3 vs 3. The player is on the first team with one or two fighters that the computer plays, against the other team. A fight ends when everybody of a team is out at once. Only `teams_of` in `toki-app/src/lib.rs` says that there are two teams of the same size; `BattleWorld::new_battle` takes any list of teams. Online stays at two fighters (`toki_net::PLAYERS`).
+- **Teams:** Battle > Offline has 1 vs 1, 2 vs 2 and 3 vs 3, and "Custom Teams" for two to six teams with six fighters in all. The player is on the first team, and the computer plays everybody else. A fight ends once at most one team has somebody standing. Online stays at two fighters (`toki_net::PLAYERS`).
+  - Custom teams are the engine's own; the game only has two of the same size. The page (`toki-app/src/modes.rs`) shows the member list of the game's online room beside its rows (`ROOM.iggy`, `toki-render/src/team_panel.rs`), on the frame with a heading for each of two teams. The window behind it, the plates with names and the one of the title are drawn with the pictures of the options, because the movie takes its own from another file. The names begin further left, where the game shows the connection. With more than two teams there are no headings, and the plates name the team in the place for points.
+  - The six fighters are a limit of the places in that list and on the character select, not of the simulation.
+  - Any two teams are opponents. The game's collision layers know two sides, so `sides_meet` in `toki-sim/src/hit.rs` takes any two teams for these sides.
+  - Where they start: two teams use the stage's markers, and a fourth or fifth fighter stands 2 m beside the last one. Three or more teams stand on a circle through the first markers of both sides and look to its middle. These places are guesses.
+  - The character select shows teams that the game has no boxes for in one row, from left to right, with copies of its boxes: the player's team blue, all others red.
   - Reviving (`BattleWorld::help_up`, `Mob::Func0EB3B0` at 0x1400eb3b0): an ally helps while it is locked on to the fallen fighter and within a squared distance of 5. Each one adds to the gauge. Numbers: 1.13.
   - Flash Revive (state 0x50, `CanEnterFlashRevive` 0x1401187f0): guard and a light attack while locked on to a fallen ally, at any distance of the lock-on, with at least 31% of full health. Action 730 takes 30% (function 0x44) and fills the gauge at once (0x41, `Mob::Revive` 0x1400d4a20). The computer's fighters do not use it: none of their orders holds guard with a light attack, apart from one of Cell Max.
   - Whoever stands beside the ally that it is locked on to holds out a hand over it (action 218, 0x140133910).

@@ -538,6 +538,7 @@ mod tests {
             palette: None,
             search: None,
             demonstration: None,
+            teams: None,
         }))
     }
 
