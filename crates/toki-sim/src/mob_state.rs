@@ -1470,7 +1470,16 @@ impl Fighter {
             // `Mob::SetupState`: the BCM tree restarts from its root. After
             // a turn-around the game does it on the step from Fw to
             // `ShootingFw`, in the same tick.
-            self.command.reset_bcm_state();
+            // Both sides of a throw keep their place, so a skill can go on after
+            // its throw; only an evasive skill (slot 6) ends for the thrown one.
+            let keeps_place = match next {
+                MobStateId::LockSkill => true,
+                MobStateId::LockSkillDamage => self.command.buffered_skill_slot() != Some(6),
+                _ => false,
+            };
+            if !keeps_place {
+                self.command.reset_bcm_state();
+            }
             self.state.skill_grab_actions = None;
         }
         // Exit cleanup for lock-skill states (`MobShareStateLockSkill*::OnExit`).
