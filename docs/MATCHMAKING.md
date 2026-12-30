@@ -19,6 +19,37 @@ battle itself goes directly between the two players, with the rollback of
 
 There are no homebrew options in a quick match.
 
+## Created characters
+
+A created character goes to the other player with everything that a battle needs:
+name, race, voice, body, colours, attribute points, and the clothes, Super Soul
+and skills of the chosen preset. These are less than 400 bytes, since both have
+the parts and skills themselves in `data.cpk`. The rest of the `.excac` file
+stays on its computer: an export of the save editor holds blocks of the player's
+save that nobody has identified. The other player can see the character, but
+does not get a file of it.
+
+Both games check both characters (`toki-formats/src/character_rules.rs`):
+
+- at most 200 points in an attribute and 600 in all,
+- one of the 12 bodies and 15 voices of the creator,
+- clothes, an accessory, a Super Soul and skills that this race can have in the
+  game, and no skill twice.
+
+Whoever chooses a character that breaks a rule is told so before the search. If
+the other player's game sent one anyway, there is no match. Downloadable content
+is not checked, because nobody can tell what the other player owns. The looks are
+not either: they change nothing in the battle.
+
+## The cast
+
+A character of the cast goes over with the ids of its nine skills and the number
+of its Super Soul. The other game loads those, and not the skill set of the
+costume. In the game a player can change these for a mentor, and the same is
+planned here; then only the check has to change. For now both games ask whether the
+costume comes with that Super Soul, and whether its skills are one of the game's
+sets for that costume or the first one (`CharacterRules::allows_cast`).
+
 ## Run the server
 
 ```sh
@@ -88,7 +119,8 @@ Players see each other's IP address. Only a relay would hide it.
   state ten times a second (round, choice, wish for a rematch), so a lost packet
   does no harm. The packets of a match carry the round, which keeps those of the
   last one out of the next.
-- `toki-app/src/quick_match.rs`: the steps and windows in the app.
+- `toki-app/src/quick_match.rs`: the steps and windows in the app. Both games make
+  both fighters from what was sent, also their own, so that they can't differ.
 
 Raise `PROTOCOL` in `message.rs` when the messages to the server change, and
 the one in `setup.rs` when those between two players do.
@@ -103,6 +135,6 @@ TOKI_CPK=orig/data.cpk cargo test --release -p toki-app -- --ignored real_files
 ## Missing
 
 - A relay for pairs that can't connect, if that turns out to happen often.
-- Any protection against players who change their game. A modified game could
-  also choose the stage of a rematch.
+- Any protection against players who change their game, besides the check of
+  created characters. A modified game could also choose the stage of a rematch.
 - The browser, which has no UDP sockets.

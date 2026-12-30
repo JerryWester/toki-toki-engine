@@ -237,8 +237,6 @@ Jerry wants these eventually. Don't start them unasked.
     machine can play online against others.
   - Parallel Quests, Expert Missions and so on, without rewards but with the
     game's ranks.
-- A battle over a direct connection is Goku against Vegeta on the default stage
-  until the two sides can tell each other their choices before they load.
 - The options need a choice of which buttons the hints show. They stay with that
   choice, unlike in the game, where they follow the last used device. Until then
   they are the Xbox pad's (`Hint` in `menu.rs`). `COMMAND_en.emb` has the

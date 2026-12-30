@@ -7,7 +7,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use toki_net::{
-    Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, Transport, UdpTransport,
+    Connection, Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, Transport,
+    UdpTransport,
 };
 use toki_sim::{BattleWorld, PlayerInput};
 
@@ -80,6 +81,12 @@ impl OnlineSettings {
             peer,
             input_delay: SessionConfig::default().input_delay,
         })
+    }
+
+    /// The connection for characters and stages that the two choose, and for as
+    /// many matches as they want.
+    pub fn connect(&self, build: u64) -> std::io::Result<Connection> {
+        Connection::direct(self.port, self.peer, self.player, build)
     }
 
     /// Whether this machine can listen on the port.
@@ -329,7 +336,7 @@ mod tests {
                     ticks[p] += usize::from(stepped);
                     if let Some(session) = online.session() {
                         let look = stepped.then(Default::default);
-                        recordings[p].record_online(session, world, look);
+                        recordings[p].record_online(session, &[], world, look);
                     }
                 }
             }

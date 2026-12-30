@@ -2,7 +2,7 @@
 
 use toki_net::Controls;
 use toki_net::replay::{
-    Playback, Recorder, Replay, ReplayError, ReplaySetup, ReplayTick, SNAPSHOT_TICKS,
+    Playback, Recorder, Replay, ReplayError, ReplayFighter, ReplaySetup, ReplayTick, SNAPSHOT_TICKS,
 };
 use toki_sim::demo::INTRO_TICKS;
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
@@ -21,6 +21,7 @@ fn setup() -> ReplaySetup {
         controls,
         ending: None,
         ai: [None; 2],
+        fighters: None,
     }
 }
 
@@ -162,13 +163,13 @@ fn the_entrance_is_not_in_the_file() {
     }
 }
 
-/// Files from before battles had computer players (4), and before they had a
+/// Files from before they said who fights (5), battles had computer players (4), and before they had a
 /// beginning and an end (3).
 #[test]
 fn older_versions_still_play() {
     let (file, checksums) = record(SECOND);
     let size = u32::from_le_bytes(file[10..14].try_into().unwrap());
-    for (version, missing) in [(4, 10), (3, 11)] {
+    for (version, missing) in [(5, 1), (4, 11), (3, 12)] {
         let mut file = file.clone();
         file[8] = version;
         file[10..14].copy_from_slice(&(size - missing).to_le_bytes());
@@ -187,6 +188,32 @@ fn older_versions_still_play() {
 fn the_computer_players_are_in_the_file() {
     let ai = [Some(AiChoice::Mode(0)), Some(AiChoice::Section(155))];
     let setup = ReplaySetup { ai, ..setup() };
+    let (file, _) = record_fight(start(&setup), &setup, 5, 0);
+    assert_eq!(Replay::decode(&file).unwrap().setup, setup);
+}
+
+#[test]
+fn the_fighters_are_in_the_file() {
+    let goku = ReplayFighter {
+        character: "GOK".to_owned(),
+        costume: 3,
+        skills: Some([1, 2, 3, 4, 5000, 5001, 10000, 21000, -1]),
+        supers: vec![204, 1240],
+        awoken: Some(5),
+        super_soul: Some(30),
+        ..ReplayFighter::default()
+    };
+    let ann = ReplayFighter {
+        character: "HUF".to_owned(),
+        preset: 7,
+        created: Some(vec![9; 350]),
+        ..ReplayFighter::default()
+    };
+    let fighters = Some([goku, ann]);
+    let setup = ReplaySetup {
+        fighters,
+        ..setup()
+    };
     let (file, _) = record_fight(start(&setup), &setup, 5, 0);
     assert_eq!(Replay::decode(&file).unwrap().setup, setup);
 }
@@ -233,7 +260,7 @@ fn cut_off_and_foreign_files() {
     }
     let mut newer = file.clone();
     newer[8] += 1;
-    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(6)));
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(7)));
     let mut other_sim = file;
     other_sim[14] ^= 1;
     assert!(!Replay::decode(&other_sim).unwrap().same_sim);

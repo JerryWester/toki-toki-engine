@@ -97,7 +97,7 @@ const ONLINE: [Line; 2] = [
     ),
     line(
         "Direct Connection",
-        "Fight a player whose IP address you know, as Goku against Vegeta.",
+        "Choose a character and a stage, then fight a player whose IP address you know.",
         Action::Open(Page::Direct),
     ),
 ];
@@ -105,7 +105,7 @@ const ONLINE: [Line; 2] = [
 const DIRECT: [Line; 3] = [
     line(
         "Player",
-        "Player 1 is Goku and player 2 is Vegeta. Each of you picks a different one.",
+        "One of you has to be player 1, and the other one player 2.",
         Action::Player,
     ),
     line(
@@ -151,8 +151,9 @@ pub enum Choice {
     Training,
     /// The same, for a match.
     Battle,
+    /// On to the character select, and then to the player at that address.
     Online(OnlineSettings),
-    /// The same as for training, and then the search for an opponent.
+    /// The same, and then the search for an opponent.
     QuickMatch,
     /// On to the menu for created characters.
     Create,

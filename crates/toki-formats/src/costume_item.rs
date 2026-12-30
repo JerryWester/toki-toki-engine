@@ -118,6 +118,11 @@ impl CostumeItem {
             .collect()
     }
 
+    /// Bits as in [`Race::item_bit`].
+    pub fn races(&self) -> u32 {
+        self.races
+    }
+
     pub fn fits(&self, race: Race) -> bool {
         self.races & race.item_bit() != 0
     }

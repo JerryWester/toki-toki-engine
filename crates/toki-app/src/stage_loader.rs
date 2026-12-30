@@ -1481,16 +1481,16 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
             let spec = skills.skill(slot, set?.skills[slot])?;
             Some(skill_names.of_slot(slot, spec)?.to_owned())
         };
-        let super_soul = || {
-            let item = super_soul(&specs, model?.id, c.costume as i32).ok()??;
-            names.super_soul(super_soul_text(&super_souls, item).ok()??)
-        };
-        let shown = SKILL_ROWS.iter().map(name).chain([super_soul()]);
+        let super_soul = model.and_then(|m| super_soul(&specs, m.id, c.costume as i32).ok()?);
+        let soul_name = || names.super_soul(super_soul_text(&super_souls, super_soul?).ok()??);
+        let shown = SKILL_ROWS.iter().map(name).chain([soul_name()]);
         let files = [&specs[..], &levels, &setting, &super_souls];
         let chart = |id| stat_chart(files, id, c.costume as i32, FIGHTER_LEVEL).ok()?;
         Details {
             skills: shown.map(|n| n.unwrap_or_else(|| "---".into())).collect(),
             chart: model.and_then(|m| chart(m.id)),
+            skill_ids: set.map(|set| set.skills),
+            super_soul,
         }
     };
     let stages = select_stages(&cpk.toc, &owned);

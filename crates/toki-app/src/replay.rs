@@ -6,15 +6,17 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use toki_net::replay::{Playback, Recorder, Replay, ReplaySetup, ReplayTick};
+use toki_formats::excac::Character;
+use toki_formats::skill::OtherSkills;
+use toki_net::replay::{Playback, Recorder, Replay, ReplayFighter, ReplaySetup, ReplayTick};
 use toki_net::{Controls, Session};
 use toki_render::vfx::battle::ShotEffects;
 use toki_sim::{BattleWorld, CameraStick, CameraSystem, Ending, TICK_RATE_HZ};
 
 use crate::controls::{ControlMode, ControlSettings};
 use crate::select::Fighter;
-use crate::stage_loader::default_fighters;
 use crate::user_files::Place;
 
 /// Ticks a playback runs for each one it shows while fast-forwarding.
@@ -119,12 +121,6 @@ impl Recording {
     }
 }
 
-/// Whether a file can say who fights. So far it can't, and a playback has Goku
-/// against Vegeta.
-pub fn can_name(fighters: &[Fighter]) -> bool {
-    fighters == default_fighters()
-}
-
 pub enum ReplayMode {
     /// Will record once the battle has loaded.
     ToRecord(Target),
@@ -150,6 +146,10 @@ impl ReplayMode {
             Err(e) => return Err(in_file(&e)),
         };
         let replay = Replay::decode(&bytes).map_err(|e| in_file(&e))?;
+        let fighters = replay.setup.fighters.iter().flatten();
+        if fighters.map(restored).any(|fighter| fighter.is_none()) {
+            return Err(in_file(&"its created character can't be read"));
+        }
         log::info!(
             "replay: playing back {} ({}, stage {})",
             path.display(),
@@ -173,6 +173,17 @@ impl ReplayMode {
         }
     }
 
+    /// The fighters a playback needs, if the file says who they are.
+    pub fn fighters(&self) -> Option<Vec<Fighter>> {
+        match self {
+            Self::Playing(playback) => {
+                let fighters = playback.setup().fighters.as_ref()?;
+                fighters.iter().map(restored).collect()
+            }
+            _ => None,
+        }
+    }
+
     /// The player whose view a playback shows.
     pub fn player(&self) -> Option<usize> {
         match self {
@@ -181,8 +192,14 @@ impl ReplayMode {
         }
     }
 
-    /// Call with an offline battle freshly loaded on `stage`.
-    pub fn begin(&mut self, stage: &str, controls: &ControlSettings, world: &mut BattleWorld) {
+    /// Call with an offline battle freshly loaded on `stage` with `fighters`.
+    pub fn begin(
+        &mut self,
+        stage: &str,
+        fighters: &[Fighter],
+        controls: &ControlSettings,
+        world: &mut BattleWorld,
+    ) {
         match self {
             Self::Playing(playback) => playback.setup().apply(world),
             Self::ToRecord(_) => {
@@ -193,6 +210,7 @@ impl ReplayMode {
                     controls: [controls.for_match(), Controls::default()],
                     ending: Some(Ending::Full),
                     ai: [None, Some(crate::OPPONENT)],
+                    fighters: saved(fighters),
                 };
                 setup.apply(world);
                 self.start(setup);
@@ -207,17 +225,21 @@ impl ReplayMode {
         }
     }
 
-    /// Call after every [`Session::advance`]. `look` is the camera input, and
-    /// whether the camera was reset, if there was a new tick. Ticks are
-    /// recorded once no rollback can change them.
+    /// Call after every [`Session::advance`] of the battle with `fighters`.
+    /// `look` is the camera input, and whether the camera was reset, if there
+    /// was a new tick. Ticks are recorded once no rollback can change them.
     pub fn record_online(
         &mut self,
         session: &mut Session,
+        fighters: &[Fighter],
         world: &BattleWorld,
         look: Option<(CameraStick, bool)>,
     ) {
         if matches!(self, Self::ToRecord(_)) {
-            self.start(session.setup().clone());
+            self.start(ReplaySetup {
+                fighters: saved(fighters),
+                ..session.setup().clone()
+            });
         }
         let Self::Recording(recording) = self else {
             return;
@@ -274,6 +296,52 @@ impl ReplayMode {
     }
 }
 
+/// The fighters for a file, with a copy of created characters. Those can change
+/// or be deleted after the battle.
+fn saved(fighters: &[Fighter]) -> Option<[ReplayFighter; 2]> {
+    let saved = |fighter: &Fighter| {
+        let created = fighter.created.as_ref();
+        ReplayFighter {
+            character: fighter.code.clone(),
+            costume: fighter.costume,
+            preset: fighter.preset,
+            created: created.and_then(|c| c.to_packet(fighter.preset as usize)),
+            skills: fighter.others.ids,
+            supers: fighter.others.supers.clone(),
+            awoken: fighter.others.awoken,
+            super_soul: fighter.super_soul,
+        }
+    };
+    let [a, b] = fighters else {
+        return None;
+    };
+    Some([saved(a), saved(b)])
+}
+
+/// The other way. `None` if there is a created character that can't be read.
+fn restored(saved: &ReplayFighter) -> Option<Fighter> {
+    let fighter = match &saved.created {
+        Some(packet) => {
+            let preset = saved.preset as usize;
+            let character = Character::from_packet(packet, preset)?;
+            Fighter::created(Arc::new(character), preset)
+        }
+        None => Fighter {
+            preset: saved.preset,
+            ..Fighter::new(&saved.character, saved.costume)
+        },
+    };
+    Some(Fighter {
+        others: OtherSkills {
+            supers: saved.supers.clone(),
+            awoken: saved.awoken,
+            ids: saved.skills,
+        },
+        super_soul: saved.super_soul,
+        ..fighter
+    })
+}
+
 /// Whether the last tick of this battle belongs in a recording: from the first
 /// one whose inputs count until there is nothing left to see.
 pub fn counts(world: &BattleWorld) -> bool {
@@ -289,6 +357,7 @@ pub fn clock(ticks: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use toki_formats::avatar::Race;
     use toki_sim::demo::INTRO_TICKS;
     use toki_sim::scenario::{ScriptedInputs, demo_brawl};
     use toki_sim::{CameraStick, Simulation};
@@ -306,8 +375,18 @@ mod tests {
 
         let mut mode = open(name).unwrap().unwrap();
         assert_eq!(mode.stage(), None);
+        assert_eq!(mode.fighters(), None);
+        let mut goku = Fighter::new("GOK", 1);
+        goku.others = OtherSkills::parse("204,1240", "5").unwrap();
+        goku.others.ids = Some([1, 2, 3, 4, 5000, 5001, 10000, 21000, -1]);
+        goku.super_soul = Some(30);
+        let mut character = Character::new("Ann", Race::Namekian);
+        character.points[2] = 125;
+        character.presets[3].skills[0] = 52;
+        let ann = Fighter::created(Arc::new(character), 3);
+        let fighters = [goku, ann];
         let mut world = demo_brawl();
-        mode.begin("BFkoh", &ControlSettings::default(), &mut world);
+        mode.begin("BFkoh", &fighters, &ControlSettings::default(), &mut world);
         let mut script = ScriptedInputs::new(3, 2);
         for _ in 0..INTRO_TICKS + 150 {
             let inputs: [_; 2] = script.next_tick().try_into().unwrap();
@@ -329,7 +408,8 @@ mod tests {
         let mut mode = open(name).unwrap().unwrap();
         assert_eq!(mode.stage(), Some("BFkoh"));
         let mut again = demo_brawl();
-        mode.begin("BFkoh", &ControlSettings::default(), &mut again);
+        assert_eq!(mode.fighters(), Some(fighters.to_vec()));
+        mode.begin("BFkoh", &[], &ControlSettings::default(), &mut again);
         let ReplayMode::Playing(playback) = &mut mode else {
             panic!("the file is there, so it plays back");
         };
@@ -363,7 +443,7 @@ mod tests {
         let begin = |name: Option<&str>| {
             let mut mode = ReplayMode::ToRecord(Target::Folder(replays.clone()));
             let mut world = demo_brawl();
-            mode.begin("BFkoh", &ControlSettings::default(), &mut world);
+            mode.begin("BFkoh", &[], &ControlSettings::default(), &mut world);
             if let (ReplayMode::Recording(recording), Some(name)) = (&mut mode, name) {
                 recording.path.set_file_name(name);
             }

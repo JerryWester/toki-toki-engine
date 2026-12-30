@@ -88,6 +88,8 @@ use toki_formats::avatar::voice_code;
 use toki_formats::body_shape::BodyShape;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::character_rules::CharacterRules;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
 use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
@@ -98,7 +100,7 @@ use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
 #[cfg(not(target_arch = "wasm32"))]
-use toki_net::{Controls, MatchSetup, SessionConfig};
+use toki_net::{MatchSetup, SessionConfig};
 use toki_render::loading::{LoadingClock, LoadingTime};
 use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
@@ -224,7 +226,8 @@ struct App {
     online_settings: Option<OnlineSettings>,
     #[cfg(not(target_arch = "wasm32"))]
     online: Option<Online>,
-    /// The quick match, from the mode select until one goes back there.
+    /// The quick match or direct connection, from the mode select until one goes
+    /// back there.
     #[cfg(not(target_arch = "wasm32"))]
     quick: Option<QuickMatch>,
     /// Records the battle, or plays a recorded one back.
@@ -234,9 +237,9 @@ struct App {
     /// runs. Otherwise each match gets its own, if the options say so.
     #[cfg(not(target_arch = "wasm32"))]
     has_replay_file: bool,
-    /// The stage and the fighters of the battle.
+    /// The stage of the battle.
     #[cfg(not(target_arch = "wasm32"))]
-    loaded: (String, Vec<Fighter>),
+    battle_stage: String,
     /// Whether the window has the keyboard.
     #[cfg(not(target_arch = "wasm32"))]
     focused: bool,
@@ -401,8 +404,11 @@ struct StageCycler {
     others: OtherSkills,
     /// The same from `TOKI_SUPER_SOUL`.
     super_soul: Option<u16>,
+    /// The fighters are settled, by another player or by a replay.
     is_online: bool,
     loading: bool,
+    /// The fighters of the battle that was loaded last.
+    loaded: Vec<Fighter>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -423,23 +429,23 @@ impl StageCycler {
             super_soul: None,
             is_online: false,
             loading: false,
+            loaded: Vec::new(),
         }
-    }
-
-    /// The fighters, with what the environment gives the player's.
-    fn fighters_to_load(&self) -> Vec<Fighter> {
-        let mut fighters = self.fighters.clone();
-        if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
-            player.others = self.others.clone();
-            player.super_soul = self.super_soul;
-        }
-        fighters
     }
 
     fn load(&mut self) {
         self.loading = true;
         let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
-        let (code, fighters) = (self.code.clone(), self.fighters_to_load());
+        let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
+        if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
+            let ids = player.others.ids;
+            player.others = OtherSkills {
+                ids,
+                ..self.others.clone()
+            };
+            player.super_soul = self.super_soul.or(player.super_soul);
+        }
+        self.loaded = fighters.clone();
         let music = self.music;
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
@@ -582,7 +588,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             replay,
             #[cfg(not(target_arch = "wasm32"))]
-            loaded: Default::default(),
+            battle_stage: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
             focused: true,
             camera: BattleCamera::default(),
@@ -639,7 +645,7 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.loaded = (bundle.stage.code.clone(), self.stages.fighters_to_load());
+            self.battle_stage.clone_from(&bundle.stage.code);
             self.begin_replay();
         }
         self.first_world = Some(Box::new(self.world.clone()));
@@ -679,14 +685,15 @@ impl App {
         } else if let Some((agreed, player, transport)) =
             self.quick.as_ref().and_then(QuickMatch::current)
         {
+            let mut controls = self.controls.for_match();
+            if !self.quick.as_ref().is_some_and(QuickMatch::is_direct) {
+                // Among strangers, everybody plays by the rules of the game.
+                controls.homebrew = Homebrew::default();
+            }
             let setup = MatchSetup {
                 player,
                 stage: agreed.stage().to_owned(),
-                controls: Controls {
-                    // Everybody plays by the rules of the game.
-                    homebrew: Homebrew::default(),
-                    ..self.controls.for_match()
-                },
+                controls,
                 seed_share: agreed.chosen[player].seed_share,
             };
             let delay = SessionConfig::default().input_delay;
@@ -722,14 +729,7 @@ impl App {
         if !self.has_replay_file {
             // What is left of the last one is written now.
             self.replay = None;
-            if !self.settings.record_replays || self.trains() {
-                // Not to be recorded.
-            } else if !replay::can_name(&self.loaded.1) {
-                log::warn!(
-                    "replay: not recording, as the files can't say yet who fights \
-                     unless it is Goku against Vegeta"
-                );
-            } else {
+            if self.settings.record_replays && !self.trains() {
                 self.replay = Target::of_player().map(ReplayMode::ToRecord);
                 if self.replay.is_none() {
                     log::warn!("replay: there is no folder for them; not recording");
@@ -740,7 +740,13 @@ impl App {
             && self.quick.is_none()
             && let Some(replay) = &mut self.replay
         {
-            replay.begin(&self.loaded.0, &self.controls, &mut self.world);
+            let fighters = &self.stages.loaded;
+            replay.begin(
+                &self.battle_stage,
+                fighters,
+                &self.controls,
+                &mut self.world,
+            );
         }
     }
 
@@ -895,24 +901,13 @@ impl App {
                 self.open_select();
             }
             Some(modes::Choice::Online(settings)) => {
-                self.is_choosing_mode = false;
-                self.local_player = settings.player;
-                self.online_settings = Some(settings);
-                // The players can't tell each other yet what they choose.
-                self.stages.code = DEFAULT_STAGE.to_owned();
-                self.stages.fighters = stage_loader::default_fighters();
-                self.stages.music = None;
-                self.stages.is_online = true;
-                self.stages.load();
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                self.start_quick_match(QuickMatch::direct(settings, data, rules));
             }
             Some(modes::Choice::QuickMatch) => {
                 let server = self.settings.server.clone();
-                let data = Archive::open(&self.stages.cpk_path).map(|cpk| cpk.checksum());
-                let data = data.inspect_err(|e| log::warn!("quick match: {e}"));
-                self.quick = Some(QuickMatch::new(server, data.unwrap_or_default()));
-                self.is_training = false;
-                self.is_choosing_mode = false;
-                self.open_select();
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                self.start_quick_match(QuickMatch::new(server, data, rules));
             }
             Some(modes::Choice::Create) => self.open_creator(),
             Some(modes::Choice::Options) => {
@@ -920,6 +915,29 @@ impl App {
             }
             Some(modes::Choice::CloseGame) => event_loop.exit(),
         }
+    }
+
+    /// Stands for the game's files, which have to be the same for two players.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn data_checksum(&self) -> u64 {
+        let data = Archive::open(&self.stages.cpk_path).map(|cpk| cpk.checksum());
+        let data = data.inspect_err(|e| log::warn!("quick match: {e}"));
+        data.unwrap_or_default()
+    }
+
+    /// What created characters can have online.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn character_rules(&self) -> Option<Arc<CharacterRules>> {
+        Some(self.catalog.as_ref()?.rules.clone())
+    }
+
+    /// Shows the character select for a match against another player.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_quick_match(&mut self, quick: QuickMatch) {
+        self.quick = Some(quick);
+        self.is_training = false;
+        self.is_choosing_mode = false;
+        self.open_select();
     }
 
     /// Shows the menu for created characters. The music of the character select
@@ -1102,14 +1120,14 @@ impl App {
     fn note_quick_match(&mut self, event: Option<quick_match::Event>) {
         match event {
             None => {}
-            Some(quick_match::Event::Start(agreed)) => {
+            Some(quick_match::Event::Start(stage, fighters)) => {
                 self.pause_menu = None;
                 self.is_selecting = false;
                 self.is_match_chosen = true;
                 let quick = self.quick.as_ref().and_then(QuickMatch::current);
                 self.local_player = quick.map_or(0, |(_, player, _)| player);
-                self.stages.code = agreed.stage().to_owned();
-                self.stages.fighters = quick_match::fighters(&agreed);
+                self.stages.code = stage;
+                self.stages.fighters = fighters;
                 self.stages.is_online = true;
                 self.stages.load();
             }
@@ -1974,7 +1992,7 @@ impl App {
             let stepped = online.advance(&mut self.world, input);
             if let (Some(replay), Some(session)) = (&mut self.replay, online.session()) {
                 let look = stepped.then_some((look, camera_reset));
-                replay.record_online(session, &self.world, look);
+                replay.record_online(session, &self.stages.loaded, &self.world, look);
             }
             if !stepped {
                 return true;
@@ -2790,8 +2808,6 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(creator) = &mut self.creator_aside {
                     creator.note_no_battle();
                     self.return_to_creator();
-                } else if self.online_settings.is_some() && self.modes.is_some() {
-                    self.open_modes();
                 } else {
                     self.open_select();
                 }
@@ -3230,8 +3246,13 @@ pub fn run_native() {
     };
 
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
+    let fighters = replay.as_ref().and_then(ReplayMode::fighters);
+    let is_playback = matches!(replay, Some(ReplayMode::Playing(_)));
+    stages.is_online = online.is_some() || is_playback;
+    if let Some(fighters) = fighters {
+        stages.fighters = fighters;
+    }
     // The other player and a replay don't know of them.
-    stages.is_online = online.is_some();
     if replay.is_none() {
         let [supers, awoken] =
             ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());
