@@ -2,7 +2,7 @@ name: Builds
 
 # Release builds of the game and of the matchmaking server, to download from the
 # page of the run (Actions tab, signed in to GitHub). They hold nothing from
-# Xenoverse 2: the game still needs its files in `orig/`.
+# Xenoverse 2: the game still needs its files (see the README).
 
 on:
   push:
