@@ -31,12 +31,13 @@ Rewritten December 26, 2026, after an audit of engine `2e8d190` and decomp
   `Checksum`. A per-player option that the sim reads goes into
   `toki_net::Controls` ([NETCODE.md](NETCODE.md)). Effects, sound and the HUD
   only read the sim, and must cope with it jumping back a few frames.
-- **Don't assume two sides.** More fighters and teams may come later. New
+- **Don't assume two sides.** Battles have up to six fighters in two teams, and more
+  teams may come later. New
   targeting, damage and lock-on code asks "is this fighter an enemy of that
   one?", not "who is the other fighter?". Two-team battles must still match the
   game. This is a rule for new code, not a task. What assumes two today: `Team`,
-  the hit layers in `hit.rs`, the spawn markers in `init_positions`, and
-  `toki_net::PLAYERS`.
+  the hit layers in `hit.rs`, the spawn markers in `init_positions`,
+  `teams_of` in `toki-app/src/lib.rs`, and `toki_net::PLAYERS`.
 - **No game data in the repo.** Each contributor supplies their own copy.
   Jerry's exe, `data.cpk` and reference videos are in his local `orig/` folder.
   Read them only on his machine, never copy them out, and report derived values
@@ -213,7 +214,7 @@ Jerry wants these eventually. Don't start them unasked.
 ### 3G. In-engine menu system
 - The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
   the panels of the options and over the loading screen, without music (Jerry).
-  It only has what works: training, a 1v1 against the computer, a quick match
+  It only has what works: training, battles of 1v1, 2v2 and 3v3 with the computer, a quick match
   ([MATCHMAKING.md](MATCHMAKING.md)), a direct connection to another player,
   options and close.
 - Training and the offline battle go on to the game's character and stage select
@@ -230,7 +231,7 @@ Jerry wants these eventually. Don't start them unasked.
 - Next screens: the rest of the options, and the rest of the modes. Jerry's
   layout for them (Dec 28, 2026):
   - Training.
-  - Battle: offline, with teams, who plays each fighter and homebrew settings;
+  - Battle: offline, with free teams (so far two of the same size), who plays each fighter and homebrew settings;
     and online, with a quick match (1v1 with anybody whose connection is good
     enough, no homebrew), creating a lobby and searching for one. Lobbies have
     the settings of offline battles. Unlike in the game, two players on one

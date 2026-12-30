@@ -78,8 +78,8 @@ use sound::{GameSound, volumes_from_env};
 use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use stage_loader::{SelectBundle, VoiceThread};
-#[cfg(not(target_arch = "wasm32"))]
 use target_pick::{Hints, Sight, TargetPicker};
+#[cfg(not(target_arch = "wasm32"))]
 use toki_audio::bank::Bank;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::battle::MenuSound;

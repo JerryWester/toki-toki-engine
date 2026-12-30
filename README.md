@@ -99,6 +99,7 @@ Every push to `main` builds this bundle and deploys it to GitHub Pages via `.git
 | `Left Shift` / LT | Tap: step. Hold: boost dash |
 | `E` / LB | Guard |
 | Middle mouse button / RB | Lock on / release |
+| Mouse wheel / flick of the right stick | Change the target, while locked on |
 | `F` / RT | Super menu |
 | `R` / RT + LT | Ultimate menu |
 | `1` / D-pad left | Scouter |
