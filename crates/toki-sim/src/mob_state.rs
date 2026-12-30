@@ -517,6 +517,8 @@ pub(crate) struct ActivatorContext {
     pub target_air_damage: bool,
     /// The share of its health that the target has left, if there is one.
     pub target_health: Option<f32>,
+    /// The target's awoken skill is sealed (`Mob +0x68 & 0x20`).
+    pub target_sealed: bool,
     /// The skill of the entry has been used in this battle.
     pub is_used: bool,
     /// Fighter is currently stamina-broken (`Mob::Func0CFFE0`, bit `0x2000000`).
@@ -550,14 +552,12 @@ pub(crate) struct ActivatorContext {
 /// shot caught (`0x20000`), one that met the ground (`0x200000`), and shots of the
 /// skill under way (`0x1000000`). Also a skill that works once only
 /// (`0x10000000`), and a target with at most a quarter of its health
-/// (`0x20000000`). The status that `0x80000000` wants of the target is unmodeled
-/// and fails safely.
+/// (`0x20000000`) or with its awoken skill sealed (`0x80000000`).
 ///
 /// `0x40000000` narrows the hit conditions to hits of the skill of the entry.
 pub(crate) fn activator_conditions_allow(bits: u32, ctx: &ActivatorContext) -> bool {
-    const UNMODELED: u32 = 0x8000_0000;
     const ALMOST_BEATEN: f32 = 0.25;
-    if bits & UNMODELED != 0 {
+    if bits & 0x8000_0000 != 0 && !ctx.target_sealed {
         return false;
     }
     if bits & 0x1000_0000 != 0 && ctx.is_used {
@@ -4047,6 +4047,7 @@ mod tests {
             hit_guarded: false,
             target_air_damage: false,
             target_health: Some(0.5),
+            target_sealed: false,
             is_used: false,
             stamina_broken: false,
             hit_by_skill: false,
@@ -4094,6 +4095,14 @@ mod tests {
         assert!(activator_conditions_allow(0x3000_0000, &weak_ctx));
         weak_ctx.is_used = true;
         assert!(!activator_conditions_allow(0x3000_0000, &weak_ctx));
+        // Against a target with a sealed awoken skill.
+        assert!(!activator_conditions_allow(0x8000_0c00, &near));
+        let mut sealed_ctx = at(3.0);
+        sealed_ctx.target_sealed = true;
+        assert!(activator_conditions_allow(0x8000_0c00, &sealed_ctx));
+        assert!(!activator_conditions_allow(0x8010_0c00, &sealed_ctx));
+        sealed_ctx.target_air_damage = true;
+        assert!(activator_conditions_allow(0x8010_0c00, &sealed_ctx));
         // Hits of the skill in use.
         assert!(!activator_conditions_allow(0x4000_0018, &near));
         assert!(!activator_conditions_allow(0x4000_0018, &hit_ctx));
