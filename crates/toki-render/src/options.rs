@@ -28,7 +28,7 @@ use crate::menu::{
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
 use crate::stat_chart::ChartValues;
-use crate::team_panel::RISE;
+use crate::team_panel::{RISE, plates};
 use crate::title;
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
@@ -344,6 +344,10 @@ const TEAMS_ARROWS: [f32; 2] = [353.0, 497.0];
 /// The window of the online room: the left top corner of the picture, and its
 /// size.
 const ROOM: [f32; 4] = [540.0, 126.0 - RISE, 714.0, 530.0];
+/// The plates in it: their left end and width, which are those of the empty
+/// ones in the movie. Then the middle of the plate behind its title.
+const ROOM_PLATE: [f32; 2] = [611.0, 583.0];
+const ROOM_TITLE: [f32; 2] = [900.0, 156.0];
 
 /// `POPUP_TRAINING.iggy`. Its window grows with the rows to both sides, so
 /// `first` is where the middle of a single row would be.
@@ -1259,6 +1263,23 @@ impl Options {
             let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
             let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
             sprites.extend(picture(LARGE_WINDOW, &columns, &rows, self.side(), size));
+            let [middle, y] = ROOM_TITLE;
+            let [columns, rows] = [around(middle, HEADER_SIZE[0]), around(y, HEADER_SIZE[1])];
+            sprites.extend(picture(HEADER, &columns, &rows, self.side(), size));
+            let teams = self.teams.as_deref().unwrap_or_default();
+            let [left, width] = ROOM_PLATE;
+            let columns = wide(left, width, PLATE_SIZE, PLATE_STRETCH);
+            let members = plates(teams).into_iter().take(teams.iter().sum());
+            for (i, plate) in members.enumerate() {
+                let y = top + plate;
+                let rows = part([y - PLATE_SIZE / 2.0, y + PLATE_SIZE / 2.0], [0.0, 0.5]);
+                sprites.extend(picture(PLATE, &columns, &rows, self.side(), size));
+                // The player's own.
+                if i == 0 {
+                    let rows = around(y, PLATE_SIZE);
+                    sprites.extend(picture(SELECTED_PLATE, &columns, &rows, self.side(), size));
+                }
+            }
         }
         if self.kind == Kind::Buttons {
             let [left, top, right, bottom] = FIELD_PLACE;

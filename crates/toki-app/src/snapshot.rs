@@ -59,7 +59,7 @@ after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --creator PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
---team N lets one choose for N fighters on each side.
+--teams N,N[,N...] says how many fighters each team has, the player's first: there, and in a battle.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
 --modes shows the mode select and the options behind it, with presses as in --menu.
 --creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
@@ -68,7 +68,7 @@ after a skill was selected, out_N_TICK.png.
        toki-battle-snap <data.cpk> <out.csv> --skills RACE
 tries how each skill of a race (HUM, HUF, SYM, ...) is demonstrated in that menu, without pictures.
 --fighters CODE:COSTUME,CODE:COSTUME picks who fights, CODE:COSTUME:PRESET another of its skill sets, and
-FILE.excac:PRESET a created character. With four or six of them, the first half fights the second. --supers N,N gives the first one these
+FILE.excac:PRESET a created character. Without --teams, the first half fights the second. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
 and the opponents that share of their health. The ticks then also count while time stands still after a KO.

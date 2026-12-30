@@ -1,6 +1,8 @@
 //! Who fights in which team, shown beside the page that sets it: the list of
 //! members of the game's online room (`ROOM.iggy`), which has six places. The
-//! game only has it for two teams.
+//! game only has it for two teams. The window, the plates with names and the
+//! one behind the title come from another movie, so the page draws them
+//! ([`crate::options`]).
 
 use std::sync::Arc;
 
@@ -19,6 +21,9 @@ const WINDOW: &str = "join";
 const CONTENTS: &str = "join.contents";
 /// `SetMode`: the frame with a heading over each of two teams.
 const TWO_TEAMS: usize = 3;
+/// Where the names begin on a plate. The game has icons of the connection and
+/// of a ready player before them.
+const NAME: [f32; 2] = [-68.0, 0.0];
 /// The plates: their left end, the middle of the first, and from one to the
 /// next. The empty ones have their own corner.
 const PLATE: [f32; 2] = [172.0, 177.0];
@@ -32,7 +37,7 @@ const MANY_ROOM: f32 = 60.0;
 const MANY_FIRST: f32 = 150.0;
 
 /// The middle of each fighter's plate, then those of the empty places.
-fn plates(teams: &[usize]) -> Vec<f32> {
+pub(crate) fn plates(teams: &[usize]) -> Vec<f32> {
     let gaps = teams.len().saturating_sub(1).max(1) as f32;
     let (first, gap) = match teams.len() {
         0..=2 => (PLATE[1], HEADING_ROOM),
@@ -143,6 +148,7 @@ impl TeamPanel {
             };
             for (text, is_shown) in [("sys_plt", team == 0), ("sys_plt_red", team != 0)] {
                 player.show(&format!("{plate}.{text}"), is_shown);
+                player.put(&format!("{plate}.{text}"), NAME);
                 player.write(&format!("{plate}.{text}.sys_ID"), &name);
             }
             for part in ["plt", "sys_P"] {
