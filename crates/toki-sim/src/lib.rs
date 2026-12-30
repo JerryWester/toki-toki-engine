@@ -55,6 +55,7 @@ pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;
 pub mod super_soul;
+pub mod tally;
 pub mod targeting;
 mod taunt;
 pub mod terrain;

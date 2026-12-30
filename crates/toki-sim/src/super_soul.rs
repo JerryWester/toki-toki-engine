@@ -2155,6 +2155,11 @@ mod tests {
                 next_state: None,
                 special: None,
                 skill_slot: slot as i32,
+                source: crate::damage::HitSource {
+                    slot: slot as i32,
+                    is_shot: false,
+                    from_behind: false,
+                },
             });
             w.tell_super_souls(&[false; 2]);
             soul(&w).effects[0].count == 1

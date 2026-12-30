@@ -15,10 +15,12 @@ use std::sync::Arc;
 use glam::Vec3;
 use toki_formats::event_motions;
 use toki_formats::quest::{Command, EndRule, Event, Script, cast_kind, side};
+use toki_formats::result::check;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::mob_state::MobStateId;
 use crate::rng::EmRandom;
+use crate::tally::{Tallies, Tally};
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, Fighter, SpawnTransform};
 
 const TICK_RATE: f32 = 60.0;
@@ -153,6 +155,8 @@ pub struct PlannedCast {
     pub is_on: bool,
     /// Ticks that it lies there once beaten.
     pub leaves_after: u32,
+    /// Beating it earns points ([`toki_formats::quest::QuestCharacter::is_strong`]).
+    pub is_strong: bool,
 }
 
 /// What does not change during a quest. Both peers load it from the same files.
@@ -312,6 +316,7 @@ pub struct Quest {
     talk: Option<Since<i32>>,
     scene: Option<Since<JoinScene>>,
     outcome: Option<Since<Outcome>>,
+    tallies: Tallies,
 }
 
 impl Quest {
@@ -336,6 +341,15 @@ impl Quest {
     /// Seconds until the time is up.
     pub fn seconds_left(&self) -> f32 {
         self.plan.time_limit.saturating_sub(self.clock) as f32 / TICK_RATE
+    }
+
+    pub fn time_limit(&self) -> f32 {
+        self.plan.time_limit as f32 / TICK_RATE
+    }
+
+    /// What a fighter has done so far.
+    pub fn tally(&self, fighter: usize) -> Option<&Tally> {
+        self.tallies.of(fighter)
     }
 
     pub fn title(&self) -> Option<Since<Title>> {
@@ -382,6 +396,25 @@ impl Quest {
 
     pub fn is_over(&self) -> bool {
         self.outcome.is_some_and(|o| o.ticks >= CLOSING_TICKS)
+    }
+
+    /// What the bonuses look at for one fighter ([`toki_formats::result::check`]).
+    pub fn number(&self, world: &BattleWorld, fighter: usize, code: i32) -> Option<i32> {
+        let outcome = self.outcome.map(|o| o.what);
+        let is = |what: Outcome| Some(i32::from(outcome == Some(what)));
+        match code {
+            check::SUCCESS => Some(i32::from(outcome.is_some_and(|o| o != Outcome::Failure))),
+            check::GREAT_SUCCESS => is(Outcome::UltimateFinish),
+            check::FAILURE => is(Outcome::Failure),
+            check::HEALTH => {
+                let f = world.fighters.get(fighter)?;
+                Some((f.health / f.max_health * 100.0) as i32)
+            }
+            // GUESS for a player alone, who has nobody to be ahead of.
+            check::PLAYERS => Some(1),
+            check::LEVELS_ABOVE => Some(0),
+            _ => self.tallies.number(fighter, code),
+        }
     }
 
     fn flag(&self, flag: i32) -> bool {
@@ -482,6 +515,7 @@ impl BattleWorld {
             }
         }
         self.demo = None;
+        let tallies = Tallies::new(self);
         self.quest = Some(Box::new(Quest {
             runners: vec![Runner::default(); plan.scripts.len()],
             casts: vec![CastProgress::default(); plan.casts.len()],
@@ -497,6 +531,7 @@ impl BattleWorld {
             talk: None,
             scene: None,
             outcome: None,
+            tallies,
         }));
     }
 
@@ -684,6 +719,13 @@ impl BattleWorld {
             return;
         };
         let plan = Arc::clone(&quest.plan);
+        if quest.outcome.is_none() {
+            let is_strong = |i| {
+                let mut casts = plan.casts.iter();
+                casts.any(|c| c.is_strong && c.fighter == Some(i))
+            };
+            quest.tallies.watch(self, is_strong);
+        }
         for (planned, cast) in plan.casts.iter().zip(&mut quest.casts) {
             let Some(fighter) = planned.fighter.and_then(|i| self.fighters.get_mut(i)) else {
                 continue;
@@ -839,6 +881,7 @@ impl Checksum for Quest {
             talk,
             scene,
             outcome,
+            tallies,
         } = self;
         runners.checksum(h);
         casts.checksum(h);
@@ -853,6 +896,7 @@ impl Checksum for Quest {
         talk.checksum(h);
         scene.checksum(h);
         outcome.checksum(h);
+        tallies.checksum(h);
     }
 }
 
@@ -925,6 +969,7 @@ mod tests {
             side,
             is_on,
             leaves_after: 60,
+            is_strong: id == 8,
         };
         let rule = |kind| EndRule {
             kind,

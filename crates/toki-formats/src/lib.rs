@@ -60,6 +60,7 @@ pub mod png;
 pub mod portrait;
 pub mod power_up;
 pub mod quest;
+pub mod result;
 pub mod sds;
 pub mod shader_archive;
 pub mod skill;

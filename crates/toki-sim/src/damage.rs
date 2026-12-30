@@ -104,6 +104,26 @@ pub struct ResolvedHit {
     /// Slot of the attacker's skill, guarded or not, or -1 if it is none or
     /// does not count for Super Souls.
     pub skill_slot: i32,
+    pub source: HitSource,
+}
+
+/// Where a hit came from, for the results of a quest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitSource {
+    /// Slot of the attacker's skill, or -1.
+    pub slot: i32,
+    pub is_shot: bool,
+    pub from_behind: bool,
+}
+
+impl From<&HitResult> for HitSource {
+    fn from(hit: &HitResult) -> Self {
+        Self {
+            slot: hit.skill_slot,
+            is_shot: hit.shot.is_some(),
+            from_behind: hit.bdm_state as usize == state_index::FROM_BEHIND,
+        }
+    }
 }
 
 impl Checksum for ResolvedHit {
@@ -123,6 +143,8 @@ impl Checksum for ResolvedHit {
             next_state,
             special,
             skill_slot,
+            // Follows from the hit.
+            source: _,
         } = self;
         attacker.checksum(h);
         victim.checksum(h);
@@ -1619,6 +1641,7 @@ impl BattleWorld {
                 .special
                 .filter(|_| has_reaction && kind != state_index::GUARD),
             skill_slot: if has_reaction { hit.skill_slot } else { -1 },
+            source: hit.into(),
         }
     }
 
@@ -1682,6 +1705,7 @@ impl BattleWorld {
             next_state: Some(MobStateId::JustGuard),
             special: None,
             skill_slot: -1,
+            source: hit.into(),
         }
     }
 }

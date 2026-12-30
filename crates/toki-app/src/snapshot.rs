@@ -35,6 +35,7 @@ use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
+use crate::quest::QuestFiles;
 use crate::quick_match;
 use crate::select::{self, Fighter, Roster, SelectMenu};
 use crate::watching::Watching;
@@ -687,7 +688,7 @@ fn log_cpus(world: &BattleWorld) {
 }
 
 /// What a quest shows and says, whenever that changes.
-fn log_quest(world: &BattleWorld, last: &mut String) {
+fn log_quest(world: &BattleWorld, files: Option<&QuestFiles>, last: &mut String) {
     let Some(quest) = &world.quest else { return };
     let here = world.fighters.iter().map(|f| match f.presence {
         Presence::Here => &*f.name,
@@ -711,6 +712,10 @@ fn log_quest(world: &BattleWorld, last: &mut String) {
             quest.seconds_left()
         );
         *last = now;
+        let player = world.player_index;
+        if let Some(result) = files.and_then(|files| files.result(world, player)) {
+            log::info!("{:?}, {:#?}", quest.tally(player), result);
+        }
     }
 }
 
@@ -753,7 +758,7 @@ fn record(
         if world.tick != before {
             log_cpus(&world);
             log_forms(&world, &mut forms);
-            log_quest(&world, &mut quest);
+            log_quest(&world, bundle.quest.as_ref(), &mut quest);
             cameras.update(&world, &CameraStick::default());
         }
         let mut camera = BattleCamera::default();
@@ -905,7 +910,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             if world.tick != before {
                 log_cpus(&world);
                 log_forms(&world, &mut forms);
-                log_quest(&world, &mut quest);
+                log_quest(&world, bundle.quest.as_ref(), &mut quest);
                 watching.update(&world, world.player_index);
                 let subject = watching.subject(world.player_index);
                 cameras.update(&world.seen_by(subject), &CameraStick::default());

@@ -115,6 +115,9 @@ pub struct QuestCharacter {
     /// The number of its Super Soul (GUESS: `EventMobSpec` hands it on like the
     /// one of a player, and the numbers fit). Few have one.
     pub super_soul: Option<u16>,
+    /// Beating it earns the bonus "Defeated a strong enemy" (bit 0x20 of
+    /// `+0x0c`, looked at in 0x14023bf02).
+    pub is_strong: bool,
 }
 
 /// These take the place of the value for the character's level
@@ -239,6 +242,7 @@ impl QuestCharacter {
             ai: i32_at(d, at + 0x58)?,
             skills,
             super_soul: u16::try_from(i16_at(d, at + 0x7E)?).ok(),
+            is_strong: u32_at(d, at + 0x0C)? & 0x20 != 0,
         })
     }
 }

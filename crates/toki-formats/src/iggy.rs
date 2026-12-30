@@ -13,11 +13,15 @@ use crate::bin_util::*;
 use crate::{FormatError, Result};
 
 const MAGIC: u32 = 0xED0A_6749;
+/// How many parts the file has. Each has 16 bytes from [`PARTS`] on, and the
+/// movie's own header, at which the next places start, comes after them.
+const PART_COUNT: usize = 0x1C;
+const PARTS: usize = 0x20;
 /// Links to the characters by their number, and to the main timeline.
-const CHARACTERS: usize = 0xF8;
-const ROOT: usize = 0x50;
+const CHARACTERS: usize = 0xB8;
+const ROOT: usize = 0x10;
 /// The size of the stage.
-const STAGE: usize = 0x78;
+const STAGE: usize = 0x38;
 /// A timeline longer than this is taken for a loop in a broken file.
 const MAX_COMMANDS: usize = 200_000;
 /// The size of a filled part of a shape.
@@ -239,7 +243,9 @@ impl Movie {
                 actual: u32_at(d, 0)?.to_le_bytes(),
             });
         }
-        let offsets = character_offsets(d)?;
+        let header = PARTS + (u32_at(d, PART_COUNT)? as usize).saturating_mul(16);
+        check(d, header, CHARACTERS)?;
+        let offsets = character_offsets(d, header + CHARACTERS)?;
         let numbers: HashMap<usize, u16> = offsets.iter().map(|&(n, at)| (at, n)).collect();
         let mut textures = 0;
         let mut characters = HashMap::new();
@@ -267,9 +273,9 @@ impl Movie {
             characters.insert(number, character);
         }
         Ok(Self {
-            size: [u32_at(d, STAGE)?, u32_at(d, STAGE + 4)?],
+            size: [u32_at(d, header + STAGE)?, u32_at(d, header + STAGE + 4)?],
             characters,
-            root: read_timeline(d, link(d, ROOT)?, &numbers)?,
+            root: read_timeline(d, link(d, header + ROOT)?, &numbers)?,
         })
     }
 }
@@ -288,11 +294,11 @@ fn link(d: &[u8], at: usize) -> Result<Option<usize>> {
 
 /// The number and place of each character. The list ends where the first of
 /// them begins, or before with something that is no link to one.
-fn character_offsets(d: &[u8]) -> Result<Vec<(u16, usize)>> {
+fn character_offsets(d: &[u8], start: usize) -> Result<Vec<(u16, usize)>> {
     let mut offsets: Vec<(u16, usize)> = Vec::new();
     let mut end = d.len();
     for number in 0..=u16::MAX {
-        let at = CHARACTERS + usize::from(number) * 8;
+        let at = start + usize::from(number) * 8;
         if at >= end {
             break;
         }
@@ -559,6 +565,9 @@ fn utf16_at(d: &[u8], at: usize) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Behind three parts.
+    const HEADER: usize = PARTS + 3 * 16;
+
     /// Builds a movie: characters from number 1, then the main timeline.
     struct Builder(Vec<u8>);
 
@@ -566,10 +575,11 @@ mod tests {
         const COUNT: usize = 5;
 
         fn new() -> Self {
-            let mut d = vec![0; CHARACTERS + (Self::COUNT + 1) * 8];
+            let mut d = vec![0; HEADER + CHARACTERS + (Self::COUNT + 1) * 8];
             d[..4].copy_from_slice(&MAGIC.to_le_bytes());
-            d[STAGE..STAGE + 4].copy_from_slice(&1280u32.to_le_bytes());
-            d[STAGE + 4..STAGE + 8].copy_from_slice(&720u32.to_le_bytes());
+            d[PART_COUNT] = 3;
+            d[HEADER + STAGE..][..4].copy_from_slice(&1280u32.to_le_bytes());
+            d[HEADER + STAGE + 4..][..4].copy_from_slice(&720u32.to_le_bytes());
             Self(d)
         }
 
@@ -598,7 +608,7 @@ mod tests {
             let at = self.grow(size);
             self.put(at, &[kind, 0xFF]);
             self.put(at + 2, &number.to_le_bytes());
-            self.link(CHARACTERS + usize::from(number) * 8, at);
+            self.link(HEADER + CHARACTERS + usize::from(number) * 8, at);
             at
         }
 
@@ -630,7 +640,7 @@ mod tests {
     fn movie() -> Vec<u8> {
         let mut b = Builder::new();
         // No character has the number 0.
-        b.put(CHARACTERS, &[1]);
+        b.put(HEADER + CHARACTERS, &[1]);
         let picture = b.character(1, 4, 0x48);
         b.put(picture + 0x20, &[128, 0, 64, 0]);
 
@@ -718,7 +728,7 @@ mod tests {
             }
         }
 
-        b.timeline(ROOT, &[]);
+        b.timeline(HEADER + ROOT, &[]);
         b.0
     }
 

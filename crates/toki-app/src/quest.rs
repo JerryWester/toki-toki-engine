@@ -9,7 +9,6 @@ use std::sync::Arc;
 use glam::Vec3;
 use toki_audio::talk::QuestVoices;
 use toki_formats::chara_stats::{CharaStats, FIGHTER_LEVEL};
-#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::msg::MsgFile;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::quest::{
@@ -17,18 +16,19 @@ use toki_formats::quest::{
     Talks, file_path, parse_casts, parse_places, table_path, text_paths,
 };
 use toki_formats::quest::{QuestStats, cast_kind, side};
+use toki_formats::result::{Facts, ResultTable, rank};
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::result::{RESULT_PATH, TEXT_PATH};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::{CustomSkillFile, OtherSkills, SLOT_COUNT};
 use toki_formats::stage::StageAsset;
-use toki_sim::quest::{PlannedCast, QuestPlan};
+use toki_sim::quest::{Outcome, PlannedCast, QuestPlan};
 use toki_sim::{BattleWorld, SpawnTransform, Team};
 
 use crate::OPPONENT;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::Archive;
 use crate::select::Fighter;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::select::plain_text;
 use crate::stage_loader::CameraFiles;
 
 /// The character that a mentor's visit stands for. No mentor comes here.
@@ -75,7 +75,62 @@ pub struct QuestFiles {
     /// The conversations, by number.
     pub talks: Vec<Vec<Speech>>,
     /// Points for each rank from D to Z.
-    pub ranks: [i16; 6],
+    ranks: [i16; 6],
+    bonuses: Option<ResultTable>,
+    /// The titles and descriptions of the bonuses.
+    result_texts: Option<MsgFile>,
+}
+
+/// Something that earned points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earned {
+    pub title: String,
+    pub description: String,
+    pub points: i32,
+}
+
+/// What a player gets to see at the end of a quest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuestResult {
+    pub outcome: Outcome,
+    /// Seconds from the start to the end.
+    pub time: f32,
+    pub earned: Vec<Earned>,
+    /// An index into [`toki_formats::result::RANKS`].
+    pub rank: Option<usize>,
+}
+
+impl QuestFiles {
+    /// The result for one fighter, once the quest has ended.
+    pub fn result(&self, world: &BattleWorld, fighter: usize) -> Option<QuestResult> {
+        let quest = world.quest.as_deref()?;
+        let outcome = quest.outcome()?.what;
+        let (seconds_left, time_limit) = (quest.seconds_left(), quest.time_limit());
+        let facts = Facts {
+            quest: &self.name,
+            seconds_left,
+            time_limit,
+            number: &|code| quest.number(world, fighter, code),
+        };
+        let bonuses = self.bonuses.as_ref();
+        let bonuses = bonuses.map_or(Vec::new(), |table| table.earned(&facts));
+        let points = bonuses.iter().map(|b| b.points).sum();
+        let text = |key: &str| {
+            let text = self.result_texts.as_ref().and_then(|t| t.get(key));
+            text.unwrap_or_default().to_owned()
+        };
+        let earned = bonuses.iter().map(|bonus| Earned {
+            title: text(&bonus.text),
+            description: text(&bonus.description()),
+            points: bonus.points,
+        });
+        Some(QuestResult {
+            outcome,
+            time: time_limit - seconds_left,
+            earned: earned.collect(),
+            rank: rank(points, &self.ranks),
+        })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,6 +173,7 @@ impl QuestFiles {
                 side: cast.side,
                 is_on: cast.is_on,
                 leaves_after: 60 * u32::try_from(cast.leaves_after).unwrap_or(0),
+                is_strong: (table.characters.get(&cast.character)).is_some_and(|c| c.is_strong),
             });
             if let Some(fighter) = fighter {
                 others.push(fighter);
@@ -157,8 +213,21 @@ impl QuestFiles {
             episode: quest.episode,
             talks: read_talks(&talks, quest.episode, texts, costume),
             ranks: quest.ranks,
+            bonuses: read(RESULT_PATH.to_owned())
+                .and_then(|file| ResultTable::parse(&file).map_err(failed))
+                .inspect_err(|e| log::warn!("{e}"))
+                .ok(),
+            result_texts: read_texts(texts, TEXT_PATH),
         })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_texts(archive: Option<&Archive>, path: &str) -> Option<MsgFile> {
+    let file = archive?.read(path).map_err(|e| e.to_string());
+    file.and_then(|file| MsgFile::parse(&file).map_err(|e| e.to_string()))
+        .inspect_err(|e| log::warn!("{path}: {e}"))
+        .ok()
 }
 
 /// Finds the texts and the voices of the lines.
@@ -169,15 +238,10 @@ fn read_talks(
     archive: Option<&Archive>,
     costume: impl Fn(&TalkLine) -> Option<u32>,
 ) -> Vec<Vec<Speech>> {
-    let [texts, cues] = text_paths(episode).map(|path| {
-        let file = archive?.read(&path).map_err(|e| e.to_string());
-        file.and_then(|file| MsgFile::parse(&file).map_err(|e| e.to_string()))
-            .inspect_err(|e| log::warn!("{path}: {e}"))
-            .ok()
-    });
+    let [texts, cues] = text_paths(episode).map(|path| read_texts(archive, &path));
     let speech = |line: &TalkLine| {
         let name = line.text.as_deref();
-        let find = |file: &Option<MsgFile>| file.as_ref()?.get(name?).map(plain_text);
+        let find = |file: &Option<MsgFile>| file.as_ref()?.get(name?).map(str::to_owned);
         Speech {
             speaker: u32::try_from(line.speaker).unwrap_or(0),
             costume: costume(line).unwrap_or(0),
