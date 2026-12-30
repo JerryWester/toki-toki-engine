@@ -1035,7 +1035,11 @@ impl VfxSystem {
                 .get(&ptcl.package_key)
                 .and_then(|p| p.particle_emm.as_ref());
             for b in batches {
-                if !is_in_view(view_proj, &b.vertices) {
+                let material = emm.and_then(|e| {
+                    let index = usize::try_from(b.material_index).ok()?;
+                    e.materials.get(index)
+                });
+                if !material.is_some_and(is_on_screen) && !is_in_view(view_proj, &b.vertices) {
                     continue;
                 }
                 let base_vertex = vertices.len() as i32;
@@ -1043,14 +1047,7 @@ impl VfxSystem {
                 let index_count = b.indices.len() as u32;
                 vertices.extend_from_slice(&b.vertices);
                 indices.extend_from_slice(&b.indices);
-                let mat_name = emm
-                    .and_then(|e| {
-                        (b.material_index >= 0)
-                            .then(|| e.materials.get(b.material_index as usize))
-                            .flatten()
-                    })
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default();
+                let mat_name = material.map(|m| m.name.clone()).unwrap_or_default();
                 let key = alloc_key(ptcl.package_key, PARTICLE_POOL, 0, mat_name, b.textures);
                 self.prepared.push(PreparedDraw {
                     key,
@@ -1359,6 +1356,12 @@ fn lookup_material<'a>(
             .then(|| emm.materials.first())
             .flatten()
     })
+}
+
+/// Whether the vertices of a material are places on the screen, from -1 to 1, and not in the
+/// world: its vertex shader (`Vfx2D_T1_VS`) passes them on as they are.
+fn is_on_screen(material: &EmmMaterial) -> bool {
+    material.shader == "Vfx2D"
 }
 
 /// When a material is drawn (`Eva::EmMaterial::setPriority`): the low resolution effects have

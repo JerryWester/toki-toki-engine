@@ -48,6 +48,7 @@ pub mod scouter;
 pub mod script;
 pub mod shot;
 pub mod skill_level;
+pub mod skill_seal;
 pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;
@@ -370,6 +371,7 @@ impl BattleWorld {
             fighter.tick_super_soul(has_controls, soul_targets[i], enemies[i]);
             fighter.tick_imposed();
             fighter.tick_statuses();
+            fighter.tick_skill_seals();
             fighter.target_air_damage = target_air_damages[i];
             fighter.target_health = target_healths[i];
             fighter.mob_action.chest_bend = Quat::IDENTITY;

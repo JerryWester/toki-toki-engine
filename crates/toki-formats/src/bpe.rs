@@ -1,0 +1,221 @@
+//! `#BPE` (`data/pe/cmn.bpe`): the screen effects that moves start, such as the darkening of an
+//! awoken skill. An effect has tracks of several types. Only the fills and the outlines of
+//! fighters are read (`Pe::Track`, `TYPE_FILL` and `TYPE_EDGE`); their layout is that of
+//! `Game/Pe/EffectData.h` and `Player.cpp` in `dbxv2_slop_decomp`.
+
+use crate::Result;
+use crate::bin_util::*;
+
+const MAGIC: [u8; 4] = *b"#BPE";
+
+const TRACK_SIZE: usize = 0x30;
+const TRACK_FILL: u16 = 8;
+const FILL_KEY_SIZE: usize = 0x1C;
+const TRACK_EDGE: u16 = 9;
+const EDGE_KEY_SIZE: usize = 0x24;
+const FLAG_LOOP: u32 = 1;
+
+/// One color of a fill (`FillKey`). The "use the scene's values" switch at +4 is off everywhere
+/// in the game's file and not read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FillKey {
+    pub frame: u16,
+    /// How the color meets the picture (`BgFillParam::blend_mode`).
+    pub blend: u32,
+    pub color: [f32; 4],
+}
+
+/// Covers the picture with one color.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillTrack {
+    pub start: u16,
+    pub end: u16,
+    /// The last key is for the end of a loop.
+    pub keys: Vec<FillKey>,
+}
+
+/// The glow around a fighter at one time (`EdgeKey`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeKey {
+    pub frame: u16,
+    /// The distances in metres between which the strength changes.
+    pub range: [f32; 2],
+    /// The strength at both distances.
+    pub strength: [f32; 2],
+    pub color: [f32; 4],
+}
+
+/// Draws a glowing outline around the effect's fighter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgeTrack {
+    pub start: u16,
+    pub end: u16,
+    pub keys: Vec<EdgeKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenEffect {
+    pub is_loop: bool,
+    /// In frames.
+    pub length: i16,
+    pub fill: Option<FillTrack>,
+    pub edge: Option<EdgeTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BpeFile {
+    effects: Vec<Option<ScreenEffect>>,
+}
+
+impl BpeFile {
+    pub fn parse(d: &[u8]) -> Result<Self> {
+        expect_magic(d, &MAGIC)?;
+        let count = usize::from(u16_at(d, 0x12)?);
+        let table = u32_at(d, 0x14)? as usize;
+        let effects = (0..count)
+            .map(|i| match u32_at(d, table + i * 4)? {
+                0 => Ok(None),
+                offset => parse_effect(d, offset as usize).map(Some),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { effects })
+    }
+
+    pub fn effect(&self, id: usize) -> Option<&ScreenEffect> {
+        self.effects.get(id)?.as_ref()
+    }
+}
+
+fn parse_effect(d: &[u8], at: usize) -> Result<ScreenEffect> {
+    let tracks = at + u32_at(d, at + 0x0C)? as usize;
+    let (mut fill, mut edge) = (None, None);
+    for i in 0..usize::from(u16_at(d, at + 0x0A)?) {
+        let track = tracks + i * TRACK_SIZE;
+        // The game takes the first track of each type.
+        match u16_at(d, track)? {
+            TRACK_FILL if fill.is_none() => fill = Some(parse_fill(d, track)?),
+            TRACK_EDGE if edge.is_none() => edge = Some(parse_edge(d, track)?),
+            _ => {}
+        }
+    }
+    Ok(ScreenEffect {
+        is_loop: u32_at(d, at)? & FLAG_LOOP != 0,
+        length: i16_at(d, at + 4)?,
+        fill,
+        edge,
+    })
+}
+
+fn parse_edge(d: &[u8], at: usize) -> Result<EdgeTrack> {
+    let keys = at + u32_at(d, at + 0x2C)? as usize;
+    Ok(EdgeTrack {
+        start: u16_at(d, at + 4)?,
+        end: u16_at(d, at + 6)?,
+        keys: (0..usize::from(u16_at(d, at + 0x2A)?))
+            .map(|i| {
+                let key = keys + i * EDGE_KEY_SIZE;
+                Ok(EdgeKey {
+                    frame: u16_at(d, key)?,
+                    range: f32s_at(d, key + 4)?,
+                    strength: f32s_at(d, key + 0x0C)?,
+                    color: f32s_at(d, key + 0x14)?,
+                })
+            })
+            .collect::<Result<_>>()?,
+    })
+}
+
+fn parse_fill(d: &[u8], at: usize) -> Result<FillTrack> {
+    let keys = at + u32_at(d, at + 0x2C)? as usize;
+    Ok(FillTrack {
+        start: u16_at(d, at + 4)?,
+        end: u16_at(d, at + 6)?,
+        keys: (0..usize::from(u16_at(d, at + 0x2A)?))
+            .map(|i| {
+                let key = keys + i * FILL_KEY_SIZE;
+                Ok(FillKey {
+                    frame: u16_at(d, key)?,
+                    blend: u32_at(d, key + 8)?,
+                    color: f32s_at(d, key + 0x0C)?,
+                })
+            })
+            .collect::<Result<_>>()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_fill_behind_other_tracks() {
+        let mut d = vec![0u8; 0x18 + 8 + 0x10 + 2 * TRACK_SIZE + FILL_KEY_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(0x12, &2u16.to_le_bytes());
+        put(0x14, &0x18u32.to_le_bytes());
+        // Effect 0 is empty.
+        put(0x1C, &0x20u32.to_le_bytes());
+        put(0x20, &1u32.to_le_bytes());
+        put(0x24, &100i16.to_le_bytes());
+        put(0x2A, &2u16.to_le_bytes());
+        put(0x2C, &0x10u32.to_le_bytes());
+        let fill = 0x30 + TRACK_SIZE;
+        put(fill, &8u16.to_le_bytes());
+        put(fill + 6, &100u16.to_le_bytes());
+        put(fill + 0x2A, &1u16.to_le_bytes());
+        put(fill + 0x2C, &(TRACK_SIZE as u32).to_le_bytes());
+        let key = fill + TRACK_SIZE;
+        put(key, &7u16.to_le_bytes());
+        put(key + 8, &3u32.to_le_bytes());
+        put(key + 0x18, &0.5f32.to_le_bytes());
+
+        let file = BpeFile::parse(&d).unwrap();
+        assert_eq!(file.effect(0), None);
+        assert_eq!(file.effect(2), None);
+        let effect = file.effect(1).unwrap();
+        assert!(effect.is_loop);
+        assert_eq!(effect.length, 100);
+        let fill = effect.fill.as_ref().unwrap();
+        assert_eq!((fill.start, fill.end), (0, 100));
+        let key = FillKey {
+            frame: 7,
+            blend: 3,
+            color: [0.0, 0.0, 0.0, 0.5],
+        };
+        assert_eq!(fill.keys, [key]);
+    }
+
+    #[test]
+    fn reads_the_outline_of_a_fighter() {
+        let mut d = vec![0u8; 0x1C + 0x10 + TRACK_SIZE + EDGE_KEY_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(0x12, &1u16.to_le_bytes());
+        put(0x14, &0x18u32.to_le_bytes());
+        put(0x18, &0x1Cu32.to_le_bytes());
+        put(0x1C + 0x0A, &1u16.to_le_bytes());
+        put(0x1C + 0x0C, &0x10u32.to_le_bytes());
+        let track = 0x2C;
+        put(track, &TRACK_EDGE.to_le_bytes());
+        put(track + 6, &30u16.to_le_bytes());
+        put(track + 0x2A, &1u16.to_le_bytes());
+        put(track + 0x2C, &(TRACK_SIZE as u32).to_le_bytes());
+        let key = track + TRACK_SIZE;
+        put(key, &15u16.to_le_bytes());
+        for i in 0..8 {
+            put(key + 4 + i * 4, &(i as f32).to_le_bytes());
+        }
+
+        let file = BpeFile::parse(&d).unwrap();
+        let edge = file.effect(0).unwrap().edge.as_ref().unwrap();
+        assert_eq!((edge.start, edge.end), (0, 30));
+        let key = EdgeKey {
+            frame: 15,
+            range: [0.0, 1.0],
+            strength: [2.0, 3.0],
+            color: [4.0, 5.0, 6.0, 7.0],
+        };
+        assert_eq!(edge.keys, [key]);
+    }
+}

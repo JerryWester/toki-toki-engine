@@ -3,6 +3,7 @@
 mod builtin_shader;
 pub mod camera;
 pub mod chara;
+pub mod chara_edge;
 mod chara_shaders;
 pub mod color_mix;
 pub mod combo_counter;
@@ -31,6 +32,7 @@ mod preview;
 pub mod reflection;
 pub mod scene_depth;
 pub mod scouter;
+pub mod screen_effect;
 pub mod screen_reflection;
 pub mod select;
 pub mod shadow;
@@ -64,6 +66,7 @@ use toki_sim::{BattleCamera, BattleWorld, ButtonMap, FIGHTER_HALF_HEIGHT, Fighte
 
 use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
+use crate::chara_edge::{CharaEdgePass, stencil_reference};
 use crate::combo_counter::{ComboCounter, ComboCounterArt};
 use crate::demo_text::DemoTextArt;
 use crate::game_shader::GameShaderCache;
@@ -80,8 +83,8 @@ use crate::preview::Preview;
 use crate::reflection::{MirrorImage, ReflectionMap};
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
+use crate::screen_effect::ScreenFillPass;
 use crate::screen_reflection::ScreenReflection;
-use crate::water_noise::WaterNoise;
 use crate::select::{SelectArt, SelectPass, SelectView};
 use crate::shadow::{ShadowFrame, ShadowMap};
 use crate::skill_palette::{SkillPalette, SkillPaletteArt};
@@ -92,6 +95,7 @@ use crate::sub_buffer::{CharaSubBufferParams, CharaSubBufferPass};
 use crate::vfx::battle::{BattleVfxObserver, ShotEffects, shot_owners};
 use crate::vfx::effect::{VfxCamera, VfxOwnerState, quat_from_basis};
 use crate::vfx::{VfxPackageAsset, VfxSystem};
+use crate::water_noise::WaterNoise;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
@@ -139,6 +143,8 @@ pub struct Renderer {
     vfx_observer: BattleVfxObserver,
     sub_buffer: CharaSubBufferPass,
     low_rez: LowRezPass,
+    chara_edge: CharaEdgePass,
+    screen_fill: ScreenFillPass,
     hud: HudPass,
     menu_pass: MenuPass,
     /// The character and stage select, once its art is there.
@@ -400,6 +406,8 @@ impl Renderer {
         let vfx = VfxSystem::new(&device, &queue, &scene_targets);
         let sub_buffer = CharaSubBufferPass::new(&device, width, height);
         let low_rez = LowRezPass::new(&device, width, height, &depth_only_view);
+        let screen_fill = ScreenFillPass::new(&device);
+        let chara_edge = CharaEdgePass::new(&device);
 
         Self {
             surface,
@@ -430,6 +438,8 @@ impl Renderer {
             vfx_observer: BattleVfxObserver::default(),
             sub_buffer,
             low_rez,
+            chara_edge,
+            screen_fill,
             hud,
             menu_pass,
             select: None,
@@ -646,6 +656,11 @@ impl Renderer {
     pub fn unload_vfx_packages(&mut self, keep: impl Fn((i16, i32)) -> bool) {
         self.vfx.clear_active();
         self.vfx.unload_packages(keep);
+    }
+
+    /// Installs `data/pe/cmn.bpe`, the screen effects of moves.
+    pub fn set_screen_effects(&mut self, file: toki_formats::bpe::BpeFile) {
+        self.vfx_observer.screen.set_file(file);
     }
 
     /// Tells which effect package belongs to the skill with the id `skill_id`.
@@ -1125,6 +1140,7 @@ impl Renderer {
             // Observe battle triggers & advance VFX before updating character shader constants
             // so `#ECF` ColorFade and BAC Type `0x17` scanline slicing apply on the same frame.
             let vfx_camera = VfxCamera::from_view_proj(view_matrix, projection, camera.eye);
+            self.vfx_observer.viewer = world.fighters.get(player).map(|f| f.id);
             self.vfx_observer
                 .observe_and_update(world, &vfx_owners, &vfx_camera, &mut self.vfx);
 
@@ -1219,13 +1235,23 @@ impl Renderer {
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
 
+            // Of the fighters with an outline, by their number in the stencil buffer less one.
+            let mut edge_colors = Vec::new();
             let visible: Vec<_> = world
                 .fighters
                 .iter()
                 .filter(|f| is_drawn(f))
                 .filter_map(|f| {
                     let chara = self.characters.get(&f.id)?;
-                    Some((chara, CharaSubBufferParams::from(&f.sub_buffer)))
+                    let params = CharaSubBufferParams::from(&f.sub_buffer);
+                    let edge = self.vfx_observer.screen.edge(f.id);
+                    let number = edge.filter(|_| !params.is_translucent()).map_or(0, |edge| {
+                        let place = chara.chest_position().unwrap_or(f.position);
+                        let strength = edge.strength(place.distance(camera.eye));
+                        edge_colors.push(edge.color.map(|c| c * strength));
+                        edge_colors.len() as u32
+                    });
+                    Some((chara, params, stencil_reference(number)))
                 })
                 .collect();
             if through_scouter {
@@ -1238,15 +1264,20 @@ impl Renderer {
                 );
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
-            for (chara, _) in visible.iter().filter(|(_, p)| !p.is_translucent()) {
-                chara.draw(&mut pass, &self.chara_pipeline, &self.camera_bind_group);
+            for (chara, _, stencil) in visible.iter().filter(|(_, p, _)| !p.is_translucent()) {
+                chara.draw(
+                    &mut pass,
+                    &self.chara_pipeline,
+                    &self.camera_bind_group,
+                    *stencil,
+                );
             }
             // The see-through ones fill the depth buffer here too, so that
             // water and effects know they are there.
             let see_through = |last: bool| {
                 let wanted =
                     move |p: &CharaSubBufferParams| p.is_translucent() && p.merges_last == last;
-                visible.iter().filter(move |(_, p)| wanted(p))
+                visible.iter().filter(move |(_, p, _)| wanted(p))
             };
             let merges_at_the_end = see_through(true).next().is_some();
             for last in [false, true] {
@@ -1257,8 +1288,13 @@ impl Renderer {
                 let mut sub_pass =
                     self.sub_buffer
                         .begin_capture(&mut encoder, &self.depth_view, last);
-                for (chara, _) in see_through(last) {
-                    chara.draw(&mut sub_pass, &self.chara_pipeline, &self.camera_bind_group);
+                for (chara, _, stencil) in see_through(last) {
+                    chara.draw(
+                        &mut sub_pass,
+                        &self.chara_pipeline,
+                        &self.camera_bind_group,
+                        *stencil,
+                    );
                 }
                 drop(sub_pass);
                 if !last {
@@ -1274,6 +1310,18 @@ impl Renderer {
                     &mut encoder,
                     &self.depth_only_view,
                     (camera.near, camera.far),
+                );
+                pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
+            }
+
+            if !edge_colors.is_empty() {
+                drop(pass);
+                self.chara_edge.find_fighters(
+                    &self.device,
+                    &mut encoder,
+                    &self.depth_view,
+                    (self.config.width, self.config.height),
+                    &edge_colors,
                 );
                 pass = begin_main_pass(&mut encoder, color, glare, &self.depth_view, None);
             }
@@ -1294,6 +1342,9 @@ impl Renderer {
             stage.draw_water(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_transparent(&mut pass, &self.camera_bind_group, camera.eye);
             stage.draw_particles(&mut pass);
+            if let Some(fill) = self.vfx_observer.screen.fill() {
+                self.screen_fill.draw(&self.device, &mut pass, fill);
+            }
             self.vfx.draw(&mut pass, SubScene::Main);
             drop(pass);
             if sspl_active {
@@ -1306,10 +1357,13 @@ impl Renderer {
                     &dyn_lights,
                 );
             }
-            if self.vfx.has_low_rez_draws() {
+            if self.vfx.has_low_rez_draws() || !edge_colors.is_empty() {
                 self.low_rez
                     .draw(&mut encoder, color, glare, |pass, sub_scene| {
                         self.vfx.draw(pass, sub_scene);
+                        if sub_scene == SubScene::LowRezSmoke && !edge_colors.is_empty() {
+                            self.chara_edge.draw(&self.device, pass);
+                        }
                     });
             }
             // After the effects and their lights (`MergeCharaSubBuffer Final`).

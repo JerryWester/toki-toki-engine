@@ -23,7 +23,7 @@ use toki_formats::chara_stats::HitRates;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::fighter::Fighter;
-use crate::hit::{HitResult, SpecialHit};
+use crate::hit::{HitResult, ShotHit, SpecialHit};
 use crate::mob_state::{MobStateId, classify_relative_dir4};
 use crate::mob_stats::calc_damage;
 use crate::rng::EmRandom;
@@ -53,6 +53,8 @@ pub mod invuln_type {
     pub const UNBREAKABLE_ARMOR_EXT: i16 = 0x13;
     pub const SUPER_ARMOR_EXT: i16 = 0x14;
     pub const STAMINA_ARMOR_EXT: i16 = 0x15;
+    /// Ends shots ([`crate::status::Barrier`]), and does nothing else.
+    pub const BARRIER: i16 = 0x17;
 }
 
 /// Just Guard timing window in 60 Hz frames (`m_guardTime2f4 <= 12.0`).
@@ -93,6 +95,8 @@ pub struct ResolvedHit {
     pub just_guarded: bool,
     pub guard_broken: bool,
     pub super_armored: bool,
+    /// A barrier ended the shot (hit code 0x21).
+    pub reflected: bool,
     pub ko: bool,
     pub next_state: Option<MobStateId>,
     /// What landed, unless guarded.
@@ -114,6 +118,7 @@ impl Checksum for ResolvedHit {
             just_guarded,
             guard_broken,
             super_armored,
+            reflected,
             ko,
             next_state,
             special,
@@ -128,6 +133,10 @@ impl Checksum for ResolvedHit {
         just_guarded.checksum(h);
         guard_broken.checksum(h);
         super_armored.checksum(h);
+        // Recordings made before this existed still match.
+        if *reflected {
+            reflected.checksum(h);
+        }
         ko.checksum(h);
         next_state.checksum(h);
         special.map_or(0, |s| s as u32).checksum(h);
@@ -804,10 +813,13 @@ struct TakenHit {
     armored: bool,
     /// The recoverable health so far is lost.
     clears_recoverable: bool,
+    /// Neither side freezes for it ([`crate::status::Barrier::without_stop`]).
+    without_stop: bool,
 }
 
 /// `Mob::Func0DF7B0` (`0x1400df7b0`): what the armour of the victim's action (BAC type `0x03`)
-/// makes of a hit. The kinds that answer shots (0x16 to 0x18) and those of giants are left out.
+/// makes of a hit. Counters of shots (0x16 and 0x18) and the kinds of giants are left out.
+/// A barrier answers in [`Fighter::meet_barrier`].
 fn apply_armor(victim: &Fighter, flags: u32, is_shot: bool, hit: &mut TakenHit) {
     use invuln_type::*;
     if matches!(hit.code, 0x16 | 0x17 | 0x18 | 0x1C | 0x1E) {
@@ -893,6 +905,31 @@ fn takes_stamina(victim: &Fighter, armored: bool, state: Option<MobStateId>) -> 
 }
 
 impl Fighter {
+    /// What the barrier of the fighter makes of a shot (case 0x17 of
+    /// `Mob::Func0DF7B0`, and the part of `Mob::vf70` about `m_flags60 & 4`).
+    /// One that it does not stop breaks it.
+    fn meet_barrier(&mut self, shot: &ShotHit, skill_slot: i32, flags: u32, hit: &mut TakenHit) {
+        let Some(barrier) = self.statuses.barrier else {
+            return;
+        };
+        if !barrier.stops(shot.power, skill_slot) {
+            self.break_barrier();
+            return;
+        }
+        // Other armour has had its say already.
+        if self.armor() == Some(invuln_type::BARRIER) && flags & hit_flags::HITS_ARMOR == 0 {
+            hit.damage = 0.0;
+            hit.recover_rate = 0.0;
+            hit.code = damage_type::NONE;
+            hit.armored = true;
+            hit.clears_recoverable = false;
+        }
+        if hit.code == damage_type::NONE {
+            hit.code = damage_type::REFLECT;
+            hit.without_stop = barrier.without_stop;
+        }
+    }
+
     /// `Mob::IsInvincible` (`0x1400e2d50`): ignores incoming hits while
     /// post-hit/wakeup/Just-Guard i-frames or BAC Type `0x03 == 0` are active,
     /// or while already in `Dead`, and while it recovers from being revived. Nothing hits a fighter in a clash either
@@ -921,6 +958,7 @@ impl Fighter {
             recover_rate: 0.0,
             armored: false,
             clears_recoverable: true,
+            without_stop: false,
         };
         apply_armor(self, flags, false, &mut hit);
         !hit.armored
@@ -1127,6 +1165,7 @@ impl BattleWorld {
                     recover_rate: sub.recover_rate(),
                     armored: false,
                     clears_recoverable,
+                    without_stop: false,
                 };
                 if !hit.by_itself {
                     apply_armor(
@@ -1135,6 +1174,10 @@ impl BattleWorld {
                         hit.shot.is_some(),
                         &mut taken,
                     );
+                }
+                if let Some(shot) = &hit.shot {
+                    let victim = &mut self.fighters[victim_idx];
+                    victim.meet_barrier(shot, hit.skill_slot, sub.flags, &mut taken);
                 }
                 // A grab that took nobody does nothing, unless it meets a counter or a dodge.
                 if sub.damage_type == damage_type::GRAB
@@ -1322,6 +1365,7 @@ impl BattleWorld {
             recover_rate,
             armored,
             clears_recoverable,
+            without_stop,
         } = taken;
 
         let bdm_entry_id = self
@@ -1391,7 +1435,8 @@ impl BattleWorld {
         let invuln = self.fighters[victim_idx].armor();
 
         // `Mob::SetInvincibleTime`. The hit's own time wins, also when it is shorter.
-        if sub.damage_type != code
+        let is_new_kind = sub.damage_type != code && !without_stop;
+        if is_new_kind
             || !matches!(
                 code,
                 damage_type::NONE | damage_type::NO_REACTION_1D | damage_type::REFLECT
@@ -1497,15 +1542,19 @@ impl BattleWorld {
         if stops {
             if !hit.by_itself {
                 let attacker = &mut self.fighters[attacker_idx].damage;
-                attacker.raise_hitstop(f32::from(sub.hit_stop));
+                if !without_stop {
+                    attacker.raise_hitstop(f32::from(sub.hit_stop));
+                }
                 attacker.raise_slow(
                     f32::from(sub.attacker_slow_frames()),
                     sub.attacker_slow_rate(),
                 );
             }
-            self.fighters[victim_idx]
-                .damage
-                .raise_hitstop(f32::from(sub.remote_time));
+            if !without_stop {
+                self.fighters[victim_idx]
+                    .damage
+                    .raise_hitstop(f32::from(sub.remote_time));
+            }
         } else {
             self.fighters[attacker_idx].damage.hitstop_frames = 0.0;
             self.fighters[attacker_idx].damage.clear_slow();
@@ -1529,7 +1578,10 @@ impl BattleWorld {
             );
         }
         let can_be_candy = !matches!(invuln, Some(0x11..=0x13));
-        self.fighters[victim_idx].apply_hit_status(&sub, can_be_candy);
+        // `Mob::vf76` leaves it out for what a barrier has stopped.
+        if code != damage_type::REFLECT {
+            self.fighters[victim_idx].apply_hit_status(&sub, can_be_candy);
+        }
         // After the change of state, which ends the slow motion of earlier hits.
         if stops {
             self.fighters[victim_idx]
@@ -1553,6 +1605,7 @@ impl BattleWorld {
             just_guarded: false,
             guard_broken,
             super_armored: armored,
+            reflected: code == damage_type::REFLECT,
             ko,
             next_state,
             // 0x14004f0e0.
@@ -1618,6 +1671,7 @@ impl BattleWorld {
             just_guarded: true,
             guard_broken: attacker_guard_broken,
             super_armored: false,
+            reflected: false,
             ko: false,
             next_state: Some(MobStateId::JustGuard),
             special: None,
@@ -2885,6 +2939,7 @@ pub(crate) mod tests {
             recover_rate: 0.5,
             armored: false,
             clears_recoverable: true,
+            without_stop: false,
         };
         apply_armor(victim, flags, false, &mut hit);
         hit

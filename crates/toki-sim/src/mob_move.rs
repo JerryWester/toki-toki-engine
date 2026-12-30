@@ -568,6 +568,8 @@ impl Fighter {
         const HEAL: u16 = 0x31;
         const ENABLE_CHARA_COLLISION: u16 = 0x48;
         const DISABLE_CHARA_COLLISION: u16 = 0x49;
+        /// The skill that plays waits for this many seconds.
+        const SEAL_SKILL: u16 = 0x4a;
         /// The power-up of this number.
         const POWER_UP: u16 = 0x4c;
         /// Raises the level of a skill, or clears it: its number and category,
@@ -650,7 +652,8 @@ impl Fighter {
                     once: false,
                 });
             }
-            TRANSFORM if starting => self.transform(),
+            TRANSFORM if starting => self.transform(item.params[0]),
+            SEAL_SKILL if starting && item.params[0] > 0.0 => self.seal_own_skill(item.params[0]),
             REVERT if starting => self.revert_form(),
             SKILL_POWER_UP if starting => {
                 let slot = usize::try_from(self.mob_action.active_skill_slot());

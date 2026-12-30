@@ -44,6 +44,11 @@ pub mod kind {
     pub const ON_POLE: i16 = 0x0b;
     pub const GIANT: i16 = 0x0c;
     pub const LIVES_ON_STAMINA_UNBROKEN: i16 = 0x0e;
+    /// "The Power to Overcome": the first stage, to which the second goes back
+    /// after a while, and a third that no created character reaches.
+    pub const OVERCOME: i16 = 0x27;
+    pub const OVERCOME_TIMED: i16 = 0x28;
+    pub const OVERCOME_LAST: i16 = 0x29;
 }
 
 /// The transformation that a fighter is in.
@@ -60,6 +65,8 @@ pub struct Form {
     pub(crate) base: CharaStats,
     bonus: StatBonus,
     pub(crate) items: ItemEffects,
+    /// For [`kind::OVERCOME_TIMED`]: until it goes back to the first stage.
+    frames_left: Option<f32>,
     /// The fighter's own commands and actions, if the form has others.
     own_moves: Option<OwnMoves>,
     /// The stage whose [`FormChara`] it is, and what it was before.
@@ -118,6 +125,11 @@ impl Form {
 
     pub fn stage(&self) -> i16 {
         self.stage
+    }
+
+    /// Frames of 1/60 second until this stage ends by itself, if it does.
+    pub fn frames_left(&self) -> Option<f32> {
+        self.frames_left
     }
 
     pub fn part_set(&self) -> Option<u32> {
@@ -260,23 +272,39 @@ impl Fighter {
     }
 
     /// Function 0x0d of an action: the transformation of the skill that plays,
-    /// in the stage that its command asked for.
-    pub(crate) fn transform(&mut self) {
-        let slot = usize::try_from(self.mob_action.active_skill_slot());
+    /// in the stage that its command asked for. Only some kinds end after
+    /// these seconds.
+    pub(crate) fn transform(&mut self, seconds: f32) {
+        let command = self.command.buffered_result().resolved;
+        let stage = command.map_or(0, |entry| entry.form_stage.max(0));
+        self.start_stage(self.mob_action.active_skill_slot(), stage, seconds);
+    }
+
+    fn start_stage(&mut self, slot: i32, stage: i16, seconds: f32) {
+        let slot = usize::try_from(slot);
         let info = slot.map(|i| self.mob_action.bac().skill_info.get(i));
         let Ok(Some(Some(skill))) = info else { return };
         let Some(transformation) = skill.transformation else {
             return;
         };
-        let command = self.command.buffered_result().resolved;
-        let stage = command.map_or(0, |entry| entry.form_stage.max(0));
         let number = skill.number;
         let (part_set, power_up) = (
             transformation.part_set(stage),
             transformation.power_up_of(stage),
         );
+        let kind = transformation.first_kind + stage;
+        // Each stage of these counts as a transformation of its own for the
+        // Super Souls that work while transformed (0x140068f70).
+        if self.form.is_some() && matches!(kind, kind::OVERCOME..=kind::OVERCOME_LAST) {
+            self.end_awoken_souls();
+        }
         self.soul_event(condition::AWOKEN, Some(number));
-        self.start_form(transformation.first_kind + stage, stage, part_set, power_up);
+        self.start_form(kind, stage, part_set, power_up);
+        if kind == kind::OVERCOME_TIMED
+            && let Some(form) = &mut self.form
+        {
+            form.frames_left = Some(seconds * 60.0);
+        }
     }
 
     /// `Mob::StartForm` (0x1400ca320). A new stage takes the place of the last.
@@ -310,6 +338,7 @@ impl Fighter {
             base,
             bonus: StatBonus::ZERO,
             items: ItemEffects::new(),
+            frames_left: None,
             own_moves,
             chara,
         };
@@ -444,6 +473,9 @@ impl Fighter {
     pub(crate) fn revert_form(&mut self) {
         let Some(form) = self.form.take() else { return };
         self.end_awoken_souls();
+        if matches!(form.kind, kind::OVERCOME | kind::OVERCOME_TIMED) {
+            self.skill_seals.release(AWOKEN_SLOT as usize);
+        }
         if let Some((_, own)) = form.chara {
             self.set_own_body(&own);
             let base = own.base;
@@ -477,16 +509,27 @@ impl Fighter {
         }
     }
 
-    /// Ends the transformation when it has run out of what it lives on
+    /// Ends the transformation when it has run out of what it lives on, and a
+    /// stage that lasts for a while only when that is over
     /// (`Mob::Func0EAA10`, 0x1400eaa10).
     pub(crate) fn tick_form(&mut self) {
-        let Some(form) = self.form.as_deref() else {
+        if self.form.is_none() {
             return;
-        };
+        }
         // Not in the middle of the skill itself.
         if self.mob_action.active_skill_slot() == AWOKEN_SLOT {
             return;
         }
+        if let Some(left) = self.form.as_mut().and_then(|f| f.frames_left.as_mut()) {
+            *left -= 1.0;
+            if *left <= 0.0 {
+                self.start_stage(AWOKEN_SLOT, 0, 0.0);
+                return;
+            }
+        }
+        let Some(form) = self.form.as_deref() else {
+            return;
+        };
         let state = self.state.id;
         let is_held = matches!(state, MobStateId::LockSkill | MobStateId::LockSkillDamage);
         if is_held && matches!(form.kind, kind::GIANT | kind::LIVES_ON_STAMINA_UNBROKEN) {
@@ -525,6 +568,7 @@ impl Checksum for Form {
             base,
             bonus,
             items,
+            frames_left,
             own_moves,
             chara,
         } = self;
@@ -534,6 +578,9 @@ impl Checksum for Form {
         hash_stats(base, h);
         hash_stats(bonus, h);
         items.checksum(h);
+        if let Some(left) = frames_left {
+            left.checksum(h);
+        }
         own_moves.is_some().checksum(h);
         chara.map(|(stage, _)| stage).checksum(h);
         if let Some((_, own)) = chara {
@@ -981,10 +1028,114 @@ mod tests {
         wait(&mut w, 10);
         assert_eq!(w.fighters[0].health, 50.0);
 
-        // One that waits for something else does nothing.
-        enter_with(&mut w, [item(effect_kind::HEALTH, 138, -1, -0.5), None]);
+        // One that waits for something unknown does nothing.
+        enter_with(&mut w, [item(effect_kind::HEALTH, 999, -1, -0.5), None]);
         wait(&mut w, 10);
         assert_eq!(w.fighters[0].health, 50.0);
+    }
+
+    #[test]
+    fn low_health_comes_back_while_the_fighter_does_nothing() {
+        let mut w = world(0);
+        let heals = item(effect_kind::HEALTH, condition::HEALTH_LOW_AND_FREE, -1, 0.5);
+        let heals = heals.map(|mut i| {
+            i.effects[0].as_mut().unwrap().values[0] = 50.0;
+            i
+        });
+        enter_with(&mut w, [heals, None]);
+        let half = w.fighters[0].max_health / 2.0;
+        w.fighters[0].health = half + 1.0;
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, half + 1.0);
+        w.fighters[0].health = half - 100.0;
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, half - 95.0);
+        // It ends once there is more than half.
+        w.fighters[0].health = half;
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, half + 0.5);
+
+        // Not while it reels from a blow or uses a skill.
+        w.fighters[0].health = 100.0;
+        w.fighters[0].state.id = MobStateId::Damage;
+        w.fighters[0].tick_items();
+        w.fighters[0].state.id = MobStateId::Skill;
+        w.fighters[0].tick_items();
+        assert_eq!(w.fighters[0].health, 100.0);
+        w.fighters[0].state.id = MobStateId::Guard;
+        w.fighters[0].tick_items();
+        assert_eq!(w.fighters[0].health, 100.5);
+    }
+
+    #[test]
+    fn one_effect_can_change_all_gauges() {
+        let mut w = world(0);
+        let all = item(effect_kind::ALL_GAUGES, ALWAYS, -1, -0.5).map(|mut i| {
+            i.effects[0].as_mut().unwrap().amounts = [-0.5, 0.0, 5.0, 0.0, 0.0, 0.0];
+            i
+        });
+        enter_with(&mut w, [all, None]);
+        w.fighters[0].health = 100.0;
+        w.fighters[0].ki = 0.0;
+        wait(&mut w, 10);
+        assert_eq!((w.fighters[0].health, w.fighters[0].ki), (95.0, 50.0));
+        w.fighters[0].health = 1.5;
+        wait(&mut w, 10);
+        assert_eq!(w.fighters[0].health, 1.0);
+        assert!(!w.fighters[0].stats.ko);
+    }
+
+    #[test]
+    fn the_second_stage_goes_back_and_its_skill_waits() {
+        const SLOT: usize = AWOKEN_SLOT as usize;
+        let mut w = world(kind::OVERCOME);
+        let f = &mut w.fighters[0];
+        f.start_stage(AWOKEN_SLOT, 0, 0.0);
+        assert_eq!(f.form().unwrap().frames_left(), None);
+        f.start_stage(AWOKEN_SLOT, 1, 0.5);
+        f.skill_seals.seal(SLOT, 1.0);
+        assert!(!f.can_use_skill(SLOT));
+        assert_eq!(f.form().unwrap().kind(), kind::OVERCOME_TIMED);
+        wait(&mut w, 29);
+        assert_eq!(w.fighters[0].form().unwrap().stage(), 1);
+        wait(&mut w, 1);
+        let form = w.fighters[0].form().unwrap();
+        assert_eq!((form.kind(), form.stage()), (kind::OVERCOME, 0));
+        assert!((power(&w) - 1.1).abs() < 1e-6);
+        wait(&mut w, 29);
+        assert!(w.fighters[0].skill_seals.is_sealed(SLOT));
+        assert_eq!(w.fighters[0].recharged_skill(), None);
+        wait(&mut w, 1);
+        assert!(!w.fighters[0].skill_seals.is_sealed(SLOT));
+        assert_eq!(w.fighters[0].recharged_skill(), Some(("", 0)));
+        wait(&mut w, 330);
+        assert_eq!(w.fighters[0].recharged_skill(), None);
+
+        // The end of the transformation frees the skill, without a word.
+        let f = &mut w.fighters[0];
+        f.skill_seals.seal(SLOT, 1.0);
+        f.revert_form();
+        assert!(!f.skill_seals.is_sealed(SLOT));
+        wait(&mut w, 1);
+        assert_eq!(w.fighters[0].recharged_skill(), None);
+    }
+
+    #[test]
+    fn the_time_of_a_stage_stands_still_during_its_skill() {
+        let mut w = world(kind::OVERCOME);
+        let f = &mut w.fighters[0];
+        f.start_stage(AWOKEN_SLOT, 1, 11.0);
+        let skill = f.mob_action.bac().base_ids[slot::SKILL0 + AWOKEN_SLOT as usize];
+        f.start_action(skill);
+        f.tick_form();
+        assert_eq!(f.form().unwrap().frames_left(), Some(660.0));
+        f.start_action(0);
+        f.tick_form();
+        assert_eq!(f.form().unwrap().frames_left(), Some(659.0));
+        // Other kinds have no time, whatever the action says.
+        let mut w = world(0);
+        w.fighters[0].start_stage(AWOKEN_SLOT, 1, 11.0);
+        assert_eq!(w.fighters[0].form().unwrap().frames_left(), None);
     }
 
     #[test]

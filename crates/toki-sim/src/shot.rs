@@ -19,7 +19,7 @@
 //! `#FMP` files (row `CheckWaterSurface`): not the invisible walls.
 //!
 //! Not modeled: shots of skills the fighter does not have equipped,
-//! screen effects, skills that reflect or counter shots, the
+//! screen effects, skills that counter shots, the
 //! effect volumes (item type 14), water, and the smaller or larger range
 //! of some modes. See `docs/PLACEHOLDERS.md`.
 
@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec3};
 use toki_formats::bac::{BacProjectile, projectile_flags};
-use toki_formats::bdm::{BdmFile, BdmHitEffect};
+use toki_formats::bdm::{BdmFile, BdmHitEffect, hit_flags};
 use toki_formats::bsa::{
     BsaClash, BsaCondition, BsaEntry, BsaFile, BsaHit, BsaHp, BsaItems, BsaMove, BsaShape,
     BsaVolume, condition_flags, entry_flags, move_flags, volume_flags,
@@ -45,6 +45,7 @@ use crate::mob_state::MobStateId;
 use crate::pose::SLOT_CHEST;
 use crate::skill_level::LevelChange;
 use crate::stage_mesh::Surface;
+use crate::status::Barrier;
 use crate::terrain::Terrain;
 use crate::{BattleWorld, FIXED_DT, math};
 
@@ -1537,6 +1538,27 @@ impl Shot {
                         });
                     }
                 }
+                // `BsaRunner::RunReflect`.
+                BsaItems::Reflect(items) => {
+                    for r in items
+                        .iter()
+                        .filter(|r| self.is_due(r.frames.first, r.frames.last, true))
+                        .map(|r| &r.item)
+                    {
+                        let barrier = &mut scene.world.fighters[self.owner].statuses.barrier;
+                        match r.mode {
+                            0 => {
+                                let old = barrier.replace(Barrier::new(&bank, r));
+                                scene.times.extend(old.map(|b| TimeChange {
+                                    owner: self.owner,
+                                    time: b.fall(),
+                                }));
+                            }
+                            1 => *barrier = None,
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1763,15 +1785,24 @@ impl Shot {
             return;
         }
         if matches!(armor, Some(0xe | 0x14 | 0x15 | 0x19)) {
-            const HITS_ARMOR: u32 = 1 << 31;
             let entry = self
                 .bank
                 .bdm
                 .as_ref()
                 .and_then(|b| b.find(self.damage_id(item)));
-            if entry.is_none_or(|e| e.sub_entries[side].flags & HITS_ARMOR == 0) {
+            if entry.is_none_or(|e| e.sub_entries[side].flags & hit_flags::HITS_ARMOR == 0) {
                 return;
             }
+        }
+        let barrier = victim.statuses.barrier;
+        if barrier.is_some_and(|b| b.ends(item.power, self.skill_slot)) {
+            if self.attribute(item).is_none_or(|a| !a.contact) {
+                self.finish_entry();
+            }
+            // Counts as a hit of the entry that follows, so that the blast of a
+            // ball does not get through.
+            self.mark_attribute(item);
+            return;
         }
         self.count_contact(item, point, victim.state.id == MobStateId::JustGuard);
         self.mark_attribute(item);
@@ -2452,7 +2483,7 @@ impl Checksum for Shot {
 mod tests {
     use crate::StageMesh;
     use toki_formats::bac::{BacFile, BacFunction, BacHitbox, BacItemHeader, BacTypeItems};
-    use toki_formats::bsa::{BsaCondition, BsaFrames, Timed};
+    use toki_formats::bsa::{BsaCondition, BsaFrames, BsaReflect, Timed};
 
     use super::*;
     use crate::hit::{BdmBank, item_flags};
@@ -2944,6 +2975,126 @@ mod tests {
         for f in &w.fighters {
             assert_eq!(f.health, f.max_health);
         }
+    }
+
+    /// Fighter 1 behind a barrier, which its own shot 50 puts up, and fighter 0
+    /// with a ball of strength 50 from the skill in `slot`.
+    fn shoot_at_barrier(slot: i32, barrier: BsaReflect) -> BattleWorld {
+        let mut set = demo_bac_set();
+        let mut bsa = demo_bsa();
+        let entry = bsa.entries[demo_shot::BALL].as_mut().unwrap();
+        (entry.flags, entry.end, entry.next) = (entry_flags::LOOP, 900, -1);
+        let frames = BsaFrames { first: 0, last: 0 };
+        let falls = BsaCondition {
+            kind: 5,
+            flags: condition_flags::KEEP_FRAME,
+            next: demo_shot::BLAST as i16,
+            frame: 0,
+            value: 0.0,
+            metric: 0.0,
+        };
+        entry.sections = vec![
+            BsaItems::Condition(vec![Timed {
+                frames: BsaFrames {
+                    first: 0,
+                    last: 900,
+                },
+                item: falls,
+            }]),
+            BsaItems::Reflect(vec![Timed {
+                frames,
+                item: barrier,
+            }]),
+        ];
+        // What is left of the barrier hits nobody.
+        bsa.entries[demo_shot::BLAST].as_mut().unwrap().sections = Vec::new();
+        set.set_common_shots(bsa, set.common_shots.as_ref().unwrap().bdm.clone());
+        // Its hits freeze, poison and make invincible.
+        let mut shooter = demo_bac_set();
+        let mut bdm = shooter.common_shots.as_ref().unwrap().bdm.clone();
+        for sub in (bdm.iter_mut())
+            .flat_map(|b| &mut b.entries)
+            .flat_map(|e| &mut e.sub_entries)
+        {
+            (sub.damage_type, sub.hit_stop, sub.remote_time) = (3, 8, 8);
+            (sub.invincible_time, sub.status) = (-1, crate::status::status_flags::POISON);
+        }
+        shooter.set_common_shots(demo_bsa(), bdm);
+        let mut w = duel(8.0, [shooter, set]);
+        act(&mut w, 1, BALL);
+        until(&mut w, |w| w.fighters[1].statuses.barrier.is_some());
+        act(&mut w, 0, BALL);
+        until(&mut w, |w| w.shots.iter().any(|s| s.owner == 0));
+        for shot in w.shots.iter_mut().filter(|s| s.owner == 0) {
+            shot.skill_slot = slot;
+        }
+        w
+    }
+
+    const BARRIER: BsaReflect = BsaReflect {
+        mode: 0,
+        unk02: 0,
+        level: 50.0,
+        supers: 1.0,
+        kind: 0.0,
+        scale: 1.0,
+        value14: 1.0,
+        unk18: [0.0; 2],
+    };
+
+    #[test]
+    fn a_barrier_ends_the_shots_that_it_is_strong_enough_for() {
+        let weak = BsaReflect {
+            level: 49.0,
+            ..BARRIER
+        };
+        let (supers, ultimates) = (0, 4);
+        for (slot, barrier, holds) in [
+            (-1, BARRIER, true),
+            (7, BARRIER, true),
+            (supers, BARRIER, true),
+            (ultimates, BARRIER, false),
+            (-1, weak, false),
+        ] {
+            let mut w = shoot_at_barrier(slot, barrier);
+            let mut reflected = 0;
+            for _ in 0..60 {
+                ticks(&mut w, 1);
+                let hits = w.resolved_hits.iter();
+                reflected += hits.filter(|h| h.reflected).count();
+            }
+            let f = &w.fighters[1];
+            let case = (slot, barrier.level);
+            assert_eq!(f.health == f.max_health, holds, "{case:?}");
+            assert_eq!(f.statuses.barrier.is_some(), holds, "{case:?}");
+            assert_eq!(w.shots.iter().any(|s| s.owner == 1), holds, "{case:?}");
+            assert_eq!(reflected, usize::from(holds), "{case:?}");
+            assert!(w.shots.iter().all(|s| s.owner == 1), "{case:?}");
+            assert_eq!(w.fighters[0].health, w.fighters[0].max_health);
+        }
+    }
+
+    #[test]
+    fn a_barrier_freezes_and_shields_only_if_its_file_says_so() {
+        for (value14, stops) in [(1.0, false), (0.0, true)] {
+            let mut w = shoot_at_barrier(-1, BsaReflect { value14, ..BARRIER });
+            until(&mut w, |w| w.resolved_hits.iter().any(|h| h.reflected));
+            let f = &w.fighters[1].damage;
+            assert_eq!(f.invincible_frames > 0.0, stops);
+            assert_eq!(f.hitstop_frames > 0.0, stops);
+            assert!(!w.fighters[1].statuses.is_poisoned());
+            assert_ne!(w.fighters[1].state.id, MobStateId::Damage);
+        }
+    }
+
+    #[test]
+    fn a_barrier_does_nothing_against_blows() {
+        let mut w = shoot_at_barrier(-1, BARRIER);
+        w.shots.retain(|s| s.owner == 1);
+        w.fighters[1].position = w.fighters[0].position + Vec3::NEG_Z;
+        act(&mut w, 0, PLAIN);
+        until(&mut w, |w| w.fighters[1].health < w.fighters[1].max_health);
+        assert!(w.fighters[1].statuses.barrier.is_some());
     }
 
     #[test]

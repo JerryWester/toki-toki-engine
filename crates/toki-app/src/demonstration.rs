@@ -13,6 +13,7 @@ use glam::Vec3;
 use toki_audio::plan::BattleBanks;
 use toki_formats::aur::AurFile;
 use toki_formats::bcm::{BcmEntry, BcmFile};
+use toki_formats::bpe::BpeFile;
 use toki_formats::camera::CHARA_MODEL_PATH;
 use toki_formats::chara::CharaAsset;
 use toki_formats::costume_item::Wardrobe;
@@ -139,6 +140,7 @@ impl DemonstrationLoader {
             stage_loader::load_vfx_package(&cpk, *key, path)
         });
         let aura_setting = read(stage_loader::AURA_SETTING_PATH);
+        let screen_effects = read(stage_loader::SCREEN_EFFECTS_PATH);
         let mut scene = BattleBundle {
             stage,
             setup,
@@ -154,6 +156,7 @@ impl DemonstrationLoader {
             shaders: None,
             saved_shaders: WgslCache::default(),
             vfx_packages: packages.into_iter().flatten().collect(),
+            screen_effects: screen_effects.ok().and_then(|b| BpeFile::parse(&b).ok()),
             aura_setting: aura_setting.ok().and_then(|b| AurFile::parse(&b).ok()),
             stage_vfx_id: vfx.stage_vfx_id,
             fighter_vfx: vfx.fighters,
@@ -761,7 +764,7 @@ const TRIGGERED: [Way; 4] = [
 const FIRST_TRIGGERED: usize = 100;
 
 /// The ways to use a skill.
-const WAYS: [Way; 12] = [
+const WAYS: [Way; 13] = [
     (6.0, "25 20:SKILL"),
     // Those that only reach a little.
     (2.0, "25 20:SKILL"),
@@ -791,6 +794,7 @@ const WAYS: [Way; 12] = [
         1.5,
         "25 8:SKILL 220 4:foe+light 6 4:foe+light 6 4:foe+light",
     ),
+    (8.0, "25 8:SKILL 60 4:foe+ki 6 4:foe+ki 6 4:foe+ki"),
 ];
 
 /// Sees both fighters from the side.
