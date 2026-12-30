@@ -241,6 +241,7 @@ impl TalkArt {
     pub(crate) fn text(
         &self,
         spoken: &SpokenLine,
+        textures: &[[u32; 2]],
         width: impl Fn(&str, f32) -> f32,
     ) -> Vec<HudText> {
         let Some(line) = self.line(spoken) else {
@@ -251,7 +252,7 @@ impl TalkArt {
         let place = |node: usize| {
             // The left end of the node's own rectangle, and its middle.
             let mut sprites = Vec::new();
-            self.ems.draw(node, &Pose::at(0.0), &[], &mut sprites);
+            self.ems.draw(node, &Pose::at(0.0), textures, &mut sprites);
             let corners = sprites.first().map_or([[0.0; 2]; 4], |s| s.corners);
             [
                 bx + corners[0][0],

@@ -74,6 +74,7 @@ supers, by the numbers in their file names, and --awoken N this awoken skill.
 and the opponents that share of their health. The ticks then also count while time stands still after a KO.
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
 fighter of that number knocked out, counted from 1.
+--from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
 --quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's.";
 
 struct Options {
@@ -81,6 +82,7 @@ struct Options {
     out: String,
     script: Vec<script::Step>,
     ticks: Vec<u64>,
+    from: u64,
     stage: String,
     fighters: Vec<Fighter>,
     /// The fighters are the players of this quest.
@@ -549,6 +551,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         out: String::new(),
         script: Vec::new(),
         ticks: Vec::new(),
+        from: 0,
         stage: DEFAULT_STAGE.to_owned(),
         fighters: stage_loader::default_fighters(),
         quest: None,
@@ -579,6 +582,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         match arg.as_str() {
             "--script" => o.script = script::parse(&value).map_err(|w| format!("{w}?"))?,
             "--ticks" => o.ticks = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--from" => o.from = value.parse()?,
             "--stage" => o.stage = value,
             "--size" => {
                 let (w, h) = value.split_once('x').ok_or(USAGE)?;
@@ -902,6 +906,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 log_quest(&world, &mut quest);
                 cameras.update(&world, &CameraStick::default());
                 slow_from = from;
+            }
+            if ticks < o.from {
+                continue;
             }
             camera.show(&cameras.pose());
             let slowed = slow_from.as_deref().and_then(|(before, pose)| {

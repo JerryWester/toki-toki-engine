@@ -1520,7 +1520,7 @@ impl Renderer {
             if let (Some((art, sizes, pass)), Some(spoken)) = (&mut self.talk, spoken) {
                 layers.push((pass, art.sprites(&spoken, sizes, size).into()));
                 let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
-                text.extend(art.text(&spoken, width));
+                text.extend(art.text(&spoken, sizes, width));
             }
             for (pass, layer) in layers {
                 let (device, queue) = (&self.device, &self.queue);
