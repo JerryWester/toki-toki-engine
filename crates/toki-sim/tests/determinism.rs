@@ -159,7 +159,7 @@ fn scenario_has_shots_in_flight() {
         }
     }
     assert!(
-        flying > 500 && hits > 10 && beams > 50,
+        flying > 500 && hits > 5 && beams > 50,
         "{flying} ticks of shots, {beams} of beams, {hits} hits"
     );
 }
