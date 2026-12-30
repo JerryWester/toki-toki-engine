@@ -80,6 +80,12 @@ impl From<u16> for BcmHoldType {
     }
 }
 
+/// Bits of [`BcmEntry::extra_flags`].
+pub mod extra_flags {
+    /// The skill has to have reached [`BcmEntry::level`](super::BcmEntry::level).
+    pub const LEVEL: u8 = 0x01;
+}
+
 /// Single `0x70`-byte node in a `#BCM` command tree (`Command.h::BcmEntry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BcmEntry {
@@ -94,7 +100,10 @@ pub struct BcmEntry {
     pub loop_mode: u16,
     /// Matched against pass/state in `CanExecuteBcmEntry`.
     pub activator_state: u16,
-    pub unk12: u16,
+    /// `+0x12`: only against this character, 0 for any.
+    pub target_chara: u8,
+    /// `+0x13`: the level that its skill needs, if [`extra_flags::LEVEL`] is set.
+    pub level: u8,
     /// Required hold duration in 60fps frames.
     pub hold_frames: i16,
     pub max_loop_frames: i16,
@@ -129,12 +138,16 @@ pub struct BcmEntry {
     pub form_stage: i16,
     /// `+0x66`: the only transformation it works in, or -1 (`m_form66`).
     pub form: i16,
+    /// `extra_flags::*` mask.
     pub extra_flags: u8,
     /// `+0x6C`: `1` = created characters only, `2..=9` = models `0x64..=0x6B`.
     pub model: u8,
 }
 
 impl BcmEntry {
+    /// Temporal Holy Ray (see [`BcmEntry::special`]).
+    pub const SETS_CLOCKS: u16 = 3;
+
     /// `+0x2A`: `#BAC` id used instead of [`BcmEntry::bac_id`] in the air.
     pub fn air_bac_id(&self) -> Option<i16> {
         Some(self.aux_22[4] as i16).filter(|&id| id >= 0)
@@ -143,6 +156,12 @@ impl BcmEntry {
     /// `+0x2C`: `#BAC` id used instead of the others while a target is locked.
     pub fn target_bac_id(&self) -> Option<i16> {
         Some(self.aux_22[5] as i16).filter(|&id| id >= 0)
+    }
+
+    /// `+0x2E`: [`BcmEntry::SETS_CLOCKS`] for skills that place up to three
+    /// clocks, one of each size.
+    pub fn special(&self) -> u16 {
+        self.aux_22[6]
     }
 
     /// `+0x40`: ki the entry costs.
@@ -223,7 +242,8 @@ impl BcmFile {
                 hold_type: BcmHoldType::from(u16_at(d, o + 0x0C)?),
                 loop_mode: u16_at(d, o + 0x0E)?,
                 activator_state: u16_at(d, o + 0x10)?,
-                unk12: u16_at(d, o + 0x12)?,
+                target_chara: u8_at(d, o + 0x12)?,
+                level: u8_at(d, o + 0x13)?,
                 hold_frames: i16_at(d, o + 0x14)?,
                 max_loop_frames: i16_at(d, o + 0x16)?,
                 cancel_flags: u32_at(d, o + 0x18)?,

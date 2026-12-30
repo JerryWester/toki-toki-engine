@@ -4,24 +4,49 @@
 use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_sim::input::pad;
 
-/// Each button, the number of its picture and the file. The game's own
+/// Each button, the number of its picture, its name and the file. The game's own
 /// pictures end at 411 (`kb_411_int.dds`).
-const GRIPS: [(u32, u16, &[u8]); 4] = [
-    (pad::L4, 412, include_bytes!("../assets/buttons/l4.dds")),
-    (pad::R4, 413, include_bytes!("../assets/buttons/r4.dds")),
-    (pad::L5, 414, include_bytes!("../assets/buttons/l5.dds")),
-    (pad::R5, 415, include_bytes!("../assets/buttons/r5.dds")),
+const GRIPS: [(u32, u16, &str, &[u8]); 4] = [
+    (
+        pad::L4,
+        412,
+        "L4",
+        include_bytes!("../assets/buttons/l4.dds"),
+    ),
+    (
+        pad::R4,
+        413,
+        "R4",
+        include_bytes!("../assets/buttons/r4.dds"),
+    ),
+    (
+        pad::L5,
+        414,
+        "L5",
+        include_bytes!("../assets/buttons/l5.dds"),
+    ),
+    (
+        pad::R5,
+        415,
+        "R5",
+        include_bytes!("../assets/buttons/r5.dds"),
+    ),
 ];
 
 /// The number of this button's picture in the menu, if it is a grip button.
 pub fn number(button: u32) -> Option<u16> {
     let grip = GRIPS.iter().find(|(b, ..)| *b == button);
-    grip.map(|&(_, number, _)| number)
+    grip.map(|&(_, number, ..)| number)
+}
+
+pub(crate) fn name(button: u32) -> Option<&'static str> {
+    let grip = GRIPS.iter().find(|(b, ..)| *b == button);
+    grip.map(|&(_, _, name, _)| name)
 }
 
 /// Each grip button with the number of its picture and the picture.
 pub(crate) fn all() -> impl Iterator<Item = (u32, u16, RgbaImage)> {
-    GRIPS.iter().map(|&(button, number, file)| {
+    GRIPS.iter().map(|&(button, number, _, file)| {
         let image = decode_dds(file).expect("our own files are valid");
         (button, number, image)
     })

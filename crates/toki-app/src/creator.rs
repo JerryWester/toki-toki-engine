@@ -17,12 +17,12 @@ use toki_formats::costume_item::ACCESSORIES;
 use toki_formats::excac::{
     Character, MAX_POINTS, PRESET_COUNT, Preset, QqBang, code_of_color, color_of_code,
 };
-use toki_formats::skill::AWOKEN_SLOT;
+use toki_formats::skill::{AWOKEN_SLOT, SkillFacts};
 use toki_render::color_mix::{HSV_ENDS, hsv_of_rgb, rgb_of_hsv};
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{
-    Answer, CODE_ROW, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Palette, Pushed, Row,
-    Search, Target, Value,
+    Answer, CODE_ROW, Demonstration, Dialog, Emblem, Kind, Name, Options, PALETTE_COLUMNS, Palette,
+    Pushed, Row, Search, Target, Value,
 };
 use toki_render::stat_chart::ChartValues;
 use toki_render::title::CREATE_CHARACTER;
@@ -32,6 +32,7 @@ use winit::keyboard::KeyCode;
 
 use crate::catalog::{Catalog, Entry};
 use crate::characters::{Characters, Saved};
+use crate::demonstration::Wish;
 use crate::pause::{PadInput, Press};
 use crate::select::Fighter;
 
@@ -129,10 +130,12 @@ enum What {
 }
 
 /// One of the things that a row can have.
+#[derive(Clone)]
 struct Pick {
     value: i32,
     label: String,
     info: String,
+    skill: Option<SkillFacts>,
 }
 
 impl Pick {
@@ -141,6 +144,7 @@ impl Pick {
             value,
             label: label.into(),
             info: String::new(),
+            skill: None,
         }
     }
 }
@@ -153,6 +157,7 @@ fn with_nothing(entries: impl IntoIterator<Item = Entry>) -> Vec<Pick> {
         value: entry.id,
         label: entry.name,
         info: entry.info,
+        skill: entry.skill,
     });
     std::iter::once(Pick::new(NONE, NOTHING))
         .chain(entries)
@@ -478,6 +483,8 @@ pub struct Creator {
     problem: Option<&'static str>,
     sounds: Vec<MenuSound>,
     voice: Option<(Race, u8)>,
+    /// Whether the player wants to try the character in a battle.
+    wants_battle: bool,
     /// Who stands beside the menu.
     shown: Option<Fighter>,
     is_done: bool,
@@ -487,6 +494,7 @@ pub struct Creator {
 }
 
 const NOT_SAVED: &str = "The file could not be written. The log says why.";
+const NO_BATTLE: &str = "The battle could not be loaded. The log says why.";
 
 impl Creator {
     pub fn new(catalog: Arc<Catalog>, folder: Characters) -> Self {
@@ -502,6 +510,7 @@ impl Creator {
             problem: None,
             sounds: Vec::new(),
             voice: None,
+            wants_battle: false,
             shown: None,
             is_done: false,
             held: None,
@@ -519,6 +528,20 @@ impl Creator {
     /// A voice to hear.
     pub fn take_voice(&mut self) -> Option<(Race, u8)> {
         self.voice.take()
+    }
+
+    /// Who the player wants to try in a battle: the character as it is now,
+    /// saved or not, with everything that the open preset has.
+    pub fn take_battle(&mut self) -> Option<Fighter> {
+        let is_wanted = std::mem::take(&mut self.wants_battle);
+        let open = self.open.as_ref().filter(|_| is_wanted)?;
+        let character = Arc::new(open.character.clone());
+        Some(Fighter::created(character, open.preset))
+    }
+
+    /// That battle could not be read.
+    pub fn note_no_battle(&mut self) {
+        self.problem = Some(NO_BATTLE);
     }
 
     /// Whether letters are written somewhere.
@@ -566,6 +589,42 @@ impl Creator {
     /// Who stands beside the menu.
     pub fn fighter(&self) -> Option<&Fighter> {
         self.shown.as_ref()
+    }
+
+    /// The skill to demonstrate: the one that is selected on the open page or
+    /// in the open list.
+    pub fn demonstrated(&self) -> Option<Wish> {
+        let (slot, _) = self.skill()?;
+        let open = self.open.as_ref()?;
+        let skill = Self::now(open, What::Skill(slot));
+        Some(Wish {
+            user: self.shown.clone()?,
+            slot,
+            skill: skill as i16,
+        })
+    }
+
+    /// Its slot, name and description.
+    fn skill(&self) -> Option<(usize, Demonstration)> {
+        let open = self.open.as_ref()?;
+        let (what, pick) = match &open.list {
+            Some(list) => (list.what, list.picked()?.clone()),
+            None => {
+                let what = self.what(open);
+                let now = Self::now(open, what);
+                let picks = matches!(what, What::Skill(_)).then(|| self.picks(open, what));
+                (what, picks?.into_iter().find(|pick| pick.value == now)?)
+            }
+        };
+        let What::Skill(slot) = what else {
+            return None;
+        };
+        let demonstration = Demonstration {
+            name: pick.label,
+            facts: pick.skill,
+            description: pick.info,
+        };
+        (pick.value != NONE).then_some((slot, demonstration))
     }
 
     /// Whether the camera shows the face from near.
@@ -997,9 +1056,11 @@ impl Creator {
             chart: self.chart(),
             palette: None,
             search: None,
+            demonstration: self.skill().map(|(_, demonstration)| demonstration),
         };
         let row = |label: String, value| Row {
             label,
+            skill: None,
             value,
             is_on: true,
         };
@@ -1021,17 +1082,24 @@ impl Creator {
             };
         };
         if let Some(list) = open.list.as_ref().filter(|list| !list.is_palette()) {
+            let is_skill = matches!(list.what, What::Skill(_));
             let info = match list.picked() {
                 _ if list.is_searching && !list.found.is_empty() => SEARCHING.into(),
                 None => NO_MATCH.into(),
-                Some(picked) if picked.info.is_empty() => Name::from(list.what.description()),
+                // The panel beside the list says what a skill does.
+                Some(picked) if picked.info.is_empty() || is_skill => {
+                    Name::from(list.what.description())
+                }
                 Some(picked) => picked.info.clone().into(),
             };
             let before = Self::get(&list.before.0, list.before.1, list.what);
             let rows = list.found.iter().map(|i| {
                 let pick = &list.all[*i];
                 let is_worn = pick.value == before;
-                row(pick.label.clone(), Value::Check(is_worn))
+                Row {
+                    skill: pick.skill.map(|facts| facts.skill_type),
+                    ..row(pick.label.clone(), Value::Check(is_worn))
+                }
             });
             let mut hints = vec![Hint::Confirm];
             hints.extend(list.search.as_ref().map(|_| Hint::Search));
@@ -1057,6 +1125,9 @@ impl Creator {
         if !self.is_typing() {
             if self.default_of(open, what).is_some() {
                 hints.push(Hint::Default);
+            }
+            if self.can_battle() {
+                hints.push(Hint::Battle);
             }
             hints.push(Hint::Return);
         }
@@ -1142,7 +1213,7 @@ impl Creator {
     /// The line under the page: what a skill or a Super Soul does, or what the
     /// row is for.
     fn explain(&self, open: &Open, what: What) -> Name {
-        if matches!(what, What::Skill(_) | What::SuperSoul) {
+        if what == What::SuperSoul {
             let now = Self::now(open, what);
             let picks = self.picks(open, what);
             let picked = picks.into_iter().find(|pick| pick.value == now);
@@ -1170,6 +1241,12 @@ impl Creator {
             KeyCode::KeyF | KeyCode::Slash | KeyCode::Tab if self.can_search() => {
                 if !repeat {
                     self.start_search();
+                }
+            }
+            // The same key as for the other hint of this button.
+            KeyCode::KeyF if self.can_battle() => {
+                if !repeat {
+                    self.press(Press::Clear);
                 }
             }
             KeyCode::KeyQ | KeyCode::PageUp => self.turn_page(-1),
@@ -1231,6 +1308,14 @@ impl Creator {
 
     fn can_search(&self) -> bool {
         self.list().is_some_and(|list| list.search.is_some())
+    }
+
+    /// Whether the character can be tried in a battle from here: on the page
+    /// with the skills, while nothing is over it.
+    fn can_battle(&self) -> bool {
+        self.question.is_none()
+            && (self.open.as_ref())
+                .is_some_and(|open| TABS[open.tab] == Tab::Skills && open.list.is_none())
     }
 
     fn start_search(&mut self) {
@@ -1713,7 +1798,12 @@ impl Creator {
                     self.sounds.push(MenuSound::Confirm);
                 }
             }
-            Press::Clear => {}
+            Press::Clear => {
+                if self.can_battle() {
+                    self.wants_battle = true;
+                    self.sounds.push(MenuSound::Confirm);
+                }
+            }
         }
         self.keep_in_view();
     }
@@ -2226,6 +2316,57 @@ mod tests {
     fn click(creator: &mut Creator, place: [f32; 2]) {
         creator.click_at(MouseButton::Left, place, SIZE, None);
         creator.release();
+    }
+
+    #[test]
+    fn the_selected_skill_is_demonstrated() {
+        let mut c = creator(Tab::Skills);
+        let wish = |c: &Creator| c.demonstrated().map(|wish| (wish.slot, wish.skill));
+        press(&mut c, &[Press::Down]);
+        // The first super is empty.
+        assert_eq!(wish(&c), None);
+        // Whatever is selected in the list, before it is chosen.
+        press(&mut c, &[Press::Confirm, Press::Down]);
+        assert_eq!(wish(&c), Some((0, 3)));
+        press(&mut c, &[Press::Down]);
+        assert_eq!(wish(&c), Some((0, 8)));
+        press(&mut c, &[Press::Confirm]);
+        assert_eq!(wish(&c), Some((0, 8)));
+        press(&mut c, &[Press::Down]);
+        assert_eq!(wish(&c), None);
+    }
+
+    #[test]
+    fn the_preset_is_tried_in_a_battle() {
+        let mut c = creator(Tab::Equipment);
+        let has_hint = |c: &Creator| c.page().hints.contains(&Hint::Battle);
+        // Only from the page with the skills.
+        press(&mut c, &[Press::Clear]);
+        assert_eq!((has_hint(&c), c.take_battle()), (false, None));
+
+        let mut c = creator(Tab::Skills);
+        press(&mut c, &[Press::Right, Press::Down]);
+        press(&mut c, &[Press::Confirm, Press::Down]);
+        // In the list, the same button searches.
+        assert!(!has_hint(&c));
+        press(&mut c, &[Press::Confirm]);
+        assert!(has_hint(&c));
+        assert_eq!(c.take_battle(), None);
+        for start in [
+            |c: &mut Creator| c.press(Press::Clear),
+            |c: &mut Creator| c.press_key(KeyCode::KeyF, false, Some("f")),
+            |c: &mut Creator| {
+                c.click_at(MouseButton::Left, [0.0; 2], SIZE, Some(Hint::Battle));
+            },
+        ] {
+            start(&mut c);
+            let fighter = c.take_battle().unwrap();
+            // It was never saved.
+            assert_eq!(fighter.created.as_deref(), Some(character(&c)));
+            let preset = fighter.preset as usize;
+            assert_eq!((preset, character(&c).presets[preset].skills[0]), (1, 3));
+            assert_eq!(c.take_battle(), None);
+        }
     }
 
     #[test]

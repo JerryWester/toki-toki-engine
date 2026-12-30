@@ -289,6 +289,8 @@ pub struct SkillInfo {
     pub has_hold_effect: bool,
     /// The number in its file names, and what it does (`SkillSpec::kind`).
     pub number: i32,
+    /// Its place in the game's list of folders: 0 for supers, 1 for ultimates.
+    pub category: i32,
     pub kind: u16,
     /// When the AI uses it, see `SkillSpec`, and how.
     pub ai_side: u16,
@@ -421,6 +423,7 @@ impl BacSet {
             is_ki_blast: skill.is_ki_blast,
             has_hold_effect: skill.has_hold_effect,
             number: i32::from(skill.def.spec.number),
+            category: skill.def.kind_index as i32,
             kind: skill.def.spec.kind,
             ai_side: skill.def.spec.ai_side,
             ai_ranges: skill.def.spec.ai_ranges,

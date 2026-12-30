@@ -8,10 +8,11 @@
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use toki_sim::input::{buttons, pad};
+use toki_sim::input::buttons;
 use toki_sim::pad::{Action, Press};
 use toki_sim::{BattleWorld, ButtonMap, Fighter, HEALTH_SHOWN};
 
+use crate::button_text::pad_name;
 use crate::hud_font::{ATLAS_SIZE, CAPITALS, HudFont};
 
 /// The font size of the skills' names, in pixels of the game's layout.
@@ -227,30 +228,7 @@ pub(crate) fn pad_button(f: &Fighter, action: Action, own: Option<&ButtonMap>) -
 }
 
 fn button_name(f: &Fighter, action: Action, own: Option<&ButtonMap>) -> &'static str {
-    match pad_button(f, action, own) {
-        pad::SOUTH => "A",
-        pad::EAST => "B",
-        pad::WEST => "X",
-        pad::NORTH => "Y",
-        pad::LB => "LB",
-        pad::RB => "RB",
-        pad::LT => "LT",
-        pad::RT => "RT",
-        pad::LS => "LS",
-        pad::RS => "RS",
-        button => grip_name(button).unwrap_or(action.name()),
-    }
-}
-
-/// The grip buttons, which the game has no pictures of.
-fn grip_name(button: u32) -> Option<&'static str> {
-    match button {
-        pad::L4 => Some("L4"),
-        pad::R4 => Some("R4"),
-        pad::L5 => Some("L5"),
-        pad::R5 => Some("R5"),
-        _ => None,
-    }
+    pad_name(pad_button(f, action, own)).unwrap_or(action.name())
 }
 
 fn fighter_lines(f: &Fighter) -> Vec<String> {
@@ -620,6 +598,8 @@ fn glyph_buffer(device: &wgpu::Device, glyphs: usize) -> wgpu::Buffer {
 mod tests {
     use toki_sim::PlayerInput;
     use toki_sim::mob_action::{BacSet, SkillInfo};
+
+    use toki_sim::input::pad;
 
     use super::*;
 

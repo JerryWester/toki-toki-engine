@@ -15,7 +15,9 @@ use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
+use toki_sim::pad::ButtonMap;
 
+use crate::button_text::{ButtonSet, Icons, font_pictures};
 use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
@@ -139,10 +141,12 @@ pub enum Hint {
     Music,
     /// Finds rows of a list by their names.
     Search,
+    /// Tries a created character in a battle.
+    Battle,
 }
 
 impl Hint {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
@@ -154,6 +158,7 @@ impl Hint {
         Self::Random,
         Self::Music,
         Self::Search,
+        Self::Battle,
     ];
 
     fn label(self) -> &'static str {
@@ -168,13 +173,14 @@ impl Hint {
             Self::Random => "Random",
             Self::Music => "Music Settings",
             Self::Search => "Search",
+            Self::Battle => "Preview Battle",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
-            Self::Clear | Self::Random | Self::Search => "Y",
+            Self::Clear | Self::Random | Self::Search | Self::Battle => "Y",
             Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
             Self::Music => "View",
@@ -186,7 +192,7 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
-            Self::Clear | Self::Random | Self::Search => 403,
+            Self::Clear | Self::Random | Self::Search | Self::Battle => 403,
             Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
             Self::Music => 406,
@@ -256,33 +262,38 @@ pub(crate) const VALUE: usize = 11;
 /// `cmn_plt_winheader01`: the light plate at the top of a window, behind its
 /// name.
 pub(crate) const HEADER: usize = 12;
+/// The plate behind what a skill uses. It lets more through than [`VALUE`] and
+/// has a light edge.
+pub(crate) const COST: usize = 13;
 /// The strip behind the hints.
-const STRIP: usize = 13;
+const STRIP: usize = 14;
 /// Bars of ten and of five parts, each empty and full.
-pub(crate) const BARS: usize = 14;
+pub(crate) const BARS: usize = 15;
 /// The parts of the title's emblem from back to front.
-pub(crate) const GLOW_DISC: usize = 15;
-pub(crate) const ARCS: usize = 16;
-pub(crate) const TICKS: usize = 17;
-pub(crate) const RING: usize = 18;
-pub(crate) const CLOUDS: usize = 19;
+pub(crate) const GLOW_DISC: usize = 16;
+pub(crate) const ARCS: usize = 17;
+pub(crate) const TICKS: usize = 18;
+pub(crate) const RING: usize = 19;
+pub(crate) const CLOUDS: usize = 20;
 /// The strip behind the description.
-pub(crate) const GUIDE: usize = 20;
+pub(crate) const GUIDE: usize = 21;
 /// The mark of what is chosen in a list.
-pub(crate) const CHECK: usize = 21;
+pub(crate) const CHECK: usize = 22;
 /// `cmn_plt_cmnwin`: the window of a question.
-pub(crate) const DIALOG: usize = 22;
+pub(crate) const DIALOG: usize = 23;
 /// The ring of light of a window that waits: the ring, its shadow and its
 /// outline below each other.
-pub(crate) const WAIT_RING: usize = 23;
+pub(crate) const WAIT_RING: usize = 24;
 /// Two textures with emblems ([`crate::options::Emblem`]), and the Capsule
 /// Corporation's disc behind them.
-pub(crate) const EMBLEMS: usize = 24;
-pub(crate) const EMBLEM_DISC: usize = 26;
+pub(crate) const EMBLEMS: usize = 25;
+pub(crate) const EMBLEM_DISC: usize = 27;
+/// The window in which the game's lists show what an item does.
+pub(crate) const DETAILS: usize = 28;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
-    pub const PATHS: [&'static str; 9] = [
+    pub const PATHS: [&'static str; 11] = [
         "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
         "data/ui/iggy/BTNGUIDE.iggytex",
         "data/ui/iggy/OPTION.iggytex",
@@ -291,11 +302,13 @@ impl MenuArt {
         "data/ui/iggy/OPTION_LIST.iggytex",
         "data/ui/iggy/CMNWIN.iggytex",
         "data/ui/iggy/CMNTITLE_en.iggytex",
+        "data/ui/iggy/ITEMLIST_DETAILS.iggytex",
         "data/ui/sprite/COMMAND_en.emb",
+        "data/system/iggy/sysfont01_ab.iggytex",
     ];
     /// The textures of the movies' files, in the order of the constants.
-    const MOVIE_TEXTURES: [&'static [usize]; 8] = [
-        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21, 16],
+    const MOVIE_TEXTURES: [&'static [usize]; 9] = [
+        &[24, 2, 3, 23, 0, 1, 4, 13, 17, 19, 20, 21, 16, 18],
         &[0],
         &[12],
         &[7, 5, 6, 8, 3],
@@ -303,18 +316,19 @@ impl MenuArt {
         &[0],
         &[0, 1],
         &[0, 1, 4],
+        &[0],
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 9]) -> Result<Self, String> {
-        let [movies @ .., command] = files;
+    pub fn parse(files: [&[u8]; 11]) -> Result<Self, String> {
+        let [movies @ .., command, font] = files;
         let mut textures = Vec::new();
         for ((file, indices), path) in movies.iter().zip(Self::MOVIE_TEXTURES).zip(Self::PATHS) {
             let part = movie_textures(file, indices).map_err(|e| format!("{path}: {e}"))?;
             textures.extend(part);
         }
         let mut buttons = HashMap::new();
-        let failed = |e: String| format!("{}: {e}", Self::PATHS[8]);
+        let failed = |e: String| format!("{}: {e}", Self::PATHS[9]);
         let command = Emb::parse(command).map_err(|e| failed(e.to_string()))?;
         for entry in &command.entries {
             if let Some(number) = entry.name.as_deref().and_then(button_number) {
@@ -322,6 +336,13 @@ impl MenuArt {
                 buttons.insert(number, textures.len());
                 textures.push(image);
             }
+        }
+        let (numbers, indices): (Vec<_>, Vec<_>) = font_pictures().unzip();
+        let pictures = movie_textures(font, &indices);
+        let pictures = pictures.map_err(|e| format!("{}: {e}", Self::PATHS[10]))?;
+        for (number, image) in numbers.into_iter().zip(pictures) {
+            buttons.insert(number, textures.len());
+            textures.push(image);
         }
         for (_, number, image) in grip_pictures::all() {
             buttons.insert(number, textures.len());
@@ -357,6 +378,11 @@ impl Buttons {
                 .map(|(&number, &i)| (number, (i, size(i).map(|l| l as f32 / TEXTURE_SCALE))))
                 .collect(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(pictures: impl Iterator<Item = (u16, (usize, [f32; 2]))>) -> Self {
+        Self(pictures.collect())
     }
 
     /// The texture of a picture and its size.
@@ -765,6 +791,9 @@ pub struct MenuPass {
     buttons: Option<Buttons>,
     /// The texture of the first of the [`TITLES`].
     first_title: usize,
+    /// Whether there is a picture for the panel of a demonstration. Its texture
+    /// comes after the titles.
+    has_display: bool,
     motion: MenuMotion,
 }
 
@@ -778,11 +807,26 @@ impl MenuPass {
         let mut textures = art.map_or(vec![], |art| art.textures.clone());
         let first_title = textures.len();
         textures.extend(TITLES.map(title::picture));
+        textures.push(RgbaImage {
+            width: 1,
+            height: 1,
+            mips: vec![vec![0, 0, 0, 255]],
+        });
         Self {
             sprites: SpritePass::new(device, queue, format, &textures),
             buttons: art.map(Buttons::new),
             first_title,
+            has_display: false,
             motion: MenuMotion::default(),
+        }
+    }
+
+    /// See [`crate::Renderer::show_display`].
+    pub(crate) fn show_display(&mut self, device: &wgpu::Device, view: Option<&wgpu::TextureView>) {
+        self.has_display = view.is_some();
+        if let Some(view) = view {
+            let index = self.first_title + TITLES.len();
+            self.sprites.set_texture(device, index, view);
         }
     }
 
@@ -802,11 +846,30 @@ impl MenuPass {
         self.motion.page().is_none()
     }
 
-    /// The menu's layers from back to front. `width` says how wide a line of a
-    /// size is.
-    pub fn layers(&self, size: (u32, u32), width: impl Fn(&str, f32) -> f32) -> Vec<MenuLayer> {
+    /// The menu's layers from back to front. `own` are the player's buttons, for
+    /// the texts that name one. `width` says how wide a line of a size is.
+    pub fn layers(
+        &self,
+        size: (u32, u32),
+        own: Option<&ButtonMap>,
+        width: impl Fn(&str, f32) -> f32,
+    ) -> Vec<MenuLayer> {
         let buttons = self.buttons.as_ref();
-        layers(&self.motion, buttons, self.first_title, size, width)
+        let icons = Icons {
+            set: ButtonSet::default(),
+            pictures: buttons,
+            own: own.copied().unwrap_or_default(),
+        };
+        let display = self.has_display.then_some(self.first_title + TITLES.len());
+        layers(
+            &self.motion,
+            buttons,
+            &icons,
+            self.first_title,
+            display,
+            size,
+            width,
+        )
     }
 
     /// The hints of a screen of its own, and these buttons.
@@ -862,7 +925,9 @@ const TITLES: [&str; 3] = [title::OPTIONS, title::MODE_SELECT, title::CREATE_CHA
 fn layers(
     motion: &MenuMotion,
     buttons: Option<&Buttons>,
+    icons: &Icons,
     first_title: usize,
+    display: Option<usize>,
     size: (u32, u32),
     width: impl Fn(&str, f32) -> f32,
 ) -> Vec<MenuLayer> {
@@ -914,7 +979,7 @@ fn layers(
         );
     }
     if let Some((page, moment)) = motion.page() {
-        let (sprites, side, motion) = match page {
+        let (mut sprites, side, motion) = match page {
             Page::Menu(menu) => {
                 let sprites = match buttons {
                     Some(_) => menu.art_sprites(size, moves.selected_for),
@@ -936,11 +1001,20 @@ fn layers(
             // It is drawn below, like a window over a page.
             Page::Window(_) => (vec![], Side::Center, &WINDOW_MOTION),
         };
-        let text = match page {
+        let mut text = match page {
             Page::Menu(menu) => menu.text(),
             Page::Options(options) => options.text(buttons),
             Page::Window(_) => vec![],
         };
+        if let Page::Options(options) = page
+            && let Some(demonstration) = &options.demonstration
+        {
+            sprites.extend(demonstration.sprites(buttons, display, size, &width));
+            text.extend(demonstration.text(buttons.is_some(), display.is_some(), &width));
+            let (pictures, words) = demonstration.described(icons, size, &width);
+            sprites.extend(pictures);
+            text.extend(words);
+        }
         add(&mut layers, sprites, text, side, moment.pose(motion));
     }
     if let Some((dialog, pose, answered_for)) = motion.dialog() {

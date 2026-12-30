@@ -19,7 +19,7 @@
 //! `#FMP` files (row `CheckWaterSurface`): not the invisible walls.
 //!
 //! Not modeled: shots of skills the fighter does not have equipped,
-//! screen effects, skill levels, skills that counter shots, the
+//! screen effects, skills that counter shots, the
 //! effect volumes (item type 14), water, and the smaller or larger range
 //! of some modes. See `docs/PLACEHOLDERS.md`.
 
@@ -43,6 +43,7 @@ use crate::fighter::{Fighter, Team};
 use crate::hit::{BodyPart, HitShape, NO_TARGET, layer};
 use crate::mob_state::MobStateId;
 use crate::pose::SLOT_CHEST;
+use crate::skill_level::LevelChange;
 use crate::stage_mesh::Surface;
 use crate::status::Barrier;
 use crate::terrain::Terrain;
@@ -152,6 +153,26 @@ pub(crate) struct ShotTime {
     pub by_speed: bool,
 }
 
+/// What commands ask about a shot that is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveShot {
+    pub skill_slot: i32,
+    /// The entry of its `.bsa` file that it plays.
+    pub entry: usize,
+    pub in_list: bool,
+}
+
+/// The action that a fighter does once none of a skill's shots is listed any
+/// more (`Mob +0x63e0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActionAfterShots {
+    pub action: i32,
+    pub skill_slot: i32,
+    /// How long the shots have to be gone, in seconds.
+    pub delay: f32,
+    pub waited: f32,
+}
+
 /// What a fighter keeps about its shots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Shooting {
@@ -162,8 +183,10 @@ pub(crate) struct Shooting {
     /// Skill slots whose hits landed or were held off since the action began
     /// (`Mob +0x1d40`).
     pub links: Vec<i32>,
-    /// Skill slot and `.bsa` entry of its listed shots, one tick ago.
-    pub live: Vec<(i32, usize)>,
+    /// Its shots, one tick ago.
+    pub live: Vec<LiveShot>,
+    /// What to do when they are gone.
+    pub after: Option<ActionAfterShots>,
     /// `Mob +0x54 & 0x80000000`: a shot got as near as its file asks.
     pub near: bool,
     /// `Mob +0x54 & 0x40000000`: the action has caught a shot.
@@ -179,6 +202,7 @@ impl Shooting {
     /// What `MobPlayAction` clears.
     pub fn start_action(&mut self) {
         self.links.clear();
+        self.after = None;
         self.near = false;
         self.caught = false;
         self.met_ground = false;
@@ -196,19 +220,41 @@ impl Shooting {
 
     /// Whether a shot of the skill in `slot` is still under way.
     pub fn has_live(&self, slot: i32) -> bool {
-        self.live.iter().any(|&(s, _)| s == slot)
+        self.live.iter().any(|s| s.in_list && s.skill_slot == slot)
     }
 
-    /// `Mob::vf57`: whether a shot as large as the ones of `bac_id` is.
-    /// Fighters have ki blasts of three sizes, by entry of `CMN.bsa`.
-    pub fn has_live_like(&self, bac_id: i16) -> bool {
+    /// The end of `Mob`'s step of a frame (0x1400dc604): the action to do now
+    /// that the shots are gone.
+    pub fn action_after_shots(&mut self, seconds: f32) -> Option<i32> {
+        let mut after = self.after?;
+        // A shot of this tick is only asked for yet; in the game it is listed.
+        let mut requests = self.requests.iter();
+        let is_live = self.has_live(after.skill_slot)
+            || requests.any(|r| {
+                r.skill_slot == after.skill_slot && r.item.flags & projectile_flags::IN_SLOT != 0
+            });
+        let is_due = !is_live && after.waited >= after.delay;
+        after.waited = if is_live { 0.0 } else { after.waited + seconds };
+        self.after = (!is_due).then_some(after);
+        is_due.then_some(after.action)
+    }
+
+    /// `Mob::vf57`: whether a clock of Temporal Holy Ray is set that is as large
+    /// as the one that action `bac_id` sets. There are three sizes.
+    pub fn has_clock_like(&self, slot: i32, bac_id: i16) -> bool {
         let entries = match bac_id % 100 {
             60 | 65 => 201..=212,
             30 | 35 => 101..=112,
             0 | 5 => 1..=12,
             _ => return false,
         };
-        self.live.iter().any(|(_, entry)| entries.contains(entry))
+        (self.live.iter()).any(|s| s.skill_slot == slot && entries.contains(&s.entry))
+    }
+
+    /// The rays of the clocks that wait to be fired.
+    pub fn clocks_ready(&self, slot: i32) -> usize {
+        let waits = |s: &&LiveShot| s.skill_slot == slot && (21..=32).contains(&s.entry);
+        self.live.iter().filter(waits).count()
     }
 }
 
@@ -402,7 +448,7 @@ pub struct Shot {
     lost_to_shot: Option<(i16, Vec3)>,
 }
 
-/// What a shot asks of the others.
+/// What a shot or its fighter's action asks of the shots.
 struct TimeChange {
     owner: usize,
     time: ShotTime,
@@ -646,6 +692,11 @@ impl Shot {
         self.flags = (self.flags & run::SWEPT) | run::FIRST;
     }
 
+    /// Whether a fighter has absorbed it.
+    pub fn is_absorbed(&self) -> bool {
+        self.absorbed
+    }
+
     /// `BsaRunner::SetTimeScale`.
     fn set_time_scale(&mut self, scale: f32, duration: f32) {
         self.entry_flags &= !entry_flags::LOOP;
@@ -724,7 +775,11 @@ impl Shot {
                 },
                 4 => self.add_predicted(world, offset),
                 5 => {
-                    self.base += self.bone_point(owner, Vec3::ZERO);
+                    // `MobStateUtil::GetTargetPos`.
+                    self.base = match world.lock_target_of(self.owner) {
+                        Some(target) => world.fighters[target].feet(),
+                        None => self.base + self.bone_point(owner, Vec3::ZERO),
+                    };
                     self.base += self.turned_offset(owner, offset);
                 }
                 6 => {
@@ -1482,6 +1537,20 @@ impl Shot {
                         }
                     }
                 }
+                BsaItems::Level(items) => {
+                    for l in items
+                        .iter()
+                        .filter(|l| self.is_due(l.frames.first, l.frames.last, true))
+                        .map(|l| &l.item)
+                    {
+                        let owner = &mut scene.world.fighters[self.owner];
+                        owner.skill_levels.change(LevelChange {
+                            number: i32::from(l.id),
+                            category: i32::from(l.kind),
+                            amount: (l.clear == 0).then_some(i32::from(l.amount)),
+                        });
+                    }
+                }
                 BsaItems::Time(items) => {
                     for t in items
                         .iter()
@@ -1973,14 +2042,15 @@ impl BattleWorld {
         let (volumes, lost) = (scene.volumes, scene.lost);
         self.shots = shots;
         for (i, f) in self.fighters.iter_mut().enumerate() {
-            let listed = |s: &&Shot| s.owner == i && s.in_list && !s.is_over();
+            let own = |s: &&Shot| s.owner == i && !s.is_over();
             f.shooting.live.clear();
-            f.shooting.live.extend(
-                self.shots
-                    .iter()
-                    .filter(listed)
-                    .map(|s| (s.skill_slot, s.entry)),
-            );
+            f.shooting
+                .live
+                .extend(self.shots.iter().filter(own).map(|s| LiveShot {
+                    skill_slot: s.skill_slot,
+                    entry: s.entry,
+                    in_list: s.in_list,
+                }));
         }
         (volumes, lost)
     }
@@ -2210,6 +2280,7 @@ impl Checksum for Shooting {
             times: _,
             links,
             live,
+            after,
             near,
             caught,
             met_ground,
@@ -2223,9 +2294,28 @@ impl Checksum for Shooting {
         }
         links.checksum(h);
         live.len().checksum(h);
-        for (slot, entry) in live {
-            slot.checksum(h);
+        for LiveShot {
+            skill_slot,
+            entry,
+            in_list,
+        } in live
+        {
+            skill_slot.checksum(h);
             entry.checksum(h);
+            in_list.checksum(h);
+        }
+        after.is_some().checksum(h);
+        if let Some(after) = after {
+            let ActionAfterShots {
+                action,
+                skill_slot,
+                delay,
+                waited,
+            } = after;
+            action.checksum(h);
+            skill_slot.checksum(h);
+            delay.checksum(h);
+            waited.checksum(h);
         }
         near.checksum(h);
         caught.checksum(h);
@@ -2531,6 +2621,24 @@ mod tests {
         assert!(w.shot_events.contains(&ShotEvent::Over { shot: 1 }));
     }
 
+    /// Destruction's Concerto: Meteor places its shots behind the opponent.
+    #[test]
+    fn a_shot_can_start_behind_the_target() {
+        let w = duel(6.0, [demo_bac_set(), demo_bac_set()]);
+        let item = BacProjectile {
+            position_mode: 5,
+            offset: [0.0, 1.25, 3.0],
+            ..Default::default()
+        };
+        let bank = w.fighters[0].mob_action.bac().common_shots.clone().unwrap();
+        let mut shot = Shot::new(0, bank, demo_shot::BALL, 0, Some(1), &w.fighters[0]);
+        shot.spawn = Some(item);
+        shot.place(&w);
+        let (user, foe) = (w.fighters[0].feet(), w.fighters[1].feet());
+        let behind = foe + (foe - user).normalize() * 3.0 + Vec3::Y * 1.25;
+        assert!(shot.position.distance(behind) < 1e-3);
+    }
+
     #[test]
     fn homing_follows_a_target_that_moves_aside() {
         let mut w = duel(20.0, [demo_bac_set(), demo_bac_set()]);
@@ -2662,6 +2770,114 @@ mod tests {
                 "{func_type:#x} {params:?}"
             );
         }
+    }
+
+    /// Punisher Shield: function 0x1d names the action that follows once the
+    /// listed shot has met something.
+    #[test]
+    fn an_action_follows_when_the_listed_shots_are_gone() {
+        for (flags, delay, waits) in [
+            (projectile_flags::IN_SLOT, 0.0, true),
+            (projectile_flags::IN_SLOT, 10.0, true),
+            (0, 0.0, false),
+        ] {
+            let mut bac = demo_bac();
+            let hdr = BacItemHeader {
+                start_time: 10,
+                duration: 1,
+                unk04: 0,
+                cond_flags: 0,
+            };
+            for items in &mut bac.entries[BALL].types {
+                if let BacTypeItems::Projectile(items) = items {
+                    items[0].flags = flags;
+                    items[0].hdr.start_time = 10;
+                }
+            }
+            let follow = BacFunction {
+                hdr,
+                func_type: 0x1d,
+                unk0a: 0,
+                params: [PLAIN as f32, delay, 0.0, 0.0, 0.0],
+            };
+            let follow = BacTypeItems::Function(vec![follow]);
+            bac.entries[BALL].types.push(follow);
+            let mut set = demo_bac_set();
+            set.slots[slot::CHARA] = Some(bac);
+            let mut w = duel(60.0, [set, demo_bac_set()]);
+            act(&mut w, 0, BALL);
+            until(&mut w, |w| w.fighters[0].mob_action.frame() >> 16 == 16);
+            let action = |w: &BattleWorld| w.fighters[0].mob_action.action_id();
+            if !waits {
+                assert_eq!(action(&w), PLAIN as i32);
+                continue;
+            }
+            assert_eq!(action(&w), BALL as i32);
+            w.shots.clear();
+            ticks(&mut w, 2 + delay as usize);
+            assert_eq!(action(&w), PLAIN as i32, "{delay}");
+            // Any other action means that it does not come.
+            act(&mut w, 0, BALL);
+            until(&mut w, |w| w.fighters[0].shooting.after.is_some());
+            w.fighters[0].start_action(PLAIN as i32);
+            assert_eq!(w.fighters[0].shooting.after, None);
+        }
+    }
+
+    /// "Power of Time": function 0x4e of an action, and items of a shot.
+    #[test]
+    fn actions_and_shots_raise_the_level_of_a_skill() {
+        use crate::mob_action::SkillInfo;
+        use toki_formats::bsa::BsaLevel;
+
+        let skill = SkillInfo {
+            number: 2270,
+            ..SkillInfo::default()
+        };
+        let mut bac = demo_bac();
+        let hdr = BacItemHeader {
+            start_time: 1,
+            duration: 3,
+            unk04: 0,
+            cond_flags: 0,
+        };
+        let function = |params| BacFunction {
+            hdr,
+            func_type: 0x4e,
+            unk0a: 0,
+            params,
+        };
+        let items = vec![
+            function([2270.0, 0.0, 2.0, 0.0, 0.0]),
+            function([2270.0, 1.0, 9.0, 0.0, 0.0]),
+        ];
+        bac.entries[BALL].types.push(BacTypeItems::Function(items));
+        let reset = vec![function([2270.0, 0.0, 0.0, 1.0, 0.0])];
+        bac.entries[PLAIN].types.push(BacTypeItems::Function(reset));
+        let mut bsa = demo_bsa();
+        let ball = bsa.entries[demo_shot::BALL].as_mut().unwrap();
+        ball.sections.push(BsaItems::Level(vec![Timed {
+            frames: BsaFrames { first: 2, last: 9 },
+            item: BsaLevel {
+                id: 2270,
+                kind: 0,
+                amount: 1,
+                clear: 0,
+                unk07: 0,
+            },
+        }]));
+        let mut set = demo_bac_set();
+        set.slots[slot::CHARA] = Some(bac);
+        set.set_common_shots(bsa, set.common_shots.as_ref().unwrap().bdm.clone());
+        let mut w = duel(60.0, [set, demo_bac_set()]);
+        act(&mut w, 0, BALL);
+        until(&mut w, |w| !w.shots.is_empty());
+        assert_eq!(w.fighters[0].skill_levels.of(&skill), 2);
+        ticks(&mut w, 8);
+        assert_eq!(w.fighters[0].skill_levels.of(&skill), 3);
+        act(&mut w, 0, PLAIN);
+        ticks(&mut w, 5);
+        assert_eq!(w.fighters[0].skill_levels.of(&skill), 0);
     }
 
     #[test]

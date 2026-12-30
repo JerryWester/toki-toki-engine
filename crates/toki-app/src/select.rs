@@ -660,6 +660,7 @@ impl SelectMenu {
         let songs = self.roster.songs.iter().map(|(_, name)| name.as_str());
         let row = |(row, label): (usize, &str)| Row {
             label: label.to_owned(),
+            skill: None,
             value: Value::Check(row == self.song),
             is_on: true,
         };
@@ -684,6 +685,7 @@ impl SelectMenu {
             chart: None,
             palette: None,
             search: None,
+            demonstration: None,
         })
     }
 

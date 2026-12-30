@@ -13,6 +13,8 @@ mod controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod creator;
 #[cfg(not(target_arch = "wasm32"))]
+mod demonstration;
+#[cfg(not(target_arch = "wasm32"))]
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
 mod modes;
@@ -31,6 +33,8 @@ mod saved_settings;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod select;
 mod shader_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod skill_triggers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 mod sound;
@@ -51,6 +55,8 @@ use characters::Characters;
 use controls::{ControlMode, ControlSettings, DeviceState, Gamepads};
 #[cfg(not(target_arch = "wasm32"))]
 use creator::Creator;
+#[cfg(not(target_arch = "wasm32"))]
+use demonstration::Demonstrator;
 use glam::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use modes::ModeMenu;
@@ -82,6 +88,7 @@ use toki_formats::avatar::voice_code;
 use toki_formats::chara::CharaAsset;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::portrait::PortraitKind;
+use toki_formats::power_up::PowerUps;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::skill::OtherSkills;
 #[cfg(not(target_arch = "wasm32"))]
@@ -173,6 +180,12 @@ struct App {
     /// The menu for created characters, over the mode select.
     #[cfg(not(target_arch = "wasm32"))]
     creator: Option<Creator>,
+    /// The same while the character is tried in a battle, to go back to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    creator_aside: Option<Creator>,
+    /// Shows there what skills do.
+    #[cfg(not(target_arch = "wasm32"))]
+    demonstrator: Option<Demonstrator>,
     /// Reads the voices that are tried out there.
     #[cfg(not(target_arch = "wasm32"))]
     voices: Option<VoiceThread>,
@@ -518,6 +531,10 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             creator: None,
             #[cfg(not(target_arch = "wasm32"))]
+            creator_aside: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            demonstrator: None,
+            #[cfg(not(target_arch = "wasm32"))]
             voices: None,
             #[cfg(not(target_arch = "wasm32"))]
             voices_heard: 0,
@@ -730,6 +747,15 @@ impl App {
         log::info!("battle restarted");
     }
 
+    /// Whether the battle only tries a character of the creator.
+    fn is_preview_battle(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.creator_aside.is_some() {
+            return true;
+        }
+        false
+    }
+
     /// Whether one can go from the battle back to the character select.
     fn can_select(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -738,6 +764,7 @@ impl App {
         let is_quick = false;
         self.select.is_some()
             && !self.is_selecting
+            && !self.is_preview_battle()
             && (self.owns_battle() || is_quick)
             && self.battle_ready
             && !self.is_loading()
@@ -746,7 +773,7 @@ impl App {
     /// Whether one can go from here back to the mode select.
     fn can_change_mode(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.modes.is_some() && !self.is_choosing_mode {
+        if self.modes.is_some() && !self.is_choosing_mode && !self.is_preview_battle() {
             return (self.is_selecting || self.battle_ready) && !self.is_loading();
         }
         false
@@ -848,7 +875,13 @@ impl App {
             log::warn!("characters can't be created: some of the game's files are missing");
             return;
         };
-        self.creator = Some(Creator::new(catalog, Characters::of_player()));
+        self.show_creator(Creator::new(catalog, Characters::of_player()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_creator(&mut self, creator: Creator) {
+        self.creator = Some(creator);
+        self.demonstrator = Some(Demonstrator::new(self.stages.cpk_path.clone()));
         self.sound.battle.begin(self.select_sounds.clone());
         if let Some(window) = &self.window {
             window.set_title("Toki-Toki Engine — Create Character");
@@ -865,15 +898,50 @@ impl App {
         if let (Some((race, voice)), Some(voices)) = (creator.take_voice(), &self.voices) {
             voices.load(voice_code(race, voice));
         }
+        let tried = creator.take_battle();
         if creator.is_done() {
-            self.stop_turning();
-            self.creator = None;
-            self.previewed = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_preview(None);
-                renderer.look_at_face(false);
-            }
+            self.hide_creator();
             self.open_modes();
+        } else if let Some(tried) = tried {
+            self.creator_aside = self.hide_creator();
+            self.try_in_battle(tried);
+        }
+    }
+
+    /// Clears that menu away, with the character and the panel beside it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hide_creator(&mut self) -> Option<Creator> {
+        self.stop_turning();
+        self.demonstrator = None;
+        self.previewed = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_preview(None);
+            renderer.look_at_face(false);
+            renderer.show_display(None);
+        }
+        self.creator.take()
+    }
+
+    /// Starts training with a created character in the place of the skill
+    /// demonstrations, against the same opponent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_in_battle(&mut self, fighter: Fighter) {
+        self.is_choosing_mode = false;
+        self.is_training = true;
+        self.sound.battle.player().stop_all(MUSIC_FADE);
+        self.stages.code = demonstration::STAGE.to_owned();
+        self.stages.fighters = vec![fighter, Fighter::new(demonstration::FOE, 0)];
+        self.stages.music = None;
+        self.stages.is_online = false;
+        self.stages.load();
+    }
+
+    /// Goes from that battle back to where the creator was left.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn return_to_creator(&mut self) {
+        if let Some(creator) = self.creator_aside.take() {
+            self.open_modes();
+            self.show_creator(creator);
         }
     }
 
@@ -1085,6 +1153,16 @@ impl App {
         }
     }
 
+    /// Shows what the skill does that is selected for a created character.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn demonstrate(&mut self, seconds: f32) {
+        if let (Some(creator), Some(demonstrator), Some(renderer)) =
+            (&self.creator, &mut self.demonstrator, &mut self.renderer)
+        {
+            demonstrator.update(creator.demonstrated(), seconds, renderer);
+        }
+    }
+
     /// Clears the select away once its screens have left, and starts the chosen battle if it is
     /// there already.
     fn finish_select(&mut self) {
@@ -1106,10 +1184,15 @@ impl App {
     }
 
     /// Starts a battle that was read.
-    fn start_battle(&mut self, bundle: BattleBundle) {
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
+    fn start_battle(&mut self, mut bundle: BattleBundle) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.stages.loading = false;
+            // Without the confetti, as in the demonstrations.
+            if self.is_preview_battle() && bundle.stage.code == demonstration::STAGE {
+                bundle.stage.particles = None;
+            }
         }
         log::info!(
             "Loaded stage {} ({} draws, {} triangles) + {} characters",
@@ -1236,7 +1319,17 @@ impl App {
         }
     }
 
+    /// Opens the pause menu. A preview battle has none, and ends instead.
     fn open_pause_menu(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_preview_battle() {
+            // What is being read would start over the creator.
+            if !self.is_loading() {
+                self.return_to_creator();
+                self.sound.play_menu(vec![MenuSound::Cancel]);
+            }
+            return;
+        }
         self.open_menu(PauseMenu::new(self.offer(), &self.settings));
     }
 
@@ -2062,6 +2155,12 @@ fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
         bcm.entries.len()
     );
     let mut bcm = BcmSet::with_base(bcm.clone());
+    add_skill_commands(&mut bcm, chara);
+    Some(bcm)
+}
+
+/// Gives the commands of a character those of its skills.
+fn add_skill_commands(bcm: &mut BcmSet, chara: &CharaAsset) {
     for (slot, skill) in chara.skills.iter().enumerate() {
         bcm.skills[slot] = skill.as_ref().and_then(|s| s.bcm.clone());
     }
@@ -2070,19 +2169,19 @@ fn bcm_set(chara: &CharaAsset) -> Option<BcmSet> {
         bcm.set_form_commands(form);
     }
     bcm.set_form_skills(&chara.form_skills);
-    Some(bcm)
 }
 
 /// The moves of a character and its skills, with all that they need.
-fn bac_set(
-    chara: &CharaAsset,
-    bundle: &BattleBundle,
-    created: Option<&stage_loader::Created>,
-) -> BacSet {
+fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
+    let FighterFiles {
+        camera,
+        created,
+        power_ups,
+    } = files;
     let mut bac = BacSet {
         created: created.map(|c| c.chara),
         chara_code: chara.code.clone(),
-        chara_id: match (created, &bundle.camera) {
+        chara_id: match (created, camera) {
             (Some(created), _) => u32::try_from(created.chara).ok(),
             (None, Some(files)) => files.cms_id(&chara.code),
             (None, None) => None,
@@ -2103,15 +2202,10 @@ fn bac_set(
         let ean = chara.face_eans[i].as_ref()?;
         Some(toki_sim::mob_action::AnimBank::from_ean(ean, None))
     });
-    for (slot, skill) in chara.skills.iter().enumerate() {
-        if let Some(skill) = skill {
-            bac.set_skill(slot, skill, Some(&rig));
-        }
-    }
     if let Some(bsa) = &chara.cmn_bsa {
         bac.set_common_shots(bsa.clone(), chara.cmn_shot_bdm.clone());
     }
-    bac.power_ups = bundle.power_ups.clone();
+    bac.power_ups = power_ups.cloned();
     bac.rig = Some(rig);
     let cameras =
         |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
@@ -2125,6 +2219,18 @@ fn bac_set(
     if bac.slots[toki_sim::mob_action::slot::CHARA].is_none() {
         log::warn!("no {}_PLAYER.bac; commands start no actions", chara.code);
     }
+    add_skill_actions(&mut bac, chara);
+    bac
+}
+
+/// Gives the actions of a character those of its skills.
+fn add_skill_actions(bac: &mut BacSet, chara: &CharaAsset) {
+    let rig = bac.rig.clone();
+    for (slot, skill) in chara.skills.iter().enumerate() {
+        if let Some(skill) = skill {
+            bac.set_skill(slot, skill, rig.as_ref());
+        }
+    }
     if let Some(skill) = &chara.skills[toki_formats::skill::AWOKEN_SLOT]
         && let Some(form) = skill.form_bac.clone()
     {
@@ -2137,7 +2243,71 @@ fn bac_set(
     }
     let rig = bac.rig.clone();
     bac.set_form_skills(&chara.form_skills, rig.as_ref());
-    bac
+}
+
+/// What a fighter needs besides the files of its character.
+#[derive(Clone, Copy)]
+struct FighterFiles<'a> {
+    camera: Option<&'a stage_loader::CameraFiles>,
+    created: Option<&'a stage_loader::Created>,
+    power_ups: Option<&'a Arc<PowerUps>>,
+}
+
+/// Makes a fighter this character. Returns its battle camera values, if the
+/// game has some.
+fn set_up_fighter(
+    fighter: &mut toki_sim::Fighter,
+    chara: &CharaAsset,
+    files: FighterFiles,
+) -> Option<CameraParams> {
+    let FighterFiles {
+        camera, created, ..
+    } = files;
+    let own = default_body(chara, fighter);
+    fighter.body = own.0;
+    fighter.view_height = own.1;
+    fighter.reach = own.2;
+    fighter.kin = Some(chara.kin);
+    let shown = camera.and_then(|c| c.chara(&chara.code, chara.costume));
+    match shown {
+        Some((size, _)) => fighter.size_class = size,
+        None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
+    }
+    let stats = |c: &stage_loader::CameraFiles| match created {
+        Some(created) => c.created_stats(created, chara.costume),
+        None => c.stats(&chara.code, chara.costume),
+    };
+    match camera.and_then(|c| Some((stats(c)?, c.setting))) {
+        Some((stats, setting)) => fighter.set_stats(&stats, &setting),
+        None => log::warn!("{}: no stats; using stand-ins", fighter.name),
+    }
+    if let Some(bcm) = bcm_set(chara) {
+        fighter.set_bcm(Arc::new(bcm));
+    }
+    fighter.set_bac(Arc::new(bac_set(chara, files)));
+    set_up_forms(fighter, chara, files);
+    shown.map(|(_, params)| params)
+}
+
+/// Tells a fighter which other characters its awoken skill turns it into.
+fn set_up_forms(fighter: &mut toki_sim::Fighter, chara: &CharaAsset, files: FighterFiles) {
+    let forms = chara.form_charas.iter();
+    let forms = forms.filter_map(|(stage, form)| {
+        let shown = files.camera.and_then(|c| c.form(&form.code, form.costume));
+        let (body, view_height, reach) = default_body(form, fighter);
+        let form = FormChara {
+            bcm: Arc::new(bcm_set(form)?),
+            bac: Arc::new(bac_set(form, files)),
+            stats: shown.map(|(.., stats)| stats),
+            body,
+            view_height,
+            reach,
+            size_class: shown.map_or(fighter.size_class, |(size, ..)| size),
+            camera: shown.map(|(_, params, _)| params),
+        };
+        Some((*stage, form))
+    });
+    fighter.form_charas = Arc::new(forms.collect());
 }
 
 /// Gives the fighters of a new battle their files and puts them on the stage. Returns what the
@@ -2166,30 +2336,15 @@ fn set_up_battle(
         let Some(fighter) = world.fighters.iter_mut().find(|f| f.id == *fighter_id) else {
             continue;
         };
-        let own = default_body(chara, fighter);
-        fighter.body = own.0;
-        fighter.view_height = own.1;
-        fighter.reach = own.2;
-        fighter.kin = Some(chara.kin);
-        let camera = bundle.camera.as_ref();
-        match camera.and_then(|c| c.chara(&chara.code, chara.costume)) {
-            Some((size, params)) => {
-                fighter.size_class = size;
-                if *fighter_id == player_id {
-                    camera_params = params;
-                }
-            }
-            None => log::warn!("{}: no battle camera values; using stand-ins", fighter.name),
-        }
         let created = bundle.created.iter().find(|(id, _)| id == fighter_id);
-        let created = created.map(|(_, created)| created);
-        let stats = |c: &stage_loader::CameraFiles| match created {
-            Some(created) => c.created_stats(created, chara.costume),
-            None => c.stats(&chara.code, chara.costume),
+        let files = FighterFiles {
+            camera: bundle.camera.as_ref(),
+            created: created.map(|(_, created)| created),
+            power_ups: bundle.power_ups.as_ref(),
         };
-        match camera.and_then(|c| Some((stats(c)?, c.setting))) {
-            Some((stats, setting)) => fighter.set_stats(&stats, &setting),
-            None => log::warn!("{}: no stats; using stand-ins", fighter.name),
+        let params = set_up_fighter(fighter, chara, files);
+        if *fighter_id == player_id {
+            camera_params = params.unwrap_or(camera_params);
         }
         if let Some((_, souls)) = bundle.super_souls.iter().find(|(id, _)| id == fighter_id) {
             for soul in souls.own.as_deref().into_iter().chain(&souls.race) {
@@ -2204,27 +2359,6 @@ fn set_up_battle(
             }
             fighter.set_souls(souls.own.clone(), souls.race.as_ref());
         }
-        if let Some(bcm) = bcm_set(chara) {
-            fighter.set_bcm(Arc::new(bcm));
-        }
-        fighter.set_bac(Arc::new(bac_set(chara, bundle, created)));
-        let forms = chara.form_charas.iter();
-        let forms = forms.filter_map(|(stage, form)| {
-            let shown = camera.and_then(|c| c.form(&form.code, form.costume));
-            let (body, view_height, reach) = default_body(form, fighter);
-            let form = FormChara {
-                bcm: Arc::new(bcm_set(form)?),
-                bac: Arc::new(bac_set(form, bundle, created)),
-                stats: shown.map(|(.., stats)| stats),
-                body,
-                view_height,
-                reach,
-                size_class: shown.map_or(fighter.size_class, |(size, ..)| size),
-                camera: shown.map(|(_, params, _)| params),
-            };
-            Some((*stage, form))
-        });
-        fighter.form_charas = Arc::new(forms.collect());
         fighter.ai_data = bundle.ai.as_ref().map(|ai| Arc::new(ai.of(chara)));
     }
     (camera_params, setup.camera)
@@ -2574,7 +2708,10 @@ impl ApplicationHandler<AppEvent> for App {
                     quick.leave_because_not_loaded();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.online_settings.is_some() && self.modes.is_some() {
+                if let Some(creator) = &mut self.creator_aside {
+                    creator.note_no_battle();
+                    self.return_to_creator();
+                } else if self.online_settings.is_some() && self.modes.is_some() {
                     self.open_modes();
                 } else {
                     self.open_select();
@@ -2927,6 +3064,8 @@ impl ApplicationHandler<AppEvent> for App {
 
                 #[cfg(not(target_arch = "wasm32"))]
                 self.change_preview();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.demonstrate(frame_dt);
                 let wall_elapsed = (Instant::now() - self.started_at).as_secs_f32();
                 let slowed = self.in_slow_motion();
                 #[cfg(not(target_arch = "wasm32"))]
