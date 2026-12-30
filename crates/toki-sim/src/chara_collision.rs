@@ -51,6 +51,9 @@ const MAX_SOLVER_ITERS: usize = 12;
 const OVERLAP_RECOVERY: f32 = 0.6;
 
 const EPSILON: f32 = 1e-4;
+/// Two axes this close to each other count as one: what is left is rounding, and says nothing
+/// about the way from one to the other.
+const SAME_SPOT: f32 = 0.02;
 
 /// The way from the axis of `a`'s capsule to that of `b`, with each at the position given.
 fn axis_gap(a: &Fighter, b: &Fighter, at_a: Vec3, at_b: Vec3) -> Vec3 {
@@ -103,11 +106,15 @@ fn passed_through(a: &Fighter, b: &Fighter, from_a: Vec3, from_b: Vec3) -> Optio
 
 /// Pairwise capsule push-out `(push_a, push_b)` for two fighters, or `None` if
 /// either has Part 0 disabled or their capsules do not overlap.
+///
+/// `came` is the way from `a` to `b` before the step. It decides where they go when a path ends
+/// in the very middle of its target: the attacker stays on the side that it came from.
 fn capsule_separation(
     a: &Fighter,
     b: &Fighter,
     from_a: Vec3,
     from_b: Vec3,
+    came: Vec3,
 ) -> Option<(Vec3, Vec3)> {
     if !a.chara_collision || !b.chara_collision || a.is_away() || b.is_away() {
         return None;
@@ -131,7 +138,10 @@ fn capsule_separation(
     let w_b = inv_b / inv_sum;
 
     let min_dist = wanted_distance(a, b, from_a, from_b);
-    let diff = axis_gap(a, b, a.position, b.position);
+    let mut diff = axis_gap(a, b, a.position, b.position);
+    if diff.length_squared() < SAME_SPOT * SAME_SPOT {
+        diff = Vec3::ZERO;
+    }
     if let Some(normal) = passed_through(a, b, from_a, from_b) {
         let sep = normal * (min_dist - normal.dot(diff));
         return Some((-sep * w_a, sep * w_b));
@@ -162,7 +172,7 @@ fn capsule_separation(
         let dir = if flat_dist > EPSILON {
             flat / flat_dist
         } else {
-            fallback_horizontal(from_b - from_a, a.facing, b.facing)
+            fallback_horizontal(came, a.facing, b.facing)
         };
         let sep = dir * depth;
         return Some((-sep * w_a, sep * w_b));
@@ -176,11 +186,10 @@ fn capsule_separation(
     let normal = if dist > EPSILON {
         diff / dist
     } else {
-        let prev = from_b - from_a;
-        if a_air && b_air && prev.length_squared() > EPSILON * EPSILON {
-            prev / prev.length()
+        if a_air && b_air && came.length_squared() > EPSILON * EPSILON {
+            came / came.length()
         } else {
-            fallback_horizontal(prev, a.facing, b.facing)
+            fallback_horizontal(came, a.facing, b.facing)
         }
     };
 
@@ -226,9 +235,8 @@ impl BattleWorld {
         if n < 2 || self.is_in_scene() {
             return;
         }
-        let starts: Vec<Vec3> = (self.fighters.iter().zip(from_positions))
-            .map(|(f, &from)| if f.placed { f.position } else { from })
-            .collect();
+        let placed: Vec<bool> = self.fighters.iter().map(|f| f.placed).collect();
+        let placed_at: Vec<Vec3> = self.fighters.iter().map(|f| f.position).collect();
         let mut deltas = vec![Vec3::ZERO; n];
         let mut counts = vec![0u32; n];
         for _ in 0..MAX_SOLVER_ITERS {
@@ -237,11 +245,18 @@ impl BattleWorld {
             let mut any_overlap = false;
             for i in 0..n {
                 for j in (i + 1)..n {
+                    // Where one was placed says how the two meet, not the way there.
+                    let starts = if placed[i] || placed[j] {
+                        &placed_at
+                    } else {
+                        from_positions
+                    };
                     if let Some((pa, pb)) = capsule_separation(
                         &self.fighters[i],
                         &self.fighters[j],
                         starts[i],
                         starts[j],
+                        from_positions[j] - from_positions[i],
                     ) {
                         deltas[i] += pa;
                         deltas[j] += pb;
@@ -440,6 +455,17 @@ mod tests {
             let way = w.fighters[1].position - w.fighters[0].position;
             assert!(way.x > 1.2 && way.length() > 1.3 - 1e-3, "{way}");
         }
+    }
+
+    #[test]
+    fn a_path_into_the_middle_of_the_target_ends_on_the_near_side() {
+        let mut w = two_fighters(Vec3::new(3.0, 5.0, 0.0), Vec3::new(3.0, 5.0, 0.001), true);
+        w.fighters[0].placed = true;
+        let from = [Vec3::new(1.0, 5.0, 0.0), Vec3::new(2.6, 5.0, 0.0)];
+        let terrain = Arc::clone(&w.terrain);
+        w.resolve_chara_collisions(&from, &terrain);
+        let way = w.fighters[1].position - w.fighters[0].position;
+        assert!(way.x > 0.7, "{way}");
     }
 
     #[test]

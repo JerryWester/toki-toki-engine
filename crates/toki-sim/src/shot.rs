@@ -58,7 +58,7 @@ const DEFAULT_MAX: usize = 36;
 /// Counters of hits per shot.
 const ATTRIBUTES: usize = 8;
 /// Largest body slot; a larger `node` means none.
-const LAST_SLOT: u8 = 0x22;
+pub(crate) const LAST_SLOT: u8 = 0x22;
 /// From this strength on nothing deflects a shot.
 const UNSTOPPABLE: i16 = 100;
 /// The guard's deflecting move.

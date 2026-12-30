@@ -3728,7 +3728,7 @@ mod tests {
     fn step(f: &mut Fighter, input: &PlayerInput, target: Option<LockTarget>) {
         f.update_command(input, target);
         let from = f.position;
-        f.apply_input(input, FIXED_DT);
+        f.apply_input(FIXED_DT);
         f.constrain(from, &Terrain::flat(0.0), 1000.0, 100.0);
     }
 
@@ -3775,7 +3775,7 @@ mod tests {
                     };
                     f.update_command(&input, None);
                     let from = f.position;
-                    f.apply_input(&input, FIXED_DT);
+                    f.apply_input(FIXED_DT);
                     f.constrain(from, floor, 1000.0, 100.0);
                 }
             }
@@ -3840,7 +3840,7 @@ mod tests {
                     };
                     f.update_command(&input, None);
                     let from = f.position;
-                    f.apply_input(&input, FIXED_DT);
+                    f.apply_input(FIXED_DT);
                     f.constrain(from, stage, 1000.0, 100.0);
                 }
             }
@@ -3861,13 +3861,13 @@ mod tests {
                     ..Default::default()
                 };
                 f.update_command(&input, None);
-                f.apply_input(&input, FIXED_DT);
+                f.apply_input(FIXED_DT);
                 f.constrain(from, stage, 1000.0, 100.0);
             }
             for _ in 0..60 {
                 let from = f.position;
                 f.update_command(&PlayerInput::default(), None);
-                f.apply_input(&PlayerInput::default(), FIXED_DT);
+                f.apply_input(FIXED_DT);
                 f.constrain(from, stage, 1000.0, 100.0);
             }
             f

@@ -2917,6 +2917,17 @@ mod tests {
     }
 
     #[test]
+    fn a_state_sees_the_end_of_a_clip_a_tick_after_it() {
+        let mut a = MobAction::new(Arc::new(crate::scenario::demo_bac_set()));
+        assert!(a.start_action(20));
+        while !a.is_current_anim_finished() {
+            a.end_commands();
+            a.advance();
+        }
+        assert_eq!(a.frame(), a.end_frame + 0x1_0000);
+    }
+
+    #[test]
     fn a_clip_is_held_by_its_root_until_it_has_blended_in() {
         use crate::scenario::{DEMO_ACTION_LENGTH, demo_bac};
         use toki_formats::bac::BacTypeItems;

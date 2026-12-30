@@ -1535,6 +1535,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hitbox_at_the_feet_swings_about_the_pelvis() {
+        use toki_formats::esk::{Bone, BoneTransform, Esk};
+        let bone = |name: &str, parent, y| Bone {
+            name: name.to_owned(),
+            parent,
+            child: None,
+            sibling: None,
+            relative: BoneTransform {
+                position: [0.0, y, 0.0, 1.0],
+                ..Default::default()
+            },
+            inv_bind: None,
+        };
+        let mut set = set_with(|bac| {
+            let hb = hitbox(bac, 20);
+            (hb.hdr.start_time, hb.hdr.duration) = (0, 10);
+            (hb.shape_flags, hb.bone_index) = (0, SLOT_BASE);
+            hb.params = [0.0; 10];
+            hb.params[3] = 0.5;
+        });
+        let bones = vec![
+            bone("b_C_Base", None, 0.0),
+            bone("b_C_Pelvis", Some(0), 1.0),
+        ];
+        set.rig = Some(crate::pose::Rig::from_esk(&Esk {
+            bones,
+            ..Default::default()
+        }));
+        let mut w = duel(3.0, set);
+        let f = &mut w.fighters[0];
+        f.airborne = true;
+        f.mob_action.start_action(20);
+        f.mob_action.advance();
+        f.pitch = std::f32::consts::FRAC_PI_2;
+        let feet = f.feet();
+        let volumes = w.attack_volumes(0);
+        let HitShape::Capsule { center, .. } = volumes[0].shape else {
+            panic!("not a sphere");
+        };
+        // The body lies on its back at the height of its pelvis, feet first toward -Z.
+        let expected = feet + Vec3::new(0.0, 1.0, -1.0);
+        assert!(center.distance(expected) < 1e-4, "{center} {expected}");
+    }
+
+    #[test]
     fn hit_ids_wrap_back_to_the_first() {
         let mut last = u32::MAX - 2;
         assert_eq!(BattleWorld::alloc_hit_id(&mut last), u32::MAX - 1);
