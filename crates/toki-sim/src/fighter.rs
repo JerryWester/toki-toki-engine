@@ -176,6 +176,9 @@ pub struct Fighter {
     pub path: Option<HomingPath>,
     /// Where a warp this tick leaves the body, from the target.
     pub(crate) warp_offset: Option<Vec3>,
+    /// A warp or a path put the body where it is this tick (`Mob::Teleport`), instead of
+    /// moving it there.
+    pub(crate) placed: bool,
     /// The action that just started moves the body one frame at once.
     pub(crate) preview_move: bool,
     /// The index of the fighter this one is locked on to (`Mob +0x2020`).
@@ -646,6 +649,7 @@ impl Fighter {
             stick_raw: (0, 0),
             path: None,
             warp_offset: None,
+            placed: false,
             preview_move: false,
             lock_on: None,
             target_watch: TargetWatch::default(),
@@ -1037,6 +1041,7 @@ impl Fighter {
     /// Moves the body by this tick's action (BAC movement items, homing and
     /// animation root motion) plus the velocity the state set.
     pub fn apply_input(&mut self, _input: &PlayerInput, dt: f32) {
+        self.placed = false;
         if self.damage.in_hitstop || self.state.id == MobStateId::Dead {
             self.velocity = Vec3::ZERO;
             return;
@@ -1268,6 +1273,7 @@ impl Checksum for Fighter {
             stick_raw,
             path,
             warp_offset,
+            placed,
             preview_move,
             lock_on,
             target_watch,
@@ -1362,6 +1368,7 @@ impl Checksum for Fighter {
         stick_raw.1.checksum(h);
         path.checksum(h);
         warp_offset.checksum(h);
+        placed.checksum(h);
         preview_move.checksum(h);
         lock_on.checksum(h);
         if *target_watch != TargetWatch::default() {

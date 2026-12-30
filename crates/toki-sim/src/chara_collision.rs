@@ -20,6 +20,11 @@
 //! evasives, Drain Field, etc.) cannot be shoved aside; `Mob::StartAction`
 //! restores `70.0`.
 //!
+//! Havok keeps moving bodies from entering each other, but an overlap that is there at the
+//! start of a step is only taken back by a share ([`OVERLAP_RECOVERY`]). A fighter on a homing
+//! path is not moved but placed (`Mob::Teleport` -> `PhysChar::SetPos`), so it does get into
+//! its target, and is shoved out of it over the next few steps.
+//!
 //! Everything here uses only `+ - * /` and `sqrt` in fixed slot order so
 //! native and WASM builds produce bit-identical results.
 
@@ -41,7 +46,37 @@ pub const HEAVY_PHYS_MASS: f32 = 99_999.0;
 /// is pinned against a stage wall or sandwiched in a multi-fighter pile-up.
 const MAX_SOLVER_ITERS: usize = 12;
 
+/// The share of an overlap that one step takes back (`hknpWorldCinfo` solver tau, set by the
+/// solver type 5 that the game picks at `0x1403036bf`).
+const OVERLAP_RECOVERY: f32 = 0.6;
+
 const EPSILON: f32 = 1e-4;
+
+/// The way from the axis of `a`'s capsule to that of `b`, with each at the position given.
+fn axis_gap(a: &Fighter, b: &Fighter, at_a: Vec3, at_b: Vec3) -> Vec3 {
+    let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
+    let (a_bot, a_top) = a.body.axis(at_a - to_feet);
+    let (b_bot, b_top) = b.body.axis(at_b - to_feet);
+    // Both axes are vertical, so the closest points decouple into the level part and the gap
+    // between the two heights.
+    let dy = if a_top.y < b_bot.y {
+        b_bot.y - a_top.y
+    } else if b_top.y < a_bot.y {
+        b_top.y - a_bot.y
+    } else {
+        0.0
+    };
+    Vec3::new(b_bot.x - a_bot.x, dy, b_bot.z - a_bot.z)
+}
+
+/// How far apart the axes of two capsules have to be after a step that began at `from_a` and
+/// `from_b`. Movement never takes one into the other, but an overlap that is already there,
+/// because a path or a warp put one of them inside the other, only goes away bit by bit.
+fn wanted_distance(a: &Fighter, b: &Fighter, from_a: Vec3, from_b: Vec3) -> f32 {
+    let clear = a.body.radius + b.body.radius;
+    let overlap = (clear - axis_gap(a, b, from_a, from_b).length()).max(0.0);
+    clear - overlap * (1.0 - OVERLAP_RECOVERY)
+}
 
 /// Pairwise capsule push-out `(push_a, push_b)` for two fighters, or `None` if
 /// either has Part 0 disabled or their capsules do not overlap.
@@ -72,23 +107,13 @@ fn capsule_separation(
     let w_a = inv_a / inv_sum;
     let w_b = inv_b / inv_sum;
 
-    let to_feet = Vec3::Y * FIGHTER_HALF_HEIGHT;
-    let (a_bot, a_top) = a.body.axis(a.position - to_feet);
-    let (b_bot, b_top) = b.body.axis(b.position - to_feet);
-    let min_dist = a.body.radius + b.body.radius;
-
-    // Both capsules have vertical axes, so the closest vector from A's segment
-    // to B's segment decouples cleanly into XZ plus the vertical interval gap.
-    let dx = b_bot.x - a_bot.x;
-    let dz = b_bot.z - a_bot.z;
-    let dy = if a_top.y < b_bot.y {
-        b_bot.y - a_top.y
-    } else if b_top.y < a_bot.y {
-        b_top.y - a_bot.y
-    } else {
-        0.0
-    };
-    let diff = Vec3::new(dx, dy, dz);
+    let min_dist = wanted_distance(a, b, from_a, from_b);
+    let diff = axis_gap(a, b, a.position, b.position);
+    let Vec3 {
+        x: dx,
+        y: dy,
+        z: dz,
+    } = diff;
     let dist_sq = diff.length_squared();
     if dist_sq >= min_dist * min_dist {
         return None;
@@ -165,12 +190,18 @@ fn fallback_horizontal(prev_diff: Vec3, facing_a: Vec3, facing_b: Vec3) -> Vec3 
 impl BattleWorld {
     /// Separates overlapping fighter capsules (team-agnostic, matching `#FMP`
     /// layer `Chara`) and re-projects any displaced fighter against the stage.
+    ///
+    /// `from_positions` are where the fighters began to move. One that was placed this tick
+    /// ([`Fighter::placed`]) did not move there, so nothing stopped it on the way.
     pub(crate) fn resolve_chara_collisions(&mut self, from_positions: &[Vec3], terrain: &Terrain) {
         let n = self.fighters.len();
         // In a scene both stand on one spot, and their poses take them apart.
         if n < 2 || self.is_in_scene() {
             return;
         }
+        let starts: Vec<Vec3> = (self.fighters.iter().zip(from_positions))
+            .map(|(f, &from)| if f.placed { f.position } else { from })
+            .collect();
         let mut deltas = vec![Vec3::ZERO; n];
         let mut counts = vec![0u32; n];
         for _ in 0..MAX_SOLVER_ITERS {
@@ -182,8 +213,8 @@ impl BattleWorld {
                     if let Some((pa, pb)) = capsule_separation(
                         &self.fighters[i],
                         &self.fighters[j],
-                        from_positions[i],
-                        from_positions[j],
+                        starts[i],
+                        starts[j],
                     ) {
                         deltas[i] += pa;
                         deltas[j] += pb;

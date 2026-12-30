@@ -50,7 +50,7 @@ use crate::fighter::{Fighter, Team};
 use crate::forms::kind;
 use crate::mob_state::MobStateId;
 use crate::mob_stats::MobStats;
-use crate::pose::SLOT_BASE;
+use crate::pose::{SLOT_BASE, SLOT_PELVIS};
 use crate::shot::{ShotBank, ShotVolume, VolumeKind};
 use crate::stage_mesh::closest_between_segments;
 use crate::{BattleWorld, FIGHTER_HALF_HEIGHT, math};
@@ -745,14 +745,20 @@ impl BattleWorld {
             }
             let f = &self.fighters[owner];
             let (origin, bone, lift) = if item.bone_index == SLOT_BASE {
-                let (base, _) = self.fighters[body].slot_world(SLOT_BASE);
+                let turn = self.fighters[stands].orientation();
+                let (feet, _) = self.fighters[body].slot_world(SLOT_BASE);
+                let (pelvis, _) = self.fighters[body].slot_world(SLOT_PELVIS);
+                // A pitched body swings about its pelvis, and the hitbox with it. The game
+                // turns a way that is already in world space, so where a clip has the pelvis
+                // ahead of the feet, the yaw counts twice.
+                let base = pelvis + turn * (feet - pelvis);
                 // Undoes the clip's own vertical motion of the base bone, but
                 // not for created characters and TG4.
                 let bac = f.mob_action.bac();
                 let lift = (f.mob_action.slot_transform(SLOT_BASE))
                     .filter(|_| bac.created.is_none() && bac.chara_code != "TG4")
                     .map_or(0.0, |t| -(t.pos_vec3().y + f.raise()));
-                (base, self.fighters[stands].orientation(), lift)
+                (base, turn, lift)
             } else {
                 let (at, axes) = self.fighters[body].slot_world(item.bone_index);
                 (at, axes, 0.0)

@@ -42,9 +42,10 @@ use crate::stage_loader::{self, CameraFiles};
 type Error = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: toki-combo-sweep <data.cpk> <out.tsv> [--only CODE,...] [--distance M]
-    [--stages CODE,...] [--seeds N,...] [--part N/OF]
+    [--stages CODE,...] [--seeds N,...] [--part N/OF] [--trace STRING]
 Plays every light and heavy combo string of every character on Goku, and writes a line for each string.
---only takes the codes of characters, HUM and so on for the created ones. --part 1/4 plays a fourth of them.";
+--only takes the codes of characters, HUM and so on for the created ones. --part 1/4 plays a fourth of them.
+--trace prints each tick of one string, such as 5L3H, with the timing that the sweep finds.";
 
 /// The Hyperbolic Time Chamber is flat; the Time Rift has its floor 43 m below
 /// the fighters.
@@ -143,6 +144,8 @@ struct Branch {
     drops: Vec<Drop>,
     /// The string ended and another one began.
     restarted: bool,
+    /// Every tick in words, if it was asked for.
+    trace: Option<Vec<String>>,
 }
 
 impl Branch {
@@ -159,6 +162,7 @@ impl Branch {
             free: None,
             drops: Vec::new(),
             restarted: false,
+            trace: None,
         }
     }
 
@@ -178,6 +182,9 @@ impl Branch {
             ..Default::default()
         };
         self.world.step(&[input]);
+        if let Some(trace) = &mut self.trace {
+            trace.push(describe(&self.world));
+        }
         self.since += 1;
         let [user, foe] = &self.world.fighters[..] else {
             unreachable!("a battle of two");
@@ -480,6 +487,30 @@ impl Branch {
     }
 }
 
+/// The fighters after a tick, for `--trace`.
+fn describe(world: &BattleWorld) -> String {
+    let mut line = format!("{:4}", world.tick);
+    for f in &world.fighters {
+        let feet = f.position - Vec3::Y * FIGHTER_HALF_HEIGHT;
+        line += &format!(
+            " | {:<12} {:>4} {:6.2} at {:6.2} {:6.2} {:6.2} pitch {:5.2}{}{}",
+            f.state.id.name(),
+            f.mob_action.action_id(),
+            f.mob_action.frame(),
+            feet.x,
+            feet.y,
+            feet.z,
+            f.pitch,
+            if f.path.is_some() { " path" } else { "" },
+            if f.is_invincible() { " inv" } else { "" },
+        );
+    }
+    for hit in world.resolved_hits.iter() {
+        line += &format!(" | hit {} -> {:?}", hit.damage, hit.next_state);
+    }
+    line
+}
+
 fn is_attacking(state: MobStateId) -> bool {
     matches!(state, MobStateId::Skill | MobStateId::LockSkill)
 }
@@ -609,6 +640,21 @@ fn search(at: &Branch, presses: &[u32], kept: &[u32], tries: &mut u32) -> Option
         }
     }
     None
+}
+
+/// Plays a string with presses that come so much later than the earliest ones.
+fn play(start: &Branch, presses: &[u32], delays: &[u32]) -> Option<Branch> {
+    let mut at = start.clone();
+    for (&button, &delay) in presses.iter().zip(delays) {
+        let (next, earliest) = at.go_on(button)?;
+        at = match delay {
+            0 => next,
+            _ => at.go_on_after(button, earliest + delay)?,
+        };
+        at.arrive();
+    }
+    at.finish();
+    Some(at)
 }
 
 /// A stage with Goku on it.
@@ -745,6 +791,7 @@ fn sweep(
     (who, name): &(Fighter, String),
     distance: f32,
     seeds: &[u32],
+    trace: Option<&str>,
 ) -> Result<String, String> {
     let mut worlds: Vec<_> = arenas.iter().map(|a| a.world.clone()).collect();
     loader.set_up(&mut worlds.iter_mut().collect::<Vec<_>>(), USER, who)?;
@@ -766,6 +813,17 @@ fn sweep(
             }
             let mut played = Vec::new();
             explore(&start, &mut Vec::new(), &mut Vec::new(), &mut played);
+            if let Some(wanted) = trace {
+                for one in played.iter().filter(|p| p.end.name() == wanted) {
+                    let mut start = start.clone();
+                    start.trace = Some(Vec::new());
+                    let end = play(&start, &one.presses, &one.delays);
+                    let ticks = end.and_then(|end| end.trace).unwrap_or_default();
+                    println!("{name}, {}, {wanted}", arena.code);
+                    println!("{}", ticks.join("\n"));
+                }
+                continue;
+            }
             for one in &played {
                 let faults = one.end.faults();
                 let mut delays = one.delays.clone();
@@ -810,12 +868,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     };
     let (mut only, mut distance, mut seeds, mut part) = (Vec::new(), 3.0, vec![1], (1, 1));
     let mut stages = STAGES.to_owned();
+    let mut trace = None;
     while let Some(arg) = args.next() {
         let value = args.next().ok_or(USAGE)?;
         match arg.as_str() {
             "--only" => only = value.split(',').map(str::to_owned).collect(),
             "--distance" => distance = value.parse()?,
             "--stages" => stages = value,
+            "--trace" => trace = Some(value),
             "--seeds" => seeds = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
             "--part" => {
                 let (n, of) = value.split_once('/').ok_or(USAGE)?;
@@ -852,7 +912,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         for _ in 0..threads {
             scope.spawn(|| {
                 while let Some(one) = who.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let lines = sweep(&loader, &arenas, one, distance, &seeds);
+                    let lines = sweep(&loader, &arenas, one, distance, &seeds, trace.as_deref());
                     let lines = lines.unwrap_or_else(|e| {
                         format!("{}\t{}\t\t\t\tNOT-PLAYED\t{e}\t\t\t\n", one.0.code, one.1)
                     });

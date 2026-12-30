@@ -206,6 +206,8 @@ enum PathKind {
     Follow,
     /// The target, in a bow that starts out along the body.
     Curve,
+    /// Where the target was when the path began, in a straight line.
+    Fixed,
 }
 
 /// `Mob +0x1bf0`: a path to the lock-on target that a homing item started.
@@ -812,9 +814,10 @@ impl Fighter {
             0 => PathKind::Intercept,
             1 => PathKind::Follow,
             2 => PathKind::Curve,
+            3 => PathKind::Fixed,
             _ => return,
         };
-        let start = if item.flags & path_flags::FROM_FEET != 0 {
+        let start = if kind == PathKind::Fixed || item.flags & path_flags::FROM_FEET != 0 {
             self.position - Vec3::Y * FIGHTER_HALF_HEIGHT
         } else {
             self.position
@@ -847,7 +850,7 @@ impl Fighter {
                     None => end,
                 }
             }
-            PathKind::Follow | PathKind::Curve => t.position,
+            PathKind::Follow | PathKind::Curve | PathKind::Fixed => t.position,
         };
         if offset != Vec3::ZERO {
             let raw_way = if item.flags & path_flags::OFFSET_FROM_LINE != 0 {
@@ -870,7 +873,7 @@ impl Fighter {
                     control
                 }
             }
-            PathKind::Follow => start + way * 0.5,
+            PathKind::Follow | PathKind::Fixed => start + way * 0.5,
             PathKind::Curve => {
                 // 15 degrees up and to the side of where the body points. The
                 // game tests this for walls too, but then takes it anyway.
@@ -914,14 +917,16 @@ impl Fighter {
             path.velocity = t.move_velocity;
         }
         // `Func0E8EC0` reads `end = path.m_end40` before the per-kind update;
-        // only `curved` (`Follow`) refreshes `end` immediately for this tick.
+        // only `curved` (`Follow`, `Fixed`) refreshes `end` for this tick.
         let mut end = path.end;
         match path.kind {
-            PathKind::Follow => {
+            PathKind::Follow | PathKind::Fixed => {
                 if !constant && path.time >= path.lead + path.frames {
                     return None;
                 }
-                path.end = path.follow_end(&t);
+                if path.kind == PathKind::Follow {
+                    path.end = path.follow_end(&t);
+                }
                 end = path.end;
                 end.y -= FIGHTER_HALF_HEIGHT;
                 path.control = (path.start + end) * 0.5;
@@ -979,9 +984,11 @@ impl Fighter {
     /// This tick's movement from the action, in world space.
     pub(crate) fn action_move(&mut self) -> Vec3 {
         if let Some(offset) = self.warp_offset.take() {
+            self.placed = true;
             return offset;
         }
         if let Some(step) = self.follow_path() {
+            self.placed = true;
             return step;
         }
         let preview = std::mem::take(&mut self.preview_move);

@@ -10,7 +10,7 @@ cargo run --release -p toki-app --bin toki-combo-sweep -- data.cpk sweep.tsv
 python3 tools/combo_report.py sweep.tsv > report.md
 ```
 
-The whole roster takes about ten minutes on four cores. `--only GOK,VGT` plays
+The whole roster takes about sixteen minutes on four cores. `--only GOK,VGT` plays
 some of it (the created characters have codes such as `HUM`), and `--part 1/16`
 a sixteenth.
 
