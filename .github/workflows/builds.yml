@@ -1,0 +1,101 @@
+name: Builds
+
+# Release builds of the game and of the matchmaking server, to download from the
+# page of the run (Actions tab, signed in to GitHub). They hold nothing from
+# Xenoverse 2: the game still needs its files in `orig/`.
+
+on:
+  push:
+    branches: [main]
+  # Any branch can be built by hand from the Actions tab.
+  workflow_dispatch:
+  # checks.yml covers the other pull requests.
+  pull_request:
+    paths: [.github/workflows/builds.yml]
+
+permissions:
+  contents: read
+
+# Only the newest commit of a branch is of interest.
+concurrency:
+  group: builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: toki-desktop (Windows)
+    runs-on: windows-latest
+    env:
+      # Otherwise it needs the Visual C++ Redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked -p toki-app --bin toki-desktop
+
+      - name: Pack
+        id: pack
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/toki-desktop.exe LICENSE dist/
+          echo "name=toki-desktop-windows-x64-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: dist
+          if-no-files-found: error
+
+  linux:
+    name: toki-desktop and toki-matchmaker (Linux)
+    # The game runs on systems with the glibc of this one (2.35) or a newer one,
+    # so this is the oldest runner there is.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build toki-desktop
+        run: cargo build --release --locked -p toki-app --bin toki-desktop
+
+      # With musl, the server is one static file that runs on any distribution.
+      - name: Build toki-matchmaker
+        run: cargo build --release --locked -p toki-matchmaker --target x86_64-unknown-linux-musl
+
+      # The zip files of artifacts lose the executable bit, a tar keeps it.
+      - name: Pack
+        id: pack
+        run: |
+          commit=$(git rev-parse --short=7 HEAD)
+          desktop=toki-desktop-linux-x64-$commit.tar.gz
+          matchmaker=toki-matchmaker-linux-x64-$commit.tar.gz
+          tar -czf "$desktop" LICENSE -C target/release toki-desktop
+          tar -czf "$matchmaker" LICENSE -C target/x86_64-unknown-linux-musl/release toki-matchmaker
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+          echo "matchmaker=$matchmaker" >> "$GITHUB_OUTPUT"
+
+      # Without `archive`, the download is the tar itself and not a zip of it.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.pack.outputs.desktop }}
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.pack.outputs.matchmaker }}
+          archive: false
+          if-no-files-found: error

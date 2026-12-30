@@ -63,6 +63,9 @@ Set `TOKI_SUPERS` to numbers of supers, separated by commas, to give your own fi
 
 Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
 
+### Download a build
+Every push to `main` builds `toki-desktop` for Windows and Linux and `toki-matchmaker` for Linux ([builds.yml](.github/workflows/builds.yml)). Open the newest run of **Builds** in the Actions tab, signed in to GitHub, and take the files under **Artifacts**. Start the game from the folder that holds `orig/`, or set `TOKI_CPK` to the path of `data.cpk`. The Linux build has no sound and no gamepads yet, and needs glibc 2.35 or newer. **Run workflow** on the same page builds any other branch.
+
 ### Build WASM and start the Vite web dev server
 Click **Select orig/data.cpk** and pick the file, then choose a stage from the **Stage** dropdown in the HUD — only the required byte slices are read in memory via `File.slice()`.
 ```bash

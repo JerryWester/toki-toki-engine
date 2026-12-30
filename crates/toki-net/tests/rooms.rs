@@ -21,11 +21,18 @@ struct Air {
     packets: Vec<(u32, usize, usize, Vec<u8>)>,
     /// Whose cable is cut.
     is_cut: [bool; 6],
+    /// From whom to whom nothing gets through.
+    blocked: Vec<(usize, usize)>,
+    /// Which guests have direct ways to each other.
+    direct: Vec<(usize, usize)>,
+    /// How much longer packets take from and to this player.
+    far: Option<(usize, u32)>,
 }
 
 /// One end of a link that delays, reorders and loses packets.
 struct Lossy {
     own: usize,
+    host: usize,
     air: Rc<RefCell<Air>>,
     rng: EmRandom,
 }
@@ -34,8 +41,13 @@ impl RoomTransport for Lossy {
     fn send(&mut self, to: usize, packet: &[u8]) {
         assert!(packet.len() < 1190, "{} bytes", packet.len());
         let air = &mut *self.air.borrow_mut();
-        if !air.is_cut[self.own] && !self.rng.next_u32().is_multiple_of(6) {
-            let late = 1 + self.rng.next_u32() % 4;
+        assert!(self.own == self.host || to == self.host || air.reaches(self.own, to));
+        let is_blocked = air.is_cut[self.own] || air.blocked.contains(&(self.own, to));
+        if !self.rng.next_u32().is_multiple_of(6) && !is_blocked {
+            let mut late = 1 + self.rng.next_u32() % 4;
+            if let Some((_, by)) = air.far.filter(|(p, _)| [self.own, to].contains(p)) {
+                late += by;
+            }
             air.packets.push((late, self.own, to, packet.to_vec()));
         }
     }
@@ -55,6 +67,16 @@ impl RoomTransport for Lossy {
             *late > 0
         });
         arrived
+    }
+
+    fn reaches(&self, to: usize) -> bool {
+        self.own != self.host && self.air.borrow().reaches(self.own, to)
+    }
+}
+
+impl Air {
+    fn reaches(&self, a: usize, b: usize) -> bool {
+        self.direct.contains(&(a.min(b), a.max(b)))
     }
 }
 
@@ -95,6 +117,7 @@ fn begin_in(
         };
         let transport = Lossy {
             own: player,
+            host,
             air: air.clone(),
             rng: EmRandom::new(player as u32),
         };
@@ -147,6 +170,14 @@ impl Side {
     }
 }
 
+/// Whoever is done first plays on without pressing anything. Without their
+/// packets, the others would take them for gone.
+fn scripted(script: &[Vec<PlayerInput>], tick: usize, player: usize) -> PlayerInput {
+    script
+        .get(tick)
+        .map_or_else(PlayerInput::default, |inputs| inputs[player])
+}
+
 /// Plays until everybody in `who` is this far.
 fn play(sides: &mut [Side], who: &[usize], until: usize) {
     let mut script = ScriptedInputs::new(3, TEAMS.len());
@@ -154,7 +185,7 @@ fn play(sides: &mut [Side], who: &[usize], until: usize) {
     let start = Instant::now();
     while who.iter().any(|&p| sides[p].used < until) {
         for &p in who {
-            sides[p].go_on(until, |tick| script[tick][p]);
+            sides[p].go_on(usize::MAX, |tick| scripted(&script, tick, p));
         }
         assert!(start.elapsed() < Duration::from_secs(30), "it got stuck");
         std::thread::sleep(Duration::from_micros(300));
@@ -197,6 +228,77 @@ fn four_players_see_the_same_battle() {
         assert!(stats.rollbacks > 20 && stats.deepest <= 8, "{stats:?}");
         assert!(side.session.ping().is_some());
         assert_eq!(side.events, []);
+    }
+}
+
+/// Between the guests of [`begin`].
+const ALL_WAYS: [(usize, usize); 3] = [(0, 1), (0, 3), (1, 3)];
+
+#[test]
+fn direct_ways_change_nothing_but_the_time() {
+    let guests_replayed = |direct: &[(usize, usize)]| {
+        let (mut sides, air) = begin(Departure::Remove);
+        air.borrow_mut().direct = direct.to_vec();
+        // Packets of the guests take twice as long through this host.
+        air.borrow_mut().far = Some((HOST, 2));
+        let mut script = ScriptedInputs::new(3, TEAMS.len());
+        let script: Vec<_> = (0..600).map(|_| script.next_tick()).collect();
+        let start = Instant::now();
+        while sides.iter().any(|s| s.used < script.len()) {
+            for (p, side) in sides.iter_mut().enumerate() {
+                // The host stands still, so only the guests are guessed wrong.
+                side.go_on(usize::MAX, |tick| match p {
+                    HOST => PlayerInput::default(),
+                    _ => scripted(&script, tick, p),
+                });
+            }
+            // Some ways fail in the middle, and come back.
+            if direct.len() == 2 {
+                let is_up = sides[0].used / 100 % 2 == 0;
+                air.borrow_mut().direct = direct[..1 + usize::from(is_up)].to_vec();
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "it got stuck");
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        // Before the comparison, which would only show what came of it.
+        for (p, side) in sides.iter().enumerate() {
+            assert_eq!(side.events, [], "player {p}, {} ticks", side.used);
+        }
+        assert_same(&sides, &[0, 1, 2, 3], 550);
+        let guests = [0, 1, 3].map(|p| sides[p].session.stats().resimulated);
+        guests.iter().sum::<u64>()
+    };
+    let star = guests_replayed(&[]);
+    let some = guests_replayed(&ALL_WAYS[..2]);
+    let mesh = guests_replayed(&ALL_WAYS);
+    println!("ticks played again: {star}, {some}, {mesh}");
+    assert!(mesh * 4 < star * 3, "{star} {mesh}");
+    assert!(some < star, "{star} {some}");
+}
+
+/// The guests have inputs of the one who leaves that the host never got.
+#[test]
+fn the_host_decides_when_somebody_left() {
+    let (mut sides, air) = begin(Departure::Remove);
+    air.borrow_mut().direct = ALL_WAYS.to_vec();
+    play(&mut sides, &[0, 1, 2, 3], 300);
+    air.borrow_mut().blocked = vec![(1, HOST)];
+    let start = Instant::now();
+    while !sides[HOST].events.contains(&Event::PlayerLeft(1)) {
+        for side in &mut sides {
+            side.go_on(usize::MAX, |_| PlayerInput::default());
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let used = [0, 2, 3].map(|p| sides[p].used).into_iter().max();
+    play(&mut sides, &[0, 2, 3], used.unwrap().max(600) + 200);
+    assert_same(&sides, &[0, 2, 3], 700);
+    for p in [0, 3] {
+        assert!(sides[p].world.fighters[1].is_away());
+        // Further than any wrong guess goes, because they took back inputs.
+        let stats = sides[p].session.stats();
+        assert!(stats.deepest > 8, "{stats:?}");
     }
 }
 
@@ -269,6 +371,7 @@ fn whoever_leaves_before_the_battle_is_not_waited_for() {
             };
             let transport = Lossy {
                 own: player,
+                host: 0,
                 air: air.clone(),
                 rng: EmRandom::new(player as u32),
             };
@@ -384,6 +487,46 @@ fn chosen(character: &str, stage: &str) -> Chosen {
     }
 }
 
+/// A battle over the ways of the room.
+fn fight(all: &mut [Party], fights: &[toki_net::Selected]) {
+    let world = || BattleWorld::new_battle(&[Team::Alpha, Team::Alpha, Team::Beta]);
+    let mut lobbies: Vec<_> = (all.iter().zip(fights))
+        .map(|(party, fight)| {
+            let setup = MatchSetup {
+                player: fight.player,
+                stage: fight.stage().to_owned(),
+                controls: Controls::default(),
+                seed_share: fight.seed,
+            };
+            Some(RoomLobby::new(party.transport(), setup, fight.room))
+        })
+        .collect();
+    let mut sides: Vec<Option<Side>> = lobbies.iter().map(|_| None).collect();
+    let mut script = ScriptedInputs::new(5, 3);
+    let script: Vec<_> = (0..300).map(|_| script.next_tick()).collect();
+    wait(all, |_| {
+        for (p, side) in sides.iter_mut().enumerate() {
+            if let Some(side) = side {
+                side.go_on(usize::MAX, |tick| scripted(&script, tick, p));
+            } else if lobbies[p].as_mut().unwrap().poll().unwrap() {
+                let mut world = world();
+                let lobby = lobbies[p].take().unwrap();
+                *side = Some(Side {
+                    session: lobby.start(&mut world, SessionConfig::default()),
+                    world,
+                    used: 0,
+                    finals: Vec::new(),
+                    events: Vec::new(),
+                });
+            }
+        }
+        let is_done = |s: &Option<Side>| s.as_ref().is_some_and(|s| s.finals.len() >= 290);
+        sides.iter().all(is_done).then_some(())
+    });
+    let sides: Vec<_> = sides.into_iter().flatten().collect();
+    assert_same_in(world, &sides, &[0, 1, 2], 290);
+}
+
 const INVITED: Pass = Pass { key: 0, code: 77 };
 const PASSWORD: Pass = Pass { key: 9, code: 0 };
 
@@ -487,6 +630,18 @@ fn a_room_fills_plays_and_goes_on() {
         got,
         [(0, b"to a guest".to_vec()), (1, b"to the host".to_vec())]
     );
+    // The host has introduced the guests to each other.
+    wait(&mut all, |_| {
+        (ways[1].reaches(2) && ways[2].reaches(1)).then_some(())
+    });
+    assert!(!ways[0].reaches(1) && !ways[1].reaches(0));
+    ways[1].send(2, b"directly");
+    let got = wait(&mut all, |_| {
+        assert_eq!(ways[0].receive(), []);
+        ways[2].receive().pop()
+    });
+    assert_eq!(got, (1, b"directly".to_vec()));
+    fight(&mut all, &fights);
 
     // One leaves, and the others know who.
     drop(all.pop());

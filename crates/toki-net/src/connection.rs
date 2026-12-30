@@ -32,6 +32,10 @@ pub(crate) mod tag {
     pub const ROOM: u8 = 0x15;
     pub const CHOICE: u8 = 0x16;
     pub const REFUSED: u8 = 0x17;
+    /// In a room: the host tells a guest where another one is.
+    pub const INTRODUCE: u8 = 0x18;
+    /// Only keeps a router from forgetting a socket.
+    pub const KEEP: u8 = 0x19;
 }
 
 pub(crate) const STATE_INTERVAL: Duration = Duration::from_millis(100);

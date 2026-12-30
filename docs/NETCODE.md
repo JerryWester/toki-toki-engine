@@ -71,11 +71,18 @@ GGPO. `crates/toki-net` connects it to the sim:
 The battles of rooms, for two to six players, have a `RoomLobby` and a
 `RoomSession` (`room_session.rs`) that work the same way but don't use GGRS. With
 three or more, GGRS stops with an error if somebody leaves and the others had not
-all heard the same last inputs. Here every packet goes through the host, who
+all heard the same last inputs. Here every input goes to the host, who passes it on and
 says after which tick a player is gone. From that tick on, the inputs of that fighter
 say so (`PlayerInput::departed`), so all machines remove the fighter or hand it to the
 computer in the same tick, and a replay has it too. If the host is gone, a guest
 fights on only if nobody else is left.
+
+Guests with a direct way to each other (`mesh.rs`, see [MATCHMAKING.md](MATCHMAKING.md))
+send their own inputs there as well, and whatever arrives first counts. The host
+still passes on everything, so nothing has to be switched over when a direct way
+fails. A guest can then have inputs of somebody who left that the host never got. So
+a tick only counts as settled once the host has its inputs too
+(`RoomSession::settled`), and until then it can be taken back.
 
 A quest is one of these battles with all players in one team. Its scripts, clock and
 enemies are part of `BattleWorld`, so they roll back like everything else, and only
@@ -105,7 +112,7 @@ characters.
 
 `cargo test -p toki-net` plays scripted fights between two sessions, over a
 link with delay, reordering and 20% loss, and over real UDP. `tests/rooms.rs`
-does so with four players of whom some leave. The result must be
+does so with four players of whom some leave, with and without direct ways. The result must be
 bit-identical to the same inputs played offline.
 
 ## Missing

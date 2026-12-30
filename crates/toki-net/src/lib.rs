@@ -27,7 +27,7 @@
 //! See `docs/NETCODE.md`.
 //!
 //! The players of a room are a [`Party`], in which every guest is connected to
-//! the host only. Its battles are for two to six and go on when somebody leaves,
+//! the host, and to the other guests where that works. Its battles are for two to six and go on when somebody leaves,
 //! which GGRS can't do with more than two. So they have a [`RoomLobby`] and a
 //! [`RoomSession`] of their own, which work like the others.
 
@@ -35,6 +35,8 @@
 mod connection;
 mod link;
 mod lobby;
+#[cfg(not(target_arch = "wasm32"))]
+mod mesh;
 #[cfg(not(target_arch = "wasm32"))]
 mod party;
 pub mod replay;
