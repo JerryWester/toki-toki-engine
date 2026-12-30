@@ -43,6 +43,7 @@ mod stage_loader;
 mod target_pick;
 #[cfg(not(target_arch = "wasm32"))]
 mod user_files;
+mod watching;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -113,6 +114,7 @@ use toki_sim::{
     CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FormChara, FreeCamInput,
     HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, Team, interpolate,
 };
+use watching::Watching;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +254,7 @@ struct App {
     /// Presentation only, outside the rolled-back state.
     camera: BattleCamera,
     battle_cameras: CameraSystem,
+    watching: Watching,
     control_mode: ControlMode,
     gamepads: Gamepads,
     /// Player 1's keys, button layout and flick assist.
@@ -614,6 +617,7 @@ impl App {
             focused: true,
             camera: BattleCamera::default(),
             battle_cameras: CameraSystem::new(controls.camera),
+            watching: Watching::default(),
             control_mode: ControlMode::Fighter,
             gamepads: Gamepads::new(),
             controls,
@@ -781,8 +785,9 @@ impl App {
     /// Looks at the battle as at its start.
     fn reset_cameras(&mut self) {
         self.slow_from = None;
+        self.watching = Watching::default();
         self.camera = BattleCamera::default();
-        let view = self.world.seen_by(self.local_player);
+        let view = self.world.seen_by(self.watching.subject(self.local_player));
         self.camera
             .snap_to_world(&view.fighters, view.player_index, view.player_target());
         self.battle_cameras.reset(&view);
@@ -1759,9 +1764,10 @@ impl App {
     /// Gives the renderer the battle cameras' view.
     fn show_battle_camera(&mut self) {
         if self.control_mode != ControlMode::FreeCamera {
+            let subject = self.watching.subject(self.local_player);
             self.camera.show(&self.battle_cameras.pose());
-            self.camera.alone = self.battle_cameras.alone(&self.world, self.local_player);
-            self.camera.inside = self.battle_cameras.inside(self.local_player);
+            self.camera.alone = self.battle_cameras.alone(&self.world, subject);
+            self.camera.inside = self.battle_cameras.inside(subject);
         }
     }
 
@@ -1881,7 +1887,7 @@ impl App {
                 // Online and after the end the battle goes on, but the menu
                 // has the controls.
                 if self.step_world(PlayerInput::default(), CameraStick::default(), false) {
-                    let view = self.world.seen_by(self.local_player);
+                    let view = self.world.seen_by(self.watching.subject(self.local_player));
                     self.battle_cameras.update(&view, &CameraStick::default());
                     self.show_battle_camera();
                 }
@@ -1912,7 +1918,7 @@ impl App {
                 if !self.step_world(input, look, reset) {
                     continue;
                 }
-                let view = self.world.seen_by(self.local_player);
+                let view = self.world.seen_by(self.watching.subject(self.local_player));
                 if reset {
                     self.battle_cameras.reset(&view);
                 }
@@ -1928,7 +1934,7 @@ impl App {
                 self.camera.apply_free_input(&cam_input, FIXED_DT);
                 let input = self.without_scouter(input);
                 if self.step_world(input, CameraStick::default(), false) {
-                    let view = self.world.seen_by(self.local_player);
+                    let view = self.world.seen_by(self.watching.subject(self.local_player));
                     self.battle_cameras.update(&view, &CameraStick::default());
                 }
             }
@@ -1987,7 +1993,7 @@ impl App {
             self.slow_from = before.1;
             self.log_hits();
             self.note_tick();
-            let view = self.world.seen_by(self.local_player);
+            let view = self.world.seen_by(self.watching.subject(self.local_player));
             if tick.camera_reset {
                 self.battle_cameras.reset(&view);
             }
@@ -2091,6 +2097,7 @@ impl App {
 
     /// Shows the effects of a tick that has run, and plays its sounds.
     fn note_tick(&mut self) {
+        self.watching.update(&self.world, self.local_player);
         #[cfg(target_arch = "wasm32")]
         let online = false;
         #[cfg(not(target_arch = "wasm32"))]

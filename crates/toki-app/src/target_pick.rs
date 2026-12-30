@@ -43,7 +43,6 @@ impl Sight {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TargetPicker {
     is_tilted: bool,
-    is_pressed: bool,
 }
 
 impl TargetPicker {
@@ -62,11 +61,7 @@ impl TargetPicker {
         let is_tilted = stick.length_squared() >= TILTED;
         let is_pressed = input.buttons & (map.lock_on | map.switch_target) != 0;
         let flick = (is_tilted && !self.is_tilted).then_some(stick);
-        let press = is_pressed && !self.is_pressed;
-        *self = Self {
-            is_tilted,
-            is_pressed,
-        };
+        *self = Self { is_tilted };
         let Some(own) = world.fighters.get(me) else {
             return input;
         };
@@ -80,8 +75,6 @@ impl TargetPicker {
             Some(now) => match (flick, wheel) {
                 (Some(way), _) => by_stick(world, now, &targets, way, sight),
                 (_, Some(is_back)) => next(now, &targets, is_back),
-                // Its commands stand still.
-                _ if own.stats.ko && press => next(now, &targets, false),
                 _ => None,
             },
             None if is_pressed => nearest(world, me, &targets, sight),

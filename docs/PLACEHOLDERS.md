@@ -177,9 +177,13 @@ nobody has compared the result with the running game yet.
   - Reviving (`BattleWorld::help_up`, `Mob::Func0EB3B0` at 0x1400eb3b0): an ally helps while it is locked on to the fallen fighter and within a squared distance of 5. Each one adds to the gauge. Numbers: 1.13.
   - Flash Revive (state 0x50, `CanEnterFlashRevive` 0x1401187f0): guard and a light attack while locked on to a fallen ally, at any distance of the lock-on, with at least 31% of full health. Action 730 takes 30% (function 0x44) and fills the gauge at once (0x41, `Mob::Revive` 0x1400d4a20). The computer's fighters do not use it: none of their orders holds guard with a light attack, apart from one of Cell Max.
   - Whoever stands beside the ally that it is locked on to holds out a hand over it (action 218, 0x140133910).
-  - Not compared with footage: all of a battle with more than two fighters.
-  - Guesses: the character select asks for the player's own team first and then for the opponents; a fallen player can lock on to an ally and so watches the fight from there; whoever of the winning team is not out stands in the closing scene for one that is.
-  - Left out: assists, attacks of two fighters, skills and Super Souls that work on allies (1.13), and team orders.
+  - Being out (`toki-sim/src/assist.rs`): the blow that knocks a fighter out takes its form and its lock-on (`Mob::vf61` 0x1400c4f30) and its ki, unless it gets up by itself as in training mode. That the ki goes is as Jerry described it and as in `orig/downed_and_revived.mkv`; the place in the game's code is not found.
+  - While a fighter is out and its team fights on, the skill palette shows without a button (page 3, texts `BHD_STR_03_000` to `_003`): the heavy attack and the light attack show the next and the previous ally, the jump button the fighter itself (`MainSystem::JobCamera`, 0x140152ad0; `toki-app/src/watching.rs`). Only the camera of that machine follows it.
+  - Assist (`Mob::Func0EBAD0` 0x1400ebad0, `GiveSupport` 0x1400e7500): with the ki blast button held and a standing ally locked on to, at any distance of the lock-on, the ally gets something in every frame. What and how much is in the `.psc` row of whoever assists (`+0x9c`): ki, stamina or health, or a factor for damage taken, damage dealt or speed for as long as it goes on. A press lasts 0.2 seconds. Effects 0x1d6 to 0x1db and 0x1e0 to 0x1e5 of `BTL_CMN` show on the two.
+  - The game lets a computer's fighter assist only if its orders press the ki blast button, and those for a fighter that is out (section 107 of `CMN.bai`) never do.
+  - Not compared with footage: all of a battle with more than two fighters, but for the palette of a fighter that is out.
+  - Guesses: the character select asks for the player's own team first and then for the opponents; the factor of an assist for damage dealt also counts for throws; whoever of the winning team is not out stands in the closing scene for one that is.
+  - Left out: the flash of a palette row when its button is pressed, attacks of two fighters, skills and Super Souls that work on allies (1.13), and team orders.
 - **Needs reimplementation & accuracy check:**
   - The battle timer, and the draw or win by time that it brings.
   - The results screen after the verdict (`RESULT.iggy`).

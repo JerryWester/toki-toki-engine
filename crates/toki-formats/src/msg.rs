@@ -53,6 +53,11 @@ impl MsgFile {
         named.find_map(|(_, text)| text.as_deref())
     }
 
+    /// Every name and its text, in the order of the file.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        (self.entries.iter()).map(|(name, text)| (name.as_str(), text.as_deref()))
+    }
+
     /// The text at a place in the file, by which items name theirs.
     pub fn nth(&self, index: usize) -> Option<&str> {
         self.entries.get(index)?.1.as_deref()

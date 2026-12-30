@@ -55,6 +55,7 @@ impl Fighter {
     pub fn knock_out(&mut self) {
         self.stats.ko = true;
         self.health = 0.0;
+        self.lose_all();
         self.change_state(MobStateId::Down);
     }
 
@@ -65,7 +66,7 @@ impl Fighter {
 
 impl BattleWorld {
     /// Whether the fight is on: neither before its beginning nor after its end.
-    fn is_fighting(&self) -> bool {
+    pub(crate) fn is_fighting(&self) -> bool {
         (self.demo.as_ref()).is_none_or(|demo| demo.step() == Step::Fight)
     }
 
@@ -220,14 +221,6 @@ impl BattleWorld {
         if own.keeps_target() || own.is_taunted() {
             return;
         }
-        // The commands of a fighter that is out stand still, so its pick says
-        // it all.
-        if own.stats.ko {
-            if pick.is_some() {
-                self.fighters[me].lock_on = pick;
-            }
-            return;
-        }
         let pressed = own.command.is_lock_on_triggered();
         // A fighter that nobody controls takes a new target once it has
         // recovered from the hit that cost it the last one.
@@ -243,6 +236,10 @@ impl BattleWorld {
                 after.or(targets.first()).copied().or(Some(now))
             }
             Some(now) => pick.or(Some(now)),
+            // Whoever is out only has allies to aim at.
+            None if pressed && own.stats.ko => {
+                pick.or_else(|| self.targets_of(me).first().copied())
+            }
             None if pressed || by_itself => pick.or_else(|| self.nearest_target(me)),
             None => return,
         };
@@ -575,8 +572,8 @@ mod tests {
         run(&mut world, 1);
         assert_eq!(world.fighters[0].lock_on, None);
         assert_eq!(world.targets_of(0), [1]);
-        assert_eq!(press(&mut world, 0, Some(2)), None);
-        assert_eq!(press(&mut world, 0, Some(1)), Some(1));
+        assert_eq!(press(&mut world, 0, Some(1)), None, "only by the button");
+        assert_eq!(press(&mut world, buttons::LOCK_ON, Some(2)), Some(1));
     }
 
     #[test]

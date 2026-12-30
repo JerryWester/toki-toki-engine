@@ -6,6 +6,7 @@ use toki_formats::collision::layer;
 
 use crate::ai::{AiControl, AiData, BattleAi};
 use crate::aim::Aim;
+use crate::assist::{Assisted, Assisting};
 use crate::buffs::Buffs;
 use crate::chara_collision::DEFAULT_PHYS_MASS;
 use crate::checksum::{Checksum, StateHasher};
@@ -111,6 +112,10 @@ pub struct Fighter {
     pub(crate) lifts_seal: bool,
     /// The action gets the lock-on target up at the end of this tick.
     pub(crate) revives_target: bool,
+    /// Whom it assists while it is out.
+    pub(crate) assisting: Option<Assisting>,
+    /// What its allies' assists do to it.
+    pub(crate) assisted: Assisted,
     /// The skills used in this battle, by slot and number
     /// (`Core::BtlStatsRecord::GetSkills`).
     pub(crate) used_skills: Vec<(i32, i32)>,
@@ -598,6 +603,8 @@ impl Fighter {
             target_sealed: false,
             lifts_seal: false,
             revives_target: false,
+            assisting: None,
+            assisted: Assisted::default(),
             used_skills: Vec::new(),
             skill_levels: SkillLevels::default(),
             state: MobShareState::default(),
@@ -962,6 +969,9 @@ impl Fighter {
             if self.gets_up() {
                 self.change_state(MobStateId::Wakeup);
             }
+            // It can still change its target, and assist.
+            let (command, view) = self.command_and_view();
+            command.update_input(input, &view);
             return;
         }
         self.target_behind = self.is_target_behind();
@@ -1019,7 +1029,7 @@ impl Fighter {
                 };
                 self.action_move() + fall
             } else {
-                self.action_move() + self.move_velocity + self.jump_move()
+                (self.action_move() + self.move_velocity + self.jump_move()) * self.assisted.speed
             };
         // A warp is no speed: nothing should lead the target by it.
         self.velocity = if warped { Vec3::ZERO } else { delta / dt };
@@ -1214,6 +1224,8 @@ impl Checksum for Fighter {
             target_sealed,
             lifts_seal,
             revives_target,
+            assisting,
+            assisted,
             used_skills,
             skill_levels,
             state,
@@ -1296,6 +1308,12 @@ impl Checksum for Fighter {
         lifts_seal.checksum(h);
         if *revives_target {
             revives_target.checksum(h);
+        }
+        if let Some(assisting) = assisting {
+            assisting.checksum(h);
+        }
+        if *assisted != Assisted::default() {
+            assisted.checksum(h);
         }
         for (slot, number) in used_skills {
             slot.checksum(h);

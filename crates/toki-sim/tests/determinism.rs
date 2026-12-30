@@ -7,6 +7,7 @@
 //! CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test -p toki-sim --target wasm32-wasip1
 //! ```
 
+use toki_formats::chara_stats::Assist;
 use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_team_brawl, demo_world};
 use toki_sim::{BattleWorld, FIGHTER_HALF_HEIGHT, Simulation, SyncTest};
 
@@ -42,11 +43,12 @@ fn sync_test_with_teams() {
     let mut world = demo_team_brawl();
     for fighter in &mut world.fighters {
         fighter.health *= 0.2;
-        fighter.stats.revive_speed *= 20.0;
+        fighter.stats.revive_speed *= 100.0;
+        fighter.stats.assist = Some(Assist::Speed(1.4));
     }
     let mut inputs = ScriptedInputs::new(SYNC_SEED, 6);
     let mut test = SyncTest::new(world, ROLLBACK_FRAMES);
-    let (mut fallen, mut revived) = (false, false);
+    let (mut fallen, mut revived, mut assisted) = (false, false, false);
     for frame in 0..FRAMES {
         let picks = inputs.next_tick().into_iter().enumerate();
         let inputs: Vec<_> = picks
@@ -59,9 +61,13 @@ fn sync_test_with_teams() {
         for (fighter, was_out) in test.state().fighters.iter().zip(was_out) {
             fallen |= !was_out && fighter.stats.ko;
             revived |= was_out && !fighter.stats.ko;
+            assisted |= fighter.assists().is_some();
         }
     }
-    assert!(fallen && revived, "{fallen} {revived}");
+    assert!(
+        fallen && revived && assisted,
+        "{fallen} {revived} {assisted}"
+    );
 }
 
 /// Mashing for a minute never gets a fighter through the stage's walls, and

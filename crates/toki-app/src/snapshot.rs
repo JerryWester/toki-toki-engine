@@ -36,6 +36,7 @@ use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::quick_match;
 use crate::select::{self, Fighter, Roster, SelectMenu};
+use crate::watching::Watching;
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
 
 type Error = Box<dyn std::error::Error>;
@@ -832,6 +833,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut ticks = 0;
     let mut slow_from = None;
+    let mut watching = Watching::default();
     let mut forms = Vec::new();
     for step in &o.script {
         step.begin(&mut world);
@@ -851,7 +853,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             if world.tick != before {
                 log_cpus(&world);
                 log_forms(&world, &mut forms);
-                cameras.update(&world, &CameraStick::default());
+                watching.update(&world, world.player_index);
+                let subject = watching.subject(world.player_index);
+                cameras.update(&world.seen_by(subject), &CameraStick::default());
                 slow_from = from;
             }
             camera.show(&cameras.pose());
@@ -862,8 +866,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
                 Some(shown)
             });
             let shown = slowed.as_ref().unwrap_or(&world);
-            camera.alone = cameras.alone(&world, world.player_index);
-            camera.inside = cameras.inside(world.player_index);
+            let subject = watching.subject(world.player_index);
+            camera.alone = cameras.alone(&world, subject);
+            camera.inside = cameras.inside(subject);
             if let Some((eye, look)) = o.view {
                 let place = |p: Vec3| feet + right * p.x + Vec3::Y * p.y + ahead * p.z;
                 camera.eye = place(eye);

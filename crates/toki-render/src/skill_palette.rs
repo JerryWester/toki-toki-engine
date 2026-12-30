@@ -1,4 +1,5 @@
-//! The player's skills while the skill button is held, drawn with the game's
+//! The player's skills while the skill button is held, or what a fighter that is
+//! out can do, drawn with the game's
 //! own art (`COMMAND.ems`).
 //!
 //! Read from `DBXV2.exe`, because the decomp lacks the class (0x1401bf240 to
@@ -10,7 +11,7 @@ use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Ems, Pose, Sprite, sort_sprites};
 use toki_sim::input::{buttons, pad};
-use toki_sim::{BattleWorld, ButtonMap, Fighter};
+use toki_sim::{BattleWorld, ButtonMap};
 
 use crate::grip_pictures;
 use crate::hud::{self, Align, HudPlace, HudText, SKILL_BUTTONS, Side};
@@ -33,6 +34,16 @@ const NAME_OFFSET: [f32; 2] = [-6.0, 1.0];
 
 /// What a row without a skill says.
 const NO_SKILL: &str = "---";
+
+/// What a fighter that is out can do, in the order of [`SKILL_BUTTONS`]
+/// (`BHD_STR_03_000` to `_003` of the game's `quest_btlhud_en.msg`).
+pub const WHILE_OUT: [&str; 4] = [
+    "View Next Player",
+    "View Previous Player",
+    "Assist",
+    "View self",
+];
+const ASSIST_ROW: usize = 2;
 
 /// Names in grey belong to skills that can't start now.
 const USABLE: [f32; 3] = [1.0; 3];
@@ -142,20 +153,31 @@ pub struct SkillRow {
     pub button: u32,
 }
 
-/// Which skills the player holds the buttons for.
+/// What the palette shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Supers,
     /// The ultimates, the evasive and the awoken skill.
     Ultimates,
+    /// What a fighter that is out can do, without holding anything.
+    WhileOut,
 }
 
 /// The skills of `f` on this page, in the order of [`SKILL_BUTTONS`].
-fn rows(f: &Fighter, page: Page, own: Option<&ButtonMap>) -> [SkillRow; 4] {
+fn rows(world: &BattleWorld, player: usize, page: Page, own: Option<&ButtonMap>) -> [SkillRow; 4] {
+    let f = &world.fighters[player];
+    if page == Page::WhileOut {
+        return std::array::from_fn(|row| SkillRow {
+            name: WHILE_OUT[row].to_owned(),
+            is_usable: row != ASSIST_ROW || world.lock_target_of(player).is_some(),
+            button: hud::pad_button(f, SKILL_BUTTONS[row].0, own),
+        });
+    }
     SKILL_BUTTONS.map(|(action, plain, with_ultimate)| {
-        let slot = match page {
-            Page::Supers => plain,
-            Page::Ultimates => with_ultimate,
+        let slot = if page == Page::Ultimates {
+            with_ultimate
+        } else {
+            plain
         };
         let skill = &f.mob_action.bac().skill_info[slot];
         // During a skill only the awoken one can be ready to follow it.
@@ -177,8 +199,12 @@ fn rows(f: &Fighter, page: Page, own: Option<&ButtonMap>) -> [SkillRow; 4] {
     })
 }
 
-/// The page `f` holds the buttons for.
-fn held_page(f: &Fighter) -> Option<Page> {
+/// The page for `player`: it holds the buttons for it, or is out.
+fn wanted_page(world: &BattleWorld, player: usize) -> Option<Page> {
+    let f = world.fighters.get(player)?;
+    if world.is_out(player) {
+        return Some(Page::WhileOut);
+    }
     let held = f.command.pad_output().buttons;
     if held & buttons::ULT_MOD != 0 {
         Some(Page::Ultimates)
@@ -231,13 +257,13 @@ impl SkillPalette {
             (self.page, ticks) = (None, 1);
         }
         self.tick = world.tick;
-        let fighter = world.fighters.get(player);
-        let held = fighter.and_then(held_page);
+        let held = wanted_page(world, player);
         for _ in 0..ticks {
             self.step(held);
         }
-        if let (Some(f), Some(page)) = (fighter, self.page) {
-            self.rows = rows(f, page, own);
+        // Back on its feet, the fighter still has the old page until it slid out.
+        if let Some(page) = self.page.filter(|_| player < world.fighters.len()) {
+            self.rows = rows(world, player, page, own);
         }
     }
 
@@ -452,5 +478,24 @@ mod tests {
         let ultimates = Some((Page::Ultimates, face, others));
         assert_eq!(names(pad::RT | pad::LT), ultimates);
         assert_eq!(names(pad::EXTRA3), ultimates);
+    }
+
+    #[test]
+    fn whoever_is_out_sees_what_is_left_to_do() {
+        let mut world = toki_sim::scenario::demo_team_brawl();
+        let mut palette = SkillPalette::new(empty_art());
+        world.fighters[0].knock_out();
+        let ally = (1..world.fighters.len()).find(|&i| world.is_ally(0, i));
+        let mut assist = |lock_on| {
+            world.fighters[0].lock_on = lock_on;
+            world.tick += 1;
+            palette.update(&world, 0, None);
+            assert_eq!(palette.page, Some(Page::WhileOut));
+            assert_eq!(palette.rows.each_ref().map(|r| &*r.name), WHILE_OUT);
+            assert!([0, 1, 3].iter().all(|&i| palette.rows[i].is_usable));
+            palette.rows[2].is_usable
+        };
+        assert!(!assist(None));
+        assert!(assist(ally));
     }
 }

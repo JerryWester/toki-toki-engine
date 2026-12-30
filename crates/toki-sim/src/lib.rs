@@ -15,6 +15,7 @@
 
 pub mod ai;
 mod aim;
+pub mod assist;
 pub mod buffs;
 pub mod camera;
 pub mod camera_effects;
@@ -416,10 +417,12 @@ impl BattleWorld {
             let held = f.command.pad_output().scouter;
             f.scouter.update(held, f.state.id);
         }
+        self.drop_the_fallen(&was_ko);
         self.tell_super_souls(&was_ko);
         self.update_taunts();
         self.update_provocations();
         self.help_up();
+        self.update_assists();
         self.update_lock_on(inputs);
         self.watch_for_ko();
     }

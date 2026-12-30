@@ -7,7 +7,7 @@
 //!           [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time SECONDS]
 //!           [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR]
 //!           [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact]
-//!           [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]
+//!           [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3]
 //! ```
 //!
 //! `--hud` adds the battle HUD of a new training battle, with the game's bars
@@ -71,7 +71,7 @@ use toki_render::reflection::{MirrorImage, ReflectionMap};
 use toki_render::scene_depth::SceneDepth;
 use toki_render::screen_reflection::ScreenReflection;
 use toki_render::shadow::{ShadowFrame, ShadowMap};
-use toki_render::skill_palette::{Page, SkillPalette, SkillPaletteArt, SkillRow};
+use toki_render::skill_palette::{Page, SkillPalette, SkillPaletteArt, SkillRow, WHILE_OUT};
 use toki_render::sprite::SpritePass;
 use toki_render::sspl::{SsplPass, has_stage_lights};
 use toki_render::stage::StageGpu;
@@ -199,6 +199,7 @@ fn sample_rows(page: Page) -> [SkillRow; 4] {
             "Dragon Fist",
             "Instant Transmission",
         ],
+        Page::WhileOut => WHILE_OUT,
         Page::Ultimates => ["Spirit Bomb", "Super Kamehameha", "Super Saiyan", "Evasive"],
     };
     let buttons = [pad::NORTH, pad::WEST, pad::EAST, pad::SOUTH];
@@ -289,10 +290,11 @@ fn main() -> Result<(), Error> {
             }
             "--combo" => combo = args.next().ok_or("--combo HITS")?.parse()?,
             "--palette" => {
-                palette_page = Some(match args.next().ok_or("--palette 1|2")?.as_str() {
+                palette_page = Some(match args.next().ok_or("--palette 1|2|3")?.as_str() {
                     "1" => Page::Supers,
                     "2" => Page::Ultimates,
-                    _ => return Err("--palette 1|2".into()),
+                    "3" => Page::WhileOut,
+                    _ => return Err("--palette 1|2|3".into()),
                 });
             }
             "--profile" => profile = args.next().ok_or("--profile")?.parse()?,
@@ -345,7 +347,7 @@ fn main() -> Result<(), Error> {
     }
     let [cpk_path, out_path] = &positional[..] else {
         eprintln!(
-            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact] [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2]"
+            "usage: toki-snap <data.cpk> <out.png> [--chara GOK] [--costume 0] [--engine] [--size WxH] [--yaw DEG] [--frame N] [--stage CODE] [--eye X,Y,Z] [--look X,Y,Z] [--at X,Y,Z] [--time S] [--shader-cache FILE] [--no-color-correction] [--no-shadows] [--mod DIR] [--no-culling] [--profile FRAMES] [--hud] [--hud-state H,K,S] [--hud-exact] [--hud-buff] [--lock-on X,Y,Z] [--combo HITS] [--palette 1|2|3]"
         );
         std::process::exit(2);
     };
