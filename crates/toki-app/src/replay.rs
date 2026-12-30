@@ -203,14 +203,22 @@ impl ReplayMode {
         match self {
             Self::Playing(playback) => playback.setup().apply(world),
             Self::ToRecord(_) => {
+                let count = world.fighters.len();
                 let setup = ReplaySetup {
                     stage: stage.to_owned(),
                     seed: world.rng.seed(),
                     player: 0,
-                    controls: [controls.for_match(), Controls::default()],
+                    controls: (0..count)
+                        .map(|i| match i {
+                            0 => controls.for_match(),
+                            _ => Controls::default(),
+                        })
+                        .collect(),
                     ending: Some(Ending::Full),
-                    ai: [None, Some(crate::OPPONENT)],
-                    fighters: saved(fighters),
+                    ai: (0..count)
+                        .map(|i| (i > 0).then_some(crate::OPPONENT))
+                        .collect(),
+                    fighters: (fighters.len() == count).then(|| saved(fighters)),
                 };
                 setup.apply(world);
                 self.start(setup);
@@ -237,7 +245,7 @@ impl ReplayMode {
     ) {
         if matches!(self, Self::ToRecord(_)) {
             self.start(ReplaySetup {
-                fighters: saved(fighters),
+                fighters: (!fighters.is_empty()).then(|| saved(fighters)),
                 ..session.setup().clone()
             });
         }
@@ -250,7 +258,7 @@ impl ReplayMode {
             .filter_map(|tick| {
                 let (look, camera_reset) = looks.pop_front()??;
                 Some(ReplayTick {
-                    inputs: tick.inputs,
+                    inputs: tick.inputs.to_vec(),
                     look,
                     camera_reset,
                     checksum: tick.checksum,
@@ -298,7 +306,7 @@ impl ReplayMode {
 
 /// The fighters for a file, with a copy of created characters. Those can change
 /// or be deleted after the battle.
-fn saved(fighters: &[Fighter]) -> Option<[ReplayFighter; 2]> {
+fn saved(fighters: &[Fighter]) -> Vec<ReplayFighter> {
     let saved = |fighter: &Fighter| {
         let created = fighter.created.as_ref();
         ReplayFighter {
@@ -312,10 +320,7 @@ fn saved(fighters: &[Fighter]) -> Option<[ReplayFighter; 2]> {
             super_soul: fighter.super_soul,
         }
     };
-    let [a, b] = fighters else {
-        return None;
-    };
-    Some([saved(a), saved(b)])
+    fighters.iter().map(saved).collect()
 }
 
 /// The other way. `None` if there is a created character that can't be read.
@@ -389,7 +394,7 @@ mod tests {
         mode.begin("BFkoh", &fighters, &ControlSettings::default(), &mut world);
         let mut script = ScriptedInputs::new(3, 2);
         for _ in 0..INTRO_TICKS + 150 {
-            let inputs: [_; 2] = script.next_tick().try_into().unwrap();
+            let inputs = script.next_tick();
             world.step(&inputs);
             if !counts(&world) {
                 continue;
@@ -435,7 +440,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("toki-matches-{}", std::process::id()));
         let replays = dir.join("replays");
         let tick = ReplayTick {
-            inputs: Default::default(),
+            inputs: vec![Default::default(); 2],
             look: CameraStick::default(),
             camera_reset: false,
             checksum: 0,
@@ -453,7 +458,7 @@ mod tests {
         assert!(!dir.exists(), "nothing was fought");
 
         for _ in 0..3 {
-            begin(Some("2026-12-30_04-25-13.replay")).record(tick);
+            begin(Some("2026-12-30_04-25-13.replay")).record(tick.clone());
         }
         let files = std::fs::read_dir(&replays).unwrap();
         let mut names: Vec<_> = files
@@ -466,7 +471,7 @@ mod tests {
         );
         for name in names {
             let replay = Replay::decode(&std::fs::read(replays.join(name)).unwrap()).unwrap();
-            assert_eq!(replay.ticks, [tick]);
+            assert_eq!(replay.ticks, [tick.clone()]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

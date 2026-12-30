@@ -51,6 +51,13 @@ impl Fighter {
         }
     }
 
+    /// Knocks it out without a blow, to try what comes after.
+    pub fn knock_out(&mut self) {
+        self.stats.ko = true;
+        self.health = 0.0;
+        self.change_state(MobStateId::Down);
+    }
+
     fn is_down(&self) -> bool {
         matches!(self.state.id, MobStateId::Down | MobStateId::Dead)
     }

@@ -144,6 +144,7 @@ impl DemonstrationLoader {
         let mut scene = BattleBundle {
             stage,
             setup,
+            fighter_count: 2,
             characters,
             names: Vec::new(),
             camera,

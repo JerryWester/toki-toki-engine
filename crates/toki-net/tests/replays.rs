@@ -5,13 +5,13 @@ use toki_net::replay::{
     Playback, Recorder, Replay, ReplayError, ReplayFighter, ReplaySetup, ReplayTick, SNAPSHOT_TICKS,
 };
 use toki_sim::demo::INTRO_TICKS;
-use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_world};
+use toki_sim::scenario::{ScriptedInputs, demo_brawl, demo_team_brawl, demo_world};
 use toki_sim::{AiChoice, BattleWorld, CameraStick, Ending, FlickAssist, PlayerInput, Simulation};
 
 const SECOND: usize = 60;
 
 fn setup() -> ReplaySetup {
-    let mut controls = [Controls::default(), Controls::default()];
+    let mut controls = vec![Controls::default(), Controls::default()];
     controls[0].flick_assist = FlickAssist::Lenient;
     controls[1].homebrew.keep_strafing = true;
     ReplaySetup {
@@ -20,7 +20,7 @@ fn setup() -> ReplaySetup {
         player: 1,
         controls,
         ending: None,
-        ai: [None; 2],
+        ai: vec![None; 2],
         fighters: None,
     }
 }
@@ -43,12 +43,12 @@ fn record_fight(
     script: u32,
     ticks: usize,
 ) -> (Vec<u8>, Vec<u64>) {
-    let mut script = ScriptedInputs::new(script, 2);
+    let mut script = ScriptedInputs::new(script, world.fighters.len());
     let mut file = Vec::new();
     let mut recorder = Recorder::new(&mut file, setup).unwrap();
     let mut checksums = vec![world.checksum()];
     for i in 0..ticks {
-        let inputs: [PlayerInput; 2] = script.next_tick().try_into().unwrap();
+        let inputs = script.next_tick();
         world.advance(&inputs);
         checksums.push(world.checksum());
         recorder
@@ -163,13 +163,45 @@ fn the_entrance_is_not_in_the_file() {
     }
 }
 
-/// Files from before they said who fights (5), battles had computer players (4), and before they had a
+/// A battle of two teams, with everybody's inputs.
+#[test]
+fn a_team_battle_is_in_the_file() {
+    let setup = ReplaySetup {
+        controls: vec![Controls::default(); 6],
+        ai: vec![None; 6],
+        fighters: Some(vec![ReplayFighter::default(); 6]),
+        ..setup()
+    };
+    let start = || {
+        let mut world = demo_team_brawl();
+        setup.apply(&mut world);
+        world
+    };
+    let (file, checksums) = record_fight(start(), &setup, 5, 5 * SECOND);
+    let replay = Replay::decode(&file).unwrap();
+    assert_eq!(replay.setup, setup);
+    let mut playback = Playback::new(replay);
+    let mut world = start();
+    play(&mut playback, &mut world, 5 * SECOND);
+    assert_eq!(playback.differs_at(), None);
+    assert_eq!(world.checksum(), *checksums.last().unwrap());
+}
+
+/// Files from before there were teams (6), before they said who fights (5), battles had computer players (4), and before they had a
 /// beginning and an end (3).
 #[test]
 fn older_versions_still_play() {
-    let (file, checksums) = record(SECOND);
-    let size = u32::from_le_bytes(file[10..14].try_into().unwrap());
-    for (version, missing) in [(5, 1), (4, 11), (3, 12)] {
+    let (mut file, checksums) = record(SECOND);
+    // Before version 7 the lists had two entries, and did not say so: that of
+    // the computer players before the last 11 bytes, and the controls after
+    // the fingerprint, stage, seed and player.
+    let mut size = u32::from_le_bytes(file[10..14].try_into().unwrap());
+    let end = 14 + size as usize;
+    for at in [end - 11 - 8, 14 + 8 + (8 + "BFcel".len()) + 4 + 1] {
+        assert_eq!(file.drain(at..at + 8).next(), Some(2));
+        size -= 8;
+    }
+    for (version, missing) in [(6, 0), (5, 1), (4, 11), (3, 12)] {
         let mut file = file.clone();
         file[8] = version;
         file[10..14].copy_from_slice(&(size - missing).to_le_bytes());
@@ -186,7 +218,7 @@ fn older_versions_still_play() {
 
 #[test]
 fn the_computer_players_are_in_the_file() {
-    let ai = [Some(AiChoice::Mode(0)), Some(AiChoice::Section(155))];
+    let ai = vec![Some(AiChoice::Mode(0)), Some(AiChoice::Section(155))];
     let setup = ReplaySetup { ai, ..setup() };
     let (file, _) = record_fight(start(&setup), &setup, 5, 0);
     assert_eq!(Replay::decode(&file).unwrap().setup, setup);
@@ -209,7 +241,7 @@ fn the_fighters_are_in_the_file() {
         created: Some(vec![9; 350]),
         ..ReplayFighter::default()
     };
-    let fighters = Some([goku, ann]);
+    let fighters = Some(vec![goku, ann]);
     let setup = ReplaySetup {
         fighters,
         ..setup()
@@ -260,7 +292,7 @@ fn cut_off_and_foreign_files() {
     }
     let mut newer = file.clone();
     newer[8] += 1;
-    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(7)));
+    assert_eq!(Replay::decode(&newer), Err(ReplayError::Version(8)));
     let mut other_sim = file;
     other_sim[14] ^= 1;
     assert!(!Replay::decode(&other_sim).unwrap().same_sim);
