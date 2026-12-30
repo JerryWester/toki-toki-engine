@@ -186,8 +186,6 @@ pub struct Fighter {
     pub(crate) pending: Option<PendingState>,
     /// Options that change the game's rules.
     pub homebrew: Homebrew,
-    /// `{hit id, victim}` of every hit this action landed (`Mob +0x1d40`).
-    pub hits_dealt: Vec<(u32, u32)>,
     /// What it keeps about its projectiles.
     pub(crate) shooting: Shooting,
     /// How the upper body follows the target.
@@ -630,7 +628,6 @@ impl Fighter {
             target_behind: false,
             pending: None,
             homebrew: Homebrew::default(),
-            hits_dealt: Vec::new(),
             shooting: Shooting::default(),
             aim: Aim::default(),
             sub_buffer: CharaSubBuffer::default(),
@@ -668,13 +665,11 @@ impl Fighter {
     pub fn set_bcm(&mut self, bcm: Arc<BcmSet>) {
         self.command.set_bcm(bcm);
         self.mob_action.stop();
-        self.hits_dealt.clear();
     }
 
     /// Installs the character's BAC files and stops the current action.
     pub fn set_bac(&mut self, bac: Arc<BacSet>) {
         self.mob_action.set_bac(bac);
-        self.hits_dealt.clear();
     }
 
     /// While playing an attacker's borrowed animation in `LockSkillDamage`,
@@ -1243,7 +1238,6 @@ impl Checksum for Fighter {
             target_behind,
             pending,
             homebrew,
-            hits_dealt,
             shooting,
             aim,
             sub_buffer,
@@ -1367,10 +1361,5 @@ impl Checksum for Fighter {
         }
         shooting.checksum(h);
         aim.checksum(h);
-        hits_dealt.len().checksum(h);
-        for (id, victim) in hits_dealt {
-            id.checksum(h);
-            victim.checksum(h);
-        }
     }
 }

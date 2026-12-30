@@ -176,8 +176,7 @@ impl SelectNames {
     }
 
     fn get(&self, file: usize, name: &str) -> Option<String> {
-        let text = self.files[file].as_ref()?.get(name)?;
-        Some(text.replace("&apos;", "'").replace("&amp;", "&"))
+        self.files[file].as_ref()?.get(name).map(str::to_owned)
     }
 
     pub fn character(&self, code: &str, costume: u32) -> String {

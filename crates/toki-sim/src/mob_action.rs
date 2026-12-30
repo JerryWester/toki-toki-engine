@@ -777,6 +777,8 @@ pub struct MobAction {
     rate_after: f32,
     /// Hitbox items that have hit someone (`m_hitboxHitCounts368`).
     hitbox_has_hit: BTreeSet<u16>,
+    /// Whether each hitbox counts only once (`Mob +0x5c & 0x2000`).
+    spends_hitboxes: bool,
     hitbox_ids: BTreeMap<u16, u32>,   // m_hitboxIdMap388
     lock_targets: BTreeMap<u16, i16>, // m_lockTargetMap3e0
     /// Counts [`Self::start_action`], for the camera to notice a new one.
@@ -1117,6 +1119,7 @@ impl MobAction {
             rate_override_frames: 0,
             rate_after: 1.0,
             hitbox_has_hit: BTreeSet::new(),
+            spends_hitboxes: false,
             hitbox_ids: BTreeMap::new(),
             lock_targets: BTreeMap::new(),
             starts: 0,
@@ -1368,6 +1371,7 @@ impl MobAction {
         self.rate_override_frames = 0;
         self.rate_after = 1.0;
         self.hitbox_has_hit.clear();
+        self.spends_hitboxes = false;
         self.hitbox_ids.clear();
         self.lock_targets.clear();
         self.replay_count = 0;
@@ -2444,15 +2448,15 @@ impl MobAction {
             .enumerate()
             .map(|(i, item)| (i as u16, *item))
             .filter(|(i, item)| {
-                let spent = item.hitbox_flags & crate::hit::item_flags::ONCE != 0
-                    && self.hitbox_has_hit.contains(i);
+                let once = item.hitbox_flags & crate::hit::item_flags::ONCE != 0;
+                let spent = (once || self.spends_hitboxes) && self.hitbox_has_hit.contains(i);
                 !spent && !matches!(self.trigger(&item.hdr), Trigger::Inactive | Trigger::Exit)
             })
             .collect()
     }
 
     /// `GetOrAllocHitId` (0x1400f4df0): an item keeps one hit id for as long
-    /// as the action runs, so one swing cannot hit the same target twice.
+    /// as the action runs.
     pub(crate) fn hit_id(&mut self, item: u16, alloc: impl FnOnce() -> u32) -> u32 {
         *self.hitbox_ids.entry(item).or_insert_with(alloc)
     }
@@ -2466,6 +2470,11 @@ impl MobAction {
     /// `OnHitboxHit` (0x1400f5be0).
     pub(crate) fn on_hitbox_hit(&mut self, item: u16) {
         self.hitbox_has_hit.insert(item);
+    }
+
+    /// Hitboxes that have hit are over until the next action.
+    pub(crate) fn spend_hitboxes(&mut self) {
+        self.spends_hitboxes = true;
     }
 
     /// How the chest is turned to the target, in its own axes and on top of
@@ -2600,6 +2609,7 @@ impl Checksum for MobAction {
             rate_override_frames,
             rate_after,
             hitbox_has_hit,
+            spends_hitboxes,
             hitbox_ids,
             lock_targets,
             starts,
@@ -2685,6 +2695,7 @@ impl Checksum for MobAction {
         rate_override_frames.checksum(h);
         rate_after.checksum(h);
         hitbox_has_hit.checksum(h);
+        spends_hitboxes.checksum(h);
         hitbox_ids.checksum(h);
         lock_targets.checksum(h);
         starts.checksum(h);
