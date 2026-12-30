@@ -127,6 +127,8 @@ pub struct CameraSystem {
     /// The view shown.
     view: CameraPose,
     watched: Vec<Watched>,
+    /// A cutscene of a quest played on the last frame.
+    was_in_scene: bool,
     /// The next change of camera is a cut (`FLAG_CUT_ONCE`).
     cut_once: bool,
     /// Walls end the recorded camera (`FLAG_10`).
@@ -152,6 +154,7 @@ impl CameraSystem {
             blend_step: 0,
             last_share: 0.0,
             watched: Vec::new(),
+            was_in_scene: false,
             cut_once: false,
             walls_end: false,
             held: CameraPose::default(),
@@ -285,6 +288,11 @@ impl CameraSystem {
         let player = world.fighters.get(world.player_index);
         let form = player.and_then(|f| f.form_chara()?.camera);
         self.default.params = form.unwrap_or(self.params);
+        let in_scene = world.is_in_scene();
+        if std::mem::replace(&mut self.was_in_scene, in_scene) && !in_scene {
+            // A cut in a recording of the game, straight to the player.
+            self.reset(world);
+        }
         self.watch_actions(world);
         self.watch_hits(world);
         self.watch_scouter(world);

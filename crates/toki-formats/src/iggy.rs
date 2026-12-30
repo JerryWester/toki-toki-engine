@@ -1004,6 +1004,59 @@ mod tests {
     }
 
     #[test]
+    fn a_movie_borrows_clips_by_name() {
+        // One shows a clip that only another has.
+        let mut b = Builder::new();
+        b.character(1, 4, 0x48);
+        let at = b.timeline(HEADER + ROOT, &[(2, 0x60)])[0];
+        let name = b.text("box");
+        b.put(at, &(HAS_CLASS | 2).to_le_bytes());
+        b.link(at + 0x48, name);
+        let mut borrower = Movie::parse(&b.0).unwrap();
+        let number = borrower.imports["box"];
+        assert!(!borrower.characters.contains_key(&number));
+        let Command::Place(place) = &borrower.root.frames[0].commands[0] else {
+            panic!("shows nothing");
+        };
+        assert_eq!(place.character, Some(number));
+
+        let mut b = Builder(movie());
+        let list = b.grow(8 + 2 * 24);
+        let name = b.text("box");
+        b.link(HEADER + EXPORTS, list);
+        b.link(list + 8, name);
+        b.put(list + 16, &4u64.to_le_bytes());
+        b.put(list + 32, &[0xFF; 24]);
+        let lender = Movie::parse(&b.0).unwrap();
+        assert_eq!(lender.exports, HashMap::from([("box".into(), 4)]));
+
+        borrower.lend(&lender, 1);
+        let characters = &borrower.characters;
+        let Character::Clip(clip) = &characters[&number] else {
+            panic!("not a clip");
+        };
+        let Command::Place(place) = &clip.frames[0].commands[0] else {
+            panic!("shows nothing");
+        };
+        let Character::Shape(areas) = &characters[&place.character.unwrap()] else {
+            panic!("not a shape");
+        };
+        let Fill::Picture { picture, .. } = areas[0].fill else {
+            panic!("not a picture");
+        };
+        // Its texture comes after the borrower's own.
+        let lent = Picture {
+            texture: 1,
+            size: [128, 64],
+        };
+        assert_eq!(characters[&picture], Character::Picture(lent));
+        let Character::Picture(own) = characters[&1] else {
+            panic!("not a picture");
+        };
+        assert_eq!(own.texture, 0);
+    }
+
+    #[test]
     fn gradients_run_downwards() {
         let mut b = Builder(Vec::new());
         let fill = b.grow(0x50);
@@ -1022,6 +1075,14 @@ mod tests {
         assert_eq!(gradient.matrix, [0.0, 30.0, -30.0, 0.0, 5.0, 7.0]);
         let colors = [(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])];
         assert_eq!(gradient.stops, colors);
+        assert!(!gradient.is_round);
+        b.put(fill + 0x08, &[0x12]);
+        let round = read_fill(&b.0, fill, &HashMap::new()).unwrap();
+        let expected = Gradient {
+            is_round: true,
+            ..gradient
+        };
+        assert_eq!(round, Fill::Gradient(expected));
     }
 
     #[test]

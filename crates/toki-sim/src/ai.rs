@@ -118,10 +118,13 @@ impl AiControl {
     }
 }
 
-/// Buttons that the AI presses in turn to get out of something
+/// Buttons that the AI presses all at once when it has been in one skill for
+/// too long
 /// (0x14008d6b0).
 const STRUGGLE: u32 = 0x7_003F;
-const STRUGGLE_TICKS: f32 = 8.0;
+/// 8 seconds (0x140f66f8c): `Common::GetFrameDelta` (0x1402a70b0), which is
+/// added up here, is in seconds.
+const STRUGGLE_TICKS: f32 = 8.0 * 60.0;
 
 /// What a fighter was doing one tick ago (`BattleAI::Watched`).
 #[derive(Debug, Clone, Copy, PartialEq)]
