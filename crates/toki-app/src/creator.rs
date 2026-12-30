@@ -1274,6 +1274,7 @@ impl Creator {
             KeyCode::Enter | KeyCode::NumpadEnter if !repeat => Press::Confirm,
             KeyCode::Escape if !repeat => Press::Back,
             KeyCode::Backspace => return self.erase(),
+            KeyCode::Paste => return self.paste(text),
             _ => return self.type_text(text),
         };
         // With a keyboard, the list still moves while its search is typed.
@@ -1437,6 +1438,19 @@ impl Creator {
             }
         }
         self.take_typed();
+    }
+
+    /// A whole colour code replaces what was typed, anything else is added.
+    fn paste(&mut self, text: &str) {
+        let text = text.trim();
+        let list = self.open.as_mut().and_then(|open| open.list.as_mut());
+        let mixer = list.and_then(|list| list.mixer.as_mut());
+        if let Some(typed) = mixer.and_then(|mixer| mixer.typed.as_mut())
+            && color_of_code(text.trim_start_matches('#')).is_some()
+        {
+            typed.clear();
+        }
+        self.type_text(text);
     }
 
     /// Another letter in the place of the last one, as on a pad.
@@ -2549,6 +2563,33 @@ mod tests {
         c.press_key(KeyCode::KeyQ, false, None);
         press(&mut c, &[Press::Confirm]);
         assert_eq!((character(&c).mixed[4], character(&c).colors[4]), (None, 2));
+    }
+
+    #[test]
+    fn names_codes_and_searches_can_be_pasted() {
+        let paste = |c: &mut Creator, text| c.press_key(KeyCode::Paste, false, Some(text));
+        let mut c = creator(Tab::Colors);
+        press(&mut c, &[Press::Down, Press::Confirm]);
+        c.press_key(KeyCode::KeyE, false, None);
+        press(&mut c, &[Press::Up, Press::Confirm]);
+        paste(&mut c, "#112233");
+        assert_eq!(character(&c).mixed[4], Some([0x11, 0x22, 0x33]));
+        paste(&mut c, " #293566\n");
+        assert_eq!(character(&c).mixed[4], Some([0x29, 0x35, 0x66]));
+
+        let mut c = souls();
+        c.press_key(KeyCode::KeyF, false, Some("f"));
+        paste(&mut c, "Big Bang\r\n");
+        assert_eq!(found(&c), ["Big Bang"]);
+
+        let mut c = creator(Tab::Character);
+        c.press(Press::Confirm);
+        for _ in 0..LONGEST_NAME {
+            write(&mut c, "<");
+        }
+        paste(&mut c, "Zo\u{eb} and a longer name");
+        write(&mut c, ">");
+        assert_eq!(character(&c).name, "Zo\u{eb} and a longer");
     }
 
     #[test]

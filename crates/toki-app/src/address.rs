@@ -91,6 +91,7 @@ pub fn press_key(
         KeyCode::Backspace => {
             address.pop();
         }
+        KeyCode::Paste => paste(address, of, typed.unwrap_or_default()),
         KeyCode::ArrowUp => return Some(Press::Up),
         KeyCode::ArrowDown => return Some(Press::Down),
         KeyCode::ArrowLeft => return Some(Press::Left),
@@ -115,6 +116,26 @@ pub fn press(address: &mut String, of: Of, press: Press) -> bool {
         Press::Default | Press::Clear => {}
     }
     false
+}
+
+/// A whole address or invite code replaces what was there, anything else is
+/// added to it.
+fn paste(address: &mut String, of: Of, text: &str) {
+    let text = text.trim();
+    let is_whole = match of {
+        Of::Server => server_address(text).is_some(),
+        Of::Player => text.parse::<SocketAddr>().is_ok() || text.parse::<IpAddr>().is_ok(),
+        Of::Name => false,
+        Of::Code => {
+            let mut code = String::new();
+            type_text(&mut code, of, text);
+            code.len() == CODE_LENGTH
+        }
+    };
+    if is_whole {
+        address.clear();
+    }
+    type_text(address, of, text);
 }
 
 fn type_text(address: &mut String, of: Of, text: &str) {
@@ -173,6 +194,30 @@ mod tests {
             server_address(DEFAULT_SERVER).as_deref(),
             Some(DEFAULT_SERVER)
         );
+    }
+
+    #[test]
+    fn a_pasted_address_replaces_the_old_one() {
+        let paste = |before: &str, of, text| {
+            let mut address = before.to_owned();
+            assert_eq!(
+                press_key(&mut address, of, KeyCode::Paste, false, Some(text)),
+                None
+            );
+            address
+        };
+        let long = "1".repeat(99);
+        let server = |text| paste(DEFAULT_SERVER, Of::Server, text);
+        assert_eq!(server(" 203.0.113.7:7777\r\n"), "203.0.113.7:7777");
+        assert_eq!(server("toki.example.org"), "toki.example.org");
+        assert_eq!(server(""), DEFAULT_SERVER);
+        assert_eq!(server(&long).len(), LONGEST);
+        assert_eq!(paste("1.2.3.4:", Of::Server, "7777"), "1.2.3.4:7777");
+        assert_eq!(paste("1.2.3.4", Of::Player, "2001:db8::1"), "2001:db8::1");
+        assert_eq!(paste("1.2.", Of::Player, "3.4"), "1.2.3.4");
+        assert_eq!(paste("ABCDEF", Of::Code, " k7m2qx\n"), "K7M2QX");
+        assert_eq!(paste("K7M", Of::Code, "2qx"), "K7M2QX");
+        assert_eq!(paste("Zo", Of::Name, "\u{eb} 1\r\n"), "Zo\u{eb} 1");
     }
 
     #[test]
