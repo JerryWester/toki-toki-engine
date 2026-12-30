@@ -41,6 +41,15 @@ the other player's game sent one anyway, there is no match. Downloadable content
 is not checked, because nobody can tell what the other player owns. The looks are
 not either: they change nothing in the battle.
 
+## The cast
+
+A character of the cast goes over with the ids of its nine skills and the number
+of its Super Soul. The other game loads those, and not the skill set of the
+costume. In the game a player can change these for a mentor, and the same is
+planned here; then only the check has to change. For now both games ask whether the
+costume comes with that Super Soul, and whether its skills are one of the game's
+sets for that costume or the first one (`CharacterRules::allows_cast`).
+
 ## Run the server
 
 ```sh

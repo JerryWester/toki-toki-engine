@@ -243,7 +243,11 @@ impl Catalog {
 
         let souls = read(SUPER_SOUL_PATH)?;
         let all_souls = ItemHead::parse_all(&souls).map_err(failed(SUPER_SOUL_PATH))?;
-        let rules = CharacterRules::new(&set, &items, &all_souls, &wardrobe);
+        let rules = CharacterRules::new(&set, &items, &all_souls, &wardrobe).with_cast(
+            &set,
+            read(CHARA_MODEL_PATH)?,
+            read(CHARA_SPEC_PATH)?,
+        );
         let soul_names = text(SUPER_SOUL_NAMES);
         let soul = |item: ItemHead| {
             let is_there = is_super_soul(&item, &owned);
@@ -408,6 +412,9 @@ impl Catalog {
         let soul = self.super_souls.iter().find(|entry| Some(entry.id) == soul);
         let shown = (SKILL_ROWS.iter().map(skill)).chain([soul.map(|entry| entry.name.clone())]);
         Details {
+            // The character has them itself.
+            skill_ids: None,
+            super_soul: None,
             skills: shown.map(|n| n.unwrap_or_else(|| "---".into())).collect(),
             chart: self.chart(character, preset),
         }
@@ -511,5 +518,62 @@ impl Catalog {
             owned: OwnedDlc::default(),
             rules: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use toki_formats::character_rules::Breach;
+
+    use super::*;
+
+    /// Whatever the creator offers can go online. Run it with `TOKI_CPK` and
+    /// `--ignored`.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn the_creator_offers_only_what_is_allowed_with_the_real_files() {
+        let cpk = std::env::var("TOKI_CPK").expect("TOKI_CPK names data.cpk");
+        let catalog = crate::stage_loader::load_select_from_cpk(cpk.as_ref()).unwrap();
+        let catalog = catalog.catalog.expect("the files for created characters");
+        let mut tried = 0;
+        for race in Race::ALL {
+            let fresh = catalog.fresh("Test", race);
+            for preset in 0..fresh.presets.len() {
+                assert_eq!(catalog.rules.check(&fresh, preset), Ok(()), "{race:?}");
+            }
+            let mut check = |change: &dyn Fn(&mut Preset)| {
+                let mut character = fresh.clone();
+                change(&mut character.presets[0]);
+                tried += 1;
+                catalog.rules.check(&character, 0)
+            };
+            for slot in 0..9 {
+                for skill in catalog.skills(race, slot) {
+                    let id = skill.id as i16;
+                    let result = check(&|preset| {
+                        preset.skills = [-1; 9];
+                        preset.skills[slot] = id;
+                    });
+                    assert_eq!(result, Ok(()), "{race:?} {skill:?}");
+                }
+            }
+            for soul in catalog.super_souls() {
+                let result = check(&|preset| preset.super_soul = Some(soul.id as u16));
+                assert_eq!(result, Ok(()), "{soul:?}");
+            }
+            for kind in 0..=ACCESSORIES {
+                for item in catalog.clothes(race, kind) {
+                    let result = check(&|preset| match preset.clothes.get_mut(kind) {
+                        Some(clothes) => *clothes = item.id,
+                        None => preset.accessory = Some(item.id),
+                    });
+                    assert_eq!(result, Ok(()), "{race:?} {item:?}");
+                }
+            }
+            // "Ultra Instinct!" is only for the cast.
+            let result = check(&|preset| preset.super_soul = Some(151));
+            assert_eq!(result, Err(Breach::Item));
+        }
+        println!("tried {tried}");
     }
 }

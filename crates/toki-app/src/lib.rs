@@ -397,8 +397,11 @@ struct StageCycler {
     others: OtherSkills,
     /// The same from `TOKI_SUPER_SOUL`.
     super_soul: Option<u16>,
+    /// The fighters are settled, by another player or by a replay.
     is_online: bool,
     loading: bool,
+    /// The fighters of the battle that was loaded last.
+    loaded: Vec<Fighter>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -419,6 +422,7 @@ impl StageCycler {
             super_soul: None,
             is_online: false,
             loading: false,
+            loaded: Vec::new(),
         }
     }
 
@@ -427,9 +431,14 @@ impl StageCycler {
         let (proxy, cpk_path) = (self.proxy.clone(), self.cpk_path.clone());
         let (code, mut fighters) = (self.code.clone(), self.fighters.clone());
         if let Some(player) = fighters.first_mut().filter(|_| !self.is_online) {
-            player.others = self.others.clone();
-            player.super_soul = self.super_soul;
+            let ids = player.others.ids;
+            player.others = OtherSkills {
+                ids,
+                ..self.others.clone()
+            };
+            player.super_soul = self.super_soul.or(player.super_soul);
         }
+        self.loaded = fighters.clone();
         let music = self.music;
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
@@ -623,7 +632,13 @@ impl App {
         if self.online_settings.is_none()
             && let Some(replay) = &mut self.replay
         {
-            replay.begin(&bundle.stage.code, &self.controls, &mut self.world);
+            let fighters = &self.stages.loaded;
+            replay.begin(
+                &bundle.stage.code,
+                fighters,
+                &self.controls,
+                &mut self.world,
+            );
         }
         if self.owns_battle() && !self.is_training {
             begin_match(&mut self.world, |index| index != self.local_player);
@@ -1932,7 +1947,7 @@ impl App {
             let stepped = online.advance(&mut self.world, input);
             if let (Some(replay), Some(session)) = (&mut self.replay, online.session()) {
                 let look = stepped.then_some((look, camera_reset));
-                replay.record_online(session, &self.world, look);
+                replay.record_online(session, &self.stages.loaded, &self.world, look);
             }
             if !stepped {
                 return true;
@@ -3186,8 +3201,13 @@ pub fn run_native() {
     };
 
     let mut stages = StageCycler::new(proxy, cpk_path.clone(), stage_code);
+    let fighters = replay.as_ref().and_then(ReplayMode::fighters);
+    let is_playback = matches!(replay, Some(ReplayMode::Playing(_)));
+    stages.is_online = online.is_some() || is_playback;
+    if let Some(fighters) = fighters {
+        stages.fighters = fighters;
+    }
     // The other player and a replay don't know of them.
-    stages.is_online = online.is_some();
     if replay.is_none() {
         let [supers, awoken] =
             ["TOKI_SUPERS", "TOKI_AWOKEN"].map(|name| std::env::var(name).unwrap_or_default());

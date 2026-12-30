@@ -256,6 +256,7 @@ impl MatchSetup {
             controls: [first.controls.clone(), second.controls.clone()],
             ending: Some(Ending::Online),
             ai: [None; crate::PLAYERS],
+            fighters: None,
         }
     }
 }

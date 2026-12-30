@@ -335,7 +335,12 @@ mod tests {
                     let stepped = online.advance(world, input);
                     ticks[p] += usize::from(stepped);
                     if let Some(session) = online.session() {
-                        recordings[p].record_online(session, world, stepped.then(Default::default));
+                        recordings[p].record_online(
+                            session,
+                            &[],
+                            world,
+                            stepped.then(Default::default),
+                        );
                     }
                 }
             }

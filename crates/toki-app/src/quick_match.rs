@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use toki_formats::character_rules::{Breach, CharacterRules};
 use toki_formats::excac::Character;
+use toki_formats::skill::OtherSkills;
 use toki_net::{Agreed, Chosen, Connection, ConnectionTransport, Mismatch, Search, Status};
 use toki_render::menu::{Hint, Page, Window};
 use toki_render::options::Dialog;
@@ -102,6 +103,8 @@ fn chosen(battle: &Match) -> Chosen {
         character: fighter.code.clone(),
         costume: fighter.costume,
         preset: fighter.preset,
+        skills: fighter.others.ids,
+        super_soul: fighter.super_soul,
         created: (fighter.created.as_ref())
             .and_then(|character| character.to_packet(fighter.preset as usize)),
         stage: battle.stage.clone(),
@@ -111,14 +114,28 @@ fn chosen(battle: &Match) -> Chosen {
 
 /// The fighters of both players, in their order. Both machines make both out of
 /// what was sent, also their own, so they get the same. `None` if one of them is
-/// a created character that nobody can have.
+/// a created character that nobody can have, or has skills or a Super Soul that
+/// its costume does not come with.
 fn fighters(agreed: &Agreed, rules: Option<&CharacterRules>) -> Option<Vec<Fighter>> {
     let fighter = |chosen: &Chosen| {
         let Some(packet) = &chosen.created else {
-            return Some(Fighter {
+            let fighter = Fighter {
                 preset: chosen.preset,
+                others: OtherSkills {
+                    ids: chosen.skills,
+                    ..OtherSkills::NONE
+                },
+                super_soul: chosen.super_soul,
                 ..Fighter::new(&chosen.character, chosen.costume)
+            };
+            let is_allowed = rules.is_none_or(|rules| {
+                let (set, soul) = (fighter.others.ids, fighter.super_soul);
+                rules.allows_cast(&fighter.code, fighter.costume, set, soul)
             });
+            if !is_allowed {
+                log::warn!("a character is not the game's: {fighter:?}");
+            }
+            return is_allowed.then_some(fighter);
         };
         let preset = chosen.preset as usize;
         let character = Character::from_packet(packet, preset);
@@ -508,12 +525,14 @@ mod tests {
     #[test]
     #[ignore = "needs the game files"]
     fn a_match_with_the_real_files() {
+        use crate::controls::ControlMode;
         use crate::online::Online;
+        use crate::replay::{ReplayMode, View};
         use crate::{set_up_battle, stage_loader};
         use std::path::Path;
         use toki_net::{Controls, MatchSetup};
         use toki_sim::scenario::ScriptedInputs;
-        use toki_sim::{BattleWorld, Simulation};
+        use toki_sim::{BattleWorld, CameraSystem, Simulation};
 
         let pair = std::env::var("TOKI_PAIR").unwrap_or_else(|_| "PIC,VGT,BFkoh".to_owned());
         let names: Vec<_> = pair.split(',').collect();
@@ -522,13 +541,32 @@ mod tests {
         std::thread::spawn(move || toki_matchmaker::serve(&[socket]));
         let cpk = std::env::var("TOKI_CPK").expect("TOKI_CPK names data.cpk");
         let cpk = Path::new(&cpk);
-        let catalog = stage_loader::load_select_from_cpk(cpk).unwrap().catalog;
-        let catalog = catalog.expect("the files for created characters");
+        let select = stage_loader::load_select_from_cpk(cpk).unwrap();
+        let roster = select.roster;
+        // Whoever is on the select screen may fight, and no one else's skills.
+        let (mut count, mut soulless) = (0, 0);
+        let rules = &select.catalog.as_ref().unwrap().rules;
+        for fighter in roster.cast_fighters() {
+            let (ids, soul) = (fighter.others.ids, fighter.super_soul);
+            assert!(ids.is_some(), "{fighter:?}");
+            // Some costumes come without one.
+            soulless += usize::from(soul.is_none());
+            let allows = |ids| rules.allows_cast(&fighter.code, fighter.costume, ids, soul);
+            assert!(allows(ids), "{fighter:?}");
+            let mut others = ids.unwrap();
+            others[0] = 0;
+            others[4] = -1;
+            assert!(!allows(Some(others)), "{fighter:?}");
+            count += 1;
+        }
+        println!("{count} of the cast are allowed, {soulless} without a Super Soul");
+        let catalog = select.catalog.expect("the files for created characters");
         let mut games =
             [(); 2].map(|()| QuickMatch::new(server.clone(), 1, Some(catalog.rules.clone())));
         for (game, name) in games.iter_mut().zip(&names) {
             let mut battle = battle(name, names[2]);
-            battle.fighters[0].costume = 0;
+            battle.fighters[0] = (roster.cast_fighters().find(|f| f.code == *name).cloned())
+                .unwrap_or(Fighter::new(name, 0));
             if name.ends_with(".excac") {
                 let character = Character::parse(&std::fs::read(name).unwrap()).unwrap();
                 let character = Arc::new(catalog.allowed(&character));
@@ -539,19 +577,22 @@ mod tests {
         }
         let (_, fighters) = start(&mut games);
 
-        let mut sides = games.each_ref().map(|game| {
-            let (agreed, player, transport) = game.current().unwrap();
-            // Each reads the battle for itself, as on two computers.
-            let bundle =
-                stage_loader::load_battle_from_cpk(cpk, agreed.stage(), &fighters, None).unwrap();
+        let load = |stage: &str, fighters: &[Fighter], player: usize| {
+            let bundle = stage_loader::load_battle_from_cpk(cpk, stage, fighters, None).unwrap();
             let mut world = BattleWorld::new_training_arena();
             set_up_battle(&mut world, &bundle, player);
             // Each machine has its own until they agree.
             world.reseed(player as u32);
             // So that it comes to a KO.
             for fighter in &mut world.fighters {
-                fighter.health = fighter.max_health * 0.1;
+                fighter.health = fighter.max_health * 0.02;
             }
+            world
+        };
+        let mut sides = games.each_ref().map(|game| {
+            let (agreed, player, transport) = game.current().unwrap();
+            // Each reads the battle for itself, as on two computers.
+            let world = load(agreed.stage(), &fighters, player);
             let setup = MatchSetup {
                 player,
                 stage: agreed.stage().to_owned(),
@@ -560,6 +601,9 @@ mod tests {
             };
             (Online::over(transport, setup, 2), world, player, 0)
         });
+        let file = std::env::temp_dir().join(format!("toki-real-{}.replay", std::process::id()));
+        let open = || ReplayMode::from_env(|_| Some(file.to_str()?.to_owned()));
+        let mut recording = open().unwrap().unwrap();
         const TICKS: usize = 3000;
         let mut script = ScriptedInputs::new(1, 2);
         let script: Vec<_> = (0..TICKS - 60).map(|_| script.next_tick()).collect();
@@ -569,7 +613,12 @@ mod tests {
                 for _ in 0..200 {
                     if *ticks < TICKS {
                         let input = script.get(*ticks).map(|t| t[*player]).unwrap_or_default();
-                        *ticks += usize::from(online.advance(world, input));
+                        let stepped = online.advance(world, input);
+                        *ticks += usize::from(stepped);
+                        if let Some(session) = online.session().filter(|_| *player == 0) {
+                            let look = stepped.then(Default::default);
+                            recording.record_online(session, &fighters, world, look);
+                        }
                     }
                 }
             }
@@ -584,6 +633,30 @@ mod tests {
             );
         }
         assert!(a.1.is_over() && b.1.is_over());
+
+        // The replay knows the fighters by itself, and goes the same way.
+        drop(recording);
+        let mut replay = open().unwrap().unwrap();
+        let recorded = replay.fighters().unwrap();
+        assert_eq!(recorded, fighters);
+        let mut world = load(replay.stage().unwrap(), &recorded, 0);
+        replay.begin("", &[], &Default::default(), &mut world);
+        let ReplayMode::Playing(playback) = &mut replay else {
+            panic!("the file is there");
+        };
+        let view = || View {
+            cameras: CameraSystem::new(Default::default()),
+            mode: ControlMode::Fighter,
+            shot_effects: Default::default(),
+        };
+        let mut played = 0;
+        while playback.advance(&mut world, view).is_some() {
+            played += 1;
+        }
+        println!("replay: {} of {played} ticks", playback.len());
+        assert!(!playback.is_empty());
+        assert_eq!(playback.differs_at(), None);
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Two games that know each other's address.
@@ -628,11 +701,15 @@ mod tests {
                 Some(Hint::Leave)
             ))
         );
-        games[1].choose(battle("VGT", "BFten"));
+        // With skills of its own, whatever its set says.
+        let mut vegeta = battle("VGT", "BFten");
+        vegeta.fighters[0].others.ids = Some([1, 2, 3, 4, 5000, -1, 10000, 21000, -1]);
+        vegeta.fighters[0].super_soul = Some(30);
+        games[1].choose(vegeta.clone());
         let (_, fighters) = start(&mut games);
         // `start` has seen that both have the same.
         assert_eq!(fighters[0], ann.fighters[0]);
-        assert_eq!(fighters[1], Fighter::new("VGT", 1));
+        assert_eq!(fighters[1], vegeta.fighters[0]);
 
         // The next one is against somebody who starts the game again.
         games[1].leave();

@@ -46,5 +46,8 @@ pub use transport::Transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::UdpTransport;
 
+/// Those of a fighter, as in `toki_formats::skill::SLOT_COUNT`.
+pub const SKILL_SLOTS: usize = 9;
+
 /// Players in a match, and fighters their inputs drive.
 pub const PLAYERS: usize = 2;

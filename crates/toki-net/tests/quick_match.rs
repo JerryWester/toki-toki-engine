@@ -57,6 +57,8 @@ fn chosen(character: &str, stage: &str, seed_share: u32) -> Chosen {
         character: character.to_owned(),
         costume: 1,
         preset: 2,
+        skills: Some([1000; 9]),
+        super_soul: Some(30),
         created: (character == "GOK").then(|| vec![9; 400]),
         stage: stage.to_owned(),
         seed_share,

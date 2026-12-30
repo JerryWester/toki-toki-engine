@@ -268,6 +268,9 @@ impl Character {
     /// What another player has to know of the character to have it in a battle:
     /// all of the preset, and what the presets share. The rest of the file stays
     /// here, since it can hold anything of the player's save.
+    ///
+    /// Replays keep it too: whoever changes the layout has to raise `VERSION` in
+    /// `toki-net/src/replay.rs`, and `PROTOCOL` in `setup.rs` beside it.
     pub fn to_packet(&self, preset: usize) -> Option<Vec<u8>> {
         let preset = self.presets.get(preset)?;
         let body = u8::try_from(self.body).ok()?;

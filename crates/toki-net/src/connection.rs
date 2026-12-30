@@ -43,10 +43,15 @@ const LONGEST_CREATED: usize = 600;
 /// What a player chose for one match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chosen {
-    /// The character's code, costume and set of skills.
+    /// The character's code and costume, and the set of skills that it was
+    /// chosen with.
     pub character: String,
     pub costume: u32,
     pub preset: u32,
+    /// The ids of the skills in all slots and the number of the Super Soul,
+    /// which count and not what the set says. A created character has its own.
+    pub skills: Option<[i16; crate::SKILL_SLOTS]>,
+    pub super_soul: Option<u16>,
     /// All about a created character. This crate only passes it on.
     pub created: Option<Vec<u8>>,
     pub stage: String,
@@ -421,6 +426,8 @@ mod tests {
             character: "GOK".to_owned(),
             costume: 0,
             preset: 0,
+            skills: None,
+            super_soul: None,
             created: None,
             stage: "BFten".to_owned(),
             seed_share: player as u32,

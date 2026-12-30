@@ -1,4 +1,4 @@
-//! What a created character may be and have in a match against other players.
+//! What a character may be and have in a match against other players.
 //!
 //! Both players check both characters with this, so it goes by `data.cpk` alone,
 //! which is the same for the two. In particular, it asks neither for names nor
@@ -8,10 +8,12 @@
 use std::collections::HashMap;
 
 use crate::avatar::{BUILDS, HEIGHTS, Race, VOICE_COUNT};
+use crate::camera::chara_model_spec;
+use crate::chara_stats::super_soul;
 use crate::costume_item::{ACCESSORIES, ItemHead, Wardrobe, is_open};
 use crate::excac::{Character, MAX_POINTS};
 use crate::owned_dlc::OwnedDlc;
-use crate::skill::{AWOKEN_SLOT, CustomSkillFile, SLOT_COUNT};
+use crate::skill::{AWOKEN_SLOT, CustomSkillFile, SLOT_COUNT, SkillSet};
 
 /// All attribute points of a character of level 199, which everybody has here
 /// ([`crate::chara_stats::FIGHTER_LEVEL`]). Lower levels have fewer, by a curve
@@ -66,6 +68,9 @@ pub struct CharacterRules {
     super_souls: Vec<u16>,
     /// The races ([`Race::item_bit`]) that can wear an item, by kind and id.
     clothes: [HashMap<i32, u32>; ACCESSORIES + 1],
+    /// Those of the cast, with `char_model_spec.cms` and
+    /// `parameter_spec_char.psc`.
+    cast: Option<(Vec<SkillSet>, Vec<u8>, Vec<u8>)>,
 }
 
 impl CharacterRules {
@@ -103,7 +108,43 @@ impl CharacterRules {
                 let items = items.filter(|item| is_open(item.key, &all));
                 items.map(|item| (item.id, item.races())).collect()
             }),
+            cast: None,
         }
+    }
+
+    /// With the files at [`crate::camera::CHARA_MODEL_PATH`] and
+    /// [`crate::chara_stats::CHARA_SPEC_PATH`], which say what the cast has.
+    pub fn with_cast(self, skills: &CustomSkillFile, models: Vec<u8>, specs: Vec<u8>) -> Self {
+        Self {
+            cast: Some((skills.sets.clone(), models, specs)),
+            ..self
+        }
+    }
+
+    /// Whether a character of the cast comes with these skills and this Super
+    /// Soul in that costume: one of the game's sets, or none named. Once players
+    /// can change the cast as they do mentors in the game, this is the place for
+    /// what they can give them. Without the files, everything is fine.
+    pub fn allows_cast(
+        &self,
+        code: &str,
+        costume: u32,
+        skills: Option<[i16; SLOT_COUNT]>,
+        soul: Option<u16>,
+    ) -> bool {
+        let Some((sets, models, specs)) = &self.cast else {
+            return true;
+        };
+        let Some(model) = chara_model_spec(models, code).ok().flatten() else {
+            return false;
+        };
+        let costume = costume as i32;
+        // The first costume's stand in for missing ones (`CustomSkillFile::set`).
+        let mut own = (sets.iter())
+            .filter(|set| set.chara == model.id && [0, costume].contains(&set.costume));
+        let is_own_soul = || super_soul(specs, model.id, costume).is_ok_and(|own| own == soul);
+        skills.is_none_or(|skills| own.any(|set| set.skills == skills))
+            && (soul.is_none() || is_own_soul())
     }
 
     /// Whether the character, in the clothes and with the skills of that preset,
@@ -224,5 +265,38 @@ mod tests {
         let mut soul = character();
         soul.presets[2].super_soul = Some(30);
         assert_eq!(rules().check(&soul, 2), Ok(()));
+    }
+
+    #[test]
+    fn the_cast_keeps_to_the_skills_of_the_game() {
+        let mut models = b"#CMS".to_vec();
+        models.extend([[0; 4], 1u32.to_le_bytes(), 16u32.to_le_bytes()].concat());
+        models.extend(6i32.to_le_bytes());
+        models.extend(b"VGT");
+        models.resize(0x400, 0);
+        let set = |costume, preset, first| SkillSet {
+            chara: 6,
+            costume,
+            skills: [first, 1, 2, 3, 5000, 5001, 10000, 21000, -1],
+            preset,
+        };
+        let sets = [set(0, 0, 10), set(1, 0, 11), set(1, 1, 12), set(2, 0, 13)];
+        let skills = CustomSkillFile {
+            sets: sets.to_vec(),
+            ..CustomSkillFile::default()
+        };
+        let rules = CharacterRules::default();
+        let ids = |first| Some(set(0, 0, first).skills);
+        assert!(rules.allows_cast("VGT", 1, ids(99), Some(1)));
+        let rules = rules.with_cast(&skills, models, Vec::new());
+        let allows = |first| rules.allows_cast("VGT", 1, ids(first), None);
+        assert_eq!(
+            [10, 11, 12, 13, 99].map(allows),
+            [true, true, true, false, false]
+        );
+        assert!(rules.allows_cast("VGT", 1, None, None));
+        assert!(!rules.allows_cast("XYZ", 1, None, None));
+        // Nothing says that it comes with this one.
+        assert!(!rules.allows_cast("VGT", 1, None, Some(1)));
     }
 }

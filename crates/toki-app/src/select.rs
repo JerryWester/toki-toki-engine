@@ -13,7 +13,7 @@ use toki_formats::costume_item::Wardrobe;
 use toki_formats::excac::{Character, PRESET_COUNT, Preset};
 use toki_formats::msg::MsgFile;
 use toki_formats::music_list::Song;
-use toki_formats::skill::OtherSkills;
+use toki_formats::skill::{OtherSkills, SLOT_COUNT};
 use toki_render::menu::{Hint, Page};
 use toki_render::options::{self, Kind, Options, Row, Value};
 use toki_render::select::{
@@ -99,11 +99,13 @@ impl Press {
 pub struct Fighter {
     pub code: String,
     pub costume: u32,
-    /// Which of the skill sets for this costume.
+    /// Which of the skill sets for this costume it was chosen with.
     pub preset: u32,
-    /// Skills in the place of its own.
+    /// Its skills. Without them it has those of the set. A character from the
+    /// select screen has them all, so that nothing else depends on the set.
     pub others: OtherSkills,
-    /// The number of a Super Soul in the place of its own.
+    /// The number of its Super Soul. Without one it has that of its costume, or
+    /// of its outfit.
     pub super_soul: Option<u16>,
     /// A created character. Then `preset` says what it wears, and `costume` is
     /// its body.
@@ -228,6 +230,9 @@ pub struct Details {
     /// screen.
     pub skills: Vec<String>,
     pub chart: Option<ChartValues>,
+    /// For [`OtherSkills::ids`] and [`Fighter::super_soul`].
+    pub skill_ids: Option<[i16; SLOT_COUNT]>,
+    pub super_soul: Option<u16>,
 }
 
 /// The characters of one list: each has a place, with its costumes.
@@ -300,19 +305,23 @@ impl Roster {
         names: &SelectNames,
         details: impl Fn(&SelectCostume) -> Details,
     ) -> Option<Self> {
-        let costume = |(i, c): (usize, &SelectCostume)| Costume {
-            fighter: Fighter {
-                code: c.code.clone(),
-                costume: c.costume,
-                preset: c.preset,
-                others: OtherSkills::NONE,
-                super_soul: None,
-                created: None,
-            },
-            name: names.character(&c.code, c.costume),
-            costume_name: names.costume(c, i + 1),
-            voices: c.voices.clone(),
-            details: details(c),
+        let costume = |(i, c): (usize, &SelectCostume)| {
+            let details = details(c);
+            Costume {
+                fighter: Fighter {
+                    preset: c.preset,
+                    others: OtherSkills {
+                        ids: details.skill_ids,
+                        ..OtherSkills::NONE
+                    },
+                    super_soul: details.super_soul,
+                    ..Fighter::new(&c.code, c.costume)
+                },
+                name: names.character(&c.code, c.costume),
+                costume_name: names.costume(c, i + 1),
+                voices: c.voices.clone(),
+                details,
+            }
         };
         let slots: Vec<Vec<_>> = (table.slots.iter())
             .map(|slot| slot.costumes.iter().enumerate().map(costume).collect())
@@ -326,6 +335,12 @@ impl Roster {
             stages: Arc::new(stages),
             songs: Vec::new(),
         })
+    }
+
+    /// All costumes of the cast.
+    #[cfg(test)]
+    pub fn cast_fighters(&self) -> impl Iterator<Item = &Fighter> {
+        self.cast.slots.iter().flatten().map(|c| &c.fighter)
     }
 
     /// With this music to choose from.
@@ -1010,10 +1025,24 @@ mod tests {
             slots: slots.collect(),
         };
         let stages = vec![("BFten", 23), ("BFsei", 15), ("BFkoh", 12), ("BFpln", 1)];
-        let roster = Roster::new(&table, stages, &SelectNames::default(), |_| {
-            Details::default()
+        let roster = Roster::new(&table, stages, &SelectNames::default(), |c| Details {
+            skill_ids: Some([c.costume as i16; SLOT_COUNT]),
+            super_soul: Some(30),
+            ..Details::default()
         });
         SelectMenu::new(Arc::new(roster.unwrap()))
+    }
+
+    /// A fighter of [`menu`]'s cast, with all its skills.
+    fn cast(code: &str, costume: u32) -> Fighter {
+        Fighter {
+            others: OtherSkills {
+                ids: Some([costume as i16; SLOT_COUNT]),
+                ..OtherSkills::NONE
+            },
+            super_soul: Some(30),
+            ..Fighter::new(code, costume)
+        }
     }
 
     #[test]
@@ -1086,10 +1115,7 @@ mod tests {
         assert!(matches!(menu.view(), SelectView::Stages(_)));
         let result = menu.click(MouseButton::Left, Some(Target::Tile(2)), None);
         let result = result.unwrap();
-        assert_eq!(
-            result.fighters,
-            [Fighter::new("C00", 1), Fighter::new("C03", 0)]
-        );
+        assert_eq!(result.fighters, [cast("C00", 1), cast("C03", 0)]);
         assert_eq!(result.stage, "BFkoh");
         let sounds = menu.take_sounds();
         assert_eq!(sounds.last(), Some(&MenuSound::Confirm));
@@ -1149,7 +1175,7 @@ mod tests {
         menu.press(Press::Confirm);
         let result = menu.press(Press::Confirm).unwrap();
         assert!(result.fighters[0].created.is_some());
-        assert_eq!(result.fighters[1], Fighter::new("C00", 0));
+        assert_eq!(result.fighters[1], cast("C00", 0));
 
         // One of them was deleted meanwhile.
         menu.reopen(true);
@@ -1189,7 +1215,7 @@ mod tests {
         assert_eq!(menu.step, Step::Fighter(0));
         menu.press(Press::Confirm);
         let result = menu.press(Press::Confirm).unwrap();
-        assert_eq!(result.fighters, [Fighter::new("C01", 0)]);
+        assert_eq!(result.fighters, [cast("C01", 0)]);
         // The search can be cancelled, and the stage is still being chosen.
         assert_eq!(menu.step, Step::Stage);
     }
