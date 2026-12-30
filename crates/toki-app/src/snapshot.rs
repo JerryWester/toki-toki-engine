@@ -21,6 +21,7 @@ use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
+use toki_sim::quest::Presence;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
@@ -35,6 +36,7 @@ use crate::modes::{Choice, ModeMenu};
 use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
+use crate::quest::QuestFiles;
 use crate::quick_match;
 use crate::rooms::{self, Conditions, RoomState};
 use crate::select::{self, Fighter, Roster, SelectMenu};
@@ -75,17 +77,22 @@ tries how each skill of a race (HUM, HUF, SYM, ...) is demonstrated in that menu
 FILE.excac:PRESET a created character. Without --teams, the first half fights the second. --supers N,N gives the first one these
 supers, by the numbers in their file names, and --awoken N this awoken skill.
 --super-soul N gives it this Super Soul instead of its own. --match HEALTH gives the battle its beginning and end,
-and the opponents that share of their health. The ticks then also count while time stands still after a KO.
+and the opponents that share of their health (in a quest: all enemies). The ticks then also count while time stands still after a KO.
 --cpu N does so too, and has the computer play the last N fighters as in an offline battle. --ko N begins with the
-fighter of that number knocked out, counted from 1.";
+fighter of that number knocked out, counted from 1.
+--from N draws nothing before that tick, so that late pictures come soon, without the effects of before.
+--quest TMQ_0101 plays this quest with the fighters as its players, of which --cpu N are the computer's.";
 
 struct Options {
     cpk: String,
     out: String,
     script: Vec<script::Step>,
     ticks: Vec<u64>,
+    from: u64,
     stage: String,
     fighters: Vec<Fighter>,
+    /// The fighters are the players of this quest.
+    quest: Option<String>,
     supers: String,
     awoken: String,
     super_soul: Option<u16>,
@@ -638,8 +645,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         out: String::new(),
         script: Vec::new(),
         ticks: Vec::new(),
+        from: 0,
         stage: DEFAULT_STAGE.to_owned(),
         fighters: stage_loader::default_fighters(),
+        quest: None,
         supers: String::new(),
         awoken: String::new(),
         super_soul: None,
@@ -668,6 +677,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         match arg.as_str() {
             "--script" => o.script = script::parse(&value).map_err(|w| format!("{w}?"))?,
             "--ticks" => o.ticks = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--from" => o.from = value.parse()?,
             "--stage" => o.stage = value,
             "--size" => {
                 let (w, h) = value.split_once('x').ok_or(USAGE)?;
@@ -680,6 +690,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "--teams" => {
                 o.teams = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
             }
+            "--quest" => o.quest = Some(value),
             "--match" => o.health = Some(value.parse()?),
             "--supers" => o.supers = value,
             "--awoken" => o.awoken = value,
@@ -718,7 +729,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     }
     o.view = eye.zip(look);
     if o.teams.is_empty() {
-        o.teams = vec![o.fighters.len() / 2; 2];
+        o.teams = match o.quest {
+            Some(_) => vec![o.fighters.len()],
+            None => vec![o.fighters.len() / 2; 2],
+        };
     }
     if o.selects.is_empty() && o.teams.iter().sum::<usize>() != o.fighters.len() {
         return Err("--teams has to name every fighter".into());
@@ -789,6 +803,38 @@ fn log_cpus(world: &BattleWorld) {
     }
 }
 
+/// What a quest shows and says, whenever that changes.
+fn log_quest(world: &BattleWorld, files: Option<&QuestFiles>, last: &mut String) {
+    let Some(quest) = &world.quest else { return };
+    let here = world.fighters.iter().map(|f| match f.presence {
+        Presence::Here => &*f.name,
+        Presence::Beaten => "(beaten)",
+        Presence::Away => "-",
+    });
+    let now = format!(
+        "title {:?}, conversation {:?}, scene {:?}, end {:?}, HUD {}, controls {}, {}",
+        quest.title().map(|t| t.what),
+        quest.spoken_line().map(|s| (s.talk, s.line)),
+        quest.scene().map(|s| s.what),
+        quest.outcome().map(|o| o.what),
+        quest.shows_hud(),
+        quest.has_controls(),
+        here.collect::<Vec<_>>().join(" "),
+    );
+    if now != *last {
+        log::info!(
+            "tick {}, {:.1} s left: {now}",
+            world.tick,
+            quest.seconds_left()
+        );
+        *last = now;
+        let player = world.player_index;
+        if let Some(result) = files.and_then(|files| files.result(world, player)) {
+            log::info!("{:?}, {:#?}", quest.tally(player), result);
+        }
+    }
+}
+
 /// Samples per second of the sound it saves.
 const SOUND_RATE: u32 = 48_000;
 
@@ -807,7 +853,7 @@ fn record(
     sound.begin(bundle.sounds.clone());
     let last = o.ticks.iter().copied().max().unwrap_or(0);
     let mut samples = Vec::new();
-    let mut forms = Vec::new();
+    let (mut forms, mut quest) = (Vec::new(), String::new());
     let mut ticks = 0;
     let mut tick_samples = vec![0.0; SOUND_RATE as usize / 60 * 2];
     let steps = o
@@ -828,6 +874,7 @@ fn record(
         if world.tick != before {
             log_cpus(&world);
             log_forms(&world, &mut forms);
+            log_quest(&world, bundle.quest.as_ref(), &mut quest);
             cameras.update(&world, &CameraStick::default());
         }
         let mut camera = BattleCamera::default();
@@ -894,9 +941,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         &o.fighters,
         o.teams.clone(),
         None,
+        o.quest.as_deref(),
     )?;
 
-    let mut world = BattleWorld::new_battle(&crate::teams_of(&bundle.teams));
+    let mut world = BattleWorld::new_battle(&bundle.sides());
     let (camera_params, camera_stage) = set_up_battle(&mut world, &bundle, 0);
     // Scripts name the game's buttons, for all fighters.
     for fighter in &mut world.fighters {
@@ -910,14 +958,26 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         fighter.airborne = true;
         fighter.position.y += height;
     }
-    if let Some(health) = o.health {
+    if let Some(health) = o.health.filter(|_| bundle.quest.is_none()) {
         let first = first_opponent(&world);
         for opponent in world.fighters.iter_mut().skip(first) {
             opponent.health *= health;
         }
         world.begin_demo(Ending::Full);
     }
-    if o.cpus > 0 {
+    if let Some(quest) = &bundle.quest {
+        let voices = bundle.sounds.quest.as_deref();
+        quest.begin(&mut world, &bundle.stage, bundle.player_count(), voices);
+        for enemy in world.fighters.iter_mut().skip(bundle.player_count()) {
+            // Who joins later gets all of it.
+            enemy.max_health *= o.health.unwrap_or(1.0);
+            enemy.health = enemy.max_health;
+        }
+        // The players can be the computer's too.
+        for index in (0..bundle.player_count()).rev().take(o.cpus) {
+            world.set_ai(index, Some(crate::OPPONENT));
+        }
+    } else if o.cpus > 0 {
         begin_match(&mut world, |index| index + o.cpus >= o.fighters.len());
     }
     if let Some(fighter) = o.out_first.and_then(|out| world.fighters.get_mut(out)) {
@@ -954,7 +1014,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut ticks = 0;
     let mut slow_from = None;
     let mut watching = Watching::default();
-    let mut forms = Vec::new();
+    let (mut forms, mut quest) = (Vec::new(), String::new());
     for step in &o.script {
         step.begin(&mut world);
         for _ in 0..step.frames {
@@ -973,10 +1033,23 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
             if world.tick != before {
                 log_cpus(&world);
                 log_forms(&world, &mut forms);
+                log_quest(&world, bundle.quest.as_ref(), &mut quest);
                 watching.update(&world, world.player_index);
                 let subject = watching.subject(world.player_index);
                 cameras.update(&world.seen_by(subject), &CameraStick::default());
                 slow_from = from;
+            }
+            if world.quest.as_ref().is_some_and(|quest| quest.is_over()) {
+                if let Some(screen) = renderer.quest_result() {
+                    screen.run(1.0 / 60.0);
+                } else if let Some(files) = &bundle.quest
+                    && let Some(result) = files.result(&world, world.player_index)
+                {
+                    renderer.show_quest_result(Some(result.view()));
+                }
+            }
+            if ticks < o.from {
+                continue;
             }
             camera.show(&cameras.pose());
             let slowed = slow_from.as_deref().and_then(|(before, pose)| {

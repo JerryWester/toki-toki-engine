@@ -41,7 +41,7 @@ use crate::targeting::TargetWatch;
 use crate::taunt::Taunts;
 use crate::terrain::Terrain;
 use crate::training::Perks;
-use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT};
+use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT, Presence};
 use toki_formats::bcm::BcmEntry;
 use toki_formats::body_shape::BodyShape;
 
@@ -184,9 +184,6 @@ pub struct Fighter {
     /// Someone has touched this fighter's controls. Until then it stands in
     /// for a CPU opponent, which locks on by itself.
     pub is_played: bool,
-    /// Its player left, and it is not in the battle any more
-    /// ([`crate::Departure`]).
-    pub is_removed: bool,
     /// What it knows of the lock-on target this tick, if there is one.
     pub target: Option<LockTarget>,
     /// Floor height under the fighter, from the last [`Self::constrain`].
@@ -254,6 +251,8 @@ pub struct Fighter {
     pub ai: Option<Box<BattleAi>>,
     /// What that means for its commands.
     pub(crate) ai_control: Option<AiControl>,
+    /// Whether it takes part, which only quests change.
+    pub presence: Presence,
 }
 
 /// What `Mob::IsAirborne(entry)` (0x1400cf600) knows before it looks at the
@@ -651,7 +650,6 @@ impl Fighter {
             lock_on: None,
             target_watch: TargetWatch::default(),
             is_played: false,
-            is_removed: false,
             target: None,
             floor: 0.0,
             no_footing: false,
@@ -681,6 +679,7 @@ impl Fighter {
             ai_data: None,
             ai: None,
             ai_control: None,
+            presence: Presence::Here,
         }
     }
 
@@ -1273,7 +1272,6 @@ impl Checksum for Fighter {
             lock_on,
             target_watch,
             is_played,
-            is_removed,
             target,
             floor,
             no_footing,
@@ -1303,6 +1301,7 @@ impl Checksum for Fighter {
             form_charas: _, // static data
             ai,
             ai_control,
+            presence,
         } = self;
         // Destructured so that adding a field without hashing it fails to compile.
         id.checksum(h);
@@ -1383,9 +1382,6 @@ impl Checksum for Fighter {
         homebrew.checksum(h);
         sub_buffer.checksum(h);
         scouter.checksum(h);
-        if *is_removed {
-            is_removed.checksum(h);
-        }
         // Recordings made before training mode existed still match.
         if *perks != Perks::default() {
             perks.checksum(h);
@@ -1418,6 +1414,9 @@ impl Checksum for Fighter {
         if let Some(ai) = ai {
             ai.checksum(h);
             ai_control.checksum(h);
+        }
+        if *presence != Presence::Here {
+            presence.checksum(h);
         }
         shooting.checksum(h);
         aim.checksum(h);

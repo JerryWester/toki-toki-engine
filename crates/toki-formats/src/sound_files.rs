@@ -70,6 +70,19 @@ pub fn dialogue_banks(language: VoiceLanguage) -> [String; 2] {
     })
 }
 
+/// What casts say in the quests of an episode. `kind` is as in
+/// [`crate::quest::PARALLEL`].
+pub fn quest_bank(kind: &str, episode: i32, language: VoiceLanguage) -> String {
+    let (kind, folder) = (kind.to_ascii_uppercase(), language.folder());
+    let episode = crate::quest::episode_name(episode);
+    let stem = if episode.starts_with("ep") {
+        "CBQM"
+    } else {
+        "CAQM"
+    };
+    format!("VOX/Quest/{kind}/{folder}{stem}_{episode}_VOX")
+}
+
 /// What the names of a skill's banks have in common: `CAR_BTL_S000_KMH_`.
 fn skill_stem(skill: &SkillSpec, kind: &str) -> String {
     let kind = &kind[..1];

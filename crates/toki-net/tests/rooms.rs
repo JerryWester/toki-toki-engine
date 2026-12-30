@@ -205,7 +205,7 @@ fn the_others_go_on_when_somebody_drops_out() {
         assert_same(&sides, &[0, 2, 3], 850);
         for p in [0, 2, 3] {
             let side = &sides[p];
-            assert!(side.world.fighters[left].is_removed);
+            assert!(side.world.fighters[left].is_away());
             assert!(!side.world.is_over());
             let has_left = |e: &Event| *e == Event::PlayerLeft(left);
             assert!(side.events.iter().any(has_left), "{:?}", side.events);

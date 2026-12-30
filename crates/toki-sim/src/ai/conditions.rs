@@ -87,6 +87,7 @@ impl BattleAi {
                 let is_ally = |other: &Fighter| other.team == body.fighter().team;
                 other.is_some_and(|o| !o.stats.ko && is_ally(o) == (kind == 14))
             }),
+            16 => body.is_out_of_view(),
             17 => state.is_guard_state(),
             20 | 21 if f.stats.is_stamina_broken() => false,
             20 => f.perks.free_stamina || has_bars(f.stamina),

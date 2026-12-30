@@ -31,6 +31,8 @@ pub mod options;
 mod portrait;
 pub mod post;
 mod preview;
+pub mod quest_hud;
+pub mod quest_result;
 pub mod reflection;
 pub mod room_list;
 pub mod scene_depth;
@@ -85,6 +87,8 @@ use crate::low_rez::{LowRezPass, SubScene};
 use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::preview::Preview;
+use crate::quest_hud::TalkArt;
+use crate::quest_result::{QuestResultArt, QuestResultScreen, QuestResultView};
 use crate::reflection::{MirrorImage, ReflectionMap};
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
@@ -168,6 +172,9 @@ pub struct Renderer {
     combo_counter: Option<(ComboCounter, SpritePass)>,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
+    /// What casts say in a quest, with the sizes of the textures.
+    talk: Option<(TalkArt, Vec<[u32; 2]>, SpritePass)>,
+    quest_result: Option<QuestResultLayer>,
     /// The white over the picture of the battle's end.
     white: SpritePass,
     skill_palette: Option<(SkillPalette, SpritePass)>,
@@ -473,6 +480,8 @@ impl Renderer {
             combo_counter: None,
             cut_ins: None,
             demo_text: None,
+            talk: None,
+            quest_result: None,
             white,
             skill_palette: None,
             pad_buttons: None,
@@ -655,6 +664,43 @@ impl Renderer {
         self.demo_text = Some((art, pass));
     }
 
+    /// Shows what is said in a quest, until the next battle.
+    pub fn set_talk_art(&mut self, art: Option<TalkArt>) {
+        self.talk = art.map(|art| {
+            let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+            let sizes = art.textures.iter().map(|t| [t.width, t.height]).collect();
+            (art, sizes, pass)
+        });
+    }
+
+    /// Has the art for the end of a quest, until the next battle.
+    pub fn set_quest_result_art(&mut self, art: Option<QuestResultArt>) {
+        self.quest_result = art.map(|art| QuestResultLayer {
+            pass: SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures),
+            art,
+            screen: None,
+        });
+    }
+
+    /// Shows what a quest ended with, or nothing any more. Says whether it can.
+    pub fn show_quest_result(&mut self, view: Option<QuestResultView>) -> bool {
+        let Some(layer) = &mut self.quest_result else {
+            return false;
+        };
+        layer.screen = view.map(|view| QuestResultScreen::new(&layer.art, view));
+        true
+    }
+
+    /// Whether the result of a quest is there, or was read and left.
+    pub fn has_quest_result(&self) -> bool {
+        (self.quest_result.as_ref()).is_some_and(|layer| layer.screen.is_some())
+    }
+
+    /// The screen with the result of a quest while it is open.
+    pub fn quest_result(&mut self) -> Option<&mut QuestResultScreen> {
+        self.quest_result.as_mut()?.screen.as_mut()
+    }
+
     /// What the player at this screen has the functions on, for the button
     /// pictures. Without it they follow the fighter's layout.
     pub fn set_pad_buttons(&mut self, buttons: ButtonMap) {
@@ -736,6 +782,7 @@ impl Renderer {
     /// forgets what it showed.
     pub fn restart_battle(&mut self) {
         self.restart_vfx(ShotEffects::default());
+        self.show_quest_result(None);
         self.scouter.restart();
         if let Some((gauges, _)) = &mut self.gauges {
             gauges.restart();
@@ -864,7 +911,7 @@ impl Renderer {
 
     /// The button hint of the open menu at this pixel of the screen.
     pub fn hint_at(&self, place: [f32; 2]) -> Option<menu::Hint> {
-        if self.menu.is_none() && !self.is_selecting() {
+        if self.menu.is_none() && !self.is_selecting() && !self.has_quest_result() {
             return None;
         }
         let size = (self.config.width, self.config.height);
@@ -1214,10 +1261,10 @@ impl Renderer {
             // `Mob +0x74 & 0x10`: a move's recorded camera can leave out the others, with their
             // effects. The scouter's view is from inside the player's head.
             let hidden: Vec<u32> = (world.fighters.iter().enumerate())
-                .filter(|&(i, f)| {
-                    f.is_removed
-                        || camera.alone.is_some_and(|alone| alone != i)
+                .filter(|&(i, _)| {
+                    camera.alone.is_some_and(|alone| alone != i)
                         || camera.inside == Some(i)
+                        || world.fighters[i].is_away()
                 })
                 .map(|(_, f)| f.id)
                 .collect();
@@ -1434,6 +1481,7 @@ impl Renderer {
             if through_scouter {
                 self.hud_edge.merge(&self.device, &mut encoder, &gamma_view);
             }
+            let has_clock = self.combo_counter.is_some();
             // The sprites from the back to the front.
             let mut layers: Vec<(&mut SpritePass, Layer)> = Vec::new();
             // The first layer of the game's HUD, below the bars.
@@ -1442,9 +1490,11 @@ impl Renderer {
                 layers.push((pass, cursor.sprites(size).into()));
                 if let Some((counter, pass)) = &mut self.combo_counter {
                     counter.update(world, player);
+                    let mut sprites = counter.clock(world, size).unwrap_or_default();
                     if let Some(place) = cursor.place() {
-                        layers.push((pass, counter.sprites(place, size).into()));
+                        sprites.extend(counter.sprites(place, size));
                     }
+                    layers.push((pass, sprites.into()));
                 }
             }
             let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {
@@ -1470,6 +1520,11 @@ impl Renderer {
                 let own = self.pad_buttons.as_ref();
                 text.extend(fighter.and_then(|f| hud::skill_menu(f, own)));
             }
+            if let Some(quest) = &world.quest
+                && !has_clock
+            {
+                text.push(quest_hud::clock_text(quest));
+            }
             // The scouter's readings take the place of all that but the
             // cut-ins, which still keeps up with the battle.
             if through_scouter {
@@ -1486,7 +1541,7 @@ impl Renderer {
             }
             // The HUD only shows during the fight. Before and after it, there
             // is what the sequence itself shows, over the white.
-            if world.demo.as_ref().is_some_and(|demo| !demo.shows_hud()) {
+            if !world.shows_hud() {
                 layers.clear();
                 text.clear();
             }
@@ -1497,6 +1552,13 @@ impl Renderer {
                 layers.push((pass, demo_text::sprites(art, world, player, size).into()));
             } else {
                 text.extend(demo_text::text(world, player));
+            }
+            // Casts also talk in cutscenes.
+            let spoken = world.quest.as_ref().and_then(|q| q.spoken_line());
+            if let (Some((art, sizes, pass)), Some(spoken)) = (&mut self.talk, spoken) {
+                layers.push((pass, art.sprites(&spoken, sizes, size).into()));
+                let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+                text.extend(art.text(&spoken, sizes, width));
             }
             for (pass, layer) in layers {
                 let (device, queue) = (&self.device, &self.queue);
@@ -1524,7 +1586,45 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        self.draw_quest_result(target);
         self.draw_menu(target);
+    }
+
+    /// Draws the result of a quest over what was drawn so far.
+    fn draw_quest_result(&mut self, target: &wgpu::Texture) {
+        let size = (self.config.width, self.config.height);
+        let Some(layer) = &mut self.quest_result else {
+            return;
+        };
+        let Some(screen) =
+            (layer.screen.as_ref()).filter(|screen| self.stage.is_some() && !screen.is_closed())
+        else {
+            return;
+        };
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.gamma_format),
+            ..Default::default()
+        });
+        let (device, queue) = (&self.device, &self.queue);
+        let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+        self.hints = menu::place_hints(screen.hints(), width);
+        let drawing = screen.draw(size);
+        let mut lines = (self.menu_pass).hint_layer(&self.hints, &[], size);
+        let (seconds, moment) = screen.title();
+        lines
+            .sprites
+            .extend(self.menu_pass.result_title(size, seconds, moment));
+        if screen.has_description() {
+            lines.sprites.extend(self.menu_pass.guide(size));
+        }
+        lines.text.extend(drawing.text);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("quest-result-encoder"),
+        });
+        (layer.pass).draw_meshes(device, queue, &mut encoder, &view, size, &drawing.meshes);
+        (self.menu_pass).draw(device, queue, &mut encoder, &view, size, &lines);
+        (self.hud).draw(device, queue, &mut encoder, &view, size, &lines.text);
+        queue.submit([encoder.finish()]);
     }
 
     /// Draws the select screen: the background and its pictures, the text over
@@ -1670,6 +1770,13 @@ impl Renderer {
             }
         }
     }
+}
+
+/// The end of a quest.
+struct QuestResultLayer {
+    art: QuestResultArt,
+    pass: SpritePass,
+    screen: Option<QuestResultScreen>,
 }
 
 /// Starts drawing the scene: over `clear`, or on top of what is there.

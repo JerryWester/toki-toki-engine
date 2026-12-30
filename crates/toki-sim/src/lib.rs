@@ -43,6 +43,7 @@ pub mod mob_state;
 pub mod mob_stats;
 pub mod pad;
 pub mod pose;
+pub mod quest;
 pub mod rng;
 pub mod rollback;
 pub mod scenario;
@@ -55,6 +56,7 @@ pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;
 pub mod super_soul;
+pub mod tally;
 pub mod targeting;
 mod taunt;
 pub mod terrain;
@@ -90,6 +92,7 @@ pub use mob_state::{Homebrew, MobShareState, MobStateId};
 pub use mob_stats::{HEALTH_SHOWN, MobStats, calc_damage};
 pub use pad::{ButtonMap, PadLayout};
 pub use pose::Rig;
+pub use quest::{Presence, Quest, QuestPlan};
 pub use rng::EmRandom;
 pub use rollback::{Desync, Simulation, SyncTest};
 pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
@@ -168,6 +171,25 @@ pub struct BattleWorld {
     pub training: Option<Training>,
     /// What comes before and after the fight, if anything does.
     pub demo: Option<Demo>,
+    /// The quest that this battle is.
+    pub quest: Option<Box<Quest>>,
+}
+
+/// Puts a fighter on the ground at a place of the stage.
+fn place(fighter: &mut Fighter, spawn: SpawnTransform, terrain: &Terrain, ceiling: f32) {
+    // XV2 character origins are at the feet; our placeholder body is centered at +FIGHTER_HALF_HEIGHT.
+    let feet_y = terrain.spawn_height(spawn.position, fighter.body);
+    let body_y = feet_y + FIGHTER_HALF_HEIGHT;
+    fighter.position = Vec3::new(spawn.position.x, body_y, spawn.position.z);
+    fighter.facing = spawn.forward.normalize_or(Vec3::Z);
+    fighter.velocity = Vec3::ZERO;
+    fighter.home = fighter.position;
+    let half = fighter.body.height * 0.5;
+    fighter.ceiling_height = terrain.ceiling_above(
+        fighter.feet() + Vec3::Y * half,
+        (200.0 - half).max(0.0),
+        ceiling,
+    );
 }
 
 impl BattleWorld {
@@ -218,12 +240,16 @@ impl BattleWorld {
             clash_pause: 0,
             training: None,
             demo: None,
+            quest: None,
         }
     }
 
     /// Sets the battle RNG seed agreed on by all peers.
     pub fn reseed(&mut self, seed: u32) {
         self.rng.set_seed(seed);
+        if let Some(quest) = &mut self.quest {
+            quest.reseed(seed);
+        }
     }
 
     /// How far a body gets on its way over the ground, in feet positions.
@@ -352,19 +378,14 @@ impl BattleWorld {
         }
 
         for (fighter, spawn) in self.fighters.iter_mut().zip(spawns) {
-            // XV2 character origins are at the feet; our placeholder body is centered at +FIGHTER_HALF_HEIGHT.
-            let feet_y = self.terrain.spawn_height(spawn.position, fighter.body);
-            let body_y = feet_y + FIGHTER_HALF_HEIGHT;
-            fighter.position = Vec3::new(spawn.position.x, body_y, spawn.position.z);
-            fighter.facing = spawn.forward.normalize_or(Vec3::Z);
-            fighter.velocity = Vec3::ZERO;
-            fighter.home = fighter.position;
-            let half = fighter.body.height * 0.5;
-            fighter.ceiling_height = self.terrain.ceiling_above(
-                fighter.feet() + Vec3::Y * half,
-                (200.0 - half).max(0.0),
-                self.ceiling,
-            );
+            place(fighter, spawn, &self.terrain, self.ceiling);
+        }
+    }
+
+    /// Puts a fighter somewhere else on the stage before the battle begins.
+    pub fn place_fighter(&mut self, index: usize, spawn: SpawnTransform) {
+        if let Some(fighter) = self.fighters.get_mut(index) {
+            place(fighter, spawn, &self.terrain, self.ceiling);
         }
     }
 
@@ -405,6 +426,7 @@ impl BattleWorld {
             self.shot_sounds.clear();
             return;
         }
+        let has_controls = self.update_quest() && has_controls;
         let inputs = if has_controls { inputs } else { &[] };
         self.tick += 1;
         let trained;
@@ -458,6 +480,10 @@ impl BattleWorld {
         let stances = self.begin_clashes();
         let mut from_positions = Vec::with_capacity(self.fighters.len());
         for (i, fighter) in self.fighters.iter_mut().enumerate() {
+            if fighter.is_away() {
+                from_positions.push(fighter.position);
+                continue;
+            }
             let input = inputs.get(i).copied().unwrap_or_default();
             fighter.is_played |= input.is_touched() && fighter.ai.is_none();
             fighter.tick_buffs();
@@ -500,6 +526,7 @@ impl BattleWorld {
         self.update_assists();
         self.update_lock_on(inputs);
         self.watch_for_ko();
+        self.watch_quest();
     }
 
     /// What the fighter `watcher`, which aims at `index`, knows of it.
@@ -566,6 +593,7 @@ impl Checksum for BattleWorld {
             clash_pause,
             training,
             demo,
+            quest,
         } = self;
         tick.checksum(h);
         fighters.checksum(h);
@@ -586,6 +614,9 @@ impl Checksum for BattleWorld {
         }
         if let Some(demo) = demo {
             demo.checksum(h);
+        }
+        if let Some(quest) = quest {
+            quest.checksum(h);
         }
     }
 }

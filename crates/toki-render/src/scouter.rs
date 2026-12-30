@@ -326,7 +326,7 @@ impl ScouterHud {
         };
         let mut enemies = 0;
         for (i, (f, &chest)) in world.fighters.iter().zip(chests).enumerate() {
-            let Some(reading) = self.readings.get(i).filter(|_| i != player) else {
+            let Some(reading) = self.readings.get(i).filter(|_| i != player && !f.is_away()) else {
                 continue;
             };
             let Some(anchor) = anchor(chest, view_proj, size) else {

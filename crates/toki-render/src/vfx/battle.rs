@@ -271,6 +271,8 @@ fn aura_parts(aura: ShownAura) -> [(u32, usize); 2] {
 
 #[derive(Debug, Clone)]
 struct WatchedFighter {
+    /// It takes no part in the battle, so nothing plays on it.
+    is_away: bool,
     action_id: i32,
     last_frame: i32,
     /// The aura that is on (the class at `Mob +0xa00`).
@@ -378,6 +380,7 @@ impl Default for WatchedFighter {
             clash_due: None,
             effects_end: false,
             aura_id: 0,
+            is_away: false,
             chara_vfx_id: -1,
             charas: Vec::new(),
         }
@@ -923,6 +926,17 @@ impl BattleVfxObserver {
 
             // 1. Observe per-fighter BAC effects & auras
             for (idx, fighter) in world.fighters.iter().enumerate() {
+                let w = self.watched.entry(fighter.id).or_default();
+                if fighter.is_away() {
+                    if !std::mem::replace(&mut w.is_away, true) {
+                        // The rest is forgotten when it comes back.
+                        (w.aura, w.effects_end) = (None, true);
+                        vfx.stop_effect(fighter.id, None, None, -1);
+                        self.screen.stop_aura(fighter.id);
+                    }
+                    continue;
+                }
+                w.is_away = false;
                 self.observe_fighter(world, idx, fighter, owners, camera, vfx);
             }
 

@@ -1,14 +1,15 @@
 //! What lies over the picture before and after a fight: "READY?", "FIGHT!!!"
-//! and who won, with the game's own art, and the white that hides the change
+//! and who won, and the titles of a quest, with the game's own art, and the white that hides the change
 //! of place after a KO.
 //!
 //! Which sprite tree belongs to what is read from `DBXV2.exe` (0x1401ad970,
-//! 0x1401ad9c0 and their tables).
+//! 0x1401ad9c0 and 0x1401ad7e0, and their tables).
 
 use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
 use toki_sim::demo::{Demo, Step, Verdict};
+use toki_sim::quest::Title;
 use toki_sim::{BattleWorld, Team};
 
 use crate::hud::{self, Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side};
@@ -66,7 +67,11 @@ impl DemoTextArt {
         };
         let (start, finish) = (trees(0, 1)?, trees(2, 3)?);
         for (trees, path, names) in [
-            (&start, Self::PATHS[0], &["TXT_READY", "TXT_GO"][..]),
+            (
+                &start,
+                Self::PATHS[0],
+                &["TXT_READY", "TXT_GO", "TXT_START"][..],
+            ),
             (
                 &finish,
                 Self::PATHS[2],
@@ -76,6 +81,9 @@ impl DemoTextArt {
                     "TXT_YOULOSE",
                     "TXT_LOSE",
                     "TXT_DRAW",
+                    "TXT_END",
+                    "TXT_EXTRAFINISH",
+                    "TXT_END_FAILED",
                 ][..],
             ),
         ] {
@@ -128,7 +136,27 @@ fn line(demo: &Demo, team: Team, is_alone: bool) -> Option<Line> {
     })
 }
 
+/// The title that a quest shows.
+fn quest_line(title: Title, ticks: u32) -> Line {
+    let (is_start, node, text) = match title {
+        Title::Start => (true, "TXT_START", "START!!!"),
+        Title::Success => (false, "TXT_END", "QUEST CLEAR"),
+        Title::UltimateFinish => (false, "TXT_EXTRAFINISH", "ULTIMATE FINISH!!!"),
+        Title::Failure => (false, "TXT_END_FAILED", "QUEST FAILED"),
+    };
+    Line {
+        is_start,
+        node,
+        text,
+        frame: u16::try_from(ticks).unwrap_or(u16::MAX),
+    }
+}
+
 fn shown_line(world: &BattleWorld, player: usize) -> Option<Line> {
+    if let Some(quest) = &world.quest {
+        let title = quest.title()?;
+        return Some(quest_line(title.what, title.ticks));
+    }
     let team = world.fighters.get(player)?.team;
     let members = world.fighters.iter().filter(|f| f.team == team);
     line(world.demo.as_ref()?, team, members.count() == 1)

@@ -11,7 +11,7 @@ use crate::demo::Step;
 use crate::input::PlayerInput;
 use crate::mob_state::MobStateId;
 use crate::status::UNSEEN_BIT;
-use crate::{BattleWorld, Fighter};
+use crate::{BattleWorld, Fighter, Presence};
 
 /// How far away a fighter can be aimed at (`.lcp` `+0xd8`).
 pub const RANGE: f32 = 50.0;
@@ -39,7 +39,7 @@ impl Checksum for TargetWatch {
 impl Fighter {
     /// Whether an ally can help it up: it lies there knocked out.
     pub fn needs_help(&self) -> bool {
-        self.stats.ko && !self.gets_up() && !self.is_removed
+        self.stats.ko && !self.gets_up() && self.presence == Presence::Here
     }
 
     /// How full the gauge is that allies fill, up to 1.
@@ -86,7 +86,7 @@ impl BattleWorld {
 
     fn can_target(&self, me: usize, other: usize) -> bool {
         let (own, theirs) = (&self.fighters[me], &self.fighters[other]);
-        if me == other || theirs.is_removed || theirs.statuses.forbids(UNSEEN_BIT) {
+        if me == other || theirs.is_away() || theirs.statuses.forbids(UNSEEN_BIT) {
             return false;
         }
         let is_wanted = if self.is_ally(me, other) {
@@ -169,7 +169,7 @@ impl BattleWorld {
             return;
         };
         let (own, theirs) = (&self.fighters[me], &self.fighters[target]);
-        if theirs.is_removed || theirs.statuses.forbids(UNSEEN_BIT) {
+        if theirs.is_away() || theirs.statuses.forbids(UNSEEN_BIT) {
             self.fighters[me].lock_on = None;
             return;
         }

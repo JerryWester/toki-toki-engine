@@ -51,7 +51,7 @@ fn capsule_separation(
     from_a: Vec3,
     from_b: Vec3,
 ) -> Option<(Vec3, Vec3)> {
-    if !a.chara_collision || !b.chara_collision {
+    if !a.chara_collision || !b.chara_collision || a.is_away() || b.is_away() {
         return None;
     }
 
@@ -167,7 +167,8 @@ impl BattleWorld {
     /// layer `Chara`) and re-projects any displaced fighter against the stage.
     pub(crate) fn resolve_chara_collisions(&mut self, from_positions: &[Vec3], terrain: &Terrain) {
         let n = self.fighters.len();
-        if n < 2 {
+        // In a scene both stand on one spot, and their poses take them apart.
+        if n < 2 || self.is_in_scene() {
             return;
         }
         let mut deltas = vec![Vec3::ZERO; n];

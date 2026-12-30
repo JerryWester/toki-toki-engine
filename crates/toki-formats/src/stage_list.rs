@@ -68,6 +68,24 @@ const STAGE_NAMES: &[(&str, &str)] = &[
     ("BFtol", "Twisted Timespace"),
 ];
 
+/// All rows of the game's stage table, by the numbers that its other files give
+/// stages.
+const STAGE_TABLE: &[&str] = &[
+    "LBY", "BFlbb", "BFlby", "BFpln", "BFrck", "BFrcn", "BFnmc", "BFnms", "BFnmb", "BFtwc",
+    "BFtwn", "BFtwh", "BFcel", "BFceb", "BFkoh", "BFsin", "BFsky", "BFsei", "BFkai", "BFspe",
+    "BFspv", "BFice", "BFtfl", "BFgen", "BFten", "BFund", "BFtok", "BFnmt", "DMkok", "DMnmc",
+    "DMnms", "DMtwh", "DMdom", "LBY01", "LBY02", "LBY03", "LBY04", "DMtwh3", "BFlnd", "BFlnc",
+    "BFhel", "LBY05", "NLBY", "NLBY02", "NLBY03", "FLBY01", "FLBY02", "FLBY03", "FLBY04", "FLBY05",
+    "DMtwh2", "BFtre", "BFbrw", "FLBY03IN", "FLBY04IN", "FLBY05IN", "BFsmt", "LBY06", "BFtwf",
+    "BFwis", "BFpot", "BFvol", "BFrrg", "MLBY", "PLBY", "BFlbn", "BFlbh", "BFtol", "TRN", "CHR",
+    "SANDBOX", "NMC",
+];
+
+/// The code of a stage, by its number in the game's files.
+pub fn stage_code(number: i32) -> Option<&'static str> {
+    STAGE_TABLE.get(usize::try_from(number).ok()?).copied()
+}
+
 /// Endings of the maps that add spawns, collision or quest objects to a
 /// stage's main `<code>.map`.
 const COMPANION_SUFFIXES: &[&str] = &["_CMB", "_EVE", "_QST", "_GBB", "_BTL"];

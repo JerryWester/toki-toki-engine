@@ -722,7 +722,7 @@ impl BattleWorld {
         let target = self.lock_target_of(owner);
         let mut out = Vec::new();
         let f = &self.fighters[owner];
-        if f.state.id.is_frozen() || f.damage.cancel_locked {
+        if f.state.id.is_frozen() || f.damage.cancel_locked || f.is_away() {
             return out;
         }
         // The game does not switch back to the attacker's body for the items
@@ -802,6 +802,9 @@ impl BattleWorld {
     /// Finds this tick's hits, from the fighters' positions after they moved.
     pub(crate) fn update_hits(&mut self, shot_volumes: &[ShotVolume]) {
         self.hits.clear();
+        if self.is_in_scene() {
+            return;
+        }
         let volumes: Vec<AttackVolume> = (0..self.fighters.len())
             .flat_map(|i| self.attack_volumes(i))
             .collect();
@@ -881,7 +884,7 @@ impl BattleWorld {
     fn shot_meets_bodies(&mut self, v: &ShotVolume) {
         for victim in 0..self.fighters.len() {
             let f = &self.fighters[victim];
-            if victim == v.owner || f.is_removed || !self.meets_body(v.layer, v.owner, victim) {
+            if victim == v.owner || f.is_away() || !self.meets_body(v.layer, v.owner, victim) {
                 continue;
             }
             let (item, touched, invincible) = match v.kind {
@@ -1041,7 +1044,7 @@ impl BattleWorld {
     fn test(&self, v: &AttackVolume, victim: usize) -> Option<HitResult> {
         let (attacker, f) = (&self.fighters[v.owner], &self.fighters[victim]);
         // Nothing else keeps a hitbox from hitting again.
-        if f.is_invincible() {
+        if f.is_invincible() || f.is_away() {
             return None;
         }
         let victim_layer = body_layer(f.team);

@@ -668,6 +668,12 @@ pub struct BacEntry {
 }
 
 impl BacEntry {
+    /// Makes it an unused one.
+    pub fn clear(&mut self) {
+        self.flags = 0x8000_0000;
+        self.types.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         (self.flags & 0x8000_0000) != 0
     }

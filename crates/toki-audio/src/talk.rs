@@ -47,6 +47,54 @@ impl Talks {
     }
 }
 
+/// What casts say in a quest.
+#[derive(Debug, Clone, Default)]
+pub struct QuestVoices {
+    pub bank: Option<Arc<Bank>>,
+    /// The cue of each line of each conversation.
+    pub cues: Vec<Vec<Option<u32>>>,
+    /// How many ticks each takes in the language that takes longer, so that
+    /// everybody in an online quest waits for the same time.
+    pub ticks: Vec<Vec<u32>>,
+}
+
+/// Says the lines of a quest. The battle itself knows when each begins.
+#[derive(Debug, Default)]
+pub(crate) struct QuestTalker {
+    /// The conversation and the line that were said last.
+    last: Option<(usize, usize)>,
+    speaks: Option<Handle>,
+}
+
+impl QuestTalker {
+    /// The battle jumps to another moment.
+    pub fn stop(&mut self) {
+        self.last = None;
+        if let Some(line) = self.speaks.take() {
+            line.stop(0.0);
+        }
+    }
+
+    pub fn note_tick(&mut self, world: &BattleWorld, voices: &QuestVoices, player: &Player) {
+        let spoken = world.quest.as_ref().and_then(|q| q.spoken_line());
+        let now = spoken.map(|s| (s.talk, s.line));
+        if now == self.last {
+            return;
+        }
+        self.stop();
+        self.last = now;
+        let Some((spoken, bank)) = spoken.zip(voices.bank.as_ref()) else {
+            return;
+        };
+        let cue = (voices.cues.get(spoken.talk)).and_then(|talk| talk.get(spoken.line));
+        if let Some(cue) = cue.copied().flatten()
+            && spoken.ticks < u32::from(LATE)
+        {
+            self.speaks = Some(player.play(bank, cue, None, NOBODY));
+        }
+    }
+}
+
 /// Whose mouth moves with a line ([`Fighter::id`]), and which line of the
 /// fighter's lip file it follows.
 pub(crate) type Mouth = (u32, u32);
@@ -394,6 +442,51 @@ mod tests {
         assert_eq!(mixer.playing(), 0);
         let heard = starts(&mut world, &mut sound, &mut mixer, 0, 30);
         assert_eq!(heard, [16]);
+    }
+
+    #[test]
+    fn a_quest_says_each_line_once() {
+        use toki_sim::quest::{LINE_CLOSES, QuestPlan};
+
+        let cues = (0..2).map(|i| cue(i, vec![TrackStep::Play(0)]));
+        let voices = QuestVoices {
+            bank: Some(bank("QUEST", cues.collect())),
+            cues: vec![vec![Some(0), None, Some(1)]],
+            ..Default::default()
+        };
+        let say = toki_formats::quest::Script {
+            states: [(0, vec![say_first_talk()])].into(),
+        };
+        let mut world = BattleWorld::new_training_arena();
+        world.begin_quest(Arc::new(QuestPlan {
+            scripts: vec![say],
+            talks: vec![vec![100, 20, 100]],
+            ..Default::default()
+        }));
+        let (player, mut mixer) = mixer(48_000);
+        let mut sound = BattleSound::new(player);
+        sound.begin(BattleBanks {
+            quest: Some(Arc::new(voices)),
+            ..Default::default()
+        });
+        let heard = starts(&mut world, &mut sound, &mut mixer, 0, 400);
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        let between = 100 + 20 + 2 * LINE_CLOSES;
+        assert_eq!(heard[1] - heard[0], between as usize);
+    }
+
+    fn say_first_talk() -> toki_formats::quest::Event {
+        use toki_formats::quest::{Args, Command, Event};
+
+        let command = |kind, args: &[u32]| Command {
+            kind,
+            args: Args(args.to_vec()),
+        };
+        Event {
+            id: 0,
+            conditions: vec![command(1, &[])],
+            actions: vec![command(26, &[0, 100, 24])],
+        }
     }
 
     #[test]

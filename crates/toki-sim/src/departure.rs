@@ -44,7 +44,6 @@ impl Fighter {
     /// Takes it out of the battle. It stays in the list, so that everybody
     /// keeps their place in it.
     fn remove(&mut self) {
-        self.is_removed = true;
         // It would get it back up.
         self.super_soul = None;
         self.perks.gets_up = false;
@@ -52,6 +51,7 @@ impl Fighter {
         self.chara_collision = false;
         self.knock_out();
         self.change_state(MobStateId::Dead);
+        self.leave();
     }
 }
 
@@ -64,7 +64,7 @@ impl BattleWorld {
         }
         for (index, input) in inputs.iter().enumerate().take(self.fighters.len()) {
             let fighter = &self.fighters[index];
-            let Some(departure) = input.departure().filter(|_| !fighter.is_removed) else {
+            let Some(departure) = input.departure().filter(|_| !fighter.is_away()) else {
                 continue;
             };
             match departure {
@@ -116,7 +116,7 @@ mod tests {
             world.step(&inputs);
         }
         assert_eq!(world.demo.as_ref().unwrap().step(), Step::Fight);
-        assert!(world.fighters[1].is_removed && world.fighters[1].stats.ko);
+        assert!(world.fighters[1].is_away() && world.fighters[1].stats.ko);
         assert!((0..4).all(|i| !world.targets_of(i).contains(&1)));
         assert_ne!(world.fighters[2].lock_on, Some(1));
         assert!(!world.fighters[1].needs_help());
@@ -132,6 +132,6 @@ mod tests {
     fn without_the_files_for_it_no_computer_takes_over() {
         let mut world = world(&[Team::Alpha, Team::Beta]);
         world.step(&[PlayerInput::departed(Departure::Cpu)]);
-        assert!(world.fighters[0].is_removed);
+        assert!(world.fighters[0].is_away());
     }
 }

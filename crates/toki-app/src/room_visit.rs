@@ -601,7 +601,7 @@ mod tests {
         games.2 += 200;
         games.run(|games| games.iter().all(|g| g.ticks == INTRO_TICKS + 260));
         let worlds: Vec<_> = games.0.iter().flatten().map(|g| &g.world).collect();
-        assert!(worlds.iter().all(|w| w.fighters[1].is_removed));
+        assert!(worlds.iter().all(|w| w.fighters[1].is_away()));
         assert_eq!(worlds[0].checksum(), worlds[1].checksum());
         assert!(!worlds[0].is_over());
 
@@ -619,7 +619,7 @@ mod tests {
         games.2 += 100;
         games.run(|games| games[0].ticks == INTRO_TICKS + 160);
         let guest = games.0[1].as_mut().unwrap();
-        assert!(guest.world.fighters[0].is_removed);
+        assert!(guest.world.fighters[0].is_away());
         assert!(!guest.events.contains(&Event::Left));
         guest.go_back();
         assert_eq!(guest.visit.notice, Some(HOST_LEFT));
