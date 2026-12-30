@@ -1012,25 +1012,27 @@ pub fn build_character<'a>(
     // skeleton, and record each SCD part's bind-space offset from its local attachment
     // root (e.g. `b_C_Head` at origin in `hair_scd.esk`) into character bind space.
     let mut part_offsets: HashMap<String, Mat4> = HashMap::new();
-    // Parts without physics (scouters, caps) that follow one body bone whole.
-    let mut rigid_parts: HashMap<String, u32> = HashMap::new();
+    // Where the root of each attached part goes: the body bone it hangs from, and the
+    // offset for vertices that follow it.
+    let mut part_roots: HashMap<String, (u32, Mat4)> = HashMap::new();
     for part in &def.parts {
         if let Some(scd_path) = &part.scd_esk
             && let Some(bytes) = files(scd_path)
         {
             match Esk::parse(bytes) {
                 Ok(scd_esk) => {
-                    if let Some(i) =
-                        rigid_attach_bone(&scd_esk, &main_bone_by_name, part.bone.as_deref())
-                    {
+                    if let Some(&i) = part.bone.as_ref().and_then(|b| main_bone_by_name.get(b)) {
                         let root = scd_esk
                             .bones
                             .iter()
                             .position(|b| b.name == ROOT_BONE)
                             .map_or(Mat4::IDENTITY, |r| scd_esk.bind_world_matrices()[r]);
-                        part_offsets.insert(part.name.clone(), main_bind_world[i] * root.inverse());
-                        rigid_parts.insert(part.name.clone(), i as u32);
-                        continue;
+                        let offset = main_bind_world[i] * root.inverse();
+                        part_roots.insert(part.name.clone(), (i as u32, offset));
+                        // Scouters and caps share no bone with the body.
+                        if !shares_body_bone(&scd_esk, &main_bone_by_name) {
+                            continue;
+                        }
                     }
                     let offset = compute_scd_bind_offset(
                         &scd_esk,
@@ -1126,9 +1128,17 @@ pub fn build_character<'a>(
             warnings.push(format!("{}: no toon ramp", part.name));
         }
 
-        let part_offset = part_offsets
-            .get(&part.name)
-            .copied()
+        // A part follows its body bone as a whole when it shares no bone with the body,
+        // or shares some but none of its vertices use them (Android 15's shades).
+        let part_root = part_roots.get(&part.name).copied();
+        let lists = emd.submeshes().flat_map(|(_, _, sub)| &sub.triangle_lists);
+        let used_bones = lists.flat_map(|list| &list.bone_names);
+        let whole = !part_offsets.contains_key(&part.name) || only_root_bone(used_bones);
+        let rigid_root = part_root.filter(|_| whole);
+        let rigid_bone = rigid_root.map(|(bone, _)| bone);
+        let part_offset = rigid_root
+            .map(|(_, offset)| offset)
+            .or_else(|| part_offsets.get(&part.name).copied())
             .unwrap_or(Mat4::IDENTITY);
         let part_normal_mat = glam::Mat3::from_mat4(part_offset).inverse().transpose();
 
@@ -1197,7 +1207,6 @@ pub fn build_character<'a>(
             let data_def = sub.texture_defs.get(1).or(sub.texture_defs.first());
             let data_tex = texture(data_def.map_or(0, |t| t.texture_index));
 
-            let rigid_bone = rigid_parts.get(&part.name).copied();
             let fallback_bone = rigid_bone
                 .or_else(|| bone_by_name.get(&mesh.name).copied())
                 .or_else(|| bone_by_name.get(&model.name).copied())
@@ -1210,7 +1219,11 @@ pub fn build_character<'a>(
                     .bone_names
                     .iter()
                     .map(|name| {
+                        // The root of an attached part is never the body's own
+                        // (`CharaAttach::Create`).
+                        let root = part_root.filter(|_| name == ROOT_BONE);
                         rigid_bone
+                            .or(root.map(|(bone, _)| bone))
                             .or_else(|| bone_by_name.get(name).copied())
                             .unwrap_or(fallback_bone)
                     })
@@ -1409,20 +1422,17 @@ fn dyt_band_of(mat: Option<&crate::emb::EmmMaterial>) -> f32 {
     band.map_or(0.0, |p| p.as_f32())
 }
 
-/// The body bone a part follows as a whole: the one its `.bcs` entry names,
-/// when the part's own skeleton shares nothing with the body but the root.
-fn rigid_attach_bone(
-    part_esk: &Esk,
-    main_by_name: &HashMap<String, usize>,
-    bone: Option<&str>,
-) -> Option<usize> {
-    let shares_body_bone = part_esk.bones.iter().any(|b| {
+/// Whether a part's own skeleton has bones of the body other than the root.
+fn shares_body_bone(part_esk: &Esk, main_by_name: &HashMap<String, usize>) -> bool {
+    part_esk.bones.iter().any(|b| {
         b.name.starts_with("b_") && b.name != ROOT_BONE && main_by_name.contains_key(&b.name)
-    });
-    if shares_body_bone {
-        return None;
-    }
-    main_by_name.get(bone?).copied()
+    })
+}
+
+/// Whether a mesh whose vertices use these bones only follows the root of its skeleton.
+fn only_root_bone<'a>(bones: impl IntoIterator<Item = &'a String>) -> bool {
+    let mut bones = bones.into_iter().peekable();
+    bones.peek().is_some() && bones.all(|name| name == ROOT_BONE)
 }
 
 /// Computes the rigid transform mapping an SCD part's local bind space (where e.g.
@@ -1648,12 +1658,21 @@ mod tests {
             .enumerate()
             .map(|(i, n)| (n.to_string(), i))
             .collect();
-        let head = Some("b_C_Head");
         let scouter = esk(&["EXP", "b_C_Base", "scouter"]);
-        assert_eq!(rigid_attach_bone(&scouter, &body, head), Some(3));
-        assert_eq!(rigid_attach_bone(&scouter, &body, None), None);
+        assert!(!shares_body_bone(&scouter, &body));
         let cape = esk(&["EXP", "b_C_Base", "b_C_Chest", "SCD_mant_0_0"]);
-        assert_eq!(rigid_attach_bone(&cape, &body, head), None);
+        assert!(shares_body_bone(&cape, &body));
+    }
+
+    #[test]
+    fn parts_on_their_root_bone_attach_whole() {
+        let only_root = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| (*n).into()).collect();
+            only_root_bone(&names)
+        };
+        assert!(only_root(&["b_C_Base", "b_C_Base"]));
+        assert!(!only_root(&["b_C_Base", "b_C_Chest"]));
+        assert!(!only_root(&[]));
     }
 
     #[test]
