@@ -37,8 +37,14 @@ use toki_formats::collision::layer;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::costume_item::Wardrobe;
 use toki_formats::cpk::CpkToc;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::eepk::EepkFile;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::emb::Emb;
 use toki_formats::ers::ErsFile;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_formats::event_motions::{ACTIONS_PATH, CAMERAS_PATH, EventMotions, JOIN_TWO, POSES_PATH};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::hci::CharaImages;
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +79,7 @@ use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
 use toki_render::lock_cursor::LockCursorArt;
 use toki_render::menu::MenuArt;
+use toki_render::quest_hud::{TalkArt, TalkLine};
 use toki_render::scouter::{self, ScouterArt};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_render::select::SelectArt;
@@ -161,6 +168,8 @@ pub struct BattleBundle {
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
     pub demo_text_art: Option<DemoTextArt>,
+    /// What is said in the quest.
+    pub talk_art: Option<TalkArt>,
     pub menu_art: Option<MenuArt>,
     pub skill_palette_art: Option<SkillPaletteArt>,
     pub scouter_art: Option<ScouterArt>,
@@ -388,6 +397,12 @@ impl CameraFiles {
     pub fn cms_id(&self, code: &str) -> Option<u32> {
         let model = chara_model_spec(&self.chara_model, code).ok()??;
         (model.id >= 0).then_some(model.id as u32)
+    }
+
+    /// The character with this [`Self::cms_id`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn code(&self, cms_id: u32) -> Option<String> {
+        chara_model_code(&self.chara_model, cms_id as i32).ok()?
     }
 }
 
@@ -823,12 +838,7 @@ fn add_portraits(
     created: &[(u32, Created)],
     camera: Option<&CameraFiles>,
 ) {
-    let mut images = CharaImages::default();
-    for path in CharaImages::paths() {
-        if let Err(e) = cpk.read(&path).and_then(|b| Ok(images.add(&b)?)) {
-            log::warn!("{path}: {e}");
-        }
-    }
+    let images = chara_images(cpk);
     for (fighter_id, chara) in characters {
         if created.iter().any(|(id, _)| id == fighter_id) {
             continue;
@@ -848,6 +858,64 @@ fn add_portraits(
             log::warn!("{path}: {e}");
         }
     }
+}
+
+/// The box in which casts talk, with their names and pictures.
+#[cfg(not(target_arch = "wasm32"))]
+fn talk_art(
+    cpk: &Archive,
+    quest: &QuestFiles,
+    camera: &CameraFiles,
+    names: &SelectNames,
+) -> Option<TalkArt> {
+    let [ems, emb] =
+        TalkArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    let mut art = TalkArt::parse(&ems?, &emb?)
+        .inspect_err(|e| log::warn!("nobody talks in the quest: {e}"))
+        .ok()?;
+    let images = chara_images(cpk);
+    let mut pictures = HashMap::new();
+    for talk in &quest.talks {
+        let mut lines = Vec::new();
+        for speech in talk {
+            let look = (speech.speaker, speech.costume);
+            let code = camera.code(speech.speaker).unwrap_or_default();
+            let picture = *pictures.entry(look).or_insert_with(|| {
+                let path = CharaImages::texture_path(&code);
+                let picture = read_picture(cpk, &path, images.image(look.0, look.1, -1));
+                let picture = picture.inspect_err(|e| log::warn!("{path}: {e}"));
+                Some(art.add_picture(picture.ok()?))
+            });
+            lines.push(TalkLine {
+                name: names.character(&code, speech.costume),
+                text: speech.text.clone(),
+                picture,
+            });
+        }
+        art.talks.push(lines);
+    }
+    Some(art)
+}
+
+/// One picture of a `.emb`.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_picture(cpk: &Archive, path: &str, index: usize) -> Result<RgbaImage, String> {
+    let file = cpk.read(path).map_err(|e| e.to_string())?;
+    let pictures = Emb::parse(&file).map_err(|e| e.to_string())?.entries;
+    let picture = (pictures.get(index)).ok_or_else(|| format!("no picture {index}"))?;
+    decode_dds(&picture.data).map_err(|e| e.to_string())
+}
+
+/// Which picture each character has.
+#[cfg(not(target_arch = "wasm32"))]
+fn chara_images(cpk: &Archive) -> CharaImages {
+    let mut images = CharaImages::default();
+    for path in CharaImages::paths() {
+        if let Err(e) = cpk.read(&path).and_then(|b| Ok(images.add(&b)?)) {
+            log::warn!("{path}: {e}");
+        }
+    }
+    images
 }
 
 /// Computes which `.eepk` packages to load for a battle (`BTL_CMN`, `BTL_AURA`,
@@ -1134,7 +1202,10 @@ pub fn load_battle_from_cpk(
 ) -> Result<BattleBundle, String> {
     let start = std::time::Instant::now();
     let cpk = &Archive::open(cpk_path)?;
-    let quest = quest.map(|name| read_quest(cpk, name)).transpose()?;
+    let ui_cpk = &open_ui_cpk(cpk_path);
+    let ui_cpk = ui_cpk.as_ref();
+    let quest = quest.map(|name| read_quest(cpk, ui_cpk, name));
+    let quest = quest.transpose()?;
     let others = quest.iter().flat_map(|q| &q.others);
     let all: Vec<Fighter> = (fighters.iter())
         .chain(others.map(|other| &other.fighter))
@@ -1143,8 +1214,6 @@ pub fn load_battle_from_cpk(
     let (players, fighters) = (fighters.len(), &all[..]);
     let stage = quest.as_ref().map(|q| q.stage.clone());
     let code = stage.as_deref().unwrap_or(code);
-    let ui_cpk = &open_ui_cpk(cpk_path);
-    let ui_cpk = ui_cpk.as_ref();
 
     std::thread::scope(|scope| {
         // Nothing here waits for anything else.
@@ -1173,7 +1242,15 @@ pub fn load_battle_from_cpk(
             false => Wardrobe::default(),
         };
         let created = &created(fighters, &wardrobe);
-        let characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
+        let mut characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
+        if let Some(quest) = &quest {
+            let motions = event_motions([ACTIONS_PATH, POSES_PATH, CAMERAS_PATH].map(read));
+            for index in quest.joiners() {
+                if let Some((_, joiner)) = characters.get_mut(players + index) {
+                    joiner.event_motions.clone_from(&motions);
+                }
+            }
+        }
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
         let cut_in_art = joined(cut_in_art);
         let portraits = portraits(
@@ -1201,12 +1278,17 @@ pub fn load_battle_from_cpk(
             });
         }
 
+        let talk_files = quest.as_ref().zip(camera.as_ref()).zip(ui_cpk);
+        let talk_art = talk_files
+            .and_then(|((quest, camera), cpk)| talk_art(cpk, quest, camera, texts.as_ref()?));
+
         let ers = cpk.read(VFX_SPEC_PATH).ok();
         let ers = ers.and_then(|b| ErsFile::parse(&b).ok());
         let mut archives = Archives(vec![Archive::open(cpk_path)?]);
         (archives.0).extend(open_beside(cpk_path, "data0.cpk", "voices"));
         let (sounds, gauge_art, (stage, setup), vfx) = std::thread::scope(|scope| {
             let (characters, camera) = (&characters, camera.as_ref());
+            let spoken = quest.as_ref();
             let sounds = scope.spawn(move || {
                 let language = voice_language();
                 let who = sound_loader::Who {
@@ -1214,7 +1296,7 @@ pub fn load_battle_from_cpk(
                     created,
                     camera,
                 };
-                let sounds = sound_loader::load(&mut archives, code, who, language, music);
+                let sounds = sound_loader::load(&mut archives, code, who, language, music, spoken);
                 pollster::block_on(sounds)
             });
             let gauge_art = scope.spawn(move || {
@@ -1268,6 +1350,7 @@ pub fn load_battle_from_cpk(
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
             demo_text_art: joined(demo_text_art),
+            talk_art,
             menu_art: joined(menu_art),
             skill_palette_art: joined(skill_palette_art),
             scouter_art: joined(scouter_art),
@@ -1280,13 +1363,24 @@ pub fn load_battle_from_cpk(
     })
 }
 
+/// What casts do when they join.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_quest(cpk: &Archive, name: &str) -> Result<QuestFiles, String> {
+fn event_motions(files: [Result<Vec<u8>, String>; 3]) -> Option<Arc<EventMotions>> {
+    let [actions, poses, cameras] = files;
+    let motions = (|| {
+        EventMotions::parse(&actions?, &poses?, &cameras?, &JOIN_TWO).map_err(|e| e.to_string())
+    })();
+    let motions = motions.inspect_err(|e| log::warn!("nobody moves in the quest's scenes: {e}"));
+    motions.ok().map(Arc::new)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_quest(cpk: &Archive, texts: Option<&Archive>, name: &str) -> Result<QuestFiles, String> {
     let read = |path: &str| cpk.read(path).map_err(|e| format!("{path}: {e}"));
     let models = read(CHARA_MODEL_PATH)?;
     let skills = SkillList::new(read(CUSTOM_SKILL_PATH), &models);
     let chara = |code: &str| Some(chara_model_spec(&models, code).ok()??.id);
-    QuestFiles::read(cpk, name, skills.as_ref().map(|s| &s.list), chara)
+    QuestFiles::read(cpk, texts, name, skills.as_ref().map(|s| &s.list), chara)
 }
 
 /// The result of a thread, or its panic.
@@ -1851,6 +1945,7 @@ pub async fn load_battle_from_web_file(
         },
         voice_language(),
         None,
+        None,
     )
     .await;
 
@@ -1881,6 +1976,7 @@ pub async fn load_battle_from_web_file(
         lock_cursor_art: None,
         combo_counter_art: None,
         demo_text_art: None,
+        talk_art: None,
         menu_art: None,
         skill_palette_art: None,
         scouter_art: None,

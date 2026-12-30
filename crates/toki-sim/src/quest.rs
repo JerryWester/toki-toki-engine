@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_formats::event_motions;
 use toki_formats::quest::{Command, EndRule, Event, Script, cast_kind, side};
 
 use crate::checksum::{Checksum, StateHasher};
@@ -94,6 +95,10 @@ pub const TITLE_TICKS: u32 = 96;
 pub const START_TICKS: u32 = 90;
 /// Ticks of the cutscene in which two casts join.
 pub const JOIN_TICKS: u32 = 125;
+/// Ticks in which the box of a spoken line opens, and those in which it closes
+/// (`QuestMsgWin`).
+pub const LINE_OPENS: u32 = 10;
+pub const LINE_CLOSES: u32 = 10;
 /// Ticks between the end of a quest and its result.
 pub const CLOSING_TICKS: u32 = 120;
 
@@ -160,9 +165,21 @@ pub struct QuestPlan {
     pub time_limit: u32,
     /// The objects `TRESPASS_n` of the stage, where casts join.
     pub points: BTreeMap<i32, SpawnTransform>,
+    /// For each conversation, how many ticks the voice of each line takes. It
+    /// has to be the same for all players, whatever language they listen to.
+    pub talks: Vec<Vec<u32>>,
 }
 
 impl QuestPlan {
+    /// The fighters who join in a scene.
+    pub fn joiners(&self) -> Vec<usize> {
+        let states = self.scripts.iter().flat_map(|s| s.states.values());
+        let actions = states.flatten().flat_map(|event| &event.actions);
+        let joins = actions.filter(|a| a.kind == action::JOIN_TWO);
+        let casts = joins.flat_map(|a| [a.args.int(0), a.args.int(1)]);
+        casts.filter_map(|id| self.cast(id)?.1.fighter).collect()
+    }
+
     /// The conditions and actions of the scripts that do nothing yet.
     pub fn unsupported(&self) -> (Vec<i16>, Vec<i16>) {
         let events = || {
@@ -214,6 +231,17 @@ pub enum Title {
 pub struct Since<T> {
     pub what: T,
     pub ticks: u32,
+}
+
+/// A line of a conversation that is being said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpokenLine {
+    pub talk: usize,
+    pub line: usize,
+    /// Since it began.
+    pub ticks: u32,
+    /// Since its box began to close.
+    pub closes: Option<u32>,
 }
 
 /// The cutscene in which casts join.
@@ -317,6 +345,25 @@ impl Quest {
     /// The conversation that was started last.
     pub fn talk(&self) -> Option<Since<i32>> {
         self.talk
+    }
+
+    /// What is being said now.
+    pub fn spoken_line(&self) -> Option<SpokenLine> {
+        let Since { what, mut ticks } = self.talk?;
+        let talk = usize::try_from(what).ok()?;
+        for (line, voice) in self.plan.talks.get(talk)?.iter().enumerate() {
+            let open = (*voice).max(LINE_OPENS);
+            if ticks < open + LINE_CLOSES {
+                return Some(SpokenLine {
+                    talk,
+                    line,
+                    ticks,
+                    closes: ticks.checked_sub(open),
+                });
+            }
+            ticks -= open + LINE_CLOSES;
+        }
+        None
     }
 
     pub fn scene(&self) -> Option<Since<JoinScene>> {
@@ -584,7 +631,12 @@ impl BattleWorld {
     ) -> bool {
         if ticks == 0 {
             let fighters = casts.map(|id| quest.plan.cast(id)?.1.fighter);
-            self.place_at(&quest.plan, fighters, point);
+            self.place_at(&quest.plan, fighters, point, 0.0);
+            for (fighter, action) in fighters.into_iter().zip(event_motions::JOIN_TWO) {
+                if let Some(fighter) = fighter.and_then(|i| self.fighters.get_mut(i)) {
+                    fighter.perform(action);
+                }
+            }
             quest.scene = Some(Since {
                 what: JoinScene { fighters, point },
                 ticks,
@@ -598,24 +650,24 @@ impl BattleWorld {
             scene.ticks = ticks;
         }
         let is_over = ticks >= JOIN_TICKS;
-        if is_over {
-            quest.scene = None;
+        if is_over && let Some(scene) = quest.scene.take() {
+            /// How far two casts stand from the point.
+            const APART: f32 = 1.0;
+            self.place_at(&quest.plan, scene.what.fighters, point, APART);
         }
         is_over
     }
 
     /// Puts casts beside each other at a point of the stage, or in its middle
     /// if it has none.
-    fn place_at(&mut self, plan: &QuestPlan, fighters: [Option<usize>; 2], point: i32) {
-        /// How far two casts stand from the point.
-        const APART: f32 = 1.0;
+    fn place_at(&mut self, plan: &QuestPlan, fighters: [Option<usize>; 2], point: i32, apart: f32) {
         let point = plan.points.get(&point).copied().unwrap_or(SpawnTransform {
             position: Vec3::ZERO,
             forward: Vec3::Z,
         });
         let facing = point.forward.normalize_or(Vec3::Z);
         let across = Vec3::new(facing.z, 0.0, -facing.x);
-        for (fighter, side) in fighters.into_iter().zip([-APART, APART]) {
+        for (fighter, side) in fighters.into_iter().zip([-apart, apart]) {
             let Some(fighter) = fighter.and_then(|i| self.fighters.get_mut(i)) else {
                 continue;
             };
@@ -895,6 +947,7 @@ mod tests {
             lose: vec![rule(0), rule(1)],
             time_limit: 60 * 60,
             points: BTreeMap::from([(4, point)]),
+            talks: vec![vec![100, 50], vec![5]],
         }
     }
 
@@ -990,6 +1043,19 @@ mod tests {
         until(&mut world, |w| quest(w).is_over());
         let outcome = quest(&world).outcome().unwrap().what;
         assert_eq!(outcome, Outcome::UltimateFinish);
+    }
+
+    #[test]
+    fn lines_are_said_one_after_the_other() {
+        let mut world = world();
+        until(&mut world, |w| quest(w).spoken_line().is_some());
+        let line = quest(&world).spoken_line().unwrap();
+        assert_eq!((line.talk, line.line, line.closes), (0, 0, None));
+        let first = until(&mut world, |w| {
+            quest(w).spoken_line().is_some_and(|l| l.line == 1)
+        });
+        assert!(first.abs_diff(100 + LINE_CLOSES) <= 1, "{first}");
+        until(&mut world, |w| quest(w).spoken_line().is_none());
     }
 
     #[test]

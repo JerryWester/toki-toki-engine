@@ -12,6 +12,7 @@ use toki_formats::ems::{Ems, Pose, Sprite, sort_sprites};
 use toki_sim::BattleWorld;
 
 use crate::hud;
+use crate::quest_hud::{self, ClockNodes};
 
 /// From the middle of the lock-on cursor, in pixels of the game's layout.
 const OFFSET: Vec2 = Vec2::new(50.0, -50.0);
@@ -40,6 +41,8 @@ pub struct ComboCounterArt {
     ones: usize,
     tens: usize,
     many: usize,
+    /// The clock of quests, which is in the same files.
+    clock: Option<ClockNodes>,
 }
 
 impl ComboCounterArt {
@@ -74,6 +77,7 @@ impl ComboCounterArt {
             ones: find("HITS_1")?,
             tens: find("HITS_10")?,
             many: find("HITS_Z")?,
+            clock: ClockNodes::find(&ems),
             ems,
             textures,
         })
@@ -158,6 +162,13 @@ impl ComboCounter {
         for _ in 0..ticks {
             self.step();
         }
+    }
+
+    /// The clock of a quest, if this is one and the art has it.
+    pub fn clock(&self, world: &BattleWorld, size: (u32, u32)) -> Option<Vec<Sprite>> {
+        let (quest, nodes) = (world.quest.as_ref()?, self.art.clock?);
+        let ems = &self.art.ems;
+        Some(quest_hud::clock(quest, ems, nodes, &self.sizes, size))
     }
 
     /// `HudSub_02::SetCount`.

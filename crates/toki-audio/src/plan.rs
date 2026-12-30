@@ -11,7 +11,7 @@ use toki_formats::sound_files::{self as files, VoiceLanguage};
 
 use crate::bank::Bank;
 use crate::mob_sound::{CommonBanks, FighterBanks};
-use crate::talk::Talks;
+use crate::talk::{QuestVoices, Talks};
 
 /// Who fights.
 #[derive(Debug, Clone)]
@@ -65,6 +65,7 @@ pub struct BattleBanks {
     pub select_voices: Option<Arc<Bank>>,
     /// What the fighters say to each other before and after the fight.
     pub talks: Option<Arc<Talks>>,
+    pub quest: Option<Arc<QuestVoices>>,
     pub fighters: HashMap<u32, FighterBanks>,
     /// Those of the other characters that fighters turn into, by the stage of
     /// the awoken skill.
@@ -168,6 +169,7 @@ impl SoundPlan {
             voice_sample: None,
             select_voices: None,
             talks: None,
+            quest: None,
             fighters: (self.fighters.iter())
                 .filter(|f| f.form.is_none())
                 .map(|f| (f.id, banks_of(f)))

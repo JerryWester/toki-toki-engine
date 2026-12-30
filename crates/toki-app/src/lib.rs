@@ -673,7 +673,12 @@ impl App {
         // Online the machines agree on another one.
         self.world.reseed(new_seed());
         if let Some(quest) = &bundle.quest {
-            quest.begin(&mut self.world, &bundle.stage, bundle.player_count());
+            quest.begin(
+                &mut self.world,
+                &bundle.stage,
+                bundle.player_count(),
+                bundle.sounds.quest.as_deref(),
+            );
         } else if self.owns_battle() && !self.is_training {
             begin_match(&mut self.world, |index| index != self.local_player);
         }
@@ -2353,6 +2358,12 @@ fn bac_set(chara: &CharaAsset, files: FighterFiles) -> BacSet {
         |ean: &Option<toki_formats::ean::Ean>| ean.as_ref().map(toki_sim::CameraBank::from_ean);
     bac.cmn_cameras = cameras(&chara.cmn_cam_ean);
     bac.chara_cameras = cameras(&chara.cam_ean);
+    if let Some(event) = &chara.event_motions {
+        use toki_sim::mob_action::{AnimBank, slot};
+        bac.slots[slot::EVENT] = Some(event.actions.clone());
+        bac.event_anims = Some(AnimBank::from_ean(&event.poses, bac.rig.as_ref()));
+        bac.event_cameras = Some(toki_sim::CameraBank::from_ean(&event.cameras));
+    }
     bac.cmn_bdm = chara.cmn_bdm.clone();
     bac.chara_bdm = chara.bdm.clone();
     if bac.chara_bdm.is_none() {
@@ -2589,6 +2600,7 @@ fn upload_bundle(renderer: &mut Renderer, bundle: &BattleBundle, clock: LoadingC
     if let Some(art) = &bundle.demo_text_art {
         renderer.set_demo_text_art(art.clone());
     }
+    renderer.set_talk_art(bundle.talk_art.clone());
     if let Some(art) = &bundle.menu_art {
         renderer.set_menu_art(art);
     }

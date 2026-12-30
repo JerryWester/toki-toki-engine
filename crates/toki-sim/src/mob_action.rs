@@ -40,6 +40,7 @@ use toki_formats::bdm::BdmFile;
 use toki_formats::bsa::BsaFile;
 use toki_formats::ean::{Ean, EanNode, KeyframeTrack};
 use toki_formats::esk::BoneTransform;
+use toki_formats::event_motions;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{AwokenNames, SkillAsset, SkillChanges, Transformation};
 
@@ -63,6 +64,8 @@ pub mod slot {
     /// `CMN.bac`.
     pub const CMN: usize = 1;
     pub const CHARA2: usize = 2;
+    /// `CMN_M_QEA.bac`, for the scenes of quests.
+    pub const EVENT: usize = 3;
     /// First of the nine equipped skill BACs (5..=13).
     pub const SKILL0: usize = 5;
     pub const KI_BLAST: usize = SKILL0 + 7;
@@ -114,9 +117,24 @@ const DEFAULT_BLEND_TIME: f32 = 0.2;
 pub const SLOT_COUNT: usize = 15;
 
 /// `g_14157f988[15]` as `InitBacSlotTable` (0x1400ed6a0) fills it outside
-/// the alternate battle mode: action id base per BAC slot.
+/// the alternate battle mode: action id base per BAC slot. The one of
+/// [`slot::EVENT`] is from that mode, which quests use.
 pub const SLOT_BASE_IDS: [i32; SLOT_COUNT] = [
-    0, 1000, 1100, 0, 0, 1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2400,
+    0,
+    1000,
+    1100,
+    event_motions::FIRST_ACTION,
+    0,
+    1500,
+    1600,
+    1700,
+    1800,
+    1900,
+    2000,
+    2100,
+    2200,
+    2300,
+    2400,
 ];
 
 /// What the sim keeps of one EAN clip: its length, the `b_C_Base`
@@ -331,6 +349,9 @@ pub struct BacSet {
     pub cmn_cameras: Option<CameraBank>,
     /// The character's `.cam.ean` (kind 4, `Mob +0x548`).
     pub chara_cameras: Option<CameraBank>,
+    /// The animations (EAN type 2) and cameras (kind 9) of [`slot::EVENT`].
+    pub event_anims: Option<AnimBank>,
+    pub event_cameras: Option<CameraBank>,
     /// `CMN.bdm` (`Mob +0x4f0`).
     pub cmn_bdm: Option<BdmFile>,
     /// The character's `_PLAYER.bdm` (`Mob +0x4f8`).
@@ -382,6 +403,8 @@ impl Default for BacSet {
             rig: None,
             cmn_cameras: None,
             chara_cameras: None,
+            event_anims: None,
+            event_cameras: None,
             cmn_bdm: None,
             chara_bdm: None,
             skill_bdm: Default::default(),
@@ -563,12 +586,14 @@ impl BacSet {
         }
     }
 
-    /// `ResolveEanBank` for the banks the sim loads: type 0 is `CMN.ean`,
+    /// `ResolveEanBank` for the banks the sim loads: type 0 is `CMN.ean`, type
+    /// 2 is for the scenes of quests,
     /// type 5 the character's, and 12 to 20 are the skills'. Tails and faces
     /// have [`Self::layer_anims`]. [`own_bank`] makes type -2 one of these.
     pub fn anim_bank(&self, ean_type: i16) -> Option<&AnimBank> {
         match ean_type {
             0 => self.cmn_anims.as_ref(),
+            event_motions::POSES_TYPE => self.event_anims.as_ref(),
             5 => self.chara_anims.as_ref(),
             _ => {
                 let index = skill_bank_slot(ean_type)?;
@@ -577,12 +602,13 @@ impl BacSet {
         }
     }
 
-    /// `Mob::GetSequencer` (0x1400c8460) for the banks that are loaded; those
-    /// of kinds 9 and 16 are not. Kind 5 is the camera of the skill in use.
+    /// `Mob::GetSequencer` (0x1400c8460) for the banks that are loaded; that
+    /// of kind 16 is not. Kind 5 is the camera of the skill in use.
     pub fn camera_bank(&self, kind: u16, skill_slot: i32) -> Option<&CameraBank> {
         match kind {
             3 => self.cmn_cameras.as_ref(),
             4 => self.chara_cameras.as_ref(),
+            event_motions::CAMERA_KIND => self.event_cameras.as_ref(),
             5 => self
                 .skill_cameras
                 .get(usize::try_from(skill_slot).ok()?)?

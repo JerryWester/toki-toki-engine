@@ -396,9 +396,14 @@ impl Fighter {
 
     /// Strikes the pose before the fight.
     fn enter_stage(&mut self) {
-        if self.mob_action.has_action(ENTRANCE) {
+        self.perform(ENTRANCE);
+    }
+
+    /// Does something by itself, if it can.
+    pub(crate) fn perform(&mut self, action: i32) {
+        if self.mob_action.has_action(action) {
             self.change_state(MobStateId::Skill);
-            self.start_action(ENTRANCE);
+            self.start_action(action);
         }
     }
 

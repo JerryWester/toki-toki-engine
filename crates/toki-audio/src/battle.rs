@@ -21,7 +21,7 @@ use crate::lips::MouthMix;
 use crate::mixer::{Handle, Listener, MenuCue, Player, category};
 use crate::mob_sound::{MobSound, RELEASE, Scene, kind};
 use crate::plan::BattleBanks;
-use crate::talk::Talker;
+use crate::talk::{QuestTalker, Talker};
 
 /// Cues of the battle bank that the engine's code asks for (`MobShareState*`).
 mod cue {
@@ -163,6 +163,7 @@ pub struct BattleSound {
     hits: VecDeque<(u64, u32, usize)>,
     shots: VecDeque<(u64, ShotSound)>,
     talker: Talker,
+    quest_talker: QuestTalker,
     random: u32,
 }
 
@@ -179,6 +180,7 @@ impl BattleSound {
             hits: VecDeque::new(),
             shots: VecDeque::new(),
             talker: Talker::default(),
+            quest_talker: QuestTalker::default(),
             random: 0x2545_f491,
         }
     }
@@ -219,6 +221,7 @@ impl BattleSound {
         self.hits.clear();
         self.shots.clear();
         self.talker.stop();
+        self.quest_talker.stop();
         self.last_tick = None;
         self.locks = None;
     }
@@ -328,6 +331,9 @@ impl BattleSound {
         self.note_locks(world, listener);
         if world.demo.as_ref().is_some_and(|d| d.clears_the_stage()) {
             self.fighters.values().for_each(Watched::silence);
+        }
+        if let Some(voices) = &self.banks.quest {
+            (self.quest_talker).note_tick(world, voices, &self.player);
         }
         let mouths = (self.talker).note_tick(world, listener, &self.banks, &self.player);
         for (id, line) in mouths {

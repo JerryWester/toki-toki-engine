@@ -308,17 +308,11 @@ impl GaugeArt {
     /// The game multiplies the picture's alpha with the shape while it draws
     /// (`CARROT_T2_MUV_C_PT_SRT`). Both have the same size, so doing it
     /// beforehand looks the same.
-    pub fn set_portrait(&mut self, fighter: u32, form: Option<i16>, mut image: RgbaImage) {
+    pub fn set_portrait(&mut self, fighter: u32, form: Option<i16>, image: RgbaImage) {
         let Some(mask) = self.textures.get(PORTRAIT_MASK) else {
             return;
         };
-        image.mips.truncate(1);
-        let (pixels, _) = image.mips[0].as_chunks_mut::<4>();
-        for (i, pixel) in pixels.iter_mut().enumerate() {
-            let place = (i as u32 % image.width, i as u32 / image.width);
-            let shape = shape_at(mask, place, (image.width, image.height));
-            pixel[3] = (f32::from(pixel[3]) * shape / 255.0).round() as u8;
-        }
+        let image = cut_out(image, mask);
         self.portraits.insert((fighter, form), self.textures.len());
         self.textures.push(image);
     }
@@ -357,6 +351,18 @@ impl GaugeArt {
     pub fn texture_sizes(&self) -> Vec<[u32; 2]> {
         self.textures.iter().map(|t| [t.width, t.height]).collect()
     }
+}
+
+/// A picture in the shape that the red of `mask` gives it.
+pub(crate) fn cut_out(mut image: RgbaImage, mask: &RgbaImage) -> RgbaImage {
+    image.mips.truncate(1);
+    let (pixels, _) = image.mips[0].as_chunks_mut::<4>();
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let place = (i as u32 % image.width, i as u32 / image.width);
+        let shape = shape_at(mask, place, (image.width, image.height));
+        pixel[3] = (f32::from(pixel[3]) * shape / 255.0).round() as u8;
+    }
+    image
 }
 
 /// The mask at a pixel of a picture of `size` pixels, which can be larger.

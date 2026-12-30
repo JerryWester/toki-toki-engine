@@ -23,6 +23,8 @@ pub mod kind {
     pub const SHAKE_STRONG: u16 = 2;
     /// Recorded camera from `CMN.cam.ean`.
     pub const MOTION_CMN: u16 = 3;
+    /// Of the scenes in a quest.
+    pub const MOTION_EVENT: u16 = toki_formats::event_motions::CAMERA_KIND;
     /// Recorded camera from the character's file.
     pub const MOTION_CHARA: u16 = 4;
     /// Recorded camera from the skill's file.

@@ -42,6 +42,7 @@ pub mod emz;
 pub mod ers;
 pub mod esk;
 pub mod etr;
+pub mod event_motions;
 pub mod event_voice;
 pub mod excac;
 pub mod fmp;

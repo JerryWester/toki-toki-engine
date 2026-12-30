@@ -32,6 +32,24 @@ pub fn file_path(kind: &str, quest: &str, file: &str, extension: &str) -> String
     format!("data/quest/{kind}/{quest}/{file}.{extension}")
 }
 
+/// What the files with the texts and voices of an episode are named after. The
+/// names are from `QuestFiles.cpp` in the decomp.
+pub fn episode_name(episode: i32) -> String {
+    const FIRST_DLC: i32 = 19;
+    match episode {
+        0 => "athor".to_owned(),
+        99 => "cep99".to_owned(),
+        FIRST_DLC.. => format!("cep{:02}", episode - FIRST_DLC),
+        _ => format!("ep{episode:02}"),
+    }
+}
+
+/// The texts of an episode's quests in English, and which cue each has. Both
+/// are in `data1.cpk`.
+pub fn text_paths(episode: i32) -> [String; 2] {
+    ["en", "voice"].map(|part| format!("data/msg/qe_{}_{part}.msg", episode_name(episode)))
+}
+
 /// The start of each entry of a table whose count and offset are at `header`.
 fn table(d: &[u8], header: usize, size: usize) -> Result<impl Iterator<Item = usize> + use<>> {
     let (count, start) = (u32_at(d, header)? as usize, u32_at(d, header + 4)? as usize);

@@ -20,11 +20,11 @@ use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
+use toki_sim::quest::Presence;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
 };
-use toki_sim::quest::Presence;
 use winit::keyboard::KeyCode;
 
 use crate::catalog::Catalog;
@@ -692,7 +692,7 @@ fn log_quest(world: &BattleWorld, last: &mut String) {
     let now = format!(
         "title {:?}, conversation {:?}, scene {:?}, end {:?}, HUD {}, controls {}, {}",
         quest.title().map(|t| t.what),
-        quest.talk().map(|t| t.what),
+        quest.spoken_line().map(|s| (s.talk, s.line)),
         quest.scene().map(|s| s.what.point),
         quest.outcome().map(|o| o.what),
         quest.shows_hud(),
@@ -700,7 +700,11 @@ fn log_quest(world: &BattleWorld, last: &mut String) {
         here.collect::<Vec<_>>().join(" "),
     );
     if now != *last {
-        log::info!("tick {}, {:.1} s left: {now}", world.tick, quest.seconds_left());
+        log::info!(
+            "tick {}, {:.1} s left: {now}",
+            world.tick,
+            quest.seconds_left()
+        );
         *last = now;
     }
 }
@@ -834,7 +838,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         world.begin_demo(Ending::Full);
     }
     if let Some(quest) = &bundle.quest {
-        quest.begin(&mut world, &bundle.stage, bundle.player_count());
+        let voices = bundle.sounds.quest.as_deref();
+        quest.begin(&mut world, &bundle.stage, bundle.player_count(), voices);
         // The players can be the computer's too.
         for index in (0..bundle.player_count()).rev().take(o.cpus) {
             world.set_ai(index, Some(crate::OPPONENT));

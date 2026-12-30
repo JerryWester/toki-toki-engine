@@ -868,6 +868,8 @@ pub struct CharaAsset {
     /// Parsed `{code}.cam.ean` and `CMN.cam.ean` (cameras of moves).
     pub cam_ean: Option<Ean>,
     pub cmn_cam_ean: Option<Ean>,
+    /// What it does in the scenes of a quest.
+    pub event_motions: Option<std::sync::Arc<crate::event_motions::EventMotions>>,
     /// The parsed `.bai`.
     pub bai: Option<crate::ai::AiRules>,
     /// The skills of the costume, by slot.
@@ -1393,6 +1395,7 @@ pub fn build_character<'a>(
         cmn_shot_bdm,
         cam_ean,
         cmn_cam_ean,
+        event_motions: None,
         bai,
         skills: Default::default(),
         draws,

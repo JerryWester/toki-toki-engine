@@ -7,11 +7,14 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use toki_audio::talk::QuestVoices;
 use toki_formats::chara_stats::{CharaStats, FIGHTER_LEVEL};
 #[cfg(not(target_arch = "wasm32"))]
+use toki_formats::msg::MsgFile;
+#[cfg(not(target_arch = "wasm32"))]
 use toki_formats::quest::{
-    Cast, PARALLEL, Place, QUEST_LEVEL_PARAM_PATH, QuestRecord, QuestTable, Script, file_path,
-    parse_casts, parse_places, table_path,
+    Cast, PARALLEL, Place, QUEST_LEVEL_PARAM_PATH, QuestRecord, QuestTable, Script, TalkLine,
+    Talks, file_path, parse_casts, parse_places, table_path, text_paths,
 };
 use toki_formats::quest::{QuestStats, cast_kind, side};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +27,8 @@ use crate::OPPONENT;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive::Archive;
 use crate::select::Fighter;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::select::plain_text;
 use crate::stage_loader::CameraFiles;
 
 /// The character that a mentor's visit stands for. No mentor comes here.
@@ -41,6 +46,17 @@ pub struct QuestFighter {
     pub stats: QuestStats,
 }
 
+/// Somebody says something in a quest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Speech {
+    /// The number of the character, and which costume its picture shows.
+    pub speaker: u32,
+    pub costume: u32,
+    pub text: String,
+    /// The name of the voice's cue.
+    pub cue: Option<String>,
+}
+
 /// A quest as it is in the files.
 #[derive(Debug, Clone)]
 pub struct QuestFiles {
@@ -55,6 +71,9 @@ pub struct QuestFiles {
     plan: QuestPlan,
     /// [`QUEST_LEVEL_PARAM_PATH`]
     levels: Vec<u8>,
+    pub episode: i32,
+    /// The conversations, by number.
+    pub talks: Vec<Vec<Speech>>,
     /// Points for each rank from D to Z.
     pub ranks: [i16; 6],
 }
@@ -62,9 +81,11 @@ pub struct QuestFiles {
 #[cfg(not(target_arch = "wasm32"))]
 impl QuestFiles {
     /// Reads a quest by a name such as `TMQ_0101`. `skills` says which blast a
-    /// character has by itself, and `chara` finds its number.
+    /// character has by itself, and `chara` finds its number. The texts are in
+    /// another archive.
     pub fn read(
         cpk: &Archive,
+        texts: Option<&Archive>,
         name: &str,
         skills: Option<&CustomSkillFile>,
         chara: impl Fn(&str) -> Option<i32>,
@@ -103,6 +124,19 @@ impl QuestFiles {
                 starts.push(place);
             }
         }
+        let talks = Talks::parse(&file(&quest.name, "qbt")?).map_err(failed)?;
+        // A line whose costume is not given wears what its cast wears.
+        let costume = |line: &TalkLine| {
+            let of_cast = || {
+                let characters = casts
+                    .iter()
+                    .filter_map(|c| table.characters.get(&c.character));
+                let mut known = characters.filter(|c| chara(&c.code) == Some(line.speaker.into()));
+                known.next().map(|c| c.costume)
+            };
+            let given = Some(i32::from(line.costume)).filter(|c| *c >= 0);
+            given.or_else(of_cast).and_then(|c| u32::try_from(c).ok())
+        };
         let players = casts.iter().filter(|c| c.kind == cast_kind::PLAYER);
         let stage = toki_formats::stage_list::stage_code(quest.stage)
             .ok_or_else(|| format!("{name}: no stage {}", quest.stage))?;
@@ -120,9 +154,41 @@ impl QuestFiles {
                 ..Default::default()
             },
             levels: read(QUEST_LEVEL_PARAM_PATH.to_owned())?,
+            episode: quest.episode,
+            talks: read_talks(&talks, quest.episode, texts, costume),
             ranks: quest.ranks,
         })
     }
+}
+
+/// Finds the texts and the voices of the lines.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_talks(
+    talks: &Talks,
+    episode: i32,
+    archive: Option<&Archive>,
+    costume: impl Fn(&TalkLine) -> Option<u32>,
+) -> Vec<Vec<Speech>> {
+    let [texts, cues] = text_paths(episode).map(|path| {
+        let file = archive?.read(&path).map_err(|e| e.to_string());
+        file.and_then(|file| MsgFile::parse(&file).map_err(|e| e.to_string()))
+            .inspect_err(|e| log::warn!("{path}: {e}"))
+            .ok()
+    });
+    let speech = |line: &TalkLine| {
+        let name = line.text.as_deref();
+        let find = |file: &Option<MsgFile>| file.as_ref()?.get(name?).map(plain_text);
+        Speech {
+            speaker: u32::try_from(line.speaker).unwrap_or(0),
+            costume: costume(line).unwrap_or(0),
+            text: find(&texts).unwrap_or_default(),
+            cue: find(&cues).filter(|cue| !cue.is_empty()),
+        }
+    };
+    let talks = talks.normal.iter();
+    talks
+        .map(|talk| talk.iter().map(speech).collect())
+        .collect()
 }
 
 /// The fighter that stands for a cast, if it is not a player or left out.
@@ -181,6 +247,12 @@ impl QuestFiles {
         players.chain(self.others.iter().map(|o| o.team)).collect()
     }
 
+    /// The places of those who join in a scene, without the players.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn joiners(&self) -> Vec<usize> {
+        self.plan.joiners()
+    }
+
     /// What the enemy with this place among all fighters begins with. `None`
     /// for players.
     pub fn stats(&self, index: usize, players: usize, camera: &CameraFiles) -> Option<CharaStats> {
@@ -193,7 +265,15 @@ impl QuestFiles {
 
     /// Puts everybody in place and starts the scripts. The first `players`
     /// fighters are those of players.
-    pub fn begin(&self, world: &mut BattleWorld, stage: &StageAsset, players: usize) {
+    ///
+    /// `voices` tells how long each line takes.
+    pub fn begin(
+        &self,
+        world: &mut BattleWorld,
+        stage: &StageAsset,
+        players: usize,
+        voices: Option<&QuestVoices>,
+    ) {
         let find = |name: &str| {
             let found = stage.markers.get(name)?;
             Some(SpawnTransform {
@@ -213,6 +293,7 @@ impl QuestFiles {
         });
         let plan = QuestPlan {
             casts: casts.collect(),
+            talks: voices.map(|v| v.ticks.clone()).unwrap_or_default(),
             points: JOIN_POINTS
                 .filter_map(|i| Some((i, find(&format!("TRESPASS_{i}"))?)))
                 .collect(),

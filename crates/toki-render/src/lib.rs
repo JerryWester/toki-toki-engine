@@ -31,6 +31,7 @@ pub mod options;
 mod portrait;
 pub mod post;
 mod preview;
+pub mod quest_hud;
 pub mod reflection;
 pub mod scene_depth;
 pub mod scouter;
@@ -83,6 +84,7 @@ use crate::low_rez::{LowRezPass, SubScene};
 use crate::menu::{MenuArt, MenuPass, Page, PlacedHint};
 use crate::post::{PostPass, SCENE_FORMAT};
 use crate::preview::Preview;
+use crate::quest_hud::TalkArt;
 use crate::reflection::{MirrorImage, ReflectionMap};
 use crate::scene_depth::SceneDepth;
 use crate::scouter::{ScouterArt, ScouterHud};
@@ -166,6 +168,8 @@ pub struct Renderer {
     combo_counter: Option<(ComboCounter, SpritePass)>,
     cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
+    /// What casts say in a quest, with the sizes of the textures.
+    talk: Option<(TalkArt, Vec<[u32; 2]>, SpritePass)>,
     /// The white over the picture of the battle's end.
     white: SpritePass,
     skill_palette: Option<(SkillPalette, SpritePass)>,
@@ -471,6 +475,7 @@ impl Renderer {
             combo_counter: None,
             cut_ins: None,
             demo_text: None,
+            talk: None,
             white,
             skill_palette: None,
             pad_buttons: None,
@@ -651,6 +656,15 @@ impl Renderer {
     pub fn set_demo_text_art(&mut self, art: DemoTextArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
         self.demo_text = Some((art, pass));
+    }
+
+    /// Shows what is said in a quest, until the next battle.
+    pub fn set_talk_art(&mut self, art: Option<TalkArt>) {
+        self.talk = art.map(|art| {
+            let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+            let sizes = art.textures.iter().map(|t| [t.width, t.height]).collect();
+            (art, sizes, pass)
+        });
     }
 
     /// What the player at this screen has the functions on, for the button
@@ -1429,6 +1443,7 @@ impl Renderer {
             if through_scouter {
                 self.hud_edge.merge(&self.device, &mut encoder, &gamma_view);
             }
+            let has_clock = self.combo_counter.is_some();
             // The sprites from the back to the front.
             let mut layers: Vec<(&mut SpritePass, Layer)> = Vec::new();
             // The first layer of the game's HUD, below the bars.
@@ -1437,9 +1452,11 @@ impl Renderer {
                 layers.push((pass, cursor.sprites(size).into()));
                 if let Some((counter, pass)) = &mut self.combo_counter {
                     counter.update(world, player);
+                    let mut sprites = counter.clock(world, size).unwrap_or_default();
                     if let Some(place) = cursor.place() {
-                        layers.push((pass, counter.sprites(place, size).into()));
+                        sprites.extend(counter.sprites(place, size));
                     }
+                    layers.push((pass, sprites.into()));
                 }
             }
             let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {
@@ -1464,6 +1481,11 @@ impl Renderer {
                 let fighter = world.fighters.get(player);
                 let own = self.pad_buttons.as_ref();
                 text.extend(fighter.and_then(|f| hud::skill_menu(f, own)));
+            }
+            if let Some(quest) = &world.quest
+                && !has_clock
+            {
+                text.push(quest_hud::clock_text(quest));
             }
             // The scouter's readings take the place of all that but the
             // cut-ins, which still keeps up with the battle.
@@ -1492,6 +1514,13 @@ impl Renderer {
                 layers.push((pass, demo_text::sprites(art, world, player, size).into()));
             } else {
                 text.extend(demo_text::text(world, player));
+            }
+            // Casts also talk in cutscenes.
+            let spoken = world.quest.as_ref().and_then(|q| q.spoken_line());
+            if let (Some((art, sizes, pass)), Some(spoken)) = (&mut self.talk, spoken) {
+                layers.push((pass, art.sprites(&spoken, sizes, size).into()));
+                let width = |line: &str, letters: f32| self.hud.text_width(line, letters, size);
+                text.extend(art.text(&spoken, width));
             }
             for (pass, layer) in layers {
                 let (device, queue) = (&self.device, &self.queue);
