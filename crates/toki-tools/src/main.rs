@@ -1,7 +1,8 @@
 //! `toki-cpk` — read-only CPK inspector.
 //!
-//! Reads `orig/data.cpk` in place and prints metadata to stdout. It deliberately
-//! has **no** extract/write command so game data never leaves `orig/`.
+//! Reads the user's `data.cpk` in place, from the folder where the game finds it
+//! ([`toki_formats::game_files`]), and prints metadata to stdout. It deliberately
+//! has **no** extract/write command so game data never leaves that folder.
 //!
 //! ```text
 //! toki-cpk info
@@ -71,6 +72,7 @@ use toki_formats::eepk::{EepkEffect, EepkFile, PoolKind, SpawnEntry};
 use toki_formats::emb::{Emb, Emm};
 use toki_formats::emo::EmoFile;
 use toki_formats::ems::{Ems, Pose};
+use toki_formats::game_files;
 use toki_formats::msg::MsgFile;
 use toki_formats::power_up::PowerUps;
 use toki_formats::skill::{
@@ -82,11 +84,13 @@ use toki_formats::super_soul::SuperSoul;
 use toki_sim::super_soul::supports;
 use toki_sim::{BacSet, BcmSet, Body, FormChara};
 
-const DEFAULT_CPK: &str = "orig/data.cpk";
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cpk_path = std::env::var("TOKI_CPK").unwrap_or_else(|_| DEFAULT_CPK.to_owned());
+    let cpk_path = game_files::data_cpk().ok_or_else(game_files::not_found)?;
+    let cpk_path = cpk_path
+        .into_os_string()
+        .into_string()
+        .map_err(|path| format!("not valid Unicode: {}", path.display()))?;
     let mut cpk = CpkReader::open(BufReader::new(File::open(&cpk_path)?))?;
 
     match args.first().map(String::as_str) {
