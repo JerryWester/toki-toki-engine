@@ -20,7 +20,7 @@ pub const RANGE: f32 = 50.0;
 const FORGET_TICKS: u8 = 60;
 
 /// How near an ally has to be to help, squared (`.lcp` `+0xf4`).
-const HELP_RANGE_SQUARED: f32 = 5.0;
+pub(crate) const HELP_RANGE_SQUARED: f32 = 5.0;
 
 /// What a fighter remembers of its target.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -254,8 +254,22 @@ impl BattleWorld {
 
     /// Fills the gauge of each fighter that is out, for every ally that stands
     /// over it and aims at it (0x1400eb3b0).
+    /// A Flash Revive fills it at once (`Mob::Revive`, 0x1400d4a20).
     pub(crate) fn help_up(&mut self) {
-        if !self.is_fighting() {
+        let is_fighting = self.is_fighting();
+        for helper in 0..self.fighters.len() {
+            let revives = std::mem::take(&mut self.fighters[helper].revives_target);
+            if revives
+                && is_fighting
+                && let Some(fallen) = self.lock_target_of(helper)
+                && self.is_ally(helper, fallen)
+                && self.fighters[fallen].needs_help()
+            {
+                let stats = &mut self.fighters[fallen].stats;
+                stats.revival = stats.revive_energy;
+            }
+        }
+        if !is_fighting {
             return;
         }
         for fallen in 0..self.fighters.len() {
@@ -284,10 +298,15 @@ impl BattleWorld {
 mod tests {
     use super::*;
     use crate::checksum::checksum_of;
+    use crate::command::BcmSet;
     use crate::input::buttons;
+    use crate::mob_action::slot;
+    use crate::mob_state::{LIGHT_ATTACK, cmn};
+    use crate::scenario::{BcmSpec, build_bcm, demo_bac_set};
     use crate::{PadLayout, Team};
     use glam::Vec3;
     use std::sync::Arc;
+    use toki_formats::bac::{BacFunction, BacItemHeader, BacTypeItems};
 
     /// Own side: 0 at the origin, 1 beside it. Opponents: 2 near, 3 farther.
     fn two_on_two() -> BattleWorld {
@@ -426,6 +445,127 @@ mod tests {
         let share = world.fighters[1].health / world.fighters[1].max_health;
         assert!((0.29..=0.31).contains(&share), "{share}");
         assert_eq!(world.fighters[0].lock_on, None);
+    }
+
+    /// The made-up moves, with the parts of the real Flash Revive that matter.
+    fn with_flash_revive(mut world: BattleWorld) -> BattleWorld {
+        let mut set = demo_bac_set();
+        let entries = &mut set.slots[slot::CMN].as_mut().unwrap().entries;
+        let filler = entries[0].clone();
+        entries.resize(cmn::FLASH_REVIVE as usize + 1, filler);
+        let function = |func_type, param| BacFunction {
+            hdr: BacItemHeader {
+                start_time: 10,
+                duration: 1,
+                unk04: 0,
+                cond_flags: 0,
+            },
+            func_type,
+            unk0a: 0,
+            params: [param, 0.0, 0.0, 0.0, 0.0],
+        };
+        let animation = entries[cmn::HELP_UP as usize].types[0].clone();
+        let revive = entries.last_mut().unwrap();
+        revive.types = vec![
+            animation,
+            BacTypeItems::Function(vec![function(0x44, -30.0), function(0x41, 0.0)]),
+        ];
+        let attacks = &mut set.slots[slot::CHARA].as_mut().unwrap().entries;
+        attacks.resize(LIGHT_ATTACK as usize + 1, attacks[10].clone());
+        let set = Arc::new(set);
+        let light = BcmSpec {
+            buttons: buttons::LIGHT,
+            receiver: 1,
+            bac: LIGHT_ATTACK as i16,
+            ..Default::default()
+        };
+        let root = BcmSpec {
+            child: Some(1),
+            ..Default::default()
+        };
+        let commands = Arc::new(BcmSet::with_base(build_bcm(&[root, light])));
+        for fighter in &mut world.fighters {
+            fighter.set_bac(Arc::clone(&set));
+            fighter.set_bcm(Arc::clone(&commands));
+        }
+        world
+    }
+
+    /// Fighter 0 aims at the fallen fighter 1, far away, and holds guard for
+    /// `lead` ticks before it presses a light attack.
+    fn flash_revive(world: &mut BattleWorld, lead: usize) {
+        knock_out(world, 1);
+        world.fighters[1].position.x = 30.0;
+        run(world, 2);
+        world.fighters[0].lock_on = Some(1);
+        run(world, 1);
+        let guard = PlayerInput {
+            buttons: buttons::GUARD,
+            ..Default::default()
+        };
+        let both = PlayerInput {
+            buttons: buttons::GUARD | buttons::LIGHT,
+            ..Default::default()
+        };
+        for _ in 0..lead {
+            world.step(&[guard]);
+        }
+        for _ in 0..3 {
+            world.step(&[both]);
+        }
+        run(world, 40);
+    }
+
+    #[test]
+    fn a_flash_revive_costs_health_and_works_from_afar() {
+        for lead in [0, 1, 10] {
+            let mut world = with_flash_revive(two_on_two());
+            flash_revive(&mut world, lead);
+            assert!(!world.fighters[1].stats.ko, "guard {lead} ticks before");
+            let share = |f: &Fighter| f.health / f.max_health;
+            assert!((share(&world.fighters[0]) - 0.7).abs() < 0.01);
+            assert!((share(&world.fighters[1]) - 0.3).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_flash_revive_needs_enough_health_and_a_fallen_ally() {
+        let mut world = with_flash_revive(two_on_two());
+        let max_health = world.fighters[0].max_health;
+        world.fighters[0].health = max_health * 0.3;
+        flash_revive(&mut world, 10);
+        assert!(world.fighters[1].stats.ko);
+        assert_eq!(world.fighters[0].health, max_health * 0.3);
+
+        // Aimed at an enemy.
+        let mut world = with_flash_revive(two_on_two());
+        run(&mut world, 2);
+        assert_eq!(world.fighters[0].lock_on, Some(2));
+        let both = PlayerInput {
+            buttons: buttons::GUARD | buttons::LIGHT,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            world.step(&[both]);
+            assert_ne!(world.fighters[0].state.id, MobStateId::FlashRevive);
+        }
+    }
+
+    #[test]
+    fn a_helper_beside_the_fallen_holds_out_a_hand() {
+        let mut world = with_flash_revive(two_on_two());
+        knock_out(&mut world, 1);
+        run(&mut world, 1);
+        world.fighters[0].lock_on = Some(1);
+        run(&mut world, 60);
+        let pose = |w: &BattleWorld| w.fighters[0].cur_action() == cmn::HELP_UP;
+        assert!(!pose(&world), "too far away");
+        world.fighters[0].position = world.fighters[1].position + Vec3::X;
+        run(&mut world, 30);
+        assert!(pose(&world));
+        world.fighters[1].revive();
+        run(&mut world, 3);
+        assert!(!pose(&world));
     }
 
     #[test]

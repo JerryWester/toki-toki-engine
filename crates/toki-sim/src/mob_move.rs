@@ -120,6 +120,8 @@ pub struct LockTarget {
     pub ceiling: f32,
     /// Attacks do not turn after it ([`crate::mob_action::MobAction::is_untracked`]).
     pub untracked: bool,
+    /// An ally that lies there knocked out and can be helped up.
+    pub is_fallen_ally: bool,
 }
 
 impl From<Vec3> for LockTarget {
@@ -137,6 +139,7 @@ impl From<Vec3> for LockTarget {
             state_changes: 0,
             ceiling: position.y + 200.0,
             untracked: false,
+            is_fallen_ally: false,
         }
     }
 }
@@ -155,6 +158,7 @@ impl From<&Fighter> for LockTarget {
             state_changes: f.state.changes,
             ceiling: f.ceiling_height,
             untracked: f.mob_action.is_untracked(),
+            is_fallen_ally: false,
         }
     }
 }
@@ -173,6 +177,7 @@ impl Checksum for LockTarget {
             state_changes,
             ceiling,
             untracked,
+            is_fallen_ally,
         } = self;
         position.checksum(h);
         center.checksum(h);
@@ -185,6 +190,9 @@ impl Checksum for LockTarget {
         state_changes.checksum(h);
         ceiling.checksum(h);
         untracked.checksum(h);
+        if *is_fallen_ally {
+            is_fallen_ally.checksum(h);
+        }
     }
 }
 
@@ -566,6 +574,8 @@ impl Fighter {
         const SHOT_TIME: u16 = 0x26;
         /// Lifts the seal of the target (Remote Serious Bomb uses it up).
         const LIFT_SEAL: u16 = 0x38;
+        /// Gets the target up, a fallen ally (Flash Revive).
+        const REVIVE: u16 = 0x41;
         /// Damage in percent of full health. A negative one cannot knock out.
         const HEALTH_PERCENT: u16 = 0x44;
         /// Gives a percentage of full health back, spread over the item's
@@ -643,6 +653,7 @@ impl Fighter {
                 by_speed: item.params[3] >= 1.0,
             }),
             LIFT_SEAL if starting => self.lifts_seal = true,
+            REVIVE if starting => self.revives_target = true,
             HEALTH_PERCENT if starting => {
                 let amount = self.max_health * item.params[0] * 0.01;
                 if amount < 0.0 {

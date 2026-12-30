@@ -163,6 +163,7 @@ fn parse_step(step: &str) -> Result<(Step, bool), String> {
             "awoken" => input.buttons |= ULT | buttons::KIBLAST,
             "scouter" => input.buttons |= buttons::SCOUTER,
             "lock" => input.buttons |= buttons::LOCK_ON,
+            "switch" => input.buttons |= buttons::SWITCH_TARGET,
             "foe" => step.by_foe = true,
             "hold" => holds = true,
             "both" => step.by_both = true,

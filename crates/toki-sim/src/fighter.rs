@@ -109,6 +109,8 @@ pub struct Fighter {
     /// The action lifts the seal of the lock-on target at the end of this tick's
     /// actions.
     pub(crate) lifts_seal: bool,
+    /// The action gets the lock-on target up at the end of this tick.
+    pub(crate) revives_target: bool,
     /// The skills used in this battle, by slot and number
     /// (`Core::BtlStatsRecord::GetSkills`).
     pub(crate) used_skills: Vec<(i32, i32)>,
@@ -595,6 +597,7 @@ impl Fighter {
             target_health: None,
             target_sealed: false,
             lifts_seal: false,
+            revives_target: false,
             used_skills: Vec::new(),
             skill_levels: SkillLevels::default(),
             state: MobShareState::default(),
@@ -976,6 +979,11 @@ impl Fighter {
             // its first tick.
             self.target_behind =
                 self.is_target_behind() && (!was_turning || self.is_turning_around());
+            // The game runs the new state in the same tick, where the buttons
+            // still count as just pressed.
+            if self.light_attack_is_flash_revive() {
+                self.change_state(MobStateId::FlashRevive);
+            }
         } else if !self.update_delayed_state() {
             self.update_hold_loop();
             self.update_charge();
@@ -1205,6 +1213,7 @@ impl Checksum for Fighter {
             target_health,
             target_sealed,
             lifts_seal,
+            revives_target,
             used_skills,
             skill_levels,
             state,
@@ -1285,6 +1294,9 @@ impl Checksum for Fighter {
         target_health.checksum(h);
         target_sealed.checksum(h);
         lifts_seal.checksum(h);
+        if *revives_target {
+            revives_target.checksum(h);
+        }
         for (slot, number) in used_skills {
             slot.checksum(h);
             number.checksum(h);
