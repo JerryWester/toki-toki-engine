@@ -902,6 +902,10 @@ fn named_packages(chara: &CharaAsset) -> Vec<(i16, u16)> {
         found.extend(starts.map(|e| (i32::from(e.item.bank), i32::from(e.item.package_id))));
         let stage = entry.stage_effects.iter();
         found.extend(stage.map(|e| (i32::from(e.bank), i32::from(e.package_id))));
+        // What a barrier shows for a shot that it ends.
+        if !entry.reflects().is_empty() {
+            found.push((0, 6));
+        }
     }
     let bdms = [&chara.bdm, &chara.cmn_bdm, &chara.cmn_shot_bdm].into_iter();
     let skill_bdms = skills().flat_map(|s| [&s.bdm, &s.shot_bdm]);

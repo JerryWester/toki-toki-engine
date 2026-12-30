@@ -12,6 +12,7 @@
 use glam::Vec3;
 use toki_formats::bac::BacFunction;
 use toki_formats::bdm::BdmSubEntry;
+use toki_formats::bsa::BsaReflect;
 use toki_formats::power_up::effect_kind;
 use toki_formats::skill::AWOKEN_SLOT;
 
@@ -22,6 +23,7 @@ use crate::damage::calc_throw_velocity;
 use crate::fighter::Fighter;
 use crate::mob_action::functions;
 use crate::mob_state::{MobStateId, classify_relative_dir4, cmn, pick};
+use crate::shot::{ShotBank, ShotTime};
 
 /// `BdmSubEntry::status` bits.
 pub mod status_flags {
@@ -141,6 +143,69 @@ const ASLEEP_FRAME: i32 = 138;
 /// How hard a computer mashes the buttons at most, per frame.
 const CPU_MASH: f32 = 0.166;
 
+/// A skill that ends the shots that hit its fighter, up to a strength
+/// (`Mob::StartReflect`, 0x1400da090). The game calls it reflecting, but
+/// nothing flies back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Barrier {
+    /// Category and number of the file of the shot that carries it.
+    pub bank: (i32, i32),
+    /// The speed that tells this shot that the barrier has fallen.
+    pub scale: f32,
+    /// The strongest shot that it stops.
+    pub power: i16,
+    pub supers: bool,
+    pub ultimates: bool,
+    pub evasives: bool,
+    /// What it stops neither freezes anybody nor makes its fighter invincible.
+    pub without_stop: bool,
+}
+
+impl Barrier {
+    pub(crate) fn new(bank: &ShotBank, item: &BsaReflect) -> Self {
+        // The game cuts the kind down to a byte.
+        let kind = item.kind as u8;
+        Self {
+            bank: (i32::from(bank.category), bank.number),
+            scale: item.scale,
+            power: item.level as i16,
+            supers: item.supers as u8 != 0,
+            ultimates: matches!(kind, 1 | 3),
+            evasives: matches!(kind, 2 | 3),
+            without_stop: item.value14 as u8 != 0,
+        }
+    }
+
+    /// `MobSub6430::Reflects`: whether its fighter is safe from a shot of this
+    /// strength from the skill in `slot`.
+    pub(crate) fn stops(&self, power: i16, slot: i32) -> bool {
+        power <= self.power
+            && match slot {
+                0..=3 => self.supers,
+                4 | 5 => self.ultimates,
+                6 => self.evasives,
+                8 => false,
+                _ => true,
+            }
+    }
+
+    /// Whether that shot ends too (`BsaRunner::HandleHit`), which those of
+    /// evasive skills never do.
+    pub(crate) fn ends(&self, power: i16, slot: i32) -> bool {
+        slot != 6 && self.stops(power, slot)
+    }
+
+    /// Tells the shot that carries it to end.
+    pub(crate) fn fall(&self) -> ShotTime {
+        ShotTime {
+            bank: Some(self.bank),
+            scale: self.scale,
+            duration: 0.0,
+            by_speed: false,
+        }
+    }
+}
+
 /// The statuses of a fighter (`MobBadStatus`), and what the states that hits
 /// put it in count (`MobShareState*Damage`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -172,6 +237,8 @@ pub struct Statuses {
     own_hit: Option<i32>,
     /// The fighter has to keep its target (`BadStatusProvocation`).
     provoked: bool,
+    /// Status 0x17 (`Mob +0x60 & 4`).
+    pub(crate) barrier: Option<Barrier>,
 }
 
 impl Statuses {
@@ -271,6 +338,13 @@ impl MobStateId {
 }
 
 impl Fighter {
+    /// `Mob::StopReflect(0)`: a shot got through the barrier, which falls.
+    pub(crate) fn break_barrier(&mut self) {
+        if let Some(barrier) = self.statuses.barrier.take() {
+            self.shooting.times.push(barrier.fall());
+        }
+    }
+
     /// What a hit does to the state of a fighter that is held already.
     pub(crate) fn keeps_state(&self, next: MobStateId, sub: &BdmSubEntry) -> bool {
         let again = next == MobStateId::ParalysisDamage && sub.mash > 0.0;
@@ -802,6 +876,7 @@ impl Checksum for Statuses {
             forbidden,
             own_hit,
             provoked,
+            barrier,
         } = self;
         for value in [candy, stun, poison, slow, seal, mash] {
             value.checksum(h);
@@ -819,6 +894,24 @@ impl Checksum for Statuses {
         }
         if *provoked {
             provoked.checksum(h);
+        }
+        if let Some(Barrier {
+            bank,
+            scale,
+            power,
+            supers,
+            ultimates,
+            evasives,
+            without_stop,
+        }) = barrier
+        {
+            bank.0.checksum(h);
+            bank.1.checksum(h);
+            scale.checksum(h);
+            power.checksum(h);
+            for flag in [supers, ultimates, evasives, without_stop] {
+                flag.checksum(h);
+            }
         }
     }
 }

@@ -460,6 +460,8 @@ struct NotedHit {
     direction: Vec3,
     /// The victim's armour took the hit.
     armored: bool,
+    /// The victim's barrier ended the shot.
+    reflected: bool,
     just_guarded: bool,
     /// The guard of the victim broke or, after a Just Guard, that of the attacker.
     guard_broken: bool,
@@ -671,6 +673,7 @@ impl BattleVfxObserver {
                 point: hit.point,
                 direction: hit.direction,
                 armored: resolved.super_armored,
+                reflected: resolved.reflected,
                 just_guarded: resolved.just_guarded,
                 guard_broken: resolved.guard_broken,
                 health: if victim.max_health > 0.0 {
@@ -1564,7 +1567,7 @@ impl BattleVfxObserver {
                 w.state == Some(state) && w.held_in.replace(state) != Some(state)
             });
             // The states of statuses do without the effects of armour.
-            holds &= !hit.armored;
+            holds &= !hit.armored && !hit.reflected;
             let [at_point, at_feet] = hit.ground;
             let mut play =
                 |(bank, package_id), effect_id, place, direction, ground, replace_near| {
@@ -1613,7 +1616,12 @@ impl BattleVfxObserver {
                             };
                         }
                     }
-                    match data.damage_type {
+                    let code = if hit.reflected {
+                        0x21
+                    } else {
+                        data.damage_type
+                    };
+                    match code {
                         0x0E..=0x11 | 0x1F => {
                             if holds {
                                 let package = self.package(bank, package_id, chara_vfx_id);

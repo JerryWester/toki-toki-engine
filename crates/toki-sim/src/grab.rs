@@ -517,6 +517,7 @@ impl BattleWorld {
                 just_guarded: false,
                 guard_broken: false,
                 super_armored: false,
+                reflected: false,
                 ko: false,
                 next_state: Some(MobStateId::LockSkillDamage),
                 special: None,
