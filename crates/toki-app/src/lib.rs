@@ -178,6 +178,9 @@ struct App {
     /// The menu for created characters, over the mode select.
     #[cfg(not(target_arch = "wasm32"))]
     creator: Option<Creator>,
+    /// The same while the character is tried in a battle, to go back to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    creator_aside: Option<Creator>,
     /// Shows there what skills do.
     #[cfg(not(target_arch = "wasm32"))]
     demonstrator: Option<Demonstrator>,
@@ -526,6 +529,8 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             creator: None,
             #[cfg(not(target_arch = "wasm32"))]
+            creator_aside: None,
+            #[cfg(not(target_arch = "wasm32"))]
             demonstrator: None,
             #[cfg(not(target_arch = "wasm32"))]
             voices: None,
@@ -740,6 +745,15 @@ impl App {
         log::info!("battle restarted");
     }
 
+    /// Whether the battle only tries a character of the creator.
+    fn is_preview_battle(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.creator_aside.is_some() {
+            return true;
+        }
+        false
+    }
+
     /// Whether one can go from the battle back to the character select.
     fn can_select(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -748,6 +762,7 @@ impl App {
         let is_quick = false;
         self.select.is_some()
             && !self.is_selecting
+            && !self.is_preview_battle()
             && (self.owns_battle() || is_quick)
             && self.battle_ready
             && !self.is_loading()
@@ -756,7 +771,7 @@ impl App {
     /// Whether one can go from here back to the mode select.
     fn can_change_mode(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.modes.is_some() && !self.is_choosing_mode {
+        if self.modes.is_some() && !self.is_choosing_mode && !self.is_preview_battle() {
             return (self.is_selecting || self.battle_ready) && !self.is_loading();
         }
         false
@@ -858,7 +873,12 @@ impl App {
             log::warn!("characters can't be created: some of the game's files are missing");
             return;
         };
-        self.creator = Some(Creator::new(catalog, Characters::of_player()));
+        self.show_creator(Creator::new(catalog, Characters::of_player()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_creator(&mut self, creator: Creator) {
+        self.creator = Some(creator);
         self.demonstrator = Some(Demonstrator::new(self.stages.cpk_path.clone()));
         self.sound.battle.begin(self.select_sounds.clone());
         if let Some(window) = &self.window {
@@ -876,17 +896,50 @@ impl App {
         if let (Some((race, voice)), Some(voices)) = (creator.take_voice(), &self.voices) {
             voices.load(voice_code(race, voice));
         }
+        let tried = creator.take_battle();
         if creator.is_done() {
-            self.stop_turning();
-            self.creator = None;
-            self.demonstrator = None;
-            self.previewed = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_preview(None);
-                renderer.look_at_face(false);
-                renderer.show_display(None);
-            }
+            self.hide_creator();
             self.open_modes();
+        } else if let Some(tried) = tried {
+            self.creator_aside = self.hide_creator();
+            self.try_in_battle(tried);
+        }
+    }
+
+    /// Clears that menu away, with the character and the panel beside it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hide_creator(&mut self) -> Option<Creator> {
+        self.stop_turning();
+        self.demonstrator = None;
+        self.previewed = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_preview(None);
+            renderer.look_at_face(false);
+            renderer.show_display(None);
+        }
+        self.creator.take()
+    }
+
+    /// Starts training with a created character in the place of the skill
+    /// demonstrations, against the same opponent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_in_battle(&mut self, fighter: Fighter) {
+        self.is_choosing_mode = false;
+        self.is_training = true;
+        self.sound.battle.player().stop_all(MUSIC_FADE);
+        self.stages.code = demonstration::STAGE.to_owned();
+        self.stages.fighters = vec![fighter, Fighter::new(demonstration::FOE, 0)];
+        self.stages.music = None;
+        self.stages.is_online = false;
+        self.stages.load();
+    }
+
+    /// Goes from that battle back to where the creator was left.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn return_to_creator(&mut self) {
+        if let Some(creator) = self.creator_aside.take() {
+            self.open_modes();
+            self.show_creator(creator);
         }
     }
 
@@ -1129,10 +1182,15 @@ impl App {
     }
 
     /// Starts a battle that was read.
-    fn start_battle(&mut self, bundle: BattleBundle) {
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
+    fn start_battle(&mut self, mut bundle: BattleBundle) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.stages.loading = false;
+            // Without the confetti, as in the demonstrations.
+            if self.is_preview_battle() && bundle.stage.code == demonstration::STAGE {
+                bundle.stage.particles = None;
+            }
         }
         log::info!(
             "Loaded stage {} ({} draws, {} triangles) + {} characters",
@@ -1256,6 +1314,7 @@ impl App {
             is_training: self.trains(),
             can_select: self.can_select(),
             can_change_mode: self.can_change_mode(),
+            can_create: self.is_preview_battle() && self.battle_ready && !self.is_loading(),
         }
     }
 
@@ -1350,6 +1409,11 @@ impl App {
                 self.close_pause_menu();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.open_modes();
+            }
+            Choice::Creator => {
+                self.close_pause_menu();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.return_to_creator();
             }
             Choice::CloseGame => event_loop.exit(),
             // The menu opens them itself.
@@ -2619,7 +2683,10 @@ impl ApplicationHandler<AppEvent> for App {
                     quick.leave_because_not_loaded();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.online_settings.is_some() && self.modes.is_some() {
+                if let Some(creator) = &mut self.creator_aside {
+                    creator.note_no_battle();
+                    self.return_to_creator();
+                } else if self.online_settings.is_some() && self.modes.is_some() {
                     self.open_modes();
                 } else {
                     self.open_select();

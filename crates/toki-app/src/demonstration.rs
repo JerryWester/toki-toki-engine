@@ -37,8 +37,8 @@ use crate::stage_loader::{self, BattleBundle, CameraFiles, Created, SkillList};
 use crate::{FighterFiles, shader_store};
 
 /// World Tournament. It has no reflections and few triangles.
-const STAGE: &str = "BFten";
-const FOE: &str = "GOK";
+pub const STAGE: &str = "BFten";
+pub const FOE: &str = "GOK";
 const USER_ID: u32 = 0;
 const FOE_ID: u32 = 1;
 

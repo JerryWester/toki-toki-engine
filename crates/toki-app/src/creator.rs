@@ -480,6 +480,8 @@ pub struct Creator {
     problem: Option<&'static str>,
     sounds: Vec<MenuSound>,
     voice: Option<(Race, u8)>,
+    /// Whether the player wants to try the character in a battle.
+    wants_battle: bool,
     /// Who stands beside the menu.
     shown: Option<Fighter>,
     is_done: bool,
@@ -489,6 +491,7 @@ pub struct Creator {
 }
 
 const NOT_SAVED: &str = "The file could not be written. The log says why.";
+const NO_BATTLE: &str = "The battle could not be loaded. The log says why.";
 
 impl Creator {
     pub fn new(catalog: Arc<Catalog>, folder: Characters) -> Self {
@@ -504,6 +507,7 @@ impl Creator {
             problem: None,
             sounds: Vec::new(),
             voice: None,
+            wants_battle: false,
             shown: None,
             is_done: false,
             held: None,
@@ -521,6 +525,20 @@ impl Creator {
     /// A voice to hear.
     pub fn take_voice(&mut self) -> Option<(Race, u8)> {
         self.voice.take()
+    }
+
+    /// Who the player wants to try in a battle: the character as it is now,
+    /// saved or not, with everything that the open preset has.
+    pub fn take_battle(&mut self) -> Option<Fighter> {
+        let is_wanted = std::mem::take(&mut self.wants_battle);
+        let open = self.open.as_ref().filter(|_| is_wanted)?;
+        let character = Arc::new(open.character.clone());
+        Some(Fighter::created(character, open.preset))
+    }
+
+    /// That battle could not be read.
+    pub fn note_no_battle(&mut self) {
+        self.problem = Some(NO_BATTLE);
     }
 
     /// Whether letters are written somewhere.
@@ -1100,6 +1118,9 @@ impl Creator {
             if self.default_of(open, what).is_some() {
                 hints.push(Hint::Default);
             }
+            if self.can_battle() {
+                hints.push(Hint::Battle);
+            }
             hints.push(Hint::Return);
         }
         Options {
@@ -1214,6 +1235,12 @@ impl Creator {
                     self.start_search();
                 }
             }
+            // The same key as for the other hint of this button.
+            KeyCode::KeyF if self.can_battle() => {
+                if !repeat {
+                    self.press(Press::Clear);
+                }
+            }
             KeyCode::KeyQ | KeyCode::PageUp => self.turn_page(-1),
             KeyCode::KeyE | KeyCode::PageDown => self.turn_page(1),
             _ if can_type && !repeat && text.starts_with(|c: char| c.is_ascii_digit()) => {
@@ -1273,6 +1300,14 @@ impl Creator {
 
     fn can_search(&self) -> bool {
         self.list().is_some_and(|list| list.search.is_some())
+    }
+
+    /// Whether the character can be tried in a battle from here: on the page
+    /// with the skills, while nothing is over it.
+    fn can_battle(&self) -> bool {
+        self.question.is_none()
+            && (self.open.as_ref())
+                .is_some_and(|open| TABS[open.tab] == Tab::Skills && open.list.is_none())
     }
 
     fn start_search(&mut self) {
@@ -1755,7 +1790,12 @@ impl Creator {
                     self.sounds.push(MenuSound::Confirm);
                 }
             }
-            Press::Clear => {}
+            Press::Clear => {
+                if self.can_battle() {
+                    self.wants_battle = true;
+                    self.sounds.push(MenuSound::Confirm);
+                }
+            }
         }
         self.keep_in_view();
     }
@@ -2286,6 +2326,39 @@ mod tests {
         assert_eq!(wish(&c), Some((0, 8)));
         press(&mut c, &[Press::Down]);
         assert_eq!(wish(&c), None);
+    }
+
+    #[test]
+    fn the_preset_is_tried_in_a_battle() {
+        let mut c = creator(Tab::Equipment);
+        let has_hint = |c: &Creator| c.page().hints.contains(&Hint::Battle);
+        // Only from the page with the skills.
+        press(&mut c, &[Press::Clear]);
+        assert_eq!((has_hint(&c), c.take_battle()), (false, None));
+
+        let mut c = creator(Tab::Skills);
+        press(&mut c, &[Press::Right, Press::Down]);
+        press(&mut c, &[Press::Confirm, Press::Down]);
+        // In the list, the same button searches.
+        assert!(!has_hint(&c));
+        press(&mut c, &[Press::Confirm]);
+        assert!(has_hint(&c));
+        assert_eq!(c.take_battle(), None);
+        for start in [
+            |c: &mut Creator| c.press(Press::Clear),
+            |c: &mut Creator| c.press_key(KeyCode::KeyF, false, Some("f")),
+            |c: &mut Creator| {
+                c.click_at(MouseButton::Left, [0.0; 2], SIZE, Some(Hint::Battle));
+            },
+        ] {
+            start(&mut c);
+            let fighter = c.take_battle().unwrap();
+            // It was never saved.
+            assert_eq!(fighter.created.as_deref(), Some(character(&c)));
+            let preset = fighter.preset as usize;
+            assert_eq!((preset, character(&c).presets[preset].skills[0]), (1, 3));
+            assert_eq!(c.take_battle(), None);
+        }
     }
 
     #[test]

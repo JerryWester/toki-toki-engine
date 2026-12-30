@@ -139,10 +139,12 @@ pub enum Hint {
     Music,
     /// Finds rows of a list by their names.
     Search,
+    /// Tries a created character in a battle.
+    Battle,
 }
 
 impl Hint {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Confirm,
         Self::Rebind,
         Self::Clear,
@@ -154,6 +156,7 @@ impl Hint {
         Self::Random,
         Self::Music,
         Self::Search,
+        Self::Battle,
     ];
 
     fn label(self) -> &'static str {
@@ -168,13 +171,14 @@ impl Hint {
             Self::Random => "Random",
             Self::Music => "Music Settings",
             Self::Search => "Search",
+            Self::Battle => "Preview Battle",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
             Self::Confirm | Self::Rebind => "A",
-            Self::Clear | Self::Random | Self::Search => "Y",
+            Self::Clear | Self::Random | Self::Search | Self::Battle => "Y",
             Self::Return | Self::Leave => "B",
             Self::Cancel => "Start",
             Self::Music => "View",
@@ -186,7 +190,7 @@ impl Hint {
     fn picture(self) -> u16 {
         match self {
             Self::Confirm | Self::Rebind => 400,
-            Self::Clear | Self::Random | Self::Search => 403,
+            Self::Clear | Self::Random | Self::Search | Self::Battle => 403,
             Self::Return | Self::Leave => 401,
             Self::Cancel => 407,
             Self::Music => 406,
