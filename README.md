@@ -57,6 +57,11 @@ Starts with the mode select: training, a battle against the computer or a parall
 cargo run -p toki-app --bin toki-desktop
 ```
 
+On Linux, sound and gamepads need the headers of ALSA and udev (`libasound2-dev` and `libudev-dev` on Debian and Ubuntu) and a feature. Without it, the game builds with neither:
+```bash
+cargo run -p toki-app --features linux-devices --bin toki-desktop
+```
+
 The battle has sound; voices need the game's `data0.cpk` beside `data.cpk`. `M` mutes it, and [docs/CONTROLS.md](docs/CONTROLS.md#sound) has the volumes.
 
 Set `TOKI_SUPERS` to numbers of supers, separated by commas, to give your own fighter these from the first slot on, whoever it is. `204,1240` are "Fighting Pose K" and "Do or Die". `TOKI_AWOKEN` does the same for the awoken skill: `5` is Kaioken, `9` Super Saiyan 3 and `2320` The Power to Overcome (for created characters; `toki-cpk skills forms` lists them with the characters that have looks for them). `TOKI_SUPER_SOUL` gives it another Super Soul: `102` is "Time to go all out!", and `toki-cpk souls` lists all of them. These are ways to try what no character on the select screen has, and do nothing online or with replays. `cargo run -p toki-tools --bin toki-cpk skills CODE` shows the numbers in the file names of a character's skills.
@@ -64,7 +69,7 @@ Set `TOKI_SUPERS` to numbers of supers, separated by commas, to give your own fi
 Set `TOKI_REPLAY` to a file name to record the battle, and run it again to play it back ([docs/REPLAYS.md](docs/REPLAYS.md)).
 
 ### Download a build
-Every push to `main` builds `toki-desktop` for Windows and Linux and `toki-matchmaker` for Linux ([builds.yml](.github/workflows/builds.yml)). Open the newest run of **Builds** in the Actions tab, signed in to GitHub, and take the files under **Artifacts**. Start the game from the folder that holds `orig/`, or set `TOKI_CPK` to the path of `data.cpk`. The Linux build has no sound and no gamepads yet, and needs glibc 2.35 or newer. **Run workflow** on the same page builds any other branch.
+Every push to `main` builds `toki-desktop` for Windows and Linux and `toki-matchmaker` for Linux ([builds.yml](.github/workflows/builds.yml)). Open the newest run of **Builds** in the Actions tab, signed in to GitHub, and take the files under **Artifacts**. Start the game from the folder that holds `orig/`, or set `TOKI_CPK` to the path of `data.cpk`. The Linux build needs glibc 2.35 or newer, and Vulkan or OpenGL drivers. **Run workflow** on the same page builds any other branch.
 
 ### Build WASM and start the Vite web dev server
 Click **Select orig/data.cpk** and pick the file, then choose a stage from the **Stage** dropdown in the HUD — only the required byte slices are read in memory via `File.slice()`.

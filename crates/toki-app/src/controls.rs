@@ -670,20 +670,20 @@ pub fn keyboard_state(
     s
 }
 
-/// Gamepads through gilrs (Windows Gaming Input, IOKit on macOS, the
-/// Gamepad API in browsers). Linux desktop builds skip gamepads so they do
-/// not need libudev.
+/// Gamepads through gilrs (Windows Gaming Input, evdev on Linux, IOKit on
+/// macOS, the Gamepad API in browsers). Linux builds only have them with the
+/// feature `linux-devices`, because they need libudev.
 pub struct Gamepads {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(has_devices)]
     gilrs: Option<gilrs::Gilrs>,
     /// The gilrs pad last written to the log.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(has_devices)]
     reported: Option<gilrs::GamepadId>,
 }
 
 impl Gamepads {
     pub fn new() -> Self {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(has_devices)]
         {
             // Without the default filters: they treat a right stick and a
             // trigger that a wrong mapping calls one stick as a pair.
@@ -703,14 +703,14 @@ impl Gamepads {
                 reported: None,
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(has_devices))]
         Self {}
     }
 
     /// Drains events and reads the first connected pad. Buttons map one to
     /// one onto [`pad`] bits; what they do is up to [`Bindings::pad_state`].
     pub fn poll(&mut self) -> DeviceState {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(has_devices)]
         if let Some(gilrs) = &mut self.gilrs {
             use gilrs::ev::filter::{Filter, axis_dpad_to_button};
             use gilrs::{Axis, Button, EventType};
@@ -779,12 +779,12 @@ impl Gamepads {
 }
 
 /// Vendor and product of the 8BitDo Ultimate 2 in its DirectInput mode.
-#[cfg(not(target_os = "linux"))]
+#[cfg(has_devices)]
 const ULTIMATE_2: (u16, u16) = (0x2dc8, 0x6012);
 
 /// The grip buttons of known pads: vendor and product, the button's number and
 /// its bit. gilrs has no names for such buttons.
-#[cfg(not(target_os = "linux"))]
+#[cfg(has_devices)]
 const GRIPS: &[((u16, u16), u32, u32)] = &[
     // L4 and R4 beside the bumpers, PL and PR on the back. The numbers are
     // those of the entry in SDL's gamecontrollerdb.txt.
@@ -795,7 +795,7 @@ const GRIPS: &[((u16, u16), u32, u32)] = &[
 ];
 
 /// The grip buttons that are held. Only Windows numbers buttons this way.
-#[cfg(not(target_os = "linux"))]
+#[cfg(has_devices)]
 fn grip_buttons(pad: &gilrs::Gamepad) -> u32 {
     // A pad that Windows takes for an Xbox one has other codes and no such mapping.
     if !cfg!(windows) || pad.mapping_source() != gilrs::MappingSource::SdlMappings {
@@ -815,7 +815,7 @@ fn grip_buttons(pad: &gilrs::Gamepad) -> u32 {
 /// The right stick of a pad whose entry in gilrs's mapping table is wrong for
 /// Windows Gaming Input. The table numbers axes as DirectInput does, Windows
 /// Gaming Input numbers them in the order the pad lists them.
-#[cfg(not(target_os = "linux"))]
+#[cfg(has_devices)]
 fn misnumbered_right_stick(pad: &gilrs::Gamepad) -> Option<(f32, f32)> {
     // The Ultimate 2 has left stick, right stick, right trigger, left trigger.
     // The table has the right stick at 3 and 4.
