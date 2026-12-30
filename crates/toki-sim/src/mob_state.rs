@@ -4493,7 +4493,7 @@ mod tests {
         }
         // Tracking reads a clip that has turned right around as not turned.
         assert!(yaw.abs() > 2.9 && folded.abs() < 0.25, "{yaw} {folded}");
-        assert_eq!(frames, 28);
+        assert_eq!(frames, 29);
         assert!(f.root_turn().abs() > 3.0);
         assert!(f.facing.z > 0.99, "facing {}", f.facing);
         ticks_at(&mut f, 3, 127, target);

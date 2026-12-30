@@ -211,7 +211,7 @@ pub struct Training {
     /// Ticks that it still guards, and turns to its target.
     guard: u16,
     turn: u16,
-    /// It pressed the buttons to recover on the last tick.
+    /// It decided on the last tick to recover, and presses the buttons now.
     recovers: bool,
     /// Its state on the last tick was the end of a recovery.
     was_recovering: bool,
@@ -295,9 +295,12 @@ impl BattleWorld {
         training.was_recovering = f.state.id == MobStateId::DownRecovery;
 
         if training.settings.cpu_recovery && f.waits_to_recover() {
-            // Every other tick, because only a new press counts.
+            // The game gives the order after the fighters have moved (`BattleAI::vf02` in job
+            // 18), and carries it out after they have moved again (`vf03`, job 17). So the
+            // press comes a tick later than a player's could. Only a new press counts, so it
+            // presses in every other tick.
             training.recovers = !training.recovers;
-            if training.recovers {
+            if !training.recovers {
                 self.fighters[index].command.inject_buttons(RECOVER);
                 if random(self).is_multiple_of(3) {
                     return tilted(random(self) as u16);
