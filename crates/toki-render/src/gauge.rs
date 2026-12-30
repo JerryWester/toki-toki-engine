@@ -936,8 +936,9 @@ impl Gauge {
         ((left + right) / 2.0, y)
     }
 
-    /// The name and the exact numbers: health on its bar, the others beside.
-    fn text(&self, art: &GaugeArt, sizes: &[[u32; 2]]) -> Vec<HudText> {
+    /// The name. With `exact` also the numbers, which the game does not show:
+    /// health on its bar, the others beside.
+    fn text(&self, art: &GaugeArt, sizes: &[[u32; 2]], exact: bool) -> Vec<HudText> {
         let nodes = &art.sides[self.side as usize];
         let v = &self.values;
         let shift = self.slide(art, Pose::default()).offset[0];
@@ -972,6 +973,10 @@ impl Gauge {
             let middle = (s.corners[0][1] + s.corners[2][1]) / 2.0;
             text.push(line(start, middle, outwards, v.name.clone()));
         }
+        text.extend(self.notice_text(art, sizes));
+        if !exact {
+            return text;
+        }
         let (x, y) = self.bar_middle(art, sizes);
         text.push(line(
             x,
@@ -995,7 +1000,6 @@ impl Gauge {
             let y = middle_y(art, sizes, nodes.dim, Pose::at(frame));
             text.push(line(end + gap, y, outwards, hud::gauge_text(value, max)));
         }
-        text.extend(self.notice_text(art, sizes));
         text
     }
 }
@@ -1116,11 +1120,11 @@ impl Gauges {
         all
     }
 
-    /// The names and the exact numbers.
-    pub fn text(&self) -> Vec<HudText> {
+    /// The names, and with `exact` the numbers behind the bars.
+    pub fn text(&self, exact: bool) -> Vec<HudText> {
         let gauges = self.shown().filter(|g| !g.leaving);
         gauges
-            .flat_map(|g| g.text(&self.art, &self.sizes))
+            .flat_map(|g| g.text(&self.art, &self.sizes, exact))
             .collect()
     }
 }
@@ -1343,6 +1347,21 @@ mod tests {
         world.tick += 1;
         gauges.update(&world, 0);
         assert_eq!(fighters(&gauges), [0]);
+    }
+
+    #[test]
+    fn numbers_show_only_when_asked_for() {
+        let world = BattleWorld::new_training_arena();
+        let mut gauges = Gauges::new(empty_art());
+        gauges.update(&world, 0);
+        let f = &world.fighters[0];
+        let health = hud::health_text(f.health, f.max_health);
+        let has_health = |exact| {
+            let text = gauges.text(exact);
+            text.iter().any(|t| t.lines.contains(&health))
+        };
+        assert!(has_health(true));
+        assert!(!has_health(false));
     }
 
     #[test]

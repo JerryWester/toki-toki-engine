@@ -502,7 +502,8 @@ impl App {
         };
         let mut controls = load_control_settings();
         let mut volumes = Settings::default().volumes(Volumes::default());
-        for e in saved_settings::load().apply(&mut controls, &mut volumes) {
+        let saved = saved_settings::load();
+        for e in saved.apply(&mut controls, &mut volumes) {
             log::warn!("saved options: {e}");
         }
         let world = new_world(&controls);
@@ -511,6 +512,7 @@ impl App {
             settings: Settings {
                 #[cfg(not(target_arch = "wasm32"))]
                 server: matchmaking_server(),
+                exact_hud: saved.exact_hud(),
                 ..Settings::new(&controls, sound.volumes())
             },
             menu_scroll: 0.0,
@@ -1477,6 +1479,7 @@ impl App {
         self.controls.bindings.clone_from(&now.bindings);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_pad_buttons(now.bindings.buttons);
+            renderer.set_exact_hud(now.exact_hud);
         }
         if !now.has_same_volumes(&before) {
             let volumes = now.volumes(self.sound.volumes());
@@ -2583,6 +2586,7 @@ impl ApplicationHandler<AppEvent> for App {
                         ));
                     }
                     renderer.set_pad_buttons(self.controls.bindings.buttons);
+                    renderer.set_exact_hud(self.settings.exact_hud);
                     self.renderer = Some(renderer);
                     window.request_redraw();
                     self.update_cursor_capture();
@@ -2630,6 +2634,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.renderer = Some(*renderer);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_pad_buttons(self.controls.bindings.buttons);
+                    renderer.set_exact_hud(self.settings.exact_hud);
                 }
             }
             AppEvent::RendererError(err) => {
