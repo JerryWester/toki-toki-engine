@@ -84,9 +84,10 @@ use toki_render::menu::MenuArt;
 use toki_render::quest_hud::TalkArt;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_render::quest_hud::TalkLine;
+#[cfg(not(target_arch = "wasm32"))]
+use toki_render::quest_menu::QuestCard;
 use toki_render::quest_result::QuestResultArt;
 use toki_render::scouter::{self, ScouterArt};
-#[cfg(not(target_arch = "wasm32"))]
 use toki_render::select::SelectArt;
 use toki_render::skill_palette::SkillPaletteArt;
 use toki_render::vfx::VfxPackageAsset;
@@ -100,8 +101,9 @@ use crate::archive::{Archive, in_parallel};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::catalog::Catalog;
 use crate::quest::QuestFiles;
-use crate::select::Fighter;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::quest_list;
+use crate::select::Fighter;
 use crate::select::{Details, Roster, SelectNames};
 use crate::sound_loader::{self, voice_language};
 
@@ -1597,6 +1599,8 @@ pub struct SelectBundle {
     pub saved_shaders: WgslCache,
     /// The light on the character that is shown.
     pub lighting: StageLighting,
+    /// Empty if a file is missing.
+    pub quests: Vec<QuestCard>,
 }
 
 /// Has the lighting files of the menus' characters, like a stage.
@@ -1671,6 +1675,11 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
         .unwrap_or_default();
     let roster = roster.with_songs(songs.iter().map(|s| (s.cue, names.song(*s))).collect());
 
+    let chara = |code: &str| Some(chara_model_spec(&models, code).ok()??.id);
+    let quests = quest_list::read_cards(&cpk, &ui, &names, chara)
+        .inspect_err(|e| log::warn!("no list of quests: {e}"))
+        .unwrap_or_default();
+
     let mut files = Vec::new();
     for path in SelectArt::PATHS {
         files.push(read(&ui, path)?);
@@ -1702,6 +1711,7 @@ pub fn load_select_from_cpk(cpk_path: &std::path::Path) -> Result<SelectBundle, 
         shaders,
         saved_shaders: crate::shader_store::load(),
         lighting,
+        quests,
     })
 }
 

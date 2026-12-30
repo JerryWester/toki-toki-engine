@@ -544,6 +544,7 @@ mod tests {
             search: None,
             demonstration: None,
             teams: None,
+            quests: None,
         }))
     }
 

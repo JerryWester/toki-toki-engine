@@ -463,6 +463,8 @@ mod tests {
         let row = clip(&["init", "start", "wait", "off", "on"], vec![]);
         let rank = clip(&["init", "start", "wait"], vec![]);
         let movie = Movie {
+            imports: HashMap::new(),
+            exports: HashMap::new(),
             size: [1280, 720],
             characters: HashMap::from([
                 (1, Character::Clip(quest)),

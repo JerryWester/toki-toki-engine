@@ -27,6 +27,7 @@ use crate::menu::{
     stretched, text_color,
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
+use crate::quest_menu::QuestPage;
 use crate::stat_chart::ChartValues;
 use crate::team_panel::{RISE, plates};
 use crate::title;
@@ -241,6 +242,8 @@ pub enum Kind {
     /// Rows with values, beside the window with the teams
     /// ([`crate::team_panel`]).
     Teams,
+    /// The list of quests with its window ([`crate::quest_menu`]).
+    Quests,
 }
 
 /// The places of a page with rows, on the layout.
@@ -377,7 +380,7 @@ const HEADER_COLOR: Gradient = [[0.95, 0.96, 0.98, 1.0], [0.8, 0.84, 0.9, 1.0]];
 impl Kind {
     fn form(self) -> Option<&'static Form> {
         match self {
-            Self::Pages => None,
+            Self::Pages | Self::Quests => None,
             Self::Values => Some(&VALUES),
             Self::Buttons => Some(&BUTTONS),
             Self::Choices | Self::List => Some(&CHOICES),
@@ -454,6 +457,8 @@ pub enum Emblem {
     TeleportArrow,
     Scroll,
     KanjiMartial,
+    /// Of the game's list of quests.
+    SpacePod,
 }
 
 impl Emblem {
@@ -466,6 +471,7 @@ impl Emblem {
             Self::TeleportArrow => [0, 1, 3],
             Self::Scroll => [0, 1, 1],
             Self::KanjiMartial => [0, 2, 2],
+            Self::SpacePod => [0, 2, 1],
         }
     }
 
@@ -519,6 +525,8 @@ pub struct Options {
     pub demonstration: Option<Demonstration>,
     /// How many fight in each team, for the window beside [`Kind::Teams`].
     pub teams: Option<Vec<usize>>,
+    /// What [`Kind::Quests`] shows instead of rows.
+    pub quests: Option<QuestPage>,
 }
 
 /// A panel beside the page, over the character, that shows a skill in use. The
@@ -943,7 +951,7 @@ impl Options {
     /// What the page keeps to on a screen of another shape than the layout.
     pub(crate) fn side(&self) -> Side {
         match self.kind {
-            Kind::Training | Kind::Teams => Side::Center,
+            Kind::Training | Kind::Teams | Kind::Quests => Side::Center,
             _ => SIDE,
         }
     }
@@ -1101,6 +1109,9 @@ impl Options {
         if let Some(dialog) = &self.dialog {
             return dialog.answer_at([x, y], size).map(Target::Answer);
         }
+        if let Some(quests) = &self.quests {
+            return quests.target_at([x, y], size);
+        }
         let Some(form) = self.kind.form() else {
             let [left, right] = PAGE_EDGES;
             let half = PAGE_STEP / 2.0;
@@ -1196,6 +1207,9 @@ impl Options {
     /// Where the cursor goes when a page opens: near the end of a row, beside
     /// its text.
     pub fn cursor_place(&self, size: (u32, u32)) -> [f32; 2] {
+        if let Some(quests) = &self.quests {
+            return quests.cursor_place(size);
+        }
         let place = match &self.palette {
             Some(Palette::Presets { selected, .. }) => Some(palette_place(*selected)),
             Some(Palette::Mixer { .. }) => Some([CODE[0], MIXED_Y]),
@@ -2007,6 +2021,7 @@ mod tests {
             search: None,
             demonstration: None,
             teams: None,
+            quests: None,
         }
     }
 

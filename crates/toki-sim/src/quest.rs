@@ -26,7 +26,7 @@ use crate::{AiChoice, BattleWorld, FIGHTER_HALF_HEIGHT, Fighter, SpawnTransform}
 const TICK_RATE: f32 = 60.0;
 
 /// The commands that work here, by their numbers in `QuestCommands.h`.
-mod condition {
+pub(crate) mod condition {
     pub const NEVER: i16 = 0;
     pub const ALWAYS: i16 = 1;
     pub const CAST_OUT: i16 = 3;
@@ -57,7 +57,7 @@ mod condition {
     ];
 }
 
-mod action {
+pub(crate) mod action {
     /// Puts things on each new stage; there is only one.
     pub const FOLLOW_STAGES: i16 = 1;
     pub const TAKE_OUT: i16 = 12;

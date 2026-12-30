@@ -17,6 +17,7 @@ const FONT: &[u8] = include_bytes!("../assets/ContonTitle-Italic.ttf");
 
 pub const OPTIONS: &str = "Options";
 pub const MODE_SELECT: &str = "Mode Select";
+pub const PARALLEL_QUESTS: &str = "Parallel Quests";
 pub const CREATE_CHARACTER: &str = "Create Character";
 pub(crate) const RESULTS: &str = "Results";
 pub(crate) const SELECT_CHARACTER: &str = "Select Character";

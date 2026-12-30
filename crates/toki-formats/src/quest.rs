@@ -84,6 +84,8 @@ pub struct QuestRecord {
     pub lose: Vec<EndRule>,
     /// In seconds.
     pub time_limit: u16,
+    /// From 0: one less than the stars in the list.
+    pub difficulty: i16,
     pub stage: i32,
     pub scripts: Vec<String>,
     /// How many computers of a team fight the same target. The others hang
@@ -91,6 +93,8 @@ pub struct QuestRecord {
     pub attackers: i16,
     /// Points for each rank from D to Z.
     pub ranks: [i16; 6],
+    /// The numbers and costumes of the enemies in the list.
+    pub enemies: Vec<(i16, i16)>,
 }
 
 /// One way for the quest to end. The game asks all of them every tick.
@@ -201,6 +205,13 @@ impl QuestRecord {
         for (i, rank) in ranks.iter_mut().enumerate() {
             *rank = i16_at(d, at + 0xF0 + i * 2)?;
         }
+        let mut enemies = Vec::new();
+        for enemy in (0..6).map(|i| at + 0xCC + i * 6) {
+            let number = i16_at(d, enemy)?;
+            if number >= 0 {
+                enemies.push((number, i16_at(d, enemy + 2)?));
+            }
+        }
         Ok(Self {
             name: fixed_str_at(d, at, 0x10)?,
             id: i32_at(d, at + 0x10)?,
@@ -209,10 +220,12 @@ impl QuestRecord {
             win: rules(0x58)?,
             lose: rules(0x60)?,
             time_limit: u16_at(d, at + 0x68)?,
+            difficulty: i16_at(d, at + 0x6A)?,
             stage: i32_at(d, at + 0x74)?,
             scripts: names(d, at + 0x78)?,
             attackers: i16_at(d, at + 0xC8)?,
             ranks,
+            enemies,
         })
     }
 }

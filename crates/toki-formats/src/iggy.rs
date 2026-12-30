@@ -22,6 +22,7 @@ const CHARACTERS: usize = 0xB8;
 const ROOT: usize = 0x10;
 /// The size of the stage.
 const STAGE: usize = 0x38;
+const EXPORTS: usize = 0xA0;
 /// A timeline longer than this is taken for a loop in a broken file.
 const MAX_COMMANDS: usize = 200_000;
 /// The size of a filled part of a shape.
@@ -31,6 +32,8 @@ const FILL_SIZE: usize = 0x48;
 const HAS_MATRIX: u32 = 0x100;
 const HAS_TINT: u32 = 0x200;
 const HAS_RATIO: u32 = 0x400;
+/// Shows something of another movie.
+const HAS_CLASS: u32 = 0x2000;
 const HAS_NAME: u32 = 0x4000;
 /// In the third byte of the flags.
 const HAS_FILTERS: u32 = 1;
@@ -45,6 +48,11 @@ pub struct Movie {
     pub size: [u32; 2],
     pub characters: HashMap<u16, Character>,
     pub root: Timeline,
+    /// The clips of other movies that this one shows, by name. The numbers are
+    /// free until [`Movie::lend`] fills them.
+    pub imports: HashMap<String, u16>,
+    /// The clips and pictures with a name for others.
+    pub exports: HashMap<String, u16>,
 }
 
 /// What a timeline can show.
@@ -99,6 +107,7 @@ impl Morph {
             (Fill::Gradient(a), Fill::Gradient(b)) => {
                 let stops = a.stops.iter().zip(&b.stops);
                 Fill::Gradient(Gradient {
+                    is_round: a.is_round,
                     matrix: mixed(&a.matrix, &b.matrix, mix),
                     stops: stops
                         .map(|(a, b)| (mix(a.0, b.0), mixed(&a.1, &b.1, mix)))
@@ -132,7 +141,9 @@ pub enum Fill {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
-    /// From x between -1 and 1 to the shape.
+    /// From the middle of a circle outwards instead of from side to side.
+    pub is_round: bool,
+    /// From x between -1 and 1, or a circle of that size, to the shape.
     pub matrix: Matrix,
     /// Shares of the way, and their colours.
     pub stops: Vec<(f32, [f32; 4])>,
@@ -237,6 +248,25 @@ impl Timeline {
 }
 
 impl Movie {
+    /// Fills in the clips that this movie shows from `other`, whose textures come
+    /// after `first_texture` others.
+    pub fn lend(&mut self, other: &Self, first_texture: usize) {
+        let taken = self.characters.keys().chain(self.imports.values());
+        let mut copies = Copies {
+            from: other,
+            first_texture,
+            next: taken.max().map_or(0, |last| last + 1),
+            numbers: HashMap::new(),
+            made: HashMap::new(),
+        };
+        for (name, &number) in &self.imports {
+            if let Some(&found) = other.exports.get(name) {
+                copies.copy(found, number);
+            }
+        }
+        self.characters.extend(copies.made);
+    }
+
     pub fn parse(d: &[u8]) -> Result<Self> {
         if u32_at(d, 0)? != MAGIC {
             return Err(FormatError::InvalidMagic {
@@ -250,12 +280,16 @@ impl Movie {
         let numbers: HashMap<usize, u16> = offsets.iter().map(|&(n, at)| (at, n)).collect();
         let mut textures = 0;
         let mut characters = HashMap::new();
+        let mut imports = Imports {
+            next: offsets.iter().map(|(n, _)| n + 1).max().unwrap_or(0),
+            numbers: HashMap::new(),
+        };
         for &(number, at) in &offsets {
             let character = match u8_at(d, at)? {
                 1 => Character::Shape(read_shape(d, at, &numbers)?),
                 2 => Character::Morph(read_morph(d, at, &numbers)?),
                 3 => {
-                    let mut clip = read_timeline(d, link(d, at + 0x38)?, &numbers)?;
+                    let mut clip = read_timeline(d, link(d, at + 0x38)?, &numbers, &mut imports)?;
                     let middle = link(d, at + 0x20)?;
                     clip.middle = middle.map(|at| f32s_at(d, at)).transpose()?;
                     Character::Clip(clip)
@@ -273,12 +307,98 @@ impl Movie {
             };
             characters.insert(number, character);
         }
+        let root = read_timeline(d, link(d, header + ROOT)?, &numbers, &mut imports)?;
         Ok(Self {
             size: [u32_at(d, header + STAGE)?, u32_at(d, header + STAGE + 4)?],
+            exports: read_exports(d, header + EXPORTS, &characters),
             characters,
-            root: read_timeline(d, link(d, header + ROOT)?, &numbers)?,
+            root,
+            imports: imports.numbers,
         })
     }
+}
+
+/// Numbers for the clips of other movies.
+struct Imports {
+    next: u16,
+    numbers: HashMap<String, u16>,
+}
+
+impl Imports {
+    fn number(&mut self, name: String) -> u16 {
+        *self.numbers.entry(name).or_insert_with(|| {
+            self.next += 1;
+            self.next - 1
+        })
+    }
+}
+
+/// What one movie takes from another, under new numbers.
+struct Copies<'a> {
+    from: &'a Movie,
+    first_texture: usize,
+    next: u16,
+    numbers: HashMap<u16, u16>,
+    made: HashMap<u16, Character>,
+}
+
+impl Copies<'_> {
+    fn number(&mut self, old: u16) -> u16 {
+        if let Some(&number) = self.numbers.get(&old) {
+            return number;
+        }
+        let number = self.next;
+        self.next += 1;
+        self.numbers.insert(old, number);
+        self.copy(old, number);
+        number
+    }
+
+    fn copy(&mut self, old: u16, number: u16) {
+        let Some(mut character) = self.from.characters.get(&old).cloned() else {
+            return;
+        };
+        let mut fill = |area: &mut Area| {
+            if let Fill::Picture { picture, .. } = &mut area.fill {
+                *picture = self.number(*picture);
+            }
+        };
+        match &mut character {
+            Character::Picture(picture) => picture.texture += self.first_texture,
+            Character::Shape(areas) => areas.iter_mut().for_each(fill),
+            Character::Morph(morphs) => {
+                for morph in morphs {
+                    fill(&mut morph.start);
+                    fill(&mut morph.end);
+                }
+            }
+            Character::Text(_) => {}
+            Character::Clip(clip) => {
+                for command in clip.frames.iter_mut().flat_map(|f| &mut f.commands) {
+                    if let Command::Place(place) = command {
+                        place.character = place.character.map(|n| self.number(n));
+                    }
+                }
+            }
+        }
+        self.made.insert(number, character);
+    }
+}
+
+/// The list has no length, but ends with something that is no entry.
+fn read_exports(d: &[u8], at: usize, characters: &HashMap<u16, Character>) -> HashMap<String, u16> {
+    const SIZE: usize = 24;
+    let Ok(Some(start)) = link(d, at) else {
+        return HashMap::new();
+    };
+    let entry = |i: usize| {
+        let at = start + 8 + i * SIZE;
+        let number = u16::try_from(u64_at(d, at + 8).ok()?).ok()?;
+        let name = utf16_at(d, link(d, at).ok()??).ok()?;
+        (characters.contains_key(&number) && u64_at(d, at + 16).ok()? == 0)
+            .then_some((name, number))
+    };
+    (0..).map_while(entry).collect()
 }
 
 /// Where the link at `at` points.
@@ -478,7 +598,7 @@ fn read_fill(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Fill>
     let detail = || link(d, at + 0x48);
     match u32_at(d, at + 0x08)? {
         0 => Ok(Fill::Color(color_at(d, at + 0x18)?)),
-        0x10 => {
+        kind @ (0x10 | 0x12) => {
             let table = detail()?.ok_or(FormatError::Unsupported("empty .iggy gradient"))?;
             let count = usize::from(u16_at(d, table + 2)?);
             let stop = |i: usize| {
@@ -490,6 +610,7 @@ fn read_fill(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Fill>
             let [a, c, b, e, x, y] = f32s_at(d, at + 0x18)?;
             let [a, b, c, e] = [a, b, c, e].map(|v: f32| v * GRADIENT_REACH);
             Ok(Fill::Gradient(Gradient {
+                is_round: kind == 0x12,
                 matrix: [a, b, c, e, x, y],
                 stops: (0..count).map(stop).collect::<Result<_>>()?,
             }))
@@ -523,6 +644,7 @@ fn read_timeline(
     d: &[u8],
     first: Option<usize>,
     numbers: &HashMap<usize, u16>,
+    imports: &mut Imports,
 ) -> Result<Timeline> {
     let mut frames = Vec::new();
     let mut frame = Frame::default();
@@ -539,7 +661,7 @@ fn read_timeline(
         match u8_at(d, at)? {
             1 => frames.push(std::mem::take(&mut frame)),
             2 => {
-                let place = Box::new(read_place(d, at, numbers)?);
+                let place = Box::new(read_place(d, at, numbers, imports)?);
                 frame.commands.push(Command::Place(place));
             }
             3 => frame.commands.push(Command::Remove {
@@ -552,15 +674,26 @@ fn read_timeline(
     Err(FormatError::Unsupported("endless .iggy timeline"))
 }
 
-fn read_place(d: &[u8], at: usize, numbers: &HashMap<usize, u16>) -> Result<Place> {
+fn read_place(
+    d: &[u8],
+    at: usize,
+    numbers: &HashMap<usize, u16>,
+    imports: &mut Imports,
+) -> Result<Place> {
     let flags = u32_at(d, at)?;
+    let class = match flags & HAS_CLASS {
+        0 => None,
+        _ => link(d, at + 0x48)?,
+    };
     let character = match link(d, at + 0x28)? {
         Some(at) => Some(
             *numbers
                 .get(&at)
                 .ok_or(FormatError::Unsupported("character of an .iggy place"))?,
         ),
-        None => None,
+        None => class
+            .map(|at| Ok(imports.number(utf16_at(d, at)?)))
+            .transpose()?,
     };
     // A record without a name or tint ends before their links.
     let optional = |flag: u32, offset| {

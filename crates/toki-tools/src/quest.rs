@@ -12,6 +12,7 @@ use toki_formats::quest::{
     Args, Cast, Command, EndRule, PARALLEL, QuestCharacter, QuestRecord, QuestTable, Script, Talks,
     cast_kind, episode_name, file_path, parse_casts, parse_places, side, table_path,
 };
+use toki_sim::quest_outline::Outline;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -283,8 +284,18 @@ pub fn report<R: std::io::Read + std::io::Seek>(
             println!("  {i}: character {} \"{said}\" ({text})", line.speaker);
         }
     }
+    let mut scripts = Vec::new();
     for script in &quest.scripts {
-        let events = Script::parse(&cpk.read(&file_path(&kind, name, script, "qed"))?)?;
+        scripts.push(Script::parse(
+            &cpk.read(&file_path(&kind, name, script, "qed"))?,
+        )?);
+    }
+    println!("\nIn short");
+    for (number, line) in Outline::new(&scripts, &casts).lines(|cast| names.cast(cast)) {
+        let number = number.map_or("  ".to_owned(), |n| format!("{n}."));
+        println!("  {number} {line}");
+    }
+    for (script, events) in quest.scripts.iter().zip(&scripts) {
         println!("\nScript {script}");
         for (state, events) in &events.states {
             println!("  State {state}");

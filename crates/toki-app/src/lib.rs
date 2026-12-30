@@ -26,6 +26,8 @@ mod pause;
 mod preview;
 mod quest;
 #[cfg(not(target_arch = "wasm32"))]
+mod quest_list;
+#[cfg(not(target_arch = "wasm32"))]
 mod quick_match;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
@@ -69,6 +71,8 @@ use options::Settings;
 use pause::{Choice, HeldBack, Offer, PadResult, PadWatch, PauseMenu, Press};
 #[cfg(not(target_arch = "wasm32"))]
 use preview::{Preview, PreviewThread};
+#[cfg(not(target_arch = "wasm32"))]
+use quest_list::BestRanks;
 #[cfg(not(target_arch = "wasm32"))]
 use quick_match::QuickMatch;
 #[cfg(not(target_arch = "wasm32"))]
@@ -925,6 +929,9 @@ impl App {
         self.quick = None;
         self.is_selecting = false;
         self.is_choosing_mode = true;
+        if let Some(modes) = &mut self.modes {
+            modes.set_ranks(&BestRanks::load());
+        }
         self.sound.battle.begin(BattleBanks {
             music: None,
             stage: None,
@@ -1499,6 +1506,14 @@ impl App {
         }
         let quest = self.quest.as_ref();
         let result = quest.and_then(|quest| quest.result(&self.world, self.local_player));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(quest), Some(result)) = (quest, &result)
+            && result.outcome != toki_sim::quest::Outcome::Failure
+            && let Some(rank) = result.rank
+            && !matches!(self.replay, Some(ReplayMode::Playing(_)))
+        {
+            BestRanks::save(&quest.name, rank);
+        }
         let is_shown = result.is_some_and(|r| renderer.show_quest_result(Some(r.view())));
         if is_shown {
             self.update_cursor_capture();
@@ -2908,7 +2923,7 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = proxy.send_event(AppEvent::VoiceLoaded(bank));
                 };
                 self.voices = Some(VoiceThread::new(self.stages.cpk_path.clone(), done));
-                self.modes = Some(ModeMenu::new());
+                self.modes = Some(ModeMenu::new(bundle.quests));
                 self.open_modes();
             }
             #[cfg(not(target_arch = "wasm32"))]

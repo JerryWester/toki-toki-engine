@@ -493,7 +493,7 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
     };
     let mut seconds = 0.0;
     for (i, (presses, frames)) in o.modes.iter().enumerate() {
-        let mut menu = ModeMenu::new();
+        let mut menu = ModeMenu::new(bundle.quests.clone());
         let mut options: Option<PauseMenu> = None;
         let mut run = |page: Option<Page>, frames: u32| {
             for _ in 0..=frames {

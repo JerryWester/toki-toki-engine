@@ -26,7 +26,9 @@ const LOOPING_PART: &str = "on";
 /// Text starts this far inside of its field.
 const TEXT_MARGIN: f32 = 2.0;
 /// The HUD's font is this much smaller than the game's at the same size.
-const TEXT_GROWS: f32 = 1.1;
+pub(crate) const TEXT_GROWS: f32 = 1.1;
+/// Of a circle with a gradient.
+const SLICES: usize = 24;
 /// From the top of a line to the middle of its capitals, in font sizes.
 const CAPITALS_MIDDLE: f32 = 0.64;
 
@@ -259,9 +261,13 @@ impl Clip {
     }
 
     fn place(&mut self, movie: &Movie, place: &Place) {
-        let is_other = |child: &Child| place.character.is_some_and(|n| n != child.number);
+        // Clips of other movies that nobody has filled in.
+        let is_missing =
+            |n: &u16| !movie.characters.contains_key(n) && movie.imports.values().any(|i| i == n);
+        let character = place.character.filter(|n| !is_missing(n));
+        let is_other = |child: &Child| character.is_some_and(|n| n != child.number);
         if self.children.get(&place.depth).is_none_or(is_other) {
-            let Some(number) = place.character else {
+            let Some(number) = character else {
                 return;
             };
             let is_clip = matches!(movie.characters.get(&number), Some(Character::Clip(_)));
@@ -363,6 +369,8 @@ struct Change {
     is_hidden: bool,
     text: Option<String>,
     has_outline: bool,
+    /// Red, green and blue of a text.
+    color: Option<[f32; 3]>,
     picture: Option<ShownPicture>,
     place: Option<Point>,
     /// In the place of that of its matrix, which must not turn it.
@@ -485,6 +493,11 @@ impl Player {
     /// Gives a text a dark edge.
     pub fn outline(&mut self, path: &str) {
         self.change(path).has_outline = true;
+    }
+
+    /// Colours a text, or gives it back the colour that the movie has for it.
+    pub fn color(&mut self, path: &str, color: Option<[f32; 3]>) {
+        self.change(path).color = color;
     }
 
     /// Whether something was not hidden.
@@ -671,6 +684,10 @@ impl Player {
                     let text = text_block(field, text, look);
                     to.text.extend(text.map(|text| HudText {
                         has_outline: change.has_outline,
+                        color: match change.color {
+                            Some([r, g, b]) => [r, g, b, text.color[3]],
+                            None => text.color,
+                        },
                         ..text
                     }));
                 }
@@ -865,11 +882,37 @@ fn draw_area(pieces: &[Polygon], paint: Paint, look: Look, to: &mut Drawing) {
                 fan(piece, &|place| plain(place, color));
             }
         }
-        Paint::Gradient(Gradient { matrix, stops }) => {
+        Paint::Gradient(Gradient {
+            is_round,
+            matrix,
+            stops,
+        }) => {
             let Some(back) = inverse(&after(&look.matrix, matrix)) else {
                 return;
             };
-            let share = |p: Point| (moved(&back, p)[0] + 1.0) / 2.0;
+            // A circle is made of slices, over which the colours change in one
+            // direction.
+            let slices = if *is_round { SLICES } else { 1 };
+            let angle = std::f32::consts::TAU / slices as f32;
+            let slice = |i: usize, piece: &[Point]| {
+                if !is_round {
+                    return piece.to_vec();
+                }
+                let [from, until] = [i, i + 1].map(|i| (i as f32 * angle).sin_cos());
+                let side = |(sin, cos): (f32, f32), p: Point| {
+                    let [x, y] = moved(&back, p);
+                    cos * y - sin * x
+                };
+                cut(&cut(piece, |p| side(from, p)), |p| -side(until, p))
+            };
+            let share = |i: usize, p: Point| {
+                let [x, y] = moved(&back, p);
+                if !is_round {
+                    return (x + 1.0) / 2.0;
+                }
+                let (sin, cos) = ((i as f32 + 0.5) * angle).sin_cos();
+                (x * cos + y * sin) / (angle / 2.0).cos()
+            };
             let mut bands = vec![(f32::MIN, f32::MIN, 0, 0)];
             bands[0].1 = stops.first().map_or(f32::MAX, |s| s.0);
             for (i, pair) in stops.windows(2).enumerate() {
@@ -882,8 +925,10 @@ fn draw_area(pieces: &[Polygon], paint: Paint, look: Look, to: &mut Drawing) {
                 let (Some(first), Some(last)) = (stops.get(first), stops.get(last)) else {
                     continue;
                 };
-                for piece in &shown {
-                    let piece = cut(piece, |p| share(p) - from);
+                let slices = (0..slices).flat_map(|i| shown.iter().map(move |piece| (i, piece)));
+                for (i, piece) in slices {
+                    let share = |p: Point| share(i, p);
+                    let piece = cut(&slice(i, piece), |p| share(p) - from);
                     let piece = cut(&piece, |p| until - share(p));
                     fan(&piece, &|place| {
                         let way = (share(place) - first.0) / (last.0 - first.0).max(1e-6);
@@ -1063,6 +1108,8 @@ mod tests {
             fill: Fill::Color([1.0; 4]),
         };
         let movie = Movie {
+            imports: HashMap::new(),
+            exports: HashMap::new(),
             size: [1280, 720],
             characters: HashMap::from([
                 (1, Character::Shape(vec![square])),
@@ -1145,6 +1192,8 @@ mod tests {
         ]);
         let right = |root| {
             let movie = Movie {
+                imports: HashMap::new(),
+                exports: HashMap::new(),
                 size: [1280, 720],
                 characters: characters.clone(),
                 root,
