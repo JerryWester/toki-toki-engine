@@ -50,7 +50,7 @@ pub use session::{Event, FinalTick, Progress, Session, SessionConfig, SessionErr
 pub use setup::{Controls, MatchSetup, SetupError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use toki_matchmaker::{
-    Filter, LONGEST_NAME, ListedRoom, ROOMS_PER_PAGE, Room, RoomList, RoomSettings,
+    Filter, LONGEST_NAME, ListedRoom, ROOMS_PER_PAGE, Room, RoomList, RoomSettings, is_name,
 };
 pub use transport::Transport;
 #[cfg(not(target_arch = "wasm32"))]

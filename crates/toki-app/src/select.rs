@@ -709,6 +709,7 @@ impl SelectMenu {
             search: None,
             demonstration: None,
             teams: None,
+            online: None,
         })
     }
 

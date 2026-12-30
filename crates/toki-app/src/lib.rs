@@ -28,6 +28,8 @@ mod preview;
 mod quick_match;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
+#[cfg(not(target_arch = "wasm32"))]
+mod rooms;
 mod saved_settings;
 // The browser has no data1.cpk, which the screens need.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -72,6 +74,8 @@ use preview::{Preview, PreviewThread};
 use quick_match::QuickMatch;
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, Target, View, clock};
+#[cfg(not(target_arch = "wasm32"))]
+use rooms::{ListChoice, RoomBrowser};
 #[cfg(not(target_arch = "wasm32"))]
 use select::Fighter;
 use select::{Match, SelectMenu};
@@ -237,6 +241,9 @@ struct App {
     /// back there.
     #[cfg(not(target_arch = "wasm32"))]
     quick: Option<QuickMatch>,
+    /// The list of rooms, also while the player is in one of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    browser: Option<RoomBrowser>,
     /// Records the battle, or plays a recorded one back.
     #[cfg(not(target_arch = "wasm32"))]
     replay: Option<ReplayMode>,
@@ -552,6 +559,12 @@ impl App {
             settings: Settings {
                 #[cfg(not(target_arch = "wasm32"))]
                 server: matchmaking_server(),
+                #[cfg(not(target_arch = "wasm32"))]
+                player_name: (saved.player_name())
+                    // The file can have been written by hand.
+                    .filter(|name| toki_net::is_name(name))
+                    .unwrap_or(address::DEFAULT_NAME)
+                    .to_owned(),
                 exact_hud: saved.exact_hud(),
                 record_replays: saved.record_replays(),
                 ..Settings::new(&controls, sound.volumes())
@@ -606,6 +619,8 @@ impl App {
             online: None,
             #[cfg(not(target_arch = "wasm32"))]
             quick: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            browser: None,
             #[cfg(not(target_arch = "wasm32"))]
             has_replay_file: replay.is_some(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -711,7 +726,7 @@ impl App {
             self.quick.as_ref().and_then(QuickMatch::current)
         {
             let mut controls = self.controls.for_match();
-            if !self.quick.as_ref().is_some_and(QuickMatch::is_direct) {
+            if !(self.quick.as_ref()).is_some_and(QuickMatch::allows_homebrew) {
                 // Among strangers, everybody plays by the rules of the game.
                 controls.homebrew = Homebrew::default();
             }
@@ -846,6 +861,11 @@ impl App {
         let is_quick = self.quick.is_some();
         #[cfg(target_arch = "wasm32")]
         let is_quick = false;
+        // From there, the two of a room go on together.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_with_room() {
+            return false;
+        }
         self.select.is_some()
             && !self.is_selecting
             && !self.is_preview_battle()
@@ -898,8 +918,15 @@ impl App {
     /// Shows the mode select over the loading screen, without music.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_modes(&mut self) {
-        self.leave_battle();
         self.quick = None;
+        self.browser = None;
+        self.show_modes();
+    }
+
+    /// The same, but a room or the list of rooms can go over it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_modes(&mut self) {
+        self.leave_battle();
         self.is_selecting = false;
         self.is_choosing_mode = true;
         self.sound.battle.begin(BattleBanks {
@@ -939,11 +966,123 @@ impl App {
                 let (data, rules) = (self.data_checksum(), self.character_rules());
                 self.start_quick_match(QuickMatch::new(server, data, rules));
             }
+            Some(modes::Choice::CreateRoom(plan)) => {
+                let room = toki_net::Room {
+                    name: self.settings.player_name.clone(),
+                    settings: plan.settings,
+                    key: plan.key(),
+                };
+                let server = self.settings.server.clone();
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                self.quick = Some(QuickMatch::host(server, data, rules, room));
+            }
+            Some(modes::Choice::SearchRooms(conditions)) => {
+                let server = self.settings.server.clone();
+                let build = quick_match::build(self.data_checksum());
+                self.browser = RoomBrowser::new(server, build, conditions)
+                    .inspect_err(|e| log::error!("rooms: {e}"))
+                    .ok();
+            }
             Some(modes::Choice::Create) => self.open_creator(),
             Some(modes::Choice::Options) => {
                 self.pause_menu = Some(PauseMenu::only_options(&self.settings));
             }
             Some(modes::Choice::CloseGame) => event_loop.exit(),
+        }
+    }
+
+    /// Whether a room or the list of rooms has the controls.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_lobby(&self) -> bool {
+        self.is_choosing_mode && (self.browser.is_some() || self.is_in_room())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_in_room(&self) -> bool {
+        self.quick.as_ref().is_some_and(QuickMatch::is_in_room)
+    }
+
+    /// Whether the match that is on, or will be, is one of a room.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_with_room(&self) -> bool {
+        self.quick.as_ref().is_some_and(QuickMatch::is_room)
+    }
+
+    /// The page of the room or the list of rooms.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lobby_page(&self) -> Option<menu::Page> {
+        if !self.is_choosing_mode {
+            return None;
+        }
+        match self.quick.as_ref().filter(|quick| quick.is_in_room()) {
+            Some(quick) => Some(quick.room_view()),
+            None => Some(self.browser.as_ref()?.view()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn press_in_lobby(&mut self, press: Press) {
+        if let Some(quick) = self.quick.as_mut().filter(|quick| quick.is_in_room()) {
+            let event = quick.press_room(press);
+            self.note_quick_match(event);
+        } else if let Some(browser) = &mut self.browser {
+            let choice = browser.press(press);
+            self.note_browser(choice);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn point_in_lobby(&mut self) {
+        let Some((place, size)) = self.cursor() else {
+            return;
+        };
+        if let Some(quick) = self.quick.as_mut().filter(|quick| quick.is_in_room()) {
+            quick.point_in_room(place, size);
+        } else if let Some(browser) = &mut self.browser {
+            browser.point(place, size);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn click_in_lobby(&mut self, button: MouseButton) {
+        let Some((place, size)) = self.cursor() else {
+            return;
+        };
+        let hint = (self.renderer.as_ref()).and_then(|renderer| renderer.hint_at(place));
+        if let Some(quick) = self.quick.as_mut().filter(|quick| quick.is_in_room()) {
+            let event = quick.click_in_room(button, place, size, hint);
+            self.note_quick_match(event);
+        } else if let Some(browser) = &mut self.browser {
+            let choice = browser.click_at(button, place, size, hint);
+            self.note_browser(choice);
+        }
+    }
+
+    /// Goes into the room that was chosen, or back to the conditions.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_browser(&mut self, choice: Option<ListChoice>) {
+        match choice {
+            None => {}
+            Some(ListChoice::Join(room, key)) => {
+                let name = self.settings.player_name.clone();
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                let quick = QuickMatch::join(&self.settings.server, data, rules, (room, key), name);
+                self.quick = Some(quick);
+            }
+            Some(ListChoice::Back) => {
+                self.play_lobby_sounds();
+                self.browser = None;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn play_lobby_sounds(&mut self) {
+        if let Some(quick) = &mut self.quick {
+            self.sound.play_menu(quick.room_menu().take_sounds());
+        }
+        if let Some(browser) = &mut self.browser {
+            self.sound.play_menu(browser.take_sounds());
         }
     }
 
@@ -1142,6 +1281,13 @@ impl App {
     /// Goes on with the search for an opponent, or keeps in touch with them.
     #[cfg(not(target_arch = "wasm32"))]
     fn update_quick_match(&mut self) {
+        if self.is_choosing_mode
+            && !self.is_in_room()
+            && let Some(browser) = &mut self.browser
+        {
+            browser.update();
+        }
+        self.play_lobby_sounds();
         let Some(quick) = &mut self.quick else {
             return;
         };
@@ -1170,9 +1316,23 @@ impl App {
             }
             Some(quick_match::Event::Select) => {
                 self.close_pause_menu();
+                self.is_choosing_mode = false;
                 self.open_select();
             }
             Some(quick_match::Event::Left) => self.end_quick_match(),
+            Some(quick_match::Event::Lobby) => {
+                self.play_lobby_sounds();
+                self.close_pause_menu();
+                if !self.is_choosing_mode {
+                    self.show_modes();
+                }
+                if self.quick.as_ref().is_some_and(QuickMatch::is_closed) {
+                    self.quick = None;
+                    if let Some(browser) = &mut self.browser {
+                        browser.restart();
+                    }
+                }
+            }
         }
     }
 
@@ -1191,11 +1351,8 @@ impl App {
             }
             return;
         }
-        if let Some(quick) = &mut self.quick {
-            quick.leave_because_alone();
-        }
-        self.close_pause_menu();
-        self.open_select();
+        let event = self.quick.as_mut().map(QuickMatch::leave_because_alone);
+        self.note_quick_match(event);
     }
 
     /// The window of the quick match over everything else. It has the controls.
@@ -1423,6 +1580,10 @@ impl App {
             rematch: self.quick.as_ref().map(QuickMatch::can_rematch),
             #[cfg(target_arch = "wasm32")]
             rematch: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            is_room: self.is_with_room(),
+            #[cfg(target_arch = "wasm32")]
+            is_room: false,
             is_training: self.trains(),
             can_select: self.can_select(),
             can_change_mode: self.can_change_mode(),
@@ -1515,7 +1676,8 @@ impl App {
                 // Its window waits over the menu.
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(quick) = &mut self.quick {
-                    quick.ask_for_rematch();
+                    let event = quick.ask_for_rematch();
+                    self.note_quick_match(event);
                 }
             }
             Choice::Select => {
@@ -1665,6 +1827,12 @@ impl App {
                     creator.press_pad(input);
                 }
                 self.note_creator();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PadResult::Pressed(input) if self.has_lobby() => {
+                for press in input.presses() {
+                    self.press_in_lobby(press);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             PadResult::Pressed(input) if self.is_choosing_mode => {
@@ -2857,11 +3025,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 log::error!("Failed to load battle assets from CPK: {err}");
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(quick) = &mut self.quick {
-                    quick.leave_because_not_loaded();
-                }
+                let event = (self.quick.as_mut()).map(QuickMatch::leave_because_not_loaded);
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(creator) = &mut self.creator_aside {
+                if event.is_some() {
+                    self.note_quick_match(event);
+                } else if let Some(creator) = &mut self.creator_aside {
                     creator.note_no_battle();
                     self.return_to_creator();
                 } else {
@@ -2930,6 +3098,13 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                if self.has_lobby() {
+                    if is_down {
+                        self.click_in_lobby(button);
+                    }
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.is_choosing_mode {
                     if is_down {
                         self.click_in_modes(button, event_loop);
@@ -2983,6 +3158,11 @@ impl ApplicationHandler<AppEvent> for App {
                 self.note_creator();
             }
             #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::CursorMoved { position, .. } if self.has_lobby() => {
+                self.last_cursor_pos = Some(position);
+                self.point_in_lobby();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             WindowEvent::CursorMoved { position, .. }
                 if self.is_choosing_mode && self.creator.is_none() =>
             {
@@ -3029,7 +3209,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // Some systems turn the wheel sideways with Shift.
                 let y = if has_shift && y == 0.0 { x } else { y };
                 #[cfg(not(target_arch = "wasm32"))]
-                let is_creating = self.creator.is_some();
+                let is_creating = self.creator.is_some() || self.has_lobby();
                 #[cfg(target_arch = "wasm32")]
                 let is_creating = false;
                 if self.pause_menu.is_some() || self.is_selecting || is_creating {
@@ -3049,6 +3229,17 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(creator) = &mut self.creator {
                         creator.scroll(rows as i32);
                         self.note_creator();
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.has_lobby() {
+                        if let Some(browser) = self
+                            .browser
+                            .as_mut()
+                            .filter(|_| !self.quick.as_ref().is_some_and(QuickMatch::is_in_room))
+                        {
+                            browser.scroll(rows as i32);
+                        }
                         return;
                     }
                     if let Some(select) = &mut self.select {
@@ -3132,6 +3323,13 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(creator) = &mut self.creator {
                         creator.press_key(code, repeat, text.as_deref());
                         self.note_creator();
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.has_lobby() {
+                        if let Some(press) = Press::of_key(code, repeat) {
+                            self.press_in_lobby(press);
+                        }
                         return;
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -3223,6 +3421,8 @@ impl ApplicationHandler<AppEvent> for App {
                 let window = self.quick_window();
                 #[cfg(target_arch = "wasm32")]
                 let window = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                let lobby = self.lobby_page();
                 if let Some(renderer) = &mut self.renderer {
                     let select = self.select.as_ref().filter(|_| self.is_selecting);
                     let page = window.or_else(|| Some(self.pause_menu.as_ref()?.view()));
@@ -3233,7 +3433,8 @@ impl ApplicationHandler<AppEvent> for App {
                     #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {
                         let is_shown = self.is_choosing_mode && !renderer.is_selecting();
-                        Some(self.modes.as_ref().filter(|_| is_shown)?.view())
+                        let modes = self.modes.as_ref().filter(|_| is_shown)?;
+                        Some(lobby.unwrap_or_else(|| modes.view()))
                     });
                     #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {

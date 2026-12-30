@@ -13,9 +13,10 @@ use toki_sim::fighter::Team;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::address::{self, Of, TYPING};
+use crate::address::{self, Of};
 use crate::online::OnlineSettings;
 use crate::pause::{PadInput, Press};
+use crate::rooms::{Conditions, POLICIES, Plan, rules};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -25,6 +26,8 @@ enum Page {
     Teams,
     Online,
     Direct,
+    CreateRoom,
+    SearchRooms,
 }
 
 /// What a row does when it is confirmed.
@@ -46,6 +49,17 @@ enum Action {
     Address,
     Connect,
     QuickMatch,
+    /// What a room of the player's own is like.
+    Rules,
+    Policy,
+    Homebrew,
+    Password,
+    CreateRoom,
+    /// What rooms are searched for.
+    WantedPolicy,
+    WantedHomebrew,
+    WantedPassword,
+    SearchRooms,
 }
 
 struct Line {
@@ -151,16 +165,77 @@ const TEAM_SIZE: &str =
 const MOST_TEAMS: usize = PLACES;
 const _: () = assert!(MOST_TEAMS <= Team::ALL.len());
 
-const ONLINE: [Line; 2] = [
+const ONLINE: [Line; 4] = [
     line(
         "Quick Match",
         "Choose a character and a stage, then fight whoever else is looking for a match.",
         Action::QuickMatch,
     ),
     line(
+        "Create Room",
+        "Create a room and wait for an opponent to come in.",
+        Action::Open(Page::CreateRoom),
+    ),
+    line(
+        "Search Rooms",
+        "Specify conditions and find a room with a battle opponent.",
+        Action::Open(Page::SearchRooms),
+    ),
+    line(
         "Direct Connection",
         "Choose a character and a stage, then fight a player whose IP address you know.",
         Action::Open(Page::Direct),
+    ),
+];
+
+const CREATE_ROOM: [Line; 5] = [
+    line(
+        "Match Rules",
+        "One player against another. Online battles are for two so far.",
+        Action::Rules,
+    ),
+    line(
+        "Gameplay Policy",
+        "Tells others what kind of opponent you would like to meet.",
+        Action::Policy,
+    ),
+    line(
+        "Homebrew Settings",
+        "ON lets both players keep their homebrew settings. OFF is by the rules of the game.",
+        Action::Homebrew,
+    ),
+    line(
+        "Password",
+        "Only those who search with the same password find the room. Leave it empty for everybody.",
+        Action::Password,
+    ),
+    line(
+        "Create Room",
+        "Open the room. Your name in it is under Online Settings, in the options.",
+        Action::CreateRoom,
+    ),
+];
+
+const SEARCH_ROOMS: [Line; 4] = [
+    line(
+        "Gameplay Policy",
+        "Only list rooms with this policy.",
+        Action::WantedPolicy,
+    ),
+    line(
+        "Homebrew Settings",
+        "Only list rooms that allow homebrew settings, or only those that do not.",
+        Action::WantedHomebrew,
+    ),
+    line(
+        "Password",
+        "Finds rooms with this password. Leave it empty for rooms that are open to everybody.",
+        Action::WantedPassword,
+    ),
+    line(
+        "Search",
+        "Show the rooms that match your conditions.",
+        Action::SearchRooms,
     ),
 ];
 
@@ -195,6 +270,8 @@ impl Page {
             Self::Teams => &TEAMS,
             Self::Online => &ONLINE,
             Self::Direct => &DIRECT,
+            Self::CreateRoom => &CREATE_ROOM,
+            Self::SearchRooms => &SEARCH_ROOMS,
         }
     }
 
@@ -206,6 +283,8 @@ impl Page {
             Self::Teams => "Custom Teams",
             Self::Online => "Online",
             Self::Direct => "Direct Connection",
+            Self::CreateRoom => "Create Room",
+            Self::SearchRooms => "Search Conditions",
         }
     }
 }
@@ -222,6 +301,10 @@ pub enum Choice {
     Online(OnlineSettings),
     /// The same, and then the search for an opponent.
     QuickMatch,
+    /// Into a room like this, which others can enter.
+    CreateRoom(Plan),
+    /// On to the list of the rooms like this.
+    SearchRooms(Conditions),
     /// On to the menu for created characters.
     Create,
     Options,
@@ -241,6 +324,9 @@ pub struct ModeMenu {
     player: usize,
     address: String,
     is_typing: bool,
+    /// The player's own room, and what other rooms are searched for.
+    plan: Plan,
+    conditions: Conditions,
     /// The arrow beside a value that was pushed last.
     pushed: Option<Pushed>,
     /// Why it can't connect, until the next press.
@@ -259,6 +345,8 @@ impl ModeMenu {
             player: 0,
             address: String::new(),
             is_typing: false,
+            plan: Plan::default(),
+            conditions: Conditions::default(),
             pushed: None,
             problem: None,
             sounds: Vec::new(),
@@ -270,7 +358,7 @@ impl ModeMenu {
         std::mem::take(&mut self.sounds)
     }
 
-    /// Whether keys write an address.
+    /// Whether keys write an address or a password.
     pub fn is_typing(&self) -> bool {
         self.is_typing
     }
@@ -287,8 +375,37 @@ impl ModeMenu {
         lines.nth(self.selected).expect("a selected row")
     }
 
+    /// What the selected row takes, if it is typed.
+    fn typed(&mut self) -> Option<(&mut String, Of)> {
+        match self.line().action {
+            Action::Address => Some((&mut self.address, Of::Player)),
+            Action::Password => Some((&mut self.plan.password, Of::Name)),
+            Action::WantedPassword => Some((&mut self.conditions.password, Of::Name)),
+            _ => None,
+        }
+    }
+
     fn value(&self, action: Action) -> Value {
+        let settings = &self.plan.settings;
+        let on_off = |is_on: bool| if is_on { "ON" } else { "OFF" };
+        let password = |password: &str| match password {
+            _ if self.is_typing && self.line().action == action => format!("{password}_"),
+            "" => "None".to_owned(),
+            password => password.to_owned(),
+        };
         match action {
+            Action::Rules => Value::Text(rules(*settings).to_owned()),
+            Action::Policy => Value::Choice(POLICIES[usize::from(settings.policy)].into()),
+            Action::Homebrew => Value::Choice(on_off(settings.is_homebrew).into()),
+            Action::Password => Value::Text(password(&self.plan.password)),
+            Action::WantedPolicy => {
+                let wanted = self.conditions.policy;
+                Value::Choice(wanted.map_or("All", |i| POLICIES[usize::from(i)]).into())
+            }
+            Action::WantedHomebrew => {
+                Value::Choice(self.conditions.is_homebrew.map_or("All", on_off).into())
+            }
+            Action::WantedPassword => Value::Text(password(&self.conditions.password)),
             Action::Player => Value::Choice(["1", "2"][self.player].into()),
             Action::TeamCount => Value::Choice(self.teams.len().to_string().into()),
             Action::TeamSize(team) => Value::Choice(self.teams[team].to_string().into()),
@@ -319,7 +436,10 @@ impl ModeMenu {
             is_on: true,
         };
         let description = match self.is_typing {
-            true => TYPING,
+            true => match self.line().action {
+                Action::Address => Of::Player.hint(),
+                _ => Of::Name.hint(),
+            },
             false => self.problem.unwrap_or(self.line().description),
         };
         let mut hints = vec![Hint::Confirm];
@@ -328,7 +448,7 @@ impl ModeMenu {
         }
         Options {
             kind: match self.page {
-                Page::Direct => Kind::Values,
+                Page::Direct | Page::CreateRoom | Page::SearchRooms => Kind::Values,
                 Page::Teams => Kind::Teams,
                 _ => Kind::Pages,
             },
@@ -348,6 +468,7 @@ impl ModeMenu {
             search: None,
             demonstration: None,
             teams: (self.page == Page::Teams).then(|| self.teams.clone()),
+            online: None,
         }
     }
 
@@ -359,9 +480,10 @@ impl ModeMenu {
     /// A key went down, or `repeat`s because it is held. `text` is what it
     /// types.
     pub fn press_key(&mut self, code: KeyCode, repeat: bool, text: Option<&str>) -> Option<Choice> {
-        let press = match self.is_typing {
-            true => address::press_key(&mut self.address, Of::Player, code, repeat, text),
-            false => Press::of_key(code, repeat),
+        let is_typing = self.is_typing;
+        let press = match self.typed().filter(|_| is_typing) {
+            Some((typed, of)) => address::press_key(typed, of, code, repeat, text),
+            None => Press::of_key(code, repeat),
         };
         self.press(press?)
     }
@@ -373,7 +495,10 @@ impl ModeMenu {
     pub fn press(&mut self, press: Press) -> Option<Choice> {
         self.problem = None;
         if self.is_typing {
-            if address::press(&mut self.address, press) {
+            if self
+                .typed()
+                .is_none_or(|(typed, of)| address::press(typed, of, press))
+            {
                 self.is_typing = false;
                 self.sounds.push(MenuSound::Confirm);
             }
@@ -467,6 +592,32 @@ impl ModeMenu {
             }
             Action::TeamCount => self.change_count(by),
             Action::TeamSize(team) => self.change_size(team, by),
+            Action::Policy => {
+                let policy = i32::from(self.plan.settings.policy) + by;
+                self.plan.settings.policy = policy.rem_euclid(POLICIES.len() as i32) as u8;
+                true
+            }
+            Action::Homebrew => {
+                self.plan.settings.is_homebrew ^= true;
+                true
+            }
+            Action::WantedPolicy => {
+                // The first one is for all.
+                let count = POLICIES.len() as i32 + 1;
+                let policy = self.conditions.policy.map_or(0, |i| i32::from(i) + 1) + by;
+                self.conditions.policy = match policy.rem_euclid(count) {
+                    0 => None,
+                    i => Some(i as u8 - 1),
+                };
+                true
+            }
+            Action::WantedHomebrew => {
+                const ALL: [Option<bool>; 3] = [None, Some(false), Some(true)];
+                let at = ALL.iter().position(|v| *v == self.conditions.is_homebrew);
+                let next = (at.unwrap_or(0) as i32 + by).rem_euclid(ALL.len() as i32);
+                self.conditions.is_homebrew = ALL[next as usize];
+                true
+            }
             _ => false,
         };
         if !is_changed {
@@ -514,11 +665,20 @@ impl ModeMenu {
                 (self.page, self.selected) = (page, 0);
                 None
             }
-            Action::Player | Action::TeamCount | Action::TeamSize(_) => {
+            Action::Player
+            | Action::TeamCount
+            | Action::TeamSize(_)
+            | Action::Rules
+            | Action::Policy
+            | Action::Homebrew
+            | Action::WantedPolicy
+            | Action::WantedHomebrew => {
                 self.change(1);
                 return None;
             }
-            Action::Address => {
+            Action::CreateRoom => Some(Choice::CreateRoom(self.plan.clone())),
+            Action::SearchRooms => Some(Choice::SearchRooms(self.conditions.clone())),
+            Action::Address | Action::Password | Action::WantedPassword => {
                 self.is_typing = true;
                 None
             }
@@ -575,7 +735,7 @@ mod tests {
         tap(&mut menu, KeyCode::Enter);
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
-        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyW);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
         assert_eq!(menu.page, Page::Direct);
         menu
@@ -711,7 +871,7 @@ mod tests {
     fn pages_go_back_to_where_they_were_opened() {
         let mut menu = direct();
         menu.take_sounds();
-        for (page, selected) in [(Page::Online, 1), (Page::Battle, 1), (Page::Modes, 1)] {
+        for (page, selected) in [(Page::Online, 3), (Page::Battle, 1), (Page::Modes, 1)] {
             tap(&mut menu, KeyCode::Escape);
             assert_eq!((menu.page, menu.selected), (page, selected));
             assert_eq!(menu.take_sounds(), [MenuSound::Cancel]);
@@ -749,8 +909,71 @@ mod tests {
     fn a_quick_match_can_be_chosen() {
         let mut menu = direct();
         tap(&mut menu, KeyCode::Escape);
-        tap(&mut menu, KeyCode::KeyW);
+        tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::QuickMatch));
+    }
+
+    #[test]
+    fn a_room_can_be_planned_and_searched_for() {
+        let mut menu = direct();
+        for key in [
+            KeyCode::Escape,
+            KeyCode::KeyW,
+            KeyCode::KeyW,
+            KeyCode::Enter,
+        ] {
+            tap(&mut menu, key);
+        }
+        assert_eq!(menu.page, Page::CreateRoom);
+        // There is nothing to change about the rules yet.
+        menu.take_sounds();
+        tap(&mut menu, KeyCode::KeyD);
+        assert!(menu.take_sounds().is_empty());
+        for key in [
+            KeyCode::KeyS,
+            KeyCode::KeyA,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyS,
+            KeyCode::Enter,
+        ] {
+            tap(&mut menu, key);
+        }
+        assert!(menu.is_typing());
+        assert_eq!(menu.options().description, address::TYPING_NAME);
+        type_all(&mut menu, "Capsule 1");
+        assert_eq!(
+            menu.options().rows[3].value,
+            Value::Text("Capsule 1_".into())
+        );
+        tap(&mut menu, KeyCode::Enter);
+        tap(&mut menu, KeyCode::KeyS);
+        let Some(Choice::CreateRoom(plan)) = tap(&mut menu, KeyCode::Enter) else {
+            panic!("no room");
+        };
+        assert_eq!(POLICIES[usize::from(plan.settings.policy)], POLICIES[5]);
+        assert!(plan.settings.is_homebrew);
+        assert_eq!(plan.password, "Capsule 1");
+
+        // The search has its own choices.
+        tap(&mut menu, KeyCode::Escape);
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::Enter);
+        assert_eq!(menu.page, Page::SearchRooms);
+        tap(&mut menu, KeyCode::KeyW);
+        let choice = tap(&mut menu, KeyCode::Enter);
+        assert_eq!(choice, Some(Choice::SearchRooms(Conditions::default())));
+        tap(&mut menu, KeyCode::KeyS);
+        for _ in 0..POLICIES.len() {
+            tap(&mut menu, KeyCode::KeyD);
+        }
+        assert_eq!(menu.conditions.policy, Some(6));
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.conditions.policy, None);
+        tap(&mut menu, KeyCode::KeyS);
+        tap(&mut menu, KeyCode::KeyD);
+        assert_eq!(menu.conditions.is_homebrew, Some(false));
     }
 
     #[test]
@@ -838,6 +1061,8 @@ mod tests {
             Page::Teams,
             Page::Online,
             Page::Direct,
+            Page::CreateRoom,
+            Page::SearchRooms,
         ];
         for (i, page) in pages.into_iter().enumerate() {
             // Pages with the same name would not move out of each other's way.
@@ -851,7 +1076,12 @@ mod tests {
                 );
             }
         }
-        for text in [TYPING, BAD_ADDRESS, PORT_TAKEN] {
+        for text in [
+            address::TYPING,
+            address::TYPING_NAME,
+            BAD_ADDRESS,
+            PORT_TAKEN,
+        ] {
             assert!(text.len() <= 100, "{text}");
         }
     }

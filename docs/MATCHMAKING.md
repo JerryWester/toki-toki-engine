@@ -19,6 +19,35 @@ battle itself goes directly between the two players, with the rollback of
 
 There are no homebrew options in a quick match.
 
+## Rooms
+
+Battle, Online, **Create Room** opens a room that others can come into, and
+**Search Rooms** lists those that are open. The words and the pages are those of
+the game's Player Match.
+
+- A room has the name of its host, which is **Player Name** in the options, under
+  Online Settings.
+- **Gameplay Policy** is one of the game's seven, such as "Beginners Welcome". It
+  changes nothing in the battle.
+- **Homebrew Settings** OFF plays by the rules of the game. ON lets both players
+  keep their own homebrew settings, as with a direct connection.
+- **Password** hides the room from everybody who searches without it or with
+  another one. The server gets a checksum of it, and not the password.
+- Match Rules are always 1 vs 1 so far.
+
+The list shows six rooms at a time, the oldest first, and looks for new ones
+every two seconds. The ping has no limit here, because somebody chose the room.
+
+In the room, both press **Ready**, which can be taken back until the other one is
+ready too. Then they choose characters and stages and swap them as in a quick
+match. After the battle, "Back to Room" leads back, and the connection lasts
+until somebody leaves. When the guest leaves, or never gets through, the room is
+open for the next one. When the host leaves, it is gone.
+
+The server has to know rooms. One from before them does not answer the game's new
+questions, and the game then says that the server does not answer. Quick matches
+work with both.
+
 ## Created characters
 
 A created character goes to the other player with everything that a battle needs:
@@ -82,7 +111,7 @@ remembers it.
 without a port it is 7777.
 
 To try it on one computer, start the server and two copies of the game, and
-choose Quick Match in both. The window in front gets the keyboard and the
+choose Quick Match in both, or a room in one and the search in the other. The window in front gets the keyboard and the
 gamepad.
 
 A server on a player's own computer is only good for that computer and its
@@ -119,6 +148,11 @@ Players see each other's IP address. Only a relay would hide it.
   state ten times a second (round, choice, wish for a rematch), so a lost packet
   does no harm. The packets of a match carry the round, which keeps those of the
   last one out of the next.
+- `toki_net::RoomSearch`: the list of rooms. `Search::host` and `Search::join` lead
+  to a `Connection` like a quick match.
+- `toki-app/src/rooms.rs`: the pages of the list and the room.
+  `toki-render/src/room_list.rs` and `team_panel.rs` draw them with the game's
+  `SEARCH_LIST.iggy` and `ROOM.iggy`.
 - `toki-app/src/quick_match.rs`: the steps and windows in the app. Both games make
   both fighters from what was sent, also their own, so that they can't differ.
 
@@ -134,6 +168,10 @@ TOKI_CPK=orig/data.cpk cargo test --release -p toki-app -- --ignored real_files
 
 ## Missing
 
+- Rooms for more than two players or for quests. The server already counts members
+  and places, and a room has a number for its rules (`RoomSettings::rules`).
+- The other settings of the game's rooms: battle time and items, which the engine
+  does not have yet.
 - A relay for pairs that can't connect, if that turns out to happen often.
 - Any protection against players who change their game, besides the check of
   created characters. A modified game could also choose the stage of a rematch.

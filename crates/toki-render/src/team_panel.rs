@@ -9,6 +9,7 @@ use std::sync::Arc;
 use toki_formats::iggy::{Matrix, Tint};
 
 use crate::movie::{Drawing, MovieArt, Player};
+use crate::options::OnlineRoom;
 
 /// Fighters that there are places for.
 pub const PLACES: usize = 6;
@@ -24,6 +25,8 @@ const TWO_TEAMS: usize = 3;
 /// Where the names begin on a plate. The game has icons of the connection and
 /// of a ready player before them.
 const NAME: [f32; 2] = [-68.0, 0.0];
+/// The same in a room, after the mark of who is ready.
+const MEMBER_NAME: [f32; 2] = [20.0, 0.0];
 /// The plates: their left end, the middle of the first, and from one to the
 /// next. The empty ones have their own corner.
 const PLATE: [f32; 2] = [172.0, 177.0];
@@ -58,14 +61,23 @@ pub(crate) fn plates(teams: &[usize]) -> Vec<f32> {
     plates
 }
 
+/// Somebody in an online room.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub is_host: bool,
+    pub is_ready: bool,
+}
+
 pub(crate) struct TeamPanel {
     player: Player,
     teams: Vec<usize>,
+    /// What is shown of a room.
+    room: Option<OnlineRoom>,
 }
 
 impl TeamPanel {
-    /// For teams of these sizes, of which the first is the player's.
-    pub fn new(art: Arc<MovieArt>, teams: &[usize]) -> Self {
+    pub fn new(art: Arc<MovieArt>) -> Self {
         let mut player = Player::new(art);
         for other in ["_CMN_M_mc_menulist_root", "timer"] {
             player.show(other, false);
@@ -89,16 +101,66 @@ impl TeamPanel {
                 player.show(&format!("{plate}.{hidden}"), false);
             }
         }
-        player.write(&format!("{CONTENTS}.sanka.sys_entry"), "Fighters");
         player.play(WINDOW, "start");
-        let mut panel = Self {
+        Self {
             player,
             teams: Vec::new(),
-        };
-        panel.change(teams);
-        panel
+            room: None,
+        }
     }
 
+    /// Shows who is in an online room, with the parts that the game has for it.
+    pub fn change_room(&mut self, room: &OnlineRoom) {
+        if self.room.as_ref() == Some(room) {
+            return;
+        }
+        let OnlineRoom::Members {
+            title,
+            rules,
+            members,
+            places,
+        } = room
+        else {
+            return;
+        };
+        self.room = Some(room.clone());
+        let size = places / 2;
+        self.change(&[size; 2]);
+        let player = &mut self.player;
+        player.write(&format!("{CONTENTS}.title.sys"), title);
+        player.show(&format!("{CONTENTS}.rule"), true);
+        player.write(&format!("{CONTENTS}.rule.sys"), rules);
+        player.write(&format!("{CONTENTS}.sanka.sys_entry"), "Participants");
+        player.write(
+            &format!("{CONTENTS}.sanka.sys_nmb"),
+            &format!("{} / {places}", members.len()),
+        );
+        for (i, y) in plates(&[size; 2]).into_iter().enumerate() {
+            let member = members.get(i);
+            // Nobody can come to the places after these.
+            let empty = format!("{CONTENTS}.blank_{}", i + 1);
+            player.show(&empty, member.is_none() && i < *places);
+            player.put(&empty, [EMPTY_PLATE[0], y + EMPTY_PLATE[1]]);
+            let button = format!("{CONTENTS}.btn_{}", i + 1);
+            player.show(&button, member.is_some());
+            let Some(member) = member else {
+                continue;
+            };
+            let plate = format!("{button}.btnact");
+            for text in ["sys_plt", "sys_plt_red"] {
+                player.put(&format!("{plate}.{text}"), MEMBER_NAME);
+                player.write(&format!("{plate}.{text}.sys_ID"), &member.name);
+            }
+            player.show(&format!("{plate}.icn_host"), member.is_host);
+            let mark = format!("{plate}.ready");
+            player.show(&mark, member.is_ready);
+            if member.is_ready {
+                player.keep(&mark, "start");
+            }
+        }
+    }
+
+    /// For teams of these sizes, of which the first is the player's.
     pub fn change(&mut self, teams: &[usize]) {
         if self.teams == teams {
             return;
@@ -108,6 +170,7 @@ impl TeamPanel {
         let sizes: Vec<_> = teams.iter().map(usize::to_string).collect();
         player.write(&format!("{CONTENTS}.title.sys"), &sizes.join(" vs "));
         let count: usize = teams.iter().sum();
+        player.write(&format!("{CONTENTS}.sanka.sys_entry"), "Fighters");
         player.write(
             &format!("{CONTENTS}.sanka.sys_nmb"),
             &format!("{count} / {PLACES}"),

@@ -16,10 +16,12 @@ use toki_formats::excac::Character;
 use toki_formats::png;
 use toki_formats::skill::{AWOKEN_SLOT, OtherSkills, SLOT_COUNT};
 use toki_formats::stage_list::DEFAULT_STAGE;
+use toki_net::{ListedRoom, RoomList, RoomSettings, Status};
 use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
 use toki_render::select::SelectView;
+use toki_render::team_panel::Member;
 use toki_sim::{
     BattleCamera, BattleWorld, CameraOptions, CameraStick, CameraSystem, Ending,
     FIGHTER_HALF_HEIGHT, FlickAssist, HEALTH_SHOWN, PadLayout, interpolate, script,
@@ -35,6 +37,7 @@ use crate::options::Settings;
 use crate::pause::{Offer, PauseMenu, Press};
 use crate::preview::PreviewLoader;
 use crate::quick_match;
+use crate::rooms::{self, Conditions, RoomState};
 use crate::select::{self, Fighter, Roster, SelectMenu};
 use crate::watching::Watching;
 use crate::{begin_match, set_up_battle, slow_motion_from, stage_loader, upload_bundle};
@@ -57,10 +60,12 @@ a, b, x and y for the buttons, - for none. Several save out_menu_N.png each. Wit
 after the last press, while the menu still moves.
        toki-battle-snap <data.cpk> <out.png> --select PRESSES[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --modes PRESSES[,...] [--size WxH]
+       toki-battle-snap <data.cpk> <out.png> --rooms PAGE[,...] [--size WxH]
        toki-battle-snap <data.cpk> <out.png> --creator PRESSES[,...] [--size WxH]
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --teams N,N[,N...] says how many fighters each team has, the player's first: there, and in a battle.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
+--rooms list,none,host,guest shows the pages of the online rooms with made-up players.
 --modes shows the mode select and the options behind it, with presses as in --menu.
 --creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
 --menu, and q and e for LB and RB. TEXT in brackets is typed. With --ticks, there is a picture for each of these ticks
@@ -100,6 +105,8 @@ struct Options {
     /// One picture for each of these.
     menus: Vec<(Vec<Press>, u32)>,
     modes: Vec<(Vec<Press>, u32)>,
+    /// Pages of the online rooms ([`rooms_page`]).
+    rooms: Vec<String>,
     /// The same for the menu for created characters, as they were typed.
     creators: Vec<String>,
     /// Tries the skills of all created characters of this race.
@@ -510,7 +517,74 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
         let picture = renderer.render_picture(&world, &camera, 0)?;
         save_picture(o, i, &picture)?;
     }
+    for (i, name) in o.rooms.iter().enumerate() {
+        for page in [None, rooms_page(name)] {
+            for _ in 0..=SETTLED {
+                renderer.set_menu(page.clone(), seconds);
+                seconds += 1.0 / 60.0;
+            }
+        }
+        let picture = renderer.render_picture(&world, &camera, 0)?;
+        save_picture(o, o.modes.len() + i, &picture)?;
+    }
     Ok(())
+}
+
+/// A page of the online rooms with made-up players: the `list` of rooms, or
+/// `none`, or a room with only its `host`, or with a `guest` who is ready.
+fn rooms_page(name: &str) -> Option<Page> {
+    let hosts = [
+        "Trunks",
+        "Zo\u{eb}",
+        "Elder Kai",
+        "Player",
+        "Hercule",
+        "Pan",
+    ];
+    let rooms = hosts.iter().zip([1, 0, 3, 2, 6, 5]).enumerate();
+    let rooms = rooms.map(|(i, (host, policy))| ListedRoom {
+        id: i as u64,
+        name: (*host).to_owned(),
+        settings: RoomSettings {
+            rules: 0,
+            policy,
+            is_homebrew: i % 3 == 1,
+        },
+        members: 1,
+        places: 2,
+    });
+    let found = RoomList {
+        first: 6,
+        total: 14,
+        rooms: rooms.collect(),
+        only_other_builds: false,
+    };
+    let member = |name: &str, is_host, is_ready| Member {
+        name: name.to_owned(),
+        is_host,
+        is_ready,
+    };
+    let state = |members| RoomState {
+        settings: RoomSettings {
+            policy: 1,
+            is_homebrew: true,
+            ..RoomSettings::default()
+        },
+        has_password: false,
+        members,
+        status: Status::Waiting,
+    };
+    let all = Conditions::default();
+    Some(Page::Options(Box::new(match name {
+        "list" => rooms::list_page(&all, Some(&found), Status::Waiting, 1),
+        "none" => rooms::list_page(&all, Some(&RoomList::default()), Status::Waiting, 0),
+        "host" => rooms::room_page(&state(vec![member("Trunks", true, false)]), 0),
+        "guest" => {
+            let members = vec![member("Trunks", true, false), member("Goku", false, true)];
+            rooms::room_page(&state(members), 0)
+        }
+        _ => return None,
+    })))
 }
 
 /// Shows the menu after these presses, so many frames after the last one.
@@ -562,6 +636,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
         view: None,
         menus: Vec::new(),
         modes: Vec::new(),
+        rooms: Vec::new(),
         creators: Vec::new(),
         race: None,
         is_quick: false,
@@ -599,6 +674,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                 let menu = |text| presses(text, menu_press);
                 o.menus = value.split(',').map(menu).collect::<Result<_, _>>()?;
             }
+            "--rooms" => {
+                o.rooms = value.split(',').map(str::to_owned).collect();
+                if let Some(wrong) = o.rooms.iter().find(|name| rooms_page(name).is_none()) {
+                    return Err(format!("no page of the rooms is called {wrong}").into());
+                }
+            }
             "--modes" => {
                 let menu = |text| presses(text, menu_press);
                 o.modes = value.split(',').map(menu).collect::<Result<_, _>>()?;
@@ -628,7 +709,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     [o.cpk, o.out] = files.try_into().map_err(|_| USAGE)?;
     let menus = [
         o.selects.is_empty(),
-        o.modes.is_empty(),
+        o.modes.is_empty() && o.rooms.is_empty(),
         o.creators.is_empty(),
     ];
     if o.race.is_some() {
@@ -776,7 +857,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if !o.selects.is_empty() {
         return picture_selects(&o);
     }
-    if !o.modes.is_empty() {
+    if !o.modes.is_empty() || !o.rooms.is_empty() {
         return picture_modes(&o);
     }
     if !o.creators.is_empty() {

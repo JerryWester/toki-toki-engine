@@ -306,19 +306,19 @@ fn a_room_is_found_entered_and_left_for_a_match() {
     // Ready can be taken back, as long as nobody has gone on.
     both[1].set_ready(false);
     wait(5, || {
-        both.each_mut().map(Connection::update);
+        let _ = both.each_mut().map(Connection::update);
         (both[0].are_ready() == [false; 2]).then_some(())
     });
     both[0].set_ready(true);
     wait(5, || {
-        both.each_mut().map(Connection::update);
+        let _ = both.each_mut().map(Connection::update);
         both[1].are_ready()[1].then_some(())
     });
     both[1].set_ready(true);
     assert!(both[1].begin_rematch());
     both[0].set_ready(false);
     wait(5, || {
-        both.each_mut().map(Connection::update);
+        let _ = both.each_mut().map(Connection::update);
         both[0].begin_rematch().then_some(())
     });
     assert_eq!(both[1].their_name().as_deref(), Some("Ann"));

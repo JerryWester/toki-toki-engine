@@ -95,6 +95,8 @@ pub struct Offer {
     /// Whether there is another player, and if so, whether they are still there
     /// for a rematch.
     pub rematch: Option<bool>,
+    /// The two met in a room, and go back there instead.
+    pub is_room: bool,
     /// It has training settings.
     pub is_training: bool,
     /// One can go back to the character select, and to the mode select.
@@ -158,7 +160,10 @@ impl PauseMenu {
     pub fn after_battle(offer: Offer, settings: &Settings) -> Self {
         let mut menu = Self::new(offer, settings);
         if let Some(is_on) = offer.rematch {
-            let label = "Rematch";
+            let label = match offer.is_room {
+                true => "Back to Room",
+                false => "Rematch",
+            };
             menu.items
                 .insert(0, (Choice::Rematch, MenuItem { label, is_on }));
             menu.selected = usize::from(!is_on);

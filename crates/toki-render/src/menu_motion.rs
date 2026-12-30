@@ -539,6 +539,7 @@ mod tests {
             search: None,
             demonstration: None,
             teams: None,
+            online: None,
         }))
     }
 

@@ -4,18 +4,31 @@
 //!
 //! The direct connection is the same without a server: its opponent is whoever
 //! comes from the address that the player typed.
+//!
+//! In a room, the two meet first, and choose once both are ready. They come back
+//! to it after each battle, and the connection lasts until one of them leaves.
+//! Then the host waits for somebody else.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use toki_audio::battle::MenuSound;
 use toki_formats::character_rules::{Breach, CharacterRules};
 use toki_formats::excac::Character;
 use toki_formats::skill::OtherSkills;
-use toki_net::{Agreed, Chosen, Connection, ConnectionTransport, Mismatch, Search, Status};
+use toki_net::{
+    Agreed, Chosen, Connection, ConnectionTransport, ListedRoom, Mismatch, Room, RoomSettings,
+    Search, Status,
+};
 use toki_render::menu::{Hint, Page, Window};
 use toki_render::options::Dialog;
+use toki_render::team_panel::Member;
+use winit::event::MouseButton;
 
+use crate::address::DEFAULT_NAME;
 use crate::online::OnlineSettings;
+use crate::pause::Press;
+use crate::rooms::{RoomChoice, RoomMenu, RoomState};
 use crate::select::{Fighter, Match};
 
 /// How long a player waits for the other one to want a rematch too (Jerry).
@@ -25,6 +38,9 @@ const NOT_OPENED: &str = "This computer can't open a network connection.";
 const LEFT: &str = "The other player left.";
 const NOT_LOADED: &str = "The battle could not be loaded.";
 const NO_REMATCH: &str = "The other player does not want a rematch.";
+/// The game's words for a guest.
+const HOST_LEFT: &str = "Room closed because the host left.";
+const MATCH_LOST: &str = "The connection was lost during the battle.";
 const NO_ANSWER: &str = "The other player did not answer.";
 const THEIRS_NOT_ALLOWED: &str =
     "The other player's character has something\nthat the game does not allow.";
@@ -58,6 +74,9 @@ pub enum Event {
     /// The other player left in the middle of a match. Repeated until
     /// [`QuickMatch::leave`].
     Left,
+    /// To the room, or back to where the player came from if there is none any
+    /// more ([`QuickMatch::is_closed`]).
+    Lobby,
 }
 
 enum Phase {
@@ -70,8 +89,17 @@ enum Phase {
     Playing(Connection, Agreed),
     /// This player wants a rematch, since then.
     Rematch(Connection, Instant),
-    /// The other player left during the match.
-    Alone,
+    /// The other player left during the match. In a room, they may still be
+    /// there.
+    Alone(Option<Connection>),
+    /// In a room of this player's own, without anybody else.
+    Hosting(Box<Search>),
+    /// On the way into somebody's room.
+    Entering(Box<Search>),
+    /// In a room with the other player.
+    Room(Connection),
+    /// The player left the room, or it is gone.
+    Closed,
 }
 
 /// How to come to an opponent.
@@ -79,6 +107,10 @@ enum Way {
     /// Through the matchmaking server at this address.
     Server(String),
     Direct(OnlineSettings),
+    /// In a room of this player's own.
+    Host(String, Room),
+    /// In somebody else's.
+    Guest(ListedRoom),
 }
 
 pub struct QuickMatch {
@@ -90,6 +122,9 @@ pub struct QuickMatch {
     phase: Phase,
     /// What went wrong, until the player has read it.
     notice: Option<&'static str>,
+    /// What others see in a room.
+    name: String,
+    room_menu: RoomMenu,
 }
 
 fn random_number() -> u32 {
@@ -165,7 +200,30 @@ fn waiting_text(status: Status) -> &'static str {
             "The matchmaking server can't be found.\nIts address is in the options, under Online Settings."
         }
         Status::Outdated => "The matchmaking server has another version than this game.",
+        // A quick match knows no rooms.
+        Status::RoomGone | Status::RoomFull | Status::HostUnreachable => NO_ANSWER,
     }
+}
+
+/// On the way into a room.
+fn entering_text(status: Status) -> &'static str {
+    match status {
+        Status::NoServer | Status::BadAddress | Status::Outdated => waiting_text(status),
+        // These two are the game's.
+        Status::RoomFull => "The room you selected is already full.",
+        Status::RoomGone => "Selected room has already been disbanded.",
+        Status::HostUnreachable => {
+            "Couldn't join the room.\nNo way through to the host's network was found."
+        }
+        _ => "Entering the room.",
+    }
+}
+
+/// Stands for this version of the engine and, with `data`, the game files. Only
+/// the same can play together.
+pub fn build(data: u64) -> u64 {
+    let source = env!("TOKI_SOURCE_CHECKSUM").parse().unwrap_or(0);
+    toki_net::build_number(&[source, data])
 }
 
 /// While a player waits for somebody whose address is known.
@@ -206,13 +264,178 @@ impl QuickMatch {
     }
 
     fn over(way: Way, data: u64, rules: Option<Arc<CharacterRules>>) -> Self {
-        let source = env!("TOKI_SOURCE_CHECKSUM").parse().unwrap_or(0);
         Self {
             way,
             rules,
-            build: toki_net::build_number(&[source, data]),
+            build: build(data),
             phase: Phase::Choosing(None),
             notice: None,
+            name: DEFAULT_NAME.to_owned(),
+            room_menu: RoomMenu::default(),
+        }
+    }
+
+    /// Opens a room, which has the name of its host.
+    pub fn host(server: String, data: u64, rules: Option<Arc<CharacterRules>>, room: Room) -> Self {
+        let name = room.name.clone();
+        let mut quick = Self {
+            name,
+            ..Self::over(Way::Host(server, room), data, rules)
+        };
+        quick.phase = quick.open_room();
+        quick
+    }
+
+    /// Goes into a room from the list, with the key it was searched with. `name`
+    /// is that of this player.
+    pub fn join(
+        server: &str,
+        data: u64,
+        rules: Option<Arc<CharacterRules>>,
+        (room, key): (ListedRoom, u64),
+        name: String,
+    ) -> Self {
+        let search = Search::join(server, build(data), room.id, key);
+        let mut quick = Self {
+            name,
+            ..Self::over(Way::Guest(room), data, rules)
+        };
+        quick.phase = quick.begin(search, Phase::Entering);
+        quick
+    }
+
+    fn begin(&mut self, search: std::io::Result<Search>, phase: fn(Box<Search>) -> Phase) -> Phase {
+        match search {
+            Ok(search) => phase(Box::new(search)),
+            Err(e) => {
+                log::error!("room: {e}");
+                self.notice = Some(NOT_OPENED);
+                Phase::Closed
+            }
+        }
+    }
+
+    /// Waits for somebody to come into the player's own room.
+    fn open_room(&mut self) -> Phase {
+        let Way::Host(server, room) = &self.way else {
+            return Phase::Closed;
+        };
+        let search = Search::host(server, self.build, room.clone());
+        self.begin(search, Phase::Hosting)
+    }
+
+    /// Whether the two met in a room, or will.
+    pub fn is_room(&self) -> bool {
+        matches!(self.way, Way::Host(..) | Way::Guest(_))
+    }
+
+    /// Whether the page of the room is to be seen.
+    pub fn is_in_room(&self) -> bool {
+        matches!(self.phase, Phase::Hosting(_) | Phase::Room(_))
+    }
+
+    /// Whether this is over, and the player knows why.
+    pub fn is_closed(&self) -> bool {
+        matches!(self.phase, Phase::Closed) && self.notice.is_none()
+    }
+
+    /// The other player is gone from the room: a host waits for the next one,
+    /// and a guest has to leave.
+    fn without_opponent(&mut self, notice: &'static str) -> Phase {
+        self.notice = Some(notice);
+        match self.way {
+            Way::Guest(_) if notice == LEFT => {
+                self.notice = Some(HOST_LEFT);
+                Phase::Closed
+            }
+            _ => self.open_room(),
+        }
+    }
+
+    fn settings(&self) -> RoomSettings {
+        match &self.way {
+            Way::Host(_, room) => room.settings,
+            Way::Guest(room) => room.settings,
+            _ => RoomSettings::default(),
+        }
+    }
+
+    fn room_state(&self) -> RoomState {
+        let is_host = matches!(self.way, Way::Host(..));
+        let mut ready = [false; 2];
+        let mut members = vec![self.name.clone()];
+        let mut status = Status::Waiting;
+        match &self.phase {
+            Phase::Room(connection) => {
+                ready = connection.are_ready();
+                let known = match &self.way {
+                    Way::Guest(room) => &room.name,
+                    _ => DEFAULT_NAME,
+                };
+                members.push(connection.their_name().unwrap_or_else(|| known.to_owned()));
+            }
+            Phase::Hosting(search) => status = search.status(),
+            _ => {}
+        }
+        let members = members.into_iter().zip(ready).enumerate();
+        RoomState {
+            settings: self.settings(),
+            has_password: matches!(&self.way, Way::Host(_, room) if room.key != 0),
+            members: members
+                .map(|(i, (name, is_ready))| Member {
+                    name,
+                    is_host: (i == 0) == is_host,
+                    is_ready,
+                })
+                .collect(),
+            status,
+        }
+    }
+
+    /// The page of the room.
+    pub fn room_view(&self) -> Page {
+        self.room_menu.view(&self.room_state())
+    }
+
+    /// The menu of the room, for its sounds.
+    pub fn room_menu(&mut self) -> &mut RoomMenu {
+        &mut self.room_menu
+    }
+
+    pub fn press_room(&mut self, press: Press) -> Option<Event> {
+        let choice = self.room_menu.press(press, &self.room_state());
+        self.note_room(choice)
+    }
+
+    pub fn point_in_room(&mut self, place: [f32; 2], size: (u32, u32)) {
+        self.room_menu.point(place, size, &self.room_state());
+    }
+
+    pub fn click_in_room(
+        &mut self,
+        button: MouseButton,
+        place: [f32; 2],
+        size: (u32, u32),
+        hint: Option<Hint>,
+    ) -> Option<Event> {
+        let state = self.room_state();
+        let choice = (self.room_menu).click_at(button, place, size, hint, &state);
+        self.note_room(choice)
+    }
+
+    fn note_room(&mut self, choice: Option<RoomChoice>) -> Option<Event> {
+        match choice? {
+            RoomChoice::Leave => {
+                self.phase = Phase::Closed;
+                Some(Event::Lobby)
+            }
+            RoomChoice::Ready => {
+                if let Phase::Room(connection) = &mut self.phase {
+                    let [is_ready, _] = connection.are_ready();
+                    connection.set_ready(!is_ready);
+                }
+                None
+            }
         }
     }
 
@@ -223,10 +446,10 @@ impl QuickMatch {
         }
     }
 
-    /// Whether the two know each other, and may play by other rules than the
-    /// game's.
-    pub fn is_direct(&self) -> bool {
-        matches!(self.way, Way::Direct(_))
+    /// Whether the two may play by other rules than the game's: because they
+    /// know each other, or because the room says so.
+    pub fn allows_homebrew(&self) -> bool {
+        matches!(self.way, Way::Direct(_)) || self.settings().is_homebrew
     }
 
     /// What keeps this player's own character out. The other side would refuse
@@ -249,6 +472,8 @@ impl QuickMatch {
                 connection.choose(chosen(&battle));
                 Phase::Agreeing(connection, battle)
             }
+            // The room is gone, and the window about it still open.
+            phase @ Phase::Closed => phase,
             _ => self.search(battle),
         };
     }
@@ -264,6 +489,8 @@ impl QuickMatch {
                 connection.choose(chosen(&battle));
                 Phase::Agreeing(connection, battle)
             }),
+            // The two are in a room already.
+            Way::Host(..) | Way::Guest(_) => return Phase::Closed,
         };
         match phase {
             Ok(phase) => phase,
@@ -280,6 +507,7 @@ impl QuickMatch {
         let (phase, event) = match std::mem::replace(&mut self.phase, Phase::Choosing(None)) {
             Phase::Choosing(Some(mut connection)) => match connection.update() {
                 true => (Phase::Choosing(Some(connection)), None),
+                false if self.is_room() => (self.without_opponent(LEFT), Some(Event::Lobby)),
                 false => {
                     self.notice = Some(LEFT);
                     (Phase::Choosing(None), None)
@@ -297,6 +525,13 @@ impl QuickMatch {
                 let agreed = connection.agreed();
                 let agreed = agreed.map(|a| (fighters(&a, self.rules.as_deref()), a));
                 match agreed {
+                    Some((None, _)) if self.is_room() => {
+                        drop(connection);
+                        (
+                            self.without_opponent(THEIRS_NOT_ALLOWED),
+                            Some(Event::Lobby),
+                        )
+                    }
                     // Whoever finds that out first leaves, so this comes first.
                     Some((None, _)) => {
                         self.notice = Some(THEIRS_NOT_ALLOWED);
@@ -307,6 +542,7 @@ impl QuickMatch {
                         (Phase::Playing(connection, agreed), Some(event))
                     }
                     _ if is_there => (Phase::Agreeing(connection, battle), None),
+                    _ if self.is_room() => (self.without_opponent(LEFT), Some(Event::Lobby)),
                     _ => {
                         // The choice still stands, so somebody else will do. A
                         // known player can come back, on the same port.
@@ -317,7 +553,7 @@ impl QuickMatch {
             }
             Phase::Playing(mut connection, agreed) => match connection.update() {
                 true => (Phase::Playing(connection, agreed), None),
-                false => (Phase::Alone, Some(Event::Left)),
+                false => (Phase::Alone(None), Some(Event::Left)),
             },
             Phase::Rematch(mut connection, since) => {
                 let is_there = connection.update();
@@ -330,11 +566,42 @@ impl QuickMatch {
                     (Phase::Rematch(connection, since), None)
                 }
             }
-            Phase::Alone => (Phase::Alone, Some(Event::Left)),
-            phase @ Phase::Choosing(None) => (phase, None),
+            Phase::Alone(connection) => {
+                let connection = connection.and_then(|mut c| c.update().then_some(c));
+                (Phase::Alone(connection), Some(Event::Left))
+            }
+            Phase::Hosting(mut search) => match search.update() {
+                Some(connection) => (self.meet(connection), None),
+                None => (Phase::Hosting(search), None),
+            },
+            Phase::Entering(mut search) => match search.update() {
+                Some(connection) => (self.meet(connection), None),
+                None if search.status().is_over() => {
+                    self.notice = Some(entering_text(search.status()));
+                    (Phase::Closed, None)
+                }
+                None => (Phase::Entering(search), None),
+            },
+            Phase::Room(mut connection) => {
+                if !connection.update() {
+                    (self.without_opponent(LEFT), Some(Event::Lobby))
+                } else if connection.begin_rematch() {
+                    (Phase::Choosing(Some(connection)), Some(Event::Select))
+                } else {
+                    (Phase::Room(connection), None)
+                }
+            }
+            phase @ (Phase::Choosing(None) | Phase::Closed) => (phase, None),
         };
         self.phase = phase;
         event
+    }
+
+    /// Somebody came into the room, or this player did.
+    fn meet(&mut self, mut connection: Connection) -> Phase {
+        connection.set_name(&self.name);
+        self.room_menu.play(MenuSound::Open);
+        Phase::Room(connection)
     }
 
     /// The match that is on, this player's place in it, and the way for its
@@ -348,12 +615,24 @@ impl QuickMatch {
         }
     }
 
+    /// Whether there is somebody for a rematch, or a room to go back to.
     pub fn can_rematch(&self) -> bool {
-        matches!(self.phase, Phase::Playing(..))
+        matches!(self.phase, Phase::Playing(..)) || self.is_room()
     }
 
-    /// The player wants to fight the same opponent again.
-    pub fn ask_for_rematch(&mut self) {
+    /// The player wants to fight the same opponent again. In a room, both go
+    /// back there first.
+    pub fn ask_for_rematch(&mut self) -> Option<Event> {
+        if self.is_room() {
+            self.phase = match std::mem::replace(&mut self.phase, Phase::Closed) {
+                Phase::Playing(connection, _) | Phase::Alone(Some(connection)) => {
+                    Phase::Room(connection)
+                }
+                Phase::Alone(None) => self.without_opponent(LEFT),
+                phase => phase,
+            };
+            return Some(Event::Lobby);
+        }
         self.phase = match std::mem::replace(&mut self.phase, Phase::Choosing(None)) {
             Phase::Playing(mut connection, _) => {
                 connection.ask_for_rematch();
@@ -361,30 +640,53 @@ impl QuickMatch {
             }
             phase => phase,
         };
+        None
     }
 
-    /// Ends the connection, if there is one. The next match needs the server
-    /// again.
+    /// Ends the connection, if there is one, and leaves the room. The next match
+    /// needs the server again.
     pub fn leave(&mut self) {
-        self.phase = Phase::Choosing(None);
+        self.phase = match self.is_room() {
+            true => Phase::Closed,
+            false => Phase::Choosing(None),
+        };
     }
 
     /// The session noticed that nothing comes from the other player any more.
     pub fn note_silence(&mut self) {
-        if matches!(self.phase, Phase::Playing(..)) {
-            self.phase = Phase::Alone;
-        }
+        let is_room = self.is_room();
+        self.phase = match std::mem::replace(&mut self.phase, Phase::Choosing(None)) {
+            // They may only have gone back to the room before this player.
+            Phase::Playing(connection, _) => Phase::Alone(is_room.then_some(connection)),
+            phase => phase,
+        };
     }
 
     /// The match ended early, and the player is to know why.
-    pub fn leave_because_alone(&mut self) {
-        self.leave();
-        self.notice = Some(LEFT);
+    pub fn leave_because_alone(&mut self) -> Event {
+        if !self.is_room() {
+            self.leave();
+            self.notice = Some(LEFT);
+            return Event::Select;
+        }
+        self.phase = match std::mem::replace(&mut self.phase, Phase::Closed) {
+            Phase::Alone(Some(connection)) => {
+                self.notice = Some(MATCH_LOST);
+                Phase::Room(connection)
+            }
+            _ => self.without_opponent(LEFT),
+        };
+        Event::Lobby
     }
 
-    pub fn leave_because_not_loaded(&mut self) {
+    pub fn leave_because_not_loaded(&mut self) -> Event {
         self.leave();
+        if self.is_room() {
+            self.phase = self.without_opponent(NOT_LOADED);
+            return Event::Lobby;
+        }
         self.notice = Some(NOT_LOADED);
+        Event::Select
     }
 
     /// The window over everything else, which has the controls then.
@@ -403,6 +705,7 @@ impl QuickMatch {
             Phase::Searching(search, _) => waiting_text(search.status()),
             Phase::Agreeing(connection, _) => agreeing_text(connection),
             Phase::Rematch(..) => "Waiting for the other player.",
+            Phase::Entering(search) => entering_text(search.status()),
             _ => return None,
         };
         Some(waiting(text, Some(Hint::Leave)))
@@ -416,7 +719,11 @@ impl QuickMatch {
     /// Closes the window. Giving up on the other player ends the connection.
     pub fn close_window(&mut self) -> Option<Event> {
         if self.notice.take().is_some() {
-            return None;
+            return self.is_closed().then_some(Event::Lobby);
+        }
+        if self.is_room() {
+            self.leave();
+            return Some(Event::Lobby);
         }
         let was_over = matches!(self.phase, Phase::Rematch(..));
         self.leave();
@@ -754,5 +1061,132 @@ mod tests {
         assert!(!game.is_notice());
         assert_eq!(game.close_window(), None);
         assert_eq!((game.window(), game.update()), (None, None));
+    }
+
+    /// Presses READY and goes on until both choose.
+    fn ready(games: &mut [QuickMatch; 2]) {
+        for game in games.iter_mut() {
+            assert!(game.is_in_room());
+            assert_eq!(game.press_room(Press::Confirm), None);
+        }
+        let mut selecting = [false; 2];
+        run(games, |_, events| {
+            for (selecting, event) in selecting.iter_mut().zip(events) {
+                *selecting |= event == Some(Event::Select);
+            }
+            (selecting == [true; 2]).then_some(())
+        });
+    }
+
+    #[test]
+    fn two_meet_in_a_room_and_come_back_to_it() {
+        let socket = toki_matchmaker::socket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = socket.local_addr().unwrap().to_string();
+        std::thread::spawn(move || toki_matchmaker::serve(&[socket]));
+        let settings = RoomSettings {
+            is_homebrew: true,
+            ..RoomSettings::default()
+        };
+        let room = Room {
+            name: "Trunks".into(),
+            settings,
+            key: 7,
+        };
+        let host = QuickMatch::host(server.clone(), 1, None, room);
+        assert!(host.is_room() && host.is_in_room() && host.allows_homebrew());
+        // The first room of an empty server.
+        let listed = |id| ListedRoom {
+            id,
+            name: "Trunks".into(),
+            settings,
+            members: 1,
+            places: 2,
+        };
+        let find = |host: &mut QuickMatch| {
+            let mut rooms = toki_net::RoomSearch::new(
+                &server,
+                build(1),
+                toki_net::Filter {
+                    key: 7,
+                    ..toki_net::Filter::default()
+                },
+            )
+            .unwrap();
+            let start = Instant::now();
+            loop {
+                host.update();
+                rooms.update();
+                if let Some(room) = rooms.rooms().and_then(|list| list.rooms.first()) {
+                    return room.clone();
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "no room");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut host = host;
+        let found = find(&mut host);
+        assert_eq!(found, listed(found.id));
+
+        let guest = QuickMatch::join(&server, 1, None, (found, 7), "Goku".into());
+        assert!(guest.window().is_some() && !guest.is_in_room());
+        let mut games = [host, guest];
+        run(&mut games, |games, _| {
+            let names = |game: &QuickMatch| {
+                let members = game.room_state().members;
+                members
+                    .into_iter()
+                    .map(|m| (m.name, m.is_host))
+                    .collect::<Vec<_>>()
+            };
+            let (trunks, goku) = (("Trunks".to_owned(), true), ("Goku".to_owned(), false));
+            (names(&games[0]) == [trunks.clone(), goku.clone()]
+                && names(&games[1]) == [goku, trunks])
+            .then_some(())
+        });
+
+        for _ in 0..2 {
+            ready(&mut games);
+            games[0].choose(battle("GOK", "BFten"));
+            games[1].choose(battle("VGT", "BFkoh"));
+            start(&mut games);
+            // One goes back first, and the other can follow.
+            assert_eq!(games[0].ask_for_rematch(), Some(Event::Lobby));
+            run(&mut games, |games, _| {
+                games[1].note_silence();
+                games[1].can_rematch().then_some(())
+            });
+            assert_eq!(games[1].leave_because_alone(), Event::Lobby);
+            assert!(games[1].window().is_some());
+            assert_eq!(games[1].close_window(), None);
+        }
+
+        // Without the guest, the room is open for the next one.
+        assert_eq!(games[1].press_room(Press::Back), None);
+        assert_eq!(games[1].press_room(Press::Confirm), Some(Event::Lobby));
+        assert!(games[1].is_closed());
+        run(&mut games, |_, events| {
+            (events[0] == Some(Event::Lobby)).then_some(())
+        });
+        assert!(games[0].is_in_room() && !games[0].is_closed());
+        assert_eq!(games[0].room_state().members.len(), 1);
+        assert_eq!(games[0].close_window(), None);
+        let found = find(&mut games[0]);
+        games[1] = QuickMatch::join(&server, 1, None, (found, 7), "Goku".into());
+        run(&mut games, |games, _| {
+            games
+                .iter()
+                .all(|game| game.room_state().members.len() == 2)
+                .then_some(())
+        });
+
+        // Without the host, it is gone.
+        assert_eq!(games[0].press_room(Press::Back), None);
+        assert_eq!(games[0].press_room(Press::Confirm), Some(Event::Lobby));
+        run(&mut games, |_, events| {
+            (events[1] == Some(Event::Lobby)).then_some(())
+        });
+        assert!(!games[1].is_in_room() && !games[1].is_closed());
+        assert_eq!(games[1].close_window(), Some(Event::Lobby));
+        assert!(games[1].is_closed());
     }
 }

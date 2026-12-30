@@ -212,8 +212,8 @@ Jerry wants these eventually. Don't start them unasked.
 ### 3G. In-engine menu system
 - The desktop version starts with the mode select (`toki-app/src/modes.rs`), in
   the panels of the options and over the loading screen, without music (Jerry).
-  It only has what works: training, battles against the computer in teams of any size, a quick match
-  ([MATCHMAKING.md](MATCHMAKING.md)), a direct connection to another player,
+  It only has what works: training, battles against the computer in teams of any size, quick matches
+  and rooms online ([MATCHMAKING.md](MATCHMAKING.md)), a direct connection to another player,
   options and close.
 - Training and the offline battle go on to the game's character and stage select
   (`select.rs` in both crates). What is left out is in `PLACEHOLDERS.md`,
@@ -222,7 +222,7 @@ Jerry wants these eventually. Don't start them unasked.
   has resume, restart, the training settings, options, the ways back
   to the character select and to the mode select, and close.
   The options (`options.rs` in both crates) have the game's pages for controls,
-  camera and volumes, and one for the matchmaking server, and save them. The homebrew options are set with
+  camera and volumes, and one for the player's name and the matchmaking server, and save them. The homebrew options are set with
   environment variables.
 - Needed: screens with lists, buttons, values and text entry, a way to go back,
   and control by pad and keyboard, on the desktop and in the browser.
@@ -231,8 +231,8 @@ Jerry wants these eventually. Don't start them unasked.
   - Training.
   - Battle: offline, with free teams, who plays each fighter (so far one player in the first team) and homebrew settings;
     and online, with a quick match (1v1 with anybody whose connection is good
-    enough, no homebrew), creating a lobby and searching for one. Lobbies have
-    the settings of offline battles. Unlike in the game, two players on one
+    enough, no homebrew), creating a lobby and searching for one. Lobbies are
+    in for 1v1, and are to get the settings of offline battles. Unlike in the game, two players on one
     machine can play online against others.
   - Parallel Quests, Expert Missions and so on, without rewards but with the
     game's ranks.
