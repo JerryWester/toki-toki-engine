@@ -106,6 +106,38 @@ pub mod layer {
     pub const SHOT_BODY_BETA: u8 = 0x29;
 }
 
+/// Whether a layer is one of the second side.
+fn is_rival_layer(layer: u8) -> bool {
+    match layer {
+        // What hits and what is hit of a side, and the same of its shots,
+        // come in pairs.
+        layer::ATTACK_ALPHA..=layer::BODY_BETA => layer >= layer::ATTACK_BETA,
+        layer::SHOT_ALPHA..=layer::SHOT_BODY_BETA => layer >= layer::SHOT_BETA,
+        _ => layer & 1 != 0,
+    }
+}
+
+/// The same kind of layer on the first or the second side.
+fn on_side(layer: u8, is_rival: bool) -> u8 {
+    let step = match layer {
+        layer::ATTACK_ALPHA..=layer::SHOT_BODY_BETA => 2,
+        _ => 1,
+    };
+    match (is_rival_layer(layer), is_rival) {
+        (false, true) => layer + step,
+        (true, false) => layer - step,
+        _ => layer,
+    }
+}
+
+/// Whether what two fighters have on these layers meets, by a rule for the
+/// layers of two sides. With more than two teams, any two of them are the two
+/// sides. A layer of the other side than its owner's aims at the owner's own.
+fn sides_meet(a: (u8, Team), b: (u8, Team), rule: impl Fn(u8, u8) -> bool) -> bool {
+    let is_turned = |(layer, team): (u8, Team)| is_rival_layer(layer) != team.is_rival();
+    rule(on_side(a.0, false), on_side(b.0, true)) && ((a.1 != b.1) ^ is_turned(a) ^ is_turned(b))
+}
+
 /// The body layer an attack layer meets.
 fn body_layer_hit_by(attack: u8) -> Option<u8> {
     match attack {
@@ -135,17 +167,17 @@ fn shot_layer_met_by(attack: u8) -> Option<u8> {
 
 /// `Hit::GetAttackLayer`.
 fn attack_layer(team: Team) -> u8 {
-    match team {
-        Team::Alpha => layer::ATTACK_ALPHA,
-        Team::Beta => layer::ATTACK_BETA,
+    match team.is_rival() {
+        false => layer::ATTACK_ALPHA,
+        true => layer::ATTACK_BETA,
     }
 }
 
 /// `Hit::GetShotAttackLayer`, the layer of a fighter's body.
 fn body_layer(team: Team) -> u8 {
-    match team {
-        Team::Alpha => layer::BODY_ALPHA,
-        Team::Beta => layer::BODY_BETA,
+    match team.is_rival() {
+        false => layer::BODY_ALPHA,
+        true => layer::BODY_BETA,
     }
 }
 
@@ -153,7 +185,7 @@ fn body_layer(team: Team) -> u8 {
 /// never get here.
 fn item_layer(item: &BacHitbox, team: Team) -> u8 {
     use item_flags::*;
-    let beta = (team == Team::Beta) as u8;
+    let beta = u8::from(team.is_rival());
     let special = [
         (ERASE_SHOT, layer::ERASE_SHOT),
         (ABSORB_SHOT, layer::ABSORB_SHOT),
@@ -165,10 +197,7 @@ fn item_layer(item: &BacHitbox, team: Team) -> u8 {
         return base + beta;
     }
     if item.hitbox_flags & OWN_SIDE != 0 {
-        return attack_layer(match team {
-            Team::Alpha => Team::Beta,
-            Team::Beta => Team::Alpha,
-        });
+        return on_side(attack_layer(team), !team.is_rival());
     }
     attack_layer(team)
 }
@@ -839,11 +868,20 @@ impl BattleWorld {
         });
     }
 
+    /// Whether something of `owner` on this layer can hit a fighter.
+    fn meets_body(&self, layer: u8, owner: usize, victim: usize) -> bool {
+        let team = self.fighters[victim].team;
+        let owner = (layer, self.fighters[owner].team);
+        sides_meet(owner, (body_layer(team), team), |attack, body| {
+            body_layer_hit_by(attack) == Some(body)
+        })
+    }
+
     /// The hits of a shot's volume on fighters, and what they do to the shot.
     fn shot_meets_bodies(&mut self, v: &ShotVolume) {
         for victim in 0..self.fighters.len() {
             let f = &self.fighters[victim];
-            if victim == v.owner || body_layer_hit_by(v.layer) != Some(body_layer(f.team)) {
+            if victim == v.owner || !self.meets_body(v.layer, v.owner, victim) {
                 continue;
             }
             let (item, touched, invincible) = match v.kind {
@@ -926,13 +964,13 @@ impl BattleWorld {
         else {
             return;
         };
-        let sides = (a.layer, b.layer);
+        let side = |v: &ShotVolume| (v.layer, self.fighters[v.owner].team);
+        let sides = (side(a), side(b));
         let can_hit =
             |target: Option<i16>, owner: usize| target.is_none_or(|t| t as usize == owner);
-        if !matches!(
-            sides,
-            (layer::SHOT_ALPHA, layer::SHOT_BETA) | (layer::SHOT_BETA, layer::SHOT_ALPHA)
-        ) || a.owner == b.owner
+        let are_hits = |a, b| (a, b) == (layer::SHOT_ALPHA, layer::SHOT_BETA);
+        if !sides_meet(sides.0, sides.1, are_hits)
+            || a.owner == b.owner
             || !can_hit(target_a, b.owner)
             || !can_hit(target_b, a.owner)
         {
@@ -955,7 +993,11 @@ impl BattleWorld {
     /// An attack, guard or other volume of an action that touches a shot.
     fn action_meets_shot(&mut self, v: &AttackVolume, s: &ShotVolume) {
         if v.owner == s.owner
-            || shot_layer_met_by(v.layer) != Some(s.layer)
+            || !sides_meet(
+                (v.layer, self.fighters[v.owner].team),
+                (s.layer, self.fighters[s.owner].team),
+                |v, s| shot_layer_met_by(v) == Some(s),
+            )
             || self.shots[s.shot].is_over()
         {
             return;
@@ -1004,7 +1046,7 @@ impl BattleWorld {
         }
         let victim_layer = body_layer(f.team);
         let self_only = v.flags & item_flags::SELF_ONLY != 0;
-        if body_layer_hit_by(v.layer) != Some(victim_layer)
+        if !self.meets_body(v.layer, v.owner, victim)
             || (victim == v.owner) != self_only
             || (v.only_target >= 0 && v.only_target as usize != victim)
         {
@@ -1488,5 +1530,27 @@ pub(crate) mod tests {
         let mut last = u32::MAX - 2;
         assert_eq!(BattleWorld::alloc_hit_id(&mut last), u32::MAX - 1);
         assert_eq!(BattleWorld::alloc_hit_id(&mut last), FIRST_HIT_ID);
+    }
+
+    /// Every team can hit every other one, and none its own, except for what
+    /// is meant for its own side.
+    #[test]
+    fn any_two_teams_are_opponents() {
+        let own_side = |team: Team| on_side(attack_layer(team), !team.is_rival());
+        for a in Team::ALL {
+            let mut world = BattleWorld::new_battle(&[a]);
+            for b in Team::ALL {
+                world.fighters.truncate(1);
+                world.fighters.push(world.fighters[0].clone());
+                world.fighters[1].team = b;
+                assert_eq!(world.meets_body(attack_layer(a), 0, 1), a != b);
+                assert_eq!(world.meets_body(own_side(a), 0, 1), a == b);
+                let shot = |team: Team| (on_side(layer::SHOT_BODY_ALPHA, team.is_rival()), team);
+                let reflects = (on_side(layer::REFLECT_SHOT, a.is_rival()), a);
+                let rule = |v, s| shot_layer_met_by(v) == Some(s);
+                assert_eq!(sides_meet(reflects, shot(b), rule), a != b);
+                assert_eq!(sides_meet((attack_layer(a), a), shot(b), rule), a != b);
+            }
+        }
     }
 }

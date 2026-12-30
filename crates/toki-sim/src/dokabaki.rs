@@ -9,7 +9,7 @@ use glam::Vec3;
 
 use crate::checksum::{Checksum, StateHasher};
 use crate::damage::DamageState;
-use crate::fighter::{Fighter, Team};
+use crate::fighter::Fighter;
 use crate::forms::Form;
 use crate::mob_state::{MobStateId, cmn};
 use crate::pose::SLOT_CHEST;
@@ -34,6 +34,8 @@ pub struct Clash {
     /// What it knows of the other one, from the start of the tick.
     other_ko: bool,
     other_chest: Vec3,
+    /// Whether its team is the first of the two: they move differently.
+    leads: bool,
     /// `m_started28`: the first action has begun.
     started: bool,
     /// `Mob +0x271c`: it stands where the clash wants it.
@@ -49,6 +51,7 @@ impl Checksum for Clash {
             opponent,
             other_ko,
             other_chest,
+            leads,
             started,
             placed,
             sparks,
@@ -57,6 +60,7 @@ impl Checksum for Clash {
         opponent.checksum(h);
         other_ko.checksum(h);
         other_chest.checksum(h);
+        leads.checksum(h);
         started.checksum(h);
         placed.checksum(h);
         sparks.checksum(h);
@@ -83,7 +87,7 @@ impl Fighter {
 
     /// `MobShareStateDokabaki::OnEnter` (0x140129110), with the spark halfway
     /// between the chests.
-    fn start_clash(&mut self, opponent: usize, spark_at: Vec3) {
+    fn start_clash(&mut self, opponent: usize, leads: bool, spark_at: Vec3) {
         // `Mob::ChangeState`: neither freeze nor slow motion of the hit goes on.
         self.damage.hitstop_frames = 0.0;
         self.change_state(MobStateId::Dokabaki);
@@ -93,6 +97,7 @@ impl Fighter {
             opponent,
             other_ko: false,
             other_chest: spark_at,
+            leads,
             started: false,
             placed: false,
             sparks: 1,
@@ -112,9 +117,9 @@ impl Fighter {
         if !clash.started {
             clash.started = true;
             self.clash = Some(clash);
-            self.play_or_finish(match self.team {
-                Team::Alpha => cmn::CLASH_ALPHA,
-                Team::Beta => cmn::CLASH_BETA,
+            self.play_or_finish(match clash.leads {
+                true => cmn::CLASH_ALPHA,
+                false => cmn::CLASH_BETA,
             });
             // Only the item for it in an action would end the weight.
             self.phys_mass = HEAVY_PHYS_MASS;
@@ -272,8 +277,9 @@ impl BattleWorld {
                 continue;
             }
             let spark_at = (chests[i] + chests[other]) * 0.5;
-            self.fighters[i].start_clash(other, spark_at);
-            self.fighters[other].start_clash(i, spark_at);
+            let leads = self.fighters[i].team < self.fighters[other].team;
+            self.fighters[i].start_clash(other, leads, spark_at);
+            self.fighters[other].start_clash(i, !leads, spark_at);
         }
     }
 }
