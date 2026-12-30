@@ -219,7 +219,7 @@ struct App {
     is_match_chosen: bool,
     /// How many fighters each side of an offline battle has.
     #[cfg(not(target_arch = "wasm32"))]
-    team_size: usize,
+    teams: Vec<usize>,
     /// That battle, if it was read before they have left.
     #[cfg(not(target_arch = "wasm32"))]
     early_bundle: Option<Box<BattleBundle>>,
@@ -364,17 +364,12 @@ fn begin_match(world: &mut BattleWorld, is_cpu: impl Fn(usize) -> bool) {
     }
 }
 
-/// The teams of a battle with this many fighters, in the order in which they
-/// are chosen: the first half against the second.
-fn teams_of(count: usize) -> Vec<Team> {
-    let team = |i| {
-        if i < count / 2 {
-            Team::Alpha
-        } else {
-            Team::Beta
-        }
-    };
-    (0..count).map(team).collect()
+/// The team of each fighter, in the order in which they are chosen, for teams
+/// with this many.
+fn teams_of(sizes: &[usize]) -> Vec<Team> {
+    let teams = Team::ALL.into_iter().zip(sizes);
+    let members = teams.flat_map(|(team, &size)| std::iter::repeat_n(team, size));
+    members.collect()
 }
 
 /// A fresh battle with player 1's control settings.
@@ -420,6 +415,8 @@ struct StageCycler {
     /// Stage last asked for.
     code: String,
     fighters: Vec<Fighter>,
+    /// How many of them are in each team.
+    teams: Vec<usize>,
     /// The cue of the music, if it is not that of the stage.
     music: Option<u32>,
     /// The quest to play, which has its own stage and opponents.
@@ -450,6 +447,7 @@ impl StageCycler {
             stages,
             code,
             fighters: stage_loader::default_fighters(),
+            teams: vec![1, 1],
             music: None,
             quest: None,
             others: OtherSkills::NONE,
@@ -473,7 +471,8 @@ impl StageCycler {
             player.super_soul = self.super_soul.or(player.super_soul);
         }
         self.loaded = fighters.clone();
-        let (music, quest) = (self.music, self.quest.clone());
+        let (teams, music) = (self.teams.clone(), self.music);
+        let quest = self.quest.clone();
         std::thread::spawn(move || {
             let names: Vec<_> = (fighters.iter())
                 .map(|f| format!("{}_{:03}", f.code, f.costume))
@@ -488,6 +487,7 @@ impl StageCycler {
                 &cpk_path,
                 &code,
                 &fighters,
+                teams,
                 music,
                 quest.as_deref(),
             );
@@ -558,7 +558,7 @@ impl App {
         for e in saved.apply(&mut controls, &mut volumes) {
             log::warn!("saved options: {e}");
         }
-        let world = new_world(&controls, &teams_of(2));
+        let world = new_world(&controls, &teams_of(&[1, 1]));
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
             settings: Settings {
@@ -607,7 +607,7 @@ impl App {
             turned_from: None,
             is_match_chosen: false,
             #[cfg(not(target_arch = "wasm32"))]
-            team_size: 1,
+            teams: vec![1, 1],
             #[cfg(not(target_arch = "wasm32"))]
             early_bundle: None,
             pad_watch: PadWatch::default(),
@@ -672,7 +672,7 @@ impl App {
         }
 
         // A stage change starts the battle over.
-        self.world = new_world(&self.controls, &bundle.teams());
+        self.world = new_world(&self.controls, &bundle.sides());
         let (camera_params, camera_stage) =
             set_up_battle(&mut self.world, &bundle, self.local_player);
 
@@ -950,13 +950,10 @@ impl App {
                 | modes::Choice::Quest(_)),
             ) => {
                 self.is_training = choice == modes::Choice::Training;
-                self.team_size = match choice {
-                    modes::Choice::Battle(size) => size,
-                    _ => 1,
-                };
-                self.stages.quest = match choice {
-                    modes::Choice::Quest(name) => Some(name.to_owned()),
-                    _ => None,
+                (self.teams, self.stages.quest) = match choice {
+                    modes::Choice::Battle(teams) => (teams, None),
+                    modes::Choice::Quest(name) => (vec![1], Some(name.to_owned())),
+                    _ => (vec![1, 1], None),
                 };
                 self.is_choosing_mode = false;
                 self.open_select();
@@ -1066,6 +1063,7 @@ impl App {
         self.sound.battle.player().stop_all(MUSIC_FADE);
         self.stages.code = demonstration::STAGE.to_owned();
         self.stages.fighters = vec![fighter, Fighter::new(demonstration::FOE, 0)];
+        self.stages.teams = vec![1, 1];
         self.stages.music = None;
         self.stages.quest = None;
         self.stages.is_online = false;
@@ -1120,12 +1118,12 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         match self.quick {
             // The others choose for themselves.
-            Some(_) => select.reopen(1),
+            Some(_) => select.reopen(&[1]),
             None if self.stages.quest.is_some() => select.reopen_for_quest(),
-            None => select.reopen(2 * self.team_size),
+            None => select.reopen(&self.teams),
         }
         #[cfg(target_arch = "wasm32")]
-        select.reopen(2);
+        select.reopen(&[1, 1]);
         self.leave_battle();
         self.is_selecting = true;
         self.sound.battle.begin(self.select_sounds.clone());
@@ -1162,6 +1160,7 @@ impl App {
             {
                 self.stages.code = chosen.stage;
                 self.stages.fighters = chosen.fighters;
+                self.stages.teams = chosen.teams;
                 self.stages.music = chosen.music;
                 self.stages.is_online = false;
                 self.stages.load();
@@ -1196,6 +1195,7 @@ impl App {
                 self.local_player = quick.map_or(0, |(_, player, _)| player);
                 self.stages.code = stage;
                 self.stages.fighters = fighters;
+                self.stages.teams = vec![1, 1];
                 self.stages.is_online = true;
                 self.stages.load();
             }
@@ -3423,6 +3423,7 @@ pub fn run_native() {
     let is_playback = matches!(replay, Some(ReplayMode::Playing(_)));
     stages.is_online = online.is_some() || is_playback;
     if let Some(fighters) = fighters {
+        stages.teams = vec![fighters.len() / 2; 2];
         stages.fighters = fighters;
     }
     // The other player and a replay don't know of them.

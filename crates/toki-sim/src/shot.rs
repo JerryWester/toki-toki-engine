@@ -1685,7 +1685,7 @@ impl Shot {
             return;
         };
         let team = scene.world.fighters[self.owner].team;
-        let beta = |team: Team| u8::from(team == Team::Beta) * 2;
+        let beta = |team: Team| u8::from(team.is_rival()) * 2;
         for (i, h) in entry.hits().iter().enumerate() {
             if !self.is_due(h.frames.first, h.frames.last, false) || !self.has_hits_left(&h.item) {
                 continue;

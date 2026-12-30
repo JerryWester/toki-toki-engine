@@ -432,6 +432,7 @@ mod tests {
 
     fn battle(code: &str, stage: &str) -> Match {
         Match {
+            teams: vec![1],
             fighters: vec![Fighter::new(code, 1)],
             stage: stage.to_owned(),
             music: None,
@@ -579,7 +580,8 @@ mod tests {
 
         let load = |stage: &str, fighters: &[Fighter], player: usize| {
             let bundle =
-                stage_loader::load_battle_from_cpk(cpk, stage, fighters, None, None).unwrap();
+                stage_loader::load_battle_from_cpk(cpk, stage, fighters, vec![1, 1], None, None)
+                    .unwrap();
             let mut world = BattleWorld::new_training_arena();
             set_up_battle(&mut world, &bundle, player);
             // Each machine has its own until they agree.
@@ -683,6 +685,7 @@ mod tests {
         character.presets[3].clothes = [7; 4];
         character.presets[3].skills[0] = 52;
         Match {
+            teams: vec![1],
             fighters: vec![Fighter::created(Arc::new(character), 3)],
             ..battle("", "BFten")
         }

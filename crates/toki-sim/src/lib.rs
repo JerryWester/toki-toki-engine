@@ -110,6 +110,10 @@ pub const ARENA_RADIUS: f32 = 40.0;
 /// Half the placeholder fighter height: distance from body center to feet.
 pub const FIGHTER_HALF_HEIGHT: f32 = 0.85;
 
+/// How far apart the fighters of a team start where the game has no place for
+/// them.
+const TEAM_SPACING: f32 = 2.0;
+
 /// Default battle RNG seed. Online, both peers agree on a seed before the
 /// match starts and pass it to [`BattleWorld::reseed`].
 pub const DEFAULT_SEED: u32 = 0x746f_6b69; // "toki"
@@ -202,8 +206,9 @@ impl BattleWorld {
         let bac = Arc::new(scenario::demo_bac_set());
         let mut fighters = Vec::with_capacity(teams.len());
         for (id, &team) in teams.iter().enumerate() {
-            let place = teams[..id].iter().filter(|t| **t == team).count();
-            let z = if team == Team::Alpha { 6.0 } else { -6.0 };
+            let before = teams[..id].iter();
+            let place = before.filter(|t| t.is_rival() == team.is_rival()).count();
+            let z = if team.is_rival() { -6.0 } else { 6.0 };
             let position = Vec3::new(place as f32 * 2.0, 1.5, z);
             let name = format!("Fighter {}", id + 1);
             let mut fighter = Fighter::new(id as u32, &name, team, position);
@@ -245,6 +250,54 @@ impl BattleWorld {
         }
     }
 
+    /// How far a body gets on its way over the ground, in feet positions.
+    fn walk(&self, from: Vec3, to: Vec3, body: Body) -> Vec3 {
+        const STEP: f32 = 1.0;
+        let steps = (from.distance(to) / STEP).ceil().max(1.0);
+        let step = (to - from).with_y(0.0) / steps;
+        let mut feet = from.with_y(self.terrain.spawn_height(from, body));
+        for _ in 0..steps as usize {
+            feet = (self.terrain)
+                .move_body(feet, feet + step, body, false)
+                .feet;
+        }
+        feet
+    }
+
+    /// A place on the circle with these two places at opposite ends, `turn` of
+    /// the way around from the first one. It walks there along the circle, so
+    /// that it is never behind a wall.
+    fn place_on_circle(
+        &self,
+        ends: [Vec3; 2],
+        turn: f32,
+        beside: f32,
+        body: Body,
+    ) -> SpawnTransform {
+        const STEPS: usize = 24;
+        let middle = (ends[0] + ends[1]) * 0.5;
+        let arm = (ends[0] - middle).with_y(0.0);
+        let at = |turn: f32| Quat::from_rotation_y(turn * std::f32::consts::TAU) * arm;
+        let mut feet = ends[0];
+        // The shorter way around.
+        let steps = (turn.min(1.0 - turn) * STEPS as f32).ceil();
+        for i in 1..=steps as usize {
+            let share = i as f32 / steps;
+            let turn = if turn > 0.5 {
+                1.0 - (1.0 - turn) * share
+            } else {
+                turn * share
+            };
+            feet = self.walk(feet, middle + at(turn), body);
+        }
+        let forward = -at(turn).normalize_or(Vec3::Z);
+        let to = feet + Vec3::Y.cross(forward) * beside;
+        SpawnTransform {
+            position: self.walk(feet, to, body),
+            forward,
+        }
+    }
+
     /// Places every fighter using the stage's `#FMP` markers, matching
     /// `XG::Game::Battle::DemoBegining::InitPositions`:
     ///
@@ -252,58 +305,77 @@ impl BattleWorld {
     ///   falling back to `(order * 2 - count, 0, +20)` facing `-Z`.
     /// - Team Beta (team 2): `VS_INIT_POS_B_<n>` (or `LOCAL_VS_INIT_POS_2P`),
     ///   falling back to `(order * 2 - count, 0, -20)` facing `+Z`.
+    ///
+    /// The game has at most three fighters on a side, and two sides. Further
+    /// fighters stand beside the last marker. More teams stand on the circle
+    /// through the first places of the two sides, and look at its middle.
     pub fn init_positions<F>(&mut self, local_vs: bool, find_marker: F)
     where
         F: Fn(&str) -> Option<SpawnTransform>,
     {
-        let mut count_alpha = 0usize;
-        let mut count_beta = 0usize;
-        let mut orders = Vec::with_capacity(self.fighters.len());
-        for fighter in &self.fighters {
-            let order = match fighter.team {
-                Team::Alpha => {
-                    let o = count_alpha;
-                    count_alpha += 1;
-                    o
-                }
-                Team::Beta => {
-                    let o = count_beta;
-                    count_beta += 1;
-                    o
-                }
+        let teams: Vec<Team> = self.fighters.iter().map(|f| f.team).collect();
+        let marker = |is_rival: bool, order: usize| {
+            find_marker(&match (local_vs, is_rival) {
+                (true, false) => "LOCAL_VS_INIT_POS_1P".to_owned(),
+                (true, true) => "LOCAL_VS_INIT_POS_2P".to_owned(),
+                (false, false) => format!("VS_INIT_POS_A_{order}"),
+                (false, true) => format!("VS_INIT_POS_B_{order}"),
+            })
+        };
+        let place_on_side = |body: Body, team: Team, order: usize| {
+            let is_rival = team.is_rival();
+            if let Some(spawn) = marker(is_rival, order) {
+                return spawn;
+            }
+            let Some((last, spawn)) = (0..order)
+                .rev()
+                .find_map(|i| Some((i, marker(is_rival, i)?)))
+            else {
+                let count = teams.iter().filter(|t| **t == team).count();
+                let x = order as f32 * 2.0 - count as f32;
+                let (z, forward) = match is_rival {
+                    false => (20.0, Vec3::NEG_Z),
+                    true => (-20.0, Vec3::Z),
+                };
+                return SpawnTransform {
+                    position: Vec3::new(x, 0.0, z),
+                    forward,
+                };
             };
-            orders.push(order);
+            // On in the direction from the marker before it.
+            let before = last.checked_sub(1).and_then(|i| marker(is_rival, i));
+            let side = before.map_or(Vec3::ZERO, |b| spawn.position - b.position);
+            let side = side.with_y(0.0).normalize_or(Vec3::Y.cross(spawn.forward));
+            let to = spawn.position + side * TEAM_SPACING * (order - last) as f32;
+            SpawnTransform {
+                position: self.walk(spawn.position, to, body),
+                ..spawn
+            }
+        };
+        let mut sides = teams.clone();
+        sides.sort_unstable();
+        sides.dedup();
+        let circle = (sides.len() > 2).then(|| {
+            let body = self.fighters[0].body;
+            [Team::Alpha, Team::Beta].map(|team| place_on_side(body, team, 0).position)
+        });
+
+        let mut spawns = Vec::with_capacity(teams.len());
+        for (i, (fighter, &team)) in self.fighters.iter().zip(&teams).enumerate() {
+            let order = teams[..i].iter().filter(|t| **t == team).count();
+            spawns.push(match circle {
+                None => place_on_side(fighter.body, team, order),
+                Some(ends) => {
+                    let count = teams.iter().filter(|t| **t == team).count();
+                    let place = sides.iter().position(|t| *t == team).unwrap_or(0);
+                    let turn = place as f32 / sides.len() as f32;
+                    let beside = (order as f32 - (count - 1) as f32 * 0.5) * TEAM_SPACING;
+                    self.place_on_circle(ends, turn, beside, fighter.body)
+                }
+            });
         }
 
-        for (fighter, order) in self.fighters.iter_mut().zip(orders) {
-            let (marker_name, fallback) = match fighter.team {
-                Team::Alpha => {
-                    let name = if local_vs {
-                        "LOCAL_VS_INIT_POS_1P".to_owned()
-                    } else {
-                        format!("VS_INIT_POS_A_{order}")
-                    };
-                    let fb = SpawnTransform {
-                        position: Vec3::new(order as f32 * 2.0 - count_alpha as f32, 0.0, 20.0),
-                        forward: Vec3::NEG_Z,
-                    };
-                    (name, fb)
-                }
-                Team::Beta => {
-                    let name = if local_vs {
-                        "LOCAL_VS_INIT_POS_2P".to_owned()
-                    } else {
-                        format!("VS_INIT_POS_B_{order}")
-                    };
-                    let fb = SpawnTransform {
-                        position: Vec3::new(order as f32 * 2.0 - count_beta as f32, 0.0, -20.0),
-                        forward: Vec3::Z,
-                    };
-                    (name, fb)
-                }
-            };
-
-            let spawn = find_marker(&marker_name).unwrap_or(fallback);
+        for (fighter, spawn) in self.fighters.iter_mut().zip(spawns) {
             place(fighter, spawn, &self.terrain, self.ceiling);
         }
     }
@@ -678,5 +750,40 @@ mod tests {
             world.fighters[1].position,
             Vec3::new(-1.0, FIGHTER_HALF_HEIGHT, -20.0)
         );
+    }
+
+    #[test]
+    fn uneven_teams_and_more_than_two_have_places() {
+        use Team::*;
+        let markers = |name: &str| {
+            let (side, place) = name.strip_prefix("VS_INIT_POS_")?.split_once('_')?;
+            let place = place.parse::<f32>().ok().filter(|p| *p < 3.0)?;
+            let z = if side == "A" { 10.0 } else { -10.0 };
+            Some(SpawnTransform {
+                position: Vec3::new(place * 2.0, 0.0, z),
+                forward: Vec3::NEG_Z * z.signum(),
+            })
+        };
+        let places = |teams: &[Team]| {
+            let mut world = BattleWorld::new_battle(teams);
+            world.init_positions(false, markers);
+            world.fighters
+        };
+        // The fourth and the fifth stand next to the third.
+        let fighters = places(&[Alpha, Beta, Beta, Beta, Beta, Beta]);
+        for (i, f) in fighters[1..].iter().enumerate() {
+            let place = f.position.with_y(0.0);
+            assert!(place.distance(Vec3::new(i as f32 * 2.0, 0.0, -10.0)) < 0.01);
+        }
+        let fighters = places(&[Alpha, Alpha, Beta, Gamma, Delta]);
+        for (i, a) in fighters.iter().enumerate() {
+            assert!((a.position.with_y(0.0).length() - 10.0).abs() < 0.1);
+            // Towards the middle.
+            assert!(a.facing.dot(a.position) < -9.0);
+            for b in &fighters[i + 1..] {
+                let apart = a.position.distance(b.position);
+                assert!(apart > 1.9, "{apart}");
+            }
+        }
     }
 }

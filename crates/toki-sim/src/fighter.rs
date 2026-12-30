@@ -45,10 +45,32 @@ use crate::{FIGHTER_HALF_HEIGHT, FIXED_DT, Presence};
 use toki_formats::bcm::BcmEntry;
 use toki_formats::body_shape::BodyShape;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A side of a battle. The game only has the first two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Team {
     Alpha,
     Beta,
+    Gamma,
+    Delta,
+    Epsilon,
+    Zeta,
+}
+
+impl Team {
+    pub const ALL: [Self; 6] = [
+        Self::Alpha,
+        Self::Beta,
+        Self::Gamma,
+        Self::Delta,
+        Self::Epsilon,
+        Self::Zeta,
+    ];
+
+    /// The game's collision layers know two sides. All teams but the first are
+    /// on the second one, and [`crate::hit`] tells them apart.
+    pub(crate) fn is_rival(self) -> bool {
+        self != Self::Alpha
+    }
 }
 
 /// Core combatant state modeled after Xenoverse 2's battle parameters.

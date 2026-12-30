@@ -124,8 +124,9 @@ pub struct BattleBundle {
     pub stage: StageAsset,
     /// What the simulation takes from the stage.
     pub setup: StageSetup,
-    /// How many fight. Those whose files cannot be read are not in the lists.
-    pub fighter_count: usize,
+    /// How many fight in each team. Those whose files cannot be read are not
+    /// in the lists. In a quest these are only the players.
+    pub teams: Vec<usize>,
     /// The quest that this battle is. Its fighters come after the players.
     pub quest: Option<QuestFiles>,
     pub characters: Vec<(u32, CharaAsset)>,
@@ -251,15 +252,14 @@ fn shader_archive<'a>(
 impl BattleBundle {
     /// How many of the fighters are not from the quest.
     pub fn player_count(&self) -> usize {
-        let others = self.quest.as_ref().map_or(0, |q| q.others.len());
-        self.fighter_count - others
+        self.teams.iter().sum()
     }
 
     /// The team of each fighter.
-    pub fn teams(&self) -> Vec<Team> {
+    pub fn sides(&self) -> Vec<Team> {
         match &self.quest {
             Some(quest) => quest.teams(self.player_count()),
-            None => crate::teams_of(self.fighter_count),
+            None => crate::teams_of(&self.teams),
         }
     }
 
@@ -1204,14 +1204,16 @@ fn game_shaders(cpk: &Archive) -> Option<Arc<ShaderArchive>> {
 }
 
 /// Reads and assembles a stage plus default fighters (Goku vs Vegeta) from a local CPK.
+/// `teams` says how many of the fighters are in each team, in their order.
 /// `music` is a cue to play instead of the stage's own. A `quest` such as
 /// `TMQ_0101` brings its own stage and opponents; the `fighters` are those of
-/// the players then.
+/// the players then, all in one team.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_battle_from_cpk(
     cpk_path: &std::path::Path,
     code: &str,
     fighters: &[Fighter],
+    teams: Vec<usize>,
     music: Option<u32>,
     quest: Option<&str>,
 ) -> Result<BattleBundle, String> {
@@ -1342,7 +1344,7 @@ pub fn load_battle_from_cpk(
         let bundle = BattleBundle {
             stage,
             setup,
-            fighter_count: fighters.len(),
+            teams,
             quest,
             characters,
             names: names.unwrap_or_default(),
@@ -1969,7 +1971,7 @@ pub async fn load_battle_from_web_file(
     Ok(BattleBundle {
         setup: prepare(&stage),
         stage,
-        fighter_count: default_fighters().len(),
+        teams: vec![1, 1],
         quest: None,
         characters,
         names: Vec::new(),
