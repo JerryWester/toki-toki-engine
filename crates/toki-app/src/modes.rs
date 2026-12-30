@@ -1402,6 +1402,34 @@ mod tests {
     }
 
     #[test]
+    fn rooms_take_pasted_codes_and_passwords() {
+        for (page, action, pasted, shown) in [
+            (
+                Page::CreateRoom,
+                Action::Password,
+                "Capsule 1\n",
+                "Capsule 1_",
+            ),
+            (
+                Page::SearchRooms,
+                Action::WantedPassword,
+                "Capsule 1",
+                "Capsule 1_",
+            ),
+            (Page::SearchRooms, Action::Code, " k7m2qx\r\n", "K7M2QX_"),
+        ] {
+            let mut menu = ModeMenu::new(Vec::new());
+            menu.page = page;
+            let row = menu.lines().position(|l| l.action == action).unwrap();
+            menu.selected = row;
+            tap(&mut menu, KeyCode::Enter);
+            assert!(menu.is_typing());
+            menu.press_key(KeyCode::Paste, false, Some(pasted));
+            assert_eq!(menu.value(action), Value::Text(shown.into()));
+        }
+    }
+
+    #[test]
     fn a_bad_address_is_explained() {
         let mut menu = direct();
         menu.address = "192.168".to_owned();
