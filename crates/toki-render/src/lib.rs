@@ -1,6 +1,7 @@
 //! WebGPU (`wgpu`) renderer targeting both native GPUs and browser WebGPU.
 
 mod builtin_shader;
+pub mod button_text;
 pub mod camera;
 pub mod chara;
 pub mod chara_edge;
@@ -1561,7 +1562,12 @@ impl Renderer {
         let (device, queue) = (&self.device, &self.queue);
         let has_character =
             matches!(&self.menu, Some(Page::Options(options)) if options.has_character());
-        for (i, layer) in (self.menu_pass.layers(size, width).into_iter()).enumerate() {
+        for (i, layer) in (self
+            .menu_pass
+            .layers(size, self.pad_buttons.as_ref(), width)
+            .into_iter())
+        .enumerate()
+        {
             if i == 1
                 && has_character
                 && let Some(preview) = &mut self.preview

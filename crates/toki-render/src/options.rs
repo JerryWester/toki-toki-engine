@@ -12,6 +12,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use toki_formats::ems::{Blend, Sprite};
 
+use crate::button_text::{Icons, Part};
 use crate::color_mix::{HSV_ENDS, rgb_of_hsv};
 use crate::hud::{
     Align, HudPlace, HudText, LAYOUT_HEIGHT, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen,
@@ -187,6 +188,10 @@ const DEMONSTRATION_NAME: f32 = 418.0;
 const DEMONSTRATION_TEXT: f32 = 446.0;
 const DEMONSTRATION_LINE: f32 = 23.0;
 const DEMONSTRATION_TEXT_SIZE: f32 = 18.0;
+/// The pictures of buttons in the text.
+const DEMONSTRATION_ICON: f32 = 26.0;
+/// How far their middle is below that of the letters.
+const DEMONSTRATION_ICON_DROP: f32 = 1.0;
 
 /// The mark of what is chosen in a list.
 const CHECK_PLACE: [f32; 2] = [186.0, -4.0];
@@ -507,8 +512,8 @@ impl Demonstration {
         sprites
     }
 
-    /// `width` says how wide a line of a size is.
-    pub(crate) fn text(&self, has_display: bool, width: impl Fn(&str, f32) -> f32) -> Vec<HudText> {
+    /// The name, and what is said while there is no picture.
+    pub(crate) fn text(&self, has_display: bool) -> Vec<HudText> {
         let [left, top, right, bottom] = DISPLAY;
         let room = right - left;
         let mut text = vec![HudText {
@@ -525,21 +530,40 @@ impl Demonstration {
             let middle = [(left + right) / 2.0, (top + bottom) / 2.0];
             text.push(line("Loading...", middle, Align::Center, TEXT_SIZE, WHITE));
         }
-        let lines = wrapped(&self.description, room, |line| {
-            width(line, DEMONSTRATION_TEXT_SIZE)
-        });
-        for (i, words) in lines.iter().enumerate() {
-            let y = DEMONSTRATION_TEXT + i as f32 * DEMONSTRATION_LINE;
-            let place = [left, y];
-            text.push(line(
-                words,
-                place,
-                Align::Left,
-                DEMONSTRATION_TEXT_SIZE,
-                WHITE,
-            ));
-        }
         text
+    }
+
+    /// The description with pictures of the buttons in it. `width` says how wide
+    /// a line of a size is.
+    pub(crate) fn described(
+        &self,
+        icons: &Icons,
+        size: (u32, u32),
+        width: impl Fn(&str, f32) -> f32,
+    ) -> (Vec<Sprite>, Vec<HudText>) {
+        let [start, _, end, _] = DISPLAY;
+        let letters = DEMONSTRATION_TEXT_SIZE;
+        let icon = DEMONSTRATION_ICON;
+        let lines = icons.lines(&self.description, end - start, icon, |t| width(t, letters));
+        let (mut sprites, mut text) = (Vec::new(), Vec::new());
+        for (i, parts) in lines.into_iter().enumerate() {
+            let y = DEMONSTRATION_TEXT + i as f32 * DEMONSTRATION_LINE;
+            for part in parts {
+                let [left, right] = [part.left, part.right].map(|x| start + x);
+                match part.part {
+                    Part::Text(words) => {
+                        text.push(line(&words, [left, y], Align::Left, letters, WHITE));
+                    }
+                    Part::Icon(texture) => {
+                        let columns = [(left, 0.0), (right, 1.0)];
+                        let top = y + DEMONSTRATION_ICON_DROP - icon / 2.0;
+                        let rows = [(top, 0.0), (top + icon, 1.0)];
+                        sprites.extend(picture(texture, &columns, &rows, SIDE, size));
+                    }
+                }
+            }
+        }
+        (sprites, text)
     }
 }
 
@@ -609,29 +633,6 @@ fn outline(size: (u32, u32)) -> Vec<Sprite> {
         }
     }
     sprites
-}
-
-/// Breaks a text into lines that are no wider than `room`.
-fn wrapped(text: &str, room: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for paragraph in text.lines() {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let longer = match line.is_empty() {
-                true => word.to_owned(),
-                false => format!("{line} {word}"),
-            };
-            if !line.is_empty() && width(&longer) > room {
-                lines.push(std::mem::replace(&mut line, word.to_owned()));
-            } else {
-                line = longer;
-            }
-        }
-        if !line.is_empty() {
-            lines.push(line);
-        }
-    }
-    lines
 }
 
 /// How a colour is chosen.
@@ -1853,24 +1854,6 @@ mod tests {
         let cut = (4.0 - std::f32::consts::PI) * DISPLAY_RADIUS.powi(2);
         let whole = (right - left) * (bottom - top);
         assert!((area - (whole - cut)).abs() < 5.0, "{area} of {whole}");
-    }
-
-    #[test]
-    fn descriptions_break_between_words() {
-        let width = |line: &str| line.len() as f32;
-        let text = "A wave of energy.\nHold the button to charge it.";
-        assert_eq!(
-            wrapped(text, 12.0, width),
-            [
-                "A wave of",
-                "energy.",
-                "Hold the",
-                "button to",
-                "charge it."
-            ]
-        );
-        assert_eq!(wrapped("Kamehameha x", 5.0, width), ["Kamehameha", "x"]);
-        assert!(wrapped("", 5.0, width).is_empty());
     }
 
     #[test]

@@ -15,7 +15,9 @@ use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Sprite};
 use toki_formats::iggytex::iggytex_textures;
+use toki_sim::pad::ButtonMap;
 
+use crate::button_text::{ButtonSet, Icons, font_pictures};
 use crate::dialog;
 use crate::grip_pictures;
 use crate::hud::{Align, HudPlace, HudText, LAYOUT_WIDTH, Side, WHITE, layout_scale, to_screen};
@@ -288,7 +290,7 @@ pub(crate) const DETAILS: usize = 27;
 
 impl MenuArt {
     /// The files in `data1.cpk`.
-    pub const PATHS: [&'static str; 10] = [
+    pub const PATHS: [&'static str; 11] = [
         "data/ui/iggy/CMN_MENU_BATTLE_en.iggytex",
         "data/ui/iggy/BTNGUIDE.iggytex",
         "data/ui/iggy/OPTION.iggytex",
@@ -299,6 +301,7 @@ impl MenuArt {
         "data/ui/iggy/CMNTITLE_en.iggytex",
         "data/ui/iggy/ITEMLIST_DETAILS.iggytex",
         "data/ui/sprite/COMMAND_en.emb",
+        "data/system/iggy/sysfont01_ab.iggytex",
     ];
     /// The textures of the movies' files, in the order of the constants.
     const MOVIE_TEXTURES: [&'static [usize]; 9] = [
@@ -314,8 +317,8 @@ impl MenuArt {
     ];
 
     /// Reads the files of [`Self::PATHS`].
-    pub fn parse(files: [&[u8]; 10]) -> Result<Self, String> {
-        let [movies @ .., command] = files;
+    pub fn parse(files: [&[u8]; 11]) -> Result<Self, String> {
+        let [movies @ .., command, font] = files;
         let mut textures = Vec::new();
         for ((file, indices), path) in movies.iter().zip(Self::MOVIE_TEXTURES).zip(Self::PATHS) {
             let part = movie_textures(file, indices).map_err(|e| format!("{path}: {e}"))?;
@@ -330,6 +333,13 @@ impl MenuArt {
                 buttons.insert(number, textures.len());
                 textures.push(image);
             }
+        }
+        let (numbers, indices): (Vec<_>, Vec<_>) = font_pictures().unzip();
+        let pictures = movie_textures(font, &indices);
+        let pictures = pictures.map_err(|e| format!("{}: {e}", Self::PATHS[10]))?;
+        for (number, image) in numbers.into_iter().zip(pictures) {
+            buttons.insert(number, textures.len());
+            textures.push(image);
         }
         for (_, number, image) in grip_pictures::all() {
             buttons.insert(number, textures.len());
@@ -365,6 +375,11 @@ impl Buttons {
                 .map(|(&number, &i)| (number, (i, size(i).map(|l| l as f32 / TEXTURE_SCALE))))
                 .collect(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(pictures: impl Iterator<Item = (u16, (usize, [f32; 2]))>) -> Self {
+        Self(pictures.collect())
     }
 
     /// The texture of a picture and its size.
@@ -828,14 +843,25 @@ impl MenuPass {
         self.motion.page().is_none()
     }
 
-    /// The menu's layers from back to front. `width` says how wide a line of a
-    /// size is.
-    pub fn layers(&self, size: (u32, u32), width: impl Fn(&str, f32) -> f32) -> Vec<MenuLayer> {
+    /// The menu's layers from back to front. `own` are the player's buttons, for
+    /// the texts that name one. `width` says how wide a line of a size is.
+    pub fn layers(
+        &self,
+        size: (u32, u32),
+        own: Option<&ButtonMap>,
+        width: impl Fn(&str, f32) -> f32,
+    ) -> Vec<MenuLayer> {
         let buttons = self.buttons.as_ref();
+        let icons = Icons {
+            set: ButtonSet::default(),
+            pictures: buttons,
+            own: own.copied().unwrap_or_default(),
+        };
         let display = self.has_display.then_some(self.first_title + TITLES.len());
         layers(
             &self.motion,
             buttons,
+            &icons,
             self.first_title,
             display,
             size,
@@ -896,6 +922,7 @@ const TITLES: [&str; 3] = [title::OPTIONS, title::MODE_SELECT, title::CREATE_CHA
 fn layers(
     motion: &MenuMotion,
     buttons: Option<&Buttons>,
+    icons: &Icons,
     first_title: usize,
     display: Option<usize>,
     size: (u32, u32),
@@ -980,7 +1007,10 @@ fn layers(
             && let Some(demonstration) = &options.demonstration
         {
             sprites.extend(demonstration.sprites(buttons.is_some(), display, size));
-            text.extend(demonstration.text(display.is_some(), &width));
+            text.extend(demonstration.text(display.is_some()));
+            let (pictures, words) = demonstration.described(icons, size, &width);
+            sprites.extend(pictures);
+            text.extend(words);
         }
         add(&mut layers, sprites, text, side, moment.pose(motion));
     }
