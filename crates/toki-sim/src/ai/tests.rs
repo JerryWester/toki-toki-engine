@@ -413,6 +413,43 @@ fn half_of_a_team_helps_up_an_ally() {
 }
 
 #[test]
+fn a_computer_that_is_out_assists_the_weakest_ally() {
+    use crate::Team::{Alpha, Beta};
+    use toki_formats::chara_stats::Assist;
+    // Section 107 of the game's files: the ki blast button for ten minutes.
+    let mut hold = rule(103, [2, 0]);
+    hold.floats = [600.0, 0.0, -1.0];
+    let mut data = files(Vec::new(), vec![hold]);
+    let mode = &mut Arc::make_mut(&mut data.modes).modes[0];
+    mode.situations[OUT as usize].section = 100;
+    let mut world = teams(&[Alpha, Beta, Alpha, Alpha], &data);
+    let assist = Assist::Attack(1.2);
+    world.fighters[2].stats.assist = Some(assist);
+    world.fighters[0].health *= 0.5;
+    run(&mut world, 5);
+    assert_eq!(world.fighters[2].assists(), None);
+    world.fighters[2].knock_out();
+    run(&mut world, 10);
+    let mut ticks = 0;
+    for _ in 0..300 {
+        run(&mut world, 1);
+        let given = world.fighters[2].assists();
+        assert!(given.is_none_or(|g| g == (0, assist)));
+        ticks += usize::from(given.is_some());
+    }
+    // Each press misses the tick after the last one.
+    assert!(ticks > 270, "{ticks}");
+    // Nobody is left to assist but the other one.
+    world.fighters[0].knock_out();
+    run(&mut world, 30);
+    assert_eq!(world.fighters[2].lock_on, Some(3));
+    world.fighters[2].stats.revival = world.fighters[2].stats.revive_energy;
+    run(&mut world, 60);
+    assert_eq!(world.fighters[2].assists(), None);
+    assert_eq!(world.fighters[2].lock_on, Some(1));
+}
+
+#[test]
 fn without_files_nobody_plays() {
     let mut world = demo_brawl();
     world.set_ai(1, Some(AiChoice::Mode(0)));
