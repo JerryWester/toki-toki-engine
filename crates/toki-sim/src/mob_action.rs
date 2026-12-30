@@ -744,12 +744,14 @@ pub struct MobAction {
     borrowed_bac: Option<Arc<BacSet>>,
     /// The files from the next action on, if they are others.
     next_bac: Option<Arc<BacSet>>,
-    action_id: i32,                        // m_actionIdB8
-    prev_action_id: i32,                   // m_prevActionIdBC
-    entry: Option<(u8, u16)>,              // m_curBacFileB0 / m_curBacEntryC0
-    action_change_count: i32,              // m_actionChangeCountC8
-    prev_frame: i32,                       // m_prevFrameCC
-    frame: i32,                            // m_frameD0
+    action_id: i32,           // m_actionIdB8
+    prev_action_id: i32,      // m_prevActionIdBC
+    entry: Option<(u8, u16)>, // m_curBacFileB0 / m_curBacEntryC0
+    action_change_count: i32, // m_actionChangeCountC8
+    prev_frame: i32,          // m_prevFrameCC
+    frame: i32,               // m_frameD0
+    /// See [`Self::command_frame`].
+    command_frame: i32,
     first_anim: Option<u16>,               // m_firstAnimE0
     last_anim: Option<u16>,                // m_lastAnimE8
     fallback_frame: i32,                   // m_fallbackFrameF0
@@ -1096,6 +1098,7 @@ impl MobAction {
             entry: None,
             action_change_count: 0,
             prev_frame: -1,
+            command_frame: -1,
             frame: -1,
             first_anim: None,
             last_anim: None,
@@ -1285,6 +1288,24 @@ impl MobAction {
         }
     }
 
+    /// The frame that this tick's commands go by (16.16). The game looks for
+    /// commands (`Command::vf31`) before `Mob::vf38` moves the action on, so
+    /// that is still the last tick's frame, whose hits have landed by then.
+    /// So a cancel window that opens with a hit never costs that hit. Between
+    /// two ticks it is [`Self::frame`].
+    pub fn command_frame(&self) -> i32 {
+        if self.command_frame == -1 {
+            self.fallback_frame
+        } else {
+            self.command_frame
+        }
+    }
+
+    /// The commands of this tick are done.
+    pub(crate) fn end_commands(&mut self) {
+        self.command_frame = self.frame;
+    }
+
     /// `m_frameD0` as stored: `-1` until the first advance.
     pub fn raw_frame(&self) -> i32 {
         self.frame
@@ -1328,6 +1349,7 @@ impl MobAction {
         self.entry = None;
         self.prev_frame = -1;
         self.frame = -1;
+        self.command_frame = -1;
         self.first_anim = None;
         self.last_anim = None;
         self.fallback_frame = 0;
@@ -1581,6 +1603,7 @@ impl MobAction {
         let scale = self.time_scale(speed) * self.anim_speed * speed;
         let first = self.frame == -1;
         self.prev_frame = self.frame;
+        self.command_frame = self.frame;
         let base = if first {
             self.fallback_frame
         } else {
@@ -1611,6 +1634,7 @@ impl MobAction {
             self.advance();
         } else {
             self.prev_frame = self.frame;
+            self.command_frame = self.frame;
         }
     }
 
@@ -2555,6 +2579,7 @@ impl Checksum for MobAction {
             entry,
             action_change_count,
             prev_frame,
+            command_frame,
             frame,
             first_anim,
             last_anim,
@@ -2633,6 +2658,7 @@ impl Checksum for MobAction {
         entry.map(|(s, i)| (s as u32) << 16 | i as u32).checksum(h);
         action_change_count.checksum(h);
         prev_frame.checksum(h);
+        command_frame.checksum(h);
         frame.checksum(h);
         first_anim.checksum(h);
         last_anim.checksum(h);
