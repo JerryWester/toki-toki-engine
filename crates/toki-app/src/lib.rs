@@ -40,6 +40,7 @@ pub mod snapshot;
 mod sound;
 mod sound_loader;
 mod stage_loader;
+mod target_pick;
 #[cfg(not(target_arch = "wasm32"))]
 mod user_files;
 
@@ -78,6 +79,7 @@ use stage_loader::BattleBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use stage_loader::{SelectBundle, VoiceThread};
 #[cfg(not(target_arch = "wasm32"))]
+use target_pick::{Hints, Sight, TargetPicker};
 use toki_audio::bank::Bank;
 #[cfg(not(target_arch = "wasm32"))]
 use toki_audio::battle::MenuSound;
@@ -109,7 +111,7 @@ use toki_sim::demo::Step;
 use toki_sim::{
     AiChoice, BLEND_FRAMES, BacSet, BattleCamera, BattleWorld, BcmSet, CameraIndex, CameraParams,
     CameraPose, CameraStage, CameraStick, CameraSystem, Ending, FIXED_DT, FormChara, FreeCamInput,
-    HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, interpolate,
+    HEALTH_SHOWN, Homebrew, PlayerInput, SpawnTransform, Team, interpolate,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -211,6 +213,9 @@ struct App {
     turned_from: Option<PhysicalPosition<f64>>,
     /// Whether a battle was chosen and the select screens are leaving.
     is_match_chosen: bool,
+    /// How many fighters each side of an offline battle has.
+    #[cfg(not(target_arch = "wasm32"))]
+    team_size: usize,
     /// That battle, if it was read before they have left.
     #[cfg(not(target_arch = "wasm32"))]
     early_bundle: Option<Box<BattleBundle>>,
@@ -267,6 +272,7 @@ struct App {
     last_cursor_pos: Option<PhysicalPosition<f64>>,
     pending_mouse_delta: (f32, f32),
     pending_scroll_delta: f32,
+    target_picker: TargetPicker,
     pending_camera_reset: bool,
     sound: GameSound,
     started_at: Instant,
@@ -353,9 +359,22 @@ fn begin_match(world: &mut BattleWorld, is_cpu: impl Fn(usize) -> bool) {
     }
 }
 
+/// The teams of a battle with this many fighters, in the order in which they
+/// are chosen: the first half against the second.
+fn teams_of(count: usize) -> Vec<Team> {
+    let team = |i| {
+        if i < count / 2 {
+            Team::Alpha
+        } else {
+            Team::Beta
+        }
+    };
+    (0..count).map(team).collect()
+}
+
 /// A fresh battle with player 1's control settings.
-fn new_world(controls: &ControlSettings) -> BattleWorld {
-    let mut world = BattleWorld::new_training_arena();
+fn new_world(controls: &ControlSettings, count: usize) -> BattleWorld {
+    let mut world = BattleWorld::new_battle(&teams_of(count));
     if let Some(p1) = world.fighters.get_mut(world.player_index) {
         p1.set_controls(controls.layout(), controls.flick_assist);
         // The web build has no environment, so it keeps the game's rules.
@@ -525,7 +544,7 @@ impl App {
         for e in saved.apply(&mut controls, &mut volumes) {
             log::warn!("saved options: {e}");
         }
-        let world = new_world(&controls);
+        let world = new_world(&controls, 2);
         let sound = GameSound::new(volumes_from_env(volumes, |name| std::env::var(name).ok()));
         Self {
             settings: Settings {
@@ -573,6 +592,8 @@ impl App {
             turned_from: None,
             is_match_chosen: false,
             #[cfg(not(target_arch = "wasm32"))]
+            team_size: 1,
+            #[cfg(not(target_arch = "wasm32"))]
             early_bundle: None,
             pad_watch: PadWatch::default(),
             held_back: HeldBack::default(),
@@ -608,6 +629,7 @@ impl App {
             last_cursor_pos: None,
             pending_mouse_delta: (0.0, 0.0),
             pending_scroll_delta: 0.0,
+            target_picker: TargetPicker::default(),
             pending_camera_reset: false,
             sound,
             started_at: now,
@@ -634,7 +656,7 @@ impl App {
         }
 
         // A stage change starts the battle over.
-        self.world = new_world(&self.controls);
+        self.world = new_world(&self.controls, bundle.fighter_count);
         let (camera_params, camera_stage) =
             set_up_battle(&mut self.world, &bundle, self.local_player);
 
@@ -895,8 +917,12 @@ impl App {
         }
         match chosen {
             None => {}
-            Some(choice @ (modes::Choice::Training | modes::Choice::Battle)) => {
+            Some(choice @ (modes::Choice::Training | modes::Choice::Battle(_))) => {
                 self.is_training = choice == modes::Choice::Training;
+                self.team_size = match choice {
+                    modes::Choice::Battle(size) => size,
+                    _ => 1,
+                };
                 self.is_choosing_mode = false;
                 self.open_select();
             }
@@ -1055,9 +1081,13 @@ impl App {
             select.set_custom(catalog.roster(&Characters::of_player().load()));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        select.reopen(self.quick.is_none());
+        select.reopen(match self.quick {
+            // The others choose for themselves.
+            Some(_) => 1,
+            None => 2 * self.team_size,
+        });
         #[cfg(target_arch = "wasm32")]
-        select.reopen(true);
+        select.reopen(2);
         self.leave_battle();
         self.is_selecting = true;
         self.sound.battle.begin(self.select_sounds.clone());
@@ -1814,6 +1844,20 @@ impl App {
         input
     }
 
+    /// `input` with the fighter that the player means to lock on to.
+    fn with_target_pick(&mut self, input: PlayerInput, hints: Hints) -> PlayerInput {
+        let aspect = self.window.as_ref().map_or(1.0, |window| {
+            let size = window.inner_size();
+            size.width.max(1) as f32 / size.height.max(1) as f32
+        });
+        let sight = Sight {
+            view_proj: self.camera.view_projection(aspect),
+            aspect,
+        };
+        self.target_picker
+            .add_to(input, &self.world, self.local_player, hints, sight)
+    }
+
     fn step_simulation(&mut self, pad: DeviceState, frame_dt: f32) {
         if self.is_paused() {
             self.accumulator = 0.0;
@@ -1855,12 +1899,16 @@ impl App {
                     mouse: std::mem::take(&mut self.pending_mouse_delta),
                 };
                 let mut reset = std::mem::take(&mut self.pending_camera_reset);
-                self.pending_scroll_delta = 0.0;
+                let hints = Hints {
+                    stick: state.look,
+                    wheel: std::mem::take(&mut self.pending_scroll_delta),
+                };
                 if self.world.is_in_intro() {
                     // Nothing counts yet, nor is it recorded.
                     (look, reset) = Default::default();
                 }
                 let input = self.without_scouter(input);
+                let input = self.with_target_pick(input, hints);
                 if !self.step_world(input, look, reset) {
                     continue;
                 }
@@ -2005,7 +2053,7 @@ impl App {
             self.note_tick();
             return true;
         }
-        let mut inputs = [PlayerInput::default(); 2];
+        let mut inputs = vec![PlayerInput::default(); self.world.fighters.len()];
         inputs[self.local_player] = input;
         self.world.step(&inputs);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2115,10 +2163,9 @@ impl App {
         let head = cmd.head_frame();
         let opp_hp = self
             .world
-            .fighters
-            .iter()
-            .find(|other| other.team != f.team)
-            .map(|o| {
+            .lock_target_of(self.local_player)
+            .map(|target| {
+                let o = &self.world.fighters[target];
                 format!(
                     "\ntarget {}: HP {:.0}/{:.0} STAM {:.0}/{:.0}{} combo {} ({:.0})",
                     o.name,

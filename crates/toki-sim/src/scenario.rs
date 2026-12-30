@@ -731,7 +731,20 @@ pub fn demo_stage() -> StageMesh {
 /// The scripted fight's world: demo commands and actions, in the training
 /// arena or in [`demo_stage`].
 pub fn demo_world(walled: bool) -> BattleWorld {
-    let mut world = BattleWorld::new_training_arena();
+    with_demo_moves(BattleWorld::new_training_arena(), walled)
+}
+
+/// Six fighters in two teams, in a ring of the size of [`demo_brawl`]'s.
+pub fn demo_team_brawl() -> BattleWorld {
+    use crate::Team::{Alpha, Beta};
+    let teams = BattleWorld::new_battle(&[Alpha, Alpha, Alpha, Beta, Beta, Beta]);
+    let mut world = with_demo_moves(teams, false);
+    world.arena_radius = 2.5;
+    world.ceiling = 3.0;
+    world
+}
+
+fn with_demo_moves(mut world: BattleWorld, walled: bool) -> BattleWorld {
     if walled {
         let spawn = |name: &str| {
             let z = if name.starts_with("VS_INIT_POS_A") {

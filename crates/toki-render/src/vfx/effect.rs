@@ -190,6 +190,8 @@ pub struct EffectTransform {
     pub extra_rot: Quat,
     pub base_scale: Vec3,
     pub owner_scale: Vec3,
+    /// That of [`PlayVfxParams::scale`](super::PlayVfxParams::scale).
+    play_scale: f32,
     pub direction: Vec3,
     pub ground_height: f32,
     /// How far the place has moved over the ground since the ground was last looked for.
@@ -261,6 +263,7 @@ impl EffectTransform {
             extra_rot,
             base_scale,
             owner_scale: Vec3::ONE,
+            play_scale: 1.0,
             direction: direction.normalize_or_zero(),
             ground_height,
             ground_moved: 0.0,
@@ -283,6 +286,11 @@ impl EffectTransform {
         fx.update_visibility(camera);
         fx.first_update = false;
         fx
+    }
+
+    pub fn set_play_scale(&mut self, scale: f32, camera: &VfxCamera) {
+        self.play_scale = scale;
+        self.compose_matrix(camera);
     }
 
     /// The matrix without the random scale of the entry, for particles.
@@ -575,7 +583,7 @@ impl EffectTransform {
 
     fn compose_matrix(&mut self, camera: &VfxCamera) {
         let rot = self.base_rot * self.extra_rot;
-        let scale = self.base_scale * self.owner_scale;
+        let scale = self.base_scale * self.owner_scale * self.play_scale;
         let mut pos = self.base_pos + self.local_offset;
         if self.entry.offset_scale != 0.0 {
             let to_cam = (camera.position - pos).normalize_or(Vec3::ZERO);

@@ -36,6 +36,7 @@ use crate::stage_mesh::{Body, GROUND_CONTACT};
 use crate::status::{Statuses, forbidden, free};
 use crate::sub_buffer::CharaSubBuffer;
 use crate::super_soul::SoulState;
+use crate::targeting::TargetWatch;
 use crate::taunt::Taunts;
 use crate::terrain::Terrain;
 use crate::training::Perks;
@@ -150,6 +151,7 @@ pub struct Fighter {
     pub(crate) preview_move: bool,
     /// The index of the fighter this one is locked on to (`Mob +0x2020`).
     pub lock_on: Option<usize>,
+    pub(crate) target_watch: TargetWatch,
     /// Someone has touched this fighter's controls. Until then it stands in
     /// for a CPU opponent, which locks on by itself.
     pub is_played: bool,
@@ -614,6 +616,7 @@ impl Fighter {
             warp_offset: None,
             preview_move: false,
             lock_on: None,
+            target_watch: TargetWatch::default(),
             is_played: false,
             target: None,
             floor: 0.0,
@@ -1226,6 +1229,7 @@ impl Checksum for Fighter {
             warp_offset,
             preview_move,
             lock_on,
+            target_watch,
             is_played,
             target,
             floor,
@@ -1310,6 +1314,9 @@ impl Checksum for Fighter {
         warp_offset.checksum(h);
         preview_move.checksum(h);
         lock_on.checksum(h);
+        if *target_watch != TargetWatch::default() {
+            target_watch.checksum(h);
+        }
         is_played.checksum(h);
         target.checksum(h);
         floor.checksum(h);

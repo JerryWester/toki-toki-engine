@@ -19,6 +19,7 @@ use crate::pause::{PadInput, Press};
 enum Page {
     Modes,
     Battle,
+    Offline,
     Online,
     Direct,
 }
@@ -28,7 +29,8 @@ enum Page {
 enum Action {
     Open(Page),
     Training,
-    Battle,
+    /// With this many fighters on each side.
+    Battle(usize),
     Create,
     Options,
     CloseGame,
@@ -60,7 +62,7 @@ const MODES: [Line; 5] = [
     ),
     line(
         "Battle",
-        "Fight a match, until one of you is down.",
+        "Fight a match, until one side is down.",
         Action::Open(Page::Battle),
     ),
     line(
@@ -79,13 +81,31 @@ const MODES: [Line; 5] = [
 const BATTLE: [Line; 2] = [
     line(
         "Offline",
-        "Fight a computer opponent on any stage.",
-        Action::Battle,
+        "Fight computer opponents on any stage, alone or with allies.",
+        Action::Open(Page::Offline),
     ),
     line(
         "Online",
         "Fight over the internet or the local network.",
         Action::Open(Page::Online),
+    ),
+];
+
+const OFFLINE: [Line; 3] = [
+    line(
+        "1 vs 1",
+        "Choose two characters: yours and your opponent.",
+        Action::Battle(1),
+    ),
+    line(
+        "2 vs 2",
+        "Choose four characters: yours, your ally and two opponents.",
+        Action::Battle(2),
+    ),
+    line(
+        "3 vs 3",
+        "Choose six characters: yours, two allies and three opponents.",
+        Action::Battle(3),
     ),
 ];
 
@@ -129,6 +149,7 @@ impl Page {
         match self {
             Self::Modes => &MODES,
             Self::Battle => &BATTLE,
+            Self::Offline => &OFFLINE,
             Self::Online => &ONLINE,
             Self::Direct => &DIRECT,
         }
@@ -138,6 +159,7 @@ impl Page {
         match self {
             Self::Modes => "Choose a mode",
             Self::Battle => "Battle",
+            Self::Offline => "Offline",
             Self::Online => "Online",
             Self::Direct => "Direct Connection",
         }
@@ -149,8 +171,8 @@ impl Page {
 pub enum Choice {
     /// On to the character select.
     Training,
-    /// The same, for a match.
-    Battle,
+    /// The same, for a match with this many fighters on each side.
+    Battle(usize),
     /// On to the character select, and then to the player at that address.
     Online(OnlineSettings),
     /// The same, and then the search for an opponent.
@@ -408,7 +430,7 @@ impl ModeMenu {
             Action::Connect => Some(Choice::Online(self.connect()?)),
             Action::QuickMatch => Some(Choice::QuickMatch),
             Action::Training => Some(Choice::Training),
-            Action::Battle => Some(Choice::Battle),
+            Action::Battle(size) => Some(Choice::Battle(size)),
             Action::Create => Some(Choice::Create),
             Action::Options => Some(Choice::Options),
             Action::CloseGame => Some(Choice::CloseGame),
@@ -510,7 +532,12 @@ mod tests {
         let mut menu = ModeMenu::new();
         tap(&mut menu, KeyCode::KeyS);
         assert_eq!(tap(&mut menu, KeyCode::Enter), None);
-        assert_eq!(tap(&mut menu, KeyCode::Enter), Some(Choice::Battle));
+        assert_eq!(tap(&mut menu, KeyCode::Enter), None);
+        for size in 1..=3 {
+            let choice = tap(&mut menu, KeyCode::Enter);
+            assert_eq!(choice, Some(Choice::Battle(size)));
+            tap(&mut menu, KeyCode::KeyS);
+        }
     }
 
     #[test]
@@ -637,7 +664,13 @@ mod tests {
 
     #[test]
     fn a_page_has_its_own_name_and_every_row_a_description() {
-        let pages = [Page::Modes, Page::Battle, Page::Online, Page::Direct];
+        let pages = [
+            Page::Modes,
+            Page::Battle,
+            Page::Offline,
+            Page::Online,
+            Page::Direct,
+        ];
         for (i, page) in pages.into_iter().enumerate() {
             // Pages with the same name would not move out of each other's way.
             assert!(pages[..i].iter().all(|other| other.name() != page.name()));

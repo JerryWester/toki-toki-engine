@@ -4,7 +4,7 @@
 //! inputs; playing it back runs the battle again. See `docs/REPLAYS.md`.
 //!
 //! A file is a magic number, a version and the length of the setup, then the
-//! setup, then one record of [`RECORD_SIZE`] bytes per tick until the end of
+//! setup, then one record of `record_size` bytes per tick until the end of
 //! the file. A recording that was cut off is a shorter replay.
 
 use std::fmt;
@@ -19,7 +19,9 @@ use crate::{PLAYERS, SKILL_SLOTS};
 
 const MAGIC: [u8; 8] = *b"TOKIPLAY";
 /// Bump when the setup or the records change shape.
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
+/// The last version that knew two fighters only.
+const VERSION_WITH_TWO: u16 = 6;
 /// The last version that did not say who fights.
 const VERSION_WITHOUT_FIGHTERS: u16 = 5;
 /// The last version without computer players.
@@ -28,8 +30,11 @@ const VERSION_WITHOUT_AI: u16 = 4;
 const VERSION_WITHOUT_DEMO: u16 = 3;
 /// Magic, version and the setup's length.
 const PREFIX_SIZE: usize = MAGIC.len() + 2 + 4;
-/// Inputs, camera stick and mouse, camera reset, checksum.
-const RECORD_SIZE: usize = PLAYERS * PlayerInput::WIRE_SIZE + 16 + 1 + 8;
+
+/// Everybody's inputs, camera stick and mouse, camera reset, checksum.
+const fn record_size(fighters: usize) -> usize {
+    fighters * PlayerInput::WIRE_SIZE + 16 + 1 + 8
+}
 
 const TICKS_PER_SECOND: usize = toki_sim::TICK_RATE_HZ as usize;
 /// Ticks between two snapshots of a playback.
@@ -65,15 +70,16 @@ pub struct ReplaySetup {
     pub seed: u32,
     /// The player at the recording machine, whose view a playback shows.
     pub player: usize,
-    pub controls: [Controls; PLAYERS],
+    /// Those of each fighter, in the order of the battle.
+    pub controls: Vec<Controls>,
     /// How the battle ends, if it has a beginning and an end. The recording
     /// starts with the first tick whose inputs count.
     pub ending: Option<Ending>,
     /// The fighters that a computer plays, and how. Their inputs are not used.
-    pub ai: [Option<AiChoice>; PLAYERS],
-    /// Who fights, in the order of the players. Older files don't tell: then it
-    /// is Goku against Vegeta.
-    pub fighters: Option<[ReplayFighter; PLAYERS]>,
+    pub ai: Vec<Option<AiChoice>>,
+    /// Who fights, in the same order: the first half against the second. Older
+    /// files don't tell: then it is Goku against Vegeta.
+    pub fighters: Option<Vec<ReplayFighter>>,
 }
 
 /// What [`WireReplaySetup::ending`] can be, by its number.
@@ -88,12 +94,40 @@ struct WireReplaySetup {
     stage: String,
     seed: u32,
     player: u8,
-    controls: [WireControls; PLAYERS],
+    controls: Vec<WireControls>,
     /// Index into [`ENDINGS`].
     ending: u8,
     /// [`AiChoice::to_bits`], or [`NO_AI`].
+    ai: Vec<(u8, i32)>,
+    fighters: Option<Vec<ReplayFighter>>,
+}
+
+/// The same up to [`VERSION_WITH_TWO`].
+#[derive(Serialize, Deserialize)]
+struct WireTwoSetup {
+    sim: u64,
+    stage: String,
+    seed: u32,
+    player: u8,
+    controls: [WireControls; PLAYERS],
+    ending: u8,
     ai: [(u8, i32); PLAYERS],
     fighters: Option<[ReplayFighter; PLAYERS]>,
+}
+
+impl From<WireTwoSetup> for WireReplaySetup {
+    fn from(two: WireTwoSetup) -> Self {
+        Self {
+            sim: two.sim,
+            stage: two.stage,
+            seed: two.seed,
+            player: two.player,
+            controls: two.controls.into(),
+            ending: two.ending,
+            ai: two.ai.into(),
+            fighters: two.fighters.map(Vec::from),
+        }
+    }
 }
 
 impl ReplaySetup {
@@ -116,9 +150,9 @@ impl ReplaySetup {
 }
 
 /// One tick of a replay.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReplayTick {
-    pub inputs: [PlayerInput; PLAYERS],
+    pub inputs: Vec<PlayerInput>,
     /// How the player turned the camera, so that a playback shows the same
     /// view.
     pub look: CameraStick,
@@ -129,9 +163,9 @@ pub struct ReplayTick {
 }
 
 impl ReplayTick {
-    fn to_bytes(self) -> [u8; RECORD_SIZE] {
-        let mut out = Vec::with_capacity(RECORD_SIZE);
-        for input in self.inputs {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(record_size(self.inputs.len()));
+        for input in &self.inputs {
             out.extend(input.to_bytes());
         }
         let CameraStick { stick, mouse } = self.look;
@@ -140,12 +174,14 @@ impl ReplayTick {
         }
         out.push(u8::from(self.camera_reset));
         out.extend(self.checksum.to_le_bytes());
-        out.try_into().expect("a record has a fixed size")
+        out
     }
 
-    fn from_bytes(bytes: &[u8; RECORD_SIZE]) -> Self {
-        let mut rest = &bytes[..];
-        let inputs = std::array::from_fn(|_| PlayerInput::from_bytes(take(&mut rest)));
+    /// `rest` is one record.
+    fn from_bytes(mut rest: &[u8], fighters: usize) -> Self {
+        let inputs = (0..fighters)
+            .map(|_| PlayerInput::from_bytes(take(&mut rest)))
+            .collect();
         let mut float = || f32::from_le_bytes(take(&mut rest));
         let look = CameraStick {
             stick: (float(), float()),
@@ -192,6 +228,7 @@ impl std::error::Error for ReplayError {}
 /// Writes a battle down while it is played.
 pub struct Recorder<W: Write> {
     out: W,
+    fighters: usize,
     ticks: usize,
 }
 
@@ -202,11 +239,13 @@ impl<W: Write> Recorder<W> {
             stage: setup.stage.clone(),
             seed: setup.seed,
             player: setup.player as u8,
-            controls: setup.controls.each_ref().map(Controls::to_wire),
+            controls: setup.controls.iter().map(Controls::to_wire).collect(),
             ending: (ENDINGS.iter())
                 .position(|e| *e == setup.ending)
                 .expect("ENDINGS lists every ending") as u8,
-            ai: setup.ai.map(|ai| ai.map_or(NO_AI, AiChoice::to_bits)),
+            ai: (setup.ai.iter())
+                .map(|ai| ai.map_or(NO_AI, AiChoice::to_bits))
+                .collect(),
             fighters: setup.fighters.clone(),
         };
         let body = bincode::serialize(&wire).expect("a setup always serializes");
@@ -215,12 +254,17 @@ impl<W: Write> Recorder<W> {
         out.write_all(&(body.len() as u32).to_le_bytes())?;
         out.write_all(&body)?;
         out.flush()?;
-        Ok(Self { out, ticks: 0 })
+        Ok(Self {
+            out,
+            fighters: setup.controls.len(),
+            ticks: 0,
+        })
     }
 
     /// Adds a tick. Once a second everything so far is handed to the system,
     /// so a crash loses little.
-    pub fn record(&mut self, tick: ReplayTick) -> io::Result<()> {
+    pub fn record(&mut self, mut tick: ReplayTick) -> io::Result<()> {
+        tick.inputs.resize(self.fighters, PlayerInput::default());
         self.out.write_all(&tick.to_bytes())?;
         self.ticks += 1;
         if self.ticks.is_multiple_of(TICKS_PER_SECOND) {
@@ -278,34 +322,41 @@ impl Replay {
             let none = bincode::serialize(&None::<[ReplayFighter; PLAYERS]>);
             setup.extend(none.expect("nothing always serializes"));
         }
-        let wire: WireReplaySetup =
-            bincode::deserialize(&setup).map_err(|_| ReplayError::NotAReplay)?;
+        let wire: WireReplaySetup = match version {
+            ..=VERSION_WITH_TWO => bincode::deserialize::<WireTwoSetup>(&setup).map(Into::into),
+            _ => bincode::deserialize(&setup),
+        }
+        .map_err(|_| ReplayError::NotAReplay)?;
         let ending = *(ENDINGS.get(usize::from(wire.ending))).ok_or(ReplayError::NotAReplay)?;
         let player = usize::from(wire.player);
-        if player >= PLAYERS {
+        let count = wire.controls.len();
+        let has_all = wire.ai.len() == count
+            && wire.fighters.as_ref().is_none_or(|f| f.len() == count)
+            && player < count;
+        if !has_all {
             return Err(ReplayError::NotAReplay);
         }
-        let [Some(p1), Some(p2)] = wire.controls.each_ref().map(Controls::from_wire) else {
-            return Err(ReplayError::NotAReplay);
+        let controls: Option<_> = wire.controls.iter().map(Controls::from_wire).collect();
+        let ai = |bits| match bits {
+            NO_AI => Some(None),
+            _ => AiChoice::from_bits(bits).map(Some),
         };
-        let mut ai = [None; PLAYERS];
-        for (ai, bits) in ai.iter_mut().zip(wire.ai) {
-            if bits != NO_AI {
-                *ai = Some(AiChoice::from_bits(bits).ok_or(ReplayError::NotAReplay)?);
-            }
-        }
-        let (records, _cut_off) = records.as_chunks::<RECORD_SIZE>();
+        let ai: Option<_> = wire.ai.into_iter().map(ai).collect();
+        // What is left at the end was cut off.
+        let records = records.chunks_exact(record_size(count));
         Ok(Self {
             setup: ReplaySetup {
                 stage: wire.stage,
                 seed: wire.seed,
                 player,
-                controls: [p1, p2],
+                controls: controls.ok_or(ReplayError::NotAReplay)?,
                 ending,
-                ai,
+                ai: ai.ok_or(ReplayError::NotAReplay)?,
                 fighters: wire.fighters,
             },
-            ticks: records.iter().map(ReplayTick::from_bytes).collect(),
+            ticks: records
+                .map(|record| ReplayTick::from_bytes(record, count))
+                .collect(),
             same_sim: wire.sim == sim_fingerprint(),
         })
     }
@@ -352,7 +403,7 @@ impl<V: Clone> Playback<V> {
         if self.intro_left > 0 {
             self.intro_left -= 1;
             let tick = ReplayTick {
-                inputs: Default::default(),
+                inputs: vec![PlayerInput::default(); world.fighters.len()],
                 look: CameraStick::default(),
                 camera_reset: false,
                 checksum: 0,
@@ -360,7 +411,7 @@ impl<V: Clone> Playback<V> {
             world.advance(&tick.inputs);
             return Some(tick);
         }
-        let tick = *self.replay.ticks.get(self.at)?;
+        let tick = self.replay.ticks.get(self.at)?.clone();
         if self.at == self.snapshots.len() * SNAPSHOT_TICKS {
             self.snapshots.push((world.clone(), view()));
         }

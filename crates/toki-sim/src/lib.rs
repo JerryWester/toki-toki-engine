@@ -53,6 +53,7 @@ pub mod stage_mesh;
 pub mod status;
 pub mod sub_buffer;
 pub mod super_soul;
+pub mod targeting;
 mod taunt;
 pub mod terrain;
 pub mod training;
@@ -61,8 +62,6 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use toki_formats::nav::NavMesh;
-
-use crate::status::UNSEEN_BIT;
 
 pub use ai::{AiChoice, AiData, BattleAi};
 pub use camera::{BattleCamera, FreeCamInput};
@@ -93,6 +92,7 @@ pub use rollback::{Desync, Simulation, SyncTest};
 pub use shot::{Shot, ShotBank, ShotEffect, ShotEvent, ShotSound, SoundCue};
 pub use stage_mesh::{Body, SphereHit, StageMesh, Surface};
 pub use sub_buffer::CharaSubBuffer;
+pub use targeting::TargetWatch;
 pub use terrain::{Heightfield, Terrain};
 pub use training::{AiStrength, CpuStatus, HealthRule, Refill, Training, TrainingSettings};
 
@@ -166,20 +166,33 @@ pub struct BattleWorld {
 impl BattleWorld {
     /// Creates a starter 1v1 training arena scenario (P1 Goku vs P2 Vegeta).
     pub fn new_training_arena() -> Self {
-        let mut player = Fighter::new(0, "Goku", Team::Alpha, Vec3::new(0.0, 1.5, 6.0));
-        let mut rival = Fighter::new(1, "Vegeta", Team::Beta, Vec3::new(0.0, 1.5, -6.0));
+        let mut world = Self::new_battle(&[Team::Alpha, Team::Beta]);
+        world.fighters[0].name = "Goku".into();
+        world.fighters[1].name = "Vegeta".into();
+        world
+    }
+
+    /// Creates a battle with a fighter on each of these teams. Their ids are
+    /// their places in the list, and the first one is player 1.
+    pub fn new_battle(teams: &[Team]) -> Self {
         // Stand-in actions until a character's files are installed.
         let bac = Arc::new(scenario::demo_bac_set());
-        player.set_bac(Arc::clone(&bac));
-        rival.set_bac(bac);
-        player.lock_on = Some(1);
-        rival.lock_on = Some(0);
-        player.ceiling_height = 30.0;
-        rival.ceiling_height = 30.0;
+        let mut fighters = Vec::with_capacity(teams.len());
+        for (id, &team) in teams.iter().enumerate() {
+            let place = teams[..id].iter().filter(|t| **t == team).count();
+            let z = if team == Team::Alpha { 6.0 } else { -6.0 };
+            let position = Vec3::new(place as f32 * 2.0, 1.5, z);
+            let name = format!("Fighter {}", id + 1);
+            let mut fighter = Fighter::new(id as u32, &name, team, position);
+            fighter.set_bac(Arc::clone(&bac));
+            fighter.lock_on = teams.iter().position(|t| *t != team);
+            fighter.ceiling_height = 30.0;
+            fighters.push(fighter);
+        }
 
         Self {
             tick: 0,
-            fighters: vec![player, rival],
+            fighters,
             player_index: 0,
             rng: EmRandom::new(DEFAULT_SEED),
             terrain: Arc::new(Terrain::flat(0.0)),
@@ -406,7 +419,8 @@ impl BattleWorld {
         self.tell_super_souls(&was_ko);
         self.update_taunts();
         self.update_provocations();
-        self.update_lock_on();
+        self.help_up();
+        self.update_lock_on(inputs);
         self.watch_for_ko();
     }
 
@@ -425,48 +439,6 @@ impl BattleWorld {
                 damage::calc_throw_velocity(target, facing, thrown, Some(terrain)).0;
         }
         seen
-    }
-
-    /// Each fighter's lock-on button lets go of its target, or takes the
-    /// nearest enemy (`MobTarget::UpdateButton`, `Select`). A stand-in for the
-    /// rest of the game's search: see `PLACEHOLDERS.md` 1.7.
-    fn update_lock_on(&mut self) {
-        for i in 0..self.fighters.len() {
-            if self.fighters[i].statuses.is_provoked() {
-                continue;
-            }
-            let is_lost = (self.lock_target_of(i))
-                .is_some_and(|target| self.fighters[target].statuses.forbids(UNSEEN_BIT));
-            if is_lost {
-                self.fighters[i].lock_on = None;
-            }
-            let fighter = &self.fighters[i];
-            let pressed = fighter.command.is_lock_on_triggered();
-            // A fighter that nobody controls takes a new target once it has
-            // recovered from the hit that cost it the last one. The AI looks
-            // for its own.
-            let by_itself = i != self.player_index
-                && !fighter.is_played
-                && fighter.ai.is_none()
-                && fighter.lock_on.is_none()
-                && !fighter.state.id.is_damage_state();
-            if (pressed || by_itself) && !fighter.keeps_target() && !fighter.is_taunted() {
-                self.fighters[i].lock_on = match fighter.lock_on {
-                    Some(_) => None,
-                    None => self.nearest_enemy(i),
-                };
-            }
-        }
-    }
-
-    /// The enemy that is closest to the fighter `index`.
-    fn nearest_enemy(&self, index: usize) -> Option<usize> {
-        let fighter = &self.fighters[index];
-        let distance = |f: &Fighter| f.center().distance_squared(fighter.center());
-        (self.fighters.iter().enumerate())
-            .filter(|(_, f)| f.team != fighter.team && !f.statuses.forbids(UNSEEN_BIT))
-            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
-            .map(|(i, _)| i)
     }
 
     /// This world with `player` as the one the camera follows. For drawing
@@ -612,15 +584,15 @@ mod tests {
             f.lock_on = None;
         }
         world.fighters[1].state.id = MobStateId::Down;
-        world.update_lock_on();
+        world.update_lock_on(&[]);
         assert_eq!(world.lock_target_of(1), None, "not while it is down");
         world.fighters[1].state.id = MobStateId::Fw;
-        world.update_lock_on();
+        world.update_lock_on(&[]);
         assert_eq!(world.lock_target_of(1), Some(0));
         assert_eq!(world.lock_target_of(0), None, "player 1 has a player");
         world.fighters[1].lock_on = None;
         world.fighters[1].is_played = true;
-        world.update_lock_on();
+        world.update_lock_on(&[]);
         assert_eq!(world.lock_target_of(1), None);
     }
 
