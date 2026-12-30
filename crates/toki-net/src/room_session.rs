@@ -4,9 +4,14 @@
 //! GGRS, which runs the matches of two, connects every player with every other
 //! one. When somebody drops out there, the others may have got a different
 //! number of their last inputs, and GGRS stops with a panic if that is further
-//! back than it can roll. In a room, everything goes through the host instead.
-//! Only the host says up to which tick a player was there, and passes on
-//! exactly the inputs up to it, so all others see the same.
+//! back than it can roll. In a room, everything goes to the host instead, who
+//! passes it on. Only the host says up to which tick a player was there, and
+//! passes on exactly the inputs up to it, so all others see the same.
+//!
+//! Guests who can reach each other also send their inputs directly, which is
+//! faster. Whatever arrives first counts. But no guest takes a tick for settled
+//! before the host has its inputs too: if somebody leaves whose last inputs never
+//! reached the host, those who have them take them back.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -18,11 +23,18 @@ use crate::replay::{ReplaySetup, team_sizes};
 use crate::session::{Event, FinalTick, Progress, SessionConfig, Stats, settled};
 use crate::setup::{Controls, MatchSetup, SetupError, agreed_seed};
 
-/// An unreliable way for packets between the host and the guests. Players are
-/// numbered by their fighters. Like [`crate::Transport`] otherwise.
+/// An unreliable way for packets between the players of a room, who are numbered
+/// by their fighters. Like [`crate::Transport`] otherwise.
 pub trait RoomTransport {
-    /// From the host to anybody, or from a guest to the host.
+    /// From the host to anybody, or from a guest to the host or to whom it
+    /// [`Self::reaches`].
     fn send(&mut self, to: usize, packet: &[u8]);
+
+    /// Whether this guest has a direct way to another guest now. That can change
+    /// at any time.
+    fn reaches(&self, _to: usize) -> bool {
+        false
+    }
 
     /// Every packet that arrived since the last call, and who sent it.
     fn receive(&mut self) -> Vec<(usize, Vec<u8>)>;
@@ -32,7 +44,7 @@ pub trait RoomTransport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoomMatch {
     pub players: usize,
-    /// The one that all packets go through.
+    /// The one who is connected with everybody.
     pub host: usize,
     pub departure: Departure,
 }
@@ -54,6 +66,7 @@ enum Packet {
     /// The sender leaves the match, or tells the receiver that the match goes
     /// on without them.
     Leave,
+    Direct(Direct),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -73,6 +86,15 @@ struct Play {
     gone: Vec<Option<u32>>,
     /// Of the battle after so many ticks.
     checksum: Option<(u32, u64)>,
+}
+
+/// From one guest to another.
+#[derive(Serialize, Deserialize)]
+struct Direct {
+    /// How many inputs of the receiver the sender has.
+    have: u32,
+    /// The sender's.
+    inputs: Inputs,
 }
 
 /// Some inputs of one player in a row.
@@ -141,6 +163,10 @@ impl RoomLobby {
             let Ok(packet) = bincode::deserialize(&packet) else {
                 continue;
             };
+            if !self.is_host() && from != self.room.host {
+                // Another guest who has begun already.
+                continue;
+            }
             match packet {
                 Packet::Setup(player, bytes) => {
                     let player = usize::from(player);
@@ -165,7 +191,7 @@ impl RoomLobby {
                 }
                 Packet::Leave if self.is_host() => self.drop_player(from),
                 Packet::Leave => self.is_lost = true,
-                Packet::Play(_) => {}
+                Packet::Play(_) | Packet::Direct(_) => {}
             }
         }
         if self.last_sent.is_none_or(|t| t.elapsed() >= SETUP_INTERVAL) {
@@ -232,6 +258,7 @@ impl RoomLobby {
             queues,
             gone,
             peers,
+            direct: vec![0; self.room.players],
             tick: 0,
             recent: VecDeque::new(),
             finals: Vec::new(),
@@ -353,6 +380,9 @@ pub struct RoomSession {
     gone: Vec<Option<usize>>,
     /// All guests who are still there, or only the host.
     peers: Vec<Peer>,
+    /// How many of this guest's inputs each of the others has, as they said
+    /// themselves.
+    direct: Vec<usize>,
     /// The next one.
     tick: usize,
     /// The ticks right before it.
@@ -412,7 +442,7 @@ impl RoomSession {
             self.note_gone(player, self.queues[player].count());
             return;
         }
-        // The packets of all others came through the host.
+        // Only the host could say who is still there.
         let mut others = Vec::new();
         let own = self.own();
         for other in (0..self.room.players).filter(|&p| p != own) {
@@ -454,6 +484,24 @@ impl RoomSession {
             }
         };
         (0..self.room.players).map(known).min().unwrap_or(0)
+    }
+
+    /// How many ticks nothing can change any more. A guest can have inputs from
+    /// another one that the host has not. If that one leaves now, they do not
+    /// count.
+    fn settled(&self) -> usize {
+        let settled = |(player, queue): (usize, &Queue)| {
+            let count = queue.count();
+            match (self.gone[player], self.peers.first()) {
+                (Some(gone), _) if count >= gone => usize::MAX,
+                (None, Some(host)) if !self.is_host() && player != self.own() => {
+                    count.min(host.have[player])
+                }
+                _ => count,
+            }
+        };
+        let queues = self.queues.iter().enumerate();
+        queues.map(settled).min().unwrap_or(0)
     }
 
     /// Like [`crate::Session::advance`].
@@ -512,8 +560,8 @@ impl RoomSession {
 
     /// Hands out the ticks that nothing can change any more.
     fn settle(&mut self, world: &BattleWorld) {
-        let known = self.known();
-        while self.tick - self.recent.len() < known
+        let settled = self.settled();
+        while self.tick - self.recent.len() < settled
             && let Some(past) = self.recent.pop_front()
         {
             let checksum = self.recent.front().map_or(world, |p| &p.before).checksum();
@@ -570,6 +618,7 @@ impl RoomSession {
             let is_there = self.peers.iter().any(|p| p.player == from);
             match bincode::deserialize(&packet) {
                 Ok(Packet::Leave) => self.drop_player(from),
+                Ok(Packet::Direct(direct)) => self.note_direct(from, direct),
                 Ok(Packet::Play(play)) if is_there => self.note(from, play),
                 // They have been silent for too long, and do not know.
                 Ok(Packet::Play(_)) if self.is_host() && from != self.own() => {
@@ -628,15 +677,7 @@ impl RoomSession {
             if player >= players || !may_tell || self.gone[player].is_some() && is_host {
                 continue;
             }
-            let queue = &mut self.queues[player];
-            let Some(known) = queue.count().checked_sub(sent.first as usize) else {
-                continue;
-            };
-            for bytes in sent.inputs.into_iter().skip(known) {
-                if queue.count() < self.tick + FAR_AHEAD {
-                    queue.push(PlayerInput::from_bytes(bytes));
-                }
-            }
+            self.take_inputs(player, sent);
         }
         if is_host {
             return;
@@ -646,6 +687,28 @@ impl RoomSession {
                 self.note_gone(player, tick as usize);
             }
         }
+    }
+
+    fn take_inputs(&mut self, player: usize, sent: Inputs) {
+        let queue = &mut self.queues[player];
+        let Some(known) = queue.count().checked_sub(sent.first as usize) else {
+            return;
+        };
+        for bytes in sent.inputs.into_iter().skip(known) {
+            if queue.count() < self.tick + FAR_AHEAD {
+                queue.push(PlayerInput::from_bytes(bytes));
+            }
+        }
+    }
+
+    /// From another guest, who only speaks for itself.
+    fn note_direct(&mut self, from: usize, direct: Direct) {
+        let is_guest = from < self.room.players && from != self.room.host && from != self.own();
+        if self.is_host() || !is_guest || self.gone[from].is_some() {
+            return;
+        }
+        self.direct[from] = self.direct[from].max(direct.have as usize);
+        self.take_inputs(from, direct.inputs);
     }
 
     fn watch_for_silence(&mut self) {
@@ -694,15 +757,8 @@ impl RoomSession {
             let senders: Vec<_> = (0..self.room.players).filter(|&p| theirs(p)).collect();
             let most = MOST_INPUTS / senders.len();
             let inputs = senders.into_iter().filter_map(|player| {
-                let queue = &self.queues[player];
-                let first = peer.have[player].max(queue.first);
-                let left = queue.inputs.iter().skip(first - queue.first);
-                let inputs: Vec<_> = left.take(most).map(|i| i.to_bytes()).collect();
-                (!inputs.is_empty()).then_some(Inputs {
-                    player: player as u8,
-                    first: first as u32,
-                    inputs,
-                })
+                let inputs = self.inputs_from(player, peer.have[player], most);
+                (!inputs.inputs.is_empty()).then_some(inputs)
             });
             let play = Play {
                 tick: self.tick as u32,
@@ -718,6 +774,31 @@ impl RoomSession {
                 checksum: (self.checksums.back()).map(|&(count, sum)| (count as u32, sum)),
             };
             (self.transport).send(peer.player, &encode(&Packet::Play(play)));
+        }
+        if is_host || self.peers.is_empty() {
+            return;
+        }
+        // What the host has is not kept, and comes from there if it is missing.
+        for other in (0..self.room.players).filter(|&p| p != own && p != self.room.host) {
+            if self.gone[other].is_none() && self.transport.reaches(other) {
+                let direct = Direct {
+                    have: self.queues[other].count() as u32,
+                    inputs: self.inputs_from(own, self.direct[other], MOST_INPUTS),
+                };
+                (self.transport).send(other, &encode(&Packet::Direct(direct)));
+            }
+        }
+    }
+
+    /// Those of a player for somebody who has this many already.
+    fn inputs_from(&self, player: usize, have: usize, most: usize) -> Inputs {
+        let queue = &self.queues[player];
+        let first = have.max(queue.first);
+        let left = queue.inputs.iter().skip(first - queue.first);
+        Inputs {
+            player: player as u8,
+            first: first as u32,
+            inputs: left.take(most).map(|i| i.to_bytes()).collect(),
         }
     }
 }

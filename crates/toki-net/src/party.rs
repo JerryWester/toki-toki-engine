@@ -2,12 +2,15 @@
 //! it stands: who is in it, in which team, and when a battle begins. The room
 //! lasts from battle to battle, until the host leaves.
 //!
+//! The host also introduces the guests to each other ([`crate::mesh`]). They only
+//! send their inputs directly, and everything still goes to the host as well.
+//!
 //! As in a [`crate::Connection`], everybody sends what they know over and over,
 //! so nothing has to be confirmed.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::net::{SocketAddr, UdpSocket};
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +21,9 @@ use toki_matchmaker::{
 use toki_sim::Departure;
 
 use crate::connection::{Chosen, GONE_AFTER, MOST_PACKETS, STATE_INTERVAL, tag};
+use crate::mesh::{Introduction, Mesh};
 use crate::room_session::{RoomMatch, RoomTransport};
-use crate::search::{Found, Search, Status, random};
+use crate::search::{Found, MOST_WAYS, Search, Status, random};
 
 /// The host is always in the first place.
 const HOST: usize = 0;
@@ -194,6 +198,8 @@ struct Hello {
     round: u32,
     /// Whose choices for this battle have arrived, a bit for each fighter.
     known: u8,
+    /// Where the guest is in its own network, for others in there.
+    local_v4: Option<SocketAddrV4>,
 }
 
 /// What everybody chose for a battle.
@@ -232,6 +238,8 @@ pub enum Stage {
 struct Link {
     socket: UdpSocket,
     peer: SocketAddr,
+    /// All places where a guest may be reached.
+    addresses: Vec<SocketAddr>,
     /// Where a guest is in the room, once it is known who they are.
     place: Option<usize>,
     hello: Option<Hello>,
@@ -244,6 +252,7 @@ impl Link {
         Self {
             socket: found.socket,
             peer: found.peer,
+            addresses: found.addresses,
             place: None,
             hello: None,
             since: Instant::now(),
@@ -282,6 +291,52 @@ struct Shared {
     last_sent: Option<Instant>,
     /// Why there is no room any more for a guest.
     refused: Option<Refusal>,
+    /// A guest's ways to the others.
+    mesh: Option<Mesh>,
+    /// The host's secrets for each two guests, by [`Hello::id`], and whose turn
+    /// it is to be introduced.
+    secrets: BTreeMap<(u64, u64), u128>,
+    turn: usize,
+}
+
+/// Where `guest` can be reached by `other`.
+fn addresses_for(guest: &Link, other: &Link) -> Vec<SocketAddr> {
+    let local = guest.hello.as_ref().and_then(|h| h.local_v4);
+    reachable(&guest.addresses, local, &other.addresses)
+}
+
+/// As the server does it: behind the same router, the way over the public
+/// address often fails. Others have no use for the ones at home, and need not
+/// know them.
+fn reachable(
+    guest: &[SocketAddr],
+    local: Option<SocketAddrV4>,
+    other: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let is_near = |address: &SocketAddr| match address.ip() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(_) => false,
+    };
+    let public = |all: &[SocketAddr]| -> Vec<IpAddr> {
+        let public = all.iter().filter(|a| a.is_ipv4() && !is_near(a));
+        public.map(SocketAddr::ip).collect()
+    };
+    let (ours, theirs) = (public(guest), public(other));
+    // Without a public one, they were seen from within a network.
+    let is_same_network =
+        ours.is_empty() || theirs.is_empty() || ours.iter().any(|ip| theirs.contains(ip));
+    let known = guest.iter().copied();
+    let mut found: Vec<_> = known.filter(|a| is_same_network || !is_near(a)).collect();
+    if is_same_network
+        && let Some(local) = local
+        && local.ip().is_private()
+        && local.port() != 0
+        && !found.contains(&local.into())
+    {
+        found.truncate(MOST_WAYS - 1);
+        found.push(local.into());
+    }
+    found
 }
 
 /// Only within its own `tag`.
@@ -305,6 +360,10 @@ impl Shared {
     }
 
     fn receive(&mut self) {
+        if self.mesh.is_some() {
+            self.receive_as_guest();
+            return;
+        }
         let mut buffer = [0; MAX_PACKET];
         for index in 0..self.links.len() {
             let mut packets = Vec::new();
@@ -320,6 +379,47 @@ impl Shared {
                     self.take(index, tag, body);
                 }
             }
+        }
+    }
+
+    /// The host and the other guests send to the same sockets.
+    fn receive_as_guest(&mut self) {
+        let (Some(mesh), Some(host)) = (&mut self.mesh, self.links.first_mut()) else {
+            return;
+        };
+        let mut buffer = [0; MAX_PACKET];
+        let mut packets = Vec::new();
+        for line in 0..mesh.lines().len() {
+            while let Some((from, packet)) =
+                socket::receive(&mesh.lines()[line].socket, &mut buffer)
+            {
+                if from == host.peer {
+                    host.last_heard = Instant::now();
+                    packets.push((HOST, packet.to_vec()));
+                } else if let Some(place) = mesh.receive(line, from, packet) {
+                    packets.push((place, packet.to_vec()));
+                }
+            }
+        }
+        for (place, packet) in packets {
+            match packet.split_first() {
+                Some((&tag, body)) if place == HOST => self.take(0, tag, body),
+                Some((&tag::MATCH, body)) => self.take_match(place, body),
+                _ => {}
+            }
+        }
+    }
+
+    /// A packet of a battle, from whoever is in this place.
+    fn take_match(&mut self, place: usize, body: &[u8]) {
+        if let Some((round, body)) = body.split_first_chunk()
+            && u32::from_le_bytes(*round) == self.ours.round
+            && let Some(player) = self.lineup().and_then(|l| l.player(place))
+        {
+            if self.packets.len() == MOST_PACKETS {
+                self.packets.pop_front();
+            }
+            self.packets.push_back((player, body.to_vec()));
         }
     }
 
@@ -355,21 +455,17 @@ impl Shared {
                 }
             }
             tag::MATCH => {
-                let Some((round, body)) = body.split_first_chunk() else {
-                    return;
-                };
                 let place = match self.is_host {
                     true => self.links[index].place,
                     false => Some(HOST),
                 };
-                if u32::from_le_bytes(*round) == self.ours.round
-                    && let Some(place) = place
-                    && let Some(player) = self.lineup().and_then(|l| l.player(place))
-                {
-                    if self.packets.len() == MOST_PACKETS {
-                        self.packets.pop_front();
-                    }
-                    self.packets.push_back((player, body.to_vec()));
+                if let Some(place) = place {
+                    self.take_match(place, body);
+                }
+            }
+            tag::INTRODUCE if !self.is_host => {
+                if let Some(introduction) = self.read::<Introduction>(body) {
+                    self.meet(introduction);
                 }
             }
             tag::REFUSED if !self.is_host => {
@@ -378,6 +474,18 @@ impl Shared {
             tag::BYE if self.is_host => self.forget(index),
             tag::BYE => self.refused = Some(Refusal::Gone),
             _ => {}
+        }
+    }
+
+    fn meet(&mut self, introduction: Introduction) {
+        let place = usize::from(introduction.place);
+        let is_there = |room: &PartyState| matches!(room.members.get(place), Some(Some(_)));
+        if place != HOST
+            && place != self.place
+            && self.room.as_ref().is_some_and(is_there)
+            && let Some(mesh) = &mut self.mesh
+        {
+            mesh.meet(introduction);
         }
     }
 
@@ -391,7 +499,9 @@ impl Shared {
     /// Takes a guest's place back. The link goes with the next update.
     fn forget(&mut self, index: usize) {
         let place = self.links[index].place.take();
-        self.links[index].hello = None;
+        if let Some(hello) = self.links[index].hello.take() {
+            (self.secrets).retain(|&(a, b), _| a != hello.id && b != hello.id);
+        }
         self.links[index].last_heard = Instant::now();
         // It is old enough to be removed now.
         self.links[index].since = Instant::now()
@@ -507,6 +617,9 @@ impl Shared {
             self.go_on_to(room.round + u32::from(is_on));
         }
         self.place = place;
+        if let Some(mesh) = &mut self.mesh {
+            mesh.keep(|other| other != place && room.members[other].is_some());
+        }
         self.room = Some(room);
     }
 
@@ -575,9 +688,41 @@ impl Shared {
         {
             self.refused.get_or_insert(Refusal::Gone);
         }
+        if let Some(mesh) = &mut self.mesh {
+            mesh.update();
+        }
         if self.last_sent.is_none_or(|t| t.elapsed() >= STATE_INTERVAL) {
             self.last_sent = Some(Instant::now());
             self.send();
+            if self.is_host {
+                self.introduce();
+            }
+        }
+    }
+
+    /// Tells every guest where one of the others is, by turns.
+    fn introduce(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
+        let guests = self.links.iter().enumerate();
+        let guests = guests.filter_map(|(index, link)| Some((index, link.place?)));
+        let guests: Vec<_> = guests.collect();
+        for &(to, _) in &guests {
+            let others: Vec<_> = guests.iter().filter(|(index, _)| *index != to).collect();
+            if others.is_empty() {
+                continue;
+            }
+            let &(of, place) = others[self.turn % others.len()];
+            let (guest, other) = (&self.links[of], &self.links[to]);
+            let (Some(a), Some(b)) = (&guest.hello, &other.hello) else {
+                continue;
+            };
+            let both = (a.id.min(b.id), a.id.max(b.id));
+            let introduction = Introduction {
+                place: place as u8,
+                secret: *self.secrets.entry(both).or_insert_with(random),
+                addresses: addresses_for(guest, other),
+            };
+            self.tell(to, tag::INTRODUCE, &introduction);
         }
     }
 
@@ -693,6 +838,7 @@ impl Party {
                 is_ready: false,
                 round: 0,
                 known: 0,
+                local_v4: None,
             },
             links: Vec::new(),
             room: None,
@@ -701,6 +847,9 @@ impl Party {
             packets: VecDeque::new(),
             last_sent: None,
             refused: None,
+            mesh: None,
+            secrets: BTreeMap::new(),
+            turn: 0,
         };
         Self {
             shared: Rc::new(RefCell::new(shared)),
@@ -745,10 +894,12 @@ impl Party {
             return true;
         }
         if let Some(search) = &mut self.search {
-            if let Some(found) = search.update() {
+            if let Some(mut found) = search.update() {
                 self.search = None;
-                let link = Link::new(found);
-                self.shared.borrow_mut().links.push(link);
+                let shared = &mut *self.shared.borrow_mut();
+                shared.mesh = Some(Mesh::new(std::mem::take(&mut found.lines)));
+                shared.ours.local_v4 = found.local_v4;
+                shared.links.push(Link::new(found));
             } else {
                 return !search.status().is_over();
             }
@@ -944,11 +1095,22 @@ impl RoomTransport for PartyTransport {
         let place = self.places.get(to).map(|&place| usize::from(place));
         let link = match shared.is_host {
             true => (shared.links.iter()).find(|l| l.place.is_some() && l.place == place),
-            false => shared.links.first(),
+            false => shared.links.first().filter(|_| place == Some(HOST)),
         };
+        let parts = [&[tag::MATCH][..], &self.round.to_le_bytes(), packet];
         if let Some(link) = link {
-            link.send(&[&[tag::MATCH], &self.round.to_le_bytes(), packet]);
+            link.send(&parts);
+        } else if let (Some(mesh), Some(place)) = (&shared.mesh, place) {
+            mesh.send(place, &parts.concat());
         }
+    }
+
+    fn reaches(&self, to: usize) -> bool {
+        let shared = self.shared.borrow();
+        let (Some(mesh), Some(&place)) = (&shared.mesh, self.places.get(to)) else {
+            return false;
+        };
+        mesh.reaches(place.into())
     }
 
     fn receive(&mut self) -> Vec<(usize, Vec<u8>)> {
@@ -958,5 +1120,31 @@ impl RoomTransport for PartyTransport {
         }
         shared.receive();
         shared.packets.drain(..).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_addresses_stay_at_home() {
+        let all = |addresses: &[&str]| -> Vec<SocketAddr> {
+            addresses.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let home = Some("192.168.1.5:9".parse().unwrap());
+        let guest = all(&["[2001:db8::1]:1", "192.168.1.5:9", "203.0.113.1:1"]);
+        let stranger = all(&["198.51.100.2:2"]);
+        let known = all(&["[2001:db8::1]:1", "203.0.113.1:1"]);
+        assert_eq!(reachable(&guest, home, &stranger), known);
+        // Behind the same router.
+        let neighbour = all(&["203.0.113.1:7"]);
+        assert_eq!(reachable(&guest, home, &neighbour), guest);
+        let seen = all(&["203.0.113.1:1"]);
+        let with_home = all(&["203.0.113.1:1", "192.168.1.5:9"]);
+        assert_eq!(reachable(&seen, home, &neighbour), with_home);
+        // The server is in the same network as everybody.
+        let near = all(&["192.168.1.5:9"]);
+        assert_eq!(reachable(&near, home, &all(&["192.168.1.6:3"])), near);
     }
 }
