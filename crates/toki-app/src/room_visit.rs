@@ -678,4 +678,58 @@ mod tests {
         assert_eq!(visit.close_window(), Some(Event::Lobby));
         assert!(visit.is_closed() && visit.window().is_none());
     }
+
+    /// A created character with the skills and Super Souls of the cast, with the
+    /// real game files. Run it with `TOKI_CPK`, `TOKI_CREATED` (an `.excac` file)
+    /// and `--ignored`. `TOKI_CAST` can name others, such as `VGT,BRL`.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn unrestricted_characters_fight_with_the_real_files() {
+        use crate::{set_up_battle, stage_loader};
+        use std::path::Path;
+        use toki_formats::excac::Character;
+
+        let env = |name: &str| std::env::var(name);
+        let cpk = env("TOKI_CPK").expect("TOKI_CPK names data.cpk");
+        let cpk = Path::new(&cpk);
+        let select = stage_loader::load_select_from_cpk(cpk).unwrap();
+        let catalog = select.catalog.expect("the files for created characters");
+        let file = env("TOKI_CREATED").expect("TOKI_CREATED names a file");
+        let own = Character::parse(&std::fs::read(file).unwrap()).unwrap();
+        let cast = env("TOKI_CAST").unwrap_or_else(|_| "GOK,VGT,BRL,FRZ".to_owned());
+        for code in cast.split(',') {
+            let mut fighters = select.roster.cast_fighters();
+            let model = fighters
+                .find(|f| f.code == code)
+                .expect("on the select screen");
+            let mut character = own.clone();
+            character.presets[0].skills = model.others.ids.unwrap();
+            // The ki blast of a created character is its own.
+            character.presets[0].skills[7] = own.presets[0].skills[7];
+            character.presets[0].super_soul = model.super_soul;
+            let kept = catalog.allowed(&character, true);
+            assert_eq!(kept.presets[0].skills, character.presets[0].skills);
+            assert_eq!(kept.presets[0].super_soul, model.super_soul);
+            assert_eq!(catalog.rules.check(&kept, 0, true), Ok(()), "{code}");
+            // Some of them only have what others can have too.
+            let restricted = catalog.rules.check(&kept, 0, false);
+
+            let pair = [Fighter::created(Arc::new(kept), 0), model.clone()];
+            let teams = vec![1, 1];
+            let bundle =
+                stage_loader::load_battle_from_cpk(cpk, "BFten", &pair, teams, None, None).unwrap();
+            let mut world = BattleWorld::new_training_arena();
+            set_up_battle(&mut world, &bundle, 0);
+            let mut script = ScriptedInputs::new(1, 2);
+            for _ in 0..1200 {
+                world.fighters[0].ki = world.fighters[0].max_ki;
+                world.advance(&script.next_tick());
+            }
+            let fighter = &world.fighters[1];
+            println!(
+                "{code}: {} of {} left; with restrictions {restricted:?}",
+                fighter.health, fighter.max_health
+            );
+        }
+    }
 }
