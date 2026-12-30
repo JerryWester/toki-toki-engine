@@ -3,7 +3,7 @@
 //!
 //! The pages, rows and texts are those of the game's options in training. What the
 //! engine has nothing for is left out. The game has no rows for the stamina
-//! breaks and for exact HUD values, and can't leave a function without a button.
+//! breaks, for exact HUD values and for replays, and can't leave a function without a button.
 
 use toki_audio::battle::MenuSound;
 use toki_audio::mixer::Volumes;
@@ -17,7 +17,7 @@ use winit::keyboard::KeyCode;
 use crate::address::{self, DEFAULT_SERVER, Of, TYPING, server_address};
 use crate::controls::{Bindings, ControlSettings, Function, Input, PAD_NAMES, flick_name};
 use crate::pause::Press;
-use crate::saved_settings::{EXACT_HUD, SERVER};
+use crate::saved_settings::{EXACT_HUD, RECORD_REPLAYS, SERVER};
 
 /// Steps of a volume. The game has 5, and starts at the loudest.
 const VOLUME_STEPS: u8 = 10;
@@ -38,6 +38,8 @@ pub struct Settings {
     pub flick_assist: FlickAssist,
     /// Numbers on the bars of the battle HUD.
     pub exact_hud: bool,
+    /// Matches are recorded, from the next one on.
+    pub record_replays: bool,
     pub bindings: Bindings,
     /// The address of the matchmaking server.
     pub server: String,
@@ -53,6 +55,7 @@ impl Settings {
             bindings: controls.bindings.clone(),
             flick_assist: controls.flick_assist,
             exact_hud: false,
+            record_replays: false,
             music: steps(volumes.music),
             effects: steps(volumes.effects),
             voices: steps(volumes.voices),
@@ -86,6 +89,7 @@ impl Settings {
                 ("voice_volume", percent(s.voices)),
                 ("flick_assist", flick_name(s.flick_assist).to_owned()),
                 (EXACT_HUD, yes_no(s.exact_hud)),
+                (RECORD_REPLAYS, yes_no(s.record_replays)),
                 (SERVER, s.server.clone()),
             ]
         };
@@ -111,6 +115,7 @@ impl Default for Settings {
             voices: DEFAULT_VOLUME,
             flick_assist: FlickAssist::default(),
             exact_hud: false,
+            record_replays: false,
             bindings: Bindings::default(),
             server: DEFAULT_SERVER.to_owned(),
             training: TrainingSettings::default(),
@@ -235,7 +240,7 @@ const CAMERA: [Line; 3] = [
     ),
 ];
 
-const GAME: [Line; 5] = [
+const GAME: [Line; 6] = [
     line(
         "Music Volume",
         "Adjust the volume of the background music that plays during the game.",
@@ -260,6 +265,11 @@ const GAME: [Line; 5] = [
         "Exact HUD Values",
         "Show health, ki and stamina as numbers on their bars.",
         Setting::Switch(|s| &mut s.exact_hud, ["OFF", "ON"]),
+    ),
+    line(
+        "Record Replays",
+        "Save a replay file of each match, from the next one on. Training is not recorded.",
+        Setting::Switch(|s| &mut s.record_replays, ["OFF", "ON"]),
     ),
 ];
 
@@ -567,7 +577,8 @@ impl OptionsMenu {
     fn lines(&self) -> &'static [Line] {
         match self.page {
             Page::Camera => &CAMERA,
-            Page::Game => &GAME,
+            // The browser build has no replays, so it goes without the last row.
+            Page::Game => &GAME[..GAME.len() - usize::from(cfg!(target_arch = "wasm32"))],
             Page::Online => &ONLINE,
             Page::Training => &TRAINING,
             _ => &[],
@@ -1098,8 +1109,9 @@ mod tests {
     #[test]
     fn the_flick_goes_round_its_three_kinds() {
         let (mut menu, mut settings) = open(Page::Game);
-        menu.press(Press::Up, &mut settings);
-        menu.press(Press::Up, &mut settings);
+        for _ in 0..3 {
+            menu.press(Press::Down, &mut settings);
+        }
         let mut seen = Vec::new();
         for press in [Press::Right, Press::Confirm, Press::Right, Press::Left] {
             menu.press(press, &mut settings);
@@ -1116,16 +1128,22 @@ mod tests {
     }
 
     #[test]
-    fn exact_hud_values_are_off_until_switched_on() {
-        let (mut menu, mut settings) = open(Page::Game);
-        menu.press(Press::Up, &mut settings);
-        let value = |menu: &OptionsMenu, s: &Settings| menu.view(s).rows[4].value.clone();
-        assert_eq!(value(&menu, &settings), Value::Choice("OFF".into()));
-        menu.press(Press::Right, &mut settings);
-        assert_eq!(value(&menu, &settings), Value::Choice("ON".into()));
-        assert!(settings.exact_hud);
-        menu.press(Press::Default, &mut settings);
-        assert!(!settings.exact_hud);
+    fn switches_are_off_until_switched_on() {
+        type IsOn = fn(&Settings) -> bool;
+        let switches: [(usize, IsOn); 2] = [(4, |s| s.exact_hud), (5, |s| s.record_replays)];
+        for (row, is_on) in switches {
+            let (mut menu, mut settings) = open(Page::Game);
+            for _ in 0..row {
+                menu.press(Press::Down, &mut settings);
+            }
+            let value = |menu: &OptionsMenu, s: &Settings| menu.view(s).rows[row].value.clone();
+            assert_eq!(value(&menu, &settings), Value::Choice("OFF".into()));
+            menu.press(Press::Right, &mut settings);
+            assert_eq!(value(&menu, &settings), Value::Choice("ON".into()));
+            assert!(is_on(&settings));
+            menu.press(Press::Default, &mut settings);
+            assert!(!is_on(&settings));
+        }
     }
 
     fn type_all(menu: &mut OptionsMenu, text: &str) {

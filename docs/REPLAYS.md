@@ -1,7 +1,37 @@
 # Replays
 
-The desktop build can record a battle to a file and play it back. There is no
-menu yet, so one environment variable does both:
+The desktop build can record battles to files and play them back.
+
+## Recording every match
+
+**Record Replays** in Options, Game Settings is off by default. While it is on,
+each match gets a file named after the time at which it started, such as
+`2026-12-30_04-25-13.replay` (local time), in this folder:
+
+- Windows: `%APPDATA%\toki-toki-engine\replays`
+- Elsewhere: `$XDG_CONFIG_HOME/toki-toki-engine/replays`, or
+  `~/.config/toki-toki-engine/replays`
+
+`TOKI_REPLAYS` names another folder. If a file of that name is there already, as
+with two windows on one machine, `_2` is added.
+
+- Matches are the battles against the computer and all online ones. Training is
+  not recorded, as its settings can change at any time.
+- For now only Goku against Vegeta in their first costumes is recorded, because the
+  file does not say yet who fights. The log says so when a match is left out.
+- The option counts from the next match on. Restart starts another match, with
+  its own file.
+- A match that is left before "FIGHT!!!" disappears has no file.
+- While a match is recorded, a change of Stamina Break Flick counts from the next
+  one on.
+
+There is no menu to play them yet. Until then, `TOKI_REPLAY` with the path of a
+file does it, as below.
+
+## One file with TOKI_REPLAY
+
+This environment variable records one battle or plays one back. Record Replays
+does nothing meanwhile.
 
 ```powershell
 $env:TOKI_REPLAY = "fight.replay"; cargo run -p toki-app --bin toki-desktop
