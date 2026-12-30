@@ -28,8 +28,9 @@ use crate::menu::{
 };
 use crate::menu_motion::{Moment, Moves, Pose, TITLE_DISC, TITLE_LINE, TITLE_RING};
 use crate::quest_menu::QuestPage;
+use crate::room_list::{self, RoomLine};
 use crate::stat_chart::ChartValues;
-use crate::team_panel::{RISE, plates};
+use crate::team_panel::{Member, RISE, plates};
 use crate::title;
 
 /// The whole menu keeps to the top of screens that are taller than the layout,
@@ -244,6 +245,8 @@ pub enum Kind {
     Teams,
     /// The list of quests with its window ([`crate::quest_menu`]).
     Quests,
+    /// The rooms that others opened ([`crate::room_list`]).
+    Rooms,
 }
 
 /// The places of a page with rows, on the layout.
@@ -352,6 +355,30 @@ const ROOM: [f32; 4] = [540.0, 126.0 - RISE, 714.0, 530.0];
 const ROOM_PLATE: [f32; 2] = [611.0, 583.0];
 const ROOM_TITLE: [f32; 2] = [900.0, 156.0];
 
+/// `SEARCH_LIST.iggy`, which has the plates and the text of the rows. The
+/// window is as high as there.
+const ROOMS: Form = Form {
+    window: [room_list::PLACE[0] - 9.9, room_list::PLACE[1] - 10.0, 823.8],
+    height: 560.0,
+    shown: room_list::ROWS,
+    plate: [room_list::PLACE[0] + 51.0, 687.0],
+    light: 0.0,
+    text: room_list::PLACE[0] + 151.0,
+    first: room_list::PLACE[1] + 161.0,
+    value: 0.0,
+    scroll: [
+        room_list::PLACE[0] + 749.0,
+        room_list::PLACE[1] + 134.0,
+        room_list::PLACE[1] + 483.0,
+    ],
+};
+/// The plate behind the title of that window: its left end, top and width.
+const ROOMS_HEADER: [f32; 3] = [
+    room_list::PLACE[0] + 44.1,
+    room_list::PLACE[1] + 21.5,
+    700.0,
+];
+
 /// `POPUP_TRAINING.iggy`. Its window grows with the rows to both sides, so
 /// `first` is where the middle of a single row would be.
 const TRAINING: Form = Form {
@@ -365,6 +392,8 @@ const TRAINING: Form = Form {
     value: 790.0,
     scroll: [0.0; 3],
 };
+/// From one line of what stands instead of rooms to the next.
+const MESSAGE_LINE: f32 = 28.0;
 const TRAINING_VALUE_WIDTH: f32 = 219.0;
 const TRAINING_ARROWS: [f32; 2] = [673.5, 906.5];
 /// The plate with the window's name: its left end, its size, and how far its
@@ -387,6 +416,7 @@ impl Kind {
             Self::Training => Some(&TRAINING),
             Self::Creator => Some(&CREATOR),
             Self::Teams => Some(&TEAMS),
+            Self::Rooms => Some(&ROOMS),
         }
     }
 
@@ -527,6 +557,34 @@ pub struct Options {
     pub teams: Option<Vec<usize>>,
     /// What [`Kind::Quests`] shows instead of rows.
     pub quests: Option<QuestPage>,
+    /// What there is of an online room.
+    pub online: Option<OnlineRoom>,
+}
+
+/// Something of the rooms in which players meet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnlineRoom {
+    /// Who is in a room, for the window beside [`Kind::Teams`].
+    Members {
+        title: String,
+        rules: String,
+        /// How many places each team has.
+        teams: Vec<usize>,
+        /// Whoever has these places, team by team.
+        members: Vec<Option<Member>>,
+    },
+    /// The rooms of [`Kind::Rooms`], which has a row for each.
+    List {
+        title: String,
+        /// What was searched for.
+        conditions: String,
+        rooms: Vec<RoomLine>,
+        /// How many rooms come before these, and how many there are.
+        first: usize,
+        total: usize,
+        /// Instead of rooms.
+        message: Name,
+    },
 }
 
 /// A panel beside the page, over the character, that shows a skill in use. The
@@ -951,7 +1009,7 @@ impl Options {
     /// What the page keeps to on a screen of another shape than the layout.
     pub(crate) fn side(&self) -> Side {
         match self.kind {
-            Kind::Training | Kind::Teams | Kind::Quests => Side::Center,
+            Kind::Training | Kind::Teams | Kind::Quests | Kind::Rooms => Side::Center,
             _ => SIDE,
         }
     }
@@ -976,7 +1034,7 @@ impl Options {
     fn in_view(&self) -> impl Iterator<Item = (usize, &Row, f32)> {
         let above = self.kind.above();
         let (first, step, shown) = match self.kind.form() {
-            Some(form) => (self.first_middle(form), ROW_STEP, form.shown),
+            Some(form) => (self.first_middle(form), self.row_step(), form.shown),
             None => (PAGE_FIRST, PAGE_STEP, usize::MAX),
         };
         let rows = self.rows.iter().enumerate();
@@ -987,6 +1045,14 @@ impl Options {
         device
             .map(|(index, row)| (index, row, DEVICE_Y))
             .chain(list)
+    }
+
+    /// From one row to the next.
+    fn row_step(&self) -> f32 {
+        match self.kind {
+            Kind::Rooms => room_list::STEP,
+            _ => ROW_STEP,
+        }
     }
 
     /// Rows of the list, without those above it.
@@ -1032,6 +1098,7 @@ impl Options {
         };
         let height = form.height + self.count().min(form.shown) as f32 * ROW_STEP;
         let (top, height) = match self.kind {
+            Kind::Rooms => (top, form.height),
             Kind::Training => ((LAYOUT_HEIGHT - height) / 2.0, height),
             _ if self.search.is_some() => (top - SEARCH_RISE, height + SEARCH_RISE),
             _ => (top, height),
@@ -1082,6 +1149,14 @@ impl Options {
     /// The scroll bar's middle, top and bottom, and the top and bottom of its
     /// knob. None when all rows are in view.
     fn scroll(&self, form: &Form) -> Option<([f32; 3], [f32; 2])> {
+        if let Some(OnlineRoom::List { first, total, .. }) = self.online {
+            let [_, top, bottom] = form.scroll;
+            let length = bottom - top;
+            let share = |count: usize| count as f32 / total as f32 * length;
+            let knob = share(form.shown).max(KNOB_SIZE[1]);
+            let top = (top + share(first)).min(bottom - knob);
+            return (total > form.shown).then_some((form.scroll, [top, top + knob]));
+        }
         let last = self.kind.last_first(self.rows.len());
         if last == 0 || self.palette.is_some() {
             return None;
@@ -1120,7 +1195,7 @@ impl Options {
                 .find(|&(.., y)| is_in([left, y - half, right, y + half]))
                 .map(|(row, ..)| Target::Row(row));
         };
-        let half = ROW_STEP / 2.0;
+        let half = self.row_step() / 2.0;
         if (self.tab.is_some() || self.palette.is_some())
             && let Some(([_, y], _, places)) = self.tab_places()
         {
@@ -1272,6 +1347,12 @@ impl Options {
         let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
         let rows = stretched(top, height, WINDOW_SIZE, WINDOW_STRETCH);
         sprites.extend(picture(texture, &columns, &rows, self.side(), size));
+        if self.kind == Kind::Rooms {
+            let [left, top, width] = ROOMS_HEADER;
+            let columns = part([left, left + width], [0.0, 1.0]);
+            let rows = part([top, top + HEADER_SIZE[1]], [0.0, 1.0]);
+            sprites.extend(picture(HEADER, &columns, &rows, self.side(), size));
+        }
         if self.kind == Kind::Teams {
             let [left, top, width, height] = ROOM;
             let columns = stretched(left, width, WINDOW_SIZE, WINDOW_STRETCH);
@@ -1280,16 +1361,29 @@ impl Options {
             let [middle, y] = ROOM_TITLE;
             let [columns, rows] = [around(middle, HEADER_SIZE[0]), around(y, HEADER_SIZE[1])];
             sprites.extend(picture(HEADER, &columns, &rows, self.side(), size));
-            let teams = self.teams.as_deref().unwrap_or_default();
             let [left, width] = ROOM_PLATE;
             let columns = wide(left, width, PLATE_SIZE, PLATE_STRETCH);
-            let members = plates(teams).into_iter().take(teams.iter().sum());
-            for (i, plate) in members.enumerate() {
+            // Whether each place has a member, and whether that is the player.
+            let (teams, taken) = match (&self.online, &self.teams) {
+                (Some(OnlineRoom::Members { teams, members, .. }), _) => {
+                    let members = members.iter().map(|m| Some(m.as_ref()?.is_you));
+                    (teams.clone(), members.collect())
+                }
+                (_, Some(teams)) => {
+                    let count = teams.iter().sum::<usize>();
+                    (teams.clone(), (0..count).map(|i| Some(i == 0)).collect())
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            for (plate, is_you) in plates(&teams).into_iter().zip(taken) {
+                let Some(is_you) = is_you else {
+                    continue;
+                };
                 let y = top + plate;
                 let rows = part([y - PLATE_SIZE / 2.0, y + PLATE_SIZE / 2.0], [0.0, 0.5]);
                 sprites.extend(picture(PLATE, &columns, &rows, self.side(), size));
                 // The player's own.
-                if i == 0 {
+                if is_you {
                     let rows = around(y, PLATE_SIZE);
                     sprites.extend(picture(SELECTED_PLATE, &columns, &rows, self.side(), size));
                 }
@@ -1336,7 +1430,9 @@ impl Options {
             draw(SCROLL, &columns, &shares(rows, KNOB_SIZE[1]));
         }
 
-        for (index, row, y) in self.in_view() {
+        // The movie has the plates of the rooms.
+        let rows = self.in_view().filter(|_| self.kind != Kind::Rooms);
+        for (index, row, y) in rows {
             let is_device = index < self.kind.above();
             let is_selected = index == self.selected;
             let [left, width] = self.plate(form, index);
@@ -1777,7 +1873,19 @@ impl Options {
             });
         }
         text.extend(self.mixer_text());
-        for (index, row, y) in self.in_view() {
+        if let Some(OnlineRoom::List { message, .. }) = &self.online {
+            let [left, _, width, _] = self.window(&ROOMS);
+            let y = ROOMS.first + 2.5 * room_list::STEP;
+            let lines = message.lines().enumerate();
+            let first = y - (message.lines().count().saturating_sub(1)) as f32 * MESSAGE_LINE / 2.0;
+            text.extend(lines.map(|(i, words)| {
+                let place = [left + width / 2.0, first + i as f32 * MESSAGE_LINE];
+                self.line(words, place, Align::Center, TEXT_SIZE, WHITE)
+            }));
+        }
+        // The movie has the text of the rooms.
+        let rows = (self.in_view()).filter(|_| !has_art || self.kind != Kind::Rooms);
+        for (index, row, y) in rows {
             let color = text_color(row.is_on, index == self.selected);
             let Some(form) = self.kind.form() else {
                 let place = [PAGE_TEXT, y];
@@ -2022,6 +2130,7 @@ mod tests {
             demonstration: None,
             teams: None,
             quests: None,
+            online: None,
         }
     }
 
@@ -2065,6 +2174,7 @@ mod tests {
                 (Kind::Creator, 16),
                 (Kind::List, 300),
                 (Kind::Teams, 8),
+                (Kind::Rooms, 6),
             ] {
                 let mut page = page(kind, count, Value::None);
                 for selected in 0..count {

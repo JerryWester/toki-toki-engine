@@ -13,6 +13,8 @@ const HEADER: &str = "# Written by the options menu of toki-toki-engine.\n";
 
 /// The name of the matchmaking server's address.
 pub const SERVER: &str = "matchmaking_server";
+/// What other players see.
+pub const PLAYER_NAME: &str = "player_name";
 /// Whether the bars of the battle HUD have numbers.
 pub const EXACT_HUD: &str = "exact_hud_values";
 /// Whether matches are recorded.
@@ -53,7 +55,18 @@ impl SavedSettings {
     /// The matchmaking server.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn server(&self) -> Option<&str> {
-        let (_, value) = self.0.iter().find(|(name, _)| name == SERVER)?;
+        self.text(SERVER)
+    }
+
+    /// The player's own name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn player_name(&self) -> Option<&str> {
+        self.text(PLAYER_NAME).filter(|name| !name.is_empty())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text(&self, name: &str) -> Option<&str> {
+        let (_, value) = self.0.iter().find(|(n, _)| n == name)?;
         Some(value)
     }
 
@@ -79,7 +92,7 @@ impl SavedSettings {
                 "sfx_volume" => &mut volumes.effects,
                 "voice_volume" => &mut volumes.voices,
                 // Neither a control nor a volume.
-                SERVER => continue,
+                SERVER | PLAYER_NAME => continue,
                 EXACT_HUD | RECORD_REPLAYS => {
                     if !is_yes(value) && !value.eq_ignore_ascii_case("no") {
                         errors.push(format!("{name} is `yes` or `no`, not `{value}`"));

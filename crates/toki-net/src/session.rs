@@ -100,8 +100,11 @@ pub enum Event {
         disconnect_in: Duration,
     },
     Resumed,
-    /// The other player is gone. Their fighter stands still from here on.
+    /// The other player is gone. Their fighter stands still from here on. In
+    /// a room: the host is gone, and with them the way to the others.
     Disconnected,
+    /// In a room: this player is gone, and the match goes on.
+    PlayerLeft(usize),
     /// The two machines simulate different fights. Reported once.
     Desync {
         tick: u64,
@@ -121,10 +124,10 @@ pub struct Stats {
 }
 
 /// A tick that no late input can change any more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalTick {
     /// What each fighter did, with the input delay counted in.
-    pub inputs: [PlayerInput; PLAYERS],
+    pub inputs: Vec<PlayerInput>,
     /// The world's checksum after the tick.
     pub checksum: u64,
 }
@@ -258,7 +261,10 @@ impl Session {
                     rolled_back = true;
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
-                    let inputs = std::array::from_fn(|p| PlayerInput::from_bytes(inputs[p].0.0));
+                    let inputs = inputs
+                        .iter()
+                        .map(|(input, _)| PlayerInput::from_bytes(input.0));
+                    let inputs: Vec<_> = inputs.collect();
                     world.advance(&inputs);
                     self.recent.push_back(FinalTick {
                         inputs,
@@ -341,7 +347,7 @@ impl Session {
 /// Drops the camera yaw while the stick is neutral, where it means nothing.
 /// A camera that turns by itself would otherwise make every tick's input
 /// different, and every prediction wrong.
-fn settled(mut input: PlayerInput) -> PlayerInput {
+pub(crate) fn settled(mut input: PlayerInput) -> PlayerInput {
     if input.stick_x == 0 && input.stick_y == 0 {
         input.camera_yaw = 0;
     }

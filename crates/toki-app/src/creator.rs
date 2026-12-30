@@ -1056,6 +1056,7 @@ impl Creator {
             demonstration: self.skill().map(|(_, demonstration)| demonstration),
             teams: None,
             quests: None,
+            online: None,
         };
         let row = |label: String, value| Row {
             label,

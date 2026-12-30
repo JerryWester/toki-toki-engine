@@ -28,6 +28,7 @@ pub mod command;
 pub mod damage;
 pub mod default_camera;
 pub mod demo;
+pub mod departure;
 pub mod dokabaki;
 pub mod fighter;
 pub mod forms;
@@ -79,6 +80,7 @@ pub use default_camera::{
     CameraParams, CameraPose, CameraStage, CameraStick, DefaultCamera, LocalCamera, ScouterCamera,
 };
 pub use demo::{Demo, Ending, Verdict};
+pub use departure::Departure;
 pub use dokabaki::Clash;
 pub use fighter::{Fighter, Team};
 pub use forms::FormChara;
@@ -415,6 +417,7 @@ impl BattleWorld {
     /// `inputs[i]` drives `fighters[i]`; missing slots get neutral input.
     /// While the fight is frozen by its [`Demo`], [`Self::tick`] stands still.
     pub fn step(&mut self, inputs: &[PlayerInput]) {
+        self.note_departures(inputs);
         let (moves, has_controls) = self.update_demo();
         if !moves {
             // Nothing happens twice.

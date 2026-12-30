@@ -1,7 +1,7 @@
 # Online play
 
-Online 1v1 uses rollback netcode. Each machine runs the whole battle, sends
-only its own player's inputs, and guesses the other player's. When a guess was
+Online battles use rollback netcode. Each machine runs the whole battle, sends
+only its own player's inputs, and guesses those of the others. When a guess was
 wrong, it goes back to the last correct tick and plays the ticks since again.
 That needs a deterministic sim; the rules are in [DETERMINISM.md](DETERMINISM.md).
 
@@ -68,6 +68,15 @@ GGPO. `crates/toki-net` connects it to the sim:
 - Every 10 ticks, the machines compare a checksum of a tick that both know all
   inputs for. A mismatch is a desync, and is logged as an error.
 
+The battles of rooms, for two to six players, have a `RoomLobby` and a
+`RoomSession` (`room_session.rs`) that work the same way but don't use GGRS. With
+three or more, GGRS stops with an error if somebody leaves and the others had not
+all heard the same last inputs. Here every packet goes through the host, who
+says after which tick a player is gone. From that tick on, the inputs of that fighter
+say so (`PlayerInput::departed`), so all machines remove the fighter or hand it to the
+computer in the same tick, and a replay has it too. If the host is gone, a guest
+fights on only if nobody else is left.
+
 The camera yaw is part of the input only because the stick is relative to it.
 The session drops it while the stick is neutral, or a turning camera would make
 every prediction wrong.
@@ -91,7 +100,8 @@ characters.
 ## Tests
 
 `cargo test -p toki-net` plays scripted fights between two sessions, over a
-link with delay, reordering and 20% loss, and over real UDP. The result must be
+link with delay, reordering and 20% loss, and over real UDP. `tests/rooms.rs`
+does so with four players of whom some leave. The result must be
 bit-identical to the same inputs played offline.
 
 ## Missing

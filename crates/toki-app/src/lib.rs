@@ -31,6 +31,10 @@ mod quest_list;
 mod quick_match;
 #[cfg(not(target_arch = "wasm32"))]
 mod replay;
+#[cfg(not(target_arch = "wasm32"))]
+mod room_visit;
+#[cfg(not(target_arch = "wasm32"))]
+mod rooms;
 mod saved_settings;
 // The browser has no data1.cpk, which the screens need.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -74,9 +78,13 @@ use preview::{Preview, PreviewThread};
 #[cfg(not(target_arch = "wasm32"))]
 use quest_list::BestRanks;
 #[cfg(not(target_arch = "wasm32"))]
-use quick_match::QuickMatch;
+use quick_match::{OnlineGame, QuickMatch};
 #[cfg(not(target_arch = "wasm32"))]
 use replay::{FAST_FORWARD, ReplayMode, Target, View, clock};
+#[cfg(not(target_arch = "wasm32"))]
+use room_visit::RoomVisit;
+#[cfg(not(target_arch = "wasm32"))]
+use rooms::{ListChoice, RoomBrowser};
 #[cfg(not(target_arch = "wasm32"))]
 use select::Fighter;
 use select::{Match, SelectMenu};
@@ -106,8 +114,6 @@ use toki_formats::stage_list::StageChoice;
 use toki_formats::stage_list::{DEFAULT_STAGE, stage_name};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_net::replay::ReplayTick;
-#[cfg(not(target_arch = "wasm32"))]
-use toki_net::{MatchSetup, SessionConfig};
 use toki_render::loading::{LoadingClock, LoadingTime};
 use toki_render::{Renderer, menu};
 #[cfg(not(target_arch = "wasm32"))]
@@ -242,7 +248,10 @@ struct App {
     /// The quick match or direct connection, from the mode select until one goes
     /// back there.
     #[cfg(not(target_arch = "wasm32"))]
-    quick: Option<QuickMatch>,
+    quick: Option<OnlineGame>,
+    /// The list of rooms, also while the player is in one of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    browser: Option<RoomBrowser>,
     /// Records the battle, or plays a recorded one back.
     #[cfg(not(target_arch = "wasm32"))]
     replay: Option<ReplayMode>,
@@ -568,6 +577,12 @@ impl App {
             settings: Settings {
                 #[cfg(not(target_arch = "wasm32"))]
                 server: matchmaking_server(),
+                #[cfg(not(target_arch = "wasm32"))]
+                player_name: (saved.player_name())
+                    // The file can have been written by hand.
+                    .filter(|name| toki_net::is_name(name))
+                    .unwrap_or(address::DEFAULT_NAME)
+                    .to_owned(),
                 exact_hud: saved.exact_hud(),
                 record_replays: saved.record_replays(),
                 ..Settings::new(&controls, sound.volumes())
@@ -623,6 +638,8 @@ impl App {
             online: None,
             #[cfg(not(target_arch = "wasm32"))]
             quick: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            browser: None,
             #[cfg(not(target_arch = "wasm32"))]
             has_replay_file: replay.is_some(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -732,22 +749,8 @@ impl App {
             self.online = Online::new(settings, &bundle.stage.code, &self.controls, seed_share)
                 .inspect_err(|e| log::error!("online: {e}; playing offline"))
                 .ok();
-        } else if let Some((agreed, player, transport)) =
-            self.quick.as_ref().and_then(QuickMatch::current)
-        {
-            let mut controls = self.controls.for_match();
-            if !self.quick.as_ref().is_some_and(QuickMatch::is_direct) {
-                // Among strangers, everybody plays by the rules of the game.
-                controls.homebrew = Homebrew::default();
-            }
-            let setup = MatchSetup {
-                player,
-                stage: agreed.stage().to_owned(),
-                controls,
-                seed_share: agreed.chosen[player].seed_share,
-            };
-            let delay = SessionConfig::default().input_delay;
-            self.online = Some(Online::over(transport, setup, delay));
+        } else {
+            self.online = (self.quick.as_ref()).and_then(|game| game.online(&self.controls));
         }
 
         if let Some(renderer) = &mut self.renderer {
@@ -873,6 +876,11 @@ impl App {
         let is_quick = self.quick.is_some();
         #[cfg(target_arch = "wasm32")]
         let is_quick = false;
+        // From there, those of a room go on together.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.room().is_some() {
+            return false;
+        }
         self.select.is_some()
             && !self.is_selecting
             && !self.is_preview_battle()
@@ -925,8 +933,15 @@ impl App {
     /// Shows the mode select over the loading screen, without music.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_modes(&mut self) {
-        self.leave_battle();
         self.quick = None;
+        self.browser = None;
+        self.show_modes();
+    }
+
+    /// The same, but a room or the list of rooms can go over it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_modes(&mut self) {
+        self.leave_battle();
         self.is_selecting = false;
         self.is_choosing_mode = true;
         if let Some(modes) = &mut self.modes {
@@ -967,18 +982,138 @@ impl App {
             }
             Some(modes::Choice::Online(settings)) => {
                 let (data, rules) = (self.data_checksum(), self.character_rules());
-                self.start_quick_match(QuickMatch::direct(settings, data, rules));
+                let quick = QuickMatch::direct(settings, data, rules);
+                self.start_quick_match(OnlineGame::Quick(Box::new(quick)));
             }
             Some(modes::Choice::QuickMatch) => {
                 let server = self.settings.server.clone();
                 let (data, rules) = (self.data_checksum(), self.character_rules());
-                self.start_quick_match(QuickMatch::new(server, data, rules));
+                let quick = QuickMatch::new(server, data, rules);
+                self.start_quick_match(OnlineGame::Quick(Box::new(quick)));
+            }
+            Some(modes::Choice::CreateRoom(plan)) => {
+                let room = plan.room(&self.settings.player_name);
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                let visit = RoomVisit::host(&self.settings.server, data, rules, room);
+                self.quick = Some(OnlineGame::Room(Box::new(visit)));
+            }
+            Some(modes::Choice::SearchRooms(conditions)) => {
+                let server = self.settings.server.clone();
+                let build = quick_match::build(self.data_checksum());
+                self.browser = RoomBrowser::new(server, build, conditions)
+                    .inspect_err(|e| log::error!("rooms: {e}"))
+                    .ok();
             }
             Some(modes::Choice::Create) => self.open_creator(),
             Some(modes::Choice::Options) => {
                 self.pause_menu = Some(PauseMenu::only_options(&self.settings));
             }
             Some(modes::Choice::CloseGame) => event_loop.exit(),
+        }
+    }
+
+    /// Whether a room or the list of rooms has the controls.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_lobby(&self) -> bool {
+        self.is_choosing_mode && (self.browser.is_some() || self.is_in_room())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_in_room(&self) -> bool {
+        self.room().is_some_and(RoomVisit::is_in_room)
+    }
+
+    /// The room that the player is in, or on the way to, also during a battle.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn room(&self) -> Option<&RoomVisit> {
+        self.quick.as_ref()?.room()
+    }
+
+    /// The one whose page is to be seen.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_room(&mut self) -> Option<&mut RoomVisit> {
+        (self.quick.as_mut()?.room_mut()).filter(|room| room.is_in_room())
+    }
+
+    /// The page of the room or the list of rooms.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lobby_page(&self) -> Option<menu::Page> {
+        if !self.is_choosing_mode {
+            return None;
+        }
+        match self.room().filter(|room| room.is_in_room()) {
+            Some(room) => Some(room.view()),
+            None => Some(self.browser.as_ref()?.view()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn press_in_lobby(&mut self, press: Press) {
+        if let Some(room) = self.open_room() {
+            let event = room.press(press);
+            self.note_quick_match(event);
+        } else if let Some(browser) = &mut self.browser {
+            let choice = browser.press(press);
+            self.note_browser(choice);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn point_in_lobby(&mut self) {
+        let Some((place, size)) = self.cursor() else {
+            return;
+        };
+        if let Some(room) = self.open_room() {
+            room.point(place, size);
+        } else if let Some(browser) = &mut self.browser {
+            browser.point(place, size);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn click_in_lobby(&mut self, button: MouseButton) {
+        let Some((place, size)) = self.cursor() else {
+            return;
+        };
+        let hint = (self.renderer.as_ref()).and_then(|renderer| renderer.hint_at(place));
+        if let Some(room) = self.open_room() {
+            let event = room.click(button, place, size, hint);
+            self.note_quick_match(event);
+        } else if let Some(browser) = &mut self.browser {
+            let choice = browser.click_at(button, place, size, hint);
+            self.note_browser(choice);
+        }
+    }
+
+    /// Goes into the room that was chosen, or back to the conditions.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_browser(&mut self, choice: Option<ListChoice>) {
+        match choice {
+            None => {}
+            Some(ListChoice::Join(room, pass)) => {
+                let (data, rules) = (self.data_checksum(), self.character_rules());
+                let Settings {
+                    server,
+                    player_name,
+                    ..
+                } = &self.settings;
+                let visit = RoomVisit::join(server, data, rules, (&room, pass), player_name);
+                self.quick = Some(OnlineGame::Room(Box::new(visit)));
+            }
+            Some(ListChoice::Back) => {
+                self.play_lobby_sounds();
+                self.browser = None;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn play_lobby_sounds(&mut self) {
+        if let Some(room) = self.quick.as_mut().and_then(OnlineGame::room_mut) {
+            self.sound.play_menu(room.take_sounds());
+        }
+        if let Some(browser) = &mut self.browser {
+            self.sound.play_menu(browser.take_sounds());
         }
     }
 
@@ -998,7 +1133,7 @@ impl App {
 
     /// Shows the character select for a match against another player.
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_quick_match(&mut self, quick: QuickMatch) {
+    fn start_quick_match(&mut self, quick: OnlineGame) {
         self.quick = Some(quick);
         self.stages.quest = None;
         self.is_training = false;
@@ -1120,13 +1255,19 @@ impl App {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(catalog) = &self.catalog {
-            select.set_custom(catalog.roster(&Characters::of_player().load()));
+            let room = self.quick.as_ref().and_then(OnlineGame::room);
+            let is_unrestricted = room.is_some_and(RoomVisit::is_unrestricted);
+            let characters = Characters::of_player().load();
+            select.set_custom(catalog.roster(&characters, is_unrestricted));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        match self.quick {
+        match &self.quick {
             // The others choose for themselves.
+            Some(game) if game.room().is_some_and(|room| !room.picks_stage()) => {
+                select.reopen_without_stages();
+            }
             Some(_) => select.reopen(&[1]),
-            None if self.stages.quest.is_some() => select.reopen_for_quest(),
+            None if self.stages.quest.is_some() => select.reopen_without_stages(),
             None => select.reopen(&self.teams),
         }
         #[cfg(target_arch = "wasm32")]
@@ -1149,7 +1290,14 @@ impl App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if select.take_leave() && self.modes.is_some() {
-                self.open_modes();
+                // Out of a room, the list of rooms comes next.
+                match self.quick.as_mut().filter(|quick| quick.room().is_some()) {
+                    Some(quick) => {
+                        quick.leave();
+                        self.note_quick_match(Some(quick_match::Event::Lobby));
+                    }
+                    None => self.open_modes(),
+                }
                 return;
             }
         }
@@ -1180,13 +1328,17 @@ impl App {
     /// Goes on with the search for an opponent, or keeps in touch with them.
     #[cfg(not(target_arch = "wasm32"))]
     fn update_quick_match(&mut self) {
+        if self.is_choosing_mode
+            && !self.is_in_room()
+            && let Some(browser) = &mut self.browser
+        {
+            browser.update();
+        }
+        self.play_lobby_sounds();
         let Some(quick) = &mut self.quick else {
             return;
         };
-        if self.online.as_ref().is_some_and(Online::is_alone) {
-            quick.note_silence();
-        }
-        let event = quick.update();
+        let event = quick.update(self.online.as_mut());
         self.note_quick_match(event);
     }
 
@@ -1194,23 +1346,36 @@ impl App {
     fn note_quick_match(&mut self, event: Option<quick_match::Event>) {
         match event {
             None => {}
-            Some(quick_match::Event::Start(stage, fighters)) => {
+            Some(quick_match::Event::Start(battle, player)) => {
                 self.pause_menu = None;
                 self.is_selecting = false;
                 self.is_match_chosen = true;
-                let quick = self.quick.as_ref().and_then(QuickMatch::current);
-                self.local_player = quick.map_or(0, |(_, player, _)| player);
-                self.stages.code = stage;
-                self.stages.fighters = fighters;
-                self.stages.teams = vec![1, 1];
+                self.local_player = player;
+                self.stages.code = battle.stage;
+                self.stages.fighters = battle.fighters;
+                self.stages.teams = battle.teams;
                 self.stages.is_online = true;
                 self.stages.load();
             }
             Some(quick_match::Event::Select) => {
                 self.close_pause_menu();
+                self.is_choosing_mode = false;
                 self.open_select();
             }
             Some(quick_match::Event::Left) => self.end_quick_match(),
+            Some(quick_match::Event::Lobby) => {
+                self.play_lobby_sounds();
+                self.close_pause_menu();
+                if !self.is_choosing_mode {
+                    self.show_modes();
+                }
+                if self.quick.as_ref().is_some_and(OnlineGame::is_closed) {
+                    self.quick = None;
+                    if let Some(browser) = &mut self.browser {
+                        browser.restart();
+                    }
+                }
+            }
         }
     }
 
@@ -1228,11 +1393,8 @@ impl App {
             }
             return;
         }
-        if let Some(quick) = &mut self.quick {
-            quick.leave_because_alone();
-        }
-        self.close_pause_menu();
-        self.open_select();
+        let event = self.quick.as_mut().map(OnlineGame::leave_because_alone);
+        self.note_quick_match(event);
     }
 
     /// The window of the quick match over everything else. It has the controls.
@@ -1457,9 +1619,13 @@ impl App {
         Offer {
             can_restart: self.can_restart(),
             #[cfg(not(target_arch = "wasm32"))]
-            rematch: self.quick.as_ref().map(QuickMatch::can_rematch),
+            rematch: self.quick.as_ref().map(OnlineGame::can_rematch),
             #[cfg(target_arch = "wasm32")]
             rematch: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            is_room: self.room().is_some(),
+            #[cfg(target_arch = "wasm32")]
+            is_room: false,
             is_training: self.trains(),
             can_select: self.can_select(),
             can_change_mode: self.can_change_mode(),
@@ -1602,7 +1768,8 @@ impl App {
                 // Its window waits over the menu.
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(quick) = &mut self.quick {
-                    quick.ask_for_rematch();
+                    let event = quick.ask_for_rematch();
+                    self.note_quick_match(event);
                 }
             }
             Choice::Select => {
@@ -1759,6 +1926,12 @@ impl App {
                     creator.press_pad(input);
                 }
                 self.note_creator();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PadResult::Pressed(input) if self.has_lobby() => {
+                for press in input.presses() {
+                    self.press_in_lobby(press);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             PadResult::Pressed(input) if self.is_choosing_mode => {
@@ -2143,9 +2316,9 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(online) = &mut self.online {
             let stepped = online.advance(&mut self.world, input);
-            if let (Some(replay), Some(session)) = (&mut self.replay, online.session()) {
+            if let (Some(replay), Some(finals)) = (&mut self.replay, online.finals()) {
                 let look = stepped.then_some((look, camera_reset));
-                replay.record_online(session, &self.stages.loaded, &self.world, look);
+                replay.record_online(finals, &self.stages.loaded, &self.world, look);
             }
             if !stepped {
                 return true;
@@ -2967,11 +3140,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 log::error!("Failed to load battle assets from CPK: {err}");
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(quick) = &mut self.quick {
-                    quick.leave_because_not_loaded();
-                }
+                let event = (self.quick.as_mut()).map(OnlineGame::leave_because_not_loaded);
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(creator) = &mut self.creator_aside {
+                if event.is_some() {
+                    self.note_quick_match(event);
+                } else if let Some(creator) = &mut self.creator_aside {
                     creator.note_no_battle();
                     self.return_to_creator();
                 } else {
@@ -3046,6 +3219,13 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                if self.has_lobby() {
+                    if is_down {
+                        self.click_in_lobby(button);
+                    }
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.is_choosing_mode {
                     if is_down {
                         self.click_in_modes(button, event_loop);
@@ -3099,6 +3279,11 @@ impl ApplicationHandler<AppEvent> for App {
                 self.note_creator();
             }
             #[cfg(not(target_arch = "wasm32"))]
+            WindowEvent::CursorMoved { position, .. } if self.has_lobby() => {
+                self.last_cursor_pos = Some(position);
+                self.point_in_lobby();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             WindowEvent::CursorMoved { position, .. }
                 if self.is_choosing_mode && self.creator.is_none() =>
             {
@@ -3145,7 +3330,7 @@ impl ApplicationHandler<AppEvent> for App {
                 // Some systems turn the wheel sideways with Shift.
                 let y = if has_shift && y == 0.0 { x } else { y };
                 #[cfg(not(target_arch = "wasm32"))]
-                let is_creating = self.creator.is_some();
+                let is_creating = self.creator.is_some() || self.has_lobby();
                 #[cfg(target_arch = "wasm32")]
                 let is_creating = false;
                 let is_reading = self.reads_quest_result();
@@ -3171,6 +3356,14 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(creator) = &mut self.creator {
                         creator.scroll(rows as i32);
                         self.note_creator();
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.has_lobby() {
+                        let is_in_room = self.is_in_room();
+                        if let Some(browser) = self.browser.as_mut().filter(|_| !is_in_room) {
+                            browser.scroll(rows as i32);
+                        }
                         return;
                     }
                     if let Some(select) = &mut self.select {
@@ -3260,6 +3453,13 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(creator) = &mut self.creator {
                         creator.press_key(code, repeat, text.as_deref());
                         self.note_creator();
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.has_lobby() {
+                        if let Some(press) = Press::of_key(code, repeat) {
+                            self.press_in_lobby(press);
+                        }
                         return;
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -3355,6 +3555,8 @@ impl ApplicationHandler<AppEvent> for App {
                 let window = self.quick_window();
                 #[cfg(target_arch = "wasm32")]
                 let window = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                let lobby = self.lobby_page();
                 if let Some(renderer) = &mut self.renderer {
                     let select = self.select.as_ref().filter(|_| self.is_selecting);
                     let page = window.or_else(|| Some(self.pause_menu.as_ref()?.view()));
@@ -3365,7 +3567,8 @@ impl ApplicationHandler<AppEvent> for App {
                     #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {
                         let is_shown = self.is_choosing_mode && !renderer.is_selecting();
-                        Some(self.modes.as_ref().filter(|_| is_shown)?.view())
+                        let modes = self.modes.as_ref().filter(|_| is_shown)?;
+                        Some(lobby.unwrap_or_else(|| modes.view()))
                     });
                     #[cfg(not(target_arch = "wasm32"))]
                     let page = page.or_else(|| {
@@ -3438,7 +3641,9 @@ pub fn run_native() {
     let is_playback = matches!(replay, Some(ReplayMode::Playing(_)));
     stages.is_online = online.is_some() || is_playback;
     if let Some(fighters) = fighters {
-        stages.teams = vec![fighters.len() / 2; 2];
+        stages.teams = (replay.as_ref())
+            .and_then(ReplayMode::teams)
+            .unwrap_or_else(|| vec![1, 1]);
         stages.fighters = fighters;
     }
     // The other player and a replay don't know of them.

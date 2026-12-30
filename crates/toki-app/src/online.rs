@@ -1,14 +1,16 @@
-//! Online 1v1 for the app: settings, the wait for the other player, and
-//! stepping the battle through a [`toki_net::Session`].
+//! Online battles for the app: settings, the wait for the other players, and
+//! stepping the battle through a [`toki_net::Session`], or through a
+//! [`toki_net::RoomSession`] in a room.
 //!
 //! The mode select starts it, or environment variables do.
 //! See `docs/NETCODE.md`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use toki_net::replay::ReplaySetup;
 use toki_net::{
-    Connection, Event, Lobby, MatchSetup, Progress, Session, SessionConfig, SetupError, Transport,
-    UdpTransport,
+    Connection, Event, FinalTick, Lobby, MatchSetup, Progress, RoomLobby, RoomMatch, RoomSession,
+    RoomTransport, Session, SessionConfig, SetupError, Transport, UdpTransport,
 };
 use toki_sim::{BattleWorld, PlayerInput};
 
@@ -114,18 +116,40 @@ fn peer_address(text: &str, player: usize) -> Option<SocketAddr> {
     text.parse().ok().or_else(only_ip)
 }
 
+/// The wait for the others.
+enum AnyLobby {
+    Pair(Box<Lobby>),
+    Room(Box<RoomLobby>),
+}
+
+enum AnySession {
+    Pair(Box<Session>),
+    Room(Box<RoomSession>),
+}
+
+/// The same for both kinds of sessions.
+macro_rules! with_session {
+    ($session:expr, $s:ident => $do:expr) => {
+        match $session {
+            AnySession::Pair($s) => $do,
+            AnySession::Room($s) => $do,
+        }
+    };
+}
+
 enum Phase {
-    /// Waiting, with the last complaint about the other player's setup.
-    Lobby(Box<Lobby>, Option<SetupError>),
-    Match(Box<Session>),
+    /// Waiting, with the last complaint about another player's setup.
+    Lobby(AnyLobby, Option<SetupError>),
+    Match(AnySession),
     /// The session could not start.
     Failed,
 }
 
 /// The online half of a battle, from the moment the stage has loaded.
 pub struct Online {
-    /// 0 or 1.
     player: usize,
+    /// Who holds a room together, if this is a battle of one.
+    host: Option<usize>,
     input_delay: usize,
     phase: Phase,
     is_alone: bool,
@@ -162,8 +186,26 @@ impl Online {
     ) -> Self {
         Self {
             player: setup.player,
+            host: None,
             input_delay,
-            phase: Phase::Lobby(Box::new(Lobby::new(transport, setup)), None),
+            phase: Phase::Lobby(AnyLobby::Pair(Box::new(Lobby::new(transport, setup))), None),
+            is_alone: false,
+        }
+    }
+
+    /// The battle of a room.
+    pub fn in_room(
+        transport: impl RoomTransport + 'static,
+        setup: MatchSetup,
+        room: RoomMatch,
+    ) -> Self {
+        let player = setup.player;
+        let lobby = RoomLobby::new(transport, setup, room);
+        Self {
+            player,
+            host: Some(room.host),
+            input_delay: SessionConfig::default().input_delay,
+            phase: Phase::Lobby(AnyLobby::Room(Box::new(lobby)), None),
             is_alone: false,
         }
     }
@@ -173,7 +215,7 @@ impl Online {
         matches!(self.phase, Phase::Lobby(..))
     }
 
-    /// Whether the session lost the other player.
+    /// Whether the session lost the other player, or in a room everybody.
     pub fn is_alone(&self) -> bool {
         self.is_alone
     }
@@ -183,7 +225,20 @@ impl Online {
         if let Phase::Match(session) = &mut self.phase
             && !std::mem::replace(&mut self.is_alone, true)
         {
-            session.drop_peer();
+            match (session, self.host) {
+                (AnySession::Pair(session), _) => session.drop_peer(),
+                (AnySession::Room(session), Some(host)) => session.drop_player(host),
+                (AnySession::Room(_), None) => {}
+            }
+        }
+    }
+
+    /// On the host's machine: this player has left the room.
+    pub fn drop_player(&mut self, player: usize) {
+        match &mut self.phase {
+            Phase::Lobby(AnyLobby::Room(lobby), _) => lobby.drop_player(player),
+            Phase::Match(AnySession::Room(session)) => session.drop_player(player),
+            _ => {}
         }
     }
 
@@ -191,7 +246,15 @@ impl Online {
     /// whether the battle moved on.
     pub fn advance(&mut self, world: &mut BattleWorld, input: PlayerInput) -> bool {
         if let Phase::Lobby(lobby, last_error) = &mut self.phase {
-            match lobby.poll() {
+            let polled = match lobby {
+                AnyLobby::Pair(lobby) => lobby.poll(),
+                AnyLobby::Room(lobby) => {
+                    let polled = lobby.poll();
+                    self.is_alone |= lobby.is_lost();
+                    polled
+                }
+            };
+            match polled {
                 Ok(true) => self.start(world),
                 Ok(false) => {}
                 Err(e) => {
@@ -205,8 +268,8 @@ impl Online {
         let Phase::Match(session) = &mut self.phase else {
             return false;
         };
-        let progress = session.advance(world, input);
-        for event in session.take_events() {
+        let progress = with_session!(session, s => s.advance(world, input));
+        for event in with_session!(session, s => s.take_events()) {
             match event {
                 Event::Connected => log::info!("online: connected, fight!"),
                 Event::Interrupted { disconnect_in } => log::warn!(
@@ -216,8 +279,10 @@ impl Online {
                 Event::Resumed => log::info!("online: the other player is back"),
                 Event::Disconnected => {
                     self.is_alone = true;
-                    log::warn!("online: the other player left; {:?}", session.stats())
+                    let stats = with_session!(session, s => s.stats());
+                    log::warn!("online: the other player left; {stats:?}")
                 }
+                Event::PlayerLeft(player) => log::warn!("online: player {} left", player + 1),
                 Event::Desync { tick, ours, theirs } => log::error!(
                     "online: DESYNC by tick {tick} ({ours:#018x} here, {theirs:#018x} there): \
                      the two players no longer see the same fight"
@@ -235,24 +300,33 @@ impl Online {
             input_delay: self.input_delay,
             ..Default::default()
         };
-        match lobby.start(world, config) {
-            Ok(session) => self.phase = Phase::Match(Box::new(session)),
-            Err(e) => log::error!("online: {e}"),
-        }
+        let session = match lobby {
+            AnyLobby::Pair(lobby) => match lobby.start(world, config) {
+                Ok(session) => AnySession::Pair(Box::new(session)),
+                Err(e) => {
+                    log::error!("online: {e}");
+                    return;
+                }
+            },
+            AnyLobby::Room(lobby) => AnySession::Room(Box::new(lobby.start(world, config))),
+        };
+        self.phase = Phase::Match(session);
     }
 
-    /// The match, once it is on.
-    pub fn session(&mut self) -> Option<&mut Session> {
-        match &mut self.phase {
-            Phase::Match(session) => Some(session),
-            _ => None,
-        }
+    /// For a replay, once the match is on: how it began, and the ticks since the
+    /// last call that no rollback can change any more.
+    pub fn finals(&mut self) -> Option<(&ReplaySetup, Vec<FinalTick>)> {
+        let Phase::Match(session) = &mut self.phase else {
+            return None;
+        };
+        let ticks = with_session!(session, s => s.take_final_ticks());
+        Some((with_session!(session, s => s.setup()), ticks))
     }
 
     /// How much longer than usual the next tick should take.
     pub fn tick_scale(&self) -> f32 {
         match &self.phase {
-            Phase::Match(session) => session.tick_scale(),
+            Phase::Match(session) => with_session!(session, s => s.tick_scale()),
             _ => 1.0,
         }
     }
@@ -260,9 +334,10 @@ impl Online {
     /// One line for the debug overlay.
     pub fn status(&self) -> String {
         match &self.phase {
+            Phase::Lobby(AnyLobby::Room(_), None) => "waiting for the others".to_owned(),
             Phase::Lobby(_, None) => format!("waiting for player {}", 2 - self.player),
             Phase::Lobby(_, Some(e)) => e.to_string(),
-            Phase::Match(session) => match session.ping() {
+            Phase::Match(session) => match with_session!(session, s => s.ping()) {
                 Some(ping) => format!("P{} ping {} ms", self.player + 1, ping.as_millis()),
                 None => format!("P{}", self.player + 1),
             },
@@ -334,9 +409,9 @@ mod tests {
                 if ticks[p] < 700 {
                     let stepped = online.advance(world, input);
                     ticks[p] += usize::from(stepped);
-                    if let Some(session) = online.session() {
+                    if let Some(finals) = online.finals() {
                         let look = stepped.then(Default::default);
-                        recordings[p].record_online(session, &[], world, look);
+                        recordings[p].record_online(finals, &[], world, look);
                     }
                 }
             }

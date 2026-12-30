@@ -545,6 +545,7 @@ mod tests {
             demonstration: None,
             teams: None,
             quests: None,
+            online: None,
         }))
     }
 
