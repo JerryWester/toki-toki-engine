@@ -166,6 +166,7 @@ impl DemonstrationLoader {
             lock_cursor_art: None,
             combo_counter_art: None,
             demo_text_art: None,
+            cut_in_art: None,
             menu_art: None,
             skill_palette_art: None,
             scouter_art: None,
