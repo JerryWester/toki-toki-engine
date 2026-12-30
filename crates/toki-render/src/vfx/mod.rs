@@ -108,6 +108,9 @@ pub struct PlayVfxParams {
     pub ground: Option<EffectGround>,
     /// Ends the same effect in half a second if one is within two metres (`m_value58` & 4).
     pub replace_near: bool,
+    /// The size that whoever plays the effect gives it (`MobVfxParam +0x40`), if not 1. It goes
+    /// into the matrix, so particles start farther apart but are not larger.
+    pub scale: Option<f32>,
 }
 
 /// The surface of the stage that an effect finds (`Vfx::ManagerEntry::Dispatch`).
@@ -644,7 +647,7 @@ impl VfxSystem {
                 continue;
             };
             let res_idx = spawn.resource_index as usize;
-            let tf = EffectTransform::new(
+            let mut tf = EffectTransform::new(
                 spawn.clone(),
                 params.owner_id,
                 params.place,
@@ -655,6 +658,9 @@ impl VfxSystem {
                 camera,
                 &mut self.rng,
             );
+            if let Some(scale) = params.scale {
+                tf.set_play_scale(scale, camera);
+            }
             let over_a_void = by_ground
                 && spawn.flags20 & flags20::ON_GROUND != 0
                 && spawn.flags24 & flags24::FADE_NEAR_FAR == 0

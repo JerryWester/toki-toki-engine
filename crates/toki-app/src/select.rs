@@ -17,8 +17,8 @@ use toki_formats::skill::{OtherSkills, SLOT_COUNT};
 use toki_render::menu::{Hint, Page};
 use toki_render::options::{self, Kind, Options, Row, Value};
 use toki_render::select::{
-    CHARACTER_COLUMNS, CharacterView, Face, MOST_IN_TEAM, ROWS, STAGE_COLUMNS, SelectView, StageView, TO_CAST,
-    TO_CUSTOM, Target,
+    CHARACTER_COLUMNS, CharacterView, Face, MOST_IN_TEAM, ROWS, STAGE_COLUMNS, SelectView,
+    StageView, TO_CAST, TO_CUSTOM, Target,
 };
 use toki_render::stat_chart::ChartValues;
 use toki_sim::input::pad;

@@ -35,8 +35,7 @@ impl Sight {
     fn place(&self, point: Vec3) -> Option<Vec2> {
         let p = self.view_proj * point.extend(1.0);
         let place = Vec2::new(p.x, p.y) / p.w;
-        (p.w > 0.0 && place.abs().max_element() <= 1.0)
-            .then(|| place * Vec2::new(self.aspect, 1.0))
+        (p.w > 0.0 && place.abs().max_element() <= 1.0).then(|| place * Vec2::new(self.aspect, 1.0))
     }
 }
 

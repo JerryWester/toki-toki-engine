@@ -58,7 +58,7 @@ impl Fighter {
         self.change_state(MobStateId::Down);
     }
 
-    fn is_down(&self) -> bool {
+    pub fn is_down(&self) -> bool {
         matches!(self.state.id, MobStateId::Down | MobStateId::Dead)
     }
 }

@@ -362,7 +362,13 @@ fn begin_match(world: &mut BattleWorld, is_cpu: impl Fn(usize) -> bool) {
 /// The teams of a battle with this many fighters, in the order in which they
 /// are chosen: the first half against the second.
 fn teams_of(count: usize) -> Vec<Team> {
-    let team = |i| if i < count / 2 { Team::Alpha } else { Team::Beta };
+    let team = |i| {
+        if i < count / 2 {
+            Team::Alpha
+        } else {
+            Team::Beta
+        }
+    };
     (0..count).map(team).collect()
 }
 
