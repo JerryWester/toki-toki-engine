@@ -1009,6 +1009,8 @@ mod tests {
     /// The first fighter attacks. The states of the second one afterwards.
     fn attacked(w: &mut BattleWorld, attack: i32) -> Vec<MobStateId> {
         w.fighters[0].enter_skill(attack, &Default::default());
+        // The dodging clips of the game make invincible, those of the tests do not.
+        w.fighters[0].mob_action.spend_hitboxes();
         let mut states = Vec::new();
         for _ in 0..90 {
             wait(w, 1);
@@ -1072,6 +1074,7 @@ mod tests {
     fn skills_and_strong_shots_are_not_dodged() {
         let mut w = dodging(functions::DODGE, [100.0, 0.0, 0.0, 0.0, 0.0]);
         w.fighters[0].enter_skill(HIT, &Default::default());
+        w.fighters[0].mob_action.spend_hitboxes();
         while w.hits.is_empty() {
             wait(&mut w, 1);
         }
