@@ -10,7 +10,7 @@ cargo run --release -p toki-app --bin toki-combo-sweep -- data.cpk sweep.tsv
 python3 tools/combo_report.py sweep.tsv > report.md
 ```
 
-The whole roster takes about eleven minutes on four cores, nearly all of it for
+The whole roster takes about seven minutes on four cores, nearly all of it for
 steps of the battles. `--only GOK,VGT` plays
 some of it (the created characters have codes such as `HUM`), and `--part 1/16`
 a sixteenth.
@@ -18,7 +18,7 @@ a sixteenth.
 ## What it does
 
 - Nothing is drawn. Each step covers 1/60 second of battle time, as in the game,
-  and they run as fast as the machine can: some 200 times real time per core.
+  and they run as fast as the machine can: some 300 times real time per core.
 - The fighters start 3 m apart (`--distance`). Goku stands with the default
   settings of training mode: he recovers from every knockdown.
 - Two stages (`--stages`): BFsei is flat, and in BFtok the floor is 43 m below.
