@@ -225,9 +225,9 @@ impl ReplayMode {
         }
     }
 
-    /// Call after every [`Session::advance`] of the battle with `fighters`. `look` is the camera input, and
-    /// whether the camera was reset, if there was a new tick. Ticks are
-    /// recorded once no rollback can change them.
+    /// Call after every [`Session::advance`] of the battle with `fighters`.
+    /// `look` is the camera input, and whether the camera was reset, if there
+    /// was a new tick. Ticks are recorded once no rollback can change them.
     pub fn record_online(
         &mut self,
         session: &mut Session,
