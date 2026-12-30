@@ -46,7 +46,7 @@ use toki_formats::nav::{NavMesh, nav_path};
 #[cfg(not(target_arch = "wasm32"))]
 use toki_formats::owned_dlc::OwnedDlc;
 #[cfg(not(target_arch = "wasm32"))]
-use toki_formats::portrait::{PORTRAIT_PATH, PortraitShot};
+use toki_formats::portrait::{PORTRAIT_PATH, PortraitKind, PortraitShot};
 use toki_formats::power_up::{self, POWER_UP_PATH, PowerUps};
 use toki_formats::shader_archive::{ENHANCED_WATER_FILE, ShaderArchive, archive_paths};
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +66,7 @@ use toki_formats::stage_list::{StageChoice, available_stages};
 use toki_formats::super_soul::SuperSoul;
 use toki_formats::wgsl_cache::WgslCache;
 use toki_render::combo_counter::ComboCounterArt;
+use toki_render::cut_in::CutInArt;
 use toki_render::demo_text::DemoTextArt;
 use toki_render::gauge::GaugeArt;
 use toki_render::hud_font::HudFont;
@@ -145,9 +146,12 @@ pub struct BattleBundle {
     /// The game's health, ki and stamina bars, from `data1.cpk`. `None` shows
     /// the numbers alone.
     pub gauge_art: Option<GaugeArt>,
-    /// How to take the pictures that the bars show of created characters.
+    /// How to take the pictures of fighters: those of everybody for the
+    /// cut-ins, and those of created characters for the bars.
     #[cfg(not(target_arch = "wasm32"))]
-    pub portraits: Vec<(u32, PortraitShot)>,
+    pub portraits: Vec<(u32, PortraitKind, PortraitShot)>,
+    /// The cut-ins of ultimate attacks.
+    pub cut_in_art: Option<CutInArt>,
     pub lock_cursor_art: Option<LockCursorArt>,
     pub combo_counter_art: Option<ComboCounterArt>,
     pub demo_text_art: Option<DemoTextArt>,
@@ -666,6 +670,15 @@ fn combo_counter_art(cpk: &Archive) -> Option<ComboCounterArt> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn cut_in_art(cpk: &Archive) -> Option<CutInArt> {
+    let [iggy, iggytex] =
+        CutInArt::PATHS.map(|p| cpk.read(p).inspect_err(|e| log::warn!("{p}: {e}")).ok());
+    CutInArt::parse(&iggy?, &iggytex?)
+        .inspect_err(|e| log::warn!("no cut-ins: {e}"))
+        .ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn demo_text_art(cpk: &Archive) -> Option<DemoTextArt> {
     let mut files = Vec::new();
     for path in DemoTextArt::PATHS {
@@ -707,31 +720,43 @@ fn scouter_art(cpk: &Archive) -> Option<ScouterArt> {
         .ok()
 }
 
-/// How the pictures of created characters are taken.
+/// How the pictures of the fighters are taken: `cut_ins` of everybody.
 #[cfg(not(target_arch = "wasm32"))]
 fn portraits(
     file: Result<Vec<u8>, String>,
     characters: &[(u32, CharaAsset)],
     created: &[(u32, Created)],
     camera: Option<&CameraFiles>,
-) -> Vec<(u32, PortraitShot)> {
-    let Some(camera) = camera.filter(|_| !created.is_empty()) else {
+    cut_ins: bool,
+) -> Vec<(u32, PortraitKind, PortraitShot)> {
+    let Some(camera) = camera.filter(|_| cut_ins || !created.is_empty()) else {
         return Vec::new();
     };
-    let shot = |file: &[u8], code: &str| {
+    let shot = |file: &[u8], code: &str, kind| {
         let model = chara_model_spec(&camera.chara_model, code).ok()??;
-        PortraitShot::parse(file, model.portrait).ok()?
+        let situation = match kind {
+            PortraitKind::CutIn => model.cut_in,
+            PortraitKind::HealthBar => model.portrait,
+        };
+        PortraitShot::parse(file, situation).ok()?
     };
     let file = match file {
         Ok(file) => file,
         Err(e) => {
-            log::warn!("no pictures of created characters: {e}");
+            log::warn!("no pictures of the fighters: {e}");
             return Vec::new();
         }
     };
-    let characters = characters.iter();
-    let characters = characters.filter(|(id, _)| created.iter().any(|(c, _)| c == id));
-    let shots = characters.filter_map(|(id, c)| Some((*id, shot(&file, &c.code)?)));
+    let shots = characters.iter().flat_map(|(id, chara)| {
+        let is_created = created.iter().any(|(c, _)| c == id);
+        let kinds = [
+            (PortraitKind::HealthBar, is_created),
+            (PortraitKind::CutIn, cut_ins),
+        ];
+        let kinds = kinds.into_iter().filter(|(_, is_needed)| *is_needed);
+        kinds.map(|(kind, _)| (*id, kind, &chara.code))
+    });
+    let shots = shots.filter_map(|(id, kind, code)| Some((id, kind, shot(&file, code, kind)?)));
     shots.collect()
 }
 
@@ -1059,6 +1084,7 @@ pub fn load_battle_from_cpk(
         let lock_cursor_art = scope.spawn(|| ui_cpk.and_then(lock_cursor_art));
         let combo_counter_art = scope.spawn(|| ui_cpk.and_then(combo_counter_art));
         let demo_text_art = scope.spawn(|| ui_cpk.and_then(demo_text_art));
+        let cut_in_art = scope.spawn(|| ui_cpk.and_then(cut_in_art));
         let menu_art = scope.spawn(|| ui_cpk.and_then(menu_art));
         let skill_palette_art = scope.spawn(|| ui_cpk.and_then(skill_palette_art));
         let scouter_art = scope.spawn(|| ui_cpk.and_then(scouter_art));
@@ -1080,7 +1106,14 @@ pub fn load_battle_from_cpk(
         let created = &created(fighters, &wardrobe);
         let characters = load_characters(cpk, ui_cpk, &wardrobe, fighters)?;
         let camera = CameraFiles::new(CameraFiles::PATHS.map(read));
-        let portraits = portraits(read(PORTRAIT_PATH), &characters, created, camera.as_ref());
+        let cut_in_art = joined(cut_in_art);
+        let portraits = portraits(
+            read(PORTRAIT_PATH),
+            &characters,
+            created,
+            camera.as_ref(),
+            cut_in_art.is_some(),
+        );
         let ai = AiFiles::new(AiFiles::PATHS.map(read));
         let power_ups = power_ups(power_up::PATHS.map(read));
         let (names, texts) = joined(names).unzip();
@@ -1152,6 +1185,7 @@ pub fn load_battle_from_cpk(
             skill_vfx: vfx.skills,
             gauge_art,
             portraits,
+            cut_in_art,
             lock_cursor_art: joined(lock_cursor_art),
             combo_counter_art: joined(combo_counter_art),
             demo_text_art: joined(demo_text_art),
@@ -1728,6 +1762,7 @@ pub async fn load_battle_from_web_file(
         skill_vfx: vfx.skills,
         // The page only has `data.cpk`, which lacks the UI.
         gauge_art: None,
+        cut_in_art: None,
         lock_cursor_art: None,
         combo_counter_art: None,
         demo_text_art: None,

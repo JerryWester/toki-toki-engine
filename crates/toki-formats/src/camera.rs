@@ -202,6 +202,8 @@ pub struct CharaModelSpec {
     pub size: usize,
     /// How the picture beside its health bar is taken, if the game renders it.
     pub portrait: u8,
+    /// The same for the picture in the cut-in of its ultimate attacks.
+    pub cut_in: u8,
 }
 
 /// Finds a character by its three-letter code.
@@ -213,6 +215,7 @@ pub fn chara_model_spec(cms: &[u8], code: &str) -> Result<Option<CharaModelSpec>
         id: i32_at(cms, o)?,
         size: (u32_at(cms, o + 0x10)? as usize).min(SIZE_COUNT - 1),
         portrait: u8_at(cms, o + 0x17)?,
+        cut_in: u8_at(cms, o + 0x15)?,
     }))
 }
 
@@ -414,9 +417,13 @@ mod tests {
         put(&mut d, o, 9);
         d[o + 4..o + 7].copy_from_slice(b"ABC");
         put(&mut d, o + 0x10, 3);
+        d[o + 0x15] = 7;
         d[o + 0x17] = 200;
         let spec = chara_model_spec(&d, "ABC").unwrap().unwrap();
-        assert_eq!((spec.id, spec.size, spec.portrait), (9, 3, 200));
+        assert_eq!(
+            (spec.id, spec.size, spec.portrait, spec.cut_in),
+            (9, 3, 200, 7)
+        );
         assert_eq!(chara_model_spec(&d, "XYZ").unwrap(), None);
         assert_eq!(chara_model_code(&d, 9).unwrap().as_deref(), Some("ABC"));
         assert_eq!(chara_model_code(&d, 8).unwrap(), None);

@@ -1,10 +1,11 @@
-//! `PortraitSituation.bev`: how the game takes the pictures of created
-//! characters that lie beside their health bars (`Mob` 0x1400ddfe0 and
-//! 0x1400e4140, `CSPortraitManager` 0x14022ec40 and 0x14022dc70 in
-//! `DBXV2.exe`).
+//! `PortraitSituation.bev`: how the game takes the pictures of fighters
+//! (`Mob` 0x1400ddfe0 and 0x1400e4140, `CSPortraitManager` 0x14022ec40 and
+//! 0x14022dc70 in `DBXV2.exe`): those of everybody for the cut-ins of ultimate
+//! attacks, and those of created characters beside their health bars. All other
+//! characters have painted pictures there.
 //!
 //! It renders each of them once when a battle starts, and once for every form,
-//! in a pose of its own. All other characters have painted pictures.
+//! in a pose of its own.
 
 use crate::Result;
 use crate::bin_util::*;
@@ -16,6 +17,15 @@ const SITUATION_SIZE: usize = 0x1C;
 const POSE: u16 = 0;
 const CAMERA: u16 = 1;
 const POSE_CLIP: i16 = 2;
+
+/// What a picture is for, the type in the game's `PortraitTypeParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortraitKind {
+    /// Type 0: the cut-in of an ultimate attack.
+    CutIn,
+    /// Type 2: beside the health bar.
+    HealthBar,
+}
 
 /// The pose, and the camera at the head. Its places are in metres from that
 /// bone, for a character that looks along -Z after the turn.
@@ -32,7 +42,8 @@ pub struct PortraitShot {
 }
 
 impl PortraitShot {
-    /// `situation` is [`crate::camera::CharaModelSpec::portrait`].
+    /// `situation` is [`crate::camera::CharaModelSpec::portrait`] or
+    /// [`crate::camera::CharaModelSpec::cut_in`].
     pub fn parse(file: &[u8], situation: u8) -> Result<Option<Self>> {
         expect_magic(file, b"#AEV")?;
         let count = u32_at(file, 8)? as usize;
@@ -66,18 +77,20 @@ impl PortraitShot {
     }
 }
 
-/// How far the game then moves the finished view of a created character, by its
-/// code and the size of its body, 1 being the usual one: to the right, up and
-/// away.
-pub fn portrait_shift(code: &str, size: f32) -> [f32; 3] {
-    // `PortraitTypeParams` of the HUD in `render_pass_x64.dll`.
-    const MOVED: [f32; 3] = [0.0, 0.023, 0.106];
+/// How far the game then moves the finished view of a character, by its code
+/// and the size of its body, 1 being the usual one: to the right, up and away.
+pub fn portrait_shift(kind: PortraitKind, code: &str, size: f32) -> [f32; 3] {
+    // `PortraitTypeParams` in `render_pass_x64.dll`.
+    let (moved, mut nearer) = match kind {
+        PortraitKind::CutIn => ([0.0; 3], 0.0),
+        PortraitKind::HealthBar => ([0.0, 0.023, 0.106], 0.45),
+    };
     let is_small = size < 1.0;
-    let mut nearer = 0.45;
+    let is_health_bar = kind == PortraitKind::HealthBar;
     let mut usual = 1.0;
     let by = match code {
-        "HUF" | "SYF" if size > 1.0 => [0.0, -0.023, -0.111],
-        "HUF" | "SYF" => [0.0, -0.027, -0.056],
+        "HUF" | "SYF" if is_health_bar && size > 1.0 => [0.0, -0.023, -0.111],
+        "HUF" | "SYF" if is_health_bar => [0.0, -0.027, -0.056],
         "NMC" if is_small => {
             nearer += 0.156;
             [0.0, -0.008, 0.0]
@@ -92,7 +105,7 @@ pub fn portrait_shift(code: &str, size: f32) -> [f32; 3] {
         }
         _ => [0.0; 3],
     };
-    let mut moved = [0, 1, 2].map(|i| MOVED[i] + by[i]);
+    let mut moved = [0, 1, 2].map(|i| moved[i] + by[i]);
     moved[2] -= nearer * (usual - size);
     moved
 }
@@ -132,10 +145,14 @@ mod tests {
 
     #[test]
     fn small_characters_are_seen_from_nearer() {
-        let away = |code, size| portrait_shift(code, size)[2];
+        let away = |code, size| portrait_shift(PortraitKind::HealthBar, code, size)[2];
         assert_eq!(away("HUM", 1.0), 0.106);
         assert!(away("HUM", 0.9) < away("HUM", 1.0));
         assert!(away("NMC", 0.9) < away("HUM", 0.9));
         assert!(away("FRI", 0.9) > away("HUM", 0.9));
+        let cut_in = |code, size| portrait_shift(PortraitKind::CutIn, code, size);
+        assert_eq!(cut_in("HUM", 0.9), [0.0; 3]);
+        assert_eq!(cut_in("HUF", 1.0), [0.0; 3]);
+        assert!(cut_in("NMC", 0.9)[2] < 0.0);
     }
 }

@@ -252,7 +252,7 @@ fn goal_alpha(distance: f32) -> i32 {
 
 /// The place of a point on the screen, and its depth. Behind the camera, where
 /// the depth is above 1, the game turns the sign of the place (0x140365900).
-fn project(point: Vec3, view_proj: Mat4, (width, height): (u32, u32)) -> (Vec2, f32) {
+pub(crate) fn project(point: Vec3, view_proj: Mat4, (width, height): (u32, u32)) -> (Vec2, f32) {
     let p = view_proj.project_point3(point);
     let place = Vec2::new(p.x + 1.0, 1.0 - p.y) / 2.0 * Vec2::new(width as f32, height as f32);
     (if p.z > 1.0 { -place } else { place }, p.z)

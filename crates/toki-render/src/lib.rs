@@ -7,6 +7,7 @@ pub mod chara_edge;
 mod chara_shaders;
 pub mod color_mix;
 pub mod combo_counter;
+pub mod cut_in;
 pub mod demo_text;
 mod dialog;
 pub mod game_shader;
@@ -66,6 +67,7 @@ use crate::camera::{CameraUniform, SceneTargets, SceneView};
 use crate::chara::{ActionBlend, CharaGpu, CharaPipeline};
 use crate::chara_edge::{CharaEdgePass, stencil_reference};
 use crate::combo_counter::{ComboCounter, ComboCounterArt};
+use crate::cut_in::{CutInArt, CutIns};
 use crate::demo_text::DemoTextArt;
 use crate::game_shader::GameShaderCache;
 use crate::gauge::{GaugeArt, Gauges};
@@ -157,6 +159,7 @@ pub struct Renderer {
     gauges: Option<(Gauges, SpritePass)>,
     lock_cursor: Option<(LockCursor, SpritePass)>,
     combo_counter: Option<(ComboCounter, SpritePass)>,
+    cut_ins: Option<(CutIns, SpritePass)>,
     demo_text: Option<(DemoTextArt, SpritePass)>,
     /// The white over the picture of the battle's end.
     white: SpritePass,
@@ -181,6 +184,18 @@ fn gamma_view_formats(
         vec![]
     } else {
         vec![gamma_format]
+    }
+}
+
+/// What one part of the HUD draws.
+enum Layer {
+    Sprites(Vec<Sprite>),
+    Meshes(Vec<sprite::Mesh>),
+}
+
+impl From<Vec<Sprite>> for Layer {
+    fn from(sprites: Vec<Sprite>) -> Self {
+        Self::Sprites(sprites)
     }
 }
 
@@ -414,6 +429,7 @@ impl Renderer {
             gauges: None,
             lock_cursor: None,
             combo_counter: None,
+            cut_ins: None,
             demo_text: None,
             white,
             skill_palette: None,
@@ -577,6 +593,12 @@ impl Renderer {
         self.combo_counter = Some((ComboCounter::new(art), pass));
     }
 
+    /// Shows the cut-ins of ultimate attacks from now on.
+    pub fn set_cut_in_art(&mut self, art: CutInArt) {
+        let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
+        self.cut_ins = Some((CutIns::new(art), pass));
+    }
+
     /// Draws "READY?" and who won with the game's art from now on.
     pub fn set_demo_text_art(&mut self, art: DemoTextArt) {
         let pass = SpritePass::new(&self.device, &self.queue, self.gamma_format, &art.textures);
@@ -666,6 +688,9 @@ impl Renderer {
         }
         if let Some((counter, _)) = &mut self.combo_counter {
             counter.restart();
+        }
+        if let Some((cut_ins, _)) = &mut self.cut_ins {
+            cut_ins.restart();
         }
         if let Some((palette, _)) = &mut self.skill_palette {
             palette.restart();
@@ -1309,41 +1334,53 @@ impl Renderer {
                 self.hud_edge.merge(&self.device, &mut encoder, &gamma_view);
             }
             // The sprites from the back to the front.
-            let mut layers: Vec<(&mut SpritePass, Vec<Sprite>)> = Vec::new();
+            let mut layers: Vec<(&mut SpritePass, Layer)> = Vec::new();
             // The first layer of the game's HUD, below the bars.
             if let Some((cursor, pass)) = &mut self.lock_cursor {
                 cursor.update(world, player, &chests, view_proj, size);
-                layers.push((pass, cursor.sprites(size)));
+                layers.push((pass, cursor.sprites(size).into()));
                 if let Some((counter, pass)) = &mut self.combo_counter {
                     counter.update(world, player);
                     if let Some(place) = cursor.place() {
-                        layers.push((pass, counter.sprites(place, size)));
+                        layers.push((pass, counter.sprites(place, size).into()));
                     }
                 }
             }
+            let mut cut_ins = self.cut_ins.as_mut().map(|(cut_ins, pass)| {
+                cut_ins.update(world, player, view_proj);
+                (pass, Layer::Meshes(cut_ins.draw(size).meshes))
+            });
+            if !through_scouter {
+                layers.extend(cut_ins.take());
+            }
             let mut text = if let Some((gauges, pass)) = &mut self.gauges {
                 gauges.update(world, player);
-                layers.push((pass, gauges.sprites(size)));
+                layers.push((pass, gauges.sprites(size).into()));
                 gauges.text()
             } else {
                 hud::battle_text(world, player)
             };
             if let Some((palette, pass)) = &mut self.skill_palette {
                 palette.update(world, player, self.pad_buttons.as_ref());
-                layers.push((pass, palette.sprites(size)));
+                layers.push((pass, palette.sprites(size).into()));
                 text.extend(palette.text());
             } else {
                 let fighter = world.fighters.get(player);
                 let own = self.pad_buttons.as_ref();
                 text.extend(fighter.and_then(|f| hud::skill_menu(f, own)));
             }
-            // The scouter's readings take the place of all that, which still
-            // keeps up with the battle.
+            // The scouter's readings take the place of all that but the
+            // cut-ins, which still keeps up with the battle.
             if through_scouter {
                 let (sprites, readings) =
                     (self.scouter).draw(world, player, &chests, view_proj, size);
                 layers.clear();
-                layers.extend(self.scouter_pass.as_mut().map(|pass| (pass, sprites)));
+                layers.extend(
+                    self.scouter_pass
+                        .as_mut()
+                        .map(|pass| (pass, sprites.into())),
+                );
+                layers.extend(cut_ins);
                 text = readings;
             }
             // The HUD only shows during the fight. Before and after it, there
@@ -1353,22 +1390,23 @@ impl Renderer {
                 text.clear();
             }
             if let Some(white) = demo_text::white(world, size) {
-                layers.push((&mut self.white, vec![white]));
+                layers.push((&mut self.white, vec![white].into()));
             }
             if let Some((art, pass)) = &mut self.demo_text {
-                layers.push((pass, demo_text::sprites(art, world, player, size)));
+                layers.push((pass, demo_text::sprites(art, world, player, size).into()));
             } else {
                 text.extend(demo_text::text(world, player));
             }
-            for (pass, sprites) in layers {
-                pass.draw(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    &gamma_view,
-                    size,
-                    &sprites,
-                );
+            for (pass, layer) in layers {
+                let (device, queue) = (&self.device, &self.queue);
+                match layer {
+                    Layer::Sprites(sprites) => {
+                        pass.draw(device, queue, &mut encoder, &gamma_view, size, &sprites);
+                    }
+                    Layer::Meshes(meshes) => {
+                        pass.draw_meshes(device, queue, &mut encoder, &gamma_view, size, &meshes);
+                    }
+                }
             }
             self.hud.draw(
                 &self.device,
