@@ -479,6 +479,7 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
     if let Some(art) = &bundle.menu_art {
         renderer.set_menu_art(art);
     }
+    renderer.set_select_art(bundle.art);
     let (world, camera) = (BattleWorld::new_training_arena(), BattleCamera::default());
     let view = |menu: &ModeMenu, options: &Option<PauseMenu>| {
         (options.as_ref()).map_or_else(|| menu.view(), PauseMenu::view)

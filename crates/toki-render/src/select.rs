@@ -12,7 +12,7 @@ use std::sync::Arc;
 use toki_formats::dds::{RgbaImage, decode_dds};
 use toki_formats::emb::Emb;
 use toki_formats::ems::{Blend, Ems, Pose, Sprite, sort_sprites};
-use toki_formats::iggy::{Area, Character, Command, Fill, Gradient, Movie, Picture, Tint};
+use toki_formats::iggy::{Area, Character, Command, Fill, Gradient, Movie, Picture, Place, Tint};
 use toki_formats::iggytex::iggytex_textures;
 
 use crate::hud::{Side, to_screen};
@@ -190,7 +190,10 @@ impl SelectArt {
                 let mut movie = Movie::parse(files[i]).map_err(|e| e.to_string())?;
                 match Self::PATHS[i] {
                     "data/ui/iggy/STAGESELE.iggy" => shade_stages(&mut movie),
-                    "data/ui/iggy/CHARASELE.iggy" => name_second_plus(&mut movie),
+                    "data/ui/iggy/CHARASELE.iggy" => {
+                        name_second_plus(&mut movie);
+                        add_ready_boxes(&mut movie);
+                    }
                     _ => {}
                 }
                 let first = images.len();
@@ -531,15 +534,14 @@ fn stage_set(column: usize) -> String {
 const CHARACTER_NAME: &str = "cha_parameter.sys_charaName.sys_charaName";
 const STAGE_NAME: &str = "stage_img.sys_stagename.sys_stagename";
 const COSTUME_ROW: &str = "cha_parameter.nest_clothes";
-/// The boxes of who has chosen: the first three are the player's side.
-const READY: [&str; READY_BOXES] = [
-    "cha_parameter.nest_ready.btnact_rb01",
-    "cha_parameter.nest_ready.btnact_rb02",
-    "cha_parameter.nest_ready.btnact_rb03",
-    "cha_parameter.nest_ready.btnact_rb04",
-    "cha_parameter.nest_ready.btnact_rb05",
-    "cha_parameter.nest_ready.btnact_rb06",
-];
+/// The clip with the boxes of who has chosen.
+const READY: &str = "cha_parameter.nest_ready";
+/// Those on the player's side and those on the other, which are red: the game's
+/// boxes, and [`MORE_READY`] copies.
+const OWN_READY: [usize; MOST_IN_TEAM + MORE_READY] = [1, 2, 3, 7, 8];
+const RIVAL_READY: [usize; MOST_IN_TEAM + MORE_READY] = [4, 5, 6, 9, 10];
+const MORE_READY: usize = 2;
+const READY_CLIP: u16 = 35;
 const CURSOR: &str = "cha_select_cur";
 const STAGE_CURSOR: &str = "select_sel";
 const STAGE_PICTURE: &str = "stage_img.stage_img";
@@ -569,24 +571,60 @@ const READY_STEP: f32 = 72.0;
 const READY_MIDDLE: f32 = 282.4;
 const READY_GAP: f32 = 33.0;
 
+fn ready_box(number: usize) -> String {
+    format!("btnact_rb{number:02}")
+}
+
+/// Adds boxes to the game's, for teams of more than three.
+fn add_ready_boxes(movie: &mut Movie) {
+    let Some(Character::Clip(clip)) = movie.characters.get_mut(&READY_CLIP) else {
+        return;
+    };
+    let Some(frame) = clip.frames.first_mut() else {
+        return;
+    };
+    let places = frame.commands.iter().filter_map(|command| match command {
+        Command::Place(place) => Some(place),
+        Command::Remove { .. } => None,
+    });
+    let places: Vec<_> = places.cloned().collect();
+    let last = places.iter().map(|place| place.depth).max().unwrap_or(0);
+    for boxes in [OWN_READY, RIVAL_READY] {
+        let original = ready_box(boxes[0]);
+        let mut found = places.iter();
+        let Some(original) = found.find(|p| p.name.as_ref() == Some(&original)) else {
+            continue;
+        };
+        for &number in &boxes[MOST_IN_TEAM..] {
+            frame.commands.push(Command::Place(Box::new(Place {
+                depth: last + number as u16,
+                name: Some(ready_box(number)),
+                ..(**original).clone()
+            })));
+        }
+    }
+}
+
 /// The number of each fighter's box, and its place if it is not the game's.
 /// Teams the game has no boxes for stand in one row, the player's at the left.
 fn ready_boxes(teams: &[usize]) -> Vec<(usize, Option<f32>)> {
+    let members = teams.iter().enumerate();
+    let members = members.flat_map(|(team, &size)| std::iter::repeat_n(team, size));
+    let own = teams.first().copied().unwrap_or(0);
+    let number = move |i: usize| match i.checked_sub(own) {
+        None => OWN_READY[i],
+        Some(i) => RIVAL_READY[i],
+    };
     if teams.len() <= 2 && teams.iter().all(|&size| size <= MOST_IN_TEAM) {
-        let sides = teams.iter().enumerate();
-        let boxes = sides.flat_map(|(side, &size)| (0..size).map(move |i| (side, i)));
-        return boxes
-            .map(|(side, i)| (side * MOST_IN_TEAM + i, None))
-            .collect();
+        let numbers = members.enumerate().map(|(i, _)| (number(i), None));
+        return numbers.collect();
     }
     let gaps = teams.len().saturating_sub(1).max(1) as f32;
     let count: usize = teams.iter().sum();
     let width = count.saturating_sub(1) as f32 * READY_STEP + READY_GAP;
-    let members = teams.iter().enumerate();
-    let members = members.flat_map(|(team, &size)| std::iter::repeat_n(team, size));
     let place = |(i, team): (usize, usize)| {
         let x = i as f32 * READY_STEP + team as f32 * READY_GAP / gaps;
-        (i, Some(READY_MIDDLE - width / 2.0 + x))
+        (number(i), Some(READY_MIDDLE - width / 2.0 + x))
     };
     members.enumerate().take(READY_BOXES).map(place).collect()
 }
@@ -621,7 +659,8 @@ impl Screen {
                 for name in ["icon_1P", "icon_2P"] {
                     player.show(&format!("cha_parameter.{name}"), false);
                 }
-                for path in &READY[1..] {
+                for number in 2..=OWN_READY.len() + RIVAL_READY.len() {
+                    let path = format!("{READY}.{}", ready_box(number));
                     player.show(&format!("{path}.cmn_icn_you"), false);
                 }
                 player.show(&format!("{CURSOR}.icn_lock"), false);
@@ -951,7 +990,8 @@ fn show_choice(player: &mut Player, art: &SelectArt, view: &CharacterView) {
         }
     }
     let boxes = ready_boxes(&view.teams);
-    for (number, path) in READY.iter().enumerate() {
+    for number in OWN_READY.into_iter().chain(RIVAL_READY) {
+        let path = &format!("{READY}.{}", ready_box(number));
         let side = boxes.iter().position(|(shown, _)| *shown == number);
         player.show(path, side.is_some());
         let Some(side) = side else {
@@ -1384,12 +1424,17 @@ mod tests {
     fn every_fighter_has_a_box() {
         // As in the game.
         let own = |boxes: &[(usize, Option<f32>)]| boxes.iter().map(|b| b.0).collect::<Vec<_>>();
-        assert_eq!(own(&ready_boxes(&[1])), [0]);
-        assert_eq!(own(&ready_boxes(&[1, 3])), [0, 3, 4, 5]);
+        assert_eq!(own(&ready_boxes(&[1])), [1]);
+        assert_eq!(own(&ready_boxes(&[1, 3])), [1, 4, 5, 6]);
         assert!(ready_boxes(&[3, 3]).iter().all(|b| b.1.is_none()));
-        for teams in [&[1, 5][..], &[2, 2, 2], &[1; 6]] {
+        for (teams, wanted) in [
+            (&[1, 5][..], [1, 4, 5, 6, 9, 10]),
+            (&[5, 1], [1, 2, 3, 7, 8, 4]),
+            (&[2, 2, 2], [1, 2, 4, 5, 6, 9]),
+            (&[1; 6], [1, 4, 5, 6, 9, 10]),
+        ] {
             let boxes = ready_boxes(teams);
-            assert_eq!(own(&boxes), [0, 1, 2, 3, 4, 5]);
+            assert_eq!(own(&boxes), wanted);
             let places: Vec<_> = boxes.iter().map(|b| b.1.unwrap()).collect();
             // From the first to the last box of the game.
             assert!((places[0] - 86.0).abs() < 0.5 && (places[5] - 479.0).abs() < 0.5);
