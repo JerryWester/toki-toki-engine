@@ -76,6 +76,15 @@ fn world() -> BattleWorld {
 }
 
 fn begin(departure: Departure) -> (Vec<Side>, Rc<RefCell<Air>>) {
+    begin_in(world, TEAMS.len(), HOST, departure)
+}
+
+fn begin_in(
+    world: fn() -> BattleWorld,
+    players: usize,
+    host: usize,
+    departure: Departure,
+) -> (Vec<Side>, Rc<RefCell<Air>>) {
     let air = Rc::new(RefCell::new(Air::default()));
     let lobby = |player: usize| {
         let setup = MatchSetup {
@@ -90,13 +99,13 @@ fn begin(departure: Departure) -> (Vec<Side>, Rc<RefCell<Air>>) {
             rng: EmRandom::new(player as u32),
         };
         let room = RoomMatch {
-            players: TEAMS.len(),
-            host: HOST,
+            players,
+            host,
             departure,
         };
         RoomLobby::new(transport, setup, room)
     };
-    let mut lobbies: Vec<_> = (0..TEAMS.len()).map(|p| Some(lobby(p))).collect();
+    let mut lobbies: Vec<_> = (0..players).map(|p| Some(lobby(p))).collect();
     let mut sides: Vec<Option<Side>> = lobbies.iter().map(|_| None).collect();
     let config = SessionConfig {
         disconnect_after: Duration::from_millis(300),
@@ -154,6 +163,10 @@ fn play(sides: &mut [Side], who: &[usize], until: usize) {
 
 /// Every machine has seen the same, and what a recording holds leads there too.
 fn assert_same(sides: &[Side], who: &[usize], at_least: usize) {
+    assert_same_in(world, sides, who, at_least);
+}
+
+fn assert_same_in(world: fn() -> BattleWorld, sides: &[Side], who: &[usize], at_least: usize) {
     let first = &sides[who[0]].finals;
     for &p in who {
         let finals = &sides[p].finals;
@@ -546,4 +559,108 @@ fn kept_places_are_only_for_who_was_invited() {
     wait(&mut both, |_| (!guest.update()).then_some(()));
     assert_eq!(guest.status(), Status::RoomGone);
     assert_eq!(both[0].stage(), Stage::Room);
+}
+
+/// Three players against one enemy that a computer would play. Two more join
+/// with a scene. The quest is over
+/// when nobody of the players stands any more.
+fn quest_world() -> BattleWorld {
+    use toki_formats::quest::{Args, Command, EndRule, Event, Script, cast_kind, side};
+    use toki_sim::SpawnTransform;
+    use toki_sim::quest::{PlannedCast, QuestPlan};
+
+    let command = |kind, args: &[i32]| Command {
+        kind,
+        args: Args(args.iter().map(|v| *v as u32).collect()),
+    };
+    let after = |seconds: f32| command(4, &[seconds.to_bits() as i32]);
+    let event = |id, conditions, actions| Event {
+        id,
+        conditions,
+        actions,
+    };
+    let mut script = Script::default();
+    let begin = vec![command(20, &[]), command(21, &[]), command(23, &[1])];
+    script
+        .states
+        .insert(0, vec![event(0, vec![after(0.5)], begin)]);
+    let join = vec![command(44, &[8, 6, 4, -1, 24, 1])];
+    script
+        .states
+        .insert(1, vec![event(0, vec![after(2.0)], join)]);
+    let cast = |id, fighter, side, is_on| PlannedCast {
+        id,
+        fighter,
+        kind: match side {
+            side::ALLIES => cast_kind::PLAYER,
+            _ => cast_kind::CPU,
+        },
+        side,
+        is_on,
+        leaves_after: 60,
+        is_strong: false,
+        level: 5,
+    };
+    let point = SpawnTransform {
+        position: glam::Vec3::new(0.0, 0.0, -5.0),
+        forward: glam::Vec3::Z,
+    };
+    let plan = QuestPlan {
+        scripts: vec![script],
+        casts: vec![
+            cast(0, Some(0), side::ALLIES, true),
+            cast(1, Some(1), side::ALLIES, true),
+            cast(2, Some(2), side::ALLIES, true),
+            cast(3, Some(3), side::ENEMIES, true),
+            cast(6, Some(4), side::ENEMIES, false),
+            cast(8, Some(5), side::ENEMIES, false),
+        ],
+        lose: vec![EndRule {
+            kind: 1,
+            compare: 3,
+            cast: 0,
+        }],
+        time_limit: 60 * 900,
+        attackers: 1,
+        points: [(4, point)].into(),
+        talks: Vec::new(),
+    };
+    use Team::{Alpha, Beta};
+    let mut world = BattleWorld::new_battle(&[Alpha, Alpha, Alpha, Beta, Beta, Beta]);
+    world.arena_radius = 60.0;
+    world.begin_quest(std::sync::Arc::new(plan));
+    world
+}
+
+/// The computer's fighters come after those of the players, who know nothing
+/// of them.
+#[test]
+fn players_go_through_a_quest_together() {
+    let (mut sides, _) = begin_in(quest_world, 3, 0, Departure::Remove);
+    play(&mut sides, &[0, 1, 2], 900);
+    assert_same_in(quest_world, &sides, &[0, 1, 2], 850);
+    for side in &sides {
+        let world = &side.world;
+        assert!(world.demo.is_none() && !world.is_decided());
+        assert!((0..6).all(|i| !world.fighters[i].is_away()));
+        let stats = side.session.stats();
+        assert!(stats.rollbacks > 5, "{stats:?}");
+        assert!(!side.events.contains(&Event::Disconnected));
+    }
+    // The guests leave one by one, and the host goes on, with the same enemies.
+    drop(sides.pop());
+    play(&mut sides, &[0, 1], 1100);
+    assert_same_in(quest_world, &sides, &[0, 1], 1050);
+    drop(sides.pop());
+    play(&mut sides, &[0], 1300);
+    let world = &sides[0].world;
+    assert!(world.fighters[1].is_away() && world.fighters[2].is_away());
+    assert!(!world.is_decided());
+    assert_same_in(quest_world, &sides, &[0], 1200);
+    // Without that one, it is lost.
+    let mut world = world.clone();
+    for _ in 0..200 {
+        world.advance(&[PlayerInput::departed(Departure::Remove)]);
+    }
+    assert!(world.is_over());
 }

@@ -13,6 +13,10 @@ serde.workspace = true
 toki-sim.workspace = true
 web-time.workspace = true
 
+[dev-dependencies]
+glam.workspace = true
+toki-formats.workspace = true
+
 # A browser has no UDP sockets.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true

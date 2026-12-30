@@ -120,6 +120,7 @@ impl Server {
                 find.cookie
             }
             ToServer::Cancel { cookie, .. } | ToServer::List { cookie, .. } => *cookie,
+            ToServer::OldHost | ToServer::OldList => return None,
         };
         let window = self.window(now);
         if ![window, window - 1]
@@ -137,7 +138,7 @@ impl Server {
                 self.rooms.entry(id).or_insert(now);
                 self.find(now, from, find, Wanted::Guest(room))
             }
-            ToServer::Host { .. } => None,
+            ToServer::Host { .. } | ToServer::OldHost | ToServer::OldList => None,
             ToServer::Join { find, room, pass } => {
                 self.find(now, from, find, Wanted::Host(room, pass))
             }
@@ -439,7 +440,7 @@ fn addresses(player: &Player, other: &Player) -> Vec<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RoomSettings;
+    use crate::{RoomSettings, Sought};
 
     struct Game {
         find: Find,
@@ -913,6 +914,63 @@ mod tests {
         assert_eq!(guest.ask(&mut server, now), WAITING);
         now += SETTLE;
         assert!(matched(&server.update(now), &guest).is_some());
+    }
+
+    /// Whoever looks for a battle never hears of a quest, and the other way
+    /// around, not even with an invite code.
+    #[test]
+    fn quests_and_battles_do_not_mix() {
+        let mut now = Instant::now();
+        let mut server = Server::new(now);
+        for (i, quest) in [None, Some(3), Some(184)].into_iter().enumerate() {
+            let teams = match quest {
+                Some(_) => [3, 0, 0, 0, 0, 0],
+                None => [1, 1, 0, 0, 0, 0],
+            };
+            let room = Room {
+                code: 70 + i as u32,
+                settings: RoomSettings {
+                    quest,
+                    teams,
+                    ..RoomSettings::default()
+                },
+                ..room(&format!("Host {i}"))
+            };
+            host(i as u128, &format!("203.0.113.{i}:1000"), room).ask(&mut server, now);
+            now += Duration::from_millis(1);
+        }
+        let mut quick = game(9, "203.0.113.9:1000");
+        assert_eq!(quick.ask(&mut server, now), WAITING);
+        now += SETTLE;
+        assert!(server.update(now).is_empty());
+        let mut names = |build, sought, code| {
+            let filter = Filter {
+                sought,
+                pass: Pass { key: 0, code },
+                ..Filter::default()
+            };
+            let found = list(&mut server, now, build, filter, 0);
+            assert_eq!(usize::from(found.total), found.rooms.len());
+            let names: Vec<_> = found.rooms.into_iter().map(|r| r.name).collect();
+            (names.join(" "), found.only_other_builds)
+        };
+        for (sought, code, found) in [
+            (Sought::Battles, 0, "Host 0"),
+            (Sought::AnyQuest, 0, "Host 1 Host 2"),
+            (Sought::Quest(184), 0, "Host 2"),
+            (Sought::Quest(5), 0, ""),
+            (Sought::Battles, 70, "Host 0"),
+            (Sought::Battles, 71, ""),
+            (Sought::AnyQuest, 71, "Host 1"),
+            (Sought::AnyQuest, 70, ""),
+            // A friend's code counts more than the chosen quest.
+            (Sought::Quest(3), 72, "Host 2"),
+        ] {
+            assert_eq!(names(1, sought, code), (found.to_owned(), false));
+        }
+        // Neither do rooms of the other kind count as those of another version.
+        assert_eq!(names(2, Sought::Quest(5), 0), (String::new(), false));
+        assert_eq!(names(2, Sought::Quest(3), 0), (String::new(), true));
     }
 
     #[test]

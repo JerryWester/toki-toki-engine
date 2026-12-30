@@ -66,9 +66,34 @@ a battle, it goes on as long as there are opponents. The host connects all the
 others with each other, so it ends early if the host leaves. If only one other
 player was left then, that one goes on alone. Without its host, the room is gone.
 
-The server has to know rooms. One from before them does not answer the game's new
-questions, and the game then says that the server does not answer. Quick matches
-work with both.
+The server has to know rooms for quests. One from before them does not answer the
+game's questions about rooms, and the game then says that the server does not answer.
+Quick matches work with both. (`toki-matchmaker/src/message.rs`: messages go by their
+number, so the ones that rooms had before quests keep their places as `OldHost`,
+`OldList` and `OldRooms`, and the new ones come after all others.)
+
+### Rooms for quests
+
+Quests, Online has **Create Room** and **Search Rooms** too. There is no other way
+into an online quest, and no quick match for one. The rooms work like those for
+battles, with these differences:
+
+- The host chooses the **Parallel Quest** and for how many **Players** it is, two or three.
+  Everybody is on the same side, so there are no teams to choose.
+- It begins once two players are in the room and all are ready. Places that nobody took stay
+  empty in the quest.
+- The quest has its own stage, so nobody chooses one.
+- When a guest leaves, the quest goes on for the others. For the host, see above. It is lost
+  once all that are left are knocked out.
+- The search can be for one quest or for any.
+
+**The two kinds never mix.** A search says whether it is for battles or for quests
+(`Sought`), and the server compares that before anything else. A room of the other
+kind is neither listed nor found with its invite code.
+
+The scripts of the quest run on every machine, as part of the sim. Each player
+sees their own rank at the end, as offline, and the best one is saved on their
+computer.
 
 ## Created characters
 
@@ -199,7 +224,7 @@ TOKI_CPK=orig/data.cpk cargo test --release -p toki-app -- --ignored real_files
 
 ## Missing
 
-- Rooms for quests, and two players at one computer.
+- Two players at one computer.
 - Another host in the place of one who leaves.
 - The other settings of the game's rooms: battle time and items, which the engine
   does not have yet.

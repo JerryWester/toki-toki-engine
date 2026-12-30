@@ -137,8 +137,11 @@ impl PartyState {
         0..self.settings.sizes().count() as u8
     }
 
-    /// Whether there is anybody to fight against.
-    pub fn has_opponents(&self) -> bool {
+    /// Whether there is anybody to fight against, or to take on the quest with.
+    pub fn has_others(&self) -> bool {
+        if self.settings.quest.is_some() {
+            return self.count() >= 2;
+        }
         self.teams().filter(|&t| self.team(t).count() > 0).count() >= 2
     }
 
@@ -527,7 +530,7 @@ impl Shared {
                 if let Some(own) = &mut room.members[HOST] {
                     own.is_ready = self.ours.is_ready;
                 }
-                if room.has_opponents() && room.members.iter().flatten().all(|m| m.is_ready) {
+                if room.has_others() && room.members.iter().flatten().all(|m| m.is_ready) {
                     for member in room.members.iter_mut().flatten() {
                         member.is_ready = false;
                     }
@@ -831,8 +834,10 @@ impl Party {
                 },
             })),
             _ => Stage::Select {
-                // Who draws the lot is only told once it matters.
-                picks_stage: room.settings.stage == StageSelection::Random || player == host,
+                // A quest has its own. Who draws the lot is only told once it
+                // matters.
+                picks_stage: room.settings.quest.is_none()
+                    && (room.settings.stage == StageSelection::Random || player == host),
             },
         }
     }

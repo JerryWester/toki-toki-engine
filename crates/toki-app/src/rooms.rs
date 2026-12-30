@@ -5,7 +5,7 @@
 use toki_audio::battle::MenuSound;
 use toki_net::{
     Filter, ListedRoom, PartyState, Pass, ROOMS_PER_PAGE, Room, RoomList, RoomSearch, RoomSettings,
-    Rules, StageSelection, Status,
+    Rules, Sought, StageSelection, Status,
 };
 use toki_render::menu::{Hint, Page as MenuPage};
 use toki_render::options::{Emblem, Kind, OnlineRoom, Options, Row, Target, Value};
@@ -17,6 +17,7 @@ use winit::event::MouseButton;
 
 use crate::address::{CODE_LENGTH, CODE_LETTERS};
 use crate::pause::Press;
+use crate::quest_list::full_title;
 use crate::quick_match::random_number;
 
 /// The game's names for what is fought. All else is said by the sizes of the
@@ -116,6 +117,7 @@ impl Plan {
 /// What a player searches for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Conditions {
+    pub sought: Sought,
     pub rules: Option<Rules>,
     /// The place in [`POLICIES`].
     pub policy: Option<u8>,
@@ -128,6 +130,7 @@ pub struct Conditions {
 impl Conditions {
     fn filter(&self) -> Filter {
         Filter {
+            sought: self.sought,
             rules: self.rules,
             policy: self.policy,
             is_unrestricted: self.is_unrestricted,
@@ -140,7 +143,15 @@ impl Conditions {
 
     /// Whether they are why somebody finds nothing.
     fn are_strict(&self) -> bool {
-        *self != Self::default()
+        let sought = match self.sought {
+            Sought::Battles => Sought::Battles,
+            _ => Sought::AnyQuest,
+        };
+        let all = Self {
+            sought,
+            ..Self::default()
+        };
+        *self != all
     }
 
     fn text(&self) -> String {
@@ -154,6 +165,11 @@ impl Conditions {
             })
         };
         let mut parts = Vec::new();
+        let quest = match self.sought {
+            Sought::Quest(number) => full_title(number),
+            _ => String::new(),
+        };
+        parts.extend((!quest.is_empty()).then_some(&*quest));
         let rules = RULES.iter().find(|(rules, _)| Some(*rules) == self.rules);
         parts.extend(rules.map(|(_, name)| *name));
         parts.extend(self.policy.map(wanted));
@@ -182,9 +198,14 @@ fn list_message(status: Status, conditions: &Conditions) -> &'static str {
         Status::OnlyOtherBuilds => {
             "No rooms found.\nThere are some, but only of another version\nof the engine or the game."
         }
-        Status::Waiting if !conditions.code.is_empty() => {
-            "No room with this invite code was found.\nIt gets a new one each time the host creates it."
-        }
+        Status::Waiting if !conditions.code.is_empty() => match conditions.sought {
+            Sought::Battles => {
+                "No room with this invite code was found.\nIf it is for a quest, search under Quests."
+            }
+            _ => {
+                "No quest room with this invite code was found.\nIf it is for a battle, search under Battle."
+            }
+        },
         Status::Waiting if conditions.are_strict() => {
             "No room that matched your conditions was found."
         }
@@ -193,11 +214,14 @@ fn list_message(status: Status, conditions: &Conditions) -> &'static str {
     }
 }
 
-fn options(kind: Kind, subtitle: &'static str) -> Options {
+fn options(kind: Kind, subtitle: &'static str, is_quest: bool) -> Options {
     Options {
         kind,
         title: Some(MODE_SELECT),
-        emblem: Some(Emblem::Versus),
+        emblem: Some(match is_quest {
+            true => Emblem::Scroll,
+            false => Emblem::Versus,
+        }),
         subtitle: subtitle.into(),
         tab: None,
         rows: Vec::new(),
@@ -237,7 +261,12 @@ pub fn list_page(
     let rooms = found.map_or(&[][..], |found| &found.rooms);
     let line = |room: &ListedRoom| RoomLine {
         host: room.name.clone(),
-        rules: teams_text(room.settings.sizes()),
+        // The title of a quest is too long for its place, so it is said below.
+        rules: match room.settings.quest {
+            Some(number) => format!("PQ{number}"),
+            None => teams_text(room.settings.sizes()),
+        },
+        is_quest: room.settings.quest.is_some(),
         policy: policy(room.settings).to_owned(),
         note: match room.settings.is_unrestricted {
             true => UNRESTRICTED.to_owned(),
@@ -254,6 +283,16 @@ pub fn list_page(
         selected,
         description: match rooms.get(selected) {
             None => "The list looks for new rooms by itself.".into(),
+            Some(room) if room.settings.quest.is_some() => {
+                let title = room.settings.quest.map(full_title).unwrap_or_default();
+                match room.settings.is_unrestricted {
+                    true => {
+                        format!("{title}. Created characters can have any skill and Super Soul.")
+                    }
+                    false => format!("{title}."),
+                }
+                .into()
+            }
             Some(room) if room.settings.is_unrestricted => {
                 "Enter this room. Created characters in it can have any skill and Super Soul."
                     .into()
@@ -272,7 +311,11 @@ pub fn list_page(
                 false => "".into(),
             },
         }),
-        ..options(Kind::Rooms, "Search Rooms")
+        ..options(
+            Kind::Rooms,
+            "Search Rooms",
+            conditions.sought.is_for_quests(),
+        )
     }
 }
 
@@ -486,8 +529,13 @@ impl RoomState {
         others.into_iter().find(|&team| room.has_place(team))
     }
 
-    fn has_opponents(&self) -> bool {
-        (self.room.as_ref()).is_some_and(PartyState::has_opponents)
+    /// Whether there is anybody to play against, or with in a quest.
+    fn has_others(&self) -> bool {
+        (self.room.as_ref()).is_some_and(PartyState::has_others)
+    }
+
+    fn is_quest(&self) -> bool {
+        self.settings.quest.is_some()
     }
 
     fn description(&self) -> &'static str {
@@ -508,13 +556,20 @@ impl RoomState {
         }
         if self.count() == 1 {
             return match self.has_password {
+                _ if self.is_quest() && self.has_password => {
+                    "Waiting for others to join. They need the password or the invite code."
+                }
+                _ if self.is_quest() => "Waiting for others to join the quest.",
                 true => "Waiting for opponents. They need the password or the invite code.",
                 false => "Waiting for opponents to come in.",
             };
         }
-        match (self.has_opponents(), self.is_ready) {
+        match (self.has_others(), self.is_ready) {
             (false, _) => "Everybody is in the same team. Somebody has to change to another one.",
             (true, true) => "Waiting for the other players to be ready.",
+            (true, false) if self.is_quest() => {
+                "The quest begins once all are ready. Nobody takes the empty places."
+            }
             (true, false) if self.count() < self.settings.places() => {
                 "The battle begins once all are ready. Places that nobody took stay empty."
             }
@@ -525,7 +580,9 @@ impl RoomState {
     /// The entries of the page, in their order.
     fn rows(&self) -> Vec<RoomRow> {
         let code = self.code.map(RoomRow::Code);
-        let rows = [RoomRow::Ready, RoomRow::Team].into_iter();
+        // In a quest, all are on the same side.
+        let team = (!self.is_quest()).then_some(RoomRow::Team);
+        let rows = [RoomRow::Ready].into_iter().chain(team);
         rows.chain(code).chain([RoomRow::Leave]).collect()
     }
 
@@ -571,7 +628,10 @@ pub fn members(settings: RoomSettings, members: Vec<Option<Member>>) -> OnlineRo
         StageSelection::HostPick => "Host Pick",
         StageSelection::Random => "Random Stage",
     };
-    let mut rules = format!("{} / {stage}", teams_text(settings.sizes()));
+    let mut rules = match settings.quest {
+        Some(number) => full_title(number),
+        None => format!("{} / {stage}", teams_text(settings.sizes())),
+    };
     if settings.is_unrestricted {
         rules += " / ";
         rules += UNRESTRICTED;
@@ -589,7 +649,7 @@ pub fn room_page(state: &RoomState, selected: usize) -> Options {
     let rows = state.rows();
     let shown = |entry: &RoomRow| match *entry {
         RoomRow::Ready if state.is_ready => row("Not Ready", true),
-        RoomRow::Ready => row("READY!", state.has_opponents()),
+        RoomRow::Ready => row("READY!", state.has_others()),
         RoomRow::Team => row("Change Team", state.next_team().is_some()),
         RoomRow::Code(code) => Row {
             value: Value::Text(code_text(code)),
@@ -605,6 +665,9 @@ pub fn room_page(state: &RoomState, selected: usize) -> Options {
                 "Go back. Without you, the room is closed for everybody.".into()
             }
             Some(RoomRow::Leave) => "Go back to the list of rooms.".into(),
+            Some(RoomRow::Code(_)) if state.is_quest() => {
+                "Tell it to friends: with it, Search Rooms under Quests finds this one.".into()
+            }
             Some(RoomRow::Code(_)) if state.settings.reserved > 0 => {
                 "Tell it to friends: Search Rooms finds this one with it. Some places are only for them."
                     .into()
@@ -617,7 +680,7 @@ pub fn room_page(state: &RoomState, selected: usize) -> Options {
         },
         hints: vec![Hint::Confirm, Hint::Return],
         online: Some(members(state.settings, state.plates())),
-        ..options(Kind::Teams, "Room")
+        ..options(Kind::Teams, "Room", state.is_quest())
     }
 }
 
@@ -661,7 +724,7 @@ impl RoomMenu {
             }
             Press::Confirm => {
                 let choice = match *state.rows().get(self.selected)? {
-                    RoomRow::Ready if state.is_ready || state.has_opponents() => RoomChoice::Ready,
+                    RoomRow::Ready if state.is_ready || state.has_others() => RoomChoice::Ready,
                     RoomRow::Team => RoomChoice::Team(state.next_team()?),
                     RoomRow::Leave => {
                         self.sounds.push(MenuSound::Cancel);
@@ -863,6 +926,39 @@ mod tests {
     }
 
     #[test]
+    fn a_quest_has_one_side_and_begins_with_two() {
+        let of_quest = |members: &[(u8, bool)]| {
+            let mut state = state(members);
+            state.settings.quest = Some(184);
+            state.settings.teams = [3, 0, 0, 0, 0, 0];
+            state.room.as_mut().unwrap().settings = state.settings;
+            state
+        };
+        let alone = room_page(&of_quest(&[(0, false)]), 0);
+        assert!(!alone.rows[0].is_on);
+        let both = room_page(&of_quest(&[(0, false), (0, true)]), 0);
+        assert!(both.rows[0].is_on);
+        let labels: Vec<_> = both.rows.iter().map(|row| &*row.label).collect();
+        assert_eq!(labels, ["READY!", "Invite Code", "Leave Room"]);
+        let Some(OnlineRoom::Members { rules, teams, .. }) = both.online else {
+            panic!("no members");
+        };
+        assert_eq!(teams, [3]);
+        assert_eq!(rules, "PQ184. The Invincible Duo");
+        let conditions = Conditions {
+            sought: Sought::Quest(184),
+            ..Conditions::default()
+        };
+        assert_eq!(conditions.text(), "PQ184. The Invincible Duo");
+        assert!(conditions.are_strict());
+        let any = Conditions {
+            sought: Sought::AnyQuest,
+            ..Conditions::default()
+        };
+        assert_eq!((any.are_strict(), &*any.text()), (false, "All"));
+    }
+
+    #[test]
     fn players_change_to_teams_with_a_place() {
         let mut menu = RoomMenu::default();
         let some = state(&[(0, false), (1, false)]);
@@ -909,8 +1005,13 @@ mod tests {
             policy: Some(1),
             ..Conditions::default()
         };
+        let quest = Conditions {
+            sought: Sought::Quest(3),
+            code: "K7M2QX".to_owned(),
+            ..Conditions::default()
+        };
         for status in statuses {
-            for conditions in [&Conditions::default(), &code, &policy] {
+            for conditions in [&Conditions::default(), &code, &policy, &quest] {
                 let message = list_message(status, conditions);
                 assert!(message.lines().all(|line| line.len() <= 65), "{message}");
             }
@@ -930,9 +1031,12 @@ mod tests {
                         ..state(members)
                     };
                     state.settings.reserved = reserved;
-                    for row in 0..state.rows().len() {
-                        let text = room_page(&state, row).description;
-                        assert!((1..=100).contains(&text.len()), "{text}");
+                    for quest in [None, Some(3)] {
+                        state.settings.quest = quest;
+                        for row in 0..state.rows().len() {
+                            let text = room_page(&state, row).description;
+                            assert!((1..=100).contains(&text.len()), "{text}");
+                        }
                     }
                 }
             }

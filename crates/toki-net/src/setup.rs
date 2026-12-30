@@ -11,7 +11,7 @@ use toki_sim::{Ending, Fighter, FlickAssist, Homebrew, Simulation};
 use crate::replay::ReplaySetup;
 
 /// Bump when the packets or the setup change shape.
-pub(crate) const PROTOCOL: u16 = 7;
+pub(crate) const PROTOCOL: u16 = 8;
 const MAGIC: [u8; 4] = *b"TOKI";
 /// More never play together.
 const MOST_PLAYERS: usize = 6;

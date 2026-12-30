@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 /// Bump when a message changes shape. [`ToClient::Outdated`] has to stay as it
 /// is, so that older games can read it. New kinds of messages go to the end and
-/// need no bump: a server that does not know one stays silent.
+/// need no bump: a server that does not know one stays silent. That way quick
+/// matches go on with an old server, so messages about rooms that change shape
+/// get a new place at the end instead.
 pub const PROTOCOL: u16 = 1;
 const MAGIC: [u8; 4] = *b"TOKM";
 
@@ -26,9 +28,8 @@ pub enum ToServer {
     Find(Find),
     /// The player gave up.
     Cancel { ticket: u128, cookie: u64 },
-    /// Like [`Self::Find`], but the player opens a room and waits in it for
-    /// whoever comes. Also says how it stands there now.
-    Host { find: Find, room: Room },
+    /// [`Self::Host`] from before there were quests.
+    OldHost,
     /// Like [`Self::Find`], but only the host of this room will do.
     Join {
         find: Find,
@@ -36,6 +37,11 @@ pub enum ToServer {
         room: u64,
         pass: Pass,
     },
+    /// [`Self::List`] from before there were quests.
+    OldList,
+    /// Like [`Self::Find`], but the player opens a room and waits in it for
+    /// whoever comes. Also says how it stands there now.
+    Host { find: Find, room: Room },
     /// Which rooms there are.
     List {
         cookie: u64,
@@ -122,7 +128,11 @@ pub enum Leavers {
 /// What the host set for everybody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSettings {
-    /// Fighters in each team. After the last team come zeros.
+    /// The number of the quest that the players take on together. All others
+    /// are for battles against each other.
+    pub quest: Option<u16>,
+    /// Fighters in each team. After the last team come zeros. In a quest, there
+    /// is one, with a place for each player.
     pub teams: [u8; MOST_PLACES],
     /// Whom the host would like to meet.
     pub policy: u8,
@@ -137,6 +147,7 @@ pub struct RoomSettings {
 impl Default for RoomSettings {
     fn default() -> Self {
         Self {
+            quest: None,
             teams: [1, 1, 0, 0, 0, 0],
             policy: 0,
             stage: StageSelection::default(),
@@ -159,7 +170,13 @@ impl RoomSettings {
     }
 
     pub fn is_sound(&self) -> bool {
-        self.sizes().count() >= 2
+        let teams = self.sizes().count();
+        let has_teams = match self.quest {
+            Some(_) => teams == 1,
+            None => teams >= 2,
+        };
+        has_teams
+            && self.places() >= 2
             && self.sizes().sum::<usize>() == self.places()
             && self.places() <= MOST_PLACES
             && usize::from(self.reserved) < self.places()
@@ -189,26 +206,52 @@ impl Rules {
     pub const ALL: [Self; 4] = [Self::Single, Self::Double, Self::Triple, Self::Custom];
 }
 
+/// What the rooms are for that a player looks for. Nobody sees both kinds at
+/// once: who wants to play a quest has no use for a battle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sought {
+    #[default]
+    Battles,
+    AnyQuest,
+    /// The one with this number.
+    Quest(u16),
+}
+
+impl Sought {
+    pub fn is_for_quests(self) -> bool {
+        self != Self::Battles
+    }
+}
+
 /// Which rooms to list. `None` stands for all.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
+    pub sought: Sought,
     pub rules: Option<Rules>,
     pub policy: Option<u8>,
     pub is_unrestricted: Option<bool>,
     /// With a code, only the room that has it is listed, whatever the rest
-    /// says.
+    /// says. It still has to be for a quest, or for battles.
     pub pass: Pass,
 }
 
 impl Filter {
     pub(crate) fn fits(&self, room: &Room) -> bool {
+        let settings = &room.settings;
+        if self.sought.is_for_quests() != settings.quest.is_some() {
+            return false;
+        }
         if self.pass.code != 0 {
             return room.is_invited(self.pass);
         }
-        let settings = &room.settings;
+        let is_sought = match self.sought {
+            Sought::Quest(number) => settings.quest == Some(number),
+            Sought::Battles | Sought::AnyQuest => true,
+        };
         room.takes(self.pass)
             && room.has_place(self.pass)
             && !room.is_busy
+            && is_sought
             && self.rules.is_none_or(|rules| rules == settings.rules())
             && self.policy.is_none_or(|policy| policy == settings.policy)
             && (self.is_unrestricted).is_none_or(|wanted| wanted == settings.is_unrestricted)
@@ -265,9 +308,11 @@ pub enum ToClient {
         only_other_builds: bool,
     },
     Matched(Matched),
-    Rooms(RoomList),
+    /// [`Self::Rooms`] from before there were quests.
+    OldRooms,
     /// The room that the player wants to join does not take them.
     NoRoom(Refusal),
+    Rooms(RoomList),
 }
 
 /// Why a player can't come into a room.
@@ -406,7 +451,10 @@ mod tests {
         let room = ListedRoom {
             id: u64::MAX,
             name: "\u{1f409}".repeat(LONGEST_NAME),
-            settings: RoomSettings::default(),
+            settings: RoomSettings {
+                quest: Some(u16::MAX),
+                ..RoomSettings::default()
+            },
             members: 1,
         };
         assert!(is_name(&room.name));
@@ -422,7 +470,7 @@ mod tests {
     }
 
     /// Quick matches go on between a new game and an old server, and the other
-    /// way around.
+    /// way around. Neither takes the other's rooms for something else.
     #[test]
     fn the_first_messages_keep_their_numbers() {
         let cancel = ToServer::Cancel {
@@ -436,6 +484,18 @@ mod tests {
         assert_eq!(waiting.encode()[6..], [2, 0, 0, 0, 1]);
         let gone = ToClient::NoRoom(Refusal::Gone);
         assert_eq!(gone.encode()[6..], [5, 0, 0, 0, 0, 0, 0, 0]);
+        let list = ToServer::List {
+            cookie: 0,
+            build: 0,
+            filter: Filter::default(),
+            first: 0,
+        };
+        assert_eq!(list.encode()[6..10], [6, 0, 0, 0]);
+        let mut old = list.encode();
+        old[6] = 4;
+        assert_eq!(ToServer::decode(&old), Some(Ok(ToServer::OldList)));
+        let rooms = ToClient::Rooms(RoomList::default());
+        assert_eq!(rooms.encode()[6..10], [6, 0, 0, 0]);
     }
 
     #[test]
@@ -458,6 +518,18 @@ mod tests {
         ] {
             assert!(!with(teams, reserved).is_sound(), "{teams:?} {reserved}");
         }
+    }
+
+    #[test]
+    fn a_quest_has_one_team() {
+        let with = |teams| RoomSettings {
+            quest: Some(3),
+            teams,
+            ..RoomSettings::default()
+        };
+        assert!(with([3, 0, 0, 0, 0, 0]).is_sound());
+        assert!(!with([1, 0, 0, 0, 0, 0]).is_sound());
+        assert!(!with([1, 1, 0, 0, 0, 0]).is_sound());
     }
 
     #[test]

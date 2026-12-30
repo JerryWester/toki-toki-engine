@@ -236,7 +236,8 @@ Jerry wants these eventually. Don't start them unasked.
     machine can play online against others.
   - Parallel Quests, Expert Missions and so on, without rewards but with the
     game's ranks. PQ 3 and PQ 184 ("The Invincible Duo") work offline
-    (`PLACEHOLDERS.md` 1.14). Online quests wait for lobbies (Jerry).
+    (`PLACEHOLDERS.md` 1.14), and online in rooms of their own, never listed
+    with those for battles (Jerry).
 - The options need a choice of which buttons the hints show. They stay with that
   choice, unlike in the game, where they follow the last used device. Until then
   they are the Xbox pad's (`Hint` in `menu.rs`). `COMMAND_en.emb` has the

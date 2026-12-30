@@ -1387,6 +1387,7 @@ impl App {
                 self.stages.code = battle.stage;
                 self.stages.fighters = battle.fighters;
                 self.stages.teams = battle.teams;
+                self.stages.quest = self.room().and_then(RoomVisit::quest).map(str::to_owned);
                 self.stages.is_online = true;
                 self.stages.load();
             }

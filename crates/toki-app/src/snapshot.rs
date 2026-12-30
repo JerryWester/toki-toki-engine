@@ -16,7 +16,7 @@ use toki_formats::excac::Character;
 use toki_formats::png;
 use toki_formats::skill::{AWOKEN_SLOT, OtherSkills, SLOT_COUNT};
 use toki_formats::stage_list::DEFAULT_STAGE;
-use toki_net::{ListedRoom, Member, PartyState, RoomList, RoomSettings, Status};
+use toki_net::{ListedRoom, Member, PartyState, RoomList, RoomSettings, Sought, Status};
 use toki_render::Renderer;
 use toki_render::display::Display;
 use toki_render::menu::{Hint, Page};
@@ -66,7 +66,7 @@ after the last press, while the menu still moves.
 shows the character and stage select instead, after these presses: as above, q and e for LB and RB, and m for the music.
 --teams N,N[,N...] says how many fighters each team has, the player's first: there, and in a battle.
 --quick in place of --select chooses only one character, and then shows the search for an opponent.
---rooms list,none,host,guest shows the pages of the online rooms with made-up players.
+--rooms list,none,host,guest,quests,quest shows the pages of the online rooms with made-up players.
 --modes shows the mode select and the options behind it, with presses as in --menu.
 --creator shows the menu for created characters, those of the folder in TOKI_CHARACTERS, with presses as in
 --menu, and q and e for LB and RB. TEXT in brackets is typed. With --ticks, there is a picture for each of these ticks
@@ -537,7 +537,8 @@ fn picture_modes(o: &Options) -> Result<(), Error> {
 }
 
 /// A page of the online rooms with made-up players: the `list` of rooms, or
-/// `none`, or a room with only its `host`, or with a `guest` who is ready.
+/// `none`, or a room with only its `host`, or with a `guest` who is ready. For
+/// quests, there are `quests` and the room of a `quest`.
 fn rooms_page(name: &str) -> Option<Page> {
     let hosts = [
         "Trunks",
@@ -547,12 +548,17 @@ fn rooms_page(name: &str) -> Option<Page> {
         "Hercule",
         "Pan",
     ];
+    let are_quests = name.starts_with("quest");
     let rooms = hosts.iter().zip([1, 0, 3, 2, 6, 5]).enumerate();
     let rooms = rooms.map(|(i, (host, policy))| ListedRoom {
         id: i as u64,
         name: (*host).to_owned(),
         settings: RoomSettings {
-            teams: [[1, 1, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0], [1; 6]][i % 3],
+            quest: are_quests.then_some([3, 184][i % 2]),
+            teams: match are_quests {
+                true => [3, 0, 0, 0, 0, 0],
+                false => [[1, 1, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0], [1; 6]][i % 3],
+            },
             policy,
             is_unrestricted: i % 3 == 1,
             ..RoomSettings::default()
@@ -575,6 +581,7 @@ fn rooms_page(name: &str) -> Option<Page> {
     };
     let state = |teams, members, place: usize| {
         let settings = RoomSettings {
+            quest: are_quests.then_some(3),
             teams,
             policy: 1,
             is_unrestricted: place == 0,
@@ -590,9 +597,19 @@ fn rooms_page(name: &str) -> Option<Page> {
             status: Status::Waiting,
         }
     };
-    let all = Conditions::default();
+    let all = Conditions {
+        sought: match are_quests {
+            true => Sought::AnyQuest,
+            false => Sought::Battles,
+        },
+        ..Conditions::default()
+    };
     Some(Page::Options(Box::new(match name {
-        "list" => rooms::list_page(&all, Some(&found), Status::Waiting, 1),
+        "quest" => {
+            let members = vec![member("Trunks", 0, true), member("Goku", 0, false)];
+            rooms::room_page(&state([3, 0, 0, 0, 0, 0], members, 0), 0)
+        }
+        "list" | "quests" => rooms::list_page(&all, Some(&found), Status::Waiting, 1),
         "none" => rooms::list_page(&all, Some(&RoomList::default()), Status::Waiting, 0),
         "host" => {
             let members = vec![member("Trunks", 0, false)];
