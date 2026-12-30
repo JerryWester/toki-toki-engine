@@ -20,6 +20,8 @@ use toki_formats::excac::{Character, Preset};
 use toki_formats::msg::MsgFile;
 use toki_formats::owned_dlc::OwnedDlc;
 use toki_formats::skill::{CUSTOM_SKILL_PATH, CustomSkillFile, SkillFacts, SkillNames};
+use toki_formats::soul_text::describe;
+use toki_formats::super_soul::SuperSoul;
 
 use toki_render::stat_chart::ChartValues;
 
@@ -32,15 +34,16 @@ use crate::stage_loader::SKILL_ROWS;
 pub struct Entry {
     pub id: i32,
     pub name: String,
-    /// What it does, in the game's words.
+    /// What it does, in the game's words. [`Catalog::describe_soul`] says it for
+    /// Super Souls.
     pub info: String,
     /// Of a skill.
     pub skill: Option<SkillFacts>,
 }
 
-/// Explain skills and Super Souls, in `data1.cpk`: the start of the texts'
+/// Explain skills, in `data1.cpk`: the start of the texts'
 /// names, and the file.
-const INFO_PATHS: [(&str, &str); 5] = [
+const INFO_PATHS: [(&str, &str); 4] = [
     (
         "spe_skill_eff",
         "data/msg/proper_noun_skill_spa_info_en.msg",
@@ -54,8 +57,8 @@ const INFO_PATHS: [(&str, &str); 5] = [
         "met_skill_eff",
         "data/msg/proper_noun_skill_met_info_en.msg",
     ),
-    ("talisman_eff", "data/msg/proper_noun_talisman_info_en.msg"),
 ];
+const SUPER_SOUL_INFO: &str = "data/msg/proper_noun_talisman_info_en.msg";
 const SUPER_SOUL_NAMES: &str = "data/msg/proper_noun_talisman_name_en.msg";
 
 /// What the game's creator starts with, from a table of `DBXV2.exe`
@@ -131,6 +134,9 @@ pub struct Catalog {
     /// In the order of [`SKILL_KINDS`].
     skills: [Vec<Skill>; 4],
     super_souls: Vec<Entry>,
+    skill_names: SkillNames,
+    /// The game's texts about Super Souls, by their ids.
+    soul_texts: HashMap<i32, String>,
     /// The skills that a race starts with.
     first_skills: Vec<[i16; 9]>,
     /// For the chart: stats of the bodies and levels, its ends, Super Souls.
@@ -246,14 +252,22 @@ impl Catalog {
             read(CHARA_SPEC_PATH)?,
         );
         let soul_names = text(SUPER_SOUL_NAMES);
+        let soul_infos = text(SUPER_SOUL_INFO);
+        let mut soul_texts = HashMap::new();
         let soul = |item: ItemHead| {
             let is_there = is_super_soul(&item, &owned);
             let name = format!("talisman_{:03}", item.text);
             let name = soul_names.as_ref()?.get(&name)?;
+            let id = i32::from(item.id);
+            let info = soul_infos.as_ref();
+            let info = info.and_then(|file| file.get(&format!("talisman_eff_{:03}", item.info)));
+            if let Some(info) = info.filter(|_| is_there) {
+                soul_texts.insert(id, info.to_owned());
+            }
             is_there.then(|| Entry {
-                id: i32::from(item.id),
+                id,
                 name: plain(name),
-                info: info(4, item.info, 3),
+                info: String::new(),
                 skill: None,
             })
         };
@@ -269,6 +283,8 @@ impl Catalog {
             clothes,
             skills,
             super_souls,
+            skill_names: names,
+            soul_texts,
             first_skills: first_skills.into(),
             chart_files: [
                 read(CHARA_SPEC_PATH)?,
@@ -338,6 +354,23 @@ impl Catalog {
 
     pub fn super_souls(&self) -> &[Entry] {
         &self.super_souls
+    }
+
+    /// What a Super Soul does, worked out from its effects each time. The game's
+    /// own text only says whose it is, which the effects do not tell; it is also
+    /// what is left if there is an effect that cannot be described.
+    pub fn describe_soul(&self, id: i32) -> String {
+        let text = self.soul_texts.get(&id).map_or("", String::as_str);
+        let skill = |sort, number| Some(plain(self.skill_names.of_sort(sort, number)?));
+        let soul = u16::try_from(id).ok();
+        let soul = soul.and_then(|id| SuperSoul::parse(&self.chart_files[3], id, |_| None).ok()?);
+        let Some(effects) = soul.and_then(|soul| describe(&soul, &skill)) else {
+            return text.to_owned();
+        };
+        match text.lines().next().filter(|line| !line.starts_with('[')) {
+            Some(owner) => format!("{owner}\n{effects}"),
+            None => effects,
+        }
     }
 
     /// The colours that a piece of clothing comes with, and which of the four it
@@ -518,11 +551,36 @@ impl Catalog {
             ],
             super_souls: names.into_iter().enumerate().map(entry).collect(),
             first_skills: vec![[-1; 9]; 8],
-            chart_files: Default::default(),
+            skill_names: SkillNames::default(),
+            soul_texts: HashMap::from([
+                (1, "Somebody's Super Soul\n[Always]\nWrong.".to_owned()),
+                (3, "Nobody's Super Soul\n[Always]\nGiven.".to_owned()),
+            ]),
+            chart_files: [Vec::new(), Vec::new(), Vec::new(), super_soul_of_test()],
             owned: OwnedDlc::default(),
             rules: Default::default(),
         }
     }
+}
+
+/// Super Soul 1, which always gives 5% to normal attacks.
+#[cfg(test)]
+fn super_soul_of_test() -> Vec<u8> {
+    use toki_formats::super_soul::condition;
+    let mut idb = vec![0; 0x10 + 0x310];
+    let mut put = |o: usize, v: [u8; 4]| idb[o..o + 4].copy_from_slice(&v);
+    put(0, *b"#IDB");
+    put(8, 1u32.to_le_bytes());
+    put(12, 0x10u32.to_le_bytes());
+    put(0x10, 1u32.to_le_bytes());
+    let effect = |i: usize| 0x10 + 0x310 - (3 - i) * 0xF0;
+    put(effect(0) + 0x04, condition::ALWAYS.to_le_bytes());
+    put(effect(0) + 0x08, (-1i32).to_le_bytes());
+    put(effect(0) + 0x6C, 0i32.to_le_bytes());
+    put(effect(0) + 0x9C, 0.05f32.to_le_bytes());
+    put(effect(1), (-1i32).to_le_bytes());
+    put(effect(2), (-1i32).to_le_bytes());
+    idb
 }
 
 #[cfg(test)]
@@ -530,6 +588,20 @@ mod tests {
     use toki_formats::character_rules::Breach;
 
     use super::*;
+
+    #[test]
+    fn super_souls_are_described_by_their_effects() {
+        let catalog = Catalog::of_test();
+        assert_eq!(
+            catalog.describe_soul(1),
+            "Somebody's Super Soul\n[Always]\nBoosts normal attacks. (5%)"
+        );
+        // Without its effects, the game's text is all there is.
+        assert_eq!(
+            catalog.describe_soul(3),
+            "Nobody's Super Soul\n[Always]\nGiven."
+        );
+    }
 
     /// Whatever the creator offers can go online. Run it with `TOKI_CPK` and
     /// `--ignored`.

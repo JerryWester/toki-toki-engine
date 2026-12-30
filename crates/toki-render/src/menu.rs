@@ -1042,6 +1042,14 @@ fn layers(
             sprites.extend(pictures);
             text.extend(words);
         }
+        if let Page::Options(options) = page
+            && let Some(details) = &options.details
+        {
+            let (pictures, words) =
+                options::details(details, buttons.is_some(), icons, size, &width);
+            sprites.extend(pictures);
+            text.extend(words);
+        }
         add(&mut layers, sprites, text, side, moment.pose(motion));
     }
     if let Some((dialog, pose, answered_for)) = motion.dialog() {

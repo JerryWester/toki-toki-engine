@@ -646,6 +646,7 @@ impl ModeMenu {
             palette: None,
             search: None,
             demonstration: None,
+            details: None,
             teams: (self.page == Page::Teams).then(|| self.teams.clone()),
             online: (self.page == Page::RoomTeams).then(|| {
                 let you = Member {

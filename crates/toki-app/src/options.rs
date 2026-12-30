@@ -876,6 +876,7 @@ impl OptionsMenu {
             palette: None,
             search: None,
             demonstration: None,
+            details: None,
             teams: None,
             online: None,
         }
